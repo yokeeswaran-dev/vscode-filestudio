@@ -18,7 +18,7 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 | 📽️ | **PowerPoint presentations** | `.pptx` `.pptm` `.ppsx` `.ppsm` `.potx` `.potm` | view |
 | 📝 | **Markdown** | `.md` `.markdown` | view and edit |
 
-> **New in 0.2.0: editing.** Change cells in `.xlsx` workbooks, and edit Markdown in a WYSIWYG view.
+> **New in 0.2.0: editing.** Change cells in `.xlsx` workbooks, and edit Markdown in Edit mode.
 
 ![FileStudio showing an Excel workbook](assets/screenshots/spreadsheet.png)
 
@@ -60,11 +60,11 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 
 ### 📝 Markdown preview and editor
 - GitHub-style preview with **math (KaTeX)**, **Mermaid diagrams**, code highlighting and clickable task lists.
-- Three modes in the toolbar: **Preview**, **Split** (VS Code's text editor beside the preview, scrolling in step)
-  and **WYSIWYG** (edit the formatted document directly).
-- WYSIWYG writes back only the parts you change. Line endings, spaces and everything you did not touch stay as
+- Toolbar: **Preview**, **Edit** (edit the formatted document directly) and **Text edit** (switch this tab to VS Code's
+  plain text editor; use **Open with FileStudio** in the editor title to come back).
+- Edit writes back only the parts you change. Line endings, spaces and everything you did not touch stay as
   they were.
-- In the WYSIWYG editor, **Tab** stays in the editor. Press **Esc** (or **Shift+Tab**) to move focus out of it.
+- In Edit mode, **Tab** stays in the editor. Press **Esc** (or **Shift+Tab**) to move focus out of it.
 - A **table of contents** panel: click a heading to jump to it.
 
 ### 🔀 Works with Git
@@ -93,8 +93,8 @@ uninstall it, so that it does not open the files instead of FileStudio.
 | --- | --- | --- |
 | **FileStudio > Editing: Enabled** (`fileStudio.editing.enabled`) | on | Turn off to make every FileStudio view read-only. |
 | **FileStudio > Xlsx: Editing** (`fileStudio.xlsx.editing`) | on | Editing of `.xlsx` workbooks. |
-| **FileStudio > Markdown: Editing** (`fileStudio.markdown.editing`) | on | WYSIWYG editing and task checkboxes in Markdown. |
-| **FileStudio > Markdown: Default Mode** (`fileStudio.markdown.defaultMode`) | Preview | The mode a Markdown file opens in. |
+| **FileStudio > Markdown: Editing** (`fileStudio.markdown.editing`) | on | Edit mode and task checkboxes in Markdown. |
+| **FileStudio > Markdown: Default Mode** (`fileStudio.markdown.defaultMode`) | Preview | The mode a Markdown file opens in: `preview` or `edit`. Old values still work: `wysiwyg` = edit, `split` = preview. |
 | **FileStudio > Xlsx: Backup On Save** (`fileStudio.xlsx.backupOnSave`) | on | Copy the file to `<name>.xlsx.bak` before the first save. An existing `.bak` is never replaced. |
 
 ### When a workbook is read-only
@@ -130,7 +130,7 @@ Not yet. Save them as `.docx`, `.xlsx` or `.pptx` first.
 
 **Can I edit the files?**
 Yes: cells in `.xlsx` workbooks (from 0.2.0), delimited text files `.csv` `.tsv` `.psv` `.ssv` (from 0.2.1), and
-Markdown files (WYSIWYG mode and task checkboxes; Split mode uses VS Code's own text editor). Word, PDF and PowerPoint
+Markdown files (Edit mode and task checkboxes; Text edit uses VS Code's own text editor). Word, PDF and PowerPoint
 files are view-only in FileStudio.
 
 **Will saving change parts of my workbook that I did not edit?**
@@ -157,13 +157,13 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - In `.xlsx`, you can change cell values and formulas only: not rows, columns, sheets or cell formatting.
 - Cut (Ctrl+X) is not available in the grid: use Copy and then Delete.
 - If you close a tab while a cell is still open for typing, VS Code asks first (the tab shows as unsaved once you type). Choose **Save** to save the text too, **Cancel** to go back to the cell, or **Don't Save** to drop it. The tab stays unsaved after you press Esc on typed text (or undo back to the start), until the next save (nothing is written for it). If you move the focus out of the editor and then it is refused (for example an invalid formula), the refused text is not opened again.
-- Very large Markdown files are slow to open in WYSIWYG mode (a Loading message with a percentage is shown while the
-  editor is built). WYSIWYG is turned off above 200,000 characters, 3,000 blocks, or a weight of 10,000 points (a
-  paragraph counts 1, a table row about 1.5, a list line 1): use Split for those. Above about 1,500 points the editor
+- Very large Markdown files are slow to open in Edit mode (a Loading message with a percentage is shown while the
+  editor is built). Edit mode is turned off above 200,000 characters, 3,000 blocks, or a weight of 10,000 points (a
+  paragraph counts 1, a table row about 1.5, a list line 1): use Text edit for those. Above about 1,500 points the editor
   uses the browser's own text caret and shows no drop line when you drag a block, to keep typing fast.
-- In Markdown WYSIWYG mode, a file whose line breaks are only carriage returns (old Mac-style files) cannot be edited:
-  the change is refused ("could not read this change") and nothing is written. Use Split.
-- In Markdown WYSIWYG mode, raw HTML, front matter and some special blocks are shown as protected blocks. You edit
+- In Markdown Edit mode, a file whose line breaks are only carriage returns (old Mac-style files) cannot be edited:
+  the change is refused ("could not read this change") and nothing is written. Use Text edit.
+- In Markdown Edit mode, raw HTML, front matter and some special blocks are shown as protected blocks. You edit
   them as plain Markdown text.
 - Charts and pivot tables in `.xlsx`, and video and animations in `.pptx`, are not shown yet.
 - `.docx` shows the content, not the exact Word page layout.

@@ -1,5 +1,5 @@
-// WYSIWYG size behaviour (v0.2.1, B2): typing speed at 1,000 blocks, a Loading state with progress while a big document is
-// built (the page stays alive), and the lighter editor above a weight (MD_WYSIWYG_LITE_WEIGHT).
+// Edit mode size behaviour (v0.2.1, B2): typing speed at 1,000 blocks, a Loading state with progress while a big document is
+// built (the page stays alive), and the lighter editor above a weight (MD_Edit mode_LITE_WEIGHT).
 'use strict';
 const assert = require('node:assert/strict');
 const H = require('./harness');
@@ -30,7 +30,7 @@ function heavyHost(text) {
   return mdHost('big.md', text, { limits: { wysiwyg: true, weight } });
 }
 
-H.suite('markdown WYSIWYG size (B2)', ({ test }) => {
+H.suite('markdown Edit mode size (B2)', ({ test }) => {
   test('typing at 1,000 blocks: a key (transaction + layout) takes under 30 ms; the editor is the lighter one', async (h) => {
     const text = makeDoc(1000);
     const host = heavyHost(text);
@@ -84,11 +84,11 @@ H.suite('markdown WYSIWYG size (B2)', ({ test }) => {
       await view.settle();
       const log = await view.eval(() => ({ texts: window.__loadLog.texts, maxGap: Math.max(0, ...window.__loadLog.gaps), ticks: window.__loadLog.gaps.length }));
       console.log(`1500 blocks: status texts ${JSON.stringify(log.texts.slice(0, 4))}, longest stall ${log.maxGap.toFixed(0)} ms in ${log.ticks} ticks`);
-      assert.ok(log.texts.some((t) => /^Loading the WYSIWYG editor… \d+% \([\d,]+ of 1,\d{3} blocks\)$/.test(t)), `a progress text: ${JSON.stringify(log.texts)}`);
+      assert.ok(log.texts.some((t) => /^Loading Edit mode… \d+% \([\d,]+ of 1,\d{3} blocks\)$/.test(t)), `a progress text: ${JSON.stringify(log.texts)}`);
       assert.ok(log.ticks >= 5, `the page ran while loading (${log.ticks} ticks)`);
       assert.ok(log.maxGap < 800, `longest stall ${log.maxGap.toFixed(0)} ms`);
-      assert.deepEqual(await view.eval(() => document.querySelector('.md-status').textContent), 'The WYSIWYG editor is ready.', 'the live region says it is ready');
-      assert.ok(!log.texts.some((t) => /^Loading the WYSIWYG editor… 100%/.test(t)), 'never 100% while the nodes are inserted');
+      assert.deepEqual(await view.eval(() => document.querySelector('.md-status').textContent), 'Edit mode is ready.', 'the live region says it is ready');
+      assert.ok(!log.texts.some((t) => /^Loading Edit mode… 100%/.test(t)), 'never 100% while the nodes are inserted');
     });
   }, { timeout: 180000 });
 

@@ -1,12 +1,12 @@
 // A mock Markdown host with the editing messages of v0.2.0 (P6) for the webview tests: it answers like MarkdownView in
 // src/viewerProvider.ts (init / markdownUpdate with blocks, limits and edit state, setMode, edit with the real
-// applyMdTextEdits + verifyMdEdit, command undo / redo with a small undo stack, previewScrolled, flushed, editAnyway).
+// applyMdTextEdits + verifyMdEdit, command undo / redo with a small undo stack, flushed, editAnyway).
 'use strict';
 const H = require('./harness');
 
 /**
  * A Markdown host with the editing messages. `opts`: editState, limits (what init says), mode (the host's default mode),
- * eol. The host keeps `commands`, `previews` (previewScrolled lines), `edits` (accepted), `refused`, `flushed`, `anyway`.
+ * eol. The host keeps `commands`, `edits` (accepted), `refused`, `flushed`, `anyway`.
  */
 function mdHost(fileName, text, opts = {}) {
   const M = H.renderer('markdown');
@@ -18,7 +18,6 @@ function mdHost(fileName, text, opts = {}) {
     limits: opts.limits || { wysiwyg: true },
     eol: opts.eol || (text.includes('\r\n') ? '\r\n' : '\n'),
     commands: [],
-    previews: [],
     edits: [],
     refused: [],
     flushed: [],
@@ -52,11 +51,9 @@ function mdHost(fileName, text, opts = {}) {
         return [{ type: 'init', kind: 'markdown', fileName, mode: host.mode, ...host.payload() }];
       case 'setMode':
         host.modes.push(msg.mode);
+        if (msg.mode === 'text') return []; // the real host reopens the tab as a text editor: no rendering follows
         host.mode = msg.mode;
         return [host.update()];
-      case 'previewScrolled':
-        host.previews.push(msg.line);
-        return [];
       case 'editAnyway':
         host.anyway++;
         return [];

@@ -1,4 +1,4 @@
-// Host tests for the Markdown view (v0.2.0, P6): modes, Split scroll sync, WYSIWYG edits (applyMdEdit), the keys
+// Host tests for the Markdown view (v0.2.0, P6): modes, Text edit, Edit mode edits (applyMdEdit), the keys
 // (command undo / redo / save), the flush before a save, the save-fidelity gate (D-072) and the size limits.
 // The host code runs against test/host/fake-vscode.js. Run with `npm test`.
 'use strict';
@@ -77,9 +77,9 @@ test('init carries eol, limits, resourceBase; the save check ends with kinds [md
   assert.deepEqual(init.limits, { wysiwyg: true });
   assert.match(init.resourceBase, /\/$/);
   assert.ok(init.html.includes('<h1'), 'html for Preview');
-  assert.equal(init.blocks, undefined, 'blocks only go to a WYSIWYG panel');
+  assert.equal(init.blocks, undefined, 'blocks only go to an Edit mode panel');
   assert.equal(init.editState.editable, true);
-  // The first state says "checking" (WYSIWYG not usable yet, the checkboxes are); the update after the check allows it.
+  // The first state says "checking" (Edit mode not usable yet, the checkboxes are); the update after the check allows it.
   assert.equal(init.editState.code, 'fidelity');
   assert.equal(init.editState.reason, 'Checking the file…');
   assert.deepEqual(init.editState.kinds, []);
@@ -87,7 +87,7 @@ test('init carries eol, limits, resourceBase; the save check ends with kinds [md
   assert.deepEqual(done, { editable: true, kinds: ['mdText'] });
 });
 
-test('CRLF document: eol "\\r\\n"; WYSIWYG mode sends blocks and no html', async () => {
+test('CRLF document: eol "\\r\\n"; Edit mode sends blocks and no html', async () => {
   const text = '# T\r\n\r\npara\r\n';
   const opened = await openMd('crlf.md', text);
   assert.equal(opened.init.eol, '\r\n');
@@ -107,13 +107,13 @@ test('back to Preview sends the html again', async () => {
   assert.equal(update.blocks, undefined);
 });
 
-test('a file over 200,000 characters: limits.wysiwyg false; WYSIWYG falls back to Preview with the html', async () => {
+test('a file over 200,000 characters: limits.wysiwyg false; Edit mode falls back to Preview with the html', async () => {
   const big = '# Big\n\n' + 'word '.repeat(41_000) + '\n';
   assert.ok(big.length > 200_000);
   const opened = await openMd('big.md', big);
   assert.deepEqual(opened.init.limits, {
     wysiwyg: false,
-    reason: 'This file is too large for WYSIWYG editing. Use Split to edit the Markdown source.',
+    reason: 'This file is too large for Edit mode. Use Text edit to change the Markdown source.',
   });
   const update = await setMode(opened, 'wysiwyg');
   assert.ok(update.html.includes('<h1'), 'Preview html');
@@ -126,7 +126,7 @@ test('more than 3,000 blocks: limits.wysiwyg false', async () => {
   assert.ok(text.length < 200_000);
   const opened = await openMd('many.md', text);
   assert.equal(opened.init.limits.wysiwyg, false);
-  assert.match(opened.init.limits.reason, /too large for WYSIWYG/);
+  assert.match(opened.init.limits.reason, /too large for Edit mode/);
   const edit = await sendEdit(opened, 'p1', 'q1');
   assert.deepEqual([edit.accepted, edit.code], [false, 'blocked']);
   assert.equal(opened.document.getText(), text);
@@ -139,13 +139,13 @@ test('too heavy: tables and lists count more than paragraphs; over the weight li
   const opened = await openMd('heavy.md', text);
   assert.equal(opened.init.limits.wysiwyg, false);
   assert.ok(opened.init.limits.weight > 10_000, `weight ${opened.init.limits.weight}`);
-  assert.match(opened.init.limits.reason, /too heavy for WYSIWYG.*10,000.*Use Split/);
+  assert.match(opened.init.limits.reason, /too heavy for Edit mode.*10,000.*Use Text edit/);
   const edit = await sendEdit(opened, '| 1 |', '| 2 |');
   assert.deepEqual([edit.accepted, edit.code], [false, 'blocked']);
   assert.equal(opened.document.getText(), text);
 });
 
-test('a document under the weight limit: the WYSIWYG answer carries the weight (the editor opens lighter above 1,500)', async () => {
+test('a document under the weight limit: the Edit mode answer carries the weight (the editor opens lighter above 1,500)', async () => {
   const text = Array.from({ length: 600 }, (_, i) => `p${i}`).join('\n\n') + '\n';
   const opened = await openMd('light.md', text);
   const update = await setMode(opened, 'wysiwyg');
@@ -162,7 +162,7 @@ test('defaultMode wysiwyg: the init already carries the blocks and no html', asy
   new host.TextViewerProvider(extensionUri, 'markdown').resolveCustomTextEditor(document, panel, token);
   panel.send({ type: 'ready' });
   const init = await waitFor(() => lastOf(panel, 'init'), 3000, 'init');
-  // The check is still pending: WYSIWYG opens read-only ("Checking the file…").
+  // The check is still pending: Edit mode opens read-only ("Checking the file…").
   assert.equal(init.mode, 'wysiwyg');
   assert.equal(init.html, '');
   assert.ok(init.blocks.length > 0);
@@ -171,7 +171,7 @@ test('defaultMode wysiwyg: the init already carries the blocks and no html', asy
 
 // ===== kill switch, read-only =====
 
-test('kill switch off: WYSIWYG falls back to Preview, edits are refused (disabled), Split still opens the editor', async () => {
+test('kill switch off: Edit mode falls back to Preview, edits are refused (disabled), Text edit still works', async () => {
   const opened = await openMd('kill.md', DOC);
   T.config.set('fileStudio.markdown.editing', false);
   const update0 = await setMode(opened, 'wysiwyg');
@@ -182,11 +182,11 @@ test('kill switch off: WYSIWYG falls back to Preview, edits are refused (disable
   assert.match(refused.reason, /fileStudio\.markdown\.editing/);
   assert.equal(opened.document.getText(), DOC);
   assert.deepEqual(callsOf('applyEdit'), []);
-  opened.panel.send({ type: 'setMode', mode: 'split' });
-  await waitFor(() => callsOf('showTextDocument').length === 1, 3000, 'showTextDocument');
+  opened.panel.send({ type: 'setMode', mode: 'text' });
+  await waitFor(() => textEditCalls().length === 1, 3000, 'vscode.openWith');
 });
 
-test('read-only document (files.readonlyInclude): edits are refused (readOnly), WYSIWYG is not offered', async () => {
+test('read-only document (files.readonlyInclude): edits are refused (readOnly), Edit mode is not offered', async () => {
   T.config.set('files.readonlyInclude', { '**/locked/**': true });
   const opened = await openMd('locked/ro.md', DOC);
   assert.equal(opened.init.readOnly, true);
@@ -405,7 +405,7 @@ test('undo / redo / save commands still work while editing is turned off (nothin
   await waitFor(() => callsOf('save').length === 1 && callsOf('executeCommand').length === 1, 3000, 'undo + save');
 });
 
-test('Save All: the host asks a WYSIWYG panel to flush and the save waits for its "flushed"', async () => {
+test('Save All: the host asks an Edit mode panel to flush and the save waits for its "flushed"', async () => {
   const opened = await openMd('flush.md', DOC);
   await setMode(opened, 'wysiwyg');
   opened.panel.posted.length = 0;
@@ -449,61 +449,98 @@ test('Preview mode: a save does not wait for any flush', async () => {
   assert.equal(lastOf(opened.panel, 'flushRequest'), undefined);
 });
 
-// ===== Split =====
+// ===== Text edit =====
 
-test('Split opens the source beside the preview once; a visible editor is reused', async () => {
-  const opened = await openMd('split.md', DOC);
-  opened.panel.send({ type: 'setMode', mode: 'split' });
-  await waitFor(() => callsOf('showTextDocument').length === 1, 3000, 'showTextDocument');
-  assert.deepEqual(callsOf('showTextDocument')[0].slice(2), [vscode.ViewColumn.Beside, true, false]);
-  opened.panel.send({ type: 'setMode', mode: 'preview' });
+function textEditCalls() {
+  return callsOf('executeCommand').filter((c) => c[1] === 'vscode.openWith');
+}
+
+test('Text edit switches the same tab to the plain text editor (vscode.openWith default) and opens no split view', async () => {
+  const opened = await openMd('textedit.md', DOC);
+  opened.panel.send({ type: 'setMode', mode: 'text' });
+  await waitFor(() => textEditCalls().length === 1, 3000, 'vscode.openWith');
+  assert.equal(textEditCalls()[0][2].toString(), opened.uri.toString());
+  assert.equal(textEditCalls()[0][3], 'default', 'the plain text editor');
+  assert.equal(callsOf('showTextDocument').length, 0, 'no editor is opened beside the preview');
+  assert.equal(opened.document.getText(), DOC);
+});
+
+test('Text edit in Edit mode: typing the editor has not sent yet is flushed before the tab is switched', async () => {
+  const opened = await openMd('textedit-flush.md', DOC);
+  await setMode(opened, 'wysiwyg');
+  opened.panel.posted.length = 0;
+  opened.panel.send({ type: 'setMode', mode: 'text' });
+  const request = await waitFor(() => lastOf(opened.panel, 'flushRequest'), 3000, 'flushRequest');
+  await tick(30);
+  assert.equal(textEditCalls().length, 0, 'waits for the flush');
+  opened.panel.send({ type: 'flushed', id: request.id });
+  await waitFor(() => textEditCalls().length === 1, 3000, 'vscode.openWith');
+});
+
+test('Text edit in Edit mode without a flush answer: the tab stays open (its typing is not lost) and a warning asks to try again', async () => {
+  const opened = await openMd('textedit-noflush.md', DOC);
+  await setMode(opened, 'wysiwyg');
+  T.calls.length = 0;
+  opened.panel.send({ type: 'setMode', mode: 'text' });
+  await waitFor(() => callsOf('warning').length === 1, 3000, 'warning');
+  assert.match(callsOf('warning')[0][1], /last typing is not saved yet\. Try Text edit again/);
+  await tick(50);
+  assert.equal(textEditCalls().length, 0, 'the FileStudio tab must not be closed');
+});
+
+test('Text edit works for a read-only document and when editing is switched off (the text editor is VS Code\'s own)', async () => {
+  T.config.set('files.readonlyInclude', { '**/locked/**': true });
+  const opened = await openMd('locked/textedit.md', DOC);
+  T.config.set('fileStudio.markdown.editing', false);
+  opened.panel.send({ type: 'setMode', mode: 'text' });
+  await waitFor(() => textEditCalls().length === 1, 3000, 'vscode.openWith');
+});
+
+test('the old split mode and its scroll sync are gone: setMode split is dropped, editor scrolling sends nothing', async () => {
+  const opened = await openMd('nosplit.md', Array.from({ length: 50 }, (_, i) => 'line ' + i + '\n').join('\n'));
   opened.panel.send({ type: 'setMode', mode: 'split' });
   await tick(50);
-  assert.equal(callsOf('showTextDocument').length, 1, 'the editor that is open is reused');
-});
-
-test('Split: scrolling the editor reveals the line in the preview; the preview scrolling reveals it in the editor, echo dropped', async () => {
-  const opened = await openMd('sync.md', Array.from({ length: 50 }, (_, i) => `line ${i}\n`).join('\n'));
-  opened.panel.send({ type: 'setMode', mode: 'split' });
-  await waitFor(() => callsOf('showTextDocument').length === 1, 3000, 'showTextDocument');
-  const editor = vscode.window.visibleTextEditors[0];
+  assert.equal(callsOf('showTextDocument').length, 0);
+  assert.equal(textEditCalls().length, 0);
+  const editor = T.makeEditor(opened.document);
   opened.panel.posted.length = 0;
   T.fireVisibleRanges(editor, 12);
-  assert.deepEqual(lastOf(opened.panel, 'revealLine'), { type: 'revealLine', line: 12 });
-  // Preview -> editor.
-  opened.panel.send({ type: 'previewScrolled', line: 30.6 });
-  await waitFor(() => callsOf('revealRange').length === 1, 3000, 'revealRange');
-  assert.deepEqual(callsOf('revealRange')[0].slice(1), [30, vscode.TextEditorRevealType.AtTop]);
-  // The editor's own scroll event within 150 ms is the echo: not sent back.
-  opened.panel.posted.length = 0;
-  T.fireVisibleRanges(editor, 30);
-  assert.equal(lastOf(opened.panel, 'revealLine'), undefined, 'echo dropped');
-  await tick(200);
-  T.fireVisibleRanges(editor, 33);
-  assert.equal(lastOf(opened.panel, 'revealLine').line, 33);
-});
-
-test('Split: scroll events of another document and of a panel in Preview mode are ignored', async () => {
-  const opened = await openMd('only.md', DOC);
-  const otherDoc = new T.FakeTextDocument(writeTmp('x.md', 'x'), 'x');
-  const otherEditor = T.makeEditor(otherDoc);
-  opened.panel.send({ type: 'setMode', mode: 'split' });
-  await waitFor(() => callsOf('showTextDocument').length === 1, 3000, 'showTextDocument');
-  opened.panel.posted.length = 0;
-  T.fireVisibleRanges(otherEditor, 5);
-  assert.equal(lastOf(opened.panel, 'revealLine'), undefined);
-  opened.panel.send({ type: 'setMode', mode: 'preview' });
   await tick(20);
-  opened.panel.posted.length = 0;
-  T.fireVisibleRanges(vscode.window.visibleTextEditors[0], 7);
-  assert.equal(lastOf(opened.panel, 'revealLine'), undefined, 'not in Split mode');
+  assert.equal(lastOf(opened.panel, 'revealLine'), undefined);
 });
 
-test('Split works for a read-only document (the text editor is VS Code\'s own)', async () => {
-  T.config.set('files.readonlyInclude', { '**/locked/**': true });
-  const opened = await openMd('locked/split.md', DOC);
-  opened.panel.send({ type: 'setMode', mode: 'split' });
-  await waitFor(() => callsOf('showTextDocument').length === 1, 3000, 'showTextDocument');
+// ===== setting fileStudio.markdown.defaultMode (0.2.1: preview | edit; old values migrate) =====
+
+async function initModeFor(value, name) {
+  T.config.set('fileStudio.markdown.defaultMode', value);
+  const uri = writeTmp(name, DOC);
+  const document = new T.FakeTextDocument(uri, DOC);
+  T.textDocuments.set(uri.toString(), document);
+  const panel = T.createPanel();
+  new host.TextViewerProvider(extensionUri, 'markdown').resolveCustomTextEditor(document, panel, token);
+  panel.send({ type: 'ready' });
+  return (await waitFor(() => lastOf(panel, 'init'), 3000, 'init')).mode;
+}
+
+test('defaultMode: edit and the old wysiwyg open in Edit; preview, the old split and unknown values open in Preview', async () => {
+  assert.equal(await initModeFor('edit', 'dm-edit.md'), 'wysiwyg');
+  assert.equal(await initModeFor('wysiwyg', 'dm-wysiwyg.md'), 'wysiwyg');
+  assert.equal(await initModeFor('preview', 'dm-preview.md'), 'preview');
+  assert.equal(await initModeFor('split', 'dm-split.md'), 'preview');
+  assert.equal(await initModeFor('nonsense', 'dm-bad.md'), 'preview');
+});
+
+test('package.json: setting values are preview and edit (old ones listed as old names); no other setting text says WYSIWYG or Split mode', () => {
+  const pkg = JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname, '..', '..', 'package.json'), 'utf8'));
+  const prop = pkg.contributes.configuration.properties['fileStudio.markdown.defaultMode'];
+  assert.deepEqual(prop.enum, ['preview', 'edit', 'split', 'wysiwyg']);
+  assert.equal(prop.enum.length, prop.enumDescriptions.length);
+  // The Settings dropdown marks the old values, so 'split' does not look like a mode that still exists.
+  assert.deepEqual(prop.enumItemLabels, ['preview', 'edit', 'split (old, works like preview)', 'wysiwyg (old name of edit)']);
+  for (const [key, def] of Object.entries(pkg.contributes.configuration.properties)) {
+    if (key === 'fileStudio.markdown.defaultMode') continue; // names the old values on purpose
+    assert.doesNotMatch([def.description, ...(def.enumDescriptions || [])].join(' '), /wysiwyg|split mode/i, key);
+  }
 });
 
 // ===== fidelity (contract §8.6, D-072) =====
@@ -552,7 +589,7 @@ test('task toggles are exempt from the save check (a file with mixed line breaks
   assert.equal(opened.document.getText(), '- [x] a\r\n- [ ] b\r\n');
 });
 
-test('a file VS Code would save with other line breaks: WYSIWYG read-only with "Edit anyway"; the host asks; accepted once per session', async () => {
+test('a file VS Code would save with other line breaks: Edit mode read-only with "Edit anyway"; the host asks; accepted once per session', async () => {
   const text = 'a\r\n\r\nb\r\n';
   const opened = await openMd('mixed.md', text, { disk: 'a\r\n\nb\r\n' });
   const state = await settled(opened.panel);
@@ -560,7 +597,7 @@ test('a file VS Code would save with other line breaks: WYSIWYG read-only with "
   assert.deepEqual(state.kinds, []);
   assert.equal(state.code, 'fidelity');
   assert.ok(state.canEditAnyway.details.some((d) => /1 line break \(LF → CRLF\)/.test(d)), state.canEditAnyway.details.join('|'));
-  await setMode(opened, 'wysiwyg'); // read-only WYSIWYG is shown (the webview sets it read-only)
+  await setMode(opened, 'wysiwyg'); // read-only Edit mode is shown (the webview sets it read-only)
   assert.equal(lastOf(opened.panel, 'markdownUpdate').html, '');
   const refused = await sendEdit(opened, 'b', 'bb');
   assert.deepEqual([refused.accepted, refused.code], [false, 'fidelity']);
@@ -583,7 +620,7 @@ test('a file VS Code would save with other line breaks: WYSIWYG read-only with "
   assert.equal(opened.document.getText(), 'a\r\n\r\nbb\r\n');
 });
 
-test('wrong encoding (U+FFFD that is not in the bytes): WYSIWYG is blocked, no "Edit anyway"', async () => {
+test('wrong encoding (U+FFFD that is not in the bytes): Edit mode is blocked, no "Edit anyway"', async () => {
   const opened = await openMd('enc.md', 'caf�\n', { disk: Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]) });
   const state = await settled(opened.panel);
   assert.equal(state.editable, true);
@@ -641,7 +678,7 @@ test('re-check with the same verdict keeps "Edit anyway"', async () => {
 
 // ===== own edits and toggles =====
 
-test('a toggle in Split/Preview still pushes the new rendering at once (own change recognised by its text)', async () => {
+test('a toggle in Preview still pushes the new rendering at once (own change recognised by its text)', async () => {
   const opened = await openMd('toggle.md', '- [ ] a\n- [ ] b\n');
   opened.panel.posted.length = 0;
   opened.panel.send({ type: 'toggleTask', line: 0, checked: true, version: opened.document.version });

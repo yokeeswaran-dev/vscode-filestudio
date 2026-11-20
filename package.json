@@ -229,7 +229,7 @@
           "default": true,
           "scope": "resource",
           "order": 0,
-          "description": "Allow FileStudio to change files (Excel .xlsx cells, delimited text .csv/.tsv/.psv/.ssv, and Markdown: WYSIWYG mode and task checkboxes). When off, every FileStudio view is read-only. Undo, save and revert of changes already made keep working."
+          "description": "Allow FileStudio to change files (Excel .xlsx cells, delimited text .csv/.tsv/.psv/.ssv, and Markdown: Edit mode and task checkboxes). When off, every FileStudio view is read-only. Undo, save and revert of changes already made keep working."
         },
         "fileStudio.xlsx.editing": {
           "type": "boolean",
@@ -250,23 +250,31 @@
           "default": true,
           "scope": "resource",
           "order": 3,
-          "description": "Allow FileStudio to change Markdown files (WYSIWYG mode and task checkboxes). Split mode uses VS Code's own text editor and is not affected. Has no effect when fileStudio.editing.enabled is off."
+          "description": "Allow FileStudio to change Markdown files (Edit mode and task checkboxes). Text edit uses VS Code's own text editor and is not affected. Has no effect when fileStudio.editing.enabled is off."
         },
         "fileStudio.markdown.defaultMode": {
           "type": "string",
           "enum": [
             "preview",
+            "edit",
             "split",
             "wysiwyg"
           ],
+          "enumItemLabels": [
+            "preview",
+            "edit",
+            "split (old, works like preview)",
+            "wysiwyg (old name of edit)"
+          ],
           "enumDescriptions": [
             "Rendered preview.",
-            "Preview with VS Code's text editor beside it; scrolling is synced.",
-            "Edit the rendered document directly (WYSIWYG). Only changed blocks are written back."
+            "Edit the rendered document directly (Edit mode). Only changed blocks are written back.",
+            "Old value (the split view was removed). Works like preview.",
+            "Old name of edit. Works like edit."
           ],
           "default": "preview",
           "scope": "resource",
-          "description": "Mode used when a Markdown file is opened with FileStudio. The toolbar can switch the mode of each open view."
+          "description": "Mode used when a Markdown file is opened with FileStudio: preview or edit. The toolbar can switch the mode of each open view, and its Text edit button shows the file in VS Code's text editor. The old values split and wysiwyg still work (split = preview, wysiwyg = edit)."
         },
         "fileStudio.xlsx.backupOnSave": {
           "type": "boolean",

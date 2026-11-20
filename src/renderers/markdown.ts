@@ -1668,8 +1668,8 @@ export function markdownBlocks(source: string, opts?: { contextCheck?: boolean }
 
 /**
  * WYSIWYG is not offered above this weight (v0.2.1, B2): the editor's cost grows with the weight of the document, not only the
- * block count. A mixed document of about 3,000 blocks is over it; Split (VS Code's own editor beside the preview) is the way
- * to edit such a file.
+ * block count. A mixed document of about 3,000 blocks is over it; Text edit (VS Code's own text editor) is the way to edit
+ * such a file.
  */
 export const MD_WEIGHT_LIMIT = 10_000;
 

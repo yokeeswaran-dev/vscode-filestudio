@@ -39,13 +39,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 #### Markdown
 
-- WYSIWYG on big documents: a Loading message with a percentage while the editor is built (the page stays
+- The toolbar mode **Split** is now **Text edit**. It does not open a split view any more: it switches the same tab to
+  VS Code's plain text editor for the file (like Reopen as Text). Use **Open with FileStudio** in the editor title to come
+  back. The split scroll sync is removed.
+- The toolbar mode **WYSIWYG** is now called **Edit** (toolbar, messages, settings, documentation).
+- The setting **FileStudio > Markdown: Default Mode** now has the values `preview` and `edit`. Old values keep working:
+  `wysiwyg` opens in Edit, and `split` (the split view no longer exists) opens in Preview.
+- Edit mode on big documents: a Loading message with a percentage while the editor is built (the page stays
   responsive), a lighter caret above about 1,500 weight points (typing stays under 30 ms up to about 3,000 mixed
-  blocks), and a new limit of 10,000 weight points (tables and lists count more than paragraphs) above which Split
+  blocks), and a new limit of 10,000 weight points (tables and lists count more than paragraphs) above which Text edit
   is used.
-- WYSIWYG keeps your typing when it is made right after Ctrl+Z, if it does not touch the text that the undo changed.
+- Edit mode keeps your typing when it is made right after Ctrl+Z, if it does not touch the text that the undo changed.
   Typing that does touch it is still dropped with a message.
-- WYSIWYG no longer adds a blank line next to a heading or a code fence that had none, and a setext heading keeps
+- Edit mode no longer adds a blank line next to a heading or a code fence that had none, and a setext heading keeps
   its `=====` / `-----` underline.
 
 ### Fixed

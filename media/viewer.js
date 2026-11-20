@@ -81,7 +81,6 @@ import DOMPurify from 'dompurify';
 /** @typedef {Extract<HostMessage, { type: 'findResult' }>} FindResultMessage */
 /** @typedef {Extract<HostMessage, { type: 'filterResult' }>} FilterResultMessage */
 /** @typedef {Extract<HostMessage, { type: 'columnTexts' }>} ColumnTextsMessage */
-/** @typedef {Extract<HostMessage, { type: 'revealLine' }>} RevealLineMessage */
 /** @typedef {Extract<HostMessage, { type: 'flushRequest' }>} FlushRequestMessage */
 /** @typedef {Extract<WebviewMessage, { type: 'edit' }>} EditMessage */
 
@@ -174,9 +173,6 @@ function dispatch(msg) {
       /* P4 */ break;
     case 'columnTexts':
       /* P4 */ break;
-    case 'revealLine':
-      mdSplitReveal(msg.line); // P6
-      break;
     case 'flushRequest':
       if (currentKind() === 'sheet') sheetOnFlushRequest(msg.id); // 0.2.1 B5
       else mdwOnFlushRequest(msg.id); // P6
@@ -10781,14 +10777,14 @@ function mdFail(err, message, canReopenAsText) {
 }
 
 // ----- MARKDOWN: FRAME & TOOLBAR -----
-// (v0.2.0, P6; contract §9.1) The preview sits in `div.md-app`: a toolbar (TOC toggle, the radiogroup Preview | Split |
-// WYSIWYG, a status text and "Edit anyway") over `div.md-body` = [`nav.md-toc` | `.md-view` | `.md-wysiwyg`]. `.md-view`
+// (v0.2.0, P6; contract §9.1) The preview sits in `div.md-app`: a toolbar (TOC toggle, the radiogroup Preview | Edit, the
+// button "Text edit", a status text and "Edit anyway") over `div.md-body` = [`nav.md-toc` | `.md-view` | `.md-wysiwyg`]. `.md-view`
 // stays the scroller of the preview. The mode is per panel: the host's `defaultMode` is only the start; the toolbar
-// choice is kept in the webview state (`markdownMode`) and reported to the host with `setMode` (the host opens the
-// source beside the preview for Split and sends blocks, not html, for WYSIWYG). A mode that cannot be used (kill switch,
+// choice is kept in the webview state (`markdownMode`) and reported to the host with `setMode` (the host sends blocks, not html, for Edit;
+// "Text edit" is no mode: it asks the host to reopen this tab in VS Code's text editor). A mode that cannot be used (kill switch,
 // read-only file, too large, wrong encoding) stays focusable with `aria-disabled` and says why.
 
-/** @typedef {'preview' | 'split' | 'wysiwyg'} MdMode */
+/** @typedef {'preview' | 'wysiwyg'} MdMode  ('wysiwyg' is the id of the mode users see as "Edit") */
 /**
  * @typedef {object} MdFrame
  * @property {HTMLElement} app
@@ -10807,8 +10803,9 @@ function mdFail(err, message, canReopenAsText) {
  */
 
 const MD_STATE_MODE_KEY = 'markdownMode';
-const MD_MODES = /** @type {MdMode[]} */ (['preview', 'split', 'wysiwyg']);
-const MD_MODE_LABELS = { preview: 'Preview', split: 'Split', wysiwyg: 'WYSIWYG' };
+const MD_MODES = /** @type {MdMode[]} */ (['preview', 'wysiwyg']);
+const MD_MODE_LABELS = { preview: 'Preview', wysiwyg: 'Edit' };
+const MD_TEXT_EDIT_TITLE = "Text edit: show this file in VS Code's plain text editor in this tab. Use \"Open with FileStudio\" in the editor title to come back.";
 /** A message in the status line (an edit that was refused, a mode that is off) stays this long, then the base text returns. */
 const MD_STATUS_MS = 6000;
 const MD_FRAME_ICONS = {
@@ -10858,13 +10855,13 @@ function mdStartMode(/** @type {string | undefined} */ hostMode) {
  */
 function mdWysiwygAvailability() {
   const limits = mdx.limits;
-  if (limits && !limits.wysiwyg) return { state: 'disabled', reason: limits.reason || 'This file is too large for WYSIWYG editing. Use Split to edit the Markdown source.' };
+  if (limits && !limits.wysiwyg) return { state: 'disabled', reason: limits.reason || 'This file is too large for Edit mode. Use Text edit to change the Markdown source.' };
   const es = mdx.editState;
-  if (!es) return { state: 'disabled', reason: 'WYSIWYG is not available in this version.' };
+  if (!es) return { state: 'disabled', reason: 'Edit mode is not available in this version.' };
   if (!es.editable) return { state: 'disabled', reason: es.reason || 'Editing is not available for this file.' };
   if (Array.isArray(es.kinds) && es.kinds.includes('mdText')) return { state: 'ok', reason: '' };
   if (es.code === 'fidelity') return { state: 'readonly', reason: es.reason || 'Saving in VS Code would change parts of this file you did not edit.' };
-  return { state: 'disabled', reason: es.reason || 'WYSIWYG editing is not available for this file.' };
+  return { state: 'disabled', reason: es.reason || 'Edit mode is not available for this file.' };
 }
 
 /**
@@ -10884,6 +10881,9 @@ function mdBuildFrame(view) {
     group.append(button);
   }
   group.addEventListener('keydown', mdOnModeKeyDown);
+  // "Text edit" is an action, not a mode: it has no radio state and no data-mode.
+  const textGroup = h('div', { class: 'md-modes md-text-edit' },
+    h('button', { class: 'md-mode-btn md-text-btn', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text' }) }, 'Text edit'));
   const tocBtn = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'fv-icon-btn md-toc-btn', type: 'button', title: 'Table of contents', 'aria-label': 'Table of contents', 'aria-pressed': 'false', 'aria-controls': 'md-toc', onclick: () => mdTocToggle() }, icon(MD_FRAME_ICONS.toc))
   );
@@ -10891,7 +10891,7 @@ function mdBuildFrame(view) {
   const anyway = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'md-anyway', type: 'button', hidden: true, onclick: () => post({ type: 'editAnyway' }) }, 'Edit anyway…')
   );
-  const toolbar = h('div', { class: 'md-toolbar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, status, anyway);
+  const toolbar = h('div', { class: 'md-toolbar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textGroup, status, anyway);
   const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true });
   const wysiwyg = h('div', { class: 'md-wysiwyg', hidden: true });
   const body = h('div', { class: 'md-body' }, toc, view, wysiwyg);
@@ -10903,10 +10903,10 @@ function mdBuildFrame(view) {
 /** After the first init: the table of contents, the toolbar state and the mode the host has to know about. */
 function mdFrameStart(/** @type {MdMessage} */ msg) {
   mdTocInit();
-  mdSplitInit();
+  mdPosInit();
   mdFrameRefresh();
-  // The host starts in its default mode: tell it the mode this panel is really in (Split opens the source editor).
-  if (mdState.mode !== msg.mode || mdState.mode === 'split') post({ type: 'setMode', mode: mdState.mode });
+  // The host starts in its default mode: tell it the mode this panel is really in.
+  if (mdState.mode !== msg.mode) post({ type: 'setMode', mode: mdState.mode });
   if (mdState.mode === 'wysiwyg') mdwEnter();
 }
 
@@ -10923,7 +10923,7 @@ function mdFrameRefresh() {
     const off = mode === 'wysiwyg' && availability.state === 'disabled';
     if (off) button.setAttribute('aria-disabled', 'true');
     else button.removeAttribute('aria-disabled');
-    button.title = off ? `WYSIWYG is not available: ${availability.reason}` : mode === 'split' ? 'Split: the preview beside the Markdown source' : mode === 'wysiwyg' ? 'Edit in a rich editor' : 'Read-only rendering';
+    button.title = off ? `Edit is not available: ${availability.reason}` : mode === 'wysiwyg' ? 'Edit: change the formatted document' : 'Read-only rendering';
   }
   // (a panel whose mode is off falls back to the preview: its radio would otherwise stay unreachable)
   if (!MD_MODES.some((mode) => mode === mdState.mode)) frame.radios.preview.tabIndex = 0;
@@ -10944,7 +10944,7 @@ function mdShowStatus() {
     const availability = mdWysiwygAvailability();
     if (availability.state === 'readonly') text = mdReadonlyText(availability.reason);
     else if (mdw.failure) text = mdw.failure;
-    else if (!mdw.ready) text = mdw.progress || 'Loading the WYSIWYG editor…';
+    else if (!mdw.ready) text = mdw.progress || 'Loading Edit mode…';
   }
   if (frame.status.textContent !== text) frame.status.textContent = text;
 }
@@ -10987,7 +10987,7 @@ let mdSwitching = Promise.resolve();
 
 /**
  * Switches the panel to `mode`: pending WYSIWYG typing is sent first; the host answers `setMode` with a rendering that
- * fits the mode (html for Preview / Split, blocks for WYSIWYG).
+ * fits the mode (html for Preview, blocks for WYSIWYG).
  * @param {MdMode} mode
  */
 function mdSwitchMode(mode) {
@@ -11098,7 +11098,7 @@ function mdFrameOnUpdate(msg) {
     return false;
   }
   if (fromWysiwygHost) return true; // a WYSIWYG update that crossed our switch back to Preview: the host will send the html
-  mdSplitOnUpdate();
+  mdPosOnUpdate();
   return false;
 }
 
@@ -11116,7 +11116,7 @@ function mdFrameDispose() {
   mdx.flash = '';
   mdFrame = null;
   mdTocDispose();
-  mdSplitDispose();
+  mdPosDispose();
   mdwDispose();
 }
 
@@ -11124,7 +11124,7 @@ function mdFrameDispose() {
 // (contract §9.4) The table of contents is a tree built from `toc` like the PDF outline: entries nest by level (a skipped
 // level nests under the last open entry), collapse state is keyed `slug@line` and saved with `open` in the webview state
 // (`markdownToc`), the tree is rebuilt on every update keeping the collapse state and the focus, a click or Enter scrolls
-// (Preview: the heading; Split: also the source editor; WYSIWYG: the heading's block), the heading in view is marked.
+// (Preview: the heading; WYSIWYG: the heading's block), the heading in view is marked.
 
 const MD_STATE_TOC_KEY = 'markdownToc';
 const MD_TOC_MAX_DEPTH = 8;
@@ -11394,7 +11394,7 @@ function mdTocFind(key, nodes = mdToc.tree) {
 }
 
 /**
- * Scrolls to a heading: Preview / Split the heading of the article (Split also tells the source editor), WYSIWYG its block.
+ * Scrolls to a heading: Preview the heading of the article, Edit its block.
  * The keyboard focus stays in the tree (the jump of an in-page link would move it to the heading).
  * @param {MdTocEntry} entry
  * @param {HTMLElement} [row] the entry's row
@@ -11408,7 +11408,6 @@ function mdTocGo(entry, row) {
   if (!article) return;
   mdScrollToFragment(article, encodeURIComponent(entry.slug), mdState.toc, mdState.scroll);
   if (row && document.activeElement !== row) row.focus({ preventScroll: true });
-  if (mdState.mode === 'split') post({ type: 'previewScrolled', line: entry.line });
 }
 
 function mdTocCurrentSoon() {
@@ -11443,59 +11442,40 @@ function mdTocMarkCurrent() {
   }
 }
 
-// ----- MARKDOWN: SPLIT (scroll sync) -----
-// (contract §9.2) In Split the host shows the Markdown source in VS Code's own text editor beside the preview and keeps
-// the two in step. Editor -> preview: `revealLine {line}` (fractional); preview -> editor: `previewScrolled {line}`. The
-// position of a source line is found with a binary search over the elements that carry `data-source-line` (only the
-// ones that go forward: footnotes and alerts jump back), interpolated inside a block by its height. A scroll we caused
-// ourselves is not sent back (`programmatic`, 150 ms).
+// ----- MARKDOWN: SOURCE LINE AT THE TOP -----
+// The position of a source line is found with a binary search over the elements that carry `data-source-line` (only the
+// ones that go forward: footnotes and alerts jump back), interpolated inside a block by its height. The table of
+// contents uses it to mark the heading in view. (0.2.1: the Split mode and its scroll sync were removed.)
 
-const MD_SYNC_ECHO_MS = 150;
-const MD_SYNC_SEND_MS = 40;
-/** A reveal keeps its line at the top for at most this long while a large document settles (see mdSplitScrollTo). */
-const MD_SYNC_PIN_MS = 600;
-const mdSync = {
-  /** performance.now() until which scroll events are our own. */
-  programmaticUntil: 0,
-  /** Number of the newest reveal (a refinement of an older one stops). */
-  reveal: 0,
+const mdPos = {
   /** @type {{ line: number, el: HTMLElement }[] | null} */
   list: null,
   /** @type {MutationObserver | null} */
   observer: null,
-  timer: 0,
-  lastSent: -1,
 };
 
-function mdSplitInit() {
-  const view = mdState.view;
+function mdPosInit() {
   const article = mdState.article;
-  if (!view || !article) return;
-  view.addEventListener('scroll', mdSplitOnScroll, { passive: true });
-  mdSync.observer = new MutationObserver(() => (mdSync.list = null));
-  mdSync.observer.observe(article, { childList: true });
-  mdSync.list = null;
-  mdSync.lastSent = -1;
-  onDispose(() => view.removeEventListener('scroll', mdSplitOnScroll));
+  if (!article) return;
+  mdPos.observer = new MutationObserver(() => (mdPos.list = null));
+  mdPos.observer.observe(article, { childList: true });
+  mdPos.list = null;
 }
 
-function mdSplitDispose() {
-  mdSync.observer?.disconnect();
-  mdSync.observer = null;
-  mdSync.list = null;
-  mdSync.reveal++;
-  window.clearTimeout(mdSync.timer);
-  mdSync.timer = 0;
+function mdPosDispose() {
+  mdPos.observer?.disconnect();
+  mdPos.observer = null;
+  mdPos.list = null;
 }
 
 /** A markdownUpdate may have patched the article: the element list is made again when needed. */
-function mdSplitOnUpdate() {
-  mdSync.list = null;
+function mdPosOnUpdate() {
+  mdPos.list = null;
 }
 
 /** The elements of the article with a source line, in document order, only those whose line does not go back. */
-function mdSyncList() {
-  if (mdSync.list) return mdSync.list;
+function mdPosList() {
+  if (mdPos.list) return mdPos.list;
   /** @type {{ line: number, el: HTMLElement }[]} */
   const list = [];
   const article = mdState.article;
@@ -11510,7 +11490,7 @@ function mdSyncList() {
       last = line;
     }
   }
-  mdSync.list = list;
+  mdPos.list = list;
   return list;
 }
 
@@ -11528,7 +11508,7 @@ function mdElementTop(view, el) {
 function mdLineAtTop(slack = 0) {
   const view = mdState.view;
   if (!view) return 0;
-  const list = mdSyncList();
+  const list = mdPosList();
   if (!list.length) return 0;
   const y = view.scrollTop + 1 + slack;
   let lo = 0;
@@ -11546,100 +11526,6 @@ function mdLineAtTop(slack = 0) {
   const span = mdElementTop(view, next.el) - top;
   const fraction = span > 0 ? clamp((y - top) / span, 0, 1) : 0;
   return list[i].line + fraction * (next.line - list[i].line);
-}
-
-/**
- * `revealLine` (the source editor scrolled): scrolls the preview to the source line (fractional).
- * @param {number} line
- */
-function mdSplitReveal(line) {
-  const view = mdState.view;
-  if (currentKind() !== 'markdown' || mdState.mode !== 'split' || !view || !mdState.article || !Number.isFinite(line)) return;
-  if (mdState.deferred) {
-    mdFinishDeferredBlocks(); // the target may be in a block not built yet
-    mdSync.list = null; // (the observer that clears it only runs after this call)
-  }
-  if (!mdSyncList().length) return;
-  mdState.scroll.anchor = null; // an explicit jump replaces any held position
-  mdState.scroll.top = null;
-  mdSplitScrollTo(line);
-}
-
-/**
- * The scroll position (px) of a source line (fractional): binary search over the elements, interpolated by height.
- * @param {HTMLElement} view
- * @param {number} line
- */
-function mdYOfLine(view, line) {
-  const list = mdSyncList();
-  let lo = 0;
-  let hi = list.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (list[mid].line <= line) lo = mid + 1;
-    else hi = mid;
-  }
-  const i = lo - 1;
-  if (i < 0) return 0;
-  const top = mdElementTop(view, list[i].el);
-  const next = list[i + 1];
-  if (!next) return top + Math.min((line - list[i].line) * 20, list[i].el.getBoundingClientRect().height);
-  const span = mdElementTop(view, next.el) - top;
-  const lines = next.line - list[i].line;
-  return top + (lines > 0 ? ((line - list[i].line) / lines) * span : 0);
-}
-
-/**
- * Scrolls the preview to a source line. In a very large document the blocks away from the viewport only have an estimated
- * height (`content-visibility: auto`); the ones around the target get their real height over the next frames and the
- * target moves. So the line is kept at the top until the layout is stable (3 frames with the same height, at most
- * MD_SYNC_PIN_MS). A newer reveal, a scroll that is not ours or a mode change ends it.
- * @param {number} line
- */
-function mdSplitScrollTo(line) {
-  const view = mdState.view;
-  if (!view) return;
-  const token = ++mdSync.reveal;
-  const started = performance.now();
-  let placed = 0;
-  let height = -1;
-  let stable = 0;
-  /** Where the line should be now (the browser cannot scroll past the end). */
-  const wanted = () => Math.max(0, Math.min(Math.round(mdYOfLine(view, line)), view.scrollHeight - view.clientHeight));
-  const place = () => {
-    mdSync.programmaticUntil = performance.now() + MD_SYNC_ECHO_MS;
-    mdSync.lastSent = line;
-    view.scrollTop = wanted();
-    placed = view.scrollTop; // what the browser made of it
-  };
-  place();
-  const step = () => {
-    if (mdSync.reveal !== token || mdState.mode !== 'split' || mdState.view !== view || performance.now() - started > MD_SYNC_PIN_MS) return;
-    if (Math.abs(view.scrollTop - placed) > 1) return; // someone else scrolled: do not fight it
-    stable = view.scrollHeight === height ? stable + 1 : 0;
-    height = view.scrollHeight;
-    if (Math.abs(wanted() - view.scrollTop) > 1) {
-      place();
-      stable = 0;
-    }
-    if (stable < 3) requestAnimationFrame(step);
-  };
-  requestAnimationFrame(step);
-}
-
-/** The preview scrolled (by the user): tell the host which source line is at the top, unless we caused it. */
-function mdSplitOnScroll() {
-  if (mdState.mode !== 'split' || performance.now() < mdSync.programmaticUntil) return;
-  mdSync.reveal++; // the user scrolls: a reveal that is still correcting its position stops
-  if (mdSync.timer) return;
-  mdSync.timer = window.setTimeout(() => {
-    mdSync.timer = 0;
-    if (mdState.mode !== 'split' || performance.now() < mdSync.programmaticUntil) return;
-    const line = mdLineAtTop();
-    if (Math.abs(line - mdSync.lastSent) < 0.25) return;
-    mdSync.lastSent = line;
-    post({ type: 'previewScrolled', line });
-  }, MD_SYNC_SEND_MS);
 }
 
 // ----- MARKDOWN: WYSIWYG ENGINE -----
@@ -12465,8 +12351,8 @@ const MD_WYSIWYG_STEP_NODES = 60;
 const MD_WYSIWYG_LITE_WEIGHT = 1500;
 /** An edit the host does not answer within this time is given up (the editor is reloaded from the source). */
 const MD_WYSIWYG_ANSWER_MS = 15_000;
-const MD_WYSIWYG_LOAD_FAILED = 'The WYSIWYG editor could not be loaded.';
-const MD_WYSIWYG_CHANGED = 'WYSIWYG cannot open this file without changing it. Use Split.';
+const MD_WYSIWYG_LOAD_FAILED = 'Edit mode could not be loaded.';
+const MD_WYSIWYG_CHANGED = 'Edit mode cannot open this file without changing it. Use Text edit.';
 const MD_WYSIWYG_FILE_CHANGED = 'The file changed; your last change was not applied.';
 const MD_WYSIWYG_IMAGE_REFUSED = 'Pasting files is not supported here; add the image as a Markdown link.';
 
@@ -12505,7 +12391,7 @@ const mdw = {
   awaitTimer: 0,
   /** (0.2.1) The session whose stepped load is running (an update during it must not restart it). */
   loadingSession: 0,
-  /** (0.2.1, B2) The status text while a big document is built ("Loading the WYSIWYG editor… 40%"). */
+  /** (0.2.1, B2) The status text while a big document is built ("Loading Edit mode… 40%"). */
   progress: '',
   /** The editor was made without the cursor feature and the heading-id pass (big document). */
   lite: false,
@@ -12529,7 +12415,7 @@ async function mdwEnter() {
   try {
     mw = await mdwLoad();
   } catch (err) {
-    logError('Could not load the WYSIWYG editor', err);
+    logError('Could not load the Edit mode editor', err);
     if (session === mdw.session) mdFallbackToPreview(MD_WYSIWYG_LOAD_FAILED);
     return;
   }
@@ -12564,11 +12450,11 @@ async function mdwEnter() {
     mdw.ready = true;
     mdwShow(true);
     mdwApplyReadonly();
-    if (announce) mdFlash('The WYSIWYG editor is ready.'); // the live region only said "Loading" before
+    if (announce) mdFlash('Edit mode is ready.'); // the live region only said "Loading" before
     mdFrameRefresh();
     mdTocCurrentSoon();
   } catch (err) {
-    logError('Could not open the WYSIWYG editor', err);
+    logError('Could not open the Edit mode editor', err);
     mdw.failure = MD_WYSIWYG_LOAD_FAILED;
     mdFallbackToPreview(MD_WYSIWYG_LOAD_FAILED);
   }
@@ -12704,8 +12590,8 @@ async function mdwLoadSourceSteps(source, blocks, eol, session) {
       if (key === shown) return;
       shown = key;
       mdw.progress = inserting
-        ? `Loading the WYSIWYG editor… ${percent}% (inserting the blocks)`
-        : `Loading the WYSIWYG editor… ${percent}% (${done.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} blocks)`;
+        ? `Loading Edit mode… ${percent}% (inserting the blocks)`
+        : `Loading Edit mode… ${percent}% (${done.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} blocks)`;
       mdShowStatus();
     },
     () => session === mdw.session && mdState.mode === 'wysiwyg' && mdFrame !== null,
@@ -12725,7 +12611,7 @@ async function mdwLoadSourceSteps(source, blocks, eol, session) {
 function mdwAcceptLoad(mw, editor, view, model, before) {
   const { edits } = mdwComputeEdits(editor, mw, model);
   if (edits.length) {
-    logError(`WYSIWYG self-check failed: ${edits.length} edit(s) right after the load: ${JSON.stringify(edits[0]).slice(0, 300)}`);
+    logError(`Edit mode self-check failed: ${edits.length} edit(s) right after the load: ${JSON.stringify(edits[0]).slice(0, 300)}`);
     return false;
   }
   mdw.model = model;
@@ -12736,7 +12622,7 @@ function mdwAcceptLoad(mw, editor, view, model, before) {
   } catch {
     // the caret goes to the start: no harm
   }
-  if (model.stats) log('info', `WYSIWYG: ${model.stats.editable} editable and ${model.stats.raw} protected blocks of ${model.stats.blocks}`);
+  if (model.stats) log('info', `Edit mode: ${model.stats.editable} editable and ${model.stats.raw} protected blocks of ${model.stats.blocks}`);
   return true;
 }
 
@@ -12793,7 +12679,7 @@ function mdwSendPending() {
   try {
     result = mdwComputeEdits(editor, mw, model);
   } catch (err) {
-    logError('WYSIWYG could not compute the change', err);
+    logError('Edit mode could not compute the change', err);
     mdw.readonly = true;
     mdFlash('FileStudio could not save your last change. The editor was reloaded from the file.');
     mdwReloadFromSource();
@@ -12803,7 +12689,7 @@ function mdwSendPending() {
   const editId = ++mdw.nextEditId;
   const timer = window.setTimeout(() => {
     if (mdw.inflight?.editId !== editId) return;
-    logError(`WYSIWYG edit ${editId} was not answered by the host`);
+    logError(`Edit mode edit ${editId} was not answered by the host`);
     mdwEditDone(false, 'The host did not answer; the editor was reloaded from the file.');
   }, MD_WYSIWYG_ANSWER_MS);
   mdw.inflight = { editId, next: result.next, timer };
@@ -12825,7 +12711,7 @@ function mdwOnEditResult(msg) {
     mdw.version = msg.version;
     mdwEditDone(true);
   } else {
-    log('info', `WYSIWYG edit refused (${msg.code}): ${msg.reason}`);
+    log('info', `Edit mode edit refused (${msg.code}): ${msg.reason}`);
     mdwEditDone(false, msg.reason);
   }
 }
@@ -12953,7 +12839,7 @@ function mdwSendMoved(edits) {
   const editId = ++mdw.nextEditId;
   const timer = window.setTimeout(() => {
     if (mdw.inflight?.editId !== editId) return;
-    logError(`WYSIWYG edit ${editId} was not answered by the host`);
+    logError(`Edit mode edit ${editId} was not answered by the host`);
     mdwEditDone(false, 'The host did not answer; the editor was reloaded from the file.');
   }, MD_WYSIWYG_ANSWER_MS);
   mdw.inflight = { editId, next: null, timer };
@@ -13017,7 +12903,7 @@ function mdwDispose() {
     try {
       void builder.destroy();
     } catch (err) {
-      logError('Could not destroy the WYSIWYG editor', err);
+      logError('Could not destroy the Edit mode editor', err);
     }
   }
 }

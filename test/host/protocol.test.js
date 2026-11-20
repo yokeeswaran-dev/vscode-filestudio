@@ -79,7 +79,8 @@ test('new non-edit messages: valid shapes accepted, bad shapes dropped', () => {
     { type: 'command', id: 'undo' },
     { type: 'command', id: 'save' },
     { type: 'setMode', mode: 'wysiwyg' },
-    { type: 'previewScrolled', line: 12.5 },
+    { type: 'setMode', mode: 'text' },
+    { type: 'setMode', mode: 'preview' },
     { type: 'flushed', id: 9 },
   ];
   for (const msg of ok) assert.deepEqual(parse(msg), msg, JSON.stringify(msg));
@@ -94,9 +95,9 @@ test('new non-edit messages: valid shapes accepted, bad shapes dropped', () => {
     { type: 'filter', reqId: 5, sheetId: 's1', col: 1.5 },
     { type: 'measure', reqId: 6, sheetId: 's2', axis: 'z', index: 4 },
     { type: 'command', id: 'format' },
+    { type: 'setMode', mode: 'split' },
     { type: 'setMode', mode: 'edit' },
-    { type: 'previewScrolled', line: -1 },
-    { type: 'previewScrolled', line: Number.NaN },
+    { type: 'previewScrolled', line: 12.5 },
     { type: 'flushed', id: -1 },
   ];
   for (const msg of bad) assert.equal(parse(msg), undefined, JSON.stringify(msg));
@@ -293,7 +294,7 @@ test('a Markdown init carries editState (editable) and readOnly = !editable', as
   md.panel.send({ type: 'ready' });
   const init = await waitFor(() => lastOf(md.panel, 'init'), 3000, 'markdown init');
   assert.equal(init.readOnly, false);
-  // P6 (D-072): the first state says "checking" (task boxes work, WYSIWYG edits wait for the save check) ...
+  // P6 (D-072): the first state says "checking" (task boxes work, Edit mode edits wait for the save check) ...
   assert.deepEqual(init.editState, { editable: true, kinds: [], code: 'fidelity', reason: 'Checking the file…' });
   // ... and the state after the check allows mdText.
   const done = await waitFor(

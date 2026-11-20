@@ -72,7 +72,13 @@ export type ViewKind = 'sheet' | 'csv' | 'markdown' | 'docx' | 'pdf' | 'pptx';
 
 /** Delimited-text flavour of a 'csv' view, chosen by file extension (.csv auto-detects its delimiter). */
 export type DelimitedFormat = 'csv' | 'tsv' | 'psv' | 'ssv';
-export type MarkdownMode = 'preview' | 'split' | 'wysiwyg';
+/**
+ * The mode a Markdown panel shows. 'wysiwyg' is the id of the mode users see as "Edit" (the id is kept so the protocol and
+ * saved webview state stay valid). "Text edit" is not a mode: it is a request ('text', see MarkdownModeRequest).
+ */
+export type MarkdownMode = 'preview' | 'wysiwyg';
+/** What `setMode` may ask for: a mode, or 'text' = switch this tab to VS Code's plain text editor (0.2.1). */
+export type MarkdownModeRequest = MarkdownMode | 'text';
 
 // ----- editing (v0.2.0) -----
 // Declared once by track F (contract §2.7, D-062); later phases add handlers only. The host is the authority: every
@@ -323,8 +329,6 @@ export type HostMessage =
     }
   /** P4 auto-fit: answer to `measure` (the longest texts of a row / column). */
   | { type: 'columnTexts'; reqId: number; version: number; sheetId: SheetId; axis: 'row' | 'col'; index: number; texts: { text: string; s?: number }[]; error?: string }
-  /** P6 split sync: scroll the preview to this (fractional) source line. */
-  | { type: 'revealLine'; line: number }
   /** P6 WYSIWYG: send pending typing now (answered by `edit` messages, then `flushed`). */
   | { type: 'flushRequest'; id: number };
 
@@ -368,10 +372,8 @@ export type WebviewMessage =
   | { type: 'command'; id: 'undo' | 'redo' | 'save' }
   /** (0.2.1 B5) The user typed into the xlsx cell editor: the tab is marked unsaved, so closing it asks first. Never changes the file. */
   | { type: 'draftTyped' }
-  /** P6: switch the Markdown mode of this panel. */
-  | { type: 'setMode'; mode: MarkdownMode }
-  /** P6 split sync: the preview scrolled to this (fractional) source line. */
-  | { type: 'previewScrolled'; line: number }
+  /** P6: switch the Markdown mode of this panel; 'text' (0.2.1, "Text edit") reopens this tab in VS Code's text editor. */
+  | { type: 'setMode'; mode: MarkdownModeRequest }
   /** P6 WYSIWYG: answer to `flushRequest`, sent after the flush's edit message. */
   | { type: 'flushed'; id: number };
 
@@ -1090,12 +1092,7 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
     case 'draftTyped':
       return kind === 'sheet' ? { type: 'draftTyped' } : undefined;
     case 'setMode':
-      return raw.mode === 'preview' || raw.mode === 'split' || raw.mode === 'wysiwyg' ? { type: 'setMode', mode: raw.mode } : undefined;
-    case 'previewScrolled':
-      // A fractional source line (the scroll position inside a block).
-      return typeof raw.line === 'number' && Number.isFinite(raw.line) && raw.line >= 0
-        ? { type: 'previewScrolled', line: Math.min(raw.line, MAX_INDEX) }
-        : undefined;
+      return raw.mode === 'preview' || raw.mode === 'wysiwyg' || raw.mode === 'text' ? { type: 'setMode', mode: raw.mode } : undefined;
     case 'flushed': {
       const id = toIndex(raw.id, Number.MAX_SAFE_INTEGER);
       return id === undefined ? undefined : { type: 'flushed', id };
@@ -1144,7 +1141,6 @@ export interface ViewEditHandlers {
   onCommand?(msg: MessageOf<'command'>): unknown;
   onDraftTyped?(msg: MessageOf<'draftTyped'>): unknown;
   onSetMode?(msg: MessageOf<'setMode'>): unknown;
-  onPreviewScrolled?(msg: MessageOf<'previewScrolled'>): unknown;
   onFlushed?(msg: MessageOf<'flushed'>): unknown;
 }
 
@@ -1375,8 +1371,6 @@ class ViewerSession implements vscode.Disposable {
         return h.onDraftTyped ? h.onDraftTyped(msg) : this.notAvailable(msg);
       case 'setMode':
         return h.onSetMode ? h.onSetMode(msg) : this.notAvailable(msg);
-      case 'previewScrolled':
-        return h.onPreviewScrolled ? h.onPreviewScrolled(msg) : this.notAvailable(msg);
       case 'flushed':
         return h.onFlushed ? h.onFlushed(msg) : this.notAvailable(msg);
       default:
@@ -5508,7 +5502,9 @@ const TASK_MARKER_TEXT_RE = /^\[[ xX]\]$/;
 
 function markdownMode(uri: vscode.Uri): MarkdownMode {
   const mode = vscode.workspace.getConfiguration('fileStudio', uri).get<string>('markdown.defaultMode');
-  return mode === 'split' || mode === 'wysiwyg' ? mode : 'preview';
+  // 0.2.1: the values are 'preview' and 'edit'. Old values keep working: 'wysiwyg' (old name of Edit) = 'edit';
+  // 'split' (the split view was removed) = 'preview'. Anything else = 'preview'.
+  return mode === 'edit' || mode === 'wysiwyg' ? 'wysiwyg' : 'preview';
 }
 
 /** Settings that make VS Code treat a file as read-only (re-checked when one of them changes). */
@@ -5553,12 +5549,10 @@ function resolveMarkdownResource(href: string, documentUri: vscode.Uri, webview:
 /** WYSIWYG is off above this many characters or top-level blocks (contract §9.3). */
 const MD_WYSIWYG_MAX_CHARS = 200_000;
 const MD_WYSIWYG_MAX_BLOCKS = 3_000;
-const MD_TOO_LARGE = 'This file is too large for WYSIWYG editing. Use Split to edit the Markdown source.';
+const MD_TOO_LARGE = 'This file is too large for Edit mode. Use Text edit to change the Markdown source.';
 /** (0.2.1, B2) Above the weight limit (tables and lists count more than paragraphs, see markdownWeight) WYSIWYG is off too. */
-const MD_TOO_HEAVY = `This file is too heavy for WYSIWYG editing (limit ${MD_WEIGHT_LIMIT.toLocaleString('en-US')} weight points: a paragraph is 1, a table row about 1.5). Use Split to edit the Markdown source.`;
+const MD_TOO_HEAVY = `This file is too heavy for Edit mode (limit ${MD_WEIGHT_LIMIT.toLocaleString('en-US')} weight points: a paragraph is 1, a table row about 1.5). Use Text edit to change the Markdown source.`;
 const MD_OTHER_PARTS = 'This change would also change other parts of the file; it was not applied.';
-/** Our own `revealRange` and the scroll events it causes (Split) are ignored for this long. */
-const MD_REVEAL_ECHO_MS = 150;
 /** `onWillSaveTextDocument` waits this long for the webview's last typing; then the save goes on without it. */
 const MD_FLUSH_TIMEOUT_MS = 1_000;
 /** (0.2.1 B5) How long Save waits for a cell editor to commit its draft. */
@@ -5566,6 +5560,7 @@ const SHEET_FLUSH_TIMEOUT_MS = 2_000;
 /** After a change that leaves the document clean (a reload from disk), the fidelity check runs again after this pause. */
 const MD_FIDELITY_RECHECK_MS = 300;
 const MD_NOT_SAVED_YET = 'FileStudio: Your last typing was not saved yet.';
+const MD_TEXT_EDIT_NOT_FLUSHED = 'FileStudio: Your last typing is not saved yet. Try Text edit again.';
 
 /** Result of checkTextFidelity as the Markdown view keeps it (contract §8.6, D-072). */
 interface MdFidelity {
@@ -5733,9 +5728,6 @@ class MarkdownView {
   private readonly docState: MdDocState;
   /** The size limits of the last rendering (an edit is refused when WYSIWYG is not allowed for the document any more). */
   private limits: { wysiwyg: boolean; reason?: string; weight?: number } = { wysiwyg: true };
-  /** Split: the text editor the user scrolled last, and when we revealed a line ourselves (echo guard). */
-  private lastUserEditor: vscode.TextEditor | undefined;
-  private lastReveal = 0;
   /** WYSIWYG: flush requests the webview has not answered yet. */
   private flushId = 0;
   private readonly flushes = new Map<number, () => void>();
@@ -5779,11 +5771,9 @@ class MarkdownView {
       onEditAnyway: () => this.onEditAnyway(),
       onCommand: (msg) => this.onCommand(msg),
       onSetMode: (msg) => this.onSetMode(msg),
-      onPreviewScrolled: (msg) => this.onPreviewScrolled(msg),
       onFlushed: (msg) => this.onFlushed(msg),
     };
-    // Split: the source editor scrolled -> the preview follows. WYSIWYG: Save All / auto save ask the editor to flush.
-    this.session.onDispose(vscode.window.onDidChangeTextEditorVisibleRanges((e) => this.onEditorScrolled(e)));
+    // Edit mode: Save All / auto save ask the editor to flush.
     this.session.onDispose(vscode.workspace.onWillSaveTextDocument((e) => this.onWillSave(e)));
     this.session.onDispose(onTextDocumentChanged(document, () => this.onCleanChange()));
     this.session.onDispose({ dispose: () => this.endFlushes() });
@@ -5819,7 +5809,7 @@ class MarkdownView {
       let limits = mdLimitsOf(source);
       let blocks: MdBlock[] | undefined;
       // The block count is needed in WYSIWYG and when the file has more lines than the block limit (every block has at
-      // least one line of its own, so a file with fewer lines is always under the limit: Preview and Split open without
+      // least one line of its own, so a file with fewer lines is always under the limit: Preview opens without
       // parsing the document for blocks nobody asked for).
       const countBlocks = this.mode === 'wysiwyg' || this.document.lineCount > MD_WYSIWYG_MAX_BLOCKS;
       if (limits.wysiwyg && countBlocks) {
@@ -5828,7 +5818,7 @@ class MarkdownView {
         if (!limits.wysiwyg) blocks = undefined;
       }
       if (this.mode === 'wysiwyg' && !(limits.wysiwyg && mdWysiwygShown(this.editState))) {
-        getLog().info(`[markdown] ${this.session.fileName}: WYSIWYG is not available (${limits.reason ?? this.editState.reason ?? 'editing is off'}); showing the preview`);
+        getLog().info(`[markdown] ${this.session.fileName}: Edit mode is not available (${limits.reason ?? this.editState.reason ?? 'editing is off'}); showing the preview`);
         this.mode = 'preview';
         blocks = undefined;
       }
@@ -5938,51 +5928,26 @@ class MarkdownView {
     if (!this.document.isDirty) scheduleMdFidelityRecheck(this.document, this.docState);
   }
 
-  // ----- toolbar mode, Split -----
+  // ----- toolbar mode, Text edit -----
 
   private async onSetMode(msg: MessageOf<'setMode'>): Promise<void> {
+    if (msg.mode === 'text') {
+      // "Text edit": the SAME tab becomes VS Code's text editor (like Reopen as Text). Typing the Edit mode has not sent
+      // yet is flushed first; the TextDocument is shared, so nothing is lost. The user comes back with "Open with FileStudio".
+      // Closing the tab destroys the webview: if its typing did not arrive, the tab must stay open.
+      if (this.mode === 'wysiwyg' && this.session.isReady && this.session.shown === 'content' && !(await this.requestFlush())) {
+        void vscode.window.showWarningMessage(MD_TEXT_EDIT_NOT_FLUSHED);
+        return;
+      }
+      await reopenAsText(this.session.uri, this.session.panel.viewColumn);
+      return;
+    }
     // The settings and the read-only state are read again now: a mode that is off must not be shown.
     await this.refreshEditState(false);
     this.mode = msg.mode;
     // Always answered with the current rendering (the mode may fall back to Preview: the update says why).
     this.rerender.cancel();
     this.pushUpdate();
-    if (this.mode === 'split') void this.openSourceBeside();
-  }
-
-  /** Split: shows the Markdown source in a text editor beside the preview (an editor that is already visible is reused). */
-  async openSourceBeside(): Promise<void> {
-    try {
-      if (vscode.window.visibleTextEditors.some((editor) => editor.document === this.document)) return;
-      await vscode.window.showTextDocument(this.document, {
-        viewColumn: vscode.ViewColumn.Beside,
-        preserveFocus: true,
-        preview: false,
-      });
-    } catch (err) {
-      logError(`[markdown] Could not open the source of ${this.session.fileName} beside the preview`, err);
-    }
-  }
-
-  /** Editor -> preview: the first visible line of a text editor of this document. */
-  private onEditorScrolled(e: vscode.TextEditorVisibleRangesChangeEvent): void {
-    if (e.textEditor.document !== this.document) return;
-    if (Date.now() - this.lastReveal < MD_REVEAL_ECHO_MS) return; // the echo of our own revealRange
-    this.lastUserEditor = e.textEditor;
-    const line = e.visibleRanges[0]?.start.line;
-    if (this.mode !== 'split' || line === undefined || !this.session.isReady || this.session.shown !== 'content') return;
-    this.session.post({ type: 'revealLine', line });
-  }
-
-  /** Preview -> editor: the preview's first visible source line. */
-  private onPreviewScrolled(msg: MessageOf<'previewScrolled'>): void {
-    if (this.mode !== 'split') return;
-    const editors = vscode.window.visibleTextEditors.filter((editor) => editor.document === this.document);
-    const editor = this.lastUserEditor && editors.includes(this.lastUserEditor) ? this.lastUserEditor : editors[0];
-    if (!editor) return;
-    const line = Math.max(0, Math.min(Math.floor(msg.line), this.document.lineCount - 1));
-    this.lastReveal = Date.now();
-    editor.revealRange(new vscode.Range(line, 0, line, 0), vscode.TextEditorRevealType.AtTop);
   }
 
   // ----- WYSIWYG edits -----
@@ -6111,7 +6076,7 @@ class MarkdownView {
     const answer = await ask(
       'fidelity',
       before.canEditAnyway.title,
-      { modal: true, detail: `${before.canEditAnyway.details.join('\n')}\n\nDo you want to edit this file in WYSIWYG anyway?` },
+      { modal: true, detail: `${before.canEditAnyway.details.join('\n')}\n\nDo you want to edit this file in Edit mode anyway?` },
       'Edit anyway',
     );
     if (answer !== 'Edit anyway' || state.fidelity !== before) return; // not accepted, or the verdict changed meanwhile
@@ -6157,19 +6122,24 @@ class MarkdownView {
     e.waitUntil(this.flush());
   }
 
-  /** Asks the webview to send its pending typing; resolves (with nothing to add) after its `flushed` or the time limit. */
-  private flush(): Promise<vscode.TextEdit[]> {
+  /** Save: waits for the webview's pending typing (see requestFlush); resolves with nothing to add. */
+  private async flush(): Promise<vscode.TextEdit[]> {
+    if (!(await this.requestFlush())) vscode.window.setStatusBarMessage(MD_NOT_SAVED_YET, 6000);
+    return [];
+  }
+
+  /** Asks the webview to send its pending typing; true after its `flushed`, false after the time limit. */
+  private requestFlush(): Promise<boolean> {
     const id = ++this.flushId;
-    return new Promise<vscode.TextEdit[]>((resolve) => {
+    return new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => {
         this.flushes.delete(id);
         getLog().warn(`[markdown] ${this.session.fileName}: the editor did not answer the flush request in time`);
-        vscode.window.setStatusBarMessage(MD_NOT_SAVED_YET, 6000);
-        resolve([]);
+        resolve(false);
       }, MD_FLUSH_TIMEOUT_MS);
       this.flushes.set(id, () => {
         clearTimeout(timer);
-        resolve([]);
+        resolve(true);
       });
       this.session.post({ type: 'flushRequest', id });
     });

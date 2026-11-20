@@ -1,8 +1,8 @@
 // Host tests for the cost of the Markdown view on large documents (fix round 1, P6). Parsing a 3,000-block document takes
 // 60-110 ms on the extension host thread, so the host must not parse it more often than it needs to:
 //   - opening a panel in Preview parses it once (the rendering), not once more for a block count nobody asked for
-//   - opening WYSIWYG parses it once (blocks + headings come from the same parse)
-//   - one accepted WYSIWYG edit parses the new text once (verify + rendering share it), and the event loop gets a turn
+//   - opening Edit mode parses it once (blocks + headings come from the same parse)
+//   - one accepted Edit mode edit parses the new text once (verify + rendering share it), and the event loop gets a turn
 //     between the answer to the edit and the rendering that follows
 // test/build-tests.js counts the parses: `globalThis.__fsMdParses` holds the source length of every markdown-it parse.
 // Run with `npm test`.
@@ -84,10 +84,10 @@ test('a document with more lines than the block limit still gets its blocks coun
   const text = Array.from({ length: 3001 }, (_, i) => `p${i}`).join('\n\n') + '\n'; // 3,001 blocks, 6,002 lines
   const { init } = await openMd('cost-lines.md', text);
   assert.equal(init.limits.wysiwyg, false);
-  assert.match(init.limits.reason, /too large for WYSIWYG/);
+  assert.match(init.limits.reason, /too large for Edit mode/);
 });
 
-test('switching to WYSIWYG parses the document once: the blocks and the headings come from the same parse', async () => {
+test('switching to Edit mode parses the document once: the blocks and the headings come from the same parse', async () => {
   const text = doc('cost-wysiwyg');
   const opened = await openMd('cost-wysiwyg.md', text);
   globalThis.__fsMdParses.length = 0;
@@ -97,7 +97,7 @@ test('switching to WYSIWYG parses the document once: the blocks and the headings
   assert.equal(wholeParses(text), 1);
 });
 
-test('one WYSIWYG edit parses the new text once (verify and rendering share it) and answers it first', async () => {
+test('one Edit mode edit parses the new text once (verify and rendering share it) and answers it first', async () => {
   const text = doc('cost-edit');
   const opened = await openMd('cost-edit.md', text);
   await setMode(opened, 'wysiwyg');
@@ -110,7 +110,7 @@ test('one WYSIWYG edit parses the new text once (verify and rendering share it) 
   assert.equal(wholeParses(text), 1);
 });
 
-test('after the answer to a WYSIWYG edit the event loop gets a turn before the rendering is made', async () => {
+test('after the answer to an Edit mode edit the event loop gets a turn before the rendering is made', async () => {
   const text = doc('cost-yield');
   const opened = await openMd('cost-yield.md', text);
   await setMode(opened, 'wysiwyg');

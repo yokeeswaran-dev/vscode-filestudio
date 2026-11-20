@@ -1,4 +1,4 @@
-// 0.2.1 backlog in WYSIWYG: B3 (typing right after an undo is kept when it can be merged safely) and B7 (the writer keeps
+// 0.2.1 backlog in Edit mode: B3 (typing right after an undo is kept when it can be merged safely) and B7 (the writer keeps
 // the author's separators: no blank line added before/after an ATX heading, a setext underline keeps its length).
 'use strict';
 const assert = require('node:assert/strict');
@@ -18,7 +18,7 @@ async function toWysiwyg(view) {
 
 const DOC = '# Title\n\nFirst paragraph.\n\nSecond paragraph.\n\nLast paragraph.\n';
 
-H.suite('markdown WYSIWYG backlog 0.2.1 (B3, B7)', ({ test }) => {
+H.suite('markdown Edit mode backlog 0.2.1 (B3, B7)', ({ test }) => {
   test('B3: typing in the window after an undo is merged onto the new source when it does not touch the undone text', async (h) => {
     const host = mdHost('undo-merge.md', DOC);
     await h.use(host, hooks, async (view) => {

@@ -1,4 +1,4 @@
-// WYSIWYG edit cases (v0.2.0, P6; ported from the s2-markdown spike): ProseMirror transactions like a user makes, then
+// Edit mode edit cases (v0.2.0, P6; ported from the s2-markdown spike): ProseMirror transactions like a user makes, then
 // the edits the editor computes, then the host's checks. For every case: (1) applying the edits to the old source gives the
 // text the editor expects; (2) every block that was NOT touched keeps its exact text and kind (the host's verifyMdEdit, the
 // real one); (3) the change is small; (4) sent to the mock host the edit is accepted and the host text is that text.
@@ -44,7 +44,7 @@ const CASES = [
   ['toggle a task item', KS, `let at = -1; let node = null; v.state.doc.descendants((n, pos) => { if (at < 0 && n.type.name === 'list_item' && n.attrs.checked === false) { at = pos; node = n; } }); if (at >= 0) v.dispatch(v.state.tr.setNodeMarkup(at, undefined, { ...node.attrs, checked: true }));`, 400],
 ];
 
-H.suite('markdown WYSIWYG edit cases (P6)', ({ test }) => {
+H.suite('markdown Edit mode edit cases (P6)', ({ test }) => {
   for (const [name, source, body, maxBytes] of CASES) {
     test(`edit case: ${name}`, async (h) => {
       const eol = source.includes('\r\n') ? '\r\n' : '\n';

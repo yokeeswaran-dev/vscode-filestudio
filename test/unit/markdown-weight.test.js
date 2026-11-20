@@ -1,4 +1,4 @@
-// WYSIWYG block weight (v0.2.1, B2; src/renderers/markdown.ts, section EDIT BLOCKS): markdownWeight(source, blocks) says how
+// Edit mode block weight (v0.2.1, B2; src/renderers/markdown.ts, section EDIT BLOCKS): markdownWeight(source, blocks) says how
 // costly the editor finds a document: tables and lists cost most, protected (raw) blocks little.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
