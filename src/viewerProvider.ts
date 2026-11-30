@@ -109,6 +109,16 @@ export interface RowsPatch {
   styles: [number, CellStyle][];
 }
 
+/**
+ * (0.2.1) Rows [start, end) of a sheet changed, but their new content is not sent: the webview drops them from its row cache and
+ * asks (getRows) for the ones it shows. Used for edits over many rows, whose reply would block the host for seconds.
+ */
+export interface RowsStale {
+  sheetId: SheetId;
+  start: number;
+  end: number;
+}
+
 /** Every modal question the host asks (`ask()`); integration tests answer them through the test API. */
 export type AskId =
   | 'editAnyway'
@@ -291,6 +301,8 @@ export type HostMessage =
       accepted: true;
       version: number;
       patches?: RowsPatch[];
+      /** (0.2.1, additive) Rows changed by a big edit: the webview drops them from its row cache and asks for the visible ones again (see RowsStale). */
+      stale?: RowsStale[];
       /** (P2, additive) Meta of the sheets whose used range changed (replaces them by id, like `patch.sheets`). */
       sheets?: SheetMeta[];
       select?: { sheetId: SheetId; range: Range };
@@ -301,7 +313,7 @@ export type HostMessage =
    * Content changed by another panel, undo/redo or recalc. `sheets` replaces those sheets' meta (by id) without
    * dropping the row cache.
    */
-  | { type: 'patch'; version: number; patches: RowsPatch[]; sheets?: SheetMeta[]; styles?: [number, CellStyle][] }
+  | { type: 'patch'; version: number; patches: RowsPatch[]; stale?: RowsStale[]; sheets?: SheetMeta[]; styles?: [number, CellStyle][] }
   | { type: 'editState'; state: EditState }
   /** P5: recalculation progress. */
   | { type: 'recalcState'; busy: boolean; done?: number; total?: number; circular?: string }
@@ -3824,6 +3836,8 @@ export class SheetDocument implements vscode.CustomDocument {
     // Only worth a log line when the workbook itself loaded (otherwise the load error says it all).
     if (lossyError !== undefined) logError(`[sheet] Could not inspect ${this.fileName} for unsupported features`, lossyError);
     const model = workbookToModel(workbook);
+    // A list validation that reads its values from a big sheet needs those rows loaded first.
+    await model.prepareLazyLists().catch((err: unknown) => logError(`[sheet] Could not load the rows of the list validations of ${this.fileName}`, err));
     let sidecar: BackupSidecar | undefined;
     if (fromBackup && source instanceof vscode.Uri) sidecar = await readSidecar(source);
     return { data, workbook, model, lossy, stamp, fromBackup, ...(sidecar ? { sidecar } : {}) };
@@ -4000,14 +4014,21 @@ async function ensureStatsRows(model: WorkbookModel, index: number, ranges: Rang
 /** Test hook: runs on the planned edit after its display change was applied and before it is journaled (host tests corrupt the ops to prove check V3). */
 export const sheetEditHooks: { afterApply?: (plan: Edit) => void } = {};
 
+/** A change of more rows than this on a lazy sheet is sent as a stale range, not as rows (rowsPatchOf). */
+const STALE_ROWS_OVER = 400;
+
 /** The rows an edit changed, as `RowsPatch`es (plus the sheet meta when its used range changed). */
-function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: RowsPatch[]; sheets?: SheetMeta[] } {
-  const out: { patches?: RowsPatch[]; sheets?: SheetMeta[] } = {};
+function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: RowsPatch[]; stale?: RowsStale[]; sheets?: SheetMeta[] } {
+  const out: { patches?: RowsPatch[]; stale?: RowsStale[]; sheets?: SheetMeta[] } = {};
   const id = change.sheetId;
   if (id === null) return out;
   const index = model.sheetIndexOf(id);
   if (index < 0) return out;
-  if (change.rows && change.rows[1] > change.rows[0]) {
+  if (change.rows && change.rows[1] - change.rows[0] > STALE_ROWS_OVER && model.isLazyIndex(index)) {
+    // Formatting thousands of rows for the reply blocks the host for seconds (1.2-2.5 s for 7,000 rows of a big sheet): the webview
+    // gets the range as stale and reads back only the rows it shows (0.2.1).
+    out.stale = [{ sheetId: id, start: change.rows[0], end: change.rows[1] }];
+  } else if (change.rows && change.rows[1] > change.rows[0]) {
     const { rows, styles } = model.getRows(index, change.rows[0], change.rows[1]);
     out.patches = [{ sheetId: id, start: change.rows[0], end: change.rows[1], rows, styles }];
   }
@@ -4368,7 +4389,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     for (const panel of document.panels) {
       const other = this.sessions.get(panel);
       if (!other || other === except || !other.isReady || other.shown !== 'content') continue;
-      other.post({ type: 'patch', version, patches: rows.patches ?? [], ...(rows.sheets ? { sheets: rows.sheets } : {}) });
+      other.post({ type: 'patch', version, patches: rows.patches ?? [], ...(rows.stale ? { stale: rows.stale } : {}), ...(rows.sheets ? { sheets: rows.sheets } : {}) });
     }
   }
 

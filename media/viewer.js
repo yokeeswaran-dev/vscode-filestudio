@@ -604,6 +604,8 @@ const NO_CELLS = [];
  * @property {Cell} ext               farthest cell navigated to: the layout reaches it (Excel's scroll range grows the same way)
  * @property {Selection} sel
  * @property {number} scrollTop       virtual scroll position
+ * @property {number | undefined} renderY  scroll position of the last frame (direction for the prefetch)
+ * @property {number} scrollDir       1 = scrolling down, -1 = up, 0 = not scrolled yet
  * @property {number} scrollLeft
  * @property {{ x: number, y: number, w: number, h: number, src: string }[]} images  content-coordinate rects
  */
@@ -1219,6 +1221,8 @@ function getView(index) {
     ext: { r: 0, c: 0 },
     sel: /** @type {Selection} */ (/** @type {unknown} */ (null)),
     scrollTop: Math.max(0, Number(saved?.st) || 0),
+    renderY: undefined,
+    scrollDir: 0,
     scrollLeft: Math.max(0, Number(saved?.sl) || 0),
     images: [],
   };
@@ -2085,6 +2089,10 @@ function render() {
   const st = sc.scrollTop;
   const sl = sc.scrollLeft;
   const vy = L.scaled ? st * yScale(L) : st;
+  // Scroll direction, for the prefetch below (a big sheet loads its rows by window in the host: the next blocks are asked for early).
+  const scrollDir = view.renderY === undefined || vy === view.renderY ? view.scrollDir : vy > view.renderY ? 1 : -1;
+  view.scrollDir = scrollDir;
+  view.renderY = vy;
   view.scrollTop = vy;
   view.scrollLeft = sl;
   const vw = g.viewW;
@@ -2139,6 +2147,9 @@ function render() {
   want(view.sel.active.r);
   want(r1 + BLOCK_ROWS);
   want(r0 - BLOCK_ROWS);
+  // Prefetch (0.2.1): two blocks ahead in the direction of the scroll, asked for after everything above.
+  if (scrollDir > 0) want(r1 + 2 * BLOCK_ROWS);
+  else if (scrollDir < 0) want(r0 - 2 * BLOCK_ROWS);
   setWantedBlocks(keys);
   pumpRequests();
 
@@ -6557,6 +6568,7 @@ function onEditResult(msg) {
   if (msg.accepted) {
     if (msg.sheets) for (const sm of msg.sheets) applySheetMeta(sm);
     if (msg.patches) applyPatches(msg.patches);
+    if (msg.stale) applyStale(msg.stale);
     dropIntentOverlay(sent.intent);
     if (msg.select) selectResult(msg.select);
     // Delete and paste change cells the user may not see: the live status says it was done (typing says nothing).
@@ -6588,9 +6600,33 @@ function onPatch(msg) {
   if (msg.styles) mergeStyles(msg.styles);
   if (msg.sheets) for (const sm of msg.sheets) applySheetMeta(sm);
   if (msg.patches) applyPatches(msg.patches);
+  if (msg.stale) applyStale(msg.stale);
   scheduleRender();
   updateFormulaBar();
   scheduleStats();
+}
+
+/**
+ * Rows the host changed but did not send (a big edit): their blocks leave the row cache (and their requests in flight are
+ * forgotten), so the next frame asks the host for the ones that are shown. A block drawn before its rows arrive shows the
+ * "Loading rows" placeholder, never the old values.
+ * @param {{ sheetId: SheetId, start: number, end: number }[]} ranges
+ */
+function applyStale(ranges) {
+  const g = G;
+  if (!g) return;
+  for (const range of ranges) {
+    const sheet = sheetIndexById(range.sheetId);
+    if (sheet < 0 || !(range.end > range.start)) continue;
+    const first = Math.floor(range.start / BLOCK_ROWS);
+    const last = Math.floor((range.end - 1) / BLOCK_ROWS);
+    for (let b = first; b <= last; b++) {
+      const key = blockKey(sheet, b);
+      rowCache.blocks.delete(key);
+      rowCache.inflight.delete(key);
+    }
+  }
+  g.dataVersion++;
 }
 
 /**

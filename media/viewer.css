@@ -4606,3 +4606,14 @@ body.vscode-high-contrast-light .pptx-thumb-current .pptx-thumb-pic {
 body.vscode-reduce-motion .pptx-slide.pptx-loading::after {
   animation: none;
 }
+
+/* Label of the placeholder of rows that the host is still loading (big sheets). */
+.fv-loading-rows::after {
+  content: 'Loading rows\2026';
+  display: block;
+  padding: 2px 10px;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground);
+}

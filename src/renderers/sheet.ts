@@ -4171,6 +4171,49 @@ export class WorkbookModel implements GridSource {
     return ctx && isLazyWorksheet(ctx.ws) ? ensureLazyRows(ctx.ws, ranges, pin, forEdit, editCells) : Promise.resolve();
   }
 
+  /** List validations that read their values from rows of a big sheet that were not loaded yet (see prepareLazyLists). */
+  private lazyListNeeds: LazyListNeed[] = [];
+  /** List sources of big sheets that get no values (over the row budget, or refused); key `target:r0:r1`. */
+  private lazyListSkip = new Set<string>();
+  /** Rows of big sheets loaded so far for list sources (budget: lazyTuning.listRows). */
+  private lazyListRows = 0;
+
+  /**
+   * Loads (and keeps) the rows that list validations read from on a big sheet, then recomputes those sheets' lists.
+   * A list over more than LAZY_LIST_MAX_ROWS rows of a big sheet gives no dropdown (never a partial list). All lists
+   * together load at most lazyTuning.listRows rows: many lists over a big sheet must not hold the open for minutes.
+   */
+  async prepareLazyLists(): Promise<void> {
+    for (let pass = 0; pass < 3; pass++) {
+      const needs = this.lazyListNeeds.splice(0);
+      if (!needs.length) return;
+      const owners = new Set<number>();
+      const done = new Set<string>();
+      for (const n of needs) {
+        owners.add(n.owner);
+        const key = lazyListKey(n);
+        if (done.has(key) || this.lazyListSkip.has(key)) continue;
+        done.add(key);
+        if (this.lazyListRows + n.rows > lazyTuning.listRows) {
+          this.lazyListSkip.add(key);
+          continue;
+        }
+        this.lazyListRows += n.rows;
+        try {
+          await ensureLazyRows(this.sheets[n.target].ws, [{ r0: n.r0, r1: n.r1 }], true);
+        } catch (err) {
+          if (!(err instanceof LazyLimitError)) throw err;
+          this.lazyListSkip.add(key);
+        }
+      }
+      for (const index of owners) {
+        const ctx = this.sheets[index];
+        ctx.lists.clear();
+        this.meta.sheets[index] = this.safeSheetMeta(ctx);
+      }
+    }
+  }
+
   /** The cached lists of data validations read from cells: dropped after any edit (the next read looks again). */
   dropListCaches(): void {
     for (const ctx of this.sheets) ctx.lists.clear();
@@ -5398,7 +5441,11 @@ export class WorkbookModel implements GridSource {
       } else {
         result = this.rangeValues(ctx, f) ?? this.rangeValues(ctx, this.definedNameRange(f) ?? '');
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof LazyListNeeds) {
+        this.lazyListNeeds.push(err.need);
+        return undefined; // not cached: the next read (after prepareLazyLists) finds the rows
+      }
       result = undefined;
     }
     ctx.lists.set(formula, result);
@@ -5423,6 +5470,16 @@ export class WorkbookModel implements GridSource {
       return undefined;
     }
     const values: string[] = [];
+    if (isLazyWorksheet(target.ws)) {
+      // A big sheet loads its rows by window: a source list of few rows is loaded first (prepareLazyLists), a long one gives no list.
+      const st = lazyRangeState(target.ws, range.r0, range.r1);
+      if (st && st.rows > LAZY_LIST_MAX_ROWS) return undefined;
+      if (st && st.missing > 0) {
+        const need = { owner: ctx.index, target: target.index, r0: range.r0, r1: range.r1, rows: st.rows };
+        if (this.lazyListSkip.has(lazyListKey(need))) return undefined;
+        throw new LazyListNeeds(need);
+      }
+    }
     if (!viewIsPlain(target.view)) {
       // A source sheet with edits: the cells as the grid shows them now.
       const tv = target.view;
@@ -8531,7 +8588,7 @@ export const XLSX_TOO_LARGE_TEXT =
 
 /** (0.2.1) Text for a workbook with large sheets over its byte limit (XLSX_LAZY_EDIT_BYTES). */
 export const XLSX_LAZY_TOO_LARGE_TEXT =
-  'This file is too large to edit safely in this version (more than 25 MB of unpacked data in its sheets and styles). You can view, scroll and copy, but not edit. Editing very large files comes in a later version. It is open read-only.';
+  'This file is too large to edit safely in this version (more than 25 MB of unpacked data in its sheets, strings and styles). You can view, scroll and copy, but not edit. Editing very large files comes in a later version. It is open read-only.';
 
 /**
  * Reason text when the workbook is over its edit limit, or undefined. Sheets that load row by row (`isLazy`, 0.2.1) are
@@ -8885,16 +8942,16 @@ export function parseZip(data: Uint8Array): ZipPackage {
  */
 function inflateEntry(raw: Uint8Array, entry: ZipEntry): Promise<{ data: Buffer; crc: number }> {
   return new Promise((resolve, reject) => {
-    // Unpacked into one buffer of the size the central directory gives (no 2x peak and no big Buffer.concat on the
-    // event loop, as zlib.inflateRaw would do); more or fewer bytes than that size → ZipError.
-    let out: Buffer;
+    // zlib writes into ONE output buffer of the declared size + 1 and emits views of it: in the VS Code extension host,
+    // one 64 KB buffer per output chunk (3,000 for a 200 MB sheet) froze the host for seconds. More or fewer bytes → ZipError.
+    let inflate: zlib.InflateRaw;
     try {
-      out = Buffer.allocUnsafe(entry.usize);
+      inflate = zlib.createInflateRaw({ chunkSize: Math.max(zlib.constants.Z_MIN_CHUNK, entry.usize + 1) });
     } catch {
       reject(new ZipError(`the part ${entry.name} is too big`));
       return;
     }
-    const inflate = zlib.createInflateRaw({ chunkSize: 1 << 16 });
+    const chunks: Buffer[] = [];
     let filled = 0;
     let crc = 0;
     let done = false;
@@ -8906,23 +8963,27 @@ function inflateEntry(raw: Uint8Array, entry: ZipEntry): Promise<{ data: Buffer;
     };
     inflate.on('data', (chunk: Buffer) => {
       if (done) return;
-      if (filled + chunk.length > out.length) {
+      if (filled + chunk.length > entry.usize) {
         fail('has the wrong size');
         return;
       }
-      chunk.copy(out, filled);
+      chunks.push(chunk);
       filled += chunk.length;
       crc = crc32(chunk, crc);
     });
     inflate.on('error', (err: Error) => fail(`cannot be unpacked (${err.message})`));
     inflate.on('end', () => {
       if (done) return;
-      if (filled !== out.length) {
+      if (filled !== entry.usize) {
         fail('has the wrong size');
         return;
       }
       done = true;
-      resolve({ data: out, crc });
+      const first = chunks[0];
+      // The chunks are back-to-back views of zlib's buffer: return one view; otherwise (never seen) copy them.
+      const oneView = !!first && chunks.every((c, i) => c.buffer === first.buffer && (i === 0 || c.byteOffset === chunks[i - 1].byteOffset + chunks[i - 1].length));
+      const data = oneView ? Buffer.from(first.buffer, first.byteOffset, filled) : Buffer.concat(chunks, filled);
+      resolve({ data, crc });
     });
     const SLICE = 1 << 20;
     let pos = 0;
@@ -11296,7 +11357,7 @@ export async function checkPatchable(
 // (arrays, comments, relations, XML comments, odd rows ...) is NOT lazy: it loads as before (fail closed).
 
 /** Sizes of the lazy load. Tests lower them to exercise window loads and eviction with small files. */
-export const lazyTuning = { sheetBytes: 3 * 1024 * 1024, chunkRows: 100, keepRows: 6000, maxRequestRows: 10_000, sstBytes: 2 * 1024 * 1024, scanBytes: 4 << 20 };
+export const lazyTuning = { sheetBytes: 3 * 1024 * 1024, chunkRows: 100, keepRows: 6000, maxRequestRows: 10_000, sstBytes: 2 * 1024 * 1024, scanBytes: 4 << 20, listRows: 2000 };
 /**
  * Unpacked size of the rewritten parts up to which a workbook with a lazy sheet may be edited (byte guard, B1). Measured
  * (real host code, busy 15 GB PC): a sheet of 19 MB XML = 500,000 cells opens in 1.1 s, first edit 0.6 s, save 2.2 s,
@@ -11304,6 +11365,8 @@ export const lazyTuning = { sheetBytes: 3 * 1024 * 1024, chunkRows: 100, keepRow
  * raise this number only after a measured run of large.xlsx meets the budgets (save < 5 s, block < 250 ms; see p9-bigsave).
  */
 export const XLSX_LAZY_EDIT_BYTES = 25 * 1024 * 1024;
+/** Counts of window loads that used a cut shared string table or the whole one (tests, diagnostics). */
+export const lazyCounters = { sstTrimmed: 0, sstWhole: 0 };
 const LAZY_MAX_ATTR_ROWS = 20_000;
 /** A row without cells counts in the used range like in the full load: it has a height, is hidden, or has its own non-default style (fix r2). */
 function lazyRowIsUsed(tag: string): boolean {
@@ -11344,6 +11407,19 @@ interface LazyShared {
   parts: Map<string, Buffer>;
   /** Entry names of all worksheet parts (replaced by an empty sheet in window loads). */
   sheetParts: Set<string>;
+  /** A big shared string table is cut down per window (0.2.1, p11): index of its <si> items. Undefined = used as it is. */
+  sst?: LazySst;
+}
+
+/** Byte index of a shared string table: its text before the first item, after the last, and the span of every <si>. */
+interface LazySst {
+  path: string;
+  buf: Buffer;
+  head: Buffer;
+  tail: Buffer;
+  n: number;
+  start: Float64Array;
+  end: Float64Array;
 }
 
 interface LazySheet {
@@ -11546,6 +11622,104 @@ async function indexLazySheet(
   }
 }
 
+const EMPTY_SST = Buffer.from(
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="0" uniqueCount="0"/>',
+);
+
+/** Index of the <si> items of a shared string table (cooperative). A string = why it cannot be cut per window. */
+async function indexLazySst(path: string, buf: Buffer, onYield?: SaveYieldHook): Promise<LazySst | string> {
+  const open = buf.indexOf('<sst');
+  const openEnd = open < 0 ? -1 : buf.indexOf('>', open);
+  const close = buf.lastIndexOf('</sst>');
+  if (open < 0 || openEnd < 0 || close < openEnd || buf[openEnd - 1] === 0x2f) return 'its shared strings cannot be read';
+  for (const needle of ['<!--', '<![CDATA[']) if ((await indexOfCooperative(buf, Buffer.from(needle), openEnd, onYield)) >= 0) return `its shared strings contain ${needle}`;
+  let start = new Float64Array(1024);
+  let end = new Float64Array(1024);
+  let n = 0;
+  const step = saveSlicer(onYield, 4000);
+  const siNeedle = Buffer.from('<si');
+  let pos = openEnd + 1;
+  let firstStart = -1;
+  let lastEnd = openEnd + 1;
+  for (;;) {
+    const i = buf.indexOf(siNeedle, pos);
+    if (i < 0 || i >= close) break;
+    for (let g = pos; g < i; g++) {
+      const ch = buf[g];
+      if (ch !== 0x20 && ch !== 0x0a && ch !== 0x0d && ch !== 0x09) return 'its shared strings have text between the items';
+    }
+    const next = buf[i + 3];
+    let e: number;
+    if (next === 0x3e) {
+      e = buf.indexOf('</si>', i);
+      if (e < 0 || e >= close) return 'its shared strings cannot be read';
+      e += 5;
+    } else if (next === 0x2f && buf[i + 4] === 0x3e) {
+      e = i + 5;
+    } else {
+      return 'its shared strings have an item it cannot read';
+    }
+    if (n === start.length) {
+      const s2 = new Float64Array(n * 2);
+      s2.set(start);
+      start = s2;
+      const e2 = new Float64Array(n * 2);
+      e2.set(end);
+      end = e2;
+    }
+    if (firstStart < 0) firstStart = i;
+    start[n] = i;
+    end[n] = e;
+    n++;
+    pos = e;
+    lastEnd = e;
+    const pause = step();
+    if (pause) await pause;
+  }
+  for (let g = lastEnd; g < close; g++) {
+    const ch = buf[g];
+    if (ch !== 0x20 && ch !== 0x0a && ch !== 0x0d && ch !== 0x09) return 'its shared strings have text between the items';
+  }
+  return { path, buf, head: Buffer.from(buf.subarray(0, firstStart < 0 ? openEnd + 1 : firstStart)), tail: Buffer.from(buf.subarray(close)), n, start: start.slice(0, n), end: end.slice(0, n) };
+}
+
+const SST_CELL_RE = /(<c\b[^>]*?\st="s"[^>]*>\s*<v>)(\d+)(<\/v>)/g;
+/** Every spelling of a t attribute that can mean "s": spaces around =, either quote, a character reference, a prefix. */
+const SST_TYPE_RE = /\bt\s*=\s*(?:"(?:s|[^"]*&[^"]*)"|'(?:s|[^']*&[^']*)')/g;
+
+/**
+ * The window body with the string indexes of its cells renumbered, and the shared string table that holds only those
+ * strings (copied byte for byte). Undefined when the window cannot be cut safely (the caller then uses the whole table).
+ */
+function trimLazySst(sst: LazySst, body: Buffer): { body: Buffer; sst: Buffer } | undefined {
+  const text = body.toString('latin1');
+  // A type spelling that SST_CELL_RE does not renumber (t = "s", t='s', t="&#115;", x:t="s") makes the counts differ.
+  const typed = text.match(SST_TYPE_RE)?.length ?? 0;
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  let found = 0;
+  let bad = false;
+  text.replace(SST_CELL_RE, (_m, _a: string, id: string) => {
+    found++;
+    const k = Number(id);
+    if (!(k < sst.n)) bad = true;
+    else if (!seen.has(k)) {
+      seen.add(k);
+      ids.push(k);
+    }
+    return '';
+  });
+  if (bad || found !== typed) return undefined;
+  ids.sort((x, y) => x - y);
+  const renumber = new Map<number, number>();
+  ids.forEach((k, j) => renumber.set(k, j));
+  const newBody = found === 0 ? body : Buffer.from(text.replace(SST_CELL_RE, (_m, a: string, id: string, z: string) => `${a}${renumber.get(Number(id))}${z}`), 'latin1');
+  const pieces: Buffer[] = [sst.head];
+  for (const k of ids) pieces.push(sst.buf.subarray(sst.start[k], sst.end[k]));
+  pieces.push(sst.tail);
+  return { body: newBody, sst: Buffer.concat(pieces) };
+}
+
 function lazyZip(parts: Iterable<[string, Buffer]>): Promise<Buffer> {
   const zip = new JSZip();
   for (const [name, data] of parts) zip.file(name, data, { binary: true });
@@ -11590,12 +11764,19 @@ export async function loadWorkbookLazy(data: Uint8Array, options?: LoadOptions, 
   }
   if (!candidates.length) return loadWorkbook(data, options);
   // Every window load parses the shared strings again: a big string table makes each window slow, so such a file loads as a whole.
-  const sstSize = (pkg.sstPath ? zip.get(pkg.sstPath)?.usize : undefined) ?? 0;
-  if (sstSize > lazyTuning.sstBytes) {
-    for (const sheet of candidates) why?.(sheet.part as string, `its shared strings are large (${Math.round(sstSize / 1048576)} MB)`);
-    return loadWorkbook(data, options);
+  // (p11) A big string table is cut per window (only the strings of the rows in the window are copied), so it no longer blocks lazy loading.
+  const sstEntry = pkg.sstPath ? zip.get(pkg.sstPath) : undefined;
+  const sstSize = sstEntry?.usize ?? 0;
+  let sstIndex: LazySst | undefined;
+  if (sstEntry && sstSize > lazyTuning.sstBytes) {
+    const idx = await indexLazySst(sstEntry.name, await readEntry(zip, sstEntry, onYield), onYield);
+    if (typeof idx === 'string') {
+      for (const sheet of candidates) why?.(sheet.part as string, idx);
+      return loadWorkbook(data, options);
+    }
+    sstIndex = idx;
   }
-  const shared: LazyShared = { parts: new Map(), sheetParts: new Set(pkg.sheets.map((s) => s.part).filter((p): p is string => !!p)) };
+  const shared: LazyShared = { parts: new Map(), sheetParts: new Set(pkg.sheets.map((s) => s.part).filter((p): p is string => !!p)), sst: sstIndex };
   const lazyParts = new Set<string>();
   const found: { lz: LazySheet; stubRows: Buffer }[] = [];
   for (const sheet of candidates) {
@@ -11617,9 +11798,13 @@ export async function loadWorkbookLazy(data: Uint8Array, options?: LoadOptions, 
   if (!found.length) return loadWorkbook(data, options);
   for (const e of zip.entries) {
     if (e.name.endsWith('/') || lazyParts.has(e.name)) continue;
-    shared.parts.set(e.name, await readEntry(zip, e, onYield));
+    // The big string table was read for its index already: one copy in memory, not two.
+    shared.parts.set(e.name, sstIndex && e.name === sstIndex.path ? sstIndex.buf : await readEntry(zip, e, onYield));
   }
   const stubParts = new Map(shared.parts);
+  // The lazy stubs have no cells; a sheet that loads as a whole still reads the full table.
+  const allLazy = pkg.sheets.every((s) => !s.part || !WORKSHEET_REL_RE.test(s.type) || lazyParts.has(zip.get(s.part)?.name ?? s.part));
+  if (sstIndex && allLazy) stubParts.set(sstIndex.path, EMPTY_SST);
   for (const { lz, stubRows } of found) stubParts.set(lz.part, Buffer.concat([lz.head, stubRows, lz.tail]));
   const workbook = await loadWorkbook(await lazyZip(stubParts), options);
   for (const { lz } of found) {
@@ -11635,12 +11820,16 @@ export async function loadWorkbookLazy(data: Uint8Array, options?: LoadOptions, 
 /** The package of one window load: the other worksheets are empty, this one has `body` as its rows. */
 function lazyWindowParts(lz: LazySheet, body: Buffer): Map<string, Buffer> {
   const parts = new Map<string, Buffer>();
+  const trimmed = lz.shared.sst ? trimLazySst(lz.shared.sst, body) : undefined;
+  if (lz.shared.sst) lazyCounters[trimmed ? 'sstTrimmed' : 'sstWhole']++;
+  if (trimmed) body = trimmed.body;
   for (const [name, bytes] of lz.shared.parts) {
     if (/^xl\/(media|embeddings|printerSettings|worksheets\/_rels)\//i.test(name)) continue;
     parts.set(name, lz.shared.sheetParts.has(name) ? EMPTY_WORKSHEET : bytes);
   }
   for (const name of lz.shared.sheetParts) if (!parts.has(name)) parts.set(name, EMPTY_WORKSHEET);
   parts.set(lz.part, Buffer.concat([lz.head, body, lz.tail]));
+  if (trimmed && lz.shared.sst) parts.set(lz.shared.sst.path, trimmed.sst);
   return parts;
 }
 
@@ -11679,9 +11868,9 @@ export async function ensureLazyRows(ws: object, ranges: readonly { r0: number; 
       for (const i of set) {
         const rowText = lz.buf.subarray(lz.start[i], lz.end[i]).toString('latin1');
         if (!rowText.includes('t="shared"')) continue;
-        for (const m of rowText.matchAll(/<f[^>]*t="shared"[^>]*>/g)) {
-          const si = /ssi="(d+)"/.exec(m[0]);
-          const master = si && !/sref="/.test(m[0]) ? lz.masters.get(Number(si[1])) : undefined;
+        for (const m of rowText.matchAll(/<f\b[^>]*\bt="shared"[^>]*>/g)) {
+          const si = /\ssi="(\d+)"/.exec(m[0]);
+          const master = si && !/\sref="/.test(m[0]) ? lz.masters.get(Number(si[1])) : undefined;
           if (master) masterIdx.add(master.idx);
         }
       }
@@ -11767,9 +11956,49 @@ function lazyUsed(ws: object): { rows: number; cols: number } | undefined {
   return lz ? { rows: lz.usedRows, cols: lz.usedCols } : undefined;
 }
 
+/** A list validation needs these rows of a big sheet (0-based, inclusive) before its values can be read. */
+interface LazyListNeed {
+  owner: number;
+  target: number;
+  r0: number;
+  r1: number;
+  /** Rows of the sheet that exist in [r0, r1]. */
+  rows: number;
+}
+function lazyListKey(n: LazyListNeed): string {
+  return `${n.target}:${n.r0}:${n.r1}`;
+}
+class LazyListNeeds extends Error {
+  constructor(readonly need: LazyListNeed) {
+    super('list values need rows of a large sheet');
+    this.name = 'LazyListNeeds';
+  }
+}
+/** Most rows of a big sheet a list validation may read (more: no dropdown, never a partial list). */
+const LAZY_LIST_MAX_ROWS = 2000;
+
+/** How many rows of a lazy worksheet exist in [r0, r1] (0-based) and how many of them are not loaded. */
+function lazyRangeState(ws: object, r0: number, r1: number): { rows: number; missing: number } | undefined {
+  const lz = lazySheets.get(ws);
+  if (!lz) return undefined;
+  let rows = 0;
+  let missing = 0;
+  for (let i = lazyFirstAtOrAfter(lz, Math.max(0, r0)); i < lz.n && lz.num[i] <= r1; i++) {
+    rows++;
+    if (lz.target[lz.num[i]] === undefined) missing++;
+    if (rows > LAZY_LIST_MAX_ROWS) break;
+  }
+  return { rows, missing };
+}
+
 /** The rows with their own properties of a lazy sheet (WorkbookModel: row infos). */
 function lazyAttrRows(ws: object): (XRow | undefined)[] | undefined {
   return lazySheets.get(ws)?.attr;
+}
+
+/** Test hook: the parts shared by the lazy sheets of a workbook (one of its worksheets). */
+export function lazySharedOf(ws: object): LazyShared | undefined {
+  return lazySheets.get(ws)?.shared;
 }
 
 /** How many worksheets of the workbook are lazy. */

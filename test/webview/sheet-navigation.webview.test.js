@@ -392,6 +392,39 @@ H.suite('sheet: selection and navigation (0.1.x regressions)', ({ test }) => {
     }
   });
 
+  test('p11 prefetch: scrolling down asks for the blocks two ahead; the placeholder of rows not loaded yet has a label', async (h) => {
+    const host = nav();
+    const asked = [];
+    const orig = host.receive;
+    let hold = false;
+    host.receive = async (msg) => {
+      if (msg.type === 'getRows') {
+        asked.push(Math.floor(msg.start / 256));
+        if (hold) return []; // the host is "slow": the rows never arrive
+      }
+      return orig.call(host, msg);
+    };
+    await h.use(host, {}, async (view) => {
+      const rowH = (await host.model()).getMeta().sheets[0].defaultRowHeight;
+      const scrollTo = async (row) => {
+        await view.eval((y) => { document.querySelector('.fv-scroller').scrollTop = y; }, Math.round(row * rowH));
+        await H.sleep(250);
+      };
+      await scrollTo(300);
+      await scrollTo(330);
+      const top = Math.floor(330 / 256); // block of the first visible row (1)
+      const last = Math.max(...asked);
+      assert.ok(last >= top + 2, `blocks asked: ${[...new Set(asked)].sort((a, b) => a - b)} (a block two past the first visible one is prefetched)`);
+      hold = true;
+      await scrollTo(1300);
+      const label = await view.eval(() => {
+        const el = document.querySelector('.fv-loading-rows');
+        return el ? getComputedStyle(el, '::after').content : null;
+      });
+      assert.match(String(label), /Loading rows/);
+    });
+  });
+
   test('H2-F11 a workbook without worksheets (chart sheets only) explains itself and keeps the banner', (h) =>
     h.use(H.sheetHost('nav.xlsx', F.nav, { meta: (m) => ({ ...m, sheets: [], activeSheet: 0 }), banner: 'This workbook contains content that FileStudio does not display: Charts.' }), {}, async (view) => {
       const out = await view.eval(() => ({ text: document.querySelector('.fv-empty')?.textContent || '', banner: document.querySelector('.fv-banner-text')?.textContent || '' }));

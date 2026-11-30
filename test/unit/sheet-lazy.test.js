@@ -180,6 +180,14 @@ test('size rules: lazy sheets are not counted in cells; the byte limit is XLSX_L
   assert.equal(S.xlsxTooLargeReason({ sheets: [{ rowCount: 10, colCount: 10 }] }, 26 * 1024 * 1024), S.XLSX_TOO_LARGE_TEXT);
 });
 
+test('p11 r3: the read-only text of a big lazy workbook names the strings: the byte limit counts the shared strings too', async () => {
+  const zip = new JSZip();
+  zip.file('xl/sharedStrings.xml', 'x'.repeat(5000));
+  zip.file('xl/worksheets/sheet1.xml', 'y'.repeat(100));
+  assert.equal(S.xlsxEditCostBytes(new Uint8Array(await zip.generateAsync({ type: 'uint8array' }))), 5100, 'the shared strings count');
+  assert.match(S.XLSX_LAZY_TOO_LARGE_TEXT, /in its sheets, strings and styles\)/);
+});
+
 test('size rules (B1): the unpacked-bytes rule counts what applied edits add', () => {
   const big = 'x'.repeat(1_000_000);
   const plan = { after: { ops: [{ kind: 'cells', sheet: 1, cells: [[0, 0, { value: { t: 's', v: big } }]] }] } };
@@ -191,10 +199,41 @@ test('size rules (B1): the unpacked-bytes rule counts what applied edits add', (
   assert.equal(S.editGrowsBytesTooLarge(0, 0, plan, true), undefined);
 });
 
-test('lazy: fail closed - a big shared string table (every window would parse it again) loads the sheet as a whole', async () => {
-  const a = await bothModels(await bigBytes(), { sheetBytes: 1000, chunkRows: 40, keepRows: 150, maxRequestRows: 2000, sstBytes: 10 });
+test('p11: a big shared string table is cut per window: every window equals the full load, rich text and unused strings included', async () => {
+  const bytes = await bigBytes((wb, ws) => {
+    for (let r = 1300; r <= 1400; r++) ws.getCell('B' + r).value = { richText: [{ font: { bold: true }, text: 'bold ' + r }, { text: ' plain <&> ' + r }] };
+    for (let r = 1; r <= 400; r++) wb.getWorksheet('Small').getCell('A' + (r + 5)).value = 'only in the small sheet ' + r;
+    for (let r = 1500; r <= 1600; r++) ws.getCell('B' + r).value = 'dup'; // many cells, one string
+  });
+  const { lazy, full, lazyWb, reasons } = await bothModels(bytes, { sheetBytes: 1000, chunkRows: 40, keepRows: 150, maxRequestRows: 2000, sstBytes: 10, scanBytes: 4 << 20 });
+  assert.deepEqual(reasons, []);
+  assert.ok(S.lazySheetCount(lazyWb) >= 1, 'the sheet is lazy although its string table is above sstBytes');
+  const before = { ...S.lazyCounters };
+  for (const [a, b] of [[0, 30], [1, 2], [45, 60], [1295, 1405], [1495, 1610], [1190, 1210], [0, 1700]]) {
+    await lazy.ensureRows(0, [{ r0: a, r1: b }]);
+    assert.equal(norm(lazy.getRows(0, a, b, 0, 10)), norm(full.getRows(0, a, b, 0, 10)), `rows ${a}-${b}`);
+  }
+  assert.ok(S.lazyCounters.sstTrimmed > before.sstTrimmed, 'windows used a cut table');
+  assert.equal(S.lazyCounters.sstWhole, before.sstWhole, 'no window fell back to the whole table');
+  await lazy.ensureRows(1, [{ r0: 0, r1: 500 }]);
+  assert.equal(norm(lazy.getRows(1, 0, 10, 0, 3)), norm(full.getRows(1, 0, 10, 0, 3)));
+});
+
+test('p11 r3: a big shared string table is held once in memory (the shared parts reuse the bytes of its index)', async () => {
+  const { lazyWb } = await bothModels(await bigBytes(), { sheetBytes: 1000, chunkRows: 40, keepRows: 150, maxRequestRows: 2000, sstBytes: 10, scanBytes: 4 << 20 });
+  const shared = lazyWb.worksheets.map((ws) => S.lazySharedOf(ws)).find(Boolean);
+  assert.ok(shared && shared.sst, 'the table is cut per window');
+  assert.equal(shared.parts.get(shared.sst.path), shared.sst.buf);
+});
+
+test('p11: a shared string table with an XML comment is not cut: the sheet loads as a whole (fail closed)', async () => {
+  const zip = await JSZip.loadAsync(await bigBytes());
+  const name = Object.keys(zip.files).find((n) => /sharedStrings.xml$/.test(n));
+  zip.file(name, (await zip.file(name).async('string')).replace('<si>', '<!-- note --><si>'));
+  const bytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }));
+  const a = await bothModels(bytes, { sheetBytes: 1000, chunkRows: 40, keepRows: 150, maxRequestRows: 2000, sstBytes: 10, scanBytes: 4 << 20 });
   assert.equal(S.lazySheetCount(a.lazyWb), 0);
-  assert.match(a.reasons.join('|'), /shared strings are large/);
+  assert.match(a.reasons.join('|'), /shared strings contain/);
 });
 
 test('lossy scan: a big worksheet part (unpacked with zlib, searched in slices) reports the same features as the small-part path', async () => {
@@ -269,4 +308,115 @@ test('fix r2: the byte guard counts XML escapes and multi-byte text', () => {
   assert.ok(growth('<'.repeat(n)) >= n * 4, 'less-than is 4 bytes (&lt;)');
   assert.ok(growth('日'.repeat(n)) >= n * 3, 'CJK is 3 bytes');
   assert.ok(growth('a'.repeat(n)) >= n, 'ascii');
+});
+
+test('p11: the master row of a shared formula copy that is already loaded is pinned by an edit (stays loaded)', async () => {
+  const { lazy } = await bothModels(await sharedBytes((wb, ws) => { for (let r = ROWS + 1; r <= 2400; r++) ws.getCell('A' + r).value = r; }), { sheetBytes: 1000, chunkRows: 40, keepRows: 150, maxRequestRows: 2000, sstBytes: 2 * 1024 * 1024, scanBytes: 4 << 20 });
+  const id = lazy.getMeta().sheets[0].id;
+  await lazy.ensureRows(0, [{ r0: 0, r1: 5 }]); // master row C2 loaded, not pinned
+  await lazy.ensureRows(id, [{ r0: 605, r1: 605 }], true, true, [{ r0: 605, r1: 605, c0: 2, c1: 2 }]);
+  for (let a = 1300; a < 2300; a += 10) await lazy.ensureRows(0, [{ r0: a, r1: a + 9 }]);
+  assert.doesNotThrow(() => S.planEdit(lazy, { kind: 'setCells', sheetId: id, cells: [[605, 2, '5']] }));
+  assert.doesNotThrow(() => lazy.getRows(0, 1, 2, 0, 5), 'the master row is still loaded');
+});
+
+test('p11: a list validation that reads a few rows of a big sheet gets its values after prepareLazyLists; a long source gives no list', async () => {
+  const bytes = await bigBytes((wb, ws) => {
+    for (let r = ROWS + 1; r <= 2500; r++) ws.getCell('B' + r).value = 'item ' + r;
+    const small = wb.getWorksheet('Small');
+    small.getCell('C1').dataValidation = { type: 'list', allowBlank: true, formulae: ['Big!$B$2:$B$30'] };
+    small.getCell('C2').dataValidation = { type: 'list', allowBlank: true, formulae: ['Big!$B$2:$B$2500'] };
+    ws.getCell('F2').dataValidation = { type: 'list', allowBlank: true, formulae: ['$B$40:$B$45'] };
+  });
+  const { lazy, full } = await bothModels(bytes, { sheetBytes: 1000, chunkRows: 40, keepRows: 150, maxRequestRows: 2000, sstBytes: 2 * 1024 * 1024, scanBytes: 4 << 20 });
+  const fullV = full.getMeta().sheets;
+  assert.equal(fullV[1].validations.length, 2, 'the full load has both lists');
+  assert.equal(fullV[0].validations.length, 1);
+  await lazy.prepareLazyLists();
+  const lazyV = lazy.getMeta().sheets;
+  // the short sources equal the full load; the one over 2,000 rows of the big sheet is left out (no partial list)
+  assert.deepEqual(lazyV[1].validations.map((v) => v.values), [fullV[1].validations[0].values]);
+  assert.deepEqual(lazyV[0].validations, fullV[0].validations);
+  assert.equal(lazyV[1].validations[0].values.length, 29);
+});
+
+test('p11 r2: list sources of a big sheet load at most lazyTuning.listRows rows in all; the other lists get no values (never partial)', async () => {
+  const bytes = await bigBytes((wb, ws) => {
+    for (let r = ROWS + 1; r <= 2500; r++) ws.getCell('B' + r).value = 'item ' + r;
+    const small = wb.getWorksheet('Small');
+    for (let k = 0; k < 30; k++) small.getCell('C' + (k + 1)).dataValidation = { type: 'list', allowBlank: true, formulae: [`Big!$B$${2 + k * 80}:$B$${81 + k * 80}`] };
+  });
+  const { lazy, full } = await bothModels(bytes, { sheetBytes: 1000, chunkRows: 40, keepRows: 150, maxRequestRows: 2000, sstBytes: 2 * 1024 * 1024, scanBytes: 4 << 20, listRows: 200 });
+  await lazy.prepareLazyLists();
+  const fullV = new Map(full.getMeta().sheets[1].validations.map((v) => [JSON.stringify(v.ranges), v.values]));
+  const lazyV = lazy.getMeta().sheets[1].validations;
+  const withValues = lazyV.filter((v) => v.values?.length);
+  assert.ok(withValues.length >= 1 && withValues.length * 80 <= 200, `lists with values: ${withValues.length}`);
+  for (const v of withValues) assert.deepEqual(v.values, fullV.get(JSON.stringify(v.ranges)));
+  // A second call (after an edit drops the list caches) loads nothing more.
+  lazy.dropListCaches();
+  await lazy.prepareLazyLists();
+  assert.equal(lazy.getMeta().sheets[1].validations.filter((v) => v.values?.length).length, withValues.length);
+});
+
+test('p11 r2: a big shared string table with a sheet that is not lazy: that sheet shows its strings (same as the full load)', async () => {
+  const bytes = await bigBytes((wb) => {
+    wb.getWorksheet('Small').getCell('B1').value = 'second string';
+  });
+  const { lazy, full, lazyWb } = await bothModels(bytes, { sheetBytes: 1000, chunkRows: 40, keepRows: 150, maxRequestRows: 2000, sstBytes: 10, scanBytes: 4 << 20 });
+  assert.equal(S.lazySheetCount(lazyWb), 1, 'only the big sheet is lazy');
+  assert.equal(norm(lazy.getRows(1, 0, 3, 0, 3)), norm(full.getRows(1, 0, 3, 0, 3)));
+  await lazy.ensureRows(0, [{ r0: 0, r1: 60 }]);
+  assert.equal(norm(lazy.getRows(0, 0, 60, 0, 5)), norm(full.getRows(0, 0, 60, 0, 5)));
+});
+
+test('p11 r3: a cut string table: a cell type written t = "s" (spaces, other quotes, a character reference, a prefix) shows the same value as the full load', async () => {
+  const zip0 = await JSZip.loadAsync(await bigBytes());
+  const name = Object.keys(zip0.files).find((n) => /worksheets\/sheet1\.xml$/.test(n));
+  const xml = await zip0.file(name).async('string');
+  const b10 = '<c r="B10" t="s">';
+  const b1190 = '<c r="B1190" t="s">';
+  const variants = {
+    'one cell t = "s"': xml.replace(b10, '<c r="B10" t = "s">'),
+    'every cell t = "s"': xml.replaceAll(' t="s"', ' t = "s"'),
+    'line feed and tab': xml.replace(b10, '<c r="B10" t\n=\t"s">'),
+    'character reference': xml.replace(b10, '<c r="B10" t="&#115;">'),
+    'single quotes': xml.replace(b10, `<c r="B10" t='s'>`),
+    'late row (index past the cut table)': xml.replace(b1190, '<c r="B1190" t = "s">'),
+    'prefixed attribute x:t (not the cell type)': xml.replace(b1190, '<c r="B1190" x:t="s">'),
+  };
+  for (const [label, text] of Object.entries(variants)) {
+    assert.notEqual(text, xml, `${label}: the sample changed`);
+    const zip = await JSZip.loadAsync(await bigBytes());
+    zip.file(name, text);
+    const bytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }));
+    const { lazy, full, lazyWb } = await bothModels(bytes, { sheetBytes: 1000, chunkRows: 40, keepRows: 150, maxRequestRows: 2000, sstBytes: 10, scanBytes: 4 << 20 });
+    assert.equal(S.lazySheetCount(lazyWb), 1, `${label}: the big sheet is lazy`);
+    for (const [a, b] of [[0, 39], [1160, 1199]]) {
+      await lazy.ensureRows(0, [{ r0: a, r1: b }]);
+      assert.equal(norm(lazy.getRows(0, a, b, 0, 4)), norm(full.getRows(0, a, b, 0, 4)), `${label}: rows ${a}-${b}`);
+    }
+  }
+});
+
+test('p11 r3: readEntry unpacks a big part into one buffer (no 64 KB buffer per output chunk: they froze the VS Code extension host)', async () => {
+  const text = Buffer.from(Array.from({ length: 120_000 }, (_, i) => `<row r="${i + 1}"><c><v>${i * 7919}</v></c></row>`).join(''));
+  assert.ok(text.length > 4 << 20);
+  const zip0 = new JSZip();
+  zip0.file('a.xml', text);
+  const zip = S.parseZip(new Uint8Array(await zip0.generateAsync({ type: 'uint8array', compression: 'DEFLATE' })));
+  const real = Buffer.allocUnsafe;
+  let calls = 0;
+  Buffer.allocUnsafe = (n) => {
+    calls++;
+    return real(n);
+  };
+  let out;
+  try {
+    out = await S.readEntry(zip, zip.get('a.xml'));
+  } finally {
+    Buffer.allocUnsafe = real;
+  }
+  assert.ok(out.equals(text), 'the same bytes');
+  assert.ok(calls <= 2, `${calls} Buffer.allocUnsafe calls for ${text.length} bytes`);
 });

@@ -1,8 +1,9 @@
 // 0.2.1 big sheets in a REAL VS Code, on files made from large.xlsx (100,000 x 50 cells, 44 MB; not in Git).
 //   case "20 MB sheet": the first 10,000 rows (19 MB of XML, 500,000 cells; editable): open, scroll, edit, undo, save, against
 //     the budgets of contract 4.8 (open < 5 s, save < 5 s, no block > 250 ms, memory growth < 1 GB). Enforced.
-//   case "large.xlsx": 191 MB of XML: opens fast (rows load by window) but stays read-only (over XLSX_LAZY_EDIT_BYTES);
-//     measured and reported (FS_LARGE_EDIT=1 also tries edit + save: use it to decide whether the limit can be raised).
+//   case "large.xlsx": 191 MB of XML: rows load by window, read-only (over XLSX_LAZY_EDIT_BYTES); the open and scroll
+//     blocks are enforced, the times are reported (FS_LARGE_EDIT=1 also tries edit + save: use it to decide whether the
+//     limit can be raised).
 // Numbers go to FS_LARGE_OUT (default: the OS temp folder, large-timing.json). Runs only with FS_LARGE=1 and
 // test/samples/large.xlsx (`npm run samples` makes it). Start it through the workshop limiter (heavy.js), see p9-bigsave\run-large.js.
 'use strict';
@@ -43,7 +44,9 @@ async function measure(api, label, bytes, { edit, rows }) {
   let id = 7000;
   const getRows = async (start, end) => {
     const t = performance.now();
-    const reply = (await api.post(key, { type: 'getRows', reqId: ++id, sheet: 0, sheetId: 's1', start, end })).find((m) => m.type === 'rows');
+    const reqId = ++id;
+    // The real webview asks for rows too: take the reply to this request only.
+    const reply = (await api.post(key, { type: 'getRows', reqId, sheet: 0, sheetId: 's1', start, end })).find((m) => m.type === 'rows' && m.reqId === reqId);
     assert.ok(reply, 'rows reply');
     return { reply, ms: Math.round(performance.now() - t) };
   };
@@ -141,7 +144,8 @@ suite('xlsx big sheets (0.2.1)', () => {
     const n = await measure(api, 'large', fs.readFileSync(LARGE), { edit: process.env.FS_LARGE_EDIT === '1', rows: 100_000 });
     results.push(n);
     report(results);
-    // The numbers of this case are reported, not asserted: open / scroll of a 191 MB sheet depend on the machine (other jobs, free RAM).
     if (process.env.FS_LARGE_EDIT !== '1') assert.equal(n.editable, false, 'large.xlsx stays read-only while XLSX_LAZY_EDIT_BYTES is 25 MB');
+    // Open / scroll times of a 191 MB sheet depend on the machine and are only reported; a frozen extension host is not.
+    for (const k of ['openMaxBlockMs', 'scrollMaxBlockMs']) assert.ok(n[k] < BUDGET.blockMs, `${k} ${n[k]} ms (budget ${BUDGET.blockMs})`);
   });
 });

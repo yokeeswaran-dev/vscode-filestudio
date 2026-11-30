@@ -107,7 +107,7 @@ A workbook opens read-only (you can view, scroll and copy) when:
   **Files: Readonly Include** setting,
 - the workbook is too large: its sheets, strings and styles unpack to more than **25 MB** (pictures do not count),
   or it has a sheet with more than about **100,000 cells** that FileStudio cannot load row by row (for example a sheet
-  with comments, tables, hyperlinks or large shared strings). A banner says so.
+  with comments, tables or hyperlinks). A banner says so.
 - FileStudio cannot save the file safely, for example a Strict Open XML or ZIP64 file, or a damaged file. A banner
   gives the reason.
 

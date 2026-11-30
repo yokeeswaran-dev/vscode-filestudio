@@ -162,3 +162,40 @@ test('fix r2: a row window parses at most 100 rows per chunk and the host can an
   stop = true;
   assert.ok(ticks >= 7, `only ${ticks} event loop turns during a window of 8 chunks`);
 });
+
+// ----- p11 (open and edit side) -----
+
+test('p11: an edit over many rows answers with a stale range (no formatted rows), the rows come back with getRows; undo does the same', async () => {
+  const o = await openBook(await bookBytes(900, 1));
+  const cells = Array.from({ length: 700 }, (_, i) => [100 + i, 0, `n${i}`]);
+  const res = await sendEdit(o, { kind: 'setCells', sheetId: 's1', cells });
+  assert.equal(res.accepted, true, JSON.stringify(res));
+  assert.equal(res.patches, undefined, 'no rows are formatted for the reply');
+  assert.deepEqual(res.stale, [{ sheetId: 's1', start: 100, end: 800 }]);
+  assert.equal(textAt(await getRows(o, 100, 102), 101, 0), 'n1');
+  assert.equal(textAt(await getRows(o, 790, 800), 799, 0), 'n699');
+  o.panel.posted.length = 0;
+  await o.events[0].undo();
+  const patch = await waitFor(() => o.panel.posted.find((m) => m.type === 'patch'), 5000, 'patch after undo');
+  assert.deepEqual(patch.stale, [{ sheetId: 's1', start: 100, end: 800 }]);
+  assert.equal(textAt(await getRows(o, 100, 102), 101, 0), 'v102');
+});
+
+test('p11: a small edit still answers with the changed rows', async () => {
+  const o = await openBook(await bookBytes(900, 1));
+  const res = await sendEdit(o, { kind: 'setCells', sheetId: 's1', cells: [[5, 0, 'small']] });
+  assert.equal(res.stale, undefined);
+  assert.equal(res.patches.length, 1);
+  assert.equal(textAt({ rows: res.patches[0].rows }, 5, 0), 'small');
+});
+
+test('p11 r3: an edit over many rows of a sheet that is NOT lazy answers with the changed rows (no stale range, no "Loading rows" flash)', async () => {
+  host.lazyTuning.sheetBytes = 1e9;
+  const o = await openBook(await bookBytes(900, 1));
+  const cells = Array.from({ length: 700 }, (_, i) => [100 + i, 0, `n${i}`]);
+  const res = await sendEdit(o, { kind: 'setCells', sheetId: 's1', cells });
+  assert.equal(res.accepted, true, JSON.stringify(res));
+  assert.equal(res.stale, undefined);
+  assert.equal(res.patches.length, 1);
+  assert.equal(textAt({ rows: res.patches[0].rows }, 799, 0), 'n699');
+});

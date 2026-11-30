@@ -42,8 +42,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   about 2 seconds). Bigger files open read-only, as before.
 - The size guard for edits counts bytes, not cells: an edit (or a paste of long text) that would push the unpacked size
   over the limit is refused, and undo gives the room back.
-- A sheet that FileStudio cannot read row by row safely (comments, tables, hyperlinks, array formulas, XML comments,
-  large shared strings) is loaded as a whole sheet, as before.
+- A very large workbook (measured: 200 MB of sheet XML, opens read-only) opens in about 4 seconds, and VS Code
+  stays responsive while it opens and while you scroll.
+- A sheet that FileStudio cannot read row by row safely (comments, tables, hyperlinks, array formulas, XML comments)
+  is loaded as a whole sheet, as before. A big table of shared strings no longer stops row-by-row reading: only the
+  strings of the rows on screen are used.
+- While rows of a big sheet are still being read, the grid shows a "Loading rows" placeholder and reads the next rows
+  ahead in the direction you scroll.
+- An edit that changes more than 400 rows of a big sheet no longer freezes the editor for seconds: the grid reads back
+  only the rows it shows.
+- A drop-down list that takes its values from a short range (up to 2,000 rows) of a big sheet works. A longer source
+  gives no drop-down (never a partial list). All such lists together read at most 2,000 rows when the file opens; the
+  other lists give no drop-down.
 
 #### Markdown
 

@@ -1072,6 +1072,27 @@ H.suite('sheet: grid cell editor (P2 core)', ({ test }) => {
     });
   });
 
+  test('p11 stale rows: a patch with a stale range drops the cached rows and asks the host for the shown ones again (no old values stay)', (h) => {
+    const host = book();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const id = await view.eval(() => document.querySelector('.fv-tab').dataset.id);
+      assert.equal(await cellText(view, 'one'), true);
+      const model = await host.model();
+      const S = H.renderer('sheet');
+      S.applyEdit(model, S.planEdit(model, { kind: 'setCells', sheetId: id, cells: [[0, 2, 'brand new']] }));
+      host.version++;
+      const before = host.requests.length;
+      await view.push({ type: 'patch', version: host.version, patches: [], stale: [{ sheetId: id, start: 0, end: 1000 }] });
+      await view.settle();
+      assert.ok(host.requests.length > before, 'the shown block was asked for again');
+      assert.equal(await cellText(view, 'brand new'), true, 'the new value shows');
+      assert.equal(await cellText(view, 'one'), false, 'the old value is gone');
+      await g.goto('B3');
+      assert.equal(await g.nameBox(), 'B3');
+    });
+  });
+
   test('E13b the active sheet and view state are kept by sheet id: reload restores the sheet', (h) => {
     const host = book();
     return h.use(host, {}, async (view) => {
