@@ -60,6 +60,8 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 
 ### 📝 Markdown preview and editor
 - GitHub-style preview with **math (KaTeX)**, **Mermaid diagrams**, code highlighting and clickable task lists.
+- Each diagram has a toolbar on hover: **zoom**, **pan**, **fit to screen**, **copy**, **save as SVG or PNG** and
+  **full screen**. The Preview looks the same as the **Edit** mode and adapts to the panel width.
 - Toolbar: **Preview**, **Edit** (edit the formatted document directly) and **Text edit** (switch this tab to VS Code's
   plain text editor; use **Open with FileStudio** in the editor title to come back).
 - Edit writes back only the parts you change. Line endings, spaces and everything you did not touch stay as

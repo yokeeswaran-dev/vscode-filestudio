@@ -23,6 +23,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   Columns of a file split on spaces cannot be inserted or deleted.
 - New setting **FileStudio > Csv > Editing** (on by default); **FileStudio > Editing: Enabled** turns all editing off.
 
+#### Markdown
+
+- **Diagram tools**: point at a Mermaid diagram in the Preview (or move the focus to it) to show a small toolbar:
+  **zoom in**, **zoom out**, **fit to screen**, **copy** (as a picture, with the Mermaid source as text), **save as SVG
+  or PNG** and **full screen**. Drag a zoomed diagram to move it; Ctrl+mouse wheel zooms at the pointer. With the
+  keyboard: arrow keys move between the tools, **+**, **-** and **0** zoom, Shift+arrow keys move the diagram, Esc
+  closes full screen. The tools never change the Markdown file and do not move the text.
+
 ### Changed
 
 #### Spreadsheets (`.xlsx`)
@@ -53,6 +61,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   Typing that does touch it is still dropped with a message.
 - Edit mode no longer adds a blank line next to a heading or a code fence that had none, and a setext heading keeps
   its `=====` / `-----` underline.
+- The **Preview and Edit modes look the same**: the same fonts, sizes, spacing, colours, code blocks and tables, and
+  every block at the same height, so switching modes does not move the text.
+- The text caret in **Edit** mode is easy to see: it takes the theme's cursor colour, is 2 px wide (3 px in high
+  contrast themes) and shows in empty paragraphs, lists, tables and code. A first click in a table cell now puts the
+  caret there.
+- The Preview **adapts to the panel width** like VS Code's own Markdown preview: no horizontal scroll of the page, wide
+  tables and code scroll inside their block, images scale down, and below 520 px the table of contents floats over
+  the text instead of taking its width.
 
 ### Fixed
 

@@ -8771,6 +8771,9 @@ function showMarkdown(msg) {
       dataset: { mode },
       onclick: mdOnClick,
       onauxclick: mdOnClick,
+      onkeydown: mdDiagramOnKeyDown,
+      onfocusin: mdDiagramOnFocusIn,
+      onpointerdown: mdDiagramOnPointerDown,
       onchange: mdOnChange,
       onsubmit: mdPreventDefault, // raw-HTML forms must never navigate the webview
     });
@@ -8829,6 +8832,7 @@ function showMarkdown(msg) {
 
 /** View disposal (new `init`, error page): stop async work and observers that belong to the old view. */
 function mdDispose() {
+  mdDiagramCloseFull();
   mdFrameDispose();
   mdState.generation++; // drops updates still waiting for diagrams
   mdCancelDeferredBlocks();
@@ -9992,6 +9996,7 @@ function mdShowDiagramResult(div, key, source, result) {
     mdHardenSvg(template.content);
     div.classList.remove('md-mermaid-failed');
     div.replaceChildren(template.content);
+    mdAttachDiagramTools(div);
   } else {
     div.classList.add('md-mermaid-failed');
     div.replaceChildren(mdDiagramErrorBox(result.error || 'Unknown error.', source));
@@ -10101,6 +10106,602 @@ function mdCacheSet(key, value) {
     if (oldest.done) break;
     mdMermaid.cache.delete(oldest.value);
   }
+}
+
+// ----- MARKDOWN: DIAGRAM TOOLS -----
+// (0.2.1, D5) A small toolbar over every drawn diagram: zoom in, zoom out, fit, copy, save as SVG or PNG, full screen.
+// Dragging pans a zoomed diagram; Ctrl+wheel zooms at the pointer. The toolbar takes no room (absolutely placed, shown on hover
+// or focus) and is added after the SVG (mdShowDiagramResult), so a diagram is drawn exactly as before. Nothing here writes
+// the Markdown file: copy uses the clipboard, save asks the host for a new image file (`saveDiagram`).
+// The view of each diagram is `translate(x, y) scale(s)` on its <svg> (transform-origin 0 0); the box of the diagram keeps its size.
+
+const MD_DIAGRAM_ZOOM_MIN = 0.25;
+const MD_DIAGRAM_ZOOM_MAX = 8;
+const MD_DIAGRAM_ZOOM_STEP = 1.25;
+const MD_DIAGRAM_PAN_STEP = 40;
+/** A PNG is drawn at twice the size of the diagram, but no side gets longer than this many pixels... */
+const MD_DIAGRAM_PNG_MAX_SIDE = 16384;
+/** ...and it has no more pixels than this (memory, and the time the page is blocked while it is drawn). */
+const MD_DIAGRAM_PNG_MAX_PIXELS = 24e6;
+/** The pointer must move this far (px) before a press on a zoomed diagram is a drag (and not a click on a link in it). */
+const MD_DIAGRAM_DRAG_SLOP = 4;
+const MD_DIAGRAM_DONE_MS = 1600;
+
+/**
+ * @typedef {{ s: number, x: number, y: number }} MdDiagramView  zoom and offset (px) of the SVG inside its box
+ * @typedef {{ act: string, label: string, keys?: string }} MdDiagramTool
+ */
+
+/** @type {MdDiagramTool[]} */
+const MD_DIAGRAM_TOOLS = [
+  { act: 'zoomIn', label: 'Zoom in', keys: '+' },
+  { act: 'zoomOut', label: 'Zoom out', keys: '-' },
+  { act: 'fit', label: 'Fit to screen', keys: '0' },
+  { act: 'copy', label: 'Copy diagram' },
+  { act: 'saveSvg', label: 'Save as SVG' },
+  { act: 'savePng', label: 'Save as PNG' },
+  { act: 'full', label: 'Open full screen' },
+];
+const MD_DIAGRAM_TOOLS_HINT =
+  'Plus and minus zoom, 0 fits the diagram. Drag, or hold Shift and press an arrow key, to move a zoomed diagram. Left and right arrow keys move between the tools.';
+
+/** Zoom and offset of each diagram box (or full-screen stage); kept when the diagram is drawn again (theme change). @type {WeakMap<HTMLElement, MdDiagramView>} */
+const mdDiagramViews = new WeakMap();
+/** The full-screen view that is open, if any; `status` is its own live region (the page behind it is inert). @type {{ overlay: HTMLElement, opener: Element | null, status: HTMLElement } | null} */
+let mdDiagramFull = null;
+/** The tools that mdDiagramToolbar made: a button of the document with the same class does nothing (no pastejacking). @type {WeakSet<Element>} */
+const mdDiagramButtons = new WeakSet();
+/** A drag of a diagram in progress, and whether the click that ends it must be ignored. */
+const mdDiagramDrag = { suppressClick: false };
+/** @type {WeakMap<HTMLElement, number>} */
+const mdDiagramDoneTimers = new WeakMap();
+
+/**
+ * Adds the toolbar to a diagram whose SVG was just drawn, and shows the zoom it had before (a redraw keeps the view).
+ * @param {HTMLElement} div  the `.mermaid` box
+ */
+function mdAttachDiagramTools(div) {
+  div.append(mdDiagramToolbar(false));
+  // Not on the whole preview: a blocking wheel listener there would make every scroll wait for the page's main thread.
+  div.addEventListener('wheel', mdDiagramOnWheel, { passive: false });
+  mdDiagramApply(div);
+}
+
+/**
+ * @param {boolean} full  the toolbar of the full-screen view: its last tool closes the view instead of opening it
+ * @returns {HTMLElement}
+ */
+function mdDiagramToolbar(full) {
+  const bar = h('div', {
+    class: 'md-diagram-tools',
+    role: 'toolbar',
+    'aria-label': 'Diagram tools',
+    'aria-orientation': 'horizontal',
+    'aria-description': MD_DIAGRAM_TOOLS_HINT,
+  });
+  MD_DIAGRAM_TOOLS.forEach((tool, index) => {
+    const act = full && tool.act === 'full' ? 'closeFull' : tool.act;
+    const label = full && tool.act === 'full' ? 'Close full screen' : tool.label;
+    const keys = full && tool.act === 'full' ? 'Escape' : tool.keys;
+    const button = h('button', {
+      class: 'md-diagram-btn',
+      type: 'button',
+      tabindex: index === 0 ? '0' : '-1',
+      title: keys ? `${label} (${keys})` : label,
+      'aria-label': label,
+      'aria-keyshortcuts': keys && keys !== 'Escape' ? keys : null,
+      dataset: { act },
+    });
+    mdDiagramButtons.add(button);
+    bar.append(button);
+  });
+  return bar;
+}
+
+/**
+ * The box a tool acts on: the `.mermaid` div, or the stage of the full-screen view.
+ * @param {Element} el  the toolbar, a button of it, or the box itself
+ * @returns {HTMLElement | null}
+ */
+function mdDiagramHostOf(el) {
+  // Only the stage this code made counts (the document can have an element with the same class).
+  if (mdDiagramFull && mdDiagramFull.overlay.contains(el)) {
+    const stage = mdDiagramFull.overlay.querySelector(':scope > .md-diagram-stage');
+    return stage instanceof HTMLElement ? stage : null;
+  }
+  const box = el.closest('.mermaid');
+  return box instanceof HTMLElement ? box : null;
+}
+
+/**
+ * @param {HTMLElement} host
+ * @returns {SVGSVGElement | null}
+ */
+function mdDiagramSvg(host) {
+  const svg = host.querySelector(':scope > svg');
+  return svg instanceof SVGSVGElement ? svg : null;
+}
+
+/**
+ * @param {HTMLElement} host
+ * @returns {MdDiagramView}
+ */
+function mdDiagramState(host) {
+  let state = mdDiagramViews.get(host);
+  if (!state) {
+    state = { s: 1, x: 0, y: 0 };
+    mdDiagramViews.set(host, state);
+  }
+  return state;
+}
+
+/**
+ * Where the SVG sits in its box without the view (zoom and offset), measured in the padding box of the box.
+ * @param {HTMLElement} host
+ * @param {SVGSVGElement} svg
+ * @returns {{ left: number, top: number, width: number, height: number }}
+ */
+function mdDiagramBase(host, svg) {
+  const kept = svg.style.transform;
+  svg.style.transform = 'none';
+  const at = svg.getBoundingClientRect();
+  const box = host.getBoundingClientRect();
+  svg.style.transform = kept;
+  return { left: at.left - box.left - host.clientLeft, top: at.top - box.top - host.clientTop, width: at.width, height: at.height };
+}
+
+/**
+ * Keeps the zoomed SVG over its box: larger than the box it covers it, smaller it stays inside.
+ * @param {HTMLElement} host
+ * @param {SVGSVGElement} svg
+ * @param {MdDiagramView} state
+ */
+function mdDiagramClamp(host, svg, state) {
+  const base = mdDiagramBase(host, svg);
+  const axis = (/** @type {number} */ offset, /** @type {number} */ size, /** @type {number} */ box, /** @type {number} */ pos) => {
+    const scaled = size * state.s;
+    const lo = scaled >= box ? box - scaled : 0;
+    const hi = scaled >= box ? 0 : box - scaled;
+    return clamp(offset + pos, lo, hi) - offset;
+  };
+  state.x = axis(base.left, base.width, host.clientWidth, state.x);
+  state.y = axis(base.top, base.height, host.clientHeight, state.y);
+}
+
+/**
+ * Puts the view of `host` on its SVG and updates the tools that depend on it.
+ * @param {HTMLElement} host
+ */
+function mdDiagramApply(host) {
+  const svg = mdDiagramSvg(host);
+  const state = mdDiagramViews.get(host);
+  if (!svg) return;
+  const moved = !!state && (state.s !== 1 || state.x !== 0 || state.y !== 0);
+  if (state && moved) {
+    if (host.clientWidth > 0) mdDiagramClamp(host, svg, state); // not laid out yet (off-DOM): nothing to clamp to
+    svg.style.transformOrigin = '0 0';
+    svg.style.transform = `translate(${state.x}px, ${state.y}px) scale(${state.s})`;
+  } else {
+    svg.style.removeProperty('transform');
+    svg.style.removeProperty('transform-origin');
+  }
+  host.classList.toggle('md-diagram-moved', moved);
+  const bar = host.classList.contains('md-diagram-stage') ? host.parentElement && host.parentElement.querySelector('.md-diagram-tools') : host.querySelector(':scope > .md-diagram-tools');
+  if (!bar) return;
+  const zoom = state ? state.s : 1;
+  const limit = { zoomIn: zoom >= MD_DIAGRAM_ZOOM_MAX, zoomOut: zoom <= MD_DIAGRAM_ZOOM_MIN };
+  for (const [act, off] of Object.entries(limit)) {
+    const button = bar.querySelector(`[data-act="${act}"]`);
+    if (button) button.setAttribute('aria-disabled', off ? 'true' : 'false');
+  }
+}
+
+/**
+ * Zooms by `factor` around a point (client coordinates; the middle of the box when absent).
+ * @param {HTMLElement} host
+ * @param {number} factor
+ * @param {{ x: number, y: number }} [at]
+ */
+function mdDiagramZoom(host, factor, at) {
+  const svg = mdDiagramSvg(host);
+  if (!svg) return;
+  const state = mdDiagramState(host);
+  let next = clamp(state.s * factor, MD_DIAGRAM_ZOOM_MIN, MD_DIAGRAM_ZOOM_MAX);
+  if (Math.abs(next - 1) < 1e-6) next = 1; // 1.25 up and 1.25 down meet again at exactly 1
+  if (next === state.s) return;
+  const box = host.getBoundingClientRect();
+  const base = mdDiagramBase(host, svg);
+  // The point in the box, measured from where the SVG starts without the view.
+  const qx = (at ? at.x - box.left - host.clientLeft : host.clientWidth / 2) - base.left;
+  const qy = (at ? at.y - box.top - host.clientTop : host.clientHeight / 2) - base.top;
+  const ratio = next / state.s;
+  state.x = qx - ratio * (qx - state.x);
+  state.y = qy - ratio * (qy - state.y);
+  state.s = next;
+  if (next === 1) {
+    state.x = 0;
+    state.y = 0;
+  }
+  mdDiagramApply(host);
+}
+
+/** @param {HTMLElement} host */
+function mdDiagramFit(host) {
+  mdDiagramViews.set(host, { s: 1, x: 0, y: 0 });
+  mdDiagramApply(host);
+}
+
+/**
+ * @param {HTMLElement} host
+ * @param {number} dx
+ * @param {number} dy
+ */
+function mdDiagramPan(host, dx, dy) {
+  const state = mdDiagramViews.get(host);
+  if (!state || !host.classList.contains('md-diagram-moved')) return; // a diagram at its normal size does not move
+  state.x += dx;
+  state.y += dy;
+  mdDiagramApply(host);
+}
+
+/**
+ * A click on a tool (the view's delegated click handler and the full-screen view call this).
+ * @param {HTMLElement} button
+ */
+function mdDiagramToolClick(button) {
+  const host = mdDiagramButtons.has(button) ? mdDiagramHostOf(button) : null;
+  if (!host || button.getAttribute('aria-disabled') === 'true') return;
+  switch (button.dataset.act) {
+    case 'zoomIn':
+      mdDiagramZoom(host, MD_DIAGRAM_ZOOM_STEP);
+      break;
+    case 'zoomOut':
+      mdDiagramZoom(host, 1 / MD_DIAGRAM_ZOOM_STEP);
+      break;
+    case 'fit':
+      mdDiagramFit(host);
+      break;
+    case 'copy':
+      mdDiagramBusy(button, () => mdDiagramCopy(host, button));
+      break;
+    case 'saveSvg':
+      mdDiagramBusy(button, () => mdDiagramSave(host, 'svg', button));
+      break;
+    case 'savePng':
+      mdDiagramBusy(button, () => mdDiagramSave(host, 'png', button));
+      break;
+    case 'full':
+      mdDiagramOpenFull(host, button);
+      break;
+    case 'closeFull':
+      mdDiagramCloseFull();
+      break;
+  }
+}
+
+/**
+ * A copy or save can block the page for a moment (a large PNG): the tool shows it is busy and ignores clicks until the job ends.
+ * @param {HTMLElement} button
+ * @param {() => Promise<void>} job
+ */
+function mdDiagramBusy(button, job) {
+  button.setAttribute('aria-disabled', 'true');
+  button.dataset.state = 'busy';
+  void job().finally(() => {
+    button.setAttribute('aria-disabled', 'false');
+    if (button.dataset.state === 'busy') button.removeAttribute('data-state');
+  });
+}
+
+/**
+ * Keys in a toolbar or in the full-screen stage: arrows move along the tools, +, - and 0 zoom, Shift+arrows (and plain arrows
+ * in the full-screen stage) move the diagram, Escape closes the full-screen view.
+ * @param {KeyboardEvent} event
+ */
+function mdDiagramOnKeyDown(event) {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!target || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+  const bar = target.closest('.md-diagram-tools');
+  const stage = target.closest('.md-diagram-stage');
+  if (!bar && !stage) return;
+  if (event.key === 'Escape' && mdDiagramFull) {
+    event.preventDefault();
+    event.stopPropagation();
+    mdDiagramCloseFull();
+    return;
+  }
+  const host = mdDiagramHostOf(target);
+  if (!host) return;
+  const key = event.key;
+  if (bar && !event.shiftKey && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(key)) {
+    const buttons = Array.from(bar.querySelectorAll('.md-diagram-btn'));
+    const at = buttons.indexOf(/** @type {Element} */ (target.closest('.md-diagram-btn')));
+    const step = key === 'ArrowLeft' ? -1 : key === 'ArrowRight' ? 1 : 0;
+    const next = key === 'Home' ? 0 : key === 'End' ? buttons.length - 1 : clamp(at + step, 0, buttons.length - 1);
+    buttons.forEach((b, i) => b.setAttribute('tabindex', i === next ? '0' : '-1'));
+    if (buttons[next] instanceof HTMLElement) buttons[next].focus();
+    event.preventDefault();
+    return;
+  }
+  const pan = { ArrowLeft: [MD_DIAGRAM_PAN_STEP, 0], ArrowRight: [-MD_DIAGRAM_PAN_STEP, 0], ArrowUp: [0, MD_DIAGRAM_PAN_STEP], ArrowDown: [0, -MD_DIAGRAM_PAN_STEP] }[/** @type {'ArrowLeft'} */ (key)];
+  if (pan && (event.shiftKey || (stage && !bar))) {
+    mdDiagramPan(host, pan[0], pan[1]);
+    event.preventDefault();
+    return;
+  }
+  if (key === '+' || key === '=') mdDiagramZoom(host, MD_DIAGRAM_ZOOM_STEP);
+  else if (key === '-' || key === '_') mdDiagramZoom(host, 1 / MD_DIAGRAM_ZOOM_STEP);
+  else if (key === '0') mdDiagramFit(host);
+  else return;
+  event.preventDefault();
+}
+
+/**
+ * Roving focus: the tool that has the focus is the one in the tab order.
+ * @param {FocusEvent} event
+ */
+function mdDiagramOnFocusIn(event) {
+  const button = event.target instanceof Element ? event.target.closest('.md-diagram-btn') : null;
+  const bar = button && button.parentElement;
+  if (!bar || !bar.classList.contains('md-diagram-tools')) return;
+  bar.querySelectorAll('.md-diagram-btn').forEach((b) => b.setAttribute('tabindex', b === button ? '0' : '-1'));
+}
+
+/**
+ * Ctrl+wheel (also a pinch on a trackpad) zooms at the pointer. A plain wheel scrolls the page as always.
+ * @param {WheelEvent} event
+ */
+function mdDiagramOnWheel(event) {
+  if (!event.ctrlKey || !(event.target instanceof Element)) return;
+  const host = mdDiagramHostOf(event.target);
+  if (!host || !mdDiagramSvg(host)) return;
+  event.preventDefault();
+  mdDiagramZoom(host, Math.exp(-event.deltaY * 0.0025), { x: event.clientX, y: event.clientY });
+}
+
+/**
+ * A press on a zoomed diagram starts a drag that moves it. The tools and a diagram that is not zoomed are left alone.
+ * @param {PointerEvent} event
+ */
+function mdDiagramOnPointerDown(event) {
+  mdDiagramDrag.suppressClick = false;
+  if (event.button !== 0 || !(event.target instanceof Element) || event.target.closest('.md-diagram-tools')) return;
+  const host = mdDiagramHostOf(event.target);
+  if (!host || !host.classList.contains('md-diagram-moved')) return;
+  event.preventDefault();
+  let last = { x: event.clientX, y: event.clientY };
+  let travelled = 0;
+  host.setPointerCapture(event.pointerId);
+  host.classList.add('md-diagram-dragging');
+  const move = (/** @type {PointerEvent} */ e) => {
+    travelled += Math.abs(e.clientX - last.x) + Math.abs(e.clientY - last.y);
+    mdDiagramPan(host, e.clientX - last.x, e.clientY - last.y);
+    last = { x: e.clientX, y: e.clientY };
+  };
+  const end = () => {
+    host.removeEventListener('pointermove', move);
+    host.removeEventListener('pointerup', end);
+    host.removeEventListener('pointercancel', end);
+    host.classList.remove('md-diagram-dragging');
+    if (travelled > MD_DIAGRAM_DRAG_SLOP) mdDiagramDrag.suppressClick = true;
+  };
+  host.addEventListener('pointermove', move);
+  host.addEventListener('pointerup', end);
+  host.addEventListener('pointercancel', end);
+}
+
+// ----- diagram image: SVG text, PNG, copy, save -----
+
+/**
+ * The diagram as a stand-alone SVG document: the view (zoom) removed, a size from the view box, the page's background colour
+ * (the diagram colours come from the theme and need it), the XML namespaces.
+ * @param {SVGSVGElement} svg
+ * @returns {{ text: string, width: number, height: number, background: string }}
+ */
+function mdDiagramSvgText(svg) {
+  const copy = /** @type {SVGSVGElement} */ (svg.cloneNode(true));
+  copy.style.removeProperty('transform');
+  copy.style.removeProperty('transform-origin');
+  copy.style.removeProperty('max-width');
+  const box = (copy.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+  const size = box.length === 4 && box.every(Number.isFinite) ? { w: box[2], h: box[3] } : { w: svg.getBoundingClientRect().width, h: svg.getBoundingClientRect().height };
+  const width = Math.max(1, Math.ceil(size.w));
+  const height = Math.max(1, Math.ceil(size.h));
+  const back = getComputedStyle(document.body).backgroundColor;
+  const background = back && back !== 'rgba(0, 0, 0, 0)' && back !== 'transparent' ? back : '#ffffff';
+  copy.setAttribute('width', String(width));
+  copy.setAttribute('height', String(height));
+  copy.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  copy.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
+  copy.style.backgroundColor = background;
+  return { text: new XMLSerializer().serializeToString(copy), width, height, background };
+}
+
+/**
+ * The diagram as a PNG, twice the size of the diagram where that fits (see MD_DIAGRAM_PNG_MAX_SIDE and _MAX_PIXELS).
+ * @param {SVGSVGElement} svg
+ * @returns {Promise<Blob>}
+ */
+async function mdDiagramPng(svg) {
+  const image = mdDiagramSvgText(svg);
+  const scale = Math.min(2, MD_DIAGRAM_PNG_MAX_SIDE / Math.max(image.width, image.height), Math.sqrt(MD_DIAGRAM_PNG_MAX_PIXELS / (image.width * image.height)));
+  const picture = new Image();
+  await new Promise((resolve, reject) => {
+    picture.onload = resolve;
+    picture.onerror = () => reject(new Error('The browser could not draw the diagram.'));
+    picture.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(image.text);
+  });
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(image.width * scale));
+  canvas.height = Math.max(1, Math.round(image.height * scale));
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('No canvas.');
+  context.fillStyle = image.background;
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(picture, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+  if (!blob) throw new Error('The PNG could not be made.');
+  return /** @type {Blob} */ (blob);
+}
+
+/**
+ * Shows "done", "partial" (copy: the text only) or "failed" on a tool for a moment and says it to screen readers.
+ * @param {HTMLElement} button
+ * @param {'done' | 'partial' | 'failed'} state
+ * @param {string} message
+ */
+function mdDiagramReport(button, state, message) {
+  window.clearTimeout(mdDiagramDoneTimers.get(button));
+  button.dataset.state = state;
+  mdDiagramDoneTimers.set(
+    button,
+    window.setTimeout(() => button.removeAttribute('data-state'), MD_DIAGRAM_DONE_MS),
+  );
+  mdAnnounce(message);
+}
+
+/**
+ * Copy: the diagram as a picture (PNG) and, as text, its Mermaid source. When the clipboard takes no picture, the source only.
+ * @param {HTMLElement} host
+ * @param {HTMLElement} button
+ */
+async function mdDiagramCopy(host, button) {
+  const svg = mdDiagramSvg(host);
+  const source = host.dataset.mermaidSource || '';
+  if (!svg) return;
+  try {
+    let done = false;
+    if (typeof ClipboardItem !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.write === 'function') {
+      try {
+        const png = await mdDiagramPng(svg);
+        const item = { 'image/png': png, ...(source ? { 'text/plain': new Blob([source], { type: 'text/plain' }) } : {}) };
+        await navigator.clipboard.write([new ClipboardItem(item)]);
+        done = true;
+      } catch {
+        done = false; // no picture on this clipboard: the text below
+      }
+    }
+    if (!done) await mdWriteClipboard(source);
+    mdDiagramReport(button, done ? 'done' : 'partial', done ? 'Diagram copied.' : 'The diagram source was copied. A picture could not be copied.');
+  } catch {
+    mdDiagramReport(button, 'failed', 'The diagram could not be copied.');
+  }
+}
+
+/**
+ * Save as SVG or PNG: the host asks where the file goes and writes it. The Markdown file is not touched.
+ * @param {HTMLElement} host
+ * @param {'svg' | 'png'} format
+ * @param {HTMLElement} button
+ */
+async function mdDiagramSave(host, format, button) {
+  const svg = mdDiagramSvg(host);
+  if (!svg) return;
+  const index = host.dataset.diagramIndex || String(Array.from(mdState.article ? mdState.article.querySelectorAll('.mermaid') : []).indexOf(host) + 1);
+  const name = `${(mdState.fileName || 'diagram').replace(/\.[^./\\]*$/, '') || 'diagram'}-diagram-${index}`;
+  try {
+    if (format === 'svg') {
+      post({ type: 'saveDiagram', format, name, data: mdDiagramSvgText(svg).text });
+    } else {
+      const data = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+        reader.onerror = () => reject(new Error('The PNG could not be read.'));
+        mdDiagramPng(svg).then((blob) => reader.readAsDataURL(blob), reject);
+      });
+      post({ type: 'saveDiagram', format, name, data: /** @type {string} */ (data) });
+    }
+    mdAnnounce('Choose where to save the diagram.');
+  } catch (err) {
+    log('warn', `Could not make the ${format.toUpperCase()} image of a diagram: ${mdErrorMessage(err)}`);
+    mdDiagramReport(button, 'failed', `The diagram could not be saved as ${format.toUpperCase()}.`);
+  }
+}
+
+// ----- full screen -----
+// An in-page view over the whole preview (the Fullscreen API is not available to a webview): a dialog with the diagram fitted
+// to the screen and the same tools. Everything behind it is inert; Escape closes it and the focus returns to the tool that opened it.
+
+/**
+ * @param {HTMLElement} host
+ * @param {Element | null} opener
+ */
+function mdDiagramOpenFull(host, opener) {
+  mdDiagramCloseFull();
+  const app = mdFrame && mdFrame.app;
+  const svg = mdDiagramSvg(host);
+  if (!app || !svg) return;
+  // A copy with fresh ids, so the ids of the page stay unique while both are on screen.
+  const template = document.createElement('template');
+  template.innerHTML = mdFreshSvgIds(svg.outerHTML, svg.id);
+  mdHardenSvg(template.content);
+  const picture = template.content.firstElementChild;
+  if (!(picture instanceof SVGSVGElement)) return;
+  picture.style.removeProperty('transform');
+  picture.style.removeProperty('transform-origin');
+  const index = host.dataset.diagramIndex || String(Array.from(mdState.article ? mdState.article.querySelectorAll('.mermaid') : []).indexOf(host) + 1);
+  const stage = h('div', {
+    class: 'md-diagram-stage',
+    tabindex: '0',
+    role: 'group',
+    'aria-label': 'Diagram',
+    'aria-description': MD_DIAGRAM_TOOLS_HINT,
+    dataset: { mermaidSource: host.dataset.mermaidSource || '', diagramIndex: index },
+  }, picture);
+  const status = h('div', { class: 'fv-sr-only', role: 'status', 'aria-live': 'polite' });
+  const overlay = h('div', { class: 'md-diagram-full', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Diagram, full screen' }, stage, mdDiagramToolbar(true), status);
+  overlay.addEventListener('click', (event) => {
+    const button = event.target instanceof Element ? event.target.closest('.md-diagram-btn') : null;
+    if (button instanceof HTMLElement) {
+      event.preventDefault();
+      mdDiagramToolClick(button);
+    }
+  });
+  overlay.addEventListener('keydown', mdDiagramOnKeyDown);
+  overlay.addEventListener('keydown', mdDiagramTrapTab);
+  overlay.addEventListener('focusin', mdDiagramOnFocusIn);
+  overlay.addEventListener('pointerdown', mdDiagramOnPointerDown);
+  overlay.addEventListener('wheel', mdDiagramOnWheel, { passive: false });
+  for (const el of [app.querySelector('.md-toolbar'), app.querySelector('.md-body')]) if (el instanceof HTMLElement) el.inert = true;
+  app.append(overlay);
+  mdDiagramFull = { overlay, opener, status };
+  document.addEventListener('keydown', mdDiagramFullOnKeyDown);
+  stage.focus();
+  mdAnnounce('Diagram in full screen. Press Escape to close.');
+}
+
+/** Tab stays inside the full-screen view: from the last tool to the diagram, from the diagram back to the tools. @param {KeyboardEvent} event */
+function mdDiagramTrapTab(event) {
+  if (event.key !== 'Tab' || !mdDiagramFull) return;
+  /** @type {HTMLElement[]} */
+  const stops = [];
+  mdDiagramFull.overlay.querySelectorAll('.md-diagram-stage, .md-diagram-btn[tabindex="0"]').forEach((el) => {
+    if (el instanceof HTMLElement) stops.push(el);
+  });
+  const at = stops.findIndex((el) => el === document.activeElement);
+  const next = (at + (event.shiftKey ? -1 : 1) + stops.length) % stops.length;
+  event.preventDefault();
+  stops[next].focus();
+}
+
+/** Escape with the focus outside the view (a click on the toolbar padding moves it to the body) also closes it. @param {KeyboardEvent} event */
+function mdDiagramFullOnKeyDown(event) {
+  if (event.key !== 'Escape' || event.defaultPrevented || !mdDiagramFull) return;
+  event.preventDefault();
+  mdDiagramCloseFull();
+}
+
+/** Closes the full-screen view (also when the preview is disposed) and gives the focus back. */
+function mdDiagramCloseFull() {
+  const open = mdDiagramFull;
+  if (!open) return;
+  mdDiagramFull = null;
+  document.removeEventListener('keydown', mdDiagramFullOnKeyDown);
+  const app = open.overlay.parentElement;
+  open.overlay.remove();
+  if (app) for (const el of [app.querySelector('.md-toolbar'), app.querySelector('.md-body')]) if (el instanceof HTMLElement) el.inert = false;
+  const back = open.opener instanceof HTMLElement && open.opener.isConnected ? open.opener : mdState.view;
+  if (back) back.focus({ preventScroll: true });
 }
 
 // ----- MARKDOWN: CODE COPY -----
@@ -10219,7 +10820,7 @@ async function mdCopyCode(button) {
  * @param {string} text
  */
 function mdAnnounce(text) {
-  const status = mdState.status;
+  const status = mdDiagramFull ? mdDiagramFull.status : mdState.status;
   if (!status || !text) return;
   status.textContent = '';
   window.setTimeout(() => {
@@ -10514,6 +11115,17 @@ function mdOnClick(event) {
   const target = event.target instanceof Element ? event.target : null;
   if (!target) return;
   if (event.type === 'click') {
+    if (mdDiagramDrag.suppressClick) {
+      mdDiagramDrag.suppressClick = false; // the click that ends a drag of a zoomed diagram
+      event.preventDefault();
+      return;
+    }
+    const tool = target.closest('.md-diagram-btn');
+    if (tool instanceof HTMLElement && mdDiagramButtons.has(tool) && mdState.view && mdState.view.contains(tool)) {
+      event.preventDefault();
+      mdDiagramToolClick(tool);
+      return;
+    }
     const button = target.closest('.md-copy-button');
     if (button instanceof HTMLButtonElement && mdCopySources.has(button) && mdState.view && mdState.view.contains(button)) {
       event.preventDefault();
@@ -11289,7 +11901,10 @@ function mdTocBuildList(nodes, level) {
       const toggle = e.target instanceof Element ? e.target.closest('.md-toc-toggle') : null;
       mdToc.active = node.key;
       if (toggle && children.length) mdTocSetExpanded(node, row, !(row.getAttribute('aria-expanded') === 'true'));
-      else mdTocGo(node.entry, row);
+      else {
+        mdTocGo(node.entry, row);
+        mdTocCloseFloating();
+      }
       mdTocRovingTo(row);
     });
     mdToc.items.set(node.key, row);
@@ -11362,7 +11977,10 @@ function mdTocOnKeyDown(e) {
       break;
     case 'Enter':
     case ' ':
-      if (node) mdTocGo(node.entry, row);
+      if (node) {
+        mdTocGo(node.entry, row);
+        mdTocCloseFloating();
+      }
       e.preventDefault();
       return;
     case 'Escape':
@@ -11408,6 +12026,17 @@ function mdTocGo(entry, row) {
   if (!article) return;
   mdScrollToFragment(article, encodeURIComponent(entry.slug), mdState.toc, mdState.scroll);
   if (row && document.activeElement !== row) row.focus({ preventScroll: true });
+}
+
+/**
+ * On a narrow panel the table of contents floats over the text (viewer.css NARROW PANEL) and would cover the heading of a
+ * jump: close it like a drawer, without saving that (the choice for a wide panel stays), and focus its button.
+ */
+function mdTocCloseFloating() {
+  const frame = mdFrame;
+  if (!frame || frame.toc.hidden || getComputedStyle(frame.toc).position !== 'absolute') return;
+  mdTocShow(false, false);
+  frame.tocBtn.focus({ preventScroll: true });
 }
 
 function mdTocCurrentSoon() {
@@ -11639,7 +12268,42 @@ function mdwPlugins(mw, hooks) {
         }),
       }),
   );
-  return [fsRaw, guard];
+  // (0.2.1, D3) Crepe's table block answers the first click in a cell by selecting the cell's first paragraph (a node
+  // selection: no caret, only a thin outline). A click that does this becomes a caret at the click point.
+  const cellCaret = $prose(() => {
+    const { TextSelection, NodeSelection } = mw.proseState;
+    /** @type {any} */
+    let editorView = null;
+    /** @type {{ x: number, y: number, at: number } | null} */
+    let click = null;
+    const remember = (/** @type {MouseEvent} */ e) => {
+      click = { x: e.clientX, y: e.clientY, at: performance.now() };
+    };
+    return new Plugin({
+      view: (/** @type {any} */ view) => {
+        editorView = view;
+        view.dom.addEventListener('mousedown', remember, true);
+        return {
+          destroy: () => {
+            view.dom.removeEventListener('mousedown', remember, true);
+            editorView = null;
+          },
+        };
+      },
+      appendTransaction: (/** @type {readonly any[]} */ trs, /** @type {any} */ _old, /** @type {any} */ state) => {
+        const sel = state.selection;
+        if (!click || !editorView || !(sel instanceof NodeSelection) || trs.some((tr) => tr.docChanged)) return null;
+        const parent = sel.$from.parent.type.name;
+        if (!sel.node.isTextblock || (parent !== 'table_cell' && parent !== 'table_header')) return null;
+        const at = performance.now() - click.at < MD_CELL_CLICK_MS ? editorView.posAtCoords({ left: click.x, top: click.y }) : null;
+        click = null;
+        if (!at) return null;
+        const pos = at.pos >= sel.from + 1 && at.pos <= sel.to - 1 ? at.pos : sel.to - 1;
+        return state.tr.setSelection(TextSelection.create(state.doc, pos));
+      },
+    });
+  });
+  return [fsRaw, guard, cellCaret];
 }
 
 /**
@@ -12349,6 +13013,8 @@ const MD_WYSIWYG_STEP_NODES = 60;
  * dragged block and the caret between blocks (gap cursor) are given up.
  */
 const MD_WYSIWYG_LITE_WEIGHT = 1500;
+/** The table block selects a clicked cell one animation frame (or 20 ms) after the click: a node selection this soon is that one. */
+const MD_CELL_CLICK_MS = 500;
 /** An edit the host does not answer within this time is given up (the editor is reloaded from the source). */
 const MD_WYSIWYG_ANSWER_MS = 15_000;
 const MD_WYSIWYG_LOAD_FAILED = 'Edit mode could not be loaded.';

@@ -456,6 +456,7 @@ function createPanel(viewColumn = 1) {
 const registrations = { providers: [], commands: new Map() };
 /** Answer of the next showQuickPick: a function (items) -> item. */
 const quickPick = { answer: (items) => items[0] };
+const saveDialog = { answer: () => undefined };
 const workspaceFolders = [];
 
 const onDidChangeVisibleRanges = new EventEmitter();
@@ -477,6 +478,11 @@ const window = {
   showQuickPick: async (items, options) => {
     record('quickPick', options?.placeHolder);
     return quickPick.answer(await items);
+  },
+  /** (0.2.1) Records the proposed file; `saveDialog.answer(options)` is the picked Uri (undefined = cancelled). */
+  showSaveDialog: async (options) => {
+    record('saveDialog', options?.defaultUri?.fsPath);
+    return saveDialog.answer(options);
   },
   registerCustomEditorProvider: (viewType, provider, options) => {
     registrations.providers.push({ viewType, provider, options });
@@ -593,6 +599,7 @@ function reset() {
   registrations.providers.length = 0;
   registrations.commands.clear();
   quickPick.answer = (items) => items[0];
+  saveDialog.answer = () => undefined;
   window.visibleTextEditors.length = 0;
 }
 
@@ -630,6 +637,7 @@ module.exports = {
     tabGroup,
     workspaceFolders,
     quickPick,
+    saveDialog,
     FakeTextDocument,
     makeEditor,
     /** Fires onWillSaveTextDocument like a save does; resolves when every waitUntil promise has settled. */

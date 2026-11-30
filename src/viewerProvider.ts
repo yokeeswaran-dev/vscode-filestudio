@@ -375,7 +375,9 @@ export type WebviewMessage =
   /** P6: switch the Markdown mode of this panel; 'text' (0.2.1, "Text edit") reopens this tab in VS Code's text editor. */
   | { type: 'setMode'; mode: MarkdownModeRequest }
   /** P6 WYSIWYG: answer to `flushRequest`, sent after the flush's edit message. */
-  | { type: 'flushed'; id: number };
+  | { type: 'flushed'; id: number }
+  /** (0.2.1 D5) Save a Mermaid diagram as an image: `data` is the SVG text, or the PNG bytes as base64. The host asks where. */
+  | { type: 'saveDiagram'; format: 'svg' | 'png'; name: string; data: string };
 
 // ===== IMPLEMENTATION =====
 
@@ -581,6 +583,8 @@ const MAX_INDEX = 0x7fffffff;
 const MAX_ROWS_PER_REQUEST = 10_000;
 const MAX_STATS_RANGES = 1_024;
 const MAX_HREF_LENGTH = 8_192;
+/** (0.2.1 D5) Largest diagram image the webview may send to be saved (the SVG text, or the PNG as base64). */
+const MAX_DIAGRAM_IMAGE_LENGTH = 32 * 1024 * 1024;
 const MAX_LOG_LENGTH = 10_000;
 
 type MessageOf<T extends WebviewMessage['type']> = Extract<WebviewMessage, { type: T }>;
@@ -1097,9 +1101,39 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
       const id = toIndex(raw.id, Number.MAX_SAFE_INTEGER);
       return id === undefined ? undefined : { type: 'flushed', id };
     }
+    case 'saveDiagram':
+      return kind === 'markdown' &&
+        (raw.format === 'svg' || raw.format === 'png') &&
+        typeof raw.name === 'string' &&
+        typeof raw.data === 'string' &&
+        raw.data.length > 0 &&
+        raw.data.length <= MAX_DIAGRAM_IMAGE_LENGTH
+        ? { type: 'saveDiagram', format: raw.format, name: raw.name.slice(0, 200), data: raw.data }
+        : undefined;
     default:
       return undefined;
   }
+}
+
+/**
+ * The bytes of a diagram image from the webview, or undefined when they are not what `format` says: an SVG document that
+ * cannot run script when opened in a browser, or a PNG (its 8-byte signature). The host does not trust the page to have checked.
+ */
+export function decodeDiagramImage(format: 'svg' | 'png', data: string): Uint8Array | undefined {
+  if (format === 'svg') {
+    if (!/^\s*(<\?xml[^>]*\?>\s*)?<svg[\s>]/i.test(data)) return undefined;
+    // script elements (also with a namespace prefix), embedded documents, on* event handler attributes
+    if (/<([\w.-]+:)?(script|iframe|embed|object)[\s>/]/i.test(data) || /<[^>]*?[\s/]on[a-z]+\s*=/i.test(data)) return undefined;
+    // Links and sources: web, mail and raster data: URLs, or a fragment / relative URL without ':' or '&' (an entity could hide a scheme).
+    for (const m of data.matchAll(/[\s/](?:[\w.-]+:)?(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
+      const value = (m[1] ?? m[2] ?? m[3] ?? '').replace(/[\s\u0000-\u001f]/g, '');
+      if (!/^(https?:|mailto:|data:image\/(png|jpe?g|gif|webp)[;,])/i.test(value) && /[:&]/.test(value)) return undefined;
+    }
+    return new TextEncoder().encode(data);
+  }
+  const bytes = new Uint8Array(Buffer.from(data, 'base64'));
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  return bytes.length > signature.length && signature.every((b, i) => bytes[i] === b) ? bytes : undefined;
 }
 
 /** One error line for users: the error message without the stack. */
@@ -5787,12 +5821,61 @@ class MarkdownView {
         return this.firstEditStateCheck.then(() => this.sendInit());
       case 'toggleTask':
         return this.toggleTask(msg);
+      case 'saveDiagram':
+        return this.saveDiagram(msg);
       default:
         // A link to this very document (readme.md#usage) scrolls the preview instead of opening the source.
         return handleCommonMessage(this.session, msg, {
           allowLocal: true,
           onSameDocument: (fragment) => this.session.post({ type: 'scrollToFragment', fragment }),
         });
+    }
+  }
+
+  // ----- save a diagram (0.2.1, D5) -----
+
+  /**
+   * The webview sends a Mermaid diagram as an image (SVG text or PNG bytes). The user picks the file; it always gets the
+   * right extension, is checked to be what it claims to be, and never goes over the Markdown file itself. Nothing in the
+   * Markdown document changes.
+   */
+  private async saveDiagram(msg: MessageOf<'saveDiagram'>): Promise<void> {
+    const ext = msg.format;
+    const bytes = decodeDiagramImage(msg.format, msg.data);
+    if (!bytes) {
+      void vscode.window.showErrorMessage('FileStudio could not save the diagram: the image is not valid. Nothing was saved.');
+      return;
+    }
+    const name = msg.name.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(svg|png)$/i, '').trim() || 'diagram';
+    let target = await vscode.window.showSaveDialog({
+      defaultUri: vscode.Uri.joinPath(this.document.uri, '..', `${name}.${ext}`),
+      filters: ext === 'svg' ? { 'SVG image': ['svg'] } : { 'PNG image': ['png'] },
+      saveLabel: 'Save diagram',
+      title: `Save the diagram as ${ext.toUpperCase()}`,
+    });
+    if (!target) return;
+    try {
+      if (!target.path.toLowerCase().endsWith(`.${ext}`)) {
+        // The save dialog asked about the name without the extension: a file with the extension may already exist.
+        target = target.with({ path: `${target.path}.${ext}` });
+        const exists = await vscode.workspace.fs.stat(target).then(
+          () => true,
+          () => false,
+        );
+        if (exists) {
+          void vscode.window.showErrorMessage(`FileStudio did not save the diagram: ${path.posix.basename(target.path)} already exists. Choose another name.`);
+          return;
+        }
+      }
+      if (target.toString() === this.document.uri.toString()) {
+        void vscode.window.showErrorMessage('FileStudio did not save the diagram: it would replace the Markdown file.');
+        return;
+      }
+      await vscode.workspace.fs.writeFile(target, bytes);
+      void vscode.window.showInformationMessage(`Diagram saved as ${path.posix.basename(target.path)}.`);
+    } catch (err) {
+      logError(`[markdown] Could not save a diagram of ${this.document.uri.toString(true)}`, err);
+      void vscode.window.showErrorMessage(`FileStudio could not save the diagram: ${errorMessageOf(err)}`);
     }
   }
 
