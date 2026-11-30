@@ -493,7 +493,7 @@ const window = {
   /** (v0.2.0) Runs the task at once; records the title (and location) for assertions. */
   withProgress: async (options, task) => {
     record('withProgress', options.title, options.location);
-    return task({ report() {} }, { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) });
+    return task({ report: (p) => record('progressReport', p?.message) }, { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) });
   },
   /** TextEditors VS Code shows: { document, visibleRanges, revealRange(range, type) }. */
   visibleTextEditors: [],

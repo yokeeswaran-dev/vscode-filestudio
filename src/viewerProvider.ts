@@ -16,7 +16,7 @@ import type { MdBlock, MdTextEdit } from './renderers/markdown';
 
 import { execFile } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { constants as fsConstants } from 'fs';
+import { constants as fsConstants, existsSync } from 'fs';
 import { access, open as openFileHandle, stat as statPath } from 'fs/promises';
 import * as fsp from 'fs/promises';
 import * as os from 'os';
@@ -26,6 +26,7 @@ import {
   applyEdit,
   buildXlsx,
   checkPatchable,
+  lazyPartsOf,
   CsvEditBlocked,
   CsvGridModel,
   csvFindPattern,
@@ -46,6 +47,7 @@ import {
   lossyEditAnyway,
   SaveVerifyError,
   deepVerifyAllowed,
+  saveWorker,
   verifyXlsx,
   detectSsvDelimiter,
   indexCsv,
@@ -2583,6 +2585,41 @@ export const sheetSaveHooks: {
   failBackupVerify?: boolean;
 } = { fs: fsp };
 
+/** Seam for tests only: how long a save runs before the "Saving…" message shows (ms). */
+export const savingNotice = { afterMs: 1000 };
+
+/**
+ * (0.2.1) A save that takes longer than `savingNotice.afterMs` shows "Saving “name”…" with the step it is in (status bar progress),
+ * so a big workbook does not look frozen. `say` names the step; `done` ends the message (call it in a finally).
+ */
+function startSavingNotice(name: string): { say(step: string): void; done(): void } {
+  let current = 'starting';
+  let report: ((step: string) => void) | undefined;
+  let release: () => void = () => undefined;
+  const finished = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const timer = setTimeout(() => {
+    void Promise.resolve(
+      vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `FileStudio: Saving “${name}”` }, (progress) => {
+        report = (step) => progress.report({ message: step });
+        report(current);
+        return finished;
+      }),
+    ).then(undefined, () => undefined);
+  }, savingNotice.afterMs);
+  return {
+    say(step: string): void {
+      current = step;
+      report?.(step);
+    },
+    done(): void {
+      clearTimeout(timer);
+      release();
+    },
+  };
+}
+
 /** What writeFileSafely left behind. `finish()` deletes the in-place pre-image once the caller has read the file back. */
 export interface SafeWriteResult {
   inPlace: boolean;
@@ -3128,7 +3165,7 @@ export class SheetDocument implements vscode.CustomDocument {
   ensureScan(): Promise<void> {
     if (!this.scan) {
       const generation = this.generation;
-      this.scan = checkPatchable(this.base).then(
+      this.scan = checkPatchable(this.base, { skipSheetParts: lazyPartsOf(this._workbook) }).then(
         (result) => {
           if (generation === this.generation && !result.ok) {
             this.hardReadOnlyReason = result.reason;
@@ -3221,6 +3258,7 @@ export class SheetDocument implements vscode.CustomDocument {
     for (const ms of [150, 600, 2000]) {
       const timer = setTimeout(() => {
         if (this.hasUnsavedChanges) this.fireDirtyMark();
+        else if (this.draftPending && !this.disposed) this._onDidChange.fire({ document: this } as unknown as vscode.CustomDocumentEditEvent<SheetDocument>);
       }, ms);
       timer.unref?.();
     }
@@ -3274,6 +3312,8 @@ export class SheetDocument implements vscode.CustomDocument {
   markDraftTyped(): void {
     if (this.disposed || !editingEnabled('xlsx', this.uri)) return;
     this.draftPending = true;
+    // A save is running: its markSaved() must keep this draft, and save() marks the tab dirty again after it returns.
+    if (this.saves > 0) this.draftTypedInSave = true;
     if (this.hasUnsavedChanges) return;
     // Only the content-change event (no undo step): a no-op edit would sit under the next real edit and swallow the first Ctrl+Z
     // after a save (as fireDirtyMark explains). VS Code keeps this dirty mark until the next save or revert, also after an undo
@@ -3283,6 +3323,8 @@ export class SheetDocument implements vscode.CustomDocument {
 
   /** (0.2.1 B5) A cell editor with typed text was reported and no save has asked for it yet: Save first asks the editor to commit it. */
   draftPending = false;
+  /** (0.2.1) draftTyped came while a save ran: that save did not ask the editor for the text, so it stays pending. */
+  private draftTypedInSave = false;
 
   private changed(): void {
     if (!this.disposed) this._onDidChangeState.fire();
@@ -3296,9 +3338,17 @@ export class SheetDocument implements vscode.CustomDocument {
 
   save(token: vscode.CancellationToken): Promise<void> {
     this.saves++;
-    return this.queue.run(() => this.saveNow(token)).finally(() => {
-      this.saves--;
-    });
+    return this.queue
+      .run(() => this.saveNow(token))
+      .then(() => {
+        // An edit or a typed cell draft that came in while this save ran is committed around the moment the save returns, and
+        // VS Code's save point then clears the tab's dirty mark (p11 R2 T6w): mark it again later, as step() does.
+        this.fireDirtyMarkLater();
+      })
+      .finally(() => {
+        this.saves--;
+        if (this.saves === 0) this.draftTypedInSave = false; // a failed save leaves draftPending as it was
+      });
   }
 
   saveAs(target: vscode.Uri, token: vscode.CancellationToken): Promise<void> {
@@ -3311,6 +3361,7 @@ export class SheetDocument implements vscode.CustomDocument {
     snapshot: { base: Uint8Array; ops: PackageOp[]; expect: CellExpectation[] },
     token: vscode.CancellationToken,
     isBackup = false,
+    say?: (step: string) => void,
   ): Promise<{ bytes: Uint8Array; report: SaveReport }> {
     const onYield = (): void => {
       if (token.isCancellationRequested) throw new vscode.CancellationError();
@@ -3324,8 +3375,10 @@ export class SheetDocument implements vscode.CustomDocument {
     }
     let built: { bytes: Uint8Array; report: SaveReport };
     try {
+      say?.('step 1 of 3: building the new file');
       built = await buildXlsx(snapshot.base, snapshot.ops, { onYield });
       if (built.bytes !== snapshot.base) {
+        say?.('step 2 of 3: checking the new file');
         if (isBackup && sheetSaveHooks.failBackupVerify) {
           sheetSaveHooks.failBackupVerify = false;
           throw new SaveVerifyError('V2', 'test hook: the backup failed its check');
@@ -3419,34 +3472,39 @@ export class SheetDocument implements vscode.CustomDocument {
     let accepted = await this.confirmDiskStamp(this.diskStamp, this.stampUnknown);
     await this.checkOwnFile(seen);
     if (token.isCancellationRequested) throw new vscode.CancellationError();
-    // Steps 3-4: build and verify.
-    const snap = this.snapshot();
-    const { bytes, report } = await this.buildAndVerify(snap, token);
-    await sheetSaveHooks.afterVerify?.();
-    // Step 4b: steps 3-4 can take seconds; look again right before writing.
-    accepted = await this.confirmDiskStamp(accepted, false);
-    await this.checkOwnFile(seen);
-    if (token.isCancellationRequested) throw new vscode.CancellationError();
-    // Step 5: .bak (the disk stamp was just checked).
-    await this.writeBakOnce();
-    // Steps 6-7: write, read back.
-    const write = this.writeAndVerify(this.uri, bytes);
-    this.ownWrite = write.then(
-      () => undefined,
-      () => undefined,
-    );
-    let written: { stamp: DiskStamp | undefined };
+    const notice = startSavingNotice(this.fileName);
     try {
-      written = await write;
-    } catch (err) {
-      // The old bytes are back, but copying them gave the file a new mtime: a retry must not ask about an external change.
-      if (typeof err === 'object' && err !== null && restoredWrites.has(err)) this.diskStamp = await diskStampOf(this.uri);
-      throw err;
+      // Steps 3-4: build and verify.
+      const snap = this.snapshot();
+      const { bytes, report } = await this.buildAndVerify(snap, token, false, notice.say);
+      await sheetSaveHooks.afterVerify?.();
+      // Step 4b: steps 3-4 can take seconds; look again right before writing.
+      accepted = await this.confirmDiskStamp(accepted, false);
+      await this.checkOwnFile(seen);
+      if (token.isCancellationRequested) throw new vscode.CancellationError();
+      // Step 5: .bak (the disk stamp was just checked). Steps 6-7: write, read back.
+      notice.say('step 3 of 3: writing the file');
+      await this.writeBakOnce();
+      const write = this.writeAndVerify(this.uri, bytes);
+      this.ownWrite = write.then(
+        () => undefined,
+        () => undefined,
+      );
+      let written: { stamp: DiskStamp | undefined };
+      try {
+        written = await write;
+      } catch (err) {
+        // The old bytes are back, but copying them gave the file a new mtime: a retry must not ask about an external change.
+        if (typeof err === 'object' && err !== null && restoredWrites.has(err)) this.diskStamp = await diskStampOf(this.uri);
+        throw err;
+      }
+      // Step 8.
+      this.lastSaveReport = report;
+      this.stampUnknown = false;
+      this.diskStamp = written.stamp;
+    } finally {
+      notice.done();
     }
-    // Step 8.
-    this.lastSaveReport = report;
-    this.stampUnknown = false;
-    this.diskStamp = written.stamp;
     this.markSaved();
     this.changed();
   }
@@ -3457,7 +3515,13 @@ export class SheetDocument implements vscode.CustomDocument {
       throw new Error(`“${this.fileName}” could not be loaded, so it cannot be saved: ${errorMessageOf(this._loadError)}`);
     }
     const snap = this.snapshot();
-    const { bytes } = await this.buildAndVerify(snap, token);
+    const notice = startSavingNotice(fileNameOf(target));
+    let bytes: Uint8Array;
+    try {
+      ({ bytes } = await this.buildAndVerify(snap, token, false, notice.say));
+    } finally {
+      notice.done();
+    }
     await sheetSaveHooks.afterVerify?.();
     // Step 4b for the TARGET: no disk-stamp check (VS Code already asked before replacing a file).
     const fs = sheetSaveHooks.fs;
@@ -3546,7 +3610,8 @@ export class SheetDocument implements vscode.CustomDocument {
   }
 
   private markSaved(): void {
-    this.draftPending = false;
+    this.draftPending = this.draftTypedInSave;
+    this.draftTypedInSave = false;
     this.savedStateId = this.stateId;
     this.divergedFromDisk = false;
   }
@@ -3780,7 +3845,7 @@ export class SheetDocument implements vscode.CustomDocument {
       if (backup) {
         try {
           loaded = await this.readLoaded([backup]);
-          const patchable = await checkPatchable(loaded.data);
+          const patchable = await checkPatchable(loaded.data, { skipSheetParts: lazyPartsOf(loaded.workbook) });
           if (!patchable.ok) throw new Error(patchable.reason);
         } catch (err) {
           loaded = undefined;
@@ -4072,7 +4137,12 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly storageUri?: vscode.Uri,
-  ) {}
+  ) {
+    // The save builds and checks the new file in a worker thread on this bundle; without it, on the host thread.
+    const script = vscode.Uri.joinPath(extensionUri, 'dist', 'sheetWorker.js').fsPath;
+    if (existsSync(script)) saveWorker.script = script;
+    saveWorker.onFallback = (why) => getLog().warn(`[sheet] The save worker could not start (${why}); this save builds and checks the file on the extension host thread`);
+  }
 
   openCustomDocument(
     uri: vscode.Uri,

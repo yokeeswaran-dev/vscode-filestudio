@@ -54,6 +54,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A drop-down list that takes its values from a short range (up to 2,000 rows) of a big sheet works. A longer source
   gives no drop-down (never a partial list). All such lists together read at most 2,000 rows when the file opens; the
   other lists give no drop-down.
+- Saving a big workbook no longer makes VS Code stop responding: the new file is built and checked in the
+  background, and a big sheet is unpacked and packed faster. The same safety checks run before the file is written.
+- A save that takes longer than 1 second shows its step in the status bar ("FileStudio: Saving ...").
 
 #### Markdown
 
@@ -91,6 +94,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A refused edit text is not opened again when the focus has moved to another control (name box, formula bar, tabs); the status line shows the reason and says that the typed text was not kept.
 - After an auto save while a cell is open for typing, more typing marks the tab unsaved again (closing still asks).
 - The first edit in a large workbook is quicker: the safety check starts while you type into the cell.
+- An edit, or text typed into a cell, while a save runs now keeps the tab unsaved after the save. Before, the tab
+  could show as saved although the edit was not in the file.
+- When an edit in a big sheet is refused, the message now says "Your file is not changed." It wrongly said that the
+  file is open read-only.
 
 ## [0.2.0] - 2026-11-01
 

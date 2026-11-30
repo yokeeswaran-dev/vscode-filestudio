@@ -8686,6 +8686,7 @@ export function hardReadOnlyText(reason: string): string {
 
 import * as zlib from 'zlib';
 import { SaxesParser } from 'saxes';
+import { Worker, isMainThread, parentPort, workerData } from 'worker_threads';
 
 const ZIP_LOCAL_SIG = 0x04034b50;
 const ZIP_CENTRAL_SIG = 0x02014b50;
@@ -9008,38 +9009,91 @@ function inflateEntry(raw: Uint8Array, entry: ZipEntry): Promise<{ data: Buffer;
  */
 export async function readEntry(zip: ZipPackage, entry: ZipEntry, onYield?: SaveYieldHook): Promise<Buffer> {
   const raw = zip.buf.subarray(entry.dataStart, entry.dataStart + entry.csize);
-  let out: Buffer;
-  let crc: number;
   if (entry.method === 0) {
-    out = raw;
-    if (out.length !== entry.usize) {
+    if (raw.length !== entry.usize) {
       throw new ZipError(`the part ${entry.name} has the wrong size`);
     }
-    crc = await crc32Cooperative(out, 0, onYield);
-  } else {
-    ({ data: out, crc } = await inflateEntry(raw, entry));
-    if (out.length > ZIP_CRC_SLICE) await saveYield(onYield);
+    if ((await crc32Cooperative(raw, 0, onYield)) !== entry.crc) {
+      throw new ZipError(`the part ${entry.name} is damaged (CRC)`);
+    }
+    return raw;
   }
-  if (crc !== entry.crc) {
-    throw new ZipError(`the part ${entry.name} is damaged (CRC)`);
+  // A big deflated part is unpacked once per package (0.2.1): the open, the patch check, the build and the verify of one
+  // save share it instead of unpacking 190 MB three or four times. The cache lives as long as the package bytes.
+  const cached = entry.usize >= INFLATE_CACHE_MIN ? inflateCacheFor(zip, entry) : undefined;
+  if (cached) {
+    const out = await cached;
+    await saveYield(onYield);
+    return out;
   }
+  const work = (async (): Promise<Buffer> => {
+    const { data, crc } = await inflateEntry(raw, entry);
+    if (crc !== entry.crc) throw new ZipError(`the part ${entry.name} is damaged (CRC)`);
+    return data;
+  })();
+  if (entry.usize >= INFLATE_CACHE_MIN) {
+    inflateCacheSet(zip, entry, work);
+  }
+  const out = await work;
+  if (out.length > ZIP_CRC_SLICE) await saveYield(onYield);
   return out;
 }
 
-/** Deflates a list of buffers as one part (streaming, thread pool). Level 6 up to 4 MB, level 1 above. */
-function deflateParts(parts: readonly Uint8Array[], onYield?: SaveYieldHook): Promise<{ data: Buffer; crc: number; usize: number }> {
-  const usize = parts.reduce((n, part) => n + part.length, 0);
-  const level = usize > ZIP_FAST_DEFLATE_BYTES ? 1 : 6;
+/**
+ * Deflated parts of at least this size are shared (see readEntry). The cache holds the unpacked bytes only weakly: a
+ * document that keeps its big sheet (the row index of a lazy sheet) keeps it alive for the later patch check, build and
+ * verify; for any other file the bytes are freed as soon as the caller that unpacked them is done.
+ */
+const INFLATE_CACHE_MIN = 4 << 20;
+interface InflateSlot {
+  crc: number;
+  usize: number;
+  /** While the unpack runs: everyone who asks meanwhile waits for the same promise. */
+  pending?: Promise<Buffer>;
+  ref?: WeakRef<Buffer>;
+}
+const inflateCache = new WeakMap<ArrayBufferLike, Map<string, InflateSlot>>();
+
+function inflateCacheKey(zip: ZipPackage, entry: ZipEntry): string {
+  return `${zip.buf.byteOffset}:${entry.dataStart}:${entry.name}`;
+}
+
+function inflateCacheFor(zip: ZipPackage, entry: ZipEntry): Promise<Buffer> | Buffer | undefined {
+  const slot = inflateCache.get(zip.buf.buffer)?.get(inflateCacheKey(zip, entry));
+  if (!slot || slot.crc !== entry.crc || slot.usize !== entry.usize) return undefined;
+  return slot.pending ?? slot.ref?.deref();
+}
+
+function inflateCacheSet(zip: ZipPackage, entry: ZipEntry, work: Promise<Buffer>): void {
+  let map = inflateCache.get(zip.buf.buffer);
+  if (!map) inflateCache.set(zip.buf.buffer, (map = new Map()));
+  const key = inflateCacheKey(zip, entry);
+  const slot: InflateSlot = { crc: entry.crc, usize: entry.usize, pending: work };
+  map.set(key, slot);
+  work.then(
+    (data) => {
+      slot.pending = undefined;
+      slot.ref = new WeakRef(data);
+    },
+    () => {
+      if (map.get(key) === slot) map.delete(key); // a failed unpack is tried again next time
+    },
+  );
+}
+
+/**
+ * One piece of a deflate stream (streaming, thread pool). `last` = the piece that ends the stream; any other piece ends with a
+ * sync flush (byte aligned, no final-block bit), so independently deflated pieces can be joined into one valid deflate stream.
+ */
+function deflatePiece(parts: readonly Uint8Array[], level: number, last: boolean): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const deflate = zlib.createDeflateRaw({ level, memLevel: 8 });
+    const deflate = zlib.createDeflateRaw({ level, memLevel: 8, finishFlush: last ? zlib.constants.Z_FINISH : zlib.constants.Z_SYNC_FLUSH });
     const chunks: Buffer[] = [];
-    let crc = 0;
     deflate.on('data', (chunk: Buffer) => chunks.push(chunk));
     deflate.on('error', reject);
-    deflate.on('end', () => resolve({ data: Buffer.concat(chunks), crc, usize }));
+    deflate.on('end', () => resolve(Buffer.concat(chunks)));
     (async () => {
       for (const part of parts) {
-        crc = await crc32Cooperative(part, crc, onYield);
         if (!deflate.write(part)) {
           await new Promise<void>((done) => deflate.once('drain', () => done()));
         }
@@ -9050,6 +9104,57 @@ function deflateParts(parts: readonly Uint8Array[], onYield?: SaveYieldHook): Pr
       reject(err);
     });
   });
+}
+
+/** A part above this size is deflated in independent pieces, several at a time (0.2.1: a 190 MB sheet part with one thread took the longest of the save). */
+export const zipDeflateTuning = { chunkedBytes: 16 << 20, pieceBytes: 8 << 20, parallel: 4 };
+
+/**
+ * Deflates a list of buffers as one part (thread pool). Level 6 up to 4 MB, level 1 above. Above `zipDeflateTuning.chunkedBytes`
+ * the part is cut into pieces that are deflated at the same time and joined (the same technique as pigz); the result is one
+ * ordinary deflate stream. The CRC is computed first, in slices that let the event loop run.
+ */
+async function deflateParts(parts: readonly Uint8Array[], onYield?: SaveYieldHook): Promise<{ data: Buffer; crc: number; usize: number }> {
+  const usize = parts.reduce((n, part) => n + part.length, 0);
+  const level = usize > ZIP_FAST_DEFLATE_BYTES ? 1 : 6;
+  let crc = 0;
+  for (const part of parts) crc = await crc32Cooperative(part, crc, onYield);
+  if (usize <= zipDeflateTuning.chunkedBytes) return { data: await deflatePiece(parts, level, true), crc, usize };
+  const pieces: Uint8Array[][] = [];
+  let cur: Uint8Array[] = [];
+  let curLen = 0;
+  for (const part of parts) {
+    for (let p = 0; p < part.length; ) {
+      const take = Math.min(part.length - p, zipDeflateTuning.pieceBytes - curLen);
+      cur.push(part.subarray(p, p + take));
+      curLen += take;
+      p += take;
+      if (curLen === zipDeflateTuning.pieceBytes) {
+        pieces.push(cur);
+        cur = [];
+        curLen = 0;
+      }
+    }
+  }
+  if (curLen > 0) pieces.push(cur); // usize > chunkedBytes: at least one piece exists, and the last one is never empty
+  const results: Buffer[] = new Array<Buffer>(pieces.length);
+  let next = 0;
+  let failed = false;
+  const worker = async (): Promise<void> => {
+    try {
+      for (;;) {
+        const i = next++;
+        if (i >= pieces.length || failed) return;
+        results[i] = await deflatePiece(pieces[i], level, i === pieces.length - 1);
+        await saveYield(onYield);
+      }
+    } catch (err) {
+      failed = true; // cancelled or failed: the other workers take no new piece
+      throw err;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(zipDeflateTuning.parallel, pieces.length) }, worker));
+  return { data: Buffer.concat(results), crc, usize };
 }
 
 export interface ZipWriteResult {
@@ -10630,6 +10735,19 @@ export async function buildXlsx(
   ops: readonly PackageOp[],
   o?: { yieldEvery?: number; onYield?: SaveYieldHook },
 ): Promise<{ bytes: Uint8Array; report: SaveReport }> {
+  if (!ops.length || !useSaveWorker(base)) return buildXlsxHere(base, ops, o);
+  const reply = await runSaveWorker({ tag: SAVE_WORKER_TAG, kind: 'build', base, ops, yieldEvery: o?.yieldEvery }, o?.onYield, () => buildXlsxHere(base, ops, o));
+  if (reply.here) return reply.here;
+  if (!reply.report || (!reply.same && !reply.bytes)) throw new Error('the new file could not be built (no result)');
+  return { bytes: reply.same ? base : (reply.bytes as Uint8Array), report: reply.report };
+}
+
+/** buildXlsx on the calling thread. */
+async function buildXlsxHere(
+  base: Uint8Array,
+  ops: readonly PackageOp[],
+  o?: { yieldEvery?: number; onYield?: SaveYieldHook },
+): Promise<{ bytes: Uint8Array; report: SaveReport }> {
   const t0 = saveNow();
   const timings: Record<string, number> = {};
   const lap = (name: string, from: number): number => {
@@ -10986,28 +11104,52 @@ function sameFileValue(a: FileValue | null | undefined, b: FileValue | null | un
 }
 
 /** Shared strings of the saved package, read once and indexed lazily (V3). */
-function sharedStringReader(text: string | undefined, where: string): (i: number) => string {
+function sharedStringReader(text: string | undefined, where: string): ((i: number) => string) & { prepare(onYield?: SaveYieldHook): Promise<void> } {
   let items: string[] | undefined;
   let P = '';
-  return (i: number): string => {
+  /** Splits the table into its <si> items; yields (a generator pause) about every SAVE_SLICE_MS so a caller can let the event loop run. */
+  function* split(source: string): Generator<void, string[]> {
+    P = xmlRootPrefix(source, 'sst', 'sharedStrings');
+    const out: string[] = [];
+    const tag = `<${P}si`;
+    const end = `</${P}si>`;
+    let last = performance.now();
+    for (let p = source.indexOf(tag); p >= 0; p = source.indexOf(tag, p + tag.length)) {
+      if (!isXmlNameEnd(source.charCodeAt(p + tag.length))) continue;
+      const gt = source.indexOf('>', p);
+      const close = source[gt - 1] === '/' ? gt + 1 : source.indexOf(end, gt) + end.length;
+      out.push(source.slice(p, close));
+      p = close - tag.length;
+      if ((out.length & 255) === 0 && performance.now() - last >= SAVE_SLICE_MS) {
+        yield;
+        last = performance.now();
+      }
+    }
+    return out;
+  }
+  const read = (i: number): string => {
     if (text === undefined) throw new SaveVerifyError('V3', `${where}: a cell uses a shared string but the file has none`);
     if (!items) {
-      P = xmlRootPrefix(text, 'sst', 'sharedStrings');
-      items = [];
-      const tag = `<${P}si`;
-      const end = `</${P}si>`;
-      for (let p = text.indexOf(tag); p >= 0; p = text.indexOf(tag, p + tag.length)) {
-        if (!isXmlNameEnd(text.charCodeAt(p + tag.length))) continue;
-        const gt = text.indexOf('>', p);
-        const close = text[gt - 1] === '/' ? gt + 1 : text.indexOf(end, gt) + end.length;
-        items.push(text.slice(p, close));
-        p = close - tag.length;
-      }
+      const gen = split(text);
+      let step = gen.next();
+      while (!step.done) step = gen.next();
+      items = step.value;
     }
     const item = Number.isInteger(i) ? items[i] : undefined;
     if (item === undefined) throw new SaveVerifyError('V3', `${where}: shared string ${i} does not exist`);
     return xstringItemText(item, P);
   };
+  const prepare = async (onYield?: SaveYieldHook): Promise<void> => {
+    if (text === undefined || items) return;
+    const gen = split(text);
+    let step = gen.next();
+    while (!step.done) {
+      await saveYield(onYield);
+      step = gen.next();
+    }
+    items = step.value;
+  };
+  return Object.assign(read, { prepare });
 }
 
 /** V3: every expected cell is in the new sheet XML with the expected value / formula / style index. */
@@ -11023,6 +11165,11 @@ async function verifyReadBack(zip: ZipPackage, expect: readonly CellExpectation[
   let sstText: string | undefined;
   if (pkg.sstPath) sstText = cache.get(pkg.sstPath)?.toString('utf8') ?? (await readPartText(zip, pkg.sstPath, onYield));
   const sstAt = sharedStringReader(sstText, 'sharedStrings');
+  await sstAt.prepare(onYield).catch((err: unknown) => {
+    // A table that cannot be split is reported by the first cell that needs it (same text as before).
+    if (err instanceof SaveVerifyError || err instanceof PatchError) return;
+    throw err;
+  });
   const bySheet = new Map<number, CellExpectation[]>();
   for (const e of expect) {
     const list = bySheet.get(e.sheet);
@@ -11063,7 +11210,10 @@ async function verifyReadBack(zip: ZipPackage, expect: readonly CellExpectation[
       if (err instanceof PatchError || err instanceof ZipError) throw new SaveVerifyError('V3', saveErrorText(err));
       throw err;
     }
+    const checkStep = saveSlicer(onYield, 2000);
     for (const e of list) {
+      const pause = checkStep();
+      if (pause) await pause;
       const where = `${sheetLabel(sheet)}!${indexToCol(e.c)}${e.r + 1}`;
       const xml = wanted.get(e.r)?.get(e.c);
       const got: SavedCell = xml === undefined ? { s: 0 } : readSavedCell(xml, L.P, where, sstAt);
@@ -11143,7 +11293,188 @@ export async function verifyXlsx(
   expect: CellExpectation[],
   o?: { deep: boolean; onYield?: SaveYieldHook },
 ): Promise<void> {
-  const onYield = o?.onYield;
+  const deep = o?.deep ?? deepVerifyAllowed(bytes);
+  if (!useSaveWorker(base)) return verifyXlsxHere(base, bytes, ops, expect, deep, o?.onYield);
+  await runSaveWorker({ tag: SAVE_WORKER_TAG, kind: 'verify', base, bytes, ops, expect, deep }, o?.onYield, () => verifyXlsxHere(base, bytes, ops, expect, deep, o?.onYield));
+}
+
+// ----- save worker -----
+
+/**
+ * The script a worker thread loads to run buildXlsx and verifyXlsx: a bundle of this module (dist/sheetWorker.js, set
+ * by the host). On the host thread they blocked it for seconds: V4 is an ExcelJS reload, and for large.xlsx the
+ * garbage collection of the 191 MB parts they unpack and patch took 7-12 s in one piece. Unset = they run on the
+ * calling thread (same code, same checks).
+ */
+export const saveWorker: { script?: string; onFallback?: (why: string) => void } = {};
+
+/**
+ * One worker at a time (Save All and hot-exit backups save many documents at once; each worker holds its own copies of the
+ * file and its unpacked parts). A package below `minBytes` unpacked stays on the calling thread: a worker start costs
+ * 0.3-0.8 s and a small file blocks nothing.
+ */
+export const saveWorkerTuning = { maxRunning: 1, minBytes: 4 << 20 };
+/** Counters for tests. */
+export const saveWorkerStats = { running: 0, peak: 0, started: 0 };
+const saveWorkerWaiting: (() => void)[] = [];
+
+function useSaveWorker(base: Uint8Array): boolean {
+  if (!saveWorker.script) return false;
+  if (base.length >= saveWorkerTuning.minBytes) return true;
+  try {
+    let unpacked = 0;
+    for (const e of parseZip(base).entries) unpacked += e.usize;
+    return unpacked >= saveWorkerTuning.minBytes;
+  } catch {
+    return false; // damaged: the calling thread reports it (V1 / ZipError)
+  }
+}
+
+/** Waits for a worker slot; `onYield` keeps running while waiting (a cancel ends the wait). Returns the release. */
+async function saveWorkerSlot(onYield?: SaveYieldHook): Promise<() => void> {
+  if (saveWorkerStats.running < saveWorkerTuning.maxRunning) {
+    saveWorkerStats.running++;
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      const turn = (): void => {
+        clearInterval(timer);
+        resolve();
+      };
+      const timer = setInterval(() => {
+        try {
+          onYield?.();
+        } catch (err) {
+          clearInterval(timer);
+          saveWorkerWaiting.splice(saveWorkerWaiting.indexOf(turn), 1);
+          reject(err);
+        }
+      }, SAVE_SLICE_MS);
+      saveWorkerWaiting.push(turn); // the slot is handed over: `running` stays the same
+    });
+  }
+  saveWorkerStats.peak = Math.max(saveWorkerStats.peak, saveWorkerStats.running);
+  return () => {
+    const next = saveWorkerWaiting.shift();
+    if (next) next();
+    else saveWorkerStats.running--;
+  };
+}
+
+/** Marks the workerData of a save worker: this module is also part of the host bundle and must not act in other workers. */
+const SAVE_WORKER_TAG = 'filestudio-save-xlsx';
+
+type SaveJob = { tag: typeof SAVE_WORKER_TAG; base: Uint8Array; ops: readonly PackageOp[] } & (
+  | { kind: 'build'; yieldEvery?: number }
+  | { kind: 'verify'; bytes: Uint8Array; expect: CellExpectation[]; deep: boolean }
+);
+
+type SaveReply =
+  | { ready: true }
+  | { ok: true; same?: boolean; bytes?: Uint8Array; report?: SaveReport }
+  | { ok: false; step?: SaveVerifyError['step']; text: string; name?: string; stack?: string };
+type SaveOk = Extract<SaveReply, { ok: true }>;
+
+/** A copy in shared memory: passing it to a worker copies nothing more (a structured clone of 2 x 44 MB blocked ~300 ms). */
+function sharedCopy(data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(new SharedArrayBuffer(data.length));
+  out.set(data);
+  return out;
+}
+
+/**
+ * Runs one job in a new worker (after its turn, see saveWorkerSlot). `onYield` runs every SAVE_SLICE_MS and may throw to
+ * cancel (the worker is stopped). A worker that fails before it reports ready (missing or broken script) runs the job
+ * on this thread once (`here`, logged through saveWorker.onFallback); one that fails later fails closed.
+ */
+async function runSaveWorker<T>(job: SaveJob, onYield: SaveYieldHook | undefined, here: () => Promise<T>): Promise<SaveOk & { here?: T }> {
+  const release = await saveWorkerSlot(onYield);
+  let worker: Worker | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let ready = false;
+  // Fail closed: a worker that fails or stops without an answer is a failed build / check (nothing is written).
+  const failed = (why: string): Error =>
+    job.kind === 'verify' ? new SaveVerifyError('V1', `the new file could not be checked (${why})`) : new Error(`the new file could not be built (${why})`);
+  try {
+    // Shared memory copies, made only when it is this job's turn (a queued job holds no copy).
+    const shared: SaveJob = job.kind === 'verify' ? { ...job, base: sharedCopy(job.base), bytes: sharedCopy(job.bytes) } : { ...job, base: sharedCopy(job.base) };
+    const w = new Worker(saveWorker.script as string, { workerData: shared });
+    worker = w;
+    saveWorkerStats.started++;
+    const answer = await new Promise<SaveOk | { notStarted: string }>((resolve, reject) => {
+      timer = setInterval(() => {
+        try {
+          onYield?.();
+        } catch (err) {
+          reject(err);
+        }
+      }, SAVE_SLICE_MS);
+      w.on('message', (reply: SaveReply) => {
+        if ('ready' in reply) ready = true;
+        else if (reply.ok) resolve(reply);
+        else reject(saveWorkerError(reply));
+      });
+      w.once('error', (err) => (ready ? reject(failed(saveErrorText(err))) : resolve({ notStarted: saveErrorText(err) })));
+      w.once('exit', (code) => (ready ? reject(failed(`exit code ${code}`)) : resolve({ notStarted: `exit code ${code}` })));
+    });
+    if (!('notStarted' in answer)) return answer;
+    clearInterval(timer);
+    saveWorker.onFallback?.(answer.notStarted);
+    return { ok: true, here: await here() };
+  } finally {
+    clearInterval(timer);
+    void worker?.terminate();
+    release();
+  }
+}
+
+/** The error a worker reported, with its class (by name) and the worker's stack. */
+function saveWorkerError(reply: Extract<SaveReply, { ok: false }>): Error {
+  const classes: Record<string, new (message: string) => Error> = { PatchError, ZipError, LazyLimitError };
+  const Cls = reply.name ? classes[reply.name] : undefined;
+  const err = reply.step ? new SaveVerifyError(reply.step, reply.text) : Cls ? new Cls(reply.text) : new Error(reply.text);
+  if (reply.stack) err.stack = `${err.stack}\n-- in the save worker:\n${reply.stack}`;
+  return err;
+}
+
+async function saveWorkerMain(job: SaveJob): Promise<void> {
+  parentPort?.postMessage({ ready: true } satisfies SaveReply);
+  try {
+    if (job.kind === 'verify') {
+      await verifyXlsxHere(job.base, job.bytes, job.ops, job.expect, job.deep);
+      parentPort?.postMessage({ ok: true } satisfies SaveReply);
+      return;
+    }
+    const built = await buildXlsxHere(job.base, job.ops, { yieldEvery: job.yieldEvery });
+    if (built.bytes === job.base) {
+      parentPort?.postMessage({ ok: true, same: true, report: built.report } satisfies SaveReply);
+      return;
+    }
+    // An exact-size copy of its own, moved (not copied) to the host.
+    const bytes = new Uint8Array(built.bytes);
+    parentPort?.postMessage({ ok: true, bytes, report: built.report } satisfies SaveReply, [bytes.buffer]);
+  } catch (err) {
+    parentPort?.postMessage(
+      (err instanceof SaveVerifyError
+        ? { ok: false, step: err.step, text: err.message.slice(err.step.length + 2), stack: err.stack }
+        : { ok: false, text: saveErrorText(err), name: err instanceof Error ? err.name : undefined, stack: err instanceof Error ? err.stack : undefined }) satisfies SaveReply,
+    );
+  }
+}
+
+if (!isMainThread && (workerData as { tag?: unknown } | null)?.tag === SAVE_WORKER_TAG) {
+  // setImmediate: the whole module (constants defined further down) is evaluated before the job runs.
+  setImmediate(() => void saveWorkerMain(workerData as SaveJob));
+}
+
+/** verifyXlsx on the calling thread. */
+async function verifyXlsxHere(
+  base: Uint8Array,
+  bytes: Uint8Array,
+  ops: readonly PackageOp[],
+  expect: CellExpectation[],
+  deep: boolean,
+  onYield?: SaveYieldHook,
+): Promise<void> {
   let baseZip: ZipPackage;
   let zip: ZipPackage;
   try {
@@ -11236,18 +11567,19 @@ export async function verifyXlsx(
   for (const [name, data] of rewritten) {
     if (!/\.(xml|rels)$/i.test(name)) continue;
     const rows = patchedRows.get(name.toLowerCase());
-    if (data.length > verifyTuning.fullParseBytes && rows) {
+    // Up to fullParseBytes the whole part is parsed. A cell-patched sheet part (any size): the rows the patch did not touch
+    // must also equal the original byte for byte.
+    if (data.length <= verifyTuning.fullParseBytes || !rows) await verifyXmlWellFormed(data, name, onYield);
+    if (rows) {
       const baseEntry = baseZip.get(name);
       if (!baseEntry) throw new SaveVerifyError('V2', `${name} has no original`);
       await verifySheetRows(await readEntry(baseZip, baseEntry, onYield), data, rows, name, onYield);
-    } else {
-      await verifyXmlWellFormed(data, name, onYield);
     }
   }
   // ----- V3: read back the edited cells -----
   await verifyReadBack(zip, expect, rewritten, onYield);
   // ----- V4: reload with the loader (small files) -----
-  if (o?.deep ?? deepVerifyAllowed(bytes)) await verifyDeep(bytes, expect);
+  if (deep) await verifyDeep(bytes, expect);
 }
 
 // ----- patchable check -----
@@ -11288,10 +11620,11 @@ async function scanSheetPart(buf: Buffer, where: string, yieldEvery: number, onY
  * store/deflate, duplicate part names, damaged zip, Strict Open XML, parts that are not UTF-8, and — unless
  * `scanSheets` is false — every worksheet part is scanned for rows without numbers, rows out of order and cells
  * outside their row or out of order. Cooperative (for the background check after load); `onYield` may throw to cancel.
+ * `skipSheetParts`: worksheet parts (zip names) whose rows were indexed one by one at load (lazyPartsOf); see the comment at the loop.
  */
 export async function checkPatchable(
   base: Uint8Array,
-  o?: { scanSheets?: boolean; yieldEvery?: number; onYield?: SaveYieldHook },
+  o?: { scanSheets?: boolean; skipSheetParts?: ReadonlySet<string>; yieldEvery?: number; onYield?: SaveYieldHook },
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const state = { cancelled: false };
   const userYield = o?.onYield;
@@ -11336,6 +11669,10 @@ export async function checkPatchable(
         if (!WORKSHEET_REL_RE.test(sheet.type)) continue;
         const entry = sheet.part ? zip.get(sheet.part) : undefined;
         if (!entry) return { ok: false, reason: `the part of the sheet "${sheetLabel(sheet)}" is missing` };
+        // A big sheet that was indexed row by row at open (lazyPartsOf) has had this exact check: the index walk found every
+        // row with its number, in order, nothing but white space between rows and no XML comment or CDATA; the cells of a
+        // row are checked when that row is edited (lazyRowCells). Unpacking 190 MB again for it is not needed.
+        if (o?.skipSheetParts?.has(entry.name)) continue;
         await scanSheetPart(await readEntry(zip, entry, onYield), `the sheet "${sheetLabel(sheet)}"`, yieldEvery, onYield);
         await saveYield(onYield);
       }
@@ -11878,6 +12215,16 @@ export async function ensureLazyRows(ws: object, ranges: readonly { r0: number; 
     }
   }
   const needed = [...set].sort((x, y) => x - y);
+  if (forEdit) {
+    let last = performance.now();
+    for (const i of needed) {
+      lazyRowCells(lz, i);
+      if (performance.now() - last >= SAVE_SLICE_MS) {
+        await saveTick();
+        last = performance.now();
+      }
+    }
+  }
   if (pin) {
     const fresh = needed.filter((i) => !lz.pinned.has(lz.num[i])).length;
     if (lz.pinned.size + fresh > LAZY_MAX_PINNED_ROWS) throw new LazyLimitError(LAZY_TOO_MANY_EDITS_TEXT);
@@ -11994,6 +12341,35 @@ function lazyRangeState(ws: object, r0: number, r1: number): { rows: number; mis
 /** The rows with their own properties of a lazy sheet (WorkbookModel: row infos). */
 function lazyAttrRows(ws: object): (XRow | undefined)[] | undefined {
   return lazySheets.get(ws)?.attr;
+}
+
+/** The zip part names of the lazy worksheets of the workbook (their rows were indexed one by one at load). */
+export function lazyPartsOf(workbook: ExcelJS.Workbook | undefined): Set<string> {
+  const parts = new Set<string>();
+  if (!workbook) return parts;
+  for (const ws of (workbook as unknown as XWorkbook).worksheets) {
+    const lz = lazySheets.get(ws);
+    if (lz) parts.add(lz.part);
+  }
+  return parts;
+}
+
+/**
+ * The per-row part of the patch check for a row about to be edited in a lazy sheet: its cells are inside the row and
+ * in order (what scanSheetPart checks for every row of a sheet that is not lazy). Throws LazyLimitError.
+ */
+function lazyRowCells(lz: LazySheet, i: number): void {
+  const text = lz.buf.toString('latin1', lz.start[i], lz.end[i]);
+  const open = text.indexOf('>');
+  if (open < 0 || text[open - 1] === '/') return; // a row without cells
+  const close = text.lastIndexOf('</row>');
+  if (close < open) throw new LazyLimitError(`Row ${lz.num[i] + 1} is not in a form FileStudio can edit safely. Your file is not changed.`);
+  try {
+    parseRowCells(text.slice(open + 1, close), '', lz.num[i], 'the sheet');
+  } catch (err) {
+    if (err instanceof PatchError) throw new LazyLimitError(`Row ${lz.num[i] + 1} is not in a form FileStudio can edit safely (${err.message}). Your file is not changed.`);
+    throw err;
+  }
 }
 
 /** Test hook: the parts shared by the lazy sheets of a workbook (one of its worksheets). */

@@ -1,9 +1,10 @@
-// Builds the three bundles:
+// Builds the four bundles:
 //   dist/extension.js        - Node (extension host), CommonJS, `vscode` external
 //   dist/viewer.js           - browser (webview), ESM with code splitting so heavy
 //                              libraries (mermaid, pdf.js, ...) load lazily as dist/chunks/*.
 //                              CSS imported from npm packages (KaTeX, the pdf.js viewer) is
 //                              emitted as dist/viewer.css, its fonts and images as dist/fonts/*.
+//   dist/sheetWorker.js      - Node, CommonJS: src/renderers/sheet.ts alone, the xlsx save builds and checks the new file in it (worker thread).
 //   dist/pdf.worker.min.mjs  - the pdf.js worker; the PDF view fetches it and starts it as a
 //                              blob: worker (a webview cannot start a worker from its resource URL).
 // and copies the pdf.js data files the PDF view loads at run time into dist/pdfjs/.
@@ -236,8 +237,19 @@ async function main() {
     plugins: [...common.plugins, pdfWorkerDecodersPlugin],
   });
 
+  // The sheet module alone: an xlsx save builds and checks (V1-V4) the new file in a worker thread on it
+  // (saveWorker in src/renderers/sheet.ts), so that work and its garbage collection do not block the extension host.
+  const sheetWorkerCtx = await esbuild.context({
+    ...common,
+    entryPoints: ['src/renderers/sheet.ts'],
+    outfile: 'dist/sheetWorker.js',
+    platform: 'node',
+    format: 'cjs',
+    target: 'node18',
+  });
+
   copyPdfjsData();
-  const contexts = [extensionCtx, viewerCtx, pdfWorkerCtx];
+  const contexts = [extensionCtx, viewerCtx, pdfWorkerCtx, sheetWorkerCtx];
   if (watch) {
     await Promise.all(contexts.map((ctx) => ctx.watch()));
   } else {
