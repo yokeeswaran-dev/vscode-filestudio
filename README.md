@@ -18,8 +18,31 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 | 📽️ | **PowerPoint presentations** | `.pptx` `.pptm` `.ppsx` `.ppsm` `.potx` `.potm` | view |
 | 📝 | **Markdown** | `.md` `.markdown` | view and edit |
 
-> **New in 0.2.1:** edit `.csv`, `.tsv`, `.psv` and `.ssv` files in the grid, edit big `.xlsx` sheets, and new
-> Markdown modes **Preview**, **Edit** and **Text edit** with a toolbar for diagrams.
+## 🆕 What's new in 0.2.1
+
+**CSV, TSV, PSV and SSV files**
+- **Edit in the grid:** type, F2 or double-click, Delete, and paste a block from Excel (one undo step).
+- **Right-click** to insert or delete rows and columns, clear cells, or **sort** (row 1 stays on top as the header).
+- **Find and Replace** with Ctrl+F / Ctrl+H.
+- Only the cells you edit change in the file. Quotes, line endings and the other lines stay as they are.
+
+**Excel (`.xlsx`)**
+- **Big sheets open in seconds** and use little memory: only the rows you scroll to are read.
+- **Edit big workbooks** of up to 25 MB unpacked (about 500,000 cells). Saving runs in the background, so VS Code
+  keeps responding.
+- The first edit of a big workbook no longer makes you wait.
+- Your cell draft is kept, and the focus stays in the grid after a refused edit.
+- Workbooks with XML comments can now be edited.
+- Very large files (for example 190 MB unpacked) still open **read-only**.
+
+**Markdown (`.md`)**
+- The modes are now **Preview**, **Edit** and **Text edit**. **Text edit** switches the same tab to VS Code's text
+  editor. It does not open a split view.
+- A clear text caret in Edit mode. Preview and Edit look the same, so the text does not move when you switch.
+- The Preview **adapts to the panel width**, like VS Code's own Markdown preview.
+- **Diagram toolbar** on hover or focus: zoom in and out, pan, fit to screen, copy, save as SVG or PNG, and full
+  screen. It does not move the text.
+- Big documents load without a long freeze.
 
 ![FileStudio showing an Excel workbook](assets/screenshots/spreadsheet.png)
 
