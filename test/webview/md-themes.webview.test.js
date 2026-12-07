@@ -1,5 +1,5 @@
 // Markdown modes in the four themes (v0.2.0, P6): light, dark, high contrast (dark) and high contrast light. The toolbar, the
-// table of contents and the WYSIWYG editor take their colours from the VS Code theme variables; here they are checked for
+// table of contents and the Edit mode editor take their colours from the VS Code theme variables; here they are checked for
 // readable text (WCAG contrast), a visible "chosen" mode button and the HC borders. With FS_SHOTS=<folder> a screenshot of
 // every theme x mode is written there for a look by eye (the tests do not need it).
 'use strict';
@@ -74,7 +74,7 @@ H.suite('markdown modes in four themes (P6)', ({ test }) => {
       await h.use(mdHost('themes.md', KS), OPTS(theme), async (view) => {
         await view.page.click('.md-toc-btn');
         await view.settle();
-        for (const selector of ['.md-article p', '.md-article h2', '.md-mode-btn[aria-checked="true"]', '.md-mode-btn[aria-checked="false"]', '.md-toc-row']) {
+        for (const selector of ['.md-article p', '.md-article p code', '.md-article h2', '.md-mode-btn[aria-checked="true"]', '.md-mode-btn[aria-checked="false"]', '.md-toc-row']) {
           const c = await contrastOf(view, selector);
           assert.ok(c.ratio >= min, `${theme} ${selector}: contrast ${c.ratio} < ${min} (${JSON.stringify(c)})`);
         }
@@ -91,20 +91,21 @@ H.suite('markdown modes in four themes (P6)', ({ test }) => {
         if (theme === 'hc' || theme === 'hcl') assert.match(look.on, /solid/, `${theme}: the chosen mode has an outline in high contrast`);
         await shot(view, theme, 'preview-toc');
         // the mouse stays on the button that was chosen: it must stay readable (HC light once lost its background there)
-        await view.page.click('.md-mode-btn[data-mode="split"]');
+        await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
+        await view.page.waitForSelector('.md-wysiwyg .ProseMirror', { timeout: 20000 });
         await view.settle();
         const hovered = await contrastOf(view, '.md-mode-btn[aria-checked="true"]:hover');
         assert.ok(hovered.ratio >= min, `${theme}: the chosen mode under the mouse: contrast ${hovered.ratio} (${JSON.stringify(hovered)})`);
-        await shot(view, theme, 'split');
+        await shot(view, theme, 'edit');
       });
     });
 
-    test(`${theme}: the WYSIWYG editor is readable and its protected blocks are marked`, async (h) => {
+    test(`${theme}: the Edit mode editor is readable and its protected blocks are marked`, async (h) => {
       await h.use(mdHost('themes.md', KS), OPTS(theme), async (view) => {
         await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
         await waitEditor(view);
         await view.settle();
-        for (const selector of ['.md-wysiwyg .ProseMirror p', '.md-wysiwyg .ProseMirror h2', '.md-wysiwyg .ProseMirror a', '.md-wysiwyg .ProseMirror li', '.md-wysiwyg .ProseMirror li .label-wrapper', '.md-wysiwyg .ProseMirror pre.fs-raw']) {
+        for (const selector of ['.md-wysiwyg .ProseMirror p', '.md-wysiwyg .ProseMirror p code', '.md-wysiwyg .ProseMirror h2', '.md-wysiwyg .ProseMirror a', '.md-wysiwyg .ProseMirror li', '.md-wysiwyg .ProseMirror li .label-wrapper', '.md-wysiwyg .ProseMirror pre.fs-raw', '.md-wysiwyg .ProseMirror pre.fs-raw code']) {
           const c = await contrastOf(view, selector);
           assert.ok(c.ratio >= (selector.endsWith('a') ? Math.min(min, 4.5) : min), `${theme} ${selector}: contrast ${c.ratio} (${JSON.stringify(c)})`);
         }

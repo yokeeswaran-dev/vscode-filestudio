@@ -16,7 +16,7 @@ import type { MdBlock, MdTextEdit } from './renderers/markdown';
 
 import { execFile } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
-import { constants as fsConstants } from 'fs';
+import { constants as fsConstants, existsSync } from 'fs';
 import { access, open as openFileHandle, stat as statPath } from 'fs/promises';
 import * as fsp from 'fs/promises';
 import * as os from 'os';
@@ -24,29 +24,46 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   applyEdit,
-  buildXlsx,
+  buildAndVerifyXlsx,
   checkPatchable,
+  lazyPartsOf,
+  CsvEditBlocked,
   CsvGridModel,
+  csvFindPattern,
+  csvQuotePolicy,
+  decodeCsvRecord,
   detectLossyFeatures,
   hardReadOnlyText,
   invertEdit,
   planEdit,
   xlsxTooLargeReason,
   editGrowsTooLarge,
+  editGrowsBytesTooLarge,
+  opsGrowthBytes,
+  opsTextProblem,
+  LazyLimitError,
+
+  loadWorkbookLazy,
   xlsxEditCostBytes,
   lossyEditAnyway,
   SaveVerifyError,
   deepVerifyAllowed,
-  verifyXlsx,
+  saveWorker,
   detectSsvDelimiter,
+  indexCsv,
   loadWorkbook,
   parseCsv,
+  planCsvEdit,
+  shiftCsvIndex,
   workbookToModel,
+  type CsvIndex,
   type CsvModel,
+  type CsvQuotePolicy,
+  type CsvTextEdit,
   type GridSource,
   type WorkbookModel,
 } from './renderers/sheet';
-import { applyMdTextEdits, markdownBlocks, markdownHeadings, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
+import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_WEIGHT_LIMIT, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
 import { renderDocx, type DocxResult } from './renderers/docx';
 import { checkPdf, PDF_HEADER_SEARCH_BYTES } from './renderers/pdf';
 import { renderPptx, type PptxDocument as PptxDeck } from './renderers/pptx';
@@ -57,7 +74,13 @@ export type ViewKind = 'sheet' | 'csv' | 'markdown' | 'docx' | 'pdf' | 'pptx';
 
 /** Delimited-text flavour of a 'csv' view, chosen by file extension (.csv auto-detects its delimiter). */
 export type DelimitedFormat = 'csv' | 'tsv' | 'psv' | 'ssv';
-export type MarkdownMode = 'preview' | 'split' | 'wysiwyg';
+/**
+ * The mode a Markdown panel shows. 'wysiwyg' is the id of the mode users see as "Edit" (the id is kept so the protocol and
+ * saved webview state stay valid). "Text edit" is not a mode: it is a request ('text', see MarkdownModeRequest).
+ */
+export type MarkdownMode = 'preview' | 'wysiwyg';
+/** What `setMode` may ask for: a mode, or 'text' = switch this tab to VS Code's plain text editor (0.2.1). */
+export type MarkdownModeRequest = MarkdownMode | 'text';
 
 // ----- editing (v0.2.0) -----
 // Declared once by track F (contract §2.7, D-062); later phases add handlers only. The host is the authority: every
@@ -86,6 +109,16 @@ export interface RowsPatch {
   end: number;
   rows: RowData[];
   styles: [number, CellStyle][];
+}
+
+/**
+ * (0.2.1) Rows [start, end) of a sheet changed, but their new content is not sent: the webview drops them from its row cache and
+ * asks (getRows) for the ones it shows. Used for edits over many rows, whose reply would block the host for seconds.
+ */
+export interface RowsStale {
+  sheetId: SheetId;
+  start: number;
+  end: number;
 }
 
 /** Every modal question the host asks (`ask()`); integration tests answer them through the test API. */
@@ -139,8 +172,8 @@ export type HostMessage =
       blocks?: MdBlock[];
       /** (v0.2.0, P6) Line break of the document. */
       eol?: '\n' | '\r\n';
-      /** (v0.2.0, P6) Whether WYSIWYG can be used for this document (and why not). */
-      limits?: { wysiwyg: boolean; reason?: string };
+      /** (v0.2.0, P6) Whether WYSIWYG can be used for this document (and why not). `weight` (0.2.1): how costly the editor finds it. */
+      limits?: { wysiwyg: boolean; reason?: string; weight?: number };
       /** (v0.2.0, P6) Webview URI base for relative resources in WYSIWYG mode. */
       resourceBase?: string;
     }
@@ -270,6 +303,8 @@ export type HostMessage =
       accepted: true;
       version: number;
       patches?: RowsPatch[];
+      /** (0.2.1, additive) Rows changed by a big edit: the webview drops them from its row cache and asks for the visible ones again (see RowsStale). */
+      stale?: RowsStale[];
       /** (P2, additive) Meta of the sheets whose used range changed (replaces them by id, like `patch.sheets`). */
       sheets?: SheetMeta[];
       select?: { sheetId: SheetId; range: Range };
@@ -280,7 +315,7 @@ export type HostMessage =
    * Content changed by another panel, undo/redo or recalc. `sheets` replaces those sheets' meta (by id) without
    * dropping the row cache.
    */
-  | { type: 'patch'; version: number; patches: RowsPatch[]; sheets?: SheetMeta[]; styles?: [number, CellStyle][] }
+  | { type: 'patch'; version: number; patches: RowsPatch[]; stale?: RowsStale[]; sheets?: SheetMeta[]; styles?: [number, CellStyle][] }
   | { type: 'editState'; state: EditState }
   /** P5: recalculation progress. */
   | { type: 'recalcState'; busy: boolean; done?: number; total?: number; circular?: string }
@@ -308,8 +343,6 @@ export type HostMessage =
     }
   /** P4 auto-fit: answer to `measure` (the longest texts of a row / column). */
   | { type: 'columnTexts'; reqId: number; version: number; sheetId: SheetId; axis: 'row' | 'col'; index: number; texts: { text: string; s?: number }[]; error?: string }
-  /** P6 split sync: scroll the preview to this (fractional) source line. */
-  | { type: 'revealLine'; line: number }
   /** P6 WYSIWYG: send pending typing now (answered by `edit` messages, then `flushed`). */
   | { type: 'flushRequest'; id: number };
 
@@ -351,12 +384,14 @@ export type WebviewMessage =
   | { type: 'measure'; reqId: number; sheetId: SheetId; axis: 'row' | 'col'; index: number }
   /** P6 WYSIWYG; P2 grid while an edit is in flight (D-067). The host runs it after the queued edits. */
   | { type: 'command'; id: 'undo' | 'redo' | 'save' }
-  /** P6: switch the Markdown mode of this panel. */
-  | { type: 'setMode'; mode: MarkdownMode }
-  /** P6 split sync: the preview scrolled to this (fractional) source line. */
-  | { type: 'previewScrolled'; line: number }
+  /** (0.2.1 B5) The user typed into the xlsx cell editor: the tab is marked unsaved, so closing it asks first. Never changes the file. */
+  | { type: 'draftTyped' }
+  /** P6: switch the Markdown mode of this panel; 'text' (0.2.1, "Text edit") reopens this tab in VS Code's text editor. */
+  | { type: 'setMode'; mode: MarkdownModeRequest }
   /** P6 WYSIWYG: answer to `flushRequest`, sent after the flush's edit message. */
-  | { type: 'flushed'; id: number };
+  | { type: 'flushed'; id: number }
+  /** (0.2.1 D5) Save a Mermaid diagram as an image: `data` is the SVG text, or the PNG bytes as base64. The host asks where. */
+  | { type: 'saveDiagram'; format: 'svg' | 'png'; name: string; data: string };
 
 // ===== IMPLEMENTATION =====
 
@@ -429,7 +464,8 @@ function tabGroupFor(viewColumn: vscode.ViewColumn | undefined): vscode.TabGroup
 
 /**
  * Replaces the FileStudio editor of a CSV/TSV/PSV/SSV/Markdown file with VS Code's text editor (in the same editor
- * group). The TextDocument is shared, so unsaved changes carry over. Binary formats (xlsx/docx/pdf/pptx) are refused.
+ * group, in place: closing a dirty tab could revert it). The TextDocument is shared, so unsaved changes carry over.
+ * Binary formats (xlsx/docx/pdf/pptx) are refused.
  */
 export async function reopenAsText(uri: vscode.Uri, viewColumn?: vscode.ViewColumn): Promise<void> {
   const kind = viewKindForUri(uri);
@@ -440,16 +476,18 @@ export async function reopenAsText(uri: vscode.Uri, viewColumn?: vscode.ViewColu
     return;
   }
   const column = tabGroupFor(viewColumn).viewColumn;
-  await vscode.commands.executeCommand('vscode.openWith', uri, 'default', column);
-  // vscode.openWith adds a second tab next to ours; close ours so this behaves like "Reopen Editor With".
-  const stale = tabGroupFor(column).tabs.filter((tab) => isTextViewerTab(tab, uri));
-  if (stale.length > 0) {
-    try {
-      await vscode.window.tabGroups.close(stale, true);
-    } catch (err) {
-      logError(`Could not close the FileStudio tab of ${uri.toString(true)}`, err);
+  const ours = tabGroupFor(column).tabs.find((tab) => isTextViewerTab(tab, uri));
+  if (ours) {
+    // Closing a dirty FileStudio tab asks Save / Don't Save, and "Don't Save" reverts the shared TextDocument.
+    // VS Code's own "Reopen Editor With Text Editor" swaps the editor in place: no prompt, unsaved changes kept.
+    await vscode.commands.executeCommand('vscode.openWith', uri, (ours.input as vscode.TabInputCustom).viewType, column);
+    const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+    if (active && isTextViewerTab(active, uri)) {
+      await vscode.commands.executeCommand('workbench.action.reopenTextEditor');
+      return;
     }
   }
+  await vscode.commands.executeCommand('vscode.openWith', uri, 'default', column);
 }
 
 /**
@@ -562,6 +600,8 @@ const MAX_INDEX = 0x7fffffff;
 const MAX_ROWS_PER_REQUEST = 10_000;
 const MAX_STATS_RANGES = 1_024;
 const MAX_HREF_LENGTH = 8_192;
+/** (0.2.1 D5) Largest diagram image the webview may send to be saved (the SVG text, or the PNG as base64). */
+const MAX_DIAGRAM_IMAGE_LENGTH = 32 * 1024 * 1024;
 const MAX_LOG_LENGTH = 10_000;
 
 type MessageOf<T extends WebviewMessage['type']> = Extract<WebviewMessage, { type: T }>;
@@ -1070,20 +1110,74 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
     }
     case 'command':
       return raw.id === 'undo' || raw.id === 'redo' || raw.id === 'save' ? { type: 'command', id: raw.id } : undefined;
+    case 'draftTyped':
+      return kind === 'sheet' ? { type: 'draftTyped' } : undefined;
     case 'setMode':
-      return raw.mode === 'preview' || raw.mode === 'split' || raw.mode === 'wysiwyg' ? { type: 'setMode', mode: raw.mode } : undefined;
-    case 'previewScrolled':
-      // A fractional source line (the scroll position inside a block).
-      return typeof raw.line === 'number' && Number.isFinite(raw.line) && raw.line >= 0
-        ? { type: 'previewScrolled', line: Math.min(raw.line, MAX_INDEX) }
-        : undefined;
+      return raw.mode === 'preview' || raw.mode === 'wysiwyg' || raw.mode === 'text' ? { type: 'setMode', mode: raw.mode } : undefined;
     case 'flushed': {
       const id = toIndex(raw.id, Number.MAX_SAFE_INTEGER);
       return id === undefined ? undefined : { type: 'flushed', id };
     }
+    case 'saveDiagram':
+      return kind === 'markdown' &&
+        (raw.format === 'svg' || raw.format === 'png') &&
+        typeof raw.name === 'string' &&
+        typeof raw.data === 'string' &&
+        raw.data.length > 0 &&
+        raw.data.length <= MAX_DIAGRAM_IMAGE_LENGTH
+        ? { type: 'saveDiagram', format: raw.format, name: raw.name.slice(0, 200), data: raw.data }
+        : undefined;
     default:
       return undefined;
   }
+}
+
+/**
+ * The bytes of a diagram image from the webview, or undefined when they are not what `format` says: an SVG document that
+ * cannot run script when opened in a browser, or a PNG (its 8-byte signature). The host does not trust the page to have checked.
+ */
+export function decodeDiagramImage(format: 'svg' | 'png', data: string): Uint8Array | undefined {
+  if (format === 'svg') {
+    if (!/^\s*(<\?xml[^>]*\?>\s*)?<svg[\s>]/i.test(data)) return undefined;
+    // script elements, embedded documents, animations that can set a link, forms and meta refresh, with any namespace
+    // prefix (XML names can have non-ASCII characters)
+    if (/<([^\s<>/=:'"!?]+:)?(script|iframe|embed|object|set|animate\w*|form|button|input|meta)[\s>/]/i.test(data)) return undefined;
+    // Each start tag with its quoted values: a raw '>' is allowed in a value, a raw '<' is not (so a scan stops at the next '<').
+    for (const tag of data.matchAll(/<[^\s<>/!?](?:[^<>"']|"[^"<]*"|'[^'<]*')*>/g)) {
+      const attrs = tag[0].replace(/^<[^\s/>]*/, '');
+      for (const m of attrs.matchAll(/([^\s=>"'/]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/g)) {
+        const name = m[1].slice(m[1].lastIndexOf(':') + 1).toLowerCase();
+        if (name.startsWith('on')) return undefined; // event handler
+        if (name !== 'href' && name !== 'src' && name !== 'action' && name !== 'formaction') continue;
+        // Links and sources: web, mail and raster data: URLs, or a fragment / relative URL: no ':' before the first '/',
+        // '?' or '#' (that would be a scheme), checked after the entities are decoded (an entity could hide a scheme).
+        const decoded = decodeXmlReferences(m[2] ?? m[3] ?? m[4] ?? '');
+        if (decoded === undefined) return undefined;
+        const value = decoded.replace(/[\s\u0000-\u001f]/g, '');
+        if (!/^(https?:|mailto:|data:image\/(png|jpe?g|gif|webp)[;,])/i.test(value) && /^[^/?#]*:/.test(value)) return undefined;
+      }
+    }
+    return new TextEncoder().encode(data);
+  }
+  const bytes = new Uint8Array(Buffer.from(data, 'base64'));
+  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  return bytes.length > signature.length && signature.every((b, i) => bytes[i] === b) ? bytes : undefined;
+}
+
+/**
+ * An attribute value with its character references decoded (numeric, and the five XML names, also without ';' as HTML
+ * reads them), or undefined for any other name (HTML knows names such as "&colon;") or a code point that does not exist.
+ */
+function decodeXmlReferences(value: string): string | undefined {
+  const names: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  let ok = true;
+  const out = value.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z][a-z0-9]*);?/gi, (_, ref: string) => {
+    if (ref[0] !== '#') return names[ref.toLowerCase()] ?? ((ok = false), '');
+    const code = ref[1] === 'x' || ref[1] === 'X' ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+    if (!(code > 0 && code <= 0x10ffff)) return (ok = false), '';
+    return String.fromCodePoint(code);
+  });
+  return ok ? out : undefined;
 }
 
 /** One error line for users: the error message without the stack. */
@@ -1123,8 +1217,8 @@ export interface ViewEditHandlers {
   onFilter?(msg: MessageOf<'filter'>): unknown;
   onMeasure?(msg: MessageOf<'measure'>): unknown;
   onCommand?(msg: MessageOf<'command'>): unknown;
+  onDraftTyped?(msg: MessageOf<'draftTyped'>): unknown;
   onSetMode?(msg: MessageOf<'setMode'>): unknown;
-  onPreviewScrolled?(msg: MessageOf<'previewScrolled'>): unknown;
   onFlushed?(msg: MessageOf<'flushed'>): unknown;
 }
 
@@ -1351,10 +1445,10 @@ class ViewerSession implements vscode.Disposable {
         return h.onMeasure ? h.onMeasure(msg) : this.notAvailable(msg);
       case 'command':
         return h.onCommand ? h.onCommand(msg) : this.notAvailable(msg);
+      case 'draftTyped':
+        return h.onDraftTyped ? h.onDraftTyped(msg) : this.notAvailable(msg);
       case 'setMode':
         return h.onSetMode ? h.onSetMode(msg) : this.notAvailable(msg);
-      case 'previewScrolled':
-        return h.onPreviewScrolled ? h.onPreviewScrolled(msg) : this.notAvailable(msg);
       case 'flushed':
         return h.onFlushed ? h.onFlushed(msg) : this.notAvailable(msg);
       default:
@@ -1945,6 +2039,27 @@ interface TextCodecApi {
   decode(content: Uint8Array, options: { encoding: string }): Thenable<string>;
 }
 
+/**
+ * Text an edit inserts that the document's file encoding cannot hold (for example a CJK character in a windows1252 file):
+ * VS Code would save it as '?'. Returns the user message, or undefined when every character survives a round trip
+ * (always for UTF encodings and for plain ASCII). When the codec API is missing the open-time check already blocked editing.
+ */
+async function unencodableText(document: vscode.TextDocument, edits: readonly { text: string }[]): Promise<string | undefined> {
+  const encoding = (document as unknown as { encoding?: unknown }).encoding;
+  if (typeof encoding !== 'string' || /^utf/i.test(encoding)) return undefined;
+  const inserted = edits.map((e) => e.text).join('');
+  if (/^[\x00-\x7f]*$/.test(inserted)) return undefined;
+  const codec = vscode.workspace as unknown as Partial<TextCodecApi>;
+  if (typeof codec.encode !== 'function' || typeof codec.decode !== 'function') return undefined;
+  try {
+    const back = await codec.decode(await codec.encode(inserted, { encoding }), { encoding });
+    if (back === inserted) return undefined;
+  } catch (err) {
+    getLog().info(`[csv] Could not check the encoding of an edit: ${errorMessageOf(err)}`);
+  }
+  return `This file is saved as ${encoding}, which cannot hold every character of this edit (they would be saved as "?"). Remove those characters, or save the file as UTF-8 first ("Save with Encoding").`;
+}
+
 function fidelityChanges(details: string[]): TextFidelity {
   return { ok: false, canEditAnyway: { title: EDIT_TEXT.fidelityTitle, details } };
 }
@@ -2488,14 +2603,52 @@ export type SafeFs = Pick<
   'open' | 'rename' | 'unlink' | 'copyFile' | 'realpath' | 'stat' | 'readFile' | 'writeFile' | 'access' | 'mkdir' | 'readdir'
 >;
 
+/** Seam for tests only: lowers the sizes of the row-by-row load of big sheets so that small files use it. */
+export { lazyTuning } from './renderers/sheet';
+
 /** Seams for tests only (nothing in the product sets them): a faulty file system, a pause after the verify step. */
 export const sheetSaveHooks: {
   fs: SafeFs;
   /** Runs after build + verify, before the write (contract §14 P1: an external change in this window must be caught). */
   afterVerify?: () => void | Promise<void>;
-  /** The next hot-exit backup fails its verify step. */
+  /** The next restore of a hot-exit backup fails its check (V1-V3 of the rebuilt file). */
   failBackupVerify?: boolean;
 } = { fs: fsp };
+
+/** Seam for tests only: how long a save runs before the "Saving…" message shows (ms). */
+export const savingNotice = { afterMs: 1000 };
+
+/**
+ * (0.2.1) A save that takes longer than `savingNotice.afterMs` shows "Saving “name”…" with the step it is in (status bar progress),
+ * so a big workbook does not look frozen. `say` names the step; `done` ends the message (call it in a finally).
+ */
+function startSavingNotice(name: string): { say(step: string): void; done(): void } {
+  let current = 'starting';
+  let report: ((step: string) => void) | undefined;
+  let release: () => void = () => undefined;
+  const finished = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const timer = setTimeout(() => {
+    void Promise.resolve(
+      vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `FileStudio: Saving “${name}”` }, (progress) => {
+        report = (step) => progress.report({ message: step });
+        report(current);
+        return finished;
+      }),
+    ).then(undefined, () => undefined);
+  }, savingNotice.afterMs);
+  return {
+    say(step: string): void {
+      current = step;
+      report?.(step);
+    },
+    done(): void {
+      clearTimeout(timer);
+      release();
+    },
+  };
+}
 
 /** What writeFileSafely left behind. `finish()` deletes the in-place pre-image once the caller has read the file back. */
 export interface SafeWriteResult {
@@ -2803,12 +2956,22 @@ export interface JournalEdit {
 /** The intents the xlsx editor implements (P2: cells; P4 adds the rest). */
 const XLSX_EDIT_KINDS: readonly EditKind[] = ['setCells', 'clear'];
 
-/** The sidecar next to a hot-exit backup (contract §4.6). */
+/** The sidecar next to a hot-exit backup (contract §4.6); v 2 = the fields of a BackupManifest. */
 interface BackupSidecar {
-  v: 1;
+  v: 1 | 2;
   lossyAccepted: boolean;
   sourceStamp: DiskStamp | null;
   divergedFromDisk: boolean;
+}
+
+/**
+ * (0.2.1) A hot-exit backup is this manifest (JSON, at the backup's own path) + `<backup>.base`, a byte copy of the
+ * workbook the edits apply to. Not a zip: a version that does not know it fails to restore it and says so (never silent).
+ */
+interface BackupManifest extends BackupSidecar {
+  v: 2;
+  ops: PackageOp[];
+  expect: CellExpectation[];
 }
 
 interface LoadedSheet {
@@ -2921,6 +3084,10 @@ export class SheetDocument implements vscode.CustomDocument {
   private hardReadOnlyReason: string | undefined;
   /** Over the size limit (set at load): no edit is recorded, so nothing can write the file. */
   private tooLarge = false;
+  /** Unpacked bytes of the parts a save rewrites, as in the file (the byte rule of edits, B1), and whether a sheet loads row by row. */
+  private baseCostBytes = 0;
+  private hasLazySheet = false;
+  private readonly growthOf = new WeakMap<JournalEdit, number>();
   private scan: Promise<void> | undefined;
   private warnedStamp: DiskStamp | undefined;
   /** Our own write to the file, if one is in progress (its watcher events must not trigger a reload). */
@@ -3038,7 +3205,7 @@ export class SheetDocument implements vscode.CustomDocument {
   ensureScan(): Promise<void> {
     if (!this.scan) {
       const generation = this.generation;
-      this.scan = checkPatchable(this.base).then(
+      this.scan = checkPatchable(this.base, { skipSheetParts: lazyPartsOf(this._workbook) }).then(
         (result) => {
           if (generation === this.generation && !result.ok) {
             this.hardReadOnlyReason = result.reason;
@@ -3131,6 +3298,7 @@ export class SheetDocument implements vscode.CustomDocument {
     for (const ms of [150, 600, 2000]) {
       const timer = setTimeout(() => {
         if (this.hasUnsavedChanges) this.fireDirtyMark();
+        else if (this.draftPending && !this.disposed) this._onDidChange.fire({ document: this } as unknown as vscode.CustomDocumentEditEvent<SheetDocument>);
       }, ms);
       timer.unref?.();
     }
@@ -3175,6 +3343,29 @@ export class SheetDocument implements vscode.CustomDocument {
     if (this.hasUnsavedChanges) this.fireNoopEdit();
   }
 
+  /**
+   * (0.2.1 B5) The user typed into a cell editor that is not committed yet. Closing the tab with the mouse would drop that
+   * text without a question, because the document is not dirty. One no-op edit makes VS Code's tab dirty, so it asks
+   * (Save / Don't Save / Cancel). Nothing is written for it: with no real change a save writes nothing (saveNow step 1).
+   * Not needed when real edits already make the document dirty. Save asks the editor to commit the draft first (flushDrafts).
+   */
+  markDraftTyped(): void {
+    if (this.disposed || !editingEnabled('xlsx', this.uri)) return;
+    this.draftPending = true;
+    // A save is running: its markSaved() must keep this draft, and save() marks the tab dirty again after it returns.
+    if (this.saves > 0) this.draftTypedInSave = true;
+    if (this.hasUnsavedChanges) return;
+    // Only the content-change event (no undo step): a no-op edit would sit under the next real edit and swallow the first Ctrl+Z
+    // after a save (as fireDirtyMark explains). VS Code keeps this dirty mark until the next save or revert, also after an undo
+    // back to the start (real VS Code test B5 r1); the save writes nothing.
+    this._onDidChange.fire({ document: this } as unknown as vscode.CustomDocumentEditEvent<SheetDocument>);
+  }
+
+  /** (0.2.1 B5) A cell editor with typed text was reported and no save has asked for it yet: Save first asks the editor to commit it. */
+  draftPending = false;
+  /** (0.2.1) draftTyped came while a save ran: that save did not ask the editor for the text, so it stays pending. */
+  private draftTypedInSave = false;
+
   private changed(): void {
     if (!this.disposed) this._onDidChangeState.fire();
   }
@@ -3187,9 +3378,17 @@ export class SheetDocument implements vscode.CustomDocument {
 
   save(token: vscode.CancellationToken): Promise<void> {
     this.saves++;
-    return this.queue.run(() => this.saveNow(token)).finally(() => {
-      this.saves--;
-    });
+    return this.queue
+      .run(() => this.saveNow(token))
+      .then(() => {
+        // An edit or a typed cell draft that came in while this save ran is committed around the moment the save returns, and
+        // VS Code's save point then clears the tab's dirty mark (p11 R2 T6w): mark it again later, as step() does.
+        this.fireDirtyMarkLater();
+      })
+      .finally(() => {
+        this.saves--;
+        if (this.saves === 0) this.draftTypedInSave = false; // a failed save leaves draftPending as it was
+      });
   }
 
   saveAs(target: vscode.Uri, token: vscode.CancellationToken): Promise<void> {
@@ -3202,30 +3401,22 @@ export class SheetDocument implements vscode.CustomDocument {
     snapshot: { base: Uint8Array; ops: PackageOp[]; expect: CellExpectation[] },
     token: vscode.CancellationToken,
     isBackup = false,
+    say?: (step: string) => void,
   ): Promise<{ bytes: Uint8Array; report: SaveReport }> {
     const onYield = (): void => {
       if (token.isCancellationRequested) throw new vscode.CancellationError();
     };
     const name = this.fileName;
-    // The scan result decides: edits that were journaled before it ended (restored backup, direct commit) are not written.
-    await this.lazyScan();
-    if (snapshot.ops.length > 0 && this.hardReadOnlyReason !== undefined) {
-      logError(`[sheet] ${name} has edits but cannot be edited safely`, new Error(this.hardReadOnlyReason));
-      throw new Error(`${hardReadOnlyText(this.hardReadOnlyReason)} The unsaved edits cannot be saved or backed up. Your file on disk is not changed.`);
-    }
+    await this.refuseUnsafeEdits(snapshot.ops);
     let built: { bytes: Uint8Array; report: SaveReport };
     try {
-      built = await buildXlsx(snapshot.base, snapshot.ops, { onYield });
-      if (built.bytes !== snapshot.base) {
-        if (isBackup && sheetSaveHooks.failBackupVerify) {
-          sheetSaveHooks.failBackupVerify = false;
-          throw new SaveVerifyError('V2', 'test hook: the backup failed its check');
-        }
-        await verifyXlsx(snapshot.base, built.bytes, snapshot.ops, snapshot.expect, {
-          deep: !isBackup && deepVerifyAllowed(snapshot.base),
-          onYield,
-        });
-      }
+      say?.('step 1 of 3: building the new file');
+      // One job (one worker for a big file): the big parts of `base` are unpacked once for the build and the check.
+      built = await buildAndVerifyXlsx(snapshot.base, snapshot.ops, snapshot.expect, {
+        deep: !isBackup && deepVerifyAllowed(snapshot.base),
+        onYield,
+        onVerify: () => say?.('step 2 of 3: checking the new file'),
+      });
     } catch (err) {
       if (err instanceof vscode.CancellationError) throw err;
       logError(`[sheet] Could not build ${name} safely`, err);
@@ -3233,6 +3424,15 @@ export class SheetDocument implements vscode.CustomDocument {
       throw new Error(`FileStudio could not save “${name}” safely (${why}). Your edits are kept. Details are in the FileStudio output.`);
     }
     return built;
+  }
+
+  /** The scan result decides: edits that were journaled before it ended (restored backup, direct commit) are not written. */
+  private async refuseUnsafeEdits(ops: readonly PackageOp[]): Promise<void> {
+    await this.lazyScan();
+    if (ops.length > 0 && this.hardReadOnlyReason !== undefined) {
+      logError(`[sheet] ${this.fileName} has edits but cannot be edited safely`, new Error(this.hardReadOnlyReason));
+      throw new Error(`${hardReadOnlyText(this.hardReadOnlyReason)} The unsaved edits cannot be saved or backed up. Your file on disk is not changed.`);
+    }
   }
 
   private snapshot(): { base: Uint8Array; ops: PackageOp[]; expect: CellExpectation[]; generation: number; stateId: number } {
@@ -3310,34 +3510,39 @@ export class SheetDocument implements vscode.CustomDocument {
     let accepted = await this.confirmDiskStamp(this.diskStamp, this.stampUnknown);
     await this.checkOwnFile(seen);
     if (token.isCancellationRequested) throw new vscode.CancellationError();
-    // Steps 3-4: build and verify.
-    const snap = this.snapshot();
-    const { bytes, report } = await this.buildAndVerify(snap, token);
-    await sheetSaveHooks.afterVerify?.();
-    // Step 4b: steps 3-4 can take seconds; look again right before writing.
-    accepted = await this.confirmDiskStamp(accepted, false);
-    await this.checkOwnFile(seen);
-    if (token.isCancellationRequested) throw new vscode.CancellationError();
-    // Step 5: .bak (the disk stamp was just checked).
-    await this.writeBakOnce();
-    // Steps 6-7: write, read back.
-    const write = this.writeAndVerify(this.uri, bytes);
-    this.ownWrite = write.then(
-      () => undefined,
-      () => undefined,
-    );
-    let written: { stamp: DiskStamp | undefined };
+    const notice = startSavingNotice(this.fileName);
     try {
-      written = await write;
-    } catch (err) {
-      // The old bytes are back, but copying them gave the file a new mtime: a retry must not ask about an external change.
-      if (typeof err === 'object' && err !== null && restoredWrites.has(err)) this.diskStamp = await diskStampOf(this.uri);
-      throw err;
+      // Steps 3-4: build and verify.
+      const snap = this.snapshot();
+      const { bytes, report } = await this.buildAndVerify(snap, token, false, notice.say);
+      await sheetSaveHooks.afterVerify?.();
+      // Step 4b: steps 3-4 can take seconds; look again right before writing.
+      accepted = await this.confirmDiskStamp(accepted, false);
+      await this.checkOwnFile(seen);
+      if (token.isCancellationRequested) throw new vscode.CancellationError();
+      // Step 5: .bak (the disk stamp was just checked). Steps 6-7: write, read back.
+      notice.say('step 3 of 3: writing the file');
+      await this.writeBakOnce();
+      const write = this.writeAndVerify(this.uri, bytes);
+      this.ownWrite = write.then(
+        () => undefined,
+        () => undefined,
+      );
+      let written: { stamp: DiskStamp | undefined };
+      try {
+        written = await write;
+      } catch (err) {
+        // The old bytes are back, but copying them gave the file a new mtime: a retry must not ask about an external change.
+        if (typeof err === 'object' && err !== null && restoredWrites.has(err)) this.diskStamp = await diskStampOf(this.uri);
+        throw err;
+      }
+      // Step 8.
+      this.lastSaveReport = report;
+      this.stampUnknown = false;
+      this.diskStamp = written.stamp;
+    } finally {
+      notice.done();
     }
-    // Step 8.
-    this.lastSaveReport = report;
-    this.stampUnknown = false;
-    this.diskStamp = written.stamp;
     this.markSaved();
     this.changed();
   }
@@ -3348,7 +3553,13 @@ export class SheetDocument implements vscode.CustomDocument {
       throw new Error(`“${this.fileName}” could not be loaded, so it cannot be saved: ${errorMessageOf(this._loadError)}`);
     }
     const snap = this.snapshot();
-    const { bytes } = await this.buildAndVerify(snap, token);
+    const notice = startSavingNotice(fileNameOf(target));
+    let bytes: Uint8Array;
+    try {
+      ({ bytes } = await this.buildAndVerify(snap, token, false, notice.say));
+    } finally {
+      notice.done();
+    }
     await sheetSaveHooks.afterVerify?.();
     // Step 4b for the TARGET: no disk-stamp check (VS Code already asked before replacing a file).
     const fs = sheetSaveHooks.fs;
@@ -3437,6 +3648,8 @@ export class SheetDocument implements vscode.CustomDocument {
   }
 
   private markSaved(): void {
+    this.draftPending = this.draftTypedInSave;
+    this.draftTypedInSave = false;
     this.savedStateId = this.stateId;
     this.divergedFromDisk = false;
   }
@@ -3569,25 +3782,18 @@ export class SheetDocument implements vscode.CustomDocument {
 
   // ----- hot exit (contract §4.6) -----
 
-  /** Hot-exit backup: the snapshot is taken in the queue; build and verify run outside it so edits are not delayed. */
+  /**
+   * Hot-exit backup. It builds no workbook (0.2.1: that was a 191 MB build + check after the first edit of large.xlsx):
+   * it writes a byte copy of `base` and the edits (BackupManifest); the restore builds the file and checks it (V1-V3).
+   * Only the snapshot is taken in the queue: the 44 MB write runs outside it so edits are not delayed (D-068).
+   */
   async backup(destination: vscode.Uri, token: vscode.CancellationToken): Promise<vscode.CustomDocumentBackup> {
     await this.initialLoad;
     if (this._loadError !== undefined) throw new Error(`“${this.fileName}” could not be loaded, so it cannot be backed up.`);
-    const snap = await this.queue.run(() => ({ ...this.snapshot(), lossyAccepted: this.lossyAccepted, diskStamp: this.diskStamp, diverged: this.divergedFromDisk }));
-    // The output is written and then dropped (a 42 MB workbook must not stay in memory); no deep reload (V4) for a backup:
-    // a restored backup is checked again when it is opened, and a bad one falls back to the file (contract 4.6).
-    const bytes = (await this.buildAndVerify(snap, token, true)).bytes;
-    if (snap.generation !== this.generation) throw new vscode.CancellationError(); // reverted meanwhile: the result is stale
-    if (token.isCancellationRequested) throw new vscode.CancellationError();
+    const baseUri = destination.with({ path: `${destination.path}.base` });
     const sidecarUri = destination.with({ path: `${destination.path}.json` });
-    const sidecar: BackupSidecar = {
-      v: 1,
-      lossyAccepted: snap.lossyAccepted,
-      sourceStamp: snap.diskStamp ?? null,
-      divergedFromDisk: snap.diverged,
-    };
     const remove = async (): Promise<void> => {
-      for (const target of [destination, sidecarUri]) {
+      for (const target of [destination, sidecarUri, baseUri]) {
         try {
           await vscode.workspace.fs.delete(target);
         } catch {
@@ -3595,9 +3801,39 @@ export class SheetDocument implements vscode.CustomDocument {
         }
       }
     };
+    const snap = await this.queue.run(() => ({ ...this.snapshot(), lossyAccepted: this.lossyAccepted, diskStamp: this.diskStamp, diverged: this.divergedFromDisk }));
+    await this.refuseUnsafeEdits(snap.ops);
+    // The build refuses these texts, and a restore that fails keeps the edits only as JSON: refuse now, as 0.2.0 did.
+    const textProblem = opsTextProblem(snap.ops);
+    if (textProblem !== undefined) throw new Error(`“${this.fileName}” could not be backed up: ${textProblem}.`);
+    const manifest: BackupManifest = {
+      v: 2,
+      lossyAccepted: snap.lossyAccepted,
+      sourceStamp: snap.diskStamp ?? null,
+      divergedFromDisk: snap.diverged,
+      ops: snap.ops,
+      expect: snap.expect,
+    };
+    // JSON must carry every value exactly; one it cannot (never seen: NaN, -0, typed arrays) makes a built backup.
+    let exact = true;
+    const text = JSON.stringify(manifest, (_key, v: unknown) => {
+      if ((typeof v === 'number' && (!Number.isFinite(v) || Object.is(v, -0))) || ArrayBuffer.isView(v)) exact = false;
+      return v;
+    });
+    if (token.isCancellationRequested) throw new vscode.CancellationError();
     try {
-      await vscode.workspace.fs.writeFile(destination, bytes);
-      await vscode.workspace.fs.writeFile(sidecarUri, new TextEncoder().encode(JSON.stringify(sidecar)));
+      if (exact) {
+        await vscode.workspace.fs.writeFile(baseUri, snap.base);
+        await vscode.workspace.fs.writeFile(destination, new TextEncoder().encode(text)); // last: a backup without it is not used
+      } else {
+        // The 0.2.0 form: a built and checked workbook + sidecar, dropped after writing (it must not stay in memory).
+        const bytes = (await this.buildAndVerify(snap, token, true)).bytes;
+        if (token.isCancellationRequested) throw new vscode.CancellationError();
+        const sidecar: BackupSidecar = { v: 1, lossyAccepted: manifest.lossyAccepted, sourceStamp: manifest.sourceStamp, divergedFromDisk: manifest.divergedFromDisk };
+        await vscode.workspace.fs.writeFile(destination, bytes);
+        await vscode.workspace.fs.writeFile(sidecarUri, new TextEncoder().encode(JSON.stringify(sidecar)));
+      }
+      if (snap.generation !== this.generation) throw new vscode.CancellationError(); // reverted meanwhile: the backup is stale
     } catch (err) {
       await remove();
       throw err;
@@ -3622,9 +3858,32 @@ export class SheetDocument implements vscode.CustomDocument {
   private startScanIfEditing(): void {
     this.scan = undefined;
     // Too large to save within budget: hard read-only now, no scan, no edit (size limit of 0.2.0; streaming save = 0.2.1).
-    this.hardReadOnlyReason = this._model ? xlsxTooLargeReason(this._model.getMeta(), xlsxEditCostBytes(this.base)) : undefined;
+    const model = this._model;
+    this.baseCostBytes = xlsxEditCostBytes(this.base);
+    this.hasLazySheet = !!model && model.getMeta().sheets.some((_, i) => model.isLazyIndex(i));
+    this.hardReadOnlyReason = model ? xlsxTooLargeReason(model.getMeta(), this.baseCostBytes, (i) => model.isLazyIndex(i)) : undefined;
     this.tooLarge = this.hardReadOnlyReason !== undefined;
     if (this.tooLarge) this.scan = Promise.resolve();
+  }
+
+  /** Bytes the applied edits add to the unpacked parts (an upper estimate; goes down with undo, up with redo). */
+  appliedGrowthBytes(): number {
+    let n = 0;
+    for (let i = 0; i < this.pos; i++) {
+      const e = this.journal[i];
+      let g = this.growthOf.get(e);
+      if (g === undefined) {
+        g = opsGrowthBytes(e.after.ops);
+        this.growthOf.set(e, g);
+      }
+      n += g;
+    }
+    return n;
+  }
+
+  /** The byte rule for a planned edit (B1): undefined = allowed, else the reason. */
+  editBytesTooLarge(plan: Edit): string | undefined {
+    return editGrowsBytesTooLarge(this.baseCostBytes, this.appliedGrowthBytes(), plan, this.hasLazySheet);
   }
 
   /** Starts the patch check at the first edit, save or backup (when editing is on). */
@@ -3646,8 +3905,8 @@ export class SheetDocument implements vscode.CustomDocument {
       const backup = sources.length > 1 && sources[0] instanceof vscode.Uri ? sources[0] : undefined;
       if (backup) {
         try {
-          loaded = await this.readLoaded([backup]);
-          const patchable = await checkPatchable(loaded.data);
+          loaded = await this.readBackup(backup);
+          const patchable = await checkPatchable(loaded.data, { skipSheetParts: lazyPartsOf(loaded.workbook) });
           if (!patchable.ok) throw new Error(patchable.reason);
         } catch (err) {
           loaded = undefined;
@@ -3684,6 +3943,23 @@ export class SheetDocument implements vscode.CustomDocument {
     }
   }
 
+  /** Reads a hot-exit backup: a manifest + base copy (0.2.1: the edits are built and checked here) or a workbook + sidecar. */
+  private async readBackup(backup: vscode.Uri): Promise<LoadedSheet> {
+    const raw = await vscode.workspace.fs.readFile(backup);
+    if (raw[0] !== 0x7b) return this.readLoaded([backup]); // '{' starts a manifest; a workbook starts with 'PK'
+    const m = parseBackupManifest(raw);
+    let bytes = await vscode.workspace.fs.readFile(backup.with({ path: `${backup.path}.base` }));
+    if (m.ops.length > 0) {
+      if (sheetSaveHooks.failBackupVerify) {
+        sheetSaveHooks.failBackupVerify = false;
+        throw new SaveVerifyError('V2', 'test hook: the backup failed its check');
+      }
+      bytes = (await buildAndVerifyXlsx(bytes, m.ops, m.expect, { deep: false })).bytes;
+    }
+    const loaded = await this.readLoaded([bytes]);
+    return { ...loaded, sidecar: { v: 2, lossyAccepted: m.lossyAccepted, sourceStamp: m.sourceStamp, divergedFromDisk: m.divergedFromDisk } };
+  }
+
   /** Reads and parses the first readable source. Changes nothing in the document; throws when nothing can be installed. */
   private async readLoaded(sources: (vscode.Uri | Uint8Array)[]): Promise<LoadedSheet> {
     // Stamp before reading: a write racing the read then shows up as a change at the next watcher event.
@@ -3694,7 +3970,7 @@ export class SheetDocument implements vscode.CustomDocument {
     // Relative links to other workbooks are shown in the file's folder (Excel's formula bar does the same).
     const folder = this.uri.scheme === 'file' ? path.dirname(this.uri.fsPath) : undefined;
     const [workbook, lossy] = await Promise.all([
-      loadWorkbook(data, { folder }),
+      loadWorkbookLazy(data, { folder }, undefined, (part, reason) => getLog().info(`[sheet] ${this.fileName}: ${part} loads as a whole sheet: ${reason}`)),
       detectLossyFeatures(data).catch((err: unknown): string[] => {
         lossyError = err ?? new Error('Unknown error');
         return [];
@@ -3703,6 +3979,8 @@ export class SheetDocument implements vscode.CustomDocument {
     // Only worth a log line when the workbook itself loaded (otherwise the load error says it all).
     if (lossyError !== undefined) logError(`[sheet] Could not inspect ${this.fileName} for unsupported features`, lossyError);
     const model = workbookToModel(workbook);
+    // A list validation that reads its values from a big sheet needs those rows loaded first.
+    await model.prepareLazyLists().catch((err: unknown) => logError(`[sheet] Could not load the rows of the list validations of ${this.fileName}`, err));
     let sidecar: BackupSidecar | undefined;
     if (fromBackup && source instanceof vscode.Uri) sidecar = await readSidecar(source);
     return { data, workbook, model, lossy, stamp, fromBackup, ...(sidecar ? { sidecar } : {}) };
@@ -3711,24 +3989,43 @@ export class SheetDocument implements vscode.CustomDocument {
   /** A hot-exit backup that cannot be used is never dropped silently: a copy is kept and the user is told (contract §4.6). */
   private async keepFailedBackup(backup: vscode.Uri, err: unknown): Promise<void> {
     logError(`[sheet] The backup ${backup.toString(true)} of ${this.fileName} could not be restored`, err);
-    let where = backup.fsPath;
+    let where = `A copy of the backup is at ${backup.fsPath}.`;
     try {
       const bytes = await vscode.workspace.fs.readFile(backup);
       const folder = path.join(this.storageDir ?? path.join(os.tmpdir(), 'FileStudio'), 'restore-failed');
       await fsp.mkdir(folder, { recursive: true });
-      where = path.join(folder, `${this.fileName.replace(/\.xlsx$/i, '')}-${new Date().toISOString().replace(/[:.]/g, '-')}.xlsx`);
-      await fsp.writeFile(where, bytes);
+      const target = path.join(folder, `${this.fileName.replace(/\.xlsx$/i, '')}-${new Date().toISOString().replace(/[:.]/g, '-')}.xlsx`);
+      if (bytes[0] === 0x7b) {
+        // A manifest: the edits exist only as this list; keep it next to the workbook it applies to.
+        const edits = target.replace(/\.xlsx$/, '-edits.json');
+        await fsp.writeFile(edits, bytes);
+        where = `The unsaved changes are kept as a list of edits (JSON) at ${edits}. The workbook copy could not be kept.`;
+        await fsp.writeFile(target, await vscode.workspace.fs.readFile(backup.with({ path: `${backup.path}.base` })));
+        where = `The unsaved changes are kept as a list of edits (JSON) at ${edits}. A copy of the workbook from before the unsaved changes is at ${target}.`;
+      } else {
+        await fsp.writeFile(target, bytes);
+        where = `A copy of the backup is at ${target}.`;
+      }
     } catch (copyErr) {
       logError('[sheet] Could not copy the failed backup', copyErr);
     }
-    void vscode.window.showWarningMessage(
-      `FileStudio could not restore the unsaved changes of “${this.fileName}”. A copy of the backup is at ${where}.`,
-    );
+    void vscode.window.showWarningMessage(`FileStudio could not restore the unsaved changes of “${this.fileName}”. ${where}`);
   }
 }
 
 function sameList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+/** The manifest of a 0.2.1 hot-exit backup; throws when it is not one. */
+function parseBackupManifest(raw: Uint8Array): BackupManifest {
+  const m = JSON.parse(new TextDecoder().decode(raw)) as Partial<BackupManifest>;
+  if (m.v !== 2 || !Array.isArray(m.ops) || !Array.isArray(m.expect) || typeof m.lossyAccepted !== 'boolean' || typeof m.divergedFromDisk !== 'boolean') {
+    throw new Error('the backup manifest is damaged');
+  }
+  const s = m.sourceStamp;
+  const sourceStamp = s && typeof s.size === 'number' && typeof s.mtime === 'number' ? { size: s.size, mtime: s.mtime } : null;
+  return { v: 2, lossyAccepted: m.lossyAccepted, divergedFromDisk: m.divergedFromDisk, sourceStamp, ops: m.ops, expect: m.expect };
 }
 
 async function readSidecar(backup: vscode.Uri): Promise<BackupSidecar | undefined> {
@@ -3829,17 +4126,74 @@ function answerGetStats(session: ViewerSession, source: GridSource | undefined, 
 
 // ----- edit answers (xlsx) -----
 
+/** The sheet and rows an edit reads (the cells of a setCells, the ranges of a clear); undefined for other edits. */
+function editRowRanges(intent: EditIntent): { sheetId: SheetId; ranges: { r0: number; r1: number }[] } | undefined {
+  if (intent.kind === 'setCells') {
+    let r0 = Infinity;
+    let r1 = -1;
+    for (const [r] of intent.cells) {
+      r0 = Math.min(r0, r);
+      r1 = Math.max(r1, r);
+    }
+    return { sheetId: intent.sheetId, ranges: intent.cells.length ? [{ r0, r1 }] : [] };
+  }
+  if (intent.kind === 'clear') return { sheetId: intent.sheetId, ranges: intent.ranges.map((g) => ({ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1) })) };
+  return undefined;
+}
+
+/** The cells an edit writes (one box per cell, or the ranges of a clear), so a shared formula group is loaded only when its first cell is edited. */
+function editCellBoxes(intent: EditIntent): Range[] | undefined {
+  if (intent.kind === 'setCells') return intent.cells.map(([r, c]) => ({ r0: r, r1: r, c0: c, c1: c }));
+  if (intent.kind === 'clear') return intent.ranges.map((g) => ({ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1), c0: Math.min(g.c0, g.c1), c1: Math.max(g.c0, g.c1) }));
+  return undefined;
+}
+
+/** Loads (and keeps) the rows of a big sheet that an edit reads. Throws LazyLimitError when it reaches too many rows. */
+async function ensureEditRows(model: WorkbookModel, intent: EditIntent): Promise<void> {
+  const need = editRowRanges(intent);
+  if (!need || !model.isLazy(need.sheetId) || need.ranges.length === 0) return;
+  // The planner looks at the whole box of the cells (merges, tables, arrays), so every row of the box is loaded,
+  // plus the first row of a merged area that touches the box (the planner moves an edit to its top-left cell).
+  const ranges = need.ranges.slice();
+  const cellsOut = editCellBoxes(intent) ?? [];
+  const merges = model.getMeta().sheets.find((sh) => sh.id === need.sheetId)?.merges ?? [];
+  for (const mg of merges) {
+    if (need.ranges.some((g) => mg.r0 <= g.r1 && mg.r1 >= g.r0 && (mg.r0 < g.r0 || mg.r1 > g.r1))) ranges.push({ r0: mg.r0, r1: mg.r0 });
+    // The planner may write the top-left cell of a merged area the edit touches: its row is written too.
+    if (cellsOut.some((g) => mg.r0 <= g.r1 && mg.r1 >= g.r0 && mg.c0 <= g.c1 && mg.c1 >= g.c0)) cellsOut.push({ r0: mg.r0, r1: mg.r0, c0: mg.c0, c1: mg.c0 });
+  }
+  await model.ensureRows(need.sheetId, ranges, true, true, cellsOut);
+}
+
+/** Rows a status-bar figure reads; false when a big sheet's selection is too big to load (no figures then). */
+async function ensureStatsRows(model: WorkbookModel, index: number, ranges: Range[]): Promise<boolean> {
+  try {
+    await model.ensureRows(index, ranges.map((g) => ({ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1) })));
+    return true;
+  } catch (err) {
+    if (err instanceof LazyLimitError) return false;
+    throw err;
+  }
+}
+
 /** Test hook: runs on the planned edit after its display change was applied and before it is journaled (host tests corrupt the ops to prove check V3). */
 export const sheetEditHooks: { afterApply?: (plan: Edit) => void } = {};
 
+/** A change of more rows than this on a lazy sheet is sent as a stale range, not as rows (rowsPatchOf). */
+const STALE_ROWS_OVER = 400;
+
 /** The rows an edit changed, as `RowsPatch`es (plus the sheet meta when its used range changed). */
-function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: RowsPatch[]; sheets?: SheetMeta[] } {
-  const out: { patches?: RowsPatch[]; sheets?: SheetMeta[] } = {};
+function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: RowsPatch[]; stale?: RowsStale[]; sheets?: SheetMeta[] } {
+  const out: { patches?: RowsPatch[]; stale?: RowsStale[]; sheets?: SheetMeta[] } = {};
   const id = change.sheetId;
   if (id === null) return out;
   const index = model.sheetIndexOf(id);
   if (index < 0) return out;
-  if (change.rows && change.rows[1] > change.rows[0]) {
+  if (change.rows && change.rows[1] - change.rows[0] > STALE_ROWS_OVER && model.isLazyIndex(index)) {
+    // Formatting thousands of rows for the reply blocks the host for seconds (1.2-2.5 s for 7,000 rows of a big sheet): the webview
+    // gets the range as stale and reads back only the rows it shows (0.2.1).
+    out.stale = [{ sheetId: id, start: change.rows[0], end: change.rows[1] }];
+  } else if (change.rows && change.rows[1] > change.rows[0]) {
     const { rows, styles } = model.getRows(index, change.rows[0], change.rows[1]);
     out.patches = [{ sheetId: id, start: change.rows[0], end: change.rows[1], rows, styles }];
   }
@@ -3883,7 +4237,12 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly storageUri?: vscode.Uri,
-  ) {}
+  ) {
+    // The save builds and checks the new file in a worker thread on this bundle; without it, on the host thread.
+    const script = vscode.Uri.joinPath(extensionUri, 'dist', 'sheetWorker.js').fsPath;
+    if (existsSync(script)) saveWorker.script = script;
+    saveWorker.onFallback = (why) => getLog().warn(`[sheet] The save worker could not start (${why}); this save builds and checks the file on the extension host thread`);
+  }
 
   openCustomDocument(
     uri: vscode.Uri,
@@ -3928,6 +4287,13 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       onEdit: (msg) => this.onEdit(document, session, msg),
       onEditAnyway: () => this.onEditAnyway(document),
       onCommand: (msg) => this.onCommand(document, msg),
+      onFlushed: (msg) => this.onSheetFlushed(document, msg),
+      onDraftTyped: () => {
+        document.markDraftTyped();
+        // (0.2.1 B8) The patch check is the cost of a cold first edit (80-150 ms near the size limit): the user is typing now,
+        // so it runs in the background. A workbook that is only opened or read still never starts it (R2-4).
+        void document.lazyScan();
+      },
     };
     session.onDispose(handle);
     session.onDispose(document.onDidChangeState(() => void handle.doc.refresh()));
@@ -3940,8 +4306,52 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     });
   }
 
-  saveCustomDocument(document: SheetDocument, cancellation: vscode.CancellationToken): Promise<void> {
+  async saveCustomDocument(document: SheetDocument, cancellation: vscode.CancellationToken): Promise<void> {
+    if (document.draftPending) await this.flushDrafts(document);
     return document.save(cancellation);
+  }
+
+  /** Sheet flushes in flight: the id of a flushRequest -> the function that ends the wait. */
+  private readonly sheetFlushes = new Map<number, () => void>();
+  private sheetFlushId = 0;
+
+  /**
+   * (0.2.1 B5) Save (also from the close prompt) with a cell editor open: the editor commits its text first, so the draft is
+   * saved too. Waits for the edit to be done, at most SHEET_FLUSH_TIMEOUT_MS; a silent editor never blocks the save.
+   */
+  private async flushDrafts(document: SheetDocument): Promise<void> {
+    document.draftPending = false;
+    const waits: Promise<void>[] = [];
+    for (const panel of document.panels) {
+      const session = this.sessions.get(panel);
+      if (!session || !session.isReady) continue;
+      const id = ++this.sheetFlushId;
+      waits.push(
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            this.sheetFlushes.delete(id);
+            getLog().warn(`[sheet] ${document.fileName}: the editor did not answer the flush request in time`);
+            resolve();
+          }, SHEET_FLUSH_TIMEOUT_MS);
+          this.sheetFlushes.set(id, () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          session.post({ type: 'flushRequest', id });
+        }),
+      );
+    }
+    await Promise.all(waits);
+  }
+
+  /** `flushed` comes after the flush's edit message: answered when every edit queued so far is done. */
+  private async onSheetFlushed(document: SheetDocument, msg: MessageOf<'flushed'>): Promise<void> {
+    const done = this.sheetFlushes.get(msg.id);
+    if (!done) return;
+    this.sheetFlushes.delete(msg.id);
+    await document.loading;
+    await document.queue.run(() => undefined);
+    done();
   }
 
   saveCustomDocumentAs(
@@ -3985,13 +4395,28 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         // (v0.2.0) A request with a `sheetId` is resolved by id (the tab may have moved); the position stays for 0.1.2.
         const model = document.model;
         const index = msg.sheetId !== undefined && model ? model.sheetIndexOf(msg.sheetId) : msg.sheet;
+        // A big sheet loads the rows asked for first (a window of 60 rows takes about 50 ms).
+        if (model && index >= 0 && Number.isFinite(msg.start) && Number.isFinite(msg.end)) {
+          try {
+            await model.ensureRows(index, [{ r0: msg.start, r1: msg.end - 1 }]);
+          } catch (err) {
+            logError(`[sheet] Could not load rows ${msg.start + 1}-${msg.end} of ${document.fileName}`, err);
+            session.postError(`Could not read rows ${msg.start + 1}-${msg.end}`, err);
+            return;
+          }
+        }
         answerGetRows(session, model, msg, document.loadError, { index, version: document.versions.version });
         return;
       }
       case 'getStats': {
         await document.loading;
         const model = document.model;
-        answerGetStats(session, model, msg, msg.sheetId !== undefined && model ? model.sheetIndexOf(msg.sheetId) : undefined);
+        const statsIndex = msg.sheetId !== undefined && model ? model.sheetIndexOf(msg.sheetId) : undefined;
+        if (model && !(await ensureStatsRows(model, statsIndex ?? msg.sheet, msg.ranges))) {
+          session.post({ type: 'stats', reqId: msg.reqId, stats: { ...EMPTY_STATS, unknown: true } }); // too many rows of a big sheet: no figures, and the viewer must not read 0 as a count
+          return;
+        }
+        answerGetStats(session, model, msg, statsIndex);
         return;
       }
       default:
@@ -4047,6 +4472,13 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       if (!model) return reject('internal', EDIT_TEXT.internal);
       // The check of every worksheet part (§4.7) is finished before the edit is judged.
       await document.lazyScan();
+      // A big sheet: the rows the edit reads are loaded (and kept loaded for undo / redo) before the synchronous steps below.
+      try {
+        await ensureEditRows(model, msg.intent);
+      } catch (err) {
+        if (err instanceof LazyLimitError) return reject('blocked', err.message);
+        throw err;
+      }
       const gate = await checkEditable('xlsx', document.uri, document.gateState);
       if (!gate.ok) {
         for (const panel of document.panels) void this.gates.get(panel)?.doc.refresh(); // the panels learn why
@@ -4063,7 +4495,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       if ('blocked' in plan) {
         return reject('blocked', plan.blocked.map((b) => b.message).join(' '), plan.blocked.flatMap((b) => b.where));
       }
-      const tooLarge = editGrowsTooLarge(model, plan); // the open-time size rule, kept for edits that grow the sheet
+      const tooLarge = editGrowsTooLarge(model, plan) ?? document.editBytesTooLarge(plan); // cells grown past the open-time rule; unpacked bytes (B1)
       if (tooLarge) return reject('blocked', tooLarge);
       return this.commitSheetEdit(document, session, msg, model, plan, reject);
     } catch (err) {
@@ -4127,7 +4559,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     for (const panel of document.panels) {
       const other = this.sessions.get(panel);
       if (!other || other === except || !other.isReady || other.shown !== 'content') continue;
-      other.post({ type: 'patch', version, patches: rows.patches ?? [], ...(rows.sheets ? { sheets: rows.sheets } : {}) });
+      other.post({ type: 'patch', version, patches: rows.patches ?? [], ...(rows.stale ? { stale: rows.stale } : {}), ...(rows.sheets ? { sheets: rows.sheets } : {}) });
     }
   }
 
@@ -4278,6 +4710,9 @@ function textKindFor(uri: vscode.Uri, fallback: 'csv' | 'markdown'): 'csv' | 'ma
  * extension, with the kind this instance was registered for as fallback. The TextDocument stays the source of truth.
  */
 export class TextViewerProvider implements vscode.CustomTextEditorProvider {
+  /** (0.2.1) The message about an old fileStudio.markdown.defaultMode value was shown (once per session). */
+  private oldModeOffered = false;
+
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly defaultKind: 'csv' | 'markdown',
@@ -4294,7 +4729,10 @@ export class TextViewerProvider implements vscode.CustomTextEditorProvider {
     panel.webview.options = webviewOptions(roots);
     panel.webview.html = getHtml(panel.webview, this.extensionUri, kind, fileNameOf(document.uri));
     if (kind === 'csv') new CsvView(document, panel);
-    else new MarkdownView(document, panel);
+    else {
+      new MarkdownView(document, panel);
+      if (!this.oldModeOffered) this.oldModeOffered = offerMarkdownModeUpdate(document.uri);
+    }
   }
 }
 
@@ -4365,7 +4803,18 @@ async function reopenIfUnreadable(uri: vscode.Uri, tab: vscode.Tab): Promise<voi
     reason = openFailureReason(err);
     getLog().warn(`${uri.toString(true)} (${size}) cannot be shown by FileStudio: ${errorMessageOf(err)}`);
   }
-  await reopenAsText(uri, tab.group.viewColumn);
+  // Not reopenAsText: focusing this tab asks VS Code to open the custom editor again, which fails with a modal
+  // "Unable to open" dialog. The tab has no unsaved changes (its document never reached us), so closing it is safe.
+  const column = tab.group.viewColumn;
+  await vscode.commands.executeCommand('vscode.openWith', uri, 'default', column);
+  const stale = tabGroupFor(column).tabs.filter((t) => isTextViewerTab(t, uri));
+  if (stale.length > 0) {
+    try {
+      await vscode.window.tabGroups.close(stale, true);
+    } catch (err) {
+      logError(`Could not close the FileStudio tab of ${uri.toString(true)}`, err);
+    }
+  }
   void vscode.window.showWarningMessage(
     tooLarge
       ? `"${fileNameOf(uri)}" (${size}) is too large for FileStudio: VS Code passes text files of up to 50 MB to ` +
@@ -4449,91 +4898,796 @@ export async function changeDelimiter(uri: vscode.Uri): Promise<void> {
   for (const listener of chosenDelimiterListeners) listener(key);
 }
 
-/**
- * One CSV/TSV/PSV/SSV panel: parses on open, re-parses (debounced) when the text changes, answers grid requests. The
- * delimiter is chosen again on every parse (CSV and SSV detect it); when it changes, the webview gets a fresh init.
- */
-class CsvView {
-  private readonly session: ViewerSession;
-  private readonly reparse: Debounced;
-  private readonly format: DelimitedFormat;
-  private model: CsvGridModel | undefined;
-  /** Delimiter of `model` (' ' = runs of spaces). */
-  private delimiter = '';
-  /** Delimiter announced in the last init: the webview shows it, so a different one needs a new init. */
-  private initDelimiter: string | undefined;
-  private parseError: unknown;
-  private parsedVersion = -1;
-  /** The text changed while the panel was hidden: re-parsed when it is shown again. */
-  private stale = false;
+// ----- CSV DOCUMENT STATE (v0.2.0, P3; contract §8) -----
 
-  constructor(
-    private readonly document: vscode.TextDocument,
-    panel: vscode.WebviewPanel,
-  ) {
-    this.format = delimitedFormatOf(document.uri);
-    this.session = new ViewerSession(panel, document.uri, 'csv', (msg) => this.onMessage(msg));
-    // (v0.2.0, F) Edit gate registry: view-only until P3 (CsvDocState) gives it a real edit state.
-    const gate = { format: 'csv', uri: document.uri, computeEditState: viewOnlyEditState, dirty: () => document.isDirty } as const;
-    this.session.onDispose(attachEditGateDoc(gate, (state) => this.session.post({ type: 'editState', state })));
-    this.reparse = debounce(() => this.refresh(), TEXT_DEBOUNCE_MS);
-    this.session.onDispose(this.reparse);
-    this.session.onDispose(onTextDocumentChanged(document, () => this.reparse.schedule()));
-    // A big file blocks the extension host for seconds per parse: a hidden panel parses when it is shown again.
-    this.session.onDispose(
-      panel.onDidChangeViewState(() => {
-        if (panel.visible && this.stale) this.refresh();
-      }),
-    );
-    // "Change Delimiter" for this file: parse again with the chosen delimiter.
-    const onChosenDelimiter = (key: string): void => {
-      if (key !== document.uri.toString()) return;
-      this.parsedVersion = -1;
-      this.refresh();
-    };
-    chosenDelimiterListeners.add(onChosenDelimiter);
-    this.session.onDispose({ dispose: () => chosenDelimiterListeners.delete(onChosenDelimiter) });
-    // Parse right after the HTML is handed over, so the model is usually ready when the webview asks for it.
-    const initialParse = setTimeout(() => this.ensureParsed(), 0);
-    this.session.onDispose({ dispose: () => clearTimeout(initialParse) });
+/** The edit kinds a delimited-text document supports (contract §8.2). The grid offers exactly these. */
+const CSV_EDIT_KINDS: EditKind[] = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll'];
+/** A `findResult` lists at most this many matches (`truncated` says there were more). */
+const CSV_FIND_MAX_MATCHES = 10_000;
+/** Find stops after this long and answers with the matches found so far (contract §8.4). */
+const CSV_FIND_BUDGET_MS = 2000;
+/** A value edit is a "light" edit (patches, no full re-index) up to this many edits and changed records. */
+const CSV_LIGHT_MAX_EDITS = 2000;
+const CSV_PATCH_MAX_RECORDS = 5000;
+const CSV_LIGHT_MAX_CHARS = 2_000_000;
+
+/** Fidelity check state of one document (SHARED: EDIT GATE `checkTextFidelity`, contract §8.6). */
+interface CsvFidelityState {
+  /** True until the check has finished: the gate refuses every edit (`fidelity`, D-072). */
+  pending: boolean;
+  result?: TextFidelity;
+  /** "Edit anyway" was chosen for the result in `result` (per document session). */
+  accepted: boolean;
+}
+
+/** Index of the record that contains offset `x` (the last record that starts at or before it); -1 before the first. */
+function csvRecordAtOffset(idx: CsvIndex, x: number): number {
+  let lo = 0;
+  let hi = idx.count - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (idx.start[mid] <= x) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return found;
+}
+
+/** `text` with the sorted, non-overlapping `edits` (offsets of `text`) applied. */
+function spliceCsvText(text: string, edits: readonly CsvTextEdit[]): string {
+  const parts: string[] = [];
+  let at = 0;
+  for (const e of edits) {
+    parts.push(text.slice(at, e.start), e.text);
+    at = e.end;
+  }
+  parts.push(text.slice(at));
+  return parts.join('');
+}
+
+/** True when two decoded records have the same fields. */
+function sameCsvRecord(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/**
+ * One open delimited-text document, shared by all its CsvView panels (contract §8.1). The TextDocument stays the
+ * source of truth: every edit is planned as minimal text edits (planCsvEdit), applied with ONE workspace.applyEdit
+ * (= one VS Code undo step) and then followed by a patch of the changed rows. The delimiter is pinned at the first
+ * parse (only Change Delimiter re-pins it). `version` counts every content change; the webview must send the version
+ * it saw, and a different one is `stale` (strict rule, SPEC B). Our own change comes back as a document event with
+ * `expectVersion`; every other change is external (re-index, `invalidate`).
+ */
+class CsvDocState {
+  readonly queue = new SerialQueue();
+  readonly views = new Set<CsvView>();
+  readonly format: DelimitedFormat;
+  /** The pinned delimiter (' ' = runs of spaces); '' before the first parse. */
+  delimiter = '';
+  /** The pin came from detection on a file with no real columns yet (empty, one column): a text change detects again. */
+  private repinOnChange = false;
+  collapse = false;
+  /** Host version of the document: +1 on every content change (own edit, undo/redo, external change, Change Delimiter). */
+  version = 1;
+  model: CsvGridModel | undefined;
+  parseError: unknown;
+  fidelity: CsvFidelityState = { pending: true, accepted: false };
+  /** The document's edit-gate entry (set by the first panel). */
+  gate: EditGateDoc | undefined;
+  readonly gateSpec: EditGateDocSpec;
+  private index: CsvIndex | undefined;
+  private policy: CsvQuotePolicy | undefined;
+  /** The document text at `textVersion` (the cache is dropped by every change that is not ours). */
+  private text: string | undefined;
+  private textVersion = -1;
+  /** The index / model must be rebuilt from the document (it changed in a way we did not apply ourselves). */
+  private dirty = true;
+  private indexProblem: string | undefined;
+  private expectVersion: number | undefined;
+  private echoed = false;
+  /** A change that is not ours came; if the document is clean when it settles, the file was reloaded (check again). */
+  private reloadSuspected = false;
+  private checkSeq = 0;
+  private disposed = false;
+  private readonly key: string;
+  private readonly notify: Debounced;
+  private readonly subscriptions: vscode.Disposable[] = [];
+
+  private static readonly states = new Map<string, CsvDocState>();
+
+  static acquire(document: vscode.TextDocument): CsvDocState {
+    const key = document.uri.toString();
+    let state = CsvDocState.states.get(key);
+    if (!state || state.document !== document || state.disposed) {
+      state = new CsvDocState(document);
+      CsvDocState.states.set(key, state);
+    }
+    return state;
   }
 
-  private ensureParsed(): void {
-    if (this.session.isDisposed || this.parsedVersion === this.document.version) return;
-    this.parsedVersion = this.document.version;
+  private constructor(readonly document: vscode.TextDocument) {
+    this.key = document.uri.toString();
+    this.format = delimitedFormatOf(document.uri);
+    this.gateSpec = {
+      format: 'csv',
+      uri: document.uri,
+      computeEditState: () => this.computeEditState(),
+      version: () => this.version,
+      dirty: () => document.isDirty,
+    };
+    this.notify = debounce(() => this.refreshViews(), TEXT_DEBOUNCE_MS);
+    this.subscriptions.push(this.notify, vscode.workspace.onDidChangeTextDocument((e) => this.onDocumentChanged(e)));
+    // "Change Delimiter" for this file: pin the delimiter again (in the queue, so no edit runs half-way).
+    const onChosen = (key: string): void => {
+      if (key === this.key) void this.queue.run(() => this.repin()).catch((err: unknown) => logError(`[csv] Change Delimiter failed for ${this.key}`, err));
+    };
+    chosenDelimiterListeners.add(onChosen);
+    this.subscriptions.push({ dispose: () => chosenDelimiterListeners.delete(onChosen) });
+    // Parse right after the HTML is handed over, so the model is usually ready when the webview asks for it.
+    const initialParse = setTimeout(() => this.ensureIndexed(), 0);
+    this.subscriptions.push({ dispose: () => clearTimeout(initialParse) });
+    this.startFidelityCheck();
+  }
+
+  release(view: CsvView): void {
+    this.views.delete(view);
+    if (this.views.size > 0) return;
+    this.disposed = true;
+    if (CsvDocState.states.get(this.key) === this) CsvDocState.states.delete(this.key);
+    for (const subscription of this.subscriptions.splice(0)) subscription.dispose();
+  }
+
+  // ----- text, index and model -----
+
+  private readText(): string {
+    if (this.text === undefined || this.textVersion !== this.document.version) {
+      this.text = this.document.getText();
+      this.textVersion = this.document.version;
+    }
+    return this.text;
+  }
+
+  private quotePolicy(text: string, index: CsvIndex): CsvQuotePolicy {
+    return (this.policy ??= csvQuotePolicy(text, index));
+  }
+
+  /** Installs `csv` (parsed from `text`) as the model and builds the index for it. */
+  private install(text: string, csv: CsvModel): void {
+    const model = new CsvGridModel(csv, fileNameOf(this.document.uri));
+    model.getMeta().sheets[0].id = 'csv';
+    const index = indexCsv(text, this.delimiter, this.collapse);
+    this.indexProblem = undefined;
+    if (index.count !== csv.rows.length) {
+      // The index and the grid model must agree on the records; if they ever do not, nothing is edited.
+      this.indexProblem = 'FileStudio could not read this file safely enough to edit it.';
+      getLog().error(`[csv] Index (${index.count} records) and grid (${csv.rows.length} rows) disagree for ${this.key}`);
+    }
+    this.model = model;
+    this.index = index;
+    this.policy = undefined;
+    this.parseError = undefined;
+  }
+
+  /** Parses the document again when it changed outside our own edits (synchronous; also covers the debounce gap). */
+  ensureIndexed(): void {
+    if (!this.dirty || this.disposed) return;
+    this.dirty = false;
+    const text = this.readText();
     try {
-      const csv = parseDelimited(this.document.getText(), this.format, chosenDelimiters.get(this.document.uri.toString()));
-      this.model = new CsvGridModel(csv, this.session.fileName);
-      this.delimiter = csv.delimiter;
-      this.parseError = undefined;
+      const chosen = this.delimiter === '' ? chosenDelimiters.get(this.key) : this.delimiter;
+      const csv = parseDelimited(text, this.format, chosen);
+      if (this.delimiter === '') {
+        this.delimiter = csv.delimiter; // pinned at the first parse (contract §8.1)
+        this.repinOnChange = chosen === undefined && !csv.rows.slice(0, 50).some((r) => r.length > 1);
+        this.collapse = csv.delimiter === ' ';
+      }
+      this.install(text, csv);
     } catch (err) {
       this.model = undefined;
+      this.index = undefined;
       this.parseError = err ?? new Error('Unknown error');
       logError(`[csv] Could not parse ${this.document.uri.toString(true)}`, err);
+    }
+  }
+
+  /** Why no edit can be made now (a hard block, contract §8.5), or undefined. */
+  private blockMessage(): string | undefined {
+    if (this.parseError !== undefined) return 'FileStudio could not read this file, so it cannot be edited.';
+    if (this.indexProblem !== undefined) return this.indexProblem;
+    const quote = this.index?.unclosedQuoteRecord ?? -1;
+    if (quote >= 0) return `Row ${quote + 1} opens a quote that is never closed; editing could change the rest of the file.`;
+    return undefined;
+  }
+
+  // ----- edit state -----
+
+  private gateState(): DocGateState {
+    const f = this.fidelity;
+    return {
+      fidelity: { pending: f.pending, ok: f.result?.ok ?? false, accepted: f.accepted, ...(f.result?.blocked === undefined ? {} : { blocked: f.result.blocked }) },
+      block: this.blockMessage(),
+    };
+  }
+
+  private async computeEditState(): Promise<EditState> {
+    this.ensureIndexed();
+    const gate = await checkEditable('csv', this.document.uri, this.gateState(), this.document);
+    if (!gate.ok && gate.code === 'fidelity' && this.fidelity.pending) {
+      return { editable: false, code: 'fidelity', reason: EDIT_TEXT.checking, kinds: [] };
+    }
+    const state = editStateOf(gate, CSV_EDIT_KINDS);
+    const anyway = this.fidelity.result?.canEditAnyway;
+    if (!gate.ok && gate.code === 'fidelity' && anyway) state.canEditAnyway = anyway;
+    return state;
+  }
+
+  /** The edit state last computed (the init and every invalidate carry it). */
+  currentEditState(): EditState {
+    return this.gate?.state ?? viewOnlyEditState();
+  }
+
+  // ----- save-fidelity check (contract §8.6) -----
+
+  /** Runs checkTextFidelity; until it finishes, the document is not editable (D-072). */
+  private startFidelityCheck(): void {
+    const seq = ++this.checkSeq;
+    const previous = this.fidelity.result;
+    this.fidelity = { ...this.fidelity, pending: true };
+    void this.gate?.refresh();
+    void (async () => {
+      const delay = testApiEnabled ? Number(process.env.FILESTUDIO_TEST_FIDELITY_DELAY_MS) : 0;
+      if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+      let result: TextFidelity;
+      try {
+        result = await checkTextFidelity(this.document);
+      } catch (err) {
+        logError(`[csv] Fidelity check failed for ${this.key}`, err);
+        result = { ok: false, canEditAnyway: { title: EDIT_TEXT.fidelityTitle, details: [EDIT_TEXT.fidelityUnreadable] } };
+      }
+      if (seq !== this.checkSeq || this.disposed) return;
+      // An earlier "Edit anyway" only holds for the same list of changes.
+      const same =
+        previous !== undefined &&
+        previous.ok === result.ok &&
+        previous.blocked === result.blocked &&
+        JSON.stringify(previous.canEditAnyway) === JSON.stringify(result.canEditAnyway);
+      this.fidelity = { pending: false, result, accepted: same && this.fidelity.accepted };
+      getLog().info(
+        `[csv] ${fileNameOf(this.document.uri)}: ${result.ok ? 'saving in VS Code keeps the file as it is' : (result.blocked ?? (result.canEditAnyway?.details.join(' ') ?? 'saving changes the file'))}`,
+      );
+      await this.gate?.refresh();
+    })().catch((err: unknown) => logError(`[csv] Could not finish the fidelity check of ${this.key}`, err));
+  }
+
+  /** "Edit anyway" was clicked: the host asks itself; the click is never consent (contract §3.6). */
+  async editAnyway(): Promise<void> {
+    const f = this.fidelity;
+    const offer = f.result?.canEditAnyway;
+    if (f.pending || !offer || f.result?.blocked !== undefined || f.accepted) {
+      getLog().info(`[csv] 'editAnyway' for ${this.key} ignored: nothing to accept`);
+      return;
+    }
+    const answer = await ask('fidelity', offer.title, { modal: true, detail: offer.details.join('\n') }, 'Edit anyway');
+    if (answer !== 'Edit anyway' || this.fidelity !== f) return;
+    this.fidelity = { ...f, accepted: true };
+    await this.gate?.refresh();
+  }
+
+  // ----- changes of the document -----
+
+  private onDocumentChanged(e: vscode.TextDocumentChangeEvent): void {
+    if (e.document.uri.toString() !== this.key || e.contentChanges.length === 0) return; // dirty-flag-only events are skipped
+    if (this.expectVersion !== undefined && e.document.version === this.expectVersion && e.reason === undefined) {
+      this.echoed = true; // our own edit (contract §8.2 echo rule); applied by the edit flow
+      return;
+    }
+    this.externalChange();
+    // A change that leaves the document clean is a reload from disk or a Revert: check the file again (D-072). The
+    // dirty flag reaches the extension host a moment after the text, so it is read when the debounce fires.
+    this.reloadSuspected = true;
+  }
+
+  /** Something other than our own edit changed the text: new version now, re-index when the debounce fires (or earlier, on demand). */
+  private externalChange(): void {
+    if (this.repinOnChange) {
+      this.delimiter = ''; // the file had no columns when the delimiter was pinned: look again (0.2.0 did on every parse)
+      this.repinOnChange = false;
+    }
+    this.version++;
+    this.dirty = true;
+    this.text = undefined;
+    this.notify.schedule();
+  }
+
+  /** Debounced (150 ms): tell every panel. */
+  private refreshViews(): void {
+    if (this.disposed) return;
+    if (![...this.views].some((v) => v.session.panel.visible)) {
+      // every panel is hidden: no parse now (a big file would block the host while the user types in the text editor);
+      // the panels mark themselves stale and the first one shown parses (CsvView.refresh -> shown)
+      for (const view of [...this.views]) view.refresh(false);
+      return;
+    }
+    this.shown();
+    void this.gate?.refresh();
+    for (const view of [...this.views]) view.refresh(false);
+  }
+
+  /** A panel is visible: parse what changed meanwhile and run the save-fidelity re-check a reload asked for. */
+  shown(): void {
+    this.ensureIndexed();
+    if (this.reloadSuspected) {
+      this.reloadSuspected = false;
+      if (!this.document.isDirty) this.startFidelityCheck();
+    }
+  }
+
+  /** Change Delimiter (in the queue): pin again, new version, new init; edits planned before are stale. */
+  private repin(): void {
+    this.delimiter = ''; // the next parse takes the chosen delimiter (or detects one)
+    this.dirty = true;
+    this.text = undefined;
+    this.version++;
+    this.ensureIndexed();
+    void this.gate?.refresh();
+    for (const view of [...this.views]) view.refresh(true);
+  }
+
+  // ----- edits (contract §8.2) -----
+
+  edit(view: CsvView, msg: MessageOf<'edit'>): Promise<void> {
+    return this.queue.run(() => this.runEdit(view, msg));
+  }
+
+  private async runEdit(view: CsvView, msg: MessageOf<'edit'>): Promise<void> {
+    const document = this.document;
+    this.ensureIndexed();
+    // §3.2 steps 1-3: kill switch, read-only, document state.
+    const gate = await checkEditable('csv', document.uri, this.gateState(), document);
+    if (!gate.ok) {
+      view.session.rejectEdit(msg.editId, gate.code, gate.reason);
+      if (gate.code === 'disabled' || gate.code === 'readOnly') void this.gate?.refresh(); // the panels follow the setting
+      return;
+    }
+    const heavy = this.wholeFileTitle(msg.intent);
+    if (heavy === undefined) await this.planAndApply(view, msg);
+    else await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: heavy }, () => this.planAndApply(view, msg));
+    if (msg.then === 'save' && view.lastAccepted === msg.editId) await this.save(`edit ${msg.editId}`);
+  }
+
+  private async save(why: string): Promise<void> {
+    try {
+      await vscode.workspace.save(this.document.uri);
+    } catch (err) {
+      logError(`[csv] Could not save ${this.key} (${why})`, err);
+    }
+  }
+
+  /** The progress title of a whole-file operation (sort, column insert / delete, Replace All, big writes), or undefined. */
+  private wholeFileTitle(i: EditIntent): string | undefined {
+    const n = (count: number): string => count.toLocaleString('en-US');
+    const rows = this.index?.count ?? 0;
+    switch (i.kind) {
+      case 'sort':
+        return `Sorting ${n(rows)} rows…`;
+      case 'insertCols':
+      case 'deleteCols':
+        return `Updating ${n(rows)} rows…`;
+      case 'replaceAll':
+        return `Replacing in ${n(rows)} rows…`;
+      case 'setCells':
+        return i.cells.length > CSV_LIGHT_MAX_EDITS ? `Writing ${n(i.cells.length)} cells…` : undefined;
+      case 'clear': {
+        let area = 0;
+        for (const r of i.ranges) area += (r.r1 - r.r0 + 1) * (r.c1 - r.c0 + 1);
+        return area > CSV_LIGHT_MAX_EDITS ? `Clearing ${n(area)} cells…` : undefined;
+      }
+      default:
+        return undefined;
+    }
+  }
+
+  /** The records an intent writes into, for the guard (at most ~2,000 of them; a sample for big ranges). */
+  private targetRecords(i: EditIntent, count: number): number[] {
+    const set = new Set<number>();
+    if (i.kind === 'setCells') {
+      for (const [r] of i.cells) if (r < count) set.add(r);
+    } else if (i.kind === 'clear') {
+      for (const range of i.ranges) {
+        for (let r = range.r0; r <= Math.min(range.r1, count - 1) && set.size < CSV_LIGHT_MAX_EDITS; r++) set.add(r);
+        if (range.r1 >= count - 1 && count > 0) set.add(count - 1);
+      }
+    } else if (count > 0) {
+      set.add(0);
+      set.add(count - 1);
+    }
+    return [...set];
+  }
+
+  /**
+   * §3.2 step 4-5. Everything up to the `applyEdit` call is synchronous (no await between the version check and the
+   * call), so an edit planned for version N never lands on text of version N+1.
+   */
+  private async planAndApply(view: CsvView, msg: MessageOf<'edit'>): Promise<void> {
+    const document = this.document;
+    const session = view.session;
+    const reject = (code: EditRejectCode, reason: string): void => session.rejectEdit(msg.editId, code, reason);
+    const off = disabledEditSetting('csv', document.uri); // read again: the setting may have changed while we waited
+    if (off !== undefined) return reject('disabled', EDIT_TEXT.disabled(off));
+    this.ensureIndexed();
+    const again = documentGate(this.gateState());
+    if (!again.ok) return reject(again.code, again.reason);
+    const model = this.model;
+    const index = this.index;
+    if (!model || !index) return reject('internal', EDIT_TEXT.internal);
+    if (msg.baseVersion !== this.version) {
+      reject('stale', EDIT_TEXT.stale);
+      view.refresh(false, true); // "the view was refreshed"
+      return;
+    }
+    const intent = msg.intent;
+    if (!CSV_EDIT_KINDS.includes(intent.kind)) return reject('blocked', EDIT_TEXT.notAvailable);
+
+    const text = this.readText();
+    const eol = document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
+    let edits: CsvTextEdit[];
+    try {
+      edits = planCsvEdit(text, index, this.quotePolicy(text, index), eol, intent);
+    } catch (err) {
+      if (err instanceof CsvEditBlocked) return reject('blocked', err.message);
+      if (err instanceof Error && err.constructor === Error) return reject('invalid', err.message);
+      logError(`[csv] Could not plan an edit of ${this.key}`, err);
+      return reject('internal', EDIT_TEXT.internal);
+    }
+    const unholdable = await unencodableText(document, edits);
+    if (unholdable !== undefined) return reject('blocked', unholdable);
+    // Guard: the records we are about to change must read the same from the index as in the grid the user sees.
+    const rows = model.csv.rows;
+    const mismatch =
+      rows.length !== index.count ||
+      this.targetRecords(intent, index.count).some((r) => !sameCsvRecord(decodeCsvRecord(text, index, r), rows[r]));
+    if (mismatch) {
+      getLog().error(`[csv] Edit ${msg.editId} of ${this.key}: the index and the grid disagree; nothing was changed`);
+      this.dirty = true;
+      this.text = undefined;
+      this.notify.schedule();
+      return reject('internal', EDIT_TEXT.internal);
+    }
+    if (edits.length === 0) {
+      view.accepted(msg.editId, this.version, []); // nothing to write (a no-op edit, e.g. '' into a cell that does not exist)
+      return;
+    }
+    const we = new vscode.WorkspaceEdit();
+    for (const e of edits) {
+      const a = document.positionAt(e.start);
+      const b = document.positionAt(e.end);
+      we.replace(document.uri, new vscode.Range(a.line, a.character, b.line, b.character), e.text);
+    }
+    const expect = document.version + 1;
+    this.expectVersion = expect;
+    this.echoed = false;
+    let applied = false;
+    try {
+      applied = await vscode.workspace.applyEdit(we);
+    } catch (err) {
+      logError(`[csv] Could not apply edit ${msg.editId} to ${this.key}`, err);
+    }
+    const own = applied && this.echoed && document.version === expect;
+    this.expectVersion = undefined;
+    if (!applied) {
+      // VS Code refused (for example read-only in this session): the file was not changed; show the document again.
+      this.dirty = true;
+      this.text = undefined;
+      reject('failed', EDIT_TEXT.failed);
+      this.refreshViews();
+      return;
+    }
+    if (!own) {
+      // The change did not come back as expected (or another change landed meanwhile): treat it like an external change.
+      getLog().warn(`[csv] Edit ${msg.editId} of ${this.key} was applied but its change event did not match; refreshing`);
+      this.externalChange();
+      view.accepted(msg.editId, this.version, []);
+      return;
+    }
+    this.afterOwnEdit(view, msg, text, index, edits);
+  }
+
+  /** The document now holds our edit: bring the index and the model up to date and tell every panel. */
+  private afterOwnEdit(view: CsvView, msg: MessageOf<'edit'>, text: string, oldIndex: CsvIndex, edits: CsvTextEdit[]): void {
+    const document = this.document;
+    const light = (msg.intent.kind === 'setCells' || msg.intent.kind === 'clear') && this.tryLightUpdate(view, msg, text, oldIndex, edits);
+    if (light) return;
+    // Structural kinds, sort, Replace All, big edits: read the text again and rebuild everything.
+    this.text = document.getText();
+    this.textVersion = document.version;
+    this.version++;
+    this.dirty = true;
+    this.ensureIndexed();
+    void this.gate?.refresh();
+    view.accepted(msg.editId, this.version, undefined);
+    for (const v of [...this.views]) v.refresh(false, v === view);
+  }
+
+  /**
+   * Value edit: splice the cached text, re-scan only the touched records, shift the later offsets, update `model.rows`
+   * (column widths stay) and send patches. False when anything does not add up (the caller rebuilds everything).
+   */
+  private tryLightUpdate(view: CsvView, msg: MessageOf<'edit'>, text: string, oldIndex: CsvIndex, edits: CsvTextEdit[]): boolean {
+    const model = this.model;
+    const document = this.document;
+    if (!model || edits.length > CSV_LIGHT_MAX_EDITS) return false;
+    let size = 0;
+    for (const e of edits) size += e.end - e.start + e.text.length;
+    if (size > CSV_LIGHT_MAX_CHARS) return false;
+    const newText = spliceCsvText(text, edits);
+    // Check what VS Code really wrote at every edit against what we expect (it unifies line breaks, for example).
+    let growth = 0;
+    const spans: [number, number][] = [];
+    for (const e of edits) {
+      const ns = e.start + growth;
+      const ne = ns + e.text.length;
+      growth += e.text.length - (e.end - e.start);
+      const a = document.positionAt(ns);
+      const b = document.positionAt(ne);
+      if (document.getText(new vscode.Range(a.line, a.character, b.line, b.character)) !== e.text) {
+        getLog().warn(`[csv] VS Code wrote something else than planned in ${this.key}; rebuilding from the document`);
+        return false;
+      }
+      spans.push([ns, ne]);
+    }
+    const newIndex = shiftCsvIndex(oldIndex, edits, newText);
+    if (newIndex.count < oldIndex.count || newIndex.unclosedQuoteRecord >= 0) return false;
+    // The records touched by the edits, in the new index.
+    const touched = new Set<number>();
+    let lo = Infinity;
+    let hi = -1;
+    for (const [ns, ne] of spans) {
+      const ra = Math.max(0, csvRecordAtOffset(newIndex, ns));
+      const rb = Math.max(ra, csvRecordAtOffset(newIndex, Math.max(ns, ne - 1)));
+      if (rb - ra > CSV_PATCH_MAX_RECORDS) return false;
+      for (let r = ra; r <= rb; r++) touched.add(r);
+      lo = Math.min(lo, ra);
+      hi = Math.max(hi, rb);
+    }
+    const added = newIndex.count - oldIndex.count;
+    if (added > 0) {
+      if (hi !== newIndex.count - 1) return false; // records appear only at the end for a value edit
+      for (let r = oldIndex.count; r < newIndex.count; r++) touched.add(r);
+      lo = Math.min(lo, oldIndex.count);
+    }
+    if (hi < 0 || hi - lo + 1 > CSV_PATCH_MAX_RECORDS) return false;
+    const rows = model.csv.rows;
+    const sheet = model.getMeta().sheets[0];
+    const before = [sheet.rowCount, sheet.colCount];
+    for (const r of touched) {
+      const record = decodeCsvRecord(newText, newIndex, r);
+      rows[r] = record;
+      if (record.length > sheet.colCount) sheet.colCount = record.length;
+    }
+    rows.length = newIndex.count;
+    let used = rows.length;
+    while (used > 0 && rows[used - 1].every((field) => !field)) used--;
+    sheet.rowCount = Math.max(1, used);
+    const dimsChanged = sheet.rowCount !== before[0] || sheet.colCount !== before[1];
+    this.text = newText;
+    this.textVersion = document.version;
+    this.index = newIndex;
+    this.version++;
+    const patch: RowsPatch = { sheetId: 'csv', start: lo, end: hi + 1, ...model.getRows(0, lo, hi + 1) };
+    view.accepted(msg.editId, this.version, [patch]);
+    if (dimsChanged) view.session.post({ type: 'patch', version: this.version, patches: [], sheets: [sheet] });
+    for (const other of this.views) {
+      if (other === view) continue;
+      if (other.canReceivePatches()) {
+        other.session.post({ type: 'patch', version: this.version, patches: [patch], ...(dimsChanged ? { sheets: [sheet] } : {}) });
+      } else {
+        other.stale = true; // hidden: gets the whole state when shown
+      }
+    }
+    return true;
+  }
+
+  // ----- commands from the grid while an edit is in flight (§2.7 `command`, D-067) -----
+
+  command(view: CsvView, msg: MessageOf<'command'>): Promise<void> {
+    return this.queue.run(async () => {
+      if (msg.id === 'save') {
+        await this.save('command');
+        return;
+      }
+      // VS Code runs undo / redo for the active editor only: another tab must not change this document by mistake.
+      if (view.session.panel.active === false) {
+        getLog().info(`[csv] '${msg.id}' for ${this.key} ignored: this editor is not the active tab`);
+        return;
+      }
+      await vscode.commands.executeCommand(msg.id);
+    });
+  }
+
+  // ----- Find (contract §8.4) -----
+
+  /** Host search over the grid's values (never over the text); does not wait for the queue. */
+  find(view: CsvView, msg: MessageOf<'find'>): void {
+    const reply = (r: Partial<Extract<HostMessage, { type: 'findResult' }>>): void =>
+      view.session.post({ type: 'findResult', reqId: msg.reqId, version: this.version, matches: [], total: 0, truncated: false, ...r });
+    try {
+      this.ensureIndexed();
+      const model = this.model;
+      if (!model) return reply({ error: EDIT_TEXT.internal });
+      const found = csvFindPattern(msg.query);
+      if ('invalid' in found) return reply({ error: found.invalid });
+      const { re, maxCell } = found;
+      let skippedLong = false;
+      type Hit = { sheetId: SheetId; r: number; c: number };
+      const all: Hit[] = [];
+      let first: Hit | undefined;
+      let last: Hit | undefined;
+      let after: Hit | undefined; // the first match after `from`
+      let before: Hit | undefined; // the last match before `from`
+      let total = 0;
+      let partial = false;
+      const from = msg.from;
+      const started = Date.now();
+      const rows = model.csv.rows;
+      scan: for (let r = 0; r < rows.length; r++) {
+        if (!msg.query.regex && (r & 255) === 0 && Date.now() - started > CSV_FIND_BUDGET_MS) {
+          partial = true;
+          break scan;
+        }
+        const row = rows[r];
+        for (let c = 0; c < row.length; c++) {
+          const v = row[c];
+          if (v === '' || typeof v !== 'string') continue; // like Replace All: an empty value is never a match
+          if (msg.query.regex) {
+            // a pattern check cannot catch every slow regex: bound the cell length and check the clock per cell
+            if (Date.now() - started > CSV_FIND_BUDGET_MS) {
+              partial = true;
+              break scan;
+            }
+            if (v.length > maxCell) {
+              skippedLong = true;
+              continue;
+            }
+          }
+          re.lastIndex = 0;
+          if (!re.test(v)) continue;
+          total++;
+          const hit: Hit = { sheetId: 'csv', r, c };
+          first ??= hit;
+          last = hit;
+          if (from) {
+            if (r < from.r || (r === from.r && c < from.c)) before = hit;
+            else if (!after && (r > from.r || c > from.c)) after = hit;
+          }
+          if (msg.direction === 'all' && all.length < CSV_FIND_MAX_MATCHES) all.push(hit);
+        }
+      }
+      const pick = msg.direction === 'next' ? (from ? (after ?? (partial ? undefined : first)) : first) /* a stopped scan must not wrap to the top */ : msg.direction === 'prev' ? (from ? (before ?? last) : last) : undefined;
+      const matches = msg.direction === 'all' ? all : pick ? [pick] : [];
+      reply({
+        matches,
+        total,
+        truncated: partial || skippedLong || (msg.direction === 'all' && total > all.length),
+        ...(partial
+          ? { error: 'The search took too long and was stopped. Showing the matches found so far.' }
+          : skippedLong
+            ? { error: 'Some values are too long for this regular expression and were skipped.' }
+            : {}),
+      });
+    } catch (err) {
+      logError(`[csv] Find failed for ${this.key}`, err);
+      reply({ error: EDIT_TEXT.internal });
+    }
+  }
+}
+
+// ----- csv view -----
+
+/**
+ * One CSV/TSV/PSV/SSV panel. The document-wide work (parse, index, edits, versions, find) is in CsvDocState, shared by
+ * all panels of the document; the panel answers grid requests and tells its webview what changed.
+ */
+class CsvView {
+  readonly session: ViewerSession;
+  /** The text changed (or the state did) while the panel was hidden: it is refreshed when shown again. */
+  stale = false;
+  /** The editId of the last edit this panel had accepted (used by `then: 'save'`). */
+  lastAccepted = -1;
+  private readonly state: CsvDocState;
+  private readonly gate: EditGateHandle;
+  /** Delimiter announced in the last init: the webview shows it, so a different one needs a new init. */
+  private initDelimiter: string | undefined;
+
+  constructor(document: vscode.TextDocument, panel: vscode.WebviewPanel) {
+    this.state = CsvDocState.acquire(document);
+    const state = this.state;
+    this.session = new ViewerSession(panel, document.uri, 'csv', (msg) => this.onMessage(msg));
+    state.views.add(this);
+    // (v0.2.0) The document's edit gate entry (settings listener, read-only state, test API); its state is ours.
+    this.gate = attachEditGateDoc(state.gateSpec, (editState) => {
+      if (this.session.isReady) this.session.post({ type: 'editState', state: editState });
+    });
+    state.gate = this.gate.doc;
+    this.session.editHandlers = {
+      version: () => state.version,
+      onEdit: (msg) => state.edit(this, msg),
+      onEditAnyway: () => state.editAnyway(),
+      onFind: (msg) => state.find(this, msg),
+      onCommand: (msg) => state.command(this, msg),
+    };
+    this.session.onDispose(this.gate);
+    this.session.onDispose({ dispose: () => state.release(this) });
+    // A big file blocks the extension host for seconds per parse: a hidden panel refreshes when it is shown again.
+    this.session.onDispose(
+      panel.onDidChangeViewState(() => {
+        if (panel.visible && this.stale) this.refresh(false);
+      }),
+    );
+  }
+
+  /** True when the webview is loaded and visible (a hidden one is refreshed as a whole when shown). */
+  canReceivePatches(): boolean {
+    return this.session.isReady && this.session.panel.visible && this.session.shown === 'content' && this.initDelimiter === this.state.delimiter;
+  }
+
+  /** The grid's rows are served from the model, at the host version the model belongs to. */
+  private answerRows(msg: MessageOf<'getRows'>): void {
+    this.state.ensureIndexed();
+    const model = this.state.model;
+    if (!model) {
+      this.session.postError(`"${this.session.fileName}" could not be displayed`, this.state.parseError, true);
+      return;
+    }
+    try {
+      const { rows, styles } = model.getRows(msg.sheet, msg.start, msg.end, msg.c0, msg.c1);
+      const columns = msg.c0 === undefined ? {} : { c0: msg.c0, c1: msg.c1 };
+      this.session.post({
+        type: 'rows',
+        reqId: msg.reqId,
+        sheet: msg.sheet,
+        start: msg.start,
+        end: msg.end,
+        ...columns,
+        rows,
+        styles,
+        version: this.state.version,
+        sheetId: 'csv',
+      });
+    } catch (err) {
+      this.session.postError(`Could not read rows ${msg.start + 1}-${msg.end} of sheet ${msg.sheet + 1}`, err);
     }
   }
 
   private onMessage(msg: WebviewMessage): Promise<void> | void {
     switch (msg.type) {
       case 'ready':
-        this.ensureParsed();
-        this.sendInit();
-        return;
+        getLog().info(`[csv] ${this.session.fileName}: viewer ready`); // tests wait for this line (the webview is loaded)
+        this.state.ensureIndexed();
+        // The first edit state is known before the init is sent (the gate's listeners only report later changes).
+        return this.gate.doc.refresh().then((computed) => this.sendInit(this.gate.doc.state ?? computed));
       case 'getRows':
-        // Served from the current model; a pending re-parse is followed by 'invalidate'.
-        answerGetRows(this.session, this.model, msg, this.parseError);
+        this.answerRows(msg);
         return;
       case 'getStats':
-        answerGetStats(this.session, this.model, msg);
+        this.state.ensureIndexed();
+        answerGetStats(this.session, this.state.model, msg);
         return;
       default:
         return handleCommonMessage(this.session, msg, { allowLocal: true });
     }
   }
 
-  private sendInit(): void {
-    if (!this.model) {
-      this.session.postError(`Could not parse "${this.session.fileName}"`, this.parseError, true); // logged by ensureParsed
+  private sendInit(editState: EditState = this.state.currentEditState()): void {
+    const state = this.state;
+    state.ensureIndexed();
+    if (!state.model) {
+      this.session.postError(`Could not parse "${this.session.fileName}"`, state.parseError, true); // logged by ensureIndexed
       return;
     }
     try {
@@ -4541,29 +5695,42 @@ class CsvView {
         type: 'init',
         kind: 'csv',
         fileName: this.session.fileName,
-        meta: this.model.getMeta(),
-        readOnly: true,
-        delimited: { format: this.format, delimiter: this.delimiter },
-        editState: viewOnlyEditState(),
+        meta: state.model.getMeta(),
+        readOnly: !editState.editable,
+        delimited: { format: state.format, delimiter: state.delimiter },
+        version: state.version,
+        editState,
       });
-      this.initDelimiter = this.delimiter;
+      this.initDelimiter = state.delimiter;
+      this.stale = false;
     } catch (err) {
       this.session.postError(`Could not display "${this.session.fileName}"`, err);
     }
   }
 
-  /** Debounced: the text changed (typing in a text editor, undo, external reload). */
-  private refresh(): void {
-    this.stale = !this.session.panel.visible;
+  /** Answers an accepted edit (exactly one per edit). `patches` undefined = the whole view follows (`invalidate`). */
+  accepted(editId: number, version: number, patches: RowsPatch[] | undefined): void {
+    this.lastAccepted = editId;
+    this.session.post({ type: 'editResult', editId, accepted: true, version, ...(patches ? { patches } : {}) });
+  }
+
+  /**
+   * The document changed: a new init when the view never showed content or `forceInit` (Change Delimiter), else
+   * `invalidate` (drop the row cache, ask for the visible rows again). A hidden panel waits until it is shown, unless
+   * `now` (the sender of an edit is visible by definition).
+   */
+  refresh(forceInit: boolean, now = false): void {
+    this.stale = !this.session.panel.visible && !now;
     if (this.stale) return;
-    this.ensureParsed();
+    this.state.shown();
     if (!this.session.isReady) return; // 'ready' will send init from the current text
-    if (!this.model || this.session.shown !== 'content' || this.delimiter !== this.initDelimiter) {
+    const state = this.state;
+    if (!state.model || this.session.shown !== 'content' || forceInit || state.delimiter !== this.initDelimiter) {
       this.sendInit();
       return;
     }
     try {
-      this.session.post({ type: 'invalidate', meta: this.model.getMeta(), editState: viewOnlyEditState() });
+      this.session.post({ type: 'invalidate', meta: state.model.getMeta(), version: state.version, editState: state.currentEditState() });
     } catch (err) {
       this.session.postError(`Could not display "${this.session.fileName}"`, err);
     }
@@ -4577,7 +5744,54 @@ const TASK_MARKER_TEXT_RE = /^\[[ xX]\]$/;
 
 function markdownMode(uri: vscode.Uri): MarkdownMode {
   const mode = vscode.workspace.getConfiguration('fileStudio', uri).get<string>('markdown.defaultMode');
-  return mode === 'split' || mode === 'wysiwyg' ? mode : 'preview';
+  // 0.2.1: the values are 'preview' and 'edit'. Old values keep working: 'wysiwyg' (old name of Edit) = 'edit';
+  // 'split' (the split view was removed) = 'preview'. Anything else = 'preview'.
+  return mode === 'edit' || mode === 'wysiwyg' ? 'wysiwyg' : 'preview';
+}
+
+/** (0.2.1) Old values of fileStudio.markdown.defaultMode and the value with the same meaning now. */
+const MD_OLD_MODE_VALUES: Record<string, string> = { split: 'preview', wysiwyg: 'edit' };
+const MD_MODE_SCOPES = [
+  { field: 'globalValue', target: vscode.ConfigurationTarget.Global, name: 'user settings' },
+  { field: 'workspaceValue', target: vscode.ConfigurationTarget.Workspace, name: 'workspace settings' },
+  { field: 'workspaceFolderValue', target: vscode.ConfigurationTarget.WorkspaceFolder, name: 'folder settings' },
+] as const;
+
+/** The settings scopes of `uri` where fileStudio.markdown.defaultMode has an old value. */
+function oldMarkdownModeScopes(uri: vscode.Uri) {
+  const info = vscode.workspace.getConfiguration('fileStudio', uri).inspect<string>('markdown.defaultMode');
+  return MD_MODE_SCOPES.flatMap((scope) => {
+    // Without a .code-workspace file, the folder value is the workspace value (the same .vscode/settings.json).
+    if (scope.target === vscode.ConfigurationTarget.WorkspaceFolder && !vscode.workspace.workspaceFile) return [];
+    const value = info?.[scope.field];
+    return typeof value === 'string' && Object.hasOwn(MD_OLD_MODE_VALUES, value) ? [{ ...scope, value }] : [];
+  });
+}
+
+/**
+ * (0.2.1) When fileStudio.markdown.defaultMode has an old value, says so once with an "Update setting" button. The
+ * settings files are changed only after the click (data safety: they can be tracked files), in the scopes that still
+ * have an old value then. Returns whether the message was shown.
+ */
+function offerMarkdownModeUpdate(uri: vscode.Uri): boolean {
+  const found = oldMarkdownModeScopes(uri);
+  if (!found.length) return false;
+  const why = (value: string) =>
+    value === 'split'
+      ? 'the split view was removed; this value opens Preview, the new value is "preview"'
+      : `its new name is "${MD_OLD_MODE_VALUES[value]}"`;
+  const where = found.map((s) => `"${s.value}" in your ${s.name} (${why(s.value)})`).join(' and ');
+  const message = `FileStudio: the setting fileStudio.markdown.defaultMode has the old value ${where}. It still works.`;
+  void vscode.window.showInformationMessage(message, 'Update setting').then(async (choice) => {
+    if (choice !== 'Update setting') return;
+    try {
+      const config = vscode.workspace.getConfiguration('fileStudio', uri);
+      for (const s of oldMarkdownModeScopes(uri)) await config.update('markdown.defaultMode', MD_OLD_MODE_VALUES[s.value], s.target);
+    } catch (err) {
+      void vscode.window.showErrorMessage(`FileStudio could not update the setting: ${errorMessageOf(err)}`);
+    }
+  });
+  return true;
 }
 
 /** Settings that make VS Code treat a file as read-only (re-checked when one of them changes). */
@@ -4622,15 +5836,18 @@ function resolveMarkdownResource(href: string, documentUri: vscode.Uri, webview:
 /** WYSIWYG is off above this many characters or top-level blocks (contract §9.3). */
 const MD_WYSIWYG_MAX_CHARS = 200_000;
 const MD_WYSIWYG_MAX_BLOCKS = 3_000;
-const MD_TOO_LARGE = 'This file is too large for WYSIWYG editing. Use Split to edit the Markdown source.';
+const MD_TOO_LARGE = 'This file is too large for Edit mode. Use Text edit to change the Markdown source.';
+/** (0.2.1, B2) Above the weight limit (tables and lists count more than paragraphs, see markdownWeight) WYSIWYG is off too. */
+const MD_TOO_HEAVY = `This file is too heavy for Edit mode (limit ${MD_WEIGHT_LIMIT.toLocaleString('en-US')} weight points: a paragraph is 1, a table row about 1.5). Use Text edit to change the Markdown source.`;
 const MD_OTHER_PARTS = 'This change would also change other parts of the file; it was not applied.';
-/** Our own `revealRange` and the scroll events it causes (Split) are ignored for this long. */
-const MD_REVEAL_ECHO_MS = 150;
 /** `onWillSaveTextDocument` waits this long for the webview's last typing; then the save goes on without it. */
 const MD_FLUSH_TIMEOUT_MS = 1_000;
+/** (0.2.1 B5) How long Save waits for a cell editor to commit its draft. */
+const SHEET_FLUSH_TIMEOUT_MS = 2_000;
 /** After a change that leaves the document clean (a reload from disk), the fidelity check runs again after this pause. */
 const MD_FIDELITY_RECHECK_MS = 300;
 const MD_NOT_SAVED_YET = 'FileStudio: Your last typing was not saved yet.';
+const MD_TEXT_EDIT_NOT_FLUSHED = 'FileStudio: Your last typing is not saved yet. Try Text edit again.';
 
 /** Result of checkTextFidelity as the Markdown view keeps it (contract §8.6, D-072). */
 interface MdFidelity {
@@ -4754,11 +5971,12 @@ async function markdownEditState(document: vscode.TextDocument): Promise<EditSta
 }
 
 /** Whether WYSIWYG can be used for `source` (size limits only; `blockCount` when known). */
-function mdLimitsOf(source: string, blockCount?: number): { wysiwyg: boolean; reason?: string } {
+function mdLimitsOf(source: string, blockCount?: number, weight?: number): { wysiwyg: boolean; reason?: string; weight?: number } {
   if (source.length > MD_WYSIWYG_MAX_CHARS || (blockCount !== undefined && blockCount > MD_WYSIWYG_MAX_BLOCKS)) {
     return { wysiwyg: false, reason: MD_TOO_LARGE };
   }
-  return { wysiwyg: true };
+  if (weight !== undefined && weight > MD_WEIGHT_LIMIT) return { wysiwyg: false, reason: MD_TOO_HEAVY, weight };
+  return weight === undefined ? { wysiwyg: true } : { wysiwyg: true, weight };
 }
 
 /** Whether the edit state allows showing the WYSIWYG editor (read-only while the save check is open: "Edit anyway"). */
@@ -4796,10 +6014,7 @@ class MarkdownView {
   private mode: MarkdownMode;
   private readonly docState: MdDocState;
   /** The size limits of the last rendering (an edit is refused when WYSIWYG is not allowed for the document any more). */
-  private limits: { wysiwyg: boolean; reason?: string } = { wysiwyg: true };
-  /** Split: the text editor the user scrolled last, and when we revealed a line ourselves (echo guard). */
-  private lastUserEditor: vscode.TextEditor | undefined;
-  private lastReveal = 0;
+  private limits: { wysiwyg: boolean; reason?: string; weight?: number } = { wysiwyg: true };
   /** WYSIWYG: flush requests the webview has not answered yet. */
   private flushId = 0;
   private readonly flushes = new Map<number, () => void>();
@@ -4843,11 +6058,9 @@ class MarkdownView {
       onEditAnyway: () => this.onEditAnyway(),
       onCommand: (msg) => this.onCommand(msg),
       onSetMode: (msg) => this.onSetMode(msg),
-      onPreviewScrolled: (msg) => this.onPreviewScrolled(msg),
       onFlushed: (msg) => this.onFlushed(msg),
     };
-    // Split: the source editor scrolled -> the preview follows. WYSIWYG: Save All / auto save ask the editor to flush.
-    this.session.onDispose(vscode.window.onDidChangeTextEditorVisibleRanges((e) => this.onEditorScrolled(e)));
+    // Edit mode: Save All / auto save ask the editor to flush.
     this.session.onDispose(vscode.workspace.onWillSaveTextDocument((e) => this.onWillSave(e)));
     this.session.onDispose(onTextDocumentChanged(document, () => this.onCleanChange()));
     this.session.onDispose({ dispose: () => this.endFlushes() });
@@ -4861,12 +6074,61 @@ class MarkdownView {
         return this.firstEditStateCheck.then(() => this.sendInit());
       case 'toggleTask':
         return this.toggleTask(msg);
+      case 'saveDiagram':
+        return this.saveDiagram(msg);
       default:
         // A link to this very document (readme.md#usage) scrolls the preview instead of opening the source.
         return handleCommonMessage(this.session, msg, {
           allowLocal: true,
           onSameDocument: (fragment) => this.session.post({ type: 'scrollToFragment', fragment }),
         });
+    }
+  }
+
+  // ----- save a diagram (0.2.1, D5) -----
+
+  /**
+   * The webview sends a Mermaid diagram as an image (SVG text or PNG bytes). The user picks the file; it always gets the
+   * right extension, is checked to be what it claims to be, and never goes over the Markdown file itself. Nothing in the
+   * Markdown document changes.
+   */
+  private async saveDiagram(msg: MessageOf<'saveDiagram'>): Promise<void> {
+    const ext = msg.format;
+    const bytes = decodeDiagramImage(msg.format, msg.data);
+    if (!bytes) {
+      void vscode.window.showErrorMessage('FileStudio could not save the diagram: the image is not valid. Nothing was saved.');
+      return;
+    }
+    const name = msg.name.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(svg|png)$/i, '').trim() || 'diagram';
+    let target = await vscode.window.showSaveDialog({
+      defaultUri: vscode.Uri.joinPath(this.document.uri, '..', `${name}.${ext}`),
+      filters: ext === 'svg' ? { 'SVG image': ['svg'] } : { 'PNG image': ['png'] },
+      saveLabel: 'Save diagram',
+      title: `Save the diagram as ${ext.toUpperCase()}`,
+    });
+    if (!target) return;
+    try {
+      if (!target.path.toLowerCase().endsWith(`.${ext}`)) {
+        // The save dialog asked about the name without the extension: a file with the extension may already exist.
+        target = target.with({ path: `${target.path}.${ext}` });
+        const exists = await vscode.workspace.fs.stat(target).then(
+          () => true,
+          () => false,
+        );
+        if (exists) {
+          void vscode.window.showErrorMessage(`FileStudio did not save the diagram: ${path.posix.basename(target.path)} already exists. Choose another name.`);
+          return;
+        }
+      }
+      if (target.toString() === this.document.uri.toString()) {
+        void vscode.window.showErrorMessage('FileStudio did not save the diagram: it would replace the Markdown file.');
+        return;
+      }
+      await vscode.workspace.fs.writeFile(target, bytes);
+      void vscode.window.showInformationMessage(`Diagram saved as ${path.posix.basename(target.path)}.`);
+    } catch (err) {
+      logError(`[markdown] Could not save a diagram of ${this.document.uri.toString(true)}`, err);
+      void vscode.window.showErrorMessage(`FileStudio could not save the diagram: ${errorMessageOf(err)}`);
     }
   }
 
@@ -4883,16 +6145,16 @@ class MarkdownView {
       let limits = mdLimitsOf(source);
       let blocks: MdBlock[] | undefined;
       // The block count is needed in WYSIWYG and when the file has more lines than the block limit (every block has at
-      // least one line of its own, so a file with fewer lines is always under the limit: Preview and Split open without
+      // least one line of its own, so a file with fewer lines is always under the limit: Preview opens without
       // parsing the document for blocks nobody asked for).
       const countBlocks = this.mode === 'wysiwyg' || this.document.lineCount > MD_WYSIWYG_MAX_BLOCKS;
       if (limits.wysiwyg && countBlocks) {
         blocks = markdownBlocks(source, { contextCheck: this.mode === 'wysiwyg' });
-        limits = mdLimitsOf(source, blocks.filter((block) => block.kind !== 'gap').length);
+        limits = mdLimitsOf(source, blocks.filter((block) => block.kind !== 'gap').length, markdownWeight(source, blocks));
         if (!limits.wysiwyg) blocks = undefined;
       }
       if (this.mode === 'wysiwyg' && !(limits.wysiwyg && mdWysiwygShown(this.editState))) {
-        getLog().info(`[markdown] ${this.session.fileName}: WYSIWYG is not available (${limits.reason ?? this.editState.reason ?? 'editing is off'}); showing the preview`);
+        getLog().info(`[markdown] ${this.session.fileName}: Edit mode is not available (${limits.reason ?? this.editState.reason ?? 'editing is off'}); showing the preview`);
         this.mode = 'preview';
         blocks = undefined;
       }
@@ -5002,51 +6264,26 @@ class MarkdownView {
     if (!this.document.isDirty) scheduleMdFidelityRecheck(this.document, this.docState);
   }
 
-  // ----- toolbar mode, Split -----
+  // ----- toolbar mode, Text edit -----
 
   private async onSetMode(msg: MessageOf<'setMode'>): Promise<void> {
+    if (msg.mode === 'text') {
+      // "Text edit": the SAME tab becomes VS Code's text editor (like Reopen as Text). Typing the Edit mode has not sent
+      // yet is flushed first; the TextDocument is shared, so nothing is lost. The user comes back with "Open with FileStudio".
+      // Closing the tab destroys the webview: if its typing did not arrive, the tab must stay open.
+      if (this.mode === 'wysiwyg' && this.session.isReady && this.session.shown === 'content' && !(await this.requestFlush())) {
+        void vscode.window.showWarningMessage(MD_TEXT_EDIT_NOT_FLUSHED);
+        return;
+      }
+      await reopenAsText(this.session.uri, this.session.panel.viewColumn);
+      return;
+    }
     // The settings and the read-only state are read again now: a mode that is off must not be shown.
     await this.refreshEditState(false);
     this.mode = msg.mode;
     // Always answered with the current rendering (the mode may fall back to Preview: the update says why).
     this.rerender.cancel();
     this.pushUpdate();
-    if (this.mode === 'split') void this.openSourceBeside();
-  }
-
-  /** Split: shows the Markdown source in a text editor beside the preview (an editor that is already visible is reused). */
-  async openSourceBeside(): Promise<void> {
-    try {
-      if (vscode.window.visibleTextEditors.some((editor) => editor.document === this.document)) return;
-      await vscode.window.showTextDocument(this.document, {
-        viewColumn: vscode.ViewColumn.Beside,
-        preserveFocus: true,
-        preview: false,
-      });
-    } catch (err) {
-      logError(`[markdown] Could not open the source of ${this.session.fileName} beside the preview`, err);
-    }
-  }
-
-  /** Editor -> preview: the first visible line of a text editor of this document. */
-  private onEditorScrolled(e: vscode.TextEditorVisibleRangesChangeEvent): void {
-    if (e.textEditor.document !== this.document) return;
-    if (Date.now() - this.lastReveal < MD_REVEAL_ECHO_MS) return; // the echo of our own revealRange
-    this.lastUserEditor = e.textEditor;
-    const line = e.visibleRanges[0]?.start.line;
-    if (this.mode !== 'split' || line === undefined || !this.session.isReady || this.session.shown !== 'content') return;
-    this.session.post({ type: 'revealLine', line });
-  }
-
-  /** Preview -> editor: the preview's first visible source line. */
-  private onPreviewScrolled(msg: MessageOf<'previewScrolled'>): void {
-    if (this.mode !== 'split') return;
-    const editors = vscode.window.visibleTextEditors.filter((editor) => editor.document === this.document);
-    const editor = this.lastUserEditor && editors.includes(this.lastUserEditor) ? this.lastUserEditor : editors[0];
-    if (!editor) return;
-    const line = Math.max(0, Math.min(Math.floor(msg.line), this.document.lineCount - 1));
-    this.lastReveal = Date.now();
-    editor.revealRange(new vscode.Range(line, 0, line, 0), vscode.TextEditorRevealType.AtTop);
   }
 
   // ----- WYSIWYG edits -----
@@ -5098,7 +6335,7 @@ class MarkdownView {
     }
     const text = document.getText();
     if (text.length > MD_WYSIWYG_MAX_CHARS || !this.limits.wysiwyg) {
-      this.rejectMdEdit(msg, 'blocked', MD_TOO_LARGE, true);
+      this.rejectMdEdit(msg, 'blocked', text.length > MD_WYSIWYG_MAX_CHARS ? MD_TOO_LARGE : (this.limits.reason ?? MD_TOO_LARGE), true);
       return;
     }
     for (const edit of edits) {
@@ -5175,7 +6412,7 @@ class MarkdownView {
     const answer = await ask(
       'fidelity',
       before.canEditAnyway.title,
-      { modal: true, detail: `${before.canEditAnyway.details.join('\n')}\n\nDo you want to edit this file in WYSIWYG anyway?` },
+      { modal: true, detail: `${before.canEditAnyway.details.join('\n')}\n\nDo you want to edit this file in Edit mode anyway?` },
       'Edit anyway',
     );
     if (answer !== 'Edit anyway' || state.fidelity !== before) return; // not accepted, or the verdict changed meanwhile
@@ -5221,19 +6458,24 @@ class MarkdownView {
     e.waitUntil(this.flush());
   }
 
-  /** Asks the webview to send its pending typing; resolves (with nothing to add) after its `flushed` or the time limit. */
-  private flush(): Promise<vscode.TextEdit[]> {
+  /** Save: waits for the webview's pending typing (see requestFlush); resolves with nothing to add. */
+  private async flush(): Promise<vscode.TextEdit[]> {
+    if (!(await this.requestFlush())) vscode.window.setStatusBarMessage(MD_NOT_SAVED_YET, 6000);
+    return [];
+  }
+
+  /** Asks the webview to send its pending typing; true after its `flushed`, false after the time limit. */
+  private requestFlush(): Promise<boolean> {
     const id = ++this.flushId;
-    return new Promise<vscode.TextEdit[]>((resolve) => {
+    return new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => {
         this.flushes.delete(id);
         getLog().warn(`[markdown] ${this.session.fileName}: the editor did not answer the flush request in time`);
-        vscode.window.setStatusBarMessage(MD_NOT_SAVED_YET, 6000);
-        resolve([]);
+        resolve(false);
       }, MD_FLUSH_TIMEOUT_MS);
       this.flushes.set(id, () => {
         clearTimeout(timer);
-        resolve([]);
+        resolve(true);
       });
       this.session.post({ type: 'flushRequest', id });
     });
@@ -5337,7 +6579,7 @@ interface MdPayload {
   version: number;
   blocks?: MdBlock[];
   eol: '\n' | '\r\n';
-  limits: { wysiwyg: boolean; reason?: string };
+  limits: { wysiwyg: boolean; reason?: string; weight?: number };
   resourceBase?: string;
 }
 
@@ -5753,6 +6995,8 @@ export interface FileStudioTestApi {
     savedStateId?: number;
     generation?: number;
     poisoned?: boolean;
+    /** The panel that post() delivers to has said 'ready' (an edit sent before that is answered to a webview that is gone). */
+    viewReady: boolean;
   };
   /** Queue answers for the next ask() prompts (button text, or undefined = Cancel). */
   answer(id: AskId, button: string | undefined): void;
@@ -5785,11 +7029,13 @@ export function createTestApi(): FileStudioTestApi {
       const sheet = sheetDocs.get(target);
       if (!doc && !sheet) throw new Error(`FileStudio has no open document ${uri}`);
       const s = sheet?.testState;
+      const view = [...liveSessions].find((v) => !v.isDisposed && v.uri.toString() === target);
       return {
         version: doc?.spec.version?.() ?? sheet?.versions.version ?? 0,
         dirty: doc?.spec.dirty?.() ?? sheet?.hasUnsavedChanges ?? false,
         ...(doc?.state ? { editState: doc.state } : {}),
         ...(s ? { stateId: s.stateId, savedStateId: s.savedStateId, generation: s.generation, poisoned: s.poisoned } : {}),
+        viewReady: view?.isReady ?? false,
       };
     },
     async pushPackageOps(uri: string, ops: PackageOp[], label = 'Test edit'): Promise<void> {

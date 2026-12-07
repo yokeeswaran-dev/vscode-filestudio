@@ -75,9 +75,10 @@ test('R2-2: a save queued before Revert does not deadlock the queue', async () =
   const busy = doc.queue.run(() => new Promise((r) => setTimeout(r, 300)));
   const save = doc.save(token);
   const revert = doc.revert();
-  assert.equal(await settles(Promise.all([busy, save, revert]), 3000), 'done', 'save and revert finish');
+  // Alone this takes about 2 s; under full-suite load more. A real deadlock never settles, so a big budget still catches it.
+  assert.equal(await settles(Promise.all([busy, save, revert]), 15000), 'done', 'save and revert finish');
   const later = api.pushPackageOps(uri.toString(), [A1('later')]);
-  assert.equal(await settles(later, 3000), 'done', 'the queue is alive');
+  assert.equal(await settles(later, 15000), 'done', 'the queue is alive');
 });
 
 test('R2-3: a restored backup whose sidecar has sourceStamp null still asks before overwriting a changed file', async () => {
@@ -85,7 +86,7 @@ test('R2-3: a restored backup whose sidecar has sourceStamp null still asks befo
   await api.pushPackageOps(uri.toString(), [A1('mine')]);
   const dest = vscode.Uri.file(path.join(tmp, `fr2-null-${++counter}.xlsx`));
   const backup = await doc.backup(dest, token);
-  const sidecarPath = `${dest.fsPath}.json`;
+  const sidecarPath = dest.fsPath; // the manifest (0.2.1)
   const sidecar = JSON.parse(fs.readFileSync(sidecarPath, 'utf8'));
   sidecar.sourceStamp = null;
   fs.writeFileSync(sidecarPath, JSON.stringify(sidecar));

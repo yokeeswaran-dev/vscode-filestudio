@@ -7,6 +7,140 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-07
+
+### Added
+
+#### Delimited text (`.csv`, `.tsv`, `.psv`, `.ssv`)
+
+- You can now **edit delimited text files in the grid**: type, F2 or double-click, Delete, and paste a block from
+  Excel or a text table (one undo step). Right-click a cell, a row header or a column header to **insert or delete
+  rows and columns**, clear contents or **sort** (row 1 is the header and stays on top). **Find and Replace**: Ctrl+F,
+  Ctrl+H, F3, Enter and Esc. Undo, Redo, Save and Revert work as in any VS Code editor, and several editors of the same
+  file (Split Editor, a text editor beside the grid) stay in step.
+- Only what you edit changes in the file: other lines, quotes, line endings and a BOM stay as they are. What you type is
+  saved as text (`=1+1` stays text).
+- A file that VS Code would save differently (for example mixed line endings from Excel) asks first: **Edit anyway**.
+  A file with a wrong encoding, a quote that is never closed, or a size over 50 MB is not edited in the grid.
+  Columns of a file split on spaces cannot be inserted or deleted.
+- New setting **FileStudio > Csv > Editing** (on by default); **FileStudio > Editing: Enabled** turns all editing off.
+
+#### Markdown (`.md`, `.markdown`)
+
+- **Diagram tools**: point at a Mermaid diagram in the Preview (or move the focus to it) to show a small toolbar:
+  **zoom in**, **zoom out**, **fit to screen**, **copy** (as a picture, with the Mermaid source as text), **save as SVG
+  or PNG** and **full screen**. Drag a zoomed diagram to move it; Ctrl+mouse wheel zooms at the pointer. With the
+  keyboard: arrow keys move between the tools, **+**, **-** and **0** zoom, Shift+arrow keys move the diagram, Esc
+  closes full screen. The tools never change the Markdown file and do not move the text.
+
+### Changed
+
+#### Spreadsheets (`.xlsx`)
+
+- Big worksheets open fast and use little memory: a sheet of more than 3 MB of XML is read row by row (only the rows
+  you scroll to are read). A 100,000 x 50 workbook opens in a few seconds instead of about 35 seconds and 2.5 GB.
+- For such sheets the edit limit is now the unpacked size, not 100,000 cells: a workbook whose sheets, strings and
+  styles unpack to at most 25 MB can be edited, however many cells it has (measured: 500,000 cells, save about 2
+  seconds). Bigger files (for example 190 MB unpacked) still open read-only, as before.
+- The size limit for edits counts bytes, not cells: an edit (or a paste of long text) that would push the unpacked size
+  over the limit is refused, and undo gives the room back.
+- A very large workbook (measured: 200 MB of sheet XML) opens read-only in about 7 to 12 seconds. Short pauses (up
+  to about half a second) can happen while it opens.
+- A sheet that FileStudio cannot read row by row safely (comments, tables, hyperlinks, array formulas, XML comments)
+  is loaded as a whole sheet, as before. A big table of shared strings no longer stops row-by-row reading: only the
+  strings of the rows on screen are used.
+- While rows of a big sheet are still being read, the grid shows a "Loading rows" placeholder and reads the next rows
+  ahead in the direction you scroll.
+- An edit that changes more than 400 rows of a big sheet no longer freezes the editor for seconds: the grid reads back
+  only the rows it shows.
+- A drop-down list that takes its values from a short range (up to 2,000 rows) of a big sheet works. A longer source
+  gives no drop-down (never a partial list). All such lists together read at most 2,000 rows when the file opens; the
+  other lists give no drop-down.
+- Saving a big workbook is faster and no longer makes VS Code stop responding: the new file is built and checked in
+  the background. The same safety checks run before the file is written.
+- A save that takes longer than 1 second shows its step in the status bar ("FileStudio: Saving ...").
+- The first edit of a big workbook no longer makes the editor wait. The copy of your unsaved changes that VS Code
+  keeps (for example when you close VS Code without saving) now holds only your edits and a copy of the original file.
+  The workbook is built and checked again when VS Code restores the changes.
+- A damaged row in a big sheet blocks only edits that write to that row. Before, an edit of the rows above and below
+  it (for example two selected cells) was also blocked.
+- If FileStudio cannot restore unsaved changes, the message names the file that keeps your edits and says that the
+  kept `.xlsx` copy does not contain them.
+- Save or discard your workbook changes before you go back to FileStudio 0.2.0: version 0.2.0 cannot restore
+  unsaved changes kept by this version.
+
+#### Markdown (`.md`, `.markdown`)
+
+- The toolbar mode **Split** is now **Text edit**. It does not open a split view any more: it switches the same tab to
+  VS Code's plain text editor for the file (like Reopen as Text). Use **Open with FileStudio** in the editor title to
+  come back. The split scroll sync is removed.
+- The toolbar mode **WYSIWYG** is now called **Edit** (toolbar, messages, settings, documentation).
+- The setting **FileStudio > Markdown: Default Mode** now has the values `preview` and `edit`. Old values keep working:
+  `wysiwyg` opens in Edit, and `split` (the split view no longer exists) opens in Preview. When a setting has an old
+  value, FileStudio says so once with an **Update setting** button; your settings file changes only when you click it.
+- **Text edit** has its own button look next to the Preview | Edit switch (it is an action, not a mode). On a narrow
+  panel the toolbar wraps to a second line, so no button is cut off. A long status message is shortened (…) and
+  does not make the toolbar taller.
+- The **Preview and Edit modes look the same**: the same fonts, sizes, spacing, colours, code blocks and tables, and
+  every block at the same height, so switching modes does not move the text.
+- The text caret in **Edit** mode is easy to see: it takes the theme's cursor colour, is 2 px wide (3 px in high
+  contrast themes) and shows in empty paragraphs, lists, tables and code. A first click in a table cell now puts the
+  caret there.
+- The Preview **adapts to the panel width** like VS Code's own Markdown preview: no horizontal scroll of the page, wide
+  tables and code scroll inside their block, images scale down, and below 520 px the table of contents floats over
+  the text instead of taking its width.
+- Edit mode on big documents: a Loading message with a percentage while the editor is built (the page stays
+  responsive), a lighter caret above about 1,500 weight points (typing stays under 30 ms up to about 3,000 mixed
+  blocks), and a new limit of 10,000 weight points (tables and lists count more than paragraphs) above which Text edit
+  is used.
+- A big document in Edit mode no longer freezes the page for one to two seconds when the Loading message ends: the
+  editor first draws only the blocks on screen, and draws the rest a few at a time while the page is idle.
+- Edit mode keeps your typing when it is made right after Ctrl+Z, if it does not touch the text that the undo changed.
+  Typing that does touch it is still dropped with a message.
+- **Save as PNG** and **Copy** of a large diagram no longer freeze the Preview: the picture is drawn in parts (the
+  longest pause for a 24-megapixel picture went from about 0.9 s to about 0.2 s).
+
+### Fixed
+
+#### Delimited text and Markdown
+
+- **Reopen as Text** (and the new **Text edit** button) on a file with unsaved changes now switches the tab in place.
+  Before, VS Code asked to save, and **Don't Save** threw the unsaved changes away.
+
+#### Spreadsheets (`.xlsx`)
+
+- A workbook whose `styles.xml` or worksheet head has XML comments or CDATA sections can now be edited and saved (it
+  opened read-only before). The comments are kept exactly. A comment that is not closed or not well-formed still opens
+  the workbook read-only.
+- A workbook with an XML comment or CDATA section inside a font, fill, border or cell-format item of `styles.xml` opens
+  read-only at once (it cannot be changed safely), instead of failing when you save.
+- Closing a tab with the mouse while a cell is open for typing now asks first (the tab turns unsaved when you type).
+  Choose **Save** to save the typed text as well. The tab turns unsaved without adding an undo step, so undo still
+  returns it to clean.
+- After an auto save while a cell is open for typing, more typing marks the tab unsaved again (closing still asks).
+- A slow rejection of an edit no longer moves the focus from the name box back to the cell editor.
+- A refused edit text is not opened again when the focus has moved to another control (name box, formula bar, tabs);
+  the status line shows the reason and says that the typed text was not kept.
+- The first edit in a large workbook is quicker: the safety check starts while you type into the cell.
+- An edit, or text typed into a cell, while a save runs now keeps the tab unsaved after the save. Before, the tab
+  could show as saved although the edit was not in the file.
+- When an edit in a big sheet is refused, the message now says "Your file is not changed." It wrongly said that the
+  file is open read-only.
+
+#### Markdown (`.md`, `.markdown`)
+
+- Edit mode no longer adds a blank line next to a heading or a code fence that had none, and a setext heading keeps
+  its `=====` / `-----` underline.
+- **Save as SVG** of a diagram with a relative link such as `page?a=1&b=2` or `docs/a:b.md` works. Before, it said
+  that the image is not valid. Links to other schemes (for example `javascript:`) are still refused.
+- **Save as SVG** also refuses a diagram with a script or an event handler hidden behind a namespace prefix with
+  non-ASCII letters, or behind a `>` inside an attribute value, and a diagram with animation elements, forms or a
+  meta refresh.
+- In the High Contrast Light theme, protected blocks in Edit mode (front matter, raw HTML) were white text on light
+  grey. They now use the editor text colour.
+- With Reduce Motion on, the text caret in Edit mode no longer blinks.
+- On a narrow panel, the table of contents stays closed after you jump to a heading from it, also after a reload.
+
 ## [0.2.0] - 2026-11-01
 
 ### Added
@@ -285,7 +419,8 @@ First public release. This version is **view-only**.
 - Links to other slides and to web pages.
 - Banner that lists content the viewer does not show (video, audio, embedded objects and more).
 
-[Unreleased]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.1.0...v0.1.1

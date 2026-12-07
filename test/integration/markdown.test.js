@@ -54,7 +54,7 @@ function edit(document, oldText, text) {
 }
 const resultOf = (messages) => messages.find((m) => m.type === 'editResult');
 
-suite('Markdown WYSIWYG host (real VS Code)', () => {
+suite('Markdown Edit mode host (real VS Code)', () => {
   teardown(() => h.closeAll());
 
   test('open -> every mode -> save: the bytes are identical (LF, CRLF, BOM, no final newline, tabs, trailing spaces)', async () => {
@@ -68,7 +68,7 @@ suite('Markdown WYSIWYG host (real VS Code)', () => {
     for (const [name, bytes] of Object.entries(samples)) {
       const { uri, document, t } = await openCopy(name, bytes);
       try {
-        for (const mode of ['split', 'wysiwyg', 'preview']) {
+        for (const mode of ['wysiwyg', 'preview', 'text']) {
           await t.post(uri.toString(), { type: 'setMode', mode });
         }
         await vscode.commands.executeCommand('workbench.action.files.save');
@@ -82,7 +82,7 @@ suite('Markdown WYSIWYG host (real VS Code)', () => {
     }
   });
 
-  test('WYSIWYG edit through the host: only the typed word changes; undo restores the bytes; save writes it', async () => {
+  test('Edit mode edit through the host: only the typed word changes; undo restores the bytes; save writes it', async () => {
     const { uri, document, t } = await openCopy('zz-edit.md', Buffer.from(DOC));
     try {
       await t.post(uri.toString(), { type: 'setMode', mode: 'wysiwyg' });
@@ -146,24 +146,49 @@ suite('Markdown WYSIWYG host (real VS Code)', () => {
     }
   });
 
-  test('Split opens the source in a text editor beside and reuses it', async () => {
-    const { uri, t } = await openCopy('zz-split.md', Buffer.from(DOC));
+  const tabsOf = (uri) =>
+    vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((tab) => tab.input && tab.input.uri && tab.input.uri.toString() === uri.toString());
+
+  test('Text edit switches the SAME tab to the plain text editor (no split view); Open with FileStudio brings FileStudio back', async () => {
+    const { uri, t } = await openCopy('zz-textedit.md', Buffer.from(DOC));
     try {
-      await t.post(uri.toString(), { type: 'setMode', mode: 'split' });
-      await h.waitFor(() => vscode.window.visibleTextEditors.some((e) => e.document.uri.toString() === uri.toString()), { message: 'the text editor' });
-      const count = () => vscode.window.visibleTextEditors.filter((e) => e.document.uri.toString() === uri.toString()).length;
-      assert.equal(count(), 1);
-      await t.post(uri.toString(), { type: 'setMode', mode: 'preview' });
-      await t.post(uri.toString(), { type: 'setMode', mode: 'split' });
-      await h.sleep(500);
-      assert.equal(count(), 1, 'reused');
+      assert.equal(tabsOf(uri).length, 1);
+      await t.post(uri.toString(), { type: 'setMode', mode: 'text' });
+      await h.waitFor(() => tabsOf(uri).length === 1 && tabsOf(uri)[0].input instanceof vscode.TabInputText, { message: 'one plain text tab' });
+      assert.equal(vscode.window.tabGroups.all.length, 1, 'no second editor group (no split view)');
+      assert.equal(vscode.window.visibleTextEditors.filter((e) => e.document.uri.toString() === uri.toString()).length, 1);
+      // back to FileStudio
+      await vscode.commands.executeCommand('fileStudio.openWith', uri);
+      await h.waitFor(() => tabsOf(uri).some((tab) => tab.input instanceof vscode.TabInputCustom), { message: 'the FileStudio tab' });
     } finally {
       await h.closeAll();
       h.deleteFile(uri);
     }
   });
 
-  test('Save All with a WYSIWYG panel: the real webview answers the flush request and the save goes on', async () => {
+  // Closing a dirty custom tab asks Save / Don't Save; tests answer "Don't Save", which reverted the shared document.
+  for (const mode of ['preview', 'wysiwyg']) {
+    test(`Text edit with unsaved changes (from ${mode}) keeps the changes and the dirty state in ONE text tab`, async () => {
+      const { uri, document, t } = await openCopy(`zz-textedit-dirty-${mode}.md`, Buffer.from(DOC));
+      try {
+        await t.post(uri.toString(), { type: 'setMode', mode });
+        assert.equal(resultOf(await t.post(uri.toString(), edit(document, 'world', 'there'))).accepted, true);
+        const wanted = DOC.replace('world', 'there');
+        assert.equal(document.isDirty, true);
+        await t.post(uri.toString(), { type: 'setMode', mode: 'text' });
+        await h.waitFor(() => tabsOf(uri).length === 1 && tabsOf(uri)[0].input instanceof vscode.TabInputText, { message: 'one plain text tab' });
+        await h.sleep(1000);
+        assert.equal(document.getText(), wanted, 'the unsaved change is kept');
+        assert.equal(document.isDirty, true, 'the document is still dirty');
+        assert.equal(h.readBytes(uri).toString(), DOC, 'nothing was saved');
+      } finally {
+        await h.closeAll();
+        h.deleteFile(uri);
+      }
+    });
+  }
+
+  test('Save All with an Edit mode panel: the real webview answers the flush request and the save goes on', async () => {
     const { uri, document, t } = await openCopy('zz-flush.md', Buffer.from(DOC));
     try {
       await t.post(uri.toString(), { type: 'setMode', mode: 'wysiwyg' });
@@ -208,11 +233,19 @@ suite('Markdown WYSIWYG host (real VS Code)', () => {
       await vscode.window.showTextDocument(other, { viewColumn: vscode.ViewColumn.Beside, preview: false });
       const active = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
       assert.ok(active instanceof vscode.TabInputText, 'the other file is active');
+      const mark = h.logMark();
       await t.post(uri.toString(), { type: 'command', id: 'undo' });
-      await h.sleep(600);
+      await h.waitFor(() => h.logSince(mark).some((e) => e.text.includes("'undo' for") && e.text.includes('zz-guard.md') && e.text.includes('not run')), { message: 'the refused undo in the log' });
       assert.equal(document.getText(), DOC.replace('world', 'there'), 'nothing was undone');
       assert.equal(await vscode.workspace.openTextDocument(other).then((d) => d.getText()), 'another file\n', 'the other file is untouched');
-      // the other editor has an edit of its own to undo: VS Code's undo must not reach it from the FileStudio tab
+      // the other editor has an edit of its own to undo: VS Code's undo must not reach it from the FileStudio tab.
+      // In real use the key press comes from the webview, which has the keyboard focus. The hidden test window often has
+      // no OS focus: then the webview cannot take the focus and the text editor that had it keeps the text focus, so
+      // VS Code's undo goes there (focused text editor first). So the other file is reopened without taking the focus.
+      // Scope: this checks that FileStudio's own undo picks the right document, not the "text editor had the focus" case.
+      await vscode.window.tabGroups.close(h.findTab(other));
+      await h.waitFor(() => vscode.window.tabGroups.all.length === 1, { message: 'the other group to close' });
+      await vscode.window.showTextDocument(other, { viewColumn: vscode.ViewColumn.Beside, preview: false, preserveFocus: true });
       const otherDoc = await vscode.workspace.openTextDocument(other);
       const typed = new vscode.WorkspaceEdit();
       typed.insert(other, new vscode.Position(0, 0), 'X');
@@ -222,11 +255,8 @@ suite('Markdown WYSIWYG host (real VS Code)', () => {
         const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
         return input instanceof vscode.TabInputCustom && input.uri.toString() === uri.toString();
       }, { message: 'the FileStudio tab to be the active one' });
-      // (in real use the user's key press is in the webview, which has the keyboard focus; here VS Code moves the focus
-      // a moment after the tab is shown, and the undo command goes to whatever has the focus)
-      await h.sleep(1500);
       await t.post(uri.toString(), { type: 'command', id: 'undo' });
-      await h.sleep(1500);
+      await h.waitFor(() => document.getText() === DOC || otherDoc.getText() !== 'Xanother file\n', { message: 'the undo to act on one of the files' });
       const now = JSON.stringify({ md: document.getText(), other: otherDoc.getText() });
       assert.equal(document.getText(), DOC, 'undo on the active FileStudio tab: ' + now);
       assert.equal(otherDoc.getText(), 'Xanother file\n', 'the other file keeps its edit (the undo did not reach it): ' + now);
@@ -237,7 +267,7 @@ suite('Markdown WYSIWYG host (real VS Code)', () => {
     }
   });
 
-  test('read-only (files.readonlyInclude): edits are refused and WYSIWYG is not offered', async () => {
+  test('read-only (files.readonlyInclude): edits are refused and Edit mode is not offered', async () => {
     const config = vscode.workspace.getConfiguration('files');
     const { uri, document, t } = await openCopy('zz-ro.md', Buffer.from(DOC));
     try {
@@ -252,7 +282,7 @@ suite('Markdown WYSIWYG host (real VS Code)', () => {
     }
   });
 
-  test('kill switch: WYSIWYG edits are refused (disabled); Split still opens the editor', async () => {
+  test('kill switch: Edit mode edits are refused (disabled); Text edit still works', async () => {
     const config = vscode.workspace.getConfiguration('fileStudio');
     const { uri, document, t } = await openCopy('zz-kill.md', Buffer.from(DOC));
     try {
@@ -260,7 +290,7 @@ suite('Markdown WYSIWYG host (real VS Code)', () => {
       await h.sleep(500);
       const refused = resultOf(await t.post(uri.toString(), edit(document, 'world', 'there')));
       assert.deepEqual([refused.accepted, refused.code], [false, 'disabled']);
-      await t.post(uri.toString(), { type: 'setMode', mode: 'split' });
+      await t.post(uri.toString(), { type: 'setMode', mode: 'text' });
       await h.waitFor(() => vscode.window.visibleTextEditors.some((e) => e.document.uri.toString() === uri.toString()), { message: 'the text editor' });
     } finally {
       await config.update('markdown.editing', undefined, vscode.ConfigurationTarget.Workspace);

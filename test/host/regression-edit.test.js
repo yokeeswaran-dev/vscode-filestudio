@@ -163,7 +163,8 @@ async function watchTab(uri, viewType) {
   } finally {
     watcher.dispose();
   }
-  return { tab, open: callsOf('executeCommand').filter((c) => c[1] === 'vscode.openWith'), warnings: callsOf('warning').map((c) => c[1]) };
+  const reopened = callsOf('executeCommand').some((c) => c[1] === 'workbench.action.reopenTextEditor');
+  return { tab, open: callsOf('executeCommand').filter((c) => c[1] === 'vscode.openWith'), reopened, warnings: callsOf('warning').map((c) => c[1]) };
 }
 
 test('H3-F2: a CSV over the 50 MB extension limit reopens in the text editor with a message (no generic error)', async () => {
@@ -177,11 +178,14 @@ test('H3-F2: a CSV over the 50 MB extension limit reopens in the text editor wit
   }
   const uri = vscode.Uri.file(file);
   try {
-    const { tab, open, warnings } = await watchTab(uri, 'fileStudio.csv');
+    const { tab, open, reopened, warnings } = await watchTab(uri, 'fileStudio.csv');
+    // VS Code cannot open the custom editor of this file again (a modal 'Unable to open' dialog): the text editor
+    // opens beside it and the FileStudio tab closes (it has no unsaved changes: its document never reached us)
     assert.equal(open.length, 1);
     assert.equal(open[0][2].fsPath, uri.fsPath);
-    assert.equal(open[0][3], 'default', 'the text editor');
-    assert.ok(!T.tabGroup.tabs.includes(tab), 'the FileStudio tab is closed');
+    assert.equal(open[0][3], 'default');
+    assert.ok(!reopened, 'no Reopen Editor With (it re-opens the custom editor first)');
+    assert.deepEqual(callsOf('tabGroups.close').map((c) => c[1]), [[tab.label]], 'the FileStudio tab is closed');
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /^"big\.csv" \(51\.0 MB\) is too large for FileStudio: VS Code passes text files of up to 50 MB/);
   } finally {
@@ -193,8 +197,10 @@ test('R2H4-1: a .csv / .md that VS Code considers binary reopens in the text edi
   for (const [name, viewType] of [['binary.csv', 'fileStudio.csv'], ['binary.md', 'fileStudio.markdown']]) {
     T.reset();
     const uri = writeTmp(name, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0x00, 0x08, 0x00]));
-    const { open, warnings } = await watchTab(uri, viewType);
-    assert.equal(open.length, 1, name);
+    const { tab, open, reopened, warnings } = await watchTab(uri, viewType);
+    assert.deepEqual(open.map((c) => c[3]), ['default'], name);
+    assert.ok(!reopened, name);
+    assert.deepEqual(callsOf('tabGroups.close').map((c) => c[1]), [[tab.label]], name);
     assert.deepEqual(warnings, [
       `FileStudio cannot show "${name}": VS Code does not open it as text (File seems to be binary and cannot be opened as text). It was opened in the text editor instead.`,
     ]);
