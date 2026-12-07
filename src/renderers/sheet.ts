@@ -8636,6 +8636,22 @@ export function opsGrowthBytes(ops: readonly PackageOp[]): number {
   return n;
 }
 
+/** The text checks of the builder (writeCellValue / escapeXstring) for the cells of `ops`: undefined = ok, else the reason. */
+export function opsTextProblem(ops: readonly PackageOp[]): string | undefined {
+  for (const op of ops) {
+    if (op.kind !== 'cells') continue;
+    for (const [r, c, patch] of op.cells) {
+      for (const v of [patch.value, patch.cached]) {
+        if (v?.t !== 's' || typeof v.v !== 'string') continue;
+        const where = `row ${r + 1}, column ${c + 1}`;
+        if (v.v.length > XLSX_MAX_TEXT_CHARS) return `${where}: the text is longer than ${XLSX_MAX_TEXT_CHARS} characters`;
+        if (LONE_SURROGATE_RE.test(v.v)) return `${where}: the text contains an invalid character`;
+      }
+    }
+  }
+  return undefined;
+}
+
 /**
  * The byte rule for an edit (B1): the parts a save rewrites, as they are in the file, plus what the applied edits add
  * (`appliedGrowth`, which goes down again with undo) plus this edit, must stay within the limit of the workbook.
@@ -9023,6 +9039,7 @@ export async function readEntry(zip: ZipPackage, entry: ZipEntry, onYield?: Save
   const cached = entry.usize >= INFLATE_CACHE_MIN ? inflateCacheFor(zip, entry) : undefined;
   if (cached) {
     const out = await cached;
+    if (inflatePinUsers > 0) inflatePins.add(out);
     await saveYield(onYield);
     return out;
   }
@@ -9035,6 +9052,7 @@ export async function readEntry(zip: ZipPackage, entry: ZipEntry, onYield?: Save
     inflateCacheSet(zip, entry, work);
   }
   const out = await work;
+  if (inflatePinUsers > 0 && entry.usize >= INFLATE_CACHE_MIN) inflatePins.add(out);
   if (out.length > ZIP_CRC_SLICE) await saveYield(onYield);
   return out;
 }
@@ -9079,6 +9097,22 @@ function inflateCacheSet(zip: ZipPackage, entry: ZipEntry, work: Promise<Buffer>
       if (map.get(key) === slot) map.delete(key); // a failed unpack is tried again next time
     },
   );
+}
+
+/**
+ * While a build + verify runs (withInflatePins), the big parts readEntry unpacks are held here too: the cache holds them
+ * only weakly, and a GC between the build and the verify of large.xlsx made the verify unpack the 191 MB sheet again.
+ */
+const inflatePins = new Set<Buffer>();
+let inflatePinUsers = 0;
+
+async function withInflatePins<T>(fn: () => Promise<T>): Promise<T> {
+  inflatePinUsers++;
+  try {
+    return await fn();
+  } finally {
+    if (--inflatePinUsers === 0) inflatePins.clear();
+  }
 }
 
 /**
@@ -9786,6 +9820,12 @@ async function sheetLayout(buf: Buffer, where: string, onYield?: SaveYieldHook):
   return { P, where, sdOpen, sdOpenEnd: gt + 1, sdSelfClosing, sdClose, rowTag: Buffer.from(`<${P}row`), rowEndTag: Buffer.from(`</${P}row>`) };
 }
 
+/**
+ * Layout + row spans of a sheet part, by its buffer (the bytes never change): the build walks the original part, the check
+ * walks the original and the new part; each walk of the 191 MB part of large.xlsx took 0.3-0.5 s. Same walk, same result.
+ */
+const sheetRowsMemo = new WeakMap<Buffer, { L: SheetXmlLayout; rows: RowSpan[] }>();
+
 /** The row starting at `rs`. Rows without a row number are refused (§4.7: hard read-only). */
 function readRowAt(buf: Buffer, L: SheetXmlLayout, rs: number): RowSpan {
   const gt = buf.indexOf(0x3e, rs);
@@ -9904,6 +9944,7 @@ async function patchSheetCells(
   let pos = L.sdOpenEnd;
   let prevR = -1;
   let wi = 0;
+  const walked: RowSpan[] = [];
   const step = saveSlicer(o.onYield, o.yieldEvery);
   const emitNew = (r: number, at: number): void => {
     const xml = newRow(r);
@@ -9919,6 +9960,7 @@ async function patchSheetCells(
     const row = readRowAt(buf, L, rs);
     if (row.r <= prevR) throw new PatchError(`${L.where} has rows out of order (row ${row.r + 1})`);
     prevR = row.r;
+    walked.push(row);
     while (wi < wanted.length && wanted[wi] < row.r) emitNew(wanted[wi++], rs);
     if (wi < wanted.length && wanted[wi] === row.r) {
       const fns = rows.get(row.r);
@@ -9937,6 +9979,7 @@ async function patchSheetCells(
     if (pause) await pause;
   }
   while (wi < wanted.length) emitNew(wanted[wi++], L.sdClose);
+  sheetRowsMemo.set(buf, { L, rows: walked });
   if (!changed) return { parts: [buf], changed: false };
   out.push(buf.subarray(copyFrom));
   return { parts: out, changed };
@@ -10952,14 +10995,16 @@ async function verifySheetRows(baseBuf: Buffer, newBuf: Buffer, patchedRows: Rea
   let LB: SheetXmlLayout;
   let LN: SheetXmlLayout;
   try {
-    LB = await sheetLayout(baseBuf, where, onYield);
+    const memoB = sheetRowsMemo.get(baseBuf);
+    LB = memoB ? { ...memoB.L, where } : await sheetLayout(baseBuf, where, onYield);
     if (LB.sdSelfClosing) {
       await verifyXmlWellFormed(newBuf, where, onYield);
       return;
     }
-    baseRows = await sheetRowSpans(baseBuf, LB, onYield);
+    baseRows = memoB?.rows ?? (await sheetRowSpans(baseBuf, LB, onYield));
     LN = await sheetLayout(newBuf, where, onYield);
     newRows = await sheetRowSpans(newBuf, LN, onYield);
+    sheetRowsMemo.set(newBuf, { L: LN, rows: newRows }); // V3 reads the edited cells from these rows
   } catch (err) {
     if (err instanceof PatchError) throw new SaveVerifyError('V2', saveErrorText(err));
     throw err;
@@ -11187,14 +11232,21 @@ async function verifyReadBack(zip: ZipPackage, expect: readonly CellExpectation[
       const entry = zip.get(sheet.part);
       if (!entry) throw new PatchError(`the part of sheet ${sheetId} is missing`);
       buf = cache.get(entry.name) ?? (await readEntry(zip, entry, onYield));
-      L = await sheetLayout(buf, `the sheet "${sheetLabel(sheet)}"`, onYield);
+      const memo = sheetRowsMemo.get(buf);
+      L = memo ? { ...memo.L, where: `the sheet "${sheetLabel(sheet)}"` } : await sheetLayout(buf, `the sheet "${sheetLabel(sheet)}"`, onYield);
       let last = -1;
       for (const r of wanted.keys()) last = Math.max(last, r);
       const step = saveSlicer(onYield, SAVE_YIELD_ROWS);
-      for (let pos = L.sdOpenEnd; !L.sdSelfClosing;) {
-        const rs = findStartTag(buf, L.rowTag, pos, L.sdClose);
-        if (rs < 0) break;
-        const row = readRowAt(buf, L, rs);
+      for (let pos = L.sdOpenEnd, i = 0; !L.sdSelfClosing; i++) {
+        let row: RowSpan;
+        if (memo) {
+          if (i >= memo.rows.length) break;
+          row = memo.rows[i];
+        } else {
+          const rs = findStartTag(buf, L.rowTag, pos, L.sdClose);
+          if (rs < 0) break;
+          row = readRowAt(buf, L, rs);
+        }
         const cells = wanted.get(row.r);
         if (cells && !row.selfClosing) {
           const text = decodeRowText(buf, row, L.where);
@@ -11298,6 +11350,42 @@ export async function verifyXlsx(
   await runSaveWorker({ tag: SAVE_WORKER_TAG, kind: 'verify', base, bytes, ops, expect, deep }, o?.onYield, () => verifyXlsxHere(base, bytes, ops, expect, deep, o?.onYield));
 }
 
+/**
+ * buildXlsx, then verifyXlsx of the result (same checks V1-V4), as ONE job: in one save worker when the file needs one, so
+ * the big parts of `base` are unpacked once for both (two workers unpacked the 191 MB sheet of large.xlsx twice).
+ * `onVerify` runs when the check starts. No ops, or ops that change nothing: `base` itself, not checked (nothing to write).
+ */
+export async function buildAndVerifyXlsx(
+  base: Uint8Array,
+  ops: readonly PackageOp[],
+  expect: CellExpectation[],
+  o: { deep: boolean; onYield?: SaveYieldHook; onVerify?: () => void },
+): Promise<{ bytes: Uint8Array; report: SaveReport }> {
+  if (!ops.length || !useSaveWorker(base)) return buildAndVerifyHere(base, ops, expect, o);
+  const job: SaveJob = { tag: SAVE_WORKER_TAG, kind: 'buildVerify', base, ops, expect, deep: o.deep };
+  const reply = await runSaveWorker(job, o.onYield, () => buildAndVerifyHere(base, ops, expect, o), o.onVerify);
+  if (reply.here) return reply.here;
+  if (!reply.report || (!reply.same && !reply.bytes)) throw new Error('the new file could not be built (no result)');
+  return { bytes: reply.same ? base : (reply.bytes as Uint8Array), report: reply.report };
+}
+
+/** buildAndVerifyXlsx on the calling thread. */
+function buildAndVerifyHere(
+  base: Uint8Array,
+  ops: readonly PackageOp[],
+  expect: CellExpectation[],
+  o: { deep: boolean; onYield?: SaveYieldHook; onVerify?: () => void },
+): Promise<{ bytes: Uint8Array; report: SaveReport }> {
+  return withInflatePins(async () => {
+    const built = await buildXlsxHere(base, ops, { onYield: o.onYield });
+    if (built.bytes !== base) {
+      o.onVerify?.();
+      await verifyXlsxHere(base, built.bytes, ops, expect, o.deep, o.onYield);
+    }
+    return built;
+  });
+}
+
 // ----- save worker -----
 
 /**
@@ -11366,10 +11454,12 @@ const SAVE_WORKER_TAG = 'filestudio-save-xlsx';
 type SaveJob = { tag: typeof SAVE_WORKER_TAG; base: Uint8Array; ops: readonly PackageOp[] } & (
   | { kind: 'build'; yieldEvery?: number }
   | { kind: 'verify'; bytes: Uint8Array; expect: CellExpectation[]; deep: boolean }
+  | { kind: 'buildVerify'; expect: CellExpectation[]; deep: boolean }
 );
 
 type SaveReply =
   | { ready: true }
+  | { phase: 'verify' }
   | { ok: true; same?: boolean; bytes?: Uint8Array; report?: SaveReport }
   | { ok: false; step?: SaveVerifyError['step']; text: string; name?: string; stack?: string };
 type SaveOk = Extract<SaveReply, { ok: true }>;
@@ -11386,14 +11476,15 @@ function sharedCopy(data: Uint8Array): Uint8Array {
  * cancel (the worker is stopped). A worker that fails before it reports ready (missing or broken script) runs the job
  * on this thread once (`here`, logged through saveWorker.onFallback); one that fails later fails closed.
  */
-async function runSaveWorker<T>(job: SaveJob, onYield: SaveYieldHook | undefined, here: () => Promise<T>): Promise<SaveOk & { here?: T }> {
+async function runSaveWorker<T>(job: SaveJob, onYield: SaveYieldHook | undefined, here: () => Promise<T>, onVerify?: () => void): Promise<SaveOk & { here?: T }> {
   const release = await saveWorkerSlot(onYield);
   let worker: Worker | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let ready = false;
+  let checking = job.kind === 'verify'; // a buildVerify job checks after its {phase: 'verify'} message
   // Fail closed: a worker that fails or stops without an answer is a failed build / check (nothing is written).
   const failed = (why: string): Error =>
-    job.kind === 'verify' ? new SaveVerifyError('V1', `the new file could not be checked (${why})`) : new Error(`the new file could not be built (${why})`);
+    checking ? new SaveVerifyError('V1', `the new file could not be checked (${why})`) : new Error(`the new file could not be built (${why})`);
   try {
     // Shared memory copies, made only when it is this job's turn (a queued job holds no copy).
     const shared: SaveJob = job.kind === 'verify' ? { ...job, base: sharedCopy(job.base), bytes: sharedCopy(job.bytes) } : { ...job, base: sharedCopy(job.base) };
@@ -11410,7 +11501,10 @@ async function runSaveWorker<T>(job: SaveJob, onYield: SaveYieldHook | undefined
       }, SAVE_SLICE_MS);
       w.on('message', (reply: SaveReply) => {
         if ('ready' in reply) ready = true;
-        else if (reply.ok) resolve(reply);
+        else if ('phase' in reply) {
+          checking = true;
+          onVerify?.();
+        } else if (reply.ok) resolve(reply);
         else reject(saveWorkerError(reply));
       });
       w.once('error', (err) => (ready ? reject(failed(saveErrorText(err))) : resolve({ notStarted: saveErrorText(err) })));
@@ -11444,7 +11538,10 @@ async function saveWorkerMain(job: SaveJob): Promise<void> {
       parentPort?.postMessage({ ok: true } satisfies SaveReply);
       return;
     }
-    const built = await buildXlsxHere(job.base, job.ops, { yieldEvery: job.yieldEvery });
+    const built =
+      job.kind === 'build'
+        ? await buildXlsxHere(job.base, job.ops, { yieldEvery: job.yieldEvery })
+        : await buildAndVerifyHere(job.base, job.ops, job.expect, { deep: job.deep, onVerify: () => parentPort?.postMessage({ phase: 'verify' } satisfies SaveReply) });
     if (built.bytes === job.base) {
       parentPort?.postMessage({ ok: true, same: true, report: built.report } satisfies SaveReply);
       return;
@@ -12188,6 +12285,8 @@ export async function ensureLazyRows(ws: object, ranges: readonly { r0: number; 
       if (set.size > lazyTuning.maxRequestRows) throw new LazyLimitError(LAZY_TOO_MANY_ROWS_TEXT);
     }
   }
+  // Rows the edit writes besides the edited cells' rows: a shared formula group of an edited master, and master rows.
+  const written = new Set<number>();
   if (forEdit) {
     for (const i of [...set]) {
       for (const m of lz.masters.values()) {
@@ -12195,7 +12294,10 @@ export async function ensureLazyRows(ws: object, ranges: readonly { r0: number; 
         // Only an edit of the master cell itself needs the group (when the edited cells are known).
         if (editCells && !editCells.some((g) => g.r0 <= lz.num[i] && lz.num[i] <= g.r1 && g.c0 <= m.c0 && m.c0 <= g.c1)) continue;
         if (m.r1 - lz.num[i] > lazyTuning.maxRequestRows) throw new LazyLimitError(LAZY_SHARED_TEXT);
-        for (let j = i + 1; j < lz.n && lz.num[j] <= m.r1; j++) set.add(j);
+        for (let j = i + 1; j < lz.n && lz.num[j] <= m.r1; j++) {
+          set.add(j);
+          written.add(j);
+        }
       }
     }
     if (set.size > lazyTuning.maxRequestRows) throw new LazyLimitError(LAZY_TOO_MANY_ROWS_TEXT);
@@ -12211,14 +12313,19 @@ export async function ensureLazyRows(ws: object, ranges: readonly { r0: number; 
           if (master) masterIdx.add(master.idx);
         }
       }
-      for (const i of masterIdx) set.add(i);
+      for (const i of masterIdx) {
+        set.add(i);
+        written.add(i);
+      }
     }
   }
   const needed = [...set].sort((x, y) => x - y);
   if (forEdit) {
+    // Only rows the edit writes are checked: a damaged row between two edited rows is read by the planner, never changed.
+    const checked = (i: number): boolean => !editCells || written.has(i) || editCells.some((g) => g.r0 <= lz.num[i] && lz.num[i] <= g.r1);
     let last = performance.now();
     for (const i of needed) {
-      lazyRowCells(lz, i);
+      if (checked(i)) lazyRowCells(lz, i);
       if (performance.now() - last >= SAVE_SLICE_MS) {
         await saveTick();
         last = performance.now();

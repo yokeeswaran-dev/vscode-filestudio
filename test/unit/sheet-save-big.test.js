@@ -331,6 +331,10 @@ test('save big r3: a worker that cannot start falls back to the calling thread o
     try {
       await assert.rejects(() => S.verifyXlsx(base, built.bytes, cellOps(77), cellExpect(77), { deep: true }), (err) => err instanceof S.SaveVerifyError && /exit code 3/.test(err.message));
       await assert.rejects(() => S.buildXlsx(base, cellOps(77)), /could not be built \(exit code 3\)/);
+      // p13: one buildVerify job is a build failure until the worker says it checks, a V1 failure after that
+      await assert.rejects(() => S.buildAndVerifyXlsx(base, cellOps(77), cellExpect(77), { deep: true }), (err) => !(err instanceof S.SaveVerifyError) && /could not be built \(exit code 3\)/.test(err.message));
+      fs.writeFileSync(dying, "const p = require('worker_threads').parentPort; p.postMessage({ ready: true }); p.postMessage({ phase: 'verify' }); setTimeout(() => process.exit(3), 20);");
+      await assert.rejects(() => S.buildAndVerifyXlsx(base, cellOps(77), cellExpect(77), { deep: true }), (err) => err instanceof S.SaveVerifyError && /exit code 3/.test(err.message));
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -365,4 +369,107 @@ test('save big r3: V2 compares the untouched rows of a small rewritten sheet byt
   const bytes = new Uint8Array(await z.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }));
   await S.verifyXlsx(base, built.bytes, ops, cellExpect(9), { deep: false });
   await assert.rejects(() => S.verifyXlsx(base, bytes, ops, cellExpect(9), { deep: false }), (err) => err instanceof S.SaveVerifyError && err.step === 'V2');
+});
+
+// ===== 0.2.1 p13: one unpack per save (build + verify together), damaged rows that are not edited =====
+
+/** bookBytes() with a sheet1 of 80,000 number rows (about 5 MB of XML: a part the inflate cache shares). */
+async function bigSheetBytes() {
+  const zip = await JSZip.loadAsync(await bookBytes());
+  const name = Object.keys(zip.files).find((n) => /worksheets\/sheet1\.xml$/.test(n));
+  const xml = await zip.file(name).async('string');
+  const rows = [];
+  for (let r = 1; r <= 80000; r++) rows.push(`<row r="${r}"><c r="A${r}"><v>${r}</v></c><c r="B${r}"><v>${r * 3}</v></c></row>`);
+  const out = xml.replace(/<sheetData>[\s\S]*<\/sheetData>/, `<sheetData>${rows.join('')}</sheetData>`).replace(/<dimension ref="[^"]*"/, '<dimension ref="A1:B80000"');
+  zip.file(name, out);
+  return new Uint8Array(await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }));
+}
+
+test('save big p13: buildAndVerifyXlsx unpacks the big sheet of the original once for build and verify (even after a GC between them)', async () => {
+  require('v8').setFlagsFromString('--expose-gc');
+  const gc = require('vm').runInNewContext('gc');
+  const base = await bigSheetBytes();
+  const ops = cellOps(4242);
+  const zlib = require('zlib');
+  const real = zlib.createInflateRaw;
+  let big = 0;
+  const spy = (o) => {
+    if ((o?.chunkSize ?? 0) > 4 << 20) big++;
+    return real(o);
+  };
+  Object.defineProperty(zlib, 'createInflateRaw', { value: spy, configurable: true });
+  let phases = 0;
+  try {
+    const built = await S.buildAndVerifyXlsx(base, ops, cellExpect(4242), { deep: false, onVerify: () => { phases++; gc(); } });
+    assert.notEqual(built.bytes, base);
+    assert.ok(built.report.changedParts.some((p) => /sheet1\.xml$/.test(p)));
+  } finally {
+    Object.defineProperty(zlib, 'createInflateRaw', { value: real, configurable: true });
+  }
+  assert.equal(phases, 1, 'onVerify is called once, between build and verify');
+  assert.equal(big, 2, 'the original sheet once (shared by build and verify) + the new sheet once (V1 checks it)');
+});
+
+test('save big p13: buildAndVerifyXlsx runs build + verify in ONE worker; same bytes as the calling thread; a failed check and a cancel still fail', async () => {
+  const base = await bookBytes();
+  S.saveWorker.script = WORKER_SCRIPT;
+  S.saveWorkerTuning.minBytes = 0;
+  try {
+    const started = S.saveWorkerStats.started;
+    let phases = 0;
+    const built = await S.buildAndVerifyXlsx(base, cellOps(31), cellExpect(31), { deep: true, onVerify: () => phases++ });
+    assert.equal(S.saveWorkerStats.started - started, 1, 'one worker for build + verify');
+    assert.equal(phases, 1, 'the worker says when the check starts');
+    S.saveWorker.script = undefined;
+    const here = await S.buildAndVerifyXlsx(base, cellOps(31), cellExpect(31), { deep: true });
+    assert.ok(Buffer.from(built.bytes).equals(Buffer.from(here.bytes)), 'the worker builds the same bytes');
+    S.saveWorker.script = WORKER_SCRIPT;
+    await assert.rejects(() => S.buildAndVerifyXlsx(base, cellOps(31), cellExpect(32), { deep: true }), (err) => err instanceof S.SaveVerifyError && err.step === 'V3');
+    await assert.rejects(() => S.buildAndVerifyXlsx(base, cellOps(31), cellExpect(31), { deep: true, onYield: () => { throw new Error('cancelled'); } }), /cancelled/);
+    const same = await S.buildAndVerifyXlsx(base, [], [], { deep: true });
+    assert.equal(same.bytes, base, 'nothing to change: the original bytes themselves');
+  } finally {
+    resetWorker();
+  }
+});
+
+test('save big p13: a damaged row between the edited rows does not refuse the edit; an edited damaged row is refused and named', async () => {
+  Object.assign(S.lazyTuning, LAZY);
+  const bytes = await disorderedBytes(); // row 5 (0-based 4) is damaged
+  const model = S.workbookToModel(await S.loadWorkbookLazy(bytes));
+  const id = model.getMeta().sheets[0].id;
+  const box = (r) => ({ r0: r, r1: r, c0: 0, c1: 0 });
+  await model.ensureRows(id, [{ r0: 3, r1: 6 }], true, true, [box(3), box(6)]); // rows 4 and 7 edited: accepted
+  await assert.rejects(() => model.ensureRows(id, [{ r0: 3, r1: 6 }], true, true, [box(3), box(4)]), /^Error: Row 5 is not in a form FileStudio can edit safely|Row 5 is not in a form FileStudio can edit safely/);
+  // the save of the accepted edit leaves the damaged row as it is
+  const ops = [{ kind: 'cells', sheet: 1, cells: [[3, 0, { value: { t: 'n', v: 40 } }], [6, 0, { value: { t: 'n', v: 70 } }]] }];
+  const expect = [{ sheet: 1, r: 3, c: 0, value: { t: 'n', v: 40 } }, { sheet: 1, r: 6, c: 0, value: { t: 'n', v: 70 } }];
+  const built = await S.buildAndVerifyXlsx(bytes, ops, expect, { deep: false });
+  const z = await JSZip.loadAsync(built.bytes);
+  const xml = await z.file(Object.keys(z.files).find((n) => /worksheets\/sheet1\.xml$/.test(n))).async('string');
+  const zb = await JSZip.loadAsync(bytes);
+  const xmlBase = await zb.file(Object.keys(zb.files).find((n) => /worksheets\/sheet1\.xml$/.test(n))).async('string');
+  const row5 = (x) => /<row r="5"[\s\S]*?<\/row>/.exec(x)[0];
+  assert.equal(row5(xml), row5(xmlBase), 'the damaged row is byte for byte the same');
+});
+
+test('save big p13: one save walks the rows of the big sheet twice (original once, new once): the check reuses the walks', async () => {
+  const base = await bigSheetBytes();
+  const ops = [{ kind: 'cells', sheet: 1, cells: [[2, 0, { value: { t: 'n', v: 7 } }], [79998, 1, { value: { t: 'n', v: 8 } }]] }];
+  const expect = [{ sheet: 1, r: 2, c: 0, value: { t: 'n', v: 7 } }, { sheet: 1, r: 79998, c: 1, value: { t: 'n', v: 8 } }];
+  const rowEnd = Buffer.from('</row>');
+  const real = Buffer.prototype.indexOf;
+  let walks = 0;
+  Buffer.prototype.indexOf = function (needle, ...rest) {
+    if (Buffer.isBuffer(needle) && needle.equals(rowEnd)) walks++;
+    return real.call(this, needle, ...rest);
+  };
+  try {
+    await S.buildAndVerifyXlsx(base, ops, expect, { deep: false });
+    // a wrong cell is still found (V3) when the rows come from the earlier walk
+    await assert.rejects(() => S.buildAndVerifyXlsx(base, ops, [{ ...expect[1], value: { t: 'n', v: 9 } }], { deep: false }), (err) => err instanceof S.SaveVerifyError && err.step === 'V3');
+  } finally {
+    Buffer.prototype.indexOf = real;
+  }
+  assert.ok(walks <= 2 * (2 * 80000 + 100), `rows read ${walks} times for 2 saves (4 walks of 80,000 rows each before)`);
 });

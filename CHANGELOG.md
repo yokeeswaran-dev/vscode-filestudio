@@ -57,6 +57,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Saving a big workbook no longer makes VS Code stop responding: the new file is built and checked in the
   background, and a big sheet is unpacked and packed faster. The same safety checks run before the file is written.
 - A save that takes longer than 1 second shows its step in the status bar ("FileStudio: Saving ...").
+- The first edit of a big workbook no longer makes the editor wait: the copy of your unsaved changes that VS Code keeps
+  (for example when you close VS Code without saving) now stores only your edits and a copy of the original file. The
+  workbook is built and checked again when VS Code restores the changes.
+- Saving a big workbook is faster: the new file is built and checked in one step.
+- A damaged row in a big sheet blocks only edits that write to that row. Before, an edit of the rows above and below
+  it (for example two selected cells) was also blocked.
+- If FileStudio cannot restore unsaved changes, the message names the file that keeps your edits and says that the
+  kept `.xlsx` copy does not contain them.
+- Save or discard your workbook changes before you go back to FileStudio 0.2.0: version 0.2.0 cannot restore
+  unsaved changes kept by this version.
 
 #### Markdown
 

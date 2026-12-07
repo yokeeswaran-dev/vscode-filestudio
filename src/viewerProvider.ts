@@ -24,7 +24,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   applyEdit,
-  buildXlsx,
+  buildAndVerifyXlsx,
   checkPatchable,
   lazyPartsOf,
   CsvEditBlocked,
@@ -40,6 +40,7 @@ import {
   editGrowsTooLarge,
   editGrowsBytesTooLarge,
   opsGrowthBytes,
+  opsTextProblem,
   LazyLimitError,
 
   loadWorkbookLazy,
@@ -48,7 +49,6 @@ import {
   SaveVerifyError,
   deepVerifyAllowed,
   saveWorker,
-  verifyXlsx,
   detectSsvDelimiter,
   indexCsv,
   loadWorkbook,
@@ -2581,7 +2581,7 @@ export const sheetSaveHooks: {
   fs: SafeFs;
   /** Runs after build + verify, before the write (contract §14 P1: an external change in this window must be caught). */
   afterVerify?: () => void | Promise<void>;
-  /** The next hot-exit backup fails its verify step. */
+  /** The next restore of a hot-exit backup fails its check (V1-V3 of the rebuilt file). */
   failBackupVerify?: boolean;
 } = { fs: fsp };
 
@@ -2926,12 +2926,22 @@ export interface JournalEdit {
 /** The intents the xlsx editor implements (P2: cells; P4 adds the rest). */
 const XLSX_EDIT_KINDS: readonly EditKind[] = ['setCells', 'clear'];
 
-/** The sidecar next to a hot-exit backup (contract §4.6). */
+/** The sidecar next to a hot-exit backup (contract §4.6); v 2 = the fields of a BackupManifest. */
 interface BackupSidecar {
-  v: 1;
+  v: 1 | 2;
   lossyAccepted: boolean;
   sourceStamp: DiskStamp | null;
   divergedFromDisk: boolean;
+}
+
+/**
+ * (0.2.1) A hot-exit backup is this manifest (JSON, at the backup's own path) + `<backup>.base`, a byte copy of the
+ * workbook the edits apply to. Not a zip: a version that does not know it fails to restore it and says so (never silent).
+ */
+interface BackupManifest extends BackupSidecar {
+  v: 2;
+  ops: PackageOp[];
+  expect: CellExpectation[];
 }
 
 interface LoadedSheet {
@@ -3367,27 +3377,16 @@ export class SheetDocument implements vscode.CustomDocument {
       if (token.isCancellationRequested) throw new vscode.CancellationError();
     };
     const name = this.fileName;
-    // The scan result decides: edits that were journaled before it ended (restored backup, direct commit) are not written.
-    await this.lazyScan();
-    if (snapshot.ops.length > 0 && this.hardReadOnlyReason !== undefined) {
-      logError(`[sheet] ${name} has edits but cannot be edited safely`, new Error(this.hardReadOnlyReason));
-      throw new Error(`${hardReadOnlyText(this.hardReadOnlyReason)} The unsaved edits cannot be saved or backed up. Your file on disk is not changed.`);
-    }
+    await this.refuseUnsafeEdits(snapshot.ops);
     let built: { bytes: Uint8Array; report: SaveReport };
     try {
       say?.('step 1 of 3: building the new file');
-      built = await buildXlsx(snapshot.base, snapshot.ops, { onYield });
-      if (built.bytes !== snapshot.base) {
-        say?.('step 2 of 3: checking the new file');
-        if (isBackup && sheetSaveHooks.failBackupVerify) {
-          sheetSaveHooks.failBackupVerify = false;
-          throw new SaveVerifyError('V2', 'test hook: the backup failed its check');
-        }
-        await verifyXlsx(snapshot.base, built.bytes, snapshot.ops, snapshot.expect, {
-          deep: !isBackup && deepVerifyAllowed(snapshot.base),
-          onYield,
-        });
-      }
+      // One job (one worker for a big file): the big parts of `base` are unpacked once for the build and the check.
+      built = await buildAndVerifyXlsx(snapshot.base, snapshot.ops, snapshot.expect, {
+        deep: !isBackup && deepVerifyAllowed(snapshot.base),
+        onYield,
+        onVerify: () => say?.('step 2 of 3: checking the new file'),
+      });
     } catch (err) {
       if (err instanceof vscode.CancellationError) throw err;
       logError(`[sheet] Could not build ${name} safely`, err);
@@ -3395,6 +3394,15 @@ export class SheetDocument implements vscode.CustomDocument {
       throw new Error(`FileStudio could not save “${name}” safely (${why}). Your edits are kept. Details are in the FileStudio output.`);
     }
     return built;
+  }
+
+  /** The scan result decides: edits that were journaled before it ended (restored backup, direct commit) are not written. */
+  private async refuseUnsafeEdits(ops: readonly PackageOp[]): Promise<void> {
+    await this.lazyScan();
+    if (ops.length > 0 && this.hardReadOnlyReason !== undefined) {
+      logError(`[sheet] ${this.fileName} has edits but cannot be edited safely`, new Error(this.hardReadOnlyReason));
+      throw new Error(`${hardReadOnlyText(this.hardReadOnlyReason)} The unsaved edits cannot be saved or backed up. Your file on disk is not changed.`);
+    }
   }
 
   private snapshot(): { base: Uint8Array; ops: PackageOp[]; expect: CellExpectation[]; generation: number; stateId: number } {
@@ -3744,25 +3752,18 @@ export class SheetDocument implements vscode.CustomDocument {
 
   // ----- hot exit (contract §4.6) -----
 
-  /** Hot-exit backup: the snapshot is taken in the queue; build and verify run outside it so edits are not delayed. */
+  /**
+   * Hot-exit backup. It builds no workbook (0.2.1: that was a 191 MB build + check after the first edit of large.xlsx):
+   * it writes a byte copy of `base` and the edits (BackupManifest); the restore builds the file and checks it (V1-V3).
+   * Only the snapshot is taken in the queue: the 44 MB write runs outside it so edits are not delayed (D-068).
+   */
   async backup(destination: vscode.Uri, token: vscode.CancellationToken): Promise<vscode.CustomDocumentBackup> {
     await this.initialLoad;
     if (this._loadError !== undefined) throw new Error(`“${this.fileName}” could not be loaded, so it cannot be backed up.`);
-    const snap = await this.queue.run(() => ({ ...this.snapshot(), lossyAccepted: this.lossyAccepted, diskStamp: this.diskStamp, diverged: this.divergedFromDisk }));
-    // The output is written and then dropped (a 42 MB workbook must not stay in memory); no deep reload (V4) for a backup:
-    // a restored backup is checked again when it is opened, and a bad one falls back to the file (contract 4.6).
-    const bytes = (await this.buildAndVerify(snap, token, true)).bytes;
-    if (snap.generation !== this.generation) throw new vscode.CancellationError(); // reverted meanwhile: the result is stale
-    if (token.isCancellationRequested) throw new vscode.CancellationError();
+    const baseUri = destination.with({ path: `${destination.path}.base` });
     const sidecarUri = destination.with({ path: `${destination.path}.json` });
-    const sidecar: BackupSidecar = {
-      v: 1,
-      lossyAccepted: snap.lossyAccepted,
-      sourceStamp: snap.diskStamp ?? null,
-      divergedFromDisk: snap.diverged,
-    };
     const remove = async (): Promise<void> => {
-      for (const target of [destination, sidecarUri]) {
+      for (const target of [destination, sidecarUri, baseUri]) {
         try {
           await vscode.workspace.fs.delete(target);
         } catch {
@@ -3770,9 +3771,39 @@ export class SheetDocument implements vscode.CustomDocument {
         }
       }
     };
+    const snap = await this.queue.run(() => ({ ...this.snapshot(), lossyAccepted: this.lossyAccepted, diskStamp: this.diskStamp, diverged: this.divergedFromDisk }));
+    await this.refuseUnsafeEdits(snap.ops);
+    // The build refuses these texts, and a restore that fails keeps the edits only as JSON: refuse now, as 0.2.0 did.
+    const textProblem = opsTextProblem(snap.ops);
+    if (textProblem !== undefined) throw new Error(`“${this.fileName}” could not be backed up: ${textProblem}.`);
+    const manifest: BackupManifest = {
+      v: 2,
+      lossyAccepted: snap.lossyAccepted,
+      sourceStamp: snap.diskStamp ?? null,
+      divergedFromDisk: snap.diverged,
+      ops: snap.ops,
+      expect: snap.expect,
+    };
+    // JSON must carry every value exactly; one it cannot (never seen: NaN, -0, typed arrays) makes a built backup.
+    let exact = true;
+    const text = JSON.stringify(manifest, (_key, v: unknown) => {
+      if ((typeof v === 'number' && (!Number.isFinite(v) || Object.is(v, -0))) || ArrayBuffer.isView(v)) exact = false;
+      return v;
+    });
+    if (token.isCancellationRequested) throw new vscode.CancellationError();
     try {
-      await vscode.workspace.fs.writeFile(destination, bytes);
-      await vscode.workspace.fs.writeFile(sidecarUri, new TextEncoder().encode(JSON.stringify(sidecar)));
+      if (exact) {
+        await vscode.workspace.fs.writeFile(baseUri, snap.base);
+        await vscode.workspace.fs.writeFile(destination, new TextEncoder().encode(text)); // last: a backup without it is not used
+      } else {
+        // The 0.2.0 form: a built and checked workbook + sidecar, dropped after writing (it must not stay in memory).
+        const bytes = (await this.buildAndVerify(snap, token, true)).bytes;
+        if (token.isCancellationRequested) throw new vscode.CancellationError();
+        const sidecar: BackupSidecar = { v: 1, lossyAccepted: manifest.lossyAccepted, sourceStamp: manifest.sourceStamp, divergedFromDisk: manifest.divergedFromDisk };
+        await vscode.workspace.fs.writeFile(destination, bytes);
+        await vscode.workspace.fs.writeFile(sidecarUri, new TextEncoder().encode(JSON.stringify(sidecar)));
+      }
+      if (snap.generation !== this.generation) throw new vscode.CancellationError(); // reverted meanwhile: the backup is stale
     } catch (err) {
       await remove();
       throw err;
@@ -3844,7 +3875,7 @@ export class SheetDocument implements vscode.CustomDocument {
       const backup = sources.length > 1 && sources[0] instanceof vscode.Uri ? sources[0] : undefined;
       if (backup) {
         try {
-          loaded = await this.readLoaded([backup]);
+          loaded = await this.readBackup(backup);
           const patchable = await checkPatchable(loaded.data, { skipSheetParts: lazyPartsOf(loaded.workbook) });
           if (!patchable.ok) throw new Error(patchable.reason);
         } catch (err) {
@@ -3882,6 +3913,23 @@ export class SheetDocument implements vscode.CustomDocument {
     }
   }
 
+  /** Reads a hot-exit backup: a manifest + base copy (0.2.1: the edits are built and checked here) or a workbook + sidecar. */
+  private async readBackup(backup: vscode.Uri): Promise<LoadedSheet> {
+    const raw = await vscode.workspace.fs.readFile(backup);
+    if (raw[0] !== 0x7b) return this.readLoaded([backup]); // '{' starts a manifest; a workbook starts with 'PK'
+    const m = parseBackupManifest(raw);
+    let bytes = await vscode.workspace.fs.readFile(backup.with({ path: `${backup.path}.base` }));
+    if (m.ops.length > 0) {
+      if (sheetSaveHooks.failBackupVerify) {
+        sheetSaveHooks.failBackupVerify = false;
+        throw new SaveVerifyError('V2', 'test hook: the backup failed its check');
+      }
+      bytes = (await buildAndVerifyXlsx(bytes, m.ops, m.expect, { deep: false })).bytes;
+    }
+    const loaded = await this.readLoaded([bytes]);
+    return { ...loaded, sidecar: { v: 2, lossyAccepted: m.lossyAccepted, sourceStamp: m.sourceStamp, divergedFromDisk: m.divergedFromDisk } };
+  }
+
   /** Reads and parses the first readable source. Changes nothing in the document; throws when nothing can be installed. */
   private async readLoaded(sources: (vscode.Uri | Uint8Array)[]): Promise<LoadedSheet> {
     // Stamp before reading: a write racing the read then shows up as a change at the next watcher event.
@@ -3911,24 +3959,43 @@ export class SheetDocument implements vscode.CustomDocument {
   /** A hot-exit backup that cannot be used is never dropped silently: a copy is kept and the user is told (contract §4.6). */
   private async keepFailedBackup(backup: vscode.Uri, err: unknown): Promise<void> {
     logError(`[sheet] The backup ${backup.toString(true)} of ${this.fileName} could not be restored`, err);
-    let where = backup.fsPath;
+    let where = `A copy of the backup is at ${backup.fsPath}.`;
     try {
       const bytes = await vscode.workspace.fs.readFile(backup);
       const folder = path.join(this.storageDir ?? path.join(os.tmpdir(), 'FileStudio'), 'restore-failed');
       await fsp.mkdir(folder, { recursive: true });
-      where = path.join(folder, `${this.fileName.replace(/\.xlsx$/i, '')}-${new Date().toISOString().replace(/[:.]/g, '-')}.xlsx`);
-      await fsp.writeFile(where, bytes);
+      const target = path.join(folder, `${this.fileName.replace(/\.xlsx$/i, '')}-${new Date().toISOString().replace(/[:.]/g, '-')}.xlsx`);
+      if (bytes[0] === 0x7b) {
+        // A manifest: the edits exist only as this list; keep it next to the workbook it applies to.
+        const edits = target.replace(/\.xlsx$/, '-edits.json');
+        await fsp.writeFile(edits, bytes);
+        where = `The unsaved changes are kept as a list of edits (JSON) at ${edits}. The workbook copy could not be kept.`;
+        await fsp.writeFile(target, await vscode.workspace.fs.readFile(backup.with({ path: `${backup.path}.base` })));
+        where = `The unsaved changes are kept as a list of edits (JSON) at ${edits}. A copy of the workbook from before the unsaved changes is at ${target}.`;
+      } else {
+        await fsp.writeFile(target, bytes);
+        where = `A copy of the backup is at ${target}.`;
+      }
     } catch (copyErr) {
       logError('[sheet] Could not copy the failed backup', copyErr);
     }
-    void vscode.window.showWarningMessage(
-      `FileStudio could not restore the unsaved changes of “${this.fileName}”. A copy of the backup is at ${where}.`,
-    );
+    void vscode.window.showWarningMessage(`FileStudio could not restore the unsaved changes of “${this.fileName}”. ${where}`);
   }
 }
 
 function sameList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
+/** The manifest of a 0.2.1 hot-exit backup; throws when it is not one. */
+function parseBackupManifest(raw: Uint8Array): BackupManifest {
+  const m = JSON.parse(new TextDecoder().decode(raw)) as Partial<BackupManifest>;
+  if (m.v !== 2 || !Array.isArray(m.ops) || !Array.isArray(m.expect) || typeof m.lossyAccepted !== 'boolean' || typeof m.divergedFromDisk !== 'boolean') {
+    throw new Error('the backup manifest is damaged');
+  }
+  const s = m.sourceStamp;
+  const sourceStamp = s && typeof s.size === 'number' && typeof s.mtime === 'number' ? { size: s.size, mtime: s.mtime } : null;
+  return { v: 2, lossyAccepted: m.lossyAccepted, divergedFromDisk: m.divergedFromDisk, sourceStamp, ops: m.ops, expect: m.expect };
 }
 
 async function readSidecar(backup: vscode.Uri): Promise<BackupSidecar | undefined> {
@@ -4058,11 +4125,14 @@ async function ensureEditRows(model: WorkbookModel, intent: EditIntent): Promise
   // The planner looks at the whole box of the cells (merges, tables, arrays), so every row of the box is loaded,
   // plus the first row of a merged area that touches the box (the planner moves an edit to its top-left cell).
   const ranges = need.ranges.slice();
+  const cellsOut = editCellBoxes(intent) ?? [];
   const merges = model.getMeta().sheets.find((sh) => sh.id === need.sheetId)?.merges ?? [];
   for (const mg of merges) {
     if (need.ranges.some((g) => mg.r0 <= g.r1 && mg.r1 >= g.r0 && (mg.r0 < g.r0 || mg.r1 > g.r1))) ranges.push({ r0: mg.r0, r1: mg.r0 });
+    // The planner may write the top-left cell of a merged area the edit touches: its row is written too.
+    if (cellsOut.some((g) => mg.r0 <= g.r1 && mg.r1 >= g.r0 && mg.c0 <= g.c1 && mg.c1 >= g.c0)) cellsOut.push({ r0: mg.r0, r1: mg.r0, c0: mg.c0, c1: mg.c0 });
   }
-  await model.ensureRows(need.sheetId, ranges, true, true, editCellBoxes(intent));
+  await model.ensureRows(need.sheetId, ranges, true, true, cellsOut);
 }
 
 /** Rows a status-bar figure reads; false when a big sheet's selection is too big to load (no figures then). */

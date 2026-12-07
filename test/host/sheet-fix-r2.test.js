@@ -85,7 +85,7 @@ test('R2-3: a restored backup whose sidecar has sourceStamp null still asks befo
   await api.pushPackageOps(uri.toString(), [A1('mine')]);
   const dest = vscode.Uri.file(path.join(tmp, `fr2-null-${++counter}.xlsx`));
   const backup = await doc.backup(dest, token);
-  const sidecarPath = `${dest.fsPath}.json`;
+  const sidecarPath = dest.fsPath; // the manifest (0.2.1)
   const sidecar = JSON.parse(fs.readFileSync(sidecarPath, 'utf8'));
   sidecar.sourceStamp = null;
   fs.writeFileSync(sidecarPath, JSON.stringify(sidecar));

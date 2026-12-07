@@ -47,26 +47,26 @@ async function edit(ctx, text = 'edited by test') {
 }
 
 /**
- * The hot-exit backup VS Code asked FileStudio for (backupCustomDocument): a workbook plus a '.json' sidecar in the
- * extension's workspace storage. Resolves with { file, sidecar } of the one whose shared strings contain `text`, or undefined.
+ * The hot-exit backup VS Code asked FileStudio for (backupCustomDocument), 0.2.1: a manifest (JSON with the edits) plus
+ * '<backup>.base' (a byte copy of the workbook) in the extension's workspace storage. Resolves with { file, base, manifest }
+ * of the one whose edits contain `text`, or undefined.
  */
 async function findBackup(text) {
   const root = path.join(process.env.FS_IT_USER_DATA_DIR, 'User', 'workspaceStorage');
-  const sidecars = [];
+  const bases = [];
   try {
     for (const space of fs.readdirSync(root)) {
       const dir = path.join(root, space, 'Yokeeswaran.filestudio');
-      if (fs.existsSync(dir)) sidecars.push(...fs.readdirSync(dir).filter((n) => n.endsWith('.json')).map((n) => path.join(dir, n)));
+      if (fs.existsSync(dir)) bases.push(...fs.readdirSync(dir).filter((n) => n.endsWith('.base')).map((n) => path.join(dir, n)));
     }
   } catch {
     return undefined;
   }
-  for (const sidecar of sidecars) {
-    const file = sidecar.slice(0, -'.json'.length);
+  for (const base of bases) {
+    const file = base.slice(0, -'.base'.length);
     try {
-      const zip = await JSZip.loadAsync(fs.readFileSync(file));
-      const strings = zip.file('xl/sharedStrings.xml') ? await zip.file('xl/sharedStrings.xml').async('string') : '';
-      if (strings.includes(`>${text}<`)) return { file, sidecar };
+      const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (JSON.stringify(manifest.ops).includes(text)) return { file, base, manifest };
     } catch {
       /* not there yet, half-written, or another document's backup */
     }
@@ -442,21 +442,21 @@ suite('xlsx save path (P1)', () => {
     }
   });
 
-  test('VS Code backs a dirty workbook up on its own: a verified workbook + sidecar appear, and both are removed after Save', { timeout: 90_000 }, async () => {
+  test('VS Code backs a dirty workbook up on its own: a byte copy of the workbook + the edits appear, and both are removed after Save', { timeout: 90_000 }, async () => {
     const ctx = await openCopy();
     const text = `backup probe ${ctx.name}`;
     await edit(ctx, text);
     const found = await h.waitFor(() => findBackup(text), { timeout: 30_000, interval: 500, message: 'VS Code to back the dirty tab up' });
-    const sidecar = JSON.parse(fs.readFileSync(found.sidecar, 'utf8'));
-    assert.equal(sidecar.v, 1);
-    assert.equal(sidecar.lossyAccepted, false);
-    assert.equal(sidecar.divergedFromDisk, false);
-    assert.equal(sidecar.sourceStamp.size, fs.statSync(ctx.uri.fsPath).size, 'the sidecar names the file the backup was made from');
-    assert.notEqual(sha({ fsPath: found.file }), sha(ctx.uri), 'the backup holds the unsaved edit, the file on disk does not');
+    const manifest = found.manifest;
+    assert.equal(manifest.v, 2);
+    assert.equal(manifest.lossyAccepted, false);
+    assert.equal(manifest.divergedFromDisk, false);
+    assert.equal(manifest.sourceStamp.size, fs.statSync(ctx.uri.fsPath).size, 'the manifest names the file the backup was made from');
+    assert.equal(sha({ fsPath: found.base }), sha(ctx.uri), 'the backup holds a byte copy of the file (no rebuild) + the edit');
     const onDisk = await (await JSZip.loadAsync(fs.readFileSync(ctx.uri.fsPath))).file('xl/sharedStrings.xml').async('string');
     assert.equal(onDisk.includes(`>${text}<`), false, 'the file on disk does not have the edit yet');
     await h.save();
     await clean(ctx, 'clean after Save');
-    await h.waitFor(() => !fs.existsSync(found.file) && !fs.existsSync(found.sidecar), { timeout: 20_000, message: 'the backup files to be removed after Save' });
+    await h.waitFor(() => !fs.existsSync(found.file) && !fs.existsSync(found.base), { timeout: 20_000, message: 'the backup files to be removed after Save' });
   });
 });
