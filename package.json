@@ -2,7 +2,7 @@
   "name": "filestudio",
   "displayName": "FileStudio – Excel, CSV, Word, PDF & PowerPoint Viewer",
   "description": "Open and preview Excel (.xlsx), CSV, Word (.docx), PDF, PowerPoint (.pptx) and Markdown files in VS Code. Fast, offline and private: no Office needed.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "Yokeeswaran",
   "repository": {
     "type": "git",
