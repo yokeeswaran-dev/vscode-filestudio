@@ -75,9 +75,10 @@ test('R2-2: a save queued before Revert does not deadlock the queue', async () =
   const busy = doc.queue.run(() => new Promise((r) => setTimeout(r, 300)));
   const save = doc.save(token);
   const revert = doc.revert();
-  assert.equal(await settles(Promise.all([busy, save, revert]), 3000), 'done', 'save and revert finish');
+  // Alone this takes about 2 s; under full-suite load more. A real deadlock never settles, so a big budget still catches it.
+  assert.equal(await settles(Promise.all([busy, save, revert]), 15000), 'done', 'save and revert finish');
   const later = api.pushPackageOps(uri.toString(), [A1('later')]);
-  assert.equal(await settles(later, 3000), 'done', 'the queue is alive');
+  assert.equal(await settles(later, 15000), 'done', 'the queue is alive');
 });
 
 test('R2-3: a restored backup whose sidecar has sourceStamp null still asks before overwriting a changed file', async () => {

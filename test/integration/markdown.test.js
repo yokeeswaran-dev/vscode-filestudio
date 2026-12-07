@@ -211,11 +211,19 @@ suite('Markdown Edit mode host (real VS Code)', () => {
       await vscode.window.showTextDocument(other, { viewColumn: vscode.ViewColumn.Beside, preview: false });
       const active = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
       assert.ok(active instanceof vscode.TabInputText, 'the other file is active');
+      const mark = h.logMark();
       await t.post(uri.toString(), { type: 'command', id: 'undo' });
-      await h.sleep(600);
+      await h.waitFor(() => h.logSince(mark).some((e) => e.text.includes("'undo' for") && e.text.includes('zz-guard.md') && e.text.includes('not run')), { message: 'the refused undo in the log' });
       assert.equal(document.getText(), DOC.replace('world', 'there'), 'nothing was undone');
       assert.equal(await vscode.workspace.openTextDocument(other).then((d) => d.getText()), 'another file\n', 'the other file is untouched');
-      // the other editor has an edit of its own to undo: VS Code's undo must not reach it from the FileStudio tab
+      // the other editor has an edit of its own to undo: VS Code's undo must not reach it from the FileStudio tab.
+      // In real use the key press comes from the webview, which has the keyboard focus. The hidden test window often has
+      // no OS focus: then the webview cannot take the focus and the text editor that had it keeps the text focus, so
+      // VS Code's undo goes there (focused text editor first). So the other file is reopened without taking the focus.
+      // Scope: this checks that FileStudio's own undo picks the right document, not the "text editor had the focus" case.
+      await vscode.window.tabGroups.close(h.findTab(other));
+      await h.waitFor(() => vscode.window.tabGroups.all.length === 1, { message: 'the other group to close' });
+      await vscode.window.showTextDocument(other, { viewColumn: vscode.ViewColumn.Beside, preview: false, preserveFocus: true });
       const otherDoc = await vscode.workspace.openTextDocument(other);
       const typed = new vscode.WorkspaceEdit();
       typed.insert(other, new vscode.Position(0, 0), 'X');
@@ -225,11 +233,8 @@ suite('Markdown Edit mode host (real VS Code)', () => {
         const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
         return input instanceof vscode.TabInputCustom && input.uri.toString() === uri.toString();
       }, { message: 'the FileStudio tab to be the active one' });
-      // (in real use the user's key press is in the webview, which has the keyboard focus; here VS Code moves the focus
-      // a moment after the tab is shown, and the undo command goes to whatever has the focus)
-      await h.sleep(1500);
       await t.post(uri.toString(), { type: 'command', id: 'undo' });
-      await h.sleep(1500);
+      await h.waitFor(() => document.getText() === DOC || otherDoc.getText() !== 'Xanother file\n', { message: 'the undo to act on one of the files' });
       const now = JSON.stringify({ md: document.getText(), other: otherDoc.getText() });
       assert.equal(document.getText(), DOC, 'undo on the active FileStudio tab: ' + now);
       assert.equal(otherDoc.getText(), 'Xanother file\n', 'the other file keeps its edit (the undo did not reach it): ' + now);

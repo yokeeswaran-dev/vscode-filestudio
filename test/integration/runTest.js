@@ -107,6 +107,10 @@ async function main() {
       `--user-data-dir=${userDataDir}`,
       `--extensions-dir=${extensionsDir}`,
       '--disable-extensions', // all extensions except the one under test
+      // A hidden test window (heavy.js hides it) gets Chromium's background timer throttling: timers run up to 1 s late,
+      // after 5 minutes up to 1 minute late. VS Code's 100 ms autosave timer and webview start-up then miss their tests.
+      '--disable-renderer-backgrounding',
+      '--disable-background-timer-throttling',
     ],
     extensionTestsEnv: {
       FS_IT_USER_DATA_DIR: userDataDir, // the tests read the FileStudio output-channel log from here

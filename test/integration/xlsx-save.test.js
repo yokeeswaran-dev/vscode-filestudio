@@ -424,13 +424,18 @@ suite('xlsx save path (P1)', () => {
     await files.update('autoSave', 'afterDelay', vscode.ConfigurationTarget.Workspace);
     await files.update('autoSaveDelay', 100, vscode.ConfigurationTarget.Workspace);
     try {
-      const savedIds = new Set([api.state(ctx.key).savedStateId]);
-      for (let i = 0; i < 20; i++) {
+      const firstSaved = api.state(ctx.key).savedStateId;
+      const type = async (i) => {
         await api.pushPackageOps(ctx.key, [{ kind: 'cells', sheet: 1, cells: [[400 + i, 0, { value: { t: 's', v: `auto ${i}` } }]] }], `Typed ${i}`);
-        await h.sleep(40 + (i % 5) * 60); // autosave fires somewhere in the middle of the typing
-        savedIds.add(api.state(ctx.key).savedStateId);
-      }
-      assert.equal(savedIds.size >= 2, true, 'autosave saved at least once while the cells were still being typed');
+        await h.sleep(40 + (i % 5) * 60);
+      };
+      for (let i = 0; i < 10; i++) await type(i);
+      // Wait for the first autosave to end, then type the rest. The 100 ms timer fires again in the 160-280 ms pauses,
+      // so a second autosave must end while cells 10-19 are still being typed (edits and saves interleave).
+      await h.waitFor(() => api.state(ctx.key).savedStateId !== firstSaved, { timeout: 20_000, message: 'the first autosave in the middle of the typing' });
+      const midSaved = api.state(ctx.key).savedStateId;
+      for (let i = 10; i < 20; i++) await type(i);
+      assert.notEqual(api.state(ctx.key).savedStateId, midSaved, 'autosave saved again while cells 10-19 were being typed');
       await h.waitFor(() => { const s = api.state(ctx.key); return s.stateId === s.savedStateId && !h.isDirty(ctx.uri); }, { timeout: 20_000, message: 'autosave to catch up ' + JSON.stringify({ st: api.state(ctx.key), tabDirty: h.isDirty(ctx.uri) }) });
       const zip = await JSZip.loadAsync(fs.readFileSync(ctx.uri.fsPath));
       const strings = await zip.file('xl/sharedStrings.xml').async('string');
