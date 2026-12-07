@@ -278,6 +278,8 @@ export interface SelectionStats {
    * first `scanned` cells, row by row, and are lower bounds / partial aggregates. Absent when complete.
    */
   partial?: boolean;
+  /** True when the host did not count (a big sheet: too many rows to load for this request). count / sum are then NOT figures (0.2.1). */
+  unknown?: boolean;
   /** With `partial`: how many cells (present in the sheet) were read before stopping. */
   scanned?: number;
 }
@@ -3697,7 +3699,8 @@ function windowsPath(path: string): string {
   return (/^[\\/]{2}/.test(path) ? '\\\\' : /^[\\/]/.test(path) ? '\\' : '') + out.join('\\');
 }
 
-function parseRawStyles(xml: string): RawStyles {
+function parseRawStyles(rawXml: string): RawStyles {
+  const xml = maskXmlMarkup(rawXml, false);
   const numFmts = new Map<number, string>();
   for (const m of xml.matchAll(/<(?:\w+:)?numFmt\b([^>]*?)\/?>/g)) {
     const attrs = parseXmlAttributes(m[1]);
@@ -4147,6 +4150,68 @@ export class WorkbookModel implements GridSource {
     const meta = this.safeSheetMeta(ctx);
     this.meta.sheets[index] = meta;
     return meta;
+  }
+
+  /** True when the sheet at this position loads its rows by window. */
+  isLazyIndex(index: number): boolean {
+    const ctx = this.sheets[index];
+    return !!ctx && isLazyWorksheet(ctx.ws);
+  }
+
+  /** True when the sheet's rows are loaded by window (a big sheet): call ensureRows before reading cells. */
+  isLazy(id: SheetId): boolean {
+    const ctx = this.sheets[this.sheetById.get(id) ?? -1];
+    return !!ctx && isLazyWorksheet(ctx.ws);
+  }
+
+  /** Loads the rows (0-based, inclusive) of a big sheet that are not loaded; no-op for other sheets. See ensureLazyRows. */
+  ensureRows(sheet: number | SheetId, ranges: readonly { r0: number; r1: number }[], pin = false, forEdit = false, editCells?: readonly Range[]): Promise<void> {
+    const index = typeof sheet === 'number' ? sheet : this.sheetById.get(sheet);
+    const ctx = index === undefined ? undefined : this.sheets[index];
+    return ctx && isLazyWorksheet(ctx.ws) ? ensureLazyRows(ctx.ws, ranges, pin, forEdit, editCells) : Promise.resolve();
+  }
+
+  /** List validations that read their values from rows of a big sheet that were not loaded yet (see prepareLazyLists). */
+  private lazyListNeeds: LazyListNeed[] = [];
+  /** List sources of big sheets that get no values (over the row budget, or refused); key `target:r0:r1`. */
+  private lazyListSkip = new Set<string>();
+  /** Rows of big sheets loaded so far for list sources (budget: lazyTuning.listRows). */
+  private lazyListRows = 0;
+
+  /**
+   * Loads (and keeps) the rows that list validations read from on a big sheet, then recomputes those sheets' lists.
+   * A list over more than LAZY_LIST_MAX_ROWS rows of a big sheet gives no dropdown (never a partial list). All lists
+   * together load at most lazyTuning.listRows rows: many lists over a big sheet must not hold the open for minutes.
+   */
+  async prepareLazyLists(): Promise<void> {
+    for (let pass = 0; pass < 3; pass++) {
+      const needs = this.lazyListNeeds.splice(0);
+      if (!needs.length) return;
+      const owners = new Set<number>();
+      const done = new Set<string>();
+      for (const n of needs) {
+        owners.add(n.owner);
+        const key = lazyListKey(n);
+        if (done.has(key) || this.lazyListSkip.has(key)) continue;
+        done.add(key);
+        if (this.lazyListRows + n.rows > lazyTuning.listRows) {
+          this.lazyListSkip.add(key);
+          continue;
+        }
+        this.lazyListRows += n.rows;
+        try {
+          await ensureLazyRows(this.sheets[n.target].ws, [{ r0: n.r0, r1: n.r1 }], true);
+        } catch (err) {
+          if (!(err instanceof LazyLimitError)) throw err;
+          this.lazyListSkip.add(key);
+        }
+      }
+      for (const index of owners) {
+        const ctx = this.sheets[index];
+        ctx.lists.clear();
+        this.meta.sheets[index] = this.safeSheetMeta(ctx);
+      }
+    }
   }
 
   /** The cached lists of data validations read from cells: dropped after any edit (the next read looks again). */
@@ -4812,7 +4877,12 @@ export class WorkbookModel implements GridSource {
   private usedRange(ws: XWorksheet, merges: Range[], images: ImageAnchor[], autoFilter: Range | undefined, colPx: number, rowPx: number): { rowCount: number; colCount: number } {
     let maxRow = 0;
     let maxCol = 0;
-    ws._rows.forEach((row, r) => {
+    const lazy = lazyUsed(ws); // a big sheet: from its row index (its rows are not all loaded)
+    if (lazy) {
+      maxRow = lazy.rows;
+      maxCol = lazy.cols;
+    }
+    if (!lazy) ws._rows.forEach((row, r) => {
       if (!row) {
         return;
       }
@@ -4873,7 +4943,7 @@ export class WorkbookModel implements GridSource {
 
   private rowInfos(ws: XWorksheet, defaultPx: number): Record<number, RowInfo> {
     const out: Record<number, RowInfo> = {};
-    ws._rows.forEach((row, r) => {
+    (lazyAttrRows(ws) ?? ws._rows).forEach((row, r) => {
       if (!row) {
         return;
       }
@@ -5371,7 +5441,11 @@ export class WorkbookModel implements GridSource {
       } else {
         result = this.rangeValues(ctx, f) ?? this.rangeValues(ctx, this.definedNameRange(f) ?? '');
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof LazyListNeeds) {
+        this.lazyListNeeds.push(err.need);
+        return undefined; // not cached: the next read (after prepareLazyLists) finds the rows
+      }
       result = undefined;
     }
     ctx.lists.set(formula, result);
@@ -5396,6 +5470,16 @@ export class WorkbookModel implements GridSource {
       return undefined;
     }
     const values: string[] = [];
+    if (isLazyWorksheet(target.ws)) {
+      // A big sheet loads its rows by window: a source list of few rows is loaded first (prepareLazyLists), a long one gives no list.
+      const st = lazyRangeState(target.ws, range.r0, range.r1);
+      if (st && st.rows > LAZY_LIST_MAX_ROWS) return undefined;
+      if (st && st.missing > 0) {
+        const need = { owner: ctx.index, target: target.index, r0: range.r0, r1: range.r1, rows: st.rows };
+        if (this.lazyListSkip.has(lazyListKey(need))) return undefined;
+        throw new LazyListNeeds(need);
+      }
+    }
     if (!viewIsPlain(target.view)) {
       // A source sheet with edits: the cells as the grid shows them now.
       const tv = target.view;
@@ -7280,6 +7364,1013 @@ function csvColumnWidths(rows: readonly string[][], colCount: number): Record<nu
   return out;
 }
 
+// ----- CSV EDITS -----
+//
+// (v0.2.0) Minimal text edits for an open CSV / TSV / PSV / SSV TextDocument (contract §2.4 + §8.3; port of the
+// fuzz-tested s2-protocol prototype). The TextDocument is the source of truth: every planner returns sorted,
+// non-overlapping CsvTextEdits for ONE WorkspaceEdit (= one undo step), and records that do not change keep their
+// bytes. Offsets are UTF-16 code units of document.getText(): VS Code has already removed one BOM and unified the line
+// breaks (the index still reads CRLF, CR and LF, so it never needs unifyCsvNewlines). Fields are read with
+// readCsvLikeExcel's rules, so decodeCsvRecord(text, idx, r) equals parseCsv(text, { forView: true }).rows[r] for the
+// pinned delimiter. Values are written exactly as typed (no type parsing: '=1+1' stays text); line breaks inside a
+// value are written as the document EOL.
+
+/** Record offsets of a delimited text. Only the first `count` entries of the three arrays are used. */
+export interface CsvIndex {                       // offsets into document.getText() (after BOM; no newline unification)
+  start: Int32Array; contentEnd: Int32Array; end: Int32Array;   // per record: first char, end of fields, end incl. line break
+  count: number; sepLine: boolean; trailingNewline: boolean; unclosedQuoteRecord: number;   // -1 = none
+  delimiter: string; collapse: boolean;           // pinned (collapse = runs of spaces, SSV)
+}
+export interface CsvTextEdit { start: number; end: number; text: string }  // one TextEdit; never splits CRLF / surrogates
+/** An edit that must not run (contract §8.5). `message` is the full user text; nothing was changed. */
+export class CsvEditBlocked extends Error {
+  constructor(readonly code: 'unclosedQuote' | 'spaceColumns' | 'tooLarge' | 'sepLine' | 'bom', msg: string) {
+    super(msg);
+    this.name = 'CsvEditBlocked';
+  }
+}
+/** How new values are quoted (csvQuotePolicy). Recompute it after the delimiter is re-pinned. */
+export interface CsvQuotePolicy {
+  /** True when value `v` written into column `c` gets quotes. */
+  quote(c: number, v: string): boolean;
+}
+
+/** VS Code passes text documents to extensions only up to 50 MB of UTF-16 code units (VP EXTENSION_SYNC_LIMIT). */
+const CSV_EDIT_MAX_CHARS = 50 * 1024 * 1024;
+/** More changed records than this become one replace from the first to the last changed record (D-032). */
+const CSV_EDIT_JOIN_RECORDS = 2000;
+/** csvQuotePolicy reads the quoting of the first records only. */
+const CSV_QUOTE_SAMPLE_RECORDS = 200;
+/**
+ * The number class of csvQuotePolicy: '.' or ',' decimals. A ';' file from a decimal-comma locale writes '1,5'; the
+ * dot-only rule of serializeCsv's 'nonNumeric' policy (NUMERIC_TEXT_RE) would call it text and quote it.
+ */
+const CSV_NUMBER_CLASS_RE = /^[ \t]*[-+]?(?:\d+[.,]?\d*|[.,]\d+)(?:[eE][-+]?\d+)?[ \t]*$/;
+/** Find & Replace limits (D-047). */
+const CSV_FIND_MAX_LENGTH = 1000;
+/** Replace All with a regular expression stops (and changes nothing) after this long. */
+const CSV_REPLACE_BUDGET_MS = 10_000;
+const CSV_TOO_LARGE_TEXT = 'This change would make the file larger than 50 MB (the extension limit).';
+const CSV_SPACE_COLUMNS_TEXT = 'Columns cannot be inserted or deleted in a space-separated file.';
+
+/** Raw span of one field: [s, e) in the text; `quoted` = it starts with '"'. */
+interface CsvFieldSpan {
+  s: number;
+  e: number;
+  quoted: boolean;
+}
+
+/** Offset of the first record: after a BOM still in the text (a file with two BOMs) and Excel's 'sep=' line. */
+function csvBodyStart(text: string): number {
+  const p = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  const sep = CSV_SEP_LINE_RE.exec(p ? text.slice(p) : text);
+  return p + (sep ? sep[0].length : 0);
+}
+
+/**
+ * Reads one record from `i` (a record start) with readCsvLikeExcel's field rules and returns where its fields end
+ * (before the line break; space-separated: after trailing spaces). `state.unclosed` is set when a quote never closes
+ * (the record then runs to the end of the text). With `fields`, the raw span of every field is collected.
+ */
+function scanCsvRecord(text: string, i: number, delimiter: string, collapse: boolean, state: { unclosed: boolean }, fields?: CsvFieldSpan[]): number {
+  const n = text.length;
+  const d0 = delimiter.charCodeAt(0);
+  const dl = delimiter.length;
+  if (collapse) while (text.charCodeAt(i) === 32) i++;
+  for (;;) {
+    const s = i;
+    let j = i;
+    let quoted = false;
+    if (text.charCodeAt(i) === 34) {
+      quoted = true;
+      let from = i + 1;
+      for (;;) {
+        const q = text.indexOf('"', from);
+        if (q < 0) {
+          j = n;
+          state.unclosed = true;
+          break;
+        }
+        if (text.charCodeAt(q + 1) === 34) {
+          from = q + 2;
+          continue;
+        }
+        j = q + 1;
+        break;
+      }
+    }
+    let k = j;
+    for (; k < n; k++) {
+      const ch = text.charCodeAt(k);
+      if (ch === 13 || ch === 10 || (ch === d0 && (dl === 1 || text.startsWith(delimiter, k)))) break;
+    }
+    fields?.push({ s, e: k, quoted });
+    if (k >= n) return k;
+    const ch = text.charCodeAt(k);
+    if (ch === 13 || ch === 10) return k;
+    if (!collapse) {
+      i = k + dl;
+      continue;
+    }
+    let m = k;
+    while (text.charCodeAt(m) === 32) m++;
+    if (m < n && text.charCodeAt(m) !== 13 && text.charCodeAt(m) !== 10) {
+      i = m;
+      continue;
+    }
+    return m; // spaces after the last field separate nothing
+  }
+}
+
+/** End of the record whose fields end at `k`: after its line break (CRLF, CR or LF), or the end of the text. */
+function csvRecordEnd(text: string, k: number): number {
+  if (k >= text.length) return text.length;
+  return k + (text.charCodeAt(k) === 13 && text.charCodeAt(k + 1) === 10 ? 2 : 1);
+}
+
+/** Growable Int32Array triple for the record offsets. */
+class CsvIndexBuilder {
+  start: Int32Array;
+  contentEnd: Int32Array;
+  end: Int32Array;
+  count = 0;
+  constructor(capacity: number) {
+    const cap = Math.max(1024, capacity);
+    this.start = new Int32Array(cap);
+    this.contentEnd = new Int32Array(cap);
+    this.end = new Int32Array(cap);
+  }
+  private reserve(count: number): void {
+    if (count <= this.start.length) return;
+    const size = Math.max(count, this.start.length * 2);
+    const grow = (a: Int32Array): Int32Array => {
+      const b = new Int32Array(size);
+      b.set(a.subarray(0, this.count));
+      return b;
+    };
+    this.start = grow(this.start);
+    this.contentEnd = grow(this.contentEnd);
+    this.end = grow(this.end);
+  }
+  push(s: number, k: number, e: number): void {
+    this.reserve(this.count + 1);
+    this.start[this.count] = s;
+    this.contentEnd[this.count] = k;
+    this.end[this.count] = e;
+    this.count++;
+  }
+  /** Appends records [from, to) of `idx` with every offset moved by `delta`, in bulk (448k records on 48 MB). */
+  copy(idx: CsvIndex, from: number, to: number, delta: number): void {
+    const n = to - from;
+    if (n <= 0) return;
+    this.reserve(this.count + n);
+    const at = this.count;
+    for (const [dst, src] of [[this.start, idx.start], [this.contentEnd, idx.contentEnd], [this.end, idx.end]]) {
+      if (delta === 0) dst.set(src.subarray(from, to), at);
+      else for (let i = 0; i < n; i++) dst[at + i] = src[from + i] + delta;
+    }
+    this.count += n;
+  }
+}
+
+/**
+ * Record index of a delimited text (document.getText()) for the pinned `delimiter` (' ' with `collapse` = runs of
+ * spaces, SSV). Records cover the text after the BOM / 'sep=' line exactly; a final line break ends the last record
+ * (`trailingNewline`), it does not start an empty one (as parseCsv). About 112 ms on 48 MB.
+ */
+export function indexCsv(text: string, delimiter: string, collapse: boolean): CsvIndex {
+  const n = text.length;
+  const bodyStart = csvBodyStart(text);
+  const out = new CsvIndexBuilder(1024);
+  const state = { unclosed: false };
+  let unclosedQuoteRecord = -1;
+  let trailingNewline = false;
+  for (let i = bodyStart; i < n; ) {
+    state.unclosed = false;
+    const k = scanCsvRecord(text, i, delimiter, collapse, state);
+    if (state.unclosed && unclosedQuoteRecord < 0) unclosedQuoteRecord = out.count;
+    const e = csvRecordEnd(text, k);
+    out.push(i, k, e);
+    if (e >= n) {
+      trailingNewline = k < n;
+      break;
+    }
+    i = e;
+  }
+  return {
+    start: out.start,
+    contentEnd: out.contentEnd,
+    end: out.end,
+    count: out.count,
+    sepLine: bodyStart > (text.charCodeAt(0) === 0xfeff ? 1 : 0),
+    trailingNewline,
+    unclosedQuoteRecord,
+    delimiter,
+    collapse,
+  };
+}
+
+function csvFieldSpans(text: string, idx: CsvIndex, r: number): CsvFieldSpan[] {
+  const fields: CsvFieldSpan[] = [];
+  scanCsvRecord(text, idx.start[r], idx.delimiter, idx.collapse, { unclosed: false }, fields);
+  return fields;
+}
+
+/** Field value: a quoted field loses its quotes ('""' = '"'); text after the closing quote is kept (Excel). */
+function decodeCsvField(text: string, f: CsvFieldSpan): string {
+  if (!f.quoted) return text.slice(f.s, f.e);
+  let value = '';
+  let from = f.s + 1;
+  for (;;) {
+    const q = text.indexOf('"', from);
+    if (q < 0 || q >= f.e) return value + text.slice(from, f.e);
+    value += text.slice(from, q);
+    if (q + 1 < f.e && text.charCodeAt(q + 1) === 34) {
+      value += '"';
+      from = q + 2;
+      continue;
+    }
+    return value + text.slice(q + 1, f.e);
+  }
+}
+
+/** The field values of record r (= the view's row r). */
+export function decodeCsvRecord(text: string, idx: CsvIndex, r: number): string[] {
+  return csvFieldSpans(text, idx, r).map((f) => decodeCsvField(text, f));
+}
+
+/** A blank record: one empty field (an empty line; space-separated also an all-space line, or `""`). */
+function csvBlankFields(text: string, fields: readonly CsvFieldSpan[]): boolean {
+  return fields.length === 1 && decodeCsvField(text, fields[0]) === '';
+}
+
+function csvNeedsQuotes(v: string, idx: CsvIndex): boolean {
+  return (
+    v.includes(idx.delimiter) || v.includes('"') || v.includes('\n') || v.includes('\r') ||
+    (idx.collapse && (v === '' || v.includes(' ') || v.includes('\t'))) ||
+    v.endsWith(' ') || v.endsWith('\t') // files.trimTrailingWhitespace would cut it on save (a quoted value ends with a quote)
+  );
+}
+
+function csvValueClass(v: string): 'empty' | 'num' | 'text' {
+  return v === '' ? 'empty' : CSV_NUMBER_CLASS_RE.test(v) ? 'num' : 'text';
+}
+
+/**
+ * The file's quoting style from its first 200 records: per (column, empty/number/text) class, then per class (at
+ * least 3 fields decide; a tie or less = unquoted). A value is always quoted when it must be: the delimiter, '"' or a
+ * line break inside (space-separated: also empty, space or tab).
+ */
+export function csvQuotePolicy(text: string, idx: CsvIndex): CsvQuotePolicy {
+  const counts = new Map<string, { q: number; u: number }>();
+  const add = (key: string, quoted: boolean): void => {
+    let s = counts.get(key);
+    if (!s) counts.set(key, (s = { q: 0, u: 0 }));
+    if (quoted) s.q++;
+    else s.u++;
+  };
+  const sample = Math.min(idx.count, CSV_QUOTE_SAMPLE_RECORDS);
+  let oneColumn = true;
+  for (let r = 0; r < sample; r++) {
+    const fields = csvFieldSpans(text, idx, r);
+    if (fields.length > 1) oneColumn = false;
+    if (fields.length === 1 && fields[0].s === fields[0].e) continue; // an empty line says nothing
+    fields.forEach((f, c) => {
+      const v = decodeCsvField(text, f);
+      if (csvNeedsQuotes(v, idx)) return; // quoted because it must be: says nothing about the style
+      const cls = csvValueClass(v);
+      add(`${c}:${cls}`, f.quoted);
+      add(cls, f.quoted);
+    });
+  }
+  const decide = (s: { q: number; u: number } | undefined): boolean | undefined => (s && s.q + s.u >= 3 ? s.q > s.u : undefined);
+  return {
+    quote(c: number, v: string): boolean {
+      if (csvNeedsQuotes(v, idx)) return true;
+      // no columns yet: the delimiter is detected again on the next change or open, so any candidate must be quoted
+      if (oneColumn && !idx.collapse && /[,;\t|]/.test(v)) return true;
+      const cls = csvValueClass(v);
+      return decide(counts.get(`${c}:${cls}`)) ?? decide(counts.get(cls)) ?? false;
+    },
+  };
+}
+
+function encodeCsvField(v: string, c: number, policy: CsvQuotePolicy): string {
+  return policy.quote(c, v) ? `"${v.replace(/"/g, '""')}"` : v;
+}
+
+/** True when offset k of s lies inside a CRLF or a surrogate pair. */
+function csvSplitsPair(s: string, k: number): boolean {
+  if (k <= 0 || k >= s.length) return false;
+  const a = s.charCodeAt(k - 1);
+  const b = s.charCodeAt(k);
+  return (a === 13 && b === 10) || (a >= 0xd800 && a <= 0xdbff && b >= 0xdc00 && b <= 0xdfff);
+}
+
+/**
+ * Shrinks the replace of text[start, end) by `insert` to the part that really changes (common prefix and suffix
+ * kept). The result never starts or ends inside a CRLF or a surrogate pair (old or new text). null = no change.
+ */
+export function trimEdit(text: string, start: number, end: number, insert: string): CsvTextEdit | null {
+  const oldLen = end - start;
+  const max = Math.min(oldLen, insert.length);
+  let a = 0;
+  while (a < max && text.charCodeAt(start + a) === insert.charCodeAt(a)) a++;
+  if (a === oldLen && a === insert.length) return null;
+  while (a > 0 && (csvSplitsPair(text, start + a) || csvSplitsPair(insert, a))) a--;
+  let b = 0;
+  while (b < max - a && text.charCodeAt(end - 1 - b) === insert.charCodeAt(insert.length - 1 - b)) b++;
+  while (b > 0 && (csvSplitsPair(text, end - b) || csvSplitsPair(insert, insert.length - b))) b--;
+  return { start: start + a, end: end - b, text: insert.slice(a, insert.length - b) };
+}
+
+function csvTooLarge(): CsvEditBlocked {
+  return new CsvEditBlocked('tooLarge', CSV_TOO_LARGE_TEXT);
+}
+
+/** Throws `tooLarge` when the text would grow past the extension limit (checked before big strings are built). */
+function csvCheckGrowth(textLength: number, extra: number): void {
+  if (textLength + extra > CSV_EDIT_MAX_CHARS) throw csvTooLarge();
+}
+
+/** Most columns a column edit may reach (Excel has 16,384): bounds the padding / insert work of one small message. */
+const CSV_MAX_COLUMNS = 100000;
+/** A column from an intent: like csvIndexArg, and not past CSV_MAX_COLUMNS. */
+function csvColumnArg(x: number): number {
+  if (csvIndexArg(x) > CSV_MAX_COLUMNS) throw csvTooLarge();
+  return x;
+}
+
+/** A row / column / count from an intent: a non-negative safe integer (parseWebviewMessage checked it already). */
+function csvIndexArg(x: number): number {
+  if (!Number.isSafeInteger(x) || x < 0) throw new Error(`CSV edit: invalid row, column or count (${String(x)})`);
+  return x;
+}
+
+function csvEolValue(v: string, eol: string): string {
+  return v.includes('\r') || v.includes('\n') ? v.replace(/\r\n|\r|\n/g, eol) : v;
+}
+
+/** Sorts and merges edits that touch (same point / adjacent), so a WorkspaceEdit never gets two inserts at one place. */
+function mergeTouchingEdits(edits: CsvTextEdit[]): CsvTextEdit[] {
+  edits.sort((a, b) => a.start - b.start || a.end - b.end);
+  const out: CsvTextEdit[] = [];
+  for (const e of edits) {
+    const last = out[out.length - 1];
+    if (last && e.start <= last.end) {
+      if (e.start < last.end) throw new Error('CSV edit planner: overlapping edits');
+      last.text += e.text;
+      last.end = e.end;
+    } else {
+      out.push({ ...e });
+    }
+  }
+  return out;
+}
+
+/** More than CSV_EDIT_JOIN_RECORDS edits (sorted) -> one replace that keeps the untouched text between them. */
+function joinCsvEdits(text: string, edits: CsvTextEdit[]): CsvTextEdit[] {
+  if (edits.length <= CSV_EDIT_JOIN_RECORDS) return edits;
+  const parts: string[] = [];
+  for (let k = 0; k < edits.length; k++) {
+    if (k) parts.push(text.slice(edits[k - 1].end, edits[k].start));
+    parts.push(edits[k].text);
+  }
+  return [{ start: edits[0].start, end: edits[edits.length - 1].end, text: parts.join('') }];
+}
+
+/**
+ * The edit of record r with `vals` (column -> new value, line breaks already in the document EOL) spliced in: only
+ * changed fields are rewritten (neighbours keep their quoting); a column past the record end pads this record only;
+ * '' on a missing field is a no-op. null = nothing changes.
+ */
+function csvRecordEdit(
+  text: string,
+  idx: CsvIndex,
+  policy: CsvQuotePolicy,
+  r: number,
+  fields: readonly CsvFieldSpan[],
+  vals: ReadonlyMap<number, string>,
+): CsvTextEdit | null {
+  const sep = idx.delimiter;
+  const contentEnd = idx.contentEnd[r];
+  const emptyLine = fields.length === 1 && fields[0].s === fields[0].e;
+  let n = fields.length;
+  let out = '';
+  let pos = idx.start[r];
+  let changed = false;
+  for (const [c, v] of [...vals].sort((a, b) => a[0] - b[0])) {
+    if (c < n) {
+      if (decodeCsvField(text, fields[c]) === v) continue;
+      out += text.slice(pos, fields[c].s) + encodeCsvField(v, c, policy);
+      pos = fields[c].e;
+      changed = true;
+    } else if (v !== '') {
+      // past the record end (ragged): pad this record only
+      csvCheckGrowth(text.length, (c - n) * sep.length);
+      if (pos < contentEnd) {
+        out += text.slice(pos, contentEnd);
+        pos = contentEnd;
+      }
+      // space-separated: the empty field of a blank line must become "" or it would vanish into the spaces
+      if (idx.collapse && emptyLine && n === 1 && !changed) out += encodeCsvField('', 0, policy);
+      for (let x = n; x < c; x++) out += sep + encodeCsvField('', x, policy);
+      out += sep + encodeCsvField(v, c, policy);
+      n = c + 1;
+      changed = true;
+    }
+  }
+  if (!changed) return null;
+  out += text.slice(pos, contentEnd);
+  // the last record cannot be empty without a final line break (it would vanish): write it as ""
+  if (out === '' && r === idx.count - 1 && !idx.trailingNewline) out = '""';
+  return trimEdit(text, idx.start[r], contentEnd, out);
+}
+
+/** One empty record as wide as `width` (space-separated, one column: an empty line). */
+function csvBlankRecord(width: number, policy: CsvQuotePolicy, idx: CsvIndex): string {
+  if (idx.collapse && width <= 1) return '';
+  const parts: string[] = [];
+  for (let c = 0; c < Math.max(1, width); c++) parts.push(encodeCsvField('', c, policy));
+  return parts.join(idx.delimiter);
+}
+
+/** Number of fields of the header record (1 for an empty text). */
+function csvHeaderWidth(text: string, idx: CsvIndex): number {
+  return idx.count ? csvFieldSpans(text, idx, 0).length : 1;
+}
+
+/**
+ * Records below the data (`rows` sorted, all >= idx.count): new records are as wide as the header (wider when a value
+ * is further right), gaps become empty records, and the file keeps its "final line break or not".
+ */
+function csvAppendEdit(
+  text: string,
+  idx: CsvIndex,
+  policy: CsvQuotePolicy,
+  eol: string,
+  rows: readonly number[],
+  byRow: ReadonlyMap<number, ReadonlyMap<number, string>>,
+): CsvTextEdit {
+  const width = csvHeaderWidth(text, idx);
+  const sep = idx.delimiter;
+  const blank = csvBlankRecord(width, policy, idx) + eol;
+  csvCheckGrowth(text.length, (rows[rows.length - 1] - idx.count) * blank.length);
+  let s = '';
+  let next = idx.count;
+  for (const r of rows) {
+    if (r > next) s += blank.repeat(r - next);
+    const vals = byRow.get(r) ?? new Map<number, string>();
+    let maxC = width - 1;
+    for (const [c, v] of vals) if (v !== '' && c > maxC) maxC = c;
+    csvCheckGrowth(text.length + s.length, maxC * sep.length);
+    const parts: string[] = [];
+    for (let c = 0; c <= maxC; c++) parts.push(encodeCsvField(vals.get(c) ?? '', c, policy));
+    s += parts.join(sep) + eol;
+    next = r + 1;
+  }
+  const at = text.length;
+  const body = s.slice(0, s.length - eol.length);
+  if (!idx.count) {
+    // only a BOM / 'sep=' line before: a 'sep=' line without its line break would swallow the first record
+    const last = text.charCodeAt(at - 1);
+    const needsBreak = idx.sepLine && last !== 10 && last !== 13;
+    return { start: at, end: at, text: (needsBreak ? eol : '') + body };
+  }
+  return { start: at, end: at, text: idx.trailingNewline ? s : eol + body };
+}
+
+function planCsvSetCells(
+  text: string,
+  idx: CsvIndex,
+  policy: CsvQuotePolicy,
+  eol: string,
+  cells: readonly (readonly [number, number, string])[],
+): CsvTextEdit[] {
+  const byRow = new Map<number, Map<number, string>>();
+  for (const [r, c, v] of cells) {
+    if (typeof v !== 'string') throw new Error('CSV edit: a cell value is not text');
+    let m = byRow.get(csvIndexArg(r));
+    if (!m) byRow.set(r, (m = new Map()));
+    m.set(csvColumnArg(c), csvEolValue(v, eol)); // the last value for a cell wins
+  }
+  const edits: CsvTextEdit[] = [];
+  const appended: number[] = [];
+  for (const [r, vals] of byRow) {
+    if (r >= idx.count) {
+      // rows below the data: only a value makes a record ('' there is a no-op)
+      for (const v of vals.values()) {
+        if (v !== '') {
+          appended.push(r);
+          break;
+        }
+      }
+      continue;
+    }
+    const e = csvRecordEdit(text, idx, policy, r, csvFieldSpans(text, idx, r), vals);
+    if (e) edits.push(e);
+  }
+  if (appended.length) edits.push(csvAppendEdit(text, idx, policy, eol, appended.sort((a, b) => a - b), byRow));
+  return joinCsvEdits(text, mergeTouchingEdits(edits));
+}
+
+/** Clear contents: existing non-empty fields inside the ranges become ''. Rows / columns past the data are no-ops. */
+function planCsvClear(text: string, idx: CsvIndex, policy: CsvQuotePolicy, ranges: readonly Range[]): CsvTextEdit[] {
+  const rects = ranges.map((g) => ({
+    r0: Math.min(csvIndexArg(g.r0), csvIndexArg(g.r1)),
+    r1: Math.max(g.r0, g.r1),
+    c0: Math.min(csvIndexArg(g.c0), csvIndexArg(g.c1)),
+    c1: Math.max(g.c0, g.c1),
+  }));
+  // union of the row spans, clamped to the records
+  const spans = rects
+    .map((g) => [g.r0, Math.min(g.r1, idx.count - 1)] as [number, number])
+    .filter(([a, b]) => a <= b)
+    .sort((x, y) => x[0] - y[0]);
+  const merged: [number, number][] = [];
+  for (const [a, b] of spans) {
+    const last = merged[merged.length - 1];
+    if (last && a <= last[1] + 1) last[1] = Math.max(last[1], b);
+    else merged.push([a, b]);
+  }
+  const edits: CsvTextEdit[] = [];
+  for (const [a, b] of merged) {
+    for (let r = a; r <= b; r++) {
+      const fields = csvFieldSpans(text, idx, r);
+      let vals: Map<number, string> | undefined;
+      for (const g of rects) {
+        if (r < g.r0 || r > g.r1) continue;
+        const hi = Math.min(g.c1, fields.length - 1);
+        for (let c = g.c0; c <= hi; c++) if (decodeCsvField(text, fields[c]) !== '') (vals ??= new Map()).set(c, '');
+      }
+      const e = vals && csvRecordEdit(text, idx, policy, r, fields, vals);
+      if (e) edits.push(e);
+    }
+  }
+  return joinCsvEdits(text, edits);
+}
+
+/** Empty records (as wide as the header) before record `at`. Rows below the data are virtual: nothing to insert. */
+function planCsvInsertRows(text: string, idx: CsvIndex, policy: CsvQuotePolicy, eol: string, at: number, count: number): CsvTextEdit[] {
+  if (!count || at >= idx.count) return [];
+  const one = csvBlankRecord(csvHeaderWidth(text, idx), policy, idx) + eol;
+  csvCheckGrowth(text.length, count * one.length);
+  return [{ start: idx.start[at], end: idx.start[at], text: one.repeat(count) }];
+}
+
+/** Removes records [at, at + count) with their line breaks; the "no final line break" state is kept when possible. */
+function planCsvDeleteRows(idx: CsvIndex, at: number, count: number): CsvTextEdit[] {
+  const last = Math.min(idx.count, at + count) - 1;
+  if (!count || at > last) return [];
+  if (last === idx.count - 1 && !idx.trailingNewline) {
+    if (at === 0) return [{ start: idx.start[0], end: idx.end[last], text: '' }];
+    // also drop the line break before them, unless the new last record would then be empty (it would vanish:
+    // the file then keeps that line break, so it ends with one)
+    if (idx.contentEnd[at - 1] > idx.start[at - 1]) return [{ start: idx.contentEnd[at - 1], end: idx.end[last], text: '' }];
+  }
+  return [{ start: idx.start[at], end: idx.end[last], text: '' }];
+}
+
+/**
+ * Rebuilds the span from the first to the last changed record as ONE replace (whole-file operations, D-032):
+ * `fn` returns a record's new text or null (unchanged); untouched records and line breaks in between are kept.
+ */
+function csvPerRecord(text: string, idx: CsvIndex, fn: (r: number) => string | null): CsvTextEdit[] {
+  let first = -1;
+  let last = -1;
+  let size = text.length;
+  const pieces: string[] = [];
+  for (let r = 0; r < idx.count; r++) {
+    let rec = fn(r);
+    if (rec === null) continue;
+    if (rec === '' && r === idx.count - 1 && !idx.trailingNewline) rec = '""'; // see csvRecordEdit
+    size += rec.length - (idx.contentEnd[r] - idx.start[r]);
+    if (size > CSV_EDIT_MAX_CHARS) throw csvTooLarge();
+    if (first < 0) first = r;
+    else pieces.push(text.slice(idx.contentEnd[last], idx.start[r]));
+    pieces.push(rec);
+    last = r;
+  }
+  if (first < 0) return [];
+  const e = trimEdit(text, idx.start[first], idx.contentEnd[last], pieces.join(''));
+  return e ? [e] : [];
+}
+
+/** Empty columns before column `at` in every record that reaches it (shorter and blank records stay as they are). */
+function planCsvInsertCols(text: string, idx: CsvIndex, policy: CsvQuotePolicy, at: number, count: number): CsvTextEdit[] {
+  if (idx.collapse) throw new CsvEditBlocked('spaceColumns', CSV_SPACE_COLUMNS_TEXT);
+  if (!count) return [];
+  if (at + count > CSV_MAX_COLUMNS) throw csvTooLarge();
+  csvCheckGrowth(text.length, count * idx.delimiter.length * Math.max(idx.count, 1)); // by multiplication, before any string is built
+  let ins = '';
+  for (let k = 0; k < count; k++) ins += encodeCsvField('', at + k, policy) + idx.delimiter;
+  return csvPerRecord(text, idx, (r) => {
+    const fields = csvFieldSpans(text, idx, r);
+    if (fields.length <= at || csvBlankFields(text, fields)) return null;
+    return text.slice(idx.start[r], fields[at].s) + ins + text.slice(fields[at].s, idx.contentEnd[r]);
+  });
+}
+
+/**
+ * Removes columns [at, at + count) from every record that has them (a record that loses all becomes blank). A blank
+ * record (an empty line or `""`) stays as it is: its value does not change.
+ */
+function planCsvDeleteCols(text: string, idx: CsvIndex, at: number, count: number): CsvTextEdit[] {
+  if (idx.collapse) throw new CsvEditBlocked('spaceColumns', CSV_SPACE_COLUMNS_TEXT);
+  if (!count) return [];
+  return csvPerRecord(text, idx, (r) => {
+    const fields = csvFieldSpans(text, idx, r);
+    const n = fields.length;
+    if (n <= at || csvBlankFields(text, fields)) return null;
+    const stop = at + count;
+    const s0 = idx.start[r];
+    if (stop < n) return text.slice(s0, fields[at].s) + text.slice(fields[stop].s, idx.contentEnd[r]);
+    if (at > 0) return text.slice(s0, fields[at - 1].e) + text.slice(fields[n - 1].e, idx.contentEnd[r]);
+    return '';
+  });
+}
+
+/**
+ * Sorts whole records by column `key` (D-034): record 0 (the header) and the 'sep=' line never move (the range is
+ * clamped to start at row 2; `header` = the range's first row is a header too), trailing blank records are not
+ * sorted, and records move as raw slices (byte-identical). Numbers (as the grid reads them) before text (case-
+ * insensitive), blank keys last in both orders; stable.
+ */
+function planCsvSort(text: string, idx: CsvIndex, eol: string, range: Range, key: number, desc: boolean, header: boolean): CsvTextEdit[] {
+  const lo = Math.min(csvIndexArg(range.r0), csvIndexArg(range.r1));
+  const r0 = Math.max(lo + (header ? 1 : 0), 1);
+  let r1 = Math.min(Math.max(range.r0, range.r1), idx.count - 1);
+  while (r1 >= r0 && csvBlankFields(text, csvFieldSpans(text, idx, r1))) r1--;
+  if (r1 - r0 < 1) return [];
+  const collator = new Intl.Collator(undefined, { sensitivity: 'base' }); // accented letters sort with their base letter
+  const keys: { r: number; blank: boolean; num: number | undefined; str: string }[] = [];
+  for (let r = r0; r <= r1; r++) {
+    const fields = csvFieldSpans(text, idx, r);
+    const v = key < fields.length ? decodeCsvField(text, fields[key]) : '';
+    const t = v.trim();
+    const num = t === '' ? undefined : csvNumber(v, idx.delimiter);
+    keys.push({ r, blank: t === '', num, str: num === undefined ? t : '' });
+  }
+  keys.sort((a, b) => {
+    if (a.blank || b.blank) return a.blank === b.blank ? a.r - b.r : a.blank ? 1 : -1;
+    let d: number;
+    if (a.num !== undefined && b.num !== undefined) d = a.num - b.num;
+    else if (a.num !== undefined || b.num !== undefined) d = a.num !== undefined ? -1 : 1;
+    else d = collator.compare(a.str, b.str);
+    return (desc ? -d : d) || a.r - b.r;
+  });
+  const parts = keys.map((k) => text.slice(idx.start[k.r], idx.contentEnd[k.r]));
+  let joined = parts.join(eol);
+  // an empty record moved to the very end of a file without a final line break would vanish: keep its line break
+  if (r1 === idx.count - 1 && !idx.trailingNewline && parts[parts.length - 1] === '') joined += eol;
+  const e = trimEdit(text, idx.start[r0], idx.contentEnd[r1], joined);
+  return e ? [e] : [];
+}
+
+/** Nested quantifiers ((x+)+, (x*)*, (x+)*) or a repeated group whose alternatives overlap ((x|x)+): may backtrack forever. */
+function csvRiskyPattern(src: string): boolean {
+  interface Group {
+    inner: boolean;
+    altStart: number;
+    alts: string[];
+  }
+  const stack: Group[] = [];
+  let closed: Group | null = null; // the group that ended just before the current character
+  // A literal prefix check cannot see that '.', a class, \w or a nested group also matches what another alternative
+  // matches ((.|a)*!): with two or more alternatives such an alternative counts as overlapping. An escaped symbol is
+  // the symbol ((/|\/)*). Case is ignored as the 'iu' flags fold it: upper then lower joins s/ſ, σ/ς, µ/μ, k/K.
+  const overlapping = (alts: readonly string[]): boolean => {
+    if (alts.length > 1 && alts.some((alt) => /[.[(]|\\[0-9A-Za-z]/.test(alt.replace(/\\[^0-9A-Za-z]/g, '_')))) return true;
+    const low = alts.map((alt) => alt.replace(/\\([^0-9A-Za-z])/g, '$1').toUpperCase().toLowerCase());
+    for (let a = 0; a < low.length; a++) {
+      for (let b = a + 1; b < low.length; b++) if (low[a].startsWith(low[b]) || low[b].startsWith(low[a])) return true;
+    }
+    return false;
+  };
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '\\') {
+      i++;
+      closed = null;
+    } else if (ch === '[') {
+      i++;
+      if (src[i] === '^') i++;
+      if (src[i] === ']') i++;
+      while (i < src.length && src[i] !== ']') i += src[i] === '\\' ? 2 : 1;
+      closed = null;
+    } else if (ch === '(') {
+      let body = i + 1;
+      if (src[body] === '?') {
+        if (src[body + 1] === '<' && src[body + 2] !== '=' && src[body + 2] !== '!') body = Math.max(body, src.indexOf('>', body) + 1);
+        else body += src[body + 1] === '<' ? 3 : 2;
+      }
+      stack.push({ inner: false, altStart: body, alts: [] });
+      i = body - 1;
+      closed = null;
+    } else if (ch === '|') {
+      const top = stack[stack.length - 1];
+      if (top) {
+        top.alts.push(src.slice(top.altStart, i));
+        top.altStart = i + 1;
+      }
+      closed = null;
+    } else if (ch === ')') {
+      const g = stack.pop();
+      closed = null;
+      if (g) {
+        g.alts.push(src.slice(g.altStart, i));
+        if (g.inner && stack.length) stack[stack.length - 1].inner = true;
+        closed = g;
+      }
+    } else if (ch === '?') {
+      // an optional part inside a group counts as a repeat ((a|b?){24}, (a?)+); a lazy '?' after a repeat is harmless
+      if (stack.length) stack[stack.length - 1].inner = true;
+      closed = null;
+    } else if (ch === '*' || ch === '+' || ch === '{') {
+      if (closed && (closed.inner || overlapping(closed.alts) || closed.alts.includes(''))) return true;
+      if (stack.length) stack[stack.length - 1].inner = true;
+      if (ch === '{') {
+        const close = src.indexOf('}', i);
+        if (close > i) i = close;
+      }
+      closed = null;
+    } else {
+      closed = null;
+    }
+  }
+  return false;
+}
+
+/**
+ * Repeating parts (* + {n,m}) of a regex source, outside classes and escapes. Many of them in a row backtrack in
+ * polynomial time (a*a*a*b), which a pattern check cannot catch; csvRegexCellLimit bounds the cell length instead.
+ */
+function csvRegexQuantifiers(src: string): number {
+  let n = 0;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === '\\') i++;
+    else if (ch === '[') {
+      i++;
+      if (src[i] === '^') i++;
+      if (src[i] === ']') i++;
+      while (i < src.length && src[i] !== ']') i += src[i] === '\\' ? 2 : 1;
+    } else if (ch === '*' || ch === '+' || (ch === '{' && /\d/.test(src[i + 1] ?? ''))) n++;
+  }
+  return n;
+}
+
+/** The longest cell a regex with `q` repeating parts may run on (a few tens of ms at most per cell; measured). */
+function csvRegexCellLimit(q: number): number {
+  return q <= 1 ? 2000 : q === 2 ? 300 : q === 3 ? 100 : 40;
+}
+const CSV_REGEX_MAX_QUANTIFIERS = 4;
+
+/**
+ * Find & Replace query -> global RegExp (D-047): at most 1,000 characters, compiled in try, nested-quantifier
+ * patterns refused. Unicode mode (a match never splits a surrogate pair); case-insensitive unless matchCase;
+ * wholeCell = the whole value must match. `invalid` = the user message.
+ */
+export function csvFindPattern(q: FindQuery): { re: RegExp; maxCell: number } | { invalid: string } {
+  if (typeof q.text !== 'string' || q.text === '') return { invalid: 'Type the text to find.' };
+  if (q.text.length > CSV_FIND_MAX_LENGTH) return { invalid: 'The search text is too long (at most 1,000 characters).' };
+  if (q.regex && csvRiskyPattern(q.text)) return { invalid: 'This pattern could take too long; simplify it.' };
+  const quantifiers = q.regex ? csvRegexQuantifiers(q.text) : 0;
+  if (quantifiers > CSV_REGEX_MAX_QUANTIFIERS) return { invalid: 'This pattern has too many repeating parts (* + {n}) and could take too long; simplify it.' };
+  let source = q.regex ? q.text : q.text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+  if (q.wholeCell) source = `^(?:${source})$`;
+  try {
+    const maxCell = q.regex ? csvRegexCellLimit(quantifiers) : Infinity;
+    try {
+      return { re: new RegExp(source, q.matchCase ? 'gu' : 'giu'), maxCell };
+    } catch (unicodeError) {
+      // unicode mode rejects escapes such as \- \@ and a literal '{' that VS Code's own Find accepts: try without it
+      if (!q.regex) throw unicodeError;
+      return { re: new RegExp(source, q.matchCase ? 'g' : 'gi'), maxCell };
+    }
+  } catch (error) {
+    return { invalid: `This is not a valid regular expression: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+/**
+ * Replace All, recomputed here over every value (never a list from the webview). Plain text: every match becomes
+ * `replace` as typed; regex: JavaScript replacement patterns ($1, $&). Empty values are never changed.
+ */
+function planCsvReplaceAll(text: string, idx: CsvIndex, policy: CsvQuotePolicy, eol: string, query: FindQuery, replace: string): CsvTextEdit[] {
+  const found = csvFindPattern(query);
+  if ('invalid' in found) throw new Error(found.invalid);
+  const { re, maxCell } = found;
+  const rep = csvEolValue(String(replace), eol);
+  const started = Date.now();
+  const edits: CsvTextEdit[] = [];
+  for (let r = 0; r < idx.count; r++) {
+    const fields = csvFieldSpans(text, idx, r);
+    let vals: Map<number, string> | undefined;
+    for (let c = 0; c < fields.length; c++) {
+      const v = decodeCsvField(text, fields[c]);
+      if (v === '') continue;
+      if (query.regex) {
+        if (v.length > maxCell) {
+          throw new Error(
+            `Row ${r + 1} has a value of ${v.length.toLocaleString('en-US')} characters, too long for this regular expression (limit ${maxCell}); nothing was changed. Simplify the pattern or use plain text.`,
+          );
+        }
+        if (Date.now() - started > CSV_REPLACE_BUDGET_MS) {
+          throw new Error('Replace All took too long and was stopped; nothing was changed. Simplify the pattern.');
+        }
+      }
+      re.lastIndex = 0;
+      const next = query.regex ? v.replace(re, rep) : v.replace(re, () => rep);
+      if (next !== v) (vals ??= new Map()).set(c, csvEolValue(next, eol));
+    }
+    const e = vals && csvRecordEdit(text, idx, policy, r, fields, vals);
+    if (e) edits.push(e);
+  }
+  return joinCsvEdits(text, edits);
+}
+
+/** The first characters (at least `limit`, when the text is that long) of the text after `edits` (sorted, not overlapping). */
+function csvResultHead(text: string, edits: readonly CsvTextEdit[], limit: number): string {
+  let out = '';
+  let pos = 0;
+  for (const e of edits) {
+    if (out.length >= limit) break;
+    // an edit far into a large file: the head is already known (slicing up to it would copy megabytes)
+    if (e.start - pos >= limit) return out + text.slice(pos, pos + limit);
+    out += text.slice(pos, e.start) + e.text;
+    pos = e.end;
+  }
+  return out + text.slice(pos, pos + limit);
+}
+
+/** True when the text after `edits` (sorted, not overlapping) starts with Excel's 'sep=X' line, which reads as the delimiter, not as a record. */
+function csvMakesSepLine(text: string, edits: readonly CsvTextEdit[]): boolean {
+  const LIMIT = 4096;
+  const out = csvResultHead(text, edits, LIMIT);
+  const body = out.charCodeAt(0) === 0xfeff ? out.slice(1) : out;
+  if (body.length >= LIMIT && !/[\r\n]/.test(body)) return false; // cut inside a very long line: not a sep line
+  return CSV_SEP_LINE_RE.test(body);
+}
+
+/**
+ * The minimal text edits for one CSV edit intent (setCells, clear, insert/delete rows/cols, sort, replaceAll) on
+ * document.getText() with its pinned index: sorted, non-overlapping, for ONE WorkspaceEdit. `eol` = document.eol (new
+ * records and line breaks inside values). Throws CsvEditBlocked (§8.5: a quote never closed, column insert/delete in
+ * a space-separated file, a result over 50 MB) or a plain Error (a kind that is not a CSV edit, bad numbers, an
+ * invalid find pattern); nothing is changed then.
+ */
+export function planCsvEdit(text: string, idx: CsvIndex, policy: CsvQuotePolicy, eol: '\n' | '\r\n', i: EditIntent): CsvTextEdit[] {
+  if (idx.unclosedQuoteRecord >= 0) {
+    throw new CsvEditBlocked(
+      'unclosedQuote',
+      `Row ${idx.unclosedQuoteRecord + 1} opens a quote that is never closed; editing could change the rest of the file.`,
+    );
+  }
+  let edits: CsvTextEdit[];
+  switch (i.kind) {
+    case 'setCells':
+      edits = planCsvSetCells(text, idx, policy, eol, i.cells);
+      break;
+    case 'clear':
+      edits = i.what === 'formats' ? [] : planCsvClear(text, idx, policy, i.ranges); // CSV has no formats
+      break;
+    case 'insertRows':
+      edits = planCsvInsertRows(text, idx, policy, eol, csvIndexArg(i.at), csvIndexArg(i.count));
+      break;
+    case 'deleteRows':
+      edits = planCsvDeleteRows(idx, csvIndexArg(i.at), csvIndexArg(i.count));
+      break;
+    case 'insertCols':
+      edits = planCsvInsertCols(text, idx, policy, csvIndexArg(i.at), csvIndexArg(i.count));
+      break;
+    case 'deleteCols':
+      edits = planCsvDeleteCols(text, idx, csvIndexArg(i.at), csvIndexArg(i.count));
+      break;
+    case 'sort':
+      edits = planCsvSort(text, idx, eol, i.range, csvIndexArg(i.key), !!i.desc, !!i.header);
+      break;
+    case 'replaceAll':
+      edits = planCsvReplaceAll(text, idx, policy, eol, i.query, i.replace);
+      break;
+    default:
+      throw new Error(`CSV edit: '${i.kind}' is not available for delimited text`);
+  }
+  if (edits.length && !idx.sepLine && csvMakesSepLine(text, edits)) {
+    throw new CsvEditBlocked(
+      'sepLine',
+      "This edit would make the first line 'sep=' plus one character. Excel and FileStudio read that line as the delimiter setting, not as data, so the row would disappear. Use a different value.",
+    );
+  }
+  if (edits.length && text.charCodeAt(0) !== 0xfeff && csvResultHead(text, edits, 1).charCodeAt(0) === 0xfeff) {
+    // VS Code reads a U+FEFF at the start of a file as a BOM: the character would vanish from the cell on reopen
+    throw new CsvEditBlocked('bom', 'This edit would put the invisible character U+FEFF at the very start of the file. It would be read as a byte order mark and lost from the cell. Use a different value.');
+  }
+  let size = text.length;
+  for (const e of edits) size += e.text.length - (e.end - e.start);
+  if (size > CSV_EDIT_MAX_CHARS && size > text.length) throw csvTooLarge();
+  return edits;
+}
+
+/** Largest record r with idx.start[r] <= x (-1 when x is before the first record). */
+function csvRecordAt(idx: CsvIndex, x: number): number {
+  let lo = 0;
+  let hi = idx.count - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (idx.start[mid] <= x) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return found;
+}
+
+/**
+ * The index after `edits` (planned on the OLD text: sorted, non-overlapping) were applied; `text` is the NEW text.
+ * Only the records the edits touch are re-scanned, later offsets are shifted (value edits: about 3 ms on 346k
+ * records). Falls back to a full indexCsv when the re-scan does not end on an old record boundary, the edits touch
+ * the BOM / 'sep=' line, or the lengths do not add up.
+ */
+export function shiftCsvIndex(idx: CsvIndex, edits: CsvTextEdit[], text: string): CsvIndex {
+  const full = (): CsvIndex => indexCsv(text, idx.delimiter, idx.collapse);
+  const n0 = idx.count;
+  if (!n0 || idx.unclosedQuoteRecord >= 0) return full();
+  const oldLength = idx.end[n0 - 1];
+  const sorted = [...edits].sort((a, b) => a.start - b.start || a.end - b.end);
+  if (!sorted.length) return text.length === oldLength ? idx : full();
+  if (sorted[0].start < idx.start[0]) return full();
+  // dirty regions: records [ra, rb] re-scanned; `before` / `after` = text growth before / after the region
+  const regions: { ra: number; rb: number; before: number; after: number }[] = [];
+  let growth = 0;
+  let prevEnd = -1;
+  for (const e of sorted) {
+    if (e.start < prevEnd || e.end < e.start || e.end > oldLength) return full();
+    prevEnd = e.end;
+    const ra = csvRecordAt(idx, e.start);
+    const rb = Math.max(ra, e.end > e.start ? csvRecordAt(idx, e.end - 1) : ra);
+    const before = growth;
+    growth += e.text.length - (e.end - e.start);
+    const last = regions[regions.length - 1];
+    if (last && ra <= last.rb) {
+      last.rb = Math.max(last.rb, rb);
+      last.after = growth;
+    } else {
+      regions.push({ ra, rb, before, after: growth });
+    }
+  }
+  const n = text.length;
+  if (oldLength + growth !== n) return full();
+  const out = new CsvIndexBuilder(n0 + 64);
+  const state = { unclosed: false };
+  let trailingNewline = idx.trailingNewline;
+  let r = 0;
+  for (let g = 0; g < regions.length; g++) {
+    const { ra, rb, before, after } = regions[g];
+    out.copy(idx, r, ra, before);
+    r = Math.max(r, ra);
+    let pos = idx.start[ra] + before;
+    const target = idx.end[rb] + after;
+    if (pos >= n) return full();
+    for (;;) {
+      state.unclosed = false;
+      const k = scanCsvRecord(text, pos, idx.delimiter, idx.collapse, state);
+      if (state.unclosed) return full();
+      const e = csvRecordEnd(text, k);
+      out.push(pos, k, e);
+      pos = e;
+      if (e >= n) {
+        // the text ends here: valid only when the last region reaches the old end too
+        if (target !== n || g !== regions.length - 1) return full();
+        trailingNewline = k < n;
+        r = n0;
+        break;
+      }
+      if (pos === target) {
+        r = rb + 1;
+        break;
+      }
+      if (pos > target) return full(); // the edit changed where later records split
+    }
+  }
+  const shift = growth;
+  out.copy(idx, r, n0, shift);
+  return {
+    start: out.start,
+    contentEnd: out.contentEnd,
+    end: out.end,
+    count: out.count,
+    sepLine: idx.sepLine,
+    trailingNewline,
+    unclosedQuoteRecord: -1,
+    delimiter: idx.delimiter,
+    collapse: idx.collapse,
+  };
+}
+
 // ===== LOSSY FEATURES =====
 
 const LOSSY = {
@@ -7341,6 +8432,12 @@ async function scanLossyFeatures(data: Uint8Array): Promise<string[]> {
   if (has(/^xl\/(queryTables\/|connections\.xml$)/i)) found.add(LOSSY.queryTables);
   if (has(/^xl\/model\//i)) found.add(LOSSY.dataModel);
   if (has(/^xl\/richData\//i)) found.add(LOSSY.richValues);
+  let native: ZipPackage | undefined;
+  try {
+    native = parseZip(data);
+  } catch {
+    native = undefined; // jszip reads it (or reports the damage)
+  }
   const sheetFlags = [LOSSY.sparklines, LOSSY.x14Cf, LOSSY.controls, LOSSY.oleObjects, LOSSY.dataTables, LOSSY.richValues];
 
   for (const name of names) {
@@ -7348,7 +8445,7 @@ async function scanLossyFeatures(data: Uint8Array): Promise<string[]> {
     if (/^xl\/drawings\/[^/]+\.xml$/i.test(path) && !found.has(LOSSY.shapes)) {
       if (drawingHasShapes(await zip.files[name].async('string'))) found.add(LOSSY.shapes);
     } else if (/^xl\/worksheets\/[^/]+\.xml$/i.test(path)) {
-      await scanZipEntry(zip.files[name], (text) => {
+      const inspectSheet = (text: string): boolean => {
         if (text.includes('sparklineGroup')) found.add(LOSSY.sparklines);
         if (text.includes('x14:cfRule')) {
           for (const m of text.matchAll(/<x14:cfRule\b[^>]*?\btype\s*=\s*["']([^"']+)["']/g)) {
@@ -7361,7 +8458,12 @@ async function scanLossyFeatures(data: Uint8Array): Promise<string[]> {
         // vm = value metadata: a picture in a cell or a linked data type (rich value)
         if (text.includes('vm=') && /<(?:\w+:)?c\s[^>]*?\bvm\s*=/.test(text)) found.add(LOSSY.richValues);
         return sheetFlags.every((label) => found.has(label));
-      });
+      };
+      const markers = ['sparklineGroup', 'x14:cfRule', 'controls', 'oleObjects', 'dataTable', 'vm='];
+      // A big part is unpacked with zlib (jszip's inflate is about six times slower) and searched in slices.
+      const entry = native?.get(path);
+      if (native && entry && entry.usize > lazyTuning.scanBytes) await scanBuffer(await readEntry(native, entry), inspectSheet, markers);
+      else await scanZipEntry(zip.files[name], inspectSheet, markers);
     }
   }
   return LOSSY_ORDER.filter((label) => found.has(label));
@@ -7388,22 +8490,47 @@ function drawingHasShapes(xml: string): boolean {
 /** x14 rule types ExcelJS reads and writes itself (xlsx/xform/sheet/cf-ext): data bars and icon sets. */
 const X14_CF_ROUND_TRIPPED: ReadonlySet<string> = new Set(['dataBar', 'iconSet']);
 
+/** Like scanZipEntry for bytes already in memory: 4 MB slices (with 256 bytes of the previous one), skipped when no marker is in them. */
+async function scanBuffer(buf: Buffer, inspect: (text: string) => boolean, markers: readonly string[]): Promise<void> {
+  const needles = markers.map((m) => Buffer.from(m));
+  const SLICE = 4 << 20;
+  for (let pos = 0; pos < buf.length; pos += SLICE) {
+    const part = buf.subarray(Math.max(0, pos - 256), Math.min(buf.length, pos + SLICE));
+    if (needles.some((n) => part.includes(n)) && inspect(part.toString('latin1'))) return;
+    await saveTick();
+  }
+}
+
 /**
  * Streams a zip entry as text without building one big string. `inspect` sees
  * every chunk prefixed with the tail of the previous one (so short tags split
  * across chunks are still seen) and returns true to stop early.
  */
-function scanZipEntry(file: JSZip.JSZipObject, inspect: (text: string) => boolean): Promise<void> {
+function scanZipEntry(file: JSZip.JSZipObject, inspect: (text: string) => boolean, markers?: readonly string[]): Promise<void> {
   return new Promise((resolve, reject) => {
     let tail = '';
     let done = false;
     // ZipObject#internalStream (jszip/lib/zipObject.js) is public at runtime but missing from the typings.
-    const stream = (file as unknown as { internalStream(type: 'string'): JSZip.JSZipStreamHelper<string> }).internalStream('string');
+    // With `markers` the chunks are bytes: a chunk that holds none of the marker texts is skipped without decoding it (a
+    // 200 MB worksheet is read in about a second instead of six); the others are decoded as Latin-1 (tags and attributes
+    // are ASCII) and inspected as before.
+    const bytes = markers !== undefined;
+    const needles = (markers ?? []).map((m) => Buffer.from(m));
+    const stream = (file as unknown as { internalStream(type: 'string' | 'uint8array'): JSZip.JSZipStreamHelper<string | Uint8Array> }).internalStream(bytes ? 'uint8array' : 'string');
+    let tailBytes: Buffer = Buffer.alloc(0);
     stream
-      .on('data', (chunk: string) => {
+      .on('data', (chunk: string | Uint8Array) => {
         if (done) return;
-        const text = tail + chunk;
-        tail = text.slice(-256);
+        let text: string;
+        if (typeof chunk === 'string') {
+          text = tail + chunk;
+          tail = text.slice(-256);
+        } else {
+          const buf = Buffer.concat([tailBytes, Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)]);
+          tailBytes = Buffer.from(buf.subarray(Math.max(0, buf.length - 256)));
+          if (!needles.some((n) => buf.includes(n))) return;
+          text = buf.toString('latin1');
+        }
         if (inspect(text)) {
           done = true;
           stream.pause();
@@ -7486,12 +8613,79 @@ export function xlsxEditCostBytes(base: Uint8Array): number {
 export const XLSX_TOO_LARGE_TEXT =
   'This file is too large to edit safely in this version. You can view, scroll and copy, but not edit. Editing large files comes in a later version. It is open read-only.';
 
-/** Reason text when the workbook is over XLSX_EDIT_LIMITS, or undefined. `cells` = sum of used rows x columns of all sheets. */
-export function xlsxTooLargeReason(meta: WorkbookMeta, bytes: number): string | undefined {
+/** (0.2.1) Text for a workbook with large sheets over its byte limit (XLSX_LAZY_EDIT_BYTES). */
+export const XLSX_LAZY_TOO_LARGE_TEXT =
+  'This file is too large to edit safely in this version (more than 25 MB of unpacked data in its sheets, strings and styles). You can view, scroll and copy, but not edit. Editing very large files comes in a later version. It is open read-only.';
+
+/**
+ * Reason text when the workbook is over its edit limit, or undefined. Sheets that load row by row (`isLazy`, 0.2.1) are
+ * not counted in `cells` (they do not cost memory or time per cell); the byte limit is XLSX_LAZY_EDIT_BYTES for a workbook
+ * with such a sheet, XLSX_EDIT_LIMITS.bytes for any other. `cells` = sum of used rows x columns of the other sheets.
+ */
+export function xlsxTooLargeReason(meta: WorkbookMeta, bytes: number, isLazy?: (index: number) => boolean): string | undefined {
   let cells = 0;
-  for (const sheet of meta.sheets) cells += sheet.rowCount * sheet.colCount;
-  if (cells <= XLSX_EDIT_LIMITS.cells && bytes <= XLSX_EDIT_LIMITS.bytes) return undefined;
-  return XLSX_TOO_LARGE_TEXT;
+  let lazy = false;
+  meta.sheets.forEach((sheet, i) => {
+    if (isLazy?.(i)) lazy = true;
+    else cells += sheet.rowCount * sheet.colCount;
+  });
+  if (cells > XLSX_EDIT_LIMITS.cells) return XLSX_TOO_LARGE_TEXT;
+  if (bytes > (lazy ? XLSX_LAZY_EDIT_BYTES : XLSX_EDIT_LIMITS.bytes)) return lazy ? XLSX_LAZY_TOO_LARGE_TEXT : XLSX_TOO_LARGE_TEXT;
+  return undefined;
+}
+
+export const XLSX_EDIT_BYTES_TOO_LARGE_TEXT =
+  'This change would make the workbook too large to edit safely (the unpacked size of its sheets would pass the limit). It was not applied. Edit it in Excel.';
+
+/** Worst case bytes of a text in the XML: 2 per unit (a margin), more for what is escaped ('&' 5, '<' '>' 4) or UTF-8 multi-byte (3). */
+function xmlTextBytes(s: string): number {
+  if (!/[&<>\u0080-\uffff]/.test(s)) return s.length * 2;
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    n += ch === 0x26 ? 5 : ch === 0x3c || ch === 0x3e ? 4 : ch > 0x7f ? 3 : 2;
+  }
+  return n;
+}
+
+/** A safe upper estimate of the bytes the cell patches of `ops` add to the unpacked parts (B1): the text of every cell + its XML. */
+export function opsGrowthBytes(ops: readonly PackageOp[]): number {
+  let n = 0;
+  for (const op of ops) {
+    if (op.kind !== 'cells') continue;
+    for (const [, , patch] of op.cells) {
+      const v = patch.value;
+      const c = patch.cached;
+      if (patch.value === null && !patch.formula) continue; // a clear removes the cell: no growth
+      n += 96 + xmlTextBytes(patch.formula ?? '') + (v?.t === 's' ? xmlTextBytes(v.v) : 24) + (c?.t === 's' ? xmlTextBytes(c.v) : 0) + (patch.style ? 64 : 0);
+    }
+  }
+  return n;
+}
+
+/** The text checks of the builder (writeCellValue / escapeXstring) for the cells of `ops`: undefined = ok, else the reason. */
+export function opsTextProblem(ops: readonly PackageOp[]): string | undefined {
+  for (const op of ops) {
+    if (op.kind !== 'cells') continue;
+    for (const [r, c, patch] of op.cells) {
+      for (const v of [patch.value, patch.cached]) {
+        if (v?.t !== 's' || typeof v.v !== 'string') continue;
+        const where = `row ${r + 1}, column ${c + 1}`;
+        if (v.v.length > XLSX_MAX_TEXT_CHARS) return `${where}: the text is longer than ${XLSX_MAX_TEXT_CHARS} characters`;
+        if (LONE_SURROGATE_RE.test(v.v)) return `${where}: the text contains an invalid character`;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The byte rule for an edit (B1): the parts a save rewrites, as they are in the file, plus what the applied edits add
+ * (`appliedGrowth`, which goes down again with undo) plus this edit, must stay within the limit of the workbook.
+ */
+export function editGrowsBytesTooLarge(baseBytes: number, appliedGrowth: number, plan: Edit, lazy: boolean): string | undefined {
+  const limit = lazy ? XLSX_LAZY_EDIT_BYTES : XLSX_EDIT_LIMITS.bytes;
+  return baseBytes + appliedGrowth + opsGrowthBytes(plan.after.ops) > limit ? XLSX_EDIT_BYTES_TOO_LARGE_TEXT : undefined;
 }
 
 export const XLSX_EDIT_GROWS_TOO_LARGE_TEXT =
@@ -7505,12 +8699,13 @@ export const XLSX_EDIT_GROWS_TOO_LARGE_TEXT =
 export function editGrowsTooLarge(m: WorkbookModel, plan: Edit): string | undefined {
   const sheet = plan.sheetId === null ? undefined : m.sheetMeta(plan.sheetId);
   if (!sheet || !plan.range || plan.kind === 'clear') return undefined;
+  if (plan.sheetId !== null && m.isLazy(plan.sheetId)) return undefined; // a big sheet: the byte rule (editGrowsBytesTooLarge) applies
   const rows = Math.max(sheet.rowCount, plan.range.r1 + 1);
   const cols = Math.max(sheet.colCount, plan.range.c1 + 1);
   if (rows === sheet.rowCount && cols === sheet.colCount) return undefined;
   let cells = rows * cols;
   for (let i = 0, id = m.sheetIdAt(0); id !== undefined; id = m.sheetIdAt(++i)) {
-    const other = id === plan.sheetId ? undefined : m.sheetMeta(id);
+    const other = id === plan.sheetId || m.isLazy(id) ? undefined : m.sheetMeta(id);
     if (other) cells += other.rowCount * other.colCount;
   }
   return cells > XLSX_EDIT_LIMITS.cells ? XLSX_EDIT_GROWS_TOO_LARGE_TEXT : undefined;
@@ -7518,7 +8713,7 @@ export function editGrowsTooLarge(m: WorkbookModel, plan: Edit): string | undefi
 
 /** Text for a workbook the save path cannot patch (`reason` from checkPatchable); there is no "Edit anyway". */
 export function hardReadOnlyText(reason: string): string {
-  if (reason === XLSX_TOO_LARGE_TEXT) return reason;
+  if (reason === XLSX_TOO_LARGE_TEXT || reason === XLSX_LAZY_TOO_LARGE_TEXT) return reason;
   return `FileStudio cannot edit this file safely: ${reason}. It is open read-only.`;
 }
 
@@ -7534,6 +8729,7 @@ export function hardReadOnlyText(reason: string): string {
 
 import * as zlib from 'zlib';
 import { SaxesParser } from 'saxes';
+import { Worker, isMainThread, parentPort, workerData } from 'worker_threads';
 
 const ZIP_LOCAL_SIG = 0x04034b50;
 const ZIP_CENTRAL_SIG = 0x02014b50;
@@ -7790,16 +8986,16 @@ export function parseZip(data: Uint8Array): ZipPackage {
  */
 function inflateEntry(raw: Uint8Array, entry: ZipEntry): Promise<{ data: Buffer; crc: number }> {
   return new Promise((resolve, reject) => {
-    // Unpacked into one buffer of the size the central directory gives (no 2x peak and no big Buffer.concat on the
-    // event loop, as zlib.inflateRaw would do); more or fewer bytes than that size → ZipError.
-    let out: Buffer;
+    // zlib writes into ONE output buffer of the declared size + 1 and emits views of it: in the VS Code extension host,
+    // one 64 KB buffer per output chunk (3,000 for a 200 MB sheet) froze the host for seconds. More or fewer bytes → ZipError.
+    let inflate: zlib.InflateRaw;
     try {
-      out = Buffer.allocUnsafe(entry.usize);
+      inflate = zlib.createInflateRaw({ chunkSize: Math.max(zlib.constants.Z_MIN_CHUNK, entry.usize + 1) });
     } catch {
       reject(new ZipError(`the part ${entry.name} is too big`));
       return;
     }
-    const inflate = zlib.createInflateRaw({ chunkSize: 1 << 16 });
+    const chunks: Buffer[] = [];
     let filled = 0;
     let crc = 0;
     let done = false;
@@ -7811,23 +9007,27 @@ function inflateEntry(raw: Uint8Array, entry: ZipEntry): Promise<{ data: Buffer;
     };
     inflate.on('data', (chunk: Buffer) => {
       if (done) return;
-      if (filled + chunk.length > out.length) {
+      if (filled + chunk.length > entry.usize) {
         fail('has the wrong size');
         return;
       }
-      chunk.copy(out, filled);
+      chunks.push(chunk);
       filled += chunk.length;
       crc = crc32(chunk, crc);
     });
     inflate.on('error', (err: Error) => fail(`cannot be unpacked (${err.message})`));
     inflate.on('end', () => {
       if (done) return;
-      if (filled !== out.length) {
+      if (filled !== entry.usize) {
         fail('has the wrong size');
         return;
       }
       done = true;
-      resolve({ data: out, crc });
+      const first = chunks[0];
+      // The chunks are back-to-back views of zlib's buffer: return one view; otherwise (never seen) copy them.
+      const oneView = !!first && chunks.every((c, i) => c.buffer === first.buffer && (i === 0 || c.byteOffset === chunks[i - 1].byteOffset + chunks[i - 1].length));
+      const data = oneView ? Buffer.from(first.buffer, first.byteOffset, filled) : Buffer.concat(chunks, filled);
+      resolve({ data, crc });
     });
     const SLICE = 1 << 20;
     let pos = 0;
@@ -7852,38 +9052,109 @@ function inflateEntry(raw: Uint8Array, entry: ZipEntry): Promise<{ data: Buffer;
  */
 export async function readEntry(zip: ZipPackage, entry: ZipEntry, onYield?: SaveYieldHook): Promise<Buffer> {
   const raw = zip.buf.subarray(entry.dataStart, entry.dataStart + entry.csize);
-  let out: Buffer;
-  let crc: number;
   if (entry.method === 0) {
-    out = raw;
-    if (out.length !== entry.usize) {
+    if (raw.length !== entry.usize) {
       throw new ZipError(`the part ${entry.name} has the wrong size`);
     }
-    crc = await crc32Cooperative(out, 0, onYield);
-  } else {
-    ({ data: out, crc } = await inflateEntry(raw, entry));
-    if (out.length > ZIP_CRC_SLICE) await saveYield(onYield);
+    if ((await crc32Cooperative(raw, 0, onYield)) !== entry.crc) {
+      throw new ZipError(`the part ${entry.name} is damaged (CRC)`);
+    }
+    return raw;
   }
-  if (crc !== entry.crc) {
-    throw new ZipError(`the part ${entry.name} is damaged (CRC)`);
+  // A big deflated part is unpacked once per package (0.2.1): the open, the patch check, the build and the verify of one
+  // save share it instead of unpacking 190 MB three or four times. The cache lives as long as the package bytes.
+  const cached = entry.usize >= INFLATE_CACHE_MIN ? inflateCacheFor(zip, entry) : undefined;
+  if (cached) {
+    const out = await cached;
+    if (inflatePinUsers > 0) inflatePins.add(out);
+    await saveYield(onYield);
+    return out;
   }
+  const work = (async (): Promise<Buffer> => {
+    const { data, crc } = await inflateEntry(raw, entry);
+    if (crc !== entry.crc) throw new ZipError(`the part ${entry.name} is damaged (CRC)`);
+    return data;
+  })();
+  if (entry.usize >= INFLATE_CACHE_MIN) {
+    inflateCacheSet(zip, entry, work);
+  }
+  const out = await work;
+  if (inflatePinUsers > 0 && entry.usize >= INFLATE_CACHE_MIN) inflatePins.add(out);
+  if (out.length > ZIP_CRC_SLICE) await saveYield(onYield);
   return out;
 }
 
-/** Deflates a list of buffers as one part (streaming, thread pool). Level 6 up to 4 MB, level 1 above. */
-function deflateParts(parts: readonly Uint8Array[], onYield?: SaveYieldHook): Promise<{ data: Buffer; crc: number; usize: number }> {
-  const usize = parts.reduce((n, part) => n + part.length, 0);
-  const level = usize > ZIP_FAST_DEFLATE_BYTES ? 1 : 6;
+/**
+ * Deflated parts of at least this size are shared (see readEntry). The cache holds the unpacked bytes only weakly: a
+ * document that keeps its big sheet (the row index of a lazy sheet) keeps it alive for the later patch check, build and
+ * verify; for any other file the bytes are freed as soon as the caller that unpacked them is done.
+ */
+const INFLATE_CACHE_MIN = 4 << 20;
+interface InflateSlot {
+  crc: number;
+  usize: number;
+  /** While the unpack runs: everyone who asks meanwhile waits for the same promise. */
+  pending?: Promise<Buffer>;
+  ref?: WeakRef<Buffer>;
+}
+const inflateCache = new WeakMap<ArrayBufferLike, Map<string, InflateSlot>>();
+
+function inflateCacheKey(zip: ZipPackage, entry: ZipEntry): string {
+  return `${zip.buf.byteOffset}:${entry.dataStart}:${entry.name}`;
+}
+
+function inflateCacheFor(zip: ZipPackage, entry: ZipEntry): Promise<Buffer> | Buffer | undefined {
+  const slot = inflateCache.get(zip.buf.buffer)?.get(inflateCacheKey(zip, entry));
+  if (!slot || slot.crc !== entry.crc || slot.usize !== entry.usize) return undefined;
+  return slot.pending ?? slot.ref?.deref();
+}
+
+function inflateCacheSet(zip: ZipPackage, entry: ZipEntry, work: Promise<Buffer>): void {
+  let map = inflateCache.get(zip.buf.buffer);
+  if (!map) inflateCache.set(zip.buf.buffer, (map = new Map()));
+  const key = inflateCacheKey(zip, entry);
+  const slot: InflateSlot = { crc: entry.crc, usize: entry.usize, pending: work };
+  map.set(key, slot);
+  work.then(
+    (data) => {
+      slot.pending = undefined;
+      slot.ref = new WeakRef(data);
+    },
+    () => {
+      if (map.get(key) === slot) map.delete(key); // a failed unpack is tried again next time
+    },
+  );
+}
+
+/**
+ * While a build + verify runs (withInflatePins), the big parts readEntry unpacks are held here too: the cache holds them
+ * only weakly, and a GC between the build and the verify of large.xlsx made the verify unpack the 191 MB sheet again.
+ */
+const inflatePins = new Set<Buffer>();
+let inflatePinUsers = 0;
+
+async function withInflatePins<T>(fn: () => Promise<T>): Promise<T> {
+  inflatePinUsers++;
+  try {
+    return await fn();
+  } finally {
+    if (--inflatePinUsers === 0) inflatePins.clear();
+  }
+}
+
+/**
+ * One piece of a deflate stream (streaming, thread pool). `last` = the piece that ends the stream; any other piece ends with a
+ * sync flush (byte aligned, no final-block bit), so independently deflated pieces can be joined into one valid deflate stream.
+ */
+function deflatePiece(parts: readonly Uint8Array[], level: number, last: boolean): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const deflate = zlib.createDeflateRaw({ level, memLevel: 8 });
+    const deflate = zlib.createDeflateRaw({ level, memLevel: 8, finishFlush: last ? zlib.constants.Z_FINISH : zlib.constants.Z_SYNC_FLUSH });
     const chunks: Buffer[] = [];
-    let crc = 0;
     deflate.on('data', (chunk: Buffer) => chunks.push(chunk));
     deflate.on('error', reject);
-    deflate.on('end', () => resolve({ data: Buffer.concat(chunks), crc, usize }));
+    deflate.on('end', () => resolve(Buffer.concat(chunks)));
     (async () => {
       for (const part of parts) {
-        crc = await crc32Cooperative(part, crc, onYield);
         if (!deflate.write(part)) {
           await new Promise<void>((done) => deflate.once('drain', () => done()));
         }
@@ -7894,6 +9165,57 @@ function deflateParts(parts: readonly Uint8Array[], onYield?: SaveYieldHook): Pr
       reject(err);
     });
   });
+}
+
+/** A part above this size is deflated in independent pieces, several at a time (0.2.1: a 190 MB sheet part with one thread took the longest of the save). */
+export const zipDeflateTuning = { chunkedBytes: 16 << 20, pieceBytes: 8 << 20, parallel: 4 };
+
+/**
+ * Deflates a list of buffers as one part (thread pool). Level 6 up to 4 MB, level 1 above. Above `zipDeflateTuning.chunkedBytes`
+ * the part is cut into pieces that are deflated at the same time and joined (the same technique as pigz); the result is one
+ * ordinary deflate stream. The CRC is computed first, in slices that let the event loop run.
+ */
+async function deflateParts(parts: readonly Uint8Array[], onYield?: SaveYieldHook): Promise<{ data: Buffer; crc: number; usize: number }> {
+  const usize = parts.reduce((n, part) => n + part.length, 0);
+  const level = usize > ZIP_FAST_DEFLATE_BYTES ? 1 : 6;
+  let crc = 0;
+  for (const part of parts) crc = await crc32Cooperative(part, crc, onYield);
+  if (usize <= zipDeflateTuning.chunkedBytes) return { data: await deflatePiece(parts, level, true), crc, usize };
+  const pieces: Uint8Array[][] = [];
+  let cur: Uint8Array[] = [];
+  let curLen = 0;
+  for (const part of parts) {
+    for (let p = 0; p < part.length; ) {
+      const take = Math.min(part.length - p, zipDeflateTuning.pieceBytes - curLen);
+      cur.push(part.subarray(p, p + take));
+      curLen += take;
+      p += take;
+      if (curLen === zipDeflateTuning.pieceBytes) {
+        pieces.push(cur);
+        cur = [];
+        curLen = 0;
+      }
+    }
+  }
+  if (curLen > 0) pieces.push(cur); // usize > chunkedBytes: at least one piece exists, and the last one is never empty
+  const results: Buffer[] = new Array<Buffer>(pieces.length);
+  let next = 0;
+  let failed = false;
+  const worker = async (): Promise<void> => {
+    try {
+      for (;;) {
+        const i = next++;
+        if (i >= pieces.length || failed) return;
+        results[i] = await deflatePiece(pieces[i], level, i === pieces.length - 1);
+        await saveYield(onYield);
+      }
+    } catch (err) {
+      failed = true; // cancelled or failed: the other workers take no new piece
+      throw err;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(zipDeflateTuning.parallel, pieces.length) }, worker));
+  return { data: Buffer.concat(results), crc, usize };
 }
 
 export interface ZipWriteResult {
@@ -8157,6 +9479,37 @@ function needsSpacePreserve(text: string): boolean {
 
 function isXmlNameEnd(code: number): boolean {
   return code === 0x20 || code === 0x3e || code === 0x2f || code === 0x09 || code === 0x0a || code === 0x0d;
+}
+
+/**
+ * The same text with every XML comment and CDATA section (markers included) replaced by spaces, so the length and every
+ * offset stay the same. The patchers search by text and byte; they search the masked text and cut the real one, so a
+ * comment is kept exactly and a fake tag inside it is never found. strict: an unterminated comment or CDATA section, or
+ * "--" inside a comment, throws a PatchError (fail closed); not strict: such a part is masked to its end.
+ */
+function maskXmlMarkup(text: string, strict: boolean, where = 'a part'): string {
+  if (!text.includes('<!--') && !text.includes('<![CDATA[')) return text;
+  let out = '';
+  let pos = 0;
+  for (;;) {
+    const a = text.indexOf('<!--', pos);
+    const b = text.indexOf('<![CDATA[', pos);
+    const start = a < 0 ? b : b < 0 ? a : Math.min(a, b);
+    if (start < 0) break;
+    const isComment = start === a;
+    const closeTag = isComment ? '-->' : ']]>';
+    let end = text.indexOf(closeTag, start + (isComment ? 4 : 9));
+    if (end < 0) {
+      if (strict) throw new PatchError(`${where} has an XML comment or CDATA section that is not closed`);
+      end = text.length;
+    } else {
+      if (strict && isComment && text.slice(start + 4, end).includes('--')) throw new PatchError(`${where} has an XML comment that is not well-formed`);
+      end += closeTag.length;
+    }
+    out += text.slice(pos, start) + ' '.repeat(end - start);
+    pos = end;
+  }
+  return out + text.slice(pos);
 }
 
 /** Root element prefix ('' or 'x:') of a part. */
@@ -8454,12 +9807,38 @@ async function indexOfCooperative(buf: Buffer, needle: Buffer, from: number, onY
  */
 async function sheetLayout(buf: Buffer, where: string, onYield?: SaveYieldHook): Promise<SheetXmlLayout> {
   assertUtf8Head(buf, where);
-  const P = xmlRootPrefix(buf.toString('latin1', 0, Math.min(buf.length, 16384)), 'worksheet', where);
-  const sdOpen = findStartTag(buf, Buffer.from(`<${P}sheetData`), 0, buf.length);
-  if (sdOpen < 0) throw new PatchError(`${where} has no cell data (<sheetData>)`);
-  // The locator walks bytes, not an XML tree: a comment in the head could hold a fake <sheetData> (the edit would go into the comment).
-  const head = buf.subarray(0, sdOpen);
-  if (head.includes('<!--') || head.includes('<![CDATA[')) throw new PatchError(`${where} has an XML comment or CDATA section before its cell data`);
+  const P = xmlRootPrefix(maskXmlMarkup(buf.toString('latin1', 0, Math.min(buf.length, 16384)), false), 'worksheet', where);
+  // The locator walks bytes, not an XML tree: a comment in the head could hold a fake <sheetData> (the edit would go into
+  // the comment). So a <sheetData> inside a comment or CDATA section of the head is skipped; comments stay as they are.
+  const sdTag = Buffer.from(`<${P}sheetData`);
+  let sdOpen = -1;
+  for (let pos = 0; ;) {
+    const sd = findStartTag(buf, sdTag, pos, buf.length);
+    if (sd < 0) throw new PatchError(`${where} has no cell data (<sheetData>)`);
+    let skipTo = -1;
+    for (let p = pos; ;) {
+      const window = buf.subarray(p, sd);
+      const a = window.indexOf('<!--');
+      const b = window.indexOf('<![CDATA[');
+      const i = a < 0 ? b : b < 0 ? a : Math.min(a, b);
+      if (i < 0) break;
+      const isComment = i === a;
+      const close = buf.indexOf(isComment ? '-->' : ']]>', p + i + (isComment ? 4 : 9));
+      if (close < 0) throw new PatchError(`${where} has an XML comment or CDATA section that is not closed`);
+      const end = close + 3;
+      if (end > sd) {
+        skipTo = end;
+        break;
+      }
+      p = end;
+    }
+    if (skipTo < 0) {
+      sdOpen = sd;
+      break;
+    }
+    pos = skipTo;
+  }
+  maskXmlMarkup(buf.toString('latin1', 0, sdOpen), true, where);
   const gt = buf.indexOf(0x3e, sdOpen);
   if (gt < 0) throw new PatchError(`${where} is damaged`);
   const sdSelfClosing = buf[gt - 1] === 0x2f;
@@ -8467,6 +9846,12 @@ async function sheetLayout(buf: Buffer, where: string, onYield?: SaveYieldHook):
   if (sdClose < 0) throw new PatchError(`${where} is damaged (no </sheetData>)`);
   return { P, where, sdOpen, sdOpenEnd: gt + 1, sdSelfClosing, sdClose, rowTag: Buffer.from(`<${P}row`), rowEndTag: Buffer.from(`</${P}row>`) };
 }
+
+/**
+ * Layout + row spans of a sheet part, by its buffer (the bytes never change): the build walks the original part, the check
+ * walks the original and the new part; each walk of the 191 MB part of large.xlsx took 0.3-0.5 s. Same walk, same result.
+ */
+const sheetRowsMemo = new WeakMap<Buffer, { L: SheetXmlLayout; rows: RowSpan[] }>();
 
 /** The row starting at `rs`. Rows without a row number are refused (§4.7: hard read-only). */
 function readRowAt(buf: Buffer, L: SheetXmlLayout, rs: number): RowSpan {
@@ -8526,7 +9911,7 @@ function parseRowCells(body: string, P: string, r: number, where: string): CellS
 
 /** Style index of each column from <cols> (0 = none). */
 function columnStyles(buf: Buffer, L: SheetXmlLayout): (c: number) => number {
-  const head = buf.toString('latin1', 0, L.sdOpen);
+  const head = maskXmlMarkup(buf.toString('latin1', 0, L.sdOpen), false);
   const cols: { min: number; max: number; style: number }[] = [];
   for (const m of head.matchAll(new RegExp(`<${regexEscape(L.P)}col\\b[^>]*>`, 'g'))) {
     const attrs = parseXmlAttrs(m[0]);
@@ -8586,6 +9971,7 @@ async function patchSheetCells(
   let pos = L.sdOpenEnd;
   let prevR = -1;
   let wi = 0;
+  const walked: RowSpan[] = [];
   const step = saveSlicer(o.onYield, o.yieldEvery);
   const emitNew = (r: number, at: number): void => {
     const xml = newRow(r);
@@ -8601,6 +9987,7 @@ async function patchSheetCells(
     const row = readRowAt(buf, L, rs);
     if (row.r <= prevR) throw new PatchError(`${L.where} has rows out of order (row ${row.r + 1})`);
     prevR = row.r;
+    walked.push(row);
     while (wi < wanted.length && wanted[wi] < row.r) emitNew(wanted[wi++], rs);
     if (wi < wanted.length && wanted[wi] === row.r) {
       const fns = rows.get(row.r);
@@ -8619,6 +10006,7 @@ async function patchSheetCells(
     if (pause) await pause;
   }
   while (wi < wanted.length) emitNew(wanted[wi++], L.sdClose);
+  sheetRowsMemo.set(buf, { L, rows: walked });
   if (!changed) return { parts: [buf], changed: false };
   out.push(buf.subarray(copyFrom));
   return { parts: out, changed };
@@ -8961,28 +10349,29 @@ const BUILTIN_NUMFMT_IDS: Record<string, number> = { General: 0, '0': 1, '0.00':
 const MAX_CELL_XFS = 64000;
 
 /** The children of a container element of styles.xml (for example the <font> items of <fonts>). */
-function styleSection(text: string, P: string, container: StyleSectionName, child: string, where: string): StyleSection | undefined {
-  const m = new RegExp(`<${regexEscape(P)}${container}(?:\\s[^>]*?)?(/?)>`).exec(text);
+function styleSection(text: string, masked: string, P: string, container: StyleSectionName, child: string, where: string): StyleSection | undefined {
+  const m = new RegExp(`<${regexEscape(P)}${container}(?:\\s[^>]*?)?(/?)>`).exec(masked);
   if (!m) return undefined;
   const start = m.index;
   const openEnd = start + m[0].length;
   if (m[1] === '/') return { start, openEnd, closeStart: openEnd, end: openEnd, open: m[0], items: [], selfClosing: true };
   const closeTag = `</${P}${container}>`;
-  const closeStart = text.indexOf(closeTag, openEnd);
+  const closeStart = masked.indexOf(closeTag, openEnd);
   if (closeStart < 0) throw new PatchError(`${where} is damaged (<${container}>)`);
   const body = text.slice(openEnd, closeStart);
+  const maskedBody = masked.slice(openEnd, closeStart);
   const items: string[] = [];
   const tag = `<${P}${child}`;
   const endTag = `</${P}${child}>`;
   for (let p = 0; ;) {
-    const i = body.indexOf(tag, p);
+    const i = maskedBody.indexOf(tag, p);
     if (i < 0) break;
-    if (!isXmlNameEnd(body.charCodeAt(i + tag.length))) {
+    if (!isXmlNameEnd(maskedBody.charCodeAt(i + tag.length))) {
       p = i + tag.length;
       continue;
     }
-    const gt = body.indexOf('>', i);
-    const end = body[gt - 1] === '/' ? gt + 1 : body.indexOf(endTag, gt) + endTag.length;
+    const gt = maskedBody.indexOf('>', i);
+    const end = maskedBody[gt - 1] === '/' ? gt + 1 : maskedBody.indexOf(endTag, gt) + endTag.length;
     if (gt < 0 || end < gt) throw new PatchError(`${where} is damaged (<${child}>)`);
     items.push(body.slice(i, end));
     p = end;
@@ -9010,19 +10399,31 @@ class StylesPatch {
   /** Highest numFmtId used anywhere in the part (numFmts, xfs, dxfs): a new custom format gets a higher id. */
   private readonly maxNumFmtId: number;
 
+  /** The text with comments and CDATA blanked out (same offsets): every search runs on this, every cut on `text`. */
+  private readonly masked: string;
+
   constructor(private readonly text: string, private readonly where: string) {
+    const masked = (this.masked = maskXmlMarkup(text, true, where));
     let maxId = 163;
-    for (const m of text.matchAll(/\snumFmtId\s*=\s*["'](\d+)["']/g)) maxId = Math.max(maxId, Number(m[1]));
+    for (const m of masked.matchAll(/\snumFmtId\s*=\s*["'](\d+)["']/g)) maxId = Math.max(maxId, Number(m[1]));
     this.maxNumFmtId = maxId;
-    const P = (this.P = xmlRootPrefix(text, 'styleSheet', where));
+    const P = (this.P = xmlRootPrefix(masked, 'styleSheet', where));
     this.sec = {
-      numFmts: styleSection(text, P, 'numFmts', 'numFmt', where),
-      fonts: styleSection(text, P, 'fonts', 'font', where),
-      fills: styleSection(text, P, 'fills', 'fill', where),
-      borders: styleSection(text, P, 'borders', 'border', where),
-      cellXfs: styleSection(text, P, 'cellXfs', 'xf', where),
+      numFmts: styleSection(text, masked, P, 'numFmts', 'numFmt', where),
+      fonts: styleSection(text, masked, P, 'fonts', 'font', where),
+      fills: styleSection(text, masked, P, 'fills', 'fill', where),
+      borders: styleSection(text, masked, P, 'borders', 'border', where),
+      cellXfs: styleSection(text, masked, P, 'cellXfs', 'xf', where),
     };
     if (!this.sec.fonts || !this.sec.fills || !this.sec.cellXfs) throw new PatchError(`${where} has no fonts, fills or cell formats`);
+  }
+
+  /** True when a comment or CDATA section sits inside a font, fill, border, numFmt or xf item (the item parser cannot read it). */
+  hasMarkupInItems(): boolean {
+    for (const name of Object.keys(this.sec) as StyleSectionName[]) {
+      for (const item of this.sec[name]?.items ?? []) if (maskXmlMarkup(item, false) !== item) return true;
+    }
+    return false;
   }
 
   private count(name: StyleSectionName): number {
@@ -9186,7 +10587,8 @@ class StylesPatch {
         : text.slice(0, s.start) + open + text.slice(s.openEnd, s.closeStart) + items + text.slice(s.closeStart);
     }
     if (!this.sec.numFmts && this.added.numFmts.length) {
-      const m = new RegExp(`<${regexEscape(P)}styleSheet\\b[^>]*>`).exec(text);
+      // Searched in the masked ORIGINAL: every edit above sits after the root start tag, so this offset is still right.
+      const m = new RegExp(`<${regexEscape(P)}styleSheet\\b[^>]*>`).exec(this.masked);
       if (!m) throw new PatchError(`${this.where} is damaged`);
       const at = m.index + m[0].length;
       text = text.slice(0, at) + `<${P}numFmts count="${this.added.numFmts.length}">${this.added.numFmts.join('')}</${P}numFmts>` + text.slice(at);
@@ -9280,11 +10682,17 @@ export const VERIFY_DEEP_MAX_BYTES = 10 << 20;
 /** V4 also needs a modest sharedStrings part: text-heavy workbooks compress 25:1, a 3.7 MB file can hold 95 MB of strings. */
 export const VERIFY_DEEP_MAX_SST_BYTES = 32 << 20;
 
-/** Whether V4 (a synchronous ExcelJS reload) may run: the zip is small AND its parts are small once unpacked. */
+/**
+ * Whether V4 (a synchronous ExcelJS reload) may run: the zip is small AND its parts are small once unpacked. A worksheet
+ * part big enough to load row by row (lazyTuning.sheetBytes, 0.2.1) is not reloaded as a whole: that would block the host
+ * for seconds (V1-V3 check it; its rows are checked cell by cell).
+ */
 export function deepVerifyAllowed(bytes: Uint8Array): boolean {
   if (bytes.length > VERIFY_DEEP_MAX_BYTES) return false;
   try {
-    return !parseZip(bytes).entries.some((e) => /sharedStrings[^/]*$/i.test(e.name) && e.usize > VERIFY_DEEP_MAX_SST_BYTES);
+    return !parseZip(bytes).entries.some(
+      (e) => (/sharedStrings[^/]*$/i.test(e.name) && e.usize > VERIFY_DEEP_MAX_SST_BYTES) || (/^xl\/worksheets\/[^/]+\.xml$/i.test(e.name) && e.usize > lazyTuning.sheetBytes),
+    );
   } catch {
     return false; // V1 reports a damaged zip
   }
@@ -9353,8 +10761,9 @@ function widenDimension(parts: Buffer[], L: SheetXmlLayout, rows: Map<number, Ma
   if (r1 < 0 || parts[0].length < L.sdOpen) return;
   const head = parts[0].toString('utf8', 0, L.sdOpen);
   const re = new RegExp(`<${regexEscape(L.P)}dimension\\b[^>]*>`);
-  const tag = re.exec(head)?.[0];
-  if (!tag) return;
+  const found = re.exec(maskXmlMarkup(head, false));
+  if (!found) return;
+  const tag = head.slice(found.index, found.index + found[0].length);
   const attrs = parseXmlAttrs(tag);
   const m = /^\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/.exec((xmlAttrText(attrs, 'ref') ?? '').trim());
   if (!m) return;
@@ -9369,7 +10778,7 @@ function widenDimension(parts: Buffer[], L: SheetXmlLayout, rows: Map<number, Ma
   if (n0 === a0 && n1 === a1 && q0 === b0 && q1 === b1) return;
   const ref = `${indexToCol(n0)}${q0 + 1}:${indexToCol(n1)}${q1 + 1}`;
   const newTag = tag.replace(/(\sref\s*=\s*)("[^"]*"|'[^']*')/, `$1"${ref}"`);
-  parts[0] = Buffer.concat([Buffer.from(head.replace(tag, () => newTag), 'utf8'), parts[0].subarray(L.sdOpen)]);
+  parts[0] = Buffer.concat([Buffer.from(head.slice(0, found.index) + newTag + head.slice(found.index + tag.length), 'utf8'), parts[0].subarray(L.sdOpen)]);
 }
 
 function sheetLabel(sheet: XlsxSheetRef): string {
@@ -9392,6 +10801,19 @@ function worksheetOf(pkg: XlsxPackage, sheetId: number): XlsxSheetRef & { part: 
  * every `yieldEvery` rows, 8 MB of CRC and between parts; `onYield` runs at every yield and may throw to cancel.
  */
 export async function buildXlsx(
+  base: Uint8Array,
+  ops: readonly PackageOp[],
+  o?: { yieldEvery?: number; onYield?: SaveYieldHook },
+): Promise<{ bytes: Uint8Array; report: SaveReport }> {
+  if (!ops.length || !useSaveWorker(base)) return buildXlsxHere(base, ops, o);
+  const reply = await runSaveWorker({ tag: SAVE_WORKER_TAG, kind: 'build', base, ops, yieldEvery: o?.yieldEvery }, o?.onYield, () => buildXlsxHere(base, ops, o));
+  if (reply.here) return reply.here;
+  if (!reply.report || (!reply.same && !reply.bytes)) throw new Error('the new file could not be built (no result)');
+  return { bytes: reply.same ? base : (reply.bytes as Uint8Array), report: reply.report };
+}
+
+/** buildXlsx on the calling thread. */
+async function buildXlsxHere(
   base: Uint8Array,
   ops: readonly PackageOp[],
   o?: { yieldEvery?: number; onYield?: SaveYieldHook },
@@ -9600,14 +11022,16 @@ async function verifySheetRows(baseBuf: Buffer, newBuf: Buffer, patchedRows: Rea
   let LB: SheetXmlLayout;
   let LN: SheetXmlLayout;
   try {
-    LB = await sheetLayout(baseBuf, where, onYield);
+    const memoB = sheetRowsMemo.get(baseBuf);
+    LB = memoB ? { ...memoB.L, where } : await sheetLayout(baseBuf, where, onYield);
     if (LB.sdSelfClosing) {
       await verifyXmlWellFormed(newBuf, where, onYield);
       return;
     }
-    baseRows = await sheetRowSpans(baseBuf, LB, onYield);
+    baseRows = memoB?.rows ?? (await sheetRowSpans(baseBuf, LB, onYield));
     LN = await sheetLayout(newBuf, where, onYield);
     newRows = await sheetRowSpans(newBuf, LN, onYield);
+    sheetRowsMemo.set(newBuf, { L: LN, rows: newRows }); // V3 reads the edited cells from these rows
   } catch (err) {
     if (err instanceof PatchError) throw new SaveVerifyError('V2', saveErrorText(err));
     throw err;
@@ -9615,7 +11039,7 @@ async function verifySheetRows(baseBuf: Buffer, newBuf: Buffer, patchedRows: Rea
   // The <dimension ref> in the head may be widened by the patch (widenDimension): only its ref may differ, and the new
   // ref must be a plain range. Everything else of the head is compared byte by byte below.
   const dimOf = (buf: Buffer, L: SheetXmlLayout): { start: number; end: number; tag: string } | undefined => {
-    const head = buf.toString('latin1', 0, L.sdOpen);
+    const head = maskXmlMarkup(buf.toString('latin1', 0, L.sdOpen), false);
     const m = new RegExp(`<${regexEscape(L.P)}dimension\\b[^>]*>`).exec(head);
     return m ? { start: m.index, end: m.index + m[0].length, tag: m[0] } : undefined;
   };
@@ -9752,28 +11176,52 @@ function sameFileValue(a: FileValue | null | undefined, b: FileValue | null | un
 }
 
 /** Shared strings of the saved package, read once and indexed lazily (V3). */
-function sharedStringReader(text: string | undefined, where: string): (i: number) => string {
+function sharedStringReader(text: string | undefined, where: string): ((i: number) => string) & { prepare(onYield?: SaveYieldHook): Promise<void> } {
   let items: string[] | undefined;
   let P = '';
-  return (i: number): string => {
+  /** Splits the table into its <si> items; yields (a generator pause) about every SAVE_SLICE_MS so a caller can let the event loop run. */
+  function* split(source: string): Generator<void, string[]> {
+    P = xmlRootPrefix(source, 'sst', 'sharedStrings');
+    const out: string[] = [];
+    const tag = `<${P}si`;
+    const end = `</${P}si>`;
+    let last = performance.now();
+    for (let p = source.indexOf(tag); p >= 0; p = source.indexOf(tag, p + tag.length)) {
+      if (!isXmlNameEnd(source.charCodeAt(p + tag.length))) continue;
+      const gt = source.indexOf('>', p);
+      const close = source[gt - 1] === '/' ? gt + 1 : source.indexOf(end, gt) + end.length;
+      out.push(source.slice(p, close));
+      p = close - tag.length;
+      if ((out.length & 255) === 0 && performance.now() - last >= SAVE_SLICE_MS) {
+        yield;
+        last = performance.now();
+      }
+    }
+    return out;
+  }
+  const read = (i: number): string => {
     if (text === undefined) throw new SaveVerifyError('V3', `${where}: a cell uses a shared string but the file has none`);
     if (!items) {
-      P = xmlRootPrefix(text, 'sst', 'sharedStrings');
-      items = [];
-      const tag = `<${P}si`;
-      const end = `</${P}si>`;
-      for (let p = text.indexOf(tag); p >= 0; p = text.indexOf(tag, p + tag.length)) {
-        if (!isXmlNameEnd(text.charCodeAt(p + tag.length))) continue;
-        const gt = text.indexOf('>', p);
-        const close = text[gt - 1] === '/' ? gt + 1 : text.indexOf(end, gt) + end.length;
-        items.push(text.slice(p, close));
-        p = close - tag.length;
-      }
+      const gen = split(text);
+      let step = gen.next();
+      while (!step.done) step = gen.next();
+      items = step.value;
     }
     const item = Number.isInteger(i) ? items[i] : undefined;
     if (item === undefined) throw new SaveVerifyError('V3', `${where}: shared string ${i} does not exist`);
     return xstringItemText(item, P);
   };
+  const prepare = async (onYield?: SaveYieldHook): Promise<void> => {
+    if (text === undefined || items) return;
+    const gen = split(text);
+    let step = gen.next();
+    while (!step.done) {
+      await saveYield(onYield);
+      step = gen.next();
+    }
+    items = step.value;
+  };
+  return Object.assign(read, { prepare });
 }
 
 /** V3: every expected cell is in the new sheet XML with the expected value / formula / style index. */
@@ -9789,6 +11237,11 @@ async function verifyReadBack(zip: ZipPackage, expect: readonly CellExpectation[
   let sstText: string | undefined;
   if (pkg.sstPath) sstText = cache.get(pkg.sstPath)?.toString('utf8') ?? (await readPartText(zip, pkg.sstPath, onYield));
   const sstAt = sharedStringReader(sstText, 'sharedStrings');
+  await sstAt.prepare(onYield).catch((err: unknown) => {
+    // A table that cannot be split is reported by the first cell that needs it (same text as before).
+    if (err instanceof SaveVerifyError || err instanceof PatchError) return;
+    throw err;
+  });
   const bySheet = new Map<number, CellExpectation[]>();
   for (const e of expect) {
     const list = bySheet.get(e.sheet);
@@ -9806,14 +11259,21 @@ async function verifyReadBack(zip: ZipPackage, expect: readonly CellExpectation[
       const entry = zip.get(sheet.part);
       if (!entry) throw new PatchError(`the part of sheet ${sheetId} is missing`);
       buf = cache.get(entry.name) ?? (await readEntry(zip, entry, onYield));
-      L = await sheetLayout(buf, `the sheet "${sheetLabel(sheet)}"`, onYield);
+      const memo = sheetRowsMemo.get(buf);
+      L = memo ? { ...memo.L, where: `the sheet "${sheetLabel(sheet)}"` } : await sheetLayout(buf, `the sheet "${sheetLabel(sheet)}"`, onYield);
       let last = -1;
       for (const r of wanted.keys()) last = Math.max(last, r);
       const step = saveSlicer(onYield, SAVE_YIELD_ROWS);
-      for (let pos = L.sdOpenEnd; !L.sdSelfClosing;) {
-        const rs = findStartTag(buf, L.rowTag, pos, L.sdClose);
-        if (rs < 0) break;
-        const row = readRowAt(buf, L, rs);
+      for (let pos = L.sdOpenEnd, i = 0; !L.sdSelfClosing; i++) {
+        let row: RowSpan;
+        if (memo) {
+          if (i >= memo.rows.length) break;
+          row = memo.rows[i];
+        } else {
+          const rs = findStartTag(buf, L.rowTag, pos, L.sdClose);
+          if (rs < 0) break;
+          row = readRowAt(buf, L, rs);
+        }
         const cells = wanted.get(row.r);
         if (cells && !row.selfClosing) {
           const text = decodeRowText(buf, row, L.where);
@@ -9829,7 +11289,10 @@ async function verifyReadBack(zip: ZipPackage, expect: readonly CellExpectation[
       if (err instanceof PatchError || err instanceof ZipError) throw new SaveVerifyError('V3', saveErrorText(err));
       throw err;
     }
+    const checkStep = saveSlicer(onYield, 2000);
     for (const e of list) {
+      const pause = checkStep();
+      if (pause) await pause;
       const where = `${sheetLabel(sheet)}!${indexToCol(e.c)}${e.r + 1}`;
       const xml = wanted.get(e.r)?.get(e.c);
       const got: SavedCell = xml === undefined ? { s: 0 } : readSavedCell(xml, L.P, where, sstAt);
@@ -9909,7 +11372,233 @@ export async function verifyXlsx(
   expect: CellExpectation[],
   o?: { deep: boolean; onYield?: SaveYieldHook },
 ): Promise<void> {
-  const onYield = o?.onYield;
+  const deep = o?.deep ?? deepVerifyAllowed(bytes);
+  if (!useSaveWorker(base)) return verifyXlsxHere(base, bytes, ops, expect, deep, o?.onYield);
+  await runSaveWorker({ tag: SAVE_WORKER_TAG, kind: 'verify', base, bytes, ops, expect, deep }, o?.onYield, () => verifyXlsxHere(base, bytes, ops, expect, deep, o?.onYield));
+}
+
+/**
+ * buildXlsx, then verifyXlsx of the result (same checks V1-V4), as ONE job: in one save worker when the file needs one, so
+ * the big parts of `base` are unpacked once for both (two workers unpacked the 191 MB sheet of large.xlsx twice).
+ * `onVerify` runs when the check starts. No ops, or ops that change nothing: `base` itself, not checked (nothing to write).
+ */
+export async function buildAndVerifyXlsx(
+  base: Uint8Array,
+  ops: readonly PackageOp[],
+  expect: CellExpectation[],
+  o: { deep: boolean; onYield?: SaveYieldHook; onVerify?: () => void },
+): Promise<{ bytes: Uint8Array; report: SaveReport }> {
+  if (!ops.length || !useSaveWorker(base)) return buildAndVerifyHere(base, ops, expect, o);
+  const job: SaveJob = { tag: SAVE_WORKER_TAG, kind: 'buildVerify', base, ops, expect, deep: o.deep };
+  const reply = await runSaveWorker(job, o.onYield, () => buildAndVerifyHere(base, ops, expect, o), o.onVerify);
+  if (reply.here) return reply.here;
+  if (!reply.report || (!reply.same && !reply.bytes)) throw new Error('the new file could not be built (no result)');
+  return { bytes: reply.same ? base : (reply.bytes as Uint8Array), report: reply.report };
+}
+
+/** buildAndVerifyXlsx on the calling thread. */
+function buildAndVerifyHere(
+  base: Uint8Array,
+  ops: readonly PackageOp[],
+  expect: CellExpectation[],
+  o: { deep: boolean; onYield?: SaveYieldHook; onVerify?: () => void },
+): Promise<{ bytes: Uint8Array; report: SaveReport }> {
+  return withInflatePins(async () => {
+    const built = await buildXlsxHere(base, ops, { onYield: o.onYield });
+    if (built.bytes !== base) {
+      o.onVerify?.();
+      await verifyXlsxHere(base, built.bytes, ops, expect, o.deep, o.onYield);
+    }
+    return built;
+  });
+}
+
+// ----- save worker -----
+
+/**
+ * The script a worker thread loads to run buildXlsx and verifyXlsx: a bundle of this module (dist/sheetWorker.js, set
+ * by the host). On the host thread they blocked it for seconds: V4 is an ExcelJS reload, and for large.xlsx the
+ * garbage collection of the 191 MB parts they unpack and patch took 7-12 s in one piece. Unset = they run on the
+ * calling thread (same code, same checks).
+ */
+export const saveWorker: { script?: string; onFallback?: (why: string) => void } = {};
+
+/**
+ * One worker at a time (Save All and hot-exit backups save many documents at once; each worker holds its own copies of the
+ * file and its unpacked parts). A package below `minBytes` unpacked stays on the calling thread: a worker start costs
+ * 0.3-0.8 s and a small file blocks nothing.
+ */
+export const saveWorkerTuning = { maxRunning: 1, minBytes: 4 << 20 };
+/** Counters for tests. */
+export const saveWorkerStats = { running: 0, peak: 0, started: 0 };
+const saveWorkerWaiting: (() => void)[] = [];
+
+function useSaveWorker(base: Uint8Array): boolean {
+  if (!saveWorker.script) return false;
+  if (base.length >= saveWorkerTuning.minBytes) return true;
+  try {
+    let unpacked = 0;
+    for (const e of parseZip(base).entries) unpacked += e.usize;
+    return unpacked >= saveWorkerTuning.minBytes;
+  } catch {
+    return false; // damaged: the calling thread reports it (V1 / ZipError)
+  }
+}
+
+/** Waits for a worker slot; `onYield` keeps running while waiting (a cancel ends the wait). Returns the release. */
+async function saveWorkerSlot(onYield?: SaveYieldHook): Promise<() => void> {
+  if (saveWorkerStats.running < saveWorkerTuning.maxRunning) {
+    saveWorkerStats.running++;
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      const turn = (): void => {
+        clearInterval(timer);
+        resolve();
+      };
+      const timer = setInterval(() => {
+        try {
+          onYield?.();
+        } catch (err) {
+          clearInterval(timer);
+          saveWorkerWaiting.splice(saveWorkerWaiting.indexOf(turn), 1);
+          reject(err);
+        }
+      }, SAVE_SLICE_MS);
+      saveWorkerWaiting.push(turn); // the slot is handed over: `running` stays the same
+    });
+  }
+  saveWorkerStats.peak = Math.max(saveWorkerStats.peak, saveWorkerStats.running);
+  return () => {
+    const next = saveWorkerWaiting.shift();
+    if (next) next();
+    else saveWorkerStats.running--;
+  };
+}
+
+/** Marks the workerData of a save worker: this module is also part of the host bundle and must not act in other workers. */
+const SAVE_WORKER_TAG = 'filestudio-save-xlsx';
+
+type SaveJob = { tag: typeof SAVE_WORKER_TAG; base: Uint8Array; ops: readonly PackageOp[] } & (
+  | { kind: 'build'; yieldEvery?: number }
+  | { kind: 'verify'; bytes: Uint8Array; expect: CellExpectation[]; deep: boolean }
+  | { kind: 'buildVerify'; expect: CellExpectation[]; deep: boolean }
+);
+
+type SaveReply =
+  | { ready: true }
+  | { phase: 'verify' }
+  | { ok: true; same?: boolean; bytes?: Uint8Array; report?: SaveReport }
+  | { ok: false; step?: SaveVerifyError['step']; text: string; name?: string; stack?: string };
+type SaveOk = Extract<SaveReply, { ok: true }>;
+
+/** A copy in shared memory: passing it to a worker copies nothing more (a structured clone of 2 x 44 MB blocked ~300 ms). */
+function sharedCopy(data: Uint8Array): Uint8Array {
+  const out = new Uint8Array(new SharedArrayBuffer(data.length));
+  out.set(data);
+  return out;
+}
+
+/**
+ * Runs one job in a new worker (after its turn, see saveWorkerSlot). `onYield` runs every SAVE_SLICE_MS and may throw to
+ * cancel (the worker is stopped). A worker that fails before it reports ready (missing or broken script) runs the job
+ * on this thread once (`here`, logged through saveWorker.onFallback); one that fails later fails closed.
+ */
+async function runSaveWorker<T>(job: SaveJob, onYield: SaveYieldHook | undefined, here: () => Promise<T>, onVerify?: () => void): Promise<SaveOk & { here?: T }> {
+  const release = await saveWorkerSlot(onYield);
+  let worker: Worker | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let ready = false;
+  let checking = job.kind === 'verify'; // a buildVerify job checks after its {phase: 'verify'} message
+  // Fail closed: a worker that fails or stops without an answer is a failed build / check (nothing is written).
+  const failed = (why: string): Error =>
+    checking ? new SaveVerifyError('V1', `the new file could not be checked (${why})`) : new Error(`the new file could not be built (${why})`);
+  try {
+    // Shared memory copies, made only when it is this job's turn (a queued job holds no copy).
+    const shared: SaveJob = job.kind === 'verify' ? { ...job, base: sharedCopy(job.base), bytes: sharedCopy(job.bytes) } : { ...job, base: sharedCopy(job.base) };
+    const w = new Worker(saveWorker.script as string, { workerData: shared });
+    worker = w;
+    saveWorkerStats.started++;
+    const answer = await new Promise<SaveOk | { notStarted: string }>((resolve, reject) => {
+      timer = setInterval(() => {
+        try {
+          onYield?.();
+        } catch (err) {
+          reject(err);
+        }
+      }, SAVE_SLICE_MS);
+      w.on('message', (reply: SaveReply) => {
+        if ('ready' in reply) ready = true;
+        else if ('phase' in reply) {
+          checking = true;
+          onVerify?.();
+        } else if (reply.ok) resolve(reply);
+        else reject(saveWorkerError(reply));
+      });
+      w.once('error', (err) => (ready ? reject(failed(saveErrorText(err))) : resolve({ notStarted: saveErrorText(err) })));
+      w.once('exit', (code) => (ready ? reject(failed(`exit code ${code}`)) : resolve({ notStarted: `exit code ${code}` })));
+    });
+    if (!('notStarted' in answer)) return answer;
+    clearInterval(timer);
+    saveWorker.onFallback?.(answer.notStarted);
+    return { ok: true, here: await here() };
+  } finally {
+    clearInterval(timer);
+    void worker?.terminate();
+    release();
+  }
+}
+
+/** The error a worker reported, with its class (by name) and the worker's stack. */
+function saveWorkerError(reply: Extract<SaveReply, { ok: false }>): Error {
+  const classes: Record<string, new (message: string) => Error> = { PatchError, ZipError, LazyLimitError };
+  const Cls = reply.name ? classes[reply.name] : undefined;
+  const err = reply.step ? new SaveVerifyError(reply.step, reply.text) : Cls ? new Cls(reply.text) : new Error(reply.text);
+  if (reply.stack) err.stack = `${err.stack}\n-- in the save worker:\n${reply.stack}`;
+  return err;
+}
+
+async function saveWorkerMain(job: SaveJob): Promise<void> {
+  parentPort?.postMessage({ ready: true } satisfies SaveReply);
+  try {
+    if (job.kind === 'verify') {
+      await verifyXlsxHere(job.base, job.bytes, job.ops, job.expect, job.deep);
+      parentPort?.postMessage({ ok: true } satisfies SaveReply);
+      return;
+    }
+    const built =
+      job.kind === 'build'
+        ? await buildXlsxHere(job.base, job.ops, { yieldEvery: job.yieldEvery })
+        : await buildAndVerifyHere(job.base, job.ops, job.expect, { deep: job.deep, onVerify: () => parentPort?.postMessage({ phase: 'verify' } satisfies SaveReply) });
+    if (built.bytes === job.base) {
+      parentPort?.postMessage({ ok: true, same: true, report: built.report } satisfies SaveReply);
+      return;
+    }
+    // An exact-size copy of its own, moved (not copied) to the host.
+    const bytes = new Uint8Array(built.bytes);
+    parentPort?.postMessage({ ok: true, bytes, report: built.report } satisfies SaveReply, [bytes.buffer]);
+  } catch (err) {
+    parentPort?.postMessage(
+      (err instanceof SaveVerifyError
+        ? { ok: false, step: err.step, text: err.message.slice(err.step.length + 2), stack: err.stack }
+        : { ok: false, text: saveErrorText(err), name: err instanceof Error ? err.name : undefined, stack: err instanceof Error ? err.stack : undefined }) satisfies SaveReply,
+    );
+  }
+}
+
+if (!isMainThread && (workerData as { tag?: unknown } | null)?.tag === SAVE_WORKER_TAG) {
+  // setImmediate: the whole module (constants defined further down) is evaluated before the job runs.
+  setImmediate(() => void saveWorkerMain(workerData as SaveJob));
+}
+
+/** verifyXlsx on the calling thread. */
+async function verifyXlsxHere(
+  base: Uint8Array,
+  bytes: Uint8Array,
+  ops: readonly PackageOp[],
+  expect: CellExpectation[],
+  deep: boolean,
+  onYield?: SaveYieldHook,
+): Promise<void> {
   let baseZip: ZipPackage;
   let zip: ZipPackage;
   try {
@@ -10002,18 +11691,19 @@ export async function verifyXlsx(
   for (const [name, data] of rewritten) {
     if (!/\.(xml|rels)$/i.test(name)) continue;
     const rows = patchedRows.get(name.toLowerCase());
-    if (data.length > verifyTuning.fullParseBytes && rows) {
+    // Up to fullParseBytes the whole part is parsed. A cell-patched sheet part (any size): the rows the patch did not touch
+    // must also equal the original byte for byte.
+    if (data.length <= verifyTuning.fullParseBytes || !rows) await verifyXmlWellFormed(data, name, onYield);
+    if (rows) {
       const baseEntry = baseZip.get(name);
       if (!baseEntry) throw new SaveVerifyError('V2', `${name} has no original`);
       await verifySheetRows(await readEntry(baseZip, baseEntry, onYield), data, rows, name, onYield);
-    } else {
-      await verifyXmlWellFormed(data, name, onYield);
     }
   }
   // ----- V3: read back the edited cells -----
   await verifyReadBack(zip, expect, rewritten, onYield);
   // ----- V4: reload with the loader (small files) -----
-  if (o?.deep ?? deepVerifyAllowed(bytes)) await verifyDeep(bytes, expect);
+  if (deep) await verifyDeep(bytes, expect);
 }
 
 // ----- patchable check -----
@@ -10054,10 +11744,11 @@ async function scanSheetPart(buf: Buffer, where: string, yieldEvery: number, onY
  * store/deflate, duplicate part names, damaged zip, Strict Open XML, parts that are not UTF-8, and — unless
  * `scanSheets` is false — every worksheet part is scanned for rows without numbers, rows out of order and cells
  * outside their row or out of order. Cooperative (for the background check after load); `onYield` may throw to cancel.
+ * `skipSheetParts`: worksheet parts (zip names) whose rows were indexed one by one at load (lazyPartsOf); see the comment at the loop.
  */
 export async function checkPatchable(
   base: Uint8Array,
-  o?: { scanSheets?: boolean; yieldEvery?: number; onYield?: SaveYieldHook },
+  o?: { scanSheets?: boolean; skipSheetParts?: ReadonlySet<string>; yieldEvery?: number; onYield?: SaveYieldHook },
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   const state = { cancelled: false };
   const userYield = o?.onYield;
@@ -10083,9 +11774,17 @@ export async function checkPatchable(
         if (path === pkg.sstPath && (text.includes('<!--') || text.includes('<![CDATA['))) {
           return { ok: false, reason: 'its shared strings contain an XML comment or CDATA section' };
         }
-        // The styles patcher finds <cellXfs> and the other containers by text search: a comment could hold a fake one.
-        if (path === pkg.stylesPath && (text.includes('<!--') || text.includes('<![CDATA['))) {
-          return { ok: false, reason: 'its styles contain an XML comment or CDATA section' };
+        // The styles patcher masks comments and CDATA; a comment that is not closed or not well-formed is refused.
+        if (path === pkg.stylesPath) {
+          maskXmlMarkup(text, true, 'its styles');
+          // A comment BETWEEN items is kept as it is; one INSIDE an item cannot be read by the item parser: refused now, not at save.
+          let inItem = false;
+          try {
+            inItem = new StylesPatch(text, 'its styles').hasMarkupInItems();
+          } catch {
+            inItem = false; // other damage is judged where it always was: when a style edit needs the part
+          }
+          if (inItem) return { ok: false, reason: 'its styles contain an XML comment or CDATA section inside a style item' };
         }
       }
     }
@@ -10094,6 +11793,10 @@ export async function checkPatchable(
         if (!WORKSHEET_REL_RE.test(sheet.type)) continue;
         const entry = sheet.part ? zip.get(sheet.part) : undefined;
         if (!entry) return { ok: false, reason: `the part of the sheet "${sheetLabel(sheet)}" is missing` };
+        // A big sheet that was indexed row by row at open (lazyPartsOf) has had this exact check: the index walk found every
+        // row with its number, in order, nothing but white space between rows and no XML comment or CDATA; the cells of a
+        // row are checked when that row is edited (lazyRowCells). Unpacking 190 MB again for it is not needed.
+        if (o?.skipSheetParts?.has(entry.name)) continue;
         await scanSheetPart(await readEntry(zip, entry, onYield), `the sheet "${sheetLabel(sheet)}"`, yieldEvery, onYield);
         await saveYield(onYield);
       }
@@ -10104,4 +11807,713 @@ export async function checkPatchable(
     if (err instanceof ZipError || err instanceof PatchError) return { ok: false, reason: err.message };
     return { ok: false, reason: `it could not be checked (${saveErrorText(err)})` };
   }
+}
+
+// ===== XLSX LAZY =====
+//
+// Big sheets (0.2.1). A worksheet part of more than lazyTuning.sheetBytes unpacked is not loaded into ExcelJS as a whole (35 s,
+// 2.5 GB for 5 million cells). Instead its XML is kept as bytes with a row index, and the rows on screen are parsed by the
+// same loadWorkbook code in small windows ("ensureLazyRows"). The FILE is never written from this display model: the save
+// patches the original bytes (buildXlsx), so a display bug cannot damage the file. A sheet that is not simple enough
+// (arrays, comments, relations, XML comments, odd rows ...) is NOT lazy: it loads as before (fail closed).
+
+/** Sizes of the lazy load. Tests lower them to exercise window loads and eviction with small files. */
+export const lazyTuning = { sheetBytes: 3 * 1024 * 1024, chunkRows: 100, keepRows: 6000, maxRequestRows: 10_000, sstBytes: 2 * 1024 * 1024, scanBytes: 4 << 20, listRows: 2000 };
+/**
+ * Unpacked size of the rewritten parts up to which a workbook with a lazy sheet may be edited (byte guard, B1). Measured
+ * (real host code, busy 15 GB PC): a sheet of 19 MB XML = 500,000 cells opens in 1.1 s, first edit 0.6 s, save 2.2 s,
+ * longest block 53 ms. large.xlsx (191 MB) opens in about 3 s but its save takes 40-50 s on that PC, so it stays read-only:
+ * raise this number only after a measured run of large.xlsx meets the budgets (save < 5 s, block < 250 ms; see p9-bigsave).
+ */
+export const XLSX_LAZY_EDIT_BYTES = 25 * 1024 * 1024;
+/** Counts of window loads that used a cut shared string table or the whole one (tests, diagnostics). */
+export const lazyCounters = { sstTrimmed: 0, sstWhole: 0 };
+const LAZY_MAX_ATTR_ROWS = 20_000;
+/** A row without cells counts in the used range like in the full load: it has a height, is hidden, or has its own non-default style (fix r2). */
+function lazyRowIsUsed(tag: string): boolean {
+  const attr = (name: string): string | undefined => new RegExp('\\s' + name + '\\s*=\\s*"([^"]*)"').exec(tag)?.[1];
+  const on = (v: string | undefined): boolean => v === '1' || v === 'true';
+  if (attr('ht') !== undefined || on(attr('hidden'))) return true;
+  const s = attr('s');
+  return on(attr('customFormat')) && s !== undefined && Number(s) !== 0;
+}
+const LAZY_MAX_MASTERS = 5000;
+const LAZY_MAX_PINNED_ROWS = 30_000;
+const EMPTY_WORKSHEET = Buffer.from(
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>',
+);
+
+export const LAZY_TOO_MANY_ROWS_TEXT = `This change reaches more than ${(10_000).toLocaleString('en-US')} rows of a large sheet. Change fewer rows at a time.`;
+export const LAZY_TOO_MANY_EDITS_TEXT = 'Too many rows of this large sheet were changed without saving. Close and reopen the file, then continue.';
+export const LAZY_SHARED_TEXT = 'This cell is the first cell of a shared formula that covers too many rows of a large sheet to change safely here. Edit it in Excel.';
+
+/** A read reached a row that is not loaded (a bug guard: the caller must load rows first). */
+export class LazyRowError extends Error {
+  constructor(row: number) {
+    super(`row ${row + 1} of a large sheet is not loaded`);
+    this.name = 'LazyRowError';
+  }
+}
+
+/** A request is refused with a text for the user (not a bug). */
+export class LazyLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'LazyLimitError';
+  }
+}
+
+interface LazyShared {
+  /** Every part of the package except the lazy worksheet parts, by entry name. */
+  parts: Map<string, Buffer>;
+  /** Entry names of all worksheet parts (replaced by an empty sheet in window loads). */
+  sheetParts: Set<string>;
+  /** A big shared string table is cut down per window (0.2.1, p11): index of its <si> items. Undefined = used as it is. */
+  sst?: LazySst;
+}
+
+/** Byte index of a shared string table: its text before the first item, after the last, and the span of every <si>. */
+interface LazySst {
+  path: string;
+  buf: Buffer;
+  head: Buffer;
+  tail: Buffer;
+  n: number;
+  start: Float64Array;
+  end: Float64Array;
+}
+
+interface LazySheet {
+  shared: LazyShared;
+  part: string;
+  sheetId: number;
+  buf: Buffer;
+  head: Buffer;
+  tail: Buffer;
+  /** Index of the rows: 0-based row number and byte span of each <row>, in file order. */
+  n: number;
+  num: Int32Array;
+  start: Float64Array;
+  end: Float64Array;
+  /** 0-based row -> index + 1 (0 = no such row). */
+  slot: Int32Array;
+  lastRow: number;
+  usedRows: number;
+  usedCols: number;
+  /** Shared formula masters: si -> { index of the master row, last row of its range }. */
+  masters: Map<number, { idx: number; r1: number; c0: number }>;
+  /** Rows that carry row properties (height, hidden, style), as ExcelJS read them from the stub. */
+  attr: (XRow | undefined)[];
+  /** The loaded rows (what ws._rows shows), their last use, and the rows that must stay loaded. */
+  target: (XRow | undefined)[];
+  loaded: number;
+  stamps: Map<number, number>;
+  pinned: Set<number>;
+  seq: number;
+}
+
+const lazySheets = new WeakMap<object, LazySheet>();
+
+/** True when the worksheet is lazy (its rows are loaded by window). */
+export function isLazyWorksheet(ws: object): boolean {
+  return lazySheets.has(ws);
+}
+
+const LAZY_NEEDLES = ['<!--', '<![CDATA[', ' cm="', ' vm="', 't="array"'].map((s) => Buffer.from(s));
+
+/** Index of the first row whose number is >= r (0-based), or n. */
+function lazyFirstAtOrAfter(lz: LazySheet, r: number): number {
+  let lo = 0;
+  let hi = lz.n;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (lz.num[mid] < r) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** "A2:A99" -> its range (0-based), or undefined. */
+function parseA1Range(text: string): Range | undefined {
+  const m = /^\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?$/.exec(text.trim());
+  if (!m) return undefined;
+  const c0 = colToIndex(m[1]);
+  const r0 = Number(m[2]) - 1;
+  const c1 = m[3] ? colToIndex(m[3]) : c0;
+  const r1 = m[4] ? Number(m[4]) - 1 : r0;
+  return r0 >= 0 && r1 >= r0 && c1 >= c0 ? { r0, c0, r1, c1 } : undefined;
+}
+
+/** Index + checks for one worksheet part. A string = why the sheet cannot be lazy. */
+async function indexLazySheet(
+  shared: LazyShared,
+  part: string,
+  sheetId: number,
+  buf: Buffer,
+  onYield?: SaveYieldHook,
+): Promise<{ lz: LazySheet; stubRows: Buffer } | string> {
+  try {
+    const L = await sheetLayout(buf, part, onYield);
+    if (L.P !== '' || L.sdSelfClosing) return 'its tags have a prefix or it has no rows';
+    for (const needle of LAZY_NEEDLES) {
+      if ((await indexOfCooperative(buf, needle, L.sdOpenEnd, onYield)) >= 0) return `it contains ${needle.toString('latin1')}`;
+    }
+    const rowsMax = MAX_ROWS;
+    const num = new Int32Array(rowsMax);
+    const start = new Float64Array(rowsMax);
+    const end = new Float64Array(rowsMax);
+    let n = 0;
+    let pos = L.sdOpenEnd;
+    let prevR = -1;
+    let usedRows = 0;
+    let usedCols = 0;
+    const stubParts: Buffer[] = [];
+    const step = saveSlicer(onYield, 4000);
+    for (;;) {
+      const rs = findStartTag(buf, L.rowTag, pos, L.sdClose);
+      for (let g = pos; g < (rs < 0 ? L.sdClose : rs); g++) {
+        const ch = buf[g];
+        if (ch !== 0x20 && ch !== 0x0a && ch !== 0x0d && ch !== 0x09) return 'it has something between its rows';
+      }
+      if (rs < 0) break;
+      const row = readRowAt(buf, L, rs);
+      if (row.r <= prevR) return `its rows are out of order (row ${row.r + 1})`;
+      if (row.tag.includes("'")) return 'it uses single quotes';
+      prevR = row.r;
+      num[n] = row.r;
+      start[n] = row.start;
+      end[n] = row.end;
+      n++;
+      // Row properties: anything but r / spans / dyDescent. The row is kept in the stub without cells.
+      const rest = row.tag
+        .replace(/\s(?:r|spans|x14ac:dyDescent)\s*=\s*"[^"]*"/g, '')
+        .replace(/^<row/, '')
+        .replace(/\/?>$/, '')
+        .trim();
+      if (rest !== '') {
+        if (stubParts.length >= LAZY_MAX_ATTR_ROWS) return 'it has too many rows with their own formatting';
+        stubParts.push(Buffer.from(row.selfClosing ? row.tag : `${row.tag.slice(0, -1)}/>`, 'latin1'));
+        if (lazyRowIsUsed(row.tag)) usedRows = Math.max(usedRows, row.r + 1);
+      }
+      if (!row.selfClosing) {
+        const first = buf.indexOf('<c', row.openEnd);
+        if (first >= 0 && first < row.end) {
+          if (!/^<c\s(?:[^>]*?\s)?r="[A-Z]{1,3}\d+"/.test(buf.toString('latin1', first, Math.min(first + 60, row.end)))) return `a cell of row ${row.r + 1} has no reference`;
+          let hiEnd = row.end;
+          for (let k = buf.lastIndexOf('<c ', row.end - 1); k >= first; k = buf.lastIndexOf('<c ', k - 1)) {
+            const text = buf.toString('latin1', k, Math.min(hiEnd, k + 400));
+            hiEnd = k;
+            if (!/<v[ >]|<f[ >/]|<is[ >]|\ss="[1-9]/.test(text)) continue;
+            const ref = /^<c\s(?:[^>]*?\s)?r="([A-Z]{1,3})\d+"/.exec(text);
+            if (!ref) return `a cell of row ${row.r + 1} has no reference`;
+            usedCols = Math.max(usedCols, colToIndex(ref[1]) + 1);
+            usedRows = Math.max(usedRows, row.r + 1);
+            break;
+          }
+        }
+      }
+      pos = row.end;
+      const pause = step();
+      if (pause) await pause;
+    }
+    if (n === 0) return 'it has no rows';
+    // Shared formulas: the master rows (the formula with ref), found by one pass over the part.
+    const masters = new Map<number, { idx: number; r1: number; c0: number }>();
+    const childSi = new Set<number>();
+    const sharedNeedle = Buffer.from('t="shared"');
+    for (let p = L.sdOpenEnd; ;) {
+      const i = await indexOfCooperative(buf, sharedNeedle, p, onYield);
+      if (i < 0 || i >= L.sdClose) break;
+      const open = buf.lastIndexOf('<f', i);
+      const close = buf.indexOf('>', i);
+      const tag = buf.toString('latin1', open, close + 1);
+      const si = /\ssi="(\d+)"/.exec(tag);
+      if (!si || open < L.sdOpenEnd || !/^<f[\s>]/.test(tag)) return 'it has a shared formula it cannot read';
+      const ref = /\sref="([^"]*)"/.exec(tag);
+      if (ref) {
+        let lo = 0;
+        let hi = n - 1;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          if (start[mid] <= open) lo = mid;
+          else hi = mid - 1;
+        }
+        const range = parseA1Range(ref[1]);
+        if (!range) return 'it has a shared formula range it cannot read';
+        masters.set(Number(si[1]), { idx: lo, r1: range.r1, c0: range.c0 });
+        if (masters.size > LAZY_MAX_MASTERS) return 'it has too many shared formulas';
+      } else {
+        childSi.add(Number(si[1]));
+      }
+      p = close + 1;
+      if (p >= L.sdClose) break;
+      const pause = step();
+      if (pause) await pause;
+    }
+    for (const si of childSi) if (!masters.has(si)) return 'a shared formula has no first cell';
+    const slot = new Int32Array(prevR + 2);
+    for (let i = 0; i < n; i++) slot[num[i]] = i + 1;
+    const lz: LazySheet = {
+      shared,
+      part,
+      sheetId,
+      buf,
+      head: Buffer.from(buf.subarray(0, L.sdOpenEnd)),
+      tail: Buffer.from(buf.subarray(L.sdClose)),
+      n,
+      num: num.slice(0, n),
+      start: start.slice(0, n),
+      end: end.slice(0, n),
+      slot,
+      lastRow: prevR + 1,
+      usedRows,
+      usedCols,
+      masters,
+      attr: [],
+      target: [],
+      loaded: 0,
+      stamps: new Map(),
+      pinned: new Set(),
+      seq: 0,
+    };
+    return { lz, stubRows: Buffer.concat(stubParts) };
+  } catch (err) {
+    if (err instanceof PatchError || err instanceof ZipError) return err.message;
+    throw err;
+  }
+}
+
+const EMPTY_SST = Buffer.from(
+  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="0" uniqueCount="0"/>',
+);
+
+/** Index of the <si> items of a shared string table (cooperative). A string = why it cannot be cut per window. */
+async function indexLazySst(path: string, buf: Buffer, onYield?: SaveYieldHook): Promise<LazySst | string> {
+  const open = buf.indexOf('<sst');
+  const openEnd = open < 0 ? -1 : buf.indexOf('>', open);
+  const close = buf.lastIndexOf('</sst>');
+  if (open < 0 || openEnd < 0 || close < openEnd || buf[openEnd - 1] === 0x2f) return 'its shared strings cannot be read';
+  for (const needle of ['<!--', '<![CDATA[']) if ((await indexOfCooperative(buf, Buffer.from(needle), openEnd, onYield)) >= 0) return `its shared strings contain ${needle}`;
+  let start = new Float64Array(1024);
+  let end = new Float64Array(1024);
+  let n = 0;
+  const step = saveSlicer(onYield, 4000);
+  const siNeedle = Buffer.from('<si');
+  let pos = openEnd + 1;
+  let firstStart = -1;
+  let lastEnd = openEnd + 1;
+  for (;;) {
+    const i = buf.indexOf(siNeedle, pos);
+    if (i < 0 || i >= close) break;
+    for (let g = pos; g < i; g++) {
+      const ch = buf[g];
+      if (ch !== 0x20 && ch !== 0x0a && ch !== 0x0d && ch !== 0x09) return 'its shared strings have text between the items';
+    }
+    const next = buf[i + 3];
+    let e: number;
+    if (next === 0x3e) {
+      e = buf.indexOf('</si>', i);
+      if (e < 0 || e >= close) return 'its shared strings cannot be read';
+      e += 5;
+    } else if (next === 0x2f && buf[i + 4] === 0x3e) {
+      e = i + 5;
+    } else {
+      return 'its shared strings have an item it cannot read';
+    }
+    if (n === start.length) {
+      const s2 = new Float64Array(n * 2);
+      s2.set(start);
+      start = s2;
+      const e2 = new Float64Array(n * 2);
+      e2.set(end);
+      end = e2;
+    }
+    if (firstStart < 0) firstStart = i;
+    start[n] = i;
+    end[n] = e;
+    n++;
+    pos = e;
+    lastEnd = e;
+    const pause = step();
+    if (pause) await pause;
+  }
+  for (let g = lastEnd; g < close; g++) {
+    const ch = buf[g];
+    if (ch !== 0x20 && ch !== 0x0a && ch !== 0x0d && ch !== 0x09) return 'its shared strings have text between the items';
+  }
+  return { path, buf, head: Buffer.from(buf.subarray(0, firstStart < 0 ? openEnd + 1 : firstStart)), tail: Buffer.from(buf.subarray(close)), n, start: start.slice(0, n), end: end.slice(0, n) };
+}
+
+const SST_CELL_RE = /(<c\b[^>]*?\st="s"[^>]*>\s*<v>)(\d+)(<\/v>)/g;
+/** Every spelling of a t attribute that can mean "s": spaces around =, either quote, a character reference, a prefix. */
+const SST_TYPE_RE = /\bt\s*=\s*(?:"(?:s|[^"]*&[^"]*)"|'(?:s|[^']*&[^']*)')/g;
+
+/**
+ * The window body with the string indexes of its cells renumbered, and the shared string table that holds only those
+ * strings (copied byte for byte). Undefined when the window cannot be cut safely (the caller then uses the whole table).
+ */
+function trimLazySst(sst: LazySst, body: Buffer): { body: Buffer; sst: Buffer } | undefined {
+  const text = body.toString('latin1');
+  // A type spelling that SST_CELL_RE does not renumber (t = "s", t='s', t="&#115;", x:t="s") makes the counts differ.
+  const typed = text.match(SST_TYPE_RE)?.length ?? 0;
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  let found = 0;
+  let bad = false;
+  text.replace(SST_CELL_RE, (_m, _a: string, id: string) => {
+    found++;
+    const k = Number(id);
+    if (!(k < sst.n)) bad = true;
+    else if (!seen.has(k)) {
+      seen.add(k);
+      ids.push(k);
+    }
+    return '';
+  });
+  if (bad || found !== typed) return undefined;
+  ids.sort((x, y) => x - y);
+  const renumber = new Map<number, number>();
+  ids.forEach((k, j) => renumber.set(k, j));
+  const newBody = found === 0 ? body : Buffer.from(text.replace(SST_CELL_RE, (_m, a: string, id: string, z: string) => `${a}${renumber.get(Number(id))}${z}`), 'latin1');
+  const pieces: Buffer[] = [sst.head];
+  for (const k of ids) pieces.push(sst.buf.subarray(sst.start[k], sst.end[k]));
+  pieces.push(sst.tail);
+  return { body: newBody, sst: Buffer.concat(pieces) };
+}
+
+function lazyZip(parts: Iterable<[string, Buffer]>): Promise<Buffer> {
+  const zip = new JSZip();
+  for (const [name, data] of parts) zip.file(name, data, { binary: true });
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'STORE' });
+}
+
+/** ws._rows of a lazy sheet: reading a row that exists but is not loaded fails loudly instead of showing it empty. */
+function lazyRowsProxy(lz: LazySheet): (XRow | undefined)[] {
+  lz.target.length = lz.lastRow;
+  return new Proxy(lz.target, {
+    get(t, p, receiver): unknown {
+      if (typeof p === 'string' && p.length > 0 && p.length < 9 && /^\d+$/.test(p)) {
+        const r = Number(p);
+        const row = t[r];
+        if (row !== undefined) return row;
+        if (r < lz.slot.length && lz.slot[r] !== 0) throw new LazyRowError(r);
+        return undefined;
+      }
+      return Reflect.get(t, p, receiver) as unknown;
+    },
+  });
+}
+
+/**
+ * Like loadWorkbook, but a worksheet part that is big and simple enough is not parsed: only its head, tail and the
+ * row properties are (a "stub"); its rows are loaded by ensureLazyRows. Same result as loadWorkbook when no sheet
+ * qualifies. `onYield` is called between slices of work.
+ */
+export async function loadWorkbookLazy(data: Uint8Array, options?: LoadOptions, onYield?: SaveYieldHook, why?: (sheetPart: string, reason: string) => void): Promise<ExcelJS.Workbook> {
+  const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  let zip: ZipPackage;
+  let pkg: XlsxPackage;
+  let candidates: XlsxSheetRef[];
+  try {
+    zip = parseZip(buffer);
+    if (!zip.entries.some((e) => e.usize > lazyTuning.sheetBytes && /^xl\/worksheets\//i.test(e.name))) return loadWorkbook(data, options);
+    pkg = await openXlsxPackage(zip, onYield);
+    if (pkg.strict) return loadWorkbook(data, options);
+    candidates = pkg.sheets.filter((s) => WORKSHEET_REL_RE.test(s.type) && !!s.part && (zip.get(s.part)?.usize ?? 0) > lazyTuning.sheetBytes);
+  } catch {
+    return loadWorkbook(data, options);
+  }
+  if (!candidates.length) return loadWorkbook(data, options);
+  // Every window load parses the shared strings again: a big string table makes each window slow, so such a file loads as a whole.
+  // (p11) A big string table is cut per window (only the strings of the rows in the window are copied), so it no longer blocks lazy loading.
+  const sstEntry = pkg.sstPath ? zip.get(pkg.sstPath) : undefined;
+  const sstSize = sstEntry?.usize ?? 0;
+  let sstIndex: LazySst | undefined;
+  if (sstEntry && sstSize > lazyTuning.sstBytes) {
+    const idx = await indexLazySst(sstEntry.name, await readEntry(zip, sstEntry, onYield), onYield);
+    if (typeof idx === 'string') {
+      for (const sheet of candidates) why?.(sheet.part as string, idx);
+      return loadWorkbook(data, options);
+    }
+    sstIndex = idx;
+  }
+  const shared: LazyShared = { parts: new Map(), sheetParts: new Set(pkg.sheets.map((s) => s.part).filter((p): p is string => !!p)), sst: sstIndex };
+  const lazyParts = new Set<string>();
+  const found: { lz: LazySheet; stubRows: Buffer }[] = [];
+  for (const sheet of candidates) {
+    const entry = zip.get(sheet.part as string);
+    if (!entry) continue;
+    // A relation of the sheet (comments, drawings, hyperlinks, tables, ...) is not handled by window loads.
+    if (zip.get(relsPartOf(entry.name))) {
+      why?.(entry.name, 'the sheet has relations (comments, drawings, hyperlinks or tables)');
+      continue;
+    }
+    const res = await indexLazySheet(shared, entry.name, sheet.sheetId, await readEntry(zip, entry, onYield), onYield);
+    if (typeof res === 'string') {
+      why?.(entry.name, res);
+      continue;
+    }
+    found.push(res);
+    lazyParts.add(entry.name);
+  }
+  if (!found.length) return loadWorkbook(data, options);
+  for (const e of zip.entries) {
+    if (e.name.endsWith('/') || lazyParts.has(e.name)) continue;
+    // The big string table was read for its index already: one copy in memory, not two.
+    shared.parts.set(e.name, sstIndex && e.name === sstIndex.path ? sstIndex.buf : await readEntry(zip, e, onYield));
+  }
+  const stubParts = new Map(shared.parts);
+  // The lazy stubs have no cells; a sheet that loads as a whole still reads the full table.
+  const allLazy = pkg.sheets.every((s) => !s.part || !WORKSHEET_REL_RE.test(s.type) || lazyParts.has(zip.get(s.part)?.name ?? s.part));
+  if (sstIndex && allLazy) stubParts.set(sstIndex.path, EMPTY_SST);
+  for (const { lz, stubRows } of found) stubParts.set(lz.part, Buffer.concat([lz.head, stubRows, lz.tail]));
+  const workbook = await loadWorkbook(await lazyZip(stubParts), options);
+  for (const { lz } of found) {
+    const ws = (workbook as unknown as XWorkbook).worksheets.find((w) => w.id === lz.sheetId);
+    if (!ws) throw new Error('lazy load: the stub of a sheet was not found');
+    lz.attr = ws._rows;
+    ws._rows = lazyRowsProxy(lz);
+    lazySheets.set(ws, lz);
+  }
+  return workbook;
+}
+
+/** The package of one window load: the other worksheets are empty, this one has `body` as its rows. */
+function lazyWindowParts(lz: LazySheet, body: Buffer): Map<string, Buffer> {
+  const parts = new Map<string, Buffer>();
+  const trimmed = lz.shared.sst ? trimLazySst(lz.shared.sst, body) : undefined;
+  if (lz.shared.sst) lazyCounters[trimmed ? 'sstTrimmed' : 'sstWhole']++;
+  if (trimmed) body = trimmed.body;
+  for (const [name, bytes] of lz.shared.parts) {
+    if (/^xl\/(media|embeddings|printerSettings|worksheets\/_rels)\//i.test(name)) continue;
+    parts.set(name, lz.shared.sheetParts.has(name) ? EMPTY_WORKSHEET : bytes);
+  }
+  for (const name of lz.shared.sheetParts) if (!parts.has(name)) parts.set(name, EMPTY_WORKSHEET);
+  parts.set(lz.part, Buffer.concat([lz.head, body, lz.tail]));
+  if (trimmed && lz.shared.sst) parts.set(lz.shared.sst.path, trimmed.sst);
+  return parts;
+}
+
+/**
+ * Loads the rows (0-based, inclusive) of a lazy worksheet that are not loaded yet. `pin`: keep them loaded (edited rows:
+ * undo and redo read them). `forEdit`: also the rows of the shared formula that starts in a requested row.
+ * Throws LazyLimitError (a text for the user) when the request is too big.
+ */
+export async function ensureLazyRows(ws: object, ranges: readonly { r0: number; r1: number }[], pin = false, forEdit = false, editCells?: readonly Range[]): Promise<void> {
+  const lz = lazySheets.get(ws);
+  if (!lz) return;
+  const seq = ++lz.seq;
+  const set = new Set<number>(); // indexes of the rows
+  for (const g of ranges) {
+    const r0 = Math.max(0, Math.floor(g.r0));
+    const r1 = Math.min(lz.lastRow - 1, Math.floor(g.r1));
+    for (let i = lazyFirstAtOrAfter(lz, r0); r1 >= r0 && i < lz.n && lz.num[i] <= r1; i++) {
+      set.add(i);
+      if (set.size > lazyTuning.maxRequestRows) throw new LazyLimitError(LAZY_TOO_MANY_ROWS_TEXT);
+    }
+  }
+  // Rows the edit writes besides the edited cells' rows: a shared formula group of an edited master, and master rows.
+  const written = new Set<number>();
+  if (forEdit) {
+    for (const i of [...set]) {
+      for (const m of lz.masters.values()) {
+        if (m.idx !== i) continue;
+        // Only an edit of the master cell itself needs the group (when the edited cells are known).
+        if (editCells && !editCells.some((g) => g.r0 <= lz.num[i] && lz.num[i] <= g.r1 && g.c0 <= m.c0 && m.c0 <= g.c1)) continue;
+        if (m.r1 - lz.num[i] > lazyTuning.maxRequestRows) throw new LazyLimitError(LAZY_SHARED_TEXT);
+        for (let j = i + 1; j < lz.n && lz.num[j] <= m.r1; j++) {
+          set.add(j);
+          written.add(j);
+        }
+      }
+    }
+    if (set.size > lazyTuning.maxRequestRows) throw new LazyLimitError(LAZY_TOO_MANY_ROWS_TEXT);
+    // A copy of a shared formula needs its master row loaded (and kept) too: planEdit reads it (fix r2).
+    if (lz.masters.size) {
+      const masterIdx = new Set<number>();
+      for (const i of set) {
+        const rowText = lz.buf.subarray(lz.start[i], lz.end[i]).toString('latin1');
+        if (!rowText.includes('t="shared"')) continue;
+        for (const m of rowText.matchAll(/<f\b[^>]*\bt="shared"[^>]*>/g)) {
+          const si = /\ssi="(\d+)"/.exec(m[0]);
+          const master = si && !/\sref="/.test(m[0]) ? lz.masters.get(Number(si[1])) : undefined;
+          if (master) masterIdx.add(master.idx);
+        }
+      }
+      for (const i of masterIdx) {
+        set.add(i);
+        written.add(i);
+      }
+    }
+  }
+  const needed = [...set].sort((x, y) => x - y);
+  if (forEdit) {
+    // Only rows the edit writes are checked: a damaged row between two edited rows is read by the planner, never changed.
+    const checked = (i: number): boolean => !editCells || written.has(i) || editCells.some((g) => g.r0 <= lz.num[i] && lz.num[i] <= g.r1);
+    let last = performance.now();
+    for (const i of needed) {
+      if (checked(i)) lazyRowCells(lz, i);
+      if (performance.now() - last >= SAVE_SLICE_MS) {
+        await saveTick();
+        last = performance.now();
+      }
+    }
+  }
+  if (pin) {
+    const fresh = needed.filter((i) => !lz.pinned.has(lz.num[i])).length;
+    if (lz.pinned.size + fresh > LAZY_MAX_PINNED_ROWS) throw new LazyLimitError(LAZY_TOO_MANY_EDITS_TEXT);
+  }
+  const missing: number[] = [];
+  for (const i of needed) {
+    const r = lz.num[i];
+    lz.stamps.delete(r);
+    lz.stamps.set(r, seq);
+    if (pin) lz.pinned.add(r);
+    if (lz.target[r] === undefined) missing.push(i);
+  }
+  for (let k = 0; k < missing.length; ) {
+    let e = k + 1;
+    while (e < missing.length && missing[e] === missing[e - 1] + 1 && e - k < lazyTuning.chunkRows) e++;
+    await loadLazyChunk(lz, missing[k], missing[e - 1] + 1, seq);
+    k = e;
+    if (k < missing.length) await new Promise<void>((resolve) => setImmediate(resolve)); // let the host answer other messages between chunks (fix r2)
+  }
+  evictLazyRows(lz, seq);
+}
+
+/** Parses rows [a, b) (indexes) with the master rows of their shared formulas in front, and adopts them. */
+async function loadLazyChunk(lz: LazySheet, a: number, b: number, seq: number): Promise<void> {
+  const window = lz.buf.subarray(lz.start[a], lz.end[b - 1]);
+  const lead: number[] = [];
+  if (lz.masters.size) {
+    const seen = new Set<number>();
+    for (const m of window.toString('latin1').matchAll(/<f\b[^>]*\bt="shared"[^>]*>/g)) {
+      const si = /\ssi="(\d+)"/.exec(m[0]);
+      if (!si || /\sref="/.test(m[0])) continue;
+      const id = Number(si[1]);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const master = lz.masters.get(id);
+      if (!master) throw new Error('a shared formula has no first cell');
+      if (master.idx >= b) throw new Error('a shared formula starts below its copies');
+      if (master.idx < a && !lead.includes(master.idx)) lead.push(master.idx);
+    }
+  }
+  lead.sort((x, y) => x - y);
+  const body = Buffer.concat([...lead.map((i) => lz.buf.subarray(lz.start[i], lz.end[i])), window]);
+  const wb = await loadWorkbook(await lazyZip(lazyWindowParts(lz, body)));
+  const ws = (wb as unknown as XWorkbook).worksheets.find((w) => w.id === lz.sheetId);
+  if (!ws) throw new Error('lazy load: the window sheet was not found');
+  const adopt = (i: number, keep: boolean): void => {
+    const r = lz.num[i];
+    const row = ws._rows[r];
+    if (keep && lz.target[r] !== undefined) lz.pinned.add(r);
+    if (!row || lz.target[r] !== undefined) return;
+    lz.target[r] = row;
+    lz.loaded++;
+    lz.stamps.set(r, seq);
+    if (keep) lz.pinned.add(r);
+  };
+  for (const i of lead) adopt(i, true);
+  for (let i = a; i < b; i++) adopt(i, false);
+}
+
+function evictLazyRows(lz: LazySheet, seq: number): void {
+  if (lz.loaded <= lazyTuning.keepRows) return;
+  for (const [r, stamp] of lz.stamps) {
+    if (lz.loaded <= lazyTuning.keepRows || stamp >= seq - 32) break;
+    if (lz.pinned.has(r)) continue;
+    lz.stamps.delete(r);
+    if (lz.target[r] !== undefined) {
+      lz.target[r] = undefined;
+      lz.loaded--;
+    }
+  }
+}
+
+/** Whole-sheet facts of a lazy sheet from its index (WorkbookModel: used range). */
+function lazyUsed(ws: object): { rows: number; cols: number } | undefined {
+  const lz = lazySheets.get(ws);
+  return lz ? { rows: lz.usedRows, cols: lz.usedCols } : undefined;
+}
+
+/** A list validation needs these rows of a big sheet (0-based, inclusive) before its values can be read. */
+interface LazyListNeed {
+  owner: number;
+  target: number;
+  r0: number;
+  r1: number;
+  /** Rows of the sheet that exist in [r0, r1]. */
+  rows: number;
+}
+function lazyListKey(n: LazyListNeed): string {
+  return `${n.target}:${n.r0}:${n.r1}`;
+}
+class LazyListNeeds extends Error {
+  constructor(readonly need: LazyListNeed) {
+    super('list values need rows of a large sheet');
+    this.name = 'LazyListNeeds';
+  }
+}
+/** Most rows of a big sheet a list validation may read (more: no dropdown, never a partial list). */
+const LAZY_LIST_MAX_ROWS = 2000;
+
+/** How many rows of a lazy worksheet exist in [r0, r1] (0-based) and how many of them are not loaded. */
+function lazyRangeState(ws: object, r0: number, r1: number): { rows: number; missing: number } | undefined {
+  const lz = lazySheets.get(ws);
+  if (!lz) return undefined;
+  let rows = 0;
+  let missing = 0;
+  for (let i = lazyFirstAtOrAfter(lz, Math.max(0, r0)); i < lz.n && lz.num[i] <= r1; i++) {
+    rows++;
+    if (lz.target[lz.num[i]] === undefined) missing++;
+    if (rows > LAZY_LIST_MAX_ROWS) break;
+  }
+  return { rows, missing };
+}
+
+/** The rows with their own properties of a lazy sheet (WorkbookModel: row infos). */
+function lazyAttrRows(ws: object): (XRow | undefined)[] | undefined {
+  return lazySheets.get(ws)?.attr;
+}
+
+/** The zip part names of the lazy worksheets of the workbook (their rows were indexed one by one at load). */
+export function lazyPartsOf(workbook: ExcelJS.Workbook | undefined): Set<string> {
+  const parts = new Set<string>();
+  if (!workbook) return parts;
+  for (const ws of (workbook as unknown as XWorkbook).worksheets) {
+    const lz = lazySheets.get(ws);
+    if (lz) parts.add(lz.part);
+  }
+  return parts;
+}
+
+/**
+ * The per-row part of the patch check for a row about to be edited in a lazy sheet: its cells are inside the row and
+ * in order (what scanSheetPart checks for every row of a sheet that is not lazy). Throws LazyLimitError.
+ */
+function lazyRowCells(lz: LazySheet, i: number): void {
+  const text = lz.buf.toString('latin1', lz.start[i], lz.end[i]);
+  const open = text.indexOf('>');
+  if (open < 0 || text[open - 1] === '/') return; // a row without cells
+  const close = text.lastIndexOf('</row>');
+  if (close < open) throw new LazyLimitError(`Row ${lz.num[i] + 1} is not in a form FileStudio can edit safely. Your file is not changed.`);
+  try {
+    parseRowCells(text.slice(open + 1, close), '', lz.num[i], 'the sheet');
+  } catch (err) {
+    if (err instanceof PatchError) throw new LazyLimitError(`Row ${lz.num[i] + 1} is not in a form FileStudio can edit safely (${err.message}). Your file is not changed.`);
+    throw err;
+  }
+}
+
+/** Test hook: the parts shared by the lazy sheets of a workbook (one of its worksheets). */
+export function lazySharedOf(ws: object): LazyShared | undefined {
+  return lazySheets.get(ws)?.shared;
+}
+
+/** How many worksheets of the workbook are lazy. */
+export function lazySheetCount(workbook: ExcelJS.Workbook): number {
+  let n = 0;
+  for (const ws of (workbook as unknown as XWorkbook).worksheets) if (lazySheets.has(ws)) n++;
+  return n;
 }

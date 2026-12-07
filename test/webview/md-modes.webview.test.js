@@ -1,4 +1,4 @@
-// Markdown modes (v0.2.0, P6): toolbar (radiogroup, keys, disabled WYSIWYG), TOC tree, Split scroll sync, the WYSIWYG
+// Markdown modes (v0.2.0, P6): toolbar (radiogroup Preview | Edit, keys, the Text edit button, disabled Edit), TOC tree, the Edit mode
 // editor (0 edits after load, typing -> one edit, keys -> commands, flush, protected blocks, read-only, fallbacks).
 // A mock host answers like MarkdownView in src/viewerProvider.ts, with the real renderers (markdownBlocks,
 // applyMdTextEdits, verifyMdEdit, renderMarkdown).
@@ -38,7 +38,7 @@ const DOC = [
   '',
 ].join('\n');
 
-const radios = (view) => view.eval(() => [...document.querySelectorAll('.md-mode-btn')].map((b) => ({ mode: b.dataset.mode, checked: b.getAttribute('aria-checked'), disabled: b.getAttribute('aria-disabled'), tab: b.tabIndex, title: b.title })));
+const radios = (view) => view.eval(() => [...document.querySelectorAll('.md-modes [role=radio]')].map((b) => ({ mode: b.dataset.mode, checked: b.getAttribute('aria-checked'), disabled: b.getAttribute('aria-disabled'), tab: b.tabIndex, title: b.title })));
 const status = (view) => view.eval(() => document.querySelector('.md-status')?.textContent ?? '');
 const waitEditor = (view) => view.page.waitForFunction(() => document.querySelector('.md-wysiwyg:not([hidden]) .milkdown .ProseMirror'), { timeout: 20000, polling: 50 });
 const toWysiwyg = async (view) => {
@@ -70,14 +70,21 @@ async function caretIn(view, text, selector = 'p') {
 
 H.suite('markdown modes (P6)', ({ test }) => {
   // ----- toolbar -----
-  test('toolbar: a radiogroup Preview | Split | WYSIWYG, Preview checked, one tab stop; the TOC button is a toggle', async (h) =>
+  test('toolbar: a radiogroup Preview | Edit, Preview checked, one tab stop; a Text edit button; no Split or WYSIWYG text; the TOC button is a toggle', async (h) =>
     h.use(mdHost('modes.md', DOC), {}, async (view) => {
       const group = await view.eval(() => {
         const g = document.querySelector('.md-modes');
         return { role: g.getAttribute('role'), label: g.getAttribute('aria-label'), n: g.querySelectorAll('[role=radio]').length };
       });
-      assert.deepEqual(group, { role: 'radiogroup', label: 'Markdown view', n: 3 });
-      assert.deepEqual((await radios(view)).map((r) => [r.mode, r.checked, r.tab]), [['preview', 'true', 0], ['split', 'false', -1], ['wysiwyg', 'false', -1]]);
+      assert.deepEqual(group, { role: 'radiogroup', label: 'Markdown view', n: 2 });
+      const labels = await view.eval(() => [...document.querySelectorAll('.md-toolbar button')].map((b) => b.textContent));
+      assert.deepEqual(labels.slice(0, 3), ['', 'Preview', 'Edit']);
+      assert.ok(labels.includes('Text edit'));
+      assert.ok(!labels.some((l) => /split|wysiwyg/i.test(l)), `labels: ${labels}`);
+      const textBtn = await view.eval(() => { const b = document.querySelector('.md-text-btn'); return { role: b.getAttribute('role'), checked: b.getAttribute('aria-checked'), mode: b.dataset.mode, title: b.title }; });
+      assert.deepEqual([textBtn.role, textBtn.checked, textBtn.mode], [null, null, undefined]);
+      assert.match(textBtn.title, /plain text editor.*Open with FileStudio/);
+      assert.deepEqual((await radios(view)).map((r) => [r.mode, r.checked, r.tab]), [['preview', 'true', 0], ['wysiwyg', 'false', -1]]);
       const toc = await view.eval(() => ({ pressed: document.querySelector('.md-toc-btn').getAttribute('aria-pressed'), hidden: document.querySelector('.md-toc').hidden, controls: document.querySelector('.md-toc-btn').getAttribute('aria-controls') }));
       assert.deepEqual(toc, { pressed: 'false', hidden: true, controls: 'md-toc' });
       assert.equal(await view.eval(() => getComputedStyle(document.querySelector('.md-view')).position), 'relative');
@@ -89,26 +96,26 @@ H.suite('markdown modes (P6)', ({ test }) => {
     return h.use(host, {}, async (view) => {
       await view.page.focus('.md-mode-btn[data-mode="preview"]');
       await sendKey(view, 'ArrowRight');
-      await view.settle();
-      assert.deepEqual((await radios(view)).map((r) => [r.mode, r.checked, r.tab]), [['preview', 'false', -1], ['split', 'true', 0], ['wysiwyg', 'false', -1]]);
-      assert.equal(await view.eval(() => document.activeElement.dataset.mode), 'split');
-      assert.deepEqual(host.modes.slice(-1), ['split']);
+      await waitEditor(view);
+      assert.deepEqual((await radios(view)).map((r) => [r.mode, r.checked, r.tab]), [['preview', 'false', -1], ['wysiwyg', 'true', 0]]);
+      assert.equal(await view.eval(() => document.activeElement.dataset.mode), 'wysiwyg');
+      assert.deepEqual(host.modes.slice(-1), ['wysiwyg']);
       await sendKey(view, 'Home');
       await view.settle();
       assert.equal((await radios(view))[0].checked, 'true');
       assert.deepEqual(host.modes.slice(-1), ['preview']);
-      await sendKey(view, 'ArrowLeft'); // wraps to WYSIWYG
+      await sendKey(view, 'ArrowLeft'); // wraps to Edit
       await waitEditor(view);
-      assert.equal((await radios(view))[2].checked, 'true');
+      assert.equal((await radios(view))[1].checked, 'true');
       assert.equal(await view.eval(() => document.querySelector('.md-app').dataset.mode), 'wysiwyg');
     });
   });
 
-  test('a disabled WYSIWYG (read-only file) stays focusable with aria-disabled and says why; nothing is sent', async (h) => {
+  test('a disabled Edit (read-only file) stays focusable with aria-disabled and says why; nothing is sent', async (h) => {
     const reason = 'This file is read-only (files.readonlyInclude).';
     const host = mdHost('ro.md', DOC, { editState: { editable: false, code: 'readOnly', reason, kinds: [] } });
     return h.use(host, {}, async (view) => {
-      const wys = (await radios(view))[2];
+      const wys = (await radios(view))[1];
       assert.equal(wys.disabled, 'true');
       assert.match(wys.title, /read-only/);
       await view.page.focus('.md-mode-btn[data-mode="wysiwyg"]');
@@ -121,29 +128,114 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('too large for WYSIWYG: the button is off with the host\'s reason; Split still works', async (h) => {
-    const reason = 'This file is too large for WYSIWYG editing. Use Split to edit the Markdown source.';
+  test('Text edit is a plain button with its own look, not a third segment of the Preview | Edit group', async (h) =>
+    h.use(mdHost('look.md', DOC), {}, async (view) => {
+      const r = await view.eval(() => {
+        const b = document.querySelector('.md-text-btn');
+        const g = document.querySelector('.md-modes[role=radiogroup]');
+        const s = getComputedStyle(b);
+        return {
+          inGroup: !!b.closest('.md-modes'),
+          segmentClass: b.classList.contains('md-mode-btn'),
+          gap: Math.round(b.getBoundingClientRect().left - g.getBoundingClientRect().right),
+          radius: parseFloat(s.borderTopLeftRadius),
+          border: s.borderTopStyle,
+          role: b.getAttribute('role'),
+        };
+      });
+      assert.deepEqual([r.inGroup, r.segmentClass, r.role], [false, false, null]);
+      assert.ok(r.gap >= 4, `space between the group and Text edit: ${r.gap}px`);
+      assert.ok(r.radius >= 2 && r.border === 'solid', JSON.stringify(r));
+    }));
+
+  for (const width of [226, 180]) {
+    test(`narrow panel (${width}px): the toolbar wraps; Text edit is not cut off and nothing scrolls sideways`, async (h) =>
+      h.use(mdHost('narrow.md', DOC), { width }, async (view) => {
+        const r = await view.eval(() => {
+          const bar = document.querySelector('.md-toolbar');
+          const box = bar.getBoundingClientRect();
+          return {
+            barScroll: bar.scrollWidth - bar.clientWidth,
+            pageScroll: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            buttons: [...bar.querySelectorAll('button:not([hidden])')].map((b) => {
+              const x = b.getBoundingClientRect();
+              const hit = document.elementFromPoint(x.left + x.width / 2, x.top + x.height / 2);
+              return { text: b.textContent || b.title, inside: x.left >= box.left - 0.5 && x.right <= box.right + 0.5 && x.bottom <= box.bottom + 0.5, hit: !!hit && b.contains(hit) };
+            }),
+          };
+        });
+        assert.ok(r.barScroll <= 0 && r.pageScroll <= 0, JSON.stringify(r));
+        assert.deepEqual(r.buttons.filter((b) => !b.inside || !b.hit), [], 'buttons cut off or covered');
+        assert.ok(r.buttons.some((b) => b.text === 'Text edit'));
+      }));
+  }
+
+  for (const width of [520, 640, 800]) {
+    test(`${width}px panel: a long status message or the Edit anyway button does not make the toolbar taller (no layout shift)`, async (h) =>
+      h.use(mdHost('shift.md', DOC), { width }, async (view) => {
+        const measure = () =>
+          view.eval(() => [document.querySelector('.md-toolbar').getBoundingClientRect().height, document.querySelector('.md-body').getBoundingClientRect().top].map(Math.round));
+        const before = await measure();
+        await view.eval(() => {
+          document.querySelector('.md-status').textContent = 'FileStudio could not save your last change. The editor was reloaded from the file.';
+        });
+        assert.deepEqual(await measure(), before, 'long status');
+        await view.eval(() => {
+          document.querySelector('.md-anyway').hidden = false;
+        });
+        assert.deepEqual(await measure(), before, 'long status + Edit anyway');
+      }));
+  }
+
+  for (const theme of ['light', 'hc', 'hcl']) {
+    test(`${theme}: Text edit has the height of the Preview | Edit group; in high contrast it shows a hover outline`, async (h) =>
+      h.use(mdHost('btn.md', DOC), { theme }, async (view) => {
+        const r = await view.eval(() => ({
+          text: Math.round(document.querySelector('.md-text-btn').getBoundingClientRect().height),
+          group: Math.round(document.querySelector('.md-modes').getBoundingClientRect().height),
+        }));
+        assert.equal(r.text, r.group, JSON.stringify(r));
+        if (theme === 'light') return;
+        await view.page.hover('.md-text-btn');
+        assert.equal(await view.eval(() => getComputedStyle(document.querySelector('.md-text-btn')).outlineStyle), 'dashed');
+      }));
+  }
+
+  test('too large for Edit: the button is off with the host\'s reason; Text edit still works and is sent to the host', async (h) => {
+    const reason = 'This file is too large for Edit mode. Use Text edit to change the Markdown source.';
     const host = mdHost('big.md', DOC, { limits: { wysiwyg: false, reason } });
     return h.use(host, {}, async (view) => {
-      assert.equal((await radios(view))[2].disabled, 'true');
+      assert.equal((await radios(view))[1].disabled, 'true');
       await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
       assert.equal(await status(view), reason);
-      await view.page.click('.md-mode-btn[data-mode="split"]');
+      await view.page.click('.md-text-btn');
       await view.settle();
-      assert.deepEqual(host.modes, ['split']);
+      assert.deepEqual(host.modes, ['text']);
+      assert.equal((await radios(view))[0].checked, 'true', 'the panel itself stays in Preview (the host reopens the tab)');
+    });
+  });
+
+  test('Text edit sends one setMode text message, opens no editor beside, and can be used with the keyboard', async (h) => {
+    const host = mdHost('textedit.md', DOC);
+    return h.use(host, {}, async (view) => {
+      await view.page.focus('.md-text-btn');
+      await view.page.keyboard.press('Enter');
+      await view.settle();
+      assert.deepEqual(host.modes, ['text']);
+      assert.deepEqual((await view.posted('setMode')).map((m) => m.mode), ['text']);
     });
   });
 
   test('the mode chosen on the toolbar is kept in the webview state and used after a reload', async (h) => {
     const host = mdHost('state.md', DOC);
     return h.use(host, {}, async (view) => {
-      await view.page.click('.md-mode-btn[data-mode="split"]');
-      await view.settle();
+      await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
+      await waitEditor(view);
       host.mode = 'preview'; // a new panel of the host starts in its default mode again
       host.modes.length = 0;
       await view.reload();
       assert.equal((await radios(view))[1].checked, 'true');
-      assert.deepEqual(host.modes, ['split'], 'the host is told about the mode the panel is really in');
+      assert.ok(host.modes.includes('wysiwyg'), 'the host is told about the mode the panel is really in');
     });
   });
 
@@ -215,97 +307,8 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  // ----- Split -----
-  test('Split: previewScrolled follows the preview scroll; revealLine scrolls the preview to the line (+-1 line); no echo', async (h) => {
-    const text = Array.from({ length: 120 }, (_, i) => `Paragraph ${i} of the long document.`).join('\n\n') + '\n';
-    const host = mdHost('split.md', text);
-    return h.use(host, {}, async (view) => {
-      await view.page.click('.md-mode-btn[data-mode="split"]');
-      await view.settle();
-      assert.deepEqual(host.modes, ['split']);
-      // editor -> preview
-      await view.push({ type: 'revealLine', line: 100 });
-      await sleep(250);
-      const topLine = await view.eval(() => {
-        const view = document.querySelector('.md-view');
-        const top = view.getBoundingClientRect().top;
-        const blocks = [...document.querySelectorAll('.md-article > [data-source-line]')];
-        const first = blocks.find((b) => b.getBoundingClientRect().bottom > top + 1);
-        return Number(first.getAttribute('data-source-line'));
-      });
-      assert.ok(Math.abs(topLine - 100) <= 1, `the preview shows line ${topLine}`);
-      await sleep(250);
-      assert.deepEqual(host.previews, [], 'our own scroll is not sent back (no echo)');
-      // preview -> editor
-      await view.eval(() => (document.querySelector('.md-view').scrollTop = 1200));
-      await view.page.waitForFunction(() => window.__posted.some((m) => m.type === 'previewScrolled'), { timeout: 4000, polling: 30 });
-      const sent = (await view.posted('previewScrolled')).at(-1).line;
-      const expected = await view.eval(() => {
-        const view = document.querySelector('.md-view');
-        const top = view.getBoundingClientRect().top;
-        const blocks = [...document.querySelectorAll('.md-article > [data-source-line]')];
-        const first = blocks.find((b) => b.getBoundingClientRect().bottom > top + 1);
-        return Number(first.getAttribute('data-source-line'));
-      });
-      assert.ok(Math.abs(sent - expected) <= 1, `sent ${sent}, the preview shows line ${expected}`);
-      // outside Split nothing is sent
-      await view.page.click('.md-mode-btn[data-mode="preview"]');
-      await view.settle();
-      await view.clearPosted();
-      await view.eval(() => (document.querySelector('.md-view').scrollTop = 200));
-      await sleep(200);
-      assert.deepEqual(await view.posted('previewScrolled'), []);
-    });
-  });
-
-  test('Split on a large document whose blocks are still being built: revealLine builds the rest first and lands within 1 line, also after an earlier scroll; no echo', async (h) => {
-    const text = Array.from({ length: 3500 }, (_, i) => `Paragraph ${i} lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor.`).join('\n\n') + '\n';
-    const host = mdHost('big-split.md', text, { mode: 'split' });
-    return h.use(host, {}, async (view) => {
-      await view.page.waitForFunction(() => document.querySelectorAll('.md-article > [data-source-line]').length > 5, { timeout: 20000, polling: 20 });
-      const built = () => view.eval(() => document.querySelectorAll('.md-article > p[data-source-line]').length);
-      // a scroll of the preview fills the element list with the blocks that exist so far
-      await view.eval(() => (document.querySelector('.md-view').scrollTop = 40));
-      await sleep(90);
-      const before = await built();
-      host.previews.length = 0; // (the scroll above is the user's: the host got it)
-      const topLine = () =>
-        view.eval(() => {
-          const view = document.querySelector('.md-view');
-          const top = view.getBoundingClientRect().top;
-          const first = [...document.querySelectorAll('.md-article > [data-source-line]')].find((b) => b.getBoundingClientRect().bottom > top + 1);
-          return Number(first.getAttribute('data-source-line'));
-        });
-      // the paragraphs are on the source lines 2 * i (a blank line between them); 6001 is in the middle of paragraph 3000
-      await view.push({ type: 'revealLine', line: 6001 });
-      await sleep(300);
-      const after = await built();
-      console.log(`large Split: ${before} of ${after} paragraphs built when revealLine came`);
-      assert.equal(after, 3500, 'every block is built');
-      const shown = await topLine();
-      assert.ok(Math.abs(shown - 6001) <= 1, `the preview shows line ${shown} (wanted 6001)`);
-      await sleep(250);
-      assert.deepEqual(host.previews, [], 'our own scroll is not sent back (no echo)');
-      // a line between two blocks well before the end (the end of a page cannot be scrolled to the top) and the very first line
-      await view.push({ type: 'revealLine', line: 6801 });
-      await sleep(250);
-      assert.ok(Math.abs((await topLine()) - 6801) <= 1);
-      await view.push({ type: 'revealLine', line: 0 });
-      await sleep(250);
-      assert.ok((await topLine()) <= 1);
-      assert.deepEqual(host.previews, [], 'no echo after the jumps either');
-      // preview -> editor on the same document: the line sent is the line at the top
-      await view.clearPosted();
-      await view.eval(() => (document.querySelector('.md-view').scrollTop = 300000));
-      await view.page.waitForFunction(() => window.__posted.some((m) => m.type === 'previewScrolled'), { timeout: 4000, polling: 30 });
-      const sent = (await view.posted('previewScrolled')).at(-1).line;
-      const expected = await topLine();
-      assert.ok(Math.abs(sent - expected) <= 1, `sent ${sent}, the preview shows line ${expected}`);
-    });
-  }, { timeout: 120000 });
-
-  // ----- WYSIWYG -----
-  test('WYSIWYG: the editor opens, protected blocks are raw text, nothing is sent (0 edits after load), back to Preview', async (h) => {
+  // ----- Edit mode -----
+  test('Edit mode: the editor opens, protected blocks are raw text, nothing is sent (0 edits after load), back to Preview', async (h) => {
     const host = mdHost('wys.md', DOC);
     return h.use(host, {}, async (view) => {
       await toWysiwyg(view);
@@ -330,7 +333,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG: typing a word is ONE edit that changes only that word; the answer and the update keep the editor in step', async (h) => {
+  test('Edit mode: typing a word is ONE edit that changes only that word; the answer and the update keep the editor in step', async (h) => {
     const host = mdHost('type.md', DOC);
     return h.use(host, {}, async (view) => {
       await toWysiwyg(view);
@@ -350,7 +353,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG: Enter sends at once; the text of a protected block is edited as plain text', async (h) => {
+  test('Edit mode: Enter sends at once; the text of a protected block is edited as plain text', async (h) => {
     const host = mdHost('enter.md', DOC);
     return h.use(host, {}, async (view) => {
       await toWysiwyg(view);
@@ -362,7 +365,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG: Escape in the text puts the focus on the mode button (a way out of the editor); nothing is sent', async (h) => {
+  test('Edit mode: Escape in the text puts the focus on the mode button (a way out of the editor); nothing is sent', async (h) => {
     const host = mdHost('esc.md', DOC);
     return h.use(host, {}, async (view) => {
       await toWysiwyg(view);
@@ -380,7 +383,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG: Escape that something else in the editor already used (a menu, a link box) is left alone', async (h) => {
+  test('Edit mode: Escape that something else in the editor already used (a menu, a link box) is left alone', async (h) => {
     const host = mdHost('esc2.md', DOC);
     return h.use(host, {}, async (view) => {
       await toWysiwyg(view);
@@ -392,7 +395,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG: Escape closes the block menu ("/") and keeps the caret in the text; the next Escape leaves the text', async (h) => {
+  test('Edit mode: Escape closes the block menu ("/") and keeps the caret in the text; the next Escape leaves the text', async (h) => {
     const host = mdHost('esc3.md', DOC);
     return h.use(host, {}, async (view) => {
       await toWysiwyg(view);
@@ -411,7 +414,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG keys: Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z and Ctrl+S flush, then ask the host (command); the editor has no undo of its own', async (h) => {
+  test('Edit mode keys: Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z and Ctrl+S flush, then ask the host (command); the editor has no undo of its own', async (h) => {
     const host = mdHost('keys2.md', DOC);
     return h.use(host, {}, async (view) => {
       await toWysiwyg(view);
@@ -449,7 +452,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG: flushRequest (Save All) sends the pending typing, then "flushed"; with nothing pending only "flushed"', async (h) => {
+  test('Edit mode: flushRequest (Save All) sends the pending typing, then "flushed"; with nothing pending only "flushed"', async (h) => {
     const host = mdHost('flush.md', DOC);
     return h.use(host, {}, async (view) => {
       await toWysiwyg(view);
@@ -467,7 +470,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG: an edit the host refuses shows its reason and the editor shows the file again', async (h) => {
+  test('Edit mode: an edit the host refuses shows its reason and the editor shows the file again', async (h) => {
     const host = mdHost('refuse.md', DOC);
     return h.use(host, {}, async (view) => {
       await toWysiwyg(view);
@@ -483,7 +486,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG: a change of the file by someone else (another panel, undo) reloads the editor', async (h) => {
+  test('Edit mode: a change of the file by someone else (another panel, undo) reloads the editor', async (h) => {
     const host = mdHost('external.md', DOC);
     return h.use(host, {}, async (view) => {
       await toWysiwyg(view);
@@ -495,14 +498,16 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG read-only while the save check is open ("Edit anyway"): not typable, the button asks the host', async (h) => {
+  test('Edit mode read-only while the save check is open ("Edit anyway"): not typable, the button asks the host', async (h) => {
     const canEditAnyway = { title: 'Saving in VS Code changes parts of this file you did not edit.', details: ['VS Code will change 1 line break (LF → CRLF).'] };
     const host = mdHost('fidelity.md', DOC, { editState: { editable: true, kinds: [], code: 'fidelity', reason: 'Saving in VS Code would also change parts of this file you did not edit. Choose "Edit anyway" to edit it.', canEditAnyway } });
     return h.use(host, {}, async (view) => {
-      assert.notEqual((await radios(view))[2].disabled, 'true', 'WYSIWYG is shown, read-only');
+      assert.notEqual((await radios(view))[1].disabled, 'true', 'Edit mode is shown, read-only');
       await toWysiwyg(view);
       assert.equal(await view.eval(() => document.querySelector('.md-wysiwyg .ProseMirror').getAttribute('contenteditable')), 'false');
       assert.equal(await view.eval(() => document.querySelector('.md-anyway').hidden), false);
+      // (a slow machine builds the editor in several steps and says "Edit mode is ready." for a few seconds first)
+      await view.page.waitForFunction(() => /Read-only/.test(document.querySelector('.md-status')?.textContent ?? ''), { timeout: 12000, polling: 100 });
       assert.match(await status(view), /Read-only/);
       await view.page.click('.md-anyway');
       await view.settle();
@@ -515,7 +520,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG: turning editing off while the editor is open sends it back to Preview with the reason', async (h) => {
+  test('Edit mode: turning editing off while the editor is open sends it back to Preview with the reason', async (h) => {
     const host = mdHost('killswitch.md', DOC);
     return h.use(host, {}, async (view) => {
       await toWysiwyg(view);
@@ -525,11 +530,11 @@ H.suite('markdown modes (P6)', ({ test }) => {
       await view.page.waitForFunction(() => !document.querySelector('.md-view').hidden, { timeout: 4000 });
       assert.equal(await status(view), reason);
       assert.equal((await radios(view))[0].checked, 'true');
-      assert.equal((await radios(view))[2].disabled, 'true');
+      assert.equal((await radios(view))[1].disabled, 'true');
     });
   });
 
-  test('WYSIWYG: the editor has an accessible name and is marked multi-line', async (h) => {
+  test('Edit mode: the editor has an accessible name and is marked multi-line', async (h) => {
     const host = mdHost('named.md', DOC);
     return h.use(host, {}, async (view) => {
       await toWysiwyg(view);
@@ -555,7 +560,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG: Ctrl+click on a link asks the host to open it; a plain click only places the caret', async (h) => {
+  test('Edit mode: Ctrl+click on a link asks the host to open it; a plain click only places the caret', async (h) => {
     const host = mdHost('links.md', DOC);
     return h.use(host, {}, async (view) => {
       await toWysiwyg(view);
@@ -575,7 +580,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG: pasted HTML is sanitized; pasted files are refused with a message', async (h) => {
+  test('Edit mode: pasted HTML is sanitized; pasted files are refused with a message', async (h) => {
     const host = mdHost('paste.md', DOC);
     // The pasted HTML deliberately contains an inline onclick: newer Chrome reports it to the CSP even though it never runs (__pwned stays unset).
     return h.use(host, { ignoreErrors: /Executing inline event handler|script-src-attr inline/ }, async (view) => {
@@ -600,7 +605,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG: a relative image is shown through the resource base; the Markdown keeps the path as written', async (h) => {
+  test('Edit mode: a relative image is shown through the resource base; the Markdown keeps the path as written', async (h) => {
     const text = '# T\n\n![alt text](images/sample.png "A sample")\n\nafter\n';
     const host = mdHost('img.md', text);
     return h.use(host, {}, async (view) => {
@@ -618,7 +623,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('WYSIWYG: no CSP violation and no eval while the editor opens and is used', async (h) =>
+  test('Edit mode: no CSP violation and no eval while the editor opens and is used', async (h) =>
     h.use(mdHost('csp.md', DOC), {}, async (view) => {
       await toWysiwyg(view);
       await caretIn(view, 'Last paragraph');
@@ -627,9 +632,9 @@ H.suite('markdown modes (P6)', ({ test }) => {
       assert.deepEqual(await view.eval(() => window.__csp), []);
     }));
 
-  test('the host answering a WYSIWYG request with the Preview (not available): back to Preview with the reason', async (h) => {
+  test('the host answering an Edit request with the Preview (not available): back to Preview with the reason', async (h) => {
     const host = mdHost('fallback.md', DOC);
-    const reason = 'This file is too large for WYSIWYG editing. Use Split to edit the Markdown source.';
+    const reason = 'This file is too large for Edit mode. Use Text edit to change the Markdown source.';
     return h.use(host, {}, async (view) => {
       host.limits = { wysiwyg: false, reason }; // changed on the host side after the init: the next update says so
       await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
@@ -640,7 +645,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
   });
 
   // ----- the REPO documents: 0 edits after load, protected share -----
-  test('the REPO documents open in WYSIWYG with 0 edits (LF and CRLF); the protected share stays small', async (h) => {
+  test('the REPO documents open in Edit mode with 0 edits (LF and CRLF); the protected share stays small', async (h) => {
     const files = [
       path.join(ROOT, 'test', 'samples', 'kitchen-sink.md'),
       path.join(ROOT, 'test', 'samples', 'other.md'),
@@ -659,10 +664,10 @@ H.suite('markdown modes (P6)', ({ test }) => {
         await h.use(host, { ignoreErrors: /HTTP 404: .*\.png/ }, async (view) => {
           await toWysiwyg(view);
           await sleep(300);
-          assert.equal(await view.eval(() => document.querySelector('.md-mode-btn[data-mode="wysiwyg"]').getAttribute('aria-checked')), 'true', `${path.basename(file)} stays in WYSIWYG (self-check passed)`);
+          assert.equal(await view.eval(() => document.querySelector('.md-mode-btn[data-mode="wysiwyg"]').getAttribute('aria-checked')), 'true', `${path.basename(file)} stays in Edit mode (self-check passed)`);
           assert.deepEqual(await view.posted('edit'), [], `${path.basename(file)}: 0 edits`);
           assert.equal(host.text, text);
-          const logged = host.log.map((m) => /WYSIWYG: (\d+) editable and (\d+) protected blocks of (\d+)/.exec(m.message)).find(Boolean);
+          const logged = host.log.map((m) => /Edit mode: (\d+) editable and (\d+) protected blocks of (\d+)/.exec(m.message)).find(Boolean);
           assert.ok(logged, 'the load statistics are logged');
           if (text === lf) {
             blocks += Number(logged[3]);

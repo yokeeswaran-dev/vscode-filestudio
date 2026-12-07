@@ -1,6 +1,6 @@
 # FileStudio – Excel, CSV, Word, PDF & PowerPoint Viewer for VS Code
 
-**Open `.xlsx`, `.csv`, `.docx`, `.pdf`, `.pptx` and `.md` files right inside VS Code, and edit Excel and Markdown files.**
+**Open `.xlsx`, `.csv`, `.docx`, `.pdf`, `.pptx` and `.md` files right inside VS Code, and edit Excel, CSV and Markdown files.**
 No Microsoft Office, no LibreOffice, no browser: click the file and work with it next to your code.
 
 ⚡ Fast · 🔒 Offline and private · 🎨 Follows your VS Code theme · ⌨️ Keyboard and screen-reader friendly
@@ -12,13 +12,37 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 | | Format | File types | |
 | --- | --- | --- | --- |
 | 📊 | **Excel spreadsheets** | `.xlsx` | view and edit |
-| 🧾 | **CSV and delimited text** | `.csv` `.tsv` `.psv` `.ssv` | view |
+| 🧾 | **CSV and delimited text** | `.csv` `.tsv` `.psv` `.ssv` | view and edit |
 | 📄 | **Word documents** | `.docx` | view |
 | 📕 | **PDF documents** | `.pdf` | view |
 | 📽️ | **PowerPoint presentations** | `.pptx` `.pptm` `.ppsx` `.ppsm` `.potx` `.potm` | view |
 | 📝 | **Markdown** | `.md` `.markdown` | view and edit |
 
-> **New in 0.2.0: editing.** Change cells in `.xlsx` workbooks, and edit Markdown in a WYSIWYG view.
+## 🆕 What's new in 0.2.1
+
+**CSV, TSV, PSV and SSV files**
+- **Edit in the grid:** type, F2 or double-click, Delete, and paste a block from Excel (one undo step).
+- **Right-click** to insert or delete rows and columns, clear cells, or **sort** (row 1 stays on top as the header).
+- **Find and Replace** with Ctrl+F / Ctrl+H.
+- Only the cells you edit change in the file. Quotes, line endings and the other lines stay as they are.
+
+**Excel (`.xlsx`)**
+- **Big sheets open in seconds** and use little memory: only the rows you scroll to are read.
+- **Edit big workbooks** of up to 25 MB unpacked (about 500,000 cells). Saving runs in the background, so VS Code
+  keeps responding.
+- The first edit of a big workbook no longer makes you wait.
+- Your cell draft is kept, and the focus stays in the grid after a refused edit.
+- Workbooks with XML comments can now be edited.
+- Very large files (for example 190 MB unpacked) still open **read-only**.
+
+**Markdown (`.md`)**
+- The modes are now **Preview**, **Edit** and **Text edit**. **Text edit** switches the same tab to VS Code's text
+  editor. It does not open a split view.
+- A clear text caret in Edit mode. Preview and Edit look the same, so the text does not move when you switch.
+- The Preview **adapts to the panel width**, like VS Code's own Markdown preview.
+- **Diagram toolbar** on hover or focus: zoom in and out, pan, fit to screen, copy, save as SVG or PNG, and full
+  screen. It does not move the text.
+- Big documents load without a long freeze.
 
 ![FileStudio showing an Excel workbook](assets/screenshots/spreadsheet.png)
 
@@ -35,10 +59,21 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 - **Undo, Redo, Save and Revert** work as in any VS Code editor. One action is one undo step.
 - **Safe saving:** only the edited cells change in the file. Charts, pivot tables, comments and other content stay
   as they are. The new file is checked before it is written. The first save keeps a copy as `<name>.xlsx.bak`.
+- **Big sheets:** most big sheets are read row by row, so they open in seconds and use little memory. You can edit
+  them while the workbook unpacks to at most **25 MB** (about 500,000 cells). Saving runs in the background, so VS Code
+  does not stop responding; a long save shows its step in the status bar. Bigger files stay read-only (see
+  **Known limitations**).
 
-### 🧾 CSV / TSV viewer
+### 🧾 CSV / TSV viewer and editor
 - Comma, semicolon, tab, pipe or space: the **delimiter is detected automatically** (Excel's `sep=` line too).
 - Stays in sync while you edit the file as text. **FileStudio: Change Delimiter** picks another one.
+- **Edit in the grid:** type, F2 or double-click, Delete, paste a block (one undo step), and **right-click** a cell, row
+  or column header to insert or delete rows and columns, clear, or sort (row 1 is the header and stays on top).
+  **Find and Replace** with Ctrl+F / Ctrl+H.
+- **Only what you edit changes in the file:** other lines, quotes, line endings and the BOM stay as they are. What you
+  type is saved as text (`=1+1` stays text). Files over 50 MB, files with a wrong encoding and files that VS Code would
+  save differently stay in the text editor (a file with mixed line endings asks first: **Edit anyway**). Columns of a
+  file split on spaces cannot be inserted or deleted. Turn editing off with **FileStudio > Csv > Editing**.
 
 ### 📄 Word / DOCX viewer
 - Clean reading view with headings, lists, **tables, images** and links.
@@ -53,11 +88,15 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 
 ### 📝 Markdown preview and editor
 - GitHub-style preview with **math (KaTeX)**, **Mermaid diagrams**, code highlighting and clickable task lists.
-- Three modes in the toolbar: **Preview**, **Split** (VS Code's text editor beside the preview, scrolling in step)
-  and **WYSIWYG** (edit the formatted document directly).
-- WYSIWYG writes back only the parts you change. Line endings, spaces and everything you did not touch stay as
+- Each diagram has a small toolbar on hover or focus: **zoom**, **pan**, **fit to screen**, **copy**, **save as SVG or
+  PNG** and **full screen**. It does not move the text. The Preview looks the same as the **Edit** mode.
+- Toolbar: **Preview**, **Edit** (edit the formatted document directly) and **Text edit** (switch this tab to VS Code's
+  plain text editor; use **Open with FileStudio** in the editor title to come back).
+- Edit writes back only the parts you change. Line endings, spaces and everything you did not touch stay as
   they were.
-- In the WYSIWYG editor, **Tab** stays in the editor. Press **Esc** (or **Shift+Tab**) to move focus out of it.
+- Edit mode shows a clear text caret in the theme's cursor colour. The Preview scales with the panel: wide tables and
+  code scroll inside their block, and images get smaller.
+- In Edit mode, **Tab** stays in the editor. Press **Esc** (or **Shift+Tab**) to move focus out of it.
 - A **table of contents** panel: click a heading to jump to it.
 
 ### 🔀 Works with Git
@@ -86,8 +125,9 @@ uninstall it, so that it does not open the files instead of FileStudio.
 | --- | --- | --- |
 | **FileStudio > Editing: Enabled** (`fileStudio.editing.enabled`) | on | Turn off to make every FileStudio view read-only. |
 | **FileStudio > Xlsx: Editing** (`fileStudio.xlsx.editing`) | on | Editing of `.xlsx` workbooks. |
-| **FileStudio > Markdown: Editing** (`fileStudio.markdown.editing`) | on | WYSIWYG editing and task checkboxes in Markdown. |
-| **FileStudio > Markdown: Default Mode** (`fileStudio.markdown.defaultMode`) | Preview | The mode a Markdown file opens in. |
+| **FileStudio > Csv: Editing** (`fileStudio.csv.editing`) | on | Editing of `.csv`, `.tsv`, `.psv` and `.ssv` files in the grid. |
+| **FileStudio > Markdown: Editing** (`fileStudio.markdown.editing`) | on | Edit mode and task checkboxes in Markdown. |
+| **FileStudio > Markdown: Default Mode** (`fileStudio.markdown.defaultMode`) | Preview | The mode a Markdown file opens in: `preview` or `edit`. Old values still work: `wysiwyg` = edit, `split` = preview. FileStudio shows an **Update setting** button once; the setting changes only when you click it. |
 | **FileStudio > Xlsx: Backup On Save** (`fileStudio.xlsx.backupOnSave`) | on | Copy the file to `<name>.xlsx.bak` before the first save. An existing `.bak` is never replaced. |
 
 ### When a workbook is read-only
@@ -96,8 +136,9 @@ A workbook opens read-only (you can view, scroll and copy) when:
 - editing is turned off in the settings,
 - VS Code treats the file as read-only: for example a Git version in **Open Changes**, or a file matched by the
   **Files: Readonly Include** setting,
-- the workbook is too large: more than about **100,000 cells** (used rows x columns of all sheets), or sheets,
-  strings and styles that unpack to more than **25 MB** (pictures do not count). A banner says so.
+- the workbook is too large: its sheets, strings and styles unpack to more than **25 MB** (pictures do not count),
+  or it has a sheet with more than about **100,000 cells** that FileStudio cannot load row by row (for example a sheet
+  with comments, tables or hyperlinks). A banner says so.
 - FileStudio cannot save the file safely, for example a Strict Open XML or ZIP64 file, or a damaged file. A banner
   gives the reason.
 
@@ -121,9 +162,9 @@ Yes, all three open in FileStudio, without Microsoft Office.
 Not yet. Save them as `.docx`, `.xlsx` or `.pptx` first.
 
 **Can I edit the files?**
-Yes, from 0.2.0: cells in `.xlsx` workbooks, and Markdown files (WYSIWYG mode and task checkboxes; Split mode uses
-VS Code's own text editor). CSV, Word, PDF and PowerPoint files are view-only in FileStudio. To change a CSV file,
-use **Reopen as Text**.
+Yes: cells in `.xlsx` workbooks (from 0.2.0), delimited text files `.csv` `.tsv` `.psv` `.ssv` (from 0.2.1), and
+Markdown files (Edit mode and task checkboxes; Text edit uses VS Code's own text editor). Word, PDF and PowerPoint
+files are view-only in FileStudio.
 
 **Will saving change parts of my workbook that I did not edit?**
 No. FileStudio changes only the cells you edited. The new file is checked before it is written, and it is never left
@@ -141,16 +182,23 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 
 ## ⚠️ Known limitations
 
-- Very large `.xlsx` files take a while to open. In this version, a workbook with more than about 100,000 cells or a
-  file whose sheets, strings and styles unpack to more than 25 MB opens read-only (pictures do not count). You can
-  view and copy, but not edit. Editing large files comes in a later version.
+- Big sheets open fast: FileStudio reads only the rows you look at. You can edit them while the sheets, strings and
+  styles of the file unpack to at most **25 MB** (about 500,000 cells). A bigger file (for example 100,000 rows x 50
+  columns, about 190 MB unpacked) opens in a few seconds but **stays read-only**: you can view, scroll and copy, but
+  not edit. The 25 MB limit is the same as in 0.2.0.
+- On a big sheet that is read row by row, one paste into cells more than 10,000 rows apart is refused ("Change fewer
+  rows at a time"). Paste into each place separately.
 - FileStudio does not calculate formulas (see the FAQ).
 - In `.xlsx`, you can change cell values and formulas only: not rows, columns, sheets or cell formatting.
 - Cut (Ctrl+X) is not available in the grid: use Copy and then Delete.
-- If you close a tab while a cell is still open for typing, the text in that cell is not kept. Press Enter first.
-- Very large Markdown files (thousands of blocks, especially many tables and lists) are slow in WYSIWYG mode. Use Split
-  for those.
-- In Markdown WYSIWYG mode, raw HTML, front matter and some special blocks are shown as protected blocks. You edit
+- If you close a tab while a cell is still open for typing, VS Code asks first (the tab shows as unsaved once you type). Choose **Save** to save the text too, **Cancel** to go back to the cell, or **Don't Save** to drop it. The tab stays unsaved after you press Esc on typed text (or undo back to the start), until the next save (nothing is written for it). If you move the focus out of the editor and then it is refused (for example an invalid formula), the refused text is not opened again.
+- Very large Markdown files are slow to open in Edit mode (a Loading message with a percentage is shown while the
+  editor is built). Edit mode is turned off above 200,000 characters, 3,000 blocks, or a weight of 10,000 points (a
+  paragraph counts 1, a table row about 1.5, a list line 1): use Text edit for those. Above about 1,500 points the editor
+  uses the browser's own text caret and shows no drop line when you drag a block, to keep typing fast.
+- In Markdown Edit mode, a file whose line breaks are only carriage returns (old Mac-style files) cannot be edited:
+  the change is refused ("could not read this change") and nothing is written. Use Text edit.
+- In Markdown Edit mode, raw HTML, front matter and some special blocks are shown as protected blocks. You edit
   them as plain Markdown text.
 - Charts and pivot tables in `.xlsx`, and video and animations in `.pptx`, are not shown yet.
 - `.docx` shows the content, not the exact Word page layout.
@@ -163,8 +211,12 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
 
 - **0.2.0:** edit cells in spreadsheets (`.xlsx`) and edit Markdown. CSV, Word, PDF and PowerPoint files stay
   view-only.
-- **Under consideration:** edit CSV and other delimited files in the grid; insert and delete rows, columns and sheets,
-  and change cell formatting in `.xlsx`; formula calculation. There is no date for these.
+- **0.2.1:** edit CSV, TSV, PSV and SSV files in the grid (cells, rows, columns, sort, Find and Replace); faster big
+  `.xlsx` sheets; Markdown modes Preview, Edit and Text edit, and a diagram toolbar.
+- **Under consideration (planned, no date):**
+  - **0.2.2:** insert and delete rows, columns and sheets, sort, and change cell formatting in `.xlsx`.
+  - **0.2.3:** formulas in `.xlsx` are calculated after an edit; more conditional formats and data-validation
+    drop-down lists.
 - **Next (planned):** fill PDF forms and add notes to PDF pages; change text and table cells in Word files and add
   comments; change slide text and speaker notes in PowerPoint files, hide slides and change their order.
 - **Later:** rotate, delete and reorder PDF pages; track changes in Word files; delete and copy slides.

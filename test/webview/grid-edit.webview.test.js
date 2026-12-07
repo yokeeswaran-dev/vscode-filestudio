@@ -82,6 +82,14 @@ function editHost(fileName, build, opts = {}) {
         }
         return [host.answer(model, msg)];
       }
+      if (msg.type === 'flushed') {
+        (host.flushed = host.flushed || []).push({ id: msg.id, edits: host.edits.length });
+        return [];
+      }
+      if (msg.type === 'draftTyped') {
+        host.drafts = (host.drafts || 0) + 1;
+        return [];
+      }
       if (msg.type === 'command') {
         host.commands.push(msg);
         return [];
@@ -504,6 +512,119 @@ H.suite('sheet: grid cell editor (P2 core)', ({ test }) => {
       assert.equal((await g.cellBox())?.value, 'NO', 'the editor is open again with the refused text');
       assert.equal(await g.nameBox(), 'B1');
       await p.keyboard.press('Escape');
+    });
+  });
+
+  test('E7b 0.2.1 B4: a late rejection does not take the focus from the name box (the refused editor is not reopened)', (h) => {
+    const host = book();
+    host.hold = true;
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      host.reject = { code: 'blocked', reason: 'This cell is part of an array formula (K5:K7). Edit it in Excel.' };
+      await g.goto('B1');
+      await p.keyboard.type('NO');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.equal(host.edits.length, 1);
+      // the user goes to the name box before the (slow) host answers
+      await view.eval(() => document.querySelector('.fv-namebox').focus());
+      await view.settle();
+      assert.equal(await view.eval(() => document.activeElement?.classList.contains('fv-namebox')), true);
+      host.hold = false;
+      await host.release(view);
+      await view.settle();
+      assert.match(await status(view), /array formula/, 'the reason is still shown');
+      assert.equal(await g.cellBox(), null, 'no cell editor opened');
+      assert.equal(await view.eval(() => document.activeElement?.classList.contains('fv-namebox')), true, 'the focus stays in the name box');
+    });
+  });
+
+  test('E7c 0.2.1 B5: the host is told once when text is typed into the cell editor (not for F2 alone, not for the read-only box)', (h) => {
+    const host = book();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('B1');
+      await p.keyboard.press('F2');
+      await view.settle();
+      assert.equal(host.drafts || 0, 0, 'F2 alone: the text is unchanged');
+      await p.keyboard.type('ab');
+      await view.settle();
+      assert.equal(host.drafts, 1, 'once per editor, not once per key');
+      await p.keyboard.press('Escape');
+      await g.goto('C1');
+      await p.keyboard.type('x'); // typing opens the editor with the first key
+      await view.settle();
+      assert.equal(host.drafts, 2, 'a new editor tells again');
+      await p.keyboard.press('Escape');
+    }).then(() => h.use(book({ editState: { editable: false, reason: 'x' } }), {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('B1');
+      await view.page.keyboard.press('F2');
+      await view.page.keyboard.type('zz');
+      await view.settle();
+    }));
+  });
+
+  test('E7d 0.2.1 B5 r1: a flushRequest commits the open draft first (edit, then flushed); an editor the user is typing in is left alone', (h) => {
+    const host = book();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('B1');
+      await p.keyboard.press('F2');
+      await p.keyboard.type('draft');
+      await view.settle();
+      await view.push({ type: 'flushRequest', id: 1 });
+      await view.settle();
+      assert.deepEqual(host.flushed, [{ id: 1, edits: 0 }], 'focus is in the editor: not committed, but answered');
+      assert.equal(host.edits.length, 0);
+      await p.evaluate(() => { document.hasFocus = () => false; });
+      await view.push({ type: 'flushRequest', id: 2 });
+      await view.settle();
+      assert.equal(host.edits.length, 1, 'the draft was committed');
+      assert.deepEqual(host.flushed[1], { id: 2, edits: 1 }, 'flushed comes after the edit');
+      await view.settle();
+      assert.equal(await cellText(view, 'Shortdraft'), true);
+    });
+  });
+
+  test('E7e 0.2.1 R1: after a flush (auto save) while typing, more typing tells the host again (the close prompt is not lost)', (h) => {
+    const host = book();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('B1');
+      await p.keyboard.press('F2');
+      await p.keyboard.type('ab');
+      await view.settle();
+      assert.equal(host.drafts, 1);
+      await view.push({ type: 'flushRequest', id: 1 });
+      await view.settle();
+      await p.keyboard.type('c');
+      await view.settle();
+      assert.equal(host.drafts, 2, 'typing after the flush tells again');
+      await p.keyboard.press('Escape');
+    });
+  });
+
+  test('E7f 0.2.1 R1: a refused text that is not reopened (focus elsewhere) says in the status that it was not kept', (h) => {
+    const host = book();
+    host.hold = true;
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      host.reject = { code: 'blocked', reason: 'This cell is part of an array formula (K5:K7). Edit it in Excel.' };
+      await g.goto('B1');
+      await p.keyboard.type('NO');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      await view.eval(() => document.querySelector('.fv-namebox').focus());
+      host.hold = false;
+      await host.release(view);
+      await view.settle();
+      assert.match(await status(view), /array formula.*not kept/s);
     });
   });
 
@@ -951,6 +1072,27 @@ H.suite('sheet: grid cell editor (P2 core)', ({ test }) => {
     });
   });
 
+  test('p11 stale rows: a patch with a stale range drops the cached rows and asks the host for the shown ones again (no old values stay)', (h) => {
+    const host = book();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const id = await view.eval(() => document.querySelector('.fv-tab').dataset.id);
+      assert.equal(await cellText(view, 'one'), true);
+      const model = await host.model();
+      const S = H.renderer('sheet');
+      S.applyEdit(model, S.planEdit(model, { kind: 'setCells', sheetId: id, cells: [[0, 2, 'brand new']] }));
+      host.version++;
+      const before = host.requests.length;
+      await view.push({ type: 'patch', version: host.version, patches: [], stale: [{ sheetId: id, start: 0, end: 1000 }] });
+      await view.settle();
+      assert.ok(host.requests.length > before, 'the shown block was asked for again');
+      assert.equal(await cellText(view, 'brand new'), true, 'the new value shows');
+      assert.equal(await cellText(view, 'one'), false, 'the old value is gone');
+      await g.goto('B3');
+      assert.equal(await g.nameBox(), 'B3');
+    });
+  });
+
   test('E13b the active sheet and view state are kept by sheet id: reload restores the sheet', (h) => {
     const host = book();
     return h.use(host, {}, async (view) => {
@@ -1118,6 +1260,39 @@ H.suite('csv: the same editor (format-agnostic, P3 reuses it)', ({ test }) => {
       assert.equal(edits.length, 1);
       assert.deepEqual(edits[0].intent, { kind: 'setCells', sheetId: 'csv', cells: [[0, 1, 'x']] });
       assert.equal(await mode(view), 'Ready');
+    });
+  });
+
+  test('E18b a csv that needs "Edit anyway" (the host sends no banner text) shows the button; it posts editAnyway', (h) => {
+    const inner = H.csvHost('c.csv', 'a,b\r\n"x\r\ny",2\r\n');
+    const offer = { title: 'Saving in VS Code changes parts of this file you did not edit.', details: ['Mixed line endings.'] };
+    let anyway = 0;
+    const host = {
+      kind: 'csv',
+      fileName: 'c.csv',
+      log: [],
+      async receive(msg) {
+        if (msg.type === 'editAnyway') {
+          anyway++;
+          return [{ type: 'editState', state: { editable: true, kinds: ['setCells', 'clear'] } }];
+        }
+        const replies = await inner.receive(msg);
+        return replies.map((m) => {
+          if (m.type === 'init') return { ...m, readOnly: true, version: 1, editState: { editable: false, code: 'fidelity', reason: 'r', kinds: [], canEditAnyway: offer }, meta: { ...m.meta, sheets: m.meta.sheets.map((sh) => ({ ...sh, id: 'csv' })) } };
+          if (m.type === 'rows') return { ...m, version: 1, sheetId: 'csv' };
+          return m;
+        });
+      },
+    };
+    return h.use(host, {}, async (view) => {
+      assert.equal(await mode(view), 'Read-only');
+      assert.equal(await view.eval(() => document.querySelector('.fv-banner-action')?.textContent), 'Edit anyway');
+      assert.match(await view.eval(() => document.querySelector('.fv-banner .fv-banner-text').textContent), /Mixed line endings/);
+      await view.page.click('.fv-banner-action');
+      await view.settle();
+      assert.equal(anyway, 1);
+      assert.equal(await mode(view), 'Ready');
+      assert.equal(await view.eval(() => !!document.querySelector('.fv-banner')), false, 'no banner once editing is allowed');
     });
   });
 

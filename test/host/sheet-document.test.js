@@ -545,7 +545,7 @@ test('"Reload from Disk" when the Revert File command does nothing: the document
 
 // ===== hot exit =====
 
-test('backup writes a verified workbook + sidecar; restore opens it dirty with lossyAccepted and fires one content event', async () => {
+test('backup writes a byte copy of the workbook + the edits (no rebuild); restore builds them, opens dirty with lossyAccepted and fires one content event', async () => {
   const chart = await xlsxBytes((zip) => zip.file('xl/charts/chart1.xml', '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>'));
   const { uri, provider, doc } = await open('chart.xlsx', chart);
   assert.deepEqual([...doc.lossyFeatures], ['Charts']);
@@ -553,12 +553,14 @@ test('backup writes a verified workbook + sidecar; restore opens it dirty with l
   await api.pushPackageOps(uri.toString(), [A1('unsaved')]);
   const dest = vscode.Uri.file(path.join(tmp, unique('backup.xlsx')));
   const backup = await doc.backup(dest, token);
-  const sidecar = JSON.parse(fs.readFileSync(`${dest.fsPath}.json`, 'utf8'));
-  assert.equal(sidecar.v, 1);
-  assert.equal(sidecar.lossyAccepted, true);
-  assert.equal(sidecar.divergedFromDisk, false);
-  assert.ok(sidecar.sourceStamp.size > 0);
-  assert.match(await sheet1Xml(dest.fsPath), /<c r="A1"[^>]*t="s"/);
+  const manifest = JSON.parse(fs.readFileSync(dest.fsPath, 'utf8'));
+  assert.equal(manifest.v, 2);
+  assert.equal(manifest.lossyAccepted, true);
+  assert.equal(manifest.divergedFromDisk, false);
+  assert.ok(manifest.sourceStamp.size > 0);
+  assert.deepEqual(manifest.ops, [A1('unsaved')], 'the edits');
+  assert.deepEqual(fs.readFileSync(`${dest.fsPath}.base`), chart, 'a byte copy of the workbook, not a rebuild');
+  assert.equal(fs.existsSync(`${dest.fsPath}.json`), false);
 
   const restoredEvents = [];
   const restored = provider.openCustomDocument(uri, { backupId: backup.id }, token);
@@ -572,7 +574,7 @@ test('backup writes a verified workbook + sidecar; restore opens it dirty with l
   assert.equal(restored.testState.journalLength, 0);
   assert.equal(restoredEvents.length, 1, 'one content event keeps VS Code dirty');
   assert.equal(restoredEvents[0].label, 'Unsaved changes');
-  assert.equal((await restored.computeEditState()).code, undefined, 'lossy accepted from the sidecar');
+  assert.equal((await restored.computeEditState()).code, undefined, 'lossy accepted from the manifest');
 
   // restore -> edit -> undo -> the no-op's undo re-fires, so VS Code cannot reach its "clean" point
   await restored.queue.run(() => restored.commit({ label: 'e', after: { ops: [A1('more')], expect: [] } }));
@@ -583,7 +585,7 @@ test('backup writes a verified workbook + sidecar; restore opens it dirty with l
 
   await backup.delete();
   assert.equal(fs.existsSync(dest.fsPath), false);
-  assert.equal(fs.existsSync(`${dest.fsPath}.json`), false);
+  assert.equal(fs.existsSync(`${dest.fsPath}.base`), false);
 });
 
 test('backup: unchanged state reuses the bytes; a changed state builds again', async () => {
@@ -596,18 +598,104 @@ test('backup: unchanged state reuses the bytes; a changed state builds again', a
   assert.deepEqual(fs.readFileSync(a.fsPath), fs.readFileSync(b.fsPath));
 });
 
-test('backup whose verify fails (test hook) writes no file and throws', async () => {
+test('a backup whose restore check fails (test hook): the edits and the workbook are kept under restore-failed/, the file opens from disk', async () => {
+  const storage = path.join(tmp, unique('storage'));
   const { uri, doc } = await open();
   await api.pushPackageOps(uri.toString(), [A1('one')]);
-  host.sheetSaveHooks.failBackupVerify = true;
   const dest = vscode.Uri.file(path.join(tmp, unique('bad-backup.xlsx')));
-  await assert.rejects(doc.backup(dest, token), /could not save .* safely/);
-  assert.equal(fs.existsSync(dest.fsPath), false);
-  assert.equal(fs.existsSync(`${dest.fsPath}.json`), false);
-  assert.ok(T.logLines.some((l) => /Could not build/.test(l)));
+  const backup = await doc.backup(dest, token);
+  host.sheetSaveHooks.failBackupVerify = true;
+  T.calls.length = 0;
+  const restored = new host.SheetEditorProvider(extensionUri, vscode.Uri.file(storage)).openCustomDocument(uri, { backupId: backup.id }, token);
+  await restored.loading;
+  assert.equal(restored.hasUnsavedChanges, false, 'opened from disk, clean');
+  const copies = fs.readdirSync(path.join(storage, 'restore-failed')).sort();
+  assert.equal(copies.length, 2, String(copies));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(storage, 'restore-failed', copies.find((n) => n.endsWith('-edits.json'))), 'utf8')).ops, [A1('one')]);
+  assert.deepEqual(fs.readFileSync(path.join(storage, 'restore-failed', copies.find((n) => n.endsWith('.xlsx')))), fs.readFileSync(uri.fsPath));
+  const msg = callsOf('warning').map((c) => c[1]).find((m) => /could not restore the unsaved changes/.test(m));
+  assert.ok(msg, 'warned');
+  // p13 fix: the message names the edits file and says that the .xlsx copy has no edits.
+  for (const name of copies) assert.ok(msg.toLowerCase().includes(path.join(storage, 'restore-failed', name).toLowerCase()), `${name} named in: ${msg}`);
+  assert.match(msg, /before the unsaved changes/);
 });
 
-test('an edit pushed while a backup builds is not held up by it (the snapshot is the only queue step)', async () => {
+test('p13: a manifest backup whose .base is missing: the message names the kept edits file, not the backup', async () => {
+  const storage = path.join(tmp, unique('storage'));
+  const { uri, doc } = await open();
+  await api.pushPackageOps(uri.toString(), [A1('one')]);
+  const dest = vscode.Uri.file(path.join(tmp, unique('nobase.xlsx')));
+  const backup = await doc.backup(dest, token);
+  fs.rmSync(`${dest.fsPath}.base`);
+  T.calls.length = 0;
+  const restored = new host.SheetEditorProvider(extensionUri, vscode.Uri.file(storage)).openCustomDocument(uri, { backupId: backup.id }, token);
+  await restored.loading;
+  const copies = fs.readdirSync(path.join(storage, 'restore-failed'));
+  assert.equal(copies.length, 1, String(copies));
+  assert.ok(copies[0].endsWith('-edits.json'));
+  const msg = callsOf('warning').map((c) => c[1]).find((m) => /could not restore the unsaved changes/.test(m));
+  assert.ok(msg.toLowerCase().includes(path.join(storage, 'restore-failed', copies[0]).toLowerCase()), msg);
+  assert.ok(!msg.toLowerCase().includes(dest.fsPath.toLowerCase()), 'not the backup path, which VS Code deletes');
+  assert.match(msg, /workbook copy could not be kept/);
+});
+
+test('p13: a backup is refused when an edited text cannot be saved (lone surrogate, more than 32767 characters)', async () => {
+  for (const text of ['a' + String.fromCharCode(0xd800) + 'b', 'x'.repeat(40000)]) {
+    const { uri, doc } = await open();
+    await api.pushPackageOps(uri.toString(), [A1(text)]);
+    const dest = vscode.Uri.file(path.join(tmp, unique('badtext.xlsx')));
+    await assert.rejects(doc.backup(dest, token), /could not be backed up/);
+    assert.equal(fs.existsSync(dest.fsPath), false);
+    assert.equal(fs.existsSync(`${dest.fsPath}.base`), false);
+  }
+});
+
+test('p13: the backup files are written outside the document queue: an edit pushed during a slow write is not delayed', async () => {
+  const { uri, doc } = await open();
+  await api.pushPackageOps(uri.toString(), [A1('one')]);
+  const dest = vscode.Uri.file(path.join(tmp, unique('queued.xlsx')));
+  const real = vscode.workspace.fs.writeFile;
+  let release;
+  const gate = new Promise((resolve) => (release = resolve));
+  let started;
+  const writing = new Promise((resolve) => (started = resolve));
+  vscode.workspace.fs.writeFile = async (u, c) => {
+    if (u.fsPath.endsWith('.base')) {
+      started();
+      await gate; // a 44 MB write that takes long
+    }
+    return real.call(vscode.workspace.fs, u, c);
+  };
+  try {
+    const pending = doc.backup(dest, token);
+    await writing;
+    const edit = api.pushPackageOps(uri.toString(), [A1('two')]).then(() => 'edit');
+    const first = await Promise.race([edit, new Promise((resolve) => setTimeout(() => resolve('timeout'), 2000))]);
+    release();
+    assert.equal(first, 'edit', 'the edit finished while the backup was still writing');
+    await pending;
+    assert.equal(doc.testState.journalLength, 2);
+    assert.deepEqual(JSON.parse(fs.readFileSync(dest.fsPath, 'utf8')).ops, [A1('one')], 'the backup holds its snapshot');
+  } finally {
+    release();
+    vscode.workspace.fs.writeFile = real;
+  }
+});
+
+test('p13: a backup with a value JSON cannot carry (-0) falls back to a built and checked workbook + sidecar v1', async () => {
+  const { uri, provider, doc } = await open();
+  await doc.queue.run(() => doc.commit({ label: 'e', after: { ops: [cells([[3, 0, { value: num(-0) }]])], expect: [] } }));
+  const dest = vscode.Uri.file(path.join(tmp, unique('nan.xlsx')));
+  const backup = await doc.backup(dest, token);
+  assert.equal(JSON.parse(fs.readFileSync(`${dest.fsPath}.json`, 'utf8')).v, 1);
+  assert.equal(fs.existsSync(`${dest.fsPath}.base`), false);
+  const restored = provider.openCustomDocument(uri, { backupId: backup.id }, token);
+  await restored.loading;
+  assert.equal(restored.hasUnsavedChanges, true);
+  assert.equal(restored.loadError, undefined);
+});
+
+test('an edit pushed while a backup runs waits for it in the queue and is kept', async () => {
   const { uri, doc } = await open();
   await api.pushPackageOps(uri.toString(), [A1('one')]);
   const dest = vscode.Uri.file(path.join(tmp, unique('b3.xlsx')));
@@ -621,8 +709,9 @@ test('restore with a missing sidecar: lossy not accepted, and the first save ask
   const { uri, provider, doc } = await open();
   await api.pushPackageOps(uri.toString(), [A1('unsaved')]);
   const dest = vscode.Uri.file(path.join(tmp, unique('nosidecar.xlsx')));
-  const backup = await doc.backup(dest, token);
-  fs.rmSync(`${dest.fsPath}.json`);
+  // A 0.2.0 backup (a built workbook) whose sidecar is missing.
+  fs.writeFileSync(dest.fsPath, await xlsxBytes((zip) => zip.file('docProps/unsaved.txt', 'unsaved')));
+  const backup = { id: dest.toString() };
   const restored = provider.openCustomDocument(uri, { backupId: backup.id }, token);
   await restored.loading;
   assert.equal(restored.hasUnsavedChanges, true);
@@ -786,7 +875,7 @@ test('a second hot exit: the backup of a restored document (no new edits) still 
   await restored1.loading;
   const second = vscode.Uri.file(path.join(tmp, unique('twice-2.xlsx')));
   const backup2 = await restored1.backup(second, token);
-  assert.equal(JSON.parse(fs.readFileSync(`${second.fsPath}.json`, 'utf8')).divergedFromDisk, true);
+  assert.equal(JSON.parse(fs.readFileSync(second.fsPath, 'utf8')).divergedFromDisk, true);
   const restored2 = provider.openCustomDocument(uri, { backupId: backup2.id }, token);
   await restored2.loading;
   assert.equal(restored2.hasUnsavedChanges, true);
@@ -883,4 +972,92 @@ test('F-R3: a too-large workbook with a chart is blocked, with no "Edit anyway" 
   const state = await doc.computeEditState();
   assert.equal(state.code, 'blocked');
   assert.equal(state.canEditAnyway, undefined);
+});
+
+// ===== 0.2.1 B5: an open cell draft marks the tab unsaved =====
+
+test('B5: markDraftTyped marks the tab unsaved (content-change event, no undo step); save changes nothing in the file', async () => {
+  const { uri, doc, events } = await open();
+  let changed = 0;
+  doc.onDidChange(() => changed++);
+  const before = sha(uri.fsPath);
+  const mtime = fs.statSync(uri.fsPath).mtimeMs;
+  doc.markDraftTyped();
+  assert.equal(changed, 1, 'VS Code gets one change event, so the tab turns dirty');
+  assert.equal(events.length, 0, 'no undo step');
+  assert.equal(doc.hasUnsavedChanges, false, 'no real change: nothing to write');
+  await doc.save(token);
+  assert.equal(sha(uri.fsPath), before, 'save writes nothing');
+  assert.equal(fs.statSync(uri.fsPath).mtimeMs, mtime);
+});
+
+test('B8: typing into the cell editor starts the patch check in the background (the first edit then does not wait for it); open alone still does not (R2-4)', async () => {
+  const { doc, provider } = await open('prewarm.xlsx');
+  const panel = T.createPanel();
+  provider.resolveCustomEditor(doc, panel, token);
+  panel.send({ type: 'ready' });
+  await waitFor(() => panel.posted.find((m) => m.type === 'init'), 20000, 'init');
+  await tick(50);
+  assert.equal(doc.scan, undefined, 'no scan at open');
+  panel.send({ type: 'draftTyped' });
+  await waitFor(() => doc.scan !== undefined, 5000, 'scan started by typing');
+  await doc.ensureScan();
+  assert.equal(doc.hasUnsavedChanges, false, 'the check changes nothing');
+});
+
+// ===== 0.2.1 B5 round 1 =====
+
+test('B5 r1: markDraftTyped never adds an undo step (edit + undo stays clean; no swallowed Ctrl+Z after a save)', async () => {
+  const { doc, events } = await open();
+  doc.markDraftTyped();
+  assert.equal(events.length, 0, 'clean document: no undo step under the next real edit');
+  await doc.queue.run(() => doc.commit({ label: 'e', after: { ops: [A1('x')], expect: [] } }));
+  assert.equal(events.length, 1, 'the real edit is the only undo step');
+  await doc.save(token);
+  doc.markDraftTyped(); // clean again, journal pos 1
+  assert.equal(events.length, 1, 'after a save: no no-op on top of the real edit');
+});
+
+test('B5 r1: markDraftTyped still tells VS Code the document changed (content-change event) and obeys the editing kill switch', async () => {
+  const { doc } = await open();
+  let any = 0;
+  doc.onDidChange(() => any++);
+  doc.markDraftTyped();
+  assert.equal(any, 1, 'the tab turns unsaved');
+  T.config.set('fileStudio.editing.enabled', false);
+  doc.markDraftTyped();
+  assert.equal(any, 1, 'editing is off: nothing is marked');
+});
+
+test('B5 r1: Save with an open draft asks the editor to commit it first, waits for that edit, then saves it', async () => {
+  const { uri, doc, provider } = await open('flush.xlsx');
+  const panel = T.createPanel();
+  provider.resolveCustomEditor(doc, panel, token);
+  panel.send({ type: 'ready' });
+  await waitFor(() => panel.posted.find((m) => m.type === 'init'), 20000, 'init');
+  panel.send({ type: 'draftTyped' });
+  await tick(20);
+  const saving = provider.saveCustomDocument(doc, token);
+  const req = await waitFor(() => panel.posted.find((m) => m.type === 'flushRequest'), 5000, 'flushRequest');
+  panel.send({ type: 'edit', editId: 77, baseVersion: doc.versions.version, intent: { kind: 'setCells', sheetId: 's1', cells: [[0, 0, 'typed']] } });
+  panel.send({ type: 'flushed', id: req.id });
+  await saving;
+  assert.equal(doc.hasUnsavedChanges, false, 'saved');
+  const zip = await JSZip.loadAsync(fs.readFileSync(uri.fsPath));
+  assert.match(await zip.file('xl/sharedStrings.xml').async('string'), /typed/, 'the draft text is in the file');
+});
+
+test('B5 r1: Save with no draft does not talk to the editor; a silent editor delays Save only by the time limit', async () => {
+  const { doc, provider } = await open('flush2.xlsx');
+  const panel = T.createPanel();
+  provider.resolveCustomEditor(doc, panel, token);
+  panel.send({ type: 'ready' });
+  await waitFor(() => panel.posted.find((m) => m.type === 'init'), 20000, 'init');
+  await provider.saveCustomDocument(doc, token);
+  assert.equal(panel.posted.some((m) => m.type === 'flushRequest'), false, 'no draft: no request');
+  panel.send({ type: 'draftTyped' });
+  await tick(20);
+  const t0 = Date.now();
+  await provider.saveCustomDocument(doc, token); // nobody answers
+  assert.ok(Date.now() - t0 < 6000, 'gives up after the limit');
 });

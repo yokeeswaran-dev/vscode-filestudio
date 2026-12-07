@@ -21,6 +21,7 @@ async function openMedium() {
   const uri = h.fileUri(name);
   await h.openWith(name);
   await h.waitFor(() => { try { return api.state(uri.toString()).editState; } catch { return undefined; } }, { timeout: 60000, message: 'edit state' });
+  await h.waitFor(() => { try { return api.state(uri.toString()).viewReady; } catch { return false; } }, { timeout: 60000, message: 'the webview to say ready' });
   await h.waitFor(async () => (await api.post(uri.toString(), { type: 'getRows', reqId: ++id, sheet: 0, sheetId: 's1', start: 0, end: 1 })).some((m) => m.type === 'rows'), { timeout: 60000, message: 'ready' });
   await sleep(3000);
   return { uri, key: uri.toString() };

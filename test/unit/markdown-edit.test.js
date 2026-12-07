@@ -1,4 +1,4 @@
-// Markdown WYSIWYG edit blocks (src/renderers/markdown.ts, section EDIT BLOCKS): markdownBlocks, applyMdTextEdits,
+// Markdown Edit mode edit blocks (src/renderers/markdown.ts, section EDIT BLOCKS): markdownBlocks, applyMdTextEdits,
 // verifyMdEdit. Run with `npm test` (it bundles the renderers into test/.out/ first).
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -160,7 +160,7 @@ test('markdownBlocks on real documents: ordered, on line bounds, every non-blank
   }
 });
 
-test('markdownBlocks: kitchen-sink.md has every fixed kind and stays fast at the WYSIWYG limit', () => {
+test('markdownBlocks: kitchen-sink.md has every fixed kind and stays fast at the Edit mode limit', () => {
   const ks = realDocs.find(([n]) => n.endsWith('kitchen-sink.md'))[1];
   const kinds = new Set(markdownBlocks(ks).map((b) => b.kind));
   for (const k of ['front_matter', 'heading', 'paragraph', 'bullet_list', 'ordered_list', 'fence', 'table', 'alert', 'math_block', 'html_block', 'footnote']) {

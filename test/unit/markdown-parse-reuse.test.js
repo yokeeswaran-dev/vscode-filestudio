@@ -1,5 +1,5 @@
 // Markdown edit blocks: a document is parsed once, not once per question (fix round 1, P6). The host asks for the blocks of
-// the same text several times per WYSIWYG edit (verifyMdEdit on the old and the new text, then the rendering with the
+// the same text several times per Edit mode edit (verifyMdEdit on the old and the new text, then the rendering with the
 // context check, then the headings); on a 3,000-block document each parse costs 60-110 ms on the extension host thread.
 // test/build-tests.js counts the parses: `globalThis.__fsMdParses` holds the source length of every markdown-it parse.
 // Run with `npm test`.
