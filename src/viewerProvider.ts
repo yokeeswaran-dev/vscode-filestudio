@@ -6980,6 +6980,8 @@ export interface FileStudioTestApi {
     savedStateId?: number;
     generation?: number;
     poisoned?: boolean;
+    /** The panel that post() delivers to has said 'ready' (an edit sent before that is answered to a webview that is gone). */
+    viewReady: boolean;
   };
   /** Queue answers for the next ask() prompts (button text, or undefined = Cancel). */
   answer(id: AskId, button: string | undefined): void;
@@ -7012,11 +7014,13 @@ export function createTestApi(): FileStudioTestApi {
       const sheet = sheetDocs.get(target);
       if (!doc && !sheet) throw new Error(`FileStudio has no open document ${uri}`);
       const s = sheet?.testState;
+      const view = [...liveSessions].find((v) => !v.isDisposed && v.uri.toString() === target);
       return {
         version: doc?.spec.version?.() ?? sheet?.versions.version ?? 0,
         dirty: doc?.spec.dirty?.() ?? sheet?.hasUnsavedChanges ?? false,
         ...(doc?.state ? { editState: doc.state } : {}),
         ...(s ? { stateId: s.stateId, savedStateId: s.savedStateId, generation: s.generation, poisoned: s.poisoned } : {}),
+        viewReady: view?.isReady ?? false,
       };
     },
     async pushPackageOps(uri: string, ops: PackageOp[], label = 'Test edit'): Promise<void> {

@@ -32,7 +32,9 @@ async function openCopy(sample = 'styled.xlsx') {
   const uri = h.copyFile(sample, name);
   await h.openWith(name);
   await h.waitFor(() => safeState(uri)?.editState, { message: `the edit state of ${name}` });
-  // the webview has said ready (a message delivered before that is not handled)
+  // The webview must have said 'ready': a getRows is answered before that, but an edit sent before it loses its answer
+  // when the 'ready' arrives (a new webview life). This race failed the first edit of a test on CI.
+  await h.waitFor(() => safeState(uri)?.viewReady, { timeout: 30_000, message: `the webview of ${name} to say ready` });
   await h.waitFor(async () => (await api.post(uri.toString(), { type: 'getRows', reqId: ++editId, sheet: 0, sheetId: 's1', start: 0, end: 1 })).some((m) => m.type === 'rows'), { message: 'the webview to be ready' });
   return { uri, key: uri.toString(), name };
 }
