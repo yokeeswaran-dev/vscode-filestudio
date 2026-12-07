@@ -784,7 +784,8 @@ test("a value 'sep=X' in the first record would become Excel's separator line: b
   blocked(() => edit('a\n1\n', set([[0, 0, 'sep=,']])));
   blocked(() => edit('xx\n1\n', replaceOp('xx', 'sep=,')));
   blocked(() => edit('h\nsep=,\na\n', rowsOp('deleteRows', 0, 1)));
-  assert.equal(edit('x\n1\n2\n', set([[1, 0, 'sep=;']])).out, 'x\nsep=;\n2\n', 'not the first record: fine');
+  // (quoted: a one-column file quotes every candidate delimiter)
+  assert.equal(edit('x\n1\n2\n', set([[1, 0, 'sep=;']])).out, 'x\n"sep=;"\n2\n', 'not the first record: fine');
   assert.equal(edit('x,y\n1,2\n', set([[0, 0, 'sep=;']])).out, 'sep=;,y\n1,2\n', 'two fields: not a separator line');
   assert.equal(edit('sep=;\nx;y\n1;2\n', set([[0, 0, 'z']]), { delimiter: ';' }).out, 'sep=;\nz;y\n1;2\n', 'a file that already has the line is edited as before');
 });
@@ -832,4 +833,49 @@ test('R2 a huge column index or column count is refused at once', () => {
   assert.throws(() => edit('a\n1\n', set([[0, 1e7, 'x']])), (e) => e instanceof S.CsvEditBlocked && e.code === 'tooLarge');
   assert.throws(() => edit('a\n1\n', rowsOp('insertCols', 0, 2e7)), (e) => e instanceof S.CsvEditBlocked && e.code === 'tooLarge');
   assert.ok(Date.now() - t0 < 500);
+});
+
+// ===== FIX ROUND P14 =====
+
+test('slow regex: a repeated group whose alternatives can match the same character is refused ((.|a)*!)', () => {
+  const q = (text) => ({ scope: 'csv', text, matchCase: false, regex: true, wholeCell: false, lookIn: 'values' });
+  for (const risky of ['(.|a)*!', '([a-z]|a)+!', '(\\w|_)+!', '(a|A)*!', '(?:\\d|1)+x', '((a)|b)*!',
+    // an escaped symbol is the same symbol; 'iu' case folding joins letters that toLowerCase() keeps apart
+    '(/|\\/)*!', '(-|\\-)*!', '(!|\\!)*$', '(,|\\,)*!', '(s|ſ)*!', '(µ|μ)*!', '(σ|ς)*!', '(k|K)*!', '(β|ϐ)*!']) {
+    assert.deepEqual(S.csvFindPattern(q(risky)), { invalid: 'This pattern could take too long; simplify it.' }, risky);
+  }
+  for (const fine of ['(?:foo|bar)+', '(ab|cd)*', '(\\.|,)+', '(.)+x', '(\\d)+']) assert.ok('re' in S.csvFindPattern(q(fine)), fine);
+});
+
+test('a one-cell edit on a 48 MB CSV: planning takes about a millisecond, not a copy of the text before the cell', () => {
+  const row = 'id,"Name 1",City1,12345.67,2026-10-01,"note, with comma",C1,7,3.14,TRUE,user@example.com,"he said ""hi"""\r\n';
+  const n = Math.floor(48e6 / row.length);
+  const text = 'id,name,city,amount,date,note,code,qty,price,flag,email,comment\r\n' + row.repeat(n);
+  const idx = S.indexCsv(text, ',', false);
+  const policy = S.csvQuotePolicy(text, idx);
+  let best = Infinity;
+  for (let k = 0; k < 5; k++) {
+    const t0 = performance.now();
+    const edits = S.planCsvEdit(text, idx, policy, '\r\n', set([[n >> 1, 5, `v${k}`]]));
+    best = Math.min(best, performance.now() - t0);
+    const out = applyEdits(text, edits);
+    const shifted = S.shiftCsvIndex(idx, edits, out);
+    assert.equal(shifted.count, idx.count);
+    assert.equal(S.decodeCsvRecord(out, shifted, n >> 1)[5], `v${k}`);
+    assert.equal(shifted.end[idx.count - 1], out.length);
+  }
+  assert.ok(best < 5, `best of 5: ${best.toFixed(1)} ms (limit 5 ms)`);
+});
+
+test('a one-column or empty file: values with another delimiter are quoted, so the next detection keeps one column', () => {
+  for (const start of ['', 'v\nx\n']) {
+    for (const values of [['Name;Age', 'Ann;31', 'Bo;40'], ['a|b', 'c|d', 'e|f'], ['a\tb', 'c\td', 'e\tf']]) {
+      const out = edit(start, set(values.map((v, r) => [r, 0, v]))).out;
+      const parsed = S.parseCsv(out, { forView: true });
+      assert.equal(parsed.delimiter, ',', JSON.stringify(out));
+      assert.deepEqual(parsed.rows.slice(0, 3), values.map((v) => [v]));
+    }
+  }
+  // a file that already has columns keeps its minimal quoting
+  assert.equal(edit('a,b\n1,2\n', set([[1, 0, 'x;y']])).out, 'a,b\nx;y,2\n');
 });

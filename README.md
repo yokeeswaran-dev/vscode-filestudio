@@ -1,6 +1,6 @@
 # FileStudio – Excel, CSV, Word, PDF & PowerPoint Viewer for VS Code
 
-**Open `.xlsx`, `.csv`, `.docx`, `.pdf`, `.pptx` and `.md` files right inside VS Code, and edit Excel and Markdown files.**
+**Open `.xlsx`, `.csv`, `.docx`, `.pdf`, `.pptx` and `.md` files right inside VS Code, and edit Excel, CSV and Markdown files.**
 No Microsoft Office, no LibreOffice, no browser: click the file and work with it next to your code.
 
 ⚡ Fast · 🔒 Offline and private · 🎨 Follows your VS Code theme · ⌨️ Keyboard and screen-reader friendly
@@ -18,7 +18,8 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 | 📽️ | **PowerPoint presentations** | `.pptx` `.pptm` `.ppsx` `.ppsm` `.potx` `.potm` | view |
 | 📝 | **Markdown** | `.md` `.markdown` | view and edit |
 
-> **New in 0.2.0: editing.** Change cells in `.xlsx` workbooks, and edit Markdown in Edit mode.
+> **New in 0.2.1:** edit `.csv`, `.tsv`, `.psv` and `.ssv` files in the grid, edit big `.xlsx` sheets, and new
+> Markdown modes **Preview**, **Edit** and **Text edit** with a toolbar for diagrams.
 
 ![FileStudio showing an Excel workbook](assets/screenshots/spreadsheet.png)
 
@@ -35,6 +36,10 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 - **Undo, Redo, Save and Revert** work as in any VS Code editor. One action is one undo step.
 - **Safe saving:** only the edited cells change in the file. Charts, pivot tables, comments and other content stay
   as they are. The new file is checked before it is written. The first save keeps a copy as `<name>.xlsx.bak`.
+- **Big sheets:** most big sheets are read row by row, so they open in seconds and use little memory. You can edit
+  them while the workbook unpacks to at most **25 MB** (about 500,000 cells). Saving runs in the background, so VS Code
+  does not stop responding; a long save shows its step in the status bar. Bigger files stay read-only (see
+  **Known limitations**).
 
 ### 🧾 CSV / TSV viewer and editor
 - Comma, semicolon, tab, pipe or space: the **delimiter is detected automatically** (Excel's `sep=` line too).
@@ -60,12 +65,14 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 
 ### 📝 Markdown preview and editor
 - GitHub-style preview with **math (KaTeX)**, **Mermaid diagrams**, code highlighting and clickable task lists.
-- Each diagram has a toolbar on hover: **zoom**, **pan**, **fit to screen**, **copy**, **save as SVG or PNG** and
-  **full screen**. The Preview looks the same as the **Edit** mode and adapts to the panel width.
+- Each diagram has a small toolbar on hover or focus: **zoom**, **pan**, **fit to screen**, **copy**, **save as SVG or
+  PNG** and **full screen**. It does not move the text. The Preview looks the same as the **Edit** mode.
 - Toolbar: **Preview**, **Edit** (edit the formatted document directly) and **Text edit** (switch this tab to VS Code's
   plain text editor; use **Open with FileStudio** in the editor title to come back).
 - Edit writes back only the parts you change. Line endings, spaces and everything you did not touch stay as
   they were.
+- Edit mode shows a clear text caret in the theme's cursor colour. The Preview scales with the panel: wide tables and
+  code scroll inside their block, and images get smaller.
 - In Edit mode, **Tab** stays in the editor. Press **Esc** (or **Shift+Tab**) to move focus out of it.
 - A **table of contents** panel: click a heading to jump to it.
 
@@ -95,8 +102,9 @@ uninstall it, so that it does not open the files instead of FileStudio.
 | --- | --- | --- |
 | **FileStudio > Editing: Enabled** (`fileStudio.editing.enabled`) | on | Turn off to make every FileStudio view read-only. |
 | **FileStudio > Xlsx: Editing** (`fileStudio.xlsx.editing`) | on | Editing of `.xlsx` workbooks. |
+| **FileStudio > Csv: Editing** (`fileStudio.csv.editing`) | on | Editing of `.csv`, `.tsv`, `.psv` and `.ssv` files in the grid. |
 | **FileStudio > Markdown: Editing** (`fileStudio.markdown.editing`) | on | Edit mode and task checkboxes in Markdown. |
-| **FileStudio > Markdown: Default Mode** (`fileStudio.markdown.defaultMode`) | Preview | The mode a Markdown file opens in: `preview` or `edit`. Old values still work: `wysiwyg` = edit, `split` = preview. |
+| **FileStudio > Markdown: Default Mode** (`fileStudio.markdown.defaultMode`) | Preview | The mode a Markdown file opens in: `preview` or `edit`. Old values still work: `wysiwyg` = edit, `split` = preview. FileStudio shows an **Update setting** button once; the setting changes only when you click it. |
 | **FileStudio > Xlsx: Backup On Save** (`fileStudio.xlsx.backupOnSave`) | on | Copy the file to `<name>.xlsx.bak` before the first save. An existing `.bak` is never replaced. |
 
 ### When a workbook is read-only
@@ -152,9 +160,11 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 ## ⚠️ Known limitations
 
 - Big sheets open fast: FileStudio reads only the rows you look at. You can edit them while the sheets, strings and
-  styles of the file unpack to at most 25 MB (about 500,000 cells). A bigger file (for example 100,000 rows x 50
-  columns) opens quickly but read-only: you can view, scroll and copy, but not edit. Editing such files comes in a
-  later version.
+  styles of the file unpack to at most **25 MB** (about 500,000 cells). A bigger file (for example 100,000 rows x 50
+  columns, about 190 MB unpacked) opens in a few seconds but **stays read-only**: you can view, scroll and copy, but
+  not edit. The 25 MB limit is the same as in 0.2.0.
+- On a big sheet that is read row by row, one paste into cells more than 10,000 rows apart is refused ("Change fewer
+  rows at a time"). Paste into each place separately.
 - FileStudio does not calculate formulas (see the FAQ).
 - In `.xlsx`, you can change cell values and formulas only: not rows, columns, sheets or cell formatting.
 - Cut (Ctrl+X) is not available in the grid: use Copy and then Delete.
@@ -178,9 +188,12 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
 
 - **0.2.0:** edit cells in spreadsheets (`.xlsx`) and edit Markdown. CSV, Word, PDF and PowerPoint files stay
   view-only.
-- **0.2.1:** edit CSV, TSV, PSV and SSV files in the grid (cells, rows, columns, sort, Find and Replace).
-- **Under consideration:** insert and delete rows, columns and sheets, and change cell formatting in `.xlsx`; formula
-  calculation. There is no date for these.
+- **0.2.1:** edit CSV, TSV, PSV and SSV files in the grid (cells, rows, columns, sort, Find and Replace); faster big
+  `.xlsx` sheets; Markdown modes Preview, Edit and Text edit, and a diagram toolbar.
+- **Under consideration (planned, no date):**
+  - **0.2.2:** insert and delete rows, columns and sheets, sort, and change cell formatting in `.xlsx`.
+  - **0.2.3:** formulas in `.xlsx` are calculated after an edit; more conditional formats and data-validation
+    drop-down lists.
 - **Next (planned):** fill PDF forms and add notes to PDF pages; change text and table cells in Word files and add
   comments; change slide text and speaker notes in PowerPoint files, hide slides and change their order.
 - **Later:** rotate, delete and reorder PDF pages; track changes in Word files; delete and copy slides.

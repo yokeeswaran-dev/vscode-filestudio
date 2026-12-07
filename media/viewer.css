@@ -2962,6 +2962,11 @@ body.vscode-high-contrast-light .md-wysiwyg {
   background: var(--vscode-textCodeBlock-background);
   border-left: 3px solid var(--vscode-textBlockQuote-border, var(--vscode-focusBorder));
 }
+.md-wysiwyg .milkdown pre.fs-raw code {
+  /* Crepe's inline-code colour (textPreformat-foreground) is white in High Contrast Light: use the block's colour */
+  color: inherit;
+  background: none;
+}
 .md-wysiwyg .milkdown pre.fs-raw::before {
   content: 'Markdown source: ' attr(data-kind);
   display: block;
@@ -3059,6 +3064,11 @@ body.vscode-high-contrast-light .md-app {
   font-size: 87.5%;
   line-height: 1.4286;
   background-color: var(--md-code-bg);
+}
+/* HC Light: textPreformat-foreground is white, but the code background above is light grey */
+body.vscode-high-contrast-light .md-view .md-article :not(pre) > code,
+body.vscode-high-contrast-light .md-wysiwyg .milkdown .ProseMirror :not(pre) > code {
+  color: var(--vscode-editor-foreground);
 }
 .md-view .md-article .md-code-block,
 .md-view .md-article pre {
@@ -3267,6 +3277,13 @@ body.vscode-reduce-motion .md-toc-toggle .fv-icon {
   .md-wysiwyg * {
     scroll-behavior: auto !important;
   }
+
+  .md-wysiwyg .prosemirror-virtual-cursor-animation {
+    animation: none !important;
+  }
+}
+body.vscode-reduce-motion .md-wysiwyg .prosemirror-virtual-cursor-animation {
+  animation: none !important;
 }
 body.vscode-reduce-motion .milkdown-block-handle,
 body.vscode-reduce-motion .crepe-drop-cursor {

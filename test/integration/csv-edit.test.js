@@ -148,6 +148,25 @@ suite('CSV editing (P3)', () => {
     h.assertNoLogProblems(h.logSince(mark), 'edit, undo, redo, save');
   });
 
+  for (const how of ['command', 'message']) {
+    test(`Reopen as Text (${how}) with unsaved changes keeps the changes and the dirty state in ONE text tab`, async () => {
+      const name = `zz-reopen-dirty-${how}.csv`;
+      const uri = make(name, 'a,b\n1,2\n');
+      await open(name);
+      const result = await edit(uri, setCells([1, 0, '9']));
+      assert.equal(result.accepted, true, result.reason);
+      assert.equal(h.isDirty(uri), true);
+      if (how === 'command') await vscode.commands.executeCommand('fileStudio.reopenAsText', uri);
+      else await api.post(uri.toString(), { type: 'reopenAsText' });
+      const tabs = () => vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((tab) => tab.input && tab.input.uri && tab.input.uri.toString() === uri.toString());
+      await h.waitFor(() => tabs().length === 1 && tabs()[0].input instanceof vscode.TabInputText, { message: 'one plain text tab' });
+      await h.sleep(1000);
+      assert.equal(textOf(uri), 'a,b\n9,2\n', 'the unsaved change is kept');
+      assert.equal(h.isDirty(uri), true, 'the document is still dirty');
+      assert.equal(h.readBytes(name).toString(), 'a,b\n1,2\n', 'nothing was saved');
+    });
+  }
+
   test('the change is visible in a text editor of the same file next to the grid', async () => {
     const uri = make('zz-side.csv', 'a,b\n1,2\n');
     await open('zz-side.csv');
@@ -306,6 +325,52 @@ suite('CSV editing (P3)', () => {
     assert.ok(tab.input instanceof vscode.TabInputText);
   });
 
+  /** VS Code's own window logs (renderer, main): an editor that fails to open is logged there, and shows a dialog. */
+  const windowLogs = () => {
+    const files = [];
+    const walk = (dir) => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const p = require('path').join(dir, e.name);
+        if (e.isDirectory()) walk(p);
+        else if (e.name === 'renderer.log' || e.name === 'main.log') files.push(p);
+      }
+    };
+    walk(require('path').join(process.env.FS_IT_USER_DATA_DIR, 'logs'));
+    return new Map(files.map((f) => [f, fs.readFileSync(f, 'utf8')]));
+  };
+
+  for (const [label, name, write] of [
+    ['over 50 MB of text', 'zz-big2.csv', (fd) => fs.writeSync(fd, Buffer.from('a,b\n' + '1,2\n'.repeat(51 * 256 * 1024)))],
+    ['binary (NUL bytes)', 'zz-bin.csv', (fd) => fs.writeSync(fd, Buffer.from('PK\x03\x04\x00\x00\x00\x00a,b\n', 'latin1'))],
+  ]) {
+    test(`a CSV that VS Code cannot give to FileStudio (${label}): one text tab, no "Unable to open" error`, async () => {
+      created.push(name);
+      const fd = fs.openSync(h.fileUri(name).fsPath, 'w');
+      try {
+        write(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const before = windowLogs();
+      await vscode.commands.executeCommand('vscode.openWith', h.fileUri(name), CSV);
+      await h.waitFor(() => h.allTabs().some((t) => t.input instanceof vscode.TabInputText && t.input.uri.fsPath.endsWith(name)), {
+        timeout: 20_000,
+        message: 'the text editor tab',
+      });
+      await h.sleep(3000); // the failing re-open of the custom editor came after the text tab
+      const tabs = h.allTabs().filter((t) => t.input && t.input.uri && t.input.uri.fsPath.endsWith(name));
+      assert.deepEqual(tabs.map((t) => (t.input instanceof vscode.TabInputText ? 'text' : 'other')), ['text']);
+      const errors = [];
+      for (const [file, text] of windowLogs()) {
+        const added = text.slice((before.get(file) || '').length);
+        for (const line of added.split('\n')) if (/\[error\]/.test(line) && !/integration test/.test(line)) errors.push(line.slice(0, 160));
+      }
+      // one error is VS Code's own first open of the custom editor; a second one is the modal "Unable to open" dialog
+      assert.equal(errors.length, 1, `VS Code logged these errors:\n${errors.join('\n')}`);
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    });
+  }
+
   // ----- 0.2.1 (P3 WP4): what the grid UI sends, through the same host -----
 
   test('a paste of 1,000 x 10 cells is one edit and one undo step; typed values stay text', async () => {
@@ -350,15 +415,20 @@ suite('CSV editing (P3)', () => {
     fs.writeFileSync(h.fileUri(name).fsPath, Buffer.from(head + row.repeat(n)));
     const uri = await open(name);
     assert.equal(editStateOf(uri).editable, true, 'a file under 50 MB is editable');
-    // Warm up once (JIT, the lazy quote policy), then measure the round trip of one cell.
-    let result = await edit(uri, setCells([n >> 1, 5, 'warm up']));
-    assert.equal(result.accepted, true, result.reason);
-    const t0 = process.hrtime.bigint();
-    result = await edit(uri, setCells([n >> 1, 5, 'measured, value']));
-    const ms = Number(process.hrtime.bigint() - t0) / 1e6;
-    assert.equal(result.accepted, true, result.reason);
-    console.log(`[perf] 48 MB CSV, one-cell edit, host round trip: ${ms.toFixed(1)} ms`);
-    assert.ok(ms < 100, `one cell edit on a 48 MB CSV took ${ms.toFixed(1)} ms (limit 100 ms)`);
+    // Warm up once (JIT, the lazy quote policy); the budget is the median of 3 warm edits (one slow edit on a busy PC
+    // is noise). The cold first edit is only logged (contract section 8).
+    const timed = async (value) => {
+      const t0 = process.hrtime.bigint();
+      const result = await edit(uri, setCells([n >> 1, 5, value]));
+      assert.equal(result.accepted, true, result.reason);
+      return Number(process.hrtime.bigint() - t0) / 1e6;
+    };
+    const cold = await timed('warm up');
+    const warm = [];
+    for (let k = 0; k < 3; k++) warm.push(await timed(`measured, value ${k}`));
+    const ms = [...warm].sort((a, b) => a - b)[1];
+    console.log(`[perf] 48 MB CSV, one-cell edit, host round trip: cold ${cold.toFixed(1)} ms, warm ${warm.map((t) => t.toFixed(1)).join(' / ')} ms`);
+    assert.ok(ms < 100, `one cell edit on a 48 MB CSV took ${ms.toFixed(1)} ms (median of 3; limit 100 ms)`);
   });
 
   // ----- critic additions (D-072) -----

@@ -960,9 +960,21 @@ function buildGridDom(msg) {
 function buildGridApp(msg, dom) {
   /** @type {HTMLElement[]} */
   const parts = [];
-  if (msg.banner) parts.push(buildGridBanner(msg.banner, dom, msg.editState?.canEditAnyway ? { label: 'Edit anyway', onClick: () => post({ type: 'editAnyway' }) } : null));
+  const text = gridBannerText(msg.banner, msg.editState?.canEditAnyway);
+  if (text) parts.push(buildGridBanner(text, dom, msg.editState?.canEditAnyway ? { label: 'Edit anyway', onClick: () => post({ type: 'editAnyway' }) } : null));
   parts.push(dom.formulaBar, h('div', { class: 'fv-grid-host' }, dom.scroller), dom.tabBar, dom.statusBar, dom.tooltip, dom.ariaDesc);
   return parts;
+}
+
+/**
+ * The banner text: the host's lossy-content text, else the "Edit anyway" offer (CSV sends no banner text, and the
+ * button lives in the banner).
+ * @param {string | undefined} text @param {unknown} offer  EditState.canEditAnyway
+ */
+function gridBannerText(text, offer) {
+  if (text || !offer || typeof offer !== 'object') return text;
+  const o = /** @type {{ title?: string, details?: string[] }} */ (offer);
+  return [o.title, ...(o.details || [])].filter(Boolean).join(' ');
 }
 
 /**
@@ -997,7 +1009,8 @@ function updateBanner(text, canEditAnyway) {
   root.querySelector(':scope > .fv-banner')?.remove();
   g.dom.banner = null;
   const action = canEdit ? { label: 'Edit anyway', onClick: () => post({ type: 'editAnyway' }) } : null;
-  if (text) root.prepend(g.dom.scroller.isConnected ? buildGridBanner(text, g.dom, action) : buildBanner(text, null, action));
+  const shown = gridBannerText(text, canEdit ? canEditAnyway ?? g.editState?.canEditAnyway : undefined);
+  if (shown) root.prepend(g.dom.scroller.isConnected ? buildGridBanner(shown, g.dom, action) : buildBanner(shown, null, action));
   // Removing a banner whose Dismiss button had the focus would drop it to <body>.
   if (focused instanceof HTMLElement && !focused.isConnected && g.dom.scroller.isConnected) g.dom.scroller.focus({ preventScroll: true });
 }
@@ -7435,6 +7448,8 @@ const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, re
  * @property {boolean} replaceOpen
  * @property {number} seq  last request id
  * @property {number} allSeq  id of the last 'all' request (older answers are dropped)
+ * @property {boolean} [stale]  the count is for an older Find text: an 'all' request is scheduled or not answered yet
+ * @property {number} [replaceAfterFind]  id of the 'all' request whose answer Replace all waits for (0 = none)
  * @property {number} navSeq  id of the last next / prev request
  * @property {ReturnType<typeof setTimeout> | undefined} timer
  * @property {{ r: number, c: number }[]} all  matches of the last 'all' answer (row-major)
@@ -7470,8 +7485,10 @@ function openFindBar(withReplace) {
   ui.el.dir = isRtl() ? 'rtl' : 'ltr';
   if (withReplace) ui.replaceOpen = true;
   updateFindBar();
-  ui.find.focus({ preventScroll: true });
-  ui.find.select();
+  // Ctrl+H with a search already typed: the next keys are the replacement (as in VS Code)
+  const box = withReplace && ui.find.value !== '' && !ui.replaceRow.hidden && !ui.replace.disabled ? ui.replace : ui.find;
+  box.focus({ preventScroll: true });
+  box.select();
   if (ui.find.value !== '') scheduleFind(0);
   return true;
 }
@@ -7485,6 +7502,7 @@ function closeFindBar() {
   ui.allSeq = ui.seq;
   ui.navSeq = ui.seq;
   findNavAt = 0; // a pending next / prev answer is dropped now: Replace must not wait for it
+  ui.replaceAfterFind = 0;
   clearTimeout(ui.timer);
   G?.dom.scroller.focus({ preventScroll: true });
 }
@@ -7621,6 +7639,8 @@ function scheduleFind(delay) {
   const ui = findUi;
   if (!ui) return;
   clearTimeout(ui.timer);
+  ui.stale = true;
+  ui.replaceAfterFind = 0; // a waiting Replace all was for the previous text or options
   ui.timer = setTimeout(requestAll, delay);
 }
 
@@ -7632,6 +7652,7 @@ function findDataChanged() {
 function requestAll() {
   const ui = findUi;
   if (!ui || !G || !canFind()) return;
+  ui.timer = undefined; // fired, or replaced by this request
   if (findOpts.text === '') {
     ui.seq++;
     ui.allSeq = ui.seq;
@@ -7639,6 +7660,7 @@ function requestAll() {
     ui.total = 0;
     ui.truncated = false;
     ui.error = '';
+    ui.stale = false;
     updateFindCount();
     return;
   }
@@ -7682,7 +7704,12 @@ function onFindResult(msg) {
     ui.total = msg.total;
     ui.truncated = msg.truncated;
     ui.error = msg.error ?? '';
+    if (ui.timer === undefined) ui.stale = false; // else a newer search is still waiting to be sent
     updateFindCount();
+    if (ui.replaceAfterFind === msg.reqId) {
+      ui.replaceAfterFind = 0;
+      findReplaceAll();
+    }
   } else if (msg.reqId === ui.navSeq) {
     findNavAt = 0;
     ui.error = msg.error ?? '';
@@ -7802,6 +7829,14 @@ function findReplaceAll() {
   if (!ui || !canFind() || !hasEditKind('replaceAll')) return;
   if (findOpts.text === '') {
     ui.find.focus({ preventScroll: true });
+    return;
+  }
+  if (ui.stale) {
+    // the Find text changed a moment ago: count it first (the old count would decide and be announced)
+    clearTimeout(ui.timer);
+    ui.timer = undefined;
+    requestAll();
+    if (ui.stale) ui.replaceAfterFind = ui.allSeq;
     return;
   }
   if (ui.error && ui.total === 0) {

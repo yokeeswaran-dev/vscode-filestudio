@@ -41,6 +41,12 @@ test('decodeDiagramImage: rejects SVG that can run script (event handler, prefix
     '<svg><foreignObject><iframe src="https://example.com"></iframe></foreignObject></svg>',
     '<svg><foreignObject><embed src="x"/></foreignObject></svg>',
     '<svg><foreignObject><object data="x"></object></foreignObject></svg>',
+    // animation that writes a javascript: link, forms and a meta refresh (p14 review)
+    '<svg><a><set attributeName="href" to="javascript:alert(1)"/><text>x</text></a></svg>',
+    '<svg><a><animate attributeName="href" values="javascript:alert(1)"/><text>x</text></a></svg>',
+    '<svg><foreignObject><form xmlns="http://www.w3.org/1999/xhtml" action="javascript:alert(1)"><input type="submit"/></form></foreignObject></svg>',
+    '<svg><foreignObject><button xmlns="http://www.w3.org/1999/xhtml" formaction="javascript:alert(1)">x</button></foreignObject></svg>',
+    '<svg><foreignObject><meta xmlns="http://www.w3.org/1999/xhtml" http-equiv="refresh" content="0;url=javascript:alert(1)"/></foreignObject></svg>',
   ];
   for (const svg of bad) assert.equal(decode('svg', svg), undefined, svg);
   // What Mermaid draws stays accepted: styles, HTML labels in foreignObject, links to web pages and fragments.

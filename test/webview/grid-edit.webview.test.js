@@ -1263,6 +1263,39 @@ H.suite('csv: the same editor (format-agnostic, P3 reuses it)', ({ test }) => {
     });
   });
 
+  test('E18b a csv that needs "Edit anyway" (the host sends no banner text) shows the button; it posts editAnyway', (h) => {
+    const inner = H.csvHost('c.csv', 'a,b\r\n"x\r\ny",2\r\n');
+    const offer = { title: 'Saving in VS Code changes parts of this file you did not edit.', details: ['Mixed line endings.'] };
+    let anyway = 0;
+    const host = {
+      kind: 'csv',
+      fileName: 'c.csv',
+      log: [],
+      async receive(msg) {
+        if (msg.type === 'editAnyway') {
+          anyway++;
+          return [{ type: 'editState', state: { editable: true, kinds: ['setCells', 'clear'] } }];
+        }
+        const replies = await inner.receive(msg);
+        return replies.map((m) => {
+          if (m.type === 'init') return { ...m, readOnly: true, version: 1, editState: { editable: false, code: 'fidelity', reason: 'r', kinds: [], canEditAnyway: offer }, meta: { ...m.meta, sheets: m.meta.sheets.map((sh) => ({ ...sh, id: 'csv' })) } };
+          if (m.type === 'rows') return { ...m, version: 1, sheetId: 'csv' };
+          return m;
+        });
+      },
+    };
+    return h.use(host, {}, async (view) => {
+      assert.equal(await mode(view), 'Read-only');
+      assert.equal(await view.eval(() => document.querySelector('.fv-banner-action')?.textContent), 'Edit anyway');
+      assert.match(await view.eval(() => document.querySelector('.fv-banner .fv-banner-text').textContent), /Mixed line endings/);
+      await view.page.click('.fv-banner-action');
+      await view.settle();
+      assert.equal(anyway, 1);
+      assert.equal(await mode(view), 'Ready');
+      assert.equal(await view.eval(() => !!document.querySelector('.fv-banner')), false, 'no banner once editing is allowed');
+    });
+  });
+
   // ----- review fixes, round 1 -----
 
   /** A synthetic paste on the grid. */

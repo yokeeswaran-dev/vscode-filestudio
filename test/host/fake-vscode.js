@@ -589,7 +589,12 @@ const workspace = {
 };
 
 const commands = {
-  executeCommand: async (id, ...args) => record('executeCommand', id, ...args),
+  executeCommand: async (id, ...args) => {
+    record('executeCommand', id, ...args);
+    // VS Code's "Reopen Editor With Text Editor": the active tab becomes a text tab in place (no close, no prompt)
+    const active = tabGroup.activeTab;
+    if (id === 'workbench.action.reopenTextEditor' && active && active.input && active.input.uri) active.input = new TabInputText(active.input.uri);
+  },
   registerCommand: (id, fn) => {
     registrations.commands.set(id, fn);
     return { dispose() {} };

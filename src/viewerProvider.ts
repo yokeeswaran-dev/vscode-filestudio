@@ -464,7 +464,8 @@ function tabGroupFor(viewColumn: vscode.ViewColumn | undefined): vscode.TabGroup
 
 /**
  * Replaces the FileStudio editor of a CSV/TSV/PSV/SSV/Markdown file with VS Code's text editor (in the same editor
- * group). The TextDocument is shared, so unsaved changes carry over. Binary formats (xlsx/docx/pdf/pptx) are refused.
+ * group, in place: closing a dirty tab could revert it). The TextDocument is shared, so unsaved changes carry over.
+ * Binary formats (xlsx/docx/pdf/pptx) are refused.
  */
 export async function reopenAsText(uri: vscode.Uri, viewColumn?: vscode.ViewColumn): Promise<void> {
   const kind = viewKindForUri(uri);
@@ -475,16 +476,18 @@ export async function reopenAsText(uri: vscode.Uri, viewColumn?: vscode.ViewColu
     return;
   }
   const column = tabGroupFor(viewColumn).viewColumn;
-  await vscode.commands.executeCommand('vscode.openWith', uri, 'default', column);
-  // vscode.openWith adds a second tab next to ours; close ours so this behaves like "Reopen Editor With".
-  const stale = tabGroupFor(column).tabs.filter((tab) => isTextViewerTab(tab, uri));
-  if (stale.length > 0) {
-    try {
-      await vscode.window.tabGroups.close(stale, true);
-    } catch (err) {
-      logError(`Could not close the FileStudio tab of ${uri.toString(true)}`, err);
+  const ours = tabGroupFor(column).tabs.find((tab) => isTextViewerTab(tab, uri));
+  if (ours) {
+    // Closing a dirty FileStudio tab asks Save / Don't Save, and "Don't Save" reverts the shared TextDocument.
+    // VS Code's own "Reopen Editor With Text Editor" swaps the editor in place: no prompt, unsaved changes kept.
+    await vscode.commands.executeCommand('vscode.openWith', uri, (ours.input as vscode.TabInputCustom).viewType, column);
+    const active = vscode.window.tabGroups.activeTabGroup.activeTab;
+    if (active && isTextViewerTab(active, uri)) {
+      await vscode.commands.executeCommand('workbench.action.reopenTextEditor');
+      return;
     }
   }
+  await vscode.commands.executeCommand('vscode.openWith', uri, 'default', column);
 }
 
 /**
@@ -1136,15 +1139,16 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
 export function decodeDiagramImage(format: 'svg' | 'png', data: string): Uint8Array | undefined {
   if (format === 'svg') {
     if (!/^\s*(<\?xml[^>]*\?>\s*)?<svg[\s>]/i.test(data)) return undefined;
-    // script elements and embedded documents, with any namespace prefix (XML names can have non-ASCII characters)
-    if (/<([^\s<>/=:'"!?]+:)?(script|iframe|embed|object)[\s>/]/i.test(data)) return undefined;
+    // script elements, embedded documents, animations that can set a link, forms and meta refresh, with any namespace
+    // prefix (XML names can have non-ASCII characters)
+    if (/<([^\s<>/=:'"!?]+:)?(script|iframe|embed|object|set|animate\w*|form|button|input|meta)[\s>/]/i.test(data)) return undefined;
     // Each start tag with its quoted values: a raw '>' is allowed in a value, a raw '<' is not (so a scan stops at the next '<').
     for (const tag of data.matchAll(/<[^\s<>/!?](?:[^<>"']|"[^"<]*"|'[^'<]*')*>/g)) {
       const attrs = tag[0].replace(/^<[^\s/>]*/, '');
       for (const m of attrs.matchAll(/([^\s=>"'/]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/g)) {
         const name = m[1].slice(m[1].lastIndexOf(':') + 1).toLowerCase();
         if (name.startsWith('on')) return undefined; // event handler
-        if (name !== 'href' && name !== 'src') continue;
+        if (name !== 'href' && name !== 'src' && name !== 'action' && name !== 'formaction') continue;
         // Links and sources: web, mail and raster data: URLs, or a fragment / relative URL: no ':' before the first '/',
         // '?' or '#' (that would be a scheme), checked after the entities are decoded (an entity could hide a scheme).
         const decoded = decodeXmlReferences(m[2] ?? m[3] ?? m[4] ?? '');
@@ -2044,7 +2048,7 @@ async function unencodableText(document: vscode.TextDocument, edits: readonly { 
   const encoding = (document as unknown as { encoding?: unknown }).encoding;
   if (typeof encoding !== 'string' || /^utf/i.test(encoding)) return undefined;
   const inserted = edits.map((e) => e.text).join('');
-  if (/^[ -]*$/.test(inserted)) return undefined;
+  if (/^[\x00-\x7f]*$/.test(inserted)) return undefined;
   const codec = vscode.workspace as unknown as Partial<TextCodecApi>;
   if (typeof codec.encode !== 'function' || typeof codec.decode !== 'function') return undefined;
   try {
@@ -4799,7 +4803,18 @@ async function reopenIfUnreadable(uri: vscode.Uri, tab: vscode.Tab): Promise<voi
     reason = openFailureReason(err);
     getLog().warn(`${uri.toString(true)} (${size}) cannot be shown by FileStudio: ${errorMessageOf(err)}`);
   }
-  await reopenAsText(uri, tab.group.viewColumn);
+  // Not reopenAsText: focusing this tab asks VS Code to open the custom editor again, which fails with a modal
+  // "Unable to open" dialog. The tab has no unsaved changes (its document never reached us), so closing it is safe.
+  const column = tab.group.viewColumn;
+  await vscode.commands.executeCommand('vscode.openWith', uri, 'default', column);
+  const stale = tabGroupFor(column).tabs.filter((t) => isTextViewerTab(t, uri));
+  if (stale.length > 0) {
+    try {
+      await vscode.window.tabGroups.close(stale, true);
+    } catch (err) {
+      logError(`Could not close the FileStudio tab of ${uri.toString(true)}`, err);
+    }
+  }
   void vscode.window.showWarningMessage(
     tooLarge
       ? `"${fileNameOf(uri)}" (${size}) is too large for FileStudio: VS Code passes text files of up to 50 MB to ` +

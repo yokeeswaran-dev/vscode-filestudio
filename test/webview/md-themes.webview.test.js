@@ -74,7 +74,7 @@ H.suite('markdown modes in four themes (P6)', ({ test }) => {
       await h.use(mdHost('themes.md', KS), OPTS(theme), async (view) => {
         await view.page.click('.md-toc-btn');
         await view.settle();
-        for (const selector of ['.md-article p', '.md-article h2', '.md-mode-btn[aria-checked="true"]', '.md-mode-btn[aria-checked="false"]', '.md-toc-row']) {
+        for (const selector of ['.md-article p', '.md-article p code', '.md-article h2', '.md-mode-btn[aria-checked="true"]', '.md-mode-btn[aria-checked="false"]', '.md-toc-row']) {
           const c = await contrastOf(view, selector);
           assert.ok(c.ratio >= min, `${theme} ${selector}: contrast ${c.ratio} < ${min} (${JSON.stringify(c)})`);
         }
@@ -105,7 +105,7 @@ H.suite('markdown modes in four themes (P6)', ({ test }) => {
         await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
         await waitEditor(view);
         await view.settle();
-        for (const selector of ['.md-wysiwyg .ProseMirror p', '.md-wysiwyg .ProseMirror h2', '.md-wysiwyg .ProseMirror a', '.md-wysiwyg .ProseMirror li', '.md-wysiwyg .ProseMirror li .label-wrapper', '.md-wysiwyg .ProseMirror pre.fs-raw']) {
+        for (const selector of ['.md-wysiwyg .ProseMirror p', '.md-wysiwyg .ProseMirror p code', '.md-wysiwyg .ProseMirror h2', '.md-wysiwyg .ProseMirror a', '.md-wysiwyg .ProseMirror li', '.md-wysiwyg .ProseMirror li .label-wrapper', '.md-wysiwyg .ProseMirror pre.fs-raw', '.md-wysiwyg .ProseMirror pre.fs-raw code']) {
           const c = await contrastOf(view, selector);
           assert.ok(c.ratio >= (selector.endsWith('a') ? Math.min(min, 4.5) : min), `${theme} ${selector}: contrast ${c.ratio} (${JSON.stringify(c)})`);
         }

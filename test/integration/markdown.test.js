@@ -166,6 +166,28 @@ suite('Markdown Edit mode host (real VS Code)', () => {
     }
   });
 
+  // Closing a dirty custom tab asks Save / Don't Save; tests answer "Don't Save", which reverted the shared document.
+  for (const mode of ['preview', 'wysiwyg']) {
+    test(`Text edit with unsaved changes (from ${mode}) keeps the changes and the dirty state in ONE text tab`, async () => {
+      const { uri, document, t } = await openCopy(`zz-textedit-dirty-${mode}.md`, Buffer.from(DOC));
+      try {
+        await t.post(uri.toString(), { type: 'setMode', mode });
+        assert.equal(resultOf(await t.post(uri.toString(), edit(document, 'world', 'there'))).accepted, true);
+        const wanted = DOC.replace('world', 'there');
+        assert.equal(document.isDirty, true);
+        await t.post(uri.toString(), { type: 'setMode', mode: 'text' });
+        await h.waitFor(() => tabsOf(uri).length === 1 && tabsOf(uri)[0].input instanceof vscode.TabInputText, { message: 'one plain text tab' });
+        await h.sleep(1000);
+        assert.equal(document.getText(), wanted, 'the unsaved change is kept');
+        assert.equal(document.isDirty, true, 'the document is still dirty');
+        assert.equal(h.readBytes(uri).toString(), DOC, 'nothing was saved');
+      } finally {
+        await h.closeAll();
+        h.deleteFile(uri);
+      }
+    });
+  }
+
   test('Save All with an Edit mode panel: the real webview answers the flush request and the save goes on', async () => {
     const { uri, document, t } = await openCopy('zz-flush.md', Buffer.from(DOC));
     try {

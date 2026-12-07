@@ -57,6 +57,7 @@ function csvEditHost(opts = {}) {
       }
       if (msg.type === 'find') {
         host.finds.push(msg);
+        if (host.findGate) await host.findGate; // a test holds the answers (a slow Find all on a big file)
         return [host.findAnswer(msg)];
       }
       return [];
@@ -411,6 +412,128 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       assert.match(await status(view), /^Replaced in \d+ cells?\.$/);
       st = await findState(view);
       assert.equal(st.hidden, false);
+    });
+  });
+
+  test('M10b Ctrl+H when the Find box already has text puts the focus in the Replace box (like VS Code)', (h) => {
+    const host = csvEditHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('A1');
+      await p.keyboard.down('Control');
+      await p.keyboard.press('f');
+      await p.keyboard.up('Control');
+      await p.keyboard.type('red');
+      await sleep(300);
+      await p.keyboard.down('Control');
+      await p.keyboard.press('h');
+      await p.keyboard.up('Control');
+      await view.settle();
+      const st = await findState(view);
+      assert.deepEqual([st.replaceShown, st.focus, st.findValue], [true, 'replace', 'red']);
+      await p.keyboard.type('green');
+      assert.equal((await findState(view)).findValue, 'red', 'typing does not overwrite the search');
+    });
+  });
+
+  test('M10c Replace all at once after the Find text changed uses the count of the NEW text, not the previous one', (h) => {
+    const host = csvEditHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('A1');
+      await p.keyboard.down('Control');
+      await p.keyboard.press('h');
+      await p.keyboard.up('Control');
+      await p.keyboard.type('red');
+      await sleep(400);
+      await view.settle();
+      assert.equal((await findState(view)).count, '2 found');
+      await view.eval(() => document.querySelector('input[aria-label="Find"]').focus());
+      await p.keyboard.type('zzz'); // "redzzz": no match
+      await p.keyboard.down('Control');
+      await p.keyboard.down('Alt');
+      await p.keyboard.press('Enter');
+      await p.keyboard.up('Alt');
+      await p.keyboard.up('Control');
+      await sleep(400);
+      await view.settle();
+      assert.equal(host.edits.length, 0, 'nothing to replace: no edit is sent');
+      assert.equal(await status(view), 'Nothing to replace.');
+    });
+  });
+
+  /** Holds the host's find answers until `release()`. */
+  const holdFinds = (host) => {
+    let release;
+    host.findGate = new Promise((resolve) => (release = resolve));
+    return () => {
+      host.findGate = undefined;
+      release();
+    };
+  };
+  /** Sets the Find text as typing does (an 'input' event). */
+  const setFind = (view, text) =>
+    view.eval((text) => {
+      const input = document.querySelector('input[aria-label="Find"]');
+      input.value = text;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }, text);
+  const clickReplaceAll = (view) => view.eval(() => [...document.querySelectorAll('.fv-find-btn')].find((b) => b.getAttribute('aria-label') === 'Replace all').click());
+
+  test('M10d the answer for an older Find text arrives while a newer search waits: Replace all counts the NEW text', (h) => {
+    const host = csvEditHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('A1');
+      await p.keyboard.down('Control');
+      await p.keyboard.press('h');
+      await p.keyboard.up('Control');
+      // the search timer of the bar (150 ms) only fires when the test says so
+      await view.eval(() => {
+        const real = window.setTimeout;
+        window.__findTimers = [];
+        window.setTimeout = (fn, ms, ...args) => (ms === 150 ? (window.__findTimers.push(fn), -1) : real(fn, ms, ...args));
+      });
+      const release = holdFinds(host);
+      await setFind(view, 'red');
+      await view.eval(() => window.__findTimers.pop()());
+      await setFind(view, 'redzzz'); // its search timer is still waiting
+      release(); // the answer for 'red' (2 found) arrives now
+      await sleep(300);
+      await view.settle();
+      await clickReplaceAll(view);
+      await sleep(400);
+      await view.settle();
+      assert.equal(host.edits.length, 0, 'no Replace All for "redzzz" decided on the count of "red"');
+      assert.equal(await status(view), 'Nothing to replace.');
+    });
+  });
+
+  test('M10e a Replace all that waits for its count is cancelled when the Find text changes', (h) => {
+    const host = csvEditHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('A1');
+      await p.keyboard.down('Control');
+      await p.keyboard.press('h');
+      await p.keyboard.up('Control');
+      const release = holdFinds(host);
+      await setFind(view, 'red');
+      await clickReplaceAll(view); // the count is stale: Replace all waits for the answer
+      await setFind(view, ''); // the user clears the box before the answer
+      await sleep(400);
+      release();
+      await sleep(300);
+      await view.settle();
+      await setFind(view, 'yellow'); // a new search, no click
+      await sleep(400);
+      await view.settle();
+      assert.equal((await findState(view)).count, '1 found');
+      assert.equal(host.edits.length, 0, 'no Replace All without a click');
     });
   });
 

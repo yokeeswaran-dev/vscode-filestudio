@@ -84,4 +84,19 @@ H.suite('markdown edit caret (D3)', ({ test }) => {
       assert.ok(text.includes('1') && text.includes('Z'), `typing in a cell keeps its text, got "${text}"`);
     });
   });
+
+  test('with Reduce Motion (VS Code setting) the caret does not blink', async (h) => {
+    await h.use(mdHost('caret.md', DOC), {}, async (view) => {
+      await view.eval(() => document.body.classList.add('vscode-reduce-motion'));
+      await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
+      await waitEditor(view);
+      await view.page.click('.md-wysiwyg .ProseMirror p');
+      await view.settle();
+      const anim = await view.eval(() => {
+        const v = document.querySelector('.md-wysiwyg .prosemirror-virtual-cursor');
+        return v ? getComputedStyle(v).animationName : 'no caret';
+      });
+      assert.equal(anim, 'none');
+    });
+  });
 });

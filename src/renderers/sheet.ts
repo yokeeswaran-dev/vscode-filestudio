@@ -7500,21 +7500,36 @@ class CsvIndexBuilder {
     this.contentEnd = new Int32Array(cap);
     this.end = new Int32Array(cap);
   }
+  private reserve(count: number): void {
+    if (count <= this.start.length) return;
+    const size = Math.max(count, this.start.length * 2);
+    const grow = (a: Int32Array): Int32Array => {
+      const b = new Int32Array(size);
+      b.set(a.subarray(0, this.count));
+      return b;
+    };
+    this.start = grow(this.start);
+    this.contentEnd = grow(this.contentEnd);
+    this.end = grow(this.end);
+  }
   push(s: number, k: number, e: number): void {
-    if (this.count === this.start.length) {
-      const grow = (a: Int32Array): Int32Array => {
-        const b = new Int32Array(a.length * 2);
-        b.set(a);
-        return b;
-      };
-      this.start = grow(this.start);
-      this.contentEnd = grow(this.contentEnd);
-      this.end = grow(this.end);
-    }
+    this.reserve(this.count + 1);
     this.start[this.count] = s;
     this.contentEnd[this.count] = k;
     this.end[this.count] = e;
     this.count++;
+  }
+  /** Appends records [from, to) of `idx` with every offset moved by `delta`, in bulk (448k records on 48 MB). */
+  copy(idx: CsvIndex, from: number, to: number, delta: number): void {
+    const n = to - from;
+    if (n <= 0) return;
+    this.reserve(this.count + n);
+    const at = this.count;
+    for (const [dst, src] of [[this.start, idx.start], [this.contentEnd, idx.contentEnd], [this.end, idx.end]]) {
+      if (delta === 0) dst.set(src.subarray(from, to), at);
+      else for (let i = 0; i < n; i++) dst[at + i] = src[from + i] + delta;
+    }
+    this.count += n;
   }
 }
 
@@ -7615,8 +7630,10 @@ export function csvQuotePolicy(text: string, idx: CsvIndex): CsvQuotePolicy {
     else s.u++;
   };
   const sample = Math.min(idx.count, CSV_QUOTE_SAMPLE_RECORDS);
+  let oneColumn = true;
   for (let r = 0; r < sample; r++) {
     const fields = csvFieldSpans(text, idx, r);
+    if (fields.length > 1) oneColumn = false;
     if (fields.length === 1 && fields[0].s === fields[0].e) continue; // an empty line says nothing
     fields.forEach((f, c) => {
       const v = decodeCsvField(text, f);
@@ -7630,6 +7647,8 @@ export function csvQuotePolicy(text: string, idx: CsvIndex): CsvQuotePolicy {
   return {
     quote(c: number, v: string): boolean {
       if (csvNeedsQuotes(v, idx)) return true;
+      // no columns yet: the delimiter is detected again on the next change or open, so any candidate must be quoted
+      if (oneColumn && !idx.collapse && /[,;\t|]/.test(v)) return true;
       const cls = csvValueClass(v);
       return decide(counts.get(`${c}:${cls}`)) ?? decide(counts.get(cls)) ?? false;
     },
@@ -8017,9 +8036,14 @@ function csvRiskyPattern(src: string): boolean {
   }
   const stack: Group[] = [];
   let closed: Group | null = null; // the group that ended just before the current character
+  // A literal prefix check cannot see that '.', a class, \w or a nested group also matches what another alternative
+  // matches ((.|a)*!): with two or more alternatives such an alternative counts as overlapping. An escaped symbol is
+  // the symbol ((/|\/)*). Case is ignored as the 'iu' flags fold it: upper then lower joins s/ſ, σ/ς, µ/μ, k/K.
   const overlapping = (alts: readonly string[]): boolean => {
-    for (let a = 0; a < alts.length; a++) {
-      for (let b = a + 1; b < alts.length; b++) if (alts[a].startsWith(alts[b]) || alts[b].startsWith(alts[a])) return true;
+    if (alts.length > 1 && alts.some((alt) => /[.[(]|\\[0-9A-Za-z]/.test(alt.replace(/\\[^0-9A-Za-z]/g, '_')))) return true;
+    const low = alts.map((alt) => alt.replace(/\\([^0-9A-Za-z])/g, '$1').toUpperCase().toLowerCase());
+    for (let a = 0; a < low.length; a++) {
+      for (let b = a + 1; b < low.length; b++) if (low[a].startsWith(low[b]) || low[b].startsWith(low[a])) return true;
     }
     return false;
   };
@@ -8172,6 +8196,8 @@ function csvResultHead(text: string, edits: readonly CsvTextEdit[], limit: numbe
   let pos = 0;
   for (const e of edits) {
     if (out.length >= limit) break;
+    // an edit far into a large file: the head is already known (slicing up to it would copy megabytes)
+    if (e.start - pos >= limit) return out + text.slice(pos, pos + limit);
     out += text.slice(pos, e.start) + e.text;
     pos = e.end;
   }
@@ -8304,7 +8330,8 @@ export function shiftCsvIndex(idx: CsvIndex, edits: CsvTextEdit[], text: string)
   let r = 0;
   for (let g = 0; g < regions.length; g++) {
     const { ra, rb, before, after } = regions[g];
-    for (; r < ra; r++) out.push(idx.start[r] + before, idx.contentEnd[r] + before, idx.end[r] + before);
+    out.copy(idx, r, ra, before);
+    r = Math.max(r, ra);
     let pos = idx.start[ra] + before;
     const target = idx.end[rb] + after;
     if (pos >= n) return full();
@@ -8330,7 +8357,7 @@ export function shiftCsvIndex(idx: CsvIndex, edits: CsvTextEdit[], text: string)
     }
   }
   const shift = growth;
-  for (; r < n0; r++) out.push(idx.start[r] + shift, idx.contentEnd[r] + shift, idx.end[r] + shift);
+  out.copy(idx, r, n0, shift);
   return {
     start: out.start,
     contentEnd: out.contentEnd,
