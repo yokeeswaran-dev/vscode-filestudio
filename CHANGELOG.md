@@ -80,6 +80,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   responsive), a lighter caret above about 1,500 weight points (typing stays under 30 ms up to about 3,000 mixed
   blocks), and a new limit of 10,000 weight points (tables and lists count more than paragraphs) above which Text edit
   is used.
+- A big document in Edit mode no longer freezes the page for one to two seconds when the Loading message ends: the
+  editor first draws only the blocks on screen, and draws the rest a few at a time while the page is idle.
 - Edit mode keeps your typing when it is made right after Ctrl+Z, if it does not touch the text that the undo changed.
   Typing that does touch it is still dropped with a message.
 - Edit mode no longer adds a blank line next to a heading or a code fence that had none, and a setext heading keeps

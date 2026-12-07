@@ -12339,7 +12339,88 @@ function mdwPlugins(mw, hooks) {
       },
     });
   });
-  return [fsRaw, guard, cellCaret];
+  // (0.2.1, B2) The lite editor (viewer.css: blocks away from the view are not drawn). The block with the selection is drawn
+  // (`md-sel`: the table buttons stick out of it; the caret gives no :focus-within). After the load, idle steps mark the
+  // other blocks (`md-drawn`); at the end the lite class goes, so scrolling and Select all cost what they cost in a normal
+  // document. Not decorations: a changed decoration made ProseMirror draw the blocks again (200 ms a step).
+  const liteDraw = $prose(
+    () =>
+      new Plugin({
+        view: (/** @type {any} */ view) => {
+          const lite = mdw.lite;
+          let handle = 0;
+          let next = 0;
+          let done = !lite;
+          /** @type {Element | null} */
+          let sel = null;
+          const holder = () => view.dom.closest('.md-wysiwyg-editor');
+          // A class is not content: ProseMirror's own DOM observer is paused, as when ProseMirror itself draws, so the change
+          // is never read back as an edit. Without that (internal) observer API nothing is marked: the editor stays lite.
+          const mark = (/** @type {() => void} */ fn) => {
+            const observer = view.domObserver;
+            if (!observer || typeof observer.stop !== 'function' || typeof observer.start !== 'function') return;
+            observer.stop();
+            try {
+              fn();
+            } finally {
+              observer.start();
+            }
+          };
+          const stop = () => {
+            cancelIdleCallback(handle);
+            handle = 0;
+          };
+          const step = () => {
+            handle = 0;
+            if (done) return;
+            const kids = view.dom.children;
+            if (next >= kids.length) {
+              done = true;
+              holder()?.classList.remove('md-wysiwyg-lite');
+              return;
+            }
+            mark(() => {
+              for (const end = Math.min(kids.length, next + MD_LITE_DRAW_STEP); next < end; next++) kids[next].classList.add('md-drawn');
+            });
+            handle = requestIdleCallback(step, { timeout: MD_LITE_DRAW_TIMEOUT_MS });
+          };
+          const select = () => {
+            const $head = view.state.selection.$head;
+            const dom = !done && $head.depth ? view.nodeDOM($head.before(1)) : null;
+            if (dom === sel) return;
+            mark(() => {
+              sel?.classList.remove('md-sel');
+              if (dom instanceof Element) dom.classList.add('md-sel');
+            });
+            sel = dom instanceof Element ? dom : null;
+          };
+          mdw.draw = {
+            reset: () => {
+              stop();
+              if (!lite) return;
+              done = false;
+              next = 0;
+              holder()?.classList.add('md-wysiwyg-lite');
+              mark(() => {
+                for (const el of view.dom.querySelectorAll(':scope > .md-drawn')) el.classList.remove('md-drawn');
+              });
+            },
+            start: () => {
+              stop();
+              if (!done) handle = requestIdleCallback(step, { timeout: MD_LITE_DRAW_TIMEOUT_MS });
+            },
+          };
+          return {
+            update: select,
+            destroy: () => {
+              stop();
+              mdw.draw = null;
+            },
+          };
+        },
+      }),
+  );
+  return [fsRaw, guard, cellCaret, liteDraw];
 }
 
 /**
@@ -13049,6 +13130,9 @@ const MD_WYSIWYG_STEP_NODES = 60;
  * dragged block and the caret between blocks (gap cursor) are given up.
  */
 const MD_WYSIWYG_LITE_WEIGHT = 1500;
+/** (0.2.1, B2) The lite editor draws this many more blocks per idle step after the load (about 20-30 ms of style + layout). */
+const MD_LITE_DRAW_STEP = 60;
+const MD_LITE_DRAW_TIMEOUT_MS = 200;
 /** The table block selects a clicked cell one animation frame (or 20 ms) after the click: a node selection this soon is that one. */
 const MD_CELL_CLICK_MS = 500;
 /** An edit the host does not answer within this time is given up (the editor is reloaded from the source). */
@@ -13097,6 +13181,8 @@ const mdw = {
   progress: '',
   /** The editor was made without the cursor feature and the heading-id pass (big document). */
   lite: false,
+  /** (0.2.1, B2) The lite editor's draw steps (mdwPlugins, liteDraw): `reset` before a load, `start` when it is shown. @type {{ reset: () => void, start: () => void } | null} */
+  draw: null,
 };
 
 /**
@@ -13129,6 +13215,7 @@ async function mdwEnter() {
     if (!mdw.editor) await mdwCreate(mw, frame, session);
     if (session !== mdw.session || mdState.mode !== 'wysiwyg') return;
     const loadedSource = mdState.source;
+    mdw.draw?.reset();
     mdw.loadingSession = session;
     let loaded;
     try {
@@ -13151,6 +13238,7 @@ async function mdwEnter() {
     mdw.version = mdState.version;
     mdw.ready = true;
     mdwShow(true);
+    if (!(/** @type {any} */ (globalThis).__fsTestHooks?.mdwHoldDraw)) mdw.draw?.start();
     mdwApplyReadonly();
     if (announce) mdFlash('Edit mode is ready.'); // the live region only said "Loading" before
     mdFrameRefresh();
@@ -13186,6 +13274,8 @@ async function mdwCreate(mw, frame, session) {
   // virtual cursor (the costly layout read per key) is off.
   builder.addFeature(mw.cursor.cursor, lite ? { virtual: false } : undefined);
   mdw.lite = lite;
+  // The page lays out and paints only the blocks near the view (viewer.css): shown at once, all blocks took 1-2 s in one task.
+  holder.classList.toggle('md-wysiwyg-lite', lite);
   const editor = builder.editor;
   for (const plugin of mdwPlugins(mw, {
     onChange: mdwOnChange,
@@ -13738,10 +13828,31 @@ function mdwItemDom(line) {
 
 /** Scrolls the editor to the block of a source line (a heading of the table of contents). @param {number} line */
 function mdwScrollToLine(line) {
-  const dom = mdwItemDom(line);
+  let dom = mdwItemDom(line);
   const frame = mdFrame;
   if (!dom || !frame) return;
-  frame.wysiwyg.scrollTop += dom.getBoundingClientRect().top - frame.wysiwyg.getBoundingClientRect().top;
+  const scroller = frame.wysiwyg;
+  const align = () => {
+    // The block was drawn again (an edit, a host update): find its new DOM.
+    if (dom && !dom.isConnected) dom = mdwItemDom(line);
+    if (dom) scroller.scrollTop += dom.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+  };
+  align();
+  // The lite editor: the blocks near the new view get their real height a few frames later (viewer.css): keep aligning,
+  // until the user scrolls or clicks.
+  let frames = mdw.lite ? 10 : 0;
+  const user = ['wheel', 'keydown', 'pointerdown', 'touchstart'];
+  const stop = () => {
+    frames = 0;
+    for (const type of user) scroller.removeEventListener(type, stop, true);
+  };
+  if (frames) for (const type of user) scroller.addEventListener(type, stop, { capture: true, passive: true });
+  const again = () => {
+    if (frames-- <= 0) return stop();
+    align();
+    requestAnimationFrame(again);
+  };
+  requestAnimationFrame(again);
   mdTocCurrentSoon();
 }
 

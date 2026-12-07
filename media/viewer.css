@@ -2969,6 +2969,17 @@ body.vscode-high-contrast-light .md-wysiwyg {
 .md-wysiwyg .md-wysiwyg-readonly .milkdown-slash-menu {
   display: none;
 }
+/* (0.2.1, B2) A heavy document (the lite editor): blocks away from the view skip style, layout and paint, until the idle
+   steps after the load mark them (.md-drawn, viewer.js liteDraw) and the lite class goes. A block under the pointer or
+   with the selection (.md-sel) is fully drawn: the table handles and their buttons stick out of the block (not clipped).
+   The first and last blocks are always laid out: Ctrl+Home / Ctrl+End put the caret by layout. */
+.md-wysiwyg .md-wysiwyg-lite .ProseMirror > :not(.ProseMirror-gapcursor, .md-drawn, .md-sel, :first-child, :last-child) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 3em;
+}
+.md-wysiwyg .md-wysiwyg-lite .ProseMirror > :hover {
+  content-visibility: visible;
+}
 @media (max-width: 720px) {
   .md-wysiwyg .milkdown .ProseMirror {
     padding: 16px 16px 48px;
