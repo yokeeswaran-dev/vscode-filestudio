@@ -123,13 +123,15 @@ H.suite('markdown diagram toolbar (D5)', ({ test }) => {
           label: t.getAttribute('aria-label'),
           position: getComputedStyle(t).position,
           opacity: getComputedStyle(t).opacity,
+          noHover: matchMedia('(hover: none)').matches,
           tools: [...t.querySelectorAll('button')].map((b) => [b.dataset.act, b.getAttribute('aria-label'), b.tabIndex]),
         };
       });
       assert.equal(bar.role, 'toolbar');
       assert.equal(bar.label, 'Diagram tools');
       assert.equal(bar.position, 'absolute');
-      assert.equal(bar.opacity, '0', 'hidden until hover or focus');
+      // Headless Chrome on a Linux CI runner has no pointer device, so (hover: none) matches: the CSS then always shows the tools.
+      assert.equal(bar.opacity, bar.noHover ? '1' : '0', bar.noHover ? 'always shown without a hover device' : 'hidden until hover or focus');
       assert.deepEqual(
         bar.tools.map((t) => t[0]),
         ['zoomIn', 'zoomOut', 'fit', 'copy', 'saveSvg', 'savePng', 'full'],
