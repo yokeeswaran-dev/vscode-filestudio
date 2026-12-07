@@ -50,6 +50,29 @@ test('decodeDiagramImage: rejects SVG that can run script (event handler, prefix
   assert.ok(decode('svg', good));
 });
 
+test('decodeDiagramImage: a non-ASCII namespace prefix or a raw ">" inside a quoted value does not hide script', () => {
+  const bad = [
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:é="http://www.w3.org/2000/svg"><é:script>alert(1)</é:script></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" xmlns:é="http://www.w3.org/1999/xlink"><a é:href="javascript:alert(1)"><rect/></a></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><a·b:script>alert(1)</a·b:script></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect title=">" onclick="alert(1)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" data-x=">" onload="alert(1)"><rect/></svg>',
+    "<svg xmlns=\"http://www.w3.org/2000/svg\"><a title='>' href=\"javascript:alert(1)\"><rect/></a></svg>",
+  ];
+  for (const svg of bad) assert.equal(decode('svg', svg), undefined, svg);
+  // A '>' in a quoted value or text that only looks like a handler stays accepted.
+  assert.ok(decode('svg', '<svg xmlns="http://www.w3.org/2000/svg"><rect title="a > b"/><text>x onload= y</text></svg>'));
+});
+
+test('decodeDiagramImage: relative links with ":" or "&" after the path are kept; entities are decoded before the scheme check', () => {
+  const link = (href) => `<svg xmlns="http://www.w3.org/2000/svg"><a href="${href}"><rect/></a></svg>`;
+  for (const href of ['page?a=1&amp;b=2', 'docs/a:b.md', './x.md#sec:1', '../q?t=10:30&amp;x=&#49;', '#top&amp;', '?a&#x3a;b', 'a.md?x=1&#38;y=2']) {
+    assert.ok(decode('svg', link(href)), href);
+  }
+  const schemes = ['&#106;avascript:x', 'java&#x73;cript&#58;x', 'javascript&colon;x', 'vbscript:x', 'data:text/html,x', 'file:///c:/x', 'x&#0000058;y', 'a&#x110000;:b', 'java&#9;script:x'];
+  for (const href of schemes) assert.equal(decode('svg', link(href)), undefined, href);
+});
+
 // ----- MarkdownView.saveDiagram: the save flow -----
 
 const fs = require('node:fs');

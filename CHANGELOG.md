@@ -75,7 +75,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   back. The split scroll sync is removed.
 - The toolbar mode **WYSIWYG** is now called **Edit** (toolbar, messages, settings, documentation).
 - The setting **FileStudio > Markdown: Default Mode** now has the values `preview` and `edit`. Old values keep working:
-  `wysiwyg` opens in Edit, and `split` (the split view no longer exists) opens in Preview.
+  `wysiwyg` opens in Edit, and `split` (the split view no longer exists) opens in Preview. When a setting has an old
+  value, FileStudio says so once with an **Update setting** button; your settings file changes only when you click it.
+- **Text edit** has its own button look next to the Preview | Edit switch (it is an action, not a mode). On a narrow
+  panel the toolbar wraps to a second line, so no button is cut off. A long status message is shortened (…) and
+  does not make the toolbar taller.
+- **Save as PNG** and **Copy** of a large diagram no longer freeze the Preview: the picture is drawn in parts (the
+  longest pause for a 24-megapixel picture went from about 0.9 s to about 0.2 s).
 - Edit mode on big documents: a Loading message with a percentage while the editor is built (the page stays
   responsive), a lighter caret above about 1,500 weight points (typing stays under 30 ms up to about 3,000 mixed
   blocks), and a new limit of 10,000 weight points (tables and lists count more than paragraphs) above which Text edit
@@ -96,6 +102,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the text instead of taking its width.
 
 ### Fixed
+
+#### Markdown
+
+- **Save as SVG** of a diagram with a relative link such as `page?a=1&b=2` or `docs/a:b.md` works. Before, it said
+  that the image is not valid. Links to other schemes (for example `javascript:`) are still refused.
+- **Save as SVG** also refuses a diagram with a script or an event handler hidden behind a namespace prefix with
+  non-ASCII letters, or behind a `>` inside an attribute value.
+- On a narrow panel, the table of contents stays closed after you jump to a heading from it, also after a reload.
 
 #### Spreadsheets (`.xlsx`)
 

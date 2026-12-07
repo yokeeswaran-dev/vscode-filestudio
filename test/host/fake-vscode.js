@@ -372,8 +372,19 @@ async function openTextDocument(uri) {
 /** 'section.key' -> value (e.g. 'files.readonlyInclude'). */
 const config = new Map();
 const onDidChangeConfiguration = new EventEmitter();
+/** (0.2.1) 'section.key' -> { globalValue, workspaceValue, workspaceFolderValue } for inspect(); update() writes there and records 'configUpdate'. */
+const configScopes = new Map();
+const ConfigurationTarget = { Global: 1, Workspace: 2, WorkspaceFolder: 3 };
+const SCOPE_FIELD = { 1: 'globalValue', 2: 'workspaceValue', 3: 'workspaceFolderValue' };
 function getConfiguration(section) {
-  return { get: (key, fallback) => (config.has(`${section}.${key}`) ? config.get(`${section}.${key}`) : fallback) };
+  return {
+    get: (key, fallback) => (config.has(`${section}.${key}`) ? config.get(`${section}.${key}`) : fallback),
+    inspect: (key) => ({ key: `${section}.${key}`, ...(configScopes.get(`${section}.${key}`) || {}) }),
+    async update(key, value, target) {
+      record('configUpdate', `${section}.${key}`, value, target);
+      configScopes.set(`${section}.${key}`, { ...(configScopes.get(`${section}.${key}`) || {}), [SCOPE_FIELD[target]]: value });
+    },
+  };
 }
 /** A string glob (absolute path) or RelativePattern (path under its base) against the document, case-insensitive. */
 function globRegExp(glob) {
@@ -457,6 +468,8 @@ const registrations = { providers: [], commands: new Map() };
 /** Answer of the next showQuickPick: a function (items) -> item. */
 const quickPick = { answer: (items) => items[0] };
 const saveDialog = { answer: () => undefined };
+/** (0.2.1) Answer of the next showInformationMessage: a function (items) -> item (undefined = closed). */
+const infoMessage = { answer: () => undefined };
 const workspaceFolders = [];
 
 const onDidChangeVisibleRanges = new EventEmitter();
@@ -472,7 +485,10 @@ function makeEditor(document) {
 }
 const window = {
   createOutputChannel: (name, options) => createLogChannel(name, options),
-  showInformationMessage: async (message) => record('info', message),
+  showInformationMessage: async (message, ...items) => {
+    record('info', message, ...items);
+    return infoMessage.answer(items);
+  },
   showWarningMessage: async (message) => record('warning', message),
   showErrorMessage: async (message) => record('errorMessage', message),
   showQuickPick: async (items, options) => {
@@ -511,6 +527,8 @@ const window = {
 };
 
 const workspace = {
+  /** undefined = a single folder (or no folder); a Uri = a .code-workspace (multi-root). */
+  workspaceFile: undefined,
   fs: fsApi,
   createFileSystemWatcher,
   getConfiguration,
@@ -595,7 +613,10 @@ function reset() {
   tabGroup.tabs = [];
   textDocuments.clear();
   config.clear();
+  configScopes.clear();
+  infoMessage.answer = () => undefined;
   workspaceFolders.length = 0;
+  workspace.workspaceFile = undefined;
   registrations.providers.length = 0;
   registrations.commands.clear();
   quickPick.answer = (items) => items[0];
@@ -622,6 +643,7 @@ module.exports = {
   TabInputCustom,
   TabInputNotebook,
   RelativePattern,
+  ConfigurationTarget,
   window,
   workspace,
   commands,
@@ -632,6 +654,8 @@ module.exports = {
     calls,
     logLines,
     config,
+    configScopes,
+    infoMessage,
     textDocuments,
     registrations,
     tabGroup,

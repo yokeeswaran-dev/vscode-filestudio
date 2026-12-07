@@ -543,6 +543,86 @@ test('package.json: setting values are preview and edit (old ones listed as old 
   }
 });
 
+// ----- old values: one message, the setting changes only on "Update setting", in the scope where it was found -----
+
+function openWith(provider, name) {
+  const uri = writeTmp(name, DOC);
+  const document = new T.FakeTextDocument(uri, DOC);
+  T.textDocuments.set(uri.toString(), document);
+  provider.resolveCustomTextEditor(document, T.createPanel(), token);
+}
+
+test('old defaultMode value: one information message per session; closing it changes nothing', async () => {
+  T.reset();
+  T.configScopes.set('fileStudio.markdown.defaultMode', { globalValue: 'split' });
+  const provider = new host.TextViewerProvider(extensionUri, 'markdown');
+  openWith(provider, 'old-1.md');
+  openWith(provider, 'old-2.md');
+  await tick(20);
+  const infos = callsOf('info');
+  assert.equal(infos.length, 1);
+  assert.match(infos[0][1], /fileStudio\.markdown\.defaultMode.*"split".*user settings.*"preview"/);
+  assert.equal(infos[0][2], 'Update setting');
+  assert.deepEqual(callsOf('configUpdate'), [], 'never written without the click');
+});
+
+test('old defaultMode value: "Update setting" writes the new name only in the scopes that had an old value', async () => {
+  T.reset();
+  vscode.workspace.workspaceFile = vscode.Uri.file('/ws/multi.code-workspace'); // multi-root: folder settings are their own file
+  T.configScopes.set('fileStudio.markdown.defaultMode', { globalValue: 'preview', workspaceValue: 'wysiwyg', workspaceFolderValue: 'split' });
+  T.infoMessage.answer = (items) => items[0];
+  openWith(new host.TextViewerProvider(extensionUri, 'markdown'), 'old-3.md');
+  await waitFor(() => callsOf('configUpdate').length === 2, 3000, 'updates');
+  assert.deepEqual(
+    callsOf('configUpdate').map((c) => c.slice(1)).sort((a, b) => a[2] - b[2]),
+    [['fileStudio.markdown.defaultMode', 'edit', vscode.ConfigurationTarget.Workspace], ['fileStudio.markdown.defaultMode', 'preview', vscode.ConfigurationTarget.WorkspaceFolder]],
+  );
+});
+
+test('old defaultMode value in a single-folder workspace: one settings file is named once and written once', async () => {
+  T.reset();
+  // VS Code reports the folder's .vscode/settings.json as both the workspace and the folder value (no .code-workspace).
+  T.configScopes.set('fileStudio.markdown.defaultMode', { workspaceValue: 'wysiwyg', workspaceFolderValue: 'wysiwyg' });
+  T.infoMessage.answer = (items) => items[0];
+  openWith(new host.TextViewerProvider(extensionUri, 'markdown'), 'old-single.md');
+  await waitFor(() => callsOf('configUpdate').length >= 1, 3000, 'update');
+  await tick(30);
+  const text = callsOf('info')[0][1];
+  assert.doesNotMatch(text, /folder settings/, text);
+  assert.equal(text.match(/"wysiwyg"/g).length, 1, text);
+  assert.deepEqual(callsOf('configUpdate').map((c) => c.slice(1)), [['fileStudio.markdown.defaultMode', 'edit', vscode.ConfigurationTarget.Workspace]]);
+});
+
+test('old defaultMode value split: the message says the split view was removed (not renamed); each value is next to its scope', async () => {
+  T.reset();
+  vscode.workspace.workspaceFile = vscode.Uri.file('/ws/multi.code-workspace');
+  T.configScopes.set('fileStudio.markdown.defaultMode', { globalValue: 'split', workspaceFolderValue: 'wysiwyg' });
+  openWith(new host.TextViewerProvider(extensionUri, 'markdown'), 'old-split.md');
+  await tick(20);
+  const text = callsOf('info')[0][1];
+  assert.match(text, /"split" in your user settings \(the split view was removed; this value opens Preview, the new value is "preview"\)/, text);
+  assert.match(text, /"wysiwyg" in your folder settings \(its new name is "edit"\)/, text);
+  assert.doesNotMatch(text, /"split"[^(]*\(its new name/, text);
+});
+
+test('new or missing defaultMode values: no message; a value changed before the click is not overwritten', async () => {
+  T.reset();
+  T.configScopes.set('fileStudio.markdown.defaultMode', { globalValue: 'edit' });
+  openWith(new host.TextViewerProvider(extensionUri, 'markdown'), 'new-1.md');
+  await tick(20);
+  assert.deepEqual(callsOf('info'), []);
+  T.reset();
+  T.configScopes.set('fileStudio.markdown.defaultMode', { globalValue: 'split' });
+  T.infoMessage.answer = (items) => {
+    T.configScopes.set('fileStudio.markdown.defaultMode', { globalValue: 'edit' }); // the user changed it meanwhile
+    return items[0];
+  };
+  openWith(new host.TextViewerProvider(extensionUri, 'markdown'), 'new-2.md');
+  await tick(30);
+  assert.equal(callsOf('info').length, 1);
+  assert.deepEqual(callsOf('configUpdate'), []);
+});
+
 // ===== fidelity (contract §8.6, D-072) =====
 
 test('an edit before the save check has finished is refused (fidelity) and never applied', async () => {

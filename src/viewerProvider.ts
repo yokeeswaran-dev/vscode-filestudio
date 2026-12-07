@@ -1136,18 +1136,44 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
 export function decodeDiagramImage(format: 'svg' | 'png', data: string): Uint8Array | undefined {
   if (format === 'svg') {
     if (!/^\s*(<\?xml[^>]*\?>\s*)?<svg[\s>]/i.test(data)) return undefined;
-    // script elements (also with a namespace prefix), embedded documents, on* event handler attributes
-    if (/<([\w.-]+:)?(script|iframe|embed|object)[\s>/]/i.test(data) || /<[^>]*?[\s/]on[a-z]+\s*=/i.test(data)) return undefined;
-    // Links and sources: web, mail and raster data: URLs, or a fragment / relative URL without ':' or '&' (an entity could hide a scheme).
-    for (const m of data.matchAll(/[\s/](?:[\w.-]+:)?(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi)) {
-      const value = (m[1] ?? m[2] ?? m[3] ?? '').replace(/[\s\u0000-\u001f]/g, '');
-      if (!/^(https?:|mailto:|data:image\/(png|jpe?g|gif|webp)[;,])/i.test(value) && /[:&]/.test(value)) return undefined;
+    // script elements and embedded documents, with any namespace prefix (XML names can have non-ASCII characters)
+    if (/<([^\s<>/=:'"!?]+:)?(script|iframe|embed|object)[\s>/]/i.test(data)) return undefined;
+    // Each start tag with its quoted values: a raw '>' is allowed in a value, a raw '<' is not (so a scan stops at the next '<').
+    for (const tag of data.matchAll(/<[^\s<>/!?](?:[^<>"']|"[^"<]*"|'[^'<]*')*>/g)) {
+      const attrs = tag[0].replace(/^<[^\s/>]*/, '');
+      for (const m of attrs.matchAll(/([^\s=>"'/]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/g)) {
+        const name = m[1].slice(m[1].lastIndexOf(':') + 1).toLowerCase();
+        if (name.startsWith('on')) return undefined; // event handler
+        if (name !== 'href' && name !== 'src') continue;
+        // Links and sources: web, mail and raster data: URLs, or a fragment / relative URL: no ':' before the first '/',
+        // '?' or '#' (that would be a scheme), checked after the entities are decoded (an entity could hide a scheme).
+        const decoded = decodeXmlReferences(m[2] ?? m[3] ?? m[4] ?? '');
+        if (decoded === undefined) return undefined;
+        const value = decoded.replace(/[\s\u0000-\u001f]/g, '');
+        if (!/^(https?:|mailto:|data:image\/(png|jpe?g|gif|webp)[;,])/i.test(value) && /^[^/?#]*:/.test(value)) return undefined;
+      }
     }
     return new TextEncoder().encode(data);
   }
   const bytes = new Uint8Array(Buffer.from(data, 'base64'));
   const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
   return bytes.length > signature.length && signature.every((b, i) => bytes[i] === b) ? bytes : undefined;
+}
+
+/**
+ * An attribute value with its character references decoded (numeric, and the five XML names, also without ';' as HTML
+ * reads them), or undefined for any other name (HTML knows names such as "&colon;") or a code point that does not exist.
+ */
+function decodeXmlReferences(value: string): string | undefined {
+  const names: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+  let ok = true;
+  const out = value.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z][a-z0-9]*);?/gi, (_, ref: string) => {
+    if (ref[0] !== '#') return names[ref.toLowerCase()] ?? ((ok = false), '');
+    const code = ref[1] === 'x' || ref[1] === 'X' ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+    if (!(code > 0 && code <= 0x10ffff)) return (ok = false), '';
+    return String.fromCodePoint(code);
+  });
+  return ok ? out : undefined;
 }
 
 /** One error line for users: the error message without the stack. */
@@ -4680,6 +4706,9 @@ function textKindFor(uri: vscode.Uri, fallback: 'csv' | 'markdown'): 'csv' | 'ma
  * extension, with the kind this instance was registered for as fallback. The TextDocument stays the source of truth.
  */
 export class TextViewerProvider implements vscode.CustomTextEditorProvider {
+  /** (0.2.1) The message about an old fileStudio.markdown.defaultMode value was shown (once per session). */
+  private oldModeOffered = false;
+
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly defaultKind: 'csv' | 'markdown',
@@ -4696,7 +4725,10 @@ export class TextViewerProvider implements vscode.CustomTextEditorProvider {
     panel.webview.options = webviewOptions(roots);
     panel.webview.html = getHtml(panel.webview, this.extensionUri, kind, fileNameOf(document.uri));
     if (kind === 'csv') new CsvView(document, panel);
-    else new MarkdownView(document, panel);
+    else {
+      new MarkdownView(document, panel);
+      if (!this.oldModeOffered) this.oldModeOffered = offerMarkdownModeUpdate(document.uri);
+    }
   }
 }
 
@@ -5700,6 +5732,51 @@ function markdownMode(uri: vscode.Uri): MarkdownMode {
   // 0.2.1: the values are 'preview' and 'edit'. Old values keep working: 'wysiwyg' (old name of Edit) = 'edit';
   // 'split' (the split view was removed) = 'preview'. Anything else = 'preview'.
   return mode === 'edit' || mode === 'wysiwyg' ? 'wysiwyg' : 'preview';
+}
+
+/** (0.2.1) Old values of fileStudio.markdown.defaultMode and the value with the same meaning now. */
+const MD_OLD_MODE_VALUES: Record<string, string> = { split: 'preview', wysiwyg: 'edit' };
+const MD_MODE_SCOPES = [
+  { field: 'globalValue', target: vscode.ConfigurationTarget.Global, name: 'user settings' },
+  { field: 'workspaceValue', target: vscode.ConfigurationTarget.Workspace, name: 'workspace settings' },
+  { field: 'workspaceFolderValue', target: vscode.ConfigurationTarget.WorkspaceFolder, name: 'folder settings' },
+] as const;
+
+/** The settings scopes of `uri` where fileStudio.markdown.defaultMode has an old value. */
+function oldMarkdownModeScopes(uri: vscode.Uri) {
+  const info = vscode.workspace.getConfiguration('fileStudio', uri).inspect<string>('markdown.defaultMode');
+  return MD_MODE_SCOPES.flatMap((scope) => {
+    // Without a .code-workspace file, the folder value is the workspace value (the same .vscode/settings.json).
+    if (scope.target === vscode.ConfigurationTarget.WorkspaceFolder && !vscode.workspace.workspaceFile) return [];
+    const value = info?.[scope.field];
+    return typeof value === 'string' && Object.hasOwn(MD_OLD_MODE_VALUES, value) ? [{ ...scope, value }] : [];
+  });
+}
+
+/**
+ * (0.2.1) When fileStudio.markdown.defaultMode has an old value, says so once with an "Update setting" button. The
+ * settings files are changed only after the click (data safety: they can be tracked files), in the scopes that still
+ * have an old value then. Returns whether the message was shown.
+ */
+function offerMarkdownModeUpdate(uri: vscode.Uri): boolean {
+  const found = oldMarkdownModeScopes(uri);
+  if (!found.length) return false;
+  const why = (value: string) =>
+    value === 'split'
+      ? 'the split view was removed; this value opens Preview, the new value is "preview"'
+      : `its new name is "${MD_OLD_MODE_VALUES[value]}"`;
+  const where = found.map((s) => `"${s.value}" in your ${s.name} (${why(s.value)})`).join(' and ');
+  const message = `FileStudio: the setting fileStudio.markdown.defaultMode has the old value ${where}. It still works.`;
+  void vscode.window.showInformationMessage(message, 'Update setting').then(async (choice) => {
+    if (choice !== 'Update setting') return;
+    try {
+      const config = vscode.workspace.getConfiguration('fileStudio', uri);
+      for (const s of oldMarkdownModeScopes(uri)) await config.update('markdown.defaultMode', MD_OLD_MODE_VALUES[s.value], s.target);
+    } catch (err) {
+      void vscode.window.showErrorMessage(`FileStudio could not update the setting: ${errorMessageOf(err)}`);
+    }
+  });
+  return true;
 }
 
 /** Settings that make VS Code treat a file as read-only (re-checked when one of them changes). */

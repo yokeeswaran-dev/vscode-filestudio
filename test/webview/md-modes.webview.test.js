@@ -128,6 +128,79 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
+  test('Text edit is a plain button with its own look, not a third segment of the Preview | Edit group', async (h) =>
+    h.use(mdHost('look.md', DOC), {}, async (view) => {
+      const r = await view.eval(() => {
+        const b = document.querySelector('.md-text-btn');
+        const g = document.querySelector('.md-modes[role=radiogroup]');
+        const s = getComputedStyle(b);
+        return {
+          inGroup: !!b.closest('.md-modes'),
+          segmentClass: b.classList.contains('md-mode-btn'),
+          gap: Math.round(b.getBoundingClientRect().left - g.getBoundingClientRect().right),
+          radius: parseFloat(s.borderTopLeftRadius),
+          border: s.borderTopStyle,
+          role: b.getAttribute('role'),
+        };
+      });
+      assert.deepEqual([r.inGroup, r.segmentClass, r.role], [false, false, null]);
+      assert.ok(r.gap >= 4, `space between the group and Text edit: ${r.gap}px`);
+      assert.ok(r.radius >= 2 && r.border === 'solid', JSON.stringify(r));
+    }));
+
+  for (const width of [226, 180]) {
+    test(`narrow panel (${width}px): the toolbar wraps; Text edit is not cut off and nothing scrolls sideways`, async (h) =>
+      h.use(mdHost('narrow.md', DOC), { width }, async (view) => {
+        const r = await view.eval(() => {
+          const bar = document.querySelector('.md-toolbar');
+          const box = bar.getBoundingClientRect();
+          return {
+            barScroll: bar.scrollWidth - bar.clientWidth,
+            pageScroll: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            buttons: [...bar.querySelectorAll('button:not([hidden])')].map((b) => {
+              const x = b.getBoundingClientRect();
+              const hit = document.elementFromPoint(x.left + x.width / 2, x.top + x.height / 2);
+              return { text: b.textContent || b.title, inside: x.left >= box.left - 0.5 && x.right <= box.right + 0.5 && x.bottom <= box.bottom + 0.5, hit: !!hit && b.contains(hit) };
+            }),
+          };
+        });
+        assert.ok(r.barScroll <= 0 && r.pageScroll <= 0, JSON.stringify(r));
+        assert.deepEqual(r.buttons.filter((b) => !b.inside || !b.hit), [], 'buttons cut off or covered');
+        assert.ok(r.buttons.some((b) => b.text === 'Text edit'));
+      }));
+  }
+
+  for (const width of [520, 640, 800]) {
+    test(`${width}px panel: a long status message or the Edit anyway button does not make the toolbar taller (no layout shift)`, async (h) =>
+      h.use(mdHost('shift.md', DOC), { width }, async (view) => {
+        const measure = () =>
+          view.eval(() => [document.querySelector('.md-toolbar').getBoundingClientRect().height, document.querySelector('.md-body').getBoundingClientRect().top].map(Math.round));
+        const before = await measure();
+        await view.eval(() => {
+          document.querySelector('.md-status').textContent = 'FileStudio could not save your last change. The editor was reloaded from the file.';
+        });
+        assert.deepEqual(await measure(), before, 'long status');
+        await view.eval(() => {
+          document.querySelector('.md-anyway').hidden = false;
+        });
+        assert.deepEqual(await measure(), before, 'long status + Edit anyway');
+      }));
+  }
+
+  for (const theme of ['light', 'hc', 'hcl']) {
+    test(`${theme}: Text edit has the height of the Preview | Edit group; in high contrast it shows a hover outline`, async (h) =>
+      h.use(mdHost('btn.md', DOC), { theme }, async (view) => {
+        const r = await view.eval(() => ({
+          text: Math.round(document.querySelector('.md-text-btn').getBoundingClientRect().height),
+          group: Math.round(document.querySelector('.md-modes').getBoundingClientRect().height),
+        }));
+        assert.equal(r.text, r.group, JSON.stringify(r));
+        if (theme === 'light') return;
+        await view.page.hover('.md-text-btn');
+        assert.equal(await view.eval(() => getComputedStyle(document.querySelector('.md-text-btn')).outlineStyle), 'dashed');
+      }));
+  }
+
   test('too large for Edit: the button is off with the host\'s reason; Text edit still works and is sent to the host', async (h) => {
     const reason = 'This file is too large for Edit mode. Use Text edit to change the Markdown source.';
     const host = mdHost('big.md', DOC, { limits: { wysiwyg: false, reason } });

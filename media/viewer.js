@@ -10159,6 +10159,8 @@ const MD_DIAGRAM_PAN_STEP = 40;
 const MD_DIAGRAM_PNG_MAX_SIDE = 16384;
 /** ...and it has no more pixels than this (memory, and the time the page is blocked while it is drawn). */
 const MD_DIAGRAM_PNG_MAX_PIXELS = 24e6;
+/** The PNG is drawn in bands of about this many pixels, one per task (see mdDiagramPng). */
+const MD_DIAGRAM_PNG_BAND_PIXELS = 1e6;
 /** The pointer must move this far (px) before a press on a zoomed diagram is a drag (and not a click on a link in it). */
 const MD_DIAGRAM_DRAG_SLOP = 4;
 const MD_DIAGRAM_DONE_MS = 1600;
@@ -10567,17 +10569,23 @@ async function mdDiagramPng(svg) {
     picture.onerror = () => reject(new Error('The browser could not draw the diagram.'));
     picture.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(image.text);
   });
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(image.width * scale));
-  canvas.height = Math.max(1, Math.round(image.height * scale));
-  const context = canvas.getContext('2d');
+  const canvas = new OffscreenCanvas(Math.max(1, Math.round(image.width * scale)), Math.max(1, Math.round(image.height * scale)));
+  const context = canvas.getContext('2d', { willReadFrequently: true });
   if (!context) throw new Error('No canvas.');
   context.fillStyle = image.background;
   context.fillRect(0, 0, canvas.width, canvas.height);
-  context.drawImage(picture, 0, 0, canvas.width, canvas.height);
-  const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
-  if (!blob) throw new Error('The PNG could not be made.');
-  return /** @type {Blob} */ (blob);
+  // Drawn in bands with a pause between them: one drawImage of a 24 Mpx diagram blocked the page for about 0.9 s. A worker
+  // would need `worker-src` in the Markdown CSP (not weakened). getImageData makes the band draw now, not at the encode.
+  // Measured (24 Mpx, test md-view-tools): longest block 895 ms before, about 150-190 ms now.
+  const ky = canvas.height / image.height;
+  const band = Math.max(1, Math.floor(MD_DIAGRAM_PNG_BAND_PIXELS / canvas.width));
+  for (let y = 0; y < canvas.height; y += band) {
+    const rows = Math.min(band, canvas.height - y);
+    context.drawImage(picture, 0, y / ky, image.width, rows / ky, 0, y, canvas.width, rows);
+    context.getImageData(0, y, 1, 1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  return canvas.convertToBlob({ type: 'image/png' });
 }
 
 /**
@@ -11529,9 +11537,8 @@ function mdBuildFrame(view) {
     group.append(button);
   }
   group.addEventListener('keydown', mdOnModeKeyDown);
-  // "Text edit" is an action, not a mode: it has no radio state and no data-mode.
-  const textGroup = h('div', { class: 'md-modes md-text-edit' },
-    h('button', { class: 'md-mode-btn md-text-btn', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text' }) }, 'Text edit'));
+  // "Text edit" is an action, not a mode: a plain button with its own look, no radio state and no data-mode.
+  const textBtn = h('button', { class: 'md-text-btn', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text' }) }, 'Text edit');
   const tocBtn = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'fv-icon-btn md-toc-btn', type: 'button', title: 'Table of contents', 'aria-label': 'Table of contents', 'aria-pressed': 'false', 'aria-controls': 'md-toc', onclick: () => mdTocToggle() }, icon(MD_FRAME_ICONS.toc))
   );
@@ -11539,7 +11546,7 @@ function mdBuildFrame(view) {
   const anyway = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'md-anyway', type: 'button', hidden: true, onclick: () => post({ type: 'editAnyway' }) }, 'Edit anyway…')
   );
-  const toolbar = h('div', { class: 'md-toolbar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textGroup, status, anyway);
+  const toolbar = h('div', { class: 'md-toolbar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway);
   const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true });
   const wysiwyg = h('div', { class: 'md-wysiwyg', hidden: true });
   const body = h('div', { class: 'md-body' }, toc, view, wysiwyg);
@@ -12066,12 +12073,13 @@ function mdTocGo(entry, row) {
 
 /**
  * On a narrow panel the table of contents floats over the text (viewer.css NARROW PANEL) and would cover the heading of a
- * jump: close it like a drawer, without saving that (the choice for a wide panel stays), and focus its button.
+ * jump: close it like a drawer, saved like a normal close (a later save of the collapse state would store it anyway),
+ * and focus its button.
  */
 function mdTocCloseFloating() {
   const frame = mdFrame;
   if (!frame || frame.toc.hidden || getComputedStyle(frame.toc).position !== 'absolute') return;
-  mdTocShow(false, false);
+  mdTocShow(false);
   frame.tocBtn.focus({ preventScroll: true });
 }
 

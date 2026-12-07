@@ -364,6 +364,27 @@ H.suite('markdown diagram toolbar: fix round 1', ({ test }) => {
     });
   });
 
+  test('narrow panel: the closed state after a jump from the floating table of contents is saved like a normal close', async (h) => {
+    await h.use(mdHost('toc-save.md', RESIZE_DOC), { width: 400 }, async (view) => {
+      await view.settle();
+      if (await view.eval(() => document.querySelector('.md-toc').hidden)) await view.page.click('.md-toc-btn');
+      await view.settle(500);
+      const saved = () =>
+        view.eval(() => {
+          for (let i = 0; i < sessionStorage.length; i++) {
+            const state = JSON.parse(sessionStorage.getItem(sessionStorage.key(i)) || 'null');
+            if (state && state.markdownToc) return state.markdownToc.open;
+          }
+          return null;
+        });
+      assert.equal(await saved(), true, 'opening is saved');
+      await view.eval(() => document.querySelectorAll('.md-toc-row')[1].click());
+      await view.settle(500);
+      assert.equal(await view.eval(() => document.querySelector('.md-toc').hidden), true);
+      assert.equal(await saved(), false, 'the close after the jump is saved too');
+    });
+  });
+
   test('a wide diagram is saved as a PNG at least as large as it is drawn', async (h) => {
     await h.use(mdHost('wide.md', wideDiagram(60)), {}, async (view) => {
       await waitDiagram(view);
@@ -373,6 +394,34 @@ H.suite('markdown diagram toolbar: fix round 1', ({ test }) => {
       const size = pngSize((await view.posted('saveDiagram'))[0].data);
       assert.ok(vb[2] > 8192, `the test diagram is wider than the old 8192px cap (${vb[2]})`);
       assert.ok(size.w >= Math.floor(vb[2]) && size.w * size.h <= 32e6, `PNG ${size.w}x${size.h} for viewBox ${vb[2]}x${vb[3]}`);
+    });
+  });
+
+  test('Save as PNG of a large diagram does not block the page for long (longest pause of a timer heartbeat)', async (h) => {
+    const big = '```mermaid\nflowchart TB\n' + Array.from({ length: 24 }, (_, r) => Array.from({ length: 12 }, (_, c) => `  R${r}C${c}[Row ${r} column ${c}] --> R${r + 1}C${c}[Row ${r + 1} column ${c}]`).join('\n')).join('\n') + '\n```\n';
+    await h.use(mdHost('big.md', big), {}, async (view) => {
+      await waitDiagram(view);
+      const r = await view.eval(async () => {
+        let last = performance.now();
+        let worst = 0;
+        let on = true;
+        const beat = () => {
+          const now = performance.now();
+          worst = Math.max(worst, now - last);
+          last = now;
+          if (on) setTimeout(beat, 0);
+        };
+        setTimeout(beat, 0);
+        const started = performance.now();
+        document.querySelector('.md-article .md-diagram-btn[data-act="savePng"]').click();
+        while (!window.__posted.some((m) => m.type === 'saveDiagram')) await new Promise((res) => setTimeout(res, 20));
+        on = false;
+        return { worst: Math.round(worst), total: Math.round(performance.now() - started) };
+      });
+      const size = pngSize((await view.posted('saveDiagram'))[0].data);
+      console.log(`[measure] PNG ${size.w}x${size.h} (${((size.w * size.h) / 1e6).toFixed(1)} Mpx): longest block ${r.worst} ms, total ${r.total} ms`);
+      assert.ok(size.w * size.h > 4e6, `a large picture (${size.w}x${size.h})`);
+      assert.ok(r.worst < 250, `longest block ${r.worst} ms (total ${r.total} ms)`);
     });
   });
 
