@@ -1,0 +1,165 @@
+{
+ "excel": {
+  "build": "20625",
+  "os": "Windows (64-bit) NT 10.00",
+  "productVersion": "16.0.20625.20174",
+  "version": "16.0"
+ },
+ "totals": {
+  "byForm": {
+   "array (CSE)": {
+    "ok": 336,
+    "refused": 48
+   },
+   "other sheet: 3D": {
+    "ok": 228,
+    "refused": 0
+   },
+   "other sheet: OFFSET/INDEX": {
+    "ok": 342,
+    "refused": 0
+   },
+   "other sheet: defined name": {
+    "ok": 384,
+    "refused": 6
+   },
+   "other sheet: grid edge": {
+    "ok": 1388,
+    "refused": 20
+   },
+   "other sheet: mixed anchors": {
+    "ok": 684,
+    "refused": 0
+   },
+   "other sheet: quoted sheet": {
+    "ok": 1254,
+    "refused": 0
+   },
+   "other sheet: range": {
+    "ok": 1387,
+    "refused": 19
+   },
+   "other sheet: single cell": {
+    "ok": 1766,
+    "refused": 20
+   },
+   "other sheet: string/INDIRECT": {
+    "ok": 114,
+    "refused": 0
+   },
+   "other sheet: union/intersection": {
+    "ok": 456,
+    "refused": 0
+   },
+   "other sheet: whole row/col": {
+    "ok": 1286,
+    "refused": 11
+   },
+   "same sheet: OFFSET/INDEX": {
+    "ok": 570,
+    "refused": 0
+   },
+   "same sheet: grid edge": {
+    "ok": 1596,
+    "refused": 0
+   },
+   "same sheet: mixed anchors": {
+    "ok": 1740,
+    "refused": 102
+   },
+   "same sheet: range": {
+    "ok": 1368,
+    "refused": 0
+   },
+   "same sheet: single cell": {
+    "ok": 3528,
+    "refused": 45
+   },
+   "same sheet: string/INDIRECT": {
+    "ok": 570,
+    "refused": 0
+   },
+   "same sheet: union/intersection": {
+    "ok": 570,
+    "refused": 0
+   },
+   "same sheet: whole row/col": {
+    "ok": 2052,
+    "refused": 0
+   }
+  },
+  "byFormOk": 21619,
+  "bySite": {
+   "arrayFormula(file)": {
+    "ok": 126,
+    "refused": 18
+   },
+   "autoFilter": {
+    "ok": 42,
+    "refused": 6
+   },
+   "cellFormula(file)": {
+    "ok": 19633,
+    "refused": 85
+   },
+   "cfRule": {
+    "ok": 252,
+    "refused": 36
+   },
+   "dataValidation": {
+    "ok": 126,
+    "refused": 18
+   },
+   "definedName": {
+    "ok": 1020,
+    "refused": 48
+   },
+   "dimension": {
+    "ok": 1206,
+    "refused": 30
+   },
+   "drawingAnchor": {
+    "ok": 126,
+    "refused": 18
+   },
+   "hyperlink": {
+    "ok": 168,
+    "refused": 24
+   },
+   "merge": {
+    "ok": 210,
+    "refused": 30
+   },
+   "note": {
+    "ok": 168,
+    "refused": 24
+   },
+   "pane": {
+    "ok": 42,
+    "refused": 6
+   },
+   "sharedFormula(file)": {
+    "ok": 1650,
+    "refused": 138
+   },
+   "table": {
+    "ok": 22,
+    "refused": 1
+   },
+   "vmlAnchor": {
+    "ok": 168,
+    "refused": 24
+   }
+  },
+  "bySiteOk": 24959,
+  "formulaCases": 21619,
+  "formulaCasesRefused": 271,
+  "ops": 195,
+  "problems": [
+   "table#12 D!E26 -> D!E21 missing after op"
+  ],
+  "refused": 12,
+  "siteCases": 24959,
+  "siteCasesRefused": 506
+ }
+}

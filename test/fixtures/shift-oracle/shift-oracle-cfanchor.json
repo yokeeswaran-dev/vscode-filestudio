@@ -1,0 +1,28 @@
+{
+ "workbook": "cfanchor",
+ "note": "Two single-rule Excel runs (work p16-shift xl/cf-other-axis.ps1, one new workbook each, sheet D) joined into one book: the column case is on sheet E here. A CF rule whose first range is deleted gets a new anchor on the other axis too.",
+ "sheets": ["D", "E"],
+ "excel": { "build": "20625", "version": "16.0" },
+ "build": [],
+ "base": {
+  "formulas": {},
+  "arrays": {},
+  "sites": {
+   "names": [],
+   "sheets": {
+    "D": { "cf": [{ "sqref": "A1:B2 C10:D12", "rules": [{ "type": "expression", "priority": 1, "f": ["A1>0"] }] }] },
+    "E": { "cf": [{ "sqref": "A1:B2 J3:K4", "rules": [{ "type": "expression", "priority": 1, "f": ["A1>0"] }] }] }
+   }
+  }
+ },
+ "ops": [
+  {
+   "id": "cfanchor#0", "label": "del D!1:2", "sheet": "D", "kind": "delRows", "at": 1, "n": 2,
+   "sites": { "sheets": { "D": { "cf": [{ "sqref": "C8:D10", "rules": [{ "type": "expression", "priority": 1, "f": ["C8>0"] }] }] } } }
+  },
+  {
+   "id": "cfanchor#1", "label": "del E!A:B", "sheet": "E", "kind": "delCols", "at": 1, "n": 2,
+   "sites": { "sheets": { "E": { "cf": [{ "sqref": "H3:I4", "rules": [{ "type": "expression", "priority": 1, "f": ["H3>0"] }] }] } } }
+  }
+ ]
+}

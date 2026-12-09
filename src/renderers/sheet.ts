@@ -1189,26 +1189,56 @@ function fxMaskStrings(formula: string): string {
   return formula.replace(/"(?:[^"]|"")*"?/g, (m) => '"' + ' '.repeat(Math.max(0, m.length - 2)) + (m.length > 1 ? '"' : ''));
 }
 
+const FX_A1_CELL_RE = /^(\$?)([A-Za-z]{1,3})(\$?)([1-9]\d{0,6})$/;
+
+/** One plain A1 cell end ('C5', '$C$5'), or null when it is not one inside the grid (then fx parses it). */
+function fxFastEnd(text: string): { r: number; c: number; $r: boolean; $c: boolean } | null {
+  const m = FX_A1_CELL_RE.exec(text);
+  if (!m) return null;
+  const c = colToIndex(m[2]);
+  const r = Number(m[4]) - 1;
+  return c < MAX_COLS && r < MAX_ROWS ? { r, c, $r: m[3] === '$', $c: m[1] === '$' } : null;
+}
+
+/**
+ * Speed (SPEC S1 test 7): the area of a plain 'C5' / 'C5:E10' body without fx's parser (same result; checked against
+ * fx by the shift fuzz test). Null for anything else (whole rows / columns, reversed corners): fx parses it.
+ */
+function fxFastArea(body: string): FxArea | null {
+  const colon = body.indexOf(':');
+  const a = fxFastEnd(colon < 0 ? body : body.slice(0, colon));
+  if (!a) return null;
+  if (colon < 0) return { kind: 'cell', r0: a.r, c0: a.c, r1: a.r, c1: a.c, $r0: a.$r, $c0: a.$c, $r1: a.$r, $c1: a.$c };
+  const b = fxFastEnd(body.slice(colon + 1));
+  if (!b || b.r < a.r || b.c < a.c) return null;
+  return { kind: 'area', r0: a.r, c0: a.c, r1: b.r, c1: b.c, $r0: a.$r, $c0: a.$c, $r1: b.$r, $c1: b.$c };
+}
+
 export function fxTokenize(formula: string): FxToken[] {
   if (!formula) return [];
   const whole: FxToken[] = [{ type: 'UNKNOWN', start: 0, end: formula.length }];
   if (formula.length > FX_MAX_FORMULA_CHARS || FX_HOSTILE_RUN.test(fxMaskStrings(formula))) return whole;
   // Shared budget: the adapter itself stops a workbook of crafted formulas from freezing the host. Only quote-heavy
   // text can be slow; once the debt is over the limit such a formula is opaque (one UNKNOWN token).
-  const t0 = fxNow();
-  fxDebtMs = Math.max(0, fxDebtMs - (t0 - fxDebtAt));
-  fxDebtAt = t0;
+  // The clock is read for quote-heavy text only (speed): the debt shrinks by the time since its last change.
   const quoteHeavy = formula.length > 256 && (formula.match(/'/g)?.length ?? 0) > 8;
-  if (quoteHeavy && fxDebtMs > FX_DEBT_LIMIT_MS) return whole;
+  const t0 = quoteHeavy ? fxNow() : 0;
+  if (quoteHeavy) {
+    fxDebtMs = Math.max(0, fxDebtMs - (t0 - fxDebtAt));
+    fxDebtAt = t0;
+    if (fxDebtMs > FX_DEBT_LIMIT_MS) return whole;
+  }
   let raw: { type: string; value: string; loc?: number[] }[];
   try {
     raw = fxTokenizeRaw(formula, FX_TOKENIZE_OPTIONS);
   } catch {
     return whole;
   } finally {
-    const spent = fxNow() - t0;
-    if (quoteHeavy && spent > FX_SLOW_CALL_MS) fxDebtMs += spent;
-    fxDebtAt = fxNow();
+    if (quoteHeavy) {
+      const spent = fxNow() - t0;
+      if (spent > FX_SLOW_CALL_MS) fxDebtMs += spent;
+      fxDebtAt = fxNow();
+    }
   }
   const out: FxToken[] = [];
   let pos = 0;
@@ -1216,17 +1246,20 @@ export function fxTokenize(formula: string): FxToken[] {
     const t = raw[i];
     const start = t.loc?.[0];
     const end = t.loc?.[1];
-    if (start !== pos || end === undefined || end <= start || formula.slice(start, end) !== t.value) return whole;
+    if (start !== pos || end === undefined || end - start !== t.value.length || !t.value || !formula.startsWith(t.value, start)) return whole;
     pos = end;
     const value = t.value;
     if (t.type === FX_TOKEN.REF_RANGE || t.type === FX_TOKEN.REF_BEAM) {
-      const ref = fxParseA1Ref(value, { allowNamed: false, allowTernary: false });
-      const range = ref && 'range' in ref ? ref.range : undefined;
       const bang = value.lastIndexOf('!'); // the A1 part never contains '!'; a quoted sheet name may
       const body = value.slice(bang + 1);
-      const kind: FxArea['kind'] =
-        t.type === FX_TOKEN.REF_BEAM ? (range?.top == null ? 'cols' : 'rows') : body.includes(':') ? 'area' : 'cell';
-      const area = range ? fxToArea(range, kind) : undefined;
+      let area: FxArea | undefined = (t.type === FX_TOKEN.REF_RANGE && fxFastArea(body)) || undefined;
+      if (!area) {
+        const ref = fxParseA1Ref(value, { allowNamed: false, allowTernary: false });
+        const range = ref && 'range' in ref ? ref.range : undefined;
+        const kind: FxArea['kind'] =
+          t.type === FX_TOKEN.REF_BEAM ? (range?.top == null ? 'cols' : 'rows') : body.includes(':') ? 'area' : 'cell';
+        area = range ? fxToArea(range, kind) : undefined;
+      }
       if (!area) {
         out.push({ type: 'UNKNOWN', start, end });
         continue;
@@ -1241,7 +1274,12 @@ export function fxTokenize(formula: string): FxToken[] {
         i++;
       }
       const prefix = bang >= 0 ? fxParsePrefix(value.slice(0, bang)) : null;
-      out.push({ type: 'REF', start, end: tokenEnd, ref: { ...area, prefix, spill, bodyStart: start + bang + 1 } });
+      // One property order for every FxRef (speed: the shifter's functions then see one object shape).
+      const ref: FxRef = {
+        kind: area.kind, r0: area.r0, c0: area.c0, r1: area.r1, c1: area.c1, $r0: area.$r0, $c0: area.$c0, $r1: area.$r1, $c1: area.$c1,
+        prefix, spill, bodyStart: start + bang + 1,
+      };
+      out.push({ type: 'REF', start, end: tokenEnd, ref });
     } else if (t.type === FX_TOKEN.REF_NAMED || t.type === FX_TOKEN.REF_STRUCT) {
       // A table reference's own brackets come after the prefix: split at the last '!' before the first '[' of the
       // table part ('[1]Sh'!Table1[Col], [@x]); a leading '[n]' is an external book.
@@ -1408,6 +1446,10 @@ export function fxEmitRef(formula: string, token: FxToken, next: { prefix?: FxPr
     const sameShape = area.kind === ref.kind && ends.length === (area.kind === 'cell' ? 1 : 2);
     /** The old text of end `k` when it already says (r, c, $r, $c), else the new text. */
     const keep = (k: 0 | 1, r: number, c: number, $r: boolean, $c: boolean): string => {
+      if (sameShape && area.kind !== 'rows' && area.kind !== 'cols') {
+        const e = plainEnd(ends[k], 0, ends[k].length); // fast exact read of a plain end ('C5', '$c$5')
+        if (e) return e.r === r && e.c === c && e.$r === $r && e.$c === $c ? ends[k] : fxEndText(area.kind, r, c, $r, $c);
+      }
       const m = sameShape ? FX_END_RE.exec(ends[k]) : null;
       if (m) {
         const hasCol = m[2] !== undefined;
@@ -1785,6 +1827,958 @@ function showExternalRefs(formula: string, books: readonly (ExternalBook | undef
     const plain = !book.dir && quoteSheetName(book.file) === book.file && (!name || quoteSheetName(name) === name);
     return plain ? `${text}!` : `'${text.replace(/'/g, "''")}'!`;
   });
+}
+
+// ----- reference shifting -----
+// (v0.2.2, P4 S1) How references move when rows / columns are inserted or deleted, a sheet is renamed, deleted or
+// moved, and how a formula is copied by (dr, dc): Excel's rules (contract §5.4, SPEC-0.2.2 §3), checked against Excel's
+// own results (test/fixtures/shift-oracle). Pure functions on the fx adapter, used by the edit model (display) and by
+// XLSX PATCH (file), so both always agree. What cannot move exactly like Excel returns a ShiftBlock (§5.5), never a
+// guess. Nothing throws for file data; unchanged text comes back as the same string.
+
+/** One structural change on one axis of one sheet (0-based). Delete band = [at, at + count - 1]. */
+export interface AxisOp {
+  sheet: string;
+  axis: 'row' | 'col';
+  at: number;
+  count: number;
+  insert: boolean;
+}
+
+/** `order` = tab order before the delete; `before` / `after` = tab order around a move. */
+export type RefOp =
+  | ({ kind: 'axis' } & AxisOp)
+  | { kind: 'rename'; from: string; to: string }
+  | { kind: 'sheetDelete'; sheet: string; order: readonly string[] }
+  | { kind: 'sheetMove'; before: readonly string[]; after: readonly string[] };
+
+/** Why a shift is refused (S2 turns it into a §5.5 message with `where`). */
+export type ShiftBlockCode =
+  | 'ref' | 'offSheet' | 'cut' | 'uneven' | 'table' | 'merge' | 'filter' | 'note' | 'threaded' | 'anchor'
+  | 'sheet3d' | 'sheetInUse' | 'unreadable' | 'tooLong' | 'unknownContent';
+
+/** `detail` = the reference text or site, for logs. */
+export interface ShiftBlock {
+  block: ShiftBlockCode;
+  detail: string;
+}
+
+/** Where a formula lives (its no-prefix references point at `sheet`). */
+export interface FormulaHost {
+  sheet: string;
+  r: number;
+  c: number;
+}
+
+export type FormulaResult = { text: string; changed: boolean } | ShiftBlock;
+
+/** One end of a drawing anchor: cell + EMU offset inside it. */
+export interface AnchorEnd {
+  r: number;
+  c: number;
+  rOff: number;
+  cOff: number;
+}
+
+/** A drawing anchor: `kind` = the XML element (twoCellAnchor / oneCellAnchor / absoluteAnchor), `editAs` its attribute. */
+export interface DrawingAnchor {
+  kind: 'twoCell' | 'oneCell' | 'absolute';
+  editAs?: 'twoCell' | 'oneCell' | 'absolute';
+  from?: AnchorEnd;
+  to?: AnchorEnd;
+}
+
+/** A shared formula group after an op. Cell index i: 0 = the old master, i > 0 = clones[i - 1]. */
+export interface SharedGroupResult {
+  /** New position of every cell (null = deleted). */
+  at: ({ r: number; c: number } | null)[];
+  /** The new master (first surviving cell, row-major); null when the whole group was deleted. */
+  masterAt: { r: number; c: number } | null;
+  /** Formula text of the new master. */
+  master: string;
+  /** Smallest range around the surviving cells. */
+  ref: Range | null;
+  /** True: every surviving cell equals fxTranslate(master); false: write each cell out (`written`). */
+  keepShared: boolean;
+  /** Only when !keepShared: new text of every surviving cell by index. */
+  written?: Map<number, string>;
+}
+
+export function isShiftBlock(x: unknown): x is ShiftBlock {
+  return typeof x === 'object' && x !== null && typeof (x as ShiftBlock).block === 'string';
+}
+
+function shiftBlock(block: ShiftBlockCode, detail: string): ShiftBlock {
+  return { block, detail: detail.length > 80 ? `${detail.slice(0, 80)}…` : detail };
+}
+
+/** Excel compares sheet names ignoring case. */
+function sameSheetName(a: string | null, b: string): boolean {
+  return a !== null && a.toLowerCase() === b.toLowerCase();
+}
+
+function axisMax(op: AxisOp): number {
+  return op.axis === 'row' ? MAX_ROWS : MAX_COLS;
+}
+
+function shiftRangeText(g: Range): string {
+  const first = `${indexToCol(g.c0)}${g.r0 + 1}`;
+  return g.r0 === g.r1 && g.c0 === g.c1 ? first : `${first}:${indexToCol(g.c1)}${g.r1 + 1}`;
+}
+
+/**
+ * Excel's interval rule on the op's axis for [a, b]; `twoEnded`: a range (A1:B2, 2:4, C:C), not one cell. Insert:
+ * x >= at moves by count; anything pushed past the grid end is 'offSheet' (Excel: #REF!). Delete [at, e]: a start in
+ * the band becomes at, an end in the band at - 1; a range fully inside the band (or a cell in it) is 'deleted'
+ * (Excel: #REF!). At the grid end (Excel oracle): a range whose end is the last row / column keeps that end, also
+ * when the band contains it (C5:C1048576, 1048576:1048576 after a delete); a range over the whole axis never changes.
+ */
+export function shiftInterval(a: number, b: number, op: AxisOp, max: number, twoEnded = a !== b): { a: number; b: number } | 'deleted' | 'offSheet' {
+  const { at, count } = op;
+  if (count <= 0 || (twoEnded && a === 0 && b === max - 1)) return { a, b };
+  const keepEnd = twoEnded && b === max - 1;
+  if (op.insert) {
+    const na = a >= at ? a + count : a;
+    const nb = keepEnd ? b : b >= at ? b + count : b;
+    return na > max - 1 || nb > max - 1 ? 'offSheet' : { a: na, b: nb };
+  }
+  const e = at + count - 1;
+  if (a >= at && b <= e) return 'deleted';
+  const na = a < at ? a : a > e ? a - count : at;
+  const nb = keepEnd ? b : b < at ? b : b > e ? b - count : at - 1;
+  return { a: na, b: nb };
+}
+
+/**
+ * A reference rectangle after an axis op (the same object when unchanged). Row ops never touch A:C, column ops never
+ * 2:4. A range that comes to span the whole axis is written like Excel writes it (A5:XFD5 -> 5:5, C1:C1048576 -> C:C).
+ */
+export function shiftArea(area: FxArea, op: AxisOp): FxArea | ShiftBlock {
+  const rows = op.axis === 'row';
+  if (op.count === 0 || area.kind === (rows ? 'cols' : 'rows')) return area;
+  const a = rows ? area.r0 : area.c0;
+  const b = area.kind === 'cell' ? a : rows ? area.r1 : area.c1;
+  const max = axisMax(op);
+  const res = shiftInterval(a, b, op, max, area.kind !== 'cell');
+  if (res === 'deleted') return shiftBlock('ref', fxAreaText(area));
+  if (res === 'offSheet') return shiftBlock('offSheet', fxAreaText(area));
+  if (res.a === a && res.b === b) return area;
+  const next: FxArea = rows ? { ...area, r0: res.a, r1: res.b } : { ...area, c0: res.a, c1: res.b };
+  if (!rows && res.a === 0 && res.b === max - 1 && (area.kind === 'cols' || (area.r0 === 0 && area.r1 === MAX_ROWS - 1))) {
+    // Excel writes a range that comes to cover the whole sheet as $1:$1048576 (oracle: D!B:XFD minus column A).
+    return { kind: 'rows', r0: 0, r1: MAX_ROWS - 1, c0: 0, c1: max - 1, $r0: true, $r1: true, $c0: false, $c1: false };
+  }
+  if (area.kind === 'area' && res.a === 0 && res.b === max - 1) {
+    return rows ? { ...next, kind: 'cols', $r0: false, $r1: false } : { ...next, kind: 'rows', $c0: false, $c1: false };
+  }
+  return next;
+}
+
+/** A cell after an axis op on its sheet: null = deleted; pushed past the grid end = 'offSheet' block. */
+export function shiftPos(r: number, c: number, op: AxisOp): { r: number; c: number } | null | ShiftBlock {
+  const rows = op.axis === 'row';
+  const x = rows ? r : c;
+  const res = shiftInterval(x, x, op, axisMax(op), false);
+  if (res === 'deleted') return null;
+  if (res === 'offSheet') return shiftBlock('offSheet', `${indexToCol(c)}${r + 1}`);
+  return rows ? { r: res.a, c } : { r, c: res.a };
+}
+
+/** A range on the op sheet after an axis op: null = fully deleted; the same object when unchanged. */
+export function shiftRange(g: Range, op: AxisOp): Range | null | ShiftBlock {
+  const rows = op.axis === 'row';
+  const a = rows ? g.r0 : g.c0;
+  const b = rows ? g.r1 : g.c1;
+  const res = shiftInterval(a, b, op, axisMax(op));
+  if (res === 'deleted') return null;
+  if (res === 'offSheet') return shiftBlock('offSheet', shiftRangeText(g));
+  if (res.a === a && res.b === b) return g;
+  return rows ? { ...g, r0: res.a, r1: res.b } : { ...g, c0: res.a, c1: res.b };
+}
+
+/** The sheet a reference points at (no prefix = the host); null for references that never move (external, 3D). */
+function refTargetSheet(prefix: FxPrefix | null, host: string): string | null {
+  if (!prefix) return host;
+  if (prefix.book !== null || prefix.sheet2 !== null) return null;
+  return prefix.sheet1;
+}
+
+/** Row op fast path: no number in the text is past row `at` (1-based), so no reference can move (letters never do on row ops). */
+function rowsAllBefore(text: string, at: number): boolean {
+  let n = 0;
+  let digits = 0;
+  for (let i = 0; i <= text.length; i++) {
+    const d = i < text.length ? text.charCodeAt(i) - 48 : -1;
+    if (d >= 0 && d <= 9) {
+      n = n * 10 + d;
+      digits++;
+    } else if (digits) {
+      if (digits > 7 || n > at) return false;
+      n = 0;
+      digits = 0;
+    }
+  }
+  return true;
+}
+
+function finishFormula(text: string, out: string, changed: boolean): FormulaResult {
+  if (!changed || out === text) return { text, changed: false };
+  if (out.length > FX_MAX_FORMULA_CHARS) return shiftBlock('tooLong', out);
+  return { text: out, changed: true };
+}
+
+/** Index range [lo, hi] of a 3D span in a tab order; null when an endpoint is not a sheet of that order. */
+function span3d(prefix: FxPrefix, order: readonly string[]): { lo: number; hi: number } | null {
+  const i1 = order.findIndex((n) => sameSheetName(prefix.sheet1, n));
+  const i2 = order.findIndex((n) => sameSheetName(prefix.sheet2, n));
+  return i1 < 0 || i2 < 0 ? null : { lo: Math.min(i1, i2), hi: Math.max(i1, i2) };
+}
+
+/** Sheet delete / move: block when the sheets a 3D reference spans would change (endpoint or member deleted, moved in or out). */
+function span3dBlock(op: Extract<RefOp, { kind: 'sheetDelete' | 'sheetMove' }>, prefix: FxPrefix, detail: string): ShiftBlock | null {
+  if (op.kind === 'sheetDelete') {
+    const s = span3d(prefix, op.order);
+    const d = op.order.findIndex((n) => sameSheetName(op.sheet, n));
+    return !s || (d >= s.lo && d <= s.hi) ? shiftBlock('sheet3d', detail) : null;
+  }
+  const a = span3d(prefix, op.before);
+  const b = span3d(prefix, op.after);
+  if (!a || !b) return shiftBlock('sheet3d', detail);
+  const members = (order: readonly string[], s: { lo: number; hi: number }) =>
+    order.slice(s.lo, s.hi + 1).map((n) => n.toLowerCase()).sort().join('\u0000');
+  return members(op.before, a) === members(op.after, b) ? null : shiftBlock('sheet3d', detail);
+}
+
+const FX_LEADING_BINARY_RE = /^(?:[*/^&=<>:,!]|<=|>=|<>)$/;
+const FX_STRING_RE = /^"(?:[^"]|"")*"$/;
+
+/**
+ * The first token of broken syntax that fx reads without an UNKNOWN token ('=A5:', '=D!!A5', '=!A5', '=#REF!A5',
+ * '=((A5)', '=SUM(A5)"'), or null. Excel never writes such text; the shifter blocks it ('unreadable', §5.5) instead
+ * of moving the references in it.
+ */
+function fxBrokenToken(text: string, tokens: readonly FxToken[]): FxToken | null {
+  let depth = 0;
+  let prev: FxToken | null = null; // the previous token that is not white space
+  for (const t of tokens) {
+    const type = t.type;
+    if (type === FX_TOKEN.WHITESPACE || type === FX_TOKEN.NEWLINE || type === FX_TOKEN.FX_PREFIX) continue;
+    if (type === FX_TOKEN.CONTEXT || type === FX_TOKEN.CONTEXT_QUOTE) return t; // a prefix fx could not join to a reference
+    if (type === FX_TOKEN.STRING && !FX_STRING_RE.test(text.slice(t.start, t.end))) return t;
+    if (type === FX_TOKEN.OPERATOR) {
+      const v = text.slice(t.start, t.end);
+      if (v === '!' || (!prev && FX_LEADING_BINARY_RE.test(v))) return t;
+      if (v === '(') depth++;
+      else if (v === ')' && --depth < 0) return t;
+    }
+    if ((type === 'REF' || type === 'NAME') && prev && prev.type === FX_TOKEN.ERROR && prev.end === t.start) return t;
+    prev = t;
+  }
+  if (!prev) return null;
+  if (depth !== 0) return prev;
+  if (prev.type === FX_TOKEN.OPERATOR && !/^[)%}#]$/.test(text.slice(prev.start, prev.end))) return prev;
+  return null;
+}
+
+/** fxTokenize, or an 'unreadable' block when the text has an UNKNOWN token or broken syntax (fxBrokenToken). */
+function shiftTokens(text: string): FxToken[] | ShiftBlock {
+  const tokens = fxTokenize(text);
+  const unknown = tokens.find((t) => t.type === 'UNKNOWN');
+  const bad = unknown ?? fxBrokenToken(text, tokens);
+  return bad ? shiftBlock('unreadable', text.slice(bad.start, bad.end)) : tokens;
+}
+
+/** New text of one token (null = keep its text). */
+function rewriteToken(text: string, t: FxToken, op: RefOp, hostSheet: string): string | null | ShiftBlock {
+  if (t.type !== 'REF' && t.type !== 'NAME' && t.type !== 'STRUCT' && t.type !== 'ERR' && t.type !== 'UNKNOWN') return null;
+  const own = text.slice(t.start, t.end);
+  if (t.type === 'UNKNOWN') {
+    // fx could not read it: it may hold a reference to the op sheet.
+    if (op.kind === 'axis') return sameSheetName(hostSheet, op.sheet) || text.includes('!') ? shiftBlock('unreadable', own) : null;
+    // SPEC §3.2: the unreadable part may sit next to the prefix it belongs to ('D!R[1]C[1]'), so test the whole text.
+    if (op.kind === 'rename') return text.toLowerCase().includes(op.from.toLowerCase()) ? shiftBlock('unreadable', own) : null;
+    return shiftBlock('unreadable', own);
+  }
+  const prefix = t.ref ? t.ref.prefix : t.prefix ?? null;
+  if (op.kind === 'axis') {
+    // Names, tables and #REF! never move; their own definitions are sites of their own.
+    if (!t.ref) return null;
+    const target = refTargetSheet(prefix, hostSheet);
+    if (target === null || !sameSheetName(target, op.sheet)) return null;
+    const area = shiftArea(t.ref, op);
+    if (isShiftBlock(area)) return shiftBlock(area.block, own);
+    return area === t.ref ? null : fxEmitRef(text, t, { area });
+  }
+  if (!prefix || prefix.book !== null) return null; // external references never change
+  if (op.kind === 'rename') {
+    const first = sameSheetName(prefix.sheet1, op.from);
+    const last = sameSheetName(prefix.sheet2, op.from);
+    if (!first && !last) return null;
+    if (!op.to) return shiftBlock('unreadable', own);
+    const next: FxPrefix = { quoted: false, book: null, sheet1: first ? op.to : prefix.sheet1, sheet2: last ? op.to : prefix.sheet2 };
+    if (t.ref) return fxEmitRef(text, t, { prefix: next });
+    // NAME / STRUCT: prefix ends at its '!'; ERR = prefix + '!' + '#REF!'
+    const cut = t.type === 'ERR' ? own.length - 5 : fxPrefixEnd(own) + 1;
+    return fxPrefixText(next) + own.slice(cut);
+  }
+  if (prefix.sheet2 !== null) return span3dBlock(op, prefix, own);
+  if (op.kind === 'sheetDelete' && sameSheetName(prefix.sheet1, op.sheet)) return shiftBlock('sheetInUse', own);
+  return null;
+}
+
+/**
+ * A cell formula (with or without '=') after an op. Axis: references to the op sheet (no prefix = the host sheet)
+ * follow the interval rule, 3D and external references never move. Rename: every prefix naming the sheet (3D ends
+ * too) gets the new name, quoted only when Excel would. Sheet delete: a reference to the deleted sheet or a changed
+ * 3D span blocks; move: a changed 3D span blocks. Strings, INDIRECT text, names and table references never change.
+ * Fast paths (no tokenizing): count 0; another sheet's formula without '!'; a row op below every number of the text.
+ */
+export function rewriteFormula(text: string, op: RefOp, host: FormulaHost): FormulaResult {
+  if (op.kind === 'axis') {
+    if (op.count === 0 || (!sameSheetName(host.sheet, op.sheet) && !text.includes('!'))) return { text, changed: false };
+    if (op.axis === 'row' && rowsAllBefore(text, op.at)) return { text, changed: false };
+  } else if (!text.includes('!') || (op.kind === 'rename' && op.from === op.to)) {
+    return { text, changed: false };
+  }
+  let out = '';
+  let last = 0; // text before `last` is in `out`
+  let tokens = fxPlainRefs(text);
+  if (!tokens) {
+    tokens = fxTokenize(text);
+    const bad = fxBrokenToken(text, tokens);
+    if (bad) {
+      const unknown = tokens.find((t) => t.type === 'UNKNOWN');
+      // An UNKNOWN token keeps its own rules (rewriteToken: another sheet without '!' or a rename of another name passes).
+      if (!unknown) return shiftBlock('unreadable', text.slice(bad.start, bad.end));
+    }
+  }
+  for (const t of tokens) {
+    const next = rewriteToken(text, t, op, host.sheet);
+    if (next === null) continue;
+    if (typeof next !== 'string') return next;
+    out += text.slice(last, t.start) + next;
+    last = t.end;
+  }
+  return last ? finishFormula(text, out + text.slice(last), true) : { text, changed: false };
+}
+
+/** Characters that end a word and are never part of a reference in a plain formula: + - * / ^ & = < > % ( ) , and space. */
+function plainOperator(ch: number): boolean {
+  return ch === 32 || (ch >= 37 && ch <= 47 && ch !== 39 && ch !== 46) || (ch >= 60 && ch <= 62) || ch === 94;
+}
+
+/** fxFastEnd on text[i, j) without a slice or a regex: { r, c, $r, $c } or null. */
+function plainEnd(text: string, i: number, j: number): { r: number; c: number; $r: boolean; $c: boolean } | null {
+  let k = i;
+  const $c = text.charCodeAt(k) === 36;
+  if ($c) k++;
+  let c = 0;
+  const c0 = k;
+  for (let ch = text.charCodeAt(k) | 32; k < j && ch >= 97 && ch <= 122; ch = text.charCodeAt(++k) | 32) c = c * 26 + ch - 96;
+  if (k === c0 || k - c0 > 3 || c > MAX_COLS) return null;
+  const $r = text.charCodeAt(k) === 36;
+  if ($r) k++;
+  const r0 = k;
+  let r = 0;
+  for (let ch = text.charCodeAt(k); k < j && ch >= 48 && ch <= 57; ch = text.charCodeAt(++k)) r = r * 10 + ch - 48;
+  if (k !== j || k === r0 || k - r0 > 7 || text.charCodeAt(r0) === 48 || r > MAX_ROWS) return null;
+  return { r: r - 1, c: c - 1, $r, $c };
+}
+
+function plainWordChar(ch: number): boolean {
+  return (ch >= 48 && ch <= 57) || ((ch | 32) >= 97 && (ch | 32) <= 122) || ch === 36 || ch === 95 || ch === 46;
+}
+
+/**
+ * Speed (SPEC S1 test 7): the references of a plain formula, read without the fx tokenizer. Plain = cells and ordered
+ * areas ('C5', '$C$5:E10'), optionally with a sheet prefix Excel writes without quotes ('Data!C5'), function names
+ * directly before '(', numbers without an exponent, "strings", TRUE / FALSE, the operators of plainOperator and spaces.
+ * Anything else (names, quoted / 3D / external prefixes, whole rows / columns, ':' chains, '#', '{', '@', newlines)
+ * returns null and fx reads the formula. The REF tokens equal fxTokenize's (checked by the shift tests on generated
+ * formulas, the samples and the oracle).
+ */
+export function fxPlainRefs(text: string): FxToken[] | null {
+  const n = text.length;
+  if (n > FX_MAX_FORMULA_CHARS) return null;
+  const out: FxToken[] = [];
+  let i = text.charCodeAt(0) === 61 ? 1 : 0; // '='
+  // Broken syntax (unbalanced parentheses, a binary operator first, an operator last) goes to fx and fxBrokenToken.
+  let depth = 0;
+  let last = 0; // the last character that is not a space
+  let first = true;
+  while (i < n) {
+    const ch = text.charCodeAt(i);
+    if (ch !== 32) {
+      if (first && (ch === 42 || ch === 47 || ch === 94 || ch === 38 || ch === 61 || ch === 60 || ch === 62 || ch === 44)) return null;
+      first = false;
+      last = ch;
+    }
+    if (plainOperator(ch)) {
+      if (ch === 40) depth++;
+      else if (ch === 41 && --depth < 0) return null;
+      i++;
+      continue;
+    }
+    if (ch >= 48 && ch <= 57) {
+      // a number: digits, optionally '.' and digits; a letter, '$', '_' or '.' right after it is not plain (1E5, 1.)
+      let j = i + 1;
+      while (j < n && text.charCodeAt(j) >= 48 && text.charCodeAt(j) <= 57) j++;
+      if (j < n && text.charCodeAt(j) === 46) {
+        j++;
+        const d = j;
+        while (j < n && text.charCodeAt(j) >= 48 && text.charCodeAt(j) <= 57) j++;
+        if (j === d) return null;
+      }
+      if (j < n && !plainOperator(text.charCodeAt(j))) return null;
+      i = j;
+      continue;
+    }
+    if (ch === 34) {
+      // a string: "" inside it is one quote; it must be closed
+      let j = i + 1;
+      for (;;) {
+        const q = text.indexOf('"', j);
+        if (q < 0) return null;
+        if (text.charCodeAt(q + 1) !== 34) {
+          j = q + 1;
+          break;
+        }
+        j = q + 2;
+      }
+      if (j < n && !plainOperator(text.charCodeAt(j))) return null;
+      i = j;
+      continue;
+    }
+    if (!plainWordChar(ch)) return null;
+    let j = i + 1;
+    while (j < n && plainWordChar(text.charCodeAt(j))) j++;
+    if (j < n && text.charCodeAt(j) === 40) {
+      // a function name ('(' right after it): a letter or '_', then letters, digits, '_', '.'
+      if (ch === 36 || ch === 46 || (ch >= 48 && ch <= 57)) return null;
+      for (let k = i + 1; k < j; k++) if (text.charCodeAt(k) === 36) return null;
+      i = j;
+      continue;
+    }
+    let prefix: FxPrefix | null = null;
+    let bodyStart = i;
+    if (j < n && text.charCodeAt(j) === 33) {
+      // a sheet prefix Excel writes without quotes ('Data!'), then the reference
+      const word = text.slice(i, j);
+      if (ch === 36 || ch === 46 || word.includes('$') || sheetNeedsQuotes(word)) return null;
+      prefix = { quoted: false, book: null, sheet1: word, sheet2: null };
+      bodyStart = j + 1;
+      j = bodyStart;
+      while (j < n && plainWordChar(text.charCodeAt(j))) j++;
+    } else if (j - i <= 5 && /^(?:TRUE|FALSE)$/i.test(text.slice(i, j))) {
+      if (j < n && !plainOperator(text.charCodeAt(j))) return null;
+      i = j;
+      continue;
+    }
+    const a = plainEnd(text, bodyStart, j);
+    if (!a) return null;
+    let end = j;
+    let b = a;
+    if (j < n && text.charCodeAt(j) === 58) {
+      end = j + 1;
+      while (end < n && plainWordChar(text.charCodeAt(end))) end++;
+      const e = plainEnd(text, j + 1, end);
+      if (!e || e.r < a.r || e.c < a.c) return null;
+      b = e;
+    }
+    if (end < n && (!plainOperator(text.charCodeAt(end)) || text.charCodeAt(end) === 40)) return null;
+    const ref: FxRef = {
+      kind: b === a ? 'cell' : 'area', r0: a.r, c0: a.c, r1: b.r, c1: b.c, $r0: a.$r, $c0: a.$c, $r1: b.$r, $c1: b.$c,
+      prefix, spill: false, bodyStart,
+    };
+    out.push({ type: 'REF', start: i, end, ref });
+    i = end;
+    last = text.charCodeAt(end - 1);
+  }
+  if (depth !== 0 || (plainOperator(last) && last !== 41 && last !== 37 && last !== 32)) return null;
+  return out;
+}
+
+/** = rewriteFormula with a rename. */
+export function renameInFormula(text: string, from: string, to: string): FormulaResult {
+  return rewriteFormula(text, { kind: 'rename', from, to }, { sheet: '', r: 0, c: 0 });
+}
+
+/** Sheet delete / move: the first 3D reference whose span would change, or null. */
+export function sheetSpanChange(op: Extract<RefOp, { kind: 'sheetDelete' | 'sheetMove' }>, text: string): ShiftBlock | null {
+  if (!text.includes('!')) return null;
+  for (const t of fxTokenize(text)) {
+    const own = text.slice(t.start, t.end);
+    if (t.type === 'UNKNOWN') return shiftBlock('unreadable', own);
+    const prefix = t.ref ? t.ref.prefix : t.prefix ?? null;
+    if (!prefix || prefix.book !== null || prefix.sheet2 === null) continue;
+    const block = span3dBlock(op, prefix, own);
+    if (block) return block;
+  }
+  return null;
+}
+
+/**
+ * The formula of a cell (dr, dc) away from the cell that holds `text`: relative parts move, `$` parts stay (how a
+ * shared formula clone or a copied / sorted formula is derived). `onlyUnprefixed` (sort): references with a sheet
+ * prefix stay. A part moved off the grid blocks ('ref'; Excel shows #REF!).
+ */
+export function fxTranslate(text: string, dr: number, dc: number, o?: { onlyUnprefixed?: boolean }): FormulaResult {
+  if ((!dr && !dc) || !text) return { text, changed: false };
+  const tokens = shiftTokens(text);
+  if (isShiftBlock(tokens)) return tokens;
+  let out = '';
+  let changed = false;
+  for (const t of tokens) {
+    const own = text.slice(t.start, t.end);
+    const a = t.ref;
+    if (t.type !== 'REF' || !a || (o?.onlyUnprefixed && a.prefix)) {
+      out += own;
+      continue;
+    }
+    const next: FxArea = { kind: a.kind, r0: a.r0, c0: a.c0, r1: a.r1, c1: a.c1, $r0: a.$r0, $c0: a.$c0, $r1: a.$r1, $c1: a.$c1 };
+    if (a.kind !== 'cols') {
+      if (!a.$r0) next.r0 += dr;
+      if (!a.$r1) next.r1 += dr;
+    }
+    if (a.kind !== 'rows') {
+      if (!a.$c0) next.c0 += dc;
+      if (!a.$c1) next.c1 += dc;
+    }
+    if (Math.min(next.r0, next.r1, next.c0, next.c1) < 0 || Math.max(next.r0, next.r1) >= MAX_ROWS || Math.max(next.c0, next.c1) >= MAX_COLS) {
+      return shiftBlock('ref', own);
+    }
+    if (sameArea(next, a)) out += own;
+    else {
+      out += fxEmitRef(text, t, { area: next });
+      changed = true;
+    }
+  }
+  return finishFormula(text, out, changed);
+}
+
+/**
+ * A shared formula group (master + clones on `sheet`) after an op: each surviving cell is expanded (fxTranslate),
+ * rewritten (rewriteFormula) and compared with the translation of the new master. The group stays shared only when
+ * every cell matches and the op is not an insert strictly inside the group's range (then each cell is written out).
+ */
+export function shiftSharedGroup(
+  master: { text: string; r: number; c: number; ref: Range },
+  clones: readonly { r: number; c: number }[],
+  op: RefOp,
+  sheet: string,
+): SharedGroupResult | ShiftBlock {
+  const cells = [{ r: master.r, c: master.c }, ...clones];
+  const moves = op.kind === 'axis' && sameSheetName(sheet, op.sheet);
+  const at: ({ r: number; c: number } | null)[] = [];
+  const texts: (string | null)[] = [];
+  for (let i = 0; i < cells.length; i++) {
+    const p = cells[i];
+    let q: { r: number; c: number } | null = p;
+    if (moves && op.kind === 'axis') {
+      const s = shiftPos(p.r, p.c, op);
+      if (isShiftBlock(s)) return s;
+      q = s;
+    }
+    at.push(q);
+    if (q === null) {
+      texts.push(null); // a deleted cell's formula does not matter
+      continue;
+    }
+    const own = i === 0 ? master.text : fxTranslate(master.text, p.r - master.r, p.c - master.c);
+    if (typeof own !== 'string' && isShiftBlock(own)) return own;
+    const res = rewriteFormula(typeof own === 'string' ? own : own.text, op, { sheet, r: p.r, c: p.c });
+    if (isShiftBlock(res)) return res;
+    texts.push(res.text);
+  }
+  let m = -1;
+  let box: Range | null = null;
+  for (let i = 0; i < at.length; i++) {
+    const p = at[i];
+    if (!p) continue;
+    const best = m >= 0 ? at[m] : null;
+    if (!best || p.r < best.r || (p.r === best.r && p.c < best.c)) m = i;
+    box = box
+      ? { r0: Math.min(box.r0, p.r), c0: Math.min(box.c0, p.c), r1: Math.max(box.r1, p.r), c1: Math.max(box.c1, p.c) }
+      : { r0: p.r, c0: p.c, r1: p.r, c1: p.c };
+  }
+  if (m < 0) return { at, masterAt: null, master: '', ref: null, keepShared: false };
+  const mp = at[m] as { r: number; c: number };
+  const mt = texts[m] as string;
+  let keep = true;
+  if (moves && op.kind === 'axis' && op.insert) {
+    const rows = op.axis === 'row';
+    const lo = rows ? master.ref.r0 : master.ref.c0;
+    const hi = rows ? master.ref.r1 : master.ref.c1;
+    if (lo < op.at && op.at <= hi) keep = false;
+  }
+  for (let i = 0; keep && i < at.length; i++) {
+    const p = at[i];
+    if (!p || i === m) continue;
+    const tr = fxTranslate(mt, p.r - mp.r, p.c - mp.c);
+    if (isShiftBlock(tr) || tr.text !== texts[i]) keep = false;
+  }
+  if (keep) return { at, masterAt: mp, master: mt, ref: box, keepShared: true };
+  const written = new Map<number, string>();
+  texts.forEach((s, i) => {
+    if (s !== null) written.set(i, s);
+  });
+  return { at, masterAt: mp, master: mt, ref: box, keepShared: false, written };
+}
+
+/** An array (CSE) or spill range: an insert strictly inside it or a delete that cuts it partly blocks ('cut'); fully deleted = null. */
+export function shiftArrayRef(ref: Range, op: AxisOp): Range | null | ShiftBlock {
+  if (op.count === 0) return ref;
+  const rows = op.axis === 'row';
+  const lo = rows ? ref.r0 : ref.c0;
+  const hi = rows ? ref.r1 : ref.c1;
+  const e = op.at + op.count - 1;
+  const cut = op.insert ? lo < op.at && op.at <= hi : !(e < lo || op.at > hi) && !(op.at <= lo && e >= hi);
+  return cut ? shiftBlock('cut', shiftRangeText(ref)) : shiftRange(ref, op);
+}
+
+/**
+ * Excel re-creates, splits or re-anchors a CF / DV rule with a range over the whole op axis (C:C on a row op, A7:XFD7 on
+ * a column op), often adding #REF! rules (oracle review#0, full#0..#11): such ops block ('uneven').
+ */
+function wholeAxisRange(g: Range, op: AxisOp): boolean {
+  return op.axis === 'row' ? g.r0 === 0 && g.r1 === MAX_ROWS - 1 : g.c0 === 0 && g.c1 === MAX_COLS - 1;
+}
+
+/**
+ * A CF / DV sqref (space-separated) after an axis op on its sheet: deleted parts dropped ('' = all gone), unchanged
+ * parts keep their text. A part over the whole op axis blocks ('uneven', see wholeAxisRange).
+ */
+export function shiftSqref(sqref: string, op: AxisOp): string | ShiftBlock {
+  if (op.count === 0) return sqref;
+  const out: string[] = [];
+  let changed = false;
+  for (const part of sqref.split(/\s+/)) {
+    if (!part) continue;
+    const g = decodeRange(part);
+    if (!g) return shiftBlock('unreadable', part);
+    if (wholeAxisRange(g, op)) return shiftBlock('uneven', part);
+    const n = shiftRange(g, op);
+    if (isShiftBlock(n)) return n;
+    if (n !== null && n.r0 === g.r0 && n.c0 === g.c0 && n.r1 === g.r1 && n.c1 === g.c1) out.push(part);
+    else {
+      changed = true;
+      if (n !== null) out.push(shiftRangeText(n));
+    }
+  }
+  return changed ? out.join(' ') : sqref;
+}
+
+/** One reference's ends on the op axis for an anchored (CF / DV) formula: new [a, b] or a block. */
+function anchoredEnds(
+  ref: FxRef,
+  op: AxisOp,
+  sqref: readonly Range[],
+  anchor: number,
+  newAnchor: number,
+  moves: boolean,
+): { a: number; b: number } | ShiftBlock {
+  const rows = op.axis === 'row';
+  const max = axisMax(op);
+  const cellKind = ref.kind === 'cell';
+  const a = rows ? ref.r0 : ref.c0;
+  const b = cellKind ? a : rows ? ref.r1 : ref.c1;
+  const $a = rows ? ref.$r0 : ref.$c0;
+  const $b = cellKind ? $a : rows ? ref.$r1 : ref.$c1;
+  const da = a - anchor;
+  const db = b - anchor;
+  // Every host h of the sqref has its own targets h + d. Shift is linear between the band edges, so testing each
+  // range's ends and the hosts next to the band edges (for the host and for its targets) covers every host.
+  const hosts = new Set<number>();
+  const edges = op.insert ? [op.at] : [op.at, op.at + op.count];
+  for (const g of sqref) {
+    const lo = rows ? g.r0 : g.c0;
+    const hi = rows ? g.r1 : g.c1;
+    const add = (h: number) => {
+      if (h >= lo && h <= hi) hosts.add(h);
+    };
+    add(lo);
+    add(hi);
+    for (const p of edges) for (const d of [0, da, db]) {
+      add(p - d - 1);
+      add(p - d);
+    }
+  }
+  let first: { a: number; b: number } | null = null;
+  for (const h of hosts) {
+    let h2 = h;
+    if (moves) {
+      const s = shiftInterval(h, h, op, max);
+      if (typeof s === 'string') continue; // the host itself is deleted / pushed off
+      h2 = s.a;
+    }
+    const ta = $a ? a : h + da;
+    const tb = $b ? b : h + db;
+    // Excel wraps a relative reference around the grid edge; such rules are not moved.
+    if (ta < 0 || tb < 0 || ta >= max || tb >= max || ta > tb) return shiftBlock('uneven', '');
+    const res = shiftInterval(ta, tb, op, max, !cellKind);
+    if (res === 'deleted') return shiftBlock('ref', '');
+    if (res === 'offSheet') return shiftBlock('offSheet', '');
+    const v = { a: $a ? res.a : res.a - h2, b: $b ? res.b : res.b - h2 };
+    if (!first) first = v;
+    else if (first.a !== v.a || first.b !== v.b) return shiftBlock('uneven', ''); // Excel splits the rule
+  }
+  if (!first) return { a, b };
+  const na = $a ? first.a : newAnchor + first.a;
+  const nb = $b ? first.b : newAnchor + first.b;
+  if (na < 0 || nb < 0 || na >= max || nb >= max) return shiftBlock('offSheet', '');
+  return { a: na, b: nb };
+}
+
+/**
+ * A CF / DV formula after an op. The formula is written for the top-left cell of the sqref (the anchor); each cell of
+ * the sqref reads its relative references from its own position. After an axis op the rule stays one formula only if
+ * every surviving cell keeps the same offset to its targets (§3.4): otherwise Excel splits the rule → 'uneven'; a
+ * target in a deleted band → 'ref'. The text is written for the new anchor. A rule whose cells are all deleted is
+ * returned unchanged (the caller drops it: shiftSqref gave '').
+ */
+export function shiftAnchoredFormula(text: string, sqref: readonly Range[], op: RefOp, sheet: string): FormulaResult {
+  if (!sqref.length) return { text, changed: false };
+  const top = { r: Math.min(...sqref.map((g) => g.r0)), c: Math.min(...sqref.map((g) => g.c0)) };
+  if (op.kind !== 'axis') return rewriteFormula(text, op, { sheet, ...top });
+  if (op.count === 0 || (!sameSheetName(sheet, op.sheet) && !text.includes('!'))) return { text, changed: false };
+  const moves = sameSheetName(sheet, op.sheet);
+  const rows = op.axis === 'row';
+  let next: readonly Range[] = sqref;
+  if (moves) {
+    const kept: Range[] = [];
+    for (const g of sqref) {
+      if (wholeAxisRange(g, op)) return shiftBlock('uneven', shiftRangeText(g));
+      const n = shiftRange(g, op);
+      if (isShiftBlock(n)) return n;
+      if (n) kept.push(n);
+    }
+    if (!kept.length) return { text, changed: false };
+    next = kept;
+  }
+  const newTop = { r: Math.min(...next.map((g) => g.r0)), c: Math.min(...next.map((g) => g.c0)) };
+  // On the other axis nothing moves, but the anchor does when a whole range of the sqref is deleted.
+  const dOther = rows ? newTop.c - top.c : newTop.r - top.r;
+  const tokens = shiftTokens(text);
+  if (isShiftBlock(tokens)) return tokens;
+  let out = '';
+  let changed = false;
+  for (const t of tokens) {
+    const own = text.slice(t.start, t.end);
+    const ref = t.ref;
+    if (t.type !== 'REF' || !ref) {
+      out += own;
+      continue;
+    }
+    const area: FxArea = { kind: ref.kind, r0: ref.r0, c0: ref.c0, r1: ref.r1, c1: ref.c1, $r0: ref.$r0, $c0: ref.$c0, $r1: ref.$r1, $c1: ref.$c1 };
+    if (dOther && ref.kind !== (rows ? 'rows' : 'cols')) {
+      if (rows) {
+        if (!ref.$c0) area.c0 += dOther;
+        if (!ref.$c1) area.c1 += dOther;
+      } else {
+        if (!ref.$r0) area.r0 += dOther;
+        if (!ref.$r1) area.r1 += dOther;
+      }
+      if (Math.min(area.r0, area.c0, area.r1, area.c1) < 0 || Math.max(area.r0, area.r1) >= MAX_ROWS || Math.max(area.c0, area.c1) >= MAX_COLS) {
+        return shiftBlock('offSheet', own);
+      }
+    }
+    const target = refTargetSheet(ref.prefix, sheet);
+    if (target !== null && sameSheetName(target, op.sheet) && ref.kind !== (rows ? 'cols' : 'rows')) {
+      const ends = anchoredEnds(ref, op, sqref, rows ? top.r : top.c, rows ? newTop.r : newTop.c, moves);
+      if (isShiftBlock(ends)) return shiftBlock(ends.block, own);
+      if (rows) [area.r0, area.r1] = [ends.a, ref.kind === 'cell' ? ends.a : ends.b];
+      else [area.c0, area.c1] = [ends.a, ref.kind === 'cell' ? ends.a : ends.b];
+    }
+    if (sameArea(area, ref)) out += own;
+    else {
+      out += fxEmitRef(text, t, { area });
+      changed = true;
+    }
+  }
+  return finishFormula(text, out, changed);
+}
+
+/**
+ * A defined name's formula after an op. Axis: only the `$` parts of references to the op sheet move; relative parts
+ * stay (Excel); an absolute part that would be deleted blocks ('ref'; in a reference with relative parts each absolute
+ * end counts on its own). A reference without a sheet prefix in a name depends on the active sheet: it blocks
+ * ('unreadable'). Rename / sheet delete / move: as rewriteFormula.
+ */
+export function shiftName(text: string, op: RefOp, localSheet: string | null): FormulaResult {
+  if (op.kind !== 'axis') return rewriteFormula(text, op, { sheet: localSheet ?? '', r: 0, c: 0 });
+  if (op.count === 0 || !text) return { text, changed: false };
+  const rows = op.axis === 'row';
+  const tokens = shiftTokens(text);
+  if (isShiftBlock(tokens)) return tokens;
+  let out = '';
+  let changed = false;
+  for (const t of tokens) {
+    const own = text.slice(t.start, t.end);
+    const ref = t.ref;
+    if (t.type !== 'REF' || !ref) {
+      out += own;
+      continue;
+    }
+    if (!ref.prefix) return shiftBlock('unreadable', own);
+    const target = refTargetSheet(ref.prefix, '');
+    const cellKind = ref.kind === 'cell';
+    const $a = rows ? ref.$r0 : ref.$c0;
+    const $b = cellKind ? $a : rows ? ref.$r1 : ref.$c1;
+    if (target === null || !sameSheetName(target, op.sheet) || ref.kind === (rows ? 'cols' : 'rows') || (!$a && !$b)) {
+      out += own;
+      continue;
+    }
+    const a = rows ? ref.r0 : ref.c0;
+    const b = cellKind ? a : rows ? ref.r1 : ref.c1;
+    let na = a;
+    let nb = b;
+    const allAbs = ref.kind === 'area' ? ref.$r0 && ref.$r1 && ref.$c0 && ref.$c1 : $a && $b;
+    if (allAbs && !cellKind) {
+      const res = shiftInterval(a, b, op, axisMax(op), true);
+      if (res === 'deleted') return shiftBlock('ref', own);
+      if (res === 'offSheet') return shiftBlock('offSheet', own);
+      [na, nb] = [res.a, res.b];
+    } else {
+      // A reference with relative parts: Excel moves each absolute end on its own, and one in a deleted band is
+      // #REF! (oracle: D!$C5:$E$10 minus column C or row 10 -> #REF!, while D!$C$5:$E$10 shrinks).
+      for (const end of cellKind ? [0] : [0, 1]) {
+        if (!(end === 0 ? $a : $b)) continue;
+        const p = shiftInterval(end === 0 ? a : b, end === 0 ? a : b, op, axisMax(op), false);
+        if (p === 'deleted') return shiftBlock('ref', own);
+        if (p === 'offSheet') return shiftBlock('offSheet', own);
+        if (end === 0) na = p.a;
+        else nb = p.a;
+      }
+      if (cellKind) nb = na;
+    }
+    if (na === a && nb === b) {
+      out += own;
+      continue;
+    }
+    const area: FxArea = { kind: ref.kind, r0: ref.r0, c0: ref.c0, r1: ref.r1, c1: ref.c1, $r0: ref.$r0, $c0: ref.$c0, $r1: ref.$r1, $c1: ref.$c1 };
+    if (rows) [area.r0, area.r1] = [na, nb];
+    else [area.c0, area.c1] = [na, nb];
+    out += fxEmitRef(text, t, { area });
+    changed = true;
+  }
+  return finishFormula(text, out, changed);
+}
+
+/** A merged range after an axis op: grows / shrinks / moves; null = dropped (fully deleted or one cell left). */
+export function shiftMerge(g: Range, op: AxisOp): Range | null | ShiftBlock {
+  const n = shiftRange(g, op);
+  if (n === null || isShiftBlock(n)) return n;
+  return n.r0 === n.r1 && n.c0 === n.c1 ? null : n;
+}
+
+/**
+ * An autoFilter range and its filtered columns (`filterCols` = colId, relative to ref.c0) after an axis op. A deleted
+ * column that has a filter, a deleted header row or a fully deleted range blocks ('filter'). `colIds`: old -> new colId.
+ */
+export function shiftAutoFilter(ref: Range, filterCols: readonly number[], op: AxisOp): { ref: Range; colIds: Map<number, number> } | ShiftBlock {
+  const n = shiftRange(ref, op);
+  if (isShiftBlock(n)) return n;
+  // Deleting the header row removes the filter in Excel (oracle): blocked, like a deleted filtered column.
+  const headerGone = op.axis === 'row' && !op.insert && op.at <= ref.r0 && ref.r0 <= op.at + op.count - 1;
+  if (n === null || headerGone) return shiftBlock('filter', shiftRangeText(ref));
+  const colIds = new Map<number, number>();
+  for (const id of filterCols) {
+    if (op.axis === 'row') {
+      colIds.set(id, id);
+      continue;
+    }
+    const s = shiftInterval(ref.c0 + id, ref.c0 + id, op, MAX_COLS);
+    if (typeof s === 'string') return shiftBlock('filter', `${shiftRangeText(ref)} column ${id}`);
+    colIds.set(id, s.a - n.c0);
+  }
+  return { ref: n, colIds };
+}
+
+/**
+ * Frozen pane after an axis op: the frozen band [0, split - 1] follows the interval rule (Excel keeps one frozen row /
+ * column when the whole band is deleted); a top-left cell at the split stays at the split, another one moves (a
+ * deleted one goes to the band start). Cosmetic: never blocks.
+ */
+export function shiftPane(
+  p: { xSplit: number; ySplit: number; topLeft: { r: number; c: number } },
+  op: AxisOp,
+): { xSplit: number; ySplit: number; topLeft: { r: number; c: number } } {
+  if (op.count === 0) return p;
+  const rows = op.axis === 'row';
+  const max = axisMax(op);
+  const split = rows ? p.ySplit : p.xSplit;
+  let nextSplit = split;
+  if (split > 0) {
+    const s = shiftInterval(0, split - 1, op, max);
+    nextSplit = s === 'deleted' ? 1 : s === 'offSheet' ? split : s.b + 1;
+  }
+  const x = rows ? p.topLeft.r : p.topLeft.c;
+  const s = shiftInterval(x, x, op, max, false);
+  const nx = split > 0 && x === split ? nextSplit : s === 'deleted' ? Math.min(op.at, max - 1) : s === 'offSheet' ? max - 1 : s.a;
+  if (nextSplit === split && nx === x) return p;
+  return rows
+    ? { xSplit: p.xSplit, ySplit: nextSplit, topLeft: { r: nx, c: p.topLeft.c } }
+    : { xSplit: nextSplit, ySplit: p.ySplit, topLeft: { r: p.topLeft.r, c: nx } };
+}
+
+/**
+ * A drawing anchor after an axis op. twoCellAnchor: both ends follow the interval rule (editAs="oneCell": `from`
+ * moves, the size is kept; "absolute": fixed). absoluteAnchor: fixed. oneCellAnchor: blocked until it is checked
+ * against Excel (D-074 a). A deleted band that touches the picture blocks ('anchor'; Excel deletes or shrinks it).
+ */
+export function shiftAnchor(a: DrawingAnchor, op: AxisOp): DrawingAnchor | ShiftBlock {
+  if (a.kind === 'absolute' || a.editAs === 'absolute' || op.count === 0) return a;
+  if (a.kind === 'oneCell') return shiftBlock('anchor', 'oneCellAnchor');
+  const { from, to } = a;
+  if (!from || !to) return shiftBlock('anchor', 'twoCellAnchor without from / to');
+  const rows = op.axis === 'row';
+  const max = axisMax(op);
+  const lo = rows ? from.r : from.c;
+  const hi = rows ? to.r : to.c;
+  // A 'to' corner with offset 0 lies on the boundary after the cell before it, and moves like that cell's end (oracle).
+  const hiEnd = (rows ? to.rOff : to.cOff) === 0 && hi > lo ? hi - 1 : hi;
+  const where = `${indexToCol(from.c)}${from.r + 1}:${indexToCol(to.c)}${to.r + 1}`;
+  if (!op.insert && op.at <= hiEnd && op.at + op.count - 1 >= lo) return shiftBlock('anchor', where);
+  const move = (x: number): number | null => {
+    const s = shiftInterval(x, x, op, max, false);
+    return typeof s === 'string' ? null : s.a;
+  };
+  const nlo = move(lo);
+  const nEnd = nlo === null ? null : a.editAs === 'oneCell' ? hiEnd + (nlo - lo) : move(hiEnd);
+  const nhi = nEnd === null ? null : nEnd + (hi - hiEnd);
+  if (nlo === null || nhi === null || nhi > max - 1) return shiftBlock('offSheet', where);
+  if (nlo === lo && nhi === hi) return a;
+  const set = (e: AnchorEnd, v: number): AnchorEnd => (rows ? { ...e, r: v } : { ...e, c: v });
+  return { ...a, from: set(from, nlo), to: set(to, nhi) };
+}
+
+/**
+ * A note's VML box (x:Anchor: left column, offset, top row, offset, right column, offset, bottom row, offset) after
+ * its cell moved by (dr, dc): the box moves with the cell and stays inside the grid with its size (Excel oracle).
+ */
+export function shiftNoteBox(box: readonly number[], dr: number, dc: number): number[] {
+  const fit = (lo: number, hi: number, d: number, max: number): [number, number] => {
+    let a = lo + d;
+    let b = hi + d;
+    if (a < 0) [a, b] = [0, b - a];
+    if (b > max - 1) [a, b] = [Math.max(0, a - (b - max + 1)), max - 1];
+    return [a, b];
+  };
+  const [c0, c1] = fit(box[0], box[4], dc, MAX_COLS);
+  const [r0, r1] = fit(box[2], box[6], dr, MAX_ROWS);
+  return [c0, box[1], r0, box[3], c1, box[5], r1, box[7]];
+}
+
+/** A table range after an axis op: a table entirely after the op moves, one entirely before it stays; an op that crosses it blocks ('table'). */
+export function shiftTable(t: { ref: Range; header: boolean; totals: boolean }, op: AxisOp): Range | ShiftBlock {
+  if (op.count === 0) return t.ref;
+  const rows = op.axis === 'row';
+  const lo = rows ? t.ref.r0 : t.ref.c0;
+  const hi = rows ? t.ref.r1 : t.ref.c1;
+  if (op.at > hi) return t.ref;
+  const after = op.insert ? op.at <= lo : op.at + op.count - 1 < lo;
+  const n = after ? shiftRange(t.ref, op) : null;
+  return n === null ? shiftBlock('table', shiftRangeText(t.ref)) : n;
 }
 
 // ===== NUMBER FORMATS =====
