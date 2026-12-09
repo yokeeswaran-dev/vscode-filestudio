@@ -179,6 +179,19 @@
         "command": "fileStudio.changeDelimiter",
         "title": "Change Delimiter",
         "category": "FileStudio"
+      },
+      {
+        "command": "fileStudio.markdownBack",
+        "title": "Back to Preview / Edit",
+        "category": "FileStudio"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "fileStudio.markdownBack",
+        "key": "ctrl+shift+v",
+        "mac": "cmd+shift+v",
+        "when": "editorFocus && !isInDiffEditor && !notebookEditorFocused && fileStudio.markdownReturn"
       }
     ],
     "menus": {
@@ -218,6 +231,10 @@
         {
           "command": "fileStudio.changeDelimiter",
           "when": "activeCustomEditorId == fileStudio.csv"
+        },
+        {
+          "command": "fileStudio.markdownBack",
+          "when": "false"
         }
       ]
     },
@@ -274,7 +291,7 @@
           ],
           "default": "preview",
           "scope": "resource",
-          "description": "Mode used when a Markdown file is opened with FileStudio: preview or edit. The toolbar can switch the mode of each open view, and its Text edit button shows the file in VS Code's text editor. The old values split and wysiwyg still work (split = preview, wysiwyg = edit)."
+          "description": "Mode used when a Markdown file is opened with FileStudio: preview or edit. The toolbar can switch the mode of each open view, and its Text edit button shows the file in VS Code's text editor. To come back from Text edit in the same mode and at the same place, press Ctrl+Shift+V (Cmd+Shift+V on macOS) or click Back to Preview / Back to Edit in the status bar. The old values split and wysiwyg still work (split = preview, wysiwyg = edit)."
         },
         "fileStudio.xlsx.backupOnSave": {
           "type": "boolean",

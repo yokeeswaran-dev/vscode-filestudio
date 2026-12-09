@@ -137,3 +137,32 @@ test('R3-019: an empty [Unreleased] section gives "Maintenance release" notes an
   assert.match(stdout[0], /^::warning::The \[Unreleased\] section of CHANGELOG\.md has no entries/m);
   assert.equal(stdout[1], '### Changed\n\n- Maintenance release.\n');
 });
+
+// ===== 0.2.2: the way back from Text edit (SPEC-0.2.2-md-flow R5, R7) =====
+
+test('0.2.2 R5: Ctrl+Shift+V runs the way back only in a text editor that came from Text edit (not in a diff)', () => {
+  // A hidden command of its own: a key on fileStudio.openWith would show in every menu that has Open with FileStudio.
+  const bindings = (pkg.contributes.keybindings ?? []).filter((b) => /^fileStudio\./.test(b.command));
+  assert.deepEqual(bindings, [
+    {
+      command: 'fileStudio.markdownBack',
+      key: 'ctrl+shift+v',
+      mac: 'cmd+shift+v',
+      // editorFocus, like markdown.togglePreview: the same key in the Find widget of the tab does the same thing
+      when: 'editorFocus && !isInDiffEditor && !notebookEditorFocused && fileStudio.markdownReturn',
+    },
+  ]);
+  assert.ok(pkg.contributes.commands.some((c) => c.command === 'fileStudio.markdownBack'));
+  assert.ok(pkg.contributes.menus.commandPalette.some((m) => m.command === 'fileStudio.markdownBack' && m.when === 'false'));
+});
+
+test('0.2.2 R7: the defaultMode setting and the README say how to come back from Text edit', () => {
+  const description = pkg.contributes.configuration.properties['fileStudio.markdown.defaultMode'].description;
+  assert.match(description, /Ctrl\+Shift\+V/);
+  assert.match(description, /Back to Preview/);
+  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+  const section = readme.slice(readme.indexOf('### 📝 Markdown preview and editor'), readme.indexOf('### 🔀 Works with Git'));
+  assert.match(section, /Ctrl\+Shift\+V/);
+  assert.match(section, /Back to Preview/);
+  assert.doesNotMatch(section, /use \*\*Open with FileStudio\*\* in the editor title to come back/);
+});

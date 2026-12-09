@@ -216,11 +216,13 @@ test('R3-028: every custom editor is registered with supportsMultipleEditorsPerD
   for (const { viewType, options } of providers) assert.equal(options?.supportsMultipleEditorsPerDocument, true, viewType);
 });
 
-test('R3-027: Open with FileStudio on a text tab replaces it; a tab with unsaved changes stays open', async () => {
+test('R3-027: Open with FileStudio on a text tab replaces it; a tab with unsaved changes stays open (VS Code without reopenActiveEditorWith)', async () => {
   host.extension.activate({ extensionUri, subscriptions: [] });
   const openWith = T.registrations.commands.get('fileStudio.openWith');
   for (const isDirty of [false, true]) {
     T.calls.length = 0;
+    // 0.2.2 swaps the tab in place (test/host/md-flow.test.js); this is the fallback when the command is missing.
+    T.commandHooks.missing.add('reopenActiveEditorWith');
     T.tabGroup.tabs = [];
     const uri = writeTmp('table.csv', 'a,b\n');
     const textTab = T.addTab({ input: new vscode.TabInputText(uri), label: 'table.csv', isActive: true, isDirty });

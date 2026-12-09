@@ -14,8 +14,10 @@ import {
   disposeLog,
   fileNameOf,
   getLog,
+  markdownReturnStart,
   reopenAsText,
   viewTypeForUri,
+  watchMarkdownReturn,
   watchUnreadableTextTabs,
   type FileStudioTestApi,
 } from './viewerProvider';
@@ -52,11 +54,15 @@ export function activate(context: vscode.ExtensionContext): FileStudioTestApi | 
       supportsMultipleEditorsPerDocument: true,
     }),
     vscode.commands.registerCommand('fileStudio.openWith', openWithFileStudio),
+    // (0.2.2) Ctrl+Shift+V after Markdown Text edit: a hidden command, so menus with Open with FileStudio show no key.
+    vscode.commands.registerCommand('fileStudio.markdownBack', () => openWithFileStudio()),
     vscode.commands.registerCommand('fileStudio.reopenAsText', reopenActiveAsText),
     vscode.commands.registerCommand('fileStudio.changeDelimiter', changeActiveDelimiter),
     // CSV/Markdown files VS Code does not pass to extensions as text (over its 50 MB limit, or binary) cannot open in a
     // custom text editor: use the text editor.
     watchUnreadableTextTabs(),
+    // (0.2.2) The "Back to Preview / Edit" status item and the Ctrl+Shift+V context key after Markdown Text edit.
+    watchMarkdownReturn(),
     // Last, so anything logged while the registrations above are disposed still has a channel.
     { dispose: disposeLog },
   );
@@ -115,21 +121,43 @@ async function openWithFileStudio(arg?: unknown, selection?: unknown): Promise<v
     activeInput instanceof vscode.TabInputText &&
     activeInput.uri.toString() === uris[0].toString();
 
-  for (const uri of uris) {
-    const viewType = viewTypeForUri(uri);
-    if (!viewType) {
-      void vscode.window.showWarningMessage(`FileStudio cannot open "${fileNameOf(uri)}" (supported: ${SUPPORTED_FILES}).`);
-      continue;
+  // (0.2.2) The way back from Markdown Text edit: the view made now takes the remembered mode and line.
+  const endReturn = replaceText ? markdownReturnStart(uris[0]) : undefined;
+  try {
+    for (const uri of uris) {
+      const viewType = viewTypeForUri(uri);
+      if (!viewType) {
+        void vscode.window.showWarningMessage(`FileStudio cannot open "${fileNameOf(uri)}" (supported: ${SUPPORTED_FILES}).`);
+        continue;
+      }
+      if (replaceText && (await reopenInPlace(uri, viewType))) continue;
+      try {
+        // Several files: open them as regular (non-preview) tabs so they do not replace each other.
+        await vscode.commands.executeCommand('vscode.openWith', uri, viewType, uris.length > 1 ? { preview: false } : undefined);
+        if (replaceText) await closeTextTabs(group, uri);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        getLog().error(`Could not open ${uri.toString(true)} with ${viewType}: ${message}`);
+        void vscode.window.showErrorMessage(`FileStudio could not open "${fileNameOf(uri)}": ${message}`);
+      }
     }
-    try {
-      // Several files: open them as regular (non-preview) tabs so they do not replace each other.
-      await vscode.commands.executeCommand('vscode.openWith', uri, viewType, uris.length > 1 ? { preview: false } : undefined);
-      if (replaceText) await closeTextTabs(group, uri);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      getLog().error(`Could not open ${uri.toString(true)} with ${viewType}: ${message}`);
-      void vscode.window.showErrorMessage(`FileStudio could not open "${fileNameOf(uri)}": ${message}`);
-    }
+  } finally {
+    endReturn?.();
+  }
+}
+
+/**
+ * (0.2.2) The active text tab becomes FileStudio in place, like VS Code's own "Reopen Editor With": same tab and
+ * position, no Save dialog, unsaved changes kept. False when VS Code has no such command (older versions) or it failed.
+ */
+async function reopenInPlace(uri: vscode.Uri, viewType: string): Promise<boolean> {
+  try {
+    await vscode.commands.executeCommand('reopenActiveEditorWith', viewType);
+    return true;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    getLog().info(`Could not reopen ${uri.toString(true)} in place with ${viewType} (${message}); opening it in a new tab`);
+    return false;
   }
 }
 

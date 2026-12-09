@@ -134,6 +134,14 @@ class Range {
     }
   }
 }
+/** (0.2.2) Like vscode.Selection: a Range with an anchor and an active position. */
+class Selection extends Range {
+  constructor(anchor, active) {
+    super(anchor, active);
+    this.anchor = anchor;
+    this.active = active;
+  }
+}
 class WorkspaceEdit {
   constructor() {
     this.edits = [];
@@ -164,6 +172,7 @@ const FileType = { Unknown: 0, File: 1, Directory: 2, SymbolicLink: 64 };
 const ExtensionMode = { Production: 1, Development: 2, Test: 3 };
 const EndOfLine = { LF: 1, CRLF: 2 };
 const TextEditorRevealType = { Default: 0, InCenter: 1, InCenterIfOutsideViewport: 2, AtTop: 3 };
+const StatusBarAlignment = { Left: 1, Right: 2 };
 const ViewColumn = { Active: -1, Beside: -2, One: 1, Two: 2, Three: 3 };
 class TabInputText {
   constructor(uri) {
@@ -473,11 +482,21 @@ const infoMessage = { answer: () => undefined };
 const workspaceFolders = [];
 
 const onDidChangeVisibleRanges = new EventEmitter();
+const onDidChangeActiveTextEditor = new EventEmitter();
+const onDidCloseTextDocument = new EventEmitter();
+/** (0.2.2) Every status bar item created (not cleared by reset: the host keeps its items between tests). */
+const statusItems = [];
+/** (0.2.2) Context keys set with the setContext command. */
+const contexts = new Map();
+/** (0.2.2) Commands that fail like a command VS Code does not know; `reopenWith` runs when reopenActiveEditorWith swaps a tab. */
+const commandHooks = { missing: new Set(), reopenWith: undefined };
 /** A fake TextEditor: records revealRange calls. */
 function makeEditor(document) {
   return {
     document,
     visibleRanges: [new Range(0, 0, 10, 0)],
+    viewColumn: 1,
+    selection: new Selection(new Position(0, 0), new Position(0, 0)),
     revealRange(range, type) {
       record('revealRange', range.start.line, type);
     },
@@ -520,6 +539,16 @@ const window = {
     window.visibleTextEditors.push(editor);
     return editor;
   },
+  onDidChangeActiveTextEditor: onDidChangeActiveTextEditor.event,
+  /** (0.2.2) A status bar item; show() / hide() set `visible`. */
+  createStatusBarItem(id, alignment, priority) {
+    const item = { id, alignment, priority, text: '', tooltip: undefined, command: undefined, accessibilityInformation: undefined, name: undefined, visible: false, disposed: false };
+    item.show = () => void (item.visible = true);
+    item.hide = () => void (item.visible = false);
+    item.dispose = () => void ((item.visible = false), (item.disposed = true));
+    statusItems.push(item);
+    return item;
+  },
   setStatusBarMessage(text) {
     record('statusBar', text);
     return { dispose() {} };
@@ -535,6 +564,7 @@ const workspace = {
   onDidChangeConfiguration: onDidChangeConfiguration.event,
   onDidChangeTextDocument: onDidChangeTextDocument.event,
   onWillSaveTextDocument: onWillSaveTextDocument.event,
+  onDidCloseTextDocument: onDidCloseTextDocument.event,
   /** VS Code's text codec (utf8 only here). */
   async encode(text) {
     return new Uint8Array(Buffer.from(text, 'utf8'));
@@ -591,9 +621,27 @@ const workspace = {
 const commands = {
   executeCommand: async (id, ...args) => {
     record('executeCommand', id, ...args);
+    if (commandHooks.missing.has(id)) throw new Error(`command '${id}' not found`);
+    if (id === 'setContext') contexts.set(args[0], args[1]);
     // VS Code's "Reopen Editor With Text Editor": the active tab becomes a text tab in place (no close, no prompt)
     const active = tabGroup.activeTab;
-    if (id === 'workbench.action.reopenTextEditor' && active && active.input && active.input.uri) active.input = new TabInputText(active.input.uri);
+    if (id === 'workbench.action.reopenTextEditor' && active && active.input && active.input.uri) {
+      active.input = new TabInputText(active.input.uri);
+      // (0.2.2) its text editor becomes the active one
+      const document = textDocuments.get(active.input.uri.toString());
+      if (document) {
+        window.activeTextEditor = makeEditor(document);
+        onDidChangeActiveTextEditor.fire(window.activeTextEditor);
+      }
+    }
+    // (0.2.2) "Reopen Editor With" of the active editor (args[0] = view type): the same tab shows the custom editor.
+    if (id === 'reopenActiveEditorWith' && active && active.input && active.input.uri) {
+      const uri = active.input.uri;
+      active.input = new TabInputCustom(uri, args[0]);
+      window.activeTextEditor = undefined;
+      onDidChangeActiveTextEditor.fire(undefined);
+      if (commandHooks.reopenWith) await commandHooks.reopenWith(uri, args[0]);
+    }
   },
   registerCommand: (id, fn) => {
     registrations.commands.set(id, fn);
@@ -627,6 +675,10 @@ function reset() {
   quickPick.answer = (items) => items[0];
   saveDialog.answer = () => undefined;
   window.visibleTextEditors.length = 0;
+  window.activeTextEditor = undefined;
+  contexts.clear();
+  commandHooks.missing.clear();
+  commandHooks.reopenWith = undefined;
 }
 
 module.exports = {
@@ -643,6 +695,8 @@ module.exports = {
   ProgressLocation,
   ViewColumn,
   TextEditorRevealType,
+  Selection,
+  StatusBarAlignment,
   TabInputText,
   TabInputTextDiff,
   TabInputCustom,
@@ -692,5 +746,15 @@ module.exports = {
       onDidChangeConfiguration.fire({ affectsConfiguration: (section) => keys.some((k) => k === section || k.startsWith(`${section}.`)) }),
     /** Fires tabGroups.onDidChangeTabs. */
     fireTabsChanged: (e) => onDidChangeTabs.fire({ opened: [], changed: [], closed: [], ...e }),
+    statusItems,
+    contexts,
+    commandHooks,
+    /** (0.2.2) Makes `editor` (or undefined) the active text editor and fires onDidChangeActiveTextEditor. */
+    fireActiveEditor: (editor) => {
+      window.activeTextEditor = editor;
+      onDidChangeActiveTextEditor.fire(editor);
+    },
+    /** (0.2.2) Fires workspace.onDidCloseTextDocument. */
+    fireCloseDocument: (document) => onDidCloseTextDocument.fire(document),
   },
 };

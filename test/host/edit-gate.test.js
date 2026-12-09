@@ -324,7 +324,7 @@ test('test API: post() delivers a webview message and returns what was posted ba
   const { uri, document, panel } = openMarkdown(unique('api.md'), '- [ ] a\n');
   t.after(() => panel.dispose());
   await waitFor(() => lastOf(panel, 'init'), 3000, 'init');
-  assert.deepEqual(api.state(uri.toString()), { version: 1, dirty: false, editState: { editable: true, kinds: ['mdText'] }, viewReady: true }); // P6
+  assert.deepEqual(api.state(uri.toString()), { version: 1, dirty: false, editState: { editable: true, kinds: ['mdText'] }, viewReady: true, markdownMode: 'preview' }); // P6; markdownMode 0.2.2
   const posted = await api.post(uri.toString(), { type: 'toggleTask', line: 0, checked: true, version: 1 });
   assert.deepEqual(
     posted.filter((m) => m.type === 'toggleTaskResult'),

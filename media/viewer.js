@@ -8684,9 +8684,10 @@ function formatCount(n) {
  * @typedef {{ level: number, text: string, slug: string, line: number }} MdTocEntry
  * @typedef {{ type?: string, kind?: string, fileName?: string, html: string, toc?: MdTocEntry[], source?: string,
  *   mode?: string, version: number, readOnly?: boolean, editState?: EditState, blocks?: MdSourceBlock[], eol?: string,
- *   limits?: { wysiwyg: boolean, reason?: string, weight?: number }, resourceBase?: string }} MdMessage  Fields shared by `init` (kind 'markdown') and
+ *   limits?: { wysiwyg: boolean, reason?: string, weight?: number }, resourceBase?: string, startLine?: number,
+ *   returnMode?: string }} MdMessage  Fields shared by `init` (kind 'markdown') and
  *   `markdownUpdate` (`readOnly`: the document cannot be edited, task checkboxes are disabled; an update without it
- *   keeps the current state).
+ *   keeps the current state). `startLine` / `returnMode` (0.2.2, init only): the way back from Text edit.
  * @typedef {{ key: string, dark: boolean, variables: Record<string, string | boolean> }} MdMermaidTheme
  *   Mermaid 'base' theme whose themeVariables are derived from the VS Code theme's colours (see mdMermaidTheme);
  *   `key` identifies it in the SVG cache and tells when diagrams must be re-themed.
@@ -8870,7 +8871,11 @@ function showMarkdown(msg) {
     const html = typeof msg.html === 'string' ? msg.html : '';
     mdState.html = html;
     const large = html.length > MD_LARGE_DOCUMENT_CHARS;
-    const saved = mdReadSavedScroll();
+    // (0.2.2) The way back from Text edit starts at the text editor's line; a position this webview saved itself wins.
+    const startLine = typeof msg.startLine === 'number' && Number.isInteger(msg.startLine) && msg.startLine >= 0 ? msg.startLine : null;
+    const own = mdReadSavedScroll();
+    const saved = own ?? (startLine === null ? null : { line: startLine, offset: 0, top: 0 });
+    mdx.startLine = !own && mode === 'wysiwyg' ? startLine : null;
     const raws = mdParseBlocks(html);
     // Large documents: the first blocks now (through the restored position), the rest progressively (MD_FIRST_PAINT_CHARS).
     const eager = large ? mdEagerBlockCount(raws, saved) : raws.length;
@@ -8948,7 +8953,9 @@ function updateMarkdown(msg) {
       return;
     }
     mdState.html = html;
-    mdPatchArticle(html).catch((err) => mdFail(err, 'Could not update the Markdown preview.', true));
+    mdPatchArticle(html)
+      .then(mdPreviewToStartLine)
+      .catch((err) => mdFail(err, 'Could not update the Markdown preview.', true));
   } catch (err) {
     mdFail(err, 'Could not update the Markdown preview.', true);
   }
@@ -11496,7 +11503,7 @@ function mdFail(err, message, canReopenAsText) {
 const MD_STATE_MODE_KEY = 'markdownMode';
 const MD_MODES = /** @type {MdMode[]} */ (['preview', 'wysiwyg']);
 const MD_MODE_LABELS = { preview: 'Preview', wysiwyg: 'Edit' };
-const MD_TEXT_EDIT_TITLE = "Text edit: show this file in VS Code's plain text editor in this tab. Use \"Open with FileStudio\" in the editor title to come back.";
+const MD_TEXT_EDIT_TITLE = `Text edit: show this file in VS Code's text editor in this tab. To come back: ${/Mac/.test(navigator.platform) ? 'Cmd' : 'Ctrl'}+Shift+V, or Back to Preview / Edit in the status bar.`;
 /** A message in the status line (an edit that was refused, a mode that is off) stays this long, then the base text returns. */
 const MD_STATUS_MS = 6000;
 const MD_FRAME_ICONS = {
@@ -11516,6 +11523,10 @@ const mdx = {
   /** A message for the status line and when it goes away. */
   flash: '',
   flashTimer: 0,
+  /** (0.2.2) The way back from Text edit into Edit mode: the editor scrolls to this source line once it is ready. @type {number | null} */
+  startLine: /** @type {number | null} */ (null),
+  /** (0.2.2) Edit -> Preview: the preview scrolls to this source line when its rendering arrives. @type {number | null} */
+  previewLine: /** @type {number | null} */ (null),
 };
 
 /** @type {MdFrame | null} */
@@ -11538,6 +11549,11 @@ function mdStartMode(/** @type {string | undefined} */ hostMode) {
   const stored = /** @type {unknown} */ (getStateKey(MD_STATE_MODE_KEY));
   const wanted = MD_MODES.find((m) => m === stored) ?? MD_MODES.find((m) => m === hostMode) ?? 'preview';
   return wanted === 'wysiwyg' && mdWysiwygAvailability().state === 'disabled' ? /** @type {MdMode} */ ('preview') : wanted;
+}
+
+/** (0.2.2) The source line at the top of the panel, for Text edit (the Preview stays on screen while Edit loads). */
+function mdTopLine() {
+  return Math.floor(mdState.mode === 'wysiwyg' && mdw.ready ? mdwLineAtTop() : mdLineAtTop());
 }
 
 /**
@@ -11573,7 +11589,7 @@ function mdBuildFrame(view) {
   }
   group.addEventListener('keydown', mdOnModeKeyDown);
   // "Text edit" is an action, not a mode: a plain button with its own look, no radio state and no data-mode.
-  const textBtn = h('button', { class: 'md-text-btn', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text' }) }, 'Text edit');
+  const textBtn = h('button', { class: 'md-text-btn', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text', line: mdTopLine() }) }, 'Text edit');
   const tocBtn = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'fv-icon-btn md-toc-btn', type: 'button', title: 'Table of contents', 'aria-label': 'Table of contents', 'aria-pressed': 'false', 'aria-controls': 'md-toc', onclick: () => mdTocToggle() }, icon(MD_FRAME_ICONS.toc))
   );
@@ -11598,6 +11614,11 @@ function mdFrameStart(/** @type {MdMessage} */ msg) {
   // The host starts in its default mode: tell it the mode this panel is really in.
   if (mdState.mode !== msg.mode) post({ type: 'setMode', mode: mdState.mode });
   if (mdState.mode === 'wysiwyg') mdwEnter();
+  // (0.2.2) Back from Text edit, but Edit is off now: say why the panel shows the Preview.
+  else if (msg.returnMode === 'wysiwyg') {
+    const availability = mdWysiwygAvailability();
+    if (availability.state === 'disabled') mdFlash(`Edit is not available: ${availability.reason}`);
+  }
 }
 
 /** Radio states, status text, "Edit anyway", the table of contents and the task checkboxes follow the latest state. */
@@ -11684,6 +11705,10 @@ function mdSwitchMode(mode) {
   mdSwitching = mdSwitching.then(async () => {
     const previous = mdState.mode;
     if (previous === mode || !mdFrame) return;
+    // (0.2.2) The new mode starts at the source line at the top of the old one (until Edit is ready, Preview is shown).
+    const line = Math.floor(previous === 'wysiwyg' && mdw.ready ? mdwLineAtTop() : mdLineAtTop());
+    mdx.startLine = mode === 'wysiwyg' ? line : null;
+    mdx.previewLine = mode === 'wysiwyg' ? null : line;
     if (previous === 'wysiwyg') await mdwLeave();
     mdState.mode = mode;
     if (mdState.view) mdState.view.dataset.mode = mode;
@@ -11692,10 +11717,19 @@ function mdSwitchMode(mode) {
     if (mode === 'wysiwyg') mdwEnter();
     else {
       mdwShow(false);
+      mdPreviewToStartLine();
       mdTocCurrentSoon();
     }
   });
   return mdSwitching.catch((err) => logError('Could not switch the Markdown mode', err));
+}
+
+/** (0.2.2) After Edit -> Preview: the preview scrolls to the line Edit showed, once it has a rendering (Edit sends none). */
+function mdPreviewToStartLine() {
+  const line = mdx.previewLine;
+  if (line === null || mdState.mode !== 'preview' || !mdState.view || !mdState.article || !mdState.html) return;
+  mdx.previewLine = null;
+  mdRestoreScroll(mdState.view, mdState.article, { line, offset: 0, top: 0 });
 }
 
 /**
@@ -13285,6 +13319,13 @@ async function mdwEnter() {
     mdwApplyReadonly();
     if (announce) mdFlash('Edit mode is ready.'); // the live region only said "Loading" before
     mdFrameRefresh();
+    // (0.2.2) The way back from Text edit: the editor starts at the text editor's line (once).
+    const startLine = mdx.startLine;
+    mdx.startLine = null;
+    if (startLine !== null) {
+      mdwScrollToLine(startLine);
+      mdwCaretToLine(startLine);
+    }
     mdTocCurrentSoon();
   } catch (err) {
     logError('Could not open the Edit mode editor', err);
@@ -13854,6 +13895,11 @@ function mdwBlockDom() {
 
 /** The source item (and its first DOM node) that holds source line `line`. @param {number} line */
 function mdwItemDom(line) {
+  return mdwItemBlock(line)?.dom ?? null;
+}
+
+/** The first top-level node (position and DOM) of the source item that holds source line `line`. @param {number} line */
+function mdwItemBlock(line) {
   const model = mdw.model;
   if (!model) return null;
   const offset = mdwOffsetOfLine(model.source, line);
@@ -13861,12 +13907,35 @@ function mdwItemDom(line) {
   let index = 0;
   let found = null;
   for (const item of model.items) {
-    const dom = blocks[index]?.dom ?? null;
-    if (dom && item.start <= offset) found = dom;
+    const block = blocks[index];
+    if (block?.dom && item.start <= offset) found = block;
     if (item.start > offset) break;
     index += item.nodes.length;
   }
   return found;
+}
+
+/**
+ * (0.2.2) The caret goes to the block of source line `line`, without a scroll: the first focus or arrow key then
+ * goes on from the line in view, not from the top of the document. @param {number} line
+ */
+function mdwCaretToLine(line) {
+  const mw = mdw.mw;
+  const block = mdwItemBlock(line);
+  if (!mw || !mdw.editor || !block) return;
+  try {
+    const view = mdw.editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
+    const { TextSelection } = mw.proseState;
+    view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(block.pos + 1))).setMeta('addToHistory', false));
+    // The first keyboard focus scrolls the caret block to the bottom of the view: put the line back at the top,
+    // unless the user moved the caret before (a click keeps the view).
+    const selection = view.state.selection;
+    view.dom.addEventListener('focus', () => requestAnimationFrame(() => {
+      if (view.state.selection.eq(selection)) mdwScrollToLine(line);
+    }), { once: true });
+  } catch (err) {
+    logError('Could not put the caret at the start line', err);
+  }
 }
 
 /** Scrolls the editor to the block of a source line (a heading of the table of contents). @param {number} line */

@@ -91,7 +91,8 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 - Each diagram has a small toolbar on hover or focus: **zoom**, **pan**, **fit to screen**, **copy**, **save as SVG or
   PNG** and **full screen**. It does not move the text. The Preview looks the same as the **Edit** mode.
 - Toolbar: **Preview**, **Edit** (edit the formatted document directly) and **Text edit** (switch this tab to VS Code's
-  plain text editor; use **Open with FileStudio** in the editor title to come back).
+  plain text editor at the same place). To come back in the same mode and at the same place, press **Ctrl+Shift+V**
+  (**Cmd+Shift+V** on macOS) or click **Back to Preview** / **Back to Edit** in the status bar.
 - Edit writes back only the parts you change. Line endings, spaces and everything you did not touch stay as
   they were.
 - Edit mode shows a clear text caret in the theme's cursor colour. The Preview scales with the panel: wide tables and

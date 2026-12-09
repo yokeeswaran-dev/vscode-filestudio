@@ -176,6 +176,10 @@ export type HostMessage =
       limits?: { wysiwyg: boolean; reason?: string; weight?: number };
       /** (v0.2.0, P6) Webview URI base for relative resources in WYSIWYG mode. */
       resourceBase?: string;
+      /** (0.2.2) Only on the way back from Text edit: the source line the text editor showed at the top. */
+      startLine?: number;
+      /** (0.2.2) Only on the way back from Text edit: the mode the user left in (`mode` is Preview when Edit is off now). */
+      returnMode?: MarkdownMode;
     }
   | {
       type: 'init';
@@ -386,8 +390,11 @@ export type WebviewMessage =
   | { type: 'command'; id: 'undo' | 'redo' | 'save' }
   /** (0.2.1 B5) The user typed into the xlsx cell editor: the tab is marked unsaved, so closing it asks first. Never changes the file. */
   | { type: 'draftTyped' }
-  /** P6: switch the Markdown mode of this panel; 'text' (0.2.1, "Text edit") reopens this tab in VS Code's text editor. */
-  | { type: 'setMode'; mode: MarkdownModeRequest }
+  /**
+   * P6: switch the Markdown mode of this panel; 'text' (0.2.1, "Text edit") reopens this tab in VS Code's text editor.
+   * `line` (0.2.2, 'text' only): the source line at the top of the panel; the text editor shows it at the top.
+   */
+  | { type: 'setMode'; mode: MarkdownModeRequest; line?: number }
   /** P6 WYSIWYG: answer to `flushRequest`, sent after the flush's edit message. */
   | { type: 'flushed'; id: number }
   /** (0.2.1 D5) Save a Mermaid diagram as an image: `data` is the SVG text, or the PNG bytes as base64. The host asks where. */
@@ -603,6 +610,8 @@ const MAX_HREF_LENGTH = 8_192;
 /** (0.2.1 D5) Largest diagram image the webview may send to be saved (the SVG text, or the PNG as base64). */
 const MAX_DIAGRAM_IMAGE_LENGTH = 32 * 1024 * 1024;
 const MAX_LOG_LENGTH = 10_000;
+/** (0.2.2) setMode text: a `line` at or above this is dropped. */
+const MD_MAX_LINE = 10_000_000;
 
 type MessageOf<T extends WebviewMessage['type']> = Extract<WebviewMessage, { type: T }>;
 
@@ -1112,8 +1121,13 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
       return raw.id === 'undo' || raw.id === 'redo' || raw.id === 'save' ? { type: 'command', id: raw.id } : undefined;
     case 'draftTyped':
       return kind === 'sheet' ? { type: 'draftTyped' } : undefined;
-    case 'setMode':
-      return raw.mode === 'preview' || raw.mode === 'wysiwyg' || raw.mode === 'text' ? { type: 'setMode', mode: raw.mode } : undefined;
+    case 'setMode': {
+      if (raw.mode === 'preview' || raw.mode === 'wysiwyg') return { type: 'setMode', mode: raw.mode };
+      if (raw.mode !== 'text') return undefined;
+      const line = raw.line;
+      const valid = typeof line === 'number' && Number.isInteger(line) && line >= 0 && line < MD_MAX_LINE;
+      return valid ? { type: 'setMode', mode: 'text', line } : { type: 'setMode', mode: 'text' };
+    }
     case 'flushed': {
       const id = toIndex(raw.id, Number.MAX_SAFE_INTEGER);
       return id === undefined ? undefined : { type: 'flushed', id };
@@ -5831,6 +5845,160 @@ function resolveMarkdownResource(href: string, documentUri: vscode.Uri, webview:
   return target ? webview.asWebviewUri(target).toString() : undefined;
 }
 
+// ----- markdown: the way back from Text edit (0.2.2) -----
+
+/** Where a Markdown file was left with Text edit. In memory only: never written to disk or globalState. */
+interface MdReturn {
+  mode: MarkdownMode;
+  /** The source line at the top (of the panel at Text edit; of the text editor when the way back starts). */
+  line?: number;
+  /** The line Text edit revealed in the text editor (clamped to the document). */
+  revealed?: number;
+  /** The editor group of the swapped tab: other groups do not get the key and the status item. */
+  column?: vscode.ViewColumn;
+  /** The way back runs: the next MarkdownView of this file takes the entry. */
+  back: boolean;
+}
+
+/** By document URI. A second Text edit overwrites the entry. */
+const mdReturn = new Map<string, MdReturn>();
+const MD_RETURN_CONTEXT = 'fileStudio.markdownReturn';
+/** In a remote window the extension host's platform is not the keyboard's: both keys are named. */
+function mdReturnKey(): string {
+  if (vscode.env.remoteName) return 'Ctrl+Shift+V, Cmd+Shift+V on macOS';
+  return process.platform === 'darwin' ? 'Cmd+Shift+V' : 'Ctrl+Shift+V';
+}
+let mdReturnItem: vscode.StatusBarItem | undefined;
+
+/**
+ * The context key and the "Back to Preview / Edit" status item follow the active tab: only a plain text tab of the file
+ * in the group of the swapped tab (a diff shows the same URI on its right side, but the way back cannot replace it).
+ */
+function mdReturnRefresh(): void {
+  const group = vscode.window.tabGroups.activeTabGroup;
+  const input = group.activeTab?.input;
+  const uri = input instanceof vscode.TabInputText ? input.uri : undefined;
+  const found = uri ? mdReturn.get(uri.toString()) : undefined;
+  const entry = found && (found.column === undefined || found.column === group.viewColumn) ? found : undefined;
+  void Promise.resolve(vscode.commands.executeCommand('setContext', MD_RETURN_CONTEXT, entry !== undefined)).catch((err: unknown) =>
+    logError('[markdown] Could not set the context key of the way back', err),
+  );
+  if (!entry || !uri) {
+    mdReturnItem?.hide();
+    return;
+  }
+  mdReturnItem ??= vscode.window.createStatusBarItem('fileStudio.markdownReturn', vscode.StatusBarAlignment.Right, 100);
+  const label = entry.mode === 'wysiwyg' ? 'Edit' : 'Preview';
+  const words = `FileStudio: show this file in ${label} again (${mdReturnKey()})`;
+  mdReturnItem.name = 'FileStudio: Back to Preview / Edit';
+  mdReturnItem.text = `$(${entry.mode === 'wysiwyg' ? 'edit' : 'eye'}) Back to ${label}`;
+  mdReturnItem.tooltip = words;
+  // The accessible name starts with the visible words (WCAG 2.5.3, voice control "click Back to Preview").
+  mdReturnItem.accessibilityInformation = { label: `Back to ${label}: ${words}` };
+  mdReturnItem.command = { title: `Back to ${label}`, command: 'fileStudio.openWith', arguments: [uri] };
+  mdReturnItem.show();
+}
+
+function mdReturnForget(key: string): void {
+  if (mdReturn.delete(key)) mdReturnRefresh();
+}
+
+/**
+ * fileStudio.openWith calls this before it brings FileStudio back in place of the active text tab of `uri`: the
+ * entry (if Text edit made one) takes the top line of the text editor and is marked for the next MarkdownView.
+ * Returns the function that ends the way back (the entry is deleted, whether a view took it or not).
+ */
+export function markdownReturnStart(uri: vscode.Uri): () => void {
+  const key = uri.toString();
+  const entry = mdReturn.get(key);
+  if (!entry) return () => undefined;
+  const editor = vscode.window.activeTextEditor;
+  const ranges = editor?.document.uri.toString() === key ? editor.visibleRanges : [];
+  // The line Text edit revealed is still in view (the user did not scroll it away): keep it. The first visible line is
+  // up to 5 lines above it (sticky scroll headers), so taking that line would move up on every round trip.
+  const revealed = entry.revealed;
+  const kept = revealed !== undefined && ranges.some((range) => range.start.line <= revealed && revealed <= range.end.line);
+  const top = ranges[0]?.start.line;
+  if (kept) entry.line = revealed;
+  else if (top !== undefined) entry.line = top;
+  entry.back = true;
+  return () => {
+    if (mdReturn.get(key) === entry) mdReturnForget(key);
+  };
+}
+
+/** The MarkdownView made by the way back takes the entry (once). */
+function mdReturnTake(uri: vscode.Uri): MdReturn | undefined {
+  const key = uri.toString();
+  const entry = mdReturn.get(key);
+  if (!entry?.back) return undefined;
+  mdReturnForget(key);
+  return entry;
+}
+
+/** Deletes an entry when its text tab or its document closes; follows the active text editor. Registered by activate(). */
+export function watchMarkdownReturn(): vscode.Disposable {
+  const subscriptions = [
+    vscode.window.onDidChangeActiveTextEditor(() => mdReturnRefresh()),
+    vscode.workspace.onDidCloseTextDocument((document) => mdReturnForget(document.uri.toString())),
+    vscode.window.tabGroups.onDidChangeTabs((e) => {
+      // The active tab can change without a new active text editor (text tab <-> diff of the same file).
+      if (mdReturn.size) mdReturnRefresh();
+      for (const tab of e.closed) {
+        if (!(tab.input instanceof vscode.TabInputText)) continue;
+        const key = tab.input.uri.toString();
+        // The way back swaps this tab itself and ends the entry when it is done.
+        if (mdReturn.get(key)?.back) continue;
+        const open = vscode.window.tabGroups.all.some((group) =>
+          group.tabs.some((other) => other.input instanceof vscode.TabInputText && other.input.uri.toString() === key),
+        );
+        if (!open) mdReturnForget(key);
+      }
+    }),
+  ];
+  return {
+    dispose: () => {
+      for (const subscription of subscriptions) subscription.dispose();
+      mdReturnItem?.dispose();
+      mdReturnItem = undefined;
+      mdReturn.clear();
+    },
+  };
+}
+
+/**
+ * After Text edit: the text editor of `uri` shows `line` at the top, with the cursor at its start. The editor of the
+ * swapped tab may reach the extension a moment after the swap, so this waits for it (up to a second).
+ */
+async function mdRevealLine(uri: vscode.Uri, line: number, column: vscode.ViewColumn | undefined): Promise<number | undefined> {
+  const key = uri.toString();
+  // Only the editor in the group of the swapped tab: a text editor of the file in another group keeps its cursor.
+  const find = (): vscode.TextEditor | undefined =>
+    [vscode.window.activeTextEditor, ...vscode.window.visibleTextEditors].find(
+      (e) => e?.document.uri.toString() === key && (column === undefined || e.viewColumn === column),
+    );
+  const editor =
+    find() ??
+    (await new Promise<vscode.TextEditor | undefined>((resolve) => {
+      const done = (found: vscode.TextEditor | undefined): void => {
+        clearTimeout(timer);
+        subscription.dispose();
+        resolve(found);
+      };
+      const subscription = vscode.window.onDidChangeActiveTextEditor((e) => {
+        if (e?.document.uri.toString() === key && (column === undefined || e.viewColumn === column)) done(e);
+      });
+      const timer = setTimeout(() => done(find()), 1_000);
+    }));
+  if (!editor) return undefined;
+  const target = new vscode.Position(Math.min(line, Math.max(0, editor.document.lineCount - 1)), 0);
+  editor.selection = new vscode.Selection(target, target);
+  // VS Code keeps up to 5 lines above the line for its sticky scroll headers (editor.stickyScroll): the line is the first
+  // one below them.
+  editor.revealRange(new vscode.Range(target, target), vscode.TextEditorRevealType.AtTop);
+  return target.line;
+}
+
 // ----- markdown: WYSIWYG, Split, commands (v0.2.0, P6; contract §9) -----
 
 /** WYSIWYG is off above this many characters or top-level blocks (contract §9.3). */
@@ -5979,6 +6147,9 @@ function mdLimitsOf(source: string, blockCount?: number, weight?: number): { wys
   return weight === undefined ? { wysiwyg: true } : { wysiwyg: true, weight };
 }
 
+/** (0.2.2) The mode of each Markdown panel, for the test API. */
+const mdViewModes = new WeakMap<ViewerSession, () => MarkdownMode>();
+
 /** Whether the edit state allows showing the WYSIWYG editor (read-only while the save check is open: "Edit anyway"). */
 function mdWysiwygShown(state: EditState): boolean {
   return state.editable && (state.kinds?.includes('mdText') === true || state.code === 'fidelity');
@@ -6012,6 +6183,8 @@ class MarkdownView {
   private editStateKnown = false;
   /** (v0.2.0, P6) What this panel shows (the toolbar choice); starts with fileStudio.markdown.defaultMode. */
   private mode: MarkdownMode;
+  /** (0.2.2) Set when the way back from Text edit made this view; the first init carries it, then it is cleared. */
+  private back: MdReturn | undefined;
   private readonly docState: MdDocState;
   /** The size limits of the last rendering (an edit is refused when WYSIWYG is not allowed for the document any more). */
   private limits: { wysiwyg: boolean; reason?: string; weight?: number } = { wysiwyg: true };
@@ -6026,7 +6199,11 @@ class MarkdownView {
     panel: vscode.WebviewPanel,
   ) {
     this.session = new ViewerSession(panel, document.uri, 'markdown', (msg) => this.onMessage(msg));
-    this.mode = markdownMode(document.uri);
+    // (0.2.2) Made by the way back from Text edit: the mode and the line the user left in.
+    this.back = mdReturnTake(document.uri);
+    this.mode = this.back?.mode ?? markdownMode(document.uri);
+    if (this.back) getLog().info(`[markdown] ${this.session.fileName}: back from Text edit (mode ${this.back.mode}, top line ${this.back.line ?? 'not known'})`);
+    mdViewModes.set(this.session, () => this.mode);
     this.docState = mdDocState(document);
     if (this.docState.refreshers.size === 0) {
       // The first panel of this document (again): the save check is made once per open, so start from "pending".
@@ -6185,6 +6362,8 @@ class MarkdownView {
   private sendInit(): void {
     const rendered = this.render();
     if (!rendered) return;
+    const back = this.back;
+    this.back = undefined;
     this.session.post({
       type: 'init',
       kind: 'markdown',
@@ -6193,6 +6372,8 @@ class MarkdownView {
       mode: this.mode,
       readOnly: !this.editState.editable,
       editState: this.editState,
+      ...(back?.line === undefined ? {} : { startLine: back.line }),
+      ...(back ? { returnMode: back.mode } : {}),
     });
   }
 
@@ -6269,13 +6450,20 @@ class MarkdownView {
   private async onSetMode(msg: MessageOf<'setMode'>): Promise<void> {
     if (msg.mode === 'text') {
       // "Text edit": the SAME tab becomes VS Code's text editor (like Reopen as Text). Typing the Edit mode has not sent
-      // yet is flushed first; the TextDocument is shared, so nothing is lost. The user comes back with "Open with FileStudio".
+      // yet is flushed first; the TextDocument is shared, so nothing is lost. The user comes back with "Open with FileStudio"
+      // (0.2.2: Ctrl+Shift+V or the status bar item, in the mode and at the line they left).
       // Closing the tab destroys the webview: if its typing did not arrive, the tab must stay open.
       if (this.mode === 'wysiwyg' && this.session.isReady && this.session.shown === 'content' && !(await this.requestFlush())) {
         void vscode.window.showWarningMessage(MD_TEXT_EDIT_NOT_FLUSHED);
         return;
       }
-      await reopenAsText(this.session.uri, this.session.panel.viewColumn);
+      const uri = this.session.uri;
+      const column = this.session.panel.viewColumn;
+      const entry: MdReturn = { mode: this.mode, line: msg.line, back: false, column };
+      mdReturn.set(uri.toString(), entry);
+      await reopenAsText(uri, column);
+      if (msg.line !== undefined) entry.revealed = await mdRevealLine(uri, msg.line, column);
+      mdReturnRefresh();
       return;
     }
     // The settings and the read-only state are read again now: a mode that is off must not be shown.
@@ -6997,6 +7185,8 @@ export interface FileStudioTestApi {
     poisoned?: boolean;
     /** The panel that post() delivers to has said 'ready' (an edit sent before that is answered to a webview that is gone). */
     viewReady: boolean;
+    /** (0.2.2) Markdown: the mode of that panel (the webview tells the host when it is in another mode). */
+    markdownMode?: MarkdownMode;
   };
   /** Queue answers for the next ask() prompts (button text, or undefined = Cancel). */
   answer(id: AskId, button: string | undefined): void;
@@ -7030,12 +7220,14 @@ export function createTestApi(): FileStudioTestApi {
       if (!doc && !sheet) throw new Error(`FileStudio has no open document ${uri}`);
       const s = sheet?.testState;
       const view = [...liveSessions].find((v) => !v.isDisposed && v.uri.toString() === target);
+      const markdownMode = view ? mdViewModes.get(view)?.() : undefined;
       return {
         version: doc?.spec.version?.() ?? sheet?.versions.version ?? 0,
         dirty: doc?.spec.dirty?.() ?? sheet?.hasUnsavedChanges ?? false,
         ...(doc?.state ? { editState: doc.state } : {}),
         ...(s ? { stateId: s.stateId, savedStateId: s.savedStateId, generation: s.generation, poisoned: s.poisoned } : {}),
         viewReady: view?.isReady ?? false,
+        ...(markdownMode ? { markdownMode } : {}),
       };
     },
     async pushPackageOps(uri: string, ops: PackageOp[], label = 'Test edit'): Promise<void> {

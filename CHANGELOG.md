@@ -7,6 +7,33 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+#### Markdown (`.md`, `.markdown`)
+
+- After **Text edit**, an easy way back: press **Ctrl+Shift+V** (**Cmd+Shift+V** on macOS) in the text editor, or click
+  **Back to Preview** / **Back to Edit** in the status bar. The file comes back in the same tab, in the mode you left
+  (Preview or Edit), at the place you were reading. Unsaved changes and undo are kept. Ctrl+Shift+V works like this only
+  in a file that you switched with Text edit; everywhere else it still opens VS Code's own Markdown preview.
+
+### Changed
+
+#### Markdown (`.md`, `.markdown`)
+
+- **Text edit** opens the text editor at the place you were reading, with the cursor on that line.
+
+#### Delimited text and Markdown
+
+- **Open with FileStudio** on a text tab now shows FileStudio in the same tab, also when the file has unsaved changes.
+  Before, a file with unsaved changes got a second tab.
+
+### Fixed
+
+#### Markdown (`.md`, `.markdown`)
+
+- A switch between **Preview** and **Edit** keeps the place you were reading. Before, Edit started at the top of the file.
+- When Edit starts at a place in the file, the cursor is there too. Before, the first arrow key jumped to the top.
+
 ## [0.2.1] - 2026-12-07
 
 ### Added
