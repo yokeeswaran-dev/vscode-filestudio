@@ -52,6 +52,8 @@ import DOMPurify from 'dompurify';
 /** @typedef {import('../src/renderers/sheet').FillLayout} FillLayout */
 /** @typedef {import('../src/renderers/sheet').RowData} RowData */
 /** @typedef {import('../src/renderers/sheet').SheetMeta} SheetMeta */
+/** @typedef {import('../src/renderers/sheet').ColInfo} ColInfo */
+/** @typedef {import('../src/renderers/sheet').RowInfo} RowInfo */
 /** @typedef {import('../src/renderers/sheet').WorkbookMeta} WorkbookMeta */
 /** @typedef {import('../src/renderers/sheet').SelectionStats} SelectionStats */
 /** @typedef {import('../src/viewerProvider').HostMessage} HostMessage */
@@ -170,9 +172,11 @@ function dispatch(msg) {
       if (acceptsViewMessage(msg.type, ['sheet', 'csv'])) onFindResult(msg); // P3 (csv); P4 reuses it
       break;
     case 'filterResult':
-      /* P4 */ break;
+      if (acceptsViewMessage(msg.type, ['sheet'])) onFilterResult(msg); // 0.2.2 S5 (FILTER)
+      break;
     case 'columnTexts':
-      /* P4 */ break;
+      if (acceptsViewMessage(msg.type, ['sheet'])) onColumnTexts(msg); // 0.2.2 S5 (RESIZE auto-fit)
+      break;
     case 'flushRequest':
       if (currentKind() === 'sheet') sheetOnFlushRequest(msg.id); // 0.2.1 B5
       else mdwOnFlushRequest(msg.id); // P6
@@ -608,6 +612,7 @@ const NO_CELLS = [];
  * @property {number} scrollDir       1 = scrolling down, -1 = up, 0 = not scrolled yet
  * @property {number} scrollLeft
  * @property {{ x: number, y: number, w: number, h: number, src: string }[]} images  content-coordinate rects
+ * @property {[number, number][]} [filterHidden]  (0.2.2) rows [start, end) hidden by this panel's column filter (FILTER)
  */
 
 /** @typedef {{ r: number, c: number }} Cell */
@@ -689,6 +694,9 @@ const NO_CELLS = [];
  * @property {HTMLButtonElement} tabPrev
  * @property {HTMLButtonElement} tabNext
  * @property {HTMLButtonElement} hiddenBtn
+ * @property {HTMLButtonElement} tabAdd    (0.2.2) "+" new sheet (SHEET TABS: menu, rename, drag)
+ * @property {HTMLElement} toolbar         (0.2.2) formatting toolbar (TOOLBAR)
+ * @property {HTMLButtonElement[]} toolButtons  its buttons, in TOOL_ITEMS order
  * @property {HTMLElement} statusMsg
  * @property {HTMLElement} statusStats
  * @property {HTMLElement} statusInfo
@@ -812,6 +820,10 @@ function showGrid(msg) {
     hideTooltip();
     closeMenu();
     disposeFindBar();
+    closeFilter(false);
+    cancelTabTools();
+    cancelResize();
+    editRollback.clear();
     saveGridState.flush();
     scheduleStats.cancel();
     announceActive.cancel();
@@ -917,6 +929,7 @@ function buildGridDom(msg) {
   );
   const fb = buildFormulaBar();
   const tabs = buildTabBar();
+  const tb = buildToolbar();
   const status = buildStatusBar(msg);
   return {
     scroller,
@@ -935,6 +948,9 @@ function buildGridDom(msg) {
     tabPrev: tabs.prev,
     tabNext: tabs.next,
     hiddenBtn: tabs.hiddenBtn,
+    tabAdd: tabs.addBtn,
+    toolbar: tb.bar,
+    toolButtons: tb.buttons,
     statusMsg: status.msg,
     statusStats: status.stats,
     statusInfo: status.info,
@@ -962,7 +978,7 @@ function buildGridApp(msg, dom) {
   const parts = [];
   const text = gridBannerText(msg.banner, msg.editState?.canEditAnyway);
   if (text) parts.push(buildGridBanner(text, dom, msg.editState?.canEditAnyway ? { label: 'Edit anyway', onClick: () => post({ type: 'editAnyway' }) } : null));
-  parts.push(dom.formulaBar, h('div', { class: 'fv-grid-host' }, dom.scroller), dom.tabBar, dom.statusBar, dom.tooltip, dom.ariaDesc);
+  parts.push(dom.toolbar, dom.formulaBar, h('div', { class: 'fv-grid-host' }, dom.scroller), dom.tabBar, dom.statusBar, dom.tooltip, dom.ariaDesc);
   return parts;
 }
 
@@ -1055,7 +1071,10 @@ function wireGridEvents() {
   listen(sc, 'scroll', onGridScroll, { passive: true });
   listen(sc, 'mousedown', onGridMouseDown);
   listen(sc, 'mousemove', onGridHover);
-  listen(sc, 'mouseleave', () => hoverReset());
+  listen(sc, 'mouseleave', () => {
+    hoverReset();
+    resizeHover(-1, -1);
+  });
   listen(sc, 'keydown', onGridKeyDown);
   listen(sc, 'wheel', onGridWheel, { passive: false });
   listen(sc, 'dblclick', onGridDblClick);
@@ -1107,7 +1126,7 @@ function wireGridEvents() {
     const box = G?.cellBox;
     if (G && box && !box.el.contains(/** @type {Node} */ (e.target)) && !(box.mode !== 'view' && G.dom.formula.contains(/** @type {Node} */ (e.target)))) closeCellBox(box.mode === 'view' ? 'close' : 'blur');
     const menu = G?.dom.menu;
-    if (menu && !menu.contains(/** @type {Node} */ (e.target)) && e.target !== G?.dom.hiddenBtn && !G?.dom.hiddenBtn.contains(/** @type {Node} */ (e.target))) closeMenu();
+    if (menu && !menu.contains(/** @type {Node} */ (e.target)) && e.target !== G?.dom.hiddenBtn && !G?.dom.hiddenBtn.contains(/** @type {Node} */ (e.target)) && !isMenuOwner(e.target)) closeMenu();
   });
   listen(root, 'keydown', onGridAppKeyDown);
   // Clicking the bars (their buttons, labels, empty space) keeps the keyboard focus where it is, so arrow keys go on
@@ -1115,7 +1134,7 @@ function wireGridEvents() {
   // Delegated from #app: mountGrid builds a new banner when the grid comes back after showNoSheets.
   listen(root, 'mousedown', (/** @type {MouseEvent} */ e) => {
     const target = /** @type {HTMLElement} */ (e.target);
-    if (e.button === 0 && target.closest('.fv-banner, .fv-formula-bar, .fv-tabbar, .fv-statusbar') && !target.closest('.fv-namebox, .fv-formula')) e.preventDefault();
+    if (e.button === 0 && target.closest('.fv-banner, .fv-toolbar, .fv-formula-bar, .fv-tabbar, .fv-statusbar') && !target.closest('.fv-namebox, .fv-formula')) e.preventDefault();
     // A press elsewhere ends a text selection in the formula bar, like leaving Excel's formula bar (the grid's press
     // is default-prevented, which would keep it highlighted).
     const s = window.getSelection();
@@ -1545,6 +1564,11 @@ function onInvalidate(msg) {
   if (msg.editState) onEditState({ type: 'editState', state: msg.editState });
   if (msg.banner !== undefined) updateBanner(msg.banner ?? undefined);
   if (msg.meta) {
+    // (0.2.2 S5) positions changed: a rename / drag / resize in progress, the filters and the pending rollbacks go
+    cancelTabTools();
+    cancelResize();
+    resetFilters();
+    editRollback.clear();
     rowCache.metaFloor = rowCache.reqSeq;
     G.saved = snapshotState();
     const activeName = G.saved.activeSheet;
@@ -1627,6 +1651,8 @@ function buildLayout(view) {
     const info = sm.rows[r];
     rowTop[r + 1] = info.hidden ? 0 : info.h !== undefined && info.h !== null ? Math.max(0, Math.round(info.h * z)) : defH;
   }
+  // (0.2.2) rows hidden by this panel's filter (FILTER)
+  if (view.filterHidden) for (const [a, b] of view.filterHidden) for (let r = Math.max(0, a); r < Math.min(b, nRows); r++) rowTop[r + 1] = 0;
   for (let r = 1; r <= nRows; r++) rowTop[r] += rowTop[r - 1];
 
   const defW = Math.max(0, Math.round((sm.defaultColWidth || 64) * z));
@@ -4340,6 +4366,7 @@ function onGridMouseDown(e) {
   hoverReset();
   closeMenu();
   G.keyNav = false;
+  if (resizeMouseDown(e, vx, vy)) return; // (0.2.2) a row / column edge (RESIZE)
   const view = activeView();
   const hit = hitTest(vx, vy);
   if (e.button === 2) {
@@ -4512,6 +4539,7 @@ function onGridHover(e) {
   const vx = scrollerX(rect, e.clientX);
   const vy = e.clientY - rect.top;
   const L = /** @type {Layout} */ (activeView().L);
+  resizeHover(vx, vy); // (0.2.2) the resize cursor on a row / column edge (RESIZE)
   if (vx < L.hdrW || vy < L.hdrH || vx >= sc.clientWidth || vy >= sc.clientHeight) {
     hoverReset();
     return;
@@ -4701,6 +4729,12 @@ function onGridKeyDown(e) {
   } else if (editStartKey(e)) {
     sayReadOnly();
   }
+  // (0.2.2) Alt+Down: the column filter (Excel's AutoFilter key)
+  if (e.key === 'ArrowDown' && e.altKey && !ctrl && !shift && openFilter(view, view.sel.active.c)) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
   switch (e.key) {
     case 'ArrowUp':
       moveSelection(view, -1, 0, shift, ctrl);
@@ -4800,7 +4834,9 @@ function onGridKeyDown(e) {
         e.stopPropagation();
         return;
       } else if (ctrl && !e.altKey && !shift && e.key === '.') nextCorner(view);
-      else return;
+      else if (ctrl && !e.altKey && !shift && (k === 'b' || k === 'i' || k === 'u') && toolbarShortcut(view, k)) {
+        // (0.2.2) bold / italic / underline (TOOLBAR)
+      } else return;
     }
   }
   // The previous cell's tooltip goes; announceActive shows the new active cell's note / link (keyboard users get
@@ -4886,6 +4922,7 @@ function focusRegion(dir) {
   /** @type {[HTMLElement | null, HTMLElement | null][]} region container, element that takes the focus */
   const all = [
     [d.banner?.isConnected ? d.banner : null, d.banner?.querySelector('button') ?? null],
+    [d.toolbar.hidden ? null : d.toolbar, toolbarFocusTarget()],
     [d.formulaBar, d.nameBox],
     [findUi && findUi.el.isConnected && !findUi.el.hidden ? findUi.el : null, findUi ? findUi.find : null],
     [d.scroller, d.scroller],
@@ -6525,8 +6562,45 @@ let nextEditId = 1;
  */
 function sendEdit(intent, then) {
   const g = G;
-  if (!g) return;
+  if (!g || hitsFilterHidden(intent)) return;
   enqueueSend({ type: 'edit', editId: nextEditId++, baseVersion: g.version, intent, ...(then ? { then } : {}) });
+}
+
+/**
+ * (0.2.2) What the view showed at once for an edit (a tab name, a column width), by editId: one undo per target (key)
+ * that puts back the value shown before the edit, run when the host refuses the edit or it is dropped; `after` redraws.
+ * @type {Map<number, { parts: Map<string, () => void>, after: () => void }>}
+ */
+const editRollback = new Map();
+
+/**
+ * Sends an edit whose change the view already shows; each part puts one target back when the host refuses the edit.
+ * @param {EditIntent} intent @param {[string, () => void][]} parts [target key, undo] @param {() => void} after
+ */
+function sendUiEdit(intent, parts, after) {
+  const id = nextEditId;
+  sendEdit(intent);
+  if (nextEditId !== id) editRollback.set(id, { parts: new Map(parts), after });
+}
+
+/** @param {number} editId @param {boolean} refused run the edit's rollback (refused / dropped) or forget it (applied) */
+function settleRollback(editId, refused) {
+  const e = editRollback.get(editId);
+  editRollback.delete(editId);
+  if (!refused || !e) return;
+  // Edits settle in send order, so every edit left here is later. A later edit of the same target saved THIS edit's
+  // value as its "before": it gets this edit's older value instead (else two refusals end on a value the file never had).
+  const later = [...editRollback.values()];
+  let ran = false;
+  for (const [key, undo] of e.parts) {
+    const next = later.find((x) => x.parts.has(key));
+    if (next) next.parts.set(key, undo);
+    else {
+      undo();
+      ran = true;
+    }
+  }
+  if (ran) e.after();
 }
 
 /** A document command, in order with the edits (D-067: a Ctrl+Z pressed while an edit is in flight undoes THAT edit). @param {'undo' | 'redo' | 'save'} id */
@@ -6564,6 +6638,7 @@ function dropQueuedEdits() {
     if (msg.type !== 'edit') continue;
     edits++;
     dropIntentOverlay(msg.intent);
+    settleRollback(msg.editId, true);
   }
   g.sendQueue = [];
   if (edits > 0) setStatusMessage('The file changed; your last change was not applied.', 'warn');
@@ -6578,6 +6653,7 @@ function onEditResult(msg) {
   if (!sent || sent.editId !== msg.editId) return;
   g.inFlightEdit = null;
   g.version = Math.max(g.version, msg.version);
+  settleRollback(msg.editId, !msg.accepted);
   if (msg.accepted) {
     if (msg.sheets) for (const sm of msg.sheets) applySheetMeta(sm);
     if (msg.patches) applyPatches(msg.patches);
@@ -6590,6 +6666,7 @@ function onEditResult(msg) {
     else if (it.kind === 'setCells' && it.cells.length > 1) setStatusMessage(`Changed ${formatCount(it.cells.length)} cells.`, 'info');
     else if (STRUCTURE_DONE[it.kind]) setStatusMessage(structureDoneText(it), 'info');
     else if (it.kind === 'replaceAll') setStatusMessage(replaceAllDoneText(msg.editId), 'info');
+    else if (toolDoneText(it)) setStatusMessage(toolDoneText(it), 'info');
     findDataChanged();
   } else {
     dropIntentOverlay(sent.intent);
@@ -6763,6 +6840,7 @@ function clearSelectionContents(view) {
   const sheetId = view.meta.id;
   if (sheetId === undefined || !canClear()) return;
   const ranges = view.sel.ranges.map((rg) => ({ r0: rg.r0, c0: rg.c0, r1: rg.r1, c1: rg.c1 }));
+  if (hitsFilterHidden({ kind: 'clear', sheetId, ranges, what: 'contents' })) return; // before the overlay shows it
   if (ranges.length > 1000) {
     setStatusMessage('This change is too large (max 1,000 ranges).', 'warn');
     return;
@@ -7162,6 +7240,8 @@ function pasteTable(view, table) {
 // The row / column / cell context menu (contract §10; built for CSV in P3, reused by P4): insert and delete rows and
 // columns, clear contents, sort. It offers only the kinds in editState.kinds; the host still checks every edit and may
 // refuse it (for example column edits in a file split on spaces). One menu action = one `edit` = one undo step.
+// (0.2.2 S5) xlsx: the same menu once the host offers the P4 kinds (xlsxToolsOn), plus xlsx-only items: Clear formats,
+// Merge / Unmerge cells, Filter… / Clear filter, Auto-fit row height / column width.
 
 /** The live status text of a finished structure edit. @type {Partial<Record<EditKind, true>>} */
 const STRUCTURE_DONE = { insertRows: true, deleteRows: true, insertCols: true, deleteCols: true, sort: true };
@@ -7268,6 +7348,7 @@ function structureEntries(view, scope) {
   }
   addGroup(del);
   if (canClear()) addGroup([{ label: 'Clear contents', hint: 'Delete', run: () => runClear() }]);
+  if (G?.kind === 'sheet') addGroup(xlsxMenuEntries(view, scope));
   if (scope !== 'row' && hasEditKind('sort')) {
     const key = view.sel.active.c;
     const sortRange = { r0: 0, c0: 0, r1: Math.max(0, nRows - 1), c1: Math.max(0, nCols - 1) };
@@ -7277,6 +7358,49 @@ function structureEntries(view, scope) {
       { label: 'Sort A to Z', hint: `column ${colName(key)}`, disabled: dis, title, run: run({ kind: 'sort', sheetId, range: sortRange, key, desc: false, header: true }) },
       { label: 'Sort Z to A', hint: `column ${colName(key)}`, disabled: dis, title, run: run({ kind: 'sort', sheetId, range: sortRange, key, desc: true, header: true }) },
     ]);
+  }
+  return out;
+}
+
+/**
+ * (0.2.2) The xlsx-only items of the row / column / cell menu, each only while the host offers its kind.
+ * @param {SheetView} view @param {'row' | 'col' | 'cell'} scope @returns {MenuEntry[]}
+ */
+function xlsxMenuEntries(view, scope) {
+  const sheetId = view.meta.id;
+  if (sheetId === undefined || !xlsxToolsOn()) return [];
+  /** @type {MenuEntry[]} */
+  const out = [];
+  if (hasEditKind('clear')) out.push({ label: 'Clear formats', run: () => runStructureEdit({ kind: 'clear', sheetId, ranges: toolRanges(view), what: 'formats' }) });
+  const rg = view.sel.ranges[view.sel.ranges.length - 1];
+  if (scope === 'cell' && hasEditKind('merge')) {
+    const one = !rg || (rg.r0 === rg.r1 && rg.c0 === rg.c1);
+    out.push({ label: 'Merge cells', disabled: one, title: one ? 'Select two or more cells to merge.' : undefined, run: () => runMerge(view) });
+  }
+  if (hasEditKind('unmerge') && selectionMerge(view) >= 0) out.push({ label: 'Unmerge cells', run: () => runUnmerge(view) });
+  if (hasEditKind('resize') && rg) {
+    // The lines of the last range within the used area; null when more than one resize may change.
+    /** @param {number} a @param {number} b @returns {number[] | null} */
+    const lines = (a, b) => (b - a >= RESIZE_MAX_LINES ? null : Array.from({ length: Math.max(0, b - a + 1) }, (_, k) => a + k));
+    const rows = lines(rg.r0, Math.min(rg.r1, view.meta.rowCount - 1));
+    const cols = lines(rg.c0, Math.min(rg.c1, view.meta.colCount - 1));
+    /** @param {'row' | 'col'} axis @param {number[] | null} list @returns {MenuEntry[]} */
+    const items = (axis, list) => {
+      const name = axis === 'col' ? 'column' : 'row';
+      const off = !list || !list.length;
+      const title = list ? undefined : `Select at most ${formatCount(RESIZE_MAX_LINES)} ${name}s.`;
+      return [
+        { label: axis === 'col' ? 'Column width…' : 'Row height…', disabled: off, title, run: () => list && openSizeDialog(view, axis, list) },
+        { label: `Auto-fit ${name} ${axis === 'col' ? 'width' : 'height'}`, disabled: off, title, run: () => list && autoFit(view, axis, list) },
+      ];
+    };
+    if (scope !== 'col') out.push(...items('row', rows));
+    if (scope !== 'row') out.push(...items('col', cols));
+  }
+  if (scope !== 'row' && canFilter()) {
+    const c = view.sel.active.c;
+    out.push({ label: 'Filter…', hint: 'Alt+Down', run: () => openFilter(view, c) });
+    if (columnFilter(view, c)) out.push({ label: 'Clear filter', hint: `column ${colName(c)}`, run: () => clearFilter(view, c) });
   }
   return out;
 }
@@ -7301,7 +7425,8 @@ let ctxKeyAt = 0;
 /** @param {MouseEvent} e */
 function onGridContextMenu(e) {
   const g = G;
-  if (!g || g.sheet < 0 || g.kind !== 'csv') return; // an xlsx grid keeps VS Code's own menu (Cut / Copy / Paste)
+  // An xlsx grid keeps VS Code's own menu (Cut / Copy / Paste) until the host offers the P4 kinds (0.2.2, dark launch).
+  if (!g || g.sheet < 0 || (g.kind !== 'csv' && !xlsxToolsOn())) return;
   if (Date.now() - ctxKeyAt < 500) {
     e.preventDefault();
     return;
@@ -7336,7 +7461,7 @@ function onGridContextMenu(e) {
  */
 function openContextMenuAtActive(view) {
   const g = G;
-  if (!g || g.kind !== 'csv' || !view.L) return false;
+  if (!g || (g.kind !== 'csv' && !xlsxToolsOn()) || !view.L) return false;
   const a = view.sel.active;
   scrollCellIntoView(view, a.r, a.c);
   const L = /** @type {Layout} */ (view.L);
@@ -7428,9 +7553,11 @@ function openStructureMenu(view, scope, x, y) {
 // the file text): `find` answers with the matches (`all`, for the count) or one match (`next` / `prev`, from the active
 // cell). Replace changes the active cell if it matches (one `setCells`), then moves on; Replace All is ONE `replaceAll`
 // edit (one undo step) that the host plans over every value.
+// (0.2.2 S5) xlsx: the same bar, with two more options shown only for xlsx: Search formulas (lookIn) and Search all
+// sheets (scope); a match on another sheet opens that sheet. Offered only with the P4 kinds (xlsxToolsOn, dark launch).
 
 /** Options kept while the view is open (also when the bar is closed and opened again). */
-const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, regex: false };
+const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, regex: false, formulas: false, workbook: false };
 
 /**
  * @typedef {object} FindUi
@@ -7443,6 +7570,8 @@ const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, re
  * @property {HTMLButtonElement} caseBtn
  * @property {HTMLButtonElement} wholeBtn
  * @property {HTMLButtonElement} regexBtn
+ * @property {HTMLButtonElement} formulasBtn  xlsx: search the formulas instead of the values
+ * @property {HTMLButtonElement} workbookBtn  xlsx: search every sheet
  * @property {HTMLButtonElement} replaceBtn
  * @property {HTMLButtonElement} replaceAllBtn
  * @property {boolean} replaceOpen
@@ -7452,7 +7581,7 @@ const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, re
  * @property {number} [replaceAfterFind]  id of the 'all' request whose answer Replace all waits for (0 = none)
  * @property {number} navSeq  id of the last next / prev request
  * @property {ReturnType<typeof setTimeout> | undefined} timer
- * @property {{ r: number, c: number }[]} all  matches of the last 'all' answer (row-major)
+ * @property {{ r: number, c: number, sheetId: SheetId }[]} all  matches of the last 'all' answer (row-major)
  * @property {number} total  cells that match (all of them, even when `all` is cut)
  * @property {boolean} truncated
  * @property {string} error  the host's message about the pattern / a stopped search, '' when fine
@@ -7462,9 +7591,9 @@ const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, re
 /** @type {FindUi | null} */
 let findUi = null;
 
-/** @returns {boolean} Is Find available in this view? (delimited text; xlsx gets it with its own host handler) */
+/** @returns {boolean} Is Find available in this view? (delimited text; xlsx once the host offers the P4 kinds) */
 function canFind() {
-  return !!G && G.kind === 'csv' && G.sheet >= 0;
+  return !!G && G.sheet >= 0 && (G.kind === 'csv' || xlsxToolsOn());
 }
 
 /**
@@ -7518,7 +7647,7 @@ function disposeFindBar() {
 function buildFindBar() {
   /** @param {string} label @param {string} text @param {string} title @param {() => void} onclick */
   const button = (label, text, title, onclick) => /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-find-btn', type: 'button', 'aria-label': label, title, onclick }, text));
-  /** @param {string} label @param {string} text @param {string} title @param {'matchCase' | 'wholeCell' | 'regex'} opt */
+  /** @param {string} label @param {string} text @param {string} title @param {'matchCase' | 'wholeCell' | 'regex' | 'formulas' | 'workbook'} opt */
   const toggleBtn = (label, text, title, opt) => {
     const b = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-find-btn fv-find-opt', type: 'button', 'aria-label': label, 'aria-pressed': String(findOpts[opt]), title }, text));
     b.addEventListener('click', (ev) => {
@@ -7542,6 +7671,10 @@ function buildFindBar() {
   const caseBtn = toggleBtn('Match case', 'Aa', 'Match case (Alt+C)', 'matchCase');
   const wholeBtn = toggleBtn('Match the whole cell', 'Cell', 'Match the whole cell (Alt+W)', 'wholeCell');
   const regexBtn = toggleBtn('Use regular expression', '.*', 'Use regular expression (Alt+R)', 'regex');
+  const formulasBtn = toggleBtn('Search formulas', 'fx', 'Search formulas instead of values (Alt+L)', 'formulas');
+  const workbookBtn = toggleBtn('Search all sheets', 'All', 'Search all sheets (Alt+B)', 'workbook');
+  formulasBtn.hidden = true;
+  workbookBtn.hidden = true;
   const replaceBtn = button('Replace', 'Replace', 'Replace this cell, then go to the next match (Enter)', () => findReplaceOne());
   const replaceAllBtn = button('Replace all', 'Replace all', 'Replace in every matching cell: one undo step (Ctrl+Alt+Enter)', () => findReplaceAll());
   const replaceRow = h('div', { class: 'fv-find-row fv-find-replace', hidden: true }, replace, replaceBtn, replaceAllBtn);
@@ -7556,6 +7689,8 @@ function buildFindBar() {
       caseBtn,
       wholeBtn,
       regexBtn,
+      formulasBtn,
+      workbookBtn,
       count,
       button('Previous match', '↑', 'Previous match (Shift+Enter)', () => findStep('prev')),
       button('Next match', '↓', 'Next match (Enter)', () => findStep('next')),
@@ -7564,7 +7699,7 @@ function buildFindBar() {
     replaceRow,
   );
   /** @type {FindUi} */
-  const ui = { el, find, replace, replaceRow, toggle, count, caseBtn, wholeBtn, regexBtn, replaceBtn, replaceAllBtn, replaceOpen: false, seq: 0, allSeq: 0, navSeq: 0, timer: undefined, all: [], total: 0, truncated: false, error: '', replacing: null };
+  const ui = { el, find, replace, replaceRow, toggle, count, caseBtn, wholeBtn, regexBtn, formulasBtn, workbookBtn, replaceBtn, replaceAllBtn, replaceOpen: false, seq: 0, allSeq: 0, navSeq: 0, timer: undefined, all: [], total: 0, truncated: false, error: '', replacing: null };
   find.addEventListener('input', () => {
     findOpts.text = find.value;
     scheduleFind(150);
@@ -7588,7 +7723,7 @@ function onFindKeyDown(e) {
     return;
   }
   // Alt+C / W / R by physical key: on macOS Option+C types another character, so `key` is not 'c'
-  const altLetter = e.altKey && !ctrl && !e.shiftKey ? (e.code === 'KeyC' ? 'c' : e.code === 'KeyW' ? 'w' : e.code === 'KeyR' ? 'r' : key) : '';
+  const altLetter = e.altKey && !ctrl && !e.shiftKey ? (e.code === 'KeyC' ? 'c' : e.code === 'KeyW' ? 'w' : e.code === 'KeyR' ? 'r' : e.code === 'KeyL' ? 'l' : e.code === 'KeyB' ? 'b' : key) : '';
   // Enter belongs to the two boxes only: on a button it must keep its own click (Close, Replace all, the options)
   const inBox = e.target === ui.find || e.target === ui.replace;
   if (e.key === 'Escape') closeFindBar();
@@ -7596,6 +7731,7 @@ function onFindKeyDown(e) {
   else if (e.key === 'Enter' && !ctrl && !e.altKey && inBox && e.target === ui.replace) findReplaceOne();
   else if (e.key === 'Enter' && !ctrl && !e.altKey && inBox) findStep(e.shiftKey ? 'prev' : 'next');
   else if (altLetter === 'c' || altLetter === 'w' || altLetter === 'r') (altLetter === 'c' ? ui.caseBtn : altLetter === 'w' ? ui.wholeBtn : ui.regexBtn).click();
+  else if ((altLetter === 'l' || altLetter === 'b') && G?.kind === 'sheet') (altLetter === 'l' ? ui.formulasBtn : ui.workbookBtn).click();
   else return;
   e.preventDefault();
   e.stopPropagation();
@@ -7615,6 +7751,8 @@ function updateFindBar() {
   if (!ui) return;
   const canReplace = hasEditKind('replaceAll') || hasEditKind('setCells');
   const open = ui.replaceOpen && canReplace;
+  ui.formulasBtn.hidden = G?.kind !== 'sheet';
+  ui.workbookBtn.hidden = G?.kind !== 'sheet';
   ui.replaceRow.hidden = !open;
   ui.toggle.hidden = !canReplace;
   ui.toggle.textContent = open ? '▾' : '▸';
@@ -7631,7 +7769,14 @@ function updateFindBar() {
 
 /** @returns {FindQuery} */
 function currentFindQuery() {
-  return { scope: 'csv', text: findOpts.text, matchCase: findOpts.matchCase, regex: findOpts.regex, wholeCell: findOpts.wholeCell, lookIn: 'values' };
+  const xlsx = G?.kind === 'sheet';
+  const scope = !xlsx ? 'csv' : findOpts.workbook ? 'workbook' : (activeView().meta.id ?? 'workbook');
+  return { scope, text: findOpts.text, matchCase: findOpts.matchCase, regex: findOpts.regex, wholeCell: findOpts.wholeCell, lookIn: xlsx && findOpts.formulas ? 'formulas' : 'values' };
+}
+
+/** @returns {SheetId} the sheet id a Find match / request is about ('csv' for delimited text) */
+function findSheetId() {
+  return G?.kind === 'sheet' ? (activeView().meta.id ?? '') : 'csv';
 }
 
 /** Looks again for the matches shortly (typing, an option changed). @param {number} delay */
@@ -7688,7 +7833,7 @@ function findStep(direction) {
   const a = activeView().sel.active;
   ui.navSeq = ++ui.seq;
   findNavAt = Date.now();
-  post({ type: 'find', reqId: ui.navSeq, query: currentFindQuery(), from: { sheetId: 'csv', r: a.r, c: a.c }, direction });
+  post({ type: 'find', reqId: ui.navSeq, query: currentFindQuery(), from: { sheetId: findSheetId(), r: a.r, c: a.c }, direction });
   return true;
 }
 
@@ -7700,7 +7845,7 @@ function onFindResult(msg) {
   const ui = findUi;
   if (!ui || !G || !canFind()) return;
   if (msg.reqId === ui.allSeq) {
-    ui.all = msg.matches.map((m) => ({ r: m.r, c: m.c }));
+    ui.all = msg.matches.map((m) => ({ r: m.r, c: m.c, sheetId: m.sheetId }));
     ui.total = msg.total;
     ui.truncated = msg.truncated;
     ui.error = msg.error ?? '';
@@ -7714,7 +7859,13 @@ function onFindResult(msg) {
     findNavAt = 0;
     ui.error = msg.error ?? '';
     const m = msg.matches[0];
-    if (m) {
+    // xlsx: a match on another sheet opens it (Search all sheets); Excel skips hidden sheets, so one is never opened
+    const at = m && G.kind === 'sheet' ? sheetIndexById(m.sheetId) : -1;
+    const onHidden = !!m && at >= 0 && G.meta.sheets[at].state !== 'visible' && !G.revealed.has(at);
+    if (onHidden) {
+      ui.total = msg.total;
+    } else if (m) {
+      if (at >= 0 && at !== G.sheet) activateSheet(at);
       const view = activeView();
       selectCell(view, m.r, m.c);
       scrollCellIntoView(view, m.r, m.c);
@@ -7724,6 +7875,7 @@ function onFindResult(msg) {
     }
     updateFindCount();
     if (ui.error) setStatusMessage(ui.error, 'warn');
+    else if (onHidden) setStatusMessage('The match is on a hidden sheet. Unhide the sheet to see it.', 'info');
     else if (m) {
       // the focus stays in the Find box, so the grid does not announce the cell: say it here (the count says "No results" itself)
       const shown = displayText(cellAt(activeView(), m.r, m.c));
@@ -7742,7 +7894,8 @@ function updateFindCount() {
     else if (ui.total === 0) text = 'No results';
     else {
       const a = G && G.sheet >= 0 ? activeView().sel.active : null;
-      const at = a && !ui.truncated ? ui.all.findIndex((m) => m.r === a.r && m.c === a.c) : -1;
+      const id = a ? findSheetId() : '';
+      const at = a && !ui.truncated ? ui.all.findIndex((m) => m.r === a.r && m.c === a.c && (m.sheetId === id || G?.kind === 'csv')) : -1;
       const total = `${formatCount(ui.total)}${ui.truncated ? '+' : ''}`;
       text = at >= 0 ? `${formatCount(at + 1)} of ${total}` : `${total} found`;
     }
@@ -7800,6 +7953,12 @@ function findReplaceOne() {
   const re = findRegexLocal();
   if (!re || sheetId === undefined) return;
   const cell = cellAt(view, a.r, a.c);
+  // xlsx: a formula is replaced only when the search looks in formulas (its value is the formula's result)
+  if (G?.kind === 'sheet' && cell?.f && !findOpts.formulas) {
+    setStatusMessage('This cell has a formula: turn on Search formulas to replace in it.', 'info');
+    findStep('next');
+    return;
+  }
   const value = cell ? rawValue(cell) : '';
   // the host bounds regex work by cell length (many * + in a row backtrack for ever on a long value): the same guard here
   if (findOpts.regex && value.length > findRegexCellLimit(findOpts.text)) {
@@ -7984,6 +8143,659 @@ function parseRangeRef(ref, view) {
   return null;
 }
 
+// ----- FILTER -----
+// (0.2.2 S5) Column filter, view-only (D-042): it hides rows in THIS panel only and never changes the document. Alt+Down
+// on a cell or "Filter…" in the column / cell menu asks the host for the column's values (`filter` without `keep`) and
+// shows them as check boxes; OK sends the kept values (`keep`), Clear filter sends `keep: null`; the host answers with the
+// rows to hide (`filterResult.hidden`), which the layout gives zero height. Dark launch: only while the host offers
+// `sort` (Excel's Sort & Filter group). A reload of the sheet (invalidate with meta) drops the panel's filters.
+
+/**
+ * @typedef {object} FilterDialog
+ * @property {HTMLElement} el
+ * @property {HTMLElement} list
+ * @property {HTMLElement} note
+ * @property {SheetId} sheetId
+ * @property {number} col
+ * @property {number} reqId  the value-list request
+ */
+
+/** @type {FilterDialog | null} */
+let filterUi = null;
+let filterSeq = 0;
+/** Filters applied in this panel: sheet id -> column -> kept texts. @type {Map<SheetId, Map<number, string[]>>} */
+const panelFilters = new Map();
+/** Requests that apply / clear a filter, by reqId. @type {Map<number, { sheetId: SheetId, col: number, keep: string[] | null }>} */
+const filterApplies = new Map();
+
+/** @returns {boolean} the column filter is offered (xlsx, host offers `sort`) */
+function canFilter() {
+  return xlsxToolsOn() && hasEditKind('sort');
+}
+
+/** @param {SheetView} view @param {number} c @returns {string[] | undefined} the kept texts when column c is filtered */
+function columnFilter(view, c) {
+  return view.meta.id === undefined ? undefined : panelFilters.get(view.meta.id)?.get(c);
+}
+
+/**
+ * Opens the filter dialog of column `c` under its header and asks the host for the values.
+ * @param {SheetView} view @param {number} c @returns {boolean} false when filtering is not offered
+ */
+function openFilter(view, c) {
+  const g = G;
+  if (!g || !canFilter() || view.meta.id === undefined || !view.L) return false;
+  closeFilter(false);
+  closeMenu();
+  const sheetId = view.meta.id;
+  const reqId = ++filterSeq;
+  const filtered = !!columnFilter(view, c);
+  const list = h('div', { class: 'fv-filter-list', role: 'group', 'aria-label': 'Values' });
+  const note = h('div', { class: 'fv-filter-note', role: 'status', 'aria-live': 'polite' }, 'Loading the values…');
+  /** @param {string} text @param {() => void} run @param {boolean} [primary] */
+  const button = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
+  const el = h(
+    'div',
+    { class: 'fv-filter', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Filter column ${colName(c)}`, tabindex: '-1', dir: view.L.rtl ? 'rtl' : 'ltr' },
+    h('div', { class: 'fv-filter-title', 'aria-hidden': 'true' }, `Filter column ${colName(c)}`),
+    note,
+    list,
+    h(
+      'div',
+      { class: 'fv-filter-buttons' },
+      button('OK', () => applyFilterDialog(), true),
+      button('Cancel', () => closeFilter(true)),
+      filtered ? button('Clear filter', () => clearFilter(view, c)) : null,
+    ),
+  );
+  el.addEventListener('keydown', (e) => {
+    if (trapTab(el, e)) return;
+    if (e.key === 'Escape') closeFilter(true);
+    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) applyFilterDialog();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  el.addEventListener('focusout', (e) => {
+    const to = /** @type {Node | null} */ (e.relatedTarget);
+    if (filterUi && filterUi.el === el && to && !el.contains(to)) closeFilter(false);
+  });
+  filterUi = { el, list, note, sheetId, col: c, reqId };
+  root.appendChild(el);
+  // Under the column's header cell (screen coordinates: mirrored on a right-to-left sheet).
+  const L = view.L;
+  const sc = g.dom.scroller;
+  const rect = sc.getBoundingClientRect();
+  const vx = L.hdrW + L.colLeft[c] - (c >= L.fc ? sc.scrollLeft : 0);
+  const x = view.L.rtl ? clientXOf(rect, vx) - el.offsetWidth : clientXOf(rect, vx);
+  el.style.left = `${clamp(x, 4, Math.max(4, window.innerWidth - el.offsetWidth - 4))}px`;
+  el.style.top = `${clamp(rect.top + L.hdrH, 4, Math.max(4, window.innerHeight - el.offsetHeight - 4))}px`;
+  el.focus({ preventScroll: true });
+  post({ type: 'filter', reqId, sheetId, col: c });
+  return true;
+}
+
+/**
+ * Tab / Shift+Tab in a modal dialog: from the last control back to the first (and the other way).
+ * @param {HTMLElement} el @param {KeyboardEvent} e @returns {boolean} true when handled
+ */
+function trapTab(el, e) {
+  if (e.key !== 'Tab' || e.ctrlKey || e.altKey || e.metaKey) return false;
+  const list = /** @type {HTMLElement[]} */ ([...el.querySelectorAll('input, button')]).filter((x) => x.offsetParent !== null && !(/** @type {HTMLButtonElement} */ (x).disabled));
+  const at = list.indexOf(/** @type {HTMLElement} */ (document.activeElement));
+  if (!list.length || (e.shiftKey ? at > 0 : at >= 0 && at < list.length - 1)) return false;
+  e.preventDefault();
+  e.stopPropagation();
+  list[e.shiftKey ? list.length - 1 : 0].focus();
+  return true;
+}
+
+/** @param {boolean} focusGrid give the focus back to the grid (Escape, Cancel, OK) */
+function closeFilter(focusGrid) {
+  const ui = filterUi;
+  if (!ui) return;
+  filterUi = null;
+  ui.el.remove();
+  if (focusGrid) G?.dom.scroller.focus({ preventScroll: true });
+}
+
+/** The value list arrived: one check box per value (checked = shown), "Select all" first. @param {FilterDialog} ui @param {FilterResultMessage} msg */
+function fillFilterDialog(ui, msg) {
+  const view = G?.views.get(sheetIndexById(ui.sheetId));
+  const kept = view ? columnFilter(view, ui.col) : undefined;
+  const values = msg.values ?? [];
+  ui.note.textContent = msg.error ? msg.error : msg.truncated ? 'Only the first values are listed.' : values.length ? '' : 'This column has no values.';
+  ui.note.hidden = ui.note.textContent === '';
+  /** @param {string} text @param {boolean} checked @param {string} [value] */
+  const box = (text, checked, value) => {
+    const input = /** @type {HTMLInputElement} */ (h('input', { type: 'checkbox', dataset: value !== undefined ? { value } : {} }));
+    input.checked = checked;
+    return { label: h('label', { class: 'fv-filter-item' }, input, text), input };
+  };
+  const all = box('Select all', true);
+  const items = values.map((v) => box(`${v.text === '' ? '(Blanks)' : v.text} (${formatCount(v.count)})`, !kept || kept.includes(v.text), v.text));
+  const sync = () => {
+    const on = items.filter((i) => i.input.checked).length;
+    all.input.checked = on === items.length;
+    all.input.indeterminate = on > 0 && on < items.length;
+  };
+  all.input.addEventListener('change', () => {
+    for (const i of items) i.input.checked = all.input.checked;
+    sync();
+  });
+  for (const i of items) i.input.addEventListener('change', sync);
+  sync();
+  ui.list.replaceChildren(all.label, ...items.map((i) => i.label));
+  // Taller now: keep it inside the panel (it was placed while it showed only "Loading").
+  const top = parseFloat(ui.el.style.top) || 4;
+  ui.el.style.top = `${clamp(top, 4, Math.max(4, window.innerHeight - ui.el.offsetHeight - 4))}px`;
+  if (document.activeElement === ui.el) all.input.focus({ preventScroll: true });
+}
+
+/** OK: the checked values are kept (all checked = no filter). */
+function applyFilterDialog() {
+  const ui = filterUi;
+  if (!ui) return;
+  const boxes = /** @type {HTMLInputElement[]} */ ([...ui.list.querySelectorAll('input[data-value]')]);
+  if (!boxes.length) {
+    closeFilter(true);
+    return;
+  }
+  const keep = boxes.filter((b) => b.checked).map((b) => b.dataset.value ?? '');
+  if (keep.length === 0) {
+    ui.note.hidden = false;
+    ui.note.textContent = 'Choose at least one value.';
+    return;
+  }
+  closeFilter(true);
+  sendFilter(ui.sheetId, ui.col, keep.length === boxes.length ? null : keep);
+}
+
+/** @param {SheetId} sheetId @param {number} col @param {string[] | null} keep */
+function sendFilter(sheetId, col, keep) {
+  const reqId = ++filterSeq;
+  filterApplies.set(reqId, { sheetId, col, keep });
+  post({ type: 'filter', reqId, sheetId, col, keep });
+}
+
+/** Clear filter (dialog button, menu item). @param {SheetView} view @param {number} c */
+function clearFilter(view, c) {
+  closeFilter(true);
+  if (view.meta.id !== undefined) sendFilter(view.meta.id, c, null);
+}
+
+/** @param {FilterResultMessage} msg */
+function onFilterResult(msg) {
+  const g = G;
+  if (!g) return;
+  if (filterUi && msg.reqId === filterUi.reqId) {
+    fillFilterDialog(filterUi, msg);
+    return;
+  }
+  const ap = filterApplies.get(msg.reqId);
+  if (!ap) return;
+  filterApplies.delete(msg.reqId);
+  if (msg.error) {
+    setStatusMessage(msg.error, 'warn');
+    return;
+  }
+  let cols = panelFilters.get(ap.sheetId);
+  if (ap.keep) {
+    if (!cols) panelFilters.set(ap.sheetId, (cols = new Map()));
+    cols.set(ap.col, ap.keep);
+  } else if (cols) {
+    cols.delete(ap.col);
+    if (!cols.size) panelFilters.delete(ap.sheetId);
+  }
+  const hidden = msg.hidden ?? [];
+  const view = g.views.get(sheetIndexById(ap.sheetId));
+  if (view) {
+    view.filterHidden = hidden.length ? hidden.map(([a, b]) => /** @type {[number, number]} */ ([a, b])) : undefined;
+    relayoutView(view);
+    leaveFilterHiddenRow(view);
+  }
+  let n = 0;
+  for (const [a, b] of hidden) n += Math.max(0, b - a);
+  setStatusMessage(ap.keep ? `Filter on column ${colName(ap.col)}: ${countOf(n, 'row')} hidden.` : n ? `Filter on column ${colName(ap.col)} cleared; ${countOf(n, 'row')} still hidden.` : 'Filter cleared.', 'info');
+}
+
+/**
+ * True, with a message, when `intent` would change rows this panel's filter hides. Excel changes only the shown rows
+ * of a filtered range; the host does not know this filter (D-042), so such an edit is blocked, never sent.
+ * Whole columns (insert / delete columns) are not blocked: Excel changes them whole too.
+ * @param {EditIntent} intent
+ */
+function hitsFilterHidden(intent) {
+  if (!G || !('sheetId' in intent)) return false;
+  const hidden = G.views.get(sheetIndexById(intent.sheetId))?.filterHidden;
+  if (!hidden) return false;
+  /** @type {[number, number][]} rows [first, last] the edit changes */
+  let rows = [];
+  if (intent.kind === 'clear' || intent.kind === 'style') rows = intent.ranges.map((rg) => [rg.r0, rg.r1]);
+  else if (intent.kind === 'merge' || intent.kind === 'unmerge' || intent.kind === 'sort') rows = [[intent.range.r0, intent.range.r1]];
+  else if (intent.kind === 'insertRows' || intent.kind === 'deleteRows') rows = [[intent.at, intent.at + intent.count - 1]];
+  else if (intent.kind === 'resize' && intent.axis === 'row') rows = intent.index.map((i) => [i, i]);
+  const hit = rows.some(([a, b]) => hidden.some(([h0, h1]) => h0 <= b && h1 > a));
+  if (hit) setStatusMessage('Not changed: the selection includes rows hidden by the filter. Select only the shown rows, or clear the filter.', 'warn');
+  return hit;
+}
+
+/** After a filter: an active cell on a hidden row moves to the nearest shown row of its column (below first). @param {SheetView} view */
+function leaveFilterHiddenRow(view) {
+  const hidden = view.filterHidden;
+  const a = view.sel.active;
+  /** @param {number} r */
+  const shown = (r) => r >= 0 && r < view.maxR && !hidden?.some(([h0, h1]) => r >= h0 && r < h1);
+  if (!hidden || shown(a.r)) return;
+  for (let d = 1; a.r + d < view.maxR || a.r - d >= 0; d++) {
+    const r = shown(a.r + d) ? a.r + d : shown(a.r - d) ? a.r - d : -1;
+    if (r < 0) continue;
+    selectCell(view, r, a.c);
+    scrollCellIntoView(view, r, a.c);
+    return;
+  }
+}
+
+/** The sheets were reloaded (invalidate with meta): the panel's filters and the dialog go. */
+function resetFilters() {
+  closeFilter(false);
+  if (panelFilters.size) setStatusMessage('The workbook changed: the filter was cleared.', 'info');
+  panelFilters.clear();
+  filterApplies.clear();
+}
+
+/** A sheet's layout is rebuilt for new sizes (filter, resize); scroll position and selection stay. @param {SheetView} view */
+function relayoutView(view) {
+  const g = G;
+  if (!g) return;
+  if (view.index !== g.sheet || !view.L) {
+    view.L = null;
+    return;
+  }
+  const top = virtualScrollTop();
+  const left = g.dom.scroller.scrollLeft;
+  view.L = null;
+  applyLayout(view);
+  setVirtualScroll(view, top, left);
+  g.selVersion++;
+  scheduleRender();
+}
+
+// ----- RESIZE -----
+// (0.2.2 S5) Row height / column width by dragging the edge of a header (Excel): the resize zones come from a hitTest
+// hook (resizeHitTest, in scroller coordinates, so frozen bands and right-to-left sheets need nothing special), a line
+// over the grid follows the pointer, and the release sends ONE `resize` (px at 100 %; every selected whole row / column
+// when the edge belongs to one of them). The new size shows at once and goes back when the host refuses it. A
+// double-click on an edge auto-fits: `measure` gets the column's longest texts from the host, measured here with the
+// cells' fonts. Dark launch: only while the host offers `resize`.
+
+/** Half width of a resize zone, px. */
+const RESIZE_ZONE = 4;
+/** Text padding of an auto-fit column (Excel adds a few px around the text), px. */
+const AUTOFIT_PAD = 10;
+
+/**
+ * @typedef {object} ResizeDrag
+ * @property {SheetView} view
+ * @property {'row' | 'col'} axis
+ * @property {number[]} indexes
+ * @property {number} start   clientX / clientY at the press
+ * @property {number} orig    size at the press, px at the current zoom
+ * @property {number} size
+ * @property {number} edge    scroller coordinate of the edge at the press
+ * @property {HTMLElement} line
+ * @property {HTMLElement} tip
+ * @property {() => void} stop
+ */
+
+/** @type {ResizeDrag | null} */
+let resizeDrag = null;
+/** Auto-fit requests by reqId. @type {Map<number, { sheetId: SheetId, axis: 'row' | 'col' }>} */
+const measureReqs = new Map();
+let measureSeq = 0;
+
+/**
+ * The hitTest hook: the row / column edge under a scroller point, or null (no zone, or the host does not offer resize).
+ * @param {number} vx @param {number} vy @returns {{ axis: 'row' | 'col', index: number, edge: number } | null}
+ */
+function resizeHitTest(vx, vy) {
+  const g = G;
+  if (!g || !xlsxToolsOn() || !hasEditKind('resize')) return null;
+  const L = activeView().L;
+  if (!L) return null;
+  const sc = g.dom.scroller;
+  if (vy < L.hdrH && vx >= L.hdrW && vx < sc.clientWidth) {
+    const c = edgeIndex(L.colLeft, L.nCols, vx, L.B, L.hdrW, L.fc, sc.scrollLeft);
+    if (c < 0) return null;
+    return { axis: 'col', index: c, edge: L.hdrW + L.colLeft[c + 1] - (c >= L.fc ? sc.scrollLeft : 0) };
+  }
+  if (vx < L.hdrW && vy >= L.hdrH && vy < sc.clientHeight) {
+    const top = virtualScrollTop();
+    const r = edgeIndex(L.rowTop, L.nRows, vy, L.A, L.hdrH, L.fr, top);
+    if (r < 0) return null;
+    return { axis: 'row', index: r, edge: L.hdrH + L.rowTop[r + 1] - (r >= L.fr ? top : 0) };
+  }
+  return null;
+}
+
+/**
+ * The row / column whose END edge is within RESIZE_ZONE of `v` (one axis), -1 when none. A zero-size (hidden) entry is
+ * never picked: its edge is the previous entry's.
+ * @param {Float64Array} prefix @param {number} n @param {number} v scroller coordinate @param {number} band frozen band end
+ * @param {number} hdr header size @param {number} frozen frozen count @param {number} scroll
+ */
+function edgeIndex(prefix, n, v, band, hdr, frozen, scroll) {
+  const at = (/** @type {number} */ i) => hdr + prefix[i + 1] - (i >= frozen ? scroll : 0);
+  // The frozen band's last edge stays where it is drawn while the rest scrolls under it.
+  if (frozen > 0 && Math.abs(v - band) <= RESIZE_ZONE) {
+    let i = frozen - 1;
+    while (i > 0 && prefix[i + 1] === prefix[i]) i--;
+    return prefix[i + 1] > prefix[i] ? i : -1;
+  }
+  const pos = v < band ? v - hdr : v - hdr + scroll;
+  let i = findIndex(prefix, n, pos);
+  if (Math.abs(at(i) - v) > RESIZE_ZONE) {
+    i--;
+    while (i >= 0 && prefix[i + 1] === prefix[i]) i--;
+    if (i < 0 || Math.abs(at(i) - v) > RESIZE_ZONE) return -1;
+  }
+  return prefix[i + 1] > prefix[i] ? i : -1;
+}
+
+/** The resize cursor over an edge (called on every grid hover). @param {number} vx @param {number} vy */
+function resizeHover(vx, vy) {
+  const g = G;
+  if (!g || resizeDrag) return;
+  const hit = vx >= 0 && vy >= 0 ? resizeHitTest(vx, vy) : null;
+  g.dom.scroller.classList.toggle('fv-resize-col', hit?.axis === 'col');
+  g.dom.scroller.classList.toggle('fv-resize-row', hit?.axis === 'row');
+}
+
+/**
+ * The mousedown hook: a press on an edge starts a resize (a double-click auto-fits) instead of a selection.
+ * @param {MouseEvent} e @param {number} vx @param {number} vy @returns {boolean} true when the press was a resize
+ */
+function resizeMouseDown(e, vx, vy) {
+  const g = G;
+  if (!g || e.button !== 0) return false;
+  const hit = resizeHitTest(vx, vy);
+  if (!hit) return false;
+  e.preventDefault();
+  g.dom.scroller.focus({ preventScroll: true });
+  const view = activeView();
+  const L = /** @type {Layout} */ (view.L);
+  const indexes = resizeTargets(view, hit.axis, hit.index);
+  if (!indexes.length) {
+    setStatusMessage(`Too many ${hit.axis === 'col' ? 'columns' : 'rows'} are selected to resize at once (max ${formatCount(RESIZE_MAX_LINES)}).`, 'warn');
+    return true;
+  }
+  if (e.detail >= 2) {
+    autoFit(view, hit.axis, indexes);
+    return true;
+  }
+  const rect = g.dom.scroller.getBoundingClientRect();
+  const orig = hit.axis === 'col' ? colWidth(L, hit.index) : rowHeight(L, hit.index);
+  const line = h('div', { class: `fv-resize-line fv-resize-line-${hit.axis}`, 'aria-hidden': 'true' });
+  // The tip changes on every move: screen readers hear only the final size (endResize).
+  const tip = h('div', { class: 'fv-resize-tip', 'aria-hidden': 'true' });
+  root.append(line, tip);
+  /** @param {MouseEvent} ev */
+  const move = (ev) => onResizeMove(ev);
+  const up = () => endResize(true);
+  const key = escapeCancels(() => endResize(false));
+  window.addEventListener('mousemove', move, true);
+  window.addEventListener('mouseup', up, true);
+  window.addEventListener('keydown', key, true);
+  resizeDrag = {
+    view,
+    axis: hit.axis,
+    indexes,
+    start: hit.axis === 'col' ? e.clientX : e.clientY,
+    orig,
+    size: orig,
+    edge: hit.edge,
+    line,
+    tip,
+    stop: () => {
+      window.removeEventListener('mousemove', move, true);
+      window.removeEventListener('mouseup', up, true);
+      window.removeEventListener('keydown', key, true);
+    },
+  };
+  document.body.classList.add(`fv-resizing-${hit.axis}`);
+  placeResizeLine(rect);
+  return true;
+}
+
+/** Excel's largest column width (255 characters) and row height (409 pt) in px; planResize refuses larger sizes. */
+const MAX_COL_PX = 1785;
+const MAX_ROW_PX = 546;
+/** The most rows (columns) one resize changes; more is refused with a message, never cut short silently. */
+const RESIZE_MAX_LINES = 10000;
+
+/** A keydown listener (capture) that runs `cancel` on Escape, as Excel cancels a drag. @param {() => void} cancel */
+function escapeCancels(cancel) {
+  return (/** @type {KeyboardEvent} */ e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    cancel();
+  };
+}
+
+/**
+ * Every selected whole column (row) when the edge belongs to one of them, else the one; [] when more than
+ * RESIZE_MAX_LINES. @param {SheetView} view @param {'row' | 'col'} axis @param {number} index
+ */
+function resizeTargets(view, axis, index) {
+  const full = view.sel.ranges.filter((rg) => (axis === 'col' ? isFullCols(view, rg) && index >= rg.c0 && index <= rg.c1 : isFullRows(view, rg) && index >= rg.r0 && index <= rg.r1));
+  if (!full.length) return [index];
+  /** @type {Set<number>} */
+  const out = new Set();
+  for (const rg of view.sel.ranges) {
+    if (axis === 'col' ? !isFullCols(view, rg) : !isFullRows(view, rg)) continue;
+    const [a, b] = axis === 'col' ? [rg.c0, rg.c1] : [rg.r0, rg.r1];
+    for (let i = a; i <= b; i++) {
+      out.add(i);
+      if (out.size > RESIZE_MAX_LINES) return [];
+    }
+  }
+  return [...out].sort((x, y) => x - y);
+}
+
+/** @param {MouseEvent} e */
+function onResizeMove(e) {
+  const d = resizeDrag;
+  if (!d || !G) return;
+  if (!(e.buttons & 1)) {
+    endResize(false);
+    return;
+  }
+  const rtl = !!d.view.L?.rtl;
+  const delta = d.axis === 'col' ? (rtl ? d.start - e.clientX : e.clientX - d.start) : e.clientY - d.start;
+  d.size = clamp(d.orig + delta, 0, (d.axis === 'col' ? MAX_COL_PX : MAX_ROW_PX) * (d.view.L?.z || 1));
+  placeResizeLine(G.dom.scroller.getBoundingClientRect());
+}
+
+/** The line at the dragged edge and the size tip next to it. @param {DOMRect} rect the scroller's */
+function placeResizeLine(rect) {
+  const d = resizeDrag;
+  if (!d) return;
+  const z = d.view.L?.z || 1;
+  const v = d.edge + d.size - d.orig;
+  if (d.axis === 'col') {
+    const x = clientXOf(rect, v);
+    d.line.style.left = `${Math.round(x) - 1}px`;
+    d.line.style.top = `${Math.round(rect.top)}px`;
+    d.line.style.height = `${Math.round(rect.height)}px`;
+    d.tip.textContent = `Width: ${Math.round(d.size / z)} px`;
+    d.tip.style.left = `${Math.round(x) + 6}px`;
+    d.tip.style.top = `${Math.round(rect.top) + 2}px`;
+  } else {
+    const y = rect.top + v;
+    d.line.style.top = `${Math.round(y) - 1}px`;
+    d.line.style.left = `${Math.round(rect.left)}px`;
+    d.line.style.width = `${Math.round(rect.width)}px`;
+    d.tip.textContent = `Height: ${Math.round(d.size / z)} px`;
+    d.tip.style.top = `${Math.round(y) + 4}px`;
+    d.tip.style.left = `${Math.round(rect.left) + 2}px`;
+  }
+}
+
+/** @param {boolean} apply send the new size (false: cancelled) */
+function endResize(apply) {
+  const d = resizeDrag;
+  if (!d) return;
+  resizeDrag = null;
+  d.stop();
+  d.line.remove();
+  d.tip.remove();
+  document.body.classList.remove('fv-resizing-col', 'fv-resizing-row');
+  if (!apply) return;
+  const z = d.view.L?.z || 1;
+  const px = Math.round(d.size / z);
+  if (px === Math.round(d.orig / z)) return;
+  setStatusMessage(`${d.axis === 'col' ? 'Width' : 'Height'}: ${px} px`, 'info');
+  sendResize(d.view, d.axis, d.indexes, px);
+}
+
+/**
+ * One resize intent; the sizes show at once and go back on a refusal.
+ * @param {SheetView} view @param {'row' | 'col'} axis @param {number[]} indexes @param {number} px
+ */
+function sendResize(view, axis, indexes, px) {
+  const sheetId = view.meta.id;
+  if (sheetId === undefined || !hasEditKind('resize') || hitsFilterHidden({ kind: 'resize', sheetId, axis, index: indexes, size: px })) return;
+  const sm = view.meta;
+  const table = axis === 'col' ? sm.cols : sm.rows;
+  /** @type {[string, () => void][]} */
+  const parts = indexes.map((i) => {
+    const info = table[i];
+    return [`size:${sheetId}:${axis}:${i}`, () => (info === undefined ? delete table[i] : (table[i] = info))];
+  });
+  for (const i of indexes) table[i] = axis === 'col' ? { ...sm.cols[i], w: px, hidden: px === 0 ? true : undefined } : { ...sm.rows[i], h: px, hidden: px === 0 ? true : undefined };
+  relayoutView(view);
+  sendUiEdit({ kind: 'resize', sheetId, axis, index: indexes.slice(), size: px }, parts, () => relayoutView(view));
+}
+
+/**
+ * Auto-fit of one row / column through `measure` (the host answers with its longest texts; see onColumnTexts).
+ * Several are refused: each can need its own size, and one resize intent carries one size, so it would take one edit
+ * (one undo step) per row / column, where Excel takes one.
+ * @param {SheetView} view @param {'row' | 'col'} axis @param {number[]} indexes
+ */
+function autoFit(view, axis, indexes) {
+  const sheetId = view.meta.id;
+  if (sheetId === undefined || !hasEditKind('resize') || !indexes.length) return;
+  if (indexes.length > 1) {
+    setStatusMessage(`Auto-fit one ${axis === 'col' ? 'column' : 'row'} at a time: several in one step are not supported yet.`, 'info');
+    return;
+  }
+  const reqId = ++measureSeq;
+  measureReqs.set(reqId, { sheetId, axis });
+  post({ type: 'measure', reqId, sheetId, axis, index: indexes[0] });
+}
+
+/** The texts of an auto-fit arrived: the width (height) that fits the longest one, sent as a resize. @param {ColumnTextsMessage} msg */
+function onColumnTexts(msg) {
+  const g = G;
+  const req = measureReqs.get(msg.reqId);
+  if (!g || !req) return;
+  measureReqs.delete(msg.reqId);
+  if (msg.error) {
+    setStatusMessage(msg.error, 'warn');
+    return;
+  }
+  const view = g.views.get(sheetIndexById(req.sheetId));
+  if (!view) return;
+  let size = 0;
+  for (const t of msg.texts) {
+    const st = styleInfoRaw(g.styles[t.s ?? 0] || {}, 1);
+    const lines = t.text.split('\n');
+    if (req.axis === 'col') for (const line of lines) size = Math.max(size, measureText(st.font, line));
+    else size = Math.max(size, lines.length * Math.ceil(st.fontPx * 1.25));
+  }
+  if (req.axis === 'col') size = msg.texts.length ? Math.ceil(size) + AUTOFIT_PAD : Math.round(view.meta.defaultColWidth || 64);
+  else size = Math.max(Math.round(view.meta.defaultRowHeight || 20), size + 4);
+  sendResize(view, req.axis, [msg.index], Math.min(size, req.axis === 'col' ? MAX_COL_PX : MAX_ROW_PX));
+}
+
+/** The open Column width / Row height box (Excel's Format > Column Width), or null. @type {HTMLElement | null} */
+let sizeDialog = null;
+
+/**
+ * The keyboard way to resize: a box with the size in px (the first line's size filled in); OK sends one resize for
+ * all `indexes`. @param {SheetView} view @param {'row' | 'col'} axis @param {number[]} indexes
+ */
+function openSizeDialog(view, axis, indexes) {
+  const g = G;
+  const L = view.L;
+  if (!g || !L || !indexes.length) return;
+  closeSizeDialog(false);
+  closeMenu();
+  const col = axis === 'col';
+  const max = col ? MAX_COL_PX : MAX_ROW_PX;
+  const title = col ? 'Column width' : 'Row height';
+  const now = Math.round((col ? colWidth(L, indexes[0]) : rowHeight(L, indexes[0])) / (L.z || 1));
+  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-size-input', type: 'text', inputmode: 'numeric', value: String(now), 'aria-label': col ? 'Width in pixels' : 'Height in pixels', autocomplete: 'off' }));
+  const note = h('div', { class: 'fv-filter-note fv-size-note', role: 'status', 'aria-live': 'polite' });
+  const ok = () => {
+    const px = /^\d+$/.test(input.value.trim()) ? Number(input.value.trim()) : -1;
+    if (px < 0 || px > max) {
+      note.textContent = `Type a whole number from 0 to ${max}.`;
+      input.focus();
+      return;
+    }
+    closeSizeDialog(true);
+    sendResize(view, axis, indexes, px);
+  };
+  /** @param {string} text @param {() => void} run @param {boolean} [primary] */
+  const button = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
+  const el = h(
+    'div',
+    { class: 'fv-filter fv-size', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1' },
+    h('div', { class: 'fv-filter-title', 'aria-hidden': 'true' }, `${title} (px)`),
+    input,
+    note,
+    h('div', { class: 'fv-filter-buttons' }, button('OK', ok, true), button('Cancel', () => closeSizeDialog(true))),
+  );
+  el.addEventListener('keydown', (e) => {
+    if (e.isComposing || trapTab(el, e)) return;
+    if (e.key === 'Escape') closeSizeDialog(true);
+    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) ok();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  el.addEventListener('focusout', (e) => {
+    const to = /** @type {Node | null} */ (e.relatedTarget);
+    if (sizeDialog === el && to && !el.contains(to)) closeSizeDialog(false);
+  });
+  sizeDialog = el;
+  root.appendChild(el);
+  const rect = g.dom.scroller.getBoundingClientRect();
+  el.style.left = `${clamp(rect.left + L.hdrW + 8, 4, Math.max(4, window.innerWidth - el.offsetWidth - 4))}px`;
+  el.style.top = `${clamp(rect.top + L.hdrH + 8, 4, Math.max(4, window.innerHeight - el.offsetHeight - 4))}px`;
+  input.focus();
+  input.select();
+}
+
+/** @param {boolean} focusGrid give the focus back to the grid (Escape, Cancel, OK) */
+function closeSizeDialog(focusGrid) {
+  const el = sizeDialog;
+  if (!el) return;
+  sizeDialog = null;
+  el.remove();
+  if (focusGrid) G?.dom.scroller.focus({ preventScroll: true });
+}
+
+/** Resize, auto-fit and their requests end (view disposed or reloaded). */
+function cancelResize() {
+  endResize(false);
+  closeSizeDialog(false);
+  measureReqs.clear();
+}
+
 // ----- VIEW STATE -----
 
 /** Snapshot of per-sheet view state (persisted with vscode.setState). */
@@ -8021,11 +8833,6 @@ const saveGridState = debounce(() => {
   G.saved = snapshotState();
   setStateKey('grid', G.saved);
 }, 400);
-
-/** Phase 3 hook: sheet tab context menu (rename, insert, delete, move, colour). @param {number} _index @param {MouseEvent} _e */
-function onTabContextMenu(_index, _e) {
-  // Read-only in phase 1: the default webview context menu is kept.
-}
 
 // ===== SHEET TABS =====
 
@@ -8073,13 +8880,17 @@ function buildTabBar() {
       icon(ICONS.eyeClosed),
     )
   );
-  const bar = h('div', { class: 'fv-tabbar' }, nav, strip, hiddenBtn);
-  return { bar, nav, strip, prev, next, hiddenBtn };
+  // (0.2.2) New sheet, at the end (shown while the host offers sheetAdd: updateTabTools)
+  const addBtn = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'fv-icon-btn fv-tab-add', type: 'button', title: 'New sheet', 'aria-label': 'New sheet', hidden: true, onclick: () => G && sendEdit({ kind: 'sheetAdd', index: G.meta.sheets.length }) }, '+')
+  );
+  const bar = h('div', { class: 'fv-tabbar' }, nav, strip, addBtn, hiddenBtn);
+  return { bar, nav, strip, prev, next, hiddenBtn, addBtn };
 }
 
 /** Rebuilds the tab strip (visible sheets + hidden sheets revealed for viewing). */
 function renderTabs() {
-  if (!G) return;
+  if (!G || tabsBusy()) return;
   const d = G.dom;
   /** @type {HTMLElement[]} */
   const tabs = [];
@@ -8102,9 +8913,11 @@ function renderTabs() {
         'aria-label': revealed ? `${sm.name}, ${hiddenSheetLabel(sm)}` : null,
         dataset: { index: String(sm.index), ...(sm.id != null ? { id: String(sm.id) } : {}) },
         onclick: () => {
+          if (tabDragEndAt && Date.now() - tabDragEndAt < 300) return; // the end of a tab drag (SHEET TABS: drag)
           activateSheet(sm.index);
           G?.dom.scroller.focus({ preventScroll: true });
         },
+        onmousedown: (/** @type {MouseEvent} */ e) => onTabMouseDown(sm.index, e),
         oncontextmenu: (/** @type {MouseEvent} */ e) => onTabContextMenu(sm.index, e),
       },
       h('span', { class: 'fv-tab-label' }, sm.name),
@@ -8179,6 +8992,7 @@ function onTabKeyDown(e) {
   const tabs = /** @type {HTMLElement[]} */ ([...G.dom.tabStrip.querySelectorAll('.fv-tab')]);
   const pos = tabs.indexOf(/** @type {HTMLElement} */ (document.activeElement));
   if (pos < 0) return;
+  if (onTabToolKey(e, Number(tabs[pos].dataset.index))) return; // (0.2.2) F2 rename, the tab menu
   let next = -1;
   const rtl = tabsRtl();
   if (e.key === (rtl ? 'ArrowLeft' : 'ArrowRight')) next = Math.min(tabs.length - 1, pos + 1);
@@ -8309,7 +9123,799 @@ function closeMenu() {
   const menu = G.dom.menu;
   G.dom.menu = null;
   G.dom.hiddenBtn.setAttribute('aria-expanded', 'false');
+  onToolMenuClosed();
   menu.remove();
+}
+
+// ----- SHEET TABS: menu, rename, drag (0.2.2 S5) -----
+// The xlsx sheet tab menu (right click, Shift+F10 / the Menu key on a tab): Insert sheet, Rename (inline, F2), Duplicate,
+// Delete, Move left / right, Tab colour, Hide, Unhide; a "+" button adds a sheet; a tab can be dragged to a new place.
+// Each item sends one intent; a name or colour shows at once and goes back when the host refuses it (sendUiEdit). A move
+// is not shown before the host answers (sheet positions key the views and the row cache). Dark launch: every item needs
+// its kind in editState.kinds; without any, the browser's (VS Code's) own menu stays. renderTabs waits while a tab is
+// renamed or dragged (its elements must stay), then runs once.
+
+/** Kinds of the tab menu. @type {EditKind[]} */
+const TAB_KINDS = ['sheetAdd', 'sheetRename', 'sheetDuplicate', 'sheetDelete', 'sheetMove', 'tabColor', 'sheetHide'];
+
+/** @type {{ id: SheetId, index: number, input: HTMLInputElement, tab: HTMLElement } | null} the tab being renamed */
+let tabRename = null;
+/** @type {{ index: number, id: SheetId, x: number, moved: boolean, tab: HTMLElement, marker: HTMLElement | null, before: number, stop: () => void } | null} */
+let tabDrag = null;
+/** renderTabs was asked for while a tab was renamed / dragged. */
+let tabsDirty = false;
+/** End of the last tab drag: the click that follows it is not a tab switch. */
+let tabDragEndAt = 0;
+
+/** @returns {boolean} renderTabs must wait (and runs when the rename / drag ends) */
+function tabsBusy() {
+  if (!tabRename && !(tabDrag && tabDrag.moved)) return false;
+  tabsDirty = true;
+  return true;
+}
+
+/** The "+" button (shown while the host offers sheetAdd). */
+function updateTabTools() {
+  const g = G;
+  if (!g || !g.dom.tabAdd) return;
+  g.dom.tabAdd.hidden = !(xlsxToolsOn() && hasEditKind('sheetAdd'));
+  // Screen readers hear the tab menu keys while the menu is offered.
+  const keys = xlsxToolsOn() && TAB_KINDS.some(hasEditKind) ? (hasEditKind('sheetRename') ? 'F2 Shift+F10' : 'Shift+F10') : null;
+  for (const tab of g.dom.tabStrip.querySelectorAll('.fv-tab')) {
+    if (keys) tab.setAttribute('aria-keyshortcuts', keys);
+    else tab.removeAttribute('aria-keyshortcuts');
+  }
+}
+
+/** @param {number} index a sheet position @returns {HTMLElement | null} its tab */
+function tabElement(index) {
+  return G ? /** @type {HTMLElement | null} */ (G.dom.tabStrip.querySelector(`.fv-tab[data-index="${index}"]`)) : null;
+}
+
+/** Right click on a tab: the xlsx tab menu when the host offers sheet kinds, else VS Code's own menu. @param {number} index @param {MouseEvent} e */
+function onTabContextMenu(index, e) {
+  if (!xlsxToolsOn() || !TAB_KINDS.some(hasEditKind) || tabRename) return;
+  e.preventDefault();
+  e.stopPropagation();
+  openTabMenu(index, e.clientX, e.clientY - 4);
+}
+
+/**
+ * Keys on a focused tab: F2 renames, Shift+F10 / the Menu key open the tab menu. @param {KeyboardEvent} e @param {number} index
+ * @returns {boolean} true when handled
+ */
+function onTabToolKey(e, index) {
+  if (!xlsxToolsOn()) return false;
+  if (e.key === 'F2' && !e.shiftKey && !e.ctrlKey && !e.altKey && hasEditKind('sheetRename')) startTabRename(index);
+  else if ((e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey && !e.ctrlKey && !e.altKey)) && TAB_KINDS.some(hasEditKind)) {
+    const tab = tabElement(index);
+    if (!tab) return false;
+    const r = tab.getBoundingClientRect();
+    openTabMenu(index, tabsRtl() ? r.right - 8 : r.left + 8, r.top - 4);
+    ctxKeyAt = Date.now(); // the browser's contextmenu event that follows the Menu key is not ours to show again
+  } else return false;
+  e.preventDefault();
+  e.stopPropagation();
+  return true;
+}
+
+/** @param {number} index @param {number} x @param {number} y */
+function openTabMenu(index, x, y) {
+  const g = G;
+  const sm = g?.meta.sheets[index];
+  if (!g || !sm || sm.id === undefined) return;
+  const id = sm.id;
+  const rtl = tabsRtl();
+  const back = tabElement(index);
+  /** @param {UiMenuItem[]} items @param {string} title */
+  const sub = (items, title) => () => showMenu(items, { label: title, title, cls: 'fv-tab-menu', x, y, back });
+  const hidden = g.meta.sheets.filter((s) => s.state === 'hidden' && s.id !== undefined);
+  /** @param {number} step @returns {number} the next position in that direction with a shown tab (hidden sheets skipped), -1 when none */
+  const shownNext = (step) => {
+    for (let i = index + step; i >= 0 && i < g.meta.sheets.length; i += step) if (g.meta.sheets[i].state === 'visible' || g.revealed.has(i)) return i;
+    return -1;
+  };
+  // Visual left / right: on a right-to-left tab bar "left" is the later position.
+  const left = shownNext(rtl ? 1 : -1);
+  const right = shownNext(rtl ? -1 : 1);
+  /** @param {number} to @param {string} label @returns {UiMenuItem} */
+  const moveItem = (to, label) => ({ label, disabled: to < 0 || to >= g.meta.sheets.length, run: () => sendEdit({ kind: 'sheetMove', sheetId: id, index: to }) });
+  /** @type {(UiMenuItem | null)[]} */
+  const items = [];
+  /** @param {(UiMenuItem | null | false)[]} group */
+  const add = (group) => {
+    const list = /** @type {UiMenuItem[]} */ (group.filter(Boolean));
+    if (!list.length) return;
+    if (items.length) items.push(null);
+    items.push(...list);
+  };
+  add([
+    hasEditKind('sheetAdd') && { label: 'Insert sheet', run: () => sendEdit({ kind: 'sheetAdd', index: index + 1 }) },
+    hasEditKind('sheetRename') && { label: 'Rename', hint: 'F2', run: () => startTabRename(index) },
+    hasEditKind('sheetDuplicate') && { label: 'Duplicate', run: () => sendEdit({ kind: 'sheetDuplicate', sheetId: id }) },
+    hasEditKind('sheetDelete') && { label: 'Delete', run: () => sendEdit({ kind: 'sheetDelete', sheetId: id }) },
+  ]);
+  add([hasEditKind('sheetMove') && moveItem(left, 'Move left'), hasEditKind('sheetMove') && moveItem(right, 'Move right')]);
+  add([
+    hasEditKind('tabColor') && {
+      label: 'Tab colour',
+      sub: true,
+      run: sub(
+        [{ label: 'No colour', swatch: '', run: () => setTabColor(id, null) }, ...TOOL_COLORS.map(([name, argb]) => ({ label: name, swatch: argbCss(argb), run: () => setTabColor(id, argb) }))],
+        'Tab colour',
+      ),
+    },
+    hasEditKind('sheetHide') && { label: 'Hide', run: () => sendEdit({ kind: 'sheetHide', sheetId: id, hidden: true }) },
+    hasEditKind('sheetHide') &&
+      hidden.length > 0 && {
+        label: 'Unhide',
+        sub: true,
+        run: sub(
+          hidden.map((s) => ({ label: s.name, run: () => sendEdit({ kind: 'sheetHide', sheetId: /** @type {SheetId} */ (s.id), hidden: false }) })),
+          'Unhide',
+        ),
+      },
+  ]);
+  if (items.length) showMenu(items, { label: 'Sheet menu', cls: 'fv-tab-menu', x, y, back });
+}
+
+/** Tab colour: shown at once, back when the host refuses. @param {SheetId} id @param {string | null} argb */
+function setTabColor(id, argb) {
+  const sm = G?.meta.sheets[sheetIndexById(id)];
+  if (!sm) return;
+  const before = sm.tabColor;
+  if (argb) sm.tabColor = argbCss(argb);
+  else delete sm.tabColor;
+  renderTabs();
+  sendUiEdit(
+    { kind: 'tabColor', sheetId: id, argb },
+    [[`color:${id}`, () => (before === undefined ? delete sm.tabColor : (sm.tabColor = before))]],
+    renderTabs,
+  );
+}
+
+/** Inline rename: the tab becomes a text box with the name selected (Excel). @param {number} index */
+function startTabRename(index) {
+  const g = G;
+  const sm = g?.meta.sheets[index];
+  if (!g || !sm || sm.id === undefined || !hasEditKind('sheetRename') || tabRename) return;
+  closeMenu();
+  renderTabs();
+  const tab = tabElement(index);
+  if (!tab) return;
+  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-tab-rename', type: 'text', value: sm.name, maxlength: '31', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Sheet name' }));
+  input.style.setProperty('width', `${Math.max(60, tab.offsetWidth)}px`);
+  tabRename = { id: sm.id, index, input, tab };
+  tab.replaceWith(input);
+  input.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    // Every key belongs to the box: typing is undone by the browser, not by the document (D-026), and no grid key runs.
+    e.stopPropagation();
+    if (e.key === 'Enter') finishTabRename(true);
+    else if (e.key === 'Escape') finishTabRename(false);
+    else return;
+    e.preventDefault();
+  });
+  input.addEventListener('blur', () => finishTabRename(true));
+  input.focus();
+  input.select();
+}
+
+/** Ends the rename; `commit` sends the new name (shown at once, back on a refusal). @param {boolean} commit */
+function finishTabRename(commit) {
+  const r = tabRename;
+  if (!r || !G) return;
+  tabRename = null;
+  const hadFocus = document.activeElement === r.input;
+  const sm = G.meta.sheets[sheetIndexById(r.id)];
+  const name = r.input.value;
+  if (r.input.isConnected) r.input.replaceWith(r.tab);
+  if (commit && sm && name !== sm.name) {
+    const before = sm.name;
+    sm.name = name;
+    sendUiEdit({ kind: 'sheetRename', sheetId: r.id, name }, [[`name:${r.id}`, () => (sm.name = before)]], renderTabs);
+  }
+  tabsDirty = false;
+  renderTabs();
+  if (hadFocus) (tabElement(sheetIndexById(r.id)) ?? G.dom.scroller).focus({ preventScroll: true });
+}
+
+/** Mouse down on a tab: a drag to another place sends sheetMove (a press without a move stays a click). @param {number} index @param {MouseEvent} e */
+function onTabMouseDown(index, e) {
+  tabDragEndAt = 0; // a new press: its click is a click
+  const g = G;
+  const sm = g?.meta.sheets[index];
+  if (!g || !sm || sm.id === undefined || e.button !== 0 || !xlsxToolsOn() || !hasEditKind('sheetMove') || tabRename) return;
+  const tab = /** @type {HTMLElement} */ (e.currentTarget);
+  /** @param {MouseEvent} ev */
+  const move = (ev) => onTabDragMove(ev);
+  const up = () => endTabDrag(true);
+  const key = escapeCancels(() => endTabDrag(false));
+  window.addEventListener('mousemove', move, true);
+  window.addEventListener('mouseup', up, true);
+  window.addEventListener('keydown', key, true);
+  tabDrag = {
+    index,
+    id: sm.id,
+    x: e.clientX,
+    moved: false,
+    tab,
+    marker: null,
+    before: index,
+    stop: () => {
+      window.removeEventListener('mousemove', move, true);
+      window.removeEventListener('mouseup', up, true);
+      window.removeEventListener('keydown', key, true);
+    },
+  };
+}
+
+/** @param {MouseEvent} e */
+function onTabDragMove(e) {
+  const d = tabDrag;
+  if (!d || !G) return;
+  if (!(e.buttons & 1)) {
+    endTabDrag(false);
+    return;
+  }
+  if (!d.moved && Math.abs(e.clientX - d.x) < 5) return;
+  d.moved = true;
+  d.tab.classList.add('fv-tab-dragging');
+  // The drop goes before the first tab whose middle is past the pointer (in reading order), else after the last one.
+  const rtl = tabsRtl();
+  const tabs = /** @type {HTMLElement[]} */ ([...G.dom.tabStrip.querySelectorAll('.fv-tab')]);
+  let edge = 0;
+  d.before = G.meta.sheets.length;
+  for (const t of tabs) {
+    const r = t.getBoundingClientRect();
+    if (rtl ? e.clientX > r.left + r.width / 2 : e.clientX < r.left + r.width / 2) {
+      d.before = Number(t.dataset.index);
+      edge = rtl ? r.right : r.left;
+      break;
+    }
+    edge = rtl ? r.left : r.right;
+  }
+  if (!d.marker) {
+    d.marker = h('div', { class: 'fv-tab-drop', 'aria-hidden': 'true' });
+    root.appendChild(d.marker);
+  }
+  const bar = G.dom.tabStrip.getBoundingClientRect();
+  d.marker.style.left = `${Math.round(edge) - 1}px`;
+  d.marker.style.top = `${Math.round(bar.top)}px`;
+  d.marker.style.height = `${Math.round(bar.height)}px`;
+}
+
+/** @param {boolean} drop send the move (false: the button was released elsewhere, cancel) */
+function endTabDrag(drop) {
+  const d = tabDrag;
+  if (!d) return;
+  tabDrag = null;
+  d.stop();
+  d.marker?.remove();
+  d.tab.classList.remove('fv-tab-dragging');
+  if (!d.moved) return;
+  tabDragEndAt = Date.now();
+  const to = d.before > d.index ? d.before - 1 : d.before;
+  if (drop && to !== d.index) sendEdit({ kind: 'sheetMove', sheetId: d.id, index: to });
+  tabsDirty = false;
+  renderTabs();
+}
+
+/** Ends a rename / drag (view disposed or reloaded): nothing is sent. */
+function cancelTabTools() {
+  if (tabRename) {
+    const r = tabRename;
+    tabRename = null; // first: removing the focused box fires its blur, which must not commit the rename
+    r.input.remove();
+  }
+  if (tabDrag) {
+    tabDrag.stop();
+    tabDrag.marker?.remove();
+    tabDrag = null;
+  }
+  tabsDirty = false;
+}
+
+// ===== TOOLBAR =====
+// (0.2.2 S5) The xlsx formatting toolbar above the formula bar (SPEC-0.2.2 §S5, contract §10): bold / italic / underline,
+// font colour, fill, borders, alignment, wrap, number-format presets, merge / unmerge, insert / delete row and column.
+// Each control sends ONE intent of sheet.ts `edit intents` (one undo step); the host is the authority, and a refusal is
+// shown in the status line (EDITING: onEditResult). Dark launch (SPEC §1.2): a control shows only when editState.kinds
+// lists its kind, so nothing shows until the host offers the P4 kinds. Keyboard: one tab stop (roving tabindex), arrows /
+// Home / End move, ArrowDown opens a menu button, Escape goes back to the grid; F6 reaches it (focusRegion); Ctrl+B / I / U
+// work on the grid. The same small menu (showMenu) serves the toolbar and the sheet tab menu.
+
+/**
+ * Is the xlsx structure and formatting UI on? Only when the host offers a kind beyond today's cell kinds (setCells, clear):
+ * the P4 kinds come with S4, so until then the toolbar, tab menu, resize, filter, xlsx Find and xlsx menus stay hidden.
+ */
+function xlsxToolsOn() {
+  const s = G?.editState;
+  return !!G && G.kind === 'sheet' && G.sheet >= 0 && !!s && s.editable && !!s.kinds && s.kinds.some((k) => k !== 'setCells' && k !== 'clear');
+}
+
+/** Colour presets of the font colour, fill and tab colour menus: name, ARGB. */
+const TOOL_COLORS = /** @type {[string, string][]} */ ([
+  ['Black', 'FF000000'],
+  ['White', 'FFFFFFFF'],
+  ['Red', 'FFFF0000'],
+  ['Orange', 'FFFFC000'],
+  ['Yellow', 'FFFFFF00'],
+  ['Green', 'FF00B050'],
+  ['Blue', 'FF0070C0'],
+  ['Purple', 'FF7030A0'],
+  ['Gray', 'FF808080'],
+]);
+
+/** Number-format presets: name, OOXML code (already escaped, as StyleDelta.numFmt expects). */
+const TOOL_NUMBER_FORMATS = /** @type {[string, string][]} */ ([
+  ['General', 'General'],
+  ['Number', '0.00'],
+  ['Currency', '"$"#,##0.00'],
+  ['Percentage', '0%'],
+  ['Date', 'm/d/yyyy'],
+  ['Time', 'h:mm:ss AM/PM'],
+  ['Text', '@'],
+]);
+
+/** Small 16px line icons of the toolbar (the text buttons B / I / U / A need none). */
+const TOOL_ICONS = (() => {
+  /** @param {string} d */
+  const svg = (d) => `<svg viewBox="0 0 16 16" width="16" height="16"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+  return {
+    fill: svg('M3 9l5-5 5 5-5 5zM13 11.5v2'),
+    borders: svg('M2.5 2.5h11v11h-11zM8 2.5v11M2.5 8h11'),
+    alignLeft: svg('M2.5 4h11M2.5 7h7M2.5 10h11M2.5 13h7'),
+    alignCenter: svg('M2.5 4h11M4.5 7h7M2.5 10h11M4.5 13h7'),
+    alignRight: svg('M2.5 4h11M6.5 7h7M2.5 10h11M6.5 13h7'),
+    alignTop: svg('M2.5 2.5h11M8 5v8M5.5 7.5 8 5l2.5 2.5'),
+    alignMiddle: svg('M2.5 8h11M8 2.5v3.5M8 10v3.5'),
+    alignBottom: svg('M2.5 13.5h11M8 3v8M5.5 8.5 8 11l2.5-2.5'),
+    wrap: svg('M2.5 4h11M2.5 8h9a2 2 0 0 1 0 4H9M10.5 10.5 9 12l1.5 1.5M2.5 12h4'),
+    numFmt: svg('M3 5h4M5 3v4M9.5 12.5l4-4M10 9h.01M13 12h.01M3 11.5h4'),
+    merge: svg('M2.5 3.5h11v9h-11zM5 8h6M9.5 6.5 11 8l-1.5 1.5M6.5 6.5 5 8l1.5 1.5'),
+    unmerge: svg('M2.5 3.5h11v9h-11zM8 3.5v9M4.5 8h2M9.5 8h2'),
+    rowAdd: svg('M2.5 6.5h11v4h-11zM8 1.5v3M6.5 3h3'),
+    rowDel: svg('M2.5 6.5h11v4h-11zM6.5 3h3'),
+    colAdd: svg('M6.5 2.5v11h4v-11zM1.5 8h3M3 6.5v3'),
+    colDel: svg('M6.5 2.5v11h4v-11zM1.5 8h3'),
+  };
+})();
+
+/**
+ * One toolbar control.
+ * @typedef {object} ToolItem
+ * @property {string} label   accessible name; the tooltip adds `keys`
+ * @property {EditKind} kind  shown only when the host offers this kind
+ * @property {string} glyph   text, or SVG markup (`svg`)
+ * @property {boolean} [svg]
+ * @property {string} [keys]
+ * @property {(view: SheetView, btn: HTMLButtonElement) => void} run
+ * @property {(st: CellStyle) => boolean} [pressed]  a toggle: its state from the active cell's style
+ * @property {boolean} [menu]  opens a menu (aria-haspopup)
+ * @property {(view: SheetView) => boolean} [enabled]  else shown with aria-disabled (Unmerge: the selection holds a merge); it keeps its place, so the grid does not move
+ */
+
+/** @param {SheetView} view @returns {Range[]} the selected ranges, copied (the intents carry plain ranges) */
+function toolRanges(view) {
+  return view.sel.ranges.map((rg) => ({ r0: rg.r0, c0: rg.c0, r1: rg.r1, c1: rg.c1 }));
+}
+
+/** @param {SheetView} view @returns {CellStyle} the style of the active cell (its merge's top-left cell) */
+function activeCellStyle(view) {
+  const a = view.sel.active;
+  const m = masterOf(view, a.r, a.c);
+  const cell = cellAt(view, m.r, m.c);
+  return (G && G.styles[cell?.s ?? 0]) || {};
+}
+
+/** Sends a style change for the whole selection. @param {SheetView} view @param {StyleDelta} delta */
+function sendStyle(view, delta) {
+  if (!hasEditKind('style') || view.meta.id === undefined) return;
+  sendEdit({ kind: 'style', sheetId: view.meta.id, ranges: toolRanges(view), delta });
+}
+
+/** @param {SheetView} view @returns {number} index into meta.merges of a merge the selection overlaps, -1 when none */
+function selectionMerge(view) {
+  const a = view.sel.active;
+  const at = mergeAt(view, a.r, a.c);
+  if (at >= 0) return at;
+  return view.meta.merges.findIndex((m) => view.sel.ranges.some((rg) => m.r0 <= rg.r1 && m.r1 >= rg.r0 && m.c0 <= rg.c1 && m.c1 >= rg.c0));
+}
+
+/** @param {SheetView} view merge the last selected range (Excel's Merge Cells) */
+function runMerge(view) {
+  const rg = view.sel.ranges[view.sel.ranges.length - 1];
+  if (!rg || view.meta.id === undefined) return;
+  if (rg.r0 === rg.r1 && rg.c0 === rg.c1) {
+    setStatusMessage('Select two or more cells to merge.', 'info');
+    return;
+  }
+  runStructureEdit({ kind: 'merge', sheetId: view.meta.id, range: { r0: rg.r0, c0: rg.c0, r1: rg.r1, c1: rg.c1 } });
+}
+
+/** @param {SheetView} view unmerge the merge at the active cell (or the first one the selection overlaps) */
+function runUnmerge(view) {
+  const i = selectionMerge(view);
+  const m = view.meta.merges[i];
+  if (!m || view.meta.id === undefined) return;
+  runStructureEdit({ kind: 'unmerge', sheetId: view.meta.id, range: { r0: m.r0, c0: m.c0, r1: m.r1, c1: m.c1 } });
+}
+
+/**
+ * Insert / delete rows or columns at the selection, with the counts of the structure menu (the last range, within the
+ * used area). @param {SheetView} view @param {'insertRows' | 'deleteRows' | 'insertCols' | 'deleteCols'} kind
+ */
+function runLineEdit(view, kind) {
+  const rg = view.sel.ranges[view.sel.ranges.length - 1];
+  if (!rg || view.meta.id === undefined) return;
+  const rows = kind === 'insertRows' || kind === 'deleteRows';
+  const n = rows ? Math.min(rg.r1, view.meta.rowCount - 1) - rg.r0 + 1 : Math.min(rg.c1, view.meta.colCount - 1) - rg.c0 + 1;
+  runStructureEdit({ kind, sheetId: view.meta.id, at: rows ? rg.r0 : rg.c0, count: Math.max(1, n) });
+}
+
+/** @param {string} argb @returns {string} '#rrggbb' */
+const argbCss = (argb) => `#${argb.slice(2)}`;
+
+/**
+ * The colour menu of a toolbar button. @param {SheetView} view @param {HTMLButtonElement} btn
+ * @param {'fontColor' | 'fill'} prop
+ */
+function openColorMenu(view, btn, prop) {
+  /** @type {UiMenuItem[]} */
+  const items = [{ label: prop === 'fill' ? 'No fill' : 'Automatic', swatch: '', run: () => sendStyle(view, { [prop]: null }) }];
+  for (const [name, argb] of TOOL_COLORS) items.push({ label: name, swatch: argbCss(argb), run: () => sendStyle(view, { [prop]: argb }) });
+  showMenu(items, { label: btn.getAttribute('aria-label') || '', cls: 'fv-tb-menu fv-swatch-menu', anchor: btn });
+}
+
+/** @param {SheetView} view @param {HTMLButtonElement} btn */
+function openBorderMenu(view, btn) {
+  /** @type {BorderSide} */
+  const thin = { style: 'thin' };
+  /** @param {'top' | 'bottom' | 'left' | 'right'} side the cells of that edge of each range */
+  const edge = (side) => () => {
+    if (view.meta.id === undefined || !hasEditKind('style')) return;
+    const ranges = toolRanges(view).map((rg) =>
+      side === 'top' ? { ...rg, r1: rg.r0 } : side === 'bottom' ? { ...rg, r0: rg.r1 } : side === 'left' ? { ...rg, c1: rg.c0 } : { ...rg, c0: rg.c1 },
+    );
+    sendEdit({ kind: 'style', sheetId: view.meta.id, ranges, delta: { border: { [side]: thin } } });
+  };
+  showMenu(
+    [
+      { label: 'All borders', run: () => sendStyle(view, { border: { top: thin, bottom: thin, left: thin, right: thin } }) },
+      { label: 'Top border', run: edge('top') },
+      { label: 'Bottom border', run: edge('bottom') },
+      { label: 'Left border', run: edge('left') },
+      { label: 'Right border', run: edge('right') },
+      null,
+      { label: 'No border', run: () => sendStyle(view, { border: { top: null, bottom: null, left: null, right: null } }) },
+    ],
+    { label: 'Borders', cls: 'fv-tb-menu', anchor: btn },
+  );
+}
+
+/** @param {SheetView} view @param {HTMLButtonElement} btn */
+function openNumberFormatMenu(view, btn) {
+  const current = activeCellStyle(view).numFmt || 'General';
+  showMenu(
+    TOOL_NUMBER_FORMATS.map(([name, code]) => ({ label: name, hint: code === 'General' ? '' : code, checked: current === code, run: () => sendStyle(view, { numFmt: code }) })),
+    { label: 'Number format', cls: 'fv-tb-menu', anchor: btn },
+  );
+}
+
+/** The toolbar's controls, in order; `null` starts a new group. @type {(ToolItem | null)[]} */
+const TOOL_ITEMS = [
+  { label: 'Bold', keys: 'Ctrl+B', kind: 'style', glyph: 'B', pressed: (st) => !!st.font?.bold, run: (v) => sendStyle(v, { bold: !activeCellStyle(v).font?.bold }) },
+  { label: 'Italic', keys: 'Ctrl+I', kind: 'style', glyph: 'I', pressed: (st) => !!st.font?.italic, run: (v) => sendStyle(v, { italic: !activeCellStyle(v).font?.italic }) },
+  { label: 'Underline', keys: 'Ctrl+U', kind: 'style', glyph: 'U', pressed: (st) => !!st.font?.underline, run: (v) => sendStyle(v, { underline: activeCellStyle(v).font?.underline ? null : 'single' }) },
+  { label: 'Font colour', kind: 'style', glyph: 'A', menu: true, run: (v, b) => openColorMenu(v, b, 'fontColor') },
+  { label: 'Fill colour', kind: 'style', glyph: TOOL_ICONS.fill, svg: true, menu: true, run: (v, b) => openColorMenu(v, b, 'fill') },
+  { label: 'Borders', kind: 'style', glyph: TOOL_ICONS.borders, svg: true, menu: true, run: (v, b) => openBorderMenu(v, b) },
+  null,
+  ...(/** @type {['left' | 'center' | 'right', string, string][]} */ ([['left', 'Align left', TOOL_ICONS.alignLeft], ['center', 'Center', TOOL_ICONS.alignCenter], ['right', 'Align right', TOOL_ICONS.alignRight]])).map(
+    ([value, label, glyph]) =>
+      /** @type {ToolItem} */ ({ label, kind: 'style', glyph, svg: true, pressed: (st) => st.align?.h === value, run: (v) => sendStyle(v, { hAlign: activeCellStyle(v).align?.h === value ? null : value }) }),
+  ),
+  // Excel's vertical default is bottom: these buttons set a value (no "off" state).
+  ...(/** @type {['top' | 'center' | 'bottom', string, string][]} */ ([['top', 'Align top', TOOL_ICONS.alignTop], ['center', 'Align middle', TOOL_ICONS.alignMiddle], ['bottom', 'Align bottom', TOOL_ICONS.alignBottom]])).map(
+    ([value, label, glyph]) =>
+      /** @type {ToolItem} */ ({ label, kind: 'style', glyph, svg: true, pressed: (st) => (st.align?.v ?? 'bottom') === (value === 'center' ? 'middle' : value), run: (v) => sendStyle(v, { vAlign: value }) }),
+  ),
+  { label: 'Wrap text', kind: 'style', glyph: TOOL_ICONS.wrap, svg: true, pressed: (st) => !!st.align?.wrap, run: (v) => sendStyle(v, { wrap: !activeCellStyle(v).align?.wrap }) },
+  null,
+  { label: 'Number format', kind: 'style', glyph: TOOL_ICONS.numFmt, svg: true, menu: true, run: (v, b) => openNumberFormatMenu(v, b) },
+  null,
+  { label: 'Merge cells', kind: 'merge', glyph: TOOL_ICONS.merge, svg: true, run: (v) => runMerge(v) },
+  { label: 'Unmerge cells', kind: 'unmerge', glyph: TOOL_ICONS.unmerge, svg: true, enabled: (v) => selectionMerge(v) >= 0, run: (v) => runUnmerge(v) },
+  null,
+  { label: 'Insert row', kind: 'insertRows', glyph: TOOL_ICONS.rowAdd, svg: true, run: (v) => runLineEdit(v, 'insertRows') },
+  { label: 'Delete row', kind: 'deleteRows', glyph: TOOL_ICONS.rowDel, svg: true, run: (v) => runLineEdit(v, 'deleteRows') },
+  { label: 'Insert column', kind: 'insertCols', glyph: TOOL_ICONS.colAdd, svg: true, run: (v) => runLineEdit(v, 'insertCols') },
+  { label: 'Delete column', kind: 'deleteCols', glyph: TOOL_ICONS.colDel, svg: true, run: (v) => runLineEdit(v, 'deleteCols') },
+];
+
+/**
+ * Builds the (hidden) toolbar: one `role=group` per group of controls, buttons in TOOL_ITEMS order.
+ * @returns {{ bar: HTMLElement, buttons: HTMLButtonElement[] }}  buttons[i] belongs to the i-th non-null TOOL_ITEMS entry
+ */
+function buildToolbar() {
+  /** @type {HTMLButtonElement[]} */
+  const buttons = [];
+  /** @type {HTMLElement[]} */
+  const groups = [];
+  const names = ['Font', 'Alignment', 'Number', 'Merge', 'Rows and columns'];
+  let group = h('div', { class: 'fv-tb-group', role: 'group', 'aria-label': names[0] });
+  groups.push(group);
+  for (const it of TOOL_ITEMS) {
+    if (!it) {
+      group = h('div', { class: 'fv-tb-group', role: 'group', 'aria-label': names[groups.length] ?? null });
+      groups.push(group);
+      continue;
+    }
+    const btn = /** @type {HTMLButtonElement} */ (
+      h(
+        'button',
+        {
+          class: `fv-tb-btn${it.svg ? '' : ` fv-tb-text fv-tb-${it.label.toLowerCase().replace(/\W+/g, '-')}`}`,
+          type: 'button',
+          tabindex: '-1',
+          'aria-label': it.label,
+          title: it.keys ? `${it.label} (${it.keys})` : it.label,
+          'aria-pressed': it.pressed ? 'false' : null,
+          'aria-haspopup': it.menu ? 'menu' : null,
+          'aria-expanded': it.menu ? 'false' : null,
+        },
+        it.svg ? icon(it.glyph) : h('span', { class: 'fv-tb-glyph', 'aria-hidden': 'true' }, it.glyph),
+      )
+    );
+    const item = it;
+    btn.addEventListener('click', () => {
+      if (!G || G.sheet < 0 || btn.getAttribute('aria-disabled') === 'true') return;
+      // A second click on an open menu's button closes it (the press outside the menu leaves it open for this).
+      if (item.menu && G.dom.menu && toolMenuClosed.owner === btn) {
+        closeMenu();
+        return;
+      }
+      item.run(activeView(), btn);
+    });
+    btn.addEventListener('keydown', (e) => {
+      if (item.menu && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && !e.altKey && !e.ctrlKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (G && G.sheet >= 0) item.run(activeView(), btn);
+      }
+    });
+    buttons.push(btn);
+    group.append(btn);
+  }
+  const bar = h('div', { class: 'fv-toolbar', role: 'toolbar', 'aria-label': 'Formatting', hidden: true }, ...groups);
+  bar.addEventListener('keydown', onToolbarKeyDown);
+  // Roving tabindex: the control that had the focus last is the toolbar's tab stop.
+  bar.addEventListener('focusin', (e) => {
+    const t = /** @type {HTMLElement} */ (e.target);
+    if (!(t instanceof HTMLButtonElement)) return;
+    for (const b of buttons) b.tabIndex = b === t ? 0 : -1;
+  });
+  return { bar, buttons };
+}
+
+/** The toolbar buttons that are shown now. @returns {HTMLButtonElement[]} */
+function shownToolButtons() {
+  return G ? G.dom.toolButtons.filter((b) => !b.hidden && !(/** @type {HTMLElement} */ (b.parentElement).hidden)) : [];
+}
+
+/** Arrow keys / Home / End move between the controls (mirrored on a right-to-left sheet); Escape goes back to the grid. @param {KeyboardEvent} e */
+function onToolbarKeyDown(e) {
+  if (!G || e.isComposing) return;
+  const list = shownToolButtons();
+  const pos = list.indexOf(/** @type {HTMLButtonElement} */ (document.activeElement));
+  const rtl = G.dom.toolbar.dir === 'rtl';
+  let next = -1;
+  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') next = (pos + ((e.key === 'ArrowRight') !== rtl ? 1 : list.length - 1)) % list.length;
+  else if (e.key === 'Home') next = 0;
+  else if (e.key === 'End') next = list.length - 1;
+  else if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    G.dom.scroller.focus({ preventScroll: true });
+    return;
+  } else return;
+  e.preventDefault();
+  e.stopPropagation();
+  list[next]?.focus();
+}
+
+/**
+ * Shows the controls the host offers now (dark launch), their pressed state for the active cell and the mirror of a
+ * right-to-left sheet. Called with every formula-bar update (selection, sheet switch, edit state, host rows).
+ */
+function updateToolbar() {
+  const g = G;
+  if (!g || !g.dom.toolbar) return;
+  const tb = g.dom.toolbar;
+  updateTabTools();
+  const on = xlsxToolsOn();
+  const view = on ? activeView() : null;
+  let any = false;
+  let i = 0;
+  const st = view ? activeCellStyle(view) : {};
+  for (const it of TOOL_ITEMS) {
+    if (!it) continue;
+    const btn = g.dom.toolButtons[i++];
+    const show = !!view && hasEditKind(it.kind);
+    btn.hidden = !show;
+    if (show) any = true;
+    if (show && it.enabled) btn.setAttribute('aria-disabled', String(!it.enabled(view)));
+    if (show && it.pressed) btn.setAttribute('aria-pressed', String(it.pressed(st)));
+  }
+  for (const grp of tb.querySelectorAll('.fv-tb-group')) /** @type {HTMLElement} */ (grp).hidden = ![...grp.children].some((b) => !(/** @type {HTMLElement} */ (b).hidden));
+  const was = !tb.hidden;
+  tb.hidden = !any;
+  if (!any) {
+    // Editing stopped while the focus was on the toolbar: the grid takes it (never <body>).
+    if (was && tb.contains(document.activeElement)) g.dom.scroller.focus({ preventScroll: true });
+    return;
+  }
+  tb.dir = isRtl() ? 'rtl' : 'ltr';
+  const shown = shownToolButtons();
+  if (!shown.some((b) => b.tabIndex === 0)) shown.forEach((b, k) => (b.tabIndex = k === 0 ? 0 : -1));
+}
+
+/** The toolbar's tab stop (F6), or null when the toolbar is hidden. @returns {HTMLElement | null} */
+function toolbarFocusTarget() {
+  const g = G;
+  if (!g || g.dom.toolbar.hidden) return null;
+  const shown = shownToolButtons();
+  return shown.find((b) => b.tabIndex === 0) ?? shown[0] ?? null;
+}
+
+/**
+ * Ctrl+B / Ctrl+I / Ctrl+U on the grid: the toolbar's toggles (only while the host offers `style`).
+ * @param {SheetView} view @param {string} key @returns {boolean} true when handled
+ */
+function toolbarShortcut(view, key) {
+  if (!xlsxToolsOn() || !hasEditKind('style')) return false;
+  const label = key === 'b' ? 'Bold' : key === 'i' ? 'Italic' : key === 'u' ? 'Underline' : '';
+  const it = TOOL_ITEMS.find((x) => x && x.label === label);
+  if (!it || !G) return false;
+  it.run(view, G.dom.toolButtons[0]);
+  return true;
+}
+
+/** Live status after an accepted xlsx-only edit ('' = nothing to say: the change is visible). @param {EditIntent} it */
+function toolDoneText(it) {
+  switch (it.kind) {
+    case 'merge':
+      return 'Merged the cells.';
+    case 'unmerge':
+      return 'Unmerged the cells.';
+    case 'sheetAdd':
+      return 'Added a sheet.';
+    case 'sheetRename':
+      return `Renamed the sheet to “${it.name}”.`;
+    case 'sheetDelete':
+      return 'Deleted the sheet.';
+    case 'sheetDuplicate':
+      return 'Duplicated the sheet.';
+    case 'sheetMove':
+      return 'Moved the sheet.';
+    case 'sheetHide':
+      return it.hidden ? 'Hid the sheet.' : 'Unhid the sheet.';
+    default:
+      return '';
+  }
+}
+
+// ----- TOOLBAR: menus -----
+
+/**
+ * One item of a small menu (toolbar menus, sheet tab menu).
+ * @typedef {object} UiMenuItem
+ * @property {string} label
+ * @property {() => void} run
+ * @property {string} [swatch]  a colour square ('#rrggbb'; '' = the "none" mark); the label is then the accessible name
+ * @property {string} [hint]
+ * @property {boolean} [checked]
+ * @property {boolean} [disabled]
+ * @property {string} [title]
+ * @property {boolean} [sub]  opens another menu
+ */
+
+/** The toolbar button whose menu is open (aria-expanded). @type {{ owner: HTMLElement | null }} */
+const toolMenuClosed = { owner: null };
+
+/**
+ * Shows a menu: below `anchor` (a toolbar button) or at a point (`x`, `y`); the first enabled item takes the focus.
+ * Arrows / Home / End move, Escape / Tab close it and give the focus to `back` (default: the anchor, else the grid).
+ * Picking an item closes the menu, gives the focus to the grid (unless the item moves it itself) and runs it.
+ * @param {(UiMenuItem | null)[]} items  null = separator
+ * @param {{ label: string, cls: string, anchor?: HTMLElement, x?: number, y?: number, back?: HTMLElement | null, title?: string }} o
+ */
+function showMenu(items, o) {
+  const g = G;
+  if (!g) return;
+  closeMenu();
+  const els = items.map((it) => {
+    if (!it) return h('div', { class: 'fv-menu-sep', role: 'separator' });
+    const el = h(
+      'button',
+      {
+        class: it.disabled ? 'fv-menu-item fv-menu-disabled' : 'fv-menu-item',
+        type: 'button',
+        role: it.checked !== undefined ? 'menuitemradio' : 'menuitem',
+        'aria-checked': it.checked !== undefined ? String(it.checked) : null,
+        'aria-disabled': it.disabled ? 'true' : null,
+        'aria-haspopup': it.sub ? 'menu' : null,
+        'aria-label': it.swatch !== undefined ? it.label : null,
+        title: it.title,
+        onclick: () => {
+          if (it.disabled) return;
+          closeMenu();
+          G?.dom.scroller.focus({ preventScroll: true });
+          it.run();
+        },
+      },
+      it.swatch !== undefined ? h('span', { class: it.swatch ? 'fv-swatch' : 'fv-swatch fv-swatch-none', 'aria-hidden': 'true' }) : null,
+      h('span', { class: 'fv-menu-label' }, it.label),
+      it.hint ? h('span', { class: 'fv-menu-hint' }, it.hint) : null,
+    );
+    if (it.swatch) /** @type {HTMLElement} */ (el.firstChild).style.setProperty('--fv-swatch', it.swatch);
+    return el;
+  });
+  const rtl = isRtl();
+  const menu = h('div', { class: `fv-menu ${o.cls}`, role: 'menu', 'aria-label': o.label, dir: rtl ? 'rtl' : 'ltr' }, o.title ? h('div', { class: 'fv-menu-title', 'aria-hidden': 'true' }, o.title) : null, ...els);
+  const back = o.back !== undefined ? o.back : o.anchor ?? null;
+  menu.addEventListener('focusin', (e) => {
+    const t = /** @type {HTMLElement} */ (e.target);
+    if (t.classList?.contains('fv-menu-disabled') && t.title) setStatusMessage(t.title, 'info');
+  });
+  menu.addEventListener('keydown', (e) => {
+    const list = /** @type {HTMLElement[]} */ ([...menu.querySelectorAll('.fv-menu-item')]);
+    const pos = list.indexOf(/** @type {HTMLElement} */ (document.activeElement));
+    if (e.key === 'Escape' || e.key === 'Tab') {
+      closeMenu();
+      (back && back.isConnected ? back : G?.dom.scroller)?.focus({ preventScroll: true });
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (list.length) list[(pos + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length]?.focus();
+    } else if (e.key === 'Home' || e.key === 'End') {
+      list[e.key === 'Home' ? 0 : list.length - 1]?.focus();
+    } else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  menu.addEventListener('focusout', (e) => {
+    const to = /** @type {Node | null} */ (e.relatedTarget);
+    if (G?.dom.menu === menu && !(to && menu.contains(to))) closeMenu();
+  });
+  g.dom.menu = menu;
+  root.appendChild(menu);
+  const mw = menu.offsetWidth;
+  const mh = menu.offsetHeight;
+  let x = o.x ?? 0;
+  let y = o.y ?? 0;
+  if (o.anchor) {
+    const r = o.anchor.getBoundingClientRect();
+    x = rtl ? r.right - mw : r.left;
+    y = r.bottom + 2;
+    if (o.anchor.hasAttribute('aria-expanded')) {
+      o.anchor.setAttribute('aria-expanded', 'true');
+      toolMenuClosed.owner = o.anchor;
+    }
+  }
+  menu.style.left = `${clamp(x, 4, Math.max(4, window.innerWidth - mw - 4))}px`;
+  menu.style.top = `${clamp(y, 4, Math.max(4, window.innerHeight - mh - 4))}px`;
+  /** @type {HTMLElement | null} */ (menu.querySelector('.fv-menu-item:not(.fv-menu-disabled)'))?.focus({ preventScroll: true });
+}
+
+/** closeMenu's hook: the menu button is collapsed again. */
+function onToolMenuClosed() {
+  toolMenuClosed.owner?.setAttribute('aria-expanded', 'false');
+  toolMenuClosed.owner = null;
+}
+
+/** @param {EventTarget | null} target @returns {boolean} the press is on the button of the open menu (its click closes it) */
+function isMenuOwner(target) {
+  return !!toolMenuClosed.owner && toolMenuClosed.owner.contains(/** @type {Node} */ (target));
 }
 
 // ===== FORMULA BAR =====
@@ -8366,6 +9972,7 @@ function buildFormulaBar() {
  */
 function updateFormulaBar() {
   if (!G || G.sheet < 0) return;
+  updateToolbar(); // (0.2.2) pressed states and shown controls follow the active cell and the edit state
   const view = activeView();
   const d = G.dom;
   if (document.activeElement !== d.nameBox) d.nameBox.value = selectionLabel(view);
