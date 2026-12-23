@@ -5220,10 +5220,10 @@ export class WorkbookModel implements GridSource {
   }
 
   /** Loads the rows (0-based, inclusive) of a big sheet that are not loaded; no-op for other sheets. See ensureLazyRows. */
-  ensureRows(sheet: number | SheetId, ranges: readonly { r0: number; r1: number }[], pin = false, forEdit = false, editCells?: readonly Range[]): Promise<void> {
+  ensureRows(sheet: number | SheetId, ranges: readonly { r0: number; r1: number }[], pin = false, forEdit = false, editCells?: readonly Range[], chunkRows?: number): Promise<void> {
     const index = typeof sheet === 'number' ? sheet : this.sheetById.get(sheet);
     const ctx = index === undefined ? undefined : this.sheets[index];
-    return ctx && isLazyWorksheet(ctx.ws) ? ensureLazyRows(ctx.ws, ranges, pin, forEdit, editCells) : Promise.resolve();
+    return ctx && isLazyWorksheet(ctx.ws) ? ensureLazyRows(ctx.ws, ranges, pin, forEdit, editCells, chunkRows) : Promise.resolve();
   }
 
   /** List validations that read their values from rows of a big sheet that were not loaded yet (see prepareLazyLists). */
@@ -10097,6 +10097,8 @@ function sheetMoveBlocks(m: WorkbookModel, sheetId: SheetId, index: number): Blo
 // or time constant, or a percentage the query could match (Excel searches their formula-bar text), or a replace would
 // drop formatting runs (rich text), or the scope has more than REPLACE_MAX_CELLS cells (planning is synchronous). Rows a
 // filter hides are skipped (as Clear Contents does).
+// (0.2.2 S4) replaceAllSteps is the same plan as a generator: the host runs it in short slices inside the document
+// queue (no cell limit then). The pattern follows Find's rules (xlsxFindPattern: the same matches, the regex guards).
 
 const REPLACE_PATTERN_TEXT = 'This search pattern is not valid.';
 /** Cells one Replace All may read: planning is synchronous (~1 µs a cell; 100,000 x 50 took 4-6 s). */
@@ -10108,7 +10110,7 @@ const REPLACE_PERCENT_TEXT = 'Replace All cannot search percentages the way Exce
  * A number as Excel's formula bar shows it (what Find / Replace read): 15 significant digits, plain decimals, E notation
  * from 1E+21 and up to 1E-20 down (Excel COM, probe xl2.ps1). undefined = not proven (very small numbers with more digits).
  */
-function excelNumberText(v: number): string | undefined {
+export function excelNumberText(v: number): string | undefined {
   if (v === 0) return '0';
   const sign = v < 0 ? '-' : '';
   const { digits, point } = toDecimal15(Math.abs(v));
@@ -10121,19 +10123,71 @@ function excelNumberText(v: number): string | undefined {
   return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
 }
 
+const XLSX_WILDCARD_RE = /[*?~]/;
+
+/**
+ * The Find / Replace pattern for xlsx: csvFindPattern, plus Excel's wildcards when the query is not a regular expression.
+ * `*` = any characters (as few as possible; at the end of the pattern: the rest of the text), `?` = one UTF-16 unit, `~` =
+ * the next character itself (recorded from Excel: test/unit/helpers/xlsx-wildcards.json). media/viewer.js
+ * findWildcardSource follows the same rules.
+ */
+export function xlsxFindPattern(q: FindQuery): { re: RegExp; maxCell: number } | { invalid: string } {
+  if (q.regex || typeof q.text !== 'string' || q.text.length > CSV_FIND_MAX_LENGTH || !XLSX_WILDCARD_RE.test(q.text)) return csvFindPattern(q);
+  const parts = ['']; // the text between the `*`
+  for (let i = 0; i < q.text.length; i++) {
+    let ch = q.text[i];
+    if (ch === '*') {
+      parts.push('');
+      continue;
+    }
+    const any = ch === '?';
+    if (ch === '~') ch = q.text[++i] ?? '';
+    parts[parts.length - 1] += any ? '[\\s\\S]' : ch.replace(/[.*+?^${}()|[\]\\/]/, '\\$&');
+  }
+  const openEnd = parts.length > 1 && parts[parts.length - 1] === '';
+  const middle = parts.slice(1).filter((part) => part !== '');
+  let source = parts[0];
+  if (!source && !middle.length && !openEnd) return { invalid: 'Type ~~ to find the character ~.' };
+  // The nearest next part is always a right one, so it is fixed at once: (?=(...))\n does not backtrack. With "whole cell"
+  // the last part must end the text.
+  middle.forEach((part, k) => {
+    source += q.wholeCell && !openEnd && k === middle.length - 1 ? `[\\s\\S]*${part}` : `(?=([\\s\\S]*?${part}))(?:\\${k + 1})`;
+  });
+  if (openEnd) source += source ? '[\\s\\S]*' : '[\\s\\S]+';
+  if (q.wholeCell) source = `^(?:${source})$`;
+  // Not in Unicode mode: `?` is one UTF-16 unit. A search that fails tries every start, so the cell length is bounded.
+  return { re: new RegExp(source, q.matchCase ? 'g' : 'gi'), maxCell: middle.length && !q.wholeCell ? csvRegexCellLimit(1) : Infinity };
+}
+
 function planReplaceAll(m: WorkbookModel, i: Extract<EditIntent, { kind: 'replaceAll' }>): PlanResult {
+  const steps = replaceAllSteps(m, i, REPLACE_MAX_CELLS);
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** Rows one forEachExistingCell call of replaceAllSteps reads; it yields after REPLACE_STEP_CELLS cells (or rows). */
+const REPLACE_STEP_ROWS = 64;
+const REPLACE_STEP_CELLS = 2048;
+
+/**
+ * (0.2.2 S4) The Replace All plan, in steps: yields every few thousand cells (after every cell when the
+ * pattern can be slow: a finite maxCell), returns the PlanResult. `maxCells` read at most (more: blocked). The workbook must not change between steps (the host runs them inside the document queue).
+ */
+export function* replaceAllSteps(m: WorkbookModel, i: Extract<EditIntent, { kind: 'replaceAll' }>, maxCells = Infinity): Generator<void, PlanResult, void> {
   const q = i.query as FindQuery | undefined;
   if (!q || typeof q.text !== 'string' || !q.text || q.text.length > 1000 || typeof i.replace !== 'string' || i.replace.length > MAX_CELL_TEXT) return { invalid: EDIT_BAD_REQUEST_TEXT };
   if (q.lookIn !== 'values' && q.lookIn !== 'formulas') return { invalid: EDIT_BAD_REQUEST_TEXT };
   const sheets = q.scope === 'workbook' ? m.sheetOrder() : [q.scope];
   if (sheets.some((id) => m.sheetIndexOf(id) < 0)) return { invalid: EDIT_UNKNOWN_SHEET_TEXT };
-  let re: RegExp;
-  try {
-    const source = q.regex ? q.text : q.text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    re = new RegExp(q.wholeCell ? `^(?:${source})$` : source, q.matchCase ? 'g' : 'gi');
-  } catch {
-    return { invalid: REPLACE_PATTERN_TEXT };
-  }
+  if (m.idProblem) return { blocked: [{ code: 'unsupported', message: m.idProblem, where: [] }] };
+  const serial = editSerial.get(m) ?? 0; // applyEdit refuses the plan if the workbook changed while it was planned
+  const found = xlsxFindPattern(q);
+  if ('invalid' in found) return { invalid: q.regex || q.text ? found.invalid : REPLACE_PATTERN_TEXT };
+  const { re, maxCell } = found;
+  const stepCells = maxCell < Infinity ? 1 : REPLACE_STEP_CELLS;
+  const pattern = q.regex || XLSX_WILDCARD_RE.test(q.text); // it can match a text that does not contain q.text
   for (const id of sheets) {
     if (m.isLazy(id)) return { blocked: [{ code: 'limit', message: 'Replace All is not available for very large sheets yet.', where: [quoteSheetForRef(m.sheetNames()[m.sheetIndexOf(id)])] }] };
   }
@@ -10149,65 +10203,91 @@ function planReplaceAll(m: WorkbookModel, i: Extract<EditIntent, { kind: 'replac
     const cells: [number, number, string][] = [];
     let rowSeen = -1;
     let rowHidden = false;
-    try {
-      m.forEachExistingCell(id, { r0: 0, c0: 0, r1: meta.rowCount - 1, c1: meta.colCount - 1 }, (r, c) => {
-        if (++seen > REPLACE_MAX_CELLS) throw STOP;
-        if (r !== rowSeen) {
-          rowSeen = r;
-          rowHidden = m.filterHidesRow(id, r);
-        }
-        if (rowHidden) return;
-        const st = m.cellState(id, r, c);
-        if (!st || (st.value === undefined && st.formula === undefined)) return;
-        let subject: string;
-        if (st.formula !== undefined) {
-          if (q.lookIn !== 'formulas') return;
-          subject = `=${displayFormula(st.formula)}`;
-        } else {
-          const v = st.value as FileValue;
-          if (v.t === 'n' && m.numberEditsDifferently(st.numFmt)) {
-            // Excel searches the formula-bar text (2024-01-02, 50%), not the serial. A date's text depends on the system's
-            // date settings: every date blocks. A percentage ('%' is all that makes the format special) blocks when the
-            // query could be in its text (digits . + - E %).
-            if (m.numberEditsDifferently(st.numFmt.replace(/%/g, ''))) blocks.add('unsupported', REPLACE_DATE_TEXT, `${name}!${indexToCol(c)}${r + 1}`);
-            else if (q.regex || /^[0-9.eE+\-%]*$/.test(q.text)) blocks.add('unsupported', REPLACE_PERCENT_TEXT, `${name}!${indexToCol(c)}${r + 1}`);
-            return;
-          }
-          const text = v.t === 'n' ? excelNumberText(v.v) : v.t === 'b' ? (v.v ? 'TRUE' : 'FALSE') : String(v.v);
-          if (text === undefined) {
-            // Its text has only digits . + - E: a query with another character cannot match it.
-            if (q.regex || /^[0-9.eE+\-]*$/.test(q.text)) blocks.add('unsupported', 'Replace All cannot read this number the way Excel shows it. Replace it in Excel.', `${name}!${indexToCol(c)}${r + 1}`);
-            return;
-          }
-          subject = text;
-        }
-        re.lastIndex = 0;
-        if (!re.test(subject)) return;
-        const where = `${name}!${indexToCol(c)}${r + 1}`;
-        // Excel keeps a quote-prefixed text as text ('001' stays text); FileStudio re-reads the new text like typed text.
-        let quoted = st.formula === undefined && st.value?.t === 's' ? m.quotePrefixAt(id, r, c) : false;
-        re.lastIndex = 0;
-        const next = q.regex ? subject.replace(re, i.replace) : subject.replace(re, () => i.replace);
-        if (quoted === undefined) {
-          // An edited text that typing would not keep as text was typed with an apostrophe; otherwise it matters only when the new text would change type.
-          if (parseCellInput(subject, { numFmt: st.numFmt }).kind !== 'text') quoted = true;
-          else if (parseCellInput(next, { numFmt: st.numFmt }).kind === 'text') quoted = false;
-          else {
-            blocks.add('unsupported', 'FileStudio cannot tell if this text was typed with a leading apostrophe. Replace it in Excel.', where);
-            return;
-          }
-        }
-        if (st.formula === undefined && m.isRichTextAt(id, r, c)) {
-          blocks.add('unsupported', 'This cell has text with mixed formatting. Replace it in Excel so the formatting is kept.', where);
+    const visit = (r: number, c: number): void => {
+      if (r !== rowSeen) {
+        rowSeen = r;
+        rowHidden = m.filterHidesRow(id, r);
+      }
+      if (rowHidden) return;
+      const st = m.cellState(id, r, c);
+      if (!st || (st.value === undefined && st.formula === undefined)) return;
+      let subject: string;
+      if (st.formula !== undefined) {
+        if (q.lookIn !== 'formulas') return;
+        subject = `=${displayFormula(st.formula)}`;
+      } else {
+        const v = st.value as FileValue;
+        if (v.t === 'n' && m.numberEditsDifferently(st.numFmt)) {
+          // Excel searches the formula-bar text (2024-01-02, 50%), not the serial. A date's text depends on the system's
+          // date settings: every date blocks. A percentage ('%' is all that makes the format special) blocks when the
+          // query could be in its text (digits . + - E %).
+          if (m.numberEditsDifferently(st.numFmt.replace(/%/g, ''))) blocks.add('unsupported', REPLACE_DATE_TEXT, `${name}!${indexToCol(c)}${r + 1}`);
+          else if (pattern || /^[0-9.eE+\-%]*$/.test(q.text)) blocks.add('unsupported', REPLACE_PERCENT_TEXT, `${name}!${indexToCol(c)}${r + 1}`);
           return;
         }
-        if (next !== subject) cells.push([r, c, quoted && st.numFmt !== '@' ? `'${next}` : next]);
-      });
-    } catch (err) {
-      if (err !== STOP) throw err;
-      return { blocked: [{ code: 'limit', message: `Replace All is not available for more than ${REPLACE_MAX_CELLS.toLocaleString('en-US')} cells yet. Use Replace All in Excel.`, where: [name] }] };
+        const text = v.t === 'n' ? excelNumberText(v.v) : v.t === 'b' ? (v.v ? 'TRUE' : 'FALSE') : String(v.v);
+        if (text === undefined) {
+          // Its text has only digits . + - E: a query with another character cannot match it.
+          if (pattern || /^[0-9.eE+\-]*$/.test(q.text)) blocks.add('unsupported', 'Replace All cannot read this number the way Excel shows it. Replace it in Excel.', `${name}!${indexToCol(c)}${r + 1}`);
+          return;
+        }
+        subject = text;
+      }
+      if (subject.length > maxCell) {
+        blocks.add('limit', `A value is too long for this ${q.regex ? 'regular expression' : 'search pattern'} (limit ${maxCell} characters). Simplify the pattern or use plain text.`, `${name}!${indexToCol(c)}${r + 1}`);
+        return;
+      }
+      re.lastIndex = 0;
+      if (!re.test(subject)) return;
+      const where = `${name}!${indexToCol(c)}${r + 1}`;
+      // Excel keeps a quote-prefixed text as text ('001' stays text); FileStudio re-reads the new text like typed text.
+      let quoted = st.formula === undefined && st.value?.t === 's' ? m.quotePrefixAt(id, r, c) : false;
+      re.lastIndex = 0;
+      const next = q.regex ? subject.replace(re, i.replace) : subject.replace(re, () => i.replace);
+      if (!q.regex && hasLoneSurrogate(next) && !hasLoneSurrogate(subject)) {
+        blocks.add('unsupported', 'The wildcard ? would cut an emoji (one character stored as two) in half. Change the search text.', where);
+        return;
+      }
+      if (quoted === undefined) {
+        // An edited text that typing would not keep as text was typed with an apostrophe; otherwise it matters only when the new text would change type.
+        if (parseCellInput(subject, { numFmt: st.numFmt }).kind !== 'text') quoted = true;
+        else if (parseCellInput(next, { numFmt: st.numFmt }).kind === 'text') quoted = false;
+        else {
+          blocks.add('unsupported', 'FileStudio cannot tell if this text was typed with a leading apostrophe. Replace it in Excel.', where);
+          return;
+        }
+      }
+      if (st.formula === undefined && m.isRichTextAt(id, r, c)) {
+        blocks.add('unsupported', 'This cell has text with mixed formatting. Replace it in Excel so the formatting is kept.', where);
+        return;
+      }
+      if (next !== subject) cells.push([r, c, quoted && st.numFmt !== '@' ? `'${next}` : next]);
+    };
+    let stepAt = seen;
+    const batch: [number, number][] = [];
+    for (let r0 = 0; r0 < meta.rowCount; r0 += REPLACE_STEP_ROWS) {
+      try {
+        m.forEachExistingCell(id, { r0, c0: 0, r1: Math.min(r0 + REPLACE_STEP_ROWS, meta.rowCount) - 1, c1: meta.colCount - 1 }, (r, c) => {
+          if (++seen > maxCells) throw STOP;
+          batch.push([r, c]);
+        });
+      } catch (err) {
+        if (err !== STOP) throw err;
+        return { blocked: [{ code: 'limit', message: `Replace All is not available for more than ${maxCells.toLocaleString('en-US')} cells yet. Use Replace All in Excel.`, where: [name] }] };
+      }
+      let done = seen - batch.length;
+      for (const [r, c] of batch) {
+        visit(r, c);
+        if (++done - stepAt >= stepCells) {
+          stepAt = done;
+          yield;
+        }
+      }
+      batch.length = 0;
+      if (r0 % (REPLACE_STEP_ROWS * 64) === 0) yield;
     }
     if (!cells.length) continue;
+    yield; // planSetCells below runs as one step
     const plan = planSetCells(m, { kind: 'setCells', sheetId: id, cells });
     if ('invalid' in plan) return plan;
     if ('blocked' in plan) {
@@ -10220,7 +10300,7 @@ function planReplaceAll(m: WorkbookModel, i: Extract<EditIntent, { kind: 'replac
   }
   if (blocks.any || reasons.length) return { blocked: [...blocks.result(), ...reasons] };
   if (!ops.length) return { noop: true };
-  return {
+  const plan: Edit = {
     id: 0,
     kind: 'replaceAll',
     sheetId: q.scope === 'workbook' ? null : q.scope,
@@ -10229,6 +10309,8 @@ function planReplaceAll(m: WorkbookModel, i: Extract<EditIntent, { kind: 'replac
     structural: false,
     after: { ops },
   };
+  plannedAt.set(plan, serial);
+  return plan;
 }
 
 // ----- paste over filtered rows -----
@@ -19806,9 +19888,10 @@ function lazyWindowParts(lz: LazySheet, body: Buffer): Map<string, Buffer> {
 /**
  * Loads the rows (0-based, inclusive) of a lazy worksheet that are not loaded yet. `pin`: keep them loaded (edited rows:
  * undo and redo read them). `forEdit`: also the rows of the shared formula that starts in a requested row.
- * Throws LazyLimitError (a text for the user) when the request is too big.
+ * Throws LazyLimitError (a text for the user) when the request is too big. `chunkRows`: rows parsed at once (every chunk
+ * loads a small workbook, so a reader of the whole sheet asks for bigger chunks).
  */
-export async function ensureLazyRows(ws: object, ranges: readonly { r0: number; r1: number }[], pin = false, forEdit = false, editCells?: readonly Range[]): Promise<void> {
+export async function ensureLazyRows(ws: object, ranges: readonly { r0: number; r1: number }[], pin = false, forEdit = false, editCells?: readonly Range[], chunkRows = lazyTuning.chunkRows): Promise<void> {
   const lz = lazySheets.get(ws);
   if (!lz) return;
   const seq = ++lz.seq;
@@ -19882,7 +19965,7 @@ export async function ensureLazyRows(ws: object, ranges: readonly { r0: number; 
   }
   for (let k = 0; k < missing.length; ) {
     let e = k + 1;
-    while (e < missing.length && missing[e] === missing[e - 1] + 1 && e - k < lazyTuning.chunkRows) e++;
+    while (e < missing.length && missing[e] === missing[e - 1] + 1 && e - k < chunkRows) e++;
     await loadLazyChunk(lz, missing[k], missing[e - 1] + 1, seq);
     k = e;
     if (k < missing.length) await new Promise<void>((resolve) => setImmediate(resolve)); // let the host answer other messages between chunks (fix r2)

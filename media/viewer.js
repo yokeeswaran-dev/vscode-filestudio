@@ -6665,7 +6665,7 @@ function onEditResult(msg) {
     if (it.kind === 'clear') setStatusMessage('Cleared.', 'info');
     else if (it.kind === 'setCells' && it.cells.length > 1) setStatusMessage(`Changed ${formatCount(it.cells.length)} cells.`, 'info');
     else if (STRUCTURE_DONE[it.kind]) setStatusMessage(structureDoneText(it), 'info');
-    else if (it.kind === 'replaceAll') setStatusMessage(replaceAllDoneText(msg.editId), 'info');
+    else if (it.kind === 'replaceAll') setStatusMessage(replaceAllDoneText(msg.editId, msg.replaced), 'info');
     else if (toolDoneText(it)) setStatusMessage(toolDoneText(it), 'info');
     findDataChanged();
   } else {
@@ -7583,6 +7583,9 @@ const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, re
  * @property {ReturnType<typeof setTimeout> | undefined} timer
  * @property {{ r: number, c: number, sheetId: SheetId }[]} all  matches of the last 'all' answer (row-major)
  * @property {number} total  cells that match (all of them, even when `all` is cut)
+ * @property {string} allQuery  the query of the last 'all' request (JSON)
+ * @property {string} listQuery  the query `all` and `total` belong to (JSON)
+ * @property {boolean} counting  xlsx: a next / prev match came first; the count of this query is still on its way
  * @property {boolean} truncated
  * @property {string} error  the host's message about the pattern / a stopped search, '' when fine
  * @property {{ editId: number, total: number } | null} replacing  the Replace All in flight
@@ -7699,7 +7702,7 @@ function buildFindBar() {
     replaceRow,
   );
   /** @type {FindUi} */
-  const ui = { el, find, replace, replaceRow, toggle, count, caseBtn, wholeBtn, regexBtn, formulasBtn, workbookBtn, replaceBtn, replaceAllBtn, replaceOpen: false, seq: 0, allSeq: 0, navSeq: 0, timer: undefined, all: [], total: 0, truncated: false, error: '', replacing: null };
+  const ui = { el, find, replace, replaceRow, toggle, count, caseBtn, wholeBtn, regexBtn, formulasBtn, workbookBtn, replaceBtn, replaceAllBtn, replaceOpen: false, seq: 0, allSeq: 0, navSeq: 0, timer: undefined, all: [], total: 0, allQuery: '', listQuery: '', counting: false, truncated: false, error: '', replacing: null };
   find.addEventListener('input', () => {
     findOpts.text = find.value;
     scheduleFind(150);
@@ -7753,6 +7756,7 @@ function updateFindBar() {
   const open = ui.replaceOpen && canReplace;
   ui.formulasBtn.hidden = G?.kind !== 'sheet';
   ui.workbookBtn.hidden = G?.kind !== 'sheet';
+  ui.find.title = G?.kind === 'sheet' ? '* finds any characters, ? finds one character; type ~* or ~? to find * or ? itself' : '';
   ui.replaceRow.hidden = !open;
   ui.toggle.hidden = !canReplace;
   ui.toggle.textContent = open ? '▾' : '▸';
@@ -7806,11 +7810,14 @@ function requestAll() {
     ui.truncated = false;
     ui.error = '';
     ui.stale = false;
+    ui.counting = false;
     updateFindCount();
     return;
   }
   ui.allSeq = ++ui.seq;
-  post({ type: 'find', reqId: ui.allSeq, query: currentFindQuery(), direction: 'all' });
+  const query = currentFindQuery();
+  ui.allQuery = JSON.stringify(query);
+  post({ type: 'find', reqId: ui.allSeq, query, direction: 'all' });
 }
 
 /**
@@ -7847,6 +7854,8 @@ function onFindResult(msg) {
   if (msg.reqId === ui.allSeq) {
     ui.all = msg.matches.map((m) => ({ r: m.r, c: m.c, sheetId: m.sheetId }));
     ui.total = msg.total;
+    ui.listQuery = ui.allQuery;
+    ui.counting = false;
     ui.truncated = msg.truncated;
     ui.error = msg.error ?? '';
     if (ui.timer === undefined) ui.stale = false; // else a newer search is still waiting to be sent
@@ -7859,19 +7868,26 @@ function onFindResult(msg) {
     findNavAt = 0;
     ui.error = msg.error ?? '';
     const m = msg.matches[0];
+    if (!msg.totalUnknown) {
+      if (m || !ui.error) ui.total = msg.total;
+      ui.counting = false;
+    } else if (ui.listQuery !== JSON.stringify(currentFindQuery())) {
+      // the list is for another search; the count of this one comes with its 'all' answer
+      ui.all = [];
+      ui.total = 0;
+      ui.counting = true;
+    } else if (m && ui.total === 0) {
+      ui.total = 1; // the count was stopped before this match
+      ui.truncated = true;
+    }
     // xlsx: a match on another sheet opens it (Search all sheets); Excel skips hidden sheets, so one is never opened
     const at = m && G.kind === 'sheet' ? sheetIndexById(m.sheetId) : -1;
     const onHidden = !!m && at >= 0 && G.meta.sheets[at].state !== 'visible' && !G.revealed.has(at);
-    if (onHidden) {
-      ui.total = msg.total;
-    } else if (m) {
+    if (m && !onHidden) {
       if (at >= 0 && at !== G.sheet) activateSheet(at);
       const view = activeView();
       selectCell(view, m.r, m.c);
       scrollCellIntoView(view, m.r, m.c);
-      ui.total = msg.total;
-    } else if (!ui.error) {
-      ui.total = 0;
     }
     updateFindCount();
     if (ui.error) setStatusMessage(ui.error, 'warn');
@@ -7890,7 +7906,8 @@ function updateFindCount() {
   if (!ui) return;
   let text = '';
   if (findOpts.text !== '') {
-    if (ui.error && ui.total === 0) text = ui.truncated ? 'Stopped' : 'Invalid'; // a stopped search had a valid pattern
+    if (ui.counting) text = 'Searching…';
+    else if (ui.error && ui.total === 0) text = ui.truncated ? 'Stopped' : 'Invalid'; // a stopped search had a valid pattern
     else if (ui.total === 0) text = 'No results';
     else {
       const a = G && G.sheet >= 0 ? activeView().sel.active : null;
@@ -7905,12 +7922,47 @@ function updateFindCount() {
   ui.count.classList.toggle('fv-find-bad', ui.error !== '' && ui.total === 0);
 }
 
+/** @returns {boolean} xlsx: the search text has Excel's wildcards (* ? ~) */
+function findHasWildcards() {
+  return G?.kind === 'sheet' && !findOpts.regex && /[*?~]/.test(findOpts.text);
+}
+
 /**
- * The expression for the current options, the same rules as the host's csvFindPattern (only used on ONE cell value of a
- * pattern the host has already accepted). @returns {RegExp | null}
+ * Excel's wildcards as a regular expression source, the same rules as the host's xlsxFindPattern (src/renderers/sheet.ts).
+ * @param {string} text @param {boolean} wholeCell @returns {string} '' when nothing is left to search
+ */
+function findWildcardSource(text, wholeCell) {
+  const parts = [''];
+  for (let i = 0; i < text.length; i++) {
+    let ch = text[i];
+    if (ch === '*') {
+      parts.push('');
+      continue;
+    }
+    const any = ch === '?';
+    if (ch === '~') ch = text[++i] ?? '';
+    parts[parts.length - 1] += any ? '[\\s\\S]' : ch.replace(/[.*+?^${}()|[\]\\/]/, '\\$&');
+  }
+  const openEnd = parts.length > 1 && parts[parts.length - 1] === '';
+  const middle = parts.slice(1).filter((part) => part !== '');
+  let source = parts[0];
+  middle.forEach((part, k) => {
+    source += wholeCell && !openEnd && k === middle.length - 1 ? `[\\s\\S]*${part}` : `(?=([\\s\\S]*?${part}))(?:\\${k + 1})`;
+  });
+  if (openEnd) source += source ? '[\\s\\S]*' : '[\\s\\S]+';
+  return source;
+}
+
+/**
+ * The expression for the current options, the same rules as the host's csvFindPattern / xlsxFindPattern (only used on ONE
+ * cell value of a pattern the host has already accepted). @returns {RegExp | null}
  */
 function findRegexLocal() {
   if (findOpts.text === '' || findUi?.error) return null;
+  if (findHasWildcards()) {
+    const wild = findWildcardSource(findOpts.text, findOpts.wholeCell);
+    return wild ? new RegExp(findOpts.wholeCell ? `^(?:${wild})$` : wild, findOpts.matchCase ? 'g' : 'gi') : null;
+  }
   let source = findOpts.regex ? findOpts.text : findOpts.text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
   if (findOpts.wholeCell) source = `^(?:${source})$`;
   try {
@@ -7961,8 +8013,8 @@ function findReplaceOne() {
   }
   const value = cell ? rawValue(cell) : '';
   // the host bounds regex work by cell length (many * + in a row backtrack for ever on a long value): the same guard here
-  if (findOpts.regex && value.length > findRegexCellLimit(findOpts.text)) {
-    setStatusMessage('This value is too long for this regular expression; it was not replaced.', 'warn');
+  if (value.length > (findOpts.regex ? findRegexCellLimit(findOpts.text) : findHasWildcards() && !findOpts.wholeCell ? 2000 : Infinity)) {
+    setStatusMessage(`This value is too long for this ${findOpts.regex ? 'regular expression' : 'search pattern'}; it was not replaced.`, 'warn');
     return;
   }
   re.lastIndex = 0;
@@ -8011,12 +8063,13 @@ function findReplaceAll() {
   if (nextEditId !== editId) ui.replacing = { editId, total: ui.total }; // only when an edit was really sent
 }
 
-/** @param {number} editId @returns {string} the live status after a Replace All */
-function replaceAllDoneText(editId) {
+/** @param {number} editId @param {number | undefined} replaced  the host's count (xlsx) @returns {string} the live status after a Replace All */
+function replaceAllDoneText(editId, replaced) {
   const r = findUi?.replacing;
   if (findUi && r && r.editId === editId) {
     findUi.replacing = null;
-    return `Replaced in ${countOf(r.total, 'cell')}.`;
+    if (replaced === 0) return 'Nothing to replace.';
+    return `Replaced in ${countOf(replaced ?? r.total, 'cell')}.`;
   }
   return 'Replaced.';
 }
@@ -8158,14 +8211,17 @@ function parseRangeRef(ref, view) {
  * @property {SheetId} sheetId
  * @property {number} col
  * @property {number} reqId  the value-list request
+ * @property {HTMLInputElement} [others]  "Values not listed": only when the host cut the list
  */
+
+/** What a filtered column shows: the values in `keep`, or every value except `drop` (the list was cut). @typedef {{ keep: string[] } | { drop: string[] }} ColumnFilter */
 
 /** @type {FilterDialog | null} */
 let filterUi = null;
 let filterSeq = 0;
-/** Filters applied in this panel: sheet id -> column -> kept texts. @type {Map<SheetId, Map<number, string[]>>} */
+/** Filters applied in this panel: sheet id -> column -> filter. @type {Map<SheetId, Map<number, ColumnFilter>>} */
 const panelFilters = new Map();
-/** Requests that apply / clear a filter, by reqId. @type {Map<number, { sheetId: SheetId, col: number, keep: string[] | null }>} */
+/** Requests that apply / clear a filter, by reqId. @type {Map<number, { sheetId: SheetId, col: number, filter: ColumnFilter | null }>} */
 const filterApplies = new Map();
 
 /** @returns {boolean} the column filter is offered (xlsx, host offers `sort`) */
@@ -8173,7 +8229,7 @@ function canFilter() {
   return xlsxToolsOn() && hasEditKind('sort');
 }
 
-/** @param {SheetView} view @param {number} c @returns {string[] | undefined} the kept texts when column c is filtered */
+/** @param {SheetView} view @param {number} c @returns {ColumnFilter | undefined} the filter of column c */
 function columnFilter(view, c) {
   return view.meta.id === undefined ? undefined : panelFilters.get(view.meta.id)?.get(c);
 }
@@ -8259,10 +8315,16 @@ function closeFilter(focusGrid) {
   if (focusGrid) G?.dom.scroller.focus({ preventScroll: true });
 }
 
+/** Excel's filter treats these texts as one value: case and spaces at the ends do not matter (same as the host's filterKey). @param {string} text */
+const filterKey = (text) => text.replace(/^ +| +$/g, '').toUpperCase();
+
 /** The value list arrived: one check box per value (checked = shown), "Select all" first. @param {FilterDialog} ui @param {FilterResultMessage} msg */
 function fillFilterDialog(ui, msg) {
   const view = G?.views.get(sheetIndexById(ui.sheetId));
   const kept = view ? columnFilter(view, ui.col) : undefined;
+  const named = kept && new Set(('keep' in kept ? kept.keep : kept.drop).map(filterKey));
+  /** @param {string} text */
+  const isShown = (text) => !kept || !named || named.has(filterKey(text)) === 'keep' in kept;
   const values = msg.values ?? [];
   ui.note.textContent = msg.error ? msg.error : msg.truncated ? 'Only the first values are listed.' : values.length ? '' : 'This column has no values.';
   ui.note.hidden = ui.note.textContent === '';
@@ -8273,7 +8335,12 @@ function fillFilterDialog(ui, msg) {
     return { label: h('label', { class: 'fv-filter-item' }, input, text), input };
   };
   const all = box('Select all', true);
-  const items = values.map((v) => box(`${v.text === '' ? '(Blanks)' : v.text} (${formatCount(v.count)})`, !kept || kept.includes(v.text), v.text));
+  const items = values.map((v) => box(`${v.text === '' ? '(Blanks)' : v.text} (${formatCount(v.count)})`, isShown(v.text), v.text));
+  if (msg.truncated) {
+    const others = box('(Values not listed)', !kept || 'drop' in kept);
+    ui.others = others.input;
+    items.push(others);
+  }
   const sync = () => {
     const on = items.filter((i) => i.input.checked).length;
     all.input.checked = on === items.length;
@@ -8302,20 +8369,22 @@ function applyFilterDialog() {
     return;
   }
   const keep = boxes.filter((b) => b.checked).map((b) => b.dataset.value ?? '');
-  if (keep.length === 0) {
+  const others = !!ui.others?.checked; // the values that did not fit in the list stay: name the hidden ones
+  if (keep.length === 0 && !others) {
     ui.note.hidden = false;
     ui.note.textContent = 'Choose at least one value.';
     return;
   }
   closeFilter(true);
-  sendFilter(ui.sheetId, ui.col, keep.length === boxes.length ? null : keep);
+  const everything = keep.length === boxes.length && (others || !ui.others);
+  sendFilter(ui.sheetId, ui.col, everything ? null : others ? { drop: boxes.filter((b) => !b.checked).map((b) => b.dataset.value ?? '') } : { keep });
 }
 
-/** @param {SheetId} sheetId @param {number} col @param {string[] | null} keep */
-function sendFilter(sheetId, col, keep) {
+/** @param {SheetId} sheetId @param {number} col @param {ColumnFilter | null} filter  null = clear */
+function sendFilter(sheetId, col, filter) {
   const reqId = ++filterSeq;
-  filterApplies.set(reqId, { sheetId, col, keep });
-  post({ type: 'filter', reqId, sheetId, col, keep });
+  filterApplies.set(reqId, { sheetId, col, filter });
+  post({ type: 'filter', reqId, sheetId, col, ...(filter ?? { keep: null }) });
 }
 
 /** Clear filter (dialog button, menu item). @param {SheetView} view @param {number} c */
@@ -8340,9 +8409,9 @@ function onFilterResult(msg) {
     return;
   }
   let cols = panelFilters.get(ap.sheetId);
-  if (ap.keep) {
+  if (ap.filter) {
     if (!cols) panelFilters.set(ap.sheetId, (cols = new Map()));
-    cols.set(ap.col, ap.keep);
+    cols.set(ap.col, ap.filter);
   } else if (cols) {
     cols.delete(ap.col);
     if (!cols.size) panelFilters.delete(ap.sheetId);
@@ -8356,7 +8425,7 @@ function onFilterResult(msg) {
   }
   let n = 0;
   for (const [a, b] of hidden) n += Math.max(0, b - a);
-  setStatusMessage(ap.keep ? `Filter on column ${colName(ap.col)}: ${countOf(n, 'row')} hidden.` : n ? `Filter on column ${colName(ap.col)} cleared; ${countOf(n, 'row')} still hidden.` : 'Filter cleared.', 'info');
+  setStatusMessage(ap.filter ? `Filter on column ${colName(ap.col)}: ${countOf(n, 'row')} hidden.` : n ? `Filter on column ${colName(ap.col)} cleared; ${countOf(n, 'row')} still hidden.` : 'Filter cleared.', 'info');
 }
 
 /**

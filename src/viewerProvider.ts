@@ -30,7 +30,11 @@ import {
   CsvEditBlocked,
   CsvGridModel,
   csvFindPattern,
+  xlsxFindPattern,
   csvQuotePolicy,
+  excelNumberText,
+  lazyTuning,
+  replaceAllSteps,
   decodeCsvRecord,
   detectLossyFeatures,
   hardReadOnlyText,
@@ -61,6 +65,7 @@ import {
   type CsvQuotePolicy,
   type CsvTextEdit,
   type GridSource,
+  type PlanResult,
   type WorkbookModel,
 } from './renderers/sheet';
 import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_WEIGHT_LIMIT, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
@@ -312,6 +317,8 @@ export type HostMessage =
       /** (P2, additive) Meta of the sheets whose used range changed (replaces them by id, like `patch.sheets`). */
       sheets?: SheetMeta[];
       select?: { sheetId: SheetId; range: Range };
+      /** (0.2.2, additive) xlsx Replace All: how many cells it changed. */
+      replaced?: number;
     }
   /** Answer to one `edit`: not applied; the webview rolls back its overlay and shows `reason` in the status line. */
   | { type: 'editResult'; editId: number; accepted: false; code: EditRejectCode; reason: string; version: number; where?: string[] }
@@ -330,6 +337,8 @@ export type HostMessage =
       version: number;
       matches: { sheetId: SheetId; r: number; c: number }[];
       total: number;
+      /** (0.2.2, additive) An xlsx 'next' / 'prev' stops at its match: `total` was not counted ('all' counts). */
+      totalUnknown?: true;
       truncated: boolean;
       error?: string;
     }
@@ -382,8 +391,11 @@ export type WebviewMessage =
   | { type: 'editAnyway' }
   /** P3/P4: find cells (answered with `findResult`). */
   | { type: 'find'; reqId: number; query: FindQuery; from?: { sheetId: SheetId; r: number; c: number }; direction: 'next' | 'prev' | 'all' }
-  /** P4: list a column's values (`keep` absent), filter to `keep`, or clear the filter (`keep` null). */
-  | { type: 'filter'; reqId: number; sheetId: SheetId; col: number; keep?: string[] | null }
+  /**
+   * P4: list a column's values (no `keep`, no `drop`), filter to `keep`, or clear the filter (`keep` null). (0.2.2, additive)
+   * `drop`: hide only these values (the value list was cut, so `keep` cannot name every value that stays).
+   */
+  | { type: 'filter'; reqId: number; sheetId: SheetId; col: number; keep?: string[] | null; drop?: string[] }
   /** P4 auto-fit: the longest texts of a row / column (answered with `columnTexts`). */
   | { type: 'measure'; reqId: number; sheetId: SheetId; axis: 'row' | 'col'; index: number }
   /** P6 WYSIWYG; P2 grid while an edit is in flight (D-067). The host runs it after the queued edits. */
@@ -1011,17 +1023,20 @@ function parseFilterMessage(raw: Record<string, unknown>): MessageOf<'filter'> |
   const col = toIndex(raw.col, MAX_INDEX);
   if (reqId === undefined || sheetId === undefined || col === undefined) return undefined;
   const msg: MessageOf<'filter'> = { type: 'filter', reqId, sheetId, col };
-  if (raw.keep === null) msg.keep = null;
-  else if (raw.keep !== undefined) {
-    if (!Array.isArray(raw.keep) || raw.keep.length > EDIT_LIMITS.filterValues) return undefined;
+  const texts = (value: unknown): string[] | undefined => {
+    if (!Array.isArray(value) || value.length > EDIT_LIMITS.filterValues) return undefined;
     let chars = 0;
-    for (const item of raw.keep) {
+    for (const item of value) {
       if (typeof item !== 'string') return undefined;
       chars += item.length;
       if (chars > EDIT_LIMITS.totalChars) return undefined;
     }
-    msg.keep = raw.keep.slice() as string[];
-  }
+    return value.slice() as string[];
+  };
+  if (raw.keep !== undefined && raw.drop !== undefined) return undefined;
+  if (raw.keep === null) msg.keep = null;
+  else if (raw.keep !== undefined && !(msg.keep = texts(raw.keep))) return undefined;
+  if (raw.drop !== undefined && !(msg.drop = texts(raw.drop))) return undefined;
   return msg;
 }
 
@@ -2618,7 +2633,7 @@ export type SafeFs = Pick<
 >;
 
 /** Seam for tests only: lowers the sizes of the row-by-row load of big sheets so that small files use it. */
-export { lazyTuning } from './renderers/sheet';
+export { lazyCounters, lazyTuning } from './renderers/sheet';
 
 /** Seams for tests only (nothing in the product sets them): a faulty file system, a pause after the verify step. */
 export const sheetSaveHooks: {
@@ -4235,6 +4250,484 @@ function displayExpectations(model: WorkbookModel, plan: Edit): CellExpectation[
   return out;
 }
 
+// ----- find, filter, measure (xlsx; 0.2.2 S4 part B, SPEC-0.2.2 §S4, §1.3) -----
+// Reads of the grid that do not wait for the edit queue (answered only when the editor offers the P4 kinds). They read
+// through the sheet view (what the panel shows) in windows of rows and give the event loop back after a short slice, so a
+// big workbook never blocks the host. Find: the count ('all') and the move ('next' / 'prev') of a panel run side by side;
+// a new one stops the older one of its kind, a new query stops both; a big (lazy) sheet loads its rows window by window
+// and the search stops after the time budget. Filter is view-only (D-042): each panel keeps its own filters here; the
+// document is never changed. Measure gives the widest texts (estimated) of a row / column; the webview measures them.
+
+/** Test hook: slice length, time budgets, rows per window (big sheets: about lazyStepCells cells, at most lazyStepRows rows), list sizes. */
+export const xlsxFindTuning = { sliceMs: 12, budgetMs: 10_000, replaceBudgetMs: 10_000, rowsPerStep: 500, lazyStepCells: 5000, lazyStepRows: 2000, maxValues: 10_000, measureTexts: 200 };
+/** Test hook: called each time Replace All gives the event loop back while it plans. */
+export const sheetReplaceHooks: { onSlice?: () => void } = {};
+
+const XLSX_FIND_MAX_MATCHES = 10_000;
+const XLSX_READ_TEXT = {
+  lazyStopped: 'Find stopped: this sheet is very large.',
+  stopped: 'The search took too long and was stopped. Showing the matches found so far.',
+  newer: 'Find stopped: a newer search started.',
+  skippedLong: 'Some values are too long for this regular expression and were skipped.',
+  skippedLongWildcard: 'Some values are too long for a search with * and were skipped.',
+  filterLazy: 'Filter is not available for very large sheets yet.',
+  filterStopped: 'The filter took too long and was stopped; this view was not changed.',
+  measureStopped: 'Auto-fit stopped: this sheet is very large.',
+  replaceFiltered: 'Replace All would also change the rows hidden by the filter in this view. Clear the filter first.',
+  replaceFilterPending: 'The filter in this view is still being applied. Wait a moment, then try Replace All again.',
+  replaceStopped: 'Replace All took too long and was stopped; nothing was changed. Simplify the pattern.',
+} as const;
+
+/**
+ * Is this P4 kind offered to the webview (dark launch, SPEC §1.2)? Part A adds the kinds to XLSX_EDIT_KINDS; tests turn
+ * them on with FILESTUDIO_TEST_P4_KINDS=1, honoured only while the test API exists.
+ */
+function xlsxOffers(kind: EditKind): boolean {
+  return XLSX_EDIT_KINDS.includes(kind) || (testApiEnabled && process.env.FILESTUDIO_TEST_P4_KINDS === '1');
+}
+
+/** Dark launch: a read the editor does not offer yet is logged and dropped, as before S4 (the webview never sends it). */
+function xlsxReadNotOffered(session: ViewerSession, type: 'find' | 'filter' | 'measure'): void {
+  getLog().info(`[sheet] Ignored '${type}' from the viewer of ${session.fileName}: not available in this view yet`);
+}
+
+const yieldToHost = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+type XlsxCell = RowData['cells'][number];
+type WalkEnd = 'done' | 'found' | 'budget' | 'cancelled' | 'changed';
+interface SheetWalk {
+  sheetId: SheetId;
+  /** Rows [r0, r1), columns c0..c1 (all when undefined). */
+  r0: number;
+  r1: number;
+  c0?: number;
+  c1?: number;
+  /** From the last cell to the first. */
+  reverse?: boolean;
+  /** One cell can take milliseconds (a regular expression): the clock is checked after every cell, not every row. */
+  slow?: boolean;
+  deadline: number;
+  live: () => boolean;
+}
+
+/** The text of a cell as the grid shows it. */
+const shownText = (cell: XlsxCell): string => cell.w ?? (cell.v === null || cell.v === undefined ? '' : String(cell.v));
+
+/**
+ * Reads the cells of a sheet window by window and calls `visit` per cell (true = stop, 'found'). A big sheet's windows are
+ * loaded first (not kept). `live` false = stop ('cancelled'); a version change = 'changed'.
+ */
+async function walkSheetRows(
+  document: SheetDocument,
+  model: WorkbookModel,
+  walk: SheetWalk,
+  visit: (r: number, cell: XlsxCell, styles: Map<number, CellStyle>) => boolean | void,
+): Promise<WalkEnd> {
+  const { sheetId, r0, r1, reverse, deadline, live } = walk;
+  const version = document.versions.version;
+  const lazy = model.isLazy(sheetId);
+  const cols = Math.max(1, model.sheetMeta(sheetId)?.colCount ?? 1);
+  const step = Math.max(1, lazy ? Math.min(xlsxFindTuning.lazyStepRows, Math.max(100, Math.floor(xlsxFindTuning.lazyStepCells / cols))) : xlsxFindTuning.rowsPerStep);
+  const stopped = (): WalkEnd | undefined => {
+    if (!live()) return 'cancelled';
+    if (document.model !== model || document.versions.version !== version) return 'changed';
+    return Date.now() > deadline ? 'budget' : undefined;
+  };
+  let sliceStart = performance.now();
+  const sliceUsed = (): boolean => performance.now() - sliceStart >= xlsxFindTuning.sliceMs;
+  /** Gives the event loop back, then checks everything again (also after the last cell). */
+  const pause = async (): Promise<WalkEnd | undefined> => {
+    await yieldToHost();
+    sliceStart = performance.now();
+    return stopped();
+  };
+  for (let k = 0; k < r1 - r0; k += step) {
+    const a = reverse ? Math.max(r0, r1 - k - step) : r0 + k;
+    const b = reverse ? r1 - k : Math.min(r1, a + step);
+    if (lazy) await model.ensureRows(sheetId, [{ r0: a, r1: b - 1 }], false, false, undefined, step);
+    let end = stopped();
+    if (end) return end;
+    const index = model.sheetIndexOf(sheetId);
+    if (index < 0) return 'changed';
+    const read = model.getRows(index, a, b, walk.c0, walk.c1);
+    const styles = new Map(read.styles);
+    for (const row of reverse ? read.rows.reverse() : read.rows) {
+      for (const cell of reverse ? row.cells.reverse() : row.cells) {
+        if (visit(row.r, cell, styles)) return 'found';
+        if (walk.slow && sliceUsed() && (end = await pause())) return end;
+      }
+      if (sliceUsed() && (end = await pause())) return end;
+    }
+    if (sliceUsed() && (end = await pause())) return end; // a window without rows takes time too
+  }
+  return 'done';
+}
+
+/** The text Excel's Find reads: the shown text ('values'), or the formula / the formula-bar text of a constant ('formulas'). */
+function xlsxFindText(model: WorkbookModel, cell: XlsxCell, styles: Map<number, CellStyle>, lookIn: FindQuery['lookIn']): string {
+  const shown = shownText(cell);
+  if (lookIn === 'values') return shown;
+  if (cell.f !== undefined) return `=${cell.f}`;
+  if (typeof cell.v === 'number') {
+    const fmt = styles.get(cell.s ?? 0)?.numFmt ?? 'General';
+    // a date or percentage reads differently in the formula bar (locale): its shown text is the best we know
+    return model.numberEditsDifferently(fmt) ? shown : (excelNumberText(cell.v) ?? shown);
+  }
+  if (typeof cell.v === 'boolean') return cell.v ? 'TRUE' : 'FALSE';
+  return shown;
+}
+
+/** A part of the search: the cells of rows [r0, r1) that `accept` takes (all when undefined). */
+interface FindPart {
+  sheetId: SheetId;
+  r0: number;
+  r1: number;
+  accept?: (r: number, c: number) => boolean;
+}
+
+/** What a find reads, in order: 'next' from the cell after `from` to the end, then round to `from` itself; 'prev' the other way. */
+function findParts(model: WorkbookModel, scope: SheetId[], order: SheetId[], msg: MessageOf<'find'>): FindPart[] {
+  const rowsIn = (id: SheetId): number => model.sheetMeta(id)?.rowCount ?? 0;
+  const whole = (ids: SheetId[]): FindPart[] => ids.map((sheetId) => ({ sheetId, r0: 0, r1: rowsIn(sheetId) }));
+  const back = msg.direction === 'prev';
+  const from = msg.from;
+  if (msg.direction === 'all' || !from) return whole(back ? [...scope].reverse() : scope);
+  const pos = order.indexOf(from.sheetId);
+  const before = scope.filter((id) => order.indexOf(id) < pos);
+  const after = scope.filter((id) => order.indexOf(id) > pos);
+  const count = rowsIn(from.sheetId);
+  const cut = Math.min(from.r, count);
+  const cutEnd = Math.min(from.r + 1, count);
+  const cmp = (r: number, c: number): number => r - from.r || c - from.c;
+  const own = (r0: number, r1: number, accept: FindPart['accept']): FindPart[] => (scope.includes(from.sheetId) ? [{ sheetId: from.sheetId, r0, r1, accept }] : []);
+  return back
+    ? [...own(0, cutEnd, (r, c) => cmp(r, c) < 0), ...whole(before.reverse()), ...whole(after.reverse()), ...own(cut, count, (r, c) => cmp(r, c) >= 0)]
+    : [...own(cut, count, (r, c) => cmp(r, c) > 0), ...whole(after), ...whole(before), ...own(0, cutEnd, (r, c) => cmp(r, c) <= 0)];
+}
+
+/** The running finds of each panel: the count ('all') and the move ('next' / 'prev') belong to one search and run side by side. */
+interface XlsxFindRun {
+  query: string;
+  stopped: boolean;
+}
+const xlsxFindRuns = new WeakMap<ViewerSession, { all?: XlsxFindRun; move?: XlsxFindRun }>();
+
+/** `find` for xlsx (contract §8.4 rules with the xlsx options): answers exactly one findResult. */
+async function answerXlsxFind(document: SheetDocument, session: ViewerSession, msg: MessageOf<'find'>): Promise<void> {
+  const run: XlsxFindRun = { query: JSON.stringify(msg.query), stopped: false };
+  const slot = msg.direction === 'all' ? 'all' : 'move';
+  const runs = xlsxFindRuns.get(session) ?? {};
+  xlsxFindRuns.set(session, runs);
+  for (const key of ['all', 'move'] as const) {
+    const other = runs[key];
+    if (other && (key === slot || other.query !== run.query)) other.stopped = true;
+  }
+  runs[slot] = run;
+  const reply = (r: Partial<Extract<HostMessage, { type: 'findResult' }>>): void =>
+    session.post({ type: 'findResult', reqId: msg.reqId, version: document.versions.version, matches: [], total: 0, truncated: false, ...r });
+  try {
+    if (!xlsxOffers('replaceAll')) return xlsxReadNotOffered(session, 'find');
+    await document.loading;
+    const query = msg.query;
+    const found = xlsxFindPattern(query);
+    if ('invalid' in found) return reply({ error: found.invalid });
+    const { re, maxCell } = found;
+    const values = query.lookIn === 'values';
+    const deadline = Date.now() + xlsxFindTuning.budgetMs;
+    const live = (): boolean => !run.stopped && !session.isDisposed;
+    for (;;) {
+      // Read again on every start: a reload replaces the model, an edit can change the sheets.
+      const model = document.model;
+      if (!model) return reply({ error: EDIT_TEXT.internal });
+      const version = document.versions.version;
+      const meta = model.getMeta();
+      const order = meta.sheets.map((s) => s.id as SheetId);
+      if (query.scope !== 'workbook' && !order.includes(query.scope)) return reply({ error: EDIT_TEXT.badRequest });
+      // Search all sheets skips hidden ones (Excel does not open them); a hidden sheet that is the scope itself is searched.
+      const scope = query.scope === 'workbook' ? meta.sheets.filter((s) => s.state === 'visible').map((s) => s.id as SheetId) : [query.scope];
+      const matches: { sheetId: SheetId; r: number; c: number }[] = [];
+      let total = 0;
+      let skippedLong = false;
+      let end: WalkEnd = 'done';
+      let lazyHit = false;
+      for (const { sheetId, r0, r1, accept } of findParts(model, scope, order, msg)) {
+        const sm = model.sheetMeta(sheetId);
+        if (!sm) continue;
+        const panelHides = panelHiddenRow(document, session, sheetId);
+        let rowSeen = -1;
+        let rowSkipped = false;
+        const walk: SheetWalk = { sheetId, r0, r1, reverse: msg.direction === 'prev', slow: maxCell < Infinity, deadline, live };
+        end = await walkSheetRows(document, model, walk, (r, cell, styles) => {
+          if (r !== rowSeen) {
+            rowSeen = r;
+            // Excel: rows that a filter hides are never found; other hidden rows and columns only by their formulas
+            rowSkipped = model.filterHidesRow(sheetId, r) || panelHides(r) || (values && !!sm.rows[r]?.hidden);
+          }
+          if (rowSkipped || (values && sm.cols[cell.c]?.hidden) || (accept && !accept(r, cell.c))) return;
+          const text = xlsxFindText(model, cell, styles, query.lookIn);
+          if (text === '') return; // like Replace All: an empty value is never a match
+          if (text.length > maxCell) {
+            skippedLong = true;
+            return;
+          }
+          re.lastIndex = 0;
+          if (!re.test(text)) return;
+          total++;
+          if (matches.length < XLSX_FIND_MAX_MATCHES) matches.push({ sheetId, r, c: cell.c });
+          return msg.direction !== 'all'; // a move stops at its match
+        });
+        if (end === 'done' && (document.model !== model || document.versions.version !== version)) end = 'changed'; // between two parts
+        if (end !== 'done') {
+          lazyHit = model.isLazy(sheetId);
+          break;
+        }
+      }
+      if (end === 'changed') continue; // an edit or a reload while searching: search the new state
+      if (end === 'cancelled') return reply({ truncated: true, error: XLSX_READ_TEXT.newer });
+      const partial = end === 'budget';
+      const error = partial
+        ? lazyHit ? XLSX_READ_TEXT.lazyStopped : XLSX_READ_TEXT.stopped
+        : !skippedLong ? undefined : query.regex ? XLSX_READ_TEXT.skippedLong : XLSX_READ_TEXT.skippedLongWildcard;
+      return reply({
+        matches,
+        total,
+        ...(msg.direction !== 'all' && end !== 'done' ? { totalUnknown: true as const } : {}),
+        truncated: partial || skippedLong || (msg.direction === 'all' && total > matches.length),
+        ...(error ? { error } : {}),
+      });
+    }
+  } catch (err) {
+    if (err instanceof LazyLimitError) return reply({ truncated: true, error: err.message });
+    logError(`[sheet] Find failed for ${document.fileName}`, err);
+    reply({ error: EDIT_TEXT.internal });
+  } finally {
+    if (runs[slot] === run) delete runs[slot];
+  }
+}
+
+/** One filtered column: the rows whose text is in `texts` are the shown ones (`keep`) or the hidden ones. */
+interface XlsxColumnFilter {
+  keep: boolean;
+  texts: Set<string>;
+}
+/** The filters of one panel (view-only, D-042) and the rows they hide. Dropped when the structure changes (the webview drops them on invalidate). */
+interface XlsxPanelFilters {
+  structureVersion: number;
+  sheets: Map<SheetId, { cols: Map<number, XlsxColumnFilter>; hidden: [number, number][] }>;
+}
+const xlsxPanelFilters = new WeakMap<ViewerSession, XlsxPanelFilters>();
+function panelFiltersNow(document: SheetDocument, session: ViewerSession): XlsxPanelFilters | undefined {
+  const state = xlsxPanelFilters.get(session);
+  return state && state.structureVersion === document.versions.structureVersion ? state : undefined;
+}
+/** Does this panel filter a sheet that Replace All would change? Excel replaces only in the shown rows. */
+function panelFiltersScope(document: SheetDocument, session: ViewerSession, scope: FindQuery['scope']): boolean {
+  const state = panelFiltersNow(document, session);
+  if (!state) return false;
+  return scope === 'workbook' ? state.sheets.size > 0 : state.sheets.has(scope);
+}
+/** Is a row hidden by the filters of this panel? */
+function panelHiddenRow(document: SheetDocument, session: ViewerSession, sheetId: SheetId): (r: number) => boolean {
+  const rows = new Set<number>();
+  for (const [a, b] of panelFiltersNow(document, session)?.sheets.get(sheetId)?.hidden ?? []) for (let r = a; r < b; r++) rows.add(r);
+  return (r) => rows.has(r);
+}
+/** One filter request of a panel at a time, in order (each answer carries the hidden rows of all its filters). */
+const xlsxFilterChains = new WeakMap<ViewerSession, Promise<void>>();
+/** The sheets of the filters a panel asked for that are not answered yet (noted when the request arrives). */
+const xlsxFiltersPending = new WeakMap<ViewerSession, SheetId[]>();
+function filterPendingIn(session: ViewerSession, scope: FindQuery['scope']): boolean {
+  const pending = xlsxFiltersPending.get(session) ?? [];
+  return scope === 'workbook' ? pending.length > 0 : pending.includes(scope);
+}
+
+function answerXlsxFilter(document: SheetDocument, session: ViewerSession, msg: MessageOf<'filter'>): Promise<void> {
+  const pending = xlsxFiltersPending.get(session) ?? [];
+  xlsxFiltersPending.set(session, pending);
+  const applies = msg.keep !== undefined || msg.drop !== undefined;
+  if (applies) pending.push(msg.sheetId);
+  const next = (xlsxFilterChains.get(session) ?? Promise.resolve())
+    .then(() => runXlsxFilter(document, session, msg))
+    .finally(() => {
+      if (applies) pending.splice(pending.indexOf(msg.sheetId), 1);
+    });
+  xlsxFilterChains.set(session, next);
+  return next;
+}
+
+/** Excel's filter treats these texts as one value: case and spaces at the ends do not matter (Excel COM; also ß = ss). */
+const filterKey = (text: string): string => text.replace(/^ +| +$/g, '').toUpperCase();
+
+/**
+ * The rows [r0, r1) a filter works on: the file's filter range without its header, plus the rows below it up to the first
+ * empty one (Excel extends the range when a filter is applied: content in the columns of the range or next to them).
+ * Without a filter in the file: every row below row 1.
+ */
+async function filterRows(document: SheetDocument, model: WorkbookModel, sm: SheetMeta, walk: Omit<SheetWalk, 'r0' | 'r1'>): Promise<{ r0: number; r1: number; end: WalkEnd }> {
+  const range = sm.autoFilter;
+  if (!range) return { r0: 1, r1: sm.rowCount, end: 'done' };
+  let r1 = Math.min(range.r1 + 1, sm.rowCount);
+  const below: SheetWalk = { ...walk, r0: r1, r1: sm.rowCount, c0: Math.max(0, range.c0 - 1), c1: range.c1 + 1 };
+  const end = await walkSheetRows(document, model, below, (r, cell) => {
+    if (r < r1 || (cell.f === undefined && (cell.v === null || cell.v === undefined))) return;
+    if (r === r1) r1++;
+    else return true; // the row before is empty
+    return false;
+  });
+  return { r0: range.r0 + 1, r1, end: end === 'found' ? 'done' : end };
+}
+
+async function runXlsxFilter(document: SheetDocument, session: ViewerSession, msg: MessageOf<'filter'>): Promise<void> {
+  const reply = (r: Partial<Extract<HostMessage, { type: 'filterResult' }>>): void =>
+    session.post({ type: 'filterResult', reqId: msg.reqId, version: document.versions.version, sheetId: msg.sheetId, ...r });
+  try {
+    if (!xlsxOffers('sort')) return xlsxReadNotOffered(session, 'filter');
+    await document.loading;
+    const walk = { sheetId: msg.sheetId, deadline: Date.now() + xlsxFindTuning.budgetMs, live: (): boolean => !session.isDisposed };
+    const chosen = msg.keep ?? msg.drop;
+    const listOnly = msg.keep === undefined && msg.drop === undefined;
+    for (;;) {
+      // Read again on every start: an edit or a reload during the scan starts it again.
+      const model = document.model;
+      if (!model) return reply({ error: EDIT_TEXT.internal });
+      const version = document.versions.version;
+      const sm = model.sheetMeta(msg.sheetId);
+      if (!sm) return reply({ error: EDIT_TEXT.badRequest });
+      if (model.isLazy(msg.sheetId)) return reply({ error: XLSX_READ_TEXT.filterLazy });
+      // The new filters are stored only when the whole scan is done: a filter that fails changes nothing.
+      const cols = new Map(panelFiltersNow(document, session)?.sheets.get(msg.sheetId)?.cols);
+      if (chosen) cols.set(msg.col, { keep: !msg.drop, texts: new Set(chosen.map(filterKey)) });
+      else if (!listOnly) cols.delete(msg.col);
+      const range = await filterRows(document, model, sm, walk);
+      const { r0, r1 } = range;
+      let end = range.end;
+      const texts = new Map<number, Map<number, string>>(); // column -> row -> shown text
+      const numbers = new Map<string, number>(); // the value of a text that is a number, by filterKey
+      for (const col of listOnly ? [msg.col] : cols.keys()) {
+        if (end !== 'done') break;
+        const rows = new Map<number, string>();
+        texts.set(col, rows);
+        end = await walkSheetRows(document, model, { ...walk, r0, r1, c0: col, c1: col }, (r, cell) => {
+          const text = shownText(cell);
+          rows.set(r, text);
+          if (listOnly && typeof cell.v === 'number') numbers.set(filterKey(text), cell.v);
+        });
+      }
+      if (end === 'cancelled') return;
+      if (end === 'budget') return reply({ error: XLSX_READ_TEXT.filterStopped });
+      if (end === 'changed' || document.model !== model || document.versions.version !== version) continue;
+      if (listOnly) return reply(filterValues(texts.get(msg.col) as Map<number, string>, numbers, r0, r1));
+      // A row is hidden when one filtered column does not keep its text (Excel: filters of several columns are AND).
+      const hidden: [number, number][] = [];
+      for (let r = r0; r < r1; r++) {
+        let hide = false;
+        for (const [col, filter] of cols) if (filter.texts.has(filterKey(texts.get(col)?.get(r) ?? '')) !== filter.keep) hide = true;
+        if (!hide) continue;
+        const last = hidden[hidden.length - 1];
+        if (last && last[1] === r) last[1] = r + 1;
+        else hidden.push([r, r + 1]);
+      }
+      const state = panelFiltersNow(document, session) ?? { structureVersion: document.versions.structureVersion, sheets: new Map() };
+      xlsxPanelFilters.set(session, state);
+      if (cols.size) state.sheets.set(msg.sheetId, { cols, hidden });
+      else state.sheets.delete(msg.sheetId);
+      return reply({ hidden });
+    }
+  } catch (err) {
+    logError(`[sheet] Filter failed for ${document.fileName}`, err);
+    reply({ error: EDIT_TEXT.internal });
+  }
+}
+
+/** The value list of a filter dialog in Excel's order: numbers by value, then texts A to Z, blanks last. */
+function filterValues(texts: Map<number, string>, numbers: Map<string, number>, r0: number, r1: number): { values: { text: string; count: number }[]; truncated?: true } {
+  const counts = new Map<string, { text: string; count: number }>();
+  for (let r = r0; r < r1; r++) {
+    const text = texts.get(r) ?? '';
+    const key = filterKey(text);
+    const seen = counts.get(key);
+    if (seen) seen.count++;
+    else counts.set(key, { text: key === '' ? '' : text, count: 1 });
+  }
+  const rank = (key: string): number => (key === '' ? 2 : numbers.has(key) ? 0 : 1);
+  const list = [...counts].sort(
+    ([a], [b]) => rank(a) - rank(b) || (numbers.has(a) && numbers.has(b) ? (numbers.get(a) as number) - (numbers.get(b) as number) : a.localeCompare(b, 'en', { sensitivity: 'base' })),
+  );
+  const values = list.slice(0, xlsxFindTuning.maxValues).map(([, value]) => value);
+  return { values, ...(list.length > values.length ? { truncated: true as const } : {}) };
+}
+
+const NARROW_CHARS = 'iljftrI.,:;\'`|!()[]{} -"/\\';
+const WIDE_CHARS = 'WMmw@%\u2014\u2026';
+/** Estimated width of a line in em (like Calibri): only to choose the texts that the webview measures exactly. */
+function estimatedWidth(line: string): number {
+  let em = 0;
+  for (let i = 0; i < line.length; i++) {
+    const code = line.charCodeAt(i);
+    if (code >= 0x1100) em += 1; // CJK, Hangul, full-width forms; an emoji is two units
+    else if (NARROW_CHARS.includes(line[i])) em += 0.28;
+    else if (WIDE_CHARS.includes(line[i])) em += 0.88;
+    else em += code >= 65 && code <= 90 ? 0.6 : 0.51;
+  }
+  return em;
+}
+
+/** `measure` (auto-fit): the widest texts of a column (or the tallest of a row) with their style; merged areas are skipped, as in Excel. */
+async function answerXlsxMeasure(document: SheetDocument, session: ViewerSession, msg: MessageOf<'measure'>): Promise<void> {
+  const reply = (r: Partial<Extract<HostMessage, { type: 'columnTexts' }>>): void =>
+    session.post({ type: 'columnTexts', reqId: msg.reqId, version: document.versions.version, sheetId: msg.sheetId, axis: msg.axis, index: msg.index, texts: [], ...r });
+  try {
+    if (!xlsxOffers('resize')) return xlsxReadNotOffered(session, 'measure');
+    await document.loading;
+    const model = document.model;
+    if (!model) return reply({ error: EDIT_TEXT.internal });
+    const sm = model.sheetMeta(msg.sheetId);
+    if (!sm) return reply({ error: EDIT_TEXT.badRequest });
+    const col = msg.axis === 'col';
+    const spans = sm.merges.filter((g) => (col ? g.c0 <= msg.index && msg.index <= g.c1 && g.c1 > g.c0 : g.r0 <= msg.index && msg.index <= g.r1 && g.r1 > g.r0));
+    let best = new Map<string, { text: string; s?: number; score: number }>(); // one entry per style + text
+    /** Keeps only the best ones (the webview measures these exactly). */
+    const cut = (): void => {
+      best = new Map([...best].sort(([, a], [, b]) => b.score - a.score).slice(0, xlsxFindTuning.measureTexts));
+    };
+    const walk: SheetWalk = {
+      sheetId: msg.sheetId,
+      r0: col ? 0 : msg.index,
+      r1: col ? sm.rowCount : msg.index + 1,
+      ...(col ? { c0: msg.index, c1: msg.index } : {}),
+      deadline: Date.now() + xlsxFindTuning.budgetMs,
+      live: () => !session.isDisposed,
+    };
+    const end = await walkSheetRows(document, model, walk, (r, cell, styles) => {
+      if (col && sm.rows[r]?.hidden) return; // Excel fits the shown rows
+      if (spans.some((g) => g.r0 <= r && r <= g.r1 && g.c0 <= cell.c && cell.c <= g.c1)) return;
+      const text = shownText(cell);
+      const key = `${cell.s ?? 0} ${text}`;
+      if (text === '' || best.has(key)) return;
+      const font = styles.get(cell.s ?? 0)?.font;
+      const size = (font?.size ?? 11) * (font?.bold ? 1.1 : 1);
+      const lines = text.split('\n');
+      const units = col ? lines.reduce((max, line) => Math.max(max, estimatedWidth(line)), 0) : lines.length;
+      best.set(key, { text, ...(cell.s ? { s: cell.s } : {}), score: units * size });
+      if (best.size > xlsxFindTuning.measureTexts * 4) cut();
+    });
+    if (end === 'budget') return reply({ error: XLSX_READ_TEXT.measureStopped });
+    if (end !== 'done') return reply({ error: EDIT_TEXT.stale });
+    cut();
+    return reply({ texts: [...best.values()].map(({ text, s }) => (s ? { text, s } : { text })) });
+  } catch (err) {
+    if (err instanceof LazyLimitError) return reply({ error: err.message });
+    logError(`[sheet] Measure failed for ${document.fileName}`, err);
+    reply({ error: EDIT_TEXT.internal });
+  }
+}
+
+/** The `replaced` count of a Replace All's editResult; nothing for another edit. */
+function replacedCells(plan: Edit): { replaced?: number } {
+  if (plan.kind !== 'replaceAll') return {};
+  return { replaced: plan.after.ops.reduce((n, op) => n + (op.kind === 'cells' ? op.cells.length : 0), 0) };
+}
+
 export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDocument> {
   static readonly viewType = VIEW_TYPES.sheet;
 
@@ -4302,6 +4795,9 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       onEditAnyway: () => this.onEditAnyway(document),
       onCommand: (msg) => this.onCommand(document, msg),
       onFlushed: (msg) => this.onSheetFlushed(document, msg),
+      onFind: (msg) => answerXlsxFind(document, session, msg),
+      onFilter: (msg) => answerXlsxFilter(document, session, msg),
+      onMeasure: (msg) => answerXlsxMeasure(document, session, msg),
       onDraftTyped: () => {
         document.markDraftTyped();
         // (0.2.1 B8) The patch check is the cost of a cold first edit (80-150 ms near the size limit): the user is typing now,
@@ -4458,7 +4954,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
    */
   private async onEdit(document: SheetDocument, session: ViewerSession, msg: MessageOf<'edit'>): Promise<void> {
     await document.loading; // outside the queue: a queued reload is behind this edit, not in front of it
-    const accepted = await document.queue.run(() => this.applySheetEdit(document, session, msg));
+    const accepted = await document.queue.run(() => (msg.intent.kind === 'replaceAll' && xlsxOffers('replaceAll') ? this.applySheetReplaceAll(document, session, msg) : this.applySheetEdit(document, session, msg)));
     if (accepted && msg.then === 'save') await this.runVsCodeCommand(document, 'save');
   }
 
@@ -4554,7 +5050,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       return reject('blocked', errorMessageOf(err));
     }
     const { version } = document.versions;
-    session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...rowsPatchOf(model, change) });
+    session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...rowsPatchOf(model, change), ...replacedCells(plan) });
     this.broadcastChange(document, change, version, session);
     return true;
   }
@@ -4636,6 +5132,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   }
 
   private async sendInit(document: SheetDocument, session: ViewerSession): Promise<void> {
+    xlsxPanelFilters.delete(session); // a new view starts without filters
     const model = document.model;
     if (!model) {
       // SheetDocument.load logged the failure once; every panel and every 'ready' only shows it.
@@ -4691,6 +5188,65 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       });
     } catch (err) {
       session.postError(`Could not reload "${document.fileName}"`, err);
+    }
+  }
+
+  // ----- Replace All in slices (0.2.2 S4 part B) -----
+
+  /**
+   * Replace All: planned in short slices (replaceAllSteps) inside the document queue, so a big scope does not block the
+   * host; no edit, undo or reload runs meanwhile (they wait in the queue). Then the same checks and commit as applySheetEdit.
+   */
+  private async applySheetReplaceAll(document: SheetDocument, session: ViewerSession, msg: MessageOf<'edit'>): Promise<boolean> {
+    const reject = (code: EditRejectCode, reason: string, where?: string[], refresh = false): false =>
+      this.rejectSheetEdit(document, session, msg, code, reason, where, refresh);
+    try {
+      const model = document.model;
+      if (!model || msg.intent.kind !== 'replaceAll') return reject('internal', EDIT_TEXT.internal);
+      await document.lazyScan();
+      if (msg.baseVersion < document.versions.structureVersion) return reject('stale', EDIT_TEXT.stale, undefined, true);
+      // A filter sent before this edit counts. Never wait for it here: it can wait for a reload that waits for this queue job.
+      if (filterPendingIn(session, msg.intent.query.scope)) return reject('blocked', XLSX_READ_TEXT.replaceFilterPending);
+      if (panelFiltersScope(document, session, msg.intent.query.scope)) return reject('blocked', XLSX_READ_TEXT.replaceFiltered);
+      const version = document.versions.version;
+      const steps = replaceAllSteps(model, msg.intent);
+      const found = xlsxFindPattern(msg.intent.query);
+      // Only a pattern can be slow (a finite maxCell).
+      const deadline = 'maxCell' in found && found.maxCell < Infinity ? Date.now() + xlsxFindTuning.replaceBudgetMs : Infinity;
+      let plan: PlanResult;
+      let sliceStart = performance.now();
+      for (;;) {
+        const step = steps.next();
+        if (step.done) {
+          plan = step.value;
+          break;
+        }
+        if (performance.now() - sliceStart >= xlsxFindTuning.sliceMs) {
+          if (Date.now() > deadline) return reject('blocked', XLSX_READ_TEXT.replaceStopped);
+          sheetReplaceHooks.onSlice?.();
+          await yieldToHost();
+          sliceStart = performance.now();
+        }
+      }
+      const gate = await checkEditable('xlsx', document.uri, document.gateState);
+      if (!gate.ok) {
+        for (const panel of document.panels) void this.gates.get(panel)?.doc.refresh();
+        return reject(gate.code, gate.reason);
+      }
+      // No await from here to the end of the commit. The queue keeps every other change out; this proves it.
+      if (document.model !== model || document.versions.version !== version) return reject('stale', EDIT_TEXT.stale, undefined, true);
+      if ('noop' in plan) {
+        session.post({ type: 'editResult', editId: msg.editId, accepted: true, version: document.versions.version, replaced: 0 });
+        return true;
+      }
+      if ('invalid' in plan) return reject('invalid', plan.invalid);
+      if ('blocked' in plan) return reject('blocked', plan.blocked.map((b) => b.message).join(' '), plan.blocked.flatMap((b) => b.where));
+      const tooLarge = editGrowsTooLarge(model, plan) ?? document.editBytesTooLarge(plan);
+      if (tooLarge) return reject('blocked', tooLarge);
+      return this.commitSheetEdit(document, session, msg, model, plan, reject);
+    } catch (err) {
+      logError(`[sheet] Replace All ${msg.editId} of ${document.fileName} failed`, err);
+      return reject('internal', EDIT_TEXT.internal);
     }
   }
 }
