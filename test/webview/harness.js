@@ -354,7 +354,7 @@ class View {
 
   async load(nav = () => this.page.goto(this.url, { waitUntil: 'load' })) {
     await nav();
-    await this.page.waitForFunction(() => document.querySelector('.fv-scroller, .fv-empty, .md-view, .docx-view, .pdf-view, .fv-error, .pptx-view, [class*="pdf"], [class*="pptx"]') && !document.querySelector('.fv-boot'), { timeout: 60000, polling: 50 });
+    await this.page.waitForFunction(() => document.querySelector('.fv-scroller, .fv-empty, .md-view, .md-diagram-tab, .docx-view, .pdf-view, .fv-error, .pptx-view, [class*="pdf"], [class*="pptx"]') && !document.querySelector('.fv-boot'), { timeout: 60000, polling: 50 });
     await this.settle();
   }
 

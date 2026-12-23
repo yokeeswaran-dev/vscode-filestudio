@@ -35,12 +35,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   **Back to Preview** / **Back to Edit** in the status bar. The file comes back in the same tab, in the mode you left
   (Preview or Edit), at the place you were reading. Unsaved changes and undo are kept. Ctrl+Shift+V works like this only
   in a file that you switched with Text edit; everywhere else it still opens VS Code's own Markdown preview.
+- **Images in the Preview:** right-click an image to **copy it as a picture** or **open the image file** in VS Code (a web
+  image opens in your browser). With the keyboard: Tab to the image and press Enter or Shift+F10. If a web image cannot be
+  copied as a picture, its address is copied.
+- **Diagram height:** drag the bottom edge of a diagram to make it higher or lower, or Tab to the edge and press the up and
+  down arrow keys. The height stays while you edit the text. It is not saved in the file.
+- **Diagram in its own tab:** a new button in the diagram toolbar opens the diagram in a new editor tab, with zoom and pan.
+  The tab shows the diagram as it was when you opened it. Click the button again to show the current diagram.
 
 ### Changed
 
 #### Markdown (`.md`, `.markdown`)
 
 - **Text edit** opens the text editor at the place you were reading, with the cursor on that line.
+- A link in a diagram now opens from the full-screen view too, with the same link rules as in the Preview. Tab reaches the
+  links there. A link to a heading closes the full-screen view and shows the heading.
 
 #### Delimited text and Markdown
 

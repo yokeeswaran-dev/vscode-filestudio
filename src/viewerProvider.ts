@@ -361,7 +361,9 @@ export type HostMessage =
   /** P4 auto-fit: answer to `measure` (the longest texts of a row / column). */
   | { type: 'columnTexts'; reqId: number; version: number; sheetId: SheetId; axis: 'row' | 'col'; index: number; texts: { text: string; s?: number }[]; error?: string }
   /** P6 WYSIWYG: send pending typing now (answered by `edit` messages, then `flushed`). */
-  | { type: 'flushRequest'; id: number };
+  | { type: 'flushRequest'; id: number }
+  /** (0.2.2 M6) Only to the tab of one Mermaid diagram (openDiagramTab): the diagram to show, instead of an `init`. */
+  | { type: 'diagram'; fileName: string; index: number; source: string };
 
 /** Webview -> extension. */
 export type WebviewMessage =
@@ -414,7 +416,9 @@ export type WebviewMessage =
   /** P6 WYSIWYG: answer to `flushRequest`, sent after the flush's edit message. */
   | { type: 'flushed'; id: number }
   /** (0.2.1 D5) Save a Mermaid diagram as an image: `data` is the SVG text, or the PNG bytes as base64. The host asks where. */
-  | { type: 'saveDiagram'; format: 'svg' | 'png'; name: string; data: string };
+  | { type: 'saveDiagram'; format: 'svg' | 'png'; name: string; data: string }
+  /** (0.2.2 M6) Show a Mermaid diagram in its own tab: its number in the document (1 = the first) and its source. */
+  | { type: 'openDiagram'; index: number; source: string };
 
 // ===== IMPLEMENTATION =====
 
@@ -625,6 +629,8 @@ const MAX_STATS_RANGES = 1_024;
 const MAX_HREF_LENGTH = 8_192;
 /** (0.2.1 D5) Largest diagram image the webview may send to be saved (the SVG text, or the PNG as base64). */
 const MAX_DIAGRAM_IMAGE_LENGTH = 32 * 1024 * 1024;
+/** (0.2.2 M6) Longest diagram source for the diagram tab (Mermaid itself draws at most 50,000 characters). */
+const MAX_DIAGRAM_SOURCE_LENGTH = 200_000;
 const MAX_LOG_LENGTH = 10_000;
 /** (0.2.2) setMode text: a `line` at or above this is dropped. */
 const MD_MAX_LINE = 10_000_000;
@@ -1160,6 +1166,12 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
         raw.data.length <= MAX_DIAGRAM_IMAGE_LENGTH
         ? { type: 'saveDiagram', format: raw.format, name: raw.name.slice(0, 200), data: raw.data }
         : undefined;
+    case 'openDiagram': {
+      const index = toIndex(raw.index, MAX_INDEX);
+      return kind === 'markdown' && index && typeof raw.source === 'string' && raw.source.length > 0 && raw.source.length <= MAX_DIAGRAM_SOURCE_LENGTH
+        ? { type: 'openDiagram', index, source: raw.source }
+        : undefined;
+    }
     default:
       return undefined;
   }
@@ -5468,7 +5480,7 @@ export class TextViewerProvider implements vscode.CustomTextEditorProvider {
     panel.webview.html = getHtml(panel.webview, this.extensionUri, kind, fileNameOf(document.uri));
     if (kind === 'csv') new CsvView(document, panel);
     else {
-      new MarkdownView(document, panel);
+      new MarkdownView(document, panel, this.extensionUri);
       if (!this.oldModeOffered) this.oldModeOffered = offerMarkdownModeUpdate(document.uri);
     }
   }
@@ -6879,6 +6891,91 @@ function mdWysiwygShown(state: EditState): boolean {
   return state.editable && (state.kinds?.includes('mdText') === true || state.code === 'fidelity');
 }
 
+// ----- markdown: save a diagram (0.2.1, D5), show it in its own tab (0.2.2, M6) -----
+
+/**
+ * The webview sends a Mermaid diagram as an image (SVG text or PNG bytes). The user picks the file; it always gets the
+ * right extension, is checked to be what it claims to be, and never goes over the Markdown file itself. Nothing in the
+ * Markdown document changes.
+ */
+async function saveDiagramImage(documentUri: vscode.Uri, msg: MessageOf<'saveDiagram'>): Promise<void> {
+  const ext = msg.format;
+  const bytes = decodeDiagramImage(msg.format, msg.data);
+  if (!bytes) {
+    void vscode.window.showErrorMessage('FileStudio could not save the diagram: the image is not valid. Nothing was saved.');
+    return;
+  }
+  const name = msg.name.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(svg|png)$/i, '').trim() || 'diagram';
+  let target = await vscode.window.showSaveDialog({
+    defaultUri: vscode.Uri.joinPath(documentUri, '..', `${name}.${ext}`),
+    filters: ext === 'svg' ? { 'SVG image': ['svg'] } : { 'PNG image': ['png'] },
+    saveLabel: 'Save diagram',
+    title: `Save the diagram as ${ext.toUpperCase()}`,
+  });
+  if (!target) return;
+  try {
+    if (!target.path.toLowerCase().endsWith(`.${ext}`)) {
+      // The save dialog asked about the name without the extension: a file with the extension may already exist.
+      target = target.with({ path: `${target.path}.${ext}` });
+      const exists = await vscode.workspace.fs.stat(target).then(
+        () => true,
+        () => false,
+      );
+      if (exists) {
+        void vscode.window.showErrorMessage(`FileStudio did not save the diagram: ${path.posix.basename(target.path)} already exists. Choose another name.`);
+        return;
+      }
+    }
+    if (target.toString() === documentUri.toString()) {
+      void vscode.window.showErrorMessage('FileStudio did not save the diagram: it would replace the Markdown file.');
+      return;
+    }
+    await vscode.workspace.fs.writeFile(target, bytes);
+    void vscode.window.showInformationMessage(`Diagram saved as ${path.posix.basename(target.path)}.`);
+  } catch (err) {
+    logError(`[markdown] Could not save a diagram of ${documentUri.toString(true)}`, err);
+    void vscode.window.showErrorMessage(`FileStudio could not save the diagram: ${errorMessageOf(err)}`);
+  }
+}
+
+/**
+ * The open diagram tabs, by document and diagram number. `source` is what the tab shows: a snapshot. An edit of the
+ * Markdown text does not change it, and it stays open when the Markdown tab closes; "Open in a new tab" on the same
+ * diagram shows the tab again, with the diagram as it is then.
+ */
+const diagramTabs = new Map<string, { session: ViewerSession; source: string }>();
+
+/** Shows one Mermaid diagram in its own tab: the page and the policy of the Preview, no folder but the bundled ones, nothing to edit. */
+function openDiagramTab(extensionUri: vscode.Uri, documentUri: vscode.Uri, msg: MessageOf<'openDiagram'>, column: vscode.ViewColumn | undefined): void {
+  const key = `${documentUri.toString()}#${msg.index}`;
+  const fileName = fileNameOf(documentUri);
+  const send = (tab: { session: ViewerSession; source: string }): void =>
+    tab.session.post({ type: 'diagram', fileName, index: msg.index, source: tab.source });
+  const open = diagramTabs.get(key);
+  if (open) {
+    if (open.source !== msg.source) {
+      open.source = msg.source;
+      if (open.session.isReady) send(open);
+    }
+    open.session.panel.reveal();
+    return;
+  }
+  const title = `Diagram ${msg.index} - ${fileName}`;
+  const panel = vscode.window.createWebviewPanel('fileStudio.diagram', title, column ?? vscode.ViewColumn.Active, {
+    ...webviewOptions(baseResourceRoots(extensionUri)),
+    retainContextWhenHidden: true,
+  });
+  const session = new ViewerSession(panel, documentUri, 'markdown', (m) => {
+    if (m.type === 'ready') return send(tab);
+    if (m.type === 'saveDiagram') return saveDiagramImage(documentUri, m);
+    return handleCommonMessage(session, m, { allowLocal: true });
+  });
+  const tab = { session, source: msg.source };
+  diagramTabs.set(key, tab);
+  session.onDispose({ dispose: () => diagramTabs.delete(key) });
+  panel.webview.html = getHtml(panel.webview, extensionUri, 'markdown', title);
+}
+
 /** One Markdown preview panel: renders on 'ready', re-renders (debounced) on change, applies task toggles and WYSIWYG edits. */
 class MarkdownView {
   private readonly session: ViewerSession;
@@ -6921,6 +7018,7 @@ class MarkdownView {
   constructor(
     private readonly document: vscode.TextDocument,
     panel: vscode.WebviewPanel,
+    private readonly extensionUri: vscode.Uri,
   ) {
     this.session = new ViewerSession(panel, document.uri, 'markdown', (msg) => this.onMessage(msg));
     // (0.2.2) Made by the way back from Text edit: the mode and the line the user left in.
@@ -6976,60 +7074,15 @@ class MarkdownView {
       case 'toggleTask':
         return this.toggleTask(msg);
       case 'saveDiagram':
-        return this.saveDiagram(msg);
+        return saveDiagramImage(this.document.uri, msg);
+      case 'openDiagram':
+        return openDiagramTab(this.extensionUri, this.document.uri, msg, this.session.panel.viewColumn);
       default:
         // A link to this very document (readme.md#usage) scrolls the preview instead of opening the source.
         return handleCommonMessage(this.session, msg, {
           allowLocal: true,
           onSameDocument: (fragment) => this.session.post({ type: 'scrollToFragment', fragment }),
         });
-    }
-  }
-
-  // ----- save a diagram (0.2.1, D5) -----
-
-  /**
-   * The webview sends a Mermaid diagram as an image (SVG text or PNG bytes). The user picks the file; it always gets the
-   * right extension, is checked to be what it claims to be, and never goes over the Markdown file itself. Nothing in the
-   * Markdown document changes.
-   */
-  private async saveDiagram(msg: MessageOf<'saveDiagram'>): Promise<void> {
-    const ext = msg.format;
-    const bytes = decodeDiagramImage(msg.format, msg.data);
-    if (!bytes) {
-      void vscode.window.showErrorMessage('FileStudio could not save the diagram: the image is not valid. Nothing was saved.');
-      return;
-    }
-    const name = msg.name.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(svg|png)$/i, '').trim() || 'diagram';
-    let target = await vscode.window.showSaveDialog({
-      defaultUri: vscode.Uri.joinPath(this.document.uri, '..', `${name}.${ext}`),
-      filters: ext === 'svg' ? { 'SVG image': ['svg'] } : { 'PNG image': ['png'] },
-      saveLabel: 'Save diagram',
-      title: `Save the diagram as ${ext.toUpperCase()}`,
-    });
-    if (!target) return;
-    try {
-      if (!target.path.toLowerCase().endsWith(`.${ext}`)) {
-        // The save dialog asked about the name without the extension: a file with the extension may already exist.
-        target = target.with({ path: `${target.path}.${ext}` });
-        const exists = await vscode.workspace.fs.stat(target).then(
-          () => true,
-          () => false,
-        );
-        if (exists) {
-          void vscode.window.showErrorMessage(`FileStudio did not save the diagram: ${path.posix.basename(target.path)} already exists. Choose another name.`);
-          return;
-        }
-      }
-      if (target.toString() === this.document.uri.toString()) {
-        void vscode.window.showErrorMessage('FileStudio did not save the diagram: it would replace the Markdown file.');
-        return;
-      }
-      await vscode.workspace.fs.writeFile(target, bytes);
-      void vscode.window.showInformationMessage(`Diagram saved as ${path.posix.basename(target.path)}.`);
-    } catch (err) {
-      logError(`[markdown] Could not save a diagram of ${this.document.uri.toString(true)}`, err);
-      void vscode.window.showErrorMessage(`FileStudio could not save the diagram: ${errorMessageOf(err)}`);
     }
   }
 

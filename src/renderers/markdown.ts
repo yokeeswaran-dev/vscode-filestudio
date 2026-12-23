@@ -1096,7 +1096,9 @@ function resolveRelative(href: string, env: RenderEnv): string | undefined {
 }
 
 const RAW_TAG_RE = /<(img|a|source|video|audio|track)\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi;
-const RAW_URL_ATTR_RE = /(\s)(src|href|poster|srcset)(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+/** A URL attribute (with groups), else any other attribute as a whole, so `src=` inside a quoted title or alt is not seen as one. */
+const RAW_URL_ATTR_RE =
+  /(\s)(src|href|poster|srcset)(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))|[^\s=>/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>][^\s>]*))?/gi;
 
 /**
  * `srcset` (`<img>`, `<picture><source>`): "url [descriptor], url [descriptor]" — each URL runs to
@@ -1158,10 +1160,13 @@ function rewriteRawHtml(html: string, env: RenderEnv, md: MarkdownItInstance): s
   html = html.replace(RAW_INPUT_RE, '<input disabled');
   return html.replace(RAW_TAG_RE, (whole, name: string, attrs: string) => {
     const isAnchor = name.toLowerCase() === 'a';
+    const isImage = name.toLowerCase() === 'img';
     let original: string | undefined;
+    let imageSrc: string | undefined;
     const newAttrs = attrs.replace(
       RAW_URL_ATTR_RE,
-      (attrWhole, ws: string, attr: string, _eq: string, dq?: string, sq?: string, uq?: string) => {
+      (attrWhole: string, ws?: string, attr?: string, _eq?: string, dq?: string, sq?: string, uq?: string) => {
+        if (!attr) return attrWhole;
         const lower = attr.toLowerCase();
         if (isAnchor ? lower !== 'href' : lower === 'href') return attrWhole;
         if (lower === 'srcset') {
@@ -1172,12 +1177,15 @@ function rewriteRawHtml(html: string, env: RenderEnv, md: MarkdownItInstance): s
         if (!isRelativeReference(value)) return attrWhole;
         if (isAnchor) original = value;
         const resolved = resolveRelative(value, env);
+        if (resolved && isImage && lower === 'src') imageSrc ??= value;
         return resolved ? `${ws}${attr}="${escapeHtml(resolved)}"` : attrWhole;
       },
     );
     if (original === undefined && newAttrs === attrs) return whole;
     const dataHref = original !== undefined && !/\sdata-href\s*=/i.test(attrs) ? ` data-href="${escapeHtml(original)}"` : '';
-    return `<${name}${dataHref}${newAttrs}>`;
+    // First, so it wins over a data-src of the document (of two attributes with one name the first counts).
+    const dataSrc = imageSrc !== undefined ? ` data-src="${escapeHtml(imageSrc)}"` : '';
+    return `<${name}${dataHref}${dataSrc}${newAttrs}>`;
   });
 }
 
@@ -1194,7 +1202,10 @@ function rewriteInlineChildren(children: Token[], env: RenderEnv, md: MarkdownIt
       const src = child.attrGet('src');
       if (typeof src === 'string') {
         const resolved = resolveRelative(src, env);
-        if (resolved) child.attrSet('src', resolved);
+        if (resolved) {
+          child.attrSet('src', resolved);
+          child.attrSet('data-src', src); // (0.2.2) "Open image" sends this path to the host
+        }
       }
     } else if (child.type === 'html_inline') {
       child.content = rewriteRawHtml(child.content, env, md);

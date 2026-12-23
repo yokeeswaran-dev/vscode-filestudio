@@ -142,6 +142,12 @@ function dispatch(msg) {
     case 'markdownUpdate':
       if (acceptsViewMessage(msg.type, ['markdown'])) updateMarkdown(msg);
       break;
+    case 'diagram':
+      if (acceptsViewMessage(msg.type, ['markdown'])) {
+        disposeView();
+        mdShowDiagramTab(msg); // 0.2.2 M6: this webview is the tab of one diagram
+      }
+      break;
     case 'toggleTaskResult':
       if (acceptsViewMessage(msg.type, ['markdown'])) mdOnToggleResult(msg);
       break;
@@ -10777,6 +10783,7 @@ function showMarkdown(msg) {
 
     const status = h('div', { class: 'fv-sr-only', role: 'status', 'aria-live': 'polite' });
     view.append(status);
+    mdWatchImages(view);
 
     mdState.view = view;
     mdState.article = null;
@@ -10834,6 +10841,7 @@ function showMarkdown(msg) {
 /** View disposal (new `init`, error page): stop async work and observers that belong to the old view. */
 function mdDispose() {
   mdDiagramCloseFull();
+  mdImageCloseMenu();
   mdFrameDispose();
   mdState.generation++; // drops updates still waiting for diagrams
   mdCancelDeferredBlocks();
@@ -10961,6 +10969,7 @@ function mdMaterializeBlocks(raws, theme, staging) {
   mdHardenCodeBlocks(holder);
   mdAddCopyButtons(holder);
   mdSetTasksReadOnly(holder);
+  mdAddImageStops(holder);
   for (const div of mdCollectDiagrams(holder)) mdShowCachedDiagram(div, theme);
   for (const wrapper of Array.from(holder.children)) {
     const block = blocks[Number(wrapper.getAttribute('data-md-block'))];
@@ -11193,6 +11202,7 @@ async function mdPatchArticle(html) {
   const anchor = mdPickScrollAnchor(view, article, (el) => surviving.has(el));
   const focus = mdCaptureFocus(article, plan, next);
   const removedNodes = removed.flatMap((block) => block.nodes);
+  mdDiagramKeepHeights(removedNodes, Array.from(added, (block) => block.nodes).flat());
   for (const node of removedNodes) node.parentNode?.removeChild(node);
   let cursor = article.firstChild;
   for (const node of next.flatMap((block) => block.nodes)) {
@@ -11734,11 +11744,13 @@ function mdRelativeLuminance(rgb) {
  * Watches the theme: VS Code swaps the body class (vscode-light / vscode-dark / vscode-high-contrast) and rewrites the
  * --vscode-* variables on <html> (only the latter when switching between two themes of the same kind). When the
  * derived mermaid theme changes, the diagrams are re-rendered. Lives as long as the current view.
+ * @param {() => void} [redraw]  (0.2.2) the diagram tab draws its one diagram itself
  */
-function mdObserveTheme() {
+function mdObserveTheme(redraw) {
   const observer = new MutationObserver(() => {
     mdMermaid.current = null;
-    if (mdState.view && mdMermaidTheme().key !== mdState.theme.key) mdRethemeDiagrams();
+    if (redraw) redraw();
+    else if (mdState.view && mdMermaidTheme().key !== mdState.theme.key) mdRethemeDiagrams();
   });
   observer.observe(document.body, { attributes: true, attributeFilter: ['class', 'style'] });
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
@@ -11991,7 +12003,9 @@ function mdRemoveMermaidLeftovers(id) {
 function mdShowDiagramResult(div, key, source, result) {
   div.classList.remove('md-mermaid-pending');
   div.style.removeProperty('height'); // the placeholder height (mdCollectDiagrams)
+  div.classList.remove('md-diagram-sized');
   div.removeAttribute('aria-busy');
+  const refocus = mdDiagramKeepFocus(div);
   if (typeof result.svg === 'string') {
     // Parse inertly, strip anything executable (defense in depth on top of securityLevel 'strict' + CSP), insert.
     const template = document.createElement('template');
@@ -12000,6 +12014,7 @@ function mdShowDiagramResult(div, key, source, result) {
     div.classList.remove('md-mermaid-failed');
     div.replaceChildren(template.content);
     mdAttachDiagramTools(div);
+    refocus();
   } else {
     div.classList.add('md-mermaid-failed');
     div.replaceChildren(mdDiagramErrorBox(result.error || 'Unknown error.', source));
@@ -12040,6 +12055,8 @@ function mdOnDiagramResize(entries) {
     const box = entry.borderBoxSize && entry.borderBoxSize[0];
     const height = Math.round(box ? box.blockSize : entry.contentRect.height);
     if (source === undefined || height <= 0 || div.classList.contains('md-mermaid-pending')) continue;
+    div.querySelector(':scope > .md-diagram-resize')?.setAttribute('aria-valuenow', String(height));
+    if (div.classList.contains('md-diagram-sized')) continue; // the user's height, not the diagram's
     heights.delete(source); // refresh LRU position
     heights.set(source, height);
   }
@@ -12131,6 +12148,8 @@ const MD_DIAGRAM_PNG_BAND_PIXELS = 1e6;
 /** The pointer must move this far (px) before a press on a zoomed diagram is a drag (and not a click on a link in it). */
 const MD_DIAGRAM_DRAG_SLOP = 4;
 const MD_DIAGRAM_DONE_MS = 1600;
+/** The same limit as MAX_DIAGRAM_SOURCE_LENGTH in viewerProvider.ts: the host ignores a longer source. */
+const MD_DIAGRAM_TAB_SOURCE_MAX = 200_000;
 
 /**
  * @typedef {{ s: number, x: number, y: number }} MdDiagramView  zoom and offset (px) of the SVG inside its box
@@ -12145,6 +12164,7 @@ const MD_DIAGRAM_TOOLS = [
   { act: 'copy', label: 'Copy diagram' },
   { act: 'saveSvg', label: 'Save as SVG' },
   { act: 'savePng', label: 'Save as PNG' },
+  { act: 'openTab', label: 'Open in a new tab' },
   { act: 'full', label: 'Open full screen' },
 ];
 const MD_DIAGRAM_TOOLS_HINT =
@@ -12152,7 +12172,11 @@ const MD_DIAGRAM_TOOLS_HINT =
 
 /** Zoom and offset of each diagram box (or full-screen stage); kept when the diagram is drawn again (theme change). @type {WeakMap<HTMLElement, MdDiagramView>} */
 const mdDiagramViews = new WeakMap();
-/** The full-screen view that is open, if any; `status` is its own live region (the page behind it is inert). @type {{ overlay: HTMLElement, opener: Element | null, status: HTMLElement } | null} */
+/**
+ * The full-screen view that is open, if any; `status` is its own live region (the page behind it is inert). (0.2.2) `tab`: this
+ * webview is the tab of one diagram, the view stays open.
+ * @type {{ overlay: HTMLElement, opener: Element | null, status: HTMLElement, tab?: true } | null}
+ */
 let mdDiagramFull = null;
 /** The tools that mdDiagramToolbar made: a button of the document with the same class does nothing (no pastejacking). @type {WeakSet<Element>} */
 const mdDiagramButtons = new WeakSet();
@@ -12166,17 +12190,35 @@ const mdDiagramDoneTimers = new WeakMap();
  * @param {HTMLElement} div  the `.mermaid` box
  */
 function mdAttachDiagramTools(div) {
-  div.append(mdDiagramToolbar(false));
+  div.append(mdDiagramToolbar('box'), mdDiagramResizeHandle(div));
   // Not on the whole preview: a blocking wheel listener there would make every scroll wait for the page's main thread.
   div.addEventListener('wheel', mdDiagramOnWheel, { passive: false });
+  mdDiagramApplyHeight(div);
   mdDiagramApply(div);
 }
 
 /**
- * @param {boolean} full  the toolbar of the full-screen view: its last tool closes the view instead of opening it
+ * (0.2.2) A redraw (theme change) replaces the links and the tools of a diagram: the control that had the focus gets it back.
+ * @param {HTMLElement} host
+ * @returns {() => void}  call it when the new picture and its tools are in place
+ */
+function mdDiagramKeepFocus(host) {
+  const controls = () => Array.from(host.querySelectorAll('a, .md-diagram-btn, .md-diagram-resize'));
+  const at = controls().findIndex((el) => el === document.activeElement);
+  return () => {
+    const el = controls()[at];
+    if (el instanceof HTMLElement || el instanceof SVGElement) el.focus({ preventScroll: true });
+  };
+}
+
+/**
+ * @param {'box' | 'full' | 'tab'} place  over the diagram, in the full-screen view (its last tool closes the view instead of
+ *   opening it) or in the tab of the diagram
  * @returns {HTMLElement}
  */
-function mdDiagramToolbar(full) {
+function mdDiagramToolbar(place) {
+  const full = place === 'full';
+  const tools = MD_DIAGRAM_TOOLS.filter((tool) => place === 'box' || (tool.act !== 'openTab' && (full || tool.act !== 'full')));
   const bar = h('div', {
     class: 'md-diagram-tools',
     role: 'toolbar',
@@ -12184,7 +12226,7 @@ function mdDiagramToolbar(full) {
     'aria-orientation': 'horizontal',
     'aria-description': MD_DIAGRAM_TOOLS_HINT,
   });
-  MD_DIAGRAM_TOOLS.forEach((tool, index) => {
+  tools.forEach((tool, index) => {
     const act = full && tool.act === 'full' ? 'closeFull' : tool.act;
     const label = full && tool.act === 'full' ? 'Close full screen' : tool.label;
     const keys = full && tool.act === 'full' ? 'Escape' : tool.keys;
@@ -12216,6 +12258,11 @@ function mdDiagramHostOf(el) {
   }
   const box = el.closest('.mermaid');
   return box instanceof HTMLElement ? box : null;
+}
+
+/** The number of a diagram in the document (1 = the first). @param {HTMLElement} host @returns {string} */
+function mdDiagramIndex(host) {
+  return host.dataset.diagramIndex || String(Array.from(mdState.article ? mdState.article.querySelectorAll('.mermaid') : []).indexOf(host) + 1);
 }
 
 /**
@@ -12375,6 +12422,13 @@ function mdDiagramToolClick(button) {
     case 'savePng':
       mdDiagramBusy(button, () => mdDiagramSave(host, 'png', button));
       break;
+    case 'openTab':
+      if ((host.dataset.mermaidSource || '').length > MD_DIAGRAM_TAB_SOURCE_MAX) {
+        mdFlash('This diagram is too long to open in a new tab.');
+        break;
+      }
+      post({ type: 'openDiagram', index: Number(mdDiagramIndex(host)), source: host.dataset.mermaidSource || '' });
+      break;
     case 'full':
       mdDiagramOpenFull(host, button);
       break;
@@ -12409,7 +12463,7 @@ function mdDiagramOnKeyDown(event) {
   const bar = target.closest('.md-diagram-tools');
   const stage = target.closest('.md-diagram-stage');
   if (!bar && !stage) return;
-  if (event.key === 'Escape' && mdDiagramFull) {
+  if (event.key === 'Escape' && mdDiagramFull && !mdDiagramFull.tab) {
     event.preventDefault();
     event.stopPropagation();
     mdDiagramCloseFull();
@@ -12476,23 +12530,28 @@ function mdDiagramOnPointerDown(event) {
   event.preventDefault();
   let last = { x: event.clientX, y: event.clientY };
   let travelled = 0;
-  host.setPointerCapture(event.pointerId);
   host.classList.add('md-diagram-dragging');
   const move = (/** @type {PointerEvent} */ e) => {
+    if (!e.buttons) return end(e); // released outside the window, before the capture
     travelled += Math.abs(e.clientX - last.x) + Math.abs(e.clientY - last.y);
+    // Not at the press: the browser sends the click to the element with the capture, so a link would never open.
+    if (travelled > MD_DIAGRAM_DRAG_SLOP && !host.hasPointerCapture(e.pointerId)) host.setPointerCapture(e.pointerId);
     mdDiagramPan(host, e.clientX - last.x, e.clientY - last.y);
     last = { x: e.clientX, y: e.clientY };
   };
-  const end = () => {
-    host.removeEventListener('pointermove', move);
-    host.removeEventListener('pointerup', end);
-    host.removeEventListener('pointercancel', end);
+  const end = (/** @type {PointerEvent} */ e) => {
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', end);
+    document.removeEventListener('pointercancel', end);
     host.classList.remove('md-diagram-dragging');
-    if (travelled > MD_DIAGRAM_DRAG_SLOP) mdDiagramDrag.suppressClick = true;
+    if (e.type !== 'pointerup' || travelled <= MD_DIAGRAM_DRAG_SLOP) return;
+    mdDiagramDrag.suppressClick = true;
+    window.setTimeout(() => (mdDiagramDrag.suppressClick = false)); // only the click of this release, not a later key press
   };
-  host.addEventListener('pointermove', move);
-  host.addEventListener('pointerup', end);
-  host.addEventListener('pointercancel', end);
+  // On the document: a short press can end outside the box, before the capture.
+  document.addEventListener('pointermove', move);
+  document.addEventListener('pointerup', end);
+  document.addEventListener('pointercancel', end);
 }
 
 // ----- diagram image: SVG text, PNG, copy, save -----
@@ -12608,7 +12667,7 @@ async function mdDiagramCopy(host, button) {
 async function mdDiagramSave(host, format, button) {
   const svg = mdDiagramSvg(host);
   if (!svg) return;
-  const index = host.dataset.diagramIndex || String(Array.from(mdState.article ? mdState.article.querySelectorAll('.mermaid') : []).indexOf(host) + 1);
+  const index = mdDiagramIndex(host);
   const name = `${(mdState.fileName || 'diagram').replace(/\.[^./\\]*$/, '') || 'diagram'}-diagram-${index}`;
   try {
     if (format === 'svg') {
@@ -12643,36 +12702,10 @@ function mdDiagramOpenFull(host, opener) {
   const svg = mdDiagramSvg(host);
   if (!app || !svg) return;
   // A copy with fresh ids, so the ids of the page stay unique while both are on screen.
-  const template = document.createElement('template');
-  template.innerHTML = mdFreshSvgIds(svg.outerHTML, svg.id);
-  mdHardenSvg(template.content);
-  const picture = template.content.firstElementChild;
-  if (!(picture instanceof SVGSVGElement)) return;
-  picture.style.removeProperty('transform');
-  picture.style.removeProperty('transform-origin');
-  const index = host.dataset.diagramIndex || String(Array.from(mdState.article ? mdState.article.querySelectorAll('.mermaid') : []).indexOf(host) + 1);
-  const stage = h('div', {
-    class: 'md-diagram-stage',
-    tabindex: '0',
-    role: 'group',
-    'aria-label': 'Diagram',
-    'aria-description': MD_DIAGRAM_TOOLS_HINT,
-    dataset: { mermaidSource: host.dataset.mermaidSource || '', diagramIndex: index },
-  }, picture);
-  const status = h('div', { class: 'fv-sr-only', role: 'status', 'aria-live': 'polite' });
-  const overlay = h('div', { class: 'md-diagram-full', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Diagram, full screen' }, stage, mdDiagramToolbar(true), status);
-  overlay.addEventListener('click', (event) => {
-    const button = event.target instanceof Element ? event.target.closest('.md-diagram-btn') : null;
-    if (button instanceof HTMLElement) {
-      event.preventDefault();
-      mdDiagramToolClick(button);
-    }
-  });
-  overlay.addEventListener('keydown', mdDiagramOnKeyDown);
-  overlay.addEventListener('keydown', mdDiagramTrapTab);
-  overlay.addEventListener('focusin', mdDiagramOnFocusIn);
-  overlay.addEventListener('pointerdown', mdDiagramOnPointerDown);
-  overlay.addEventListener('wheel', mdDiagramOnWheel, { passive: false });
+  const picture = mdDiagramPicture(svg.outerHTML, svg.id);
+  if (!picture) return;
+  const { overlay, stage, status } = mdDiagramOverlay('full', host.dataset.mermaidSource || '', mdDiagramIndex(host));
+  stage.append(picture);
   for (const el of [app.querySelector('.md-toolbar'), app.querySelector('.md-body')]) if (el instanceof HTMLElement) el.inert = true;
   app.append(overlay);
   mdDiagramFull = { overlay, opener, status };
@@ -12681,18 +12714,109 @@ function mdDiagramOpenFull(host, opener) {
   mdAnnounce('Diagram in full screen. Press Escape to close.');
 }
 
-/** Tab stays inside the full-screen view: from the last tool to the diagram, from the diagram back to the tools. @param {KeyboardEvent} event */
+/**
+ * @param {string} svg  drawn by Mermaid
+ * @param {string | undefined} id  its render id
+ * @returns {SVGSVGElement | null}  a copy with fresh ids, nothing executable, no zoom
+ */
+function mdDiagramPicture(svg, id) {
+  const template = document.createElement('template');
+  template.innerHTML = mdFreshSvgIds(svg, id);
+  mdHardenSvg(template.content);
+  const picture = template.content.firstElementChild;
+  if (!(picture instanceof SVGSVGElement)) return null;
+  picture.style.removeProperty('transform');
+  picture.style.removeProperty('transform-origin');
+  return picture;
+}
+
+/**
+ * One diagram over the whole panel with its tools: the full-screen dialog, or (0.2.2) the only content of a diagram tab.
+ * @param {'full' | 'tab'} place
+ * @param {string} source
+ * @param {string} index
+ * @returns {{ overlay: HTMLElement, stage: HTMLElement, status: HTMLElement }}  the stage is empty: the caller adds the picture
+ */
+function mdDiagramOverlay(place, source, index) {
+  const stage = h('div', {
+    class: 'md-diagram-stage',
+    tabindex: '0',
+    role: 'group',
+    'aria-label': 'Diagram',
+    'aria-description': MD_DIAGRAM_TOOLS_HINT,
+    dataset: { mermaidSource: source, diagramIndex: index },
+  });
+  const status = h('div', { class: 'fv-sr-only', role: 'status', 'aria-live': 'polite' });
+  const role =
+    place === 'full' ? { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Diagram, full screen' } : { role: 'region', 'aria-label': `Diagram ${index} of ${mdState.fileName}` };
+  const overlay = h('div', { class: 'md-diagram-full', ...role }, stage, mdDiagramToolbar(place), status);
+  overlay.addEventListener('click', (event) => {
+    if (mdDiagramDrag.suppressClick) {
+      mdDiagramDrag.suppressClick = false; // the click that ends a drag, see mdOnClick
+      event.preventDefault();
+      return;
+    }
+    const target = event.target instanceof Element ? event.target : null;
+    const button = target && target.closest('.md-diagram-btn');
+    const link = target && target.closest(MD_LINK_SELECTOR);
+    if (button instanceof HTMLElement) {
+      event.preventDefault();
+      mdDiagramToolClick(button);
+    } else if (link) mdDiagramFollowLink(event, link, overlay, status);
+  });
+  overlay.addEventListener('keydown', mdDiagramOnKeyDown);
+  if (place === 'full') overlay.addEventListener('keydown', mdDiagramTrapTab);
+  overlay.addEventListener('focusin', mdDiagramOnFocusIn);
+  overlay.addEventListener('pointerdown', mdDiagramOnPointerDown);
+  overlay.addEventListener('wheel', mdDiagramOnWheel, { passive: false });
+  return { overlay, stage, status };
+}
+
+/**
+ * A link of the diagram in the full-screen view or in the diagram tab: the link rules of the Preview. A `#heading` is in the
+ * Preview behind the full-screen view, which closes; the tab has no document, so it says where the link works.
+ * @param {MouseEvent} event
+ * @param {Element} link
+ * @param {HTMLElement} overlay
+ * @param {HTMLElement} status
+ */
+function mdDiagramFollowLink(event, link, overlay, status) {
+  const href = link.getAttribute('href') ?? link.getAttributeNS(MD_XLINK_NS, 'href') ?? '';
+  if (!href.trim().startsWith('#')) return mdRouteLink(event, link, overlay, null, mdState.scroll);
+  if (mdDiagramFull && !mdDiagramFull.tab) {
+    mdDiagramCloseFull();
+    if (mdState.article) mdRouteLink(event, link, mdState.article, mdState.toc, mdState.scroll);
+    return;
+  }
+  event.preventDefault();
+  status.className = 'md-diagram-note'; // visible for a moment, not only read aloud
+  window.clearTimeout(mdDiagramDoneTimers.get(status));
+  mdDiagramDoneTimers.set(status, window.setTimeout(() => (status.className = 'fv-sr-only'), MD_STATUS_MS));
+  mdAnnounce('This link goes to a heading. It works only in the Markdown Preview.');
+}
+
+/** Moves a zoomed diagram so that a link with the focus is in view. @param {HTMLElement} host @param {Element} link */
+function mdDiagramShowLink(host, link) {
+  const box = host.getBoundingClientRect();
+  const at = link.getBoundingClientRect();
+  const shift = (/** @type {number} */ lo, /** @type {number} */ hi, /** @type {number} */ min, /** @type {number} */ max) => (lo < min ? min - lo : hi > max ? max - hi : 0);
+  mdDiagramPan(host, shift(at.left, at.right, box.left, box.right), shift(at.top, at.bottom, box.top, box.bottom));
+}
+
+/** Tab stays inside the full-screen view: the diagram, its links, the tools, and the diagram again. @param {KeyboardEvent} event */
 function mdDiagramTrapTab(event) {
   if (event.key !== 'Tab' || !mdDiagramFull) return;
-  /** @type {HTMLElement[]} */
+  /** @type {(HTMLElement | SVGElement)[]} */
   const stops = [];
-  mdDiagramFull.overlay.querySelectorAll('.md-diagram-stage, .md-diagram-btn[tabindex="0"]').forEach((el) => {
-    if (el instanceof HTMLElement) stops.push(el);
+  mdDiagramFull.overlay.querySelectorAll('.md-diagram-stage, .md-diagram-stage a, .md-diagram-btn[tabindex="0"]').forEach((el) => {
+    if (el.localName === 'a' && !el.hasAttribute('href') && !el.hasAttributeNS(MD_XLINK_NS, 'href')) return;
+    if (el instanceof HTMLElement || el instanceof SVGElement) stops.push(el);
   });
   const at = stops.findIndex((el) => el === document.activeElement);
   const next = (at + (event.shiftKey ? -1 : 1) + stops.length) % stops.length;
   event.preventDefault();
-  stops[next].focus();
+  stops[next].focus({ preventScroll: true });
+  if (stops[next].localName === 'a' && stops[0] instanceof HTMLElement) mdDiagramShowLink(stops[0], stops[next]);
 }
 
 /** Escape with the focus outside the view (a click on the toolbar padding moves it to the body) also closes it. @param {KeyboardEvent} event */
@@ -12713,6 +12837,309 @@ function mdDiagramCloseFull() {
   if (app) for (const el of [app.querySelector('.md-toolbar'), app.querySelector('.md-body')]) if (el instanceof HTMLElement) el.inert = false;
   const back = open.opener instanceof HTMLElement && open.opener.isConnected ? open.opener : mdState.view;
   if (back) back.focus({ preventScroll: true });
+}
+
+// ----- a diagram in its own tab (0.2.2, M6) -----
+
+/**
+ * `diagram`: this webview is the tab of one diagram (openDiagramTab in viewerProvider.ts). It shows the full-screen view, drawn
+ * here from the source, so it follows the theme. The tab is a snapshot: an edit of the Markdown text does not change it.
+ * @param {Extract<HostMessage, { type: 'diagram' }>} msg
+ */
+function mdShowDiagramTab(msg) {
+  mdState.fileName = msg.fileName;
+  const { overlay, stage, status } = mdDiagramOverlay('tab', msg.source, String(msg.index));
+  root.replaceChildren(h('div', { class: 'md-app md-diagram-tab' }, overlay));
+  mdDiagramFull = { overlay, opener: null, status, tab: true };
+  mdMermaid.current = null;
+  let shown = '';
+  const draw = async () => {
+    const theme = mdMermaidTheme();
+    if (theme.key === shown) return;
+    shown = theme.key;
+    const live = () => stage.isConnected && shown === theme.key;
+    const result = await mdRenderMermaidSource(msg.source, theme, live);
+    if (!result || !live()) return;
+    const picture = typeof result.svg === 'string' ? mdDiagramPicture(result.svg, result.id) : null;
+    if (!picture) {
+      showError({ message: 'The diagram could not be drawn.', detail: result.error, canReopenAsText: false });
+      return;
+    }
+    const refocus = mdDiagramKeepFocus(stage);
+    stage.replaceChildren(picture);
+    refocus();
+    mdDiagramApply(stage); // a new theme keeps the zoom
+  };
+  mdObserveTheme(() => void draw());
+  onDispose(() => (mdDiagramFull = null));
+  keepScrollerFocus(stage);
+  stage.focus();
+  void draw();
+}
+
+// ----- diagram height (0.2.2, M5) -----
+// The bottom edge of a drawn diagram is a separator: drag it, or press the up and down arrow keys on it. The diagram fills the
+// box it gets. The height belongs to this view only: updates of the preview keep it, nothing is written or saved.
+
+const MD_DIAGRAM_HEIGHT_MIN = 40;
+const MD_DIAGRAM_HEIGHT_MAX = 4000;
+const MD_DIAGRAM_HEIGHT_STEP = 20;
+/** The height (px) the user gave a diagram. @type {WeakMap<Element, number>} */
+const mdDiagramHeights = new WeakMap();
+
+/** @param {HTMLElement} div  the `.mermaid` box @returns {HTMLElement} */
+function mdDiagramResizeHandle(div) {
+  const handle = h('div', {
+    class: 'md-diagram-resize',
+    role: 'separator',
+    tabindex: '0',
+    title: 'Drag to change the height (Up, Down)',
+    'aria-label': 'Diagram height',
+    'aria-orientation': 'horizontal',
+    'aria-valuemin': MD_DIAGRAM_HEIGHT_MIN,
+    'aria-valuemax': MD_DIAGRAM_HEIGHT_MAX,
+    'aria-valuenow': MD_DIAGRAM_HEIGHT_MIN, // the real one comes with the layout (mdOnDiagramResize)
+  });
+  /** @param {number} height */
+  const set = (height) => {
+    // Room for the tools with their 6 px margins: they wrap to more rows in a narrow panel.
+    const tools = div.querySelector(':scope > .md-diagram-tools');
+    const min = Math.max(MD_DIAGRAM_HEIGHT_MIN, tools instanceof HTMLElement ? tools.offsetHeight + 12 : 0);
+    handle.setAttribute('aria-valuemin', String(min));
+    mdDiagramHeights.set(div, Math.round(clamp(height, min, MD_DIAGRAM_HEIGHT_MAX)));
+    mdDiagramApplyHeight(div);
+    mdDiagramApply(div); // a zoomed diagram stays in its box
+  };
+  handle.addEventListener('keydown', (event) => {
+    const step = event.key === 'ArrowDown' ? MD_DIAGRAM_HEIGHT_STEP : event.key === 'ArrowUp' ? -MD_DIAGRAM_HEIGHT_STEP : 0;
+    if (!step || event.ctrlKey || event.metaKey || event.altKey) return;
+    event.preventDefault();
+    set(div.offsetHeight + step);
+  });
+  handle.addEventListener('pointerdown', (event) => {
+    event.stopPropagation(); // not a drag of the zoomed diagram
+    if (event.button !== 0) return;
+    event.preventDefault();
+    handle.focus({ preventScroll: true });
+    const height = parseFloat(getComputedStyle(div).height) || div.offsetHeight;
+    const from = { y: event.clientY, height, zoom: div.getBoundingClientRect().height / height || 1 }; // the page can be zoomed
+    const move = (/** @type {PointerEvent} */ e) => set(from.height + (e.clientY - from.y) / from.zoom);
+    const end = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', end);
+      handle.removeEventListener('pointercancel', end);
+    };
+    handle.setPointerCapture(event.pointerId);
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+  });
+  return handle;
+}
+
+/** Puts the user's height on a drawn diagram, or on the placeholder of one that is still drawn. @param {HTMLElement} div */
+function mdDiagramApplyHeight(div) {
+  const height = mdDiagramHeights.get(div);
+  if (height === undefined) return;
+  if (mdDiagramSvg(div)) div.classList.add('md-diagram-sized');
+  else if (!div.classList.contains('md-mermaid-pending')) return; // the error box keeps its own height
+  div.style.height = `${height}px`;
+}
+
+/**
+ * An update replaces blocks: a diagram keeps the height the user gave it when its source is still there, or when its source was
+ * edited (then the new diagram in its place gets it).
+ * @param {Node[]} removed
+ * @param {Node[]} added
+ */
+function mdDiagramKeepHeights(removed, added) {
+  const before = removed.flatMap(mdDiagramsIn);
+  if (!before.some((div) => mdDiagramHeights.has(div))) return;
+  const after = added.flatMap(mdDiagramsIn);
+  /** @param {Element} from @param {Element} to */
+  const move = (from, to) => {
+    const height = mdDiagramHeights.get(from);
+    if (height === undefined || !(to instanceof HTMLElement)) return;
+    mdDiagramHeights.set(to, height);
+    mdDiagramApplyHeight(to);
+  };
+  const edited = before.filter((div) => {
+    const same = after.findIndex((el) => el.getAttribute('data-mermaid-source') === div.getAttribute('data-mermaid-source'));
+    if (same >= 0) move(div, after.splice(same, 1)[0]);
+    return same < 0;
+  });
+  if (edited.length === after.length) edited.forEach((div, i) => move(div, after[i]));
+}
+
+// ----- MARKDOWN: IMAGES -----
+// (0.2.2, M4) Copy image and Open image, like the menu of VS Code's own preview: right click, or Enter / Shift+F10 / the Menu key
+// on an image. Opening goes to the host as `openLink` with the path of the document, so the link policy decides. Copying
+// loads the picture again inside the page (the CSP decides) and never asks the host.
+
+/** @type {{ el: HTMLElement, back: HTMLElement | SVGElement | null, stop: AbortController } | null} */
+let mdImageMenu = null;
+
+/** Every image is a tab stop, except in a link (the link is one already). @param {ParentNode} container */
+function mdAddImageStops(container) {
+  container.querySelectorAll('img').forEach((img) => {
+    if (img.closest('a, button, summary, .mermaid')) return;
+    img.tabIndex = 0;
+    img.setAttribute('aria-keyshortcuts', 'Enter Shift+F10');
+    if (!(img.getAttribute('alt') || img.getAttribute('aria-label') || '').trim()) img.setAttribute('aria-label', mdImageName(img));
+  });
+}
+
+/** The name of an image without alt text: its title, else "Image" and the file name. @param {HTMLImageElement} img @returns {string} */
+function mdImageName(img) {
+  const title = (img.getAttribute('title') || '').trim();
+  if (title) return title;
+  const src = img.getAttribute('data-src') || img.getAttribute('src') || '';
+  let file = /^data:/i.test(src) ? '' : src.replace(/[?#].*$/s, '').replace(/^.*[\\/]/s, '');
+  try {
+    file = decodeURIComponent(file);
+  } catch {
+    // malformed escape: the name as written
+  }
+  return `Image ${file}`.trim();
+}
+
+/** @param {HTMLElement} view */
+function mdWatchImages(view) {
+  view.addEventListener('contextmenu', (event) => {
+    const img = event.target instanceof HTMLImageElement ? mdImageOf(event.target) : null;
+    if (!img) return; // VS Code's own menu
+    event.preventDefault();
+    mdImageOpenMenu(img, event.clientX, event.clientY);
+  });
+  view.addEventListener('keydown', (event) => {
+    const menuKey = event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey);
+    if (!menuKey && !(event.key === 'Enter' && event.target instanceof HTMLImageElement)) return;
+    const img = mdImageOf(event.target);
+    if (!img) return;
+    event.preventDefault();
+    const box = img.getBoundingClientRect();
+    mdImageOpenMenu(img, Math.max(box.left, 0) + 8, Math.max(box.top, 0) + 8);
+  });
+}
+
+/** The image a menu is asked for: the target, or the only image of a link or a summary that has the focus. @param {EventTarget | null} target @returns {HTMLImageElement | null} */
+function mdImageOf(target) {
+  if (!(target instanceof Element) || !mdState.article || !mdState.article.contains(target) || target.closest('.mermaid')) return null;
+  const images = target.matches('a, summary') ? target.querySelectorAll('img') : [target];
+  const img = images.length === 1 || !(target.textContent || '').trim() ? images[0] : null;
+  return img instanceof HTMLImageElement ? img : null;
+}
+
+/**
+ * What "Open image" sends: the path as written in the document (`data-src` of the renderer, only when the image really shows a
+ * file of this webview), else the address. '' for an image inside the document (data:).
+ * @param {HTMLImageElement} img
+ */
+function mdImageHref(img) {
+  const src = (img.getAttribute('src') || '').trim();
+  const original = img.getAttribute('data-src') || '';
+  // <picture> or srcset shows another file: its path in the document is not known here, only a web address can be opened.
+  if (img.currentSrc && img.currentSrc !== img.src) return /^https?:/i.test(img.currentSrc) && !mdIsResourceUri(img.currentSrc) ? img.currentSrc : '';
+  if (original && mdIsRelativeReference(original) && mdIsResourceUri(img.src)) return original;
+  return /^data:/i.test(src) ? '' : src;
+}
+
+/**
+ * @param {HTMLImageElement} img
+ * @param {number} x
+ * @param {number} y
+ */
+function mdImageOpenMenu(img, x, y) {
+  mdImageCloseMenu();
+  const href = mdImageHref(img);
+  /** @param {string} label @param {() => void} run */
+  const item = (label, run) =>
+    h('button', { class: 'fv-menu-item', type: 'button', role: 'menuitem', onclick: () => (mdImageCloseMenu(true), run()) }, h('span', { class: 'fv-menu-label' }, label));
+  const items = [item('Copy image', () => void mdImageCopy(img))];
+  if (href) items.push(item(/^https?:/i.test(href) ? 'Open image in browser' : 'Open image', () => post({ type: 'openLink', href })));
+  const menu = h('div', { class: 'fv-menu', role: 'menu', 'aria-label': 'Image menu' }, ...items);
+  menu.addEventListener('contextmenu', (event) => event.preventDefault()); // the Menu key: the browser's event comes after ours
+  menu.addEventListener('keydown', (event) => {
+    const at = items.findIndex((el) => el === document.activeElement);
+    const next = { ArrowDown: at + 1, ArrowUp: at - 1 + items.length, Home: 0, End: items.length - 1 }[event.key];
+    if (event.key === 'Escape' || event.key === 'Tab') mdImageCloseMenu(true);
+    else if (event.key === 'Enter' && event.repeat) void 0; // still the key press that opened the menu
+    else if (next !== undefined) items[next % items.length].focus();
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  menu.addEventListener('focusout', (event) => {
+    if (!(event.relatedTarget instanceof Node && menu.contains(event.relatedTarget))) mdImageCloseMenu();
+  });
+  /** @type {HTMLElement | SVGElement} */
+  const back = img.closest('a, summary') ?? img;
+  const stop = new AbortController();
+  mdImageMenu = { el: menu, back, stop };
+  root.append(menu);
+  // The image moves away. The position is compared: the scroll event of the Tab press before can come late.
+  const view = mdState.view;
+  const top = view ? view.scrollTop : 0;
+  view?.addEventListener('scroll', () => view.scrollTop !== top && mdImageCloseMenu(true), { signal: stop.signal });
+  menu.style.left = `${clamp(x, 4, Math.max(4, window.innerWidth - menu.offsetWidth - 4))}px`;
+  menu.style.top = `${clamp(y, 4, Math.max(4, window.innerHeight - menu.offsetHeight - 4))}px`;
+  items[0].focus({ preventScroll: true });
+}
+
+/** @param {boolean} [focusBack]  give the focus back to the image (or its link) */
+function mdImageCloseMenu(focusBack = false) {
+  const open = mdImageMenu;
+  if (!open) return;
+  mdImageMenu = null; // first: removing the focused menu fires its focusout
+  open.stop.abort();
+  open.el.remove();
+  if (focusBack) (open.back && open.back.isConnected ? open.back : mdState.view)?.focus({ preventScroll: true });
+}
+
+/**
+ * Copies the image as a picture (PNG). A remote image whose server does not allow it: its address, as text.
+ * @param {HTMLImageElement} img
+ */
+async function mdImageCopy(img) {
+  const src = img.currentSrc || img.src;
+  try {
+    const png = await mdImagePng(img, src);
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+    mdFlash('Image copied.');
+  } catch (err) {
+    log('info', `Could not copy an image as a picture: ${mdErrorMessage(err)}`);
+    if (!/^https?:/i.test(src) || mdIsResourceUri(src)) return mdFlash('The image could not be copied.');
+    try {
+      await mdWriteClipboard(src);
+      mdFlash('The picture could not be copied. Its address was copied.');
+    } catch {
+      mdFlash('The image could not be copied.');
+    }
+  }
+}
+
+/**
+ * @param {HTMLImageElement} img
+ * @param {string} src
+ * @returns {Promise<Blob>}
+ */
+async function mdImagePng(img, src) {
+  // Loaded again with CORS: the canvas of an image from another origin cannot be read otherwise. VS Code allows it for local files.
+  const picture = new Image();
+  picture.crossOrigin = 'anonymous';
+  await new Promise((resolve, reject) => {
+    picture.onload = resolve;
+    picture.onerror = () => reject(new Error('The image could not be loaded for a copy.'));
+    picture.src = src;
+  });
+  const width = picture.naturalWidth || img.width || 1;
+  const height = picture.naturalHeight || img.height || 1;
+  const scale = Math.min(1, MD_DIAGRAM_PNG_MAX_SIDE / Math.max(width, height), Math.sqrt(MD_DIAGRAM_PNG_MAX_PIXELS / (width * height)));
+  const canvas = new OffscreenCanvas(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)));
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('No canvas.');
+  context.drawImage(picture, 0, 0, canvas.width, canvas.height);
+  return canvas.convertToBlob({ type: 'image/png' });
 }
 
 // ----- MARKDOWN: CODE COPY -----

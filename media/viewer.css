@@ -2709,6 +2709,12 @@ body.vscode-reduce-motion .md-view .md-copy-button {
   color: color-mix(in srgb, var(--vscode-errorForeground) 70%, var(--vscode-editor-foreground)) !important;
 }
 
+/* (0.2.2 M4) An image is a tab stop: its menu copies or opens it. */
+.md-view .md-article img:focus-visible {
+  outline: 2px solid var(--vscode-focusBorder);
+  outline-offset: 2px;
+}
+
 /* ----- MARKDOWN: MERMAID ----- */
 .md-view .md-article .mermaid {
   overflow-x: auto;
@@ -2900,6 +2906,10 @@ body.vscode-reduce-motion .md-view .md-copy-button {
   -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 1.75v8.5M4.5 6.75 8 10.25l3.5-3.5M2 14.25h12'/%3E%3C/svg%3E");
   mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 1.75v8.5M4.5 6.75 8 10.25l3.5-3.5M2 14.25h12'/%3E%3C/svg%3E");
 }
+.md-app .md-diagram-btn[data-act='openTab']::before {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1.75 5.75v7.5a1 1 0 0 0 1 1h7.5M4.75 1.75h8.5a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1v-7.5a1 1 0 0 1 1-1zM3.75 4.75h10.5'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1.75 5.75v7.5a1 1 0 0 0 1 1h7.5M4.75 1.75h8.5a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1v-7.5a1 1 0 0 1 1-1zM3.75 4.75h10.5'/%3E%3C/svg%3E");
+}
 .md-app .md-diagram-btn[data-act='full']::before {
   -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.75 1.75h4.5v4.5M14.25 1.75 9.5 6.5M6.25 14.25h-4.5v-4.5M1.75 14.25 6.5 9.5'/%3E%3C/svg%3E");
   mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9.75 1.75h4.5v4.5M14.25 1.75 9.5 6.5M6.25 14.25h-4.5v-4.5M1.75 14.25 6.5 9.5'/%3E%3C/svg%3E");
@@ -2922,6 +2932,48 @@ body.vscode-reduce-motion .md-view .md-copy-button {
 }
 .md-app .md-diagram-dragging > svg {
   cursor: grabbing;
+}
+/* (0.2.2 M5) The bottom edge changes the height; a diagram with the user's height fills its box, as in the full-screen view. */
+.md-view .md-article .mermaid.md-diagram-sized {
+  box-sizing: border-box;
+  overflow: hidden;
+}
+.md-view .md-article .mermaid.md-diagram-sized > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: none !important; /* Mermaid sets an inline max-width */
+}
+.md-app .md-diagram-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 8px;
+  cursor: ns-resize;
+  touch-action: none;
+}
+.md-app .md-diagram-resize::after {
+  content: '';
+  position: absolute;
+  bottom: 2px;
+  left: calc(50% - 24px);
+  width: 48px;
+  height: 4px;
+  background-color: var(--vscode-icon-foreground, var(--vscode-editor-foreground));
+  border-radius: 2px;
+  opacity: 0;
+}
+.md-view .md-article .mermaid:hover > .md-diagram-resize::after {
+  opacity: 0.6;
+}
+.md-view .md-article .mermaid > .md-diagram-resize:is(:hover, :focus, :active)::after {
+  background-color: var(--vscode-focusBorder, currentColor);
+  opacity: 1;
+}
+.md-app .md-diagram-resize:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
 }
 /* Full screen: a dialog over the whole preview, the diagram fitted to it. */
 .md-app .md-diagram-full {
@@ -2951,6 +3003,23 @@ body.vscode-reduce-motion .md-view .md-copy-button {
 .md-app .md-diagram-full > .md-diagram-tools {
   top: 8px;
   right: 8px;
+}
+/* (0.2.2) A short message in the tab of a diagram; empty it takes no room, so the live region is never hidden. */
+.md-app .md-diagram-note {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  z-index: 3;
+  max-width: calc(100% - 32px);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+.md-app .md-diagram-note:not(:empty) {
+  padding: 6px 12px;
+  color: var(--vscode-editorWidget-foreground, var(--vscode-editor-foreground));
+  background-color: var(--vscode-editorWidget-background, var(--vscode-editor-background, Canvas));
+  border: 1px solid var(--vscode-contrastBorder, var(--vscode-editorWidget-border, var(--md-border-muted)));
+  border-radius: 4px;
 }
 @media (hover: none) {
   .md-app .md-diagram-tools {

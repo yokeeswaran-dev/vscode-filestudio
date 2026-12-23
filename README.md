@@ -98,7 +98,10 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 ### 📝 Markdown preview and editor
 - GitHub-style preview with **math (KaTeX)**, **Mermaid diagrams**, code highlighting and clickable task lists.
 - Each diagram has a small toolbar on hover or focus: **zoom**, **pan**, **fit to screen**, **copy**, **save as SVG or
-  PNG** and **full screen**. It does not move the text. The Preview looks the same as the **Edit** mode.
+  PNG**, **open in a new tab** and **full screen**. It does not move the text. The Preview looks the same as the **Edit** mode.
+- Drag the **bottom edge of a diagram** to change its height, or Tab to the edge and press the up and down arrow keys. The
+  height is not saved in the file. A diagram in its own tab does not follow later edits: click the button again to update it.
+- Right-click an **image** (or Tab to it and press Enter) to **copy it as a picture** or **open** the image file.
 - Toolbar: **Preview**, **Edit** (edit the formatted document directly) and **Text edit** (switch this tab to VS Code's
   plain text editor at the same place). To come back in the same mode and at the same place, press **Ctrl+Shift+V**
   (**Cmd+Shift+V** on macOS) or click **Back to Preview** / **Back to Edit** in the status bar.

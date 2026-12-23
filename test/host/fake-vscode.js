@@ -502,6 +502,9 @@ function makeEditor(document) {
     },
   };
 }
+/** (0.2.2) Panels of createWebviewPanel, oldest first (emptied by reset). */
+const webviewPanels = [];
+
 const window = {
   createOutputChannel: (name, options) => createLogChannel(name, options),
   showInformationMessage: async (message, ...items) => {
@@ -518,6 +521,14 @@ const window = {
   showSaveDialog: async (options) => {
     record('saveDialog', options?.defaultUri?.fsPath);
     return saveDialog.answer(options);
+  },
+  /** (0.2.2) A webview tab made by the extension itself (a diagram in its own tab); test helper `T.webviewPanels`. */
+  createWebviewPanel: (viewType, title, viewColumn, options) => {
+    record('createWebviewPanel', viewType, title, viewColumn);
+    const panel = createPanel(viewColumn);
+    Object.assign(panel, { viewType, title, createOptions: options, reveals: 0, reveal: () => void panel.reveals++ });
+    webviewPanels.push(panel);
+    return panel;
   },
   registerCustomEditorProvider: (viewType, provider, options) => {
     registrations.providers.push({ viewType, provider, options });
@@ -662,6 +673,7 @@ const extensions = { getExtension: () => undefined };
 /** Clears recorded calls, logs, tabs, documents, settings and registrations between tests. */
 function reset() {
   calls.length = 0;
+  webviewPanels.length = 0;
   logLines.length = 0;
   tabGroup.tabs = [];
   textDocuments.clear();
@@ -735,6 +747,7 @@ module.exports = {
       onDidChangeVisibleRanges.fire({ textEditor, visibleRanges: textEditor.visibleRanges });
     },
     createPanel,
+    webviewPanels,
     addTab,
     reset,
     /** Delivers a file event ('create' | 'change' | 'delete') to every matching watcher. */
