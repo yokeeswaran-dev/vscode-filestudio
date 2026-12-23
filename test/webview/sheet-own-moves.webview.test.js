@@ -64,6 +64,11 @@ function modelHost() {
       if (msg.type !== 'edit') return [];
       host.edits.push(msg.intent);
       if (gate) await gate.wait;
+      if (host.refuse) {
+        const reason = host.refuse;
+        host.refuse = null;
+        return [{ type: 'editResult', editId: msg.editId, accepted: false, code: 'blocked', reason, version: host.version }];
+      }
       const plan = S.planEdit(model, msg.intent);
       const no = (code, reason, where) => [{ type: 'editResult', editId: msg.editId, accepted: false, code, reason, ...(where ? { where } : {}), version: host.version }];
       if ('invalid' in plan) return no('invalid', plan.invalid);
@@ -317,5 +322,184 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
       return [e.classList.contains('fv-menu-disabled') || e.getAttribute('aria-disabled') === 'true', e.title];
     });
     assert.deepEqual(item, [true, 'FileStudio cannot save cleared formats yet. Use Clear contents, or clear the formats in Excel.']);
+  }));
+
+  // p18-s5b (found in real VS Code)
+  const addSheet = (view) => view.eval(() => document.querySelector('.fv-tab-add').click());
+  const duplicate = async (view, name) => {
+    await view.eval((n) => [...document.querySelectorAll('.fv-tab')].find((t) => t.textContent === n).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 100, clientY: 300 })), name);
+    await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].find((e) => /^Duplicate/.test(e.textContent)).click());
+  };
+  const added = (host) => host.meta().sheets.find((s) => !['s1', 's2', 's3'].includes(s.id))?.id;
+
+  test('a new or duplicated sheet opens; what is typed before the answer goes into it, not into the old sheet', withView(async ({ host, view, g, p }) => {
+    await addSheet(view);
+    await view.settle();
+    assert.equal(await g.activeTab(), host.names()[3]);
+    await p.keyboard.type('here');
+    await p.keyboard.press('Enter');
+    await view.settle();
+    const first = added(host);
+    assert.equal(host.text(first, 0, 0), 'here');
+    await g.clickTab('Data');
+    await g.clickCell(3, 0);
+    host.hold();
+    await addSheet(view);
+    await p.keyboard.type('North salez');
+    await p.keyboard.press('Backspace');
+    await p.keyboard.type('s');
+    await p.keyboard.press('Enter');
+    await p.keyboard.type('12');
+    await p.keyboard.press('Tab');
+    await p.keyboard.type('open');
+    assert.equal(await box(view), null, 'no editor in the old sheet');
+    host.release();
+    await view.settle();
+    const id = host.meta().sheets[4].id;
+    assert.equal(await g.activeTab(), host.names()[4]);
+    assert.equal(await box(view), 'open');
+    await p.keyboard.type('ed');
+    await p.keyboard.press('Enter');
+    await view.settle();
+    assert.deepEqual([host.text(id, 0, 0), host.text(id, 1, 0), host.text(id, 1, 1)], ['North sales', 12, 'opened']);
+    assert.equal(host.text('s1', 3, 0), 'r4c1', 'the old sheet is not touched');
+    // Duplicate: typing replaces A1 of the copy only.
+    await g.clickTab('Two');
+    host.hold();
+    await duplicate(view, 'Two');
+    await p.keyboard.type('copy');
+    await p.keyboard.press('Enter');
+    host.release();
+    await view.settle();
+    const copy = host.meta().sheets.find((s) => s.name === 'Two (2)').id;
+    assert.deepEqual([host.text('s2', 0, 0), host.text(copy, 0, 0)], ['two', 'copy']);
+  }));
+
+  test('a new or duplicated sheet does not open when the user went to another tab or cell meanwhile', withView(async ({ host, view, g, p }) => {
+    for (const [start, tab, cell] of [[(v) => duplicate(v, 'Data'), 'Two', [1, 1]], [addSheet, 'Three', null], [addSheet, null, [4, 1]]]) {
+      await g.clickTab('Data');
+      const xy = cell && (await g.cellXY(...cell));
+      host.hold();
+      await start(view);
+      if (tab) await view.eval((n) => [...document.querySelectorAll('.fv-tab')].find((t) => t.textContent === n).click(), tab);
+      if (xy) await p.mouse.click(xy.x, xy.y);
+      host.release();
+      await sleep(100);
+      await view.settle();
+      assert.equal(await g.activeTab(), tab ?? 'Data');
+      await p.keyboard.type('77');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      const id = { Two: 's2', Three: 's3', Data: 's1' }[tab ?? 'Data'];
+      assert.equal(host.text(id, ...(cell ?? [0, 0])), 77);
+    }
+    assert.equal(host.text(host.meta().sheets.find((s) => s.name === 'Data (2)').id, 0, 0), 'r1c1', 'the copy is not touched');
+  }));
+
+  test('keys pressed for a new sheet: gone with a message when the sheet is refused or the user goes elsewhere; paste, F2, an IME and Bold wait', withView(async ({ host, view, g, p }) => {
+    await g.clickCell(3, 0);
+    host.hold();
+    await addSheet(view);
+    for (const [key, mods] of [['F2', []], ['KeyB', ['Control']], ['KeyV', ['Control']]]) {
+      for (const m of mods) await p.keyboard.down(m);
+      await p.keyboard.press(key);
+      for (const m of mods) await p.keyboard.up(m);
+      assert.match(await status(view), /new sheet is not open yet/, key);
+    }
+    await view.eval(() => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Process', keyCode: 229, bubbles: true, cancelable: true })));
+    assert.equal(await box(view), null);
+    await p.keyboard.type('Title');
+    await g.clickTab('Two');
+    host.release();
+    await sleep(100);
+    await view.settle();
+    assert.equal(await g.activeTab(), 'Two');
+    assert.match(await status(view), /typed for the new sheet was not kept/);
+    assert.deepEqual(host.edits.map((e) => e.kind), ['sheetAdd']);
+    assert.deepEqual([host.text('s1', 3, 0), host.text('s2', 0, 0)], ['r4c1', 'two']);
+    // refused
+    await p.keyboard.press('ArrowDown');
+    host.refuse = 'No more sheets.';
+    host.hold();
+    await addSheet(view);
+    await p.keyboard.type('Title');
+    host.release();
+    await sleep(100);
+    await view.settle();
+    assert.match(await status(view), /No more sheets\./);
+    await p.keyboard.type('x');
+    assert.equal(await box(view), 'x', 'typing works again in the old sheet');
+    await p.keyboard.press('Escape');
+  }));
+
+  test('"+" by keyboard gives the focus to the grid: a space in the text adds no sheet', withView(async ({ host, view, p }) => {
+    await view.eval(() => document.querySelector('.fv-tab-add').focus());
+    await p.keyboard.press('Enter');
+    await view.settle();
+    await p.keyboard.type('North sales');
+    await p.keyboard.press('Enter');
+    await view.settle();
+    assert.equal(host.names().length, 4);
+    assert.equal(host.text(added(host), 0, 0), 'North sales');
+  }));
+
+  test('Ctrl+S after typing for a new sheet saves the typed text too; an insert on its way before "+" does not stop the new sheet', withView(async ({ host, view, g, p }) => {
+    await g.clickCell(2, 0);
+    host.hold();
+    await click(view, 'Insert row');
+    await addSheet(view);
+    await p.keyboard.type('Title');
+    await p.keyboard.down('Control');
+    await p.keyboard.press('KeyS');
+    await p.keyboard.up('Control');
+    host.release();
+    await sleep(100);
+    await view.settle();
+    assert.equal(host.text(added(host), 0, 0), 'Title');
+    assert.equal((await view.posted('edit')).at(-1).then, 'save');
+    assert.equal(host.text('s1', 2, 0), '');
+  }));
+
+  test('the sheet name being typed marks the tab unsaved (once), so closing it asks first', withView(async ({ view, p }) => {
+    await view.eval(() => document.querySelector('.fv-tab-active').focus());
+    await p.keyboard.press('F2');
+    await view.clearPosted();
+    await p.keyboard.type('Half');
+    assert.equal((await view.posted('draftTyped')).length, 1);
+    await p.keyboard.press('Escape');
+  }));
+
+  test('Ctrl+Z / Ctrl+Y in the name box and the size box stay in the webview (D-026)', withView(async ({ view, g, p }) => {
+    const forwarded = async () => {
+      await view.eval(() => (window.__fwd = []));
+      await p.keyboard.down('Control');
+      await p.keyboard.press('KeyZ');
+      await p.keyboard.press('KeyY');
+      await p.keyboard.up('Control');
+      return (await view.eval(() => window.__fwd)).filter((k) => /z|y/i.test(k));
+    };
+    await g.clickCell(1, 1);
+    assert.deepEqual(await forwarded(), ['Ctrl+z', 'Ctrl+y'], 'the grid leaves them to VS Code');
+    await g.press('KeyG', ['Control']);
+    assert.deepEqual(await forwarded(), []);
+    await p.keyboard.press('Escape');
+    const xy = await view.eval(() => window.__g.hdrXY('col', 'B'));
+    await p.mouse.click(xy.x, xy.y, { button: 'right' });
+    await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].find((x) => /^Column width/.test(x.textContent)).click());
+    assert.deepEqual(await forwarded(), []);
+    await p.keyboard.press('Escape');
+  }));
+
+  test('Ctrl+S in the rename box commits the name and saves', withView(async ({ view, p }) => {
+    await view.eval(() => document.querySelector('.fv-tab-active').focus());
+    await p.keyboard.press('F2');
+    await p.keyboard.type('Facts');
+    await view.clearPosted();
+    await p.keyboard.down('Control');
+    await p.keyboard.press('KeyS');
+    await p.keyboard.up('Control');
+    await view.settle();
+    const [edit] = await view.posted('edit');
+    assert.deepEqual([edit.intent, edit.then], [{ kind: 'sheetRename', sheetId: 's1', name: 'Facts' }, 'save']);
   }));
 });

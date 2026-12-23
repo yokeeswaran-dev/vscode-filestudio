@@ -706,6 +706,7 @@ const NO_CELLS = [];
  * @property {HTMLElement} statusMsg
  * @property {HTMLElement} statusStats
  * @property {HTMLElement} statusInfo
+ * @property {HTMLElement} statusFilter  (0.2.2) which columns of the sheet are filtered
  * @property {HTMLButtonElement} zoomLabel
  * @property {HTMLElement} tooltip
  * @property {HTMLElement} ariaRow    screen-reader structure of the grid: role=row holding the active cell
@@ -960,6 +961,7 @@ function buildGridDom(msg) {
     statusMsg: status.msg,
     statusStats: status.stats,
     statusInfo: status.info,
+    statusFilter: status.filter,
     statusMode: status.mode,
     zoomLabel: status.zoomLabel,
     tooltip: h('div', { class: 'fv-tooltip', role: 'tooltip', hidden: true }),
@@ -1217,6 +1219,7 @@ function activateSheet(index, force = false) {
   if (!G) return;
   if (index < 0 || index >= G.meta.sheets.length) return;
   if (index === G.sheet && !force) return;
+  if (newSheet) newSheet.sheet = undefined; // the user went to another tab (onInvalidate sets it again)
   closeCellBox('sheetSwitch');
   hideTooltip();
   closeMenu();
@@ -1227,6 +1230,7 @@ function activateSheet(index, force = false) {
   setVirtualScroll(view, view.scrollTop, view.scrollLeft);
   G.dom.scroller.setAttribute('aria-rowcount', String(view.maxR));
   G.dom.scroller.setAttribute('aria-colcount', String(view.maxC));
+  G.dom.scroller.setAttribute('aria-readonly', String(!isCellEditable()));
   G.selVersion++;
   computeHeaderSel(view);
   renderTabs();
@@ -1449,6 +1453,7 @@ function onRows(msg) {
   }
   rowCache.blocks.set(key, block);
   evictBlocks();
+  if (foundCell) sayFound();
   G.dataVersion++;
   if (msg.sheet === G.sheet) {
     scheduleRender();
@@ -1565,6 +1570,9 @@ function onInvalidate(msg) {
   if (!G) return;
   // (0.2.2) This panel's own structural edit: what the user typed or asked for meanwhile stays (EDITING: own moves).
   const own = msg.meta && msg.editId !== undefined && ownMove?.editId === msg.editId ? ownMove.intent : null;
+  const waits = newSheetWaits();
+  const opened = own && newSheet?.editId === msg.editId ? newSheet : null;
+  if (opened) newSheet = null;
   ownMove = null;
   const held = own && msg.meta ? holdCellBox(own, msg.meta) : null;
   if (!held) {
@@ -1591,6 +1599,7 @@ function onInvalidate(msg) {
     G.saved = snapshotState();
     const activeName = G.saved.activeSheet;
     const revealedNames = new Set(Array.isArray(G.saved.revealed) ? G.saved.revealed : []);
+    const oldIds = new Set(G.meta.sheets.map((s) => s.id));
     G.meta = msg.meta;
     G.styles = msg.meta.styles.slice();
     G.styleCache.clear();
@@ -1623,6 +1632,12 @@ function onInvalidate(msg) {
       const visible = msg.meta.sheets.findIndex((s) => s.state === 'visible');
       if (msg.meta.sheets[index].state !== 'visible' && !G.revealed.has(index) && visible >= 0) index = visible;
     }
+    // A sheet this panel added or duplicated opens, like in Excel: what is typed next belongs there. Not when the user
+    // went on elsewhere meanwhile (EDITING: new sheet).
+    if (opened && waits) {
+      const added = msg.meta.sheets.findIndex((s) => !oldIds.has(s.id));
+      if (added >= 0) index = added;
+    }
     G.sheet = -1;
     activateSheet(index, true);
     if (own) {
@@ -1630,6 +1645,9 @@ function onInvalidate(msg) {
       if (!movePending()) drawnPoint = false; // the view is up to date again
     }
     if (held) releaseCellBox(held);
+    if (opened && waits) replayKeys(opened.keys);
+    else if (opened?.keys.length) setStatusMessage('What you typed for the new sheet was not kept: you went on elsewhere before it opened.', 'warn');
+    else if (own && waits) keepNewSheet();
   } else {
     G.dataVersion++;
     scheduleRender();
@@ -3163,6 +3181,7 @@ function renderHeaders(p, L, cols, rows) {
   if (p.sigHdr === sig) return;
   p.sigHdr = sig;
   const rc = p.hdrs;
+  const view = activeView();
   rcBegin(rc);
   if (cols) {
     for (let c = cols[0]; c <= cols[1]; c++) {
@@ -3170,7 +3189,7 @@ function renderHeaders(p, L, cols, rows) {
       if (!w) continue;
       const el = rcGet(rc, 'c' + c);
       setCss(el, `left:${L.hdrW + L.colLeft[c] - p.ox}px;top:${-p.oy}px;width:${w}px;height:${L.hdrH}px;`);
-      setCls(el, 'fv-ch' + headerClass(g.hdrSel.cols, c));
+      setCls(el, 'fv-ch' + headerClass(g.hdrSel.cols, c) + (columnFilter(view, c) ? ' fv-filtered' : ''));
       if (L.rtl) setHtml(el, `<span class="fv-g">${colName(c)}</span>`);
       else setText(el, colName(c));
     }
@@ -4706,6 +4725,7 @@ const announceActive = debounce(() => {
   const desc = [];
   if (cell?.note) desc.push(`Note: ${cell.note}`);
   if (cell?.link) desc.push(`Link: ${linkTarget(cell.link)}, ${IS_MAC ? 'Cmd' : 'Ctrl'}+Enter to follow`);
+  if (columnFilter(view, a.c)) desc.push(`Column ${colName(a.c)} is filtered`);
   d.ariaDesc.textContent = desc.join('. ');
   d.ariaRow.setAttribute('aria-rowindex', String(a.r + 1));
   d.ariaCell.setAttribute('aria-colindex', String(a.c + 1));
@@ -4726,7 +4746,7 @@ function onGridKeyDown(e) {
   if (e.target !== G.dom.scroller && !(e.target === document.body && document.activeElement === G.dom.scroller)) return;
   const view = activeView();
   const L = view.L;
-  if (!L) return;
+  if (!L || holdKey(e)) return;
   const ctrl = e.ctrlKey || e.metaKey;
   const shift = e.shiftKey;
   // An edit of this panel is in flight (or queued): VS Code's undo would hit the edit BEFORE it, so Ctrl+Z / Ctrl+Y are
@@ -4881,6 +4901,10 @@ function onGridKeyDown(e) {
 function onGridAppKeyDown(e) {
   if (!G || G.sheet < 0 || e.defaultPrevented || e.isComposing) return;
   const ctrl = e.ctrlKey || e.metaKey;
+  if (ctrl && !e.altKey && ['z', 'y'].includes(e.key.toLowerCase()) && /** @type {HTMLElement} */ (e.target).closest('input, textarea, [aria-modal="true"]')) {
+    e.stopPropagation(); // the browser undoes the typing; VS Code would undo the document behind the box (D-026)
+    return;
+  }
   if (e.key === 'F6' && !ctrl && !e.altKey) {
     if (!focusRegion(e.shiftKey ? -1 : 1)) return;
   } else if (ctrl && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'g') {
@@ -4889,6 +4913,11 @@ function onGridAppKeyDown(e) {
   } else if (ctrl && !e.altKey && !e.shiftKey && (e.key === 'PageDown' || e.key === 'PageUp')) {
     const focus = document.activeElement;
     const inTabs = !!focus && G.dom.tabBar.contains(focus);
+    if (focus?.closest('[aria-modal="true"]')) {
+      e.preventDefault(); // a dialog belongs to the sheet it was opened on
+      e.stopPropagation();
+      return;
+    }
     if (!switchSheet(e.key === 'PageDown' ? 1 : -1)) return;
     // The tab strip was rebuilt: keep the focus on the (new) active tab; from the menu, go back to the grid.
     if (inTabs) /** @type {HTMLElement | null} */ (G.dom.tabStrip.querySelector('.fv-tab-active'))?.focus();
@@ -4900,9 +4929,10 @@ function onGridAppKeyDown(e) {
     if (G.cellBox || !findStep(e.shiftKey ? 'prev' : 'next')) return;
   } else if (ctrl && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'a') {
     // On a tab, a bar button or the menu, select-all would highlight the whole view's text (the browser's, or VS
-    // Code's run on the page): nothing to select there. The name box and the cell text box select their own text.
+    // Code's run on the page): nothing to select there. A text box selects its own text, here: VS Code's select-all
+    // would come late and select what the user typed after the key, so the next character would replace it.
     const t = /** @type {HTMLElement} */ (e.target);
-    if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA') return;
+    if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) t.select();
   } else return;
   e.preventDefault();
   e.stopPropagation();
@@ -6173,6 +6203,10 @@ function sheetOnFlushRequest(id) {
   if (box && box.mode !== 'view' && !typing && box.el.value !== box.initialValue) closeCellBox('blur', false);
   // A save may make the tab clean while the editor stays open: more typing must tell the host again (B5).
   if (box && typing) box.draftSent = false;
+  if (tabRename) {
+    if (document.hasFocus() && document.activeElement === tabRename.input) tabRename.draftSent = false;
+    else finishTabRename(true);
+  }
   // The committed edit may wait behind an edit in flight: the host is told once every edit has been sent and answered.
   const started = Date.now();
   const answer = () => {
@@ -6606,11 +6640,11 @@ const editRollback = new Map();
 
 /**
  * Sends an edit whose change the view already shows; each part puts one target back when the host refuses the edit.
- * @param {EditIntent} intent @param {[string, () => void][]} parts [target key, undo] @param {() => void} after
+ * @param {EditIntent} intent @param {[string, () => void][]} parts [target key, undo] @param {() => void} after @param {'save'} [then]
  */
-function sendUiEdit(intent, parts, after) {
+function sendUiEdit(intent, parts, after, then) {
   const id = nextEditId;
-  sendEdit(intent);
+  sendEdit(intent, then);
   if (nextEditId !== id) editRollback.set(id, { parts: new Map(parts), after });
 }
 
@@ -6788,6 +6822,81 @@ function releaseCellBox(box) {
   relayoutSoon();
 }
 
+// ----- EDITING: new sheet -----
+// (0.2.2) "+", Insert sheet and Duplicate open the new sheet when the host has it, which can take a second while a save
+// runs. Keys pressed before that belong to the new sheet (Excel shows it at once), so they wait and run there. A click
+// on a cell or tab, an edit or another box means that the user went on elsewhere: then the sheet does not open.
+
+/** The sheet this panel waits for. `sheet` / `sel`: what was active when it was asked for. @type {{ editId: number, sheet: SheetId | undefined, sel: Selection, keys: KeyboardEventInit[] } | null} */
+let newSheet = null;
+
+const NOT_OPEN_YET = 'The new sheet is not open yet. Do it again.';
+
+/** @param {EditIntent} intent  sheetAdd or sheetDuplicate */
+function addNewSheet(intent) {
+  const g = G;
+  if (!g) return;
+  g.dom.scroller.focus({ preventScroll: true }); // before the edit: an open editor commits first
+  if (newSheet?.keys.length && newSheetWaits()) return setStatusMessage(NOT_OPEN_YET, 'info');
+  const editId = nextEditId;
+  sendEdit(intent);
+  if (nextEditId === editId) return;
+  newSheet = { editId, sheet: undefined, sel: activeView().sel, keys: [] };
+  keepNewSheet();
+}
+
+/** Is a new sheet on its way, and the user still where it was asked for? */
+function newSheetWaits() {
+  const g = G;
+  const n = newSheet;
+  if (!g || !n || g.sheet < 0 || g.cellBox) return false;
+  const edits = [g.inFlightEdit, ...g.sendQueue].filter((m) => m?.type === 'edit');
+  const at = edits.findIndex((m) => m?.type === 'edit' && m.editId === n.editId);
+  if ((at < 0 && ownMove?.editId !== n.editId) || at < edits.length - 1) return false; // gone, or another edit after it
+  const focus = document.activeElement;
+  return n.sheet !== undefined && g.meta.sheets[g.sheet]?.id === n.sheet && activeView().sel === n.sel && (!focus || focus === document.body || focus === g.dom.scroller);
+}
+
+/** An earlier edit of this panel changed the drawing, not the user: the new sheet still opens. */
+function keepNewSheet() {
+  if (!G || !newSheet || G.sheet < 0) return;
+  newSheet.sheet = G.meta.sheets[G.sheet]?.id;
+  newSheet.sel = activeView().sel;
+}
+
+/** A key on the grid while a new sheet is on its way: kept for it, or refused when it cannot wait. @param {KeyboardEvent} e @returns {boolean} true when handled */
+function holdKey(e) {
+  const n = newSheet;
+  if (!n || !newSheetWaits()) return false;
+  const ctrl = e.ctrlKey || e.metaKey;
+  const plain = !ctrl && !e.altKey;
+  const k = e.key.toLowerCase();
+  const typed = editStartKey(e);
+  if (typed || (plain && /^( |Enter|Tab|Backspace|Delete|Escape)$/.test(e.key)) || (n.keys.length && ctrl && !e.altKey && !e.shiftKey && k === 's')) {
+    n.keys.push({ key: e.key, code: e.code, shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, altKey: e.altKey, metaKey: e.metaKey, modifierAltGraph: e.getModifierState('AltGraph') });
+    setStatusMessage('Adding the sheet…', 'info', 0);
+  } else if (typed === '' || (plain && e.key === 'F2') || (ctrl && ['v', 'x', 'b', 'i', 'u'].includes(k)) || (e.altKey && e.key === 'ArrowDown') || (n.keys.length && (/^(Arrow|Page|Home|End|Enter|Backspace|Delete)/.test(e.key) || (ctrl && (k === 'z' || k === 'y'))))) {
+    setStatusMessage(NOT_OPEN_YET, 'info');
+  } else return false;
+  e.preventDefault();
+  e.stopPropagation();
+  return true;
+}
+
+/** The new sheet is open: the keys that waited for it run now. @param {KeyboardEventInit[]} keys */
+function replayKeys(keys) {
+  for (const init of keys) {
+    if (!G) return;
+    const el = G.cellBox?.el;
+    const key = init.key ?? '';
+    // Text for an open editor (the caret is at the end): a script's key event types nothing.
+    if (el && (key === 'Backspace' || (key.length <= 2 && !(init.ctrlKey && key.toLowerCase() === 's')))) {
+      el.value = key === 'Backspace' ? [...el.value].slice(0, -1).join('') : el.value + key;
+      onCellBoxInput(el);
+    } else if ((el ?? G.dom.scroller).dispatchEvent(new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true })) && init.ctrlKey) sendCommand('save');
+  }
+}
+
 /** Drops the queued edits (and their overlay) because the file changed under them; a command that waited goes too. */
 function dropQueuedEdits() {
   const g = G;
@@ -6799,6 +6908,7 @@ function dropQueuedEdits() {
     dropIntentOverlay(msg.intent);
     settleRollback(msg.editId, true);
   }
+  if (newSheet && g.sendQueue.some((m) => m.type === 'edit' && m.editId === newSheet?.editId)) newSheet = null;
   g.sendQueue = [];
   drawnEdits.clear();
   if (edits > 0) setStatusMessage('The file changed; your last change was not applied.', 'warn');
@@ -6811,7 +6921,9 @@ function onEditResult(msg) {
   if (!g) return;
   const sent = g.inFlightEdit;
   if (!sent || sent.editId !== msg.editId) return;
+  const waits = newSheetWaits();
   g.inFlightEdit = null;
+  if (!msg.accepted && newSheet?.editId === msg.editId) newSheet = null;
   g.version = Math.max(g.version, msg.version);
   drawnEdits.delete(msg.editId);
   settleRollback(msg.editId, !msg.accepted);
@@ -6838,6 +6950,7 @@ function onEditResult(msg) {
     reopenRejectedDraft(msg.editId);
     if (sent.intent.kind === 'sheetRename') reopenRefusedRename(sent.intent);
   }
+  if (waits) keepNewSheet();
   scheduleRender();
   updateFormulaBar();
   scheduleStats();
@@ -7207,6 +7320,7 @@ function onGridPaste(e) {
   if (!g || !dt || g.cellBox || !isCellEditable()) return;
   e.preventDefault();
   e.stopPropagation();
+  if (newSheetWaits()) return setStatusMessage(NOT_OPEN_YET, 'info');
   const table = clipboardTable(dt);
   if (table === 'tooLarge') setStatusMessage(PASTE_TOO_LARGE, 'warn');
   else if (table && table.length > 0) pasteTable(activeView(), table);
@@ -7641,11 +7755,13 @@ function onGridContextMenu(e) {
   const scope = hit.area === 'rowhdr' ? 'row' : hit.area === 'colhdr' ? 'col' : 'cell';
   if (structureEntries(view, scope).length === 0) return; // nothing to offer: VS Code's own menu, and the selection stays
   // A right click inside the selection keeps it (the menu acts on it); else it selects the cell / row / column first.
+  // On a header: only whole rows / columns count, and only the last range, the one the menu inserts at and deletes.
+  const last = view.sel.ranges[view.sel.ranges.length - 1];
   if (scope === 'cell') {
     if (!selectionContains(view, hit.r, hit.c)) selectCell(view, hit.r, hit.c);
   } else if (scope === 'row') {
-    if (!view.sel.ranges.some((rg) => hit.r >= rg.r0 && hit.r <= rg.r1 && rg.c0 === 0)) selectLines(view, 'rows', hit.r, hit.r, false);
-  } else if (!view.sel.ranges.some((rg) => hit.c >= rg.c0 && hit.c <= rg.c1 && rg.r0 === 0)) selectLines(view, 'cols', hit.c, hit.c, false);
+    if (!last || !isFullRows(view, last) || hit.r < last.r0 || hit.r > last.r1) selectLines(view, 'rows', hit.r, hit.r, false);
+  } else if (!last || !isFullCols(view, last) || hit.c < last.c0 || hit.c > last.c1) selectLines(view, 'cols', hit.c, hit.c, false);
   if (!openStructureMenu(view, scope, e.clientX, e.clientY)) return; // nothing to offer: VS Code's own menu
   e.preventDefault();
   e.stopPropagation();
@@ -7699,6 +7815,8 @@ function openStructureMenu(view, scope, x, y) {
         title: en.title,
         onclick: () => {
           if (en.disabled) return;
+          closeMenu();
+          G?.dom.scroller.focus({ preventScroll: true });
           en.run();
         },
       },
@@ -8041,6 +8159,23 @@ function findStep(direction) {
   return true;
 }
 
+/** The match to name in the status, `name`: its sheet ('' = not needed). Its rows may still be on their way (onRows). @type {{ sheet: number, r: number, c: number, name: string } | null} */
+let foundCell = null;
+
+/** The focus stays in the Find box, so the grid does not announce the match: the status says it (again with the text once the rows are here). */
+function sayFound() {
+  const f = foundCell;
+  if (!f || !G) return;
+  const a = G.sheet === f.sheet ? activeView().sel.active : null;
+  if (!a || a.r !== f.r || a.c !== f.c) {
+    foundCell = null;
+    return;
+  }
+  if (getRow(f.sheet, f.r) !== undefined) foundCell = null;
+  const shown = displayText(cellAt(activeView(), f.r, f.c));
+  setStatusMessage(`${f.name ? `${f.name}, ` : ''}${colName(f.c)}${f.r + 1}${shown ? ': ' + shown.slice(0, 60) : ''}`, 'info');
+}
+
 /** When the last next / prev request was sent (0 = answered): Replace waits for the answer, else it would replace the same cell twice. */
 let findNavAt = 0;
 
@@ -8090,9 +8225,9 @@ function onFindResult(msg) {
     if (ui.error) setStatusMessage(ui.error, 'warn');
     else if (onHidden) setStatusMessage('The match is on a hidden sheet. Unhide the sheet to see it.', 'info');
     else if (m) {
-      // the focus stays in the Find box, so the grid does not announce the cell: say it here (the count says "No results" itself)
-      const shown = displayText(cellAt(activeView(), m.r, m.c));
-      setStatusMessage(`${colName(m.c)}${m.r + 1}${shown ? ': ' + shown.slice(0, 60) : ''}`, 'info');
+      const a = activeView().sel.active; // the top-left cell when the match is in a merged area
+      foundCell = { sheet: G.sheet, r: a.r, c: a.c, name: G.kind === 'sheet' && findOpts.workbook ? activeView().meta.name : '' };
+      sayFound(); // the count says "No results" itself
     }
   }
 }
@@ -8525,14 +8660,15 @@ function fillFilterDialog(ui, msg) {
   const values = msg.values ?? [];
   ui.note.textContent = msg.error ? msg.error : msg.truncated ? 'Only the first values are listed.' : values.length ? '' : 'This column has no values.';
   ui.note.hidden = ui.note.textContent === '';
-  /** @param {string} text @param {boolean} checked @param {string} [value] */
-  const box = (text, checked, value) => {
+  /** @param {string} text @param {boolean} checked @param {string} [value] @param {number} [count] */
+  const box = (text, checked, value, count) => {
     const input = /** @type {HTMLInputElement} */ (h('input', { type: 'checkbox', dataset: value !== undefined ? { value } : {} }));
     input.checked = checked;
-    return { label: h('label', { class: 'fv-filter-item' }, input, text), input };
+    // <bdi>: on a right-to-left sheet the value keeps its own direction and does not mix with the count.
+    return { label: h('label', { class: 'fv-filter-item' }, input, h('bdi', { class: 'fv-filter-value' }, text), count === undefined ? null : h('bdi', {}, ` (${formatCount(count)})`)), input };
   };
   const all = box('Select all', true);
-  const items = values.map((v) => box(`${v.text === '' ? '(Blanks)' : v.text} (${formatCount(v.count)})`, isShown(v.text), v.text));
+  const items = values.map((v) => box(v.text === '' ? '(Blanks)' : v.text, isShown(v.text), v.text, v.count));
   if (msg.truncated) {
     const others = box('(Values not listed)', !kept || 'drop' in kept);
     ui.others = others.input;
@@ -8620,6 +8756,8 @@ function onFilterResult(msg) {
     relayoutView(view);
     leaveFilterHiddenRow(view);
   }
+  updateFilterStatus();
+  announceActive();
   let n = 0;
   for (const [a, b] of hidden) n += Math.max(0, b - a);
   setStatusMessage(ap.filter ? `Filter on column ${colName(ap.col)}: ${countOf(n, 'row')} hidden.` : n ? `Filter on column ${colName(ap.col)} cleared; ${countOf(n, 'row')} still hidden.` : 'Filter cleared.', 'info');
@@ -9019,7 +9157,7 @@ function openSizeDialog(view, axis, indexes) {
   const button = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
   const el = h(
     'div',
-    { class: 'fv-filter fv-size', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1' },
+    { class: 'fv-filter fv-size', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1', dir: L.rtl ? 'rtl' : 'ltr' },
     h('div', { class: 'fv-filter-title', 'aria-hidden': 'true' }, `${title} (px)`),
     input,
     note,
@@ -9040,7 +9178,8 @@ function openSizeDialog(view, axis, indexes) {
   sizeDialog = el;
   root.appendChild(el);
   const rect = g.dom.scroller.getBoundingClientRect();
-  el.style.left = `${clamp(rect.left + L.hdrW + 8, 4, Math.max(4, window.innerWidth - el.offsetWidth - 4))}px`;
+  const x = clientXOf(rect, L.hdrW + 8);
+  el.style.left = `${clamp(L.rtl ? x - el.offsetWidth : x, 4, Math.max(4, window.innerWidth - el.offsetWidth - 4))}px`;
   el.style.top = `${clamp(rect.top + L.hdrH + 8, 4, Math.max(4, window.innerHeight - el.offsetHeight - 4))}px`;
   input.focus();
   input.select();
@@ -9148,7 +9287,7 @@ function buildTabBar() {
   );
   // (0.2.2) New sheet, at the end (shown while the host offers sheetAdd: updateTabTools)
   const addBtn = /** @type {HTMLButtonElement} */ (
-    h('button', { class: 'fv-icon-btn fv-tab-add', type: 'button', title: 'New sheet', 'aria-label': 'New sheet', hidden: true, onclick: () => G && sendEdit({ kind: 'sheetAdd', index: G.meta.sheets.length }) }, '+')
+    h('button', { class: 'fv-icon-btn fv-tab-add', type: 'button', title: 'New sheet', 'aria-label': 'New sheet', hidden: true, onclick: () => G && addNewSheet({ kind: 'sheetAdd', index: G.meta.sheets.length }) }, '+')
   );
   const bar = h('div', { class: 'fv-tabbar' }, nav, strip, addBtn, hiddenBtn);
   return { bar, nav, strip, prev, next, hiddenBtn, addBtn };
@@ -9408,7 +9547,7 @@ function closeMenu() {
 /** Kinds of the tab menu. @type {EditKind[]} */
 const TAB_KINDS = ['sheetAdd', 'sheetRename', 'sheetDuplicate', 'sheetDelete', 'sheetMove', 'tabColor', 'sheetHide'];
 
-/** @type {{ id: SheetId, index: number, input: HTMLInputElement, tab: HTMLElement } | null} the tab being renamed */
+/** @type {{ id: SheetId, index: number, input: HTMLInputElement, tab: HTMLElement, draftSent?: boolean } | null} the tab being renamed */
 let tabRename = null;
 /** @type {{ index: number, id: SheetId, x: number, moved: boolean, tab: HTMLElement, marker: HTMLElement | null, before: number, stop: () => void } | null} */
 let tabDrag = null;
@@ -9500,9 +9639,9 @@ function openTabMenu(index, x, y) {
     items.push(...list);
   };
   add([
-    hasEditKind('sheetAdd') && { label: 'Insert sheet', run: () => sendEdit({ kind: 'sheetAdd', index: index + 1 }) },
+    hasEditKind('sheetAdd') && { label: 'Insert sheet', run: () => addNewSheet({ kind: 'sheetAdd', index: index + 1 }) },
     hasEditKind('sheetRename') && { label: 'Rename', hint: 'F2', run: () => startTabRename(index) },
-    hasEditKind('sheetDuplicate') && { label: 'Duplicate', run: () => sendEdit({ kind: 'sheetDuplicate', sheetId: id }) },
+    hasEditKind('sheetDuplicate') && { label: 'Duplicate', run: () => addNewSheet({ kind: 'sheetDuplicate', sheetId: id }) },
     hasEditKind('sheetDelete') && { label: 'Delete', run: () => sendEdit({ kind: 'sheetDelete', sheetId: id }) },
   ]);
   add([hasEditKind('sheetMove') && moveItem(left, 'Move left'), hasEditKind('sheetMove') && moveItem(right, 'Move right')]);
@@ -9570,16 +9709,23 @@ function startTabRename(index, text) {
     e.stopPropagation();
     if (e.key === 'Enter') finishTabRename(true);
     else if (e.key === 'Escape') finishTabRename(false);
+    else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') finishTabRename(true, 'save');
     else return;
     e.preventDefault();
   });
   input.addEventListener('blur', () => finishTabRename(true));
+  // Like the cell editor (B5): the typed name marks the tab unsaved, so closing it asks first.
+  input.addEventListener('input', () => {
+    if (!tabRename || tabRename.draftSent || input.value === sm.name) return;
+    tabRename.draftSent = true;
+    post({ type: 'draftTyped' });
+  });
   input.focus();
   input.select();
 }
 
-/** Ends the rename; `commit` sends the new name (shown at once, back on a refusal). @param {boolean} commit */
-function finishTabRename(commit) {
+/** Ends the rename; `commit` sends the new name (shown at once, back on a refusal). @param {boolean} commit @param {'save'} [then] Ctrl+S */
+function finishTabRename(commit, then) {
   const r = tabRename;
   if (!r || !G) return;
   tabRename = null;
@@ -9590,8 +9736,8 @@ function finishTabRename(commit) {
   if (commit && sm && name !== sm.name) {
     const before = sm.name;
     sm.name = name;
-    sendUiEdit({ kind: 'sheetRename', sheetId: r.id, name }, [[`name:${r.id}`, () => (sm.name = before)]], renderTabs);
-  }
+    sendUiEdit({ kind: 'sheetRename', sheetId: r.id, name }, [[`name:${r.id}`, () => (sm.name = before)]], renderTabs, then);
+  } else if (then) sendCommand(then);
   tabsDirty = false;
   renderTabs();
   if (hadFocus) (tabElement(sheetIndexById(r.id)) ?? G.dom.scroller).focus({ preventScroll: true });
@@ -9996,6 +10142,10 @@ function onToolbarKeyDown(e) {
     e.stopPropagation();
     G.dom.scroller.focus({ preventScroll: true });
     return;
+  } else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && toolbarShortcut(activeView(), e.key.toLowerCase())) {
+    e.preventDefault(); // the tooltips promise Ctrl+B / I / U here too
+    e.stopPropagation();
+    return;
   } else return;
   e.preventDefault();
   e.stopPropagation();
@@ -10078,6 +10228,13 @@ function toolDoneText(it) {
       return 'Moved the sheet.';
     case 'sheetHide':
       return it.hidden ? 'Hid the sheet.' : 'Unhid the sheet.';
+    case 'resize': {
+      const i = it.index[0];
+      const what = it.index.length > 1 ? countOf(it.index.length, it.axis === 'col' ? 'column' : 'row') : it.axis === 'col' ? `Column ${colName(i)}` : `Row ${i + 1}`;
+      return `${what}: ${it.size} px.`;
+    }
+    case 'tabColor':
+      return it.argb ? `Tab colour: ${TOOL_COLORS.find(([, argb]) => argb === it.argb)?.[0] ?? 'changed'}.` : 'Tab colour removed.';
     case 'style': {
       // Screen readers do not see the pressed state of the toolbar from the grid.
       const d = it.delta;
@@ -10281,9 +10438,13 @@ function buildStatusBar(msg) {
   const mode = h('span', { class: 'fv-status-item fv-status-mode', title: modeTitle }, isReadOnly ? 'Read-only' : 'Ready');
   statusWarn = null;
   ownMove = null;
+  newSheet = null;
   drawnPoint = false;
   drawnEdits.clear();
-  const msgEl = h('span', { class: 'fv-status-item fv-status-msg', role: 'status', 'aria-live': 'polite' });
+  // A click closes a warning shown over the grid (a drag selects its text).
+  const closeWide = () => msgEl.classList.contains('fv-status-wide') && !String(getSelection()) && setStatusMessage('', 'info');
+  const msgEl = h('span', { class: 'fv-status-item fv-status-msg', role: 'status', 'aria-live': 'polite', onclick: closeWide });
+  const filter = h('span', { class: 'fv-status-item fv-status-filter' });
   const stats = h('span', { class: 'fv-status-item fv-status-stats', 'aria-live': 'polite' });
   const zoomLabel = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-zoom-label', type: 'button', title: 'Reset zoom to the sheet setting', onclick: () => resetZoom() }, '100%'));
   const zoom = h(
@@ -10294,8 +10455,8 @@ function buildStatusBar(msg) {
     h('button', { class: 'fv-icon-btn fv-zoom-btn', type: 'button', title: 'Zoom in (Ctrl+Wheel)', 'aria-label': 'Zoom in', onclick: () => G && setZoom(activeView().zoom + 10) }, '+'),
   );
   const delimiter = msg.kind === 'csv' && msg.delimited ? buildDelimiterStatus(msg.delimited) : null;
-  const bar = h('div', { class: 'fv-statusbar' }, mode, info, ...(delimiter ? [delimiter] : []), msgEl, h('span', { class: 'fv-status-spacer' }), stats, zoom);
-  return { bar, mode, msg: msgEl, stats, info, zoomLabel };
+  const bar = h('div', { class: 'fv-statusbar' }, mode, info, ...(delimiter ? [delimiter] : []), filter, msgEl, h('span', { class: 'fv-status-spacer' }), stats, zoom);
+  return { bar, mode, msg: msgEl, stats, info, filter, zoomLabel };
 }
 
 /** Names of the delimiters parseDelimited uses (' ' = runs of spaces). */
@@ -10323,6 +10484,17 @@ function updateStatusInfo() {
   const hidden = sm.state !== 'visible' ? ` · ${hiddenSheetLabel(sm)}` : '';
   G.dom.statusInfo.textContent = `${formatCount(sm.rowCount)} × ${formatCount(sm.colCount)}${hidden}`;
   G.dom.statusInfo.title = `${sm.name}: ${formatCount(sm.rowCount)} rows × ${formatCount(sm.colCount)} columns in the used range`;
+  updateFilterStatus();
+}
+
+/** The filtered columns of the active sheet stay in the status bar as long as the filter does. */
+function updateFilterStatus() {
+  if (!G || G.sheet < 0) return;
+  const view = activeView();
+  const cols = [...(panelFilters.get(view.meta.id ?? '')?.keys() ?? [])].sort((a, b) => a - b).map(colName);
+  const hidden = (view.filterHidden ?? []).reduce((n, [a, b]) => n + Math.max(0, b - a), 0);
+  const list = `${cols.slice(0, 3).join(', ')}${cols.length > 3 ? `, +${cols.length - 3} more` : ''}`;
+  G.dom.statusFilter.textContent = cols.length ? `Filtered: column${cols.length > 1 ? 's' : ''} ${list}, ${countOf(hidden, 'row')} hidden` : '';
 }
 
 function updateZoomLabel() {
@@ -10367,12 +10539,14 @@ function clearStatusLater(ms) {
   statusMsgTimer = ms ? setTimeout(() => setStatusMessage('', 'info'), ms) : undefined;
 }
 
-/** A warning that the bar cuts (a narrow panel) is shown in full above the bar. */
+/** A warning that the bar cuts (a narrow panel) is shown in full above the bar and the sheet tabs. */
 function fitStatusMessage() {
   const el = G?.dom.statusMsg;
-  if (!el) return;
+  if (!G || !el) return;
   el.classList.remove('fv-status-wide');
-  if (statusWarn && el.scrollWidth > el.clientWidth + 1) el.classList.add('fv-status-wide');
+  if (!statusWarn || el.scrollWidth <= el.clientWidth + 1) return;
+  el.classList.add('fv-status-wide');
+  el.style.bottom = `${G.dom.statusBar.offsetHeight + G.dom.tabBar.offsetHeight}px`; // the sheet tabs stay free
 }
 
 /** Any key or mouse press: a warning may go now (Escape: at once, unless it closes a menu). @param {KeyboardEvent | MouseEvent} e */

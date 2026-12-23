@@ -68,6 +68,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+#### Spreadsheets and delimited text (`.xlsx`, `.csv`, `.tsv`, `.psv`, `.ssv`)
+
+- Ctrl+A and then fast typing in a cell, the name box or the Find bar keeps every letter. Before, VS Code could select
+  the new text again, so the next letter replaced the first ones.
+- Ctrl+Z in the name box undoes the typing there. Before, it undid the last change of the file.
+- In `.csv`, `.tsv`, `.psv` and `.ssv` files, a right click on a row or column header always acts on that row or column.
+  Before, it could act on the selected cells instead, for example "Delete 4 columns" when A1:D1 was selected.
+- Screen readers no longer announce an editable grid as read-only.
+
 #### Markdown (`.md`, `.markdown`)
 
 - A switch between **Preview** and **Edit** keeps the place you were reading. Before, Edit started at the top of the file.

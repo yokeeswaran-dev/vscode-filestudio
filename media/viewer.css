@@ -835,6 +835,18 @@ body[data-kind='csv'] {
   border-right: 2px solid var(--fv-accent);
 }
 
+/* (0.2.2) A filtered column: a small funnel at the end of its header. */
+.fv-ch.fv-filtered::after {
+  content: '';
+  position: absolute;
+  right: 3px;
+  top: calc(50% - 4px);
+  width: 8px;
+  height: 8px;
+  background: currentColor;
+  clip-path: polygon(0 0, 100% 0, 62% 50%, 62% 100%, 38% 82%, 38% 50%);
+}
+
 /* Select-all corner with Excel's triangle; Excel's plain arrow cursor (it is part of the sheet, not a link). */
 .fv-corner {
   left: 0;
@@ -1275,9 +1287,10 @@ body.fv-resizing-row * {
 
 .fv-filter-item {
   display: flex;
+  flex: none;
   align-items: center;
   gap: 6px;
-  padding: 2px 0;
+  padding: 4px; /* room for the focus ring */
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -1286,6 +1299,17 @@ body.fv-resizing-row * {
 .fv-filter-item input {
   flex: none;
   margin: 0;
+  accent-color: var(--vscode-focusBorder);
+}
+
+.fv-filter-item input:focus-visible {
+  outline: 2px solid var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
+  outline-offset: 2px;
+}
+
+.fv-filter-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .fv-size-input {
@@ -1554,7 +1578,7 @@ body.vscode-high-contrast-light .fv-tab-drop {
   position: fixed;
   left: 0;
   right: 0;
-  bottom: 24px;
+  bottom: 24px; /* viewer.js: above the sheet tabs too */
   z-index: 30;
   max-height: 50vh;
   margin: 0;
@@ -1566,7 +1590,12 @@ body.vscode-high-contrast-light .fv-tab-drop {
   border-top: 1px solid var(--fv-chrome-border);
 }
 
+.fv-status-filter {
+  flex: 0 10 auto;
+}
+
 .fv-status-msg:empty,
+.fv-status-filter:empty,
 .fv-status-dims:empty {
   display: none;
 }

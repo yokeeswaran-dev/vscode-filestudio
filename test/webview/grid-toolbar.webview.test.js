@@ -1055,7 +1055,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       assert.equal(await view.eval(() => document.querySelector('.fv-resize-tip').getAttribute('aria-hidden')), 'true');
       await p.mouse.up();
       await view.settle();
-      assert.match(await view.eval(() => document.querySelector('.fv-status-msg')?.textContent || ''), /^Width: \d+ px/);
+      assert.match(await view.eval(() => document.querySelector('.fv-status-msg')?.textContent || ''), /^Column B: \d+ px\./);
       // RTL is the last tab; the hidden sheet Hid sits just before it
       const rtl = await tabRect(view, 'RTL');
       await p.mouse.click(rtl.x, rtl.y, { button: 'right' });
@@ -1077,6 +1077,283 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       assert.equal(await g.activeTab(), 'Data', 'the hidden sheet is not opened');
       assert.ok(!(await g.tabs()).some((t) => t.startsWith('Hid')), 'no tab for the hidden sheet');
       assert.match(await status(view), /hidden sheet/);
+    });
+  });
+
+  // p18-s5b (found in real VS Code): VS Code's own select-all came late and selected the text typed after Ctrl+A.
+  test('S5b-1 Ctrl+A in a text box selects its text and does not reach VS Code', (h) => {
+    return h.use(toolHost(), {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.ready();
+      const boxes = {
+        'cell editor': async () => {},
+        'name box': () => ctrlKey(p, 'g'),
+        Find: () => ctrlKey(p, 'f'),
+      };
+      for (const [name, start] of Object.entries(boxes)) {
+        await g.clickCell(9, 0);
+        await start();
+        await p.keyboard.type('old');
+        await view.eval(() => (window.__fwd = []));
+        await ctrlKey(p, 'a');
+        assert.deepEqual(await view.eval(() => [document.activeElement.selectionStart, document.activeElement.selectionEnd]), [0, 3], name);
+        assert.ok(!(await view.eval(() => window.__fwd)).includes('Ctrl+a'), `${name}: the key stays in the webview`);
+        await p.keyboard.press('Escape');
+      }
+    });
+  });
+
+  test('S5b-2 the filter lists many values one under the other, not squeezed', (h) => {
+    const host = toolHost();
+    const receive = host.receive;
+    host.receive = async (msg) =>
+      msg.type === 'filter' ? [{ type: 'filterResult', reqId: msg.reqId, version: host.version, sheetId: msg.sheetId, values: Array.from({ length: 80 }, (_, i) => ({ text: `value ${i}`, count: 1 })) }] : receive(msg);
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.ready();
+      await g.clickCell(1, 0);
+      await altDown(view.page);
+      await view.settle();
+      const heights = await view.eval(() => [...document.querySelectorAll('.fv-filter-item')].slice(0, 5).map((e) => e.getBoundingClientRect().height));
+      assert.ok(heights.every((x) => x >= 13), `heights ${heights}`);
+    });
+  });
+
+  test('S5b-3 a right click on a header acts on that column / row when the selection is cells, not whole lines', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      const right = async (kind, label) => {
+        await g.ready();
+        const xy = await view.eval((k, l) => window.__g.hdrXY(k, l), kind, label);
+        await p.mouse.click(xy.x, xy.y, { button: 'right' });
+        await view.settle();
+      };
+      for (const [ref, kind, label, item, intent] of [
+        ['A1:D1', 'col', 'B', 'Delete 1 column', { kind: 'deleteCols', sheetId: 's1', at: 1, count: 1 }],
+        ['A2:A5', 'row', '3', 'Delete 1 row', { kind: 'deleteRows', sheetId: 's1', at: 2, count: 1 }],
+        ['B1:C3', 'col', 'C', 'Delete 1 column', { kind: 'deleteCols', sheetId: 's1', at: 2, count: 1 }],
+      ]) {
+        await g.goto(ref);
+        await right(kind, label);
+        assert.ok((await menuLabels(view, '.fv-ctx')).includes(item), `${ref}, ${label}`);
+        await menuPick(view, item, '.fv-ctx');
+        assert.deepEqual(lastIntent(host), intent);
+      }
+      await g.goto('A1');
+      await right('col', 'A');
+      await menuPick(view, 'Clear contents', '.fv-ctx');
+      const { ranges } = lastIntent(host);
+      assert.deepEqual([ranges[0].r0, ranges[0].c0, ranges[0].c1], [0, 0, 0]);
+      assert.ok(ranges[0].r1 >= 4, 'the whole column');
+      // whole columns stay selected; of two separate ones the clicked one counts
+      await g.clickHdr('col', 'B');
+      await g.clickHdr('col', 'C', ['Shift']);
+      await right('col', 'B');
+      assert.ok((await menuLabels(view, '.fv-ctx')).includes('Delete 2 columns'));
+      await p.keyboard.press('Escape');
+      await g.clickHdr('col', 'B');
+      await g.clickHdr('col', 'D', ['Control']);
+      await right('col', 'B');
+      await menuPick(view, 'Delete 1 column', '.fv-ctx');
+      assert.deepEqual(lastIntent(host), { kind: 'deleteCols', sheetId: 's1', at: 1, count: 1 });
+    });
+  });
+
+  test('S5b-4 a long warning leaves the sheet tabs free; a click on it closes it', (h) => {
+    const host = toolHost();
+    return h.use(host, { viewport: { width: 626, height: 500 } }, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await p.setViewport({ width: 626, height: 500 });
+      await view.settle();
+      await g.goto('B1');
+      host.reject = 'Column B is used by formulas. Deleting it would break these formulas. Clear the cells instead, or change the formulas first. '.repeat(2);
+      await tbClick(view, 'Delete column');
+      assert.equal(await view.eval(() => !!document.querySelector('.fv-status-wide')), true);
+      const free = await view.eval(() => [...document.querySelectorAll('.fv-tab')].map((t) => {
+        const r = t.getBoundingClientRect();
+        return document.elementFromPoint(Math.min(r.left + r.width / 2, r.right - 2), r.top + r.height / 2)?.closest('.fv-tab') === t;
+      }));
+      assert.ok(free.length > 2 && free.every(Boolean), `tabs ${free}`);
+      const at = await view.eval(() => {
+        const r = document.querySelector('.fv-status-wide').getBoundingClientRect();
+        return { x: r.left + 40, y: r.top + 10 };
+      });
+      await p.mouse.click(at.x, at.y);
+      assert.equal(await status(view), '');
+    });
+  });
+
+  test('S5b-5 Auto-fit and Clear filter close the cell menu; the next typing goes into the cell', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      for (const item of ['Auto-fit column width', 'Clear filter']) {
+        await g.goto('C3');
+        if (item === 'Clear filter') await filterKeep(view, ['yellow']);
+        await p.keyboard.down('Shift');
+        await p.keyboard.press('F10');
+        await p.keyboard.up('Shift');
+        await view.settle();
+        await view.eval((l) => [...document.querySelectorAll('.fv-ctx .fv-menu-item')].find((e) => e.textContent.startsWith(l)).focus(), item);
+        await p.keyboard.press('Enter');
+        await view.settle();
+        assert.equal(await hasMenu(view), false, item);
+        assert.match(await g.focus(), /^fv-scroller/);
+        await p.keyboard.type('5');
+        await p.keyboard.press('Enter');
+        await view.settle();
+        assert.deepEqual(lastIntent(host), { kind: 'setCells', sheetId: 's1', cells: [[2, 2, '5']] }, item);
+      }
+    });
+  });
+
+  test('S5b-6 the grid says it is editable from the start', (h) =>
+    h.use(toolHost(), {}, async (view) => {
+      assert.equal(await view.eval(() => document.querySelector('.fv-scroller').getAttribute('aria-readonly')), 'false');
+    }));
+
+  test('S5b-7 Search all sheets: the status names the sheet and the value of the match', (h) =>
+    h.use(toolHost(), {}, async (view) => {
+      const p = view.page;
+      await ctrlKey(p, 'f');
+      await p.keyboard.type('third');
+      await p.keyboard.down('Alt');
+      await p.keyboard.press('KeyB');
+      await p.keyboard.up('Alt');
+      await sleep(300);
+      await view.settle();
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.equal(await status(view), 'Third, A1: third');
+    }));
+
+  test('S5b-8 a filtered column keeps a mark on its header, a status text and a description, until the filter goes', (h) =>
+    h.use(toolHost(), {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('C3');
+      const marks = () => view.eval(() => ({
+        cols: [...document.querySelectorAll('.fv-ch.fv-filtered')].filter((e) => e.offsetParent).map((e) => e.textContent),
+        mark: [...document.querySelectorAll('.fv-ch.fv-filtered')].filter((e) => e.offsetParent).every((e) => getComputedStyle(e, '::after').content !== 'none'),
+        text: document.querySelector('.fv-status-filter')?.textContent,
+        desc: document.querySelector('#fv-grid-desc').textContent,
+      }));
+      await filterKeep(view, ['yellow']);
+      await sleep(4300);
+      assert.deepEqual(await marks(), { cols: ['C'], mark: true, text: 'Filtered: column C, 3 rows hidden', desc: 'Column C is filtered' });
+      await g.goto('B3');
+      await sleep(250);
+      assert.equal((await marks()).desc, '');
+      await g.clickTab('Second');
+      assert.deepEqual((await marks()).cols.concat((await marks()).text), ['']);
+      await g.clickTab('Data');
+      assert.equal((await marks()).text, 'Filtered: column C, 3 rows hidden');
+      await g.goto('C3');
+      await filterKeep(view, ['red', 'yellow', 'brown']);
+      await sleep(250);
+      assert.deepEqual(await marks(), { cols: [], mark: true, text: '', desc: '' });
+    }));
+
+  test('S5b-9 filter list: the focus ring uses the theme colour; a value and its count do not mix on a right-to-left sheet', async (h) => {
+    const host = toolHost();
+    const receive = host.receive;
+    host.receive = async (msg) =>
+      msg.type === 'filter' ? [{ type: 'filterResult', reqId: msg.reqId, version: host.version, sheetId: msg.sheetId, values: ['-5', '3 kg (net)', 'Total:'].map((text) => ({ text, count: 1 })) }] : receive(msg);
+    for (const theme of ['dark', 'hc', 'hcl']) {
+      await h.use(host, { theme }, async (view) => {
+        const g = H.grid(view);
+        await g.clickTab('RTL');
+        await g.goto('B2');
+        await altDown(view.page);
+        await view.settle();
+        await view.page.keyboard.press('Tab');
+        const got = await view.eval(() => {
+          const probe = document.createElement('i');
+          probe.style.color = `var(--vscode-${/high-contrast/.test(document.body.className) ? 'contrastActiveBorder' : 'focusBorder'})`;
+          document.body.append(probe);
+          const want = getComputedStyle(probe).color;
+          probe.remove();
+          const cs = getComputedStyle(document.activeElement);
+          const lines = [...document.querySelectorAll('.fv-filter-item')].slice(1).map((label) => {
+            const chars = [];
+            const tw = document.createTreeWalker(label, NodeFilter.SHOW_TEXT);
+            for (let n = tw.nextNode(); n; n = tw.nextNode()) {
+              for (let i = 0; i < n.length; i++) {
+                const r = document.createRange();
+                r.setStart(n, i);
+                r.setEnd(n, i + 1);
+                const b = r.getBoundingClientRect();
+                if (b.width) chars.push([b.left, n.data[i]]);
+              }
+            }
+            return chars.sort((a, b) => a[0] - b[0]).map((x) => x[1]).join('').replace(/ /g, '');
+          });
+          return { ring: [cs.outlineStyle, cs.outlineWidth, cs.outlineColor === want], lines };
+        });
+        assert.deepEqual(got, { ring: ['solid', '2px', true], lines: ['(1)-5', '(1)3kg(net)', '(1)Total:'] }, theme);
+      });
+    }
+  });
+
+  test('S5b-10 small ones: Ctrl+PageDown stays out of dialogs; resize and tab colour say what was done; Ctrl+B on the toolbar; the size box on a right-to-left sheet', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      const pick = async (ref, item) => {
+        await g.goto(ref);
+        await p.keyboard.down('Shift');
+        await p.keyboard.press('F10');
+        await p.keyboard.up('Shift');
+        await view.settle();
+        await menuPick(view, item, '.fv-ctx');
+      };
+      await g.goto('B2');
+      await altDown(p);
+      await view.settle();
+      await view.eval(() => (window.__fwd = []));
+      await ctrlKey(p, 'PageDown');
+      await view.settle();
+      assert.deepEqual([await g.activeTab(), await view.eval(() => !!document.querySelector('.fv-filter')), await view.eval(() => window.__fwd.includes('Ctrl+PageDown'))], ['Data', true, false]);
+      await p.keyboard.press('Escape');
+      await pick('B2', 'Column width…');
+      await p.keyboard.type('200');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.equal(await status(view), 'Column B: 200 px.');
+      await pick('A2:A3', 'Row height…');
+      await p.keyboard.type('30');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.equal(await status(view), '2 rows: 30 px.');
+      await g.goto('A2');
+      await view.eval(() => document.querySelector('.fv-toolbar button[aria-label="Bold"]').focus());
+      await view.eval(() => (window.__fwd = []));
+      await ctrlKey(p, 'b');
+      await view.settle();
+      assert.deepEqual(lastIntent(host), { kind: 'style', sheetId: 's1', ranges: [{ r0: 1, c0: 0, r1: 1, c1: 0 }], delta: { bold: false } });
+      assert.ok(!(await view.eval(() => window.__fwd)).includes('Ctrl+b'));
+      await sleep(800); // a contextmenu event right after Shift+F10 is the browser's echo of the key
+      const t = await tabRect(view, 'Data');
+      for (const [colour, text] of [['Red', 'Tab colour: Red.'], ['No colour', 'Tab colour removed.']]) {
+        await p.mouse.click(t.x, t.y, { button: 'right' });
+        await view.settle();
+        await menuPick(view, 'Tab colour');
+        await menuPick(view, colour);
+        assert.equal(await status(view), text);
+      }
+      await g.clickTab('RTL');
+      await pick('B2', 'Column width…');
+      const at = await view.eval(() => {
+        const r = document.querySelector('.fv-size').getBoundingClientRect();
+        return { gap: Math.round(document.querySelector('.fv-scroller').getBoundingClientRect().right - r.right), dir: document.querySelector('.fv-size').dir };
+      });
+      assert.ok(at.gap > 0 && at.gap < 120 && at.dir === 'rtl', JSON.stringify(at));
+      await p.keyboard.press('Escape');
     });
   });
 });
