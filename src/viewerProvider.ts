@@ -68,6 +68,8 @@ import {
   type PlanResult,
   type WorkbookModel,
 } from './renderers/sheet';
+// (v0.2.2 S4) xlsx structure edits: the host offers the P4 kinds, reads the structure facts and warms the planner.
+import { currentExpectations, prepareStructureEdits, scanStructureFacts } from './renderers/sheet';
 import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_WEIGHT_LIMIT, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
 import { renderDocx, type DocxResult } from './renderers/docx';
 import { checkPdf, PDF_HEADER_SEARCH_BYTES } from './renderers/pdf';
@@ -259,6 +261,8 @@ export type HostMessage =
       version?: number;
       /** (v0.2.0) Edit state after the change. */
       editState?: EditState;
+      /** (v0.2.2) The change is this panel's own structural edit: its open cell editor and queued edits stay. */
+      editId?: number;
     }
   /**
    * `readOnly`: as in the markdown init (sent again with every update, so a change of the state reaches the view).
@@ -1385,6 +1389,12 @@ class ViewerSession implements vscode.Disposable {
     return captured;
   }
 
+  /** (0.2.2 S4, test API) Records every message posted to this panel into `list` until the returned function is called. */
+  recordForTest(list: HostMessage[]): () => void {
+    this.captures.add(list);
+    return () => void this.captures.delete(list);
+  }
+
   /** Answers an edit with a rejection (the status line shows `reason`; never the error view, contract §0 rule 6). */
   rejectEdit(editId: number, code: EditRejectCode, reason: string, where?: string[]): void {
     const version = this.editHandlers.version?.() ?? 0;
@@ -1419,7 +1429,7 @@ class ViewerSession implements vscode.Disposable {
       msg = parseWebviewMessage(raw, this.kind);
     }
     if (!msg) {
-      this.answerBadRead(raw);
+      this.answerRead(raw, EDIT_TEXT.badRequest);
       const type = isRecord(raw) && typeof raw.type === 'string' ? `'${raw.type.slice(0, 64)}'` : 'malformed';
       getLog().debug(`[${this.kind}] Ignored ${type} message from the viewer of ${this.fileName}`);
       return Promise.resolve();
@@ -1467,11 +1477,11 @@ class ViewerSession implements vscode.Disposable {
       case 'editAnyway':
         return h.onEditAnyway ? h.onEditAnyway(msg) : this.notAvailable(msg);
       case 'find':
-        return h.onFind ? h.onFind(msg) : this.notAvailable(msg);
+        return h.onFind ? h.onFind(msg) : this.answerRead(msg, EDIT_TEXT.notAvailable);
       case 'filter':
-        return h.onFilter ? h.onFilter(msg) : this.notAvailable(msg);
+        return h.onFilter ? h.onFilter(msg) : this.answerRead(msg, EDIT_TEXT.notAvailable);
       case 'measure':
-        return h.onMeasure ? h.onMeasure(msg) : this.notAvailable(msg);
+        return h.onMeasure ? h.onMeasure(msg) : this.answerRead(msg, EDIT_TEXT.notAvailable);
       case 'command':
         return h.onCommand ? h.onCommand(msg) : this.notAvailable(msg);
       case 'draftTyped':
@@ -1485,13 +1495,12 @@ class ViewerSession implements vscode.Disposable {
     }
   }
 
-  /** A find / filter / measure that cannot be read but names its reqId is answered with an error: the webview is waiting for it. */
-  private answerBadRead(raw: unknown): void {
+  /** A find / filter / measure that cannot be read, or that this view has no handler for, is answered with an error: the webview is waiting for it. */
+  private answerRead(raw: unknown, error: string): void {
     if (!isRecord(raw)) return;
     const reqId = toInt(raw.reqId, 0, Number.MAX_SAFE_INTEGER);
     if (reqId === undefined) return;
     const version = this.editHandlers.version?.() ?? 0;
-    const error = EDIT_TEXT.badRequest;
     const sheetId = toSheetId(raw.sheetId) ?? '';
     if (raw.type === 'find') this.post({ type: 'findResult', reqId, version, matches: [], total: 0, truncated: false, error });
     else if (raw.type === 'filter') this.post({ type: 'filterResult', reqId, version, sheetId, error });
@@ -2982,8 +2991,20 @@ export interface JournalEdit {
   invert?(): RowsChange | void | Promise<RowsChange | void>;
 }
 
-/** The intents the xlsx editor implements (P2: cells; P4 adds the rest). */
-const XLSX_EDIT_KINDS: readonly EditKind[] = ['setCells', 'clear'];
+/**
+ * The intents the xlsx editor implements (P2: cells; P4 S4: structure, sort, formatting, sheet operations, Replace All).
+ * 'merge' is not offered yet: the save cannot write the format copies of a merge (CellPatch.styleFrom, XLSX PATCH), so
+ * a merge could never be saved. Clear formats / Clear all have the same gap and are refused by the host (unsavedFormatText).
+ */
+const XLSX_EDIT_KINDS: readonly EditKind[] = [
+  'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'unmerge',
+  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor',
+];
+
+/** The kinds offered now (host tests narrow them through sheetEditHooks.kinds to prove the host's own kind check). */
+function xlsxEditKinds(): readonly EditKind[] {
+  return sheetEditHooks.kinds ?? XLSX_EDIT_KINDS;
+}
 
 /** The sidecar next to a hot-exit backup (contract §4.6); v 2 = the fields of a BackupManifest. */
 interface BackupSidecar {
@@ -3019,20 +3040,6 @@ function sameStamp(a: DiskStamp | undefined, b: DiskStamp | undefined): boolean 
 
 function sha256Of(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
-}
-
-/**
- * One expectation per cell: the file holds the LAST state of a cell, so an earlier edit of the same cell must not be
- * checked against the file (edit A1 twice: only the second value is there).
- */
-function lastExpectations(list: readonly CellExpectation[]): CellExpectation[] {
-  const byCell = new Map<string, CellExpectation>();
-  for (const e of list) {
-    const key = `${e.sheet}:${e.r}:${e.c}`;
-    byCell.delete(key);
-    byCell.set(key, e);
-  }
-  return [...byCell.values()];
 }
 
 /** The cells a list of ops writes, as V3 expectations (used where the display model gives none: the test API). */
@@ -3212,7 +3219,7 @@ export class SheetDocument implements vscode.CustomDocument {
     if (this._loadError !== undefined || !this._model) return viewOnlyEditState();
     const result = await checkEditable('xlsx', this.uri, this.gateState);
     return {
-      ...editStateOf(result, [...XLSX_EDIT_KINDS]),
+      ...editStateOf(result, [...xlsxEditKinds()]),
       ...(!result.ok && result.code === 'lossy' ? { canEditAnyway: lossyEditAnyway(this._lossyFeatures) } : {}),
     };
   }
@@ -3469,7 +3476,7 @@ export class SheetDocument implements vscode.CustomDocument {
     return {
       base: this.base,
       ops: applied.flatMap((e) => e.after.ops),
-      expect: lastExpectations(applied.flatMap((e) => e.after.expect)),
+      expect: currentExpectations(applied.map((e) => e.after), (sheet, r, c) => this._model?.cellState(`s${sheet}`, r, c)?.formula),
       generation: this.generation,
       stateId: this.stateId,
     };
@@ -3893,6 +3900,49 @@ export class SheetDocument implements vscode.CustomDocument {
     this.hardReadOnlyReason = model ? xlsxTooLargeReason(model.getMeta(), this.baseCostBytes, (i) => model.isLazyIndex(i)) : undefined;
     this.tooLarge = this.hardReadOnlyReason !== undefined;
     if (this.tooLarge) this.scan = Promise.resolve();
+    this.prepareWhenIdle();
+  }
+
+  // ----- structure facts and the idle warm-up (v0.2.2 S4) -----
+
+  private factsScan: Promise<void> | undefined;
+  private factsModel: WorkbookModel | undefined;
+
+  /**
+   * Reads the StructureFacts of the loaded file once per load (lossy content, content that holds positions, filtered
+   * columns), so the planner blocks what the save would refuse. Never rejects: a failed read leaves the facts unset, and
+   * the planner then refuses structural edits (fail closed).
+   */
+  ensureStructureFacts(): Promise<void> {
+    const model = this._model;
+    if (!model || model.structureFacts) return Promise.resolve();
+    if (this.factsModel !== model || !this.factsScan) {
+      this.factsModel = model;
+      this.factsScan = scanStructureFacts(this.base, this._lossyFeatures, { skipSheetParts: lazyPartsOf(this._workbook) }).then(
+        (facts) => {
+          if (this._model === model) model.structureFacts = facts;
+        },
+        (err: unknown) => logError(`[sheet] Could not read the structure facts of ${this.fileName}; structural edits stay blocked`, err),
+      );
+    }
+    return this.factsScan;
+  }
+
+  /** After a load, in idle time: builds the formula index and warms the planner (S2 note), in the queue, so no edit waits on it twice. */
+  private prepareWhenIdle(): void {
+    const model = this._model;
+    if (!model || this.tooLarge || !editingEnabled('xlsx', this.uri)) return;
+    const timer = setTimeout(() => {
+      void this.queue.run(() => {
+        if (this.disposed || this._model !== model) return;
+        try {
+          prepareStructureEdits(model);
+        } catch (err) {
+          logError(`[sheet] Could not prepare structure edits of ${this.fileName}`, err);
+        }
+      });
+    }, sheetEditHooks.prepareDelayMs ?? STRUCTURE_PREPARE_IDLE_MS);
+    timer.unref?.();
   }
 
   /** Bytes the applied edits add to the unpacked parts (an upper estimate; goes down with undo, up with redo). */
@@ -4167,6 +4217,19 @@ function editRowRanges(intent: EditIntent): { sheetId: SheetId; ranges: { r0: nu
     return { sheetId: intent.sheetId, ranges: intent.cells.length ? [{ r0, r1 }] : [] };
   }
   if (intent.kind === 'clear') return { sheetId: intent.sheetId, ranges: intent.ranges.map((g) => ({ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1) })) };
+  // (S4) Formatting a big sheet reads the cells of its rows too (SPEC-0.2.2 §1.3: the row-window rule).
+  const boxes = formatBoxes(intent);
+  if (boxes) return { sheetId: (intent as { sheetId: SheetId }).sheetId, ranges: boxes.map((g) => ({ r0: g.r0, r1: g.r1 })) };
+  return undefined;
+}
+
+/** (S4) The ranges a style / merge / unmerge reads and writes; undefined for other edits. */
+function formatBoxes(intent: EditIntent): Range[] | undefined {
+  if (intent.kind === 'style') return intent.ranges.map((g) => ({ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1), c0: Math.min(g.c0, g.c1), c1: Math.max(g.c0, g.c1) }));
+  if (intent.kind === 'merge' || intent.kind === 'unmerge') {
+    const g = intent.range;
+    return [{ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1), c0: Math.min(g.c0, g.c1), c1: Math.max(g.c0, g.c1) }];
+  }
   return undefined;
 }
 
@@ -4174,7 +4237,7 @@ function editRowRanges(intent: EditIntent): { sheetId: SheetId; ranges: { r0: nu
 function editCellBoxes(intent: EditIntent): Range[] | undefined {
   if (intent.kind === 'setCells') return intent.cells.map(([r, c]) => ({ r0: r, r1: r, c0: c, c1: c }));
   if (intent.kind === 'clear') return intent.ranges.map((g) => ({ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1), c0: Math.min(g.c0, g.c1), c1: Math.max(g.c0, g.c1) }));
-  return undefined;
+  return formatBoxes(intent);
 }
 
 /** Loads (and keeps) the rows of a big sheet that an edit reads. Throws LazyLimitError when it reaches too many rows. */
@@ -4205,8 +4268,12 @@ async function ensureStatsRows(model: WorkbookModel, index: number, ranges: Rang
   }
 }
 
-/** Test hook: runs on the planned edit after its display change was applied and before it is journaled (host tests corrupt the ops to prove check V3). */
-export const sheetEditHooks: { afterApply?: (plan: Edit) => void } = {};
+/**
+ * Test hooks. `afterApply`: runs on the planned edit after its display change was applied and before it is journaled (host
+ * tests corrupt the ops to prove check V3). `kinds`: (S4) the kinds the host offers instead of XLSX_EDIT_KINDS.
+ * `prepareDelayMs`: (S4) the idle wait before prepareStructureEdits after a load.
+ */
+export const sheetEditHooks: { afterApply?: (plan: Edit) => void; kinds?: readonly EditKind[]; prepareDelayMs?: number } = {};
 
 /** A change of more rows than this on a lazy sheet is sent as a stale range, not as rows (rowsPatchOf). */
 const STALE_ROWS_OVER = 400;
@@ -4236,22 +4303,77 @@ function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: Rows
 /**
  * What the file must hold after `plan` (check V3, contract §4.2), read from the DISPLAY model after the edit was applied:
  * a cell the user changed has the value the grid shows, or the formula (its cached value is not checked until P5).
+ * Those cells are in the last operation, of each sheet for a Replace All over the workbook.
  */
 function displayExpectations(model: WorkbookModel, plan: Edit): CellExpectation[] {
-  const op = plan.after.ops[plan.after.ops.length - 1];
-  const id = plan.sheetId;
-  if (!id || !op || op.kind !== 'cells') return [];
+  const { ops } = plan.after;
+  if (ops[ops.length - 1]?.kind !== 'cells') return [];
+  const lastOf = new Map<number, Extract<PackageOp, { kind: 'cells' }>>();
+  for (const op of ops) if (op.kind === 'cells') lastOf.set(op.sheet, op);
   const out: CellExpectation[] = [];
-  for (const [r, c] of op.cells) {
-    const st = model.cellState(id, r, c);
-    if (!st) continue;
-    out.push(st.formula !== undefined ? { sheet: op.sheet, r, c, formula: st.formula } : { sheet: op.sheet, r, c, value: st.value ?? null });
+  for (const op of lastOf.values()) {
+    for (const [r, c] of op.cells) {
+      const st = model.cellState(`s${op.sheet}`, r, c);
+      if (!st) continue;
+      out.push(st.formula !== undefined ? { sheet: op.sheet, r, c, formula: st.formula } : { sheet: op.sheet, r, c, value: st.value ?? null });
+    }
   }
   return out;
 }
 
+// ----- structure edits (v0.2.2 S4) -----
+
+/** Kinds that move cells or sheets: every panel gets `invalidate {meta, version}` (contract §5.1). */
+const INVALIDATE_KINDS: ReadonlySet<EditKind> = new Set<EditKind>([
+  'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove',
+]);
+/** Kinds that change a sheet's meta in place (sizes, tab colour, hidden, merges): `patch {sheets}` (contract §5.1). */
+const SHEETS_PATCH_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['resize', 'tabColor', 'sheetHide', 'merge', 'unmerge']);
+
+/** A display change, with how the other panels follow it (S4). */
+type SheetChange = RowsChange & { invalidate?: boolean };
+
+/** The change of an edit of `kind`, marked for the broadcast. */
+function sheetChangeOf(kind: EditKind, change: RowsChange): SheetChange {
+  if (INVALIDATE_KINDS.has(kind)) return { ...change, invalidate: true };
+  if (SHEETS_PATCH_KINDS.has(kind)) return { ...change, meta: true };
+  return change;
+}
+
+/** Cell edits (values, Clear contents) need no structure facts; every other kind does (StructureFacts, fail closed). */
+function needsStructureFacts(intent: EditIntent): boolean {
+  return intent.kind !== 'setCells' && !(intent.kind === 'clear' && intent.what === 'contents');
+}
+
+const EDIT_CANCELLED_TEXT = 'Cancelled. Nothing was changed.';
+
+/**
+ * Clear formats / Clear all copy a format into cells (CellPatch.styleFrom), which the save cannot write yet: refused
+ * before the display changes, so no edit is made that could never be saved (data safety, contract §5.5).
+ */
+function unsavedFormatText(plan: Edit): string | undefined {
+  if (plan.kind !== 'clear') return undefined;
+  const copies = plan.after.ops.some((op) => op.kind === 'cells' && op.cells.some(([, , p]) => p.styleFrom !== undefined));
+  return copies ? 'FileStudio cannot save cleared formats yet. Use Clear contents, or clear the formats in Excel.' : undefined;
+}
+
+/** Asks the question of an edit that needs one (contract §5.5 prompts, D-018); true = go on. */
+async function confirmSheetEdit(model: WorkbookModel, plan: Edit): Promise<boolean> {
+  if (plan.confirm === 'mergeClears') {
+    return (await ask('mergeClears', 'Merging keeps only the upper-left value. The other values are removed.', { modal: true }, 'Merge')) === 'Merge';
+  }
+  if (plan.confirm === 'sheetDelete') {
+    const name = plan.sheetId ? model.sheetNames()[model.sheetIndexOf(plan.sheetId)] : undefined;
+    return (await ask('sheetDelete', `Delete sheet “${name ?? ''}”? You can undo this.`, { modal: true }, 'Delete')) === 'Delete';
+  }
+  return true;
+}
+
+/** Wait after a load before the planner is warmed (prepareStructureEdits), so opening stays fast. */
+const STRUCTURE_PREPARE_IDLE_MS = 1500;
+
 // ----- find, filter, measure (xlsx; 0.2.2 S4 part B, SPEC-0.2.2 §S4, §1.3) -----
-// Reads of the grid that do not wait for the edit queue (answered only when the editor offers the P4 kinds). They read
+// Reads of the grid that do not wait for the edit queue (answered only when the editor offers the matching edit kind). They read
 // through the sheet view (what the panel shows) in windows of rows and give the event loop back after a short slice, so a
 // big workbook never blocks the host. Find: the count ('all') and the move ('next' / 'prev') of a panel run side by side;
 // a new one stops the older one of its kind, a new query stops both; a big (lazy) sheet loads its rows window by window
@@ -4278,17 +4400,9 @@ const XLSX_READ_TEXT = {
   replaceStopped: 'Replace All took too long and was stopped; nothing was changed. Simplify the pattern.',
 } as const;
 
-/**
- * Is this P4 kind offered to the webview (dark launch, SPEC §1.2)? Part A adds the kinds to XLSX_EDIT_KINDS; tests turn
- * them on with FILESTUDIO_TEST_P4_KINDS=1, honoured only while the test API exists.
- */
+/** Does the host offer this kind now? A read that belongs to a kind it does not offer is answered with an error. */
 function xlsxOffers(kind: EditKind): boolean {
-  return XLSX_EDIT_KINDS.includes(kind) || (testApiEnabled && process.env.FILESTUDIO_TEST_P4_KINDS === '1');
-}
-
-/** Dark launch: a read the editor does not offer yet is logged and dropped, as before S4 (the webview never sends it). */
-function xlsxReadNotOffered(session: ViewerSession, type: 'find' | 'filter' | 'measure'): void {
-  getLog().info(`[sheet] Ignored '${type}' from the viewer of ${session.fileName}: not available in this view yet`);
+  return xlsxEditKinds().includes(kind);
 }
 
 const yieldToHost = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
@@ -4426,7 +4540,7 @@ async function answerXlsxFind(document: SheetDocument, session: ViewerSession, m
   const reply = (r: Partial<Extract<HostMessage, { type: 'findResult' }>>): void =>
     session.post({ type: 'findResult', reqId: msg.reqId, version: document.versions.version, matches: [], total: 0, truncated: false, ...r });
   try {
-    if (!xlsxOffers('replaceAll')) return xlsxReadNotOffered(session, 'find');
+    if (!xlsxOffers('replaceAll')) return reply({ error: EDIT_TEXT.notAvailable });
     await document.loading;
     const query = msg.query;
     const found = xlsxFindPattern(query);
@@ -4581,7 +4695,7 @@ async function runXlsxFilter(document: SheetDocument, session: ViewerSession, ms
   const reply = (r: Partial<Extract<HostMessage, { type: 'filterResult' }>>): void =>
     session.post({ type: 'filterResult', reqId: msg.reqId, version: document.versions.version, sheetId: msg.sheetId, ...r });
   try {
-    if (!xlsxOffers('sort')) return xlsxReadNotOffered(session, 'filter');
+    if (!xlsxOffers('sort')) return reply({ error: EDIT_TEXT.notAvailable });
     await document.loading;
     const walk = { sheetId: msg.sheetId, deadline: Date.now() + xlsxFindTuning.budgetMs, live: (): boolean => !session.isDisposed };
     const chosen = msg.keep ?? msg.drop;
@@ -4677,7 +4791,7 @@ async function answerXlsxMeasure(document: SheetDocument, session: ViewerSession
   const reply = (r: Partial<Extract<HostMessage, { type: 'columnTexts' }>>): void =>
     session.post({ type: 'columnTexts', reqId: msg.reqId, version: document.versions.version, sheetId: msg.sheetId, axis: msg.axis, index: msg.index, texts: [], ...r });
   try {
-    if (!xlsxOffers('resize')) return xlsxReadNotOffered(session, 'measure');
+    if (!xlsxOffers('resize')) return reply({ error: EDIT_TEXT.notAvailable });
     await document.loading;
     const model = document.model;
     if (!model) return reply({ error: EDIT_TEXT.internal });
@@ -4980,8 +5094,12 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     try {
       const model = document.model;
       if (!model) return reject('internal', EDIT_TEXT.internal);
+      // (S4) Defense in depth: a kind the host does not offer is refused before planEdit (SPEC-0.2.2 §1.2).
+      if (!xlsxEditKinds().includes(msg.intent.kind)) return reject('blocked', EDIT_TEXT.notAvailable);
       // The check of every worksheet part (§4.7) is finished before the edit is judged.
       await document.lazyScan();
+      // (S4) What the planner must know from the file (lossy content, page breaks, filters) before a structural edit.
+      if (needsStructureFacts(msg.intent)) await document.ensureStructureFacts();
       // A big sheet: the rows the edit reads are loaded (and kept loaded for undo / redo) before the synchronous steps below.
       try {
         await ensureEditRows(model, msg.intent);
@@ -5007,11 +5125,35 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       }
       const tooLarge = editGrowsTooLarge(model, plan) ?? document.editBytesTooLarge(plan); // cells grown past the open-time rule; unpacked bytes (B1)
       if (tooLarge) return reject('blocked', tooLarge);
+      const unsaved = unsavedFormatText(plan);
+      if (unsaved) return reject('blocked', unsaved);
+      if (plan.confirm) return await this.confirmAndCommit(document, session, msg, model, plan, reject);
       return this.commitSheetEdit(document, session, msg, model, plan, reject);
     } catch (err) {
       logError(`[sheet] Edit ${msg.editId} of ${document.fileName} failed`, err);
       return reject('internal', EDIT_TEXT.internal);
     }
+  }
+
+  /**
+   * (S4) A merge that removes values, a sheet delete: asks first, still in the document's queue (contract §3.6). Cancel
+   * changes nothing. The question is an await: the gate is checked again, and the plan is used only if nothing changed.
+   */
+  private async confirmAndCommit(
+    document: SheetDocument,
+    session: ViewerSession,
+    msg: MessageOf<'edit'>,
+    model: WorkbookModel,
+    plan: Edit,
+    reject: (code: EditRejectCode, reason: string, where?: string[], refresh?: boolean) => false,
+  ): Promise<boolean> {
+    const version = document.versions.version;
+    if (!(await confirmSheetEdit(model, plan))) return reject('blocked', EDIT_CANCELLED_TEXT);
+    const gate = await checkEditable('xlsx', document.uri, document.gateState);
+    if (!gate.ok) return reject(gate.code, gate.reason);
+    // No await from here to the commit. Edits, undo and reloads run in this queue, so the model can only be the same.
+    if (document.model !== model || document.versions.version !== version) return reject('stale', EDIT_TEXT.stale, undefined, true);
+    return this.commitSheetEdit(document, session, msg, model, plan, reject);
   }
 
   private commitSheetEdit(
@@ -5022,9 +5164,9 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     plan: Edit,
     reject: (code: EditRejectCode, reason: string, where?: string[], refresh?: boolean) => false,
   ): boolean {
-    let change: RowsChange;
+    let change: SheetChange;
     try {
-      change = applyEdit(model, plan); // validates before its first change: a throw leaves the display as it was
+      change = sheetChangeOf(plan.kind, applyEdit(model, plan)); // validates before its first change: a throw leaves the display as it was
     } catch (err) {
       logError(`[sheet] The display could not apply edit ${msg.editId} of ${document.fileName}`, err);
       return reject('internal', EDIT_TEXT.internal);
@@ -5036,8 +5178,8 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         label: plan.label,
         structural: plan.structural,
         after: { ops: plan.after.ops, expect },
-        apply: () => applyEdit(model, plan),
-        invert: () => invertEdit(model, plan),
+        apply: () => sheetChangeOf(plan.kind, applyEdit(model, plan)),
+        invert: () => sheetChangeOf(plan.kind, invertEdit(model, plan)),
       });
     } catch (err) {
       // Not journaled (poisoned, or the file cannot be edited safely): take the display change back.
@@ -5050,15 +5192,40 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       return reject('blocked', errorMessageOf(err));
     }
     const { version } = document.versions;
-    session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...rowsPatchOf(model, change), ...replacedCells(plan) });
+    if (change.invalidate) {
+      // (S4) Cells or sheets moved: the sender too drops its rows and reads the new meta (contract §5.1).
+      // Its own invalidate names the edit, so what the user typed meanwhile is kept.
+      session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...replacedCells(plan) });
+      this.broadcastInvalidate(document, model, version, { session, editId: msg.editId });
+      return true;
+    }
+    session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...rowsPatchOf(model, change) });
     this.broadcastChange(document, change, version, session);
     return true;
+  }
+
+  /** (S4) `invalidate {meta, version}` to every panel of the document (structural edits, their undo / redo); `own`: the panel that made the edit. */
+  private broadcastInvalidate(document: SheetDocument, model: WorkbookModel, version: number, own?: { session: ViewerSession; editId: number }): void {
+    let meta: WorkbookMeta;
+    try {
+      meta = model.getMeta();
+    } catch (err) {
+      logError(`[sheet] Could not read the sheets of ${document.fileName}`, err);
+      return;
+    }
+    for (const panel of document.panels) {
+      const other = this.sessions.get(panel);
+      if (!other || !other.isReady || other.shown !== 'content') continue;
+      xlsxPanelFilters.delete(other); // the webview drops its filters on this message
+      other.post({ type: 'invalidate', meta, version, ...(own?.session === other ? { editId: own.editId } : {}) });
+    }
   }
 
   /** A `patch` to every panel of the document except `except` (the sender, who got an editResult). */
   private broadcastChange(document: SheetDocument, change: RowsChange, version: number, except: ViewerSession | undefined): void {
     const model = document.model;
     if (!model) return;
+    if ((change as SheetChange).invalidate) return this.broadcastInvalidate(document, model, version);
     let rows: ReturnType<typeof rowsPatchOf>;
     try {
       rows = rowsPatchOf(model, change);
@@ -5204,6 +5371,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       const model = document.model;
       if (!model || msg.intent.kind !== 'replaceAll') return reject('internal', EDIT_TEXT.internal);
       await document.lazyScan();
+      await document.ensureStructureFacts();
       if (msg.baseVersion < document.versions.structureVersion) return reject('stale', EDIT_TEXT.stale, undefined, true);
       // A filter sent before this edit counts. Never wait for it here: it can wait for a reload that waits for this queue job.
       if (filterPendingIn(session, msg.intent.query.scope)) return reject('blocked', XLSX_READ_TEXT.replaceFilterPending);
@@ -7728,8 +7896,15 @@ export class PptxViewerProvider implements vscode.CustomReadonlyEditorProvider<R
 
 export interface FileStudioTestApi {
   version: 1;
-  /** Deliver a WebviewMessage as if from the first panel of that document; resolves with the messages posted back to it while handling. */
-  post(uri: string, msg: WebviewMessage): Promise<HostMessage[]>;
+  /**
+   * Deliver a WebviewMessage as if from the first panel of that document; resolves with the messages posted back to it while
+   * handling. (0.2.2 S4) `panel`: from the n-th open panel of that document instead (0 = the first; split editors).
+   */
+  post(uri: string, msg: WebviewMessage, panel?: number): Promise<HostMessage[]>;
+  /** (0.2.2 S4) Records what the host posts to every open panel of the document; `stop()` gives one list per panel (as `post` counts them). */
+  record?(uri: string): { stop(): HostMessage[][] };
+  /** (0.2.2 S4) The sheets of an open workbook now, in tab order (structural edits address them by id). */
+  sheets?(uri: string): { id: SheetId; name: string; state: string }[];
   /** Host state of an open document (`version` 0 / `dirty` false until the owning phase registers them). */
   state(uri: string): {
     version: number;
@@ -7741,6 +7916,8 @@ export interface FileStudioTestApi {
     poisoned?: boolean;
     /** The panel that post() delivers to has said 'ready' (an edit sent before that is answered to a webview that is gone). */
     viewReady: boolean;
+    /** (0.2.2 S4) The same for every open panel of the document, in `post` order (split editors). */
+    viewsReady?: boolean[];
     /** (0.2.2) Markdown: the mode of that panel (the webview tells the host when it is in another mode). */
     markdownMode?: MarkdownMode;
   };
@@ -7763,11 +7940,33 @@ export function createTestApi(): FileStudioTestApi {
   const key = (uri: string): string => vscode.Uri.parse(uri, true).toString();
   return {
     version: 1,
-    post(uri: string, msg: WebviewMessage): Promise<HostMessage[]> {
+    post(uri: string, msg: WebviewMessage, panel = 0): Promise<HostMessage[]> {
       const target = key(uri);
-      const session = [...liveSessions].find((s) => !s.isDisposed && s.uri.toString() === target);
-      if (!session) return Promise.reject(new Error(`No FileStudio panel shows ${uri}`));
+      const session = [...liveSessions].filter((s) => !s.isDisposed && s.uri.toString() === target)[panel];
+      if (!session) return Promise.reject(new Error(`No FileStudio panel shows ${uri}${panel ? ` (panel ${panel})` : ''}`));
       return session.deliverForTest(msg);
+    },
+    record(uri: string): { stop(): HostMessage[][] } {
+      const target = key(uri);
+      const lists: HostMessage[][] = [];
+      const stops = [...liveSessions]
+        .filter((s) => !s.isDisposed && s.uri.toString() === target)
+        .map((s) => {
+          const list: HostMessage[] = [];
+          lists.push(list);
+          return s.recordForTest(list);
+        });
+      return {
+        stop(): HostMessage[][] {
+          for (const stop of stops) stop();
+          return lists;
+        },
+      };
+    },
+    sheets(uri: string): { id: SheetId; name: string; state: string }[] {
+      const model = sheetDocs.get(key(uri))?.model;
+      if (!model) throw new Error(`FileStudio has no open workbook ${uri}`);
+      return model.getMeta().sheets.map((sh) => ({ id: sh.id ?? '', name: sh.name, state: sh.state }));
     },
     state(uri: string) {
       const target = key(uri);
@@ -7783,6 +7982,7 @@ export function createTestApi(): FileStudioTestApi {
         ...(doc?.state ? { editState: doc.state } : {}),
         ...(s ? { stateId: s.stateId, savedStateId: s.savedStateId, generation: s.generation, poisoned: s.poisoned } : {}),
         viewReady: view?.isReady ?? false,
+        viewsReady: [...liveSessions].filter((v) => !v.isDisposed && v.uri.toString() === target).map((v) => v.isReady),
         ...(markdownMode ? { markdownMode } : {}),
       };
     },

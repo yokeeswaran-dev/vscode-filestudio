@@ -271,25 +271,25 @@ function openText(name, text, kind) {
   return { uri, document, panel };
 }
 
-test('xlsx cell editing is on (P2); an intent that is not implemented yet is answered blocked, a malformed one invalid', async () => {
+test('xlsx editing is on (P2, P4 S4); an intent the host does not offer is answered blocked, a malformed one invalid', async () => {
   const sheet = await openSheet('view-only.xlsx');
   assert.equal(sheet.init.readOnly, false);
-  assert.deepEqual(sheet.init.editState, { editable: true, kinds: ['setCells', 'clear'] });
+  assert.deepEqual(sheet.init.editState, { editable: true, kinds: ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'unmerge', 'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor'] });
   assert.equal(sheet.init.version, 0);
   sheet.panel.posted.length = 0;
-  sheet.panel.send(edit({ kind: 'clear', sheetId: 's1', ranges: [{ r0: 0, c0: 0, r1: 0, c1: 0 }], what: 'formats' }));
+  sheet.panel.send(edit({ kind: 'merge', sheetId: 's1', range: { r0: 0, c0: 0, r1: 0, c1: 1 } }));
   const blocked = await waitFor(() => lastOf(sheet.panel, 'editResult'), 3000, 'editResult');
-  assert.deepEqual(blocked, { type: 'editResult', editId: 7, accepted: false, code: 'blocked', reason: EDIT_TEXT.notAvailable, version: 0, where: [] });
+  assert.deepEqual(blocked, { type: 'editResult', editId: 7, accepted: false, code: 'blocked', reason: EDIT_TEXT.notAvailable, version: 0 });
   sheet.panel.posted.length = 0;
   sheet.panel.send({ type: 'edit', editId: 8, baseVersion: 0, intent: { kind: 'setCells', sheetId: 's1', cells: [[-1, 0, 'b']] } });
   const bad = await waitFor(() => lastOf(sheet.panel, 'editResult'), 3000, 'editResult');
   assert.deepEqual(bad, { type: 'editResult', editId: 8, accepted: false, code: 'invalid', reason: EDIT_TEXT.invalid, version: 0 });
-  // Reads without a handler are logged and dropped (no answer, no error view).
+  // A read is answered (S4); a command for an editor that is not the active tab is logged and dropped.
   sheet.panel.posted.length = 0;
   sheet.panel.send({ type: 'find', reqId: 1, query: { scope: 's1', text: 'a', matchCase: false, regex: false, wholeCell: false, lookIn: 'values' }, direction: 'all' });
   sheet.panel.send({ type: 'command', id: 'undo' });
   await tick(50);
-  assert.deepEqual(sheet.panel.posted, []);
+  assert.deepEqual(sheet.panel.posted, [{ type: 'findResult', reqId: 1, version: 0, matches: [{ sheetId: 's1', r: 0, c: 0 }], total: 1, truncated: false }]);
   // CSV is editable since P3 (CsvDocState): see test/host/csv-docstate.test.js.
 });
 

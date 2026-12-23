@@ -377,7 +377,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await view.settle();
       assert.deepEqual(lastIntent(host), { kind: 'sheetRename', sheetId: 's2', name: 'Two' }, 'the name was selected: typing replaced it');
       assert.ok((await g.tabs()).includes('Two'), 'the new name shows at once');
-      // a refused rename goes back to the old name
+      // a refused rename opens the box again with the refused name; Esc goes back to the old name
       host.reject = 'Excel does not allow this sheet name.';
       await p.mouse.click(second.x, second.y, { button: 'right' });
       await view.settle();
@@ -387,6 +387,9 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await p.keyboard.press('Enter');
       await view.settle();
       assert.equal(await status(view), 'Excel does not allow this sheet name.');
+      assert.equal(await view.eval(() => document.activeElement?.value), 'Bad?', 'the box is open again with the refused name');
+      await p.keyboard.press('Escape');
+      await view.settle();
       assert.ok((await g.tabs()).includes('Two'), 'rolled back to the name before');
       // Esc cancels: nothing sent; F2 on a focused tab renames too
       const n = host.edits.length;
@@ -692,7 +695,8 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       const labels = await menuLabels(view, '.fv-ctx');
       for (const l of ['Insert 2 rows above', 'Delete 2 columns', 'Clear contents', 'Clear formats', 'Merge cells', 'Filter…', 'Auto-fit row height', 'Auto-fit column width', 'Sort A to Z']) assert.ok(labels.includes(l), `menu has ${l}: ${labels.join(', ')}`);
       await menuPick(view, 'Clear formats', '.fv-ctx');
-      assert.deepEqual(lastIntent(host), { kind: 'clear', sheetId: 's1', ranges: [{ r0: 1, c0: 1, r1: 2, c1: 2 }], what: 'formats' });
+      assert.deepEqual(intents(host), [], 'disabled: the save cannot clear formats yet');
+      await p.keyboard.press('Escape');
       await p.mouse.click(xy.x, xy.y, { button: 'right' });
       await view.settle();
       await menuPick(view, 'Merge cells', '.fv-ctx');
@@ -750,7 +754,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
 
   // ----- fix round 1 (review findings): regression tests -----
 
-  test('TF1 panel filter: edits over rows it hides are blocked (Delete, Bold, Delete row, Merge, Clear formats, row resize); the active cell leaves a hidden row', (h) => {
+  test('TF1 panel filter: edits over rows it hides are blocked (Delete, Bold, Delete row, Merge, row resize); the active cell leaves a hidden row', (h) => {
     const host = toolHost();
     return h.use(host, {}, async (view) => {
       const g = H.grid(view);
@@ -771,7 +775,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await tbClick(view, 'Merge cells');
       await p.mouse.click(...Object.values(await g.cellXY(1, 1)), { button: 'right' });
       await view.settle();
-      await menuPick(view, 'Clear formats', '.fv-ctx');
+      await p.keyboard.press('Escape');
       assert.deepEqual(intents(host), [], 'nothing over the hidden rows is sent');
       assert.match(await status(view), /hidden by the filter/);
       // shown rows only: allowed; whole columns: allowed (Excel deletes the whole column)
@@ -852,6 +856,8 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
         await sleep(50);
       }
       await sleep(1400);
+      await view.settle();
+      await p.keyboard.press('Escape'); // the box opened again with the refused name
       await view.settle();
       assert.equal(await g.activeTab(), 'Data', 'the name in the file');
       // tab colour twice, both refused

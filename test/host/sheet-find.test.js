@@ -2,8 +2,7 @@
 // whole cell, regex with the CSV limits; time-sliced, a new query cancels the old one; big sheets by row windows, stopped
 // after the time budget), `filter` (view-only, D-042: rows hidden in that panel only, the document stays clean; blocked on
 // big sheets) and `measure` (the longest texts of a row / column for auto-fit), and plans Replace All in slices inside the
-// document queue. Dark launch (SPEC §1.2): the handlers answer only when the editor offers the P4 kinds; part A turns
-// them on, these tests turn them on with FILESTUDIO_TEST_P4_KINDS=1 (honoured only when the test API exists).
+// document queue. The handlers work only when the host offers the matching edit kind (SPEC §1.2).
 'use strict';
 const { test, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
@@ -12,16 +11,14 @@ const ExcelJS = require('exceljs');
 const { T, host, extensionUri, token, writeTmp, lastOf, waitFor } = require('./load-host');
 
 host.createTestApi();
-const P4 = 'FILESTUDIO_TEST_P4_KINDS';
 const LAZY_DEFAULTS = { ...host.lazyTuning };
 const FIND_DEFAULTS = { ...host.xlsxFindTuning };
 
 beforeEach(() => {
   T.reset();
-  process.env[P4] = '1';
 });
 afterEach(() => {
-  delete process.env[P4];
+  delete host.sheetEditHooks.kinds;
   Object.assign(host.lazyTuning, LAZY_DEFAULTS);
   Object.assign(host.xlsxFindTuning, FIND_DEFAULTS);
 });
@@ -109,17 +106,14 @@ async function rowsOf(o, start, end, sheetId = 's1') {
 }
 const textAt = (reply, r, c) => reply.rows.find((row) => row.r === r)?.cells.find((cell) => cell.c === c)?.v;
 
-// ===== dark launch =====
+// ===== kinds the host does not offer =====
 
-test('dark launch: without the P4 kinds, find / filter / measure are not answered (as before) and Replace All is refused', async () => {
-  delete process.env[P4];
+test('without the P4 kinds, find / filter / measure are answered with an error and Replace All is refused', async () => {
+  host.sheetEditHooks.kinds = ['setCells', 'clear'];
   const o = await openBook();
-  o.panel.posted.length = 0;
-  o.panel.send({ type: 'find', reqId: 1, query: q('hello'), direction: 'all' });
-  o.panel.send({ type: 'filter', reqId: 2, sheetId: 's1', col: 2 });
-  o.panel.send({ type: 'measure', reqId: 3, sheetId: 's1', axis: 'col', index: 1 });
-  await new Promise((r) => setTimeout(r, 100));
-  assert.deepEqual(o.panel.posted, []);
+  for (const res of [await find(o, q('hello')), await filter(o, 2), await measure(o, 'col', 1)]) {
+    assert.equal(res.error, 'This action is not available.', res.type);
+  }
   const res = await sendEdit(o, { kind: 'replaceAll', query: q('red'), replace: 'green' });
   assert.equal(res.accepted, false);
   assert.equal(o.doc.versions.version, 0);
@@ -523,6 +517,18 @@ test('find skips what Excel skips: rows a filter hides; with values also hidden 
   await filter(o, 2, ['blue']);
   assert.deepEqual(where(await find(o, q('hello'))), []);
   assert.deepEqual(where(await find(o, q('hello'), 'all', undefined, o.panels[1])), ['s1:A2', 's1:A3']);
+});
+
+test('Replace All: every panel drops its filters on the invalidate, so the host forgets them too; the sender gets the count', async () => {
+  const o = await openBook(undefined, 2);
+  const other = o.panels[1];
+  await filter(o, 2, ['blue'], other);
+  assert.deepEqual(where(await find(o, q('hello'), 'all', undefined, other)), []);
+  const res = await sendEdit(o, { kind: 'replaceAll', query: q('red'), replace: 'green' });
+  assert.equal(res.accepted, true, res.reason);
+  assert.equal(res.replaced, 2);
+  for (const panel of o.panels) assert.ok(panel.posted.some((m) => m.type === 'invalidate' && m.meta && m.version === 1));
+  assert.deepEqual(where(await find(o, q('hello'), 'all', undefined, other)), ['s1:A2', 's1:A3']);
 });
 
 test("filter: 'a', 'A' and ' a ' are one value, as in Excel (first spelling shown)", async () => {

@@ -1096,6 +1096,8 @@ function wireGridEvents() {
   listen(window, 'mousemove', onWindowMouseMove);
   listen(window, 'mouseup', onWindowMouseUp);
   listen(window, 'keydown', (e) => trackModifier(e, true));
+  listen(window, 'keydown', onStatusAction, true);
+  listen(window, 'mousedown', onStatusAction, true);
   listen(window, 'keyup', (e) => trackModifier(e, false));
   listen(window, 'blur', () => {
     trackModifier(null, false);
@@ -1150,6 +1152,7 @@ function wireGridEvents() {
     if (G.cellBox && (sc.clientWidth !== G.viewW || sc.clientHeight !== G.viewH)) closeCellBox('resize');
     G.viewW = sc.clientWidth;
     G.viewH = sc.clientHeight;
+    fitStatusMessage();
     scheduleRender();
     if (!arrowsRaf) {
       arrowsRaf = requestAnimationFrame(() => {
@@ -1554,18 +1557,27 @@ function countCells(sheet, ranges) {
 /** @param {InvalidateMessage} msg */
 function onInvalidate(msg) {
   if (!G) return;
-  closeCellBox('invalidate');
+  // (0.2.2) This panel's own structural edit: what the user typed or asked for meanwhile stays (EDITING: own moves).
+  const own = msg.meta && msg.editId !== undefined && ownMove?.editId === msg.editId ? ownMove.intent : null;
+  ownMove = null;
+  const held = own && msg.meta ? holdCellBox(own, msg.meta) : null;
+  if (!held) {
+    const box = G.cellBox;
+    const typed = !!box && box.mode !== 'view' && box.el.value !== box.initialValue;
+    closeCellBox('invalidate');
+    if (typed) setStatusMessage('The cells changed; the text you typed was not kept.', 'warn');
+  }
   resetRowCache();
   hideTooltip();
   if (msg.version !== undefined) G.version = Math.max(G.version, msg.version);
-  dropQueuedEdits();
+  if (!own) dropQueuedEdits();
   G.overlay.clear();
   findDataChanged();
   if (msg.editState) onEditState({ type: 'editState', state: msg.editState });
   if (msg.banner !== undefined) updateBanner(msg.banner ?? undefined);
   if (msg.meta) {
     // (0.2.2 S5) positions changed: a rename / drag / resize in progress, the filters and the pending rollbacks go
-    cancelTabTools();
+    cancelTabTools(own ? msg.meta : undefined);
     cancelResize();
     resetFilters();
     editRollback.clear();
@@ -1607,6 +1619,11 @@ function onInvalidate(msg) {
     }
     G.sheet = -1;
     activateSheet(index, true);
+    if (own) {
+      for (const m of [G.inFlightEdit, ...G.sendQueue]) if (m && m.type === 'edit') showIntentOverlay(m.intent);
+      if (!movePending()) drawnPoint = false; // the view is up to date again
+    }
+    if (held) releaseCellBox(held);
   } else {
     G.dataVersion++;
     scheduleRender();
@@ -4366,6 +4383,7 @@ function onGridMouseDown(e) {
   hoverReset();
   closeMenu();
   G.keyNav = false;
+  drawnPoint = movePending();
   if (resizeMouseDown(e, vx, vy)) return; // (0.2.2) a row / column edge (RESIZE)
   const view = activeView();
   const hit = hitTest(vx, vy);
@@ -4926,7 +4944,7 @@ function focusRegion(dir) {
     [d.formulaBar, d.nameBox],
     [findUi && findUi.el.isConnected && !findUi.el.hidden ? findUi.el : null, findUi ? findUi.find : null],
     [d.scroller, d.scroller],
-    [d.tabBar, d.tabStrip.querySelector('.fv-tab-active')],
+    [d.tabBar, d.tabStrip.querySelector('.fv-tab-active') ?? d.tabStrip.querySelector('.fv-tab')],
     [d.statusBar, d.statusBar.querySelector('button')],
   ];
   const regions = all.filter((x) => x[0] && x[1]);
@@ -5908,6 +5926,8 @@ async function writeClipboard(text, cells) {
  * @property {string} initialValue  an editor: the text the edit started from (what "unchanged" means)
  * @property {boolean} [draftSent]  an editor: the host was told (once) that the text was typed in (B5)
  * @property {boolean} composing    an IME composition is running (it never commits)
+ * @property {boolean} [drawn]      (0.2.2) an editor: it belongs to the cell the user saw (F2, a click), not to the position; see own moves
+ * @property {boolean} [held]       (0.2.2) the grid is rebuilt under it (holdCellBox): nothing closes it
  */
 
 /** @param {MouseEvent} e */
@@ -5961,7 +5981,7 @@ function openCellBox(view, r, c, opts = {}) {
   const el = mode === 'view' ? buildViewCellBox(r, c, text) : buildEditCellBox(r, c);
   el.value = text;
   const sc = g.dom.scroller;
-  g.cellBox = { el, sheet: view.index, r, c, st: sc.scrollTop, sl: sc.scrollLeft, loaded: cell !== undefined, menu: false, mode, initialValue: original, composing: false };
+  g.cellBox = { el, sheet: view.index, r, c, st: sc.scrollTop, sl: sc.scrollLeft, loaded: cell !== undefined, menu: false, mode, initialValue: original, composing: false, drawn: mode === 'edit' || drawnPoint };
   host.appendChild(el);
   layoutCellBox(view, el, r, c, cell);
   if (opts.focus !== false) {
@@ -6193,7 +6213,7 @@ const CELLBOX_RULES = {
  */
 function closeCellBox(reason = 'close', focusGrid = true, then) {
   const box = G?.cellBox;
-  if (!G || !box) return;
+  if (!G || !box || box.held) return;
   const rule = box.mode === 'view' ? 'cancel' : CELLBOX_RULES[reason] || 'cancel';
   if (rule === 'keep') {
     relayoutSoon(); // moved in the next frame (a zoom or theme change is applied right after this call)
@@ -6206,7 +6226,11 @@ function closeCellBox(reason = 'close', focusGrid = true, then) {
   box.el.remove();
   if (focusGrid && (hadFocus || document.activeElement === document.body) && G.dom.scroller.isConnected) G.dom.scroller.focus({ preventScroll: true });
   if (box.mode === 'view') return;
-  if (rule === 'commit') submitCellText(box.sheet, box.r, box.c, text, box.initialValue ?? '', then);
+  if (rule === 'commit') {
+    const id = nextEditId;
+    submitCellText(box.sheet, box.r, box.c, text, box.initialValue ?? '', then);
+    if (box.drawn && nextEditId !== id && movePending()) drawnEdits.add(id);
+  }
   updateFormulaBar();
 }
 
@@ -6563,6 +6587,7 @@ let nextEditId = 1;
 function sendEdit(intent, then) {
   const g = G;
   if (!g || hitsFilterHidden(intent)) return;
+  if (drawnPoint && movePending()) drawnEdits.add(nextEditId);
   enqueueSend({ type: 'edit', editId: nextEditId++, baseVersion: g.version, intent, ...(then ? { then } : {}) });
 }
 
@@ -6629,6 +6654,134 @@ function pumpSendQueue() {
   }
 }
 
+// ----- EDITING: own moves -----
+// (0.2.2) After an accepted structural edit the host sends this panel `editResult`, then `invalidate` with the edit's id.
+// The user goes on working meanwhile (Insert row, then types at once; five quick clicks on Insert row). The keyboard and
+// the toolbar act on the selection, which keeps its position: such edits stay as they are, like in Excel. An edit of a
+// cell the user pointed at in the old drawing (a click, F2) follows that cell; when that is not possible it is dropped
+// with a message.
+
+/** Kinds after which the host sends this panel its own `invalidate`. @type {ReadonlySet<EditKind>} */
+const MOVE_KINDS = new Set(/** @type {EditKind[]} */ (['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove']));
+/** Kinds with cell positions: a queued one that points at the old drawing is dropped (setCells: moved). @type {ReadonlySet<EditKind>} */
+const POSITION_KINDS = new Set(/** @type {EditKind[]} */ (['clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'style', 'merge', 'unmerge', 'resize']));
+
+/** The accepted structural edit whose `invalidate` comes next. @type {{ editId: number, intent: EditIntent } | null} */
+let ownMove = null;
+/** The selection was made with the mouse while a structural edit was on its way: it points at the old drawing. */
+let drawnPoint = false;
+/** Queued edits (editId) that point at the old drawing. @type {Set<number>} */
+const drawnEdits = new Set();
+
+/** Is a structural edit of this panel sent or queued, or its new drawing not here yet? */
+function movePending() {
+  const g = G;
+  if (!g || g.kind !== 'sheet') return false;
+  return !!ownMove || [g.inFlightEdit, ...g.sendQueue].some((m) => !!m && m.type === 'edit' && MOVE_KINDS.has(m.intent.kind));
+}
+
+/** Where the cell (r, c) of the sheet of `move` is after it; null = deleted, or not known (sort). @param {EditIntent} move @param {number} r @param {number} c @returns {Cell | null} */
+function movedCell(move, r, c) {
+  switch (move.kind) {
+    case 'insertRows':
+      return { r: r >= move.at ? r + move.count : r, c };
+    case 'insertCols':
+      return { r, c: c >= move.at ? c + move.count : c };
+    case 'deleteRows':
+      return r < move.at ? { r, c } : r < move.at + move.count ? null : { r: r - move.count, c };
+    case 'deleteCols':
+      return c < move.at ? { r, c } : c < move.at + move.count ? null : { r, c: c - move.count };
+    case 'sort':
+      return r >= move.range.r0 + (move.header ? 1 : 0) && r <= move.range.r1 && c >= move.range.c0 && c <= move.range.c1 ? null : { r, c };
+    default:
+      return { r, c };
+  }
+}
+
+/** A queued edit that points at the drawing before `move`, changed to follow its cells; null = it cannot. @param {EditIntent} it @param {EditIntent} move @returns {EditIntent | null} */
+function movedIntent(it, move) {
+  if (!('sheetId' in it) || !('sheetId' in move) || it.sheetId !== move.sheetId || !POSITION_KINDS.has(move.kind)) return it;
+  if (it.kind !== 'setCells') return POSITION_KINDS.has(it.kind) ? null : it;
+  /** @type {[number, number, string][]} */
+  const cells = [];
+  for (const [r, c, text] of it.cells) {
+    const p = movedCell(move, r, c);
+    if (!p) return null;
+    cells.push([p.r, p.c, text]);
+  }
+  return { ...it, cells };
+}
+
+/** The structural edit `editId` was accepted: the queued edits that point at the old drawing follow it. @param {number} editId @param {EditIntent} move */
+function moveQueuedEdits(editId, move) {
+  const g = G;
+  if (!g || g.kind !== 'sheet' || !MOVE_KINDS.has(move.kind)) return;
+  ownMove = { editId, intent: move };
+  let lost = 0;
+  g.sendQueue = g.sendQueue.filter((msg) => {
+    if (msg.type !== 'edit' || !drawnEdits.has(msg.editId)) return true;
+    const next = movedIntent(msg.intent, move);
+    if (next) {
+      msg.intent = next;
+      if (editorDraft?.editId === msg.editId && next.kind === 'setCells') [editorDraft.r, editorDraft.c] = next.cells[0];
+      return true;
+    }
+    lost++;
+    drawnEdits.delete(msg.editId);
+    dropIntentOverlay(msg.intent);
+    settleRollback(msg.editId, true);
+    return false;
+  });
+  if (lost) setStatusMessage('The cells moved before your next change; that change was not applied. Do it again.', 'warn');
+}
+
+/** The texts a queued edit shows before the host answers (the overlay was cleared). @param {EditIntent} intent */
+function showIntentOverlay(intent) {
+  if (intent.kind !== 'setCells' && !(intent.kind === 'clear' && intent.what === 'contents')) return;
+  const sheet = sheetIndexById(intent.sheetId);
+  if (sheet < 0) return;
+  if (intent.kind === 'setCells') {
+    if (intent.cells.length <= OVERLAY_MAX_CELLS) for (const [r, c, text] of intent.cells) setCellOverlay(sheet, r, c, text);
+  } else if (rangesCellCount(intent.ranges) <= OVERLAY_MAX_CELLS) {
+    for (const rg of intent.ranges) for (let r = rg.r0; r <= rg.r1; r++) for (let c = rg.c0; c <= rg.c1; c++) setCellOverlay(sheet, r, c, '');
+  }
+}
+
+/**
+ * Keeps an open cell editor through the invalidate of this panel's own structural edit: the box stays in the page (focus,
+ * caret and IME too) while the grid is rebuilt; releaseCellBox places it again. null = there is none, or its cell is gone.
+ * @param {EditIntent} move @param {WorkbookMeta} meta @returns {CellBox | null}
+ */
+function holdCellBox(move, meta) {
+  const box = G?.cellBox;
+  const id = box && box.mode !== 'view' ? G?.meta.sheets[box.sheet]?.id : undefined;
+  if (!box || id === undefined) return null;
+  const sheet = meta.sheets.findIndex((s) => s.id === id);
+  const here = 'sheetId' in move && move.sheetId === id;
+  const at = here && box.drawn ? movedCell(move, box.r, box.c) : { r: box.r, c: box.c };
+  if (sheet < 0 || !at) return null;
+  box.sheet = sheet;
+  [box.r, box.c] = [at.r, at.c];
+  // Another cell may be at this position now: its text is compared with once it is loaded (fillCellBox); until then any text counts as changed.
+  if (!box.drawn) box.initialValue = '\u0000';
+  box.loaded = false;
+  box.held = true;
+  return box;
+}
+
+/** @param {CellBox} box */
+function releaseCellBox(box) {
+  const g = G;
+  box.held = false;
+  if (!g || g.cellBox !== box) return;
+  const view = activeView();
+  const a = view.sel.active;
+  if (box.drawn && (a.r !== box.r || a.c !== box.c)) selectRange(view, { r0: box.r, c0: box.c, r1: box.r, c1: box.c });
+  box.el.setAttribute('aria-label', `${colName(box.c)}${box.r + 1} cell text`);
+  syncFormulaFromBox();
+  relayoutSoon();
+}
+
 /** Drops the queued edits (and their overlay) because the file changed under them; a command that waited goes too. */
 function dropQueuedEdits() {
   const g = G;
@@ -6641,6 +6794,7 @@ function dropQueuedEdits() {
     settleRollback(msg.editId, true);
   }
   g.sendQueue = [];
+  drawnEdits.clear();
   if (edits > 0) setStatusMessage('The file changed; your last change was not applied.', 'warn');
   scheduleRender();
 }
@@ -6653,6 +6807,7 @@ function onEditResult(msg) {
   if (!sent || sent.editId !== msg.editId) return;
   g.inFlightEdit = null;
   g.version = Math.max(g.version, msg.version);
+  drawnEdits.delete(msg.editId);
   settleRollback(msg.editId, !msg.accepted);
   if (msg.accepted) {
     if (msg.sheets) for (const sm of msg.sheets) applySheetMeta(sm);
@@ -6667,17 +6822,42 @@ function onEditResult(msg) {
     else if (STRUCTURE_DONE[it.kind]) setStatusMessage(structureDoneText(it), 'info');
     else if (it.kind === 'replaceAll') setStatusMessage(replaceAllDoneText(msg.editId, msg.replaced), 'info');
     else if (toolDoneText(it)) setStatusMessage(toolDoneText(it), 'info');
+    moveQueuedEdits(msg.editId, it);
     findDataChanged();
   } else {
     dropIntentOverlay(sent.intent);
-    lastRejectReason = msg.reason || 'The change was not applied.';
-    setStatusMessage(lastRejectReason, 'warn');
+    const [text, title] = refusalText(msg.reason || 'The change was not applied.', msg.where);
+    lastRejectReason = text;
+    setStatusMessage(text, 'warn', 0, title);
     reopenRejectedDraft(msg.editId);
+    if (sent.intent.kind === 'sheetRename') reopenRefusedRename(sent.intent);
   }
   scheduleRender();
   updateFormulaBar();
   scheduleStats();
   pumpSendQueue();
+}
+
+/**
+ * The status text of a refused edit with the first places the host names, and its tooltip with all of them.
+ * @param {string} reason @param {string[]} [where] places, or "+3 more" @returns {[string, string]}
+ */
+function refusalText(reason, where = []) {
+  /** @type {string[]} */
+  const places = [];
+  let more = 0;
+  for (const w of where) {
+    const n = /^\+(\d+) more$/.exec(w);
+    if (n) more += Number(n[1]);
+    else if (!reason.includes(w) && !places.includes(w)) places.push(w);
+  }
+  if (!places.length) return [reason, reason];
+  /** @param {number} n */
+  const list = (n) => {
+    const rest = Math.max(0, places.length - n) + more;
+    return `${reason} Where: ${places.slice(0, n).join(', ')}${rest ? `, +${rest} more` : ''}.`;
+  };
+  return [list(3), list(places.length)];
 }
 
 /** A patch from another source (another panel, undo / redo, recalc). @param {PatchMessage} msg */
@@ -6757,6 +6937,16 @@ function applySheetMeta(sm) {
   const index = sheetIndexById(sm.id);
   if (!g || index < 0) return;
   g.meta.sheets[index] = sm;
+  if (sm.state === 'visible') g.revealed.delete(index);
+  else if (index === g.sheet && !g.revealed.has(index)) {
+    // The active sheet was hidden: the next visible one opens, else the one before it (Excel).
+    const next = g.meta.sheets.findIndex((s, i) => i > index && s.state === 'visible');
+    const to = next >= 0 ? next : g.meta.sheets.reduce((last, s, i) => (i < index && s.state === 'visible' ? i : last), -1);
+    if (to >= 0) {
+      activateSheet(to);
+      return;
+    }
+  }
   const view = g.views.get(index);
   if (view) {
     view.meta = sm;
@@ -7371,7 +7561,8 @@ function xlsxMenuEntries(view, scope) {
   if (sheetId === undefined || !xlsxToolsOn()) return [];
   /** @type {MenuEntry[]} */
   const out = [];
-  if (hasEditKind('clear')) out.push({ label: 'Clear formats', run: () => runStructureEdit({ kind: 'clear', sheetId, ranges: toolRanges(view), what: 'formats' }) });
+  // The save cannot write cleared formats yet (the host refuses them too): the item says so instead of failing.
+  if (hasEditKind('clear')) out.push({ label: 'Clear formats', disabled: true, title: 'FileStudio cannot save cleared formats yet. Use Clear contents, or clear the formats in Excel.', run: () => undefined });
   const rg = view.sel.ranges[view.sel.ranges.length - 1];
   if (scope === 'cell' && hasEditKind('merge')) {
     const one = !rg || (rg.r0 === rg.r1 && rg.c0 === rg.c1);
@@ -8994,7 +9185,11 @@ function renderTabs() {
     if (sm.tabColor) tab.style.setProperty('--fv-tab-color', sm.tabColor);
     tabs.push(tab);
   }
+  // A focused tab keeps the focus (by sheet id): the host's answer to a tab edit comes while the user is on the tab.
+  const focused = /** @type {HTMLElement | null} */ (document.activeElement);
+  const focusId = focused && d.tabStrip.contains(focused) ? focused.dataset.id ?? '' : undefined;
   d.tabStrip.replaceChildren(...tabs);
+  if (focusId !== undefined) (tabs.find((t) => t.dataset.id === focusId) ?? tabs.find((t) => t.classList.contains('fv-tab-active')) ?? d.scroller).focus({ preventScroll: true });
   // Like Excel, a right-to-left sheet mirrors the tab bar: tabs start at the right (the formula bar stays as is).
   d.tabBar.dir = isRtl() ? 'rtl' : 'ltr';
   // Every hidden sheet of the workbook counts, also those shown as tabs: the menu lists them all.
@@ -9343,8 +9538,15 @@ function setTabColor(id, argb) {
   );
 }
 
-/** Inline rename: the tab becomes a text box with the name selected (Excel). @param {number} index */
-function startTabRename(index) {
+/** The host refused a sheet name: the name box opens again with it, unless the user moved on. @param {Extract<EditIntent, { kind: 'sheetRename' }>} it */
+function reopenRefusedRename(it) {
+  const focus = document.activeElement;
+  if (!G || tabRename || (focus && focus !== document.body && !G.dom.tabStrip.contains(focus))) return;
+  startTabRename(sheetIndexById(it.sheetId), it.name);
+}
+
+/** Inline rename: the tab becomes a text box with the name selected (Excel). @param {number} index @param {string} [text] the text to start with (default: the sheet's name) */
+function startTabRename(index, text) {
   const g = G;
   const sm = g?.meta.sheets[index];
   if (!g || !sm || sm.id === undefined || !hasEditKind('sheetRename') || tabRename) return;
@@ -9352,7 +9554,7 @@ function startTabRename(index) {
   renderTabs();
   const tab = tabElement(index);
   if (!tab) return;
-  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-tab-rename', type: 'text', value: sm.name, maxlength: '31', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Sheet name' }));
+  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-tab-rename', type: 'text', value: text ?? sm.name, maxlength: '31', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Sheet name' }));
   input.style.setProperty('width', `${Math.max(60, tab.offsetWidth)}px`);
   tabRename = { id: sm.id, index, input, tab };
   tab.replaceWith(input);
@@ -9470,19 +9672,19 @@ function endTabDrag(drop) {
   renderTabs();
 }
 
-/** Ends a rename / drag (view disposed or reloaded): nothing is sent. */
-function cancelTabTools() {
-  if (tabRename) {
-    const r = tabRename;
+/** Ends a rename / drag (view disposed or reloaded): nothing is sent. `keep`: the new meta of this panel's own edit; a rename of a sheet that is in it goes on. @param {WorkbookMeta} [keep] */
+function cancelTabTools(keep) {
+  const renaming = tabRename;
+  if (renaming && !keep?.sheets.some((s) => s.id === renaming.id)) {
     tabRename = null; // first: removing the focused box fires its blur, which must not commit the rename
-    r.input.remove();
+    renaming.input.remove();
   }
   if (tabDrag) {
     tabDrag.stop();
     tabDrag.marker?.remove();
     tabDrag = null;
   }
-  tabsDirty = false;
+  if (!tabRename) tabsDirty = false;
 }
 
 // ===== TOOLBAR =====
@@ -9870,6 +10072,13 @@ function toolDoneText(it) {
       return 'Moved the sheet.';
     case 'sheetHide':
       return it.hidden ? 'Hid the sheet.' : 'Unhid the sheet.';
+    case 'style': {
+      // Screen readers do not see the pressed state of the toolbar from the grid.
+      const d = it.delta;
+      const names = /** @type {const} */ ([['bold', 'Bold'], ['italic', 'Italic'], ['underline', 'Underline'], ['strike', 'Strikethrough'], ['wrap', 'Wrap text']]);
+      const one = Object.keys(d).length === 1 ? names.find(([key]) => key in d) : undefined;
+      return one ? `${one[1]} ${d[one[0]] ? 'on' : 'off'}.` : 'Format changed.';
+    }
     default:
       return '';
   }
@@ -10064,6 +10273,10 @@ function buildStatusBar(msg) {
   const reason = msg.editState?.reason;
   const modeTitle = isReadOnly ? (reason ? `This view is read-only: ${reason}` : 'This view is read-only') : '';
   const mode = h('span', { class: 'fv-status-item fv-status-mode', title: modeTitle }, isReadOnly ? 'Read-only' : 'Ready');
+  statusWarn = null;
+  ownMove = null;
+  drawnPoint = false;
+  drawnEdits.clear();
   const msgEl = h('span', { class: 'fv-status-item fv-status-msg', role: 'status', 'aria-live': 'polite' });
   const stats = h('span', { class: 'fv-status-item fv-status-stats', 'aria-live': 'polite' });
   const zoomLabel = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-zoom-label', type: 'button', title: 'Reset zoom to the sheet setting', onclick: () => resetZoom() }, '100%'));
@@ -10120,17 +10333,53 @@ function resetZoom() {
 /** @type {ReturnType<typeof setTimeout> | undefined} */
 let statusMsgTimer;
 
+/** Shortest time a warning is shown. */
+const STATUS_WARN_MS = 4000;
+/** The warning shown now; `acted`: the user pressed a key or the mouse since. @type {{ at: number, acted: boolean } | null} */
+let statusWarn = null;
+
 /**
- * Transient message in the status bar (copy feedback, navigation errors).
- * @param {string} text @param {'info' | 'warn'} kind @param {number} [ms] 0 = until replaced
+ * Transient message in the status bar (copy feedback, navigation errors). A warning (why something was not done) stays
+ * until the user's next action and at least STATUS_WARN_MS; until that action no 'info' text replaces it (the result of
+ * an edit sent before it).
+ * @param {string} text @param {'info' | 'warn'} kind @param {number} [ms] an info text: 0 = until replaced @param {string} [title] the tooltip (default: the text)
  */
-function setStatusMessage(text, kind, ms = 4000) {
-  if (!G) return;
+function setStatusMessage(text, kind, ms = 4000, title = text) {
+  if (!G || (kind === 'info' && text && statusWarn && !statusWarn.acted)) return;
   const el = G.dom.statusMsg;
   el.textContent = text;
+  el.title = title;
   el.className = `fv-status-item fv-status-msg fv-status-${kind}`;
+  statusWarn = kind === 'warn' && text ? { at: Date.now(), acted: false } : null;
+  fitStatusMessage();
+  clearStatusLater(statusWarn ? 0 : ms);
+}
+
+/** @param {number} ms 0 = not */
+function clearStatusLater(ms) {
   if (statusMsgTimer !== undefined) clearTimeout(statusMsgTimer);
-  statusMsgTimer = ms ? setTimeout(() => G && (G.dom.statusMsg.textContent = ''), ms) : undefined;
+  statusMsgTimer = ms ? setTimeout(() => setStatusMessage('', 'info'), ms) : undefined;
+}
+
+/** A warning that the bar cuts (a narrow panel) is shown in full above the bar. */
+function fitStatusMessage() {
+  const el = G?.dom.statusMsg;
+  if (!el) return;
+  el.classList.remove('fv-status-wide');
+  if (statusWarn && el.scrollWidth > el.clientWidth + 1) el.classList.add('fv-status-wide');
+}
+
+/** Any key or mouse press: a warning may go now (Escape: at once, unless it closes a menu). @param {KeyboardEvent | MouseEvent} e */
+function onStatusAction(e) {
+  const w = statusWarn;
+  if (!w || !G) return;
+  if (e instanceof KeyboardEvent) {
+    if (/^(Shift|Control|Alt|Meta|AltGraph)$/.test(e.key)) return;
+    if (e.key === 'Escape' && !document.querySelector('.fv-menu-item')) return setStatusMessage('', 'info');
+  } else if (G.dom.statusMsg.contains(/** @type {Node} */ (e.target))) return;
+  if (w.acted) return;
+  w.acted = true;
+  clearStatusLater(Math.max(1, STATUS_WARN_MS - (Date.now() - w.at)));
 }
 
 /**

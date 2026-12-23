@@ -6112,7 +6112,7 @@ export class WorkbookModel implements GridSource {
         rowProps: new Map(v.rowProps),
         colProps: new Map(v.colProps),
         objects: { ...this.objectsNow(from) },
-        props: { name },
+        props: v.props.tabColor === undefined ? { name } : { name, tabColor: v.props.tabColor },
         formulas: v.formulas ? new Map(v.formulas) : undefined,
       };
       ctx = { ...from, index, id, view, lists: new Map(), mergeIndex: undefined, loadedExtent: undefined, cellExtent: undefined };
@@ -7938,6 +7938,14 @@ export interface StructureFacts {
   lossy: readonly string[];
   positionContent: ReadonlyMap<SheetId, readonly string[]>;
   filterColumns: ReadonlyMap<SheetId, readonly number[]>;
+  /** What the structure stages of the save refuse (scanStructureFacts sets them; absent = none): very large sheets, */
+  largeSheets?: readonly SheetId[];
+  /** content of the whole workbook they cannot follow ('threaded comments'), */
+  workbookContent?: string;
+  /** sheets with relationships (links, notes, printer settings: not duplicated), */
+  sheetsWithRels?: ReadonlySet<SheetId>;
+  /** and the extLst / dataConsolidate elements of a sheet, which can name other sheets and are not rewritten. */
+  foreignRefs?: ReadonlyMap<SheetId, readonly { local: string; xml: string }[]>;
 }
 
 /** The rows whose display changed: logical rows [start, end) of the sheet; `meta`: the sheet's meta changed (used range). */
@@ -8124,8 +8132,8 @@ class BlockCollector {
 
 const rangeText = (g: Range): string => (g.r0 === g.r1 && g.c0 === g.c1 ? `${indexToCol(g.c0)}${g.r0 + 1}` : `${indexToCol(g.c0)}${g.r0 + 1}:${indexToCol(g.c1)}${g.r1 + 1}`);
 
-/** Plans one edit; changes nothing (except that the style table may learn a derived style). See PlanResult. */
-export function planEdit(m: WorkbookModel, i: EditIntent): PlanResult {
+/** Plans a cell edit (setCells, clear contents); changes nothing (except that the style table may learn a derived style). */
+function planCellEdit(m: WorkbookModel, i: EditIntent): PlanResult {
   if (i.kind !== 'setCells' && i.kind !== 'clear') return { blocked: [{ code: 'unsupported', message: EDIT_NOT_AVAILABLE_TEXT, where: [] }] };
   if (m.sheetIndexOf(i.sheetId) < 0) return { invalid: EDIT_UNKNOWN_SHEET_TEXT };
   if (m.idProblem) return { blocked: [{ code: 'unsupported', message: m.idProblem, where: [] }] };
@@ -8465,8 +8473,8 @@ function invertEditNow(m: WorkbookModel, e: Edit): RowsChange {
 
 // ----- P4 plan: dark launch -----
 // (v0.2.2, P4 S2a) Formatting and sheet operations: style, clear formats / all, merge / unmerge, resize, sheetAdd,
-// sheetMove, sheetHide, tabColor. SPEC-0.2.2 §1.2 "dark launch": planEdit still refuses these kinds until S4 offers them
-// (XLSX_EDIT_KINDS) and the save path can write them; tests reach the planners through planEditForTest. Excel facts behind
+// sheetMove, sheetHide, tabColor. SPEC-0.2.2 §1.2 "dark launch" ended with S4: planEdit plans these kinds, and the host
+// offers them (XLSX_EDIT_KINDS) and refuses a kind it does not offer before planEdit. Excel facts behind
 // the rules (COM probe, Excel 16 build 20625): merging gives every cell of the area the upper-left cell's format and
 // creates the missing ones; with an empty upper-left cell Excel moves another value there (blocked here); Clear Formats of
 // a whole merged area unmerges it, of a part is refused; Clear All also removes notes, links and data validation;
@@ -8481,24 +8489,27 @@ const S2A_KINDS: ReadonlySet<string> = new Set(['style', 'merge', 'unmerge', 're
 const S2B_KINDS: ReadonlySet<string> = new Set(['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'replaceAll']);
 
 /**
- * Test-only entry (SPEC-0.2.2 §1.2): plans every kind planEdit plans plus the S2a kinds it still refuses. S4 removes the
- * refusal from planEdit in the same commit that offers the kinds to the webview.
+ * Plans one edit; changes nothing (except that the style table may learn a derived style). See PlanResult. (v0.2.2 S4)
+ * Plans every P4 kind: the host offers them (XLSX_EDIT_KINDS) and checks the kind first (SPEC-0.2.2 §1.2).
  */
-export function planEditForTest(m: WorkbookModel, i: EditIntent): PlanResult {
+export function planEdit(m: WorkbookModel, i: EditIntent): PlanResult {
   if (!i || typeof i !== 'object') return { invalid: EDIT_BAD_REQUEST_TEXT };
   if (i.kind === 'setCells') {
-    // (S2b) A paste into rows a filter hides is refused; planEdit keeps the 0.2.1 behaviour until S4.
+    // (S2b) A paste into rows a filter hides is refused.
     const filtered = pasteFilterBlock(m, i);
     if (filtered) return { blocked: filtered };
   }
   const clearFormats = i.kind === 'clear' && (i.what === 'formats' || i.what === 'all');
-  if (!clearFormats && !S2A_KINDS.has(i.kind) && !S2B_KINDS.has(i.kind)) return planEdit(m, i);
+  if (!clearFormats && !S2A_KINDS.has(i.kind) && !S2B_KINDS.has(i.kind)) return planCellEdit(m, i);
   if ('sheetId' in i && m.sheetIndexOf(i.sheetId) < 0) return { invalid: EDIT_UNKNOWN_SHEET_TEXT };
   if (m.idProblem) return { blocked: [{ code: 'unsupported', message: m.idProblem, where: [] }] };
   const plan = planP4(m, i);
   if ('after' in plan) plannedAt.set(plan, editSerial.get(m) ?? 0);
   return plan;
 }
+
+/** The tests of S2 / S3 plan through this name (the same planner as planEdit since S4). */
+export const planEditForTest = planEdit;
 
 /** The planner of a P4 kind (or Clear Formats / Clear All). */
 function planP4(m: WorkbookModel, i: EditIntent): PlanResult {
@@ -8995,6 +9006,7 @@ function sheetNameBlockText(name: unknown, others: readonly string[]): string | 
   return same === undefined ? undefined : `A sheet named “${same}” already exists.`;
 }
 
+const VERY_HIDDEN_TEXT = 'This sheet is very hidden. Excel shows it only through VBA.';
 const STRUCTURE_PROTECTED_TEXT = 'The workbook structure is protected in Excel.';
 
 function planSheetOp(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sheetAdd' | 'sheetMove' | 'sheetHide' | 'tabColor' }>): PlanResult {
@@ -9044,7 +9056,7 @@ function planSheetOp(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sheetAdd'
       if (typeof i.hidden !== 'boolean') return { invalid: EDIT_BAD_REQUEST_TEXT };
       const metas = m.getMeta().sheets;
       const meta = metas[m.sheetIndexOf(i.sheetId)];
-      if (meta.state === 'veryHidden') return block('unsupported', 'This sheet is very hidden. Excel shows it only through VBA.', [quoteSheetForRef(meta.name)]);
+      if (meta.state === 'veryHidden') return block('unsupported', VERY_HIDDEN_TEXT, [quoteSheetForRef(meta.name)]);
       if ((meta.state === 'hidden') === i.hidden) return { noop: true };
       const structure = structureBlock();
       if (structure) return structure;
@@ -9122,13 +9134,32 @@ function structureGate(m: WorkbookModel, kind: string, sheets: readonly SheetId[
     if (o.lazySelf && m.isLazy(id)) return one('limit', `${what} is not available for very large sheets yet.`, [nameOf(id)]);
   }
   if (o.lazyOthers && m.lazyFormulas()) return one('limit', `A very large sheet of this workbook has formulas FileStudio has not read. ${what} is not available.`);
+  // The save cannot carry a very large sheet through a structural change of any sheet yet (buildXlsxHere).
+  const large = m.sheetOrder().filter((id) => m.isLazy(id) || facts.largeSheets?.includes(id));
+  if (large.length) return one('limit', `This workbook has a very large sheet. ${what} is not available in such a workbook yet.`, large.map(nameOf).slice(0, 12));
   for (const id of sheets) {
     if (o.protect && m.sheetProtected(id)) return one('protected', 'The sheet is protected in Excel.', [nameOf(id)]);
     const content = o.position ? facts.positionContent.get(id) : undefined;
     if (content?.length) return one('unsupported', `This sheet has ${listText([...content])} that FileStudio cannot move. ${what} is blocked.`, [nameOf(id)]);
     if (o.threaded && m.hasThreadedNotes(id)) return one('unsupported', `This sheet has threaded comments. ${what} is not available for them yet.`, [nameOf(id)]);
   }
+  if (facts.workbookContent) return one('unsupported', `This workbook has ${facts.workbookContent}. ${what} is not available for it yet.`);
   return undefined;
+}
+
+/**
+ * Content of a sheet that FileStudio does not rewrite (an extension such as a drop-down list that reads another sheet,
+ * a data consolidation) and that refers to what `op` changes: the same check as the save (foreignRefProblem).
+ */
+function foreignRefBlock(m: WorkbookModel, kind: string, op: RefOp, sheets: readonly SheetId[]): BlockReason[] | undefined {
+  const names = m.sheetNames();
+  const hits = sheets.filter((id) => {
+    const name = names[m.sheetIndexOf(id)];
+    return (m.structureFacts?.foreignRefs?.get(id) ?? []).some((x) => foreignRefProblem(x.local, x.xml, op, name, name) !== undefined);
+  });
+  if (!hits.length) return undefined;
+  const where = hits.map((id) => quoteSheetForRef(names[m.sheetIndexOf(id)]));
+  return [{ code: 'unsupported', message: `A drop-down list, format rule or other extension refers to this sheet, and FileStudio cannot change it yet. ${STRUCTURE_WHAT[kind] ?? 'This change'} is blocked.`, where: where.slice(0, 12) }];
 }
 
 /**
@@ -9347,6 +9378,9 @@ function planAxis(m: WorkbookModel, i: Extract<EditIntent, { kind: AxisKind }>):
     for (const r of hidden) if (m.filterHidesRow(i.sheetId, r)) blocks.add('unsupported', 'A filter hides some of these rows. Clear the filter before deleting rows.', `${name}!${r + 1}:${r + 1}`);
     if (blocks.any) return { blocked: blocks.result() };
   }
+  const op: RefOp = { kind: 'axis', sheet: m.sheetNames()[m.sheetIndexOf(i.sheetId)], axis, at, count, insert };
+  const foreign = foreignRefBlock(m, i.kind, op, m.sheetOrder().filter((id) => id !== i.sheetId));
+  if (foreign) return { blocked: foreign };
   const res = computeAxis(m, i.sheetId, axis, at, count, insert);
   if ('blocked' in res) return res;
   const view = m.viewOf(i.sheetId) as SheetView;
@@ -9942,6 +9976,8 @@ function planSheetRename(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sheet
   const gate = structureGate(m, 'sheetRename', [i.sheetId], { lazyOthers: true, structure: true });
   if (gate) return { blocked: gate };
   if (m.hasOtherSheetTypes()) return { blocked: [{ code: 'unsupported', message: 'This workbook has chart sheets. Rename sheets in Excel.', where: [] }] };
+  const foreign = foreignRefBlock(m, 'sheetRename', { kind: 'rename', from, to: i.name }, m.sheetOrder());
+  if (foreign) return { blocked: foreign };
   const res = computeRename(m, from, i.name);
   if ('blocked' in res) return res;
   const edit: Edit = { id: 0, kind: 'sheetRename', sheetId: i.sheetId, range: null, label: 'Rename sheet', structural: true, after: { ops: [{ kind: 'sheetRename', sheet: sheetNumber(i.sheetId), name: i.name }] } };
@@ -9976,7 +10012,10 @@ function planSheetDelete(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sheet
   const gate = structureGate(m, 'sheetDelete', [], { lazyOthers: true, structure: true });
   if (gate) return { blocked: gate };
   if (m.hasOtherSheetTypes()) return { blocked: [{ code: 'unsupported', message: 'This workbook has chart sheets. Delete sheets in Excel.', where: [] }] };
+  if (meta.state === 'veryHidden') return { blocked: [{ code: 'unsupported', message: VERY_HIDDEN_TEXT, where: [q] }] };
   if (!metas.some((s, k) => k !== index && s.state === 'visible')) return { blocked: [{ code: 'unsupported', message: 'A workbook needs at least one visible sheet.', where: [q] }] };
+  const foreign = foreignRefBlock(m, 'sheetDelete', { kind: 'sheetDelete', sheet: meta.name, order: m.sheetNames() }, m.sheetOrder().filter((id) => id !== i.sheetId));
+  if (foreign) return { blocked: foreign };
   const res = computeSheetDelete(m, i.sheetId);
   if ('blocked' in res) return res;
   const edit: Edit = { id: 0, kind: 'sheetDelete', sheetId: i.sheetId, range: null, label: 'Delete sheet', structural: true, confirm: 'sheetDelete', after: { ops: [{ kind: 'sheetDelete', sheet: sheetNumber(i.sheetId) }] } };
@@ -9992,14 +10031,17 @@ function computeSheetDelete(m: WorkbookModel, sheetId: SheetId): StructureChange
   const blocks = new SortedBlocks();
   const inUse = `Sheet “${name}” is used by formulas. Change them before you delete the sheet.`;
   const own = (n: DefinedName): boolean => n.local !== undefined && m.sheetIdOfLocal(n.local) === sheetId;
+  // A table goes with its sheet: a structured reference to it would become #REF! (same rule as stageDelete).
+  const tables = m.objectsOf(sheetId).tables.map((t) => new RegExp(`(^|[^\\w.])${regexEscape(t.name)}\\[`, 'i'));
+  const usesTable = (text: string): boolean => tables.some((re) => re.test(text));
   referencePass(
     m,
     m.sheetOrder().filter((id) => id !== sheetId),
     change,
     blocks,
     {
-      cell: (text, host) => rewriteFormula(text, op, { sheet: host, r: 0, c: 0 }),
-      rule: (text, ranges, host) => shiftAnchoredFormula(text, ranges, op, host),
+      cell: (text, host) => (usesTable(text) ? shiftBlock('sheetInUse', text) : rewriteFormula(text, op, { sheet: host, r: 0, c: 0 })),
+      rule: (text, ranges, host) => (usesTable(text) ? shiftBlock('sheetInUse', text) : shiftAnchoredFormula(text, ranges, op, host)),
       name: undefined,
     },
     (b) => (b.block === 'sheetInUse' ? ['ref', inUse] : b.block === 'sheet3d' ? ['sheet3d', `Deleting this sheet would change ${b.detail}.`] : ['unsupported', UNREADABLE_TEXT]),
@@ -10009,7 +10051,7 @@ function computeSheetDelete(m: WorkbookModel, sheetId: SheetId): StructureChange
   list.forEach((n, k) => {
     if (own(n)) return;
     const local = n.local === undefined ? null : (m.sheetIdOfLocal(n.local) ?? null);
-    const res = shiftName(n.text, op, local === null ? null : (names[m.sheetIndexOf(local)] ?? null));
+    const res = usesTable(n.text) ? shiftBlock('sheetInUse', n.text) : shiftName(n.text, op, local === null ? null : (names[m.sheetIndexOf(local)] ?? null));
     if (!isShiftBlock(res)) return;
     blocks.add(res.block === 'sheet3d' ? 'sheet3d' : res.block === 'sheetInUse' ? 'ref' : 'unsupported', res.block === 'sheet3d' ? `Deleting this sheet would change ${res.detail}.` : res.block === 'sheetInUse' ? inUse : UNREADABLE_TEXT, [Number.MAX_SAFE_INTEGER, k], n.name);
   });
@@ -10037,9 +10079,11 @@ function planSheetDuplicate(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sh
   const gate = structureGate(m, 'sheetDuplicate', [sheetId], { lazySelf: true, position: true, threaded: true, structure: true });
   if (gate) return { blocked: gate };
   if (m.hasOtherSheetTypes()) return { blocked: [{ code: 'unsupported', message: 'This workbook has chart sheets. Duplicate sheets in Excel.', where: [] }] };
+  if (m.sheetMeta(sheetId)?.state === 'veryHidden') return { blocked: [{ code: 'unsupported', message: VERY_HIDDEN_TEXT, where: [q] }] };
   const ob = m.objectsOf(sheetId);
   if (ob.tables.length) return { blocked: [{ code: 'unsupported', message: 'Sheets with tables or charts cannot be duplicated in FileStudio yet.', where: ob.tables.map((t) => `${q}!${rangeText(t.range)}`).slice(0, 12) }] };
   if (ob.images.length) return { blocked: [{ code: 'unsupported', message: 'Sheets with pictures cannot be duplicated in FileStudio yet.', where: [q] }] };
+  if (m.structureFacts?.sheetsWithRels?.has(sheetId)) return { blocked: [{ code: 'unsupported', message: 'Sheets with links, notes, drawings or printer settings cannot be duplicated in FileStudio yet.', where: [q] }] };
   const own = (m.definedNamesNow() ?? []).filter((n) => n.local !== undefined && m.sheetIdOfLocal(n.local) === sheetId);
   if (own.length) return { blocked: [{ code: 'unsupported', message: 'This sheet has names of its own (such as a print area). Duplicate it in Excel.', where: own.map((n) => n.name).slice(0, 12) }] };
   // Excel gives the copy a sheet name for every workbook name that refers to the sheet (formulas there then read the copy).
@@ -15352,8 +15396,9 @@ interface WorkbookSheetPlan {
  * Applies sheetAdd, sheetMove and sheetState to workbook.xml (+ rels and content types for new sheets): <sheets> order
  * and state; definedName localSheetId, workbookView activeTab and firstSheet follow their sheets; hiding the active
  * sheet makes the next visible sheet active (as Excel does). Refuses what Excel would not do (PatchError).
+ * `reserved`: part names (lower case) a new sheet must not take although the package does not have them now.
  */
-function planWorkbookSheets(pkg: XlsxPackage, ops: readonly PackageOp[]): WorkbookSheetPlan {
+function planWorkbookSheets(pkg: XlsxPackage, ops: readonly PackageOp[], reserved?: ReadonlySet<string>): WorkbookSheetPlan {
   const where = pkg.wbPath;
   const text = pkg.wbXml;
   const masked = maskXmlMarkup(text, true, where);
@@ -15410,7 +15455,7 @@ function planWorkbookSheets(pkg: XlsxPackage, ops: readonly PackageOp[]): Workbo
       if (problem) throw new PatchError(`Excel does not allow the sheet name "${String(op.name)}": ${problem}`);
       if (!Number.isInteger(op.index) || op.index < 0 || op.index > sheets.length) throw new PatchError(`the position ${op.index} of the new sheet is outside the tabs`);
       let k = 1;
-      while (pkg.zip.get(`${folder}sheet${k}.xml`) || added.some((a) => a.part.toLowerCase() === `${folder}sheet${k}.xml`.toLowerCase())) k++;
+      while (pkg.zip.get(`${folder}sheet${k}.xml`) || reserved?.has(`${folder}sheet${k}.xml`.toLowerCase()) || added.some((a) => a.part.toLowerCase() === `${folder}sheet${k}.xml`.toLowerCase())) k++;
       const part = `${folder}sheet${k}.xml`;
       let n = 1;
       for (const id of relIds) {
@@ -15643,11 +15688,12 @@ const STRUCTURE_LOSSY_PARTS: readonly [RegExp, string][] = [
   [/^xl\/(dialogsheets|macrosheets)\//i, 'dialog or macro sheets'],
 ];
 
+/** The first such content of a package (its label), read by the save (buildStructureStage) and the planner's facts. */
 function structureLossyProblem(zip: ZipPackage): string | undefined {
   for (const e of zip.entries) {
     const name = e.name.replace(/^\//, '');
     for (const [re, label] of STRUCTURE_LOSSY_PARTS) {
-      if (re.test(name)) return `the workbook has ${label}; FileStudio cannot move their references yet`;
+      if (re.test(name)) return label;
     }
   }
   return undefined;
@@ -16129,6 +16175,8 @@ interface StructureStage {
   onYield?: SaveYieldHook;
   changes: Map<string, readonly Uint8Array[] | null>;
   added: { name: string; parts: readonly Uint8Array[] }[];
+  /** Part names of the loaded file (lower case): a new sheet does not take them, also when their sheet was deleted. */
+  reserved?: ReadonlySet<string>;
   wbXml: string;
   wbRelsXml: string;
   ctXml: string;
@@ -16162,9 +16210,6 @@ async function loadStageSheets(zip: ZipPackage, pkg: XlsxPackage, onYield?: Save
     if (!WORKSHEET_REL_RE.test(ref.type)) continue;
     const entry = ref.part ? zip.get(ref.part) : undefined;
     if (!ref.part || !entry) throw new PatchError(`the part of the sheet "${sheetLabel(ref)}" is missing`);
-    if (entry.usize > lazyTuning.sheetBytes) {
-      throw new PatchError(`the sheet "${sheetLabel(ref)}" is very large; changing rows, columns or sheets is not available for very large sheets yet`);
-    }
     const buf = await readEntry(zip, entry, onYield);
     const where = `the sheet "${sheetLabel(ref)}"`;
     const L = await sheetLayout(buf, where, onYield);
@@ -16251,24 +16296,28 @@ async function rewriteStageSheet(st: StructureStage, sheet: StageSheet, refOp: R
       if (local === 'dataValidations') {
         return mapChildren(xml, sheet.where, (child) => (child.local === 'dataValidation' ? collectBlock(st, () => shiftRuleElement(child.xml, P, 'dv', refOp, null, sheet.name, sheet.where)) : undefined));
       }
-      if (local === 'extLst' && extFormulasChange(xml, refOp, sheet.name)) throw new PatchError(`${sheet.where} has an extension (extLst) that refers to the changed sheet; FileStudio cannot change it yet`);
-      const changedSheet = refOpSheet(refOp);
-      if (changedSheet !== null && local === 'extLst' && unknownExtNames(xml, changedSheet, sheet.where)) {
-        throw new PatchError(`${sheet.where} has an extension (extLst) FileStudio does not know that may refer to the changed sheet; FileStudio cannot change it`);
-      }
-      if (changedSheet !== null && local === 'dataConsolidate') {
-        for (const m of xml.matchAll(/<(?:[\w.-]+:)?dataRef\b[^>]*>/g)) {
-          if (sameSheetName(xmlAttrText(parseXmlAttrs(m[0]), 'sheet') ?? null, changedSheet)) {
-            throw new PatchError(`${sheet.where} has a data consolidation that refers to the changed sheet; FileStudio cannot move it yet`);
-          }
-        }
-      }
+      const problem = foreignRefProblem(local, xml, refOp, sheet.name, sheet.where);
+      if (problem) throw new PatchError(`${sheet.where} has ${problem}`);
       return undefined;
     });
   }
   const parts = await rewriteSheetRows(buf, L, { row, head: newHead === head ? undefined : newHead, tail: newTail === tail ? undefined : newTail }, st.onYield);
   if (parts) st.changes.set(sheet.part, parts);
   return index;
+}
+
+/** An extLst / dataConsolidate of the sheet `sheet` that refers to what `refOp` changes (not rewritten), else undefined. */
+function foreignRefProblem(local: string, xml: string, refOp: RefOp, sheet: string, where: string): string | undefined {
+  const changedSheet = refOpSheet(refOp);
+  if (local === 'extLst') {
+    if (extFormulasChange(xml, refOp, sheet)) return 'an extension (extLst) that refers to the changed sheet; FileStudio cannot change it yet';
+    if (changedSheet !== null && unknownExtNames(xml, changedSheet, where)) return 'an extension (extLst) FileStudio does not know that may refer to the changed sheet; FileStudio cannot change it';
+  } else if (local === 'dataConsolidate' && changedSheet !== null) {
+    for (const m of xml.matchAll(/<(?:[\w.-]+:)?dataRef\b[^>]*>/g)) {
+      if (sameSheetName(xmlAttrText(parseXmlAttrs(m[0]), 'sheet') ?? null, changedSheet)) return 'a data consolidation that refers to the changed sheet; FileStudio cannot move it yet';
+    }
+  }
+  return undefined;
 }
 
 /** The sheet whose cells or name an op changes (null: a sheet move, which moves no cell). */
@@ -17055,6 +17104,9 @@ async function stageDelete(st: StructureStage, op: Extract<PackageOp, { kind: 's
   st.titlesAfter = st.titlesBefore.filter((name) => name !== ref.name);
 }
 
+/** Does a .rels part have any relationship (a sheet with one is not duplicated)? */
+const hasRelationships = (rels: string | undefined): boolean => /<(?:[\w.-]+:)?Relationship\b/.test(rels ?? '');
+
 /**
  * sheetDuplicate: a copy of the sheet part (without tab selection) as a new sheet at `index` (sheetAdd rules for the
  * id, name, position). Refused while the copy would need more than its part: notes, drawings, tables, links (any
@@ -17068,7 +17120,7 @@ async function stageDuplicate(st: StructureStage, op: Extract<PackageOp, { kind:
     worksheetOf(st.pkg, op.sheet);
     throw new PatchError(`the sheet with id ${op.sheet} cannot be duplicated`);
   }
-  if (source.relsPath && /<(?:[\w.-]+:)?Relationship\b/.test((await readPartText(st.zip, source.relsPath, st.onYield)) ?? '')) {
+  if (source.relsPath && hasRelationships(await readPartText(st.zip, source.relsPath, st.onYield))) {
     throw new PatchError(`${source.where} has notes, drawings, tables or links; it cannot be duplicated yet`);
   }
   if (workbookSheetList(st.wbXml, st.pkg.wbPath)[idx]?.state === 'veryHidden') throw new PatchError(`${source.where} is very hidden; FileStudio does not change it`);
@@ -17095,7 +17147,7 @@ async function stageDuplicate(st: StructureStage, op: Extract<PackageOp, { kind:
   for (const text of sheetRuleFormulas(tail, source.L.P)) {
     if (names(text)) throw new PatchError(`${quoteSheetForRef(source.name)}!: a rule refers to its own sheet by name; it cannot be duplicated yet`);
   }
-  const plan = planWorkbookSheets({ ...st.pkg, wbXml: st.wbXml, wbRelsXml: st.wbRelsXml, ctXml: st.ctXml }, [{ kind: 'sheetAdd', sheet: op.newSheet, name: op.name, index: op.index }]);
+  const plan = planWorkbookSheets({ ...st.pkg, wbXml: st.wbXml, wbRelsXml: st.wbRelsXml, ctXml: st.ctXml }, [{ kind: 'sheetAdd', sheet: op.newSheet, name: op.name, index: op.index }], st.reserved);
   st.wbXml = plan.wbXml;
   st.wbRelsXml = plan.wbRelsXml;
   st.ctXml = plan.ctXml;
@@ -17123,14 +17175,14 @@ function nameRefersToSheet(text: string, sheet: string, order: readonly string[]
 }
 
 /** One structural op on `base`: a new package (PatchError when anything cannot be done exactly like Excel). */
-async function buildStructureStage(base: Uint8Array, op: PackageOp, onYield?: SaveYieldHook): Promise<Uint8Array> {
+async function buildStructureStage(base: Uint8Array, op: PackageOp, onYield?: SaveYieldHook, reserved?: ReadonlySet<string>): Promise<Uint8Array> {
   const zip = parseZip(base);
   const pkg = await openXlsxPackage(zip, onYield);
   if (pkg.strict) throw new PatchError('it uses Strict Open XML');
   const lossy = structureLossyProblem(zip);
-  if (lossy) throw new PatchError(lossy);
+  if (lossy) throw new PatchError(`the workbook has ${lossy}; FileStudio cannot move their references yet`);
   const st: StructureStage = {
-    zip, pkg, onYield, changes: new Map(), added: [], wbXml: pkg.wbXml, wbRelsXml: pkg.wbRelsXml, ctXml: pkg.ctXml, blocks: [],
+    zip, pkg, onYield, changes: new Map(), added: [], reserved, wbXml: pkg.wbXml, wbRelsXml: pkg.wbRelsXml, ctXml: pkg.ctXml, blocks: [],
     titlesBefore: pkg.sheets.filter((s) => WORKSHEET_REL_RE.test(s.type)).map((s) => s.name),
     sheets: await loadStageSheets(zip, pkg, onYield),
   };
@@ -17181,6 +17233,75 @@ async function buildStructureStage(base: Uint8Array, op: PackageOp, onYield?: Sa
   return (await writeZip(zip, st.changes, { added: st.added, onYield })).bytes;
 }
 
+// ----- structure facts (v0.2.2 S4) -----
+
+const EXT_ENTRY_RE = /<(?:[\w.-]+:)?ext[\s>/]/;
+const SORT_STATE_RE = /<(?:[\w.-]+:)?sortState[\s>/]/;
+const FILTER_COLUMN_RE = /<(?:[\w.-]+:)?filterColumn\b[^>]*?\bcolId\s*=\s*["'](\d+)["']/g;
+
+/**
+ * (v0.2.2 S4) The StructureFacts of a package, read from its own XML: per worksheet, the content the structure stage
+ * refuses (the rules of checkSheetElements, so the block shows when the edit is planned, not only at save), and the
+ * filtered columns of its autoFilter. `lossy` = the labels of detectLossyFeatures. Parts in `skipSheetParts` (big sheets
+ * read row by row) are not read: they are not listed (filter unknown; structural edits of them are refused anyway).
+ */
+export async function scanStructureFacts(
+  base: Uint8Array,
+  lossy: readonly string[],
+  o?: { skipSheetParts?: ReadonlySet<string>; onYield?: SaveYieldHook },
+): Promise<StructureFacts> {
+  const zip = parseZip(base);
+  const pkg = await openXlsxPackage(zip, o?.onYield);
+  const positionContent = new Map<SheetId, string[]>();
+  const filterColumns = new Map<SheetId, number[]>();
+  const largeSheets: SheetId[] = [];
+  const sheetsWithRels = new Set<SheetId>();
+  const foreignRefs = new Map<SheetId, { local: string; xml: string }[]>();
+  for (const ref of pkg.sheets) {
+    if (!WORKSHEET_REL_RE.test(ref.type)) continue;
+    const id: SheetId = `s${ref.sheetId}`;
+    if (isLargeSheet(zip, ref)) largeSheets.push(id);
+    const relsPath = ref.part ? entryNameOf(zip, relsPartOf(ref.part)) : undefined;
+    if (relsPath && hasRelationships(await readPartText(zip, relsPath, o?.onYield))) sheetsWithRels.add(id);
+    const entry = ref.part ? zip.get(ref.part) : undefined;
+    if (!entry) {
+      positionContent.set(id, ['a missing part']);
+      continue;
+    }
+    if (o?.skipSheetParts?.has(entry.name)) continue;
+    const where = `the sheet "${sheetLabel(ref)}"`;
+    const found = new Set<string>();
+    let filters: number[] | undefined = [];
+    try {
+      const buf = await readEntry(zip, entry, o?.onYield);
+      const L = await sheetLayout(buf, where, o?.onYield);
+      const head = partSliceText(buf, 0, L.sdOpen, where);
+      const tail = partSliceText(buf, sheetTailStart(L), buf.length, where);
+      for (const [text, isHead] of [[head, true], [tail, false]] as const) {
+        editTopElements(text, L.P, isHead, where, (local, xml) => {
+          const refused = AXIS_REFUSED_ELEMENTS[local];
+          if (local === 'extLst' || local === 'dataConsolidate') foreignRefs.set(id, [...(foreignRefs.get(id) ?? []), { local, xml }]);
+          if (refused) found.add(refused);
+          else if (!AXIS_SHEET_ELEMENTS.has(local)) found.add(`content FileStudio does not know (<${local}>)`);
+          else if (local === 'extLst' && EXT_ENTRY_RE.test(xml)) found.add('an extension (extLst)');
+          else if (local === 'autoFilter') {
+            if (SORT_STATE_RE.test(xml)) found.add('a saved sort');
+            for (const mt of xml.matchAll(FILTER_COLUMN_RE)) filters?.push(Number(mt[1]));
+          }
+          return undefined;
+        });
+      }
+    } catch (err) {
+      if (!(err instanceof PatchError)) throw err;
+      found.add('content FileStudio cannot read');
+      filters = undefined;
+    }
+    if (found.size) positionContent.set(id, [...found]);
+    if (filters) filterColumns.set(id, [...new Set(filters)].sort((a, b) => a - b));
+  }
+  return { lossy: [...lossy], positionContent, filterColumns, largeSheets, workbookContent: structureLossyProblem(zip), sheetsWithRels, foreignRefs };
+}
+
 // ===== XLSX SAVE =====
 //
 // Surgical xlsx save (P1, D-006; contract §2.3, §4.2). buildXlsx = the loaded bytes (`base`) + the PackageOps of the
@@ -17208,6 +17329,66 @@ export interface CellExpectation {
   value?: FileValue | null;
   formula?: string;
   styleIndex?: number;
+}
+
+/** One journal entry, for currentExpectations. */
+export interface ExpectationStep {
+  ops: readonly PackageOp[];
+  /** The cells the entry wrote, at their positions after it. */
+  expect: readonly CellExpectation[];
+}
+
+/**
+ * What the file must hold after all `steps`: the last state of each edited cell, at the place where the later structural
+ * ops moved it. A value is the one recorded at the edit. The text of a formula that a later op may have rewritten comes
+ * from the display now (`formulaAt`). Cells and sheets that were deleted are dropped.
+ */
+export function currentExpectations(steps: readonly ExpectationStep[], formulaAt: (sheet: number, r: number, c: number) => string | undefined): CellExpectation[] {
+  const keyOf = (e: { sheet: number; r: number; c: number }): string => `${e.sheet}:${e.r}:${e.c}`;
+  let now = new Map<string, CellExpectation>();
+  const rewritten = new Set<CellExpectation>();
+  const remap = (move: (e: CellExpectation) => { r: number; c: number } | null): void => {
+    const next = new Map<string, CellExpectation>();
+    for (const e of now.values()) {
+      const p = move(e);
+      if (!p) continue;
+      const to = p.r === e.r && p.c === e.c ? e : { ...e, r: p.r, c: p.c };
+      if (to.formula !== undefined) rewritten.add(to);
+      next.set(keyOf(to), to);
+    }
+    now = next;
+  };
+  for (const { ops, expect } of steps) {
+    for (const op of ops) {
+      if (op.kind === 'cells') {
+        // Written without an expectation (the test API, a merge): what an earlier edit left there is not known any more.
+        if (!expect.length) for (const [r, c, p] of op.cells) if (p.value !== undefined || p.formula !== undefined) now.delete(keyOf({ sheet: op.sheet, r, c }));
+      } else if (op.kind === 'insertRows' || op.kind === 'deleteRows' || op.kind === 'insertCols' || op.kind === 'deleteCols') {
+        const axis = axisOpOf(op, '');
+        remap((e) => {
+          if (e.sheet !== op.sheet) return e;
+          const p = shiftPos(e.r, e.c, axis);
+          return isShiftBlock(p) ? e : p;
+        });
+      } else if (op.kind === 'sort') {
+        const g = op.range;
+        const inverse = checkSortOp(op, 'the sorted sheet');
+        remap((e) => (e.sheet === op.sheet && e.r >= g.r0 && e.r <= g.r1 && e.c >= g.c0 && e.c <= g.c1 ? { r: g.r0 + inverse[e.r - g.r0], c: e.c } : e));
+      } else if (op.kind === 'sheetDelete') {
+        remap((e) => (e.sheet === op.sheet ? null : e));
+      } else if (op.kind === 'sheetRename') {
+        remap((e) => e);
+      }
+    }
+    for (const e of expect) {
+      now.delete(keyOf(e));
+      now.set(keyOf(e), e);
+    }
+  }
+  return [...now.values()].map((e) => {
+    const formula = rewritten.has(e) ? formulaAt(e.sheet, e.r, e.c) : undefined;
+    return formula === undefined ? e : { ...e, formula };
+  });
 }
 
 /** A check of the new bytes failed (§4.2 step 4): nothing is written, the edits are kept. */
@@ -17390,19 +17571,30 @@ async function buildXlsxHere(
   if (!ops.some((op) => STRUCTURE_OP_KINDS.has(op.kind))) return buildPatchStage(base, ops, o);
   const t0 = saveNow();
   for (const op of ops) if (!PATCH_OP_KINDS.has(op.kind)) throw new PatchError(`saving "${op.kind}" changes is not supported yet`);
+  // Checked on the loaded file, like the planner (structureGate): a sheet that only grew in this session still saves.
+  const baseZip = parseZip(base);
+  const large = (await openXlsxPackage(baseZip, o?.onYield)).sheets.find((s) => isLargeSheet(baseZip, s));
+  if (large) throw new PatchError(`the sheet "${sheetLabel(large)}" is very large; changing rows, columns or sheets is not available for very large sheets yet`);
+  // A new sheet never takes the part name of a deleted one: V1 and V3s read a name of the base as that original part.
+  const reserved = new Set(baseZip.entries.map((e) => e.name.toLowerCase()));
   let bytes = base;
   for (let i = 0; i < ops.length;) {
     if (STRUCTURE_OP_KINDS.has(ops[i].kind)) {
-      bytes = await buildStructureStage(bytes, ops[i], o?.onYield);
+      bytes = await buildStructureStage(bytes, ops[i], o?.onYield, reserved);
       i++;
       continue;
     }
     let j = i;
     while (j < ops.length && !STRUCTURE_OP_KINDS.has(ops[j].kind)) j++;
-    bytes = (await buildPatchStage(bytes, ops.slice(i, j), o)).bytes;
+    bytes = (await buildPatchStage(bytes, ops.slice(i, j), o, reserved)).bytes;
     i = j;
   }
   return { bytes, report: { ...zipDiffReport(base, bytes), timings: { total: saveNow() - t0 } } };
+}
+
+/** A worksheet part over the size that loads row by row (also one loaded whole because it has notes, links, ...). */
+function isLargeSheet(zip: ZipPackage, ref: XlsxSheetRef): boolean {
+  return WORKSHEET_REL_RE.test(ref.type) && !!ref.part && (zip.get(ref.part)?.usize ?? 0) > lazyTuning.sheetBytes;
 }
 
 /** Which parts of `bytes` differ from `base` (raw entry data), for the report of a staged build. */
@@ -17426,6 +17618,7 @@ async function buildPatchStage(
   base: Uint8Array,
   ops: readonly PackageOp[],
   o?: { yieldEvery?: number; onYield?: SaveYieldHook },
+  reserved?: ReadonlySet<string>,
 ): Promise<{ bytes: Uint8Array; report: SaveReport }> {
   const t0 = saveNow();
   const timings: Record<string, number> = {};
@@ -17455,7 +17648,7 @@ async function buildPatchStage(
   const pkg = await openXlsxPackage(zip, onYield);
   if (pkg.strict) throw new PatchError('it uses Strict Open XML');
   // Sheet ops (workbook.xml); the sheets they add get a new part, made here.
-  const plan = ops.some((op) => WORKBOOK_OP_KINDS.has(op.kind)) ? planWorkbookSheets(pkg, ops) : undefined;
+  const plan = ops.some((op) => WORKBOOK_OP_KINDS.has(op.kind)) ? planWorkbookSheets(pkg, ops, reserved) : undefined;
   const newParts = new Map<number, Buffer>();
   const sheetRefs: XlsxSheetRef[] = [...pkg.sheets];
   for (const add of plan?.added ?? []) {
@@ -18850,7 +19043,9 @@ async function verifyDeep(bytes: Uint8Array, expect: readonly CellExpectation[])
     if (e.value && e.value.t === 'n' && cell?.t === 'e' && cell.v === '#VALUE!') continue; // a huge number in a date format
     if (e.value && e.value.t === 's' && e.value.v === '') continue; // an empty string value reads back as an empty cell
     const formula = e.formula === undefined ? undefined : displayFormula(e.formula);
-    if ((cell?.f || undefined) !== (formula || undefined)) {
+    // The grid shows an array formula on every cell of its range; the file and the edit model have it on the first one.
+    const arrayMember = formula === undefined && model.objectsOf(model.sheetOrder()[index]).arrays.some(({ range: g }) => e.r >= g.r0 && e.r <= g.r1 && e.c >= g.c0 && e.c <= g.c1 && !(e.r === g.r0 && e.c === g.c0));
+    if (!arrayMember && (cell?.f || undefined) !== (formula || undefined)) {
       throw new SaveVerifyError('V4', `${where} shows the formula ${JSON.stringify(cell?.f ?? null)} after reload, expected ${JSON.stringify(formula ?? null)}`);
     }
     if (e.value === undefined) continue;

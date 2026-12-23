@@ -246,7 +246,7 @@
           "default": true,
           "scope": "resource",
           "order": 0,
-          "description": "Allow FileStudio to change files (Excel .xlsx cells, delimited text .csv/.tsv/.psv/.ssv, and Markdown: Edit mode and task checkboxes). When off, every FileStudio view is read-only. Undo, save and revert of changes already made keep working."
+          "description": "Allow FileStudio to change files (Excel .xlsx cells, formatting, rows, columns and sheets, delimited text .csv/.tsv/.psv/.ssv, and Markdown: Edit mode and task checkboxes). When off, every FileStudio view is read-only. Undo, save and revert of changes already made keep working."
         },
         "fileStudio.xlsx.editing": {
           "type": "boolean",

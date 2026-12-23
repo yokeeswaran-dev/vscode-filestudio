@@ -1549,6 +1549,23 @@ body.vscode-high-contrast-light .fv-tab-drop {
   flex: 0 1000 auto;
 }
 
+/* (0.2.2) A warning the bar would cut: in full, on its own line(s) above the bar (fixed: the bar clips its content). */
+.fv-status-msg.fv-status-wide {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 24px;
+  z-index: 30;
+  max-height: 50vh;
+  margin: 0;
+  padding: 4px 8px;
+  overflow: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background: var(--fv-chrome-bg);
+  border-top: 1px solid var(--fv-chrome-border);
+}
+
 .fv-status-msg:empty,
 .fv-status-dims:empty {
   display: none;

@@ -9,6 +9,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+#### Spreadsheets (`.xlsx`)
+
+- You can now **insert and delete rows and columns** in `.xlsx` workbooks (right-click a cell or a row or column header,
+  or use the toolbar) and **sort** all rows by a column (right-click; row 1 is the header and stays on top). Formulas, defined names, conditional formats, data validation, merged cells,
+  links, notes, the filter range and frozen panes move with the cells, as in Excel, on every sheet.
+- A **toolbar** above the grid: bold, italic, underline, font colour, fill colour, borders, alignment, wrap text,
+  number formats, unmerge, and insert or delete a row or column. Ctrl+B, Ctrl+I and Ctrl+U work too.
+- **Sheet tabs:** right-click a tab to insert, rename, duplicate, delete, move, colour, hide or unhide a sheet, or drag
+  a tab to move it. Formulas that use a renamed sheet get the new name. Deleting a sheet asks first.
+- **Row height and column width:** drag the border between two row or column headers, or double-click it to fit the text.
+- **Find and Replace** (Ctrl+F, Ctrl+H): search values or formulas, in one sheet or in all sheets, with Excel's wildcards
+  `*`, `?` and `~`, or with a regular expression.
+- **Column filter:** show only the rows with the values you choose. It changes only your view, never the file.
+- Every change is one undo step, and only the changed parts of the file are written when you save.
+- If a change cannot be made exactly as Excel makes it, FileStudio does not make it and says why in the status bar
+  (for example "Rows 5-6 are used by formulas. Deleting them would break these formulas. Clear the cells instead, or
+  change the formulas first. Where: Data!A2."). See **Known limitations**
+  in the README.
+- Merging cells, Clear formats and Clear all are not available in `.xlsx` yet.
+
 #### Markdown (`.md`, `.markdown`)
 
 - After **Text edit**, an easy way back: press **Ctrl+Shift+V** (**Cmd+Shift+V** on macOS) in the text editor, or click

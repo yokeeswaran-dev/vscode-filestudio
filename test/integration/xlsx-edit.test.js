@@ -80,7 +80,7 @@ suite('xlsx cell editing (P2)', () => {
 
   test('init says editable; edit -> patch rows -> Save -> the value is in the file and shows after reopening', async () => {
     const ctx = await openCopy();
-    assert.deepEqual(safeState(ctx.uri).editState, { editable: true, kinds: ['setCells', 'clear'] });
+    assert.deepEqual(safeState(ctx.uri).editState, { editable: true, kinds: ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'unmerge', 'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor'] });
     const { result } = await post(ctx, setCell(0, 0, 'typed in the grid'));
     assert.equal(result.accepted, true);
     assert.equal(textAt({ rows: result.patches[0].rows }, 0, 0), 'typed in the grid');

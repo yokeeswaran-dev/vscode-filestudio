@@ -1,7 +1,6 @@
 // 0.2.2 S4 part B: the S5a xlsx Find bar options against the REAL host answers. The page talks to the real
 // SheetEditorProvider (src/viewerProvider.ts, through test/host/fake-vscode.js): find, getRows, edits, all answered by the
-// host code that ships. Only the init's edit state is changed, to the P4 kinds (part A turns them on; the reads answer
-// here because FILESTUDIO_TEST_P4_KINDS=1 with the test API, the same switch as test/host/sheet-find.test.js).
+// host code that ships.
 'use strict';
 const assert = require('node:assert/strict');
 const ExcelJS = require('exceljs');
@@ -9,12 +8,6 @@ const H = require('./harness');
 const { T, host: real, extensionUri, token, writeTmp, waitFor } = require('../host/load-host');
 
 real.createTestApi();
-process.env.FILESTUDIO_TEST_P4_KINDS = '1';
-
-const P4_KINDS = [
-  'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize',
-  'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor',
-];
 
 async function book() {
   const wb = new ExcelJS.Workbook();
@@ -78,7 +71,7 @@ async function realHost(bytes, { free = false } = {}) {
       }
       if (!['ready', 'edit', 'find', 'filter', 'getRows', 'getStats'].includes(msg.type)) return [];
       await waitFor(() => panel.posted.slice(from).some(done), 15000, `the answer to ${msg.type}`);
-      return panel.posted.slice(from).map((m) => (m.type === 'init' ? { ...m, editState: { editable: true, kinds: P4_KINDS } } : m));
+      return panel.posted.slice(from);
     },
   };
   return host;

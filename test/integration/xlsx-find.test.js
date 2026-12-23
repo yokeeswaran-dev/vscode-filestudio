@@ -1,7 +1,6 @@
 // 0.2.2 S4 part B in a REAL VS Code: xlsx find / filter / measure and the sliced Replace All, through the test API
-// (`post` delivers the webview's messages to the first panel and returns what the host posted back). Part A turns the
-// P4 kinds on; until then these tests turn them on with FILESTUDIO_TEST_P4_KINDS=1 (the extension host runs the tests in
-// its own process, so the variable reaches it; honoured only with the test API). Every test works on a copy of styled.xlsx.
+// (`post` delivers the webview's messages to the first panel and returns what the host posted back). Every test works on
+// its own workbook.
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -47,14 +46,10 @@ const q = (text, more = {}) => ({ scope: 's1', text, matchCase: false, regex: fa
 
 suite('xlsx find, filter, measure, Replace All (0.2.2 S4 part B)', () => {
   suiteSetup(async () => {
-    process.env.FILESTUDIO_TEST_P4_KINDS = '1';
     const ext = h.extension();
     api = ext.isActive ? ext.exports : await ext.activate();
     assert.ok(api && api.version === 1, 'the test API');
     await h.closeAll();
-  });
-  suiteTeardown(() => {
-    delete process.env.FILESTUDIO_TEST_P4_KINDS;
   });
   teardown(() => h.closeAll());
 

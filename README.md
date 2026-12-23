@@ -56,6 +56,15 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 - **Edit cells:** type to start, F2 or double-click to edit in the cell, or edit in the formula bar. Enter, Tab and
   Esc work as in Excel, Delete clears, and you can paste a block from Excel or a text table.
 - Numbers, dates, percentages, `TRUE` / `FALSE` and formulas (`=SUM(A1:A3)`) are understood.
+- **Rows, columns and sorting:** insert and delete rows and columns (right-click, or the toolbar). Right-click a column
+  to sort all rows by it (row 1 is the header and stays on top).
+  Formulas, names, conditional formats, data validation, merged cells, links and notes move with the cells, as in Excel.
+- **Formatting toolbar:** bold, italic, underline, font and fill colour, borders, alignment, wrap text, number formats
+  and unmerge. Drag a header border to change a row height or column width, or double-click it to fit the text.
+- **Find and Replace:** values or formulas, one sheet or all sheets, Excel's wildcards (`*` `?` `~`) or a regular
+  expression. **Column filter:** hides rows in your view only, never in the file.
+- **Sheet tabs:** insert, rename, duplicate, delete, move (also by drag), colour, hide and unhide sheets. Formulas
+  follow a renamed sheet.
 - **Undo, Redo, Save and Revert** work as in any VS Code editor. One action is one undo step.
 - **Safe saving:** only the edited cells change in the file. Charts, pivot tables, comments and other content stay
   as they are. The new file is checked before it is written. The first save keeps a copy as `<name>.xlsx.bak`.
@@ -163,7 +172,8 @@ Yes, all three open in FileStudio, without Microsoft Office.
 Not yet. Save them as `.docx`, `.xlsx` or `.pptx` first.
 
 **Can I edit the files?**
-Yes: cells in `.xlsx` workbooks (from 0.2.0), delimited text files `.csv` `.tsv` `.psv` `.ssv` (from 0.2.1), and
+Yes: cells, rows, columns, sorting, cell formatting and sheets in `.xlsx` workbooks (cells from 0.2.0, the rest
+from 0.2.2), delimited text files `.csv` `.tsv` `.psv` `.ssv` (from 0.2.1), and
 Markdown files (Edit mode and task checkboxes; Text edit uses VS Code's own text editor). Word, PDF and PowerPoint
 files are view-only in FileStudio.
 
@@ -190,7 +200,30 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - On a big sheet that is read row by row, one paste into cells more than 10,000 rows apart is refused ("Change fewer
   rows at a time"). Paste into each place separately.
 - FileStudio does not calculate formulas (see the FAQ).
-- In `.xlsx`, you can change cell values and formulas only: not rows, columns, sheets or cell formatting.
+- In `.xlsx`, a change that FileStudio cannot make exactly as Excel does is **refused** with a message, and nothing
+  changes. This keeps your file correct. The main cases:
+  - Insert or delete rows or columns that would break a formula (`#REF!`), push data off the end of the sheet, cut an
+    array formula, cross a table, or delete a column that has a filter.
+  - A conditional format or data validation rule that compares each row with another row, or that covers whole
+    columns (for example `C:C`), when rows are inserted or deleted inside it.
+  - Sheets with page breaks, scenarios, custom views, form controls, embedded objects, a saved sort or threaded
+    comments, and workbooks with charts, pivot tables, slicers or other content FileStudio does not show: rows,
+    columns and sorting are refused there. Protected sheets and workbooks are not changed.
+  - Sort: only text of plain letters, digits and spaces is sorted (other text needs Excel's collation); a formula
+    without a saved result cannot be a sort key; merged cells in the range are refused. Hidden rows stay in place.
+  - Inserting rows or columns when the last row or column of the sheet has a formatted cell.
+  - Deleting a sheet that formulas or names use, or deleting or moving a sheet inside a 3D reference (`Jan:Dec!A1`).
+  - A workbook with a very large sheet (more than about 3 MB of sheet data): no insert, delete or sort of rows and
+    columns, and no rename, delete or duplicate of a sheet, on any sheet of it. Editing cells, formatting, and adding,
+    moving, hiding and colouring sheets work.
+  - A workbook with threaded comments: no insert, delete or sort, and no rename, delete or duplicate, on any sheet.
+  - Duplicating a sheet that has links, notes, pictures, tables, charts or printer settings.
+- In `.xlsx`, **merging cells**, **Clear formats** and **Clear all** are not available yet (FileStudio cannot save
+  them yet). Unmerge works.
+- In `.xlsx`, the column filter is cleared after rows, columns or sheets change, and after Replace All. The filter and
+  Replace All are not available for very large sheets, and Find stops there after 10 seconds with a message.
+- Replace All in `.xlsx` is refused if the searched sheets contain dates or times, or if a match has mixed formatting.
+- New rows and columns are inserted without formatting (Excel copies the format of the row above or column to the left).
 - Cut (Ctrl+X) is not available in the grid: use Copy and then Delete.
 - If you close a tab while a cell is still open for typing, VS Code asks first (the tab shows as unsaved once you type). Choose **Save** to save the text too, **Cancel** to go back to the cell, or **Don't Save** to drop it. The tab stays unsaved after you press Esc on typed text (or undo back to the start), until the next save (nothing is written for it). If you move the focus out of the editor and then it is refused (for example an invalid formula), the refused text is not opened again.
 - Very large Markdown files are slow to open in Edit mode (a Loading message with a percentage is shown while the
@@ -215,7 +248,8 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
 - **0.2.1:** edit CSV, TSV, PSV and SSV files in the grid (cells, rows, columns, sort, Find and Replace); faster big
   `.xlsx` sheets; Markdown modes Preview, Edit and Text edit, and a diagram toolbar.
 - **Under consideration (planned, no date):**
-  - **0.2.2:** insert and delete rows, columns and sheets, sort, and change cell formatting in `.xlsx`.
+  - **0.2.2:** insert and delete rows and columns, sort, change cell formatting, and insert, rename, duplicate, delete,
+    move, colour and hide sheets in `.xlsx` (in progress).
   - **0.2.3:** formulas in `.xlsx` are calculated after an edit; more conditional formats and data-validation
     drop-down lists.
 - **Next (planned):** fill PDF forms and add notes to PDF pages; change text and table cells in Word files and add

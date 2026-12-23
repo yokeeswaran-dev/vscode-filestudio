@@ -2,7 +2,7 @@
 //   - style (cells, whole rows / columns / sheet), clear formats / clear all, merge / unmerge, resize, sheetAdd,
 //     sheetMove, sheetHide, tabColor: plan (file operations), apply (display), invert (undo), redo
 //   - every block of these kinds (contract §5.5) with its message and `where`, and a blocked plan changes nothing
-//   - dark launch (SPEC-0.2.2 §1.2): planEdit still refuses these kinds; tests reach the planners via planEditForTest
+//   - dark launch (SPEC-0.2.2 §1.2) ended in S4: planEdit plans these kinds (planEditForTest is the same function)
 //   - big (lazy) sheets: the row-window limit, the lazy "has a formula" flag (fail closed) for sheetMove
 //   - an edit-model fuzz over these kinds: undo-all = the loaded model, redo-all = the same display and ids
 // Excel facts behind the rules (Excel 16 build 20625, COM probe in the p17-s2 track): merging copies the upper-left
@@ -111,7 +111,7 @@ function basicBook(wb) {
 
 // ----- dark launch -----
 
-test('dark launch: planEdit still refuses every S2a kind (only planEditForTest reaches the planners)', async () => {
+test('dark launch over (S4): planEdit plans every S2a kind, the same as planEditForTest', async () => {
   const { model } = await builtModel(basicBook);
   const intents = [
     style('s1', [rg(0, 0)], { bold: true }),
@@ -126,9 +126,9 @@ test('dark launch: planEdit still refuses every S2a kind (only planEditForTest r
     { kind: 'tabColor', sheetId: 's1', argb: 'FF00FF00' },
   ];
   for (const i of intents) {
-    assert.deepEqual(S.planEdit(model, i), { blocked: [{ code: 'unsupported', message: S.EDIT_NOT_AVAILABLE_TEXT, where: [] }] }, i.kind);
-    const plan = P(model, i);
-    assert.ok(plan.kind || plan.noop, `planEditForTest plans ${i.kind}`);
+    const plan = S.planEdit(model, i);
+    assert.ok(plan.kind || plan.noop, `planEdit plans ${i.kind}: ${JSON.stringify(plan).slice(0, 200)}`);
+    assert.equal(S.planEditForTest, S.planEdit);
   }
 });
 

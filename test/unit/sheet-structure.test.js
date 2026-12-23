@@ -5,7 +5,7 @@
 //     Replace All (formulas re-parsed), the paste-over-filtered-rows block (planEditForTest only until S4)
 //   - SPEC-0.2.2 S2 acceptance tests: 1 every block (message, `where`, nothing changed), 2 fuzz with undo / redo,
 //     3 display == file (runs once S3's patchers can write these ops), 4 scale, 5 big (lazy) sheets
-//   - dark launch (SPEC-0.2.2 §1.2): planEdit still refuses every P4 kind
+//   - dark launch (SPEC-0.2.2 §1.2) ended in S4: planEdit plans every P4 kind
 // Run with `npm test` (it bundles the renderers into test/.out/ first).
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -112,7 +112,7 @@ function basicBook(wb) {
 
 // ----- dark launch -----
 
-test('dark launch: planEdit still refuses every S2b kind; planEditForTest plans them', async () => {
+test('dark launch over (S4): planEdit plans every S2b kind', async () => {
   const { model } = await builtModel(basicBook);
   const intents = [
     ins('insertRows', 's1', 1), ins('deleteRows', 's1', 4), ins('insertCols', 's1', 1), ins('deleteCols', 's1', 6),
@@ -123,11 +123,10 @@ test('dark launch: planEdit still refuses every S2b kind; planEditForTest plans 
     { kind: 'replaceAll', query: { scope: 's1', text: 'h', matchCase: false, regex: false, wholeCell: false, lookIn: 'values' }, replace: 'x' },
   ];
   for (const i of intents) {
-    assert.deepEqual(S.planEdit(model, i), { blocked: [{ code: 'unsupported', message: S.EDIT_NOT_AVAILABLE_TEXT, where: [] }] }, i.kind);
-    const plan = P(model, i);
+    const plan = S.planEdit(model, i);
     // The sort range of this book has cells beside it (D2:E3): a §5.5 block, not the "not available" refusal.
     const planned = plan.kind || (i.kind === 'sort' && plan.blocked?.every((b) => b.message !== S.EDIT_NOT_AVAILABLE_TEXT));
-    assert.ok(planned, `planEditForTest plans ${i.kind}: ${JSON.stringify(plan).slice(0, 200)}`);
+    assert.ok(planned, `planEdit plans ${i.kind}: ${JSON.stringify(plan).slice(0, 200)}`);
   }
 });
 
@@ -565,7 +564,7 @@ test('replaceAll: texts and formulas (re-parsed), whole cell, regex, workbook sc
 
 // ----- paste over filtered rows -----
 
-test('paste over rows hidden by a filter is blocked (planEditForTest; planEdit keeps the 0.2.1 behaviour until S4)', async () => {
+test('paste over rows hidden by a filter is blocked (planEdit since S4)', async () => {
   const { model } = await builtModel((wb) => {
     const ws = wb.addWorksheet('Data');
     for (let r = 1; r <= 5; r++) ws.getCell(`A${r}`).value = r;
@@ -575,7 +574,7 @@ test('paste over rows hidden by a filter is blocked (planEditForTest; planEdit k
   const paste = { kind: 'setCells', sheetId: 's1', cells: [[1, 0, 'x'], [2, 0, 'y'], [3, 0, 'z']] };
   const b = blocked(model, paste, 'unsupported', /^Clear the filter before pasting into this range\.$/);
   assert.deepEqual(b.where, ['Data!A3']);
-  assert.ok(S.planEdit(model, paste).kind, 'planEdit: unchanged until S4');
+  assert.deepEqual(S.planEdit(model, paste), { blocked: [b] }, 'planEdit blocks it too (S4)');
   assert.ok(P(model, { kind: 'setCells', sheetId: 's1', cells: [[1, 0, 'x'], [3, 0, 'z']] }).kind, 'visible rows only');
 });
 
@@ -600,23 +599,21 @@ async function lazyModel(withFormulas) {
 
 test.afterEach(() => Object.assign(S.lazyTuning, { sheetBytes: 3 * 1024 * 1024, chunkRows: 100, keepRows: 6000, maxRequestRows: 10_000 }));
 
-test('lazy sheet (SPEC §1.3): structure, sort, duplicate and Replace All on it are blocked; other sheets depend on its formulas', async () => {
+test('lazy sheet (SPEC §1.3): structure, sort, duplicate and Replace All on it are blocked; structural edits of other sheets too (the save cannot carry it)', async () => {
   let model = await lazyModel(false);
   blocked(model, ins('insertRows', 's1', 0), 'limit', /very large sheets/);
   blocked(model, ins('deleteCols', 's1', 0), 'limit', /very large sheets/);
   blocked(model, { kind: 'sort', sheetId: 's1', range: rg(0, 0, 9, 1), key: 0, desc: true, header: false }, 'limit', /very large sheets/);
   blocked(model, { kind: 'sheetDuplicate', sheetId: 's1' }, 'limit', /very large sheets/);
   blocked(model, { kind: 'replaceAll', query: query({ text: 'row', scope: 's1', lookIn: 'values' }), replace: 'x' }, 'limit', /very large sheets/);
-  // no formula in the big sheet: other sheets, rename and delete are fine
-  roundTrip(model, ins('insertRows', 's2', 0));
-  roundTrip(model, { kind: 'sheetRename', sheetId: 's2', name: 'Renamed' });
-  roundTrip(model, { kind: 'sheetDelete', sheetId: 's3' });
-  roundTrip(model, { kind: 'sheetRename', sheetId: 's1', name: 'Huge' });
+  // no formula in the big sheet: still blocked, because the save stage refuses every package with a very large sheet
+  for (const i of [ins('insertRows', 's2', 0), { kind: 'sheetRename', sheetId: 's2', name: 'Renamed' }, { kind: 'sheetDelete', sheetId: 's3' }, { kind: 'sheetRename', sheetId: 's1', name: 'Huge' }, { kind: 'sheetDuplicate', sheetId: 's2' }]) {
+    blocked(model, i, 'limit', /This workbook has a very large sheet\./);
+  }
   model = await lazyModel(true);
   for (const i of [ins('insertRows', 's2', 0), { kind: 'sheetRename', sheetId: 's2', name: 'R' }, { kind: 'sheetDelete', sheetId: 's3' }, { kind: 'sort', sheetId: 's2', range: rg(0, 0, 1, 0), key: 0, desc: true, header: false }]) {
     blocked(model, i, 'limit', /very large sheet of this workbook has formulas/);
   }
-  assert.ok(P(model, { kind: 'sheetDuplicate', sheetId: 's2' }).kind, 'duplicating a small sheet needs no formula of the big one');
 });
 
 // ----- fuzz (S2 acceptance test 2) -----
