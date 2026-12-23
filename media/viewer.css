@@ -3233,6 +3233,33 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   }
 }
 
+/* (0.2.2) Find and zoom of the Preview (the find bar has the look of the PDF find bar). Not in Edit mode. */
+.md-view-tools,
+.md-zoom {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+.md-view-tools {
+  gap: 4px;
+  margin-left: auto;
+}
+.md-app[data-mode='wysiwyg'] .md-view-tools {
+  display: none;
+}
+::highlight(md-find) {
+  background-color: var(--vscode-editor-findMatchHighlightBackground, rgba(234, 92, 0, 0.33));
+}
+::highlight(md-find-current) {
+  background-color: var(--vscode-editor-findMatchBackground, #9e6a03);
+  color: var(--vscode-editor-findMatchForeground, var(--vscode-editor-foreground));
+}
+/* The user's markdown.preview.lineHeight (only when it is not VS Code's default). */
+.md-view.md-line-height,
+.md-view.md-line-height .md-article p {
+  line-height: var(--md-line-height);
+}
+
 /* ----- MARKDOWN: TOC ----- */
 .md-toc {
   flex: none;
@@ -3648,6 +3675,17 @@ body.vscode-high-contrast-light .md-wysiwyg .milkdown .ProseMirror .prosemirror-
 }
 
 /* ----- MARKDOWN: FRAME HIGH CONTRAST ----- */
+/* High contrast themes have no find colours: the matches are underlined, the current one is inverted. */
+body.vscode-high-contrast ::highlight(md-find),
+body.vscode-high-contrast-light ::highlight(md-find) {
+  background-color: transparent;
+  text-decoration: underline 2px var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
+}
+body.vscode-high-contrast ::highlight(md-find-current),
+body.vscode-high-contrast-light ::highlight(md-find-current) {
+  background-color: var(--vscode-editor-foreground);
+  color: var(--vscode-editor-background);
+}
 body.vscode-high-contrast .md-mode-btn[aria-checked='true'],
 body.vscode-high-contrast-light .md-mode-btn[aria-checked='true'] {
   outline: 1px solid var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));

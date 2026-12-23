@@ -166,3 +166,13 @@ test('0.2.2 R7: the defaultMode setting and the README say how to come back from
   assert.match(section, /Back to Preview/);
   assert.doesNotMatch(section, /use \*\*Open with FileStudio\*\* in the editor title to come back/);
 });
+
+// ===== 0.2.2: Markdown Preview (SPEC-0.2.2-md-preview-parity M3) =====
+
+test('0.2.2 M3: the double-click setting exists and is off by default', () => {
+  const setting = pkg.contributes.configuration.properties['fileStudio.markdown.doubleClickToTextEdit'];
+  assert.equal(setting.type, 'boolean');
+  assert.equal(setting.default, false);
+  assert.equal(setting.scope, 'resource');
+  assert.ok(fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8').includes('fileStudio.markdown.doubleClickToTextEdit'));
+});

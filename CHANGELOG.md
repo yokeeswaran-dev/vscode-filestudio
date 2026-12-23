@@ -35,6 +35,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   **Back to Preview** / **Back to Edit** in the status bar. The file comes back in the same tab, in the mode you left
   (Preview or Edit), at the place you were reading. Unsaved changes and undo are kept. Ctrl+Shift+V works like this only
   in a file that you switched with Text edit; everywhere else it still opens VS Code's own Markdown preview.
+- **Find in the Preview:** press Ctrl+F or click the search button. FileStudio marks every match and shows the count (for
+  example "3 of 12"). Enter or F3 goes to the next match, Shift+Enter or Shift+F3 to the previous one.
+- **Zoom the Preview:** Ctrl+=, Ctrl+- and Ctrl+0 (reset), Ctrl+wheel, or the buttons in the toolbar. The place you read
+  stays. Ctrl+wheel over a diagram still zooms only the diagram.
+- **Double-click to edit:** the new setting `fileStudio.markdown.doubleClickToTextEdit` (off by default) opens Text edit at
+  the line you double-click in the Preview.
+- The Preview follows VS Code's settings `markdown.preview.breaks`, `markdown.preview.linkify`,
+  `markdown.preview.typographer` and `markdown.preview.lineHeight`, also when you change them while the file is open.
 - **Images in the Preview:** right-click an image to **copy it as a picture** or **open the image file** in VS Code (a web
   image opens in your browser). With the keyboard: Tab to the image and press Enter or Shift+F10. If a web image cannot be
   copied as a picture, its address is copied.
@@ -48,6 +56,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 #### Markdown (`.md`, `.markdown`)
 
 - **Text edit** opens the text editor at the place you were reading, with the cursor on that line.
+- A link to another Markdown file now opens in the FileStudio Preview, at the linked heading, as in VS Code's own preview.
+  Before, it opened in the text editor. To keep that, set `markdown.preview.openMarkdownLinks` to `inEditor`.
 - A link in a diagram now opens from the full-screen view too, with the same link rules as in the Preview. Tab reaches the
   links there. A link to a heading closes the full-screen view and shows the heading.
 

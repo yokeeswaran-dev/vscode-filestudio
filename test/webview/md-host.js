@@ -41,6 +41,8 @@ function mdHost(fileName, text, opts = {}) {
       resourceBase: `${host.origin || ''}/res/`,
       readOnly: !host.editState.editable,
       editState: host.editState,
+      // (0.2.2) opts.preview: lineHeight, doubleClickToTextEdit (the settings the host reads)
+      ...(opts.preview ? { preview: opts.preview } : {}),
       ...(host.mode === 'wysiwyg' ? { blocks: M.markdownBlocks(host.text, { contextCheck: true }) } : {}),
     };
   };

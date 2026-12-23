@@ -10616,9 +10616,10 @@ function formatCount(n) {
  * @typedef {{ type?: string, kind?: string, fileName?: string, html: string, toc?: MdTocEntry[], source?: string,
  *   mode?: string, version: number, readOnly?: boolean, editState?: EditState, blocks?: MdSourceBlock[], eol?: string,
  *   limits?: { wysiwyg: boolean, reason?: string, weight?: number }, resourceBase?: string, startLine?: number,
- *   returnMode?: string }} MdMessage  Fields shared by `init` (kind 'markdown') and
+ *   returnMode?: string, preview?: MdPreviewSettings }} MdMessage  Fields shared by `init` (kind 'markdown') and
  *   `markdownUpdate` (`readOnly`: the document cannot be edited, task checkboxes are disabled; an update without it
  *   keeps the current state). `startLine` / `returnMode` (0.2.2, init only): the way back from Text edit.
+ * @typedef {{ lineHeight?: number, doubleClickToTextEdit?: boolean }} MdPreviewSettings  (0.2.2) settings the Preview follows
  * @typedef {{ key: string, dark: boolean, variables: Record<string, string | boolean> }} MdMermaidTheme
  *   Mermaid 'base' theme whose themeVariables are derived from the VS Code theme's colours (see mdMermaidTheme);
  *   `key` identifies it in the SVG cache and tells when diagrams must be re-themed.
@@ -10774,6 +10775,7 @@ function showMarkdown(msg) {
       dataset: { mode },
       onclick: mdOnClick,
       onauxclick: mdOnClick,
+      ondblclick: mdOnDoubleClick,
       onkeydown: mdDiagramOnKeyDown,
       onfocusin: mdDiagramOnFocusIn,
       onpointerdown: mdDiagramOnPointerDown,
@@ -10824,6 +10826,8 @@ function showMarkdown(msg) {
     mdState.article = article;
     mdBlocks = [...blocks, ...deferred];
     root.replaceChildren(mdBuildFrame(view));
+    mdZoomInit();
+    listen(window, 'keydown', mdPreviewOnKeyDown, true);
 
     mdHoldOnResize(view, article, mdState.scroll);
     mdRestoreScroll(view, article, saved);
@@ -10874,7 +10878,11 @@ function updateMarkdown(msg) {
   }
   try {
     const html = typeof msg.html === 'string' ? msg.html : '';
+    // (0.2.2) The same source: a setting changed. The blocks are the same ones, only drawn in another way.
+    const sameSource = !mdState.pending && msg.source === mdState.source;
+    const place = msg.preview?.lineHeight !== mdx.preview.lineHeight ? mdTakePlace(mdState.view, mdState.article) : null;
     mdAcceptMessage(msg);
+    mdPutPlace(mdState.view, mdState.article, place);
     if (mdFrameOnUpdate(msg)) return; // WYSIWYG / frame (P6)
     if (html === mdState.html) {
       // Same output (the change did not affect the rendering): only the document version moved on. A pending
@@ -10886,7 +10894,7 @@ function updateMarkdown(msg) {
       return;
     }
     mdState.html = html;
-    mdPatchArticle(html)
+    mdPatchArticle(html, sameSource)
       .then(mdPreviewToStartLine)
       .catch((err) => mdFail(err, 'Could not update the Markdown preview.', true));
   } catch (err) {
@@ -10907,6 +10915,10 @@ function mdAcceptMessage(msg) {
   mdState.version = Number.isFinite(msg.version) ? msg.version : mdState.version;
   mdState.toc = Array.isArray(msg.toc) ? msg.toc : [];
   mdState.source = typeof msg.source === 'string' ? msg.source : '';
+  mdx.preview = msg.preview && typeof msg.preview === 'object' ? msg.preview : {};
+  const lineHeight = mdx.preview.lineHeight;
+  mdState.view?.classList.toggle('md-line-height', typeof lineHeight === 'number');
+  mdState.view?.style.setProperty('--md-line-height', typeof lineHeight === 'number' ? String(lineHeight) : '');
 }
 
 // ----- MARKDOWN: BLOCKS -----
@@ -11129,8 +11141,9 @@ function mdLineSync(block, raw) {
  * materialized off-DOM and swapped in. Changed diagrams near the viewport get up to MD_DIAGRAM_SWAP_WAIT_MS to
  * render first, so the page does not jump twice. The block at the top of the view stays where it was.
  * @param {string} html
+ * @param {boolean} sameSource only the settings of the preview changed (0.2.2)
  */
-async function mdPatchArticle(html) {
+async function mdPatchArticle(html, sameSource) {
   const view = mdState.view;
   const article = mdState.article;
   if (!view || !article) return;
@@ -11200,6 +11213,7 @@ async function mdPatchArticle(html) {
   // back where it was and the focus on the element that replaced the focused one.
   const surviving = new Set(next.filter((block) => !added.has(block)).flatMap((block) => block.nodes));
   const anchor = mdPickScrollAnchor(view, article, (el) => surviving.has(el));
+  const place = sameSource ? mdTakePlace(view, article) : null;
   const focus = mdCaptureFocus(article, plan, next);
   const removedNodes = removed.flatMap((block) => block.nodes);
   mdDiagramKeepHeights(removedNodes, Array.from(added, (block) => block.nodes).flat());
@@ -11228,7 +11242,7 @@ async function mdPatchArticle(html) {
   article.dataset.version = String(mdState.version); // the latest version that rendered to this html
   mdState.pending = null;
 
-  mdKeepScroll(view, mdState.scroll, anchor ? anchor.anchor : null, anchor ? anchor.offset : 0, null);
+  if (!mdPutPlace(view, article, place)) mdKeepScroll(view, mdState.scroll, anchor ? anchor.anchor : null, anchor ? anchor.offset : 0, null);
   mdRestoreFocus(focus, view);
   mdWatchDiagrams(Array.from(added, (block) => block.nodes).flat(), removedNodes);
   mdTasksAfterRender(article);
@@ -11509,6 +11523,46 @@ function mdPickScrollAnchor(view, article, survives) {
 }
 
 /**
+ * (0.2.2) The reading place before the same blocks are drawn in another way (page zoom, a setting of the preview), for
+ * mdPutPlace. Null at the very top.
+ * @param {HTMLElement} view
+ * @param {HTMLElement} article
+ */
+function mdTakePlace(view, article) {
+  const at = mdPickScrollAnchor(view, article, () => true);
+  if (!at) return null;
+  const blocks = Array.from(article.children);
+  return { index: blocks.indexOf(at.anchor), count: blocks.length, offset: at.offset, height: at.anchor.getBoundingClientRect().height };
+}
+
+/**
+ * Puts the view back on the block of mdTakePlace. False when there is none, or the blocks are not the same ones.
+ * @param {HTMLElement} view
+ * @param {HTMLElement} article
+ * @param {ReturnType<typeof mdTakePlace>} place
+ */
+function mdPutPlace(view, article, place) {
+  if (!place || article.children.length !== place.count) return false;
+  const block = article.children[place.index];
+  mdLayOutBlock(article, block);
+  // The part of the block above the view grows with it.
+  const grown = place.offset < 0 && place.height > 0 ? block.getBoundingClientRect().height / place.height : 1;
+  mdKeepScroll(view, mdState.scroll, block, place.offset * grown, null);
+  return true;
+}
+
+/**
+ * Large document: lays a block out for real now, not with the content-visibility estimate.
+ * @param {HTMLElement} article
+ * @param {Element | null} block
+ */
+function mdLayOutBlock(article, block) {
+  if (!(block instanceof HTMLElement) || !article.classList.contains('md-large')) return;
+  block.style.contentVisibility = 'visible';
+  window.setTimeout(() => block.style.removeProperty('content-visibility'), MD_SCROLL_SETTLE_MS);
+}
+
+/**
  * Source line of a top-level block (its own `data-source-line`, else its first descendant's).
  * @param {Element} block
  * @returns {number | null}
@@ -11585,13 +11639,9 @@ function mdRestoreScroll(view, article, saved) {
       anchor = block;
     }
   }
-  if (anchor instanceof HTMLElement && article.classList.contains('md-large')) {
-    // Laid out for real now, not with the content-visibility estimate: even a block taller than the view, which starts
-    // above it, lands where it was (an estimated one could stay out of view and never get its real height).
-    const block = anchor;
-    block.style.contentVisibility = 'visible';
-    window.setTimeout(() => block.style.removeProperty('content-visibility'), MD_SCROLL_SETTLE_MS);
-  }
+  // Even a block taller than the view, which starts above it, lands where it was (an estimated one could stay out of view
+  // and never get its real height).
+  mdLayOutBlock(article, anchor);
   mdKeepScroll(view, mdState.scroll, anchor, saved.offset, saved.top);
 }
 
@@ -12299,7 +12349,8 @@ function mdDiagramBase(host, svg) {
   const at = svg.getBoundingClientRect();
   const box = host.getBoundingClientRect();
   svg.style.transform = kept;
-  return { left: at.left - box.left - host.clientLeft, top: at.top - box.top - host.clientTop, width: at.width, height: at.height };
+  const zoom = mdCssZoom(host); // of the page (0.2.2)
+  return { left: (at.left - box.left) / zoom - host.clientLeft, top: (at.top - box.top) / zoom - host.clientTop, width: at.width / zoom, height: at.height / zoom };
 }
 
 /**
@@ -12363,9 +12414,10 @@ function mdDiagramZoom(host, factor, at) {
   if (next === state.s) return;
   const box = host.getBoundingClientRect();
   const base = mdDiagramBase(host, svg);
+  const zoom = mdCssZoom(host);
   // The point in the box, measured from where the SVG starts without the view.
-  const qx = (at ? at.x - box.left - host.clientLeft : host.clientWidth / 2) - base.left;
-  const qy = (at ? at.y - box.top - host.clientTop : host.clientHeight / 2) - base.top;
+  const qx = (at ? (at.x - box.left) / zoom - host.clientLeft : host.clientWidth / 2) - base.left;
+  const qy = (at ? (at.y - box.top) / zoom - host.clientTop : host.clientHeight / 2) - base.top;
   const ratio = next / state.s;
   state.x = qx - ratio * (qx - state.x);
   state.y = qy - ratio * (qy - state.y);
@@ -12536,7 +12588,8 @@ function mdDiagramOnPointerDown(event) {
     travelled += Math.abs(e.clientX - last.x) + Math.abs(e.clientY - last.y);
     // Not at the press: the browser sends the click to the element with the capture, so a link would never open.
     if (travelled > MD_DIAGRAM_DRAG_SLOP && !host.hasPointerCapture(e.pointerId)) host.setPointerCapture(e.pointerId);
-    mdDiagramPan(host, e.clientX - last.x, e.clientY - last.y);
+    const zoom = mdCssZoom(host);
+    mdDiagramPan(host, (e.clientX - last.x) / zoom, (e.clientY - last.y) / zoom);
     last = { x: e.clientX, y: e.clientY };
   };
   const end = (/** @type {PointerEvent} */ e) => {
@@ -13650,8 +13703,34 @@ function mdOnScrollToFragment(msg) {
   if (currentKind() === 'docx') {
     if (docxState.page) mdScrollToFragment(docxState.page, fragment, null, docxState.scroll);
   } else if (mdState.article) {
-    mdScrollToFragment(mdState.article, fragment, mdState.toc, mdState.scroll);
+    mdGoToLink(mdState.article, msg.fragment, fragment, msg.line);
   }
+}
+
+/**
+ * (0.2.2) The heading (or anchor) a link names, else its line (`#L10`); in Edit mode the block of it.
+ * @param {HTMLElement} article
+ * @param {string} id decoded fragment
+ * @param {string} fragment encoded fragment
+ * @param {number | undefined} line
+ */
+function mdGoToLink(article, id, fragment, line) {
+  if (mdState.mode === 'wysiwyg') {
+    const entry = mdState.toc.find((t) => t.slug === id) ?? mdState.toc.find((t) => t.slug.toLowerCase() === id.toLowerCase());
+    const to = entry?.line ?? line;
+    if (to === undefined) return;
+    if (mdw.ready) mdwScrollToLine(to);
+    else mdx.startLine = to;
+    return;
+  }
+  if (typeof line === 'number') {
+    mdFinishDeferredBlocks(); // the line may be in a block not built yet
+    if (!mdFindAnchorTarget(article, id, mdState.toc) && mdState.view) {
+      mdRestoreScroll(mdState.view, article, { line, offset: 0, top: 0 });
+      return;
+    }
+  }
+  mdScrollToFragment(article, fragment, mdState.toc, mdState.scroll);
 }
 
 /**
@@ -13872,6 +13951,8 @@ const mdx = {
   /** @type {MdSourceBlock[] | null} */
   blocks: null,
   resourceBase: '',
+  /** (0.2.2) @type {MdPreviewSettings} */
+  preview: {},
   /** A message for the status line and when it goes away. */
   flash: '',
   flashTimer: 0,
@@ -13949,10 +14030,10 @@ function mdBuildFrame(view) {
   const anyway = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'md-anyway', type: 'button', hidden: true, onclick: () => post({ type: 'editAnyway' }) }, 'Edit anyway…')
   );
-  const toolbar = h('div', { class: 'md-toolbar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway);
+  const toolbar = h('div', { class: 'md-toolbar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway, mdBuildViewTools());
   const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true });
   const wysiwyg = h('div', { class: 'md-wysiwyg', hidden: true });
-  const body = h('div', { class: 'md-body' }, toc, view, wysiwyg);
+  const body = h('div', { class: 'md-body' }, toc, view, wysiwyg, mdBuildFind());
   const app = h('div', { class: 'md-app', dataset: { mode: mdState.mode } }, toolbar, body);
   mdFrame = { app, body, toc, tocBtn, radios: /** @type {Record<MdMode, HTMLButtonElement>} */ (radios), status, anyway, wysiwyg };
   return app;
@@ -14062,6 +14143,7 @@ function mdSwitchMode(mode) {
     mdx.startLine = mode === 'wysiwyg' ? line : null;
     mdx.previewLine = mode === 'wysiwyg' ? null : line;
     if (previous === 'wysiwyg') await mdwLeave();
+    mdFindClose();
     mdState.mode = mode;
     if (mdState.view) mdState.view.dataset.mode = mode;
     post({ type: 'setMode', mode });
@@ -14191,9 +14273,496 @@ function mdFrameDispose() {
   window.clearTimeout(mdx.flashTimer);
   mdx.flash = '';
   mdFrame = null;
+  mdFindReset();
   mdTocDispose();
   mdPosDispose();
   mdwDispose();
+}
+
+// ----- MARKDOWN: PREVIEW KEYS & TOOLS (0.2.2) -----
+// Find, zoom and double-click of the Preview (0.2.2). None of them changes the document or exists in Edit mode, which
+// keeps its keys.
+
+/** The find and zoom buttons at the end of the toolbar (viewer.css hides them in Edit mode). @returns {HTMLElement} */
+function mdBuildViewTools() {
+  const button = (/** @type {string} */ title, /** @type {string} */ label, /** @type {Node | string} */ content, /** @type {string} */ cls, /** @type {() => void} */ run) =>
+    /** @type {HTMLButtonElement} */ (h('button', { class: `fv-icon-btn ${cls}`, type: 'button', title, 'aria-label': label, onclick: run }, content));
+  mdFind.btn = button('Find (Ctrl+F)', 'Find', icon(PDF_ICONS.search), 'md-find-btn', () => (mdFind.bar?.hidden === false ? mdFindClose() : mdFindOpen()));
+  mdFind.btn.setAttribute('aria-expanded', 'false');
+  mdZoom.label = h('button', { class: 'fv-zoom-label', type: 'button', title: 'Reset zoom (Ctrl+0)', onclick: () => mdZoomSet(1) });
+  return h(
+    'div',
+    { class: 'md-view-tools' },
+    mdFind.btn,
+    h(
+      'div',
+      { class: 'md-zoom', role: 'group', 'aria-label': 'Zoom' },
+      button('Zoom out (Ctrl+-)', 'Zoom out', '−', 'fv-zoom-btn', () => mdZoomStep(-1)),
+      mdZoom.label,
+      button('Zoom in (Ctrl+=)', 'Zoom in', '+', 'fv-zoom-btn', () => mdZoomStep(1)),
+    ),
+  );
+}
+
+/**
+ * Keys of the Preview, the same as in the PDF view: Ctrl+F find, F3 / Ctrl+G (with Shift: previous) next match, Escape
+ * closes the find bar, Ctrl+= / Ctrl+- / Ctrl+0 zoom (the diagram, when one is in full screen). On `window`, before
+ * VS Code's own key handling of the page.
+ * @param {KeyboardEvent} e
+ */
+function mdPreviewOnKeyDown(e) {
+  if (mdState.mode !== 'preview' || e.isComposing || e.altKey || !mdFrame) return;
+  const stage = mdDiagramFull && mdDiagramHostOf(mdDiagramFull.overlay);
+  const ctrl = e.ctrlKey || e.metaKey;
+  const key = e.key;
+  const open = mdFind.bar?.hidden === false;
+  /** @type {(() => void) | null} */
+  let action = null;
+  if (ctrl) {
+    if (key === '+' || key === '=' || e.code === 'NumpadAdd') action = () => (stage ? mdDiagramZoom(stage, MD_DIAGRAM_ZOOM_STEP) : mdZoomStep(1));
+    else if (key === '-' || key === '_' || e.code === 'NumpadSubtract') action = () => (stage ? mdDiagramZoom(stage, 1 / MD_DIAGRAM_ZOOM_STEP) : mdZoomStep(-1));
+    else if (key === '0' || e.code === 'Numpad0') action = () => (stage ? mdDiagramFit(stage) : mdZoomSet(1));
+    else if (stage) return;
+    else if (!e.shiftKey && (key === 'f' || key === 'F')) action = mdFindOpen;
+    else if ((key === 'g' || key === 'G') && open) action = () => mdFindStep(e.shiftKey ? -1 : 1);
+  } else if (stage) return;
+  else if (key === 'F3') action = open ? () => mdFindStep(e.shiftKey ? -1 : 1) : mdFindOpen;
+  else if (key === 'Escape' && open && !(e.target instanceof Element && e.target.closest('.md-toc-row, .fv-menu'))) action = mdFindClose; // these close themselves
+  if (!action) return;
+  e.preventDefault();
+  e.stopPropagation();
+  action();
+}
+
+// ----- zoom -----
+// The CSS zoom of the article: text, pictures and spaces grow together and the text wraps to the panel. Rects are then in
+// screen px but clientWidth and transforms in px of the zoomed box: mdCssZoom converts (used by the diagram tools).
+
+const MD_STATE_ZOOM_KEY = 'markdownZoom';
+const MD_ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+const mdZoom = {
+  value: 1,
+  /** Zoom asked for by Ctrl+wheel, applied once per frame. */
+  wheel: 0,
+  /** The wheel listener of the view may stop the scroll (see mdZoomGuard). */
+  guard: false,
+  /** @type {HTMLElement | null} */
+  label: null,
+};
+
+/** @param {Element} el */
+function mdCssZoom(el) {
+  return /** @type {{ currentCSSZoom?: number }} */ (/** @type {unknown} */ (el)).currentCSSZoom || 1;
+}
+
+/** Init: the zoom this webview had before (a reload). Before the scroll position is restored. */
+function mdZoomInit() {
+  const saved = Number(getStateKey(MD_STATE_ZOOM_KEY));
+  mdZoom.value = saved ? clamp(saved, MD_ZOOM_STEPS[0], MD_ZOOM_STEPS[MD_ZOOM_STEPS.length - 1]) : 1;
+  mdZoom.wheel = 0;
+  mdZoomShow();
+  mdZoom.guard = true;
+  mdZoomGuard(false);
+  const follow = (/** @type {KeyboardEvent} */ e) => mdZoomGuard(e.ctrlKey);
+  listen(window, 'keydown', follow, true);
+  listen(window, 'keyup', follow, true);
+  listen(window, 'blur', () => mdZoomGuard(false));
+}
+
+/**
+ * A wheel with Ctrl would scroll the page too. A listener that can stop it makes every scroll wait for this script, so
+ * the view has one only while Ctrl is held. @param {boolean} on
+ */
+function mdZoomGuard(on) {
+  const view = mdState.view;
+  if (!view || on === mdZoom.guard) return;
+  mdZoom.guard = on;
+  view.removeEventListener('wheel', mdZoomOnWheel);
+  view.addEventListener('wheel', mdZoomOnWheel, { passive: !on });
+}
+
+function mdZoomShow() {
+  if (mdState.article) mdState.article.style.zoom = mdZoom.value === 1 ? '' : String(mdZoom.value);
+  if (!mdZoom.label) return;
+  const percent = `${Math.round(mdZoom.value * 100)}%`;
+  mdZoom.label.textContent = percent;
+  mdZoom.label.setAttribute('aria-label', `Zoom ${percent}, reset`);
+}
+
+/** Sets the zoom; the text at the top of the view stays there. @param {number} value */
+function mdZoomSet(value) {
+  const { view, article } = mdState;
+  const next = clamp(value, MD_ZOOM_STEPS[0], MD_ZOOM_STEPS[MD_ZOOM_STEPS.length - 1]);
+  if (!view || !article || next === mdZoom.value) return;
+  const place = mdTakePlace(view, article);
+  mdZoom.value = next;
+  mdZoomShow();
+  mdPutPlace(view, article, place);
+  if (mdState.status) mdState.status.textContent = `Zoom ${Math.round(next * 100)}%`;
+  setStateKey(MD_STATE_ZOOM_KEY, next);
+}
+
+/** The next zoom step above or below. @param {1 | -1} dir */
+function mdZoomStep(dir) {
+  const next = dir > 0 ? MD_ZOOM_STEPS.find((z) => z > mdZoom.value * 1.001) : [...MD_ZOOM_STEPS].reverse().find((z) => z < mdZoom.value * 0.999);
+  if (next) mdZoomSet(next);
+}
+
+/**
+ * Ctrl+wheel (also a pinch) zooms the page; over a diagram it zooms the diagram (mdDiagramOnWheel).
+ * @param {WheelEvent} e
+ */
+function mdZoomOnWheel(e) {
+  const overDiagram = e.defaultPrevented;
+  if (mdZoom.guard && e.ctrlKey) e.preventDefault();
+  else mdZoomGuard(e.ctrlKey); // Ctrl was pressed outside of this page
+  if (!e.ctrlKey || overDiagram || e.deltaY === 0) return;
+  if (!mdZoom.wheel) {
+    mdZoom.wheel = mdZoom.value;
+    requestAnimationFrame(() => {
+      const next = mdZoom.wheel;
+      mdZoom.wheel = 0;
+      if (next) mdZoomSet(next);
+    });
+  }
+  const lines = e.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? 1 : 33;
+  mdZoom.wheel *= Math.exp(-clamp(e.deltaY * lines, -100, 100) * 0.001);
+}
+
+// ----- find -----
+// VS Code's own find widget for webviews (enableFindWidget) shows no number of matches and would also take Ctrl+F in Edit
+// mode, so the Preview has the find bar of the PDF view. The matches are painted with the CSS Custom Highlight API: the
+// page itself is not changed, so updates, copy and the scroll position do not notice it.
+
+/** At most this many matches are looked up ("1 of 20000+"). */
+const MD_FIND_MAX = 20_000;
+const MD_FIND_DEBOUNCE_MS = 150;
+/** Not shown as text of the document: controls, the hidden MathML copy of a formula, a diagram not drawn yet. */
+const MD_FIND_SKIP = 'style, script, [hidden], .katex-mathml, .md-copy-button, .md-diagram-tools, .md-mermaid-pending';
+/** Elements inside a line of text; any other element ends it (a match never goes over two blocks). */
+const MD_FIND_INLINE = new Set('a abbr b bdi bdo cite code data del dfn em font i ins kbd label mark q s samp small span strong sub sup time tt tspan u var wbr'.split(' '));
+
+/** @typedef {ReturnType<Document['createRange']>} DomRange  (`Range` is the cell range of the grid in this file) */
+
+const mdFind = {
+  /** @type {HTMLElement | null} */
+  bar: null,
+  /** @type {HTMLElement | null} */
+  btn: null,
+  /** @type {HTMLInputElement | null} */
+  input: null,
+  /** @type {HTMLElement | null} */
+  count: null,
+  /** The text of the article and the text nodes it was made from; null = read it again (the article changed). */
+  index: /** @type {{ text: string, nodes: Text[], starts: number[] } | null} */ (null),
+  /** Start and end of every match in the text. @type {[number, number][]} */
+  matches: [],
+  current: -1,
+  /** Where the current match starts, in the search it was shown by: it stays the current one when the article changes. */
+  at: /** @type {{ node: Text, offset: number, current: number, matches: [number, number][], nodes: Text[], starts: number[] } | null} */ (null),
+  /** The search that waits for the end of the typing. @type {{ flush: () => void } | null} */
+  typed: null,
+  /** @type {MutationObserver | null} */
+  observer: null,
+};
+
+/** The bar (hidden) over the preview. @returns {HTMLElement} */
+function mdBuildFind() {
+  const button = (/** @type {string} */ title, /** @type {string} */ label, /** @type {string} */ svg, /** @type {() => void} */ run) =>
+    h('button', { class: 'fv-icon-btn', type: 'button', title, 'aria-label': label, onclick: run }, icon(svg));
+  const input = /** @type {HTMLInputElement} */ (
+    h('input', { class: 'pdf-find-input', type: 'text', placeholder: 'Find', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Find in document' })
+  );
+  const typed = debounce(() => mdFindSearch(true), MD_FIND_DEBOUNCE_MS);
+  mdFind.typed = typed;
+  input.addEventListener('input', () => typed());
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
+    e.preventDefault();
+    mdFindStep(e.shiftKey ? -1 : 1);
+  });
+  mdFind.input = input;
+  mdFind.count = h('span', { class: 'pdf-find-status', role: 'status', 'aria-live': 'polite' });
+  mdFind.bar = h(
+    'div',
+    { class: 'pdf-findbar md-find', role: 'search', hidden: true },
+    input,
+    mdFind.count,
+    button('Previous match (Shift+Enter)', 'Previous match', PDF_ICONS.chevronUp, () => mdFindStep(-1)),
+    button('Next match (Enter)', 'Next match', PDF_ICONS.chevronDown, () => mdFindStep(1)),
+    button('Close (Escape)', 'Close', ICONS.close, mdFindClose),
+  );
+  // Typing in the field is undone by the browser, not by the document: the keys do not reach VS Code (D-026).
+  mdFind.bar.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zy]$/i.test(e.key)) e.stopPropagation();
+  });
+  return mdFind.bar;
+}
+
+function mdFindOpen() {
+  const { bar, input } = mdFind;
+  if (!bar || !input || !mdState.article) return;
+  if (bar.hidden) {
+    bar.hidden = false;
+    mdFind.btn?.setAttribute('aria-expanded', 'true');
+    // Updates, diagrams drawn later and theme changes: search again, stay on the match.
+    const again = debounce(() => mdFindSearch(false), MD_FIND_DEBOUNCE_MS);
+    mdFind.observer = new MutationObserver(() => {
+      mdFind.index = null;
+      again();
+    });
+    mdFind.observer.observe(mdState.article, { childList: true, characterData: true, subtree: true });
+    mdFindSearch(true);
+  }
+  input.focus();
+  input.select();
+}
+
+function mdFindClose() {
+  const { bar } = mdFind;
+  if (!bar || bar.hidden) return;
+  mdFind.typed?.flush();
+  const focused = bar.contains(document.activeElement);
+  const match = mdFind.current >= 0 ? mdFind.at?.node.parentElement : null;
+  bar.hidden = true;
+  mdFind.btn?.setAttribute('aria-expanded', 'false');
+  mdFindReset();
+  if (!focused) return;
+  // On the text of the match (or the link it is in), so Tab goes on from there and not from the top of the file.
+  const target = match?.closest('a, summary') ?? match;
+  if (target) mdFocusTarget(target);
+  if (!target || document.activeElement !== target) mdState.view?.focus({ preventScroll: true });
+}
+
+/** Stops watching the article and forgets the matches (closed, or the view is disposed). */
+function mdFindReset() {
+  mdFind.observer?.disconnect();
+  mdFind.observer = null;
+  mdFind.index = null;
+  mdFind.matches = [];
+  mdFind.current = -1;
+  mdFind.at = null;
+  mdFindPaint();
+}
+
+/** The text of the article: blocks are separated by a line break, a line break inside a paragraph is a space. */
+function mdFindIndex() {
+  if (mdFind.index) return mdFind.index;
+  mdFinishDeferredBlocks(); // a large document still being built
+  /** @type {string[]} */
+  const parts = [];
+  /** @type {Text[]} */
+  const nodes = [];
+  /** @type {number[]} */
+  const starts = [];
+  let length = 0;
+  const add = (/** @type {string} */ text) => {
+    parts.push(text);
+    length += text.length;
+  };
+  const walk = (/** @type {Node} */ parent, /** @type {boolean} */ pre) => {
+    for (let node = parent.firstChild; node; node = node.nextSibling) {
+      if (node instanceof Text) {
+        nodes.push(node);
+        starts.push(length);
+        add(pre ? node.data : node.data.replace(/[\n\t\u00a0]/g, ' '));
+      } else if (node instanceof Element && !node.matches(MD_FIND_SKIP)) {
+        const inline = MD_FIND_INLINE.has(node.localName);
+        if (!inline) add('\n');
+        walk(node, pre || node.localName === 'pre');
+        if (!inline) add('\n');
+      }
+    }
+  };
+  if (mdState.article) walk(mdState.article, false);
+  mdFind.index = { text: parts.join(''), nodes, starts };
+  return mdFind.index;
+}
+
+/** Index of the text node that holds text position `pos`. @param {number[]} starts @param {number} pos */
+function mdFindNodeAt(starts, pos) {
+  let lo = 0;
+  let hi = starts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (starts[mid] <= pos) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+/** @param {number} i index of a match @returns {DomRange} */
+function mdFindRange(i) {
+  const { nodes, starts } = mdFindIndex();
+  const [from, to] = mdFind.matches[i];
+  const a = mdFindNodeAt(starts, from);
+  const b = mdFindNodeAt(starts, to - 1);
+  const range = document.createRange();
+  range.setStart(nodes[a], from - starts[a]);
+  range.setEnd(nodes[b], to - starts[b]);
+  return range;
+}
+
+/**
+ * Finds every match of the query. The current match stays the current one; a new query goes on from it, and the first one
+ * starts at the top of the view.
+ * @param {boolean} reveal scroll to the current match (false: the article changed under the bar)
+ */
+function mdFindSearch(reveal) {
+  const query = mdFind.input?.value ?? '';
+  if (!mdFind.bar || mdFind.bar.hidden || !mdState.article) return;
+  mdFind.matches = [];
+  mdFind.current = -1;
+  if (query) {
+    const { text, nodes, starts } = mdFindIndex();
+    const pattern = new RegExp(query.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&').replace(/[ \t\u00a0]/g, '[ \\t\\u00a0]'), 'giu');
+    for (const m of text.matchAll(pattern)) {
+      if (mdFind.matches.length === MD_FIND_MAX) break;
+      mdFind.matches.push([m.index, m.index + m[0].length]);
+    }
+    if (mdFind.matches.length) {
+      const at = mdFind.at;
+      const node = at ? nodes.indexOf(at.node) : -1;
+      if (at && node < 0) mdFind.current = mdFindSameMatch(at);
+      else {
+        const from = at ? starts[node] + at.offset : mdFindTopOfView();
+        mdFind.current = Math.max(0, mdFind.matches.findIndex(([start]) => start >= from));
+      }
+    }
+  } else mdFind.at = null;
+  mdFindShow(reveal);
+}
+
+/**
+ * The match that takes the place of the current one after its text was drawn again: between the nearest texts before and
+ * after it that are still on the page, the one with the same number.
+ * @param {NonNullable<typeof mdFind.at>} at
+ */
+function mdFindSameMatch(at) {
+  const { text, nodes, starts } = mdFindIndex();
+  const now = new Map(nodes.map((node, i) => [node, starts[i]]));
+  const kept = (/** @type {Text | undefined} */ node) => !!node && now.has(node) && node.data.trim() !== ''; // blank ones are reused anywhere
+  const end = at.nodes.length;
+  let before = at.nodes.indexOf(at.node) - 1;
+  while (before >= 0 && !kept(at.nodes[before])) before--;
+  let after = before + 1;
+  while (after < end && !kept(at.nodes[after])) after++;
+  const length = before >= 0 ? at.nodes[before].data.length : 0;
+  const oldFrom = before >= 0 ? at.starts[before] + length : 0;
+  const from = before >= 0 ? (now.get(at.nodes[before]) ?? 0) + length : 0;
+  const to = after < end ? (now.get(at.nodes[after]) ?? 0) : text.length;
+  const first = mdFind.matches.findIndex(([start]) => start >= from);
+  if (first < 0) return 0;
+  const number = at.current - at.matches.findIndex(([start]) => start >= oldFrom);
+  const last = mdFind.matches.filter(([start]) => start < to).length - 1;
+  return last < first ? first : Math.min(first + number, last);
+}
+
+/** Text position of the first match that is not above the view. */
+function mdFindTopOfView() {
+  const top = mdState.view ? mdState.view.getBoundingClientRect().top : 0;
+  let lo = 0;
+  let hi = mdFind.matches.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (mdFindRange(mid).getBoundingClientRect().bottom <= top) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < mdFind.matches.length ? mdFind.matches[lo][0] : 0;
+}
+
+/** Next (1) or previous (-1) match, round the end. @param {1 | -1} dir */
+function mdFindStep(dir) {
+  mdFind.typed?.flush();
+  if (!mdFind.index) mdFindSearch(false); // the article changed a moment ago
+  const total = mdFind.matches.length;
+  if (!total) return;
+  mdFind.current = (mdFind.current + dir + total) % total;
+  mdFindShow(true);
+}
+
+/** The count, the painted matches and (with `reveal`) the scroll to the current one. @param {boolean} reveal */
+function mdFindShow(reveal) {
+  const { current, matches, input, count } = mdFind;
+  const none = !matches.length && !!input?.value;
+  if (count) count.textContent = matches.length ? `${current + 1} of ${matches.length}${matches.length === MD_FIND_MAX ? '+' : ''}` : none ? 'No results' : '';
+  input?.classList.toggle('pdf-find-none', none);
+  mdFindPaint();
+  if (current < 0) return;
+  const range = mdFindRange(current);
+  const node = /** @type {Text} */ (range.startContainer);
+  const { nodes, starts } = mdFindIndex();
+  mdFind.at = { node, offset: range.startOffset, current, matches, nodes, starts };
+  if (reveal) mdFindReveal(range, node);
+}
+
+function mdFindPaint() {
+  const registry = /** @type {Map<string, any>} */ (/** @type {unknown} */ (CSS.highlights));
+  registry.delete('md-find');
+  registry.delete('md-find-current');
+  if (!mdFind.matches.length) return;
+  const all = /** @type {Set<AbstractRange>} */ (/** @type {unknown} */ (new Highlight()));
+  // Static ranges: the browser does not have to keep thousands of live ones up to date.
+  mdFind.matches.forEach((_, i) => all.add(new StaticRange(mdFindRange(i))));
+  registry.set('md-find', all);
+  const one = new Highlight(mdFindRange(mdFind.current));
+  one.priority = 1;
+  registry.set('md-find-current', one);
+}
+
+/**
+ * Scrolls a match into view (to the middle when it is outside), also sideways in a wide table or code block.
+ * @param {DomRange} range
+ * @param {Text} node
+ */
+function mdFindReveal(range, node) {
+  const view = mdState.view;
+  const parent = node.parentElement;
+  if (!view || !parent) return;
+  for (let el = parent.closest('details'); el; el = el.parentElement?.closest('details') ?? null) {
+    if (!el.open && !el.querySelector(':scope > summary')?.contains(node)) el.open = true;
+  }
+  for (let el = /** @type {HTMLElement | null} */ (parent); el && el !== view; el = el.parentElement) {
+    if (el.scrollWidth <= el.clientWidth || !/auto|scroll/.test(getComputedStyle(el).overflowX)) continue;
+    const box = el.getBoundingClientRect();
+    const at = range.getBoundingClientRect();
+    if (at.left < box.left || at.right > box.right) el.scrollLeft += (at.left - box.left - box.width / 2) / mdCssZoom(el);
+  }
+  const box = view.getBoundingClientRect();
+  let at = range.getBoundingClientRect();
+  // The find bar covers the top right corner.
+  const covered = mdFind.bar ? mdFind.bar.getBoundingClientRect().height : 0;
+  if (at.top < box.top + covered || at.bottom > box.bottom) {
+    view.scrollTop += at.top - box.top - view.clientHeight / 2;
+    at = range.getBoundingClientRect();
+  }
+  // Held there while the blocks of a large document around it get their real height.
+  mdKeepScroll(view, mdState.scroll, parent, parent.getBoundingClientRect().top - box.top, null);
+}
+
+// ----- double-click -----
+
+/** A double-click on these is their own. */
+const MD_DOUBLE_CLICK_SKIP = 'a, area, button, input, select, textarea, label, summary, audio, video, .mermaid';
+
+/** (fileStudio.markdown.doubleClickToTextEdit) Double-click in the text: Text edit at that line. @param {MouseEvent} event */
+function mdOnDoubleClick(event) {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!mdx.preview.doubleClickToTextEdit || !target || !mdState.article?.contains(target) || target.closest(MD_DOUBLE_CLICK_SKIP)) return;
+  post({ type: 'setMode', mode: 'text', line: mdLineAtPoint(target, event.clientY) });
+}
+
+/** The source line at height `y` of the block `target` is in. @param {Element} target @param {number} y */
+function mdLineAtPoint(target, y) {
+  const el = target.closest('[data-source-line]');
+  if (!el) return Math.floor(mdLineAtTop(mdState.view ? y - mdState.view.getBoundingClientRect().top : 0));
+  const first = Number(el.getAttribute('data-source-line')) || 0;
+  const lines = mdState.source.split(/\r\n|\r|\n/);
+  let last = (mdPosList().find((p) => p.line > first)?.line ?? lines.length) - 1;
+  while (last > first && !(lines[last] ?? '').trim()) last--; // blank lines after the block
+  const box = el.getBoundingClientRect();
+  const part = box.height > 0 ? (y - box.top) / box.height : 0;
+  return clamp(first + Math.floor(part * (last - first + 1)), first, Math.max(first, last));
 }
 
 // ----- MARKDOWN: TOC -----

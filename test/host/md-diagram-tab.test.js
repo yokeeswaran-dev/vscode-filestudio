@@ -104,3 +104,17 @@ test('the tab saves the picture next to the Markdown file, follows the link poli
   assert.equal(lastOf(tab, 'editResult').accepted, false);
   assert.deepEqual(callsOf('applyEdit'), []);
 });
+
+test('a link to another .md in the tab opens like in the Preview: in FileStudio, or in the editor when the setting says so', async () => {
+  writeTmp('tab-next.md', '# Next\n');
+  const { panel } = await openMd('tab-link.md');
+  const tab = await openTab(panel);
+  tab.send({ type: 'ready' });
+  const commands = (id) => callsOf('executeCommand').filter((c) => c[1] === id);
+  tab.send({ type: 'openLink', href: 'tab-next.md' });
+  await waitFor(() => commands('vscode.openWith').length === 1, 3000, 'openWith');
+  T.config.set('markdown.preview.openMarkdownLinks', 'inEditor');
+  tab.send({ type: 'openLink', href: 'tab-next.md' });
+  await waitFor(() => commands('vscode.open').length === 1, 3000, 'open');
+  assert.equal(commands('vscode.openWith').length, 1);
+});

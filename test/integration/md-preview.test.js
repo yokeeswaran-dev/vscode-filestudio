@@ -1,0 +1,81 @@
+// Markdown Preview in a REAL VS Code (0.2.2, SPEC-0.2.2-md-preview-parity): M8 a link to another .md file opens in the
+// FileStudio Preview at the linked heading (or in the text editor with inEditor), M7 a changed markdown.preview setting
+// reaches the open Preview, and nothing of it changes the files. Webview messages are delivered through the test API.
+'use strict';
+const assert = require('node:assert/strict');
+const vscode = require('vscode');
+const h = require('./helpers');
+
+const FROM = '# From\n\none\ntwo\n\n[part](zz-mdp-to.md#part-two)\n';
+const TO = `# To\n\n${'text\n\n'.repeat(80)}## Part two\n\nend\n`;
+
+async function api() {
+  const ext = h.extension();
+  return (await ext.activate()) ?? ext.exports;
+}
+
+const ready = (t, uri) =>
+  h.waitFor(() => {
+    try {
+      return t.state(uri.toString()).viewReady;
+    } catch {
+      return false;
+    }
+  }, { timeout: 30_000, message: `the view of ${uri.path}` });
+const tabsOf = (uri) => h.allTabs().filter((tab) => tab.input && tab.input.uri && tab.input.uri.toString() === uri.toString());
+
+suite('Markdown Preview: links and settings (0.2.2, real VS Code)', () => {
+  let from;
+  let to;
+  let t;
+  setup(async () => {
+    from = h.writeBytes('zz-mdp-from.md', Buffer.from(FROM));
+    to = h.writeBytes('zz-mdp-to.md', Buffer.from(TO));
+    t = await api();
+    await h.openWith(from);
+    await ready(t, from);
+  });
+  teardown(async () => {
+    await vscode.workspace.getConfiguration('markdown.preview').update('openMarkdownLinks', undefined, vscode.ConfigurationTarget.Global);
+    await vscode.workspace.getConfiguration('markdown.preview').update('breaks', undefined, vscode.ConfigurationTarget.Global);
+    assert.equal(h.readBytes(from).toString(), FROM);
+    assert.equal(h.readBytes(to).toString(), TO);
+    await h.closeAll();
+    h.deleteFile(from);
+    h.deleteFile(to);
+  });
+
+  test('M8: the link opens a FileStudio Preview tab; followed again, the open tab is shown and jumps to the heading', async () => {
+    await t.post(from.toString(), { type: 'openLink', href: 'zz-mdp-to.md#part-two' });
+    await h.waitFor(() => tabsOf(to).length === 1, { message: 'the linked file' });
+    assert.ok(tabsOf(to)[0].input instanceof vscode.TabInputCustom);
+    assert.equal(tabsOf(to)[0].input.viewType, 'fileStudio.markdown');
+    await ready(t, to);
+    assert.equal(t.state(to.toString()).markdownMode, 'preview');
+    // The view is open now: it gets the jump itself.
+    await h.openWith(from);
+    const record = t.record(to.toString());
+    await t.post(from.toString(), { type: 'openLink', href: 'zz-mdp-to.md#part-two' });
+    await h.waitFor(() => vscode.window.tabGroups.activeTabGroup.activeTab === tabsOf(to)[0], { message: 'the open tab' });
+    const jumps = record.stop()[0].filter((m) => m.type === 'scrollToFragment');
+    assert.deepEqual(jumps, [{ type: 'scrollToFragment', fragment: 'part-two' }]);
+    assert.equal(tabsOf(to).length, 1);
+  });
+
+  test('M8: with openMarkdownLinks = inEditor the link opens the text editor at the heading', async () => {
+    await vscode.workspace.getConfiguration('markdown.preview').update('openMarkdownLinks', 'inEditor', vscode.ConfigurationTarget.Global);
+    await t.post(from.toString(), { type: 'openLink', href: 'zz-mdp-to.md#part-two' });
+    await h.waitFor(() => vscode.window.activeTextEditor?.document.uri.toString() === to.toString(), { message: 'the text editor' });
+    assert.ok(tabsOf(to)[0].input instanceof vscode.TabInputText);
+    assert.equal(vscode.window.activeTextEditor.selection.active.line, TO.split('\n').indexOf('## Part two'));
+  });
+
+  test('M7: markdown.preview.breaks changes the open Preview at once', async () => {
+    const record = t.record(from.toString());
+    await vscode.workspace.getConfiguration('markdown.preview').update('breaks', true, vscode.ConfigurationTarget.Global);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const update = record.stop()[0].find((m) => m.type === 'markdownUpdate');
+    assert.ok(update, 'the Preview was rendered again');
+    assert.match(update.html, /one<br>/);
+  });
+});

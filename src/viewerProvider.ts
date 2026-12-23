@@ -128,6 +128,14 @@ export interface RowsStale {
   end: number;
 }
 
+/** (0.2.2) Settings of the Markdown Preview the webview applies itself (breaks, linkify, typographer change the html). */
+export interface MdPreviewSettings {
+  /** markdown.preview.lineHeight, when it is not VS Code's default (then FileStudio's own line heights are used). */
+  lineHeight?: number;
+  /** fileStudio.markdown.doubleClickToTextEdit is on. */
+  doubleClickToTextEdit?: boolean;
+}
+
 /** Every modal question the host asks (`ask()`); integration tests answer them through the test API. */
 export type AskId =
   | 'editAnyway'
@@ -183,6 +191,8 @@ export type HostMessage =
       limits?: { wysiwyg: boolean; reason?: string; weight?: number };
       /** (v0.2.0, P6) Webview URI base for relative resources in WYSIWYG mode. */
       resourceBase?: string;
+      /** (0.2.2) The settings the Preview follows; also in markdownUpdate. */
+      preview?: MdPreviewSettings;
       /** (0.2.2) Only on the way back from Text edit: the source line the text editor showed at the top. */
       startLine?: number;
       /** (0.2.2) Only on the way back from Text edit: the mode the user left in (`mode` is Preview when Edit is off now). */
@@ -281,12 +291,15 @@ export type HostMessage =
       /** (v0.2.0, P6) As in the markdown init (additive, decisions P6-12). */
       limits?: { wysiwyg: boolean; reason?: string };
       resourceBase?: string;
+      preview?: MdPreviewSettings;
     }
   /**
    * A link to the document itself was followed (`readme.md#usage` in readme.md, `file:///C:/x/self.docx#intro` in
    * self.docx): scroll the markdown / docx view to `fragment` (decoded; '' = the top), like an in-page `#usage` link.
+   * (0.2.2) Also sent to the view a link to another Markdown file opened. `line`: the source line a `#L10` link means, used
+   * when the document has no such heading.
    */
-  | { type: 'scrollToFragment'; fragment: string }
+  | { type: 'scrollToFragment'; fragment: string; line?: number }
   | {
       /**
        * Answer to every toggleTask (`line` / `version` echo the request). `applied`: the document now has the requested
@@ -1729,9 +1742,9 @@ function isFileNotFound(err: unknown): boolean {
 /**
  * Opens a local target: directories are revealed in the explorer, files open in their default editor. Like VS Code's
  * Markdown links, a fragment is first the heading it names in a Markdown file (`#l2` -> `## L2`), else a line
- * (`#L10`, `#10`, `#L10,5`, `#L10-L20`).
+ * (`#L10`, `#10`, `#L10,5`, `#L10-L20`). A Markdown file goes to `openMarkdown` when given.
  */
-async function openLocalTarget(target: vscode.Uri, fragment: string): Promise<void> {
+async function openLocalTarget(target: vscode.Uri, fragment: string, openMarkdown?: LinkPolicy['openMarkdown']): Promise<void> {
   let stat: vscode.FileStat;
   try {
     stat = await vscode.workspace.fs.stat(target);
@@ -1748,6 +1761,10 @@ async function openLocalTarget(target: vscode.Uri, fragment: string): Promise<vo
   }
   if (stat.type & vscode.FileType.Directory) {
     await vscode.commands.executeCommand('revealInExplorer', target);
+    return;
+  }
+  if (openMarkdown && viewKindForUri(target) === 'markdown') {
+    await openMarkdown(target, fragment);
     return;
   }
   const selection = (await headingFromFragment(target, fragment)) ?? selectionFromFragment(fragment);
@@ -1784,6 +1801,8 @@ interface LinkPolicy {
   allowLocal: boolean;
   /** A local link to the document itself (`readme.md#usage` in readme.md): handled by the viewer, not opened again. */
   onSameDocument?: (fragment: string) => void;
+  /** (0.2.2) Opens a link to another Markdown file (absent: like any other file). */
+  openMarkdown?: (target: vscode.Uri, fragment: string) => Promise<void>;
 }
 
 /**
@@ -1827,7 +1846,7 @@ export async function openLink(href: string, policy: LinkPolicy): Promise<void> 
       policy.onSameDocument(fragment);
       return;
     }
-    await openLocalTarget(target, fragment);
+    await openLocalTarget(target, fragment, policy.openMarkdown);
   } catch (err) {
     logError(`Could not open link "${link.slice(0, 200)}"`, err);
     void vscode.window.showErrorMessage(`FileStudio could not open the link: ${errorMessageOf(err)}`);
@@ -6581,6 +6600,77 @@ function resolveMarkdownResource(href: string, documentUri: vscode.Uri, webview:
   return target ? webview.asWebviewUri(target).toString() : undefined;
 }
 
+// ----- markdown: preview settings, links to other Markdown files (0.2.2) -----
+
+const MD_DOUBLE_CLICK_SETTING = 'fileStudio.markdown.doubleClickToTextEdit';
+/** VS Code's default of markdown.preview.lineHeight: FileStudio then keeps its own line heights (the look of Edit mode). */
+const MD_DEFAULT_LINE_HEIGHT = 1.6;
+/** Settings an open Preview follows. */
+const MD_PREVIEW_SETTINGS = [
+  'markdown.preview.breaks',
+  'markdown.preview.linkify',
+  'markdown.preview.typographer',
+  'markdown.preview.lineHeight',
+  MD_DOUBLE_CLICK_SETTING,
+];
+
+/** The options of one Preview rendering, from VS Code's own Markdown preview settings. */
+function mdRenderSettings(uri: vscode.Uri): { breaks: boolean; linkify: boolean; typographer: boolean } {
+  const config = vscode.workspace.getConfiguration('markdown.preview', uri);
+  return {
+    breaks: config.get<boolean>('breaks', false) === true,
+    linkify: config.get<boolean>('linkify', true) !== false,
+    typographer: config.get<boolean>('typographer', false) === true,
+  };
+}
+
+function mdPreviewSettings(uri: vscode.Uri): MdPreviewSettings {
+  const lineHeight = vscode.workspace.getConfiguration('markdown.preview', uri).get<unknown>('lineHeight');
+  return {
+    // 0.6 is the smallest line height of VS Code's own preview too.
+    ...(typeof lineHeight === 'number' && Number.isFinite(lineHeight) && lineHeight !== MD_DEFAULT_LINE_HEIGHT ? { lineHeight: Math.max(0.6, lineHeight) } : {}),
+    ...(vscode.workspace.getConfiguration('fileStudio', uri).get<boolean>('markdown.doubleClickToTextEdit') === true ? { doubleClickToTextEdit: true } : {}),
+  };
+}
+
+/** A followed link whose view was not there yet: the next MarkdownView of `uri` starts in Preview at its heading. */
+let mdLinkPending: { uri: vscode.Uri; message: Extract<HostMessage, { type: 'scrollToFragment' }>; at: number } | undefined;
+/** After this time a view was opened by something else, not by the link. */
+const MD_LINK_PENDING_MS = 10_000;
+
+function mdLinkTake(uri: vscode.Uri): Extract<HostMessage, { type: 'scrollToFragment' }> | undefined {
+  const link = mdLinkPending;
+  if (!link || !isSameFile(link.uri, uri)) return undefined;
+  mdLinkPending = undefined;
+  return Date.now() - link.at < MD_LINK_PENDING_MS ? link.message : undefined;
+}
+
+/** The part of the link policy that follows markdown.preview.openMarkdownLinks: the Preview and the tab of a diagram. */
+function mdLinkOpener(uri: vscode.Uri): Pick<LinkPolicy, 'openMarkdown'> {
+  const inEditor = vscode.workspace.getConfiguration('markdown.preview', uri).get<string>('openMarkdownLinks') === 'inEditor';
+  return inEditor ? {} : { openMarkdown: openMarkdownInPreview };
+}
+
+/** Opens a linked Markdown file in FileStudio, at the linked heading or line (markdown.preview.openMarkdownLinks = inPreview). */
+async function openMarkdownInPreview(target: vscode.Uri, fragment: string): Promise<void> {
+  const line = selectionFromFragment(fragment)?.start.line;
+  const link = { uri: target, message: { type: 'scrollToFragment' as const, fragment, ...(line === undefined ? {} : { line }) }, at: Date.now() };
+  mdLinkPending = link;
+  try {
+    await vscode.commands.executeCommand('vscode.openWith', target, VIEW_TYPES.markdown);
+  } catch (err) {
+    if (mdLinkPending === link) mdLinkPending = undefined;
+    throw err;
+  }
+  if (mdLinkPending !== link) return; // a new view took it
+  // The file was open in this group already: VS Code showed that tab. (Otherwise its view is still to be made.)
+  const column = vscode.window.tabGroups.activeTabGroup.viewColumn;
+  const shown = [...liveSessions].find((s) => !s.isDisposed && s.kind === 'markdown' && s.isReady && s.panel.viewColumn === column && isSameFile(s.uri, target));
+  if (!shown) return;
+  mdLinkPending = undefined;
+  if (fragment) shown.post(link.message);
+}
+
 // ----- markdown: the way back from Text edit (0.2.2) -----
 
 /** Where a Markdown file was left with Text edit. In memory only: never written to disk or globalState. */
@@ -6968,7 +7058,7 @@ function openDiagramTab(extensionUri: vscode.Uri, documentUri: vscode.Uri, msg: 
   const session = new ViewerSession(panel, documentUri, 'markdown', (m) => {
     if (m.type === 'ready') return send(tab);
     if (m.type === 'saveDiagram') return saveDiagramImage(documentUri, m);
-    return handleCommonMessage(session, m, { allowLocal: true });
+    return handleCommonMessage(session, m, { allowLocal: true, ...mdLinkOpener(documentUri) });
   });
   const tab = { session, source: msg.source };
   diagramTabs.set(key, tab);
@@ -7006,6 +7096,8 @@ class MarkdownView {
   private mode: MarkdownMode;
   /** (0.2.2) Set when the way back from Text edit made this view; the first init carries it, then it is cleared. */
   private back: MdReturn | undefined;
+  /** (0.2.2) Set when a link opened this view: the heading or line to show after the first init. */
+  private link: Extract<HostMessage, { type: 'scrollToFragment' }> | undefined;
   private readonly docState: MdDocState;
   /** The size limits of the last rendering (an edit is refused when WYSIWYG is not allowed for the document any more). */
   private limits: { wysiwyg: boolean; reason?: string; weight?: number } = { wysiwyg: true };
@@ -7023,7 +7115,8 @@ class MarkdownView {
     this.session = new ViewerSession(panel, document.uri, 'markdown', (msg) => this.onMessage(msg));
     // (0.2.2) Made by the way back from Text edit: the mode and the line the user left in.
     this.back = mdReturnTake(document.uri);
-    this.mode = this.back?.mode ?? markdownMode(document.uri);
+    this.link = mdLinkTake(document.uri);
+    this.mode = this.back?.mode ?? (this.link ? 'preview' : markdownMode(document.uri));
     if (this.back) getLog().info(`[markdown] ${this.session.fileName}: back from Text edit (mode ${this.back.mode}, top line ${this.back.line ?? 'not known'})`);
     mdViewModes.set(this.session, () => this.mode);
     this.docState = mdDocState(document);
@@ -7036,6 +7129,7 @@ class MarkdownView {
     this.rerender = debounce(() => this.pushUpdate(), TEXT_DEBOUNCE_MS);
     this.session.onDispose(this.rerender);
     this.session.onDispose(onTextDocumentChanged(document, () => this.onDocumentChanged()));
+    this.session.onDispose(vscode.workspace.onDidChangeConfiguration((e) => this.onPreviewSettings(e)));
     // (v0.2.0) Kill switch + read-only through the edit gate; its one settings listener re-checks every open document.
     this.gate = attachEditGateDoc(
       {
@@ -7082,6 +7176,7 @@ class MarkdownView {
         return handleCommonMessage(this.session, msg, {
           allowLocal: true,
           onSameDocument: (fragment) => this.session.post({ type: 'scrollToFragment', fragment }),
+          ...mdLinkOpener(this.document.uri),
         });
     }
   }
@@ -7114,11 +7209,12 @@ class MarkdownView {
       }
       this.limits = limits;
       const eol: '\n' | '\r\n' = this.document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
-      const base: Pick<MdPayload, 'source' | 'version' | 'eol' | 'limits' | 'resourceBase'> = {
+      const base: Pick<MdPayload, 'source' | 'version' | 'eol' | 'limits' | 'resourceBase' | 'preview'> = {
         source,
         version,
         eol,
         limits,
+        preview: mdPreviewSettings(this.document.uri),
         ...(this.document.uri.scheme === 'untitled' ? {} : { resourceBase: resourceBaseOf(this.document.uri, this.session.webview) }),
       };
       if (this.mode === 'wysiwyg') {
@@ -7126,6 +7222,7 @@ class MarkdownView {
         return { ...base, html: '', toc: markdownHeadings(source), blocks: blocks ?? [] };
       }
       const result = renderMarkdown(source, {
+        ...mdRenderSettings(this.document.uri),
         resolveResource: (href: string) => resolveMarkdownResource(href, this.document.uri, this.session.webview),
       });
       this.rendered = { version, tasks: new Map((result.tasks ?? []).map((task) => [task.line, task])) };
@@ -7152,6 +7249,16 @@ class MarkdownView {
       ...(back?.line === undefined ? {} : { startLine: back.line }),
       ...(back ? { returnMode: back.mode } : {}),
     });
+    const link = this.link;
+    this.link = undefined;
+    if (link?.fragment) this.session.post(link);
+  }
+
+  /** (0.2.2) A preview setting changed. Edit mode does not use them: the switch to Preview renders with the new ones. */
+  private onPreviewSettings(e: vscode.ConfigurationChangeEvent): void {
+    if (this.mode !== 'preview' || !MD_PREVIEW_SETTINGS.some((setting) => e.affectsConfiguration(setting, this.document.uri))) return;
+    this.rerender.cancel();
+    this.pushUpdate();
   }
 
   /**
@@ -7546,6 +7653,7 @@ interface MdPayload {
   eol: '\n' | '\r\n';
   limits: { wysiwyg: boolean; reason?: string; weight?: number };
   resourceBase?: string;
+  preview?: MdPreviewSettings;
 }
 
 /** Webview URI of the document's folder (with a final "/"): WYSIWYG shows relative images from there (display only). */

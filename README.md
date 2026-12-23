@@ -105,6 +105,11 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 - Toolbar: **Preview**, **Edit** (edit the formatted document directly) and **Text edit** (switch this tab to VS Code's
   plain text editor at the same place). To come back in the same mode and at the same place, press **Ctrl+Shift+V**
   (**Cmd+Shift+V** on macOS) or click **Back to Preview** / **Back to Edit** in the status bar.
+- In the Preview: **find** with Ctrl+F (Enter / Shift+Enter: next / previous match), and **zoom** with Ctrl+= / Ctrl+- /
+  Ctrl+0, Ctrl+wheel or the buttons in the toolbar. Ctrl+wheel over a diagram zooms the diagram.
+- A link to another Markdown file opens in the FileStudio Preview, at the linked heading. To open it in the text editor,
+  set VS Code's `markdown.preview.openMarkdownLinks` to `inEditor`.
+- The Preview follows VS Code's settings `markdown.preview.breaks`, `linkify`, `typographer` and `lineHeight`.
 - Edit writes back only the parts you change. Line endings, spaces and everything you did not touch stay as
   they were.
 - Edit mode shows a clear text caret in the theme's cursor colour. The Preview scales with the panel: wide tables and
@@ -141,6 +146,7 @@ uninstall it, so that it does not open the files instead of FileStudio.
 | **FileStudio > Csv: Editing** (`fileStudio.csv.editing`) | on | Editing of `.csv`, `.tsv`, `.psv` and `.ssv` files in the grid. |
 | **FileStudio > Markdown: Editing** (`fileStudio.markdown.editing`) | on | Edit mode and task checkboxes in Markdown. |
 | **FileStudio > Markdown: Default Mode** (`fileStudio.markdown.defaultMode`) | Preview | The mode a Markdown file opens in: `preview` or `edit`. Old values still work: `wysiwyg` = edit, `split` = preview. FileStudio shows an **Update setting** button once; the setting changes only when you click it. |
+| **FileStudio > Markdown: Double Click To Text Edit** (`fileStudio.markdown.doubleClickToTextEdit`) | off | Double-click in the Preview to open **Text edit** at that line. |
 | **FileStudio > Xlsx: Backup On Save** (`fileStudio.xlsx.backupOnSave`) | on | Copy the file to `<name>.xlsx.bak` before the first save. An existing `.bak` is never replaced. |
 
 ### When a workbook is read-only

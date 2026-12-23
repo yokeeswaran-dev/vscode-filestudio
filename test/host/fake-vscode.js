@@ -489,7 +489,7 @@ const statusItems = [];
 /** (0.2.2) Context keys set with the setContext command. */
 const contexts = new Map();
 /** (0.2.2) Commands that fail like a command VS Code does not know; `reopenWith` runs when reopenActiveEditorWith swaps a tab. */
-const commandHooks = { missing: new Set(), reopenWith: undefined };
+const commandHooks = { missing: new Set(), reopenWith: undefined, openWith: undefined };
 /** A fake TextEditor: records revealRange calls. */
 function makeEditor(document) {
   return {
@@ -653,6 +653,7 @@ const commands = {
       onDidChangeActiveTextEditor.fire(undefined);
       if (commandHooks.reopenWith) await commandHooks.reopenWith(uri, args[0]);
     }
+    if (id === 'vscode.openWith' && commandHooks.openWith) await commandHooks.openWith(args[0], args[1]);
   },
   registerCommand: (id, fn) => {
     registrations.commands.set(id, fn);
@@ -691,6 +692,7 @@ function reset() {
   contexts.clear();
   commandHooks.missing.clear();
   commandHooks.reopenWith = undefined;
+  commandHooks.openWith = undefined;
 }
 
 module.exports = {
