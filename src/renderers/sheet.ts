@@ -10905,9 +10905,14 @@ function parseRowCells(body: string, P: string, r: number, where: string): CellS
 
 /** Style index of each column from <cols> (0 = none). */
 function columnStyles(buf: Buffer, L: SheetXmlLayout): (c: number) => number {
-  const head = maskXmlMarkup(buf.toString('latin1', 0, L.sdOpen), false);
+  return columnStylesOfHead(buf.toString('latin1', 0, L.sdOpen), L.P);
+}
+
+/** columnStyles of a sheet head given as text (everything before <sheetData>). */
+function columnStylesOfHead(text: string, P: string): (c: number) => number {
+  const head = maskXmlMarkup(text, false);
   const cols: { min: number; max: number; style: number }[] = [];
-  for (const m of head.matchAll(new RegExp(`<${regexEscape(L.P)}col\\b[^>]*>`, 'g'))) {
+  for (const m of head.matchAll(new RegExp(`<${regexEscape(P)}col\\b[^>]*>`, 'g'))) {
     const attrs = parseXmlAttrs(m[0]);
     const style = Number(xmlAttrText(attrs, 'style') ?? 0);
     if (style > 0) cols.push({ min: Number(xmlAttrText(attrs, 'min')), max: Number(xmlAttrText(attrs, 'max')), style });
@@ -10930,19 +10935,47 @@ function decodeRowText(buf: Buffer, row: RowSpan, where: string): string {
 type CellPatchFn = (oldXml: string | undefined, r: number, c: number, inheritS: number) => string | null;
 
 /**
+ * Changes the attributes of one row (rowProps, P4): gets the attributes of its start tag (only `r` for a row that does
+ * not exist yet) and changes them in place.
+ */
+type RowTagFn = (attrs: Map<string, XmlAttr>) => void;
+
+/** What patchSheetCells changes besides cells: row start tags, and the text before <sheetData> / after </sheetData>. */
+interface SheetPatchExtras {
+  rowTags?: ReadonlyMap<number, RowTagFn>;
+  /** New text of buf[0, sdOpen) (sheetLayout: everything before <sheetData>). */
+  head?: string;
+  /** New text of buf[tailStart, end) (everything after </sheetData>, or after <sheetData/>). */
+  tail?: string;
+  /** Column styles for new cells (default: from the head in `buf`). */
+  colStyle?: (c: number) => number;
+}
+
+/** Offset just after </sheetData> (or after a self-closing <sheetData/>). */
+function sheetTailStart(L: SheetXmlLayout): number {
+  return L.sdSelfClosing ? L.sdOpenEnd : L.sdClose + Buffer.byteLength(`</${L.P}sheetData>`);
+}
+
+/**
  * Patches the cells of one sheet part. `rows`: 0-based row → (0-based column → patch function). Returns the new
  * part as slices (unchanged regions are views of `buf`, no copy). All rows are walked (yielding every `yieldEvery`
- * rows or SAVE_SLICE_MS) so rows out of order anywhere in the part are refused.
+ * rows or SAVE_SLICE_MS) so rows out of order anywhere in the part are refused. `x` (P4): row start tags, head, tail.
  */
 async function patchSheetCells(
   buf: Buffer,
   L: SheetXmlLayout,
   rows: ReadonlyMap<number, ReadonlyMap<number, CellPatchFn>>,
   o: { yieldEvery: number; onYield?: SaveYieldHook },
+  x: SheetPatchExtras = {},
 ): Promise<{ parts: Buffer[]; changed: boolean }> {
   const P = L.P;
-  const colStyle = columnStyles(buf, L);
-  const wanted = [...rows.keys()].sort((a, b) => a - b);
+  const colStyle = x.colStyle ?? columnStyles(buf, L);
+  const tailStart = sheetTailStart(L);
+  const headBuf = x.head === undefined ? undefined : Buffer.from(x.head, 'utf8');
+  const tailBuf = x.tail === undefined ? undefined : Buffer.from(x.tail, 'utf8');
+  const headChanged = headBuf !== undefined && buf.compare(headBuf, 0, headBuf.length, 0, L.sdOpen) !== 0;
+  const tailChanged = tailBuf !== undefined && buf.compare(tailBuf, 0, tailBuf.length, tailStart, buf.length) !== 0;
+  const wanted = [...new Set([...rows.keys(), ...(x.rowTags?.keys() ?? [])])].sort((a, b) => a - b);
   const newCells = (r: number, inherit: (c: number) => number): string => {
     const fns = rows.get(r);
     if (!fns) return '';
@@ -10951,17 +10984,33 @@ async function patchSheetCells(
     return cells;
   };
   const newRow = (r: number): string => {
-    const cells = newCells(r, colStyle);
-    return cells ? `<${P}row r="${r + 1}">${cells}</${P}row>` : '';
+    const attrs = new Map<string, XmlAttr>([['r', { value: String(r + 1), quote: '"' }]]);
+    x.rowTags?.get(r)?.(attrs);
+    const custom = xmlAttrText(attrs, 'customFormat');
+    const rowStyle = custom === '1' || custom === 'true' ? Number(xmlAttrText(attrs, 's') ?? 0) : undefined;
+    const cells = newCells(r, rowStyle === undefined ? colStyle : () => rowStyle);
+    if (!cells && attrs.size === 1) return '';
+    return cells ? `<${P}row${emitXmlAttrs(attrs)}>${cells}</${P}row>` : `<${P}row${emitXmlAttrs(attrs)}/>`;
   };
   if (L.sdSelfClosing) {
     const rowsXml = wanted.map(newRow).join('');
-    if (!rowsXml) return { parts: [buf], changed: false };
-    return { parts: [buf.subarray(0, L.sdOpen), Buffer.from(`<${P}sheetData>${rowsXml}</${P}sheetData>`, 'utf8'), buf.subarray(L.sdOpenEnd)], changed: true };
+    if (!rowsXml && !headChanged && !tailChanged) return { parts: [buf], changed: false };
+    return {
+      parts: [
+        headBuf ?? buf.subarray(0, L.sdOpen),
+        rowsXml ? Buffer.from(`<${P}sheetData>${rowsXml}</${P}sheetData>`, 'utf8') : buf.subarray(L.sdOpen, L.sdOpenEnd),
+        tailBuf ?? buf.subarray(tailStart),
+      ],
+      changed: true,
+    };
   }
   const out: Buffer[] = [];
-  let changed = false;
+  let changed = headChanged || tailChanged;
   let copyFrom = 0;
+  if (headBuf) {
+    out.push(headBuf);
+    copyFrom = L.sdOpen;
+  }
   let pos = L.sdOpenEnd;
   let prevR = -1;
   let wi = 0;
@@ -10986,7 +11035,19 @@ async function patchSheetCells(
     if (wi < wanted.length && wanted[wi] === row.r) {
       const fns = rows.get(row.r);
       const oldXml = decodeRowText(buf, row, L.where);
-      const newXml = fns ? patchRowXml(oldXml, row, fns, P, colStyle, L.where) : oldXml;
+      let rowXml = oldXml;
+      let span = row;
+      const tagFn = x.rowTags?.get(row.r);
+      if (tagFn) {
+        const attrs = parseXmlAttrs(row.tag);
+        tagFn(attrs);
+        const tag = `<${P}row${emitXmlAttrs(attrs)}${row.selfClosing ? '/>' : '>'}`;
+        if (tag !== row.tag) {
+          rowXml = tag + oldXml.slice(row.tag.length);
+          span = { ...row, tag };
+        }
+      }
+      const newXml = fns ? patchRowXml(rowXml, span, fns, P, colStyle, L.where) : rowXml;
       if (newXml !== oldXml) {
         out.push(buf.subarray(copyFrom, rs));
         out.push(Buffer.from(newXml, 'utf8'));
@@ -11002,7 +11063,11 @@ async function patchSheetCells(
   while (wi < wanted.length) emitNew(wanted[wi++], L.sdClose);
   sheetRowsMemo.set(buf, { L, rows: walked });
   if (!changed) return { parts: [buf], changed: false };
-  out.push(buf.subarray(copyFrom));
+  if (tailBuf) {
+    out.push(buf.subarray(copyFrom, tailStart), tailBuf);
+  } else {
+    out.push(buf.subarray(copyFrom));
+  }
   return { parts: out, changed };
 }
 
@@ -11632,6 +11697,2293 @@ function dropCalcChainRefs(ctXml: string, wbRelsXml: string, wbPath: string, cha
   };
 }
 
+// ----- sheet head and tail -----
+// (0.2.2 S3a) The P4 sheet-level ops change elements before <sheetData> (sheetPr, sheetViews, cols: the "head") and after
+// </sheetData> (mergeCells: the "tail"). Both are small; they are edited as text and passed to patchSheetCells, so the
+// rows in between are walked and copied once, as for cell edits.
+
+/** A top-level element of a region of masked XML text: local name and [start, end) offsets. */
+interface XmlSpan {
+  local: string;
+  start: number;
+  end: number;
+}
+
+/**
+ * The top-level elements in masked[from, to) (masked = maskXmlMarkup text). Elements with the same name nested inside
+ * one another (mc:AlternateContent) are matched by depth. Text other than white space between them, or an element
+ * that is not closed, throws a PatchError.
+ */
+function xmlTopElements(masked: string, from: number, to: number, where: string): XmlSpan[] {
+  const out: XmlSpan[] = [];
+  let p = from;
+  while (p < to) {
+    const lt = masked.indexOf('<', p);
+    const stop = lt < 0 || lt >= to ? to : lt;
+    if (masked.slice(p, stop).trim()) throw new PatchError(`${where} has unexpected text`);
+    if (stop === to) break;
+    const name = /^<([A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)/.exec(masked.slice(lt, lt + 256));
+    const gt = startTagEnd(masked.slice(lt, to));
+    if (!name || gt < 0) throw new PatchError(`${where} is damaged`);
+    let end = lt + gt + 1;
+    if (masked[lt + gt - 1] !== '/') {
+      const qname = regexEscape((name[1] ?? '') + name[2]);
+      const re = new RegExp(`<${qname}(?=[\\s/>])|</${qname}\\s*>`, 'g');
+      re.lastIndex = end;
+      let depth = 1;
+      for (let m = re.exec(masked); m && m.index < to; m = re.exec(masked)) {
+        if (m[0][1] === '/') {
+          if (--depth === 0) {
+            end = m.index + m[0].length;
+            break;
+          }
+        } else {
+          const tagEnd = startTagEnd(masked.slice(m.index, to));
+          if (tagEnd < 0) break;
+          if (masked[m.index + tagEnd - 1] !== '/') depth++;
+        }
+      }
+      if (depth !== 0) throw new PatchError(`${where} is damaged (<${name[2]}> is not closed)`);
+    }
+    out.push({ local: name[2], start: lt, end });
+    p = end;
+  }
+  return out;
+}
+
+/** Offset just after the root start tag (<worksheet …>) in a masked sheet head. */
+function headChildrenStart(masked: string, P: string, where: string): number {
+  const m = new RegExp(`<${regexEscape(P)}worksheet(?=[\\s/>])`).exec(masked);
+  const gt = m ? startTagEnd(masked.slice(m.index)) : -1;
+  if (!m || gt < 0) throw new PatchError(`${where} has no <worksheet> element`);
+  return m.index + gt + 1;
+}
+
+/** buf[from, to) as strict UTF-8 text. */
+function partSliceText(buf: Buffer, from: number, to: number, where: string): string {
+  try {
+    return UTF8_STRICT.decode(buf.subarray(from, to));
+  } catch {
+    throw new PatchError(`${where} is not valid UTF-8`);
+  }
+}
+
+/** 'A1' or 'A1:B2'. */
+function a1Range(g: Range): string {
+  const a = `${indexToCol(g.c0)}${g.r0 + 1}`;
+  return g.r0 === g.r1 && g.c0 === g.c1 ? a : `${a}:${indexToCol(g.c1)}${g.r1 + 1}`;
+}
+
+function rangesOverlap(a: Range, b: Range): boolean {
+  return a.r0 <= b.r1 && b.r0 <= a.r1 && a.c0 <= b.c1 && b.c0 <= a.c1;
+}
+
+/** A range of an op: whole numbers inside the sheet, r0 <= r1, c0 <= c1 (PatchError otherwise). */
+function checkOpRange(g: Range | undefined, where: string): Range {
+  const ok = (v: unknown, max: number): boolean => Number.isInteger(v) && (v as number) >= 0 && (v as number) < max;
+  if (!g || !ok(g.r0, MAX_ROWS) || !ok(g.r1, MAX_ROWS) || !ok(g.c0, MAX_COLS) || !ok(g.c1, MAX_COLS) || g.r0 > g.r1 || g.c0 > g.c1) {
+    throw new PatchError(`${where}: the range of a change is not valid`);
+  }
+  return g;
+}
+
+// ----- merges -----
+
+/** CT_Worksheet children that can come between </sheetData> and <mergeCells> (anything else comes after it). */
+const BEFORE_MERGE_CELLS = ['sheetCalcPr', 'sheetProtection', 'protectedRanges', 'scenarios', 'autoFilter', 'sortState', 'dataConsolidate', 'customSheetViews'];
+
+/** The <mergeCell> ranges of a sheet tail (text after </sheetData>), with the element that holds them. */
+function readMergeCells(tail: string, P: string, where: string): { el?: XmlSpan; kids: XmlSpan[]; end: number; list: { range: Range; xml: string }[] } {
+  const masked = maskXmlMarkup(tail, true, where);
+  const end = masked.lastIndexOf(`</${P}worksheet`);
+  if (end < 0) throw new PatchError(`${where} is damaged (no </worksheet>)`);
+  const kids = xmlTopElements(masked, 0, end, where);
+  const els = kids.filter((k) => k.local === 'mergeCells');
+  if (els.length > 1) throw new PatchError(`${where} has more than one <mergeCells> element`);
+  const el = els[0];
+  const list: { range: Range; xml: string }[] = [];
+  if (el) {
+    for (const m of masked.slice(el.start, el.end).matchAll(new RegExp(`<${regexEscape(P)}mergeCell(?=[\\s/>])`, 'g'))) {
+      const at = el.start + (m.index ?? 0);
+      const gt = startTagEnd(masked.slice(at, el.end));
+      if (gt < 0) throw new PatchError(`${where} is damaged`);
+      let stop = at + gt + 1;
+      if (masked[at + gt - 1] !== '/') {
+        const close = masked.indexOf(`</${P}mergeCell>`, stop);
+        if (close < 0 || close > el.end) throw new PatchError(`${where} is damaged`);
+        stop = close + `</${P}mergeCell>`.length;
+      }
+      const ref = xmlAttrText(parseXmlAttrs(masked.slice(at, at + gt + 1)), 'ref') ?? '';
+      const range = decodeRange(ref);
+      if (!range) throw new PatchError(`${where} has a merged range that is not valid (${ref})`);
+      list.push({ range, xml: tail.slice(at, stop) });
+    }
+  }
+  return { el, kids, end, list };
+}
+
+/**
+ * The sheet tail with merge / unmerge ops applied in order: a merge that overlaps a merged range, or an unmerge of a
+ * range that is not merged, throws a PatchError. Unchanged <mergeCell> elements keep their text; the last unmerge
+ * removes <mergeCells>; a new <mergeCells> goes to its place in the schema order.
+ */
+function patchMergeCellsXml(tail: string, P: string, ops: readonly { kind: 'merge' | 'unmerge'; range: Range }[], where: string): string {
+  const { el, kids, end, list } = readMergeCells(tail, P, where);
+  const items: { range: Range; xml?: string }[] = [...list];
+  for (const op of ops) {
+    const g = op.range;
+    if (op.kind === 'merge') {
+      const other = items.find((m) => rangesOverlap(m.range, g));
+      if (other) throw new PatchError(`${where}: ${a1Range(g)} overlaps the merged cells ${a1Range(other.range)}`);
+      items.push({ range: g });
+    } else {
+      const i = items.findIndex((m) => m.range.r0 === g.r0 && m.range.c0 === g.c0 && m.range.r1 === g.r1 && m.range.c1 === g.c1);
+      if (i < 0) throw new PatchError(`${where}: ${a1Range(g)} is not merged`);
+      items.splice(i, 1);
+    }
+  }
+  if (!el && !items.length) return tail;
+  const body = items.map((m) => m.xml ?? `<${P}mergeCell ref="${a1Range(m.range)}"/>`).join('');
+  const xml = items.length ? `<${P}mergeCells count="${items.length}">${body}</${P}mergeCells>` : '';
+  if (el) return tail.slice(0, el.start) + xml + tail.slice(el.end);
+  const after = kids.find((k) => !BEFORE_MERGE_CELLS.includes(k.local));
+  const at = after ? after.start : end;
+  return tail.slice(0, at) + xml + tail.slice(at);
+}
+
+/** Cells with content (<v>, <f> or <is>) inside `ranges`, per row (the non-anchor cells a merge clears). */
+async function contentCellsIn(buf: Buffer, L: SheetXmlLayout, ranges: readonly Range[], onYield?: SaveYieldHook): Promise<Map<number, number[]>> {
+  const out = new Map<number, number[]>();
+  if (L.sdSelfClosing || !ranges.length) return out;
+  const r0 = Math.min(...ranges.map((g) => g.r0));
+  const r1 = Math.max(...ranges.map((g) => g.r1));
+  const content = new RegExp(`<${regexEscape(L.P)}(?:v|f|is)[\\s/>]`);
+  const step = saveSlicer(onYield, SAVE_YIELD_ROWS);
+  for (let pos = L.sdOpenEnd; ;) {
+    const rs = findStartTag(buf, L.rowTag, pos, L.sdClose);
+    if (rs < 0) break;
+    const row = readRowAt(buf, L, rs);
+    if (row.r > r1) break;
+    if (row.r >= r0 && !row.selfClosing) {
+      const inRow = ranges.filter((g) => row.r >= g.r0 && row.r <= g.r1);
+      if (inRow.length) {
+        const text = decodeRowText(buf, row, L.where);
+        const body = text.slice(row.tag.length, text.lastIndexOf(`</${L.P}row>`));
+        for (const cell of parseRowCells(body, L.P, row.r, L.where)) {
+          if (!inRow.some((g) => cell.c >= g.c0 && cell.c <= g.c1)) continue;
+          if (!content.test(body.slice(cell.start, cell.end))) continue;
+          const list = out.get(row.r);
+          if (list) list.push(cell.c);
+          else out.set(row.r, [cell.c]);
+        }
+      }
+    }
+    pos = row.end;
+    const pause = step();
+    if (pause) await pause;
+  }
+  return out;
+}
+
+// ----- row and column props -----
+
+/** Excel's largest row height (points) and column width (characters). */
+const MAX_ROW_HEIGHT = 409;
+const MAX_COL_WIDTH = 255;
+
+type RowPropsOp = Extract<PackageOp, { kind: 'rowProps' }>;
+type ColPropsOp = Extract<PackageOp, { kind: 'colProps' }>;
+
+/** Checks the values of a rowProps / colProps op (PatchError). */
+function checkPropsOp(op: RowPropsOp | ColPropsOp, where: string): void {
+  const isRow = op.kind === 'rowProps';
+  const list: unknown = isRow ? op.rows : op.cols;
+  const max = isRow ? MAX_ROWS : MAX_COLS;
+  if (!Array.isArray(list) || list.some((i) => !Number.isInteger(i) || i < 0 || i >= max)) throw new PatchError(`${where}: a change has an invalid ${isRow ? 'row' : 'column'}`);
+  const size = isRow ? op.height : op.width;
+  const limit = isRow ? MAX_ROW_HEIGHT : MAX_COL_WIDTH;
+  if (size !== undefined && size !== null && !(typeof size === 'number' && Number.isFinite(size) && size >= 0 && size <= limit)) {
+    throw new PatchError(`${where}: the ${isRow ? 'row height' : 'column width'} must be between 0 and ${limit}`);
+  }
+}
+
+/** rowProps on the attributes of one <row>: ht + customHeight, and s + customFormat derived from the row style. */
+function applyRowProps(attrs: Map<string, XmlAttr>, op: RowPropsOp, styles: () => StylesPatch, where: string): void {
+  if (op.height === null) {
+    attrs.delete('ht');
+    attrs.delete('customHeight');
+  } else if (op.height !== undefined) {
+    setXmlAttr(attrs, 'ht', numberText(op.height, where));
+    setXmlAttr(attrs, 'customHeight', '1');
+  }
+  if (op.style?.length) {
+    const custom = xmlAttrText(attrs, 'customFormat');
+    const base = custom === '1' || custom === 'true' ? Number(xmlAttrText(attrs, 's') ?? 0) : 0;
+    const xf = styles().deriveXf(base, op.style, where);
+    if (xf === 0) {
+      attrs.delete('s');
+      attrs.delete('customFormat');
+    } else {
+      setXmlAttr(attrs, 's', String(xf));
+      setXmlAttr(attrs, 'customFormat', '1');
+    }
+  }
+}
+
+/** One <col> range while colProps ops are applied; `xml` = its text in the file (undefined = changed or new). */
+interface ColSegment {
+  min: number;
+  max: number;
+  attrs: Map<string, XmlAttr>;
+  xml?: string;
+}
+
+/** The <cols> element of a sheet head (if any) and its <col> ranges, in order (PatchError when not valid). */
+function readColSegments(head: string, P: string, where: string): { masked: string; el?: XmlSpan; segs: ColSegment[] } {
+  const masked = maskXmlMarkup(head, true, where);
+  const kids = xmlTopElements(masked, headChildrenStart(masked, P, where), masked.length, where);
+  const els = kids.filter((k) => k.local === 'cols');
+  if (els.length > 1) throw new PatchError(`${where} has more than one <cols> element`);
+  const el = els[0];
+  const segs: ColSegment[] = [];
+  if (el) {
+    for (const m of masked.slice(el.start, el.end).matchAll(new RegExp(`<${regexEscape(P)}col(?=[\\s/>])`, 'g'))) {
+      const at = el.start + (m.index ?? 0);
+      const gt = startTagEnd(masked.slice(at, el.end));
+      if (gt < 0) throw new PatchError(`${where} is damaged`);
+      let stop = at + gt + 1;
+      if (masked[at + gt - 1] !== '/') {
+        const close = masked.indexOf(`</${P}col>`, stop);
+        if (close < 0 || close > el.end) throw new PatchError(`${where} is damaged`);
+        stop = close + `</${P}col>`.length;
+      }
+      const attrs = parseXmlAttrs(masked.slice(at, at + gt + 1));
+      const min = Number(xmlAttrText(attrs, 'min'));
+      const max = Number(xmlAttrText(attrs, 'max'));
+      const prev = segs[segs.length - 1];
+      if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < min || max > MAX_COLS || (prev && prev.max >= min)) {
+        throw new PatchError(`${where} has column ranges (<col>) that are not valid or not in order`);
+      }
+      attrs.delete('min');
+      attrs.delete('max');
+      segs.push({ min, max, attrs, xml: head.slice(at, stop) });
+    }
+  }
+  return { masked, el, segs };
+}
+
+/**
+ * The sheet head with colProps ops applied: <col> ranges are split where a change starts or ends, changed pieces
+ * get width + customWidth (or lose them for width null) and a derived style; equal neighbours are joined again and a
+ * <col> left without attributes is dropped. Unchanged <col> elements keep their text. A missing <cols> is added just
+ * before <sheetData> (its place in the schema order).
+ */
+function patchColsXml(head: string, P: string, ops: readonly ColPropsOp[], styles: () => StylesPatch, where: string): string {
+  const read = readColSegments(head, P, where);
+  const { masked, el } = read;
+  let segs = read.segs;
+  const change = (attrs: Map<string, XmlAttr>, op: ColPropsOp): void => {
+    if (op.width === null) {
+      attrs.delete('width');
+      attrs.delete('customWidth');
+    } else if (op.width !== undefined) {
+      setXmlAttr(attrs, 'width', numberText(op.width, where));
+      setXmlAttr(attrs, 'customWidth', '1');
+    }
+    if (op.style?.length) {
+      const xf = styles().deriveXf(Number(xmlAttrText(attrs, 'style') ?? 0), op.style, where);
+      if (xf === 0) attrs.delete('style');
+      else setXmlAttr(attrs, 'style', String(xf));
+    }
+  };
+  for (const op of ops) {
+    // Runs of adjacent columns (1-based [a, b]): one split per run, not per column (all 16,384 columns are one run).
+    const cols = [...new Set(op.cols)].sort((x, y) => x - y);
+    for (let i = 0; i < cols.length;) {
+      let j = i;
+      while (j + 1 < cols.length && cols[j + 1] === cols[j] + 1) j++;
+      const a = cols[i] + 1;
+      const b = cols[j] + 1;
+      i = j + 1;
+      const next: ColSegment[] = [];
+      let pos = a;
+      const gap = (to: number): void => {
+        if (pos > to) return;
+        const seg: ColSegment = { min: pos, max: to, attrs: new Map() };
+        change(seg.attrs, op);
+        next.push(seg);
+        pos = to + 1;
+      };
+      for (const s of segs) {
+        if (s.max < a || pos > b) {
+          next.push(s);
+          continue;
+        }
+        if (s.min > b) {
+          gap(b);
+          next.push(s);
+          continue;
+        }
+        gap(Math.min(b, s.min - 1));
+        if (s.min < a) next.push({ min: s.min, max: a - 1, attrs: new Map(s.attrs) });
+        const mid: ColSegment = { min: Math.max(s.min, a), max: Math.min(s.max, b), attrs: new Map(s.attrs) };
+        change(mid.attrs, op);
+        next.push(mid);
+        if (s.max > b) next.push({ min: b + 1, max: s.max, attrs: new Map(s.attrs) });
+        pos = mid.max + 1;
+      }
+      gap(b);
+      segs = next;
+    }
+  }
+  // Drop changed pieces without attributes; join equal neighbours when one of them changed.
+  const joined: ColSegment[] = [];
+  for (const s of segs) {
+    if (!s.xml && !s.attrs.size) continue;
+    const prev = joined[joined.length - 1];
+    if (prev && prev.max + 1 === s.min && (!prev.xml || !s.xml) && emitXmlAttrs(prev.attrs) === emitXmlAttrs(s.attrs)) {
+      joined[joined.length - 1] = { min: prev.min, max: s.max, attrs: prev.attrs };
+      continue;
+    }
+    joined.push(s);
+  }
+  const body = joined.map((s) => s.xml ?? `<${P}col min="${s.min}" max="${s.max}"${emitXmlAttrs(s.attrs)}/>`).join('');
+  if (!el) return body ? `${head}<${P}cols>${body}</${P}cols>` : head;
+  const open = masked.slice(el.start, el.end);
+  const openEnd = startTagEnd(open);
+  const keepOpen = open[openEnd - 1] === '/' ? `<${P}cols>` : head.slice(el.start, el.start + openEnd + 1);
+  return head.slice(0, el.start) + (body ? `${keepOpen}${body}</${P}cols>` : '') + head.slice(el.end);
+}
+
+// ----- sheet ops -----
+
+const WORKSHEET_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml';
+const WORKSHEET_REL_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet';
+const RELATIONSHIPS_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+
+/**
+ * <tabColor rgb> as the first child of <sheetPr> (CT_SheetPr order: tabColor, outlinePr, pageSetUpPr); a missing
+ * <sheetPr> is added as the first child of <worksheet>; null removes the tab colour.
+ */
+function setTabColorXml(head: string, P: string, argb: string | null, where: string): string {
+  if (argb !== null && !(typeof argb === 'string' && ARGB_RE.test(argb))) throw new PatchError(`${where}: invalid tab colour`);
+  const masked = maskXmlMarkup(head, true, where);
+  const from = headChildrenStart(masked, P, where);
+  const pr = xmlTopElements(masked, from, masked.length, where).find((k) => k.local === 'sheetPr');
+  const color = argb === null ? null : `<${P}tabColor rgb="${argb.toUpperCase()}"/>`;
+  if (!pr) return color ? `${head.slice(0, from)}<${P}sheetPr>${color}</${P}sheetPr>${head.slice(from)}` : head;
+  // The masked text: a comment inside <sheetPr> is dropped with the rewrite (none in a start tag, so attributes stay).
+  const el = parseXmlElement(masked.slice(pr.start, pr.end), where);
+  const had = el.children.some((child) => child.local === 'tabColor');
+  if (!had && !color) return head;
+  el.children = el.children.filter((child) => child.local !== 'tabColor');
+  if (color) el.children.unshift({ local: 'tabColor', open: color, xml: color });
+  return head.slice(0, pr.start) + buildXmlElement(el) + head.slice(pr.end);
+}
+
+/** tabSelected on the first <sheetView> (on), or removed from every <sheetView> (off). */
+function setTabSelectedXml(head: string, P: string, on: boolean, where: string): string {
+  const masked = maskXmlMarkup(head, true, where);
+  let out = '';
+  let last = 0;
+  let first = true;
+  for (const m of masked.matchAll(new RegExp(`<${regexEscape(P)}sheetView(?=[\\s/>])`, 'g'))) {
+    const at = m.index ?? 0;
+    const end = at + startTagEnd(masked.slice(at)) + 1;
+    const tag = head.slice(at, end);
+    const attrs = parseXmlAttrs(tag);
+    const sel = xmlAttrText(attrs, 'tabSelected');
+    let next: Map<string, XmlAttr> | undefined;
+    if (on && first && sel !== '1' && sel !== 'true') {
+      next = new Map<string, XmlAttr>([['tabSelected', { value: '1', quote: '"' }], ...[...attrs].filter(([k]) => k !== 'tabSelected')]);
+    } else if (!on && attrs.has('tabSelected')) {
+      next = new Map(attrs);
+      next.delete('tabSelected');
+    }
+    first = false;
+    if (!next) continue;
+    out += head.slice(last, at) + `<${P}sheetView${emitXmlAttrs(next)}${tag.endsWith('/>') ? '/>' : '>'}`;
+    last = end;
+  }
+  return last ? out + head.slice(last) : head;
+}
+
+/** Why Excel would refuse this sheet name (undefined = fine). `others` = the names of the other sheets. */
+function sheetNameProblem(name: unknown, others: readonly string[]): string | undefined {
+  if (typeof name !== 'string' || !name.length || name.length > 31) return 'a sheet name has 1 to 31 characters';
+  if (/[[\]:*?/\\]/.test(name) || XML_INVALID_CHAR_RE.test(name)) return 'a sheet name cannot contain [ ] : * ? / \\';
+  if (name.startsWith("'") || name.endsWith("'")) return "a sheet name cannot start or end with '";
+  const upper = name.toUpperCase();
+  if (upper === 'HISTORY') return '"History" is reserved by Excel';
+  if (others.some((other) => other.toUpperCase() === upper)) return 'another sheet has this name';
+  return undefined;
+}
+
+/** One <sheet> of workbook.xml while the sheet ops are applied. */
+interface WbSheet {
+  sheetId: number;
+  name: string;
+  state: string;
+  attrs: Map<string, XmlAttr>;
+  /** The element as in the file; undefined = changed or new (written from `attrs`). */
+  xml?: string;
+  /** Index before the ops; -1 = added. */
+  orig: number;
+  worksheet: boolean;
+}
+
+/** What the sheet ops (sheetAdd, sheetMove, sheetState) do to the workbook parts. */
+interface WorkbookSheetPlan {
+  /** Whether workbook.xml / rels / content types change at all. */
+  changed: boolean;
+  wbXml: string;
+  wbRelsXml: string;
+  ctXml: string;
+  sheets: WbSheet[];
+  /** New worksheets, in op order (their parts are added at the end of the zip in this order). */
+  added: { sheetId: number; name: string; part: string }[];
+  /** Tab order (names) before and after each sheetMove, for the 3D check. */
+  moves: { before: string[]; after: string[] }[];
+  /** Worksheets (sheetId) whose <sheetView tabSelected> is removed, and the one that gets it. */
+  unselect: number[];
+  select?: number;
+  /** <workbookView> exists (a new sheet then gets <sheetView workbookViewId="0">). */
+  hasView: boolean;
+}
+
+/**
+ * Applies sheetAdd, sheetMove and sheetState to workbook.xml (+ rels and content types for new sheets): <sheets> order
+ * and state; definedName localSheetId, workbookView activeTab and firstSheet follow their sheets; hiding the active
+ * sheet makes the next visible sheet active (as Excel does). Refuses what Excel would not do (PatchError).
+ */
+function planWorkbookSheets(pkg: XlsxPackage, ops: readonly PackageOp[]): WorkbookSheetPlan {
+  const where = pkg.wbPath;
+  const text = pkg.wbXml;
+  const masked = maskXmlMarkup(text, true, where);
+  const P = xmlRootPrefix(masked, 'workbook', where);
+  const open = new RegExp(`<${regexEscape(P)}sheets(?=[\\s/>])`).exec(masked);
+  const openEnd = open ? open.index + startTagEnd(masked.slice(open.index)) + 1 : -1;
+  const innerEnd = open ? masked.indexOf(`</${P}sheets>`, openEnd) : -1;
+  if (!open || innerEnd < 0 || masked[openEnd - 2] === '/') throw new PatchError(`${where} has no sheets`);
+  const original: WbSheet[] = xmlTopElements(masked, openEnd, innerEnd, where).map((k, i) => {
+    if (k.local !== 'sheet') throw new PatchError(`${where} has an unexpected element in <sheets>`);
+    const xml = text.slice(k.start, k.end);
+    const attrs = parseXmlAttrs(xml.slice(0, startTagEnd(xml) + 1));
+    const sheetId = Number(xmlAttrText(attrs, 'sheetId'));
+    const ref = pkg.sheets.find((s) => s.sheetId === sheetId);
+    return { sheetId, name: xmlAttrText(attrs, 'name') ?? '', state: xmlAttrText(attrs, 'state') ?? 'visible', attrs, xml, orig: i, worksheet: !!ref && WORKSHEET_REL_RE.test(ref.type) };
+  });
+  if (new Set(original.map((s) => s.sheetId)).size !== original.length || original.some((s) => !Number.isInteger(s.sheetId))) {
+    throw new PatchError(`${where} has sheets without a unique sheet id`);
+  }
+  const sheets = [...original];
+  const views = [...masked.matchAll(new RegExp(`<${regexEscape(P)}workbookView(?=[\\s/>])`, 'g'))].map((m) => {
+    const at = m.index ?? 0;
+    const end = at + startTagEnd(masked.slice(at)) + 1;
+    const tag = text.slice(at, end);
+    const attrs = parseXmlAttrs(tag);
+    const sheetAt = (name: string): WbSheet | undefined => {
+      const v = Number(xmlAttrText(attrs, name) ?? 0);
+      return Number.isInteger(v) && v >= 0 && v < sheets.length ? sheets[v] : undefined;
+    };
+    return { at, end, tag, attrs, active: sheetAt('activeTab'), first: sheetAt('firstSheet') };
+  });
+  const startActive = views[0]?.active;
+  const byId = (id: number): WbSheet => {
+    const s = sheets.find((x) => x.sheetId === id);
+    if (!s) throw new PatchError(`the workbook has no sheet with id ${id}`);
+    return s;
+  };
+  let wbRelsXml = pkg.wbRelsXml;
+  let ctXml = pkg.ctXml;
+  const wbDir = pkg.wbPath.slice(0, pkg.wbPath.lastIndexOf('/') + 1);
+  const firstPart = pkg.sheets.find((s) => s.part && WORKSHEET_REL_RE.test(s.type))?.part;
+  const folder = firstPart ? firstPart.slice(0, firstPart.lastIndexOf('/') + 1) : `${wbDir}worksheets/`;
+  const relIds = new Set(parseRels(wbRelsXml).map((rel) => rel.id));
+  const added: WorkbookSheetPlan['added'] = [];
+  const moves: WorkbookSheetPlan['moves'] = [];
+  const unselect = new Set<number>();
+  let changed = false;
+  for (const op of ops) {
+    if (op.kind === 'sheetAdd') {
+      if (!Number.isInteger(op.sheet) || op.sheet < 1 || op.sheet > 0x7fffffff || sheets.some((s) => s.sheetId === op.sheet)) {
+        throw new PatchError(`the new sheet id ${op.sheet} is not free`);
+      }
+      const problem = sheetNameProblem(op.name, sheets.map((s) => s.name));
+      if (problem) throw new PatchError(`Excel does not allow the sheet name "${String(op.name)}": ${problem}`);
+      if (!Number.isInteger(op.index) || op.index < 0 || op.index > sheets.length) throw new PatchError(`the position ${op.index} of the new sheet is outside the tabs`);
+      let k = 1;
+      while (pkg.zip.get(`${folder}sheet${k}.xml`) || added.some((a) => a.part.toLowerCase() === `${folder}sheet${k}.xml`.toLowerCase())) k++;
+      const part = `${folder}sheet${k}.xml`;
+      let n = 1;
+      for (const id of relIds) {
+        const m = /^rId(\d+)$/.exec(id);
+        if (m) n = Math.max(n, Number(m[1]) + 1);
+      }
+      while (relIds.has(`rId${n}`)) n++;
+      const rid = `rId${n}`;
+      relIds.add(rid);
+      const ridName = original.map((s) => [...s.attrs.keys()].find((key) => /(^|:)id$/.test(key))).find((key) => key !== undefined) ?? relsPrefixedId(text, where);
+      const target = part.startsWith(wbDir) ? part.slice(wbDir.length) : `/${part}`;
+      const relsP = xmlRootPrefix(wbRelsXml, 'Relationships', pkg.wbRelsPath);
+      const relsClose = wbRelsXml.lastIndexOf(`</${relsP}Relationships>`);
+      if (relsClose < 0) throw new PatchError(`${pkg.wbRelsPath} is damaged`);
+      wbRelsXml = `${wbRelsXml.slice(0, relsClose)}<${relsP}Relationship Id="${rid}" Type="${WORKSHEET_REL_TYPE}" Target="${xmlEscapeAttr(target)}"/>${wbRelsXml.slice(relsClose)}`;
+      const ctP = xmlRootPrefix(ctXml, 'Types', '[Content_Types].xml');
+      const ctClose = ctXml.lastIndexOf(`</${ctP}Types>`);
+      if (ctClose < 0) throw new PatchError('[Content_Types].xml is damaged');
+      ctXml = `${ctXml.slice(0, ctClose)}<${ctP}Override PartName="/${xmlEscapeAttr(part)}" ContentType="${WORKSHEET_CONTENT_TYPE}"/>${ctXml.slice(ctClose)}`;
+      const attrs = new Map<string, XmlAttr>([
+        ['name', { value: xmlEscapeAttr(op.name), quote: '"' }],
+        ['sheetId', { value: String(op.sheet), quote: '"' }],
+        [ridName, { value: rid, quote: '"' }],
+      ]);
+      sheets.splice(op.index, 0, { sheetId: op.sheet, name: op.name, state: 'visible', attrs, orig: -1, worksheet: true });
+      added.push({ sheetId: op.sheet, name: op.name, part });
+      changed = true;
+    } else if (op.kind === 'sheetMove') {
+      const s = byId(op.sheet);
+      if (!Number.isInteger(op.index) || op.index < 0 || op.index >= sheets.length) throw new PatchError(`the position ${op.index} is outside the tabs`);
+      const from = sheets.indexOf(s);
+      if (from === op.index) continue;
+      const before = sheets.map((x) => x.name);
+      sheets.splice(from, 1);
+      sheets.splice(op.index, 0, s);
+      moves.push({ before, after: sheets.map((x) => x.name) });
+      changed = true;
+    } else if (op.kind === 'sheetState') {
+      const s = byId(op.sheet);
+      if (op.state !== 'visible' && op.state !== 'hidden') throw new PatchError(`the sheet state "${String(op.state)}" is not supported`);
+      if (s.state === 'veryHidden') throw new PatchError(`the sheet "${s.name}" is very hidden; FileStudio does not change it`);
+      if (s.state === op.state) continue;
+      if (op.state === 'hidden' && sheets.filter((x) => x.state === 'visible').length <= 1) throw new PatchError('A workbook needs at least one visible sheet.');
+      s.state = op.state;
+      if (op.state === 'visible') s.attrs.delete('state');
+      else if (s.attrs.has('state')) setXmlAttr(s.attrs, 'state', 'hidden');
+      else s.attrs = new Map([...s.attrs].flatMap((e): [string, XmlAttr][] => (e[0] === 'sheetId' ? [e, ['state', { value: 'hidden', quote: '"' }]] : [e]))); // Excel's order: name, sheetId, state, r:id
+      s.xml = undefined;
+      changed = true;
+      if (op.state === 'hidden') {
+        unselect.add(s.sheetId);
+        const i = sheets.indexOf(s);
+        const next = sheets.slice(i + 1).find((x) => x.state === 'visible') ?? sheets.slice(0, i).reverse().find((x) => x.state === 'visible');
+        for (const view of views) if (view.active === s) view.active = next;
+      }
+    }
+  }
+  const hasView = views.length > 0;
+  if (!changed) return { changed, wbXml: text, wbRelsXml, ctXml, sheets, added, moves, unselect: [], hasView };
+  // workbook.xml edits, applied from the end so the offsets stay valid.
+  const edits: { start: number; end: number; text: string }[] = [];
+  const reordered = sheets.some((s, i) => s.orig !== i);
+  if (reordered || sheets.some((s) => s.xml === undefined)) {
+    edits.push({ start: openEnd, end: innerEnd, text: sheets.map((s) => s.xml ?? `<${P}sheet${emitXmlAttrs(s.attrs)}/>`).join('') });
+  }
+  if (reordered) {
+    const newIndex = new Map<number, number>(sheets.map((s, i) => [s.orig, i]));
+    const tags = [...masked.matchAll(new RegExp(`<${regexEscape(P)}definedName(?=[\\s/>])[^>]*>`, 'g'))];
+    const withLocal = tags.filter((m) => /\slocalSheetId\s*=/.test(m[0])).length;
+    // localSheetId anywhere else (an extension) would point at the wrong sheet after the reorder.
+    if ((masked.match(/localSheetId/g) ?? []).length !== withLocal) throw new PatchError(`${where} uses sheet positions (localSheetId) where FileStudio does not expect them`);
+    for (const m of tags) {
+      const at = m.index ?? 0;
+      const tag = text.slice(at, at + m[0].length);
+      const attrs = parseXmlAttrs(tag);
+      if (!attrs.has('localSheetId')) continue;
+      const old = Number(xmlAttrText(attrs, 'localSheetId'));
+      const next = newIndex.get(old);
+      if (next === undefined || next === old) continue;
+      setXmlAttr(attrs, 'localSheetId', String(next));
+      edits.push({ start: at, end: at + tag.length, text: `<${P}definedName${emitXmlAttrs(attrs)}${tag.endsWith('/>') ? '/>' : '>'}` });
+    }
+  }
+  for (const view of views) {
+    const attrs = new Map(view.attrs);
+    let viewChanged = false;
+    for (const [name, sheet] of [['activeTab', view.active], ['firstSheet', view.first]] as const) {
+      if (!sheet) continue;
+      const next = sheets.indexOf(sheet);
+      if (next === Number(xmlAttrText(attrs, name) ?? 0)) continue;
+      setXmlAttr(attrs, name, String(next));
+      viewChanged = true;
+    }
+    if (viewChanged) edits.push({ start: view.at, end: view.end, text: `<${P}workbookView${emitXmlAttrs(attrs)}${view.tag.endsWith('/>') ? '/>' : '>'}` });
+  }
+  let wbXml = text;
+  for (const e of edits.sort((a, b) => b.start - a.start)) wbXml = wbXml.slice(0, e.start) + e.text + wbXml.slice(e.end);
+  const endActive = views[0]?.active;
+  const select = endActive && endActive !== startActive && endActive.worksheet ? endActive.sheetId : undefined;
+  if (select !== undefined && startActive) unselect.add(startActive.sheetId);
+  if (select !== undefined) unselect.delete(select);
+  const unselectIds = [...unselect].filter((id) => sheets.find((s) => s.sheetId === id)?.worksheet);
+  return { changed, wbXml, wbRelsXml, ctXml, sheets, added, moves, unselect: unselectIds, select, hasView };
+}
+
+/** The `prefix:id` attribute name for a new <sheet r:id>, from the relationships namespace of workbook.xml. */
+function relsPrefixedId(wbXml: string, where: string): string {
+  const decl = new RegExp(`xmlns:([\\w.-]+)\\s*=\\s*["']${regexEscape(RELATIONSHIPS_NS)}["']`).exec(wbXml);
+  if (!decl) throw new PatchError(`${where} has no relationships namespace for a new sheet`);
+  return `${decl[1]}:id`;
+}
+
+/** A new, empty worksheet part (as Excel writes one; the default row height comes from the workbook's Normal style). */
+function newWorksheetXml(hasView: boolean): string {
+  return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n' +
+    '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+    `<dimension ref="A1"/>${hasView ? '<sheetViews><sheetView workbookViewId="0"/></sheetViews>' : ''}<sheetData/>` +
+    '<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>';
+}
+
+/**
+ * docProps/app.xml with the worksheet titles in the new order: only when a heading pair and TitlesOfParts list the
+ * worksheets exactly as before (else it is left as it is: Excel does not read these titles, it writes them).
+ */
+function patchAppTitles(app: string, before: readonly string[], after: readonly string[]): string {
+  const masked = maskXmlMarkup(app, false);
+  const pairs = /<((?:[\w.-]+:)?)HeadingPairs>([\s\S]*?)<\/\1HeadingPairs>/.exec(masked);
+  const titles = /<((?:[\w.-]+:)?)TitlesOfParts>([\s\S]*?)<\/\1TitlesOfParts>/.exec(masked);
+  if (!pairs || !titles || !before.length) return app;
+  const values = [...pairs[2].matchAll(/<((?:[\w.-]+:)?)(lpstr|i4)>([^<]*)<\/\1\2>/g)];
+  const pairsStart = pairs.index + pairs[0].indexOf('>') + 1;
+  const items = [...titles[2].matchAll(/<((?:[\w.-]+:)?)lpstr>([^<]*)<\/\1lpstr>/g)];
+  const titlesStart = titles.index + titles[0].indexOf('>') + 1;
+  const vector = /<((?:[\w.-]+:)?)vector\b[^>]*>/.exec(titles[2]);
+  const sizeAttr = vector ? /(\ssize\s*=\s*["'])(\d+)(["'])/.exec(vector[0]) : null;
+  if (!vector || !sizeAttr || Number(sizeAttr[2]) !== items.length) return app;
+  let offset = 0;
+  for (let i = 0; i + 1 < values.length; i += 2) {
+    if (values[i][2] !== 'lpstr' || values[i + 1][2] !== 'i4') return app;
+    const count = Number(values[i + 1][3]);
+    if (!Number.isInteger(count) || count < 0) return app;
+    const names = items.slice(offset, offset + count).map((m) => xmlUnescape(m[2]));
+    if (count === before.length && names.length === count && names.every((name, k) => name === before[k])) {
+      const first = items[offset];
+      const last = items[offset + count - 1];
+      const listStart = titlesStart + (first.index ?? 0);
+      const listEnd = titlesStart + (last.index ?? 0) + last[0].length;
+      const countAt = pairsStart + (values[i + 1].index ?? 0) + values[i + 1][0].indexOf('>') + 1;
+      const vectorAt = titlesStart + (vector.index ?? 0);
+      if (countAt > vectorAt) return app;
+      const newVector = vector[0].replace(sizeAttr[0], `${sizeAttr[1]}${items.length - before.length + after.length}${sizeAttr[3]}`);
+      const list = after.map((name) => `<${first[1]}lpstr>${xmlEscapeText(name)}</${first[1]}lpstr>`).join('');
+      // From the end of the text: the titles, the vector size, the heading-pair count.
+      let out = app.slice(0, listStart) + list + app.slice(listEnd);
+      out = out.slice(0, vectorAt) + newVector + out.slice(vectorAt + vector[0].length);
+      return out.slice(0, countAt) + String(after.length) + out.slice(countAt + values[i + 1][3].length);
+    }
+    offset += count;
+  }
+  return app;
+}
+
+/** The text of every cell formula of a sheet part that contains "!" (the 3D check of sheetMove). */
+async function prefixedFormulas(buf: Buffer, L: SheetXmlLayout, out: string[], onYield?: SaveYieldHook): Promise<void> {
+  if (L.sdSelfClosing) return;
+  const fTag = Buffer.from(`<${L.P}f`);
+  const fEnd = Buffer.from(`</${L.P}f>`);
+  await forEachOccurrence(buf, fTag, L.sdOpenEnd, L.sdClose, onYield, (at) => {
+    if (!isXmlNameEnd(buf[at + fTag.length])) return;
+    const gt = buf.indexOf(0x3e, at);
+    if (gt < 0 || buf[gt - 1] === 0x2f) return;
+    const close = buf.indexOf(fEnd, gt);
+    if (close < 0) return;
+    const bang = buf.indexOf(0x21, gt);
+    if (bang < 0 || bang > close) return;
+    out.push(xmlUnescape(buf.toString('utf8', gt + 1, close)));
+  });
+}
+
+// ----- references -----
+// (0.2.2 S3b) Insert / delete rows and columns, sort, sheet rename / delete / duplicate move every reference of every
+// part through the S1 shifter (ADDRESSES `// ----- reference shifting -----`): the same functions the display uses, run
+// again on the file's own XML text (the save-time re-check, SPEC-0.2.2 S3). A ShiftBlock, or content these patchers do
+// not know, is a PatchError: nothing is written, the edits are kept (contract §5.5).
+
+/** Op kinds that run as a build stage of their own, on the bytes the ops before them made (op positions are those at edit time). */
+const STRUCTURE_OP_KINDS: ReadonlySet<string> = new Set(['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetRename', 'sheetDelete', 'sheetDuplicate']);
+
+type AxisPackageOp = Extract<PackageOp, { kind: 'insertRows' | 'deleteRows' | 'insertCols' | 'deleteCols' }>;
+type SortPackageOp = Extract<PackageOp, { kind: 'sort' }>;
+
+const SHIFT_BLOCK_TEXT: Record<ShiftBlockCode, string> = {
+  ref: 'a reference would become #REF!',
+  offSheet: 'cells or references would be pushed past the end of the sheet',
+  cut: 'the change would cut an array formula',
+  uneven: 'a conditional format or data validation rule would have to be split',
+  table: 'the change crosses a table',
+  merge: 'the change crosses merged cells',
+  filter: 'the change would remove a filter',
+  note: 'a note would be deleted',
+  threaded: 'the workbook has threaded comments',
+  anchor: 'a picture or drawing would be cut, or it is anchored to one cell',
+  sheet3d: 'a 3D reference would change the sheets it spans',
+  sheetInUse: 'it uses the sheet',
+  unreadable: 'a formula cannot be read',
+  tooLong: 'a formula would be longer than Excel allows',
+  unknownContent: 'the sheet has content FileStudio cannot move',
+};
+
+function shiftError(b: ShiftBlock, where: string): PatchError {
+  return new PatchError(`${where}: ${SHIFT_BLOCK_TEXT[b.block]}${b.detail ? ` (${b.detail})` : ''}`);
+}
+
+function cellWhere(sheet: string, r: number, c: number): string {
+  return `${quoteSheetForRef(sheet)}!${indexToCol(c)}${r + 1}`;
+}
+
+/** Parts whose references the structural patchers cannot move (lossy v2 for structure, SPEC-0.2.2 §3.3). */
+const STRUCTURE_LOSSY_PARTS: readonly [RegExp, string][] = [
+  [/^xl\/(charts\/chart[^/]*\.xml$|chartsheets\/)/i, 'charts'],
+  [/^xl\/pivot(Tables|Cache)\//i, 'pivot tables'],
+  [/^xl\/(slicers|slicerCaches|timelines|timelineCaches)\//i, 'slicers or timelines'],
+  [/^xl\/externalLinks\//i, 'external links'],
+  [/^xl\/(queryTables\/|connections\.xml$)/i, 'query tables or data connections'],
+  [/^xl\/model\//i, 'a data model'],
+  [/^xl\/richData\//i, 'pictures in cells or linked data types'],
+  [/^xl\/(ctrlProps|activeX)\//i, 'form controls'],
+  [/^xl\/embeddings\//i, 'embedded objects'],
+  [/^xl\/threadedComments\//i, 'threaded comments'],
+  [/^xl\/(dialogsheets|macrosheets)\//i, 'dialog or macro sheets'],
+];
+
+function structureLossyProblem(zip: ZipPackage): string | undefined {
+  for (const e of zip.entries) {
+    const name = e.name.replace(/^\//, '');
+    for (const [re, label] of STRUCTURE_LOSSY_PARTS) {
+      if (re.test(name)) return `the workbook has ${label}; FileStudio cannot move their references yet`;
+    }
+  }
+  return undefined;
+}
+
+/** The AxisOp of a package op on the sheet named `sheet` (PatchError when its numbers are not valid). */
+function axisOpOf(op: AxisPackageOp, sheet: string): AxisOp {
+  const axis = op.kind.endsWith('Rows') ? 'row' : 'col';
+  const max = axis === 'row' ? MAX_ROWS : MAX_COLS;
+  const insert = op.kind.startsWith('insert');
+  if (!Number.isInteger(op.at) || !Number.isInteger(op.count) || op.count < 1 || op.at < 0 || op.at >= max || (!insert && op.at + op.count > max) || op.count > max) {
+    throw new PatchError(`the ${axis === 'row' ? 'rows' : 'columns'} of a change are not valid`);
+  }
+  return { sheet, axis, at: op.at, count: op.count, insert };
+}
+
+/** A position after an op, for cosmetic places (selection, scroll position): a deleted one goes to the band start. */
+function shiftPosClamped(r: number, c: number, op: AxisOp): { r: number; c: number } {
+  const p = shiftPos(r, c, op);
+  if (p === null) return op.axis === 'row' ? { r: Math.min(op.at, MAX_ROWS - 1), c } : { r, c: Math.min(op.at, MAX_COLS - 1) };
+  if (isShiftBlock(p)) return op.axis === 'row' ? { r: MAX_ROWS - 1, c } : { r, c: MAX_COLS - 1 };
+  return p;
+}
+
+/** A plain sqref (no rules attached: ignoredErrors, protectedRanges) after an axis op: deleted parts dropped ('' = all gone). */
+function shiftPlainSqref(sqref: string, op: AxisOp, where: string): string {
+  const out: string[] = [];
+  let changed = false;
+  for (const part of sqref.split(/\s+/)) {
+    if (!part) continue;
+    const g = decodeRange(part);
+    if (!g) throw new PatchError(`${where} has a range that is not valid (${part})`);
+    const n = shiftRange(g, op);
+    if (isShiftBlock(n)) throw shiftError(n, where);
+    if (n === g) out.push(part);
+    else {
+      changed = true;
+      if (n) out.push(shiftRangeText(n));
+    }
+  }
+  return changed ? out.join(' ') : sqref;
+}
+
+/** The <f> element of a cell's XML, or undefined. */
+interface CellFormula {
+  start: number;
+  end: number;
+  attrs: Map<string, XmlAttr>;
+  text: string;
+  selfClosing: boolean;
+}
+
+function cellFormulaOf(xml: string, P: string, where: string): CellFormula | undefined {
+  const tag = `<${P}f`;
+  for (let i = xml.indexOf(tag); i >= 0; i = xml.indexOf(tag, i + tag.length)) {
+    if (!isXmlNameEnd(xml.charCodeAt(i + tag.length))) continue;
+    const gt = startTagEnd(xml.slice(i));
+    if (gt < 0) throw new PatchError(`${where} is damaged`);
+    const open = xml.slice(i, i + gt + 1);
+    const selfClosing = open.endsWith('/>');
+    let end = i + gt + 1;
+    let text = '';
+    if (!selfClosing) {
+      const close = xml.indexOf(`</${P}f>`, end);
+      if (close < 0) throw new PatchError(`${where} is damaged`);
+      text = xmlUnescape(xml.slice(end, close));
+      end = close + `</${P}f>`.length;
+    }
+    return { start: i, end, attrs: parseXmlAttrs(open), text, selfClosing };
+  }
+  return undefined;
+}
+
+function formulaXml(P: string, attrs: ReadonlyMap<string, XmlAttr>, text: string): string {
+  return text ? `<${P}f${emitXmlAttrs(attrs)}>${xmlEscapeText(text)}</${P}f>` : `<${P}f${emitXmlAttrs(attrs)}/>`;
+}
+
+/** A cell's XML with the r attribute set to `addr` (a cell without r gets one, first) and its <f> replaced by `fXml`. */
+function rewriteCellXml(xml: string, P: string, addr: string | undefined, fXml: string | undefined, f: CellFormula | undefined): string {
+  let out = xml;
+  if (fXml !== undefined && f) out = out.slice(0, f.start) + fXml + out.slice(f.end);
+  if (addr !== undefined) {
+    const gt = startTagEnd(out);
+    const tag = out.slice(0, gt + 1);
+    const attrs = parseXmlAttrs(tag);
+    if (xmlAttrText(attrs, 'r') !== addr) {
+      const next = attrs.has('r') ? attrs : new Map<string, XmlAttr>([['r', { value: addr, quote: '"' }], ...attrs]);
+      setXmlAttr(next, 'r', addr);
+      out = `<${P}c${emitXmlAttrs(next)}${tag.endsWith('/>') ? '/>' : '>'}` + out.slice(gt + 1);
+    }
+  }
+  return out;
+}
+
+/** The shared formula groups, array formulas and data tables of one sheet part. */
+interface SheetFormulaIndex {
+  shared: Map<string, { master?: { r: number; c: number; text: string; ref: Range; attrs: Map<string, XmlAttr> }; clones: { r: number; c: number }[] }>;
+  arrays: { r: number; c: number; ref: Range }[];
+  /** Where the first what-if data table formula is (lossy v2: structure is refused). */
+  dataTable?: string;
+  /** Text of every formula with its cell (normal, array and shared masters; clones are derived). */
+  formulas: { r: number; c: number; text: string }[];
+}
+
+/** Walks every row of a sheet part (yielding) and calls `fn` with the row and its text (rows that contain `needle` only, when given). */
+async function forEachSheetRow(buf: Buffer, L: SheetXmlLayout, o: { onYield?: SaveYieldHook; needle?: Buffer }, fn: (row: RowSpan, text: string) => void): Promise<void> {
+  if (L.sdSelfClosing) return;
+  const step = saveSlicer(o.onYield, SAVE_YIELD_ROWS);
+  for (let pos = L.sdOpenEnd; ;) {
+    const rs = findStartTag(buf, L.rowTag, pos, L.sdClose);
+    if (rs < 0) break;
+    const row = readRowAt(buf, L, rs);
+    if (!o.needle || (!row.selfClosing && buf.subarray(row.openEnd, row.end).includes(o.needle))) fn(row, decodeRowText(buf, row, L.where));
+    pos = row.end;
+    const pause = step();
+    if (pause) await pause;
+  }
+}
+
+/** The cells of a row text: column, xml (for rows that are not self-closing). */
+function rowCells(text: string, row: RowSpan, P: string, where: string): { c: number; xml: string; start: number; end: number; body: string }[] {
+  if (row.selfClosing) return [];
+  const body = text.slice(row.tag.length, text.lastIndexOf(`</${P}row>`));
+  return parseRowCells(body, P, row.r, where).map((cell) => ({ c: cell.c, xml: body.slice(cell.start, cell.end), start: cell.start, end: cell.end, body }));
+}
+
+async function indexSheetFormulas(buf: Buffer, L: SheetXmlLayout, sheet: string, onYield?: SaveYieldHook): Promise<SheetFormulaIndex> {
+  const index: SheetFormulaIndex = { shared: new Map(), arrays: [], formulas: [] };
+  const P = L.P;
+  await forEachSheetRow(buf, L, { onYield, needle: Buffer.from(`<${P}f`) }, (row, text) => {
+    for (const cell of rowCells(text, row, P, L.where)) {
+      const where = cellWhere(sheet, row.r, cell.c);
+      const f = cellFormulaOf(cell.xml, P, where);
+      if (!f) continue;
+      const t = xmlAttrText(f.attrs, 't') ?? 'normal';
+      if (t === 'dataTable') {
+        index.dataTable ??= where;
+      } else if (t === 'shared') {
+        const si = xmlAttrText(f.attrs, 'si') ?? '';
+        let group = index.shared.get(si);
+        if (!group) index.shared.set(si, (group = { clones: [] }));
+        const refText = xmlAttrText(f.attrs, 'ref');
+        if (refText !== undefined) {
+          const ref = decodeRange(refText);
+          if (!ref || group.master) throw new PatchError(`${where} has a shared formula that is not valid`);
+          group.master = { r: row.r, c: cell.c, text: f.text, ref, attrs: f.attrs };
+          index.formulas.push({ r: row.r, c: cell.c, text: f.text });
+        } else {
+          group.clones.push({ r: row.r, c: cell.c });
+        }
+      } else {
+        if (t === 'array') {
+          const ref = decodeRange(xmlAttrText(f.attrs, 'ref') ?? '');
+          if (!ref) throw new PatchError(`${where} has an array formula without a valid range`);
+          index.arrays.push({ r: row.r, c: cell.c, ref });
+        }
+        if (f.text) index.formulas.push({ r: row.r, c: cell.c, text: f.text });
+      }
+    }
+  });
+  for (const [si, group] of index.shared) {
+    if (!group.master) throw new PatchError(`the sheet "${sheet}" has a shared formula (si ${si}) without its first cell`);
+  }
+  return index;
+}
+
+/**
+ * The new <f> of every shared-formula cell an op changes (old cell key r * MAX_COLS + c -> XML). Kept shared: only the
+ * master's <f> changes (text, ref; a deleted master's first surviving clone becomes the master with the same
+ * attributes); clones keep their bytes. Written out (an insert inside the group, or a clone that is no longer the
+ * translation of the master): every surviving cell gets its own formula (SPEC-0.2.2 §3.3).
+ */
+function sharedFormulaPlan(index: SheetFormulaIndex, refOp: RefOp, moves: AxisOp | null, sheet: string, P: string, onBlock: (err: PatchError) => void): Map<number, string> {
+  const plan = new Map<number, string>();
+  for (const group of index.shared.values()) {
+    const master = group.master as NonNullable<typeof group.master>;
+    const res = shiftSharedGroup({ text: master.text, r: master.r, c: master.c, ref: master.ref }, group.clones, refOp, sheet);
+    if (isShiftBlock(res)) {
+      onBlock(shiftError(res, cellWhere(sheet, master.r, master.c)));
+      continue;
+    }
+    const cells = [{ r: master.r, c: master.c }, ...group.clones];
+    if (!res.masterAt) continue; // every cell is deleted
+    const m = res.at.findIndex((p) => p === res.masterAt);
+    if (res.keepShared) {
+      let ref: Range | null = master.ref;
+      if (moves) {
+        const n = shiftRange(master.ref, moves);
+        if (isShiftBlock(n)) throw shiftError(n, cellWhere(sheet, master.r, master.c));
+        ref = n;
+      }
+      const box = res.ref as Range;
+      if (!ref || box.r0 < ref.r0 || box.c0 < ref.c0 || box.r1 > ref.r1 || box.c1 > ref.c1) ref = box;
+      if (m === 0 && res.master === master.text && a1Range(ref) === a1Range(master.ref)) continue;
+      const attrs = new Map(master.attrs);
+      setXmlAttr(attrs, 'ref', a1Range(ref));
+      const at = cells[m];
+      plan.set(at.r * MAX_COLS + at.c, formulaXml(P, attrs, res.master));
+      continue;
+    }
+    const attrs = new Map([...master.attrs].filter(([k]) => k !== 't' && k !== 'ref' && k !== 'si'));
+    for (const [i, text] of res.written ?? []) plan.set(cells[i].r * MAX_COLS + cells[i].c, formulaXml(P, attrs, text));
+  }
+  return plan;
+}
+
+/** New <f> XML of a normal or array formula after the op (undefined = unchanged). Shared cells: sharedFormulaPlan. */
+function rewriteCellFormula(f: CellFormula, refOp: RefOp, host: FormulaHost, moves: AxisOp | null, P: string, where: string): string | undefined {
+  const t = xmlAttrText(f.attrs, 't') ?? 'normal';
+  if (t === 'shared') return undefined;
+  if (t === 'dataTable') throw new PatchError(`${where} is a what-if data table; FileStudio cannot move it`);
+  let attrs = f.attrs;
+  let changed = false;
+  if (t === 'array' && moves) {
+    const ref = decodeRange(xmlAttrText(f.attrs, 'ref') ?? '');
+    if (!ref) throw new PatchError(`${where} has an array formula without a valid range`);
+    const n = shiftArrayRef(ref, moves);
+    if (isShiftBlock(n)) throw shiftError(n, where);
+    if (n && n !== ref) {
+      attrs = new Map(f.attrs);
+      setXmlAttr(attrs, 'ref', a1Range(n));
+      changed = true;
+    }
+  }
+  let text = f.text;
+  if (text) {
+    const res = rewriteFormula(text, refOp, host);
+    if (isShiftBlock(res)) throw shiftError(res, where);
+    if (res.changed) {
+      text = res.text;
+      changed = true;
+    }
+  }
+  return changed ? formulaXml(P, attrs, text) : undefined;
+}
+
+/**
+ * The new part for a sheet: `row(span, text)` returns a row's new text ('' removes it, undefined keeps its bytes),
+ * `before(r)` text to put before row r (Infinity: at the end of <sheetData>), `head` / `tail` the new text before and
+ * after <sheetData>. Returns undefined when nothing changed.
+ */
+async function rewriteSheetRows(
+  buf: Buffer,
+  L: SheetXmlLayout,
+  fns: { row?: (row: RowSpan, text: string) => string | undefined; before?: (r: number) => string; head?: string; tail?: string },
+  onYield?: SaveYieldHook,
+): Promise<Buffer[] | undefined> {
+  const P = L.P;
+  const tailStart = sheetTailStart(L);
+  const out: Buffer[] = [];
+  let changed = false;
+  const headBuf = fns.head === undefined ? undefined : Buffer.from(fns.head, 'utf8');
+  const tailBuf = fns.tail === undefined ? undefined : Buffer.from(fns.tail, 'utf8');
+  if (headBuf && buf.compare(headBuf, 0, headBuf.length, 0, L.sdOpen) !== 0) changed = true;
+  if (tailBuf && buf.compare(tailBuf, 0, tailBuf.length, tailStart, buf.length) !== 0) changed = true;
+  out.push(headBuf ?? buf.subarray(0, L.sdOpen));
+  if (L.sdSelfClosing) {
+    const rows = fns.before?.(Infinity) ?? '';
+    if (rows) {
+      out.push(Buffer.from(`<${P}sheetData>${rows}</${P}sheetData>`, 'utf8'));
+      changed = true;
+    } else {
+      out.push(buf.subarray(L.sdOpen, L.sdOpenEnd));
+    }
+  } else {
+    let copyFrom = L.sdOpen;
+    let prevR = -1;
+    const step = saveSlicer(onYield, SAVE_YIELD_ROWS);
+    const insert = (at: number, text: string): void => {
+      if (!text) return;
+      out.push(buf.subarray(copyFrom, at), Buffer.from(text, 'utf8'));
+      copyFrom = at;
+      changed = true;
+    };
+    for (let pos = L.sdOpenEnd; ;) {
+      const rs = findStartTag(buf, L.rowTag, pos, L.sdClose);
+      if (rs < 0) break;
+      const row = readRowAt(buf, L, rs);
+      if (row.r <= prevR) throw new PatchError(`${L.where} has rows out of order (row ${row.r + 1})`);
+      prevR = row.r;
+      if (fns.before) insert(rs, fns.before(row.r));
+      const next = fns.row?.(row, decodeRowText(buf, row, L.where));
+      if (next !== undefined) {
+        out.push(buf.subarray(copyFrom, rs), Buffer.from(next, 'utf8'));
+        copyFrom = row.end;
+        changed = true;
+      }
+      pos = row.end;
+      const pause = step();
+      if (pause) await pause;
+    }
+    if (fns.before) insert(L.sdClose, fns.before(Infinity));
+    out.push(buf.subarray(copyFrom, tailStart));
+  }
+  out.push(tailBuf ?? buf.subarray(tailStart));
+  return changed ? out : undefined;
+}
+
+/**
+ * Re-emits a row: `tag` = its new start tag (undefined = as before), `cell(c, xml)` the new XML of a cell (null = removed,
+ * undefined = as before). Text between cells is kept.
+ */
+function mapRowCells(text: string, row: RowSpan, P: string, where: string, tag: string | undefined, cell: (c: number, xml: string) => string | null | undefined): string {
+  const startTag = tag ?? row.tag;
+  if (row.selfClosing) return startTag;
+  const close = text.lastIndexOf(`</${P}row>`);
+  const body = text.slice(row.tag.length, close);
+  let out = startTag;
+  let from = 0;
+  for (const span of parseRowCells(body, P, row.r, where)) {
+    const next = cell(span.c, body.slice(span.start, span.end));
+    if (next === undefined) continue;
+    out += body.slice(from, span.start) + (next ?? '');
+    from = span.end;
+  }
+  return out + body.slice(from) + text.slice(close);
+}
+
+/** Edits the top-level elements of a sheet head (from the root's children) or tail: `fn(local, xml)` returns new XML ('' removes, undefined keeps). */
+function editTopElements(text: string, P: string, isHead: boolean, where: string, fn: (local: string, xml: string) => string | undefined): string {
+  const masked = maskXmlMarkup(text, true, where);
+  const from = isHead ? headChildrenStart(masked, P, where) : 0;
+  const to = isHead ? masked.length : masked.lastIndexOf(`</${P}worksheet`);
+  if (to < 0) throw new PatchError(`${where} is damaged (no </worksheet>)`);
+  let out = '';
+  let last = 0;
+  for (const k of xmlTopElements(masked, from, to, where)) {
+    const next = fn(k.local, text.slice(k.start, k.end));
+    if (next === undefined) continue;
+    out += text.slice(last, k.start) + next;
+    last = k.end;
+  }
+  return last ? out + text.slice(last) : text;
+}
+
+/** Replaces the attributes of the start tag at the beginning of `xml` (same element name, same closing). */
+function withStartTag(xml: string, change: (attrs: Map<string, XmlAttr>) => void): string {
+  const gt = startTagEnd(xml);
+  const tag = xml.slice(0, gt + 1);
+  const name = /^<([^\s/>]+)/.exec(tag)?.[1] ?? '';
+  const attrs = parseXmlAttrs(tag);
+  const before = emitXmlAttrs(attrs);
+  change(attrs);
+  const after = emitXmlAttrs(attrs);
+  return before === after ? xml : `<${name}${after}${tag.endsWith('/>') ? '/>' : '>'}` + xml.slice(gt + 1);
+}
+
+/** Rewrites the text of every child element `local` (a formula: <formula>, <formula1>, <formula2>) inside `xml`. */
+function mapFormulaElements(xml: string, P: string, locals: readonly string[], fn: (text: string) => string): string {
+  const re = new RegExp(`(<${regexEscape(P)}(${locals.join('|')})(?:\\s[^>]*)?>)([\\s\\S]*?)(</${regexEscape(P)}\\2>)`, 'g');
+  return xml.replace(re, (all: string, open: string, _local: string, inner: string, close: string) => {
+    const text = xmlUnescape(inner);
+    const next = fn(text);
+    return next === text ? all : open + xmlEscapeText(next) + close;
+  });
+}
+
+/** Ranges of an sqref (PatchError when one is not valid). */
+function sqrefRanges(sqref: string, where: string): Range[] {
+  const out: Range[] = [];
+  for (const part of sqref.split(/\s+/)) {
+    if (!part) continue;
+    const g = decodeRange(part);
+    if (!g) throw new PatchError(`${where} has a range that is not valid (${part})`);
+    out.push(g);
+  }
+  return out;
+}
+
+/**
+ * A <conditionalFormatting> or <dataValidation> element after an op: formulas re-anchored (shiftAnchoredFormula, §3.4),
+ * the sqref moved (only on the op sheet). '' = the element goes (all its cells were deleted).
+ */
+function shiftRuleElement(xml: string, P: string, kind: 'cf' | 'dv', refOp: RefOp, moves: AxisOp | null, sheet: string, where: string): string {
+  const label = kind === 'cf' ? 'conditional format' : 'data validation';
+  const gt = startTagEnd(xml);
+  const attrs = parseXmlAttrs(xml.slice(0, gt + 1));
+  const sqref = xmlAttrText(attrs, 'sqref') ?? '';
+  const ranges = sqrefRanges(sqref, where);
+  if (!ranges.length) return xml;
+  const site = `${where} (${label} ${sqref})`;
+  const shift = (text: string): string => {
+    const res = shiftAnchoredFormula(text, ranges, refOp, sheet);
+    if (isShiftBlock(res)) throw shiftError(res, site);
+    return res.text;
+  };
+  let out = mapFormulaElements(xml, P, kind === 'cf' ? ['formula'] : ['formula1', 'formula2'], shift);
+  if (kind === 'cf') {
+    // Data bars, colour scales, icon sets: a threshold of type "formula" holds a formula in its val attribute.
+    out = out.replace(new RegExp(`<${regexEscape(P)}cfvo\\b[^>]*>`, 'g'), (tag: string) => {
+      const a = parseXmlAttrs(tag);
+      const val = xmlAttrText(a, 'val');
+      if (xmlAttrText(a, 'type') !== 'formula' || val === undefined) return tag;
+      const next = shift(val);
+      return next === val ? tag : withStartTag(tag, (m) => setXmlAttr(m, 'val', xmlEscapeAttr(next)));
+    });
+  }
+  if (!moves) return out;
+  const next = shiftSqref(sqref, moves);
+  if (isShiftBlock(next)) throw shiftError(next, site);
+  if (next === '') return '';
+  return next === sqref ? out : withStartTag(out, (m) => setXmlAttr(m, 'sqref', next));
+}
+
+/** The children of an element mapped by `fn` (undefined keeps, '' removes); a `count` attribute follows; '' when none is left. */
+function mapChildren(xml: string, where: string, fn: (child: XmlChild) => string | undefined): string {
+  const masked = maskXmlMarkup(xml, true, where);
+  const gt = startTagEnd(masked);
+  if (gt < 0 || masked[gt - 1] === '/') return xml;
+  const close = masked.lastIndexOf('</');
+  let out = '';
+  let last = gt + 1;
+  let changed = false;
+  let count = 0;
+  for (const k of xmlTopElements(masked, gt + 1, close, where)) {
+    const real = xml.slice(k.start, k.end);
+    const next = fn({ local: k.local, open: real.slice(0, startTagEnd(real) + 1), xml: real });
+    if (next === undefined) {
+      count++;
+      continue;
+    }
+    changed = true;
+    if (next) count++;
+    out += xml.slice(last, k.start) + next;
+    last = k.end;
+  }
+  if (!changed) return xml;
+  if (!count) return '';
+  return withStartTag(xml.slice(0, gt + 1) + out + xml.slice(last), (a) => {
+    if (a.has('count')) setXmlAttr(a, 'count', String(count));
+  });
+}
+
+// ----- structure -----
+
+/** Top-level worksheet elements the axis patcher knows (others, and the ones it refuses, block). */
+const AXIS_SHEET_ELEMENTS: ReadonlySet<string> = new Set([
+  'sheetPr', 'dimension', 'sheetViews', 'sheetFormatPr', 'cols', 'sheetData', 'sheetCalcPr', 'protectedRanges', 'autoFilter',
+  'mergeCells', 'phoneticPr', 'conditionalFormatting', 'dataValidations', 'hyperlinks', 'printOptions', 'pageMargins', 'pageSetup',
+  'headerFooter', 'drawing', 'legacyDrawing', 'legacyDrawingHF', 'picture', 'tableParts', 'ignoredErrors', 'extLst', 'customProperties',
+]);
+/** Elements that carry positions FileStudio does not move (SPEC-0.2.2 §3.3 "unknownContent"), with their user text. */
+const AXIS_REFUSED_ELEMENTS: Readonly<Record<string, string>> = {
+  rowBreaks: 'page breaks', colBreaks: 'page breaks', scenarios: 'scenarios', customSheetViews: 'custom views', dataConsolidate: 'a data consolidation',
+  cellWatches: 'cell watches', smartTags: 'smart tags', controls: 'form controls', oleObjects: 'embedded objects', webPublishItems: 'web publish items',
+  sortState: 'a saved sort', sheetProtection: 'protection (the sheet is protected)', AlternateContent: 'content for other Excel versions',
+};
+
+/** Refuses a sheet with content the axis / sort patchers cannot move (head and tail top-level elements, extLst entries). */
+function checkSheetElements(head: string, tail: string, P: string, where: string): void {
+  for (const [text, isHead] of [[head, true], [tail, false]] as const) {
+    editTopElements(text, P, isHead, where, (local, xml) => {
+      const refused = AXIS_REFUSED_ELEMENTS[local];
+      if (refused) throw new PatchError(`${where} has ${refused}; FileStudio cannot move it yet`);
+      if (!AXIS_SHEET_ELEMENTS.has(local)) throw new PatchError(`${where} has content FileStudio does not know (<${local}>)`);
+      if (local === 'extLst' && /<(?:[\w.-]+:)?ext[\s>/]/.test(xml)) throw new PatchError(`${where} has an extension (extLst) FileStudio cannot move yet`);
+      if (local === 'autoFilter' && /<(?:[\w.-]+:)?sortState[\s>/]/.test(xml)) throw new PatchError(`${where} has a saved sort in its filter; FileStudio cannot move it yet`);
+      return undefined;
+    });
+  }
+}
+
+/** One worksheet of a structure stage. */
+interface StageSheet {
+  sheetId: number;
+  name: string;
+  part: string;
+  buf: Buffer;
+  L: SheetXmlLayout;
+  where: string;
+  relsPath?: string;
+  rels: XlsxRel[];
+}
+
+/** One structural op being applied to one package (one build stage). */
+interface StructureStage {
+  zip: ZipPackage;
+  pkg: XlsxPackage;
+  onYield?: SaveYieldHook;
+  changes: Map<string, readonly Uint8Array[] | null>;
+  added: { name: string; parts: readonly Uint8Array[] }[];
+  wbXml: string;
+  wbRelsXml: string;
+  ctXml: string;
+  /** Worksheet names in tab order before / after the op (app.xml titles). */
+  titlesBefore: string[];
+  titlesAfter?: string[];
+  sheets: StageSheet[];
+  /** Reference blocks found so far: the stage fails at its end and lists them all (§5.5). */
+  blocks: string[];
+}
+
+/** Runs `fn`; a PatchError is collected in st.blocks instead of stopping at the first place. */
+function collectBlock<T>(st: StructureStage, fn: () => T): T | undefined {
+  try {
+    return fn();
+  } catch (err) {
+    if (!(err instanceof PatchError)) throw err;
+    st.blocks.push(err.message);
+    return undefined;
+  }
+}
+
+/** The blocks of a stage as one message: the first 12 places, then "+N more" (contract §3.4). */
+function blocksText(blocks: readonly string[]): string {
+  return blocks.slice(0, 12).join('; ') + (blocks.length > 12 ? `; +${blocks.length - 12} more` : '');
+}
+
+async function loadStageSheets(zip: ZipPackage, pkg: XlsxPackage, onYield?: SaveYieldHook): Promise<StageSheet[]> {
+  const out: StageSheet[] = [];
+  for (const ref of pkg.sheets) {
+    if (!WORKSHEET_REL_RE.test(ref.type)) continue;
+    const entry = ref.part ? zip.get(ref.part) : undefined;
+    if (!ref.part || !entry) throw new PatchError(`the part of the sheet "${sheetLabel(ref)}" is missing`);
+    if (entry.usize > lazyTuning.sheetBytes) {
+      throw new PatchError(`the sheet "${sheetLabel(ref)}" is very large; changing rows, columns or sheets is not available for very large sheets yet`);
+    }
+    const buf = await readEntry(zip, entry, onYield);
+    const where = `the sheet "${sheetLabel(ref)}"`;
+    const L = await sheetLayout(buf, where, onYield);
+    const relsPath = entryNameOf(zip, relsPartOf(ref.part));
+    const relsXml = relsPath ? await readPartText(zip, relsPath, onYield) : undefined;
+    out.push({ sheetId: ref.sheetId, name: ref.name, part: entry.name, buf, L, where, relsPath, rels: relsXml ? parseRels(relsXml).filter((rel) => !rel.external) : [] });
+  }
+  return out;
+}
+
+/** The part a sheet relationship of type `suffix` points at (first one), with its text. */
+async function sheetRelPart(st: StructureStage, sheet: StageSheet, suffix: RegExp): Promise<{ path: string; text: string }[]> {
+  const out: { path: string; text: string }[] = [];
+  for (const rel of sheet.rels) {
+    if (!suffix.test(rel.type)) continue;
+    const path = entryNameOf(st.zip, resolvePartTarget(sheet.part, rel.target));
+    if (!path) throw new PatchError(`${sheet.where} points at a missing part (${rel.target})`);
+    out.push({ path, text: (await readPartText(st.zip, path, st.onYield)) ?? '' });
+  }
+  return out;
+}
+
+/**
+ * Rewrites the formulas of one sheet for `refOp` (every op) and, when `moves` is set (the op sheet of an axis op), moves
+ * its rows / cells and every position-carrying element of its head and tail. Registers the new part in st.changes.
+ */
+async function rewriteStageSheet(st: StructureStage, sheet: StageSheet, refOp: RefOp, moves: AxisOp | null): Promise<SheetFormulaIndex | undefined> {
+  const { buf, L } = sheet;
+  const P = L.P;
+  // Another sheet's part without any "!" holds no formula reference to another sheet; a data consolidation or an
+  // extension can name a sheet without "!", so those are checked too.
+  if (!moves && !buf.includes(0x21) && !buf.includes('dataConsolidate') && !buf.includes('extLst')) return undefined;
+  const head = partSliceText(buf, 0, L.sdOpen, sheet.where);
+  const tail = partSliceText(buf, sheetTailStart(L), buf.length, sheet.where);
+  if (moves) checkSheetElements(head, tail, P, sheet.where);
+  const index = await indexSheetFormulas(buf, L, sheet.name, st.onYield);
+  if (index.dataTable) throw new PatchError(`${index.dataTable} is a what-if data table; FileStudio cannot move it`);
+  const plan = sharedFormulaPlan(index, refOp, moves, sheet.name, P, (err) => st.blocks.push(err.message));
+  const rowAxis = moves?.axis === 'row';
+  const fTag = `<${P}f`;
+  const cellFn = (r: number, newR: number) => (c: number, xml: string): string | null | undefined => {
+    let newC = c;
+    if (moves && !rowAxis) {
+      const p = shiftPos(r, c, moves);
+      if (p === null) return null;
+      if (isShiftBlock(p)) throw shiftError(p, cellWhere(sheet.name, r, c));
+      newC = p.c;
+    }
+    const where = cellWhere(sheet.name, r, c);
+    const f = xml.includes(fTag) ? cellFormulaOf(xml, P, where) : undefined;
+    let fXml: string | undefined;
+    if (f) fXml = plan.get(r * MAX_COLS + c) ?? collectBlock(st, () => rewriteCellFormula(f, refOp, { sheet: sheet.name, r, c }, moves, P, where));
+    const addr = newR !== r || newC !== c ? `${indexToCol(newC)}${newR + 1}` : undefined;
+    if (addr === undefined && fXml === undefined) return undefined;
+    return rewriteCellXml(xml, P, addr, fXml, f);
+  };
+  const row = (span: RowSpan, text: string): string | undefined => {
+    let newR = span.r;
+    let tag: string | undefined;
+    if (moves && rowAxis) {
+      const p = shiftPos(span.r, 0, moves);
+      if (p === null) return '';
+      if (isShiftBlock(p)) throw new PatchError(`${sheet.where}: row ${span.r + 1} would be pushed past the end of the sheet`);
+      newR = p.r;
+    }
+    if (newR !== span.r || (moves && !rowAxis && /\sspans\s*=/.test(span.tag))) {
+      const attrs = parseXmlAttrs(span.tag);
+      setXmlAttr(attrs, 'r', String(newR + 1));
+      if (moves && !rowAxis) attrs.delete('spans'); // optional; the cells under it moved
+      tag = `<${P}row${emitXmlAttrs(attrs)}${span.selfClosing ? '/>' : '>'}`;
+    }
+    if (!tag && !text.includes(fTag) && !(moves && !rowAxis)) return undefined;
+    const next = mapRowCells(text, span, P, sheet.where, tag, cellFn(span.r, newR));
+    return next === text ? undefined : next;
+  };
+  let newHead = head;
+  let newTail = tail;
+  if (moves) {
+    newHead = shiftSheetHead(head, P, moves, sheet.where);
+    newTail = shiftSheetTail(st, tail, P, refOp, moves, sheet.name, sheet.where);
+  } else {
+    newTail = editTopElements(tail, P, false, sheet.where, (local, xml) => {
+      if (local === 'conditionalFormatting') return collectBlock(st, () => shiftRuleElement(xml, P, 'cf', refOp, null, sheet.name, sheet.where));
+      if (local === 'dataValidations') {
+        return mapChildren(xml, sheet.where, (child) => (child.local === 'dataValidation' ? collectBlock(st, () => shiftRuleElement(child.xml, P, 'dv', refOp, null, sheet.name, sheet.where)) : undefined));
+      }
+      if (local === 'extLst' && extFormulasChange(xml, refOp, sheet.name)) throw new PatchError(`${sheet.where} has an extension (extLst) that refers to the changed sheet; FileStudio cannot change it yet`);
+      const changedSheet = refOpSheet(refOp);
+      if (changedSheet !== null && local === 'extLst' && unknownExtNames(xml, changedSheet, sheet.where)) {
+        throw new PatchError(`${sheet.where} has an extension (extLst) FileStudio does not know that may refer to the changed sheet; FileStudio cannot change it`);
+      }
+      if (changedSheet !== null && local === 'dataConsolidate') {
+        for (const m of xml.matchAll(/<(?:[\w.-]+:)?dataRef\b[^>]*>/g)) {
+          if (sameSheetName(xmlAttrText(parseXmlAttrs(m[0]), 'sheet') ?? null, changedSheet)) {
+            throw new PatchError(`${sheet.where} has a data consolidation that refers to the changed sheet; FileStudio cannot move it yet`);
+          }
+        }
+      }
+      return undefined;
+    });
+  }
+  const parts = await rewriteSheetRows(buf, L, { row, head: newHead === head ? undefined : newHead, tail: newTail === tail ? undefined : newTail }, st.onYield);
+  if (parts) st.changes.set(sheet.part, parts);
+  return index;
+}
+
+/** The sheet whose cells or name an op changes (null: a sheet move, which moves no cell). */
+function refOpSheet(refOp: RefOp): string | null {
+  return refOp.kind === 'axis' ? refOp.sheet : refOp.kind === 'rename' ? refOp.from : refOp.kind === 'sheetDelete' ? refOp.sheet : null;
+}
+
+/** x14 / x15 worksheet extensions whose references are formulas in <xm:f> (extFormulasChange checks them). */
+const KNOWN_FORMULA_EXT_URIS: ReadonlySet<string> = new Set([
+  '{CCE6A557-97BC-4B89-ADB6-D9C93CAAB3DF}', // x14 data validations
+  '{78C0D931-6437-407D-A8EE-F0AAD7539E65}', // x14 conditional formats
+  '{05C60535-1F16-4FD2-B633-F4F36F0B64E0}', // x14 sparklines
+]);
+
+/** Does an extension FileStudio does not know mention the sheet name anywhere (fail closed, contract §5.5)? */
+function unknownExtNames(xml: string, sheet: string, where: string): boolean {
+  const names = [sheet, sheet.replace(/'/g, "''")].map((n) => n.toLowerCase());
+  let found = false;
+  mapChildren(xml, where, (child) => {
+    if (child.local !== 'ext') return undefined;
+    const uri = (xmlAttrText(parseXmlAttrs(child.open), 'uri') ?? '').toUpperCase();
+    const text = xmlUnescape(child.xml).toLowerCase();
+    if (!KNOWN_FORMULA_EXT_URIS.has(uri) && names.some((n) => text.includes(n))) found = true;
+    return undefined;
+  });
+  return found;
+}
+
+/**
+ * Would the op change a formula inside another sheet's extLst (x14 data validations / conditional formats keep their
+ * formulas in <xm:f>)? Those are not rewritten (SPEC-0.2.2 §3.3: lossy for structure), so the op is refused then.
+ */
+function extFormulasChange(xml: string, refOp: RefOp, sheet: string): boolean {
+  for (const m of xml.matchAll(/<((?:[\w.-]+:)?)f>([\s\S]*?)<\/\1f>/g)) {
+    const res = rewriteFormula(xmlUnescape(m[2]), refOp, { sheet, r: 0, c: 0 });
+    if (isShiftBlock(res) || res.changed) return true;
+  }
+  return false;
+}
+
+/** The sheet head after an axis op: dimension, panes / selections / scroll position, <cols> ranges. */
+function shiftSheetHead(head: string, P: string, op: AxisOp, where: string): string {
+  const rows = op.axis === 'row';
+  return editTopElements(head, P, true, where, (local, xml) => {
+    if (local === 'dimension') {
+      return withStartTag(xml, (attrs) => {
+        const g = decodeRange(xmlAttrText(attrs, 'ref') ?? '');
+        if (!g) return;
+        const n = shiftRange(g, op);
+        const next = n === null ? 'A1' : isShiftBlock(n) ? a1Range(rows ? { ...g, r1: MAX_ROWS - 1 } : { ...g, c1: MAX_COLS - 1 }) : a1Range(n);
+        if (n !== g) setXmlAttr(attrs, 'ref', next);
+      });
+    }
+    if (local === 'sheetViews') return shiftSheetViews(xml, P, op, where);
+    if (local === 'cols') return shiftColsXml(xml, P, op, where);
+    return undefined;
+  });
+}
+
+function a1Cell(p: { r: number; c: number }): string {
+  return `${indexToCol(p.c)}${p.r + 1}`;
+}
+
+/** <sheetViews> after an axis op: frozen panes (shiftPane), top-left cells, selections (cosmetic, never block). */
+function shiftSheetViews(xml: string, P: string, op: AxisOp, where: string): string {
+  if (/<(?:[\w.-]+:)?(pivotSelection|extLst)[\s>/]/.test(maskXmlMarkup(xml, true, where))) throw new PatchError(`${where} has a view FileStudio cannot move (pivot selection or extension)`);
+  const cellAttr = (attrs: Map<string, XmlAttr>, name: string): void => {
+    const p = decodeCell(xmlAttrText(attrs, name) ?? '');
+    if (!p) return;
+    const n = shiftPosClamped(p.r, p.c, op);
+    if (n.r !== p.r || n.c !== p.c) setXmlAttr(attrs, name, a1Cell(n));
+  };
+  const re = new RegExp(`<${regexEscape(P)}(sheetView|pane|selection)(?=[\\s/>])[^>]*>`, 'g');
+  return xml.replace(re, (tag: string, local: string) => withStartTag(tag, (attrs) => {
+    if (local === 'sheetView') cellAttr(attrs, 'topLeftCell');
+    else if (local === 'pane') {
+      const state = xmlAttrText(attrs, 'state') ?? 'split';
+      const tl = decodeCell(xmlAttrText(attrs, 'topLeftCell') ?? '') ?? { r: 0, c: 0 };
+      if (state === 'frozen' || state === 'frozenSplit') {
+        const x = Number(xmlAttrText(attrs, 'xSplit') ?? 0);
+        const y = Number(xmlAttrText(attrs, 'ySplit') ?? 0);
+        if (!Number.isInteger(x) || !Number.isInteger(y)) throw new PatchError(`${where} has a frozen pane that is not valid`);
+        const n = shiftPane({ xSplit: x, ySplit: y, topLeft: tl }, op);
+        if (n.xSplit !== x) setXmlAttr(attrs, 'xSplit', String(n.xSplit));
+        if (n.ySplit !== y) setXmlAttr(attrs, 'ySplit', String(n.ySplit));
+        if (attrs.has('topLeftCell') && (n.topLeft.r !== tl.r || n.topLeft.c !== tl.c)) setXmlAttr(attrs, 'topLeftCell', a1Cell(n.topLeft));
+      } else {
+        cellAttr(attrs, 'topLeftCell'); // a split pane (not frozen): its size is in twips, only the scroll position moves
+      }
+    } else {
+      cellAttr(attrs, 'activeCell');
+      const sqref = xmlAttrText(attrs, 'sqref');
+      if (sqref !== undefined) {
+        const parts = sqref.split(/\s+/).filter(Boolean).map((part) => {
+          const g = decodeRange(part);
+          if (!g) return part;
+          const n = shiftRange(g, op);
+          if (n === g) return part;
+          if (n === null || isShiftBlock(n)) return a1Cell(shiftPosClamped(g.r0, g.c0, op));
+          return a1Range(n);
+        });
+        const next = parts.join(' ');
+        if (next !== sqref) setXmlAttr(attrs, 'sqref', next);
+      }
+    }
+  }));
+}
+
+/** <cols> after a column op: each <col min max> range by the interval rule (a range pushed past XFD loses that part). Row ops: unchanged. */
+function shiftColsXml(xml: string, P: string, op: AxisOp, where: string): string | undefined {
+  if (op.axis !== 'col') return undefined;
+  const re = new RegExp(`<${regexEscape(P)}col(?=[\\s/>])[^>]*>`, 'g');
+  let empty = true;
+  let seen = false;
+  const out = xml.replace(re, (tag: string) => {
+    seen = true;
+    const attrs = parseXmlAttrs(tag);
+    const min = Number(xmlAttrText(attrs, 'min'));
+    const max = Number(xmlAttrText(attrs, 'max'));
+    if (!Number.isInteger(min) || !Number.isInteger(max) || min < 1 || max < min || max > MAX_COLS) throw new PatchError(`${where} has column ranges (<col>) that are not valid`);
+    let s = shiftInterval(min - 1, max - 1, op, MAX_COLS, true);
+    if (s === 'offSheet') {
+      // Only formatting is pushed off (cells pushed off block on their own): keep what still fits.
+      const lo = min - 1 >= op.at ? min - 1 + op.count : min - 1;
+      if (lo > MAX_COLS - 1) return '';
+      s = { a: lo, b: MAX_COLS - 1 };
+    }
+    if (s === 'deleted') return '';
+    empty = false;
+    if (s.a === min - 1 && s.b === max - 1) return tag;
+    const res = s;
+    return withStartTag(tag, (m) => {
+      setXmlAttr(m, 'min', String(res.a + 1));
+      setXmlAttr(m, 'max', String(res.b + 1));
+    });
+  });
+  return seen && empty ? '' : out;
+}
+
+/** The sheet tail after an axis op on this sheet: filter, merges, CF, DV, hyperlinks, ignored errors, protected ranges. */
+function shiftSheetTail(st: StructureStage, tail: string, P: string, refOp: RefOp, op: AxisOp, sheet: string, where: string): string {
+  return editTopElements(tail, P, false, where, (local, xml) => {
+    switch (local) {
+      case 'mergeCells':
+        return mapChildren(xml, where, (child) => {
+          if (child.local !== 'mergeCell') return undefined;
+          const ref = xmlAttrText(parseXmlAttrs(child.open), 'ref') ?? '';
+          const g = decodeRange(ref);
+          if (!g) throw new PatchError(`${where} has a merged range that is not valid (${ref})`);
+          const n = shiftMerge(g, op);
+          if (isShiftBlock(n)) throw shiftError(n, `${where} (merged cells ${ref})`);
+          if (n === null) return '';
+          return n === g ? undefined : withStartTag(child.xml, (a) => setXmlAttr(a, 'ref', a1Range(n)));
+        });
+      case 'conditionalFormatting':
+        return collectBlock(st, () => shiftRuleElement(xml, P, 'cf', refOp, op, sheet, where));
+      case 'dataValidations':
+        return mapChildren(xml, where, (child) => (child.local === 'dataValidation' ? collectBlock(st, () => shiftRuleElement(child.xml, P, 'dv', refOp, op, sheet, where)) : undefined));
+      case 'hyperlinks':
+        return mapChildren(xml, where, (child) => {
+          if (child.local !== 'hyperlink') return undefined;
+          const ref = xmlAttrText(parseXmlAttrs(child.open), 'ref') ?? '';
+          const g = decodeRange(ref);
+          if (!g) throw new PatchError(`${where} has a hyperlink with a range that is not valid (${ref})`);
+          const n = shiftRange(g, op);
+          if (isShiftBlock(n)) throw shiftError(n, `${where} (hyperlink ${ref})`);
+          if (n === null) return ''; // deleted with its cells (its location text never changes)
+          return n === g ? undefined : withStartTag(child.xml, (a) => setXmlAttr(a, 'ref', a1Range(n)));
+        });
+      case 'ignoredErrors':
+        return mapChildren(xml, where, (child) => {
+          if (child.local !== 'ignoredError') return undefined;
+          const sqref = xmlAttrText(parseXmlAttrs(child.open), 'sqref') ?? '';
+          const next = shiftPlainSqref(sqref, op, where);
+          if (next === '') return '';
+          return next === sqref ? undefined : withStartTag(child.xml, (a) => setXmlAttr(a, 'sqref', next));
+        });
+      case 'protectedRanges':
+        return mapChildren(xml, where, (child) => {
+          if (child.local !== 'protectedRange') return undefined;
+          const sqref = xmlAttrText(parseXmlAttrs(child.open), 'sqref') ?? '';
+          const next = shiftPlainSqref(sqref, op, where);
+          if (next === '') return '';
+          return next === sqref ? undefined : withStartTag(child.xml, (a) => setXmlAttr(a, 'sqref', next));
+        });
+      case 'autoFilter': {
+        const attrs = parseXmlAttrs(xml.slice(0, startTagEnd(xml) + 1));
+        const ref = xmlAttrText(attrs, 'ref') ?? '';
+        const g = decodeRange(ref);
+        if (!g) throw new PatchError(`${where} has a filter with a range that is not valid (${ref})`);
+        const re = new RegExp(`<${regexEscape(P)}filterColumn(?=[\\s/>])[^>]*>`, 'g');
+        const ids = [...xml.matchAll(re)].map((m) => Number(xmlAttrText(parseXmlAttrs(m[0]), 'colId')));
+        if (ids.some((id) => !Number.isInteger(id) || id < 0)) throw new PatchError(`${where} has a filter column that is not valid`);
+        const n = shiftAutoFilter(g, ids, op);
+        if (isShiftBlock(n)) throw shiftError(n, `${where} (filter ${ref})`);
+        let out = xml.replace(re, (tag: string) => withStartTag(tag, (a) => {
+          const id = Number(xmlAttrText(a, 'colId'));
+          const next = n.colIds.get(id);
+          if (next !== undefined && next !== id) setXmlAttr(a, 'colId', String(next));
+        }));
+        if (n.ref !== g) out = withStartTag(out, (a) => setXmlAttr(a, 'ref', a1Range(n.ref)));
+        return out;
+      }
+      default:
+        return undefined;
+    }
+  });
+}
+
+/** Notes of the op sheet: <comment ref> moves with its cell; a note in a deleted band blocks ('note'). `map` gives the new cell. */
+function moveCommentRefs(text: string, where: string, map: (r: number, c: number) => { r: number; c: number } | null | ShiftBlock): string {
+  return text.replace(/<((?:[\w.-]+:)?)comment\b[^>]*>/g, (tag: string) => {
+    const attrs = parseXmlAttrs(tag);
+    const ref = xmlAttrText(attrs, 'ref') ?? '';
+    const p = decodeCell(ref);
+    if (!p) throw new PatchError(`${where} has a note with a cell reference that is not valid (${ref})`);
+    const n = map(p.r, p.c);
+    if (n === null) throw shiftError({ block: 'note', detail: ref }, where);
+    if (isShiftBlock(n)) throw shiftError(n, `${where} (note ${ref})`);
+    return n.r === p.r && n.c === p.c ? tag : withStartTag(tag, (a) => setXmlAttr(a, 'ref', a1Cell(n)));
+  });
+}
+
+/** The VML of the op sheet's notes: x:Row / x:Column follow the cell, x:Anchor moves with it (shiftNoteBox). Other VML shapes block. */
+function moveNoteShapes(vml: string, where: string, map: (r: number, c: number) => { r: number; c: number } | null | ShiftBlock): string {
+  return vml.replace(/<((?:[\w.-]+:)?)ClientData\b([^>]*)>([\s\S]*?)<\/\1ClientData>/g, (all: string, x: string, attrText: string, inner: string) => {
+    const type = /ObjectType\s*=\s*["']([^"']*)["']/.exec(attrText)?.[1];
+    if (type !== 'Note') throw new PatchError(`${where} has a drawing object (${type ?? 'unknown'}) FileStudio cannot move yet`);
+    const num = (local: string): RegExpExecArray | null => new RegExp(`<${regexEscape(x)}${local}>\\s*(\\d+)\\s*</${regexEscape(x)}${local}>`).exec(inner);
+    const row = num('Row');
+    const col = num('Column');
+    if (!row || !col) throw new PatchError(`${where} has a note shape without its cell`);
+    const r = Number(row[1]);
+    const c = Number(col[1]);
+    const n = map(r, c);
+    if (n === null) throw shiftError({ block: 'note', detail: a1Cell({ r, c }) }, where);
+    if (isShiftBlock(n)) throw shiftError(n, `${where} (note ${a1Cell({ r, c })})`);
+    if (n.r === r && n.c === c) return all;
+    let next = inner
+      .replace(row[0], () => row[0].replace(row[1], String(n.r)))
+      .replace(col[0], () => col[0].replace(col[1], String(n.c)));
+    next = next.replace(new RegExp(`(<${regexEscape(x)}Anchor>)([\\s\\S]*?)(</${regexEscape(x)}Anchor>)`), (a: string, open: string, body: string, close: string) => {
+      const nums = body.match(/-?\d+/g)?.map(Number) ?? [];
+      if (nums.length !== 8) throw new PatchError(`${where} has a note box that is not valid`);
+      const box = shiftNoteBox(nums, n.r - r, n.c - c);
+      let k = 0;
+      return open + body.replace(/-?\d+/g, () => String(box[k++])) + close;
+    });
+    return all.replace(inner, () => next);
+  });
+}
+
+/** The drawing of the op sheet: twoCellAnchor ends move (shiftAnchor); oneCellAnchor and unknown content block. */
+function shiftDrawingXml(text: string, op: AxisOp, where: string): string {
+  const masked = maskXmlMarkup(text, true, where);
+  const root = /<((?:[\w.-]+:)?)wsDr(?=[\s>/])/.exec(masked);
+  if (!root) throw new PatchError(`${where} has a drawing FileStudio does not know`);
+  const X = root[1];
+  const openEnd = root.index + startTagEnd(masked.slice(root.index)) + 1;
+  const close = masked.lastIndexOf(`</${X}wsDr>`);
+  if (close < 0) return text; // <wsDr/>: nothing in it
+  let out = '';
+  let last = 0;
+  for (const k of xmlTopElements(masked, openEnd, close, where)) {
+    const xml = text.slice(k.start, k.end);
+    if (k.local === 'absoluteAnchor') continue;
+    if (k.local !== 'twoCellAnchor' && k.local !== 'oneCellAnchor') throw new PatchError(`${where} has drawing content FileStudio cannot move (<${k.local}>)`);
+    const end = (local: string): { m: RegExpExecArray; e: AnchorEnd } | undefined => {
+      const m = new RegExp(`<${regexEscape(X)}${local}>([\\s\\S]*?)</${regexEscape(X)}${local}>`).exec(xml);
+      if (!m) return undefined;
+      const n = (name: string): number => Number(new RegExp(`<${regexEscape(X)}${name}>\\s*(-?\\d+)\\s*</${regexEscape(X)}${name}>`).exec(m[1])?.[1] ?? NaN);
+      const e = { c: n('col'), cOff: n('colOff'), r: n('row'), rOff: n('rowOff') };
+      if (Object.values(e).some((v) => !Number.isInteger(v))) throw new PatchError(`${where} has a drawing anchor that is not valid`);
+      return { m, e };
+    };
+    const from = end('from');
+    const to = end('to');
+    const editAs = /\seditAs\s*=\s*["'](\w+)["']/.exec(xml.slice(0, startTagEnd(xml) + 1))?.[1] as DrawingAnchor['editAs'] | undefined;
+    const anchor: DrawingAnchor = { kind: k.local === 'twoCellAnchor' ? 'twoCell' : 'oneCell', editAs, from: from?.e, to: to?.e };
+    const res = shiftAnchor(anchor, op);
+    if (isShiftBlock(res)) throw shiftError(res, where);
+    if (res === anchor) continue;
+    const put = (part: { m: RegExpExecArray; e: AnchorEnd } | undefined, e: AnchorEnd | undefined, src: string): string => {
+      if (!part || !e) return src;
+      const body = part.m[1]
+        .replace(new RegExp(`(<${regexEscape(X)}col>)\\s*-?\\d+\\s*(</${regexEscape(X)}col>)`), `$1${e.c}$2`)
+        .replace(new RegExp(`(<${regexEscape(X)}row>)\\s*-?\\d+\\s*(</${regexEscape(X)}row>)`), `$1${e.r}$2`);
+      return src.replace(part.m[0], () => part.m[0].replace(part.m[1], () => body));
+    };
+    out += text.slice(last, k.start) + put(to, res.to, put(from, res.from, xml));
+    last = k.end;
+  }
+  return last ? out + text.slice(last) : text;
+}
+
+/** A table part: its ref, header / totals rows, sortState, and the formulas of its columns. */
+function tableInfo(text: string, where: string): { tag: string; ref: Range; header: boolean; totals: boolean } {
+  const tag = /<(?:[\w.-]+:)?table\b[^>]*>/.exec(text)?.[0];
+  const attrs = tag ? parseXmlAttrs(tag) : undefined;
+  const ref = attrs ? decodeRange(xmlAttrText(attrs, 'ref') ?? '') : undefined;
+  if (!tag || !attrs || !ref) throw new PatchError(`${where} has no valid range`);
+  const header = xmlAttrText(attrs, 'headerRowCount') !== '0';
+  const totals = Number(xmlAttrText(attrs, 'totalsRowCount') ?? 0) > 0;
+  return { tag, ref, header, totals };
+}
+
+/** Table names of a sheet (for the "table in use" check of sheetDelete). */
+function tableNameOf(text: string): string | undefined {
+  const tag = /<(?:[\w.-]+:)?table\b[^>]*>/.exec(text)?.[0];
+  if (!tag) return undefined;
+  const attrs = parseXmlAttrs(tag);
+  return xmlAttrText(attrs, 'displayName') ?? xmlAttrText(attrs, 'name');
+}
+
+/** A table after an op: ref + autoFilter ref (the op sheet's tables, shiftTable) and its column formulas (every table). */
+function shiftTableXml(text: string, refOp: RefOp, moves: AxisOp | null, sheet: string, where: string): string {
+  const info = tableInfo(text, where);
+  let out = text;
+  if (moves) {
+    const n = shiftTable({ ref: info.ref, header: info.header, totals: info.totals }, moves);
+    if (isShiftBlock(n)) throw shiftError(n, where);
+    if (n !== info.ref) {
+      if (/<(?:[\w.-]+:)?sortState[\s>/]/.test(text)) throw new PatchError(`${where} has a saved sort; FileStudio cannot move it yet`);
+      const nextTag = withStartTag(info.tag, (a) => setXmlAttr(a, 'ref', a1Range(n)));
+      out = out.replace(info.tag, () => nextTag);
+      out = out.replace(/<((?:[\w.-]+:)?)autoFilter\b[^>]*>/, (tag: string) => withStartTag(tag, (a) => {
+        const g = decodeRange(xmlAttrText(a, 'ref') ?? '');
+        if (!g) throw new PatchError(`${where} has a filter with a range that is not valid`);
+        const m = shiftRange(g, moves);
+        if (m === null || isShiftBlock(m)) throw new PatchError(`${where}: its filter cannot move`);
+        if (m !== g) setXmlAttr(a, 'ref', a1Range(m));
+      }));
+    }
+  }
+  const P = /<((?:[\w.-]+:)?)table\b/.exec(text)?.[1] ?? '';
+  return mapFormulaElements(out, P, ['calculatedColumnFormula', 'totalsRowFormula'], (formula) => {
+    const res = rewriteFormula(formula, refOp, { sheet, r: info.ref.r0, c: info.ref.c0 });
+    if (isShiftBlock(res)) throw shiftError(res, `${where} (column formula)`);
+    return res.text;
+  });
+}
+
+/** The <definedName> elements of workbook.xml: offsets of the element, its text, name and localSheetId. */
+function definedNamesOf(wbXml: string, where: string): { start: number; end: number; textStart: number; textEnd: number; name: string; local?: number; tag: string }[] {
+  const masked = maskXmlMarkup(wbXml, true, where);
+  const out: { start: number; end: number; textStart: number; textEnd: number; name: string; local?: number; tag: string }[] = [];
+  for (const m of masked.matchAll(/<((?:[\w.-]+:)?)definedName\b[^>]*?(?:\/>|>([\s\S]*?)<\/\1definedName>)/g)) {
+    const start = m.index ?? 0;
+    const tagEnd = start + startTagEnd(m[0]) + 1;
+    const tag = wbXml.slice(start, tagEnd);
+    const attrs = parseXmlAttrs(tag);
+    const localText = xmlAttrText(attrs, 'localSheetId');
+    const textEnd = m[2] === undefined ? tagEnd : tagEnd + m[2].length;
+    out.push({ start, end: start + m[0].length, textStart: tagEnd, textEnd, name: xmlAttrText(attrs, 'name') ?? '', local: localText === undefined ? undefined : Number(localText), tag });
+  }
+  return out;
+}
+
+/** Defined names after an op (shiftName: `$` parts only on axis ops). `drop(local)`: names of a deleted sheet go; `remap` renumbers localSheetId. */
+function rewriteDefinedNames(st: StructureStage, refOp: RefOp, o: { drop?: (local: number | undefined) => boolean; remap?: (local: number) => number } = {}): void {
+  const where = st.pkg.wbPath;
+  const names = definedNamesOf(st.wbXml, where);
+  const order = st.pkg.sheets.map((s) => s.name);
+  let out = st.wbXml;
+  for (const n of names.reverse()) {
+    if (o.drop?.(n.local)) {
+      out = out.slice(0, n.start) + out.slice(n.end);
+      continue;
+    }
+    const text = xmlUnescape(st.wbXml.slice(n.textStart, n.textEnd));
+    const local = n.local === undefined ? null : order[n.local] ?? null;
+    const res = shiftName(text, refOp, local);
+    if (isShiftBlock(res)) {
+      st.blocks.push(shiftError(res, `the defined name "${n.name}"`).message);
+      continue;
+    }
+    let tag = n.tag;
+    if (o.remap && n.local !== undefined) {
+      const next = o.remap(n.local);
+      if (next !== n.local) tag = withStartTag(tag, (a) => setXmlAttr(a, 'localSheetId', String(next)));
+    }
+    if (!res.changed && tag === n.tag) continue;
+    const selfClosing = n.tag.endsWith('/>');
+    const qname = /^<([^\s/>]+)/.exec(n.tag)?.[1] ?? 'definedName';
+    const body = res.changed ? xmlEscapeText(res.text) : st.wbXml.slice(n.textStart, n.textEnd);
+    const element = selfClosing && !res.changed ? tag : `${selfClosing ? tag.replace(/\s*\/>$/, '>') : tag}${body}</${qname}>`;
+    out = out.slice(0, n.start) + element + out.slice(n.end);
+  }
+  st.wbXml = out;
+}
+
+/** The table, comment, VML and drawing parts of a sheet, edited for an axis op on it (moves) or only for its formulas. */
+async function rewriteSheetParts(st: StructureStage, sheet: StageSheet, refOp: RefOp, moves: AxisOp | null): Promise<void> {
+  for (const t of await sheetRelPart(st, sheet, /\/table$/)) {
+    const next = collectBlock(st, () => shiftTableXml(t.text, refOp, moves, sheet.name, `the table ${t.path}`)) ?? t.text;
+    if (next !== t.text) st.changes.set(t.path, [Buffer.from(next, 'utf8')]);
+  }
+  if (!moves) return;
+  const map = (r: number, c: number): { r: number; c: number } | null | ShiftBlock => shiftPos(r, c, moves);
+  for (const c of await sheetRelPart(st, sheet, /\/comments$/)) {
+    const next = collectBlock(st, () => moveCommentRefs(c.text, `${sheet.where} (notes)`, map)) ?? c.text;
+    if (next !== c.text) st.changes.set(c.path, [Buffer.from(next, 'utf8')]);
+  }
+  for (const v of await sheetRelPart(st, sheet, /\/vmlDrawing$/)) {
+    // Header / footer pictures use legacyDrawingHF (its own VML without notes); a note VML is the legacyDrawing one.
+    if (!/ClientData/.test(v.text)) continue;
+    const next = collectBlock(st, () => moveNoteShapes(v.text, `${sheet.where} (notes)`, map)) ?? v.text;
+    if (next !== v.text) st.changes.set(v.path, [Buffer.from(next, 'utf8')]);
+  }
+  for (const d of await sheetRelPart(st, sheet, /\/drawing$/)) {
+    const next = collectBlock(st, () => shiftDrawingXml(d.text, moves, `${sheet.where} (drawing)`)) ?? d.text;
+    if (next !== d.text) st.changes.set(d.path, [Buffer.from(next, 'utf8')]);
+  }
+}
+
+/** insertRows / deleteRows / insertCols / deleteCols: the op sheet moves; formulas, names, CF / DV and tables of every sheet follow. */
+async function stageAxisOp(st: StructureStage, op: AxisPackageOp): Promise<void> {
+  const target = st.sheets.find((s) => s.sheetId === op.sheet);
+  if (!target) {
+    worksheetOf(st.pkg, op.sheet); // the right error (no such sheet / not a worksheet)
+    throw new PatchError(`the sheet with id ${op.sheet} cannot be changed`);
+  }
+  const axis = axisOpOf(op, target.name);
+  const refOp: RefOp = { kind: 'axis', ...axis };
+  for (const sheet of st.sheets) {
+    const moves = sheet === target ? axis : null;
+    await rewriteStageSheet(st, sheet, refOp, moves);
+    await rewriteSheetParts(st, sheet, refOp, moves);
+    await saveYield(st.onYield);
+  }
+  rewriteDefinedNames(st, refOp);
+}
+
+// ----- sort -----
+
+/** Checks a sort op: range inside the sheet, byRow a permutation of its rows. Returns the inverse (old row -> new row, relative). */
+function checkSortOp(op: SortPackageOp, where: string): Int32Array {
+  const g = checkOpRange(op.range, where);
+  const n = g.r1 - g.r0 + 1;
+  const by = op.byRow as ArrayLike<number> | undefined;
+  const inverse = new Int32Array(n).fill(-1);
+  if (!by || by.length !== n) throw new PatchError(`${where}: the sort order is not valid`);
+  for (let i = 0; i < n; i++) {
+    const s = by[i];
+    if (!Number.isInteger(s) || s < 0 || s >= n || inverse[s] >= 0) throw new PatchError(`${where}: the sort order is not valid`);
+    inverse[s] = i;
+  }
+  return inverse;
+}
+
+/**
+ * sort: the cells of the range move by row with their styles; formulas translate by the row distance (references with a
+ * sheet prefix stay, SPEC-0.2.2 §3.3); hyperlinks and notes of the range follow. Shared groups that touch the range are
+ * written out. Refused: a merge, an array formula or a table in the range, a data table, a protected sheet.
+ */
+async function stageSort(st: StructureStage, op: SortPackageOp): Promise<void> {
+  const sheet = st.sheets.find((s) => s.sheetId === op.sheet);
+  if (!sheet) {
+    worksheetOf(st.pkg, op.sheet);
+    throw new PatchError(`the sheet with id ${op.sheet} cannot be sorted`);
+  }
+  const g = op.range;
+  const inverse = checkSortOp(op, sheet.where);
+  const P = sheet.L.P;
+  const { buf, L } = sheet;
+  const tail = partSliceText(buf, sheetTailStart(L), buf.length, sheet.where);
+  if (/<(?:[\w.-]+:)?sheetProtection[\s>/]/.test(maskXmlMarkup(tail, true, sheet.where))) throw new PatchError(`${sheet.where} is protected`);
+  // Rows without their own height are hidden on a zeroHeight sheet: refuse rather than work out which ones.
+  if (/<(?:[\w.-]+:)?sheetFormatPr\b[^>]*\szeroHeight\s*=\s*["'](?:1|true)["']/.test(partSliceText(buf, 0, L.sdOpen, sheet.where))) {
+    throw new PatchError(`${sheet.where} has rows that are hidden by default; FileStudio cannot sort it yet`);
+  }
+  for (const m of readMergeCells(tail, P, sheet.where).list) {
+    if (rangesOverlap(m.range, g)) throw new PatchError(`${sheet.where}: the sort range ${a1Range(g)} has merged cells (${a1Range(m.range)})`);
+  }
+  for (const box of await tableHeaderBoxes(st.pkg, sheet.part, st.onYield, true)) {
+    if (rangesOverlap(box, g)) throw new PatchError(`${sheet.where}: the sort range ${a1Range(g)} crosses the table at ${a1Range(box)}`);
+  }
+  const index = await indexSheetFormulas(buf, L, sheet.name, st.onYield);
+  if (index.dataTable) throw new PatchError(`${index.dataTable} is a what-if data table; FileStudio cannot sort it`);
+  for (const a of index.arrays) {
+    if (rangesOverlap(a.ref, g)) throw new PatchError(`${sheet.where}: the sort range ${a1Range(g)} has an array formula (${a1Range(a.ref)})`);
+  }
+  // Shared groups with a cell in the range: every cell of the group gets its own formula.
+  const written = new Map<number, string>();
+  const inRange = (r: number, c: number): boolean => r >= g.r0 && r <= g.r1 && c >= g.c0 && c <= g.c1;
+  for (const group of index.shared.values()) {
+    const master = group.master as NonNullable<typeof group.master>;
+    const cells = [{ r: master.r, c: master.c }, ...group.clones];
+    if (!cells.some((p) => inRange(p.r, p.c))) continue;
+    const attrs = new Map([...master.attrs].filter(([k]) => k !== 't' && k !== 'ref' && k !== 'si'));
+    for (const p of cells) {
+      const own = fxTranslate(master.text, p.r - master.r, p.c - master.c);
+      if (isShiftBlock(own)) throw shiftError(own, cellWhere(sheet.name, p.r, p.c));
+      written.set(p.r * MAX_COLS + p.c, formulaXml(P, attrs, own.text));
+    }
+  }
+  const fTag = `<${P}f`;
+  // The cells of the range by old row (relative), with their XML after de-sharing.
+  const moved = new Map<number, { c: number; xml: string }[]>();
+  const rowTexts = new Map<number, { span: RowSpan; text: string }>();
+  /** A cell's XML at a new position: r attribute and formula (translated by dr). */
+  const place = (xml: string, oldR: number, newR: number, c: number): string => {
+    const where = cellWhere(sheet.name, oldR, c);
+    let cur = xml;
+    const shared = written.get(oldR * MAX_COLS + c);
+    let f = cur.includes(fTag) ? cellFormulaOf(cur, P, where) : undefined;
+    if (shared !== undefined && f) {
+      cur = cur.slice(0, f.start) + shared + cur.slice(f.end);
+      f = cellFormulaOf(cur, P, where);
+    }
+    let fXml: string | undefined;
+    if (f && newR !== oldR && f.text) {
+      const t = xmlAttrText(f.attrs, 't') ?? 'normal';
+      if (t !== 'normal') throw new PatchError(`${where} has a formula FileStudio cannot sort`);
+      const res = fxTranslate(f.text, newR - oldR, 0, { onlyUnprefixed: true });
+      if (isShiftBlock(res)) throw shiftError(res, where);
+      if (res.changed) fXml = formulaXml(P, f.attrs, res.text);
+    }
+    return rewriteCellXml(cur, P, newR !== oldR ? `${indexToCol(c)}${newR + 1}` : undefined, fXml, f);
+  };
+  const outside = (span: RowSpan, text: string): { c: number; xml: string }[] =>
+    rowCells(text, span, P, sheet.where).filter((cell) => cell.c < g.c0 || cell.c > g.c1).map((cell) => {
+      const shared = written.get(span.r * MAX_COLS + cell.c);
+      const f = shared !== undefined ? cellFormulaOf(cell.xml, P, sheet.where) : undefined;
+      return { c: cell.c, xml: shared !== undefined && f ? cell.xml.slice(0, f.start) + shared + cell.xml.slice(f.end) : cell.xml };
+    });
+  /** The sorted rows of the range, emitted once: before the first row after the range, or at the end of <sheetData>. */
+  let emitted = false;
+  const before = (r: number): string => {
+    if (emitted || r <= g.r1) return '';
+    emitted = true;
+    let out = '';
+    for (let i = 0; i <= g.r1 - g.r0; i++) {
+      const R = g.r0 + i;
+      const src = g.r0 + (op.byRow as ArrayLike<number>)[i];
+      const own = rowTexts.get(R);
+      const cells = [
+        ...(own ? outside(own.span, own.text) : []),
+        ...(moved.get(src) ?? []).map((cell) => ({ c: cell.c, xml: place(cell.xml, src, R, cell.c) })),
+      ].sort((a, b) => a.c - b.c);
+      const body = cells.map((cell) => cell.xml).join('');
+      if (!own) {
+        if (body) out += `<${P}row r="${R + 1}">${body}</${P}row>`;
+        continue;
+      }
+      const oldBody = own.span.selfClosing ? '' : own.text.slice(own.span.tag.length, own.text.lastIndexOf(`</${P}row>`));
+      if (body === oldBody) {
+        out += own.text;
+        continue;
+      }
+      const attrs = parseXmlAttrs(own.span.tag);
+      attrs.delete('spans'); // optional; the cells of the row changed
+      if (!body && [...attrs.keys()].every((k) => k === 'r')) continue;
+      out += body ? `<${P}row${emitXmlAttrs(attrs)}>${body}</${P}row>` : `<${P}row${emitXmlAttrs(attrs)}/>`;
+    }
+    return out;
+  };
+  const row = (span: RowSpan, text: string): string | undefined => {
+    if (span.r >= g.r0 && span.r <= g.r1 && inverse[span.r - g.r0] !== span.r - g.r0) {
+      const hidden = xmlAttrText(parseXmlAttrs(span.tag), 'hidden');
+      if (hidden === '1' || hidden === 'true') throw new PatchError(`${sheet.where}: the sort would move row ${span.r + 1}, which is hidden; hidden rows stay where they are`);
+    }
+    if (span.r < g.r0 || span.r > g.r1) {
+      if (!written.size || !text.includes(fTag)) return undefined;
+      const next = mapRowCells(text, span, P, sheet.where, undefined, (c, xml) => {
+        const shared = written.get(span.r * MAX_COLS + c);
+        if (shared === undefined) return undefined;
+        const f = cellFormulaOf(xml, P, sheet.where);
+        return f ? xml.slice(0, f.start) + shared + xml.slice(f.end) : undefined;
+      });
+      return next === text ? undefined : next;
+    }
+    rowTexts.set(span.r, { span, text });
+    const list = rowCells(text, span, P, sheet.where).filter((cell) => cell.c >= g.c0 && cell.c <= g.c1).map((cell) => ({ c: cell.c, xml: cell.xml }));
+    if (list.length) moved.set(span.r, list);
+    return '';
+  };
+  const newRowOf = (r: number): number => (r >= g.r0 && r <= g.r1 ? g.r0 + inverse[r - g.r0] : r);
+  const map = (r: number, c: number): { r: number; c: number } => (c >= g.c0 && c <= g.c1 ? { r: newRowOf(r), c } : { r, c });
+  const newTail = editTopElements(tail, P, false, sheet.where, (local, xml) => {
+    if (local !== 'hyperlinks') return undefined;
+    return mapChildren(xml, sheet.where, (child) => {
+      if (child.local !== 'hyperlink') return undefined;
+      const ref = xmlAttrText(parseXmlAttrs(child.open), 'ref') ?? '';
+      const h = decodeRange(ref);
+      if (!h) throw new PatchError(`${sheet.where} has a hyperlink with a range that is not valid (${ref})`);
+      if (!rangesOverlap(h, g)) return undefined;
+      if (h.r0 !== h.r1 || h.c0 < g.c0 || h.c1 > g.c1) throw new PatchError(`${sheet.where}: the hyperlink ${ref} crosses the edge of the sort range`);
+      const R = newRowOf(h.r0);
+      return R === h.r0 ? undefined : withStartTag(child.xml, (a) => setXmlAttr(a, 'ref', a1Range({ ...h, r0: R, r1: R })));
+    });
+  });
+  const parts = await rewriteSheetRows(buf, L, { row, before, tail: newTail === tail ? undefined : newTail }, st.onYield);
+  if (parts) st.changes.set(sheet.part, parts);
+  for (const c of await sheetRelPart(st, sheet, /\/comments$/)) {
+    const next = moveCommentRefs(c.text, `${sheet.where} (notes)`, map);
+    if (next !== c.text) st.changes.set(c.path, [Buffer.from(next, 'utf8')]);
+  }
+  for (const v of await sheetRelPart(st, sheet, /\/vmlDrawing$/)) {
+    if (!/ClientData/.test(v.text)) continue;
+    const next = moveNoteShapes(v.text, `${sheet.where} (notes)`, map);
+    if (next !== v.text) st.changes.set(v.path, [Buffer.from(next, 'utf8')]);
+  }
+}
+
+// ----- sheet ops (structure) -----
+
+function workbookLocked(wbXml: string): boolean {
+  const tag = /<(?:[\w.-]+:)?workbookProtection\b[^>]*>/.exec(wbXml)?.[0];
+  if (!tag) return false;
+  const v = xmlAttrText(parseXmlAttrs(tag), 'lockStructure');
+  return v === '1' || v === 'true';
+}
+
+/** sheetRename: the <sheet name>, every formula / name / CF / DV / table formula that names the sheet, app.xml titles. */
+async function stageRename(st: StructureStage, op: Extract<PackageOp, { kind: 'sheetRename' }>): Promise<void> {
+  if (workbookLocked(st.wbXml)) throw new PatchError('the workbook structure is protected');
+  const ref = st.pkg.sheets.find((s) => s.sheetId === op.sheet);
+  if (!ref) throw new PatchError(`the workbook has no sheet with id ${op.sheet}`);
+  const problem = sheetNameProblem(op.name, st.pkg.sheets.filter((s) => s !== ref).map((s) => s.name));
+  if (problem) throw new PatchError(`Excel does not allow the sheet name "${String(op.name)}": ${problem}`);
+  if (op.name === ref.name) return;
+  const refOp: RefOp = { kind: 'rename', from: ref.name, to: op.name };
+  for (const sheet of st.sheets) {
+    await rewriteStageSheet(st, sheet, refOp, null);
+    await rewriteSheetParts(st, sheet, refOp, null);
+  }
+  rewriteDefinedNames(st, refOp);
+  const masked = maskXmlMarkup(st.wbXml, true, st.pkg.wbPath);
+  for (const m of masked.matchAll(/<(?:[\w.-]+:)?sheet(?=[\s/>])[^>]*>/g)) {
+    const tag = st.wbXml.slice(m.index ?? 0, (m.index ?? 0) + m[0].length);
+    if (Number(xmlAttrText(parseXmlAttrs(tag), 'sheetId')) !== op.sheet) continue;
+    st.wbXml = st.wbXml.slice(0, m.index) + withStartTag(tag, (a) => setXmlAttr(a, 'name', xmlEscapeAttr(op.name))) + st.wbXml.slice((m.index ?? 0) + m[0].length);
+    break;
+  }
+  st.titlesAfter = st.titlesBefore.map((name) => (name === ref.name ? op.name : name));
+}
+
+/** A sheet's own parts: its rels part and every internal target (recursively through their rels) no other part still uses. */
+async function sheetOwnedParts(zip: ZipPackage, sheetPart: string, onYield?: SaveYieldHook): Promise<string[]> {
+  const owned = new Set<string>([sheetPart]);
+  const relsOf = new Map<string, string>();
+  const queue = [sheetPart];
+  while (queue.length) {
+    const p = queue.shift() as string;
+    const rels = entryNameOf(zip, relsPartOf(p));
+    if (!rels) continue;
+    relsOf.set(p, rels);
+    owned.add(rels);
+    for (const rel of parseRels((await readPartText(zip, rels, onYield)) ?? '')) {
+      if (rel.external) continue;
+      const target = entryNameOf(zip, resolvePartTarget(p, rel.target));
+      if (target && !owned.has(target)) {
+        owned.add(target);
+        queue.push(target);
+      }
+    }
+  }
+  // Targets of the relationships of every other part: those stay (with what they use).
+  const used = new Set<string>();
+  for (const e of zip.entries) {
+    if (owned.has(e.name) || !/(^|\/)_rels\/[^/]*\.rels$/i.test(e.name)) continue;
+    const source = e.name.replace(/(^|\/)_rels\/([^/]*)\.rels$/i, '$1$2');
+    for (const rel of parseRels((await readPartText(zip, e.name, onYield)) ?? '')) {
+      if (rel.external) continue;
+      const target = entryNameOf(zip, resolvePartTarget(source, rel.target));
+      if (target) used.add(target);
+    }
+  }
+  const keep = [...used].filter((p) => owned.has(p) && p !== sheetPart);
+  while (keep.length) {
+    const p = keep.pop() as string;
+    if (!owned.delete(p)) continue;
+    const rels = relsOf.get(p);
+    if (rels && owned.delete(rels)) {
+      for (const rel of parseRels((await readPartText(zip, rels, onYield)) ?? '')) {
+        const target = rel.external ? undefined : entryNameOf(zip, resolvePartTarget(p, rel.target));
+        if (target && owned.has(target)) keep.push(target);
+      }
+    }
+  }
+  return [...owned];
+}
+
+/** Every formula-like text of a sheet (cells, CF, DV), for in-use checks. */
+function sheetRuleFormulas(tail: string, P: string): string[] {
+  const out: string[] = [];
+  const re = new RegExp(`<${regexEscape(P)}(formula|formula1|formula2)(?:\\s[^>]*)?>([\\s\\S]*?)</${regexEscape(P)}\\1>`, 'g');
+  for (const m of tail.matchAll(re)) out.push(xmlUnescape(m[2]));
+  return out;
+}
+
+/** sheetDelete: refused when anything uses the sheet; else its parts go and workbook.xml, rels, content types, app.xml follow. */
+async function stageDelete(st: StructureStage, op: Extract<PackageOp, { kind: 'sheetDelete' }>): Promise<void> {
+  if (workbookLocked(st.wbXml)) throw new PatchError('the workbook structure is protected');
+  const idx = st.pkg.sheets.findIndex((s) => s.sheetId === op.sheet);
+  if (idx < 0) throw new PatchError(`the workbook has no sheet with id ${op.sheet}`);
+  const ref = worksheetOf(st.pkg, op.sheet);
+  const states = workbookSheetList(st.wbXml, st.pkg.wbPath);
+  if (states[idx]?.state === 'veryHidden') throw new PatchError(`the sheet "${ref.name}" is very hidden; FileStudio does not change it`);
+  if (states[idx]?.state === 'visible' && states.filter((s) => s.state === 'visible').length <= 1) throw new PatchError('A workbook needs at least one visible sheet.');
+  const target = st.sheets.find((s) => s.sheetId === op.sheet) as StageSheet;
+  const order = st.pkg.sheets.map((s) => s.name);
+  const refOp: RefOp = { kind: 'sheetDelete', sheet: ref.name, order };
+  // Tables of the deleted sheet must not be used anywhere else.
+  const tables = (await sheetRelPart(st, target, /\/table$/)).map((t) => tableNameOf(t.text)).filter((n): n is string => !!n);
+  const tableUse = (text: string, where: string): void => {
+    for (const name of tables) {
+      if (new RegExp(`(^|[^\\w.])${regexEscape(name)}\\[`, 'i').test(text)) throw new PatchError(`${where}: it uses the table ${name} of the sheet "${ref.name}"`);
+    }
+  };
+  for (const sheet of st.sheets) {
+    if (sheet === target) continue;
+    const index = await rewriteStageSheet(st, sheet, refOp, null);
+    await rewriteSheetParts(st, sheet, refOp, null);
+    if (tables.length) {
+      const all = index ?? (await indexSheetFormulas(sheet.buf, sheet.L, sheet.name, st.onYield));
+      for (const f of all.formulas) tableUse(f.text, cellWhere(sheet.name, f.r, f.c));
+      for (const text of sheetRuleFormulas(partSliceText(sheet.buf, sheetTailStart(sheet.L), sheet.buf.length, sheet.where), sheet.L.P)) tableUse(text, sheet.where);
+      for (const t of await sheetRelPart(st, sheet, /\/table$/)) tableUse(xmlUnescape(t.text), `the table ${t.path}`);
+    }
+    // The pass above must not have changed anything: a reference to the deleted sheet blocks, nothing else moves.
+    if (st.changes.size && !st.blocks.length) throw new PatchError(`${sheet.where}: deleting the sheet would change it`);
+  }
+  for (const n of definedNamesOf(st.wbXml, st.pkg.wbPath)) {
+    if (n.local === idx) continue;
+    const text = xmlUnescape(st.wbXml.slice(n.textStart, n.textEnd));
+    tableUse(text, `the defined name "${n.name}"`);
+  }
+  // localSheetId anywhere else (an extension) would point at the wrong sheet after the delete.
+  const masked = maskXmlMarkup(st.wbXml, true, st.pkg.wbPath);
+  const withLocal = definedNamesOf(st.wbXml, st.pkg.wbPath).filter((n) => n.local !== undefined).length;
+  if ((masked.match(/localSheetId/g) ?? []).length !== withLocal) throw new PatchError(`${st.pkg.wbPath} uses sheet positions (localSheetId) where FileStudio does not expect them`);
+  rewriteDefinedNames(st, refOp, { drop: (local) => local === idx, remap: (local) => (local > idx ? local - 1 : local) });
+  // workbook.xml: <sheet>, bookViews; rels; content types; the parts.
+  const P = xmlRootPrefix(masked, 'workbook', st.pkg.wbPath);
+  const wbMasked = maskXmlMarkup(st.wbXml, true, st.pkg.wbPath);
+  let sheetEl: { start: number; end: number; rid?: string } | undefined;
+  for (const m of wbMasked.matchAll(new RegExp(`<${regexEscape(P)}sheet(?=[\\s/>])[^>]*?(?:/>|>[\\s\\S]*?</${regexEscape(P)}sheet>)`, 'g'))) {
+    const tag = st.wbXml.slice(m.index ?? 0, (m.index ?? 0) + startTagEnd(m[0]) + 1);
+    const attrs = parseXmlAttrs(tag);
+    if (Number(xmlAttrText(attrs, 'sheetId')) !== op.sheet) continue;
+    const ridName = [...attrs.keys()].find((key) => /(^|:)id$/.test(key));
+    sheetEl = { start: m.index ?? 0, end: (m.index ?? 0) + m[0].length, rid: ridName ? xmlAttrText(attrs, ridName) : undefined };
+  }
+  if (!sheetEl) throw new PatchError(`${st.pkg.wbPath} has no <sheet> for the sheet "${ref.name}"`);
+  st.wbXml = st.wbXml.slice(0, sheetEl.start) + st.wbXml.slice(sheetEl.end);
+  const remaining = states.filter((_, i) => i !== idx);
+  const ids = st.pkg.sheets.map((s) => s.sheetId).filter((id) => id !== op.sheet);
+  let select: number | undefined;
+  let viewNo = 0;
+  st.wbXml = st.wbXml.replace(new RegExp(`<${regexEscape(P)}workbookView(?=[\\s/>])[^>]*>`, 'g'), (tag: string) => withStartTag(tag, (a) => {
+    const firstView = viewNo++ === 0;
+    for (const name of ['activeTab', 'firstSheet']) {
+      const v = Number(xmlAttrText(a, name) ?? 0);
+      if (!Number.isInteger(v)) continue;
+      let next = v > idx ? v - 1 : v;
+      if (v === idx) {
+        // Excel activates the next visible sheet (or the last visible one before it).
+        let k = remaining.findIndex((s, i) => i >= idx && s.state === 'visible');
+        if (k < 0) k = remaining.map((s) => s.state).lastIndexOf('visible');
+        next = Math.max(0, k);
+        if (name === 'activeTab' && firstView) select = ids[next];
+      }
+      if (next !== v) setXmlAttr(a, name, String(next));
+    }
+  }));
+  if (select !== undefined) {
+    const s = st.sheets.find((x) => x.sheetId === select);
+    if (s) {
+      const head = partSliceText(s.buf, 0, s.L.sdOpen, s.where);
+      const next = setTabSelectedXml(head, s.L.P, true, s.where);
+      if (next !== head) st.changes.set(s.part, await rewriteSheetRows(s.buf, s.L, { head: next }, st.onYield) ?? [s.buf]);
+    }
+  }
+  if (sheetEl.rid !== undefined) {
+    const rid = sheetEl.rid;
+    st.wbRelsXml = removeXmlElements(st.wbRelsXml, 'Relationship', (a) => xmlAttrText(a, 'Id') === rid);
+  }
+  const owned = await sheetOwnedParts(st.zip, ref.part, st.onYield);
+  const gone = new Set(owned.map((p) => p.toLowerCase()));
+  st.ctXml = removeXmlElements(st.ctXml, 'Override', (a) => gone.has(resolvePartTarget('', xmlAttrText(a, 'PartName') ?? '').toLowerCase()));
+  for (const p of owned) st.changes.set(p, null);
+  st.titlesAfter = st.titlesBefore.filter((name) => name !== ref.name);
+}
+
+/**
+ * sheetDuplicate: a copy of the sheet part (without tab selection) as a new sheet at `index` (sheetAdd rules for the
+ * id, name, position). Refused while the copy would need more than its part: notes, drawings, tables, links (any
+ * relationship), local defined names, or a reference to the source sheet by name (Excel's rule not proven yet, D-new-4).
+ */
+async function stageDuplicate(st: StructureStage, op: Extract<PackageOp, { kind: 'sheetDuplicate' }>): Promise<void> {
+  if (workbookLocked(st.wbXml)) throw new PatchError('the workbook structure is protected');
+  const idx = st.pkg.sheets.findIndex((s) => s.sheetId === op.sheet);
+  const source = st.sheets.find((s) => s.sheetId === op.sheet);
+  if (idx < 0 || !source) {
+    worksheetOf(st.pkg, op.sheet);
+    throw new PatchError(`the sheet with id ${op.sheet} cannot be duplicated`);
+  }
+  if (source.relsPath && /<(?:[\w.-]+:)?Relationship\b/.test((await readPartText(st.zip, source.relsPath, st.onYield)) ?? '')) {
+    throw new PatchError(`${source.where} has notes, drawings, tables or links; it cannot be duplicated yet`);
+  }
+  if (workbookSheetList(st.wbXml, st.pkg.wbPath)[idx]?.state === 'veryHidden') throw new PatchError(`${source.where} is very hidden; FileStudio does not change it`);
+  const local = definedNamesOf(st.wbXml, st.pkg.wbPath).filter((n) => n.local === idx);
+  if (local.length) throw new PatchError(`${source.where} has local defined names (${local.map((n) => n.name).join(', ')}); it cannot be duplicated yet`);
+  // Excel copies such a name as a local name of the copy (3D spans can become #REF!): not done yet, so refuse.
+  const order = st.pkg.sheets.map((s) => s.name);
+  const global = definedNamesOf(st.wbXml, st.pkg.wbPath).find((n) => n.local === undefined && nameRefersToSheet(xmlUnescape(st.wbXml.slice(n.textStart, n.textEnd)), source.name, order));
+  if (global) throw new PatchError(`${source.where} is used by the defined name "${global.name}"; Excel would copy that name to the new sheet, which FileStudio cannot do yet`);
+  const index = await indexSheetFormulas(source.buf, source.L, source.name, st.onYield);
+  if (index.dataTable) throw new PatchError(`${index.dataTable} is a what-if data table; FileStudio cannot duplicate it`);
+  const names = (text: string): boolean => {
+    if (!text.includes('!')) return false;
+    for (const t of fxTokenize(text)) {
+      const prefix = t.ref ? t.ref.prefix : t.prefix ?? null;
+      if (t.type === 'UNKNOWN' || (prefix && prefix.book === null && (sameSheetName(prefix.sheet1, source.name) || sameSheetName(prefix.sheet2, source.name)))) return true;
+    }
+    return false;
+  };
+  for (const f of index.formulas) {
+    if (names(f.text)) throw new PatchError(`${cellWhere(source.name, f.r, f.c)} refers to its own sheet by name; it cannot be duplicated yet`);
+  }
+  const tail = partSliceText(source.buf, sheetTailStart(source.L), source.buf.length, source.where);
+  for (const text of sheetRuleFormulas(tail, source.L.P)) {
+    if (names(text)) throw new PatchError(`${quoteSheetForRef(source.name)}!: a rule refers to its own sheet by name; it cannot be duplicated yet`);
+  }
+  const plan = planWorkbookSheets({ ...st.pkg, wbXml: st.wbXml, wbRelsXml: st.wbRelsXml, ctXml: st.ctXml }, [{ kind: 'sheetAdd', sheet: op.newSheet, name: op.name, index: op.index }]);
+  st.wbXml = plan.wbXml;
+  st.wbRelsXml = plan.wbRelsXml;
+  st.ctXml = plan.ctXml;
+  const head = partSliceText(source.buf, 0, source.L.sdOpen, source.where);
+  const copyHead = setTabSelectedXml(head, source.L.P, false, source.where);
+  const parts = copyHead === head ? [source.buf] : [Buffer.from(copyHead, 'utf8'), source.buf.subarray(source.L.sdOpen)];
+  st.added.push({ name: plan.added[0].part, parts });
+  st.titlesAfter = plan.sheets.filter((s) => s.worksheet).map((s) => s.name);
+}
+
+/** Does a defined name's text refer to `sheet` (its own prefix, or a 3D span over it in tab `order`)? Unreadable text: yes. */
+function nameRefersToSheet(text: string, sheet: string, order: readonly string[]): boolean {
+  if (!text.includes('!')) return false;
+  const at = order.findIndex((n) => sameSheetName(sheet, n));
+  for (const t of fxTokenize(text)) {
+    if (t.type === 'UNKNOWN') return true;
+    const prefix = t.ref ? t.ref.prefix : t.prefix ?? null;
+    if (!prefix || prefix.book !== null) continue;
+    if (sameSheetName(prefix.sheet1, sheet) || sameSheetName(prefix.sheet2, sheet)) return true;
+    if (prefix.sheet2 === null) continue;
+    const s = span3d(prefix, order);
+    if (!s || (at >= s.lo && at <= s.hi)) return true;
+  }
+  return false;
+}
+
+/** One structural op on `base`: a new package (PatchError when anything cannot be done exactly like Excel). */
+async function buildStructureStage(base: Uint8Array, op: PackageOp, onYield?: SaveYieldHook): Promise<Uint8Array> {
+  const zip = parseZip(base);
+  const pkg = await openXlsxPackage(zip, onYield);
+  if (pkg.strict) throw new PatchError('it uses Strict Open XML');
+  const lossy = structureLossyProblem(zip);
+  if (lossy) throw new PatchError(lossy);
+  const st: StructureStage = {
+    zip, pkg, onYield, changes: new Map(), added: [], wbXml: pkg.wbXml, wbRelsXml: pkg.wbRelsXml, ctXml: pkg.ctXml, blocks: [],
+    titlesBefore: pkg.sheets.filter((s) => WORKSHEET_REL_RE.test(s.type)).map((s) => s.name),
+    sheets: await loadStageSheets(zip, pkg, onYield),
+  };
+  switch (op.kind) {
+    case 'insertRows':
+    case 'deleteRows':
+    case 'insertCols':
+    case 'deleteCols':
+      await stageAxisOp(st, op);
+      break;
+    case 'sort':
+      await stageSort(st, op);
+      break;
+    case 'sheetRename':
+      await stageRename(st, op);
+      break;
+    case 'sheetDelete':
+      await stageDelete(st, op);
+      break;
+    case 'sheetDuplicate':
+      await stageDuplicate(st, op);
+      break;
+    default:
+      throw new PatchError(`"${op.kind}" is not a structural change`);
+  }
+  if (st.blocks.length) throw new PatchError(blocksText(st.blocks));
+  if (!st.changes.size && !st.added.length && st.wbXml === pkg.wbXml) return base;
+  // workbook: full calculation on load, no calc chain (it lists cells by position); rels, content types, app.xml.
+  const wbXml = setFullCalcOnLoad(st.wbXml, pkg.wbPath);
+  if (wbXml !== pkg.wbXml) st.changes.set(pkg.wbPath, [Buffer.from(wbXml, 'utf8')]);
+  let { ctXml, wbRelsXml } = st;
+  if (pkg.calcChainPaths.length) {
+    const dropped = dropCalcChainRefs(ctXml, wbRelsXml, pkg.wbPath, pkg.calcChainPaths);
+    ctXml = dropped.ctXml;
+    wbRelsXml = dropped.wbRelsXml;
+    for (const path of pkg.calcChainPaths) st.changes.set(path, null);
+  }
+  if (ctXml !== pkg.ctXml) st.changes.set('[Content_Types].xml', [Buffer.from(ctXml, 'utf8')]);
+  if (wbRelsXml !== pkg.wbRelsXml) st.changes.set(pkg.wbRelsPath, [Buffer.from(wbRelsXml, 'utf8')]);
+  if (st.titlesAfter) {
+    const appPath = await appPropsPath(zip, onYield);
+    const app = appPath ? await readPartText(zip, appPath, onYield) : undefined;
+    if (appPath && app !== undefined) {
+      const next = patchAppTitles(app, st.titlesBefore, st.titlesAfter);
+      if (next !== app) st.changes.set(appPath, [Buffer.from(next, 'utf8')]);
+    }
+  }
+  return (await writeZip(zip, st.changes, { added: st.added, onYield })).bytes;
+}
+
 // ===== XLSX SAVE =====
 //
 // Surgical xlsx save (P1, D-006; contract §2.3, §4.2). buildXlsx = the loaded bytes (`base`) + the PackageOps of the
@@ -11710,9 +14062,9 @@ function isContentPatch(patch: CellPatch): boolean {
 /**
  * Header cells of the tables of a sheet as {r0, r1, c0, c1} boxes (0-based, inclusive). Excel needs the header text to
  * equal the tableColumn name and repairs the file otherwise, so a content patch there is refused (defense in depth,
- * the edit layer blocks these cells too).
+ * the edit layer blocks these cells too). `whole` (0.2.2 merge check): the whole table ranges instead.
  */
-async function tableHeaderBoxes(pkg: XlsxPackage, sheetPart: string, onYield?: SaveYieldHook): Promise<{ r0: number; r1: number; c0: number; c1: number }[]> {
+async function tableHeaderBoxes(pkg: XlsxPackage, sheetPart: string, onYield?: SaveYieldHook, whole = false): Promise<{ r0: number; r1: number; c0: number; c1: number }[]> {
   const out: { r0: number; r1: number; c0: number; c1: number }[] = [];
   const relsPath = entryNameOf(pkg.zip, relsPartOf(sheetPart));
   const relsXml = relsPath ? await readPartText(pkg.zip, relsPath, onYield) : undefined;
@@ -11722,13 +14074,20 @@ async function tableHeaderBoxes(pkg: XlsxPackage, sheetPart: string, onYield?: S
     const tablePath = entryNameOf(pkg.zip, resolvePartTarget(sheetPart, rel.target));
     const xml = tablePath ? await readPartText(pkg.zip, tablePath, onYield) : undefined;
     const tag = xml ? /<(?:[\w.-]+:)?table\b[^>]*>/.exec(xml)?.[0] : undefined;
-    if (!tag) continue;
-    const attrs = parseXmlAttrs(tag);
+    if (!tag && !whole) continue;
+    const attrs = parseXmlAttrs(tag ?? '');
     const m = /^\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/.exec((xmlAttrText(attrs, 'ref') ?? '').trim());
-    if (!m) continue;
+    if (!m) {
+      if (whole) throw new PatchError(`the table part ${tablePath ?? rel.target} has no valid range`);
+      continue;
+    }
+    const r0 = parseInt(m[2], 10) - 1;
+    if (whole) {
+      out.push({ r0, r1: parseInt(m[4] ?? m[2], 10) - 1, c0: colToIndex(m[1].toUpperCase()), c1: colToIndex((m[3] ?? m[1]).toUpperCase()) });
+      continue;
+    }
     const headerRows = xmlAttrText(attrs, 'headerRowCount') === undefined ? 1 : Number(xmlAttrText(attrs, 'headerRowCount'));
     if (!(headerRows > 0)) continue;
-    const r0 = parseInt(m[2], 10) - 1;
     out.push({ r0, r1: r0 + headerRows - 1, c0: colToIndex(m[1].toUpperCase()), c1: colToIndex((m[3] ?? m[1]).toUpperCase()) });
   }
   return out;
@@ -11736,9 +14095,9 @@ async function tableHeaderBoxes(pkg: XlsxPackage, sheetPart: string, onYield?: S
 
 /**
  * Cells written outside the old <dimension ref>: widen it (Excel does not care, readers that trust the dimension do).
- * The head of the part (everything before <sheetData>) is always inside parts[0].
+ * `head` = the text of the part before <sheetData>; returns it with the new ref (or unchanged).
  */
-function widenDimension(parts: Buffer[], L: SheetXmlLayout, rows: Map<number, Map<number, CellPatch[]>>): void {
+function widenDimension(head: string, P: string, rows: Map<number, Map<number, CellPatch[]>>): string {
   let r0 = Infinity;
   let r1 = -1;
   let c0 = Infinity;
@@ -11752,15 +14111,14 @@ function widenDimension(parts: Buffer[], L: SheetXmlLayout, rows: Map<number, Ma
       c1 = Math.max(c1, c);
     }
   }
-  if (r1 < 0 || parts[0].length < L.sdOpen) return;
-  const head = parts[0].toString('utf8', 0, L.sdOpen);
-  const re = new RegExp(`<${regexEscape(L.P)}dimension\\b[^>]*>`);
+  if (r1 < 0) return head;
+  const re = new RegExp(`<${regexEscape(P)}dimension\\b[^>]*>`);
   const found = re.exec(maskXmlMarkup(head, false));
-  if (!found) return;
+  if (!found) return head;
   const tag = head.slice(found.index, found.index + found[0].length);
   const attrs = parseXmlAttrs(tag);
   const m = /^\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/.exec((xmlAttrText(attrs, 'ref') ?? '').trim());
-  if (!m) return;
+  if (!m) return head;
   const a0 = colToIndex(m[1].toUpperCase());
   const a1 = colToIndex((m[3] ?? m[1]).toUpperCase());
   const b0 = parseInt(m[2], 10) - 1;
@@ -11769,10 +14127,10 @@ function widenDimension(parts: Buffer[], L: SheetXmlLayout, rows: Map<number, Ma
   const n1 = Math.max(a1, c1);
   const q0 = Math.min(b0, r0);
   const q1 = Math.max(b1, r1);
-  if (n0 === a0 && n1 === a1 && q0 === b0 && q1 === b1) return;
+  if (n0 === a0 && n1 === a1 && q0 === b0 && q1 === b1) return head;
   const ref = `${indexToCol(n0)}${q0 + 1}:${indexToCol(n1)}${q1 + 1}`;
   const newTag = tag.replace(/(\sref\s*=\s*)("[^"]*"|'[^']*')/, `$1"${ref}"`);
-  parts[0] = Buffer.concat([Buffer.from(head.slice(0, found.index) + newTag + head.slice(found.index + tag.length), 'utf8'), parts[0].subarray(L.sdOpen)]);
+  return head.slice(0, found.index) + newTag + head.slice(found.index + tag.length);
 }
 
 function sheetLabel(sheet: XlsxSheetRef): string {
@@ -11789,8 +14147,8 @@ function worksheetOf(pkg: XlsxPackage, sheetId: number): XlsxSheetRef & { part: 
 }
 
 /**
- * The new package for `base` with `ops` applied (§4.2 step 3). Only `cells` ops exist in P1 (others throw PatchError
- * until P4). No ops, or ops that change nothing, return `base` itself: an unmodified workbook is never re-serialized.
+ * The new package for `base` with `ops` applied (§4.2 step 3). Writes the kinds in PATCH_OP_KINDS (others throw
+ * PatchError until 0.2.2 S3b). No ops, or ops that change nothing, return `base` itself: an unmodified workbook is never re-serialized.
  * Throws ZipError / PatchError when the package cannot be patched safely (nothing is written). Cooperative: yields
  * every `yieldEvery` rows, 8 MB of CRC and between parts; `onYield` runs at every yield and may throw to cancel.
  */
@@ -11806,8 +14164,68 @@ export async function buildXlsx(
   return { bytes: reply.same ? base : (reply.bytes as Uint8Array), report: reply.report };
 }
 
-/** buildXlsx on the calling thread. */
+/** Op kinds buildXlsx writes (0.2.2 S3a: the sheet-level kinds; S3b: the structural kinds, STRUCTURE_OP_KINDS). */
+const PATCH_OP_KINDS: ReadonlySet<string> = new Set(['cells', 'merge', 'unmerge', 'rowProps', 'colProps', 'tabColor', 'sheetState', 'sheetAdd', 'sheetMove', ...STRUCTURE_OP_KINDS]);
+/** Op kinds that change workbook.xml (planWorkbookSheets). */
+const WORKBOOK_OP_KINDS: ReadonlySet<string> = new Set(['sheetState', 'sheetAdd', 'sheetMove']);
+
+/** The ops of one worksheet, grouped for one walk of its part. */
+interface SheetOps {
+  /** cells, merge and unmerge, in op order (a merge clears the cells written before it). */
+  seq: Extract<PackageOp, { kind: 'cells' | 'merge' | 'unmerge' }>[];
+  rowOps: RowPropsOp[];
+  colOps: ColPropsOp[];
+  tabColors: (string | null)[];
+  /** tabSelected on (true) or off (false) after a sheet was hidden. */
+  select?: boolean;
+}
+
+/**
+ * buildXlsx on the calling thread. A journal with structural ops (STRUCTURE_OP_KINDS, 0.2.2 S3b) is built in stages:
+ * each structural op on the bytes the ops before it made (their positions are those at edit time), each run of other
+ * ops between them as one patch stage. Parts no stage touches are copied byte for byte by every stage.
+ */
 async function buildXlsxHere(
+  base: Uint8Array,
+  ops: readonly PackageOp[],
+  o?: { yieldEvery?: number; onYield?: SaveYieldHook },
+): Promise<{ bytes: Uint8Array; report: SaveReport }> {
+  if (!ops.some((op) => STRUCTURE_OP_KINDS.has(op.kind))) return buildPatchStage(base, ops, o);
+  const t0 = saveNow();
+  for (const op of ops) if (!PATCH_OP_KINDS.has(op.kind)) throw new PatchError(`saving "${op.kind}" changes is not supported yet`);
+  let bytes = base;
+  for (let i = 0; i < ops.length;) {
+    if (STRUCTURE_OP_KINDS.has(ops[i].kind)) {
+      bytes = await buildStructureStage(bytes, ops[i], o?.onYield);
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j < ops.length && !STRUCTURE_OP_KINDS.has(ops[j].kind)) j++;
+    bytes = (await buildPatchStage(bytes, ops.slice(i, j), o)).bytes;
+    i = j;
+  }
+  return { bytes, report: { ...zipDiffReport(base, bytes), timings: { total: saveNow() - t0 } } };
+}
+
+/** Which parts of `bytes` differ from `base` (raw entry data), for the report of a staged build. */
+function zipDiffReport(base: Uint8Array, bytes: Uint8Array): Omit<SaveReport, 'timings'> {
+  const a = parseZip(base);
+  if (bytes === base) return { changedParts: [], removedParts: [], identicalParts: a.entries.length };
+  const b = parseZip(bytes);
+  const changedParts: string[] = [];
+  let identicalParts = 0;
+  for (const e of b.entries) {
+    const old = a.get(e.name);
+    const same = old && old.crc === e.crc && old.csize === e.csize && a.buf.compare(b.buf, e.dataStart, e.dataStart + e.csize, old.dataStart, old.dataStart + old.csize) === 0;
+    if (same) identicalParts++;
+    else changedParts.push(e.name);
+  }
+  return { changedParts, removedParts: a.entries.filter((e) => !b.get(e.name)).map((e) => e.name), identicalParts };
+}
+
+/** One patch stage: the ops that are not structural, applied in one walk of each part they touch. */
+async function buildPatchStage(
   base: Uint8Array,
   ops: readonly PackageOp[],
   o?: { yieldEvery?: number; onYield?: SaveYieldHook },
@@ -11835,29 +14253,89 @@ async function buildXlsxHere(
   const onYield = o?.onYield;
   const yieldEvery = Math.max(1, Math.floor(o?.yieldEvery ?? SAVE_YIELD_ROWS));
   let t = t0;
+  for (const op of ops) if (!PATCH_OP_KINDS.has(op.kind)) throw new PatchError(`saving "${op.kind}" changes is not supported yet`);
   const zip = parseZip(base);
   const pkg = await openXlsxPackage(zip, onYield);
   if (pkg.strict) throw new PatchError('it uses Strict Open XML');
-  // Group the cell patches per sheet and cell, in op order (later patches apply on top of earlier ones).
-  const bySheet = new Map<number, Map<number, Map<number, CellPatch[]>>>();
+  // Sheet ops (workbook.xml); the sheets they add get a new part, made here.
+  const plan = ops.some((op) => WORKBOOK_OP_KINDS.has(op.kind)) ? planWorkbookSheets(pkg, ops) : undefined;
+  const newParts = new Map<number, Buffer>();
+  const sheetRefs: XlsxSheetRef[] = [...pkg.sheets];
+  for (const add of plan?.added ?? []) {
+    sheetRefs.push({ name: add.name, sheetId: add.sheetId, part: add.part, type: WORKSHEET_REL_TYPE });
+    newParts.set(add.sheetId, Buffer.from(newWorksheetXml(plan?.hasView ?? false), 'utf8'));
+  }
+  const sheetOf = (sheetId: number): XlsxSheetRef & { part: string } => {
+    if (!newParts.has(sheetId)) return worksheetOf(pkg, sheetId);
+    return sheetRefs.find((s) => s.sheetId === sheetId) as XlsxSheetRef & { part: string };
+  };
+  // Group the ops per sheet, in op order (later cell patches apply on top of earlier ones).
+  const bySheet = new Map<number, SheetOps>();
+  const work = (sheetId: number): SheetOps => {
+    let w = bySheet.get(sheetId);
+    if (!w) bySheet.set(sheetId, (w = { seq: [], rowOps: [], colOps: [], tabColors: [] }));
+    return w;
+  };
   let needSst = false;
   let needStyles = false;
   for (const op of ops) {
-    if (op.kind !== 'cells') throw new PatchError(`saving "${op.kind}" changes is not supported yet`);
-    let rows = bySheet.get(op.sheet);
-    if (!rows) bySheet.set(op.sheet, (rows = new Map()));
-    for (const [r, c, patch] of op.cells) {
-      if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || r >= MAX_ROWS || c < 0 || c >= MAX_COLS) {
-        throw new PatchError(`a change has an invalid cell position (${r}, ${c})`);
+    switch (op.kind) {
+      case 'cells':
+        work(op.sheet).seq.push(op);
+        for (const [r, c, patch] of op.cells) {
+          if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || r >= MAX_ROWS || c < 0 || c >= MAX_COLS) {
+            throw new PatchError(`a change has an invalid cell position (${r}, ${c})`);
+          }
+          if (patch.value && patch.value.t === 's') needSst = true;
+          if (patch.style?.length) needStyles = true;
+        }
+        break;
+      case 'merge':
+      case 'unmerge': {
+        const g = checkOpRange(op.range, `the sheet with id ${op.sheet}`);
+        if (op.kind === 'merge' && g.r0 === g.r1 && g.c0 === g.c1) throw new PatchError(`${a1Range(g)} is one cell: there is nothing to merge`);
+        work(op.sheet).seq.push(op);
+        break;
       }
-      let cols = rows.get(r);
-      if (!cols) rows.set(r, (cols = new Map()));
-      let list = cols.get(c);
-      if (!list) cols.set(c, (list = []));
-      list.push(patch);
-      if (patch.value && patch.value.t === 's') needSst = true;
-      if (patch.style?.length) needStyles = true;
+      case 'rowProps':
+      case 'colProps':
+        checkPropsOp(op, `the sheet with id ${op.sheet}`);
+        if (op.style?.length) needStyles = true;
+        if (op.kind === 'rowProps') work(op.sheet).rowOps.push(op);
+        else work(op.sheet).colOps.push(op);
+        break;
+      case 'tabColor':
+        work(op.sheet).tabColors.push(op.argb);
+        break;
+      default:
+        break; // sheet ops: planWorkbookSheets
     }
+  }
+  for (const id of plan?.unselect ?? []) work(id).select = false;
+  if (plan?.select !== undefined) work(plan.select).select = true;
+  // sheetMove: a 3D reference (Sheet1:Sheet3!A1) whose span the move changes is refused (S1 sheetSpanChange; the
+  // rewrite of such references is not built). Cell formulas of every sheet, defined names and new formulas are checked.
+  if (plan?.moves.length) {
+    const texts: string[] = [];
+    const wbMasked = maskXmlMarkup(pkg.wbXml, true, pkg.wbPath);
+    for (const m of wbMasked.matchAll(/<((?:[\w.-]+:)?)definedName\b[^>]*>([\s\S]*?)<\/\1definedName>/g)) {
+      const start = (m.index ?? 0) + m[0].indexOf('>') + 1;
+      texts.push(xmlUnescape(pkg.wbXml.slice(start, start + m[2].length)));
+    }
+    for (const op of ops) if (op.kind === 'cells') for (const [, , patch] of op.cells) if (patch.formula) texts.push(patch.formula);
+    for (const sheet of pkg.sheets) {
+      const entry = sheet.part && WORKSHEET_REL_RE.test(sheet.type) ? zip.get(sheet.part) : undefined;
+      if (!entry) continue;
+      const buf = await readEntry(zip, entry, onYield);
+      await prefixedFormulas(buf, await sheetLayout(buf, `the sheet "${sheetLabel(sheet)}"`, onYield), texts, onYield);
+    }
+    for (const move of plan.moves) {
+      for (const text of texts) {
+        const block = sheetSpanChange({ kind: 'sheetMove', before: move.before, after: move.after }, text);
+        if (block) throw new PatchError(`moving the sheet would change the 3D reference ${block.detail} (not supported yet)`);
+      }
+    }
+    t = lap('check3d', t);
   }
   let sst: SharedStringsPatch | undefined;
   if (needSst && pkg.sstPath) {
@@ -11868,20 +14346,65 @@ async function buildXlsxHere(
     if (!pkg.stylesPath) throw new PatchError('it has no styles part');
     styles = new StylesPatch((await readPartText(zip, pkg.stylesPath, onYield)) ?? '', pkg.stylesPath);
   }
+  const stylesOf = (): StylesPatch => {
+    if (!styles) throw new PatchError('the style table was not loaded');
+    return styles;
+  };
   t = lap('open', t);
   const changes = new Map<string, readonly Uint8Array[] | null>();
-  for (const [sheetId, rows] of bySheet) {
-    const sheet = worksheetOf(pkg, sheetId);
-    const entry = zip.get(sheet.part);
-    if (!entry) throw new PatchError(`the part of the sheet "${sheetLabel(sheet)}" is missing`);
-    const buf = await readEntry(zip, entry, onYield);
+  const addedParts = new Map<number, readonly Uint8Array[]>();
+  for (const [sheetId, w] of bySheet) {
+    const sheet = sheetOf(sheetId);
+    const fresh = newParts.get(sheetId);
+    const entry = fresh ? undefined : zip.get(sheet.part);
+    if (!fresh && !entry) throw new PatchError(`the part of the sheet "${sheetLabel(sheet)}" is missing`);
+    const buf = fresh ?? (await readEntry(zip, entry as ZipEntry, onYield));
     t = lap('inflate', t);
-    const L = await sheetLayout(buf, `the sheet "${sheetLabel(sheet)}"`, onYield);
+    const where = sheetLabel(sheet);
+    const L = await sheetLayout(buf, `the sheet "${where}"`, onYield);
+    const merges = w.seq.filter((op): op is Extract<PackageOp, { kind: 'merge' | 'unmerge' }> => op.kind !== 'cells');
+    const mergeRanges = merges.filter((op) => op.kind === 'merge').map((op) => op.range);
+    const arrays = await findArrayRanges(buf, L, onYield);
+    if (mergeRanges.length) {
+      // Excel refuses to merge over an array formula or a table.
+      const tables = fresh ? [] : await tableHeaderBoxes(pkg, sheet.part, onYield, true);
+      for (const g of mergeRanges) {
+        const array = arrays.find((a) => rangesOverlap(a.range, g));
+        if (array) throw new PatchError(`${where}!${a1Range(g)} overlaps the array formula ${array.ref}`);
+        const table = tables.find((box) => rangesOverlap(box, g));
+        if (table) throw new PatchError(`${where}!${a1Range(g)} overlaps the table at ${a1Range(table)}`);
+      }
+    }
+    // Cell patches in op order; a merge clears the content of its non-anchor cells (contract §4.3).
+    const rows = new Map<number, Map<number, CellPatch[]>>();
+    const addPatch = (r: number, c: number, patch: CellPatch): void => {
+      let cols = rows.get(r);
+      if (!cols) rows.set(r, (cols = new Map()));
+      let list = cols.get(c);
+      if (!list) cols.set(c, (list = []));
+      list.push(patch);
+    };
+    const filled = mergeRanges.length ? await contentCellsIn(buf, L, mergeRanges, onYield) : new Map<number, number[]>();
+    for (const op of w.seq) {
+      if (op.kind === 'cells') {
+        for (const [r, c, patch] of op.cells) addPatch(r, c, patch);
+      } else if (op.kind === 'merge') {
+        const g = op.range;
+        const clear = new Set<number>();
+        for (const [r, cols] of filled) if (r >= g.r0 && r <= g.r1) for (const c of cols) if (c >= g.c0 && c <= g.c1) clear.add(r * MAX_COLS + c);
+        for (const [r, cols] of rows) {
+          if (r < g.r0 || r > g.r1) continue;
+          for (const [c, list] of cols) if (c >= g.c0 && c <= g.c1 && list.some(isContentPatch)) clear.add(r * MAX_COLS + c);
+        }
+        clear.delete(g.r0 * MAX_COLS + g.c0);
+        for (const key of clear) addPatch(Math.floor(key / MAX_COLS), key % MAX_COLS, { value: null });
+      }
+    }
     const contentCells = new Set<number>();
     for (const [r, cols] of rows) {
       for (const [c, list] of cols) if (list.some(isContentPatch)) contentCells.add(r * MAX_COLS + c);
     }
-    if (contentCells.size) {
+    if (contentCells.size && !fresh) {
       for (const box of await tableHeaderBoxes(pkg, sheet.part, onYield)) {
         for (const key of contentCells) {
           const r = Math.floor(key / MAX_COLS);
@@ -11894,13 +14417,10 @@ async function buildXlsxHere(
     }
     const ctx: CellPatchContext = {
       P: L.P,
-      where: sheetLabel(sheet),
+      where,
       sst: () => sst,
-      styles: () => {
-        if (!styles) throw new PatchError('the style table was not loaded');
-        return styles;
-      },
-      arrays: contentCells.size ? await findArrayRanges(buf, L, onYield) : [],
+      styles: stylesOf,
+      arrays: contentCells.size ? arrays : [],
       masters: [],
     };
     const fns = new Map<number, Map<number, CellPatchFn>>();
@@ -11915,7 +14435,32 @@ async function buildXlsxHere(
       }
       fns.set(r, rowFns);
     }
-    const res = await patchSheetCells(buf, L, fns, { yieldEvery, onYield });
+    const rowTags = new Map<number, RowTagFn>();
+    for (const op of w.rowOps) {
+      for (const r of op.rows) {
+        const before = rowTags.get(r);
+        rowTags.set(r, (attrs) => {
+          before?.(attrs);
+          applyRowProps(attrs, op, stylesOf, where);
+        });
+      }
+    }
+    // Head (before <sheetData>) and tail (after it): dimension, cols, tab colour, tabSelected; merges.
+    let head: string | undefined;
+    let tail: string | undefined;
+    if (w.colOps.length || w.tabColors.length || w.select !== undefined) {
+      head = partSliceText(buf, 0, L.sdOpen, L.where);
+      if (w.colOps.length) head = patchColsXml(head, L.P, w.colOps, stylesOf, L.where);
+      for (const argb of w.tabColors) head = setTabColorXml(head, L.P, argb, L.where);
+      if (w.select !== undefined) head = setTabSelectedXml(head, L.P, w.select, L.where);
+    }
+    if (merges.length) tail = patchMergeCellsXml(partSliceText(buf, sheetTailStart(L), buf.length, L.where), L.P, merges, L.where);
+    const res = await patchSheetCells(buf, L, fns, { yieldEvery, onYield }, {
+      rowTags,
+      head,
+      tail,
+      colStyle: w.colOps.length && head !== undefined ? columnStylesOfHead(head, L.P) : undefined,
+    });
     // Defense in depth (D-068): a shared-formula master whose content changed must have no clone left that still
     // points at it (P2 de-shares at plan time; a clone without its own new content would lose its formula).
     for (const master of ctx.masters) {
@@ -11927,35 +14472,64 @@ async function buildXlsxHere(
         }
       }
     }
-    if (res.changed) {
-      widenDimension(res.parts, L, rows);
-      changes.set(entry.name, res.parts);
+    // Only a part that changed gets a wider <dimension> (an edit undone in the same journal keeps the original bytes).
+    // parts[0] is the new head when one was given, else it starts with the original head.
+    if (res.changed && rows.size) {
+      const before = head ?? partSliceText(buf, 0, L.sdOpen, L.where);
+      const widened = widenDimension(before, L.P, rows);
+      if (widened !== before) {
+        res.parts[0] = head !== undefined ? Buffer.from(widened, 'utf8') : Buffer.concat([Buffer.from(widened, 'utf8'), res.parts[0].subarray(L.sdOpen)]);
+      }
     }
+    if (fresh) addedParts.set(sheetId, res.parts);
+    else if (res.changed) changes.set((entry as ZipEntry).name, res.parts);
     t = lap('sheets', t);
     await saveYield(onYield);
   }
-  if (!changes.size) return unchanged(zip.entries.length);
+  if (!changes.size && !plan?.changed) return unchanged(zip.entries.length);
   if (sst?.changed && pkg.sstPath) changes.set(pkg.sstPath, [Buffer.from(sst.toString(), 'utf8')]);
   if (styles?.changed && pkg.stylesPath) changes.set(pkg.stylesPath, [Buffer.from(styles.toString(), 'utf8')]);
   t = lap('sharedStringsStyles', t);
-  // workbook: full calculation on load (cached values may be stale); the calc chain is dropped with its relationship
-  // and content type (a stale chain makes Excel repair the file; s2-save negative control).
-  const wbXml = setFullCalcOnLoad(pkg.wbXml, pkg.wbPath);
+  // workbook: sheet ops; full calculation on load (cached values may be stale); the calc chain is dropped with its
+  // relationship and content type (a stale chain makes Excel repair the file; s2-save negative control).
+  const wbXml = setFullCalcOnLoad(plan?.changed ? plan.wbXml : pkg.wbXml, pkg.wbPath);
   if (wbXml !== pkg.wbXml) changes.set(pkg.wbPath, [Buffer.from(wbXml, 'utf8')]);
+  let ctXml = plan?.changed ? plan.ctXml : pkg.ctXml;
+  let wbRelsXml = plan?.changed ? plan.wbRelsXml : pkg.wbRelsXml;
   if (pkg.calcChainPaths.length) {
-    const dropped = dropCalcChainRefs(pkg.ctXml, pkg.wbRelsXml, pkg.wbPath, pkg.calcChainPaths);
-    if (dropped.ctXml !== pkg.ctXml) changes.set('[Content_Types].xml', [Buffer.from(dropped.ctXml, 'utf8')]);
-    if (dropped.wbRelsXml !== pkg.wbRelsXml) changes.set(pkg.wbRelsPath, [Buffer.from(dropped.wbRelsXml, 'utf8')]);
+    const dropped = dropCalcChainRefs(ctXml, wbRelsXml, pkg.wbPath, pkg.calcChainPaths);
+    ctXml = dropped.ctXml;
+    wbRelsXml = dropped.wbRelsXml;
     for (const path of pkg.calcChainPaths) changes.set(path, null);
   }
+  if (ctXml !== pkg.ctXml) changes.set('[Content_Types].xml', [Buffer.from(ctXml, 'utf8')]);
+  if (wbRelsXml !== pkg.wbRelsXml) changes.set(pkg.wbRelsPath, [Buffer.from(wbRelsXml, 'utf8')]);
+  if (plan?.changed) {
+    const appPath = await appPropsPath(zip, onYield);
+    const app = appPath ? await readPartText(zip, appPath, onYield) : undefined;
+    if (appPath && app !== undefined) {
+      const before = pkg.sheets.filter((s) => WORKSHEET_REL_RE.test(s.type)).map((s) => s.name);
+      const after = plan.sheets.filter((s) => s.worksheet).map((s) => s.name);
+      const next = patchAppTitles(app, before, after);
+      if (next !== app) changes.set(appPath, [Buffer.from(next, 'utf8')]);
+    }
+  }
   t = lap('workbook', t);
-  const written = await writeZip(zip, changes, { onYield });
+  const added = (plan?.added ?? []).map((add) => ({ name: add.part, parts: addedParts.get(add.sheetId) ?? [newParts.get(add.sheetId) as Buffer] }));
+  const written = await writeZip(zip, changes, { added, onYield });
   lap('zip', t);
   timings.total = saveNow() - t0;
   return {
     bytes: written.bytes,
     report: { changedParts: written.changed, removedParts: written.removed, identicalParts: written.identical, timings },
   };
+}
+
+/** docProps/app.xml (the extended-properties part of the package relationships), if there is one. */
+async function appPropsPath(zip: ZipPackage, onYield?: SaveYieldHook): Promise<string | undefined> {
+  const rootRels = await readPartText(zip, '_rels/.rels', onYield);
+  const rel = rootRels ? parseRels(rootRels).find((x) => !x.external && /\/extended-properties$/.test(x.type)) : undefined;
+  return rel ? entryNameOf(zip, resolvePartTarget('', rel.target)) : undefined;
 }
 
 // ----- verify -----
@@ -12005,12 +14579,217 @@ async function sheetRowSpans(buf: Buffer, L: SheetXmlLayout, onYield?: SaveYield
   return rows;
 }
 
+/** (0.2.2) What the ops may change in one sheet part: rows, and top-level elements of its head / tail. */
+interface SheetChangeSet {
+  rows: Set<number>;
+  /** Local names of head elements (before <sheetData>): cols, sheetPr, sheetViews. */
+  head: Set<string>;
+  /** Local names of tail elements (after </sheetData>): mergeCells. */
+  tail: Set<string>;
+}
+
+/**
+ * A sheet head or tail with the elements the ops may change taken out (mergeCells, cols), or reduced to what the ops
+ * do not change (sheetPr without tabColor, sheetView without tabSelected); the <dimension ref> is blanked and returned.
+ */
+function sheetEdgeKey(text: string, P: string, isHead: boolean, allowed: ReadonlySet<string>, where: string): { key: string; dim?: string } {
+  const masked = maskXmlMarkup(text, true, where);
+  const from = isHead ? headChildrenStart(masked, P, where) : 0;
+  const to = isHead ? masked.length : masked.lastIndexOf(`</${P}worksheet`);
+  if (to < 0) throw new PatchError(`${where} is damaged (no </worksheet>)`);
+  let key = text.slice(0, from);
+  let last = from;
+  let dim: string | undefined;
+  for (const k of xmlTopElements(masked, from, to, where)) {
+    key += text.slice(last, k.start);
+    last = k.end;
+    let el = text.slice(k.start, k.end);
+    if (k.local === 'dimension') {
+      dim = xmlAttrText(parseXmlAttrs(el), 'ref');
+      el = el.replace(/(\sref\s*=\s*)("[^"]*"|'[^']*')/, '$1""');
+    } else if (allowed.has(k.local)) {
+      if (k.local === 'sheetViews') {
+        el = el.replace(/(<(?:[\w.-]+:)?sheetView(?=[\s/>])[^>]*?)\s+tabSelected\s*=\s*("[^"]*"|'[^']*')/g, '$1');
+      } else if (k.local === 'sheetPr') {
+        const pr = parseXmlElement(masked.slice(k.start, k.end), where);
+        pr.children = pr.children.filter((child) => child.local !== 'tabColor');
+        el = pr.attrs.size || pr.children.length ? buildXmlElement(pr) : '';
+      } else {
+        el = '';
+      }
+    }
+    key += el;
+  }
+  return { key: key + text.slice(last), dim };
+}
+
+/** V2 of the head and tail of a sheet part: equal to the original outside the elements the ops change. */
+function verifySheetEdges(baseBuf: Buffer, LB: SheetXmlLayout, newBuf: Buffer, LN: SheetXmlLayout, edges: SheetChangeSet, where: string): void {
+  const keys = (buf: Buffer, L: SheetXmlLayout): { head: { key: string; dim?: string }; tail: { key: string } } => ({
+    head: sheetEdgeKey(partSliceText(buf, 0, L.sdOpen, where), L.P, true, edges.head, where),
+    tail: sheetEdgeKey(partSliceText(buf, sheetTailStart(L), buf.length, where), L.P, false, edges.tail, where),
+  });
+  const a = keys(baseBuf, LB);
+  const b = keys(newBuf, LN);
+  if (a.head.key !== b.head.key || a.tail.key !== b.tail.key) throw new SaveVerifyError('V2', `${where} changed outside the edited rows`);
+  if (a.head.dim !== b.head.dim && !/^[A-Z]{1,3}\d{1,7}(?::[A-Z]{1,3}\d{1,7})?$/.test(b.head.dim ?? '')) {
+    throw new SaveVerifyError('V2', `${where} changed outside the edited rows`);
+  }
+}
+
+/** The <sheet> elements of workbook.xml: sheetId and state, in tab order. */
+function workbookSheetList(wbXml: string, where: string): { sheetId: number; state: string }[] {
+  const masked = maskXmlMarkup(wbXml, true, where);
+  return [...masked.matchAll(/<(?:[\w.-]+:)?sheet(?=[\s/>])[^>]*>/g)].map((m) => {
+    const attrs = parseXmlAttrs(m[0]);
+    return { sheetId: Number(xmlAttrText(attrs, 'sheetId')), state: xmlAttrText(attrs, 'state') ?? 'visible' };
+  });
+}
+
+/**
+ * V3 for the P4 sheet-level ops (0.2.2 S3a): read back from the new file what the ops wrote and compare it with what
+ * the ops ask for, computed from the original file: sheet order and state, new sheets, merged ranges, tab colours,
+ * row heights, column widths (and every column no op changed keeps its <col> attributes).
+ */
+async function verifyStructure(
+  baseZip: ZipPackage,
+  basePkg: XlsxPackage,
+  zip: ZipPackage,
+  ops: readonly PackageOp[],
+  cache: ReadonlyMap<string, Buffer>,
+  onYield?: SaveYieldHook,
+): Promise<void> {
+  const fail = (why: string): never => {
+    throw new SaveVerifyError('V3', why);
+  };
+  try {
+    const pkg = await openXlsxPackage(zip, onYield);
+    if (ops.some((op) => WORKBOOK_OP_KINDS.has(op.kind))) {
+      const expected = workbookSheetList(basePkg.wbXml, basePkg.wbPath);
+      for (const op of ops) {
+        if (op.kind === 'sheetAdd') {
+          expected.splice(op.index, 0, { sheetId: op.sheet, state: 'visible' });
+        } else if (op.kind === 'sheetMove') {
+          const i = expected.findIndex((s) => s.sheetId === op.sheet);
+          if (i >= 0) expected.splice(op.index, 0, ...expected.splice(i, 1));
+        } else if (op.kind === 'sheetState') {
+          const s = expected.find((x) => x.sheetId === op.sheet);
+          if (s) s.state = op.state;
+        }
+      }
+      const actual = workbookSheetList(pkg.wbXml, pkg.wbPath);
+      if (JSON.stringify(actual) !== JSON.stringify(expected)) fail(`${pkg.wbPath}: the sheets are not in the expected order or state`);
+      for (const op of ops) {
+        if (op.kind === 'sheetAdd' && worksheetOf(pkg, op.sheet).name !== op.name) fail(`the new sheet "${op.name}" was not written`);
+      }
+    }
+    // Per sheet: the expected merges, tab colour, row heights and column widths.
+    const sheets = new Map<number, { merges: Extract<PackageOp, { kind: 'merge' | 'unmerge' }>[]; tab?: { argb: string | null }; rows: Map<number, number | null>; cols: Map<number, number | null>; touched: Set<number> }>();
+    const of = (id: number) => {
+      let w = sheets.get(id);
+      if (!w) sheets.set(id, (w = { merges: [], rows: new Map(), cols: new Map(), touched: new Set() }));
+      return w;
+    };
+    for (const op of ops) {
+      if (op.kind === 'merge' || op.kind === 'unmerge') of(op.sheet).merges.push(op);
+      else if (op.kind === 'tabColor') of(op.sheet).tab = { argb: op.argb };
+      else if (op.kind === 'rowProps' && op.height !== undefined) for (const r of op.rows) of(op.sheet).rows.set(r, op.height);
+      else if (op.kind === 'colProps') {
+        const w = of(op.sheet);
+        for (const c of op.cols) {
+          w.touched.add(c);
+          if (op.width !== undefined) w.cols.set(c, op.width);
+        }
+      }
+    }
+    for (const [sheetId, w] of sheets) {
+      const sheet = worksheetOf(pkg, sheetId);
+      const where = `the sheet "${sheetLabel(sheet)}"`;
+      const entry = zip.get(sheet.part);
+      if (!entry) return fail(`the part of ${where} is missing`);
+      const buf = cache.get(entry.name) ?? (await readEntry(zip, entry, onYield));
+      const L = await sheetLayout(buf, where, onYield);
+      const head = partSliceText(buf, 0, L.sdOpen, where);
+      const old = basePkg.sheets.find((s) => s.sheetId === sheetId);
+      const oldEntry = old?.part ? baseZip.get(old.part) : undefined;
+      const oldBuf = oldEntry ? await readEntry(baseZip, oldEntry, onYield) : undefined;
+      const oldL = oldBuf ? await sheetLayout(oldBuf, where, onYield) : undefined;
+      if (w.merges.length) {
+        const list = oldBuf && oldL ? readMergeCells(partSliceText(oldBuf, sheetTailStart(oldL), oldBuf.length, where), oldL.P, where).list.map((m) => a1Range(m.range)) : [];
+        for (const op of w.merges) {
+          const ref = a1Range(op.range);
+          if (op.kind === 'merge') list.push(ref);
+          else if (list.includes(ref)) list.splice(list.indexOf(ref), 1);
+          else fail(`${where}: ${ref} is not merged`);
+        }
+        const actual = readMergeCells(partSliceText(buf, sheetTailStart(L), buf.length, where), L.P, where).list.map((m) => a1Range(m.range));
+        if (actual.sort().join() !== list.sort().join()) fail(`${where}: the merged cells are not the expected ones`);
+      }
+      if (w.tab) {
+        const masked = maskXmlMarkup(head, true, where);
+        const pr = xmlTopElements(masked, headChildrenStart(masked, L.P, where), masked.length, where).find((k) => k.local === 'sheetPr');
+        const tag = pr ? new RegExp(`<${regexEscape(L.P)}tabColor(?=[\\s/>])[^>]*>`).exec(masked.slice(pr.start, pr.end))?.[0] : undefined;
+        const rgb = tag ? xmlAttrText(parseXmlAttrs(tag), 'rgb') : undefined;
+        if (w.tab.argb === null ? tag !== undefined : rgb?.toUpperCase() !== w.tab.argb.toUpperCase()) fail(`${where}: the tab colour is not the expected one`);
+      }
+      if (w.rows.size) {
+        const spans = sheetRowsMemo.get(buf)?.rows ?? (await sheetRowSpans(buf, L, onYield));
+        const byRow = new Map(spans.map((row) => [row.r, row]));
+        for (const [r, h] of w.rows) {
+          const row = byRow.get(r);
+          const attrs = row ? parseXmlAttrs(row.tag) : new Map<string, XmlAttr>();
+          const ht = xmlAttrText(attrs, 'ht');
+          const custom = xmlAttrText(attrs, 'customHeight');
+          const ok = h === null ? ht === undefined : ht !== undefined && Number(ht) === Number(numberText(h, where)) && (custom === '1' || custom === 'true');
+          if (!ok) fail(`${where}: the height of row ${r + 1} is not the expected one`);
+        }
+      }
+      if (w.touched.size) {
+        const segs = readColSegments(head, L.P, where).segs;
+        const oldSegs = oldBuf && oldL ? readColSegments(partSliceText(oldBuf, 0, oldL.sdOpen, where), oldL.P, where).segs : [];
+        const at = (list: readonly ColSegment[], col: number): ColSegment | undefined => list.find((s) => s.min <= col && col <= s.max);
+        for (const [c, width] of w.cols) {
+          const attrs = at(segs, c + 1)?.attrs ?? new Map<string, XmlAttr>();
+          const got = xmlAttrText(attrs, 'width');
+          const custom = xmlAttrText(attrs, 'customWidth');
+          const ok = width === null ? got === undefined : got !== undefined && Number(got) === Number(numberText(width, where)) && (custom === '1' || custom === 'true');
+          if (!ok) fail(`${where}: the width of column ${indexToCol(c)} is not the expected one`);
+        }
+        // Columns no op changed: same attributes as before (checked once per piece between range edges).
+        const edges = new Set<number>([1]);
+        for (const s of [...segs, ...oldSegs]) edges.add(s.min).add(s.max + 1);
+        for (const c of w.touched) edges.add(c + 1).add(c + 2);
+        for (const col of [...edges].sort((x, y) => x - y)) {
+          if (col > MAX_COLS || w.touched.has(col - 1)) continue;
+          if (emitXmlAttrs(at(segs, col)?.attrs ?? new Map()) !== emitXmlAttrs(at(oldSegs, col)?.attrs ?? new Map())) {
+            fail(`${where}: column ${indexToCol(col - 1)} changed but no edit changes it`);
+          }
+        }
+      }
+      await saveYield(onYield);
+    }
+  } catch (err) {
+    if (err instanceof PatchError || err instanceof ZipError) throw new SaveVerifyError('V3', saveErrorText(err));
+    throw err;
+  }
+}
+
 /**
  * V2 for a big sheet part that only had cell patches: every patched row is parsed alone (well-formed), the rows are
  * in order, and the part without the patched rows is byte-identical to the base part without them (so every splice
  * point is a row element boundary and nothing else moved). Self-closing <sheetData/> in the base → full parse.
  */
-async function verifySheetRows(baseBuf: Buffer, newBuf: Buffer, patchedRows: ReadonlySet<number>, where: string, onYield?: SaveYieldHook): Promise<void> {
+async function verifySheetRows(
+  baseBuf: Buffer,
+  newBuf: Buffer,
+  patchedRows: ReadonlySet<number>,
+  where: string,
+  onYield?: SaveYieldHook,
+  edges?: SheetChangeSet,
+): Promise<void> {
+  // (0.2.2) Ops that change the head (cols, sheetPr, sheetViews) or the tail (mergeCells): those are compared by
+  // verifySheetEdges; the rows in between are compared here.
+  const edgesChange = edges && (edges.head.size || edges.tail.size) ? edges : undefined;
   let baseRows: RowSpan[];
   let newRows: RowSpan[];
   let LB: SheetXmlLayout;
@@ -12020,10 +14799,15 @@ async function verifySheetRows(baseBuf: Buffer, newBuf: Buffer, patchedRows: Rea
     LB = memoB ? { ...memoB.L, where } : await sheetLayout(baseBuf, where, onYield);
     if (LB.sdSelfClosing) {
       await verifyXmlWellFormed(newBuf, where, onYield);
+      if (edgesChange) verifySheetEdges(baseBuf, LB, newBuf, await sheetLayout(newBuf, where, onYield), edgesChange, where);
       return;
     }
     baseRows = memoB?.rows ?? (await sheetRowSpans(baseBuf, LB, onYield));
     LN = await sheetLayout(newBuf, where, onYield);
+    if (edgesChange) {
+      verifySheetEdges(baseBuf, LB, newBuf, LN, edgesChange, where);
+      await verifyXmlWellFormed(Buffer.concat([newBuf.subarray(0, LN.sdOpen), newBuf.subarray(sheetTailStart(LN))]), `${where} (outside <sheetData>)`, onYield);
+    }
     newRows = await sheetRowSpans(newBuf, LN, onYield);
     sheetRowsMemo.set(newBuf, { L: LN, rows: newRows }); // V3 reads the edited cells from these rows
   } catch (err) {
@@ -12040,7 +14824,7 @@ async function verifySheetRows(baseBuf: Buffer, newBuf: Buffer, patchedRows: Rea
   const dimB = dimOf(baseBuf, LB);
   const dimN = dimOf(newBuf, LN);
   let dimSkip = false;
-  if (dimB && dimN && dimB.tag !== dimN.tag) {
+  if (!edgesChange && dimB && dimN && dimB.tag !== dimN.tag) {
     const withoutRef = (tag: string): string => tag.replace(/(\sref\s*=\s*)("[^"]*"|'[^']*')/, '$1""');
     const ref = /\sref\s*=\s*"([^"]*)"/.exec(dimN.tag)?.[1] ?? '';
     if (withoutRef(dimB.tag) !== withoutRef(dimN.tag) || !/^[A-Z]{1,3}\d{1,7}(?::[A-Z]{1,3}\d{1,7})?$/.test(ref)) {
@@ -12055,9 +14839,9 @@ async function verifySheetRows(baseBuf: Buffer, newBuf: Buffer, patchedRows: Rea
     if (patchedRows.has(row.r)) await verifyXmlWellFormed(newBuf.subarray(row.start, row.end), `${where} row ${row.r + 1}`, onYield);
   }
   /** The part as a list of [start, end) spans without the patched rows. */
-  const kept = (rows: readonly RowSpan[], size: number, dim: { start: number; end: number } | undefined): [number, number][] => {
+  const kept = (rows: readonly RowSpan[], size: number, dim: { start: number; end: number } | undefined, L: SheetXmlLayout): [number, number][] => {
     const out: [number, number][] = [];
-    let from = 0;
+    let from = edgesChange ? L.sdOpen : 0;
     if (dimSkip && dim) {
       out.push([0, dim.start]);
       from = dim.end;
@@ -12067,11 +14851,11 @@ async function verifySheetRows(baseBuf: Buffer, newBuf: Buffer, patchedRows: Rea
       out.push([from, row.start]);
       from = row.end;
     }
-    out.push([from, size]);
+    out.push([from, edgesChange ? sheetTailStart(L) : size]);
     return out;
   };
-  const a = kept(baseRows, baseBuf.length, dimB);
-  const b = kept(newRows, newBuf.length, dimN);
+  const a = kept(baseRows, baseBuf.length, dimB, LB);
+  const b = kept(newRows, newBuf.length, dimN, LN);
   // Compare the two span lists as one byte stream each.
   let ia = 0;
   let ib = 0;
@@ -12304,6 +15088,544 @@ async function verifyReadBack(zip: ZipPackage, expect: readonly CellExpectation[
         throw new SaveVerifyError('V3', `${where} holds ${fileValueText(got.value ?? null)}, expected ${fileValueText(e.value)}`);
       }
     }
+  }
+}
+
+/** (0.2.2 S3b) One cell as V3s compares it: style, type + value text, formula (shared clones expanded). */
+interface ReplayCell {
+  s: number;
+  t: string;
+  v?: string;
+  f?: string;
+  /** The style is not known from the ops (a new cell takes its row / column style, a style delta derives a new xf). */
+  anyStyle?: boolean;
+}
+
+interface ReplayRule {
+  sqref: string;
+  formulas: string[];
+}
+
+/** A worksheet as V3s replays it: cells and every reference site the structural ops move. */
+interface ReplaySheet {
+  id: number;
+  name: string;
+  state: string;
+  cells: Map<number, ReplayCell>;
+  merges: string[];
+  cf: ReplayRule[];
+  dv: ReplayRule[];
+  links: { ref: string; location?: string }[];
+  notes: string[];
+  /** Row start-tag attributes without r / spans (rows that have any), by row. */
+  rows: Map<number, string>;
+  /** <col> ranges (1-based) with their other attributes. */
+  cols: { min: number; max: number; attrs: string }[];
+  sheetPr: string;
+  /** Head and tail elements no op changes (REPLAY_OWN_ELEMENTS excluded), in file order. */
+  other: string[];
+  anchors: DrawingAnchor[];
+  /** Parts of the model the journal changes in ways the replay does not model (rowProps, colProps, tabColor, a new sheet). */
+  skip: Set<'rows' | 'cols' | 'sheetPr' | 'all'>;
+}
+
+/** Head / tail elements the ops rewrite and V3s models on their own (or that only hold view state): not in ReplaySheet.other. */
+const REPLAY_OWN_ELEMENTS: ReadonlySet<string> = new Set([
+  'sheetPr', 'dimension', 'sheetViews', 'cols', 'mergeCells', 'conditionalFormatting', 'dataValidations', 'hyperlinks', 'ignoredErrors',
+  'protectedRanges', 'autoFilter',
+]);
+
+/** Normalized attributes of a start tag without `drop` (order-free, for comparison). */
+function replayAttrs(tag: string, drop: readonly string[]): string {
+  return [...parseXmlAttrs(tag)].filter(([k]) => !drop.includes(k)).map(([k, v]) => `${k}=${v.value}`).sort().join(' ');
+}
+
+/** The anchors of a drawing part (twoCellAnchor / oneCellAnchor / absoluteAnchor) in file order. */
+function replayAnchors(text: string, where: string): DrawingAnchor[] {
+  const out: DrawingAnchor[] = [];
+  for (const m of text.matchAll(/<((?:[\w.-]+:)?)(twoCellAnchor|oneCellAnchor|absoluteAnchor)\b([^>]*)>([\s\S]*?)<\/\1\2>/g)) {
+    const X = regexEscape(m[1]);
+    const end = (local: string): AnchorEnd | undefined => {
+      const body = new RegExp(`<${X}${local}>([\\s\\S]*?)</${X}${local}>`).exec(m[4])?.[1];
+      if (body === undefined) return undefined;
+      const n = (name: string): number => Number(new RegExp(`<${X}${name}>\\s*(-?\\d+)\\s*</${X}${name}>`).exec(body)?.[1] ?? NaN);
+      const e = { r: n('row'), c: n('col'), rOff: n('rowOff'), cOff: n('colOff') };
+      if (Object.values(e).some((v) => !Number.isInteger(v))) throw new PatchError(`${where} has a drawing anchor that is not valid`);
+      return e;
+    };
+    const editAs = /\seditAs\s*=\s*["'](\w+)["']/.exec(m[3])?.[1] as DrawingAnchor['editAs'] | undefined;
+    out.push({ kind: m[2] === 'twoCellAnchor' ? 'twoCell' : m[2] === 'oneCellAnchor' ? 'oneCell' : 'absolute', editAs, from: end('from'), to: end('to') });
+  }
+  return out;
+}
+
+interface ReplayBook {
+  sheets: ReplaySheet[];
+  /** Defined names: `local` = the sheet id of a local name. */
+  names: { name: string; local?: number; text: string }[];
+}
+
+/** Reads a package into the V3s model (`cache`: rewritten parts already unpacked). */
+async function readReplayBook(zip: ZipPackage, pkg: XlsxPackage, cache: ReadonlyMap<string, Buffer>, onYield?: SaveYieldHook): Promise<ReplayBook> {
+  const read = async (name: string): Promise<Buffer | undefined> => {
+    const entry = zip.get(name);
+    return entry ? cache.get(entry.name) ?? (await readEntry(zip, entry, onYield)) : undefined;
+  };
+  let sstText: string | undefined;
+  if (pkg.sstPath) sstText = (await read(pkg.sstPath))?.toString('utf8');
+  const sst = sharedStringReader(sstText, 'sharedStrings');
+  await sst.prepare(onYield);
+  const states = workbookSheetList(pkg.wbXml, pkg.wbPath);
+  const book: ReplayBook = { sheets: [], names: [] };
+  for (let i = 0; i < pkg.sheets.length; i++) {
+    const ref = pkg.sheets[i];
+    if (!WORKSHEET_REL_RE.test(ref.type)) continue;
+    const where = `the sheet "${sheetLabel(ref)}"`;
+    const buf = ref.part ? await read(ref.part) : undefined;
+    if (!buf || !ref.part) throw new PatchError(`the part of ${where} is missing`);
+    const L = await sheetLayout(buf, where, onYield);
+    const P = L.P;
+    const sheet: ReplaySheet = {
+      id: ref.sheetId, name: ref.name, state: states[i]?.state ?? 'visible', cells: new Map(), merges: [], cf: [], dv: [], links: [], notes: [],
+      rows: new Map(), cols: [], sheetPr: '', other: [], anchors: [], skip: new Set(),
+    };
+    const masters = new Map<string, { r: number; c: number; text: string }>();
+    const clones: { si: string; key: number; r: number; c: number }[] = [];
+    await forEachSheetRow(buf, L, { onYield }, (row, text) => {
+      const rowAttrs = replayAttrs(row.tag, ['r', 'spans']);
+      if (rowAttrs) sheet.rows.set(row.r, rowAttrs);
+      for (const cell of rowCells(text, row, P, where)) {
+        const at = cellWhere(ref.name, row.r, cell.c);
+        const saved = readSavedCell(cell.xml, P, at, sst);
+        const attrs = parseXmlAttrs(cell.xml.slice(0, startTagEnd(cell.xml) + 1));
+        const t = xmlAttrText(attrs, 't') ?? 'n';
+        const out: ReplayCell = { s: saved.s, t: t === 'inlineStr' ? 's' : t };
+        if (saved.value) out.v = saved.value.t === 'n' ? (Number.isNaN(saved.value.v) ? '' : String(saved.value.v)) : String(saved.value.v);
+        const f = cell.xml.includes(`<${P}f`) ? cellFormulaOf(cell.xml, P, at) : undefined;
+        const key = row.r * MAX_COLS + cell.c;
+        if (f) {
+          const ft = xmlAttrText(f.attrs, 't');
+          if (ft === 'shared') {
+            const si = xmlAttrText(f.attrs, 'si') ?? '';
+            if (f.attrs.has('ref')) masters.set(si, { r: row.r, c: cell.c, text: f.text });
+            else clones.push({ si, key, r: row.r, c: cell.c });
+            out.f = f.text;
+          } else {
+            out.f = f.text;
+          }
+        }
+        sheet.cells.set(key, out);
+      }
+    });
+    for (const clone of clones) {
+      const m = masters.get(clone.si);
+      const res = m ? fxTranslate(m.text, clone.r - m.r, clone.c - m.c) : undefined;
+      const cell = sheet.cells.get(clone.key) as ReplayCell;
+      cell.f = !res || isShiftBlock(res) ? '#UNREADABLE' : res.text;
+    }
+    editTopElements(partSliceText(buf, 0, L.sdOpen, where), P, true, where, (local, xml) => {
+      if (local === 'sheetPr') sheet.sheetPr = xml;
+      else if (local === 'cols') {
+        for (const m of xml.matchAll(new RegExp(`<${regexEscape(P)}col(?=[\\s/>])[^>]*>`, 'g'))) {
+          const a = parseXmlAttrs(m[0]);
+          sheet.cols.push({ min: Number(xmlAttrText(a, 'min')), max: Number(xmlAttrText(a, 'max')), attrs: replayAttrs(m[0], ['min', 'max']) });
+        }
+      } else if (!REPLAY_OWN_ELEMENTS.has(local)) sheet.other.push(xml);
+      return undefined;
+    });
+    const tail = partSliceText(buf, sheetTailStart(L), buf.length, where);
+    editTopElements(tail, P, false, where, (local, xml) => {
+      if (!REPLAY_OWN_ELEMENTS.has(local)) sheet.other.push(xml);
+      if (local === 'mergeCells') {
+        for (const m of xml.matchAll(new RegExp(`<${regexEscape(P)}mergeCell\\b[^>]*>`, 'g'))) sheet.merges.push(xmlAttrText(parseXmlAttrs(m[0]), 'ref') ?? '');
+      } else if (local === 'conditionalFormatting' || local === 'dataValidations') {
+        const list = local === 'conditionalFormatting' ? [xml] : [...xml.matchAll(new RegExp(`<${regexEscape(P)}dataValidation\\b[\\s\\S]*?(?:/>|</${regexEscape(P)}dataValidation>)`, 'g'))].map((m) => m[0]);
+        for (const el of list) {
+          const formulas: string[] = [];
+          mapFormulaElements(el, P, local === 'conditionalFormatting' ? ['formula'] : ['formula1', 'formula2'], (text) => {
+            formulas.push(text);
+            return text;
+          });
+          for (const m of el.matchAll(new RegExp(`<${regexEscape(P)}cfvo\\b[^>]*>`, 'g'))) {
+            const a = parseXmlAttrs(m[0]);
+            if (xmlAttrText(a, 'type') === 'formula') formulas.push(xmlAttrText(a, 'val') ?? '');
+          }
+          const rule = { sqref: xmlAttrText(parseXmlAttrs(el.slice(0, startTagEnd(el) + 1)), 'sqref') ?? '', formulas };
+          (local === 'conditionalFormatting' ? sheet.cf : sheet.dv).push(rule);
+        }
+      } else if (local === 'hyperlinks') {
+        for (const m of xml.matchAll(new RegExp(`<${regexEscape(P)}hyperlink\\b[^>]*>`, 'g'))) {
+          const a = parseXmlAttrs(m[0]);
+          sheet.links.push({ ref: xmlAttrText(a, 'ref') ?? '', location: xmlAttrText(a, 'location') });
+        }
+      }
+      return undefined;
+    });
+    const relsPath = entryNameOf(zip, relsPartOf(ref.part));
+    const relsBuf = relsPath ? await read(relsPath) : undefined;
+    for (const rel of relsBuf ? parseRels(relsBuf.toString('utf8')) : []) {
+      if (rel.external || !/\/(comments|drawing)$/.test(rel.type)) continue;
+      const text = (await read(resolvePartTarget(ref.part, rel.target)))?.toString('utf8') ?? '';
+      if (/\/drawing$/.test(rel.type)) {
+        sheet.anchors.push(...replayAnchors(text, `${where} (drawing)`));
+        continue;
+      }
+      for (const m of text.matchAll(/<(?:[\w.-]+:)?comment\b[^>]*>/g)) sheet.notes.push(xmlAttrText(parseXmlAttrs(m[0]), 'ref') ?? '');
+    }
+    book.sheets.push(sheet);
+    await saveYield(onYield);
+  }
+  for (const n of definedNamesOf(pkg.wbXml, pkg.wbPath)) {
+    const local = n.local === undefined ? undefined : pkg.sheets[n.local]?.sheetId ?? -1;
+    book.names.push({ name: n.name, local, text: xmlUnescape(pkg.wbXml.slice(n.textStart, n.textEnd)) });
+  }
+  return book;
+}
+
+function replayFail(why: string): never {
+  throw new SaveVerifyError('V3', why);
+}
+
+/** A cell after a cell patch (V3s replay of a 'cells' op). */
+function replayCellPatch(cell: ReplayCell | undefined, patch: CellPatch): ReplayCell | undefined {
+  const out: ReplayCell = cell ? { ...cell } : { s: 0, t: 'n', anyStyle: true };
+  if (patch.style?.length) out.anyStyle = true;
+  const put = (value: FileValue | null | undefined, cached: boolean): void => {
+    delete out.v;
+    out.t = 'n';
+    if (!value) return;
+    out.t = value.t === 's' ? (cached ? 'str' : 's') : value.t;
+    out.v = value.t === 'b' ? (value.v ? 'true' : 'false') : String(value.v);
+  };
+  if (patch.formula !== undefined) {
+    out.f = patch.formula;
+    put(patch.cached, true);
+  } else if (patch.value !== undefined) {
+    delete out.f;
+    put(patch.value, false);
+  } else if (patch.cached !== undefined) {
+    put(patch.cached, true);
+  }
+  return out.v === undefined && out.f === undefined && !out.anyStyle && out.s === 0 ? undefined : out;
+}
+
+/** The V3s replay of one op on the model (every reference moves through the S1 shifter, independent of the XML patchers). */
+function replayOp(book: ReplayBook, op: PackageOp): void {
+  const byId = (id: number): ReplaySheet => book.sheets.find((s) => s.id === id) ?? replayFail(`the sheet with id ${id} is missing`);
+  const ok = <T>(res: T | ShiftBlock, where: string): T => (isShiftBlock(res) ? replayFail(`${where}: ${SHIFT_BLOCK_TEXT[res.block]} (${res.detail})`) : res);
+  const rules = (sheet: ReplaySheet, refOp: RefOp, moves: AxisOp | null): void => {
+    for (const key of ['cf', 'dv'] as const) {
+      const next: ReplayRule[] = [];
+      for (const rule of sheet[key]) {
+        const ranges = rule.sqref.split(/\s+/).filter(Boolean).map((p) => decodeRange(p) ?? replayFail(`${sheet.name}: a rule range is not valid`));
+        const formulas = rule.formulas.map((f) => ok(shiftAnchoredFormula(f, ranges, refOp, sheet.name), sheet.name).text);
+        const sqref = moves ? ok(shiftSqref(rule.sqref, moves), sheet.name) : rule.sqref;
+        if (sqref !== '') next.push({ sqref, formulas });
+      }
+      sheet[key] = next;
+    }
+  };
+  const formulas = (sheet: ReplaySheet, refOp: RefOp, moves: AxisOp | null, sortMap?: (r: number, c: number) => number): void => {
+    const next = new Map<number, ReplayCell>();
+    for (const [key, cell] of sheet.cells) {
+      const r = Math.floor(key / MAX_COLS);
+      const c = key % MAX_COLS;
+      let p: { r: number; c: number } | null = { r, c };
+      if (sortMap) p = { r: sortMap(r, c), c };
+      else if (moves) p = ok(shiftPos(r, c, moves), cellWhere(sheet.name, r, c));
+      if (!p) continue;
+      let f = cell.f;
+      if (f) {
+        if (sortMap) f = p.r === r ? f : ok(fxTranslate(f, p.r - r, 0, { onlyUnprefixed: true }), cellWhere(sheet.name, r, c)).text;
+        else f = ok(rewriteFormula(f, refOp, { sheet: sheet.name, r, c }), cellWhere(sheet.name, r, c)).text;
+      }
+      next.set(p.r * MAX_COLS + p.c, f === cell.f ? cell : { ...cell, f });
+    }
+    sheet.cells = next;
+  };
+  const names = (refOp: RefOp): void => {
+    for (const n of book.names) {
+      const local = n.local === undefined ? null : book.sheets.find((s) => s.id === n.local)?.name ?? null;
+      n.text = ok(shiftName(n.text, refOp, local), `the defined name "${n.name}"`).text;
+    }
+  };
+  switch (op.kind) {
+    case 'cells': {
+      const sheet = byId(op.sheet);
+      for (const [r, c, patch] of op.cells) {
+        const key = r * MAX_COLS + c;
+        const cell = replayCellPatch(sheet.cells.get(key), patch);
+        if (cell) sheet.cells.set(key, cell);
+        else sheet.cells.delete(key);
+      }
+      return;
+    }
+    case 'merge':
+    case 'unmerge': {
+      const sheet = byId(op.sheet);
+      const ref = a1Range(op.range);
+      if (op.kind === 'unmerge') {
+        sheet.merges = sheet.merges.filter((m) => m !== ref);
+        return;
+      }
+      sheet.merges.push(ref);
+      const g = op.range;
+      for (const [key, cell] of sheet.cells) {
+        const r = Math.floor(key / MAX_COLS);
+        const c = key % MAX_COLS;
+        if (r < g.r0 || r > g.r1 || c < g.c0 || c > g.c1 || (r === g.r0 && c === g.c0) || (cell.v === undefined && cell.f === undefined)) continue;
+        const next = replayCellPatch(cell, { value: null });
+        if (next) sheet.cells.set(key, next);
+        else sheet.cells.delete(key);
+      }
+      return;
+    }
+    case 'insertRows':
+    case 'deleteRows':
+    case 'insertCols':
+    case 'deleteCols': {
+      const target = byId(op.sheet);
+      const axis = axisOpOf(op, target.name);
+      const refOp: RefOp = { kind: 'axis', ...axis };
+      for (const sheet of book.sheets) {
+        const moves = sheet === target ? axis : null;
+        formulas(sheet, refOp, moves);
+        rules(sheet, refOp, moves);
+        if (!moves) continue;
+        sheet.merges = sheet.merges.flatMap((m) => {
+          const n = ok(shiftMerge(decodeRange(m) ?? replayFail(`${sheet.name}: merged cells ${m}`), moves), sheet.name);
+          return n ? [a1Range(n)] : [];
+        });
+        sheet.links = sheet.links.flatMap((l) => {
+          const n = ok(shiftRange(decodeRange(l.ref) ?? replayFail(`${sheet.name}: hyperlink ${l.ref}`), moves), sheet.name);
+          return n ? [{ ...l, ref: a1Range(n) }] : [];
+        });
+        sheet.notes = sheet.notes.map((ref) => {
+          const p = decodeCell(ref) ?? replayFail(`${sheet.name}: note ${ref}`);
+          const n = ok(shiftPos(p.r, p.c, moves), sheet.name) ?? replayFail(`${sheet.name}: the note ${ref} would be deleted`);
+          return a1Cell(n);
+        });
+        if (moves.axis === 'row') {
+          const rows = new Map<number, string>();
+          for (const [r, attrs] of sheet.rows) {
+            const n = ok(shiftPos(r, 0, moves), sheet.name);
+            if (n) rows.set(n.r, attrs);
+          }
+          sheet.rows = rows;
+        } else {
+          sheet.cols = sheet.cols.flatMap((col) => {
+            let s = shiftInterval(col.min - 1, col.max - 1, moves, MAX_COLS, true);
+            if (s === 'offSheet') {
+              const lo = col.min - 1 >= moves.at ? col.min - 1 + moves.count : col.min - 1;
+              if (lo > MAX_COLS - 1) return [];
+              s = { a: lo, b: MAX_COLS - 1 };
+            }
+            return s === 'deleted' ? [] : [{ ...col, min: s.a + 1, max: s.b + 1 }];
+          });
+        }
+        sheet.anchors = sheet.anchors.map((a) => ok(shiftAnchor(a, moves), `${sheet.name} (drawing)`));
+      }
+      names(refOp);
+      return;
+    }
+    case 'sort': {
+      const sheet = byId(op.sheet);
+      const g = op.range;
+      const inverse = checkSortOp(op, sheet.name);
+      const map = (r: number, c: number): number => (r >= g.r0 && r <= g.r1 && c >= g.c0 && c <= g.c1 ? g.r0 + inverse[r - g.r0] : r);
+      for (let r = g.r0; r <= g.r1; r++) {
+        if (inverse[r - g.r0] !== r - g.r0 && replayRowHidden(sheet, r)) replayFail(`${sheet.name}: the sort moves the hidden row ${r + 1}`);
+      }
+      formulas(sheet, { kind: 'rename', from: '', to: '' }, null, map);
+      sheet.links = sheet.links.map((l) => {
+        const h = decodeRange(l.ref);
+        if (!h || !rangesOverlap(h, g)) return l;
+        const R = map(h.r0, h.c0);
+        return { ...l, ref: a1Range({ ...h, r0: R, r1: R }) };
+      });
+      sheet.notes = sheet.notes.map((ref) => {
+        const p = decodeCell(ref);
+        return p ? a1Cell({ r: map(p.r, p.c), c: p.c }) : ref;
+      });
+      return;
+    }
+    case 'sheetRename': {
+      const sheet = byId(op.sheet);
+      if (sheet.name === op.name) return;
+      const refOp: RefOp = { kind: 'rename', from: sheet.name, to: op.name };
+      for (const s of book.sheets) {
+        formulas(s, refOp, null);
+        rules(s, refOp, null);
+      }
+      names(refOp);
+      sheet.name = op.name;
+      return;
+    }
+    case 'sheetDelete': {
+      const sheet = byId(op.sheet);
+      book.sheets = book.sheets.filter((s) => s !== sheet);
+      book.names = book.names.filter((n) => n.local !== sheet.id);
+      return;
+    }
+    case 'sheetDuplicate': {
+      const src = byId(op.sheet);
+      const order = book.sheets.map((s) => s.name);
+      const global = book.names.find((n) => n.local === undefined && nameRefersToSheet(n.text, src.name, order));
+      if (global) replayFail(`the defined name "${global.name}" refers to the duplicated sheet "${src.name}"`);
+      const copy: ReplaySheet = {
+        ...src, id: op.newSheet, name: op.name, state: 'visible', cells: new Map(src.cells), merges: [...src.merges], cf: src.cf.map((x) => ({ ...x })),
+        dv: src.dv.map((x) => ({ ...x })), links: [...src.links], notes: [...src.notes], rows: new Map(src.rows), cols: [...src.cols], other: [...src.other],
+        anchors: [...src.anchors], skip: new Set(src.skip),
+      };
+      book.sheets.splice(op.index, 0, copy);
+      return;
+    }
+    case 'sheetAdd':
+      book.sheets.splice(op.index, 0, {
+        id: op.sheet, name: op.name, state: 'visible', cells: new Map(), merges: [], cf: [], dv: [], links: [], notes: [],
+        rows: new Map(), cols: [], sheetPr: '', other: [], anchors: [], skip: new Set(['all']),
+      });
+      return;
+    case 'sheetMove': {
+      const sheet = byId(op.sheet);
+      book.sheets.splice(book.sheets.indexOf(sheet), 1);
+      book.sheets.splice(op.index, 0, sheet);
+      return;
+    }
+    case 'sheetState':
+      byId(op.sheet).state = op.state;
+      return;
+    case 'rowProps':
+      byId(op.sheet).skip.add('rows');
+      return;
+    case 'colProps':
+      byId(op.sheet).skip.add('cols');
+      return;
+    case 'tabColor':
+      byId(op.sheet).skip.add('sheetPr');
+      return;
+    default:
+      return;
+  }
+}
+
+/** Is row r hidden in the model (hidden="1", or every row without its own height on a zeroHeight sheet)? */
+function replayRowHidden(sheet: ReplaySheet, r: number): boolean {
+  const attrs = sheet.rows.get(r) ?? '';
+  if (/(?:^| )hidden=(?:1|true)(?: |$)/.test(attrs)) return true;
+  return sheet.other.some((x) => /^<(?:[\w.-]+:)?sheetFormatPr\b[^>]*\szeroHeight\s*=\s*["'](?:1|true)["']/.test(x));
+}
+
+function sameReplayCell(e: ReplayCell | undefined, a: ReplayCell | undefined): boolean {
+  const x = e ?? { s: 0, t: 'n' };
+  const y = a ?? { s: 0, t: 'n' };
+  if ((x.f ?? '') !== (y.f ?? '') || (x.v ?? null) !== (y.v ?? null)) return false;
+  if (x.v !== undefined && x.t !== y.t) return false;
+  return !!x.anyStyle || x.s === y.s;
+}
+
+/**
+ * V3s (0.2.2 S3b): the journal is replayed on a model of the ORIGINAL file (cells, formulas with shared clones expanded,
+ * merges, CF, DV, hyperlinks, notes, defined names, sheet list) with the S1 functions alone, and compared with the
+ * same model read from the NEW file. The XML patchers (row re-emission, shared groups, splicing) are not used, so
+ * a wrong byte anywhere in a moved value, a rewritten formula or a moved site is caught. `added`: the parts that are
+ * new in the file; they must be exactly the parts of the sheets the journal adds.
+ */
+async function verifyReplay(
+  baseZip: ZipPackage,
+  basePkg: XlsxPackage,
+  zip: ZipPackage,
+  ops: readonly PackageOp[],
+  cache: ReadonlyMap<string, Buffer>,
+  added: readonly string[],
+  onYield?: SaveYieldHook,
+): Promise<void> {
+  try {
+    const expected = await readReplayBook(baseZip, basePkg, new Map(), onYield);
+    const baseIds = new Set(expected.sheets.map((s) => s.id));
+    for (const op of ops) {
+      replayOp(expected, op);
+      await saveYield(onYield);
+    }
+    const pkg = await openXlsxPackage(zip, onYield);
+    const actual = await readReplayBook(zip, pkg, cache, onYield);
+    const list = (b: ReplayBook): string => JSON.stringify(b.sheets.map((s) => [s.id, s.name, s.state]));
+    if (list(expected) !== list(actual)) replayFail(`${pkg.wbPath}: the sheets are not the expected ones (${list(actual)}, expected ${list(expected)})`);
+    const newParts = expected.sheets.filter((s) => !baseIds.has(s.id)).map((s) => worksheetOf(pkg, s.id).part.toLowerCase()).sort();
+    if (JSON.stringify(newParts) !== JSON.stringify(added.map((p) => p.toLowerCase()).sort())) replayFail('the new parts are not the parts of the new sheets');
+    const names = (b: ReplayBook): string => JSON.stringify(b.names.map((n) => [n.name, n.local ?? null, n.text]).sort());
+    if (names(expected) !== names(actual)) replayFail(`${pkg.wbPath}: the defined names are not the expected ones`);
+    for (let i = 0; i < expected.sheets.length; i++) {
+      const e = expected.sheets[i];
+      const a = actual.sheets[i];
+      const where = `the sheet "${e.name}"`;
+      for (const key of new Set([...e.cells.keys(), ...a.cells.keys()])) {
+        if (!sameReplayCell(e.cells.get(key), a.cells.get(key))) {
+          const at = cellWhere(e.name, Math.floor(key / MAX_COLS), key % MAX_COLS);
+          replayFail(`${at} is ${JSON.stringify(a.cells.get(key) ?? null)}, expected ${JSON.stringify(e.cells.get(key) ?? null)}`);
+        }
+      }
+      const sorted = (x: string[]): string => JSON.stringify([...x].sort());
+      if (sorted(e.merges) !== sorted(a.merges)) replayFail(`${where}: the merged cells are not the expected ones`);
+      if (JSON.stringify(e.cf) !== JSON.stringify(a.cf)) replayFail(`${where}: the conditional formats are not the expected ones`);
+      if (JSON.stringify(e.dv) !== JSON.stringify(a.dv)) replayFail(`${where}: the data validations are not the expected ones`);
+      if (sorted(e.links.map((l) => JSON.stringify(l))) !== sorted(a.links.map((l) => JSON.stringify(l)))) replayFail(`${where}: the hyperlinks are not the expected ones`);
+      if (sorted(e.notes) !== sorted(a.notes)) replayFail(`${where}: the notes are not the expected ones`);
+      if (!e.skip.has('all')) {
+        if (!e.skip.has('rows')) {
+          for (const r of new Set([...e.rows.keys(), ...a.rows.keys()])) {
+            if (e.rows.get(r) !== a.rows.get(r)) replayFail(`${where}: row ${r + 1} has the attributes "${a.rows.get(r) ?? ''}", expected "${e.rows.get(r) ?? ''}"`);
+          }
+        }
+        const cols = (x: ReplaySheet): string => JSON.stringify([...x.cols].sort((p, q) => p.min - q.min));
+        if (!e.skip.has('cols') && cols(e) !== cols(a)) replayFail(`${where}: the column widths and formats (<cols>) are not the expected ones`);
+        if (!e.skip.has('sheetPr') && e.sheetPr !== a.sheetPr) replayFail(`${where}: the sheet properties (<sheetPr>) changed`);
+        if (JSON.stringify(e.other) !== JSON.stringify(a.other)) replayFail(`${where}: page setup or other sheet content changed`);
+        if (JSON.stringify(e.anchors) !== JSON.stringify(a.anchors)) replayFail(`${where}: the drawing anchors are not the expected ones`);
+      }
+      await saveYield(onYield);
+    }
+  } catch (err) {
+    if (err instanceof PatchError || err instanceof ZipError) throw new SaveVerifyError('V3', saveErrorText(err));
+    throw err;
+  }
+}
+
+/** Op kinds that change no tab selection: with only these, V1 knows which sheet parts a structural journal may change. */
+const V1_NARROW_KINDS: ReadonlySet<string> = new Set([
+  'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetRename', 'cells', 'merge', 'unmerge', 'rowProps', 'colProps', 'tabColor',
+]);
+
+/**
+ * V1 of a structural journal: the parts it may change and remove (the own parts of the base sheets it deletes). A sheet
+ * an op names may change with its tables, notes and drawings. Another sheet (and its table) may change only when it can
+ * hold a reference to another sheet ("!"); with sheet ops that move the tab selection every sheet may change. app.xml too.
+ */
+async function learnStructuralParts(zip: ZipPackage, pkg: XlsxPackage, ops: readonly PackageOp[], changed: Set<string>, removed: Set<string>, onYield?: SaveYieldHook): Promise<void> {
+  const narrow = ops.every((op) => V1_NARROW_KINDS.has(op.kind));
+  const named = new Set(ops.map((op) => (op as { sheet?: number }).sheet));
+  const mayRefer = async (path: string): Promise<boolean> => {
+    const entry = zip.get(path);
+    return !!entry && (await readEntry(zip, entry, onYield)).includes(0x21);
+  };
+  for (const sheet of pkg.sheets) {
+    if (!sheet.part || !WORKSHEET_REL_RE.test(sheet.type)) continue;
+    const own = !narrow || named.has(sheet.sheetId);
+    if (own || (await mayRefer(sheet.part))) changed.add(sheet.part.toLowerCase());
+    const rels = entryNameOf(zip, relsPartOf(sheet.part));
+    for (const rel of rels ? parseRels((await readPartText(zip, rels, onYield)) ?? '') : []) {
+      if (rel.external || !/\/(table|comments|vmlDrawing|drawing)$/.test(rel.type)) continue;
+      const target = entryNameOf(zip, resolvePartTarget(sheet.part, rel.target));
+      if (target && (own || (/\/table$/.test(rel.type) && (await mayRefer(target))))) changed.add(target.toLowerCase());
+    }
+  }
+  const app = await appPropsPath(zip, onYield);
+  if (app) changed.add(app.toLowerCase());
+  for (const op of ops) {
+    if (op.kind !== 'sheetDelete') continue;
+    const sheet = pkg.sheets.find((s) => s.sheetId === op.sheet);
+    if (!sheet?.part || !zip.get(sheet.part)) continue;
+    for (const p of await sheetOwnedParts(zip, sheet.part, onYield)) removed.add(p.toLowerCase());
   }
 }
 
@@ -12608,8 +15930,12 @@ async function verifyXlsxHere(
   // ----- V1: entry set, order, raw bytes -----
   const allowedChanged = new Set<string>();
   const allowedRemoved = new Set<string>();
-  const patchedRows = new Map<string, Set<number>>();
+  /** Per changed sheet part: the rows the ops patch, and the elements of its head / tail they may change. */
+  const patchedRows = new Map<string, SheetChangeSet>();
+  /** Parts the sheet ops add, in order (writeZip appends them after the original parts). */
+  let addedParts: string[] = [];
   let basePkg: XlsxPackage | undefined;
+  const structural = ops.some((op) => STRUCTURE_OP_KINDS.has(op.kind));
   if (ops.length) {
     try {
       basePkg = await openXlsxPackage(baseZip, onYield);
@@ -12617,21 +15943,51 @@ async function verifyXlsxHere(
       if (err instanceof PatchError || err instanceof ZipError) throw new SaveVerifyError('V1', saveErrorText(err));
       throw err;
     }
-    for (const op of ops) {
-      if (op.kind !== 'cells') throw new SaveVerifyError('V1', `"${op.kind}" changes cannot be checked yet`);
-      let part: string;
-      try {
-        part = worksheetOf(basePkg, op.sheet).part.toLowerCase();
-      } catch (err) {
-        throw new SaveVerifyError('V1', saveErrorText(err));
+    const pkg = basePkg;
+    let plan: WorkbookSheetPlan | undefined;
+    try {
+      for (const op of ops) if (!PATCH_OP_KINDS.has(op.kind)) throw new SaveVerifyError('V1', `"${op.kind}" changes cannot be checked yet`);
+      if (structural) await learnStructuralParts(baseZip, pkg, ops, allowedChanged, allowedRemoved, onYield);
+      else plan = ops.some((op) => WORKBOOK_OP_KINDS.has(op.kind)) ? planWorkbookSheets(pkg, ops) : undefined;
+      const added = new Set((plan?.added ?? []).map((a) => a.sheetId));
+      addedParts = (plan?.added ?? []).map((a) => a.part);
+      const changeSet = (sheetId: number): SheetChangeSet | undefined => {
+        if (structural) return undefined; // rows move: V2 parses every rewritten part whole, V3s replays the journal
+        if (added.has(sheetId)) return undefined; // a new part: V2 parses it whole
+        const part = worksheetOf(pkg, sheetId).part.toLowerCase();
+        allowedChanged.add(part);
+        let set = patchedRows.get(part);
+        if (!set) patchedRows.set(part, (set = { rows: new Set(), head: new Set(), tail: new Set() }));
+        return set;
+      };
+      for (const op of ops) {
+        if (op.kind === 'cells') {
+          const set = changeSet(op.sheet);
+          if (set) for (const [r] of op.cells) set.rows.add(r);
+        } else if (op.kind === 'merge' || op.kind === 'unmerge') {
+          const set = changeSet(op.sheet);
+          set?.tail.add('mergeCells');
+          if (set && op.kind === 'merge') for (let r = op.range.r0; r <= op.range.r1; r++) set.rows.add(r);
+        } else if (op.kind === 'rowProps') {
+          const set = changeSet(op.sheet);
+          if (set) for (const r of op.rows) set.rows.add(r);
+        } else if (op.kind === 'colProps') {
+          changeSet(op.sheet)?.head.add('cols');
+        } else if (op.kind === 'tabColor') {
+          changeSet(op.sheet)?.head.add('sheetPr');
+        }
       }
-      allowedChanged.add(part);
-      let rows = patchedRows.get(part);
-      if (!rows) patchedRows.set(part, (rows = new Set()));
-      for (const [r] of op.cells) rows.add(r);
+      for (const id of [...(plan?.unselect ?? []), ...(plan?.select === undefined ? [] : [plan.select])]) changeSet(id)?.head.add('sheetViews');
+    } catch (err) {
+      if (err instanceof PatchError) throw new SaveVerifyError('V1', saveErrorText(err));
+      throw err;
     }
     for (const path of [basePkg.sstPath, basePkg.stylesPath, basePkg.wbPath, basePkg.wbRelsPath, '[Content_Types].xml']) {
       if (path) allowedChanged.add(path.toLowerCase());
+    }
+    if (plan?.changed) {
+      const app = await appPropsPath(baseZip, onYield);
+      if (app) allowedChanged.add(app.toLowerCase());
     }
     for (const path of basePkg.calcChainPaths) allowedRemoved.add(path.toLowerCase());
   }
@@ -12639,6 +15995,8 @@ async function verifyXlsxHere(
   if (baseZip.buf.compare(zip.buf, 0, zip.prefixEnd, 0, baseZip.prefixEnd) !== 0) {
     throw new SaveVerifyError('V1', 'the bytes before the first part changed');
   }
+  // A structural journal: the new parts are the ones the base does not have (V3s checks they are the new sheets' parts).
+  if (structural) addedParts = zip.entries.filter((e) => !baseZip.get(e.name)).map((e) => e.name);
   const rewritten = new Map<string, Buffer>();
   const removed: string[] = [];
   for (const e of baseZip.entries) {
@@ -12660,11 +16018,20 @@ async function verifyXlsxHere(
       throw err; // cancelled (onYield)
     }
   }
-  const expectedOrder = baseZip.entries.filter((e) => zip.get(e.name)).map((e) => e.name);
+  const expectedOrder = [...baseZip.entries.filter((e) => zip.get(e.name)).map((e) => e.name), ...addedParts];
   if (zip.entries.length !== expectedOrder.length) throw new SaveVerifyError('V1', 'the new file has parts the original does not have');
   if (zip.entries.some((e, i) => e.name !== expectedOrder[i])) throw new SaveVerifyError('V1', 'the order of the zip directory changed');
-  const expectedLocal = baseZip.byOffset.filter((e) => zip.get(e.name)).map((e) => e.name);
+  const expectedLocal = [...baseZip.byOffset.filter((e) => zip.get(e.name)).map((e) => e.name), ...addedParts];
   if (zip.byOffset.some((e, i) => e.name !== expectedLocal[i])) throw new SaveVerifyError('V1', 'the order of the parts changed');
+  for (const name of addedParts) {
+    const n = zip.get(name);
+    try {
+      if (n) rewritten.set(n.name, await readEntry(zip, n, onYield));
+    } catch (err) {
+      if (err instanceof ZipError) throw new SaveVerifyError('V1', saveErrorText(err));
+      throw err;
+    }
+  }
   if (removed.length && basePkg) {
     // A removed part must not be referenced any more (content type override, workbook relationship).
     const ct = rewritten.get('[Content_Types].xml')?.toString('utf8') ?? (await readPartText(zip, '[Content_Types].xml', onYield)) ?? '';
@@ -12684,18 +16051,20 @@ async function verifyXlsxHere(
   // ----- V2: rewritten XML parts are well-formed -----
   for (const [name, data] of rewritten) {
     if (!/\.(xml|rels)$/i.test(name)) continue;
-    const rows = patchedRows.get(name.toLowerCase());
-    // Up to fullParseBytes the whole part is parsed. A cell-patched sheet part (any size): the rows the patch did not touch
-    // must also equal the original byte for byte.
-    if (data.length <= verifyTuning.fullParseBytes || !rows) await verifyXmlWellFormed(data, name, onYield);
-    if (rows) {
+    const set = patchedRows.get(name.toLowerCase());
+    // Up to fullParseBytes the whole part is parsed. A patched sheet part (any size): the rows the patch did not touch
+    // (and its head and tail outside the elements the ops change) must also equal the original byte for byte.
+    if (data.length <= verifyTuning.fullParseBytes || !set) await verifyXmlWellFormed(data, name, onYield);
+    if (set) {
       const baseEntry = baseZip.get(name);
       if (!baseEntry) throw new SaveVerifyError('V2', `${name} has no original`);
-      await verifySheetRows(await readEntry(baseZip, baseEntry, onYield), data, rows, name, onYield);
+      await verifySheetRows(await readEntry(baseZip, baseEntry, onYield), data, set.rows, name, onYield, set);
     }
   }
-  // ----- V3: read back the edited cells -----
+  // ----- V3: read back the edited cells and the structure the ops wrote -----
   await verifyReadBack(zip, expect, rewritten, onYield);
+  if (basePkg && structural) await verifyReplay(baseZip, basePkg, zip, ops, rewritten, addedParts, onYield);
+  else if (basePkg && ops.some((op) => op.kind !== 'cells')) await verifyStructure(baseZip, basePkg, zip, ops, rewritten, onYield);
   // ----- V4: reload with the loader (small files) -----
   if (deep) await verifyDeep(bytes, expect);
 }
