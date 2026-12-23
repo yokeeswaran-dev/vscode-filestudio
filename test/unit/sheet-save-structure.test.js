@@ -944,9 +944,12 @@ test('display == reload (S3 test 2 = S2 test 3): the edited model shows what the
     { kind: 'insertCols', sheetId: sid, at: 0, count: 1 }, { kind: 'deleteRows', sheetId: sid, at: 10, count: 3 },
   ];
   let planned = 0;
+  let compared = 0;
   for (const file of ['styled.xlsx', 'xlsx-save/formulas.xlsx', 'xlsx-save/formatting.xlsx']) {
     const base = fs.readFileSync(path.join(__dirname, '..', 'samples', file));
     const model = S.workbookToModel(await S.loadWorkbook(new Uint8Array(base)));
+    // The S4 host sets these facts; structural plans fail closed without them.
+    model.structureFacts = { lossy: [], positionContent: new Map(), filterColumns: new Map() };
     const sid = model.getMeta().sheets[0].id;
     const ops = [];
     for (const intent of intents(sid)) {
@@ -957,12 +960,21 @@ test('display == reload (S3 test 2 = S2 test 3): the edited model shows what the
       planned++;
     }
     if (!ops.length) continue;
-    const { bytes } = await save(base, ops);
+    let bytes;
+    try {
+      ({ bytes } = await save(base, ops));
+    } catch (e) {
+      // Content the S4 host reports as position-carrying (page breaks, ...) is refused by the save: fail closed, nothing to compare.
+      if (e instanceof S.PatchError && /cannot move it yet/.test(e.message)) continue;
+      throw e;
+    }
     const reloaded = S.workbookToModel(await S.loadWorkbook(new Uint8Array(bytes)));
     const strip = (rows) => rows.rows.map((r) => ({ r: r.r, cells: r.cells.map((c) => ({ c: c.c, v: c.v, t: c.t, f: c.f })) }));
     assert.deepEqual(strip(reloaded.getRows(0, 0, 60)), strip(model.getRows(0, 0, 60)), file);
+    compared++;
   }
   if (!planned) return t.skip('the S2b structure planners are not there yet (every structural intent was refused)');
+  assert.ok(compared > 0, 'no file was saved and compared');
 });
 
 // ===== S3b fix round 1 (review of p17-s3): regression tests written before the fixes =====

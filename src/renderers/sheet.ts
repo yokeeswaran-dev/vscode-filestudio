@@ -481,6 +481,13 @@ export interface CellPatch {
   cached?: FileValue | null;
   /** Derived xf appended to styles.xml (existing xfs never change). */
   style?: StyleDelta[];
+  /**
+   * (v0.2.2, P4 S2a; additive) The xf `style` starts from instead of the cell's own: 'default' = cellXfs 0 (Clear Formats:
+   * the cell no longer takes its row / column format either); [r, c] = the xf the cell (r, c) of the same sheet has after
+   * the patches of this operation before this one (merge: Excel gives every cell of the area the upper-left cell's format;
+   * that cell comes first in the operation).
+   */
+  styleFrom?: 'default' | [r: number, c: number];
 }
 
 /** `sheet` = the numeric <sheet sheetId> attribute (SheetId = 's' + sheet). Positions are those at edit time. */
@@ -488,7 +495,7 @@ export type PackageOp =
   | { kind: 'cells'; sheet: number; cells: [r: number, c: number, patch: CellPatch][] }
   | { kind: 'merge' | 'unmerge'; sheet: number; range: Range }
   | { kind: 'insertRows' | 'deleteRows' | 'insertCols' | 'deleteCols'; sheet: number; at: number; count: number }
-  | { kind: 'sort'; sheet: number; range: Range; byRow: Int32Array } // new row range.r0+i <- old row byRow[i]
+  | { kind: 'sort'; sheet: number; range: Range; byRow: Int32Array } // new row range.r0+i <- old row range.r0+byRow[i]
   | { kind: 'rowProps'; sheet: number; rows: number[]; height?: number | null; style?: StyleDelta[] } // points
   | { kind: 'colProps'; sheet: number; cols: number[]; width?: number | null; style?: StyleDelta[] } // Excel char units
   | { kind: 'sheetAdd'; sheet: number; name: string; index: number }
@@ -3935,6 +3942,8 @@ interface RawStyles {
   numFmts: Map<number, string>;
   /** numFmtId of each cellXfs entry. */
   xfNumFmtIds: number[];
+  /** (v0.2.2) cellXfs indexes with quotePrefix="1" (text typed with a leading apostrophe). */
+  xfQuotePrefix?: Set<number>;
   /** <fonts> entries (exact sizes; fonts[0] is the Normal style font). */
   fonts: { name?: string; size?: number }[];
   /** Indexes of <fills> entries with <fgColor auto="1"/> (ExcelJS drops the auto colour). */
@@ -3980,6 +3989,8 @@ interface WorkbookExtras {
   strippedFormats: Map<string, string>;
   /** The bytes passed to loadWorkbook (see loadedBytes). */
   bytes?: Uint8Array;
+  /** (v0.2.2) Structure protection and defined names from workbook.xml (absent: not readable, sheet operations fail closed). */
+  workbookFacts?: WorkbookXmlFacts;
 }
 
 const workbookExtras = new WeakMap<object, WorkbookExtras>();
@@ -4062,7 +4073,7 @@ export async function loadWorkbook(data: Uint8Array, options?: LoadOptions): Pro
     loadingWorkbooks.delete(workbook);
     restore();
   }
-  const { styles, externalBooks, hasWorkbookPart, dynamicArrayCells, threadedNotes } = await rawParts;
+  const { styles, externalBooks, hasWorkbookPart, dynamicArrayCells, threadedNotes, workbookFacts } = await rawParts;
   if (hasWorkbookPart === false) throw new Error(NO_WORKBOOK_PART_MESSAGE);
   try {
     attachOrphanNotes(workbook, captured.comments ?? []);
@@ -4070,7 +4081,7 @@ export async function loadWorkbook(data: Uint8Array, options?: LoadOptions): Pro
     // best effort only: the workbook itself loaded
   }
   const arrayFormulas = captured.arrays ? arrayFormulasById(captured.arrays, dynamicArrayCells) : undefined;
-  workbookExtras.set(workbook, { ...buildExtras(styles, captured.styles), externalBooks, arrayFormulas, threadedNotes, bytes: data });
+  workbookExtras.set(workbook, { ...buildExtras(styles, captured.styles), externalBooks, arrayFormulas, threadedNotes, workbookFacts, bytes: data });
   return workbook;
 }
 
@@ -4479,6 +4490,7 @@ async function readRawParts(buffer: Uint8Array, folder?: string): Promise<{
   dynamicArrayCells?: Set<number>;
   threadedNotes?: Map<number, Map<number, string>>;
   hasWorkbookPart?: boolean;
+  workbookFacts?: WorkbookXmlFacts;
 }> {
   let zip: JSZip;
   try {
@@ -4507,7 +4519,34 @@ async function readRawParts(buffer: Uint8Array, folder?: string): Promise<{
     }),
     read(() => readThreadedComments(zip)),
   ]);
-  return { styles, externalBooks, dynamicArrayCells, threadedNotes, hasWorkbookPart: true };
+  const workbookFacts = await read(async () => {
+    const xml = await (zip.file('xl/workbook.xml') ?? zip.file('/xl/workbook.xml'))?.async('string');
+    return xml === undefined ? undefined : readWorkbookFacts(xml);
+  });
+  return { styles, externalBooks, dynamicArrayCells, threadedNotes, hasWorkbookPart: true, workbookFacts };
+}
+
+/** (v0.2.2, P4 S2a) What the sheet operations check in workbook.xml (ExcelJS drops both). */
+interface WorkbookXmlFacts {
+  /** <workbookProtection lockStructure="1">: Excel refuses to add, move, hide or colour sheets. */
+  lockStructure: boolean;
+  /** Every <definedName> with its formula text (file syntax); (v0.2.2, S2b) `local` = its localSheetId. */
+  names: DefinedName[];
+}
+
+/** undefined when the part has XML comments or CDATA (the simple scan could misread it: callers fail closed). */
+function readWorkbookFacts(xml: string): WorkbookXmlFacts | undefined {
+  if (xml.includes('<!--') || xml.includes('<![CDATA[')) return undefined;
+  const protection = [...xmlElements(xml, 'workbookProtection')][0];
+  const lock = protection ? parseXmlAttributes(protection.attrs).lockStructure : undefined;
+  const names: DefinedName[] = [];
+  for (const element of xmlElements(xml, 'definedName')) {
+    const attrs = parseXmlAttributes(element.attrs);
+    const name: DefinedName = { name: attrs.name ?? '', text: decodeXmlEntities(element.inner ?? '') };
+    if (attrs.localSheetId !== undefined) name.local = /^\d+$/.test(attrs.localSheetId) ? Number(attrs.localSheetId) : -1;
+    names.push(name);
+  }
+  return { lockStructure: lock === '1' || lock === 'true', names };
 }
 
 /**
@@ -4704,10 +4743,13 @@ function parseRawStyles(rawXml: string): RawStyles {
     }
   }
   const xfNumFmtIds: number[] = [];
+  const xfQuotePrefix = new Set<number>();
   const cellXfs = xmlSection(xml, 'cellXfs');
   if (cellXfs !== undefined) {
     for (const m of cellXfs.matchAll(/<(?:\w+:)?xf\b([^>]*?)\/?>/g)) {
-      xfNumFmtIds.push(parseInt(parseXmlAttributes(m[1]).numFmtId ?? '0', 10) || 0);
+      const attrs = parseXmlAttributes(m[1]);
+      if (attrs.quotePrefix === '1' || attrs.quotePrefix === 'true') xfQuotePrefix.add(xfNumFmtIds.length);
+      xfNumFmtIds.push(parseInt(attrs.numFmtId ?? '0', 10) || 0);
     }
   }
   const fonts: RawStyles['fonts'] = [];
@@ -4738,7 +4780,7 @@ function parseRawStyles(rawXml: string): RawStyles {
       indexedColors.push(normalizeHex(parseXmlAttributes(m[1]).rgb ?? '') ?? '#000000');
     }
   }
-  return { numFmts, xfNumFmtIds, fonts, autoFgFills, indexedColors };
+  return { numFmts, xfNumFmtIds, xfQuotePrefix, fonts, autoFgFills, indexedColors };
 }
 
 function buildExtras(raw: RawStyles | undefined, stylesXform: unknown): WorkbookExtras {
@@ -4994,6 +5036,8 @@ interface SheetContext {
   mergeIndex?: RangeIndex;
   tables?: LoadedTable[];
   loadedExtent?: { rowCount: number; colCount: number };
+  /** (v0.2.2) Used range of the loaded cells and rows only (no merges, pictures, filter): the base of a moved view's extent. */
+  cellExtent?: { rowCount: number; colCount: number };
   /** Resolved list values per validation formula. */
   lists: Map<string, string[] | undefined>;
   /** Masters of the sheet's dynamic-array formulas (row * MAX_COLS + col), shown without braces. */
@@ -5002,6 +5046,11 @@ interface SheetContext {
   arrayRanges: ArrayFormulaInfo[];
   /** Threaded comments by cell (row * MAX_COLS + col): shown instead of the cell's legacy note. */
   threadedNotes?: ReadonlyMap<number, string>;
+}
+
+/** (v0.2.2) The sheet's name now (a rename is kept in the view; the loaded worksheet never changes). */
+function sheetNameOf(ctx: SheetContext): string {
+  return ctx.view.props.name ?? String(ctx.ws.name);
 }
 
 /**
@@ -5044,6 +5093,14 @@ export class WorkbookModel implements GridSource {
    * a pivot range): returns the message of the block, or undefined. Asked for every cell a value edit changes.
    */
   extraCellBlock: ((sheet: SheetId, r: number, c: number) => string | undefined) | undefined;
+  /** (v0.2.2, P4 S2b) Package facts for structural edits, set by the host; undefined = not checked (they are refused). */
+  structureFacts: StructureFacts | undefined;
+  /** (v0.2.2, S2b) Every sheet context of the session by id (deleted and undone ones too: undo / redo bring the same one back). */
+  private allSheets = new Map<SheetId, SheetContext>();
+  /** (v0.2.2, S2b) Defined names after edits; undefined = as loaded. */
+  private names: DefinedName[] | undefined;
+  /** (v0.2.2, S2b) Ids of the loaded worksheets, in workbook order (a localSheetId counts these). */
+  private loadedIds: SheetId[] = [];
 
   constructor(workbook: ExcelJS.Workbook) {
     this.workbook = workbook;
@@ -5079,6 +5136,7 @@ export class WorkbookModel implements GridSource {
     // sheet gets a fresh id and the model refuses edits (idProblem) instead of addressing the wrong sheet.
     const ids = assignSheetIds(this.wb.worksheets);
     this.idProblem = ids.problem;
+    for (const id of ids.ids) this.maxSheetNumber = Math.max(this.maxSheetNumber, Number(id.slice(1)) || 0);
     this.sheetById = new Map(ids.ids.map((id, index) => [id, index]));
     this.sheets = this.wb.worksheets.map((ws, index) => {
       const arrays = (typeof ws.id === 'number' ? this.arrayFormulas?.get(ws.id) : undefined) ?? [];
@@ -5096,6 +5154,9 @@ export class WorkbookModel implements GridSource {
         threadedNotes: typeof ws.id === 'number' ? this.threadedNotes?.get(ws.id) : undefined,
       };
     });
+    this.allSheets = new Map(this.sheets.map((ctx) => [ctx.id, ctx]));
+    this.loadedIds = ids.ids;
+    this.names = undefined;
     const sheets = this.sheets.map((ctx) => this.safeSheetMeta(ctx));
     this.meta = { sheets, activeSheet: this.findActiveSheet(sheets), defaultFont: { ...this.defaultFont }, date1904: this.date1904 };
     return this.getMeta();
@@ -5115,7 +5176,7 @@ export class WorkbookModel implements GridSource {
 
   /** Names of all sheets (hidden ones too), in tab order. */
   sheetNames(): string[] {
-    return this.sheets.map((s) => String(s.ws.name));
+    return this.sheets.map((s) => sheetNameOf(s));
   }
 
   get usesDate1904(): boolean {
@@ -5229,7 +5290,7 @@ export class WorkbookModel implements GridSource {
     let value: FileValue | undefined;
     let formula: string | undefined;
     let sharedMaster = false;
-    if (over) {
+    if (over && !isStyleOnly(over)) {
       if (over.f !== undefined) formula = over.f;
       if (over.t === 'e') value = typeof over.v === 'string' ? { t: 'e', v: over.v } : undefined;
       else if (over.t === 'z' || over.v === undefined || over.v === null) value = undefined;
@@ -5266,7 +5327,11 @@ export class WorkbookModel implements GridSource {
           break;
         case VT.Formula: {
           value = this.resultValue(m.result);
-          if (typeof m.formula === 'string' && m.formula) {
+          const moved = ctx.view.formulas?.get(key);
+          if (moved !== undefined) {
+            formula = moved;
+            sharedMaster = m.shareType === 'shared';
+          } else if (typeof m.formula === 'string' && m.formula) {
             formula = m.formula.startsWith('=') ? m.formula.slice(1) : m.formula;
             sharedMaster = m.shareType === 'shared';
           } else if (typeof m.sharedFormula === 'string') {
@@ -5293,7 +5358,7 @@ export class WorkbookModel implements GridSource {
       numFmt: st.numFmt ?? 'General',
       wrap: !!st.align?.wrap,
       locked: this.cellLocked(ctx, base, rowId, colId),
-      sharedMaster: sharedMaster && !over,
+      sharedMaster: sharedMaster && (!over || isStyleOnly(over)),
       hasHyperlink: !!base && base._value.type === VT.Hyperlink,
     };
   }
@@ -5333,17 +5398,35 @@ export class WorkbookModel implements GridSource {
     return (own(base?.style) ?? (base ? undefined : own(row?.style) ?? own(column?.style))) !== false;
   }
 
-  /** The array / spill range (legacy or dynamic) of the loaded sheet that holds the base cell (rowId, colId). */
+  /**
+   * The array / spill range (legacy or dynamic) of the loaded sheet that holds the base cell (rowId, colId), at its
+   * current position. Membership is by ids: inserting inside an array is refused, so its cells keep their ids.
+   */
   arrayRangeAt(id: SheetId, rowId: number, colId: number): Range | undefined {
     const ctx = this.sheets[this.sheetById.get(id) ?? -1];
-    return ctx?.arrays.find((a) => rowId >= a.range.r0 && rowId <= a.range.r1 && colId >= a.range.c0 && colId <= a.range.c1)?.range;
+    const k = ctx ? ctx.arrays.findIndex((a) => rowId >= a.range.r0 && rowId <= a.range.r1 && colId >= a.range.c0 && colId <= a.range.c1) : -1;
+    if (!ctx || k < 0) return undefined;
+    const moved = ctx.view.objects.arrays;
+    return moved ? moved.find((a) => a.rowId === ctx.arrays[k].r && a.colId === ctx.arrays[k].c)?.range : ctx.arrays[k].range;
+  }
+
+  /** (v0.2.2) The array / spill ranges of a sheet at their current positions. */
+  arrayRangesOf(id: SheetId): Range[] {
+    const ctx = this.ctxOf(id);
+    return ctx ? this.objectsNow(ctx).arrays.map((a) => a.range) : [];
+  }
+
+  /** (v0.2.2) The tables of a sheet (name, range now). */
+  tablesOf(id: SheetId): { name: string; range: Range }[] {
+    const ctx = this.ctxOf(id);
+    return ctx ? this.objectsNow(ctx).tables.map((t) => ({ name: t.name, range: t.range })) : [];
   }
 
   /** The merged area (loaded merges) that holds logical (r, c), if any. */
   mergeAt(id: SheetId, r: number, c: number): Range | undefined {
     const ctx = this.sheets[this.sheetById.get(id) ?? -1];
     if (!ctx) return undefined;
-    ctx.mergeIndex ??= buildRangeIndex(this.sheetMerges(ctx.ws));
+    ctx.mergeIndex ??= buildRangeIndex(ctx.view.objects.merges ?? this.sheetMerges(ctx.ws));
     return findInRangeIndex(ctx.mergeIndex, r, c);
   }
 
@@ -5351,8 +5434,7 @@ export class WorkbookModel implements GridSource {
   tableCellAt(id: SheetId, r: number, c: number): { name: string; part: 'header' | 'totals' } | undefined {
     const ctx = this.sheets[this.sheetById.get(id) ?? -1];
     if (!ctx) return undefined;
-    ctx.tables ??= loadedTables(ctx.ws);
-    for (const t of ctx.tables) {
+    for (const t of this.objectsNow(ctx).tables) {
       if (c < t.range.c0 || c > t.range.c1) continue;
       if (t.header && r === t.range.r0) return { name: t.name, part: 'header' };
       if (t.totals && r === t.range.r1) return { name: t.name, part: 'totals' };
@@ -5373,9 +5455,10 @@ export class WorkbookModel implements GridSource {
   filterHidesRow(id: SheetId, r: number): boolean {
     const ctx = this.sheets[this.sheetById.get(id) ?? -1];
     if (!ctx) return false;
-    const filter = decodeAutoFilter(ctx.ws.autoFilter);
+    const filter = this.autoFilterNow(ctx);
     if (!filter || r <= filter.r0 || r > filter.r1) return false;
-    const rowId = ctx.view.contentMap.get(r);
+    // Row properties (hidden) follow the row map; a row added by an edit is never hidden.
+    const rowId = ctx.view.rowMap.get(r);
     const row = rowId < NEW_ROW_BASE ? ctx.ws._rows[rowId] : undefined;
     return !!(row as { hidden?: boolean } | undefined)?.hidden;
   }
@@ -5403,27 +5486,25 @@ export class WorkbookModel implements GridSource {
         if (!xv || xv.type !== VT.Formula || xv.model.sharedFormula !== address) continue;
         const own = view.over.get(cellKey(r, c));
         if (own && (own.f !== undefined || own.v !== undefined || own.t !== undefined)) continue; // already its own cell
-        out.push({ r, c, formula: translateFormula(masterText, r - rowId, c - colId), cached: this.resultValue(xv.model.result) ?? null });
+        // (v0.2.2) After structural edits the clone is where its ids are now, with its rewritten formula; a deleted one is gone.
+        const pr = view.contentMap.positionOf(r);
+        const pc = view.colMap.positionOf(c);
+        if (pr < 0 || pc < 0) continue;
+        const formula = view.formulas?.get(cellKey(r, c)) ?? translateFormula(masterText, r - rowId, c - colId);
+        out.push({ r: pr, c: pc, formula, cached: this.resultValue(xv.model.result) ?? null });
       }
     }
     return out;
   }
 
-  /** Style-table index of `base` with number format / wrap changes applied (display only; the file derives its own xf). */
+  /**
+   * Style-table index of `base` with the deltas applied, in order (display only; the file derives its own xf from the
+   * cell's xf with the same deltas, XLSX PATCH StylesPatch.deriveXf: the same properties change in the same way).
+   */
   deriveStyle(base: number, deltas: readonly StyleDelta[]): number {
     const from = this.styleTable.styles[base] ?? {};
-    let next: CellStyle | undefined;
-    for (const d of deltas) {
-      if (d.numFmt !== undefined && (d.numFmt === 'General' ? from.numFmt !== undefined : d.numFmt !== from.numFmt)) {
-        next = { ...(next ?? from) };
-        if (d.numFmt === 'General') delete next.numFmt;
-        else next.numFmt = d.numFmt;
-      }
-      if (d.wrap !== undefined && !!(next ?? from).align?.wrap !== d.wrap) {
-        next = { ...(next ?? from), align: { ...(next ?? from).align, wrap: d.wrap } };
-      }
-    }
-    return next ? this.styleTable.add(next) : base;
+    const next = styleWithDeltas(from, deltas);
+    return JSON.stringify(next) === JSON.stringify(from) ? base : this.styleTable.add(next);
   }
 
   /** Recomputes how far the overlay reaches and, when that changed the used range of the sheet, its meta. true = meta changed. */
@@ -5432,11 +5513,22 @@ export class WorkbookModel implements GridSource {
     const ctx = index === undefined ? undefined : this.sheets[index];
     const meta = index === undefined ? undefined : this.meta.sheets[index];
     if (!ctx || !meta) return false;
+    if (viewMoved(ctx.view)) {
+      const used = this.usedThroughView(ctx, meta.defaultColWidth, meta.defaultRowHeight);
+      if (used.rowCount === meta.rowCount && used.colCount === meta.colCount) return false;
+      this.meta.sheets[index as number] = { ...meta, ...used };
+      return true;
+    }
     const extent = viewExtent(ctx.view);
     // The used range grows with edits and goes back when the edit is undone; it never drops below the loaded one.
     const loaded = ctx.loadedExtent ?? (ctx.loadedExtent = this.loadedUsedRange(ctx));
-    const rowCount = Math.max(loaded.rowCount, extent.rows);
-    const colCount = Math.max(loaded.colCount, extent.cols);
+    let rowCount = Math.max(loaded.rowCount, extent.rows);
+    let colCount = Math.max(loaded.colCount, extent.cols);
+    // (v0.2.2) Merges made by edits count like loaded ones (usedRange).
+    for (const g of ctx.view.objects.merges ?? []) {
+      rowCount = Math.max(rowCount, g.r1 + 1);
+      colCount = Math.max(colCount, g.c1 + 1);
+    }
     if (rowCount === meta.rowCount && colCount === meta.colCount) return false;
     this.meta.sheets[index as number] = { ...meta, rowCount, colCount };
     return true;
@@ -5452,6 +5544,604 @@ export class WorkbookModel implements GridSource {
     } catch {
       return { rowCount: 1, colCount: 1 };
     }
+  }
+
+  // ----- formatting and sheet operations (v0.2.2, P4 S2a: EDITING `style`, `merge`, `resize`, `sheet ops`) -----
+
+  /** Highest sheet number (the n of 's' + n) seen this session: a new sheet gets the next one, numbers are never reused. */
+  private maxSheetNumber = 0;
+
+  private ctxOf(id: SheetId): SheetContext | undefined {
+    return this.sheets[this.sheetById.get(id) ?? -1];
+  }
+
+  /** The merged areas of a sheet now (edits included), sorted by top-left. */
+  mergesOf(id: SheetId): Range[] {
+    const ctx = this.ctxOf(id);
+    return ctx ? (ctx.view.objects.merges ?? this.sheetMerges(ctx.ws)) : [];
+  }
+
+  /** Replaces the merged areas of a sheet (undefined = as loaded again). */
+  setMerges(id: SheetId, merges: Range[] | undefined): void {
+    const ctx = this.ctxOf(id);
+    if (!ctx) throw new Error('setMerges: unknown sheet');
+    if (merges === undefined) delete ctx.view.objects.merges;
+    else ctx.view.objects.merges = merges.slice().sort((a, b) => a.r0 - b.r0 || a.c0 - b.c0);
+    ctx.mergeIndex = undefined;
+  }
+
+  /** The own format (style-table index) of a row / column by id; undefined = it has none. */
+  lineStyleOf(id: SheetId, axis: 'row' | 'col', lineId: number): number | undefined {
+    const ctx = this.ctxOf(id);
+    return ctx ? this.lineStyle(ctx, axis, lineId) : undefined;
+  }
+
+  /** Positions of the rows / columns of a sheet that have their own format now (a format edit of a whole column / row crosses them). */
+  styledLines(id: SheetId, axis: 'row' | 'col'): number[] {
+    const ctx = this.ctxOf(id);
+    if (!ctx) return [];
+    const ids = new Set<number>();
+    const lines: readonly ({ style?: XStyle } | undefined)[] = axis === 'row' ? (lazyAttrRows(ctx.ws) ?? ctx.ws._rows) : (ctx.ws._columns ?? []);
+    lines.forEach((line, i) => {
+      if (line && !isStyleEmpty(line.style)) ids.add(i);
+    });
+    for (const [lineId, p] of axis === 'row' ? ctx.view.rowProps : ctx.view.colProps) if (p.s !== undefined) ids.add(lineId);
+    // Loaded indexes and prop keys are ids: after an insert / delete they sit at other positions, or at none (-1).
+    const map = axis === 'row' ? ctx.view.rowMap : ctx.view.colMap;
+    const out: number[] = [];
+    for (const lineId of ids) {
+      const p = map.positionOf(lineId);
+      if (p >= 0) out.push(p);
+    }
+    return out.sort((a, b) => a - b);
+  }
+
+  /** Style-table index of cell format 0 of the file (what Clear Formats gives a cell). */
+  defaultXfStyle(): number {
+    const extras = workbookExtras.get(this.workbook);
+    for (const [style, info] of extras?.xfByStyle ?? []) if (info.xf === 0) return this.styleTable.indexOf(style as XStyle);
+    return 0;
+  }
+
+  /** Ranges of the conditional formats of a sheet. */
+  conditionalRanges(id: SheetId): Range[] {
+    const ctx = this.ctxOf(id);
+    if (ctx?.view.objects.conditionalFormats) return ctx.view.objects.conditionalFormats.flatMap((rule) => rule.ranges);
+    return (ctx?.ws.conditionalFormattings ?? []).flatMap((cf) => parseSqref(cf?.ref));
+  }
+
+  /** Ranges of the data validations of a sheet; undefined when there are too many to list (callers fail closed). */
+  validationRanges(id: SheetId): Range[] | undefined {
+    const moved = this.ctxOf(id)?.view.objects.validations;
+    if (moved) return moved.flatMap((v) => v.ranges);
+    const model = this.ctxOf(id)?.ws.dataValidations?.model;
+    if (!model) return [];
+    const loaded = loadedValidations.get(model);
+    if (loaded) return loaded.flatMap(({ sqref }) => parseSqref(sqref.replace(/^range:/, '')));
+    const out: Range[] = [];
+    for (const key in model) {
+      if (out.length >= VALIDATION_CELLS_CAP) return undefined;
+      const g = decodeRange(key.replace(/^range:/, ''));
+      if (!g) return undefined;
+      out.push(g);
+    }
+    return out;
+  }
+
+  /** The cell at logical (r, c) has a note (legacy or threaded). */
+  hasNote(id: SheetId, r: number, c: number): boolean {
+    const ctx = this.ctxOf(id);
+    if (!ctx) return false;
+    const rowId = ctx.view.contentMap.get(r);
+    const colId = ctx.view.colMap.get(c);
+    if (ctx.threadedNotes?.has(rowId * MAX_COLS + colId)) return true;
+    const cell = rowId < NEW_ROW_BASE && colId < NEW_COL_BASE ? ctx.ws._rows[rowId]?._cells[colId] : undefined;
+    return !!cell && !!noteText(cell);
+  }
+
+  /** True when the sheet's autofilter hides a row now (formatting whole rows / columns would reach hidden cells). */
+  filterHidesSomeRow(id: SheetId): boolean {
+    const ctx = this.ctxOf(id);
+    const filter = ctx ? this.autoFilterNow(ctx) : undefined;
+    if (!ctx || !filter) return false;
+    const rows = this.meta.sheets[ctx.index]?.rows ?? {};
+    for (const key in rows) {
+      const r = Number(key);
+      if (r > filter.r0 && r <= filter.r1 && rows[r].hidden) return true;
+    }
+    return false;
+  }
+
+  /** Workbook facts from workbook.xml (structure protection, defined names); undefined = unknown (fail closed). */
+  workbookFacts(): WorkbookXmlFacts | undefined {
+    return workbookExtras.get(this.workbook)?.workbookFacts;
+  }
+
+  /** The file's tab order has sheets that are not worksheets (chart or dialog sheets): positions of the tabs differ from ours. */
+  hasOtherSheetTypes(): boolean {
+    return this.wb.worksheets.some((ws, i) => typeof ws.orderNo === 'number' && ws.orderNo !== i);
+  }
+
+  /** Tab order (sheet ids). */
+  sheetOrder(): SheetId[] {
+    return this.sheets.map((s) => s.id);
+  }
+
+  /** The next free sheet number (`after.newIds.sheet` of a sheetAdd). */
+  nextSheetNumber(): number {
+    return this.maxSheetNumber + 1;
+  }
+
+  /** Adds an empty worksheet 's' + n named `name` at tab position `index` (display only; the ExcelJS workbook is not changed). */
+  addSheet(n: number, name: string, index: number): void {
+    const Worksheet = WorksheetClass as unknown as (new (o: object) => XWorksheet) | undefined;
+    if (!Worksheet) throw new Error('addSheet: ExcelJS worksheets are not available');
+    const id: SheetId = `s${n}`;
+    if (this.sheetById.has(id)) throw new Error(`addSheet: sheet ${id} exists`);
+    // A private stand-in workbook: the name setter only checks names against it (ours are checked by the planner).
+    const ws = new Worksheet({ id: n, name, workbook: { _worksheets: [] } });
+    const ctx: SheetContext = { ws, index, id, view: newSheetView(id, ws), arrays: [], lists: new Map(), dynamicArrays: new Set(), arrayRanges: [] };
+    if (this.sheets.some((s) => s.view.formulas)) ctx.view.formulas = new Map();
+    this.allSheets.set(id, ctx);
+    this.maxSheetNumber = Math.max(this.maxSheetNumber, n);
+    this.placeSheets([...this.sheets.slice(0, index), ctx, ...this.sheets.slice(index)]);
+  }
+
+  /** Puts the sheets in this tab order; sheets not listed are taken out (the undo of a sheetAdd). */
+  setSheetOrder(order: readonly SheetId[], active?: SheetId): void {
+    const next = order.map((id) => this.allSheets.get(id));
+    if (next.some((s) => !s)) throw new Error('setSheetOrder: unknown sheet');
+    this.placeSheets(next as SheetContext[]);
+    const at = active === undefined ? -1 : (this.sheetById.get(active) ?? -1);
+    if (at >= 0) this.meta.activeSheet = at;
+  }
+
+  private placeSheets(next: SheetContext[]): void {
+    const active = this.sheets[this.meta.activeSheet]?.id;
+    const metaById = new Map(this.sheets.map((s, i) => [s.id, this.meta.sheets[i]]));
+    this.sheets = next;
+    this.sheetById = new Map(next.map((s, i) => [s.id, i]));
+    next.forEach((s, i) => (s.index = i));
+    this.meta.sheets = next.map((s) => {
+      const meta = metaById.get(s.id);
+      return meta ? { ...meta, index: s.index } : this.safeSheetMeta(s);
+    });
+    const at = active === undefined ? -1 : (this.sheetById.get(active) ?? -1);
+    this.meta.activeSheet = at >= 0 ? at : Math.max(0, this.meta.sheets.findIndex((s) => s.state === 'visible'));
+  }
+
+  /** Sheet properties set by edits (tab state, tab colour); a copy. */
+  sheetPropsOf(id: SheetId): SheetProps {
+    return { ...this.ctxOf(id)?.view.props };
+  }
+
+  /** Replaces the edited sheet properties and refreshes the sheet's meta. */
+  setSheetProps(id: SheetId, props: SheetProps): void {
+    const ctx = this.ctxOf(id);
+    if (!ctx) throw new Error('setSheetProps: unknown sheet');
+    ctx.view.props = { ...props };
+    this.refreshSheet(id);
+  }
+
+  // ----- structure (v0.2.2, P4 S2b: EDITING `structure`, `sort`, `sheet ops`, `replace all`) -----
+
+  /** The autoFilter range of a sheet now (an edit's, else the loaded one). */
+  private autoFilterNow(ctx: SheetContext): Range | undefined {
+    const moved = ctx.view.objects.autoFilter;
+    return moved !== undefined ? (moved ?? undefined) : decodeAutoFilter(ctx.ws.autoFilter);
+  }
+
+  /** Every position-carrying object of a sheet now: what edits set, else as loaded. */
+  private objectsNow(ctx: SheetContext): SheetObjects {
+    const o = ctx.view.objects;
+    const ws = ctx.ws;
+    let pane: SheetObjects['pane'] = null;
+    const view = ws.views?.[0] as (XView & { topLeftCell?: unknown }) | undefined;
+    if (o.pane === undefined && view?.state === 'frozen') {
+      const ySplit = clampInt(view.ySplit, 0, MAX_ROWS);
+      const xSplit = clampInt(view.xSplit, 0, MAX_COLS);
+      const top = typeof view.topLeftCell === 'string' ? decodeCell(view.topLeftCell) : undefined;
+      pane = { xSplit, ySplit, topLeft: top ? { r: top.r, c: top.c } : { r: ySplit, c: xSplit } };
+    }
+    return {
+      merges: o.merges ?? this.sheetMerges(ws),
+      arrays: o.arrays ?? ctx.arrays.map((a) => ({ range: a.range, rowId: a.r, colId: a.c, dynamic: a.dynamic })),
+      conditionalFormats: o.conditionalFormats ?? this.sheetConditionalFormats(ws),
+      validations: o.validations ?? this.loadedValidationRules(ws),
+      autoFilter: o.autoFilter !== undefined ? o.autoFilter : (decodeAutoFilter(ws.autoFilter) ?? null),
+      filterCols: o.filterCols !== undefined ? o.filterCols : (this.structureFacts?.filterColumns.get(ctx.id)?.slice() ?? null),
+      pane: o.pane !== undefined ? o.pane : pane,
+      images: o.images ?? this.sheetImageObjects(ws),
+      tables: o.tables ?? (ctx.tables ??= loadedTables(ws)),
+    };
+  }
+
+  /** Every data validation rule of the loaded sheet (all types), with its ranges. */
+  private loadedValidationRules(ws: XWorksheet): SheetObjects['validations'] {
+    const model = ws.dataValidations?.model;
+    if (!model) return [];
+    const rule = (r: XDataValidation | undefined): { type: string | undefined; formulae: string[] } => ({
+      type: r?.type,
+      formulae: (r?.formulae ?? []).filter((f) => f !== undefined && f !== null).map((f) => String(f)),
+    });
+    const loaded = loadedValidations.get(model);
+    if (loaded) return loaded.map(({ sqref, rule: r }) => ({ ranges: parseSqref(sqref.replace(/^range:/, '')), ...rule(r) }));
+    // A workbook built in memory: one key per cell, merged back into ranges per rule.
+    const cells = new Map<string, { r: number; c: number }[]>();
+    const ranges = new Map<string, Range[]>();
+    const listOf = <T>(map: Map<string, T[]>, k: string): T[] => {
+      let list = map.get(k);
+      if (!list) map.set(k, (list = []));
+      return list;
+    };
+    for (const key in model) {
+      const g = decodeRange(key.replace(/^range:/, ''));
+      if (!g) continue;
+      const k = JSON.stringify(rule(model[key]));
+      if (g.r0 === g.r1 && g.c0 === g.c1) listOf(cells, k).push({ r: g.r0, c: g.c0 });
+      else listOf(ranges, k).push(g);
+    }
+    cells.forEach((list, k) => listOf(ranges, k).push(...mergeCellsIntoRanges(list)));
+    return [...ranges].map(([k, list]) => ({ ranges: list, ...(JSON.parse(k) as { type: string | undefined; formulae: string[] }) }));
+  }
+
+  /** The objects of a sheet now (see SheetObjects); throws for an unknown sheet. */
+  objectsOf(id: SheetId): SheetObjects {
+    const ctx = this.ctxOf(id);
+    if (!ctx) throw new Error('objectsOf: unknown sheet');
+    return this.objectsNow(ctx);
+  }
+
+  /** Sets object fields of a sheet (a field set to undefined = as loaded again). */
+  setObjects(id: SheetId, next: Partial<SheetObjects>): void {
+    const ctx = this.allSheets.get(id);
+    if (!ctx) throw new Error('setObjects: unknown sheet');
+    const o = ctx.view.objects as Record<string, unknown>;
+    for (const [k, v] of Object.entries(next)) {
+      if (v === undefined) delete o[k];
+      else o[k] = v;
+    }
+    ctx.mergeIndex = undefined;
+    ctx.lists.clear();
+  }
+
+  /** Builds SheetView.formulas (and the loaded used range) of every sheet whose formulas are in memory (once; big lazy sheets have none to build). */
+  ensureFormulaIndex(): void {
+    for (const ctx of this.allSheets.values()) {
+      if (ctx.view.formulas || isLazyWorksheet(ctx.ws)) continue;
+      const map = new Map<number, string>();
+      // Plain loops: 100,000 x 50 cells are walked on the first structural edit (forEach callbacks are ~3x slower).
+      const rowsList = ctx.ws._rows;
+      for (let r = 0; r < rowsList.length; r++) {
+        const cellsList = rowsList[r]?._cells;
+        if (!cellsList) continue;
+        for (let c = 0; c < cellsList.length; c++) {
+          const xv = cellsList[c]?._value;
+          if (!xv || xv.type !== VT.Formula) continue;
+          const m = xv.model;
+          let text: string | undefined;
+          if (typeof m.formula === 'string' && m.formula) text = m.formula.startsWith('=') ? m.formula.slice(1) : m.formula;
+          else if (typeof m.sharedFormula === 'string') {
+            const master = decodeCell(m.sharedFormula);
+            const mf = master ? ctx.ws._rows[master.r]?._cells[master.c]?._value?.model?.formula : undefined;
+            if (master && typeof mf === 'string') text = translateFormula(mf.startsWith('=') ? mf.slice(1) : mf, r - master.r, c - master.c);
+          }
+          if (text !== undefined) map.set(cellKey(r, c), text);
+        }
+      }
+      ctx.view.formulas = map;
+      // The first structural edit also needs the loaded used range (usedThroughView): ~25 ms on 100,000 x 50.
+      ctx.cellExtent ??= this.usedRange(ctx.ws, [], [], undefined, DEFAULT_COL_WIDTH_PX, ptToPx(DEFAULT_ROW_HEIGHT_PT));
+    }
+  }
+
+  /**
+   * Visits the formulas of a sheet as they are now: loaded ones (SheetView.formulas; cells the overlay replaces are left
+   * out) then typed ones (overlay; `o` = the entry). Call ensureFormulaIndex first.
+   */
+  forEachFormula(id: SheetId, visit: (key: number, rowId: number, colId: number, text: string, o: CellOverride | undefined) => void): void {
+    const view = this.allSheets.get(id)?.view;
+    if (!view) return;
+    for (const [key, text] of view.formulas ?? []) {
+      const o = view.over.get(key);
+      if (o && !isStyleOnly(o)) continue;
+      const rowId = Math.floor(key / CELL_KEY_COLS);
+      visit(key, rowId, key - rowId * CELL_KEY_COLS, text, undefined);
+    }
+    for (const [key, o] of view.over) {
+      if (o.f === undefined) continue;
+      const rowId = Math.floor(key / CELL_KEY_COLS);
+      visit(key, rowId, key - rowId * CELL_KEY_COLS, o.f, o);
+    }
+  }
+
+  /** Sets (or removes, undefined) one SheetView.formulas entry; returns the one it replaced. */
+  setFormulaEntry(id: SheetId, key: number, text: string | undefined): string | undefined {
+    const view = this.allSheets.get(id)?.view;
+    if (!view?.formulas) throw new Error('setFormulaEntry: no formula index');
+    const prev = view.formulas.get(key);
+    if (text === undefined) view.formulas.delete(key);
+    else view.formulas.set(key, text);
+    return prev;
+  }
+
+  /** Sets (or removes) one overlay entry of any sheet (deleted ones too); returns the one it replaced. */
+  setOverrideById(id: SheetId, key: number, o: CellOverride | undefined): CellOverride | undefined {
+    const view = this.allSheets.get(id)?.view;
+    if (!view) throw new Error('setOverrideById: unknown sheet');
+    const prev = view.over.get(key);
+    const rowId = Math.floor(key / CELL_KEY_COLS);
+    setOverride(view, rowId, key - rowId * CELL_KEY_COLS, o);
+    return prev;
+  }
+
+  /** Defined names now (file syntax), or undefined when they could not be read (callers fail closed). */
+  definedNamesNow(): DefinedName[] | undefined {
+    if (this.names) return this.names;
+    const extras = workbookExtras.get(this.workbook);
+    if (extras) return extras.workbookFacts?.names;
+    // A workbook built in memory (not loaded from a file): only an empty ExcelJS name list is known for sure.
+    const model = (this.wb.definedNames as { model?: unknown[] } | undefined)?.model;
+    return Array.isArray(model) && model.length ? undefined : [];
+  }
+
+  /** (v0.2.2) The defined names now: name and formula text (file syntax), in file order. */
+  definedNames(): { name: string; text: string }[] {
+    return (this.definedNamesNow() ?? []).map((n) => ({ name: n.name, text: n.text }));
+  }
+
+  /** The defined names an edit set (undefined = as loaded). */
+  definedNamesEdited(): DefinedName[] | undefined {
+    return this.names;
+  }
+
+  /** Replaces the defined names (undefined = as loaded). */
+  setDefinedNames(names: DefinedName[] | undefined): void {
+    this.names = names?.slice();
+    this.links.clear();
+    for (const ctx of this.sheets) ctx.lists.clear();
+  }
+
+  /** The loaded sheet a localSheetId names (its position in workbook.xml <sheets>, chart sheets counted), or undefined. */
+  sheetIdOfLocal(local: number): SheetId | undefined {
+    const index = this.wb.worksheets.findIndex((ws, i) => (typeof ws.orderNo === 'number' ? ws.orderNo : i) === local);
+    return index < 0 ? undefined : this.loadedIds[index];
+  }
+
+  /** Column ids of the cells that exist in a content row (loaded or in the overlay), any order. */
+  rowCellIds(id: SheetId, rowId: number): number[] {
+    const ctx = this.ctxOf(id);
+    if (!ctx) return [];
+    const out: number[] = [];
+    const cells = rowId < NEW_ROW_BASE ? ctx.ws._rows[rowId]?._cells : undefined;
+    if (cells) for (let c = 0; c < cells.length; c++) if (cells[c]) out.push(c);
+    const extra = ctx.view.overRows.get(rowId);
+    if (extra) for (const c of extra) if (!cells?.[c]) out.push(c);
+    return out;
+  }
+
+  /** = rowCellIds limited to the column ids of `set`, without building an array (structure checks visit 100,000 rows). */
+  rowCellIdsIn(id: SheetId, rowId: number, set: ColSet, visit: (colId: number) => void): void {
+    const ctx = this.ctxOf(id);
+    if (!ctx) return;
+    const cells = rowId < NEW_ROW_BASE ? ctx.ws._rows[rowId]?._cells : undefined;
+    const extra = ctx.view.overRows.get(rowId);
+    if (set.ids.length <= 16) {
+      for (let k = 0; k < set.ids.length; k++) if (cells?.[set.ids[k]] || extra?.has(set.ids[k])) visit(set.ids[k]);
+      return;
+    }
+    if (cells) for (let c = set.from; c < cells.length; c++) if (set.flag[c] && cells[c]) visit(c);
+    if (extra) for (const c of extra) if (set.flag[c] && !cells?.[c]) visit(c);
+  }
+
+  /** Content row ids that have cells (loaded rows and overlay rows), any order. */
+  contentRowIds(id: SheetId): number[] {
+    const ctx = this.ctxOf(id);
+    if (!ctx) return [];
+    const out: number[] = [];
+    ctx.ws._rows.forEach((row, r) => {
+      if (row && row._cells.length) out.push(r);
+    });
+    for (const rowId of ctx.view.overRows.keys()) if (!ctx.ws._rows[rowId]?._cells.length) out.push(rowId);
+    return out;
+  }
+
+  /** The loaded cell (rowId, colId) has a note (legacy or threaded). */
+  noteById(id: SheetId, rowId: number, colId: number): boolean {
+    const ctx = this.ctxOf(id);
+    if (!ctx) return false;
+    if (ctx.threadedNotes?.has(rowId * MAX_COLS + colId)) return true;
+    const cell = rowId < NEW_ROW_BASE && colId < NEW_COL_BASE ? ctx.ws._rows[rowId]?._cells[colId] : undefined;
+    return !!cell && !!noteText(cell);
+  }
+
+  /** The sheet shows threaded comments (structural edits are refused there until they are checked in Excel, D-074 a). */
+  hasThreadedNotes(id: SheetId): boolean {
+    return !!this.ctxOf(id)?.threadedNotes?.size;
+  }
+
+  /** The value a sort compares for the cell (rowId, colId): its content now (a formula: its cached result). */
+  valueById(id: SheetId, rowId: number, colId: number): FileValue | undefined {
+    const ctx = this.ctxOf(id);
+    if (!ctx) return undefined;
+    // overRows first: a Map.get with a small row id is much faster than one with a big cell key (sort: 100,000 rows).
+    const o = ctx.view.overRows.get(rowId)?.has(colId) ? ctx.view.over.get(cellKey(rowId, colId)) : undefined;
+    if (o && !isStyleOnly(o)) {
+      if (o.t === 'e') return typeof o.v === 'string' ? { t: 'e', v: o.v } : undefined;
+      if (o.t === 'z' || o.v === undefined || o.v === null) return undefined;
+      return typeof o.v === 'number' ? { t: 'n', v: o.v } : typeof o.v === 'boolean' ? { t: 'b', v: o.v } : { t: 's', v: String(o.v) };
+    }
+    const cell = rowId < NEW_ROW_BASE && colId < NEW_COL_BASE ? ctx.ws._rows[rowId]?._cells[colId] : undefined;
+    if (!cell) return undefined;
+    const xv = cell._value;
+    const m = xv.model;
+    switch (xv.type) {
+      case VT.Number:
+        return typeof m.value === 'number' ? { t: 'n', v: m.value } : undefined;
+      case VT.Date: {
+        const serial = m.value instanceof Date ? this.dateSerial(m.value) : undefined;
+        return serial === undefined ? undefined : { t: 'n', v: serial };
+      }
+      case VT.String:
+      case VT.SharedString:
+        return typeof m.value === 'string' ? { t: 's', v: m.value } : undefined;
+      case VT.RichText:
+        return { t: 's', v: richTextPlain(m.value) };
+      case VT.Boolean:
+        return typeof m.value === 'boolean' ? { t: 'b', v: m.value } : undefined;
+      case VT.Error:
+        return { t: 'e', v: String((m.value as { error?: unknown } | undefined)?.error ?? '#VALUE!') };
+      case VT.Hyperlink:
+        return typeof m.text === 'string' ? { t: 's', v: m.text } : typeof m.text === 'number' ? { t: 'n', v: m.text } : undefined;
+      case VT.Formula:
+        return this.resultValue(m.result);
+      default:
+        return undefined;
+    }
+  }
+
+  /**
+   * out[k] = the value of the loaded number cell (rowIds[k], colId) when it has no overlay entry, else NaN (ask
+   * valueById). Sort keys of 100,000 rows without an object per row.
+   */
+  numbersById(id: SheetId, rowIds: ArrayLike<number>, colId: number, out: Float64Array): void {
+    out.fill(NaN);
+    const ctx = this.ctxOf(id);
+    if (!ctx || colId >= NEW_COL_BASE) return;
+    const rows = ctx.ws._rows;
+    const overRows = ctx.view.overRows;
+    for (let k = 0; k < rowIds.length; k++) {
+      const rowId = rowIds[k];
+      if (rowId >= NEW_ROW_BASE || overRows.get(rowId)?.has(colId)) continue;
+      const xv = rows[rowId]?._cells[colId]?._value;
+      if (xv && xv.type === VT.Number && typeof xv.model.value === 'number') out[k] = xv.model.value;
+    }
+  }
+
+  /** Is the row at logical position r hidden (its own hidden flag or a 0 height)? */
+  rowHiddenAt(id: SheetId, r: number): boolean {
+    const ctx = this.ctxOf(id);
+    if (!ctx) return false;
+    const rowId = ctx.view.rowMap.get(r);
+    const size = ctx.view.rowProps.get(rowId)?.size;
+    if (size === 0) return true;
+    const row = rowId < NEW_ROW_BASE ? ctx.ws._rows[rowId] : undefined;
+    return !!row && (!!row.hidden || (size === undefined && row.height === 0));
+  }
+
+  /** Row ids (rowMap ids) where rowHiddenAt is true, in one pass (sort: no lookup per row of 100,000). */
+  hiddenRowIds(id: SheetId): Set<number> {
+    const out = new Set<number>();
+    const ctx = this.ctxOf(id);
+    if (!ctx) return out;
+    const props = ctx.view.rowProps;
+    for (const [rowId, p] of props) if (p.size === 0) out.add(rowId);
+    ctx.ws._rows.forEach((row, rowId) => {
+      if (row && (row.hidden || (row.height === 0 && props.get(rowId)?.size === undefined))) out.add(rowId);
+    });
+    return out;
+  }
+
+  /** The loaded cell at logical (r, c) holds rich text (a replace would drop its formatting runs). */
+  isRichTextAt(id: SheetId, r: number, c: number): boolean {
+    const st = this.cellState(id, r, c);
+    const ctx = this.ctxOf(id);
+    if (!st || !ctx || (st.override && !isStyleOnly(st.override))) return false;
+    const cell = st.rowId < NEW_ROW_BASE && st.colId < NEW_COL_BASE ? ctx.ws._rows[st.rowId]?._cells[st.colId] : undefined;
+    return cell?._value.type === VT.RichText;
+  }
+
+  /**
+   * (v0.2.2) The loaded format of the cell at logical (r, c) has quotePrefix (text typed with a leading apostrophe);
+   * undefined = FileStudio cannot tell (the cell or its format was changed by an edit, or the styles were not readable).
+   */
+  quotePrefixAt(id: SheetId, r: number, c: number): boolean | undefined {
+    const st = this.cellState(id, r, c);
+    const ctx = this.ctxOf(id);
+    if (!st || !ctx || st.override) return undefined;
+    const extras = workbookExtras.get(this.workbook);
+    if (!extras) return false; // built in memory: no file formats
+    const set = extras.raw?.xfQuotePrefix;
+    if (!set) return undefined;
+    const style = st.rowId < NEW_ROW_BASE && st.colId < NEW_COL_BASE ? ctx.ws._rows[st.rowId]?._cells[st.colId]?.style : undefined;
+    const loaded = style ? extras.xfByStyle.get(style) : undefined;
+    if (loaded) return set.has(loaded.xf);
+    if (!style || !Object.keys(style).length) return set.has(0); // no s attribute (ExcelJS: no or an empty object): cell format 0
+    return set.size ? undefined : false;
+  }
+
+  /** A number in this format reads differently in Excel's formula bar (a date, a time, a percentage). */
+  numberEditsDifferently(fmt: string): boolean {
+    return fmt !== 'General' && (this.formatter.isDate(fmt) || isPercentFormat(fmt));
+  }
+
+  /** Some big (lazy) sheet has formulas (or it could not tell): FileStudio cannot check or rewrite them. */
+  lazyFormulas(): boolean {
+    return this.sheets.some((ctx) => lazySheetHasFormula(ctx.ws) === true);
+  }
+
+  /** Raises the next new row / column id of a sheet (redo of an insert reuses the ids the plan chose). */
+  claimIds(id: SheetId, axis: 'row' | 'col', end: number): void {
+    const view = this.allSheets.get(id)?.view;
+    if (!view) throw new Error('claimIds: unknown sheet');
+    if (axis === 'row') view.nextRowId = Math.max(view.nextRowId, end);
+    else view.nextColId = Math.max(view.nextColId, end);
+  }
+
+  /**
+   * Puts a copy of sheet `src` named `name` with id 's' + n at tab position `index` (display only). The copy shares the
+   * loaded worksheet (never changed) and gets copies of the view (maps, overlay, sizes, objects, formulas). Redo brings
+   * back the copy made the first time (later edits of the copy were undone before).
+   */
+  duplicateSheet(src: SheetId, n: number, name: string, index: number): void {
+    const id: SheetId = `s${n}`;
+    if (this.sheetById.has(id)) throw new Error(`duplicateSheet: sheet ${id} exists`);
+    let ctx = this.allSheets.get(id);
+    if (!ctx) {
+      const from = this.ctxOf(src);
+      if (!from) throw new Error('duplicateSheet: unknown sheet');
+      const v = from.view;
+      const view: SheetView = {
+        ...v,
+        id,
+        rowMap: v.rowMap.clone(),
+        contentMap: v.contentMap.clone(),
+        colMap: v.colMap.clone(),
+        over: new Map(v.over),
+        overRows: new Map([...v.overRows].map(([k, set]) => [k, new Set(set)])),
+        rowProps: new Map(v.rowProps),
+        colProps: new Map(v.colProps),
+        objects: { ...this.objectsNow(from) },
+        props: { name },
+        formulas: v.formulas ? new Map(v.formulas) : undefined,
+      };
+      ctx = { ...from, index, id, view, lists: new Map(), mergeIndex: undefined, loadedExtent: undefined, cellExtent: undefined };
+      this.allSheets.set(id, ctx);
+    }
+    this.maxSheetNumber = Math.max(this.maxSheetNumber, n);
+    this.placeSheets([...this.sheets.slice(0, index), ctx, ...this.sheets.slice(index)]);
+  }
+
+  /** Used range of a sheet whose rows or columns moved: loaded cells through the maps, overlay cells and objects now. */
+  private usedThroughView(ctx: SheetContext, colPx: number, rowPx: number): { rowCount: number; colCount: number } {
+    const v = ctx.view;
+    const base = (ctx.cellExtent ??= this.usedRange(ctx.ws, [], [], undefined, colPx, rowPx));
+    let rows = Math.max(mapExtent(v.contentMap, base.rowCount), mapExtent(v.rowMap, base.rowCount));
+    let cols = mapExtent(v.colMap, base.colCount);
+    for (const [rowId, colIds] of v.overRows) {
+      for (const colId of colIds) {
+        const o = v.over.get(cellKey(rowId, colId));
+        if (!o || !((o.t !== undefined && o.t !== 'z' && o.v !== undefined && o.v !== null) || o.f !== undefined || !!o.s)) continue;
+        const r = v.contentMap.positionOf(rowId);
+        const c = v.colMap.positionOf(colId);
+        if (r < 0 || c < 0) continue;
+        rows = Math.max(rows, r + 1);
+        cols = Math.max(cols, c + 1);
+      }
+    }
+    const o = this.objectsNow(ctx);
+    const ext = this.objectsExtent(o.merges, o.images.filter((x) => x.anchor.src).map((x) => x.anchor), o.autoFilter ?? undefined, colPx, rowPx);
+    return { rowCount: Math.max(1, rows, ext.rows), colCount: Math.max(1, cols, ext.cols) };
   }
 
   getRows(sheet: number, start: number, end: number, c0?: number, c1?: number): { rows: RowData[]; styles: [number, CellStyle][] } {
@@ -5504,18 +6194,23 @@ export class WorkbookModel implements GridSource {
     const lo = Math.max(0, Math.floor(start) || 0);
     const hi = Math.min(Math.floor(end) || 0, viewRowLimit(view), MAX_ROWS);
     const [colLo, colHi] = columnWindow(c0, c1);
-    // Multi-cell legacy array formulas of the (unmoved) base positions reaching into this window.
-    const arrays = view.contentMap.identity && ctx.arrayRanges.length ? ctx.arrayRanges.filter((a) => a.range.r0 < hi && a.range.r1 >= lo) : [];
+    // Multi-cell legacy array formulas reaching into this window, at their current positions (master = top-left, by id).
+    const arrays: ArrayFormulaInfo[] = !ctx.arrayRanges.length
+      ? []
+      : view.objects.arrays
+        ? view.objects.arrays.filter((a) => !a.dynamic && (a.range.r0 !== a.range.r1 || a.range.c0 !== a.range.c1) && a.range.r0 < hi && a.range.r1 >= lo).map((a) => ({ r: a.rowId, c: a.colId, range: a.range, dynamic: false }))
+        : ctx.arrayRanges.filter((a) => a.range.r0 < hi && a.range.r1 >= lo);
     const rows: RowData[] = [];
     const used = new Set<number>();
     for (let r = lo; r < hi; r++) {
       const rowId = view.contentMap.get(r);
       const cells: CellData[] = [];
       this.visitRowCells(ctx, rowId, colLo, colHi, (c, cell, colId, o) => {
-        const data = o ? this.overrideCellData(ctx, cell, rowId, colId, c, o) : cell ? this.safeCellData(cell, rowId, colId, ctx) : undefined;
+        const styleOnly = !!o && isStyleOnly(o);
+        const data = o && !styleOnly ? this.overrideCellData(ctx, cell, rowId, colId, c, o) : styleOnly ? this.styleOnlyCellData(ctx, cell, rowId, colId, c, o as CellOverride) : cell ? this.safeCellData(cell, rowId, colId, ctx) : undefined;
         if (data) {
           data.c = c;
-          if (!o && arrays.length && data.f === undefined) this.markArrayMember(data, r, c, arrays, ctx);
+          if ((!o || styleOnly) && arrays.length && data.f === undefined) this.markArrayMember(data, r, c, arrays, ctx, !!view.objects.arrays);
           cells.push(data);
           if (data.s) used.add(data.s);
         }
@@ -5560,23 +6255,40 @@ export class WorkbookModel implements GridSource {
       for (; k < ex.length; k++) if (!visit(ex[k], undefined, ex[k], view.over.get(cellKey(rowId, ex[k])))) return;
       return;
     }
-    // Moved columns: walk the logical columns (P4 may add an inverse map; only edit-model tests get here before that).
-    const lim = Math.min(colHi, view.colMap.len - 1);
-    for (let c = colLo; c <= lim; c++) {
-      const colId = view.colMap.get(c);
+    // (v0.2.2) Moved columns: the existing cells of the row (by column id) at their positions, in position order.
+    const found: [c: number, colId: number][] = [];
+    for (let colId = 0; colId < cells.length; colId++) {
+      if (!cells[colId]) continue;
+      const c = view.colMap.positionOf(colId);
+      if (c >= colLo && c <= colHi) found.push([c, colId]);
+    }
+    if (extra) {
+      for (const colId of extra) {
+        if (colId < cells.length && cells[colId]) continue;
+        const c = view.colMap.positionOf(colId);
+        if (c >= colLo && c <= colHi) found.push([c, colId]);
+      }
+    }
+    found.sort((a, b) => a[0] - b[0]);
+    for (const [c, colId] of found) {
       const cell = colId < NEW_COL_BASE ? cells[colId] : undefined;
       const o = extra?.has(colId) ? view.over.get(cellKey(rowId, colId)) : undefined;
-      if ((cell || o) && !visit(c, cell, colId, o)) return;
+      if (!visit(c, cell, colId, o)) return;
     }
   }
 
   /** Style index a cell has before any override: its own style, else the row's / column's default for a missing cell. */
   private baseStyleIndex(ctx: SheetContext, cell: XCell | undefined, rowId: number, colId: number): number {
     if (cell) return this.styleTable.indexOf(cell.style);
-    const row = rowId < NEW_ROW_BASE ? ctx.ws._rows[rowId] : undefined;
-    if (row && !isStyleEmpty(row.style)) return this.styleTable.indexOf(row.style);
-    const column = colId < NEW_COL_BASE ? ctx.ws._columns?.[colId] : undefined;
-    return column && !isStyleEmpty(column.style) ? this.styleTable.indexOf(column.style) : 0;
+    return this.lineStyle(ctx, 'row', rowId) ?? this.lineStyle(ctx, 'col', colId) ?? 0;
+  }
+
+  /** (v0.2.2) The own format of a row / column (an edit's first, else the loaded one); undefined = it has none. */
+  private lineStyle(ctx: SheetContext, axis: 'row' | 'col', id: number): number | undefined {
+    const set = (axis === 'row' ? ctx.view.rowProps : ctx.view.colProps).get(id)?.s;
+    if (set !== undefined) return set;
+    const line = axis === 'row' ? (id < NEW_ROW_BASE ? ctx.ws._rows[id] : undefined) : id < NEW_COL_BASE ? ctx.ws._columns?.[id] : undefined;
+    return line && !isStyleEmpty(line.style) ? this.styleTable.indexOf(line.style) : undefined;
   }
 
   /** A cell the overlay replaces: its content comes from the override, its style / note from the override / the base cell. */
@@ -5606,6 +6318,19 @@ export class WorkbookModel implements GridSource {
     return out;
   }
 
+  /** (v0.2.2) A cell whose format an edit changed: the loaded content with the override's style (an empty cell shows only the style). */
+  private styleOnlyCellData(ctx: SheetContext, cell: XCell | undefined, rowId: number, colId: number, c: number, o: CellOverride): CellData | undefined {
+    const s = o.s ?? this.baseStyleIndex(ctx, cell, rowId, colId);
+    // The loaded content, shown in the new style's number format.
+    let out = cell ? this.safeCellData(cell, rowId, colId, ctx, s === this.styleTable.indexOf(cell.style) ? undefined : s) : undefined;
+    if (!out) out = { c, t: 'z' };
+    if (s) out.s = s;
+    else delete out.s;
+    // An empty cell in a formatted row / column is sent even with the default style: else the grid shows the line's format.
+    if (out.t === 'z' && !out.s && !out.note && !this.lineStyle(ctx, 'row', rowId) && !this.lineStyle(ctx, 'col', colId)) return undefined;
+    return out;
+  }
+
   private overrideValueCell(c: number, o: CellOverride, fmt: string): CellData {
     if (o.t === 'e') return { c, t: 'e', v: String(o.v), w: String(o.v) };
     return this.valueCell(c, o.v, fmt, undefined);
@@ -5623,10 +6348,11 @@ export class WorkbookModel implements GridSource {
   }
 
   /** A cell inside a multi-cell legacy array formula shows the range's formula, as Excel's formula bar does. */
-  private markArrayMember(data: CellData, r: number, c: number, arrays: readonly ArrayFormulaInfo[], ctx: SheetContext): void {
+  private markArrayMember(data: CellData, r: number, c: number, arrays: readonly ArrayFormulaInfo[], ctx: SheetContext, moved = false): void {
     for (const a of arrays) {
       const g = a.range;
-      if (r < g.r0 || r > g.r1 || c < g.c0 || c > g.c1 || (r === a.r && c === a.c)) continue;
+      // `moved`: (a.r, a.c) are the master's ids and the range is at its current position (master = its top-left cell).
+      if (r < g.r0 || r > g.r1 || c < g.c0 || c > g.c1 || (moved ? r === g.r0 && c === g.c0 : r === a.r && c === a.c)) continue;
       const master = ctx.ws._rows[a.r]?._cells[a.c]?._value;
       if (master?.model?.shareType !== 'array') return; // the master is gone (an edit since loading)
       const f = this.formulaText(master, a.r, a.c, ctx);
@@ -5677,7 +6403,7 @@ export class WorkbookModel implements GridSource {
       let go = true;
       this.visitRowCells(ctx, view.contentMap.get(r), c0, c1, (_c, cell, _colId, o) => {
         if (!acc.tick()) return (go = false);
-        acc.add(o ? this.overrideStat(o) : cell ? this.statValue(cell) : undefined);
+        acc.add(o && !isStyleOnly(o) ? this.overrideStat(o) : cell ? this.statValue(cell) : undefined);
         return true;
       });
       return go;
@@ -5746,11 +6472,14 @@ export class WorkbookModel implements GridSource {
         let found: string | undefined;
         this.visitRowCells(ctx, rowId, c0, c1, (_c, cell, colId, o) => {
           if (++work > STATS_CELL_CAP) return false;
-          if (o) {
+          if (o && !isStyleOnly(o)) {
             if (this.overrideStat(o) !== undefined && typeof this.overrideStat(o) === 'number') {
               found = this.styleTable.styles[o.s ?? this.baseStyleIndex(ctx, cell, rowId, colId)].numFmt ?? 'General';
               return false;
             }
+          } else if (o && cell && typeof this.statValue(cell) === 'number') {
+            found = this.styleTable.styles[o.s ?? this.baseStyleIndex(ctx, cell, rowId, colId)].numFmt ?? 'General';
+            return false;
           } else if (cell && typeof this.statValue(cell) === 'number') {
             found = this.statNumFmt(cell);
             return false;
@@ -5779,7 +6508,7 @@ export class WorkbookModel implements GridSource {
       return {
         index: ctx.index,
         id: ctx.id,
-        name: String(ws.name ?? `Sheet${ctx.index + 1}`),
+        name: ctx.view.props.name ?? String(ws.name ?? `Sheet${ctx.index + 1}`),
         state: ws.state === 'hidden' || ws.state === 'veryHidden' ? ws.state : 'visible',
         rowCount: Math.max(1, ws._rows?.length ?? 0),
         colCount: Math.min(MAX_COLS, colCount),
@@ -5803,38 +6532,49 @@ export class WorkbookModel implements GridSource {
     const defaultRowHeight = typeof props.defaultRowHeight === 'number' && props.defaultRowHeight > 0 ? ptToPx(props.defaultRowHeight) : ptToPx(DEFAULT_ROW_HEIGHT_PT);
     const defaultColWidth = typeof props.defaultColWidth === 'number' && props.defaultColWidth > 0 ? widthToPx(props.defaultColWidth) : DEFAULT_COL_WIDTH_PX;
     const view = ws.views?.[0];
-    const merges = this.sheetMerges(ws);
-    const images = this.sheetImages(ws);
-    const autoFilter = decodeAutoFilter(ws.autoFilter);
-    const used = this.usedRange(ws, merges, images, autoFilter, defaultColWidth, defaultRowHeight);
-    ctx.loadedExtent = used;
-    // Edited cells beyond the loaded used range extend it (the overlay of EDITING).
-    const extent = viewExtent(ctx.view);
-    const rowCount = Math.max(used.rowCount, extent.rows);
-    const colCount = Math.max(used.colCount, extent.cols);
+    const merges = ctx.view.objects.merges?.slice() ?? this.sheetMerges(ws);
+    const objects = ctx.view.objects;
+    const images = objects.images ? objects.images.map((x) => x.anchor) : this.sheetImages(ws);
+    const autoFilter = this.autoFilterNow(ctx);
+    let rowCount: number;
+    let colCount: number;
+    if (viewMoved(ctx.view)) {
+      // (v0.2.2) Rows / columns moved: the used range through the maps (loaded extent from the unmoved base).
+      ({ rowCount, colCount } = this.usedThroughView(ctx, defaultColWidth, defaultRowHeight));
+    } else {
+      const used = this.usedRange(ws, merges, images, autoFilter, defaultColWidth, defaultRowHeight);
+      ctx.loadedExtent = used;
+      // Edited cells beyond the loaded used range extend it (the overlay of EDITING).
+      const extent = viewExtent(ctx.view);
+      rowCount = Math.max(used.rowCount, extent.rows);
+      colCount = Math.max(used.colCount, extent.cols);
+    }
+    const pane = objects.pane;
     const meta: SheetMeta = {
       index: ctx.index,
       id: ctx.id,
-      name: ws.name,
+      name: sheetNameOf(ctx),
       state: ws.state === 'hidden' || ws.state === 'veryHidden' ? ws.state : 'visible',
       rowCount,
       colCount,
       defaultColWidth,
       defaultRowHeight,
-      cols: this.colInfos(ws, colCount, defaultColWidth),
-      rows: this.rowInfos(ws, defaultRowHeight),
+      cols: withLineProps(this.colInfos(ws, colCount, defaultColWidth), ctx.view.colProps, ctx.view.colMap, defaultColWidth, colCount + COL_STYLE_MARGIN),
+      rows: withLineProps(this.rowInfos(ws, defaultRowHeight), ctx.view.rowProps, ctx.view.rowMap, defaultRowHeight, MAX_ROWS),
       merges,
-      frozen:
-        view?.state === 'frozen'
+      frozen: pane
+        ? { rows: pane.ySplit, cols: pane.xSplit }
+        : view?.state === 'frozen'
           ? { rows: clampInt(view.ySplit, 0, MAX_ROWS), cols: clampInt(view.xSplit, 0, MAX_COLS) }
           : { rows: 0, cols: 0 },
       showGridLines: view?.showGridLines !== false,
       zoom: typeof view?.zoomScale === 'number' && view.zoomScale > 0 ? Math.max(10, Math.min(400, view.zoomScale)) : 100,
-      conditionalFormats: this.sheetConditionalFormats(ws),
+      conditionalFormats: objects.conditionalFormats ?? this.sheetConditionalFormats(ws),
       images,
     };
-    const tabColor = resolveColor(props.tabColor, this.palette);
+    const tabColor = ctx.view.props.tabColor !== undefined ? ctx.view.props.tabColor : resolveColor(props.tabColor, this.palette);
     if (tabColor) meta.tabColor = tabColor;
+    if (ctx.view.props.state) meta.state = ctx.view.props.state;
     if (view?.rightToLeft) meta.rightToLeft = true;
     if (autoFilter) meta.autoFilter = autoFilter;
     let validations: ListValidation[] = [];
@@ -5888,6 +6628,14 @@ export class WorkbookModel implements GridSource {
         maxRow = Math.max(maxRow, r + 1);
       }
     });
+    const ext = this.objectsExtent(merges, images, autoFilter, colPx, rowPx);
+    return { rowCount: Math.max(1, maxRow, ext.rows), colCount: Math.max(1, maxCol, ext.cols) };
+  }
+
+  /** How far merges, pictures and the autoFilter reach (rows / columns). */
+  private objectsExtent(merges: readonly Range[], images: readonly ImageAnchor[], autoFilter: Range | undefined, colPx: number, rowPx: number): { rows: number; cols: number } {
+    let maxRow = 0;
+    let maxCol = 0;
     for (const m of merges) {
       maxRow = Math.max(maxRow, m.r1 + 1);
       maxCol = Math.max(maxCol, m.c1 + 1);
@@ -5904,7 +6652,7 @@ export class WorkbookModel implements GridSource {
       maxRow = Math.max(maxRow, autoFilter.r1 + 1);
       maxCol = Math.max(maxCol, autoFilter.c1 + 1);
     }
-    return { rowCount: Math.max(1, maxRow), colCount: Math.max(1, maxCol) };
+    return { rows: maxRow, cols: maxCol };
   }
 
   private colInfos(ws: XWorksheet, colCount: number, defaultPx: number): Record<number, ColInfo> {
@@ -5972,22 +6720,24 @@ export class WorkbookModel implements GridSource {
   }
 
   private sheetImages(ws: XWorksheet): ImageAnchor[] {
+    return this.sheetImageObjects(ws).flatMap((x) => (x.anchor.src ? [x.anchor] : []));
+  }
+
+  /** (v0.2.2) Every picture of a sheet with its anchor kind; `src` '' = a format the webview cannot show (it is still on the sheet). */
+  private sheetImageObjects(ws: XWorksheet): SheetObjects['images'] {
     let images: XImage[] = [];
     try {
       images = ws.getImages?.() ?? [];
     } catch {
       return [];
     }
-    const out: ImageAnchor[] = [];
+    const out: SheetObjects['images'] = [];
     for (const image of images) {
       const range = image?.range;
       if (!range?.tl) {
         continue;
       }
-      const src = this.imageUri(image.imageId);
-      if (!src) {
-        continue;
-      }
+      const src = this.imageUri(image.imageId) ?? '';
       const anchor: ImageAnchor = { from: anchorPoint(range.tl), src };
       if (range.br) anchor.to = anchorPoint(range.br);
       const w = range.ext?.width;
@@ -5995,7 +6745,8 @@ export class WorkbookModel implements GridSource {
       if (typeof w === 'number' && typeof h === 'number' && (w > 0 || h > 0)) {
         anchor.ext = { w: Math.round(w), h: Math.round(h) };
       }
-      out.push(anchor);
+      const editAs = (range as { editAs?: unknown }).editAs;
+      out.push({ anchor, kind: range.br ? 'twoCell' : 'oneCell', editAs: editAs === 'oneCell' || editAs === 'absolute' || editAs === 'twoCell' ? editAs : undefined });
     }
     return out;
   }
@@ -6091,17 +6842,17 @@ export class WorkbookModel implements GridSource {
 
   // ----- cells -----
 
-  private safeCellData(cell: XCell, r: number, c: number, ctx: SheetContext): CellData | undefined {
+  private safeCellData(cell: XCell, r: number, c: number, ctx: SheetContext, s?: number): CellData | undefined {
     try {
-      return this.cellData(cell, r, c, ctx);
+      return this.cellData(cell, r, c, ctx, s);
     } catch {
       return undefined; // a malformed cell must not break the whole window
     }
   }
 
-  /** One ExcelJS cell -> CellData; undefined when the cell carries nothing to show. */
-  private cellData(cell: XCell, r: number, c: number, ctx: SheetContext): CellData | undefined {
-    const s = this.styleTable.indexOf(cell.style);
+  /** One ExcelJS cell -> CellData; undefined when the cell carries nothing to show. `restyle`: (v0.2.2) a format edit's style index. */
+  private cellData(cell: XCell, r: number, c: number, ctx: SheetContext, restyle?: number): CellData | undefined {
+    const s = restyle ?? this.styleTable.indexOf(cell.style);
     const fmt = this.styleTable.styles[s].numFmt ?? 'General';
     const font = cell.style?.font;
     const xv = cell._value;
@@ -6131,7 +6882,13 @@ export class WorkbookModel implements GridSource {
         break;
       }
       default:
-        out = this.valueCell(c, m.value, fmt, font);
+        // ExcelJS made a date-formatted number a Date; with another format (a format edit) it is the number again.
+        if (restyle !== undefined && m.value instanceof Date) {
+          const serial = this.dateSerial(m.value);
+          out = serial === undefined ? { c, t: 'e', v: '#VALUE!', w: '#VALUE!' } : this.numberCell(c, serial, fmt);
+        } else {
+          out = this.valueCell(c, m.value, fmt, font);
+        }
         break;
     }
     if (s) out.s = s;
@@ -6254,6 +7011,9 @@ export class WorkbookModel implements GridSource {
   /** Formula text; shared-formula dependents are translated from their master. */
   private formulaText(xv: XValue, r: number, c: number, ctx: SheetContext): string | undefined {
     const m = xv.model;
+    // (v0.2.2) After structural edits: the rewritten text of the loaded formula (r, c are the cell's ids).
+    const moved = ctx.view.formulas?.get(cellKey(r, c));
+    if (moved !== undefined) return showExternalRefs(displayFormula(moved), this.externalBooks);
     if (typeof m.formula === 'string' && m.formula) {
       return showExternalRefs(displayFormula(m.formula), this.externalBooks);
     }
@@ -6361,7 +7121,8 @@ export class WorkbookModel implements GridSource {
    */
   private sheetValidations(ctx: SheetContext): ListValidation[] {
     const model = ctx.ws.dataValidations?.model;
-    if (!model) {
+    const moved = ctx.view.objects.validations;
+    if (!model && !moved) {
       return [];
     }
     const byFormula = new Map<string, Range[]>();
@@ -6374,8 +7135,13 @@ export class WorkbookModel implements GridSource {
       if (list) list.push(...ranges);
       else byFormula.set(formula, ranges);
     };
-    const loaded = loadedValidations.get(model);
-    if (loaded) {
+    const loaded = model ? loadedValidations.get(model) : undefined;
+    if (moved) {
+      // (v0.2.2) After structural edits: the rules at their current positions, with their rewritten formulas.
+      for (const v of moved) if (v.type === 'list' && v.formulae[0] !== undefined && v.ranges.length) add(v.formulae[0], v.ranges.slice());
+    } else if (!model) {
+      return [];
+    } else if (loaded) {
       for (const { sqref, rule } of loaded) {
         const formula = formulaOf(rule);
         const ranges = formula === undefined ? [] : parseSqref(sqref.replace(/^range:/, ''));
@@ -6433,7 +7199,7 @@ export class WorkbookModel implements GridSource {
         const literal = firstStringLiteral(f);
         result = literal === undefined ? undefined : literal.split(',').map((item) => item.trim());
       } else {
-        result = this.rangeValues(ctx, f) ?? this.rangeValues(ctx, this.definedNameRange(f) ?? '');
+        result = this.rangeValues(ctx, f) ?? this.rangeValues(ctx, (this.names ? this.names.find((n) => n.local === undefined && n.name.toLowerCase() === f.toLowerCase())?.text : this.definedNameRange(f)) ?? '');
       }
     } catch (err) {
       if (err instanceof LazyListNeeds) {
@@ -6459,7 +7225,7 @@ export class WorkbookModel implements GridSource {
     if (!range) {
       return undefined;
     }
-    const target = sheet === undefined ? ctx : this.sheets.find((s) => s.ws.name.toLowerCase() === sheet.toLowerCase());
+    const target = sheet === undefined ? ctx : this.sheets.find((s) => sheetNameOf(s).toLowerCase() === sheet.toLowerCase());
     if (!target) {
       return undefined;
     }
@@ -6682,6 +7448,8 @@ export class IndexMap {
   /** Number of positions. */
   len: number;
   private pre: Float64Array | null = null;
+  /** (v0.2.2) Id -> position lookup (runs sorted by first id, explicit ids in a map); rebuilt after a change. */
+  private inv: { s: Float64Array; n: Float64Array; p: Float64Array; ids: Map<number, number> | null } | null = null;
 
   constructor(n: number) {
     this.pieces = n > 0 ? [{ s: 0, n }] : [];
@@ -6733,6 +7501,7 @@ export class IndexMap {
     const b: IndexPiece = 'ids' in pc ? { ids: pc.ids.subarray(off) } : { s: pc.s + off, n: pc.n - off };
     this.pieces.splice(i, 1, a, b);
     this.pre = null;
+    this.inv = null;
     return i + 1;
   }
 
@@ -6744,6 +7513,7 @@ export class IndexMap {
     const removed = this.pieces.splice(i, j - i, ...insert);
     this.len += insert.reduce((n, pc) => n + pieceLen(pc), 0) - count;
     this.pre = null;
+    this.inv = null;
     this.coalesce(Math.max(0, i - 1), i + insert.length + 1);
     return removed;
   }
@@ -6761,6 +7531,45 @@ export class IndexMap {
         this.pre = null;
       }
     }
+  }
+
+  /** (v0.2.2) Position of an id, -1 when no position holds it (a deleted row / column). */
+  positionOf(id: number): number {
+    if (this.identity) return id >= 0 && id < this.len ? id : -1;
+    if (!this.inv) {
+      const runs: [number, number, number][] = [];
+      let ids: Map<number, number> | null = null;
+      let pos = 0;
+      for (const pc of this.pieces) {
+        if ('ids' in pc) {
+          ids ??= new Map();
+          for (let k = 0; k < pc.ids.length; k++) ids.set(pc.ids[k], pos + k);
+        } else if (pc.n) {
+          runs.push([pc.s, pc.n, pos]);
+        }
+        pos += pieceLen(pc);
+      }
+      runs.sort((a, b) => a[0] - b[0]);
+      this.inv = { s: Float64Array.from(runs, (x) => x[0]), n: Float64Array.from(runs, (x) => x[1]), p: Float64Array.from(runs, (x) => x[2]), ids };
+    }
+    const { s, n, p, ids } = this.inv;
+    let lo = 0;
+    let hi = s.length - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (s[mid] <= id) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    if (hi >= 0 && id < s[hi] + n[hi]) return p[hi] + (id - s[hi]);
+    return ids?.get(id) ?? -1;
+  }
+
+  /** (v0.2.2) A copy that changes on its own (pieces are never changed in place, so they are shared). */
+  clone(): IndexMap {
+    const out = new IndexMap(0);
+    out.pieces = this.pieces.slice();
+    out.len = this.len;
+    return out;
   }
 
   /** Explicit ids of positions [p0, p1]. */
@@ -6803,15 +7612,112 @@ export interface SheetView {
   overRows: Map<number, Set<number>>;
   /** Largest row id ever in `over`: how far reads must look beyond the loaded rows. */
   maxOverRowId: number;
+  /**
+   * (v0.2.2, P4) Row / column properties set by edits, by row / column id: `h` / `w` in px (null = back to the default
+   * size), `s` = style-table index of the row / column format. Absent = as loaded. Entries are replaced, never changed.
+   */
+  rowProps: Map<number, LineProps>;
+  colProps: Map<number, LineProps>;
+  /** (v0.2.2, P4) Position-carrying objects changed by edits; an absent field = as loaded. */
+  objects: Partial<SheetObjects>;
+  /** (v0.2.2, P4) Sheet properties changed by edits (tab state, tab colour '#RRGGBB' or null = none); absent = as loaded. */
+  props: SheetProps;
+  /**
+   * (v0.2.2, P4 S2b) Formula of every loaded formula cell by cellKey (FILE syntax, shared clones expanded), built on the
+   * first structural edit of the workbook; structural edits rewrite the entries (cells the overlay replaces keep theirs).
+   */
+  formulas?: Map<number, string>;
+  /** (v0.2.2, P4 S2b) Next id for an inserted row / column (ids are never reused in a session). */
+  nextRowId: number;
+  nextColId: number;
+}
+
+/** (v0.2.2) Size (px; null = the default) and format of one row or column, as an edit set it. */
+export interface LineProps {
+  size?: number | null;
+  s?: number;
+}
+
+/**
+ * (v0.2.2) The objects of a sheet that sit at positions, at their current positions (S2a: merges; S2b: the rest, set
+ * by structural edits). Cells, notes and hyperlinks follow their cell ids instead.
+ */
+export interface SheetObjects {
+  merges: Range[];
+  /** Array / spill ranges; rowId / colId = the master cell (its ids never change). */
+  arrays: { range: Range; rowId: number; colId: number; dynamic: boolean }[];
+  conditionalFormats: CfRule[];
+  /** Every data validation rule (lists and the others), with its ranges. */
+  validations: { ranges: Range[]; type: string | undefined; formulae: string[] }[];
+  /** null = the sheet has no autoFilter. */
+  autoFilter: Range | null;
+  /** Filtered columns of the autoFilter (relative to its first column); null = not known (every column counts as filtered). */
+  filterCols: number[] | null;
+  /** Frozen panes (state 'frozen' only). */
+  pane: { xSplit: number; ySplit: number; topLeft: { r: number; c: number } } | null;
+  images: { anchor: ImageAnchor; kind: DrawingAnchor['kind']; editAs: DrawingAnchor['editAs'] }[];
+  tables: { name: string; range: Range; header: boolean; totals: boolean }[];
+}
+
+export interface SheetProps {
+  state?: 'visible' | 'hidden';
+  tabColor?: string | null;
+  /** (v0.2.2, S2b) The sheet name after a rename. */
+  name?: string;
 }
 
 function newSheetView(id: SheetId, ws: XWorksheet): SheetView {
-  return { id, ws, rowMap: new IndexMap(MAX_ROWS), contentMap: new IndexMap(MAX_ROWS), colMap: new IndexMap(MAX_COLS), over: new Map(), overRows: new Map(), maxOverRowId: -1 };
+  return {
+    id,
+    ws,
+    rowMap: new IndexMap(MAX_ROWS),
+    contentMap: new IndexMap(MAX_ROWS),
+    colMap: new IndexMap(MAX_COLS),
+    over: new Map(),
+    overRows: new Map(),
+    maxOverRowId: -1,
+    rowProps: new Map(),
+    colProps: new Map(),
+    objects: {},
+    props: {},
+    nextRowId: NEW_ROW_BASE,
+    nextColId: NEW_COL_BASE,
+  };
+}
+
+/** A style-only overlay entry: the content is the loaded cell's, only the style changed (format edits). */
+function isStyleOnly(o: CellOverride): boolean {
+  return o.t === undefined && o.f === undefined && o.v === undefined;
 }
 
 /** Nothing moved, nothing replaced: the loaded loops are exact (identity fast path of getRows / getStats). */
 function viewIsPlain(view: SheetView): boolean {
   return view.over.size === 0 && view.rowMap.identity && view.contentMap.identity && view.colMap.identity;
+}
+
+/** (v0.2.2) Rows or columns moved (structural edits): positions are no longer the loaded ones. */
+function viewMoved(view: SheetView): boolean {
+  return !view.rowMap.identity || !view.contentMap.identity || !view.colMap.identity;
+}
+
+/** (v0.2.2) One past the last position of the map that holds an id below `limit` (a loaded row / column inside the used range). */
+function mapExtent(map: IndexMap, limit: number): number {
+  let pos = 0;
+  let best = 0;
+  for (const pc of map.pieces) {
+    if ('ids' in pc) {
+      for (let k = pc.ids.length - 1; k >= 0; k--) {
+        if (pc.ids[k] < limit) {
+          best = Math.max(best, pos + k + 1);
+          break;
+        }
+      }
+    } else if (pc.s < limit) {
+      best = Math.max(best, pos + Math.min(pc.n, limit - pc.s));
+    }
+    pos += pieceLen(pc);
+  }
+  return best;
 }
 
 /** Rows a reader has to look at: the loaded rows, and further down the rows of overlay cells. */
@@ -6975,6 +7881,11 @@ export interface Edit {
   after: { ops: PackageOp[]; newIds?: { rows?: [number, number]; cols?: [number, number]; sheet?: number } };
   /** Display-only restore data, filled by the first applyEdit; never written to the file. */
   before?: UndoData;
+  /**
+   * (v0.2.2, additive) The host asks the user before it commits the edit (contract §5.5 prompts): 'mergeClears' = a merge
+   * removes values outside the upper-left cell.
+   */
+  confirm?: 'mergeClears' | 'sheetDelete';
 }
 
 /** Only what an edit changed (compact). P4 adds formulas / objects / sheets. */
@@ -6983,6 +7894,50 @@ export interface UndoData {
   cells?: [key: number, prev: CellOverride | undefined][];
   /** Index map pieces an edit replaced (structure, sort: P4). */
   maps?: { axis: 'rows' | 'content' | 'cols'; at: number; removed: IndexPiece[]; insertedCount: number }[];
+  /** (v0.2.2) Row / column properties before the edit, by sheet and id (undefined = there was no entry). */
+  props?: [sheet: SheetId, axis: 'row' | 'col', id: number, prev: LineProps | undefined][];
+  /** (v0.2.2) Objects before the edit, by sheet (a field set to undefined = it was as loaded). */
+  objects?: [sheet: SheetId, prev: Partial<SheetObjects>][];
+  /** (v0.2.2) The sheet list before the edit (order, changed sheet properties). */
+  sheets?: SheetListSnapshot;
+  /** (v0.2.2, S2b) SheetView.formulas entries before a structural edit (undefined = there was none). */
+  formulas?: [sheet: SheetId, key: number, prev: string | undefined][];
+  /**
+   * (v0.2.2, S2b) Insert / delete: undo first rewrites every SheetView.formulas entry with this inverse op, then sets the
+   * `formulas` entries (kept only where the inverse does not give the text back). Keeps undo small (10,000 formulas).
+   */
+  formulaShift?: RefOp;
+  /** (v0.2.2, S2b) Overlay entries before an edit that changes several sheets (formulas rewritten, Replace All). */
+  overs?: [sheet: SheetId, key: number, prev: CellOverride | undefined][];
+  /** (v0.2.2, S2b) The defined names before the edit (prev undefined = as loaded). */
+  names?: { prev: DefinedName[] | undefined };
+}
+
+/** (v0.2.2) Tab order (sheet ids) and the sheet properties an edit replaced. */
+export interface SheetListSnapshot {
+  order: SheetId[];
+  props?: [sheet: SheetId, prev: SheetProps][];
+  /** (S2b) The active sheet before the edit (a deleted active sheet comes back active). */
+  active?: SheetId;
+}
+
+/** (v0.2.2, S2b) A defined name as the file stores it (`local` = localSheetId: the sheet's position in workbook.xml). */
+export interface DefinedName {
+  name: string;
+  text: string;
+  local?: number;
+}
+
+/**
+ * (v0.2.2, S2b) What the host knows from the package (S4 sets it from its scans): lossy-v2 labels (detectLossyFeatures),
+ * content that holds cell positions FileStudio cannot move, by sheet (page breaks, scenarios, ...), and the filtered
+ * columns of each autoFilter (relative to its first column; a sheet that is not listed = unknown). Undefined = not
+ * checked: structural edits are refused (fail closed).
+ */
+export interface StructureFacts {
+  lossy: readonly string[];
+  positionContent: ReadonlyMap<SheetId, readonly string[]>;
+  filterColumns: ReadonlyMap<SheetId, readonly number[]>;
 }
 
 /** The rows whose display changed: logical rows [start, end) of the sheet; `meta`: the sheet's meta changed (used range). */
@@ -7450,6 +8405,21 @@ function changeOf(m: WorkbookModel, e: Edit): RowsChange {
  * a throw leaves the model as it was. The first run records the overlay entries it replaced in `e.before`.
  */
 export function applyEdit(m: WorkbookModel, e: Edit): RowsChange {
+  try {
+    return applyEditNow(m, e);
+  } finally {
+    bumpEditSerial(m);
+  }
+}
+
+/** (v0.2.2) Counts applyEdit / invertEdit calls per model: a P4 Edit planned before another edit was applied is stale. */
+const editSerial = new WeakMap<WorkbookModel, number>();
+/** The model's edit serial when a P4 Edit was planned. */
+const plannedAt = new WeakMap<Edit, number>();
+const bumpEditSerial = (m: WorkbookModel): void => void editSerial.set(m, (editSerial.get(m) ?? 0) + 1);
+
+function applyEditNow(m: WorkbookModel, e: Edit): RowsChange {
+  if (isP4Edit(e)) return applyP4(m, e);
   if (e.kind !== 'setCells' && e.kind !== 'clear') throw new Error(`applyEdit: unsupported edit kind '${e.kind}'`);
   const view = e.sheetId ? m.viewOf(e.sheetId) : undefined;
   if (!e.sheetId || !view) throw new Error('applyEdit: unknown sheet');
@@ -7472,6 +8442,15 @@ export function applyEdit(m: WorkbookModel, e: Edit): RowsChange {
 
 /** Takes an applied edit back: the overlay entries it replaced come back exactly (e.before). */
 export function invertEdit(m: WorkbookModel, e: Edit): RowsChange {
+  try {
+    return invertEditNow(m, e);
+  } finally {
+    bumpEditSerial(m);
+  }
+}
+
+function invertEditNow(m: WorkbookModel, e: Edit): RowsChange {
+  if (isP4Edit(e)) return invertP4(m, e);
   const view = e.sheetId ? m.viewOf(e.sheetId) : undefined;
   if (!e.sheetId || !view) throw new Error('invertEdit: unknown sheet');
   const cells = e.before?.cells;
@@ -7482,6 +8461,2142 @@ export function invertEdit(m: WorkbookModel, e: Edit): RowsChange {
     setOverride(view, rowId, key - rowId * CELL_KEY_COLS, prev);
   }
   return changeOf(m, e);
+}
+
+// ----- P4 plan: dark launch -----
+// (v0.2.2, P4 S2a) Formatting and sheet operations: style, clear formats / all, merge / unmerge, resize, sheetAdd,
+// sheetMove, sheetHide, tabColor. SPEC-0.2.2 §1.2 "dark launch": planEdit still refuses these kinds until S4 offers them
+// (XLSX_EDIT_KINDS) and the save path can write them; tests reach the planners through planEditForTest. Excel facts behind
+// the rules (COM probe, Excel 16 build 20625): merging gives every cell of the area the upper-left cell's format and
+// creates the missing ones; with an empty upper-left cell Excel moves another value there (blocked here); Clear Formats of
+// a whole merged area unmerges it, of a part is refused; Clear All also removes notes, links and data validation;
+// formatting a whole column creates the cells where a formatted row crosses it (and the other way round); the whole sheet
+// sets every column and every formatted row. Every edit here is one Edit whose `after.ops` the display follows exactly
+// (applyEdit) and whose `before` takes it back (invertEdit).
+
+/** The P4 kinds planned here (S2a). */
+const S2A_KINDS: ReadonlySet<string> = new Set(['style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetMove', 'sheetHide', 'tabColor']);
+
+/** (v0.2.2) The P4 kinds of S2b: structure, sort, sheet rename / delete / duplicate, Replace All. */
+const S2B_KINDS: ReadonlySet<string> = new Set(['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'replaceAll']);
+
+/**
+ * Test-only entry (SPEC-0.2.2 §1.2): plans every kind planEdit plans plus the S2a kinds it still refuses. S4 removes the
+ * refusal from planEdit in the same commit that offers the kinds to the webview.
+ */
+export function planEditForTest(m: WorkbookModel, i: EditIntent): PlanResult {
+  if (!i || typeof i !== 'object') return { invalid: EDIT_BAD_REQUEST_TEXT };
+  if (i.kind === 'setCells') {
+    // (S2b) A paste into rows a filter hides is refused; planEdit keeps the 0.2.1 behaviour until S4.
+    const filtered = pasteFilterBlock(m, i);
+    if (filtered) return { blocked: filtered };
+  }
+  const clearFormats = i.kind === 'clear' && (i.what === 'formats' || i.what === 'all');
+  if (!clearFormats && !S2A_KINDS.has(i.kind) && !S2B_KINDS.has(i.kind)) return planEdit(m, i);
+  if ('sheetId' in i && m.sheetIndexOf(i.sheetId) < 0) return { invalid: EDIT_UNKNOWN_SHEET_TEXT };
+  if (m.idProblem) return { blocked: [{ code: 'unsupported', message: m.idProblem, where: [] }] };
+  const plan = planP4(m, i);
+  if ('after' in plan) plannedAt.set(plan, editSerial.get(m) ?? 0);
+  return plan;
+}
+
+/** The planner of a P4 kind (or Clear Formats / Clear All). */
+function planP4(m: WorkbookModel, i: EditIntent): PlanResult {
+  switch (i.kind) {
+    case 'clear':
+      return planClearFormats(m, i);
+    case 'style':
+      return planStyle(m, i);
+    case 'merge':
+      return planMerge(m, i);
+    case 'unmerge':
+      return planUnmerge(m, i);
+    case 'resize':
+      return planResize(m, i);
+    case 'sheetAdd':
+    case 'sheetMove':
+    case 'sheetHide':
+    case 'tabColor':
+      return planSheetOp(m, i);
+    case 'insertRows':
+    case 'deleteRows':
+    case 'insertCols':
+    case 'deleteCols':
+      return planAxis(m, i);
+    case 'sort':
+      return planSort(m, i);
+    case 'sheetRename':
+      return planSheetRename(m, i);
+    case 'sheetDelete':
+      return planSheetDelete(m, i);
+    case 'sheetDuplicate':
+      return planSheetDuplicate(m, i);
+    case 'replaceAll':
+      return planReplaceAll(m, i);
+    default:
+      return { invalid: EDIT_BAD_REQUEST_TEXT };
+  }
+}
+
+const isRange = (g: unknown): g is Range => {
+  const x = g as Range | null;
+  return !!x && [x.r0, x.c0, x.r1, x.c1].every((n) => Number.isInteger(n) && n >= 0) && x.r0 <= x.r1 && x.c0 <= x.c1 && x.r1 < MAX_ROWS && x.c1 < MAX_COLS;
+};
+
+const wholeColumns = (g: Range): boolean => g.r0 === 0 && g.r1 === MAX_ROWS - 1;
+const wholeRows = (g: Range): boolean => g.c0 === 0 && g.c1 === MAX_COLS - 1;
+const overlaps = (a: Range, b: Range): boolean => a.r0 <= b.r1 && a.r1 >= b.r0 && a.c0 <= b.c1 && a.c1 >= b.c0;
+const inside = (a: Range, b: Range): boolean => a.r0 >= b.r0 && a.r1 <= b.r1 && a.c0 >= b.c0 && a.c1 <= b.c1;
+const sameRange = (a: Range, b: Range): boolean => a.r0 === b.r0 && a.c0 === b.c0 && a.r1 === b.r1 && a.c1 === b.c1;
+
+function sheetWhere(m: WorkbookModel, sheetId: SheetId, g: Range): string {
+  return `${quoteSheetForRef(m.sheetNames()[m.sheetIndexOf(sheetId)])}!${rangeText(g)}`;
+}
+
+/** Rows of a big (lazy) sheet an edit may read at once (SPEC-0.2.2 §1.3: the 0.2.1 row-window rule). */
+function lazyRowsBlock(m: WorkbookModel, sheetId: SheetId, ranges: readonly Range[]): BlockReason[] | undefined {
+  if (!m.isLazy(sheetId)) return undefined;
+  const rows = new Set<number>();
+  for (const g of ranges) {
+    if (g.r1 - g.r0 + 1 > lazyTuning.maxRequestRows) return [{ code: 'limit', message: LAZY_TOO_MANY_ROWS_TEXT, where: [sheetWhere(m, sheetId, g)] }];
+    for (let r = g.r0; r <= g.r1 && rows.size <= lazyTuning.maxRequestRows; r++) rows.add(r);
+  }
+  return rows.size > lazyTuning.maxRequestRows ? [{ code: 'limit', message: LAZY_TOO_MANY_ROWS_TEXT, where: [sheetWhere(m, sheetId, ranges[0])] }] : undefined;
+}
+
+/** Grows a range until no merged area sticks out of it (Excel selects merged areas whole). */
+function expandToMerges(merges: readonly Range[], g: Range): Range {
+  const out = { ...g };
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const mg of merges) {
+      if (!overlaps(mg, out) || inside(mg, out)) continue;
+      out.r0 = Math.min(out.r0, mg.r0);
+      out.c0 = Math.min(out.c0, mg.c0);
+      out.r1 = Math.max(out.r1, mg.r1);
+      out.c1 = Math.max(out.c1, mg.c1);
+      changed = true;
+    }
+  }
+  return out;
+}
+
+// ----- style -----
+
+const ARGB_TEXT_RE = /^[0-9A-Fa-f]{8}$/;
+const DELTA_KEYS: ReadonlySet<string> = new Set(['bold', 'italic', 'underline', 'strike', 'fontColor', 'fill', 'border', 'hAlign', 'vAlign', 'wrap', 'numFmt', 'quotePrefix']);
+const BORDER_SIDE_STYLES: ReadonlySet<string> = new Set(['thin', 'medium', 'thick', 'dashed', 'dotted', 'double', 'hair']);
+/** C0 controls (but tab / line feed / carriage return) and U+FFFE / U+FFFF: XML cannot hold them. */
+const FORMAT_CODE_BAD_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/;
+
+/** A checked copy of a StyleDelta (colours in upper case), null when it changes nothing, or why it is not valid. */
+function checkStyleDelta(d: unknown): StyleDelta | null | string {
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return EDIT_BAD_REQUEST_TEXT;
+  const src = d as Record<string, unknown>;
+  const out: StyleDelta = {};
+  const colour = (v: unknown): string | null | undefined => (v === null ? null : typeof v === 'string' && ARGB_TEXT_RE.test(v) ? v.toUpperCase() : undefined);
+  for (const key of Object.keys(src)) {
+    const v = src[key];
+    if (!DELTA_KEYS.has(key) || v === undefined) return EDIT_BAD_REQUEST_TEXT;
+    switch (key) {
+      case 'bold':
+      case 'italic':
+      case 'strike':
+      case 'wrap':
+      case 'quotePrefix':
+        if (typeof v !== 'boolean') return EDIT_BAD_REQUEST_TEXT;
+        out[key] = v;
+        break;
+      case 'underline':
+        if (v !== null && v !== 'single' && v !== 'double') return EDIT_BAD_REQUEST_TEXT;
+        out.underline = v;
+        break;
+      case 'fontColor':
+      case 'fill': {
+        const c = colour(v);
+        if (c === undefined) return EDIT_BAD_REQUEST_TEXT;
+        out[key] = c;
+        break;
+      }
+      case 'hAlign':
+        if (v !== null && v !== 'left' && v !== 'center' && v !== 'right' && v !== 'justify') return EDIT_BAD_REQUEST_TEXT;
+        out.hAlign = v;
+        break;
+      case 'vAlign':
+        if (v !== null && v !== 'top' && v !== 'center' && v !== 'bottom') return EDIT_BAD_REQUEST_TEXT;
+        out.vAlign = v;
+        break;
+      case 'numFmt':
+        if (typeof v !== 'string' || !v || v.length > 255 || FORMAT_CODE_BAD_RE.test(v) || hasLoneSurrogate(v)) return EDIT_BAD_REQUEST_TEXT;
+        out.numFmt = v;
+        break;
+      case 'border': {
+        if (!v || typeof v !== 'object' || Array.isArray(v)) return EDIT_BAD_REQUEST_TEXT;
+        const border: NonNullable<StyleDelta['border']> = {};
+        for (const [side, edge] of Object.entries(v as Record<string, unknown>)) {
+          if (side !== 'top' && side !== 'bottom' && side !== 'left' && side !== 'right') return EDIT_BAD_REQUEST_TEXT;
+          if (edge === null) {
+            border[side] = null;
+            continue;
+          }
+          const e = edge as { style?: unknown; color?: unknown } | undefined;
+          if (!e || typeof e !== 'object' || typeof e.style !== 'string' || !BORDER_SIDE_STYLES.has(e.style) || Object.keys(e).some((k) => k !== 'style' && k !== 'color')) return EDIT_BAD_REQUEST_TEXT;
+          const c = e.color === undefined ? undefined : colour(e.color);
+          if (e.color !== undefined && !c) return EDIT_BAD_REQUEST_TEXT;
+          border[side] = c ? { style: e.style as NonNullable<BorderSide>['style'], color: c } : { style: e.style as NonNullable<BorderSide>['style'] };
+        }
+        if (!Object.keys(border).length) return EDIT_BAD_REQUEST_TEXT;
+        out.border = border;
+        break;
+      }
+    }
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+/** '#RRGGBB' of an 'AARRGGBB' colour (the grid drops alpha, as resolveColor does). */
+const argbToHex = (argb: string): string => `#${argb.slice(2).toUpperCase()}`;
+
+/**
+ * A display style with deltas applied, as the file's xf will look (XLSX PATCH deriveXf): font flags / colour, solid fill or
+ * none, border sides, alignment, wrap, number format. Keys in CellStyle order, empty parts dropped.
+ */
+function styleWithDeltas(from: CellStyle, deltas: readonly StyleDelta[]): CellStyle {
+  const d = mergeStyleDeltas(deltas);
+  const font: FontStyle = { ...from.font };
+  const flag = (key: 'bold' | 'italic' | 'strike', on: boolean | undefined): void => {
+    if (on === true) font[key] = true;
+    else if (on === false) delete font[key];
+  };
+  flag('bold', d.bold);
+  flag('italic', d.italic);
+  flag('strike', d.strike);
+  if (d.underline === null) delete font.underline;
+  else if (d.underline) font.underline = d.underline;
+  if (d.fontColor === null) delete font.color;
+  else if (d.fontColor) font.color = argbToHex(d.fontColor);
+  let fill = from.fill;
+  let pattern = from.pattern;
+  let gradient = from.gradient;
+  if (d.fill !== undefined) {
+    fill = d.fill === null ? undefined : argbToHex(d.fill);
+    pattern = undefined;
+    gradient = undefined;
+  }
+  const border: NonNullable<CellStyle['border']> = { ...from.border };
+  for (const side of ['top', 'right', 'bottom', 'left'] as const) {
+    const edge = d.border?.[side];
+    if (edge === null) delete border[side];
+    else if (edge) border[side] = edge.color ? { style: edge.style, color: argbToHex(edge.color) } : { style: edge.style };
+  }
+  const align: NonNullable<CellStyle['align']> = { ...from.align };
+  if (d.hAlign === null) delete align.h;
+  else if (d.hAlign) align.h = d.hAlign;
+  if (d.vAlign === null) delete align.v;
+  else if (d.vAlign) align.v = d.vAlign === 'center' ? 'middle' : d.vAlign;
+  if (d.wrap === true) align.wrap = true;
+  else if (d.wrap === false) delete align.wrap;
+  let numFmt = from.numFmt;
+  if (d.numFmt !== undefined) numFmt = d.numFmt === 'General' ? undefined : d.numFmt;
+  const out: CellStyle = {};
+  if (Object.keys(font).length) out.font = font;
+  if (fill !== undefined) out.fill = fill;
+  if (pattern) out.pattern = pattern;
+  if (gradient) out.gradient = gradient;
+  // Border sides in the converter's order, so an unchanged look keeps its style-table entry.
+  const sides = (['top', 'right', 'bottom', 'left', 'diagonal'] as const).filter((k) => border[k] !== undefined);
+  if (sides.length) out.border = Object.fromEntries(sides.map((k) => [k, border[k]])) as CellStyle['border'];
+  if (Object.keys(align).length) out.align = align;
+  if (numFmt !== undefined) out.numFmt = numFmt;
+  return out;
+}
+
+function planStyle(m: WorkbookModel, i: Extract<EditIntent, { kind: 'style' }>): PlanResult {
+  const sheetId = i.sheetId;
+  const delta = checkStyleDelta(i.delta);
+  if (typeof delta === 'string') return { invalid: delta };
+  if (!Array.isArray(i.ranges) || !i.ranges.length || i.ranges.length > MAX_CLEAR_RANGES || !i.ranges.every(isRange)) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  if (delta === null) return { noop: true };
+  const ranges = i.ranges.map((g) => ({ r0: g.r0, c0: g.c0, r1: g.r1, c1: g.c1 }));
+  if (m.sheetProtected(sheetId)) return { blocked: [{ code: 'protected', message: 'The sheet is protected in Excel.', where: [sheetWhere(m, sheetId, ranges[0])] }] };
+  const lazy = lazyRowsBlock(m, sheetId, ranges);
+  if (lazy) return { blocked: lazy };
+  const whole = ranges.some((g) => wholeColumns(g) || wholeRows(g));
+  if (whole && m.filterHidesSomeRow(sheetId)) {
+    return { blocked: [{ code: 'unsupported', message: 'A filter hides rows of this sheet. Clear the filter before formatting whole rows or columns.', where: [sheetWhere(m, sheetId, ranges[0])] }] };
+  }
+  const patch: CellPatch = { style: [delta] };
+  const cells = new Map<number, [number, number, CellPatch]>();
+  const rows = new Set<number>();
+  const cols = new Set<number>();
+  let tooMany = false;
+  const add = (r: number, c: number): void => {
+    const key = r * MAX_COLS + c;
+    if (cells.has(key)) return;
+    cells.set(key, [r, c, patch]);
+    if (cells.size > MAX_EDIT_CELLS) tooMany = true;
+  };
+  const merges = m.mergesOf(sheetId);
+  for (const g0 of ranges) {
+    if (tooMany) break;
+    const byCol = wholeColumns(g0);
+    const byRow = wholeRows(g0);
+    if (byCol || byRow) {
+      // Excel: the row / column format, every existing cell, and (one axis only) the cells where a formatted line of the other axis crosses.
+      m.forEachExistingCell(sheetId, g0, add);
+      if (byCol) for (let c = g0.c0; c <= g0.c1; c++) cols.add(c);
+      if (byCol && byRow) {
+        for (const r of m.styledLines(sheetId, 'row')) rows.add(r);
+      } else if (byCol) {
+        for (const r of m.styledLines(sheetId, 'row')) for (let c = g0.c0; c <= g0.c1 && !tooMany; c++) add(r, c);
+      } else {
+        for (let r = g0.r0; r <= g0.r1; r++) rows.add(r);
+        for (const c of m.styledLines(sheetId, 'col')) for (let r = g0.r0; r <= g0.r1 && !tooMany; r++) add(r, c);
+      }
+      continue;
+    }
+    const g = expandToMerges(merges, g0);
+    if ((g.r1 - g.r0 + 1) * (g.c1 - g.c0 + 1) > MAX_EDIT_CELLS) return { invalid: EDIT_TOO_LARGE_TEXT };
+    for (let r = g.r0; r <= g.r1 && !tooMany; r++) {
+      if (m.filterHidesRow(sheetId, r)) continue; // Excel formats the visible cells of a filtered range
+      for (let c = g.c0; c <= g.c1; c++) add(r, c);
+    }
+  }
+  if (tooMany) return { invalid: EDIT_TOO_LARGE_TEXT };
+  const sheet = sheetNumber(sheetId);
+  const ops: PackageOp[] = [];
+  if (cells.size) ops.push({ kind: 'cells', sheet, cells: sortedCells(cells.values()) });
+  if (rows.size) ops.push({ kind: 'rowProps', sheet, rows: [...rows].sort((a, b) => a - b), style: [delta] });
+  if (cols.size) ops.push({ kind: 'colProps', sheet, cols: [...cols].sort((a, b) => a - b), style: [delta] });
+  if (!ops.length) return { noop: true };
+  return { id: 0, kind: 'style', sheetId, range: boxOf(ranges.flatMap((g): [number, number, null][] => [[g.r0, g.c0, null], [g.r1, g.c1, null]])), label: 'Format cells', structural: false, after: { ops } };
+}
+
+/** Clear Formats / Clear All (`clear` with what 'formats' | 'all'). */
+function planClearFormats(m: WorkbookModel, i: Extract<EditIntent, { kind: 'clear' }>): PlanResult {
+  const sheetId = i.sheetId;
+  const all = i.what === 'all';
+  if (!Array.isArray(i.ranges) || !i.ranges.length || i.ranges.length > MAX_CLEAR_RANGES || !i.ranges.every(isRange)) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const ranges = i.ranges.map((g) => ({ r0: g.r0, c0: g.c0, r1: g.r1, c1: g.c1 }));
+  const sheetName = m.sheetNames()[m.sheetIndexOf(sheetId)];
+  const protectedSheet = m.sheetProtected(sheetId);
+  if (protectedSheet) return { blocked: [{ code: 'protected', message: 'The sheet is protected in Excel.', where: [sheetWhere(m, sheetId, ranges[0])] }] };
+  const lazy = lazyRowsBlock(m, sheetId, ranges);
+  if (lazy) return { blocked: lazy };
+  const blocks = new BlockCollector();
+  const where = (g: Range): string => `${quoteSheetForRef(sheetName)}!${rangeText(g)}`;
+  const merges = m.mergesOf(sheetId);
+  const unmerge: Range[] = [];
+  const cfRanges = m.conditionalRanges(sheetId);
+  const dvRanges = all ? m.validationRanges(sheetId) : [];
+  for (const g of ranges) {
+    // Row / column formats would have to go too: the patch operations cannot take a row / column format away.
+    for (const [axis, lo, hi] of [['row', g.r0, g.r1], ['col', g.c0, g.c1]] as const) {
+      if (axis === 'row' ? !wholeRows(g) : !wholeColumns(g)) continue;
+      const styled = m.styledLines(sheetId, axis).find((n) => n >= lo && n <= hi);
+      if (styled !== undefined) blocks.add('unsupported', 'FileStudio cannot clear the format of whole rows or columns. Do it in Excel.', where(axis === 'row' ? { r0: styled, r1: styled, c0: 0, c1: 0 } : { r0: 0, r1: 0, c0: styled, c1: styled }));
+    }
+    for (const mg of merges) {
+      if (!overlaps(mg, g)) continue;
+      if (inside(mg, g)) {
+        if (!unmerge.some((u) => sameRange(u, mg))) unmerge.push(mg);
+      } else {
+        blocks.add('merge', `${rangeText(mg)} is a merged cell. Select all of it, or unmerge it first.`, where(mg));
+      }
+    }
+    for (const cf of cfRanges) if (overlaps(cf, g)) blocks.add('rule', 'The range has conditional formatting. Clear its formats in Excel.', where(cf));
+    if (dvRanges === undefined) blocks.add('unsupported', 'The range has data validation. Use Clear All in Excel.', where(g));
+    else for (const dv of dvRanges) if (overlaps(dv, g)) blocks.add('unsupported', 'The range has data validation. Use Clear All in Excel.', where(dv));
+  }
+  const planned = new Map<number, [number, number, CellPatch]>();
+  const separated = new Map<number, [number, number, CellPatch]>();
+  const separatedMasters = new Set<number>();
+  let tooMany = false;
+  const visit = (r: number, c: number): void => {
+    if (tooMany || m.filterHidesRow(sheetId, r)) return; // Excel: rows hidden by a filter keep their data and format
+    const st = m.cellState(sheetId, r, c);
+    if (!st || planned.has(st.key)) return;
+    const content = st.value !== undefined || st.formula !== undefined;
+    if (all) {
+      if (m.hasNote(sheetId, r, c)) blocks.add('unsupported', 'The range has notes. Use Clear All in Excel.', `${quoteSheetForRef(sheetName)}!${indexToCol(c)}${r + 1}`);
+      if (st.hasHyperlink) blocks.add('unsupported', 'The range has links. Use Clear All in Excel.', `${quoteSheetForRef(sheetName)}!${indexToCol(c)}${r + 1}`);
+      if (content && blockCell(m, sheetId, sheetName, false, r, c, st, blocks)) return;
+      if (content && st.sharedMaster && !separatedMasters.has(st.key)) {
+        separatedMasters.add(st.key);
+        separateSharedFormula(m, sheetId, st, r, c, blocks, separated);
+      }
+    }
+    planned.set(st.key, [r, c, all && content ? { value: null, styleFrom: 'default' } : { styleFrom: 'default' }]);
+    if (planned.size > MAX_EDIT_CELLS) {
+      tooMany = true;
+      blocks.add('limit', EDIT_TOO_LARGE_TEXT, `${quoteSheetForRef(sheetName)}!${indexToCol(c)}${r + 1}`);
+    }
+  };
+  for (const g of ranges) {
+    m.forEachExistingCell(sheetId, g, visit);
+    // Excel: an empty cell that shows its row / column format gets the default format too (Excel writes the cell).
+    if (blocks.any) continue; // blocked anyway: no need to walk long rows / columns
+    for (const r of m.styledLines(sheetId, 'row')) if (r >= g.r0 && r <= g.r1) for (let c = g.c0; c <= g.c1 && !tooMany; c++) visit(r, c);
+    for (const c of m.styledLines(sheetId, 'col')) if (c >= g.c0 && c <= g.c1) for (let r = g.r0; r <= g.r1 && !tooMany; r++) visit(r, c);
+  }
+  if (blocks.any) return { blocked: blocks.result() };
+  if (!planned.size && !unmerge.length) return { noop: true };
+  for (const key of planned.keys()) separated.delete(key);
+  const sheet = sheetNumber(sheetId);
+  const ops: PackageOp[] = unmerge.map((range) => ({ kind: 'unmerge', sheet, range }));
+  if (separated.size) ops.push({ kind: 'cells', sheet, cells: sortedCells(separated.values()) });
+  if (planned.size) ops.push({ kind: 'cells', sheet, cells: sortedCells(planned.values()) });
+  const box = boxOf(ranges.flatMap((g): [number, number, null][] => [[g.r0, g.c0, null], [g.r1, g.c1, null]]));
+  return { id: 0, kind: 'clear', sheetId, range: box, label: all ? 'Clear' : 'Clear formats', structural: unmerge.length > 0, after: { ops } };
+}
+
+// ----- merge -----
+
+type MergeIntent = Extract<EditIntent, { kind: 'merge' | 'unmerge' }>;
+
+const MERGE_EMPTY_ANCHOR_TEXT = 'The upper-left cell is empty, so Excel would move another value there. Put the value in the upper-left cell first.';
+
+function planMerge(m: WorkbookModel, i: MergeIntent): PlanResult {
+  const sheetId = i.sheetId;
+  if (!isRange(i.range)) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const g: Range = { r0: i.range.r0, c0: i.range.c0, r1: i.range.r1, c1: i.range.c1 };
+  if (g.r0 === g.r1 && g.c0 === g.c1) return { noop: true };
+  if ((g.r1 - g.r0 + 1) * (g.c1 - g.c0 + 1) > MAX_EDIT_CELLS) return { invalid: EDIT_TOO_LARGE_TEXT };
+  const sheetName = m.sheetNames()[m.sheetIndexOf(sheetId)];
+  const where = (x: Range): string => `${quoteSheetForRef(sheetName)}!${rangeText(x)}`;
+  if (m.sheetProtected(sheetId)) return { blocked: [{ code: 'protected', message: 'The sheet is protected in Excel.', where: [where(g)] }] };
+  const lazy = lazyRowsBlock(m, sheetId, [g]);
+  if (lazy) return { blocked: lazy };
+  const blocks = new BlockCollector();
+  const inner: Range[] = [];
+  for (const mg of m.mergesOf(sheetId)) {
+    if (!overlaps(mg, g)) continue;
+    if (inside(mg, g)) inner.push(mg);
+    else blocks.add('merge', `Cannot merge: the range overlaps merged cells (${rangeText(mg)}).`, where(mg));
+  }
+  for (const a of m.arrayRangesOf(sheetId)) if (overlaps(a, g)) blocks.add('array', `Cannot merge: the range overlaps an array formula (${rangeText(a)}).`, where(a));
+  for (const t of m.tablesOf(sheetId)) if (overlaps(t.range, g)) blocks.add('table', `Cannot merge: the range overlaps table “${t.name}” (${rangeText(t.range)}).`, where(t.range));
+  // Pivot ranges and other facts the host knows are asked for each cell (value cells only: the rest has nothing to lose).
+  const anchor = m.cellState(sheetId, g.r0, g.c0);
+  if (!anchor) return { invalid: EDIT_UNKNOWN_SHEET_TEXT };
+  const anchorFilled = anchor.value !== undefined || anchor.formula !== undefined;
+  const cells: [number, number, CellPatch][] = [];
+  const existing = new Set<number>();
+  let clears = false;
+  m.forEachExistingCell(sheetId, g, (r, c) => {
+    existing.add(r * MAX_COLS + c);
+    if (r === g.r0 && c === g.c0) return;
+    const st = m.cellState(sheetId, r, c);
+    // Excel deletes the notes and links of the other cells; the patch operations cannot remove them yet.
+    if (m.hasNote(sheetId, r, c) || st?.hasHyperlink) blocks.add('unsupported', 'Cells in the range have notes or links, and Excel would delete them. Merge in Excel.', `${quoteSheetForRef(sheetName)}!${indexToCol(c)}${r + 1}`);
+    if (!st || (st.value === undefined && st.formula === undefined)) return;
+    clears = true;
+    blockCell(m, sheetId, sheetName, false, r, c, st, blocks);
+    if (st.sharedMaster) blocks.add('unsupported', 'A shared formula starts in this range. Merge it in Excel.', `${quoteSheetForRef(sheetName)}!${indexToCol(c)}${r + 1}`);
+  });
+  if (clears && !anchorFilled) blocks.add('merge', MERGE_EMPTY_ANCHOR_TEXT, where({ r0: g.r0, c0: g.c0, r1: g.r0, c1: g.c0 }));
+  if (blocks.any) return { blocked: blocks.result() };
+  for (let r = g.r0; r <= g.r1; r++) {
+    for (let c = g.c0; c <= g.c1; c++) {
+      if (r === g.r0 && c === g.c0) continue;
+      const st = existing.has(r * MAX_COLS + c) ? m.cellState(sheetId, r, c) : undefined;
+      const content = !!st && (st.value !== undefined || st.formula !== undefined);
+      cells.push([r, c, content ? { value: null, styleFrom: [g.r0, g.c0] } : { styleFrom: [g.r0, g.c0] }]);
+    }
+  }
+  const sheet = sheetNumber(sheetId);
+  const ops: PackageOp[] = inner.map((range) => ({ kind: 'unmerge', sheet, range }));
+  ops.push({ kind: 'cells', sheet, cells }, { kind: 'merge', sheet, range: g });
+  const edit: Edit = { id: 0, kind: 'merge', sheetId, range: g, label: `Merge ${rangeText(g)}`, structural: true, after: { ops } };
+  if (clears) edit.confirm = 'mergeClears';
+  return edit;
+}
+
+function planUnmerge(m: WorkbookModel, i: MergeIntent): PlanResult {
+  const sheetId = i.sheetId;
+  if (!isRange(i.range)) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const g = i.range;
+  const hit = m.mergesOf(sheetId).filter((mg) => overlaps(mg, g));
+  if (!hit.length) return { noop: true };
+  if (m.sheetProtected(sheetId)) return { blocked: [{ code: 'protected', message: 'The sheet is protected in Excel.', where: [sheetWhere(m, sheetId, hit[0])] }] };
+  const lazy = lazyRowsBlock(m, sheetId, hit);
+  if (lazy) return { blocked: lazy };
+  const sheet = sheetNumber(sheetId);
+  const box = boxOf(hit.flatMap((x): [number, number, null][] => [[x.r0, x.c0, null], [x.r1, x.c1, null]]));
+  return { id: 0, kind: 'unmerge', sheetId, range: box, label: `Unmerge ${rangeText(hit.length === 1 ? hit[0] : box)}`, structural: true, after: { ops: hit.map((range) => ({ kind: 'unmerge', sheet, range })) } };
+}
+
+// ----- resize -----
+
+/** Excel's largest row height (409 points) and column width (255 characters), in px. */
+const MAX_ROW_PX = 546;
+const MAX_COL_PX = 1785;
+
+function planResize(m: WorkbookModel, i: Extract<EditIntent, { kind: 'resize' }>): PlanResult {
+  const sheetId = i.sheetId;
+  const row = i.axis === 'row';
+  if (i.axis !== 'row' && i.axis !== 'col') return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const max = row ? MAX_ROWS : MAX_COLS;
+  if (!Array.isArray(i.index) || !i.index.length || i.index.length > max || !i.index.every((n) => Number.isInteger(n) && n >= 0 && n < max)) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const size = i.size;
+  if (size !== null && (!Number.isInteger(size) || size < 0 || size > (row ? MAX_ROW_PX : MAX_COL_PX))) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const index = [...new Set(i.index)].sort((a, b) => a - b);
+  const label = row ? 'Row height' : 'Column width';
+  const where = (n: number): string => sheetWhere(m, sheetId, row ? { r0: n, r1: n, c0: 0, c1: 0 } : { r0: 0, r1: 0, c0: n, c1: n });
+  if (size === 0) return { blocked: [{ code: 'unsupported', message: 'FileStudio cannot hide rows or columns. Hide them in Excel.', where: [where(index[0])] }] };
+  if (m.sheetProtected(sheetId)) return { blocked: [{ code: 'protected', message: 'The sheet is protected in Excel.', where: [where(index[0])] }] };
+  if (row && m.isLazy(sheetId) && index.length > lazyTuning.maxRequestRows) return { blocked: [{ code: 'limit', message: LAZY_TOO_MANY_ROWS_TEXT, where: [where(index[0])] }] };
+  const meta = m.sheetMeta(sheetId);
+  if (!meta) return { invalid: EDIT_UNKNOWN_SHEET_TEXT };
+  const infos: Record<number, RowInfo | ColInfo> = row ? meta.rows : meta.cols;
+  const def = row ? meta.defaultRowHeight : meta.defaultColWidth;
+  const blocks = new BlockCollector();
+  let changes = false;
+  for (const n of index) {
+    const info = infos[n] as (RowInfo & ColInfo) | undefined;
+    if (info?.hidden) blocks.add('unsupported', `Hidden ${row ? 'rows' : 'columns'} cannot be resized here. Unhide them in Excel first.`, where(n));
+    const now = (row ? info?.h : info?.w) ?? def;
+    if (size === null ? (row ? info?.h : info?.w) !== undefined || hasOwnSize(m, sheetId, row, n) : now !== size) changes = true;
+  }
+  if (blocks.any) return { blocked: blocks.result() };
+  if (!changes) return { noop: true };
+  const sheet = sheetNumber(sheetId);
+  // Rows in points (1 px = 0.75 pt at 96 dpi); columns in Excel character units (7 px per unit at Calibri 11, widthToPx), kept to 1/256.
+  const op: PackageOp = row
+    ? { kind: 'rowProps', sheet, rows: index, height: size === null ? null : (size * 3) / 4 }
+    : { kind: 'colProps', sheet, cols: index, width: size === null ? null : Math.round((size / MDW) * 256) / 256 };
+  return { id: 0, kind: 'resize', sheetId, range: null, label, structural: false, after: { ops: [op] } };
+}
+
+/** The row / column has a size of its own (loaded or set by an edit), even one equal to the default. */
+function hasOwnSize(m: WorkbookModel, sheetId: SheetId, row: boolean, n: number): boolean {
+  const view = m.viewOf(sheetId);
+  if (!view) return false;
+  const id = (row ? view.rowMap : view.colMap).get(n);
+  const set = (row ? view.rowProps : view.colProps).get(id);
+  if (set && set.size !== undefined) return set.size !== null;
+  if (row) return id < NEW_ROW_BASE && typeof view.ws._rows[id]?.height === 'number';
+  const column = id < NEW_COL_BASE ? view.ws._columns?.[id] : undefined;
+  return !!column?.isCustomWidth;
+}
+
+// ----- sheet ops -----
+
+/** Excel's sheet name rules (contract §5.5), one message per reason. */
+function sheetNameBlockText(name: unknown, others: readonly string[]): string | undefined {
+  if (typeof name !== 'string' || !name) return 'A sheet name cannot be empty.';
+  if (name.length > SHEET_NAME_MAX) return `A sheet name can have at most ${SHEET_NAME_MAX} characters.`;
+  if (/[[\]:*?/\\]/.test(name)) return 'A sheet name cannot contain these characters: [ ] : * ? / \\';
+  if (/^'|'$/.test(name)) return 'A sheet name cannot start or end with an apostrophe.';
+  if (hasLoneSurrogate(name) || FORMAT_CODE_BAD_RE.test(name)) return 'This sheet name has characters Excel does not allow.';
+  const lower = name.toLowerCase();
+  if (lower === 'history') return 'Excel keeps the sheet name “History” for its own use.';
+  const same = others.find((n) => n.toLowerCase() === lower);
+  return same === undefined ? undefined : `A sheet named “${same}” already exists.`;
+}
+
+const STRUCTURE_PROTECTED_TEXT = 'The workbook structure is protected in Excel.';
+
+function planSheetOp(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sheetAdd' | 'sheetMove' | 'sheetHide' | 'tabColor' }>): PlanResult {
+  const order = m.sheetOrder();
+  const facts = m.workbookFacts();
+  const block = (code: BlockReason['code'], message: string, where: string[] = []): PlanResult => ({ blocked: [{ code, message, where }] });
+  // Checked first so that nothing else is said about a workbook Excel would not let change (fail closed when unreadable).
+  const structureBlock = (): PlanResult | undefined => {
+    if (!facts) return block('unsupported', 'FileStudio cannot read the workbook settings of this file, so sheet changes are not available.');
+    return facts.lockStructure ? block('protected', STRUCTURE_PROTECTED_TEXT) : undefined;
+  };
+  switch (i.kind) {
+    case 'sheetAdd': {
+      if (!Number.isInteger(i.index) || i.index < 0 || i.index > order.length) return { invalid: EDIT_BAD_REQUEST_TEXT };
+      const names = m.sheetNames();
+      if (i.name !== undefined) {
+        const problem = sheetNameBlockText(i.name, names);
+        if (problem) return block('name', problem);
+      }
+      const structure = structureBlock();
+      if (structure) return structure;
+      if (m.hasOtherSheetTypes()) return block('unsupported', 'This workbook has chart sheets. Add or move sheets in Excel.');
+      let name = i.name;
+      if (name === undefined) {
+        for (let k = names.length + 1; ; k++) {
+          if (!sheetNameBlockText(`Sheet${k}`, names)) {
+            name = `Sheet${k}`;
+            break;
+          }
+        }
+      }
+      const n = m.nextSheetNumber();
+      return { id: 0, kind: 'sheetAdd', sheetId: `s${n}`, range: null, label: 'Insert sheet', structural: true, after: { ops: [{ kind: 'sheetAdd', sheet: n, name, index: i.index }], newIds: { sheet: n } } };
+    }
+    case 'sheetMove': {
+      if (!Number.isInteger(i.index) || i.index < 0 || i.index >= order.length) return { invalid: EDIT_BAD_REQUEST_TEXT };
+      if (order.indexOf(i.sheetId) === i.index) return { noop: true };
+      const structure = structureBlock();
+      if (structure) return structure;
+      if (m.hasOtherSheetTypes()) return block('unsupported', 'This workbook has chart sheets. Add or move sheets in Excel.');
+      // (S2b) A 3D reference whose span the move changes blocks.
+      const moveBlocks = sheetMoveBlocks(m, i.sheetId, i.index);
+      if (moveBlocks) return { blocked: moveBlocks };
+      return { id: 0, kind: 'sheetMove', sheetId: i.sheetId, range: null, label: 'Move sheet', structural: true, after: { ops: [{ kind: 'sheetMove', sheet: sheetNumber(i.sheetId), index: i.index }] } };
+    }
+    case 'sheetHide': {
+      if (typeof i.hidden !== 'boolean') return { invalid: EDIT_BAD_REQUEST_TEXT };
+      const metas = m.getMeta().sheets;
+      const meta = metas[m.sheetIndexOf(i.sheetId)];
+      if (meta.state === 'veryHidden') return block('unsupported', 'This sheet is very hidden. Excel shows it only through VBA.', [quoteSheetForRef(meta.name)]);
+      if ((meta.state === 'hidden') === i.hidden) return { noop: true };
+      const structure = structureBlock();
+      if (structure) return structure;
+      if (i.hidden && !metas.some((s) => s.state === 'visible' && s.id !== i.sheetId)) return block('unsupported', 'A workbook needs at least one visible sheet.', [quoteSheetForRef(meta.name)]);
+      return { id: 0, kind: 'sheetHide', sheetId: i.sheetId, range: null, label: i.hidden ? 'Hide sheet' : 'Unhide sheet', structural: false, after: { ops: [{ kind: 'sheetState', sheet: sheetNumber(i.sheetId), state: i.hidden ? 'hidden' : 'visible' }] } };
+    }
+    case 'tabColor': {
+      if (i.argb !== null && (typeof i.argb !== 'string' || !ARGB_TEXT_RE.test(i.argb))) return { invalid: EDIT_BAD_REQUEST_TEXT };
+      const argb = i.argb === null ? null : i.argb.toUpperCase();
+      const now = m.getMeta().sheets[m.sheetIndexOf(i.sheetId)].tabColor;
+      if ((argb === null && now === undefined) || (argb !== null && now === argbToHex(argb) && m.sheetPropsOf(i.sheetId).tabColor !== undefined)) return { noop: true };
+      const structure = structureBlock();
+      if (structure) return structure;
+      return { id: 0, kind: 'tabColor', sheetId: i.sheetId, range: null, label: 'Tab colour', structural: false, after: { ops: [{ kind: 'tabColor', sheet: sheetNumber(i.sheetId), argb }] } };
+    }
+  }
+}
+
+// ----- structure blocks -----
+// (v0.2.2, P4 S2b) The §5.5 structure rows (contract), SPEC-0.2.2 §1.3 (big sheets) and D-074 a (threaded comments,
+// one-cell pictures). Every structural edit runs the same gate first: what the package holds that the edit model
+// cannot move (StructureFacts, set by the host; undefined = not checked = refused), lossy-v2 content, big sheets,
+// protection. Then the edit's own pass asks the S1 shifter for every reference site and refuses (never guesses)
+// whatever Excel would turn into #REF!, split, cut or move differently.
+
+/** How messages name the action. */
+const STRUCTURE_WHAT: Readonly<Record<string, string>> = {
+  insertRows: 'Inserting rows',
+  deleteRows: 'Deleting rows',
+  insertCols: 'Inserting columns',
+  deleteCols: 'Deleting columns',
+  sort: 'Sorting',
+  sheetRename: 'Renaming sheets',
+  sheetDelete: 'Deleting sheets',
+  sheetDuplicate: 'Duplicating sheets',
+  replaceAll: 'Replace All',
+};
+
+/** Lossy-v2 labels (detectLossyFeatures) of content that holds no cell positions: Excel does not change it either. */
+const LOSSY_WITHOUT_POSITIONS: readonly string[] = ['Macros (VBA project)'];
+
+const listText = (items: readonly string[]): string => (items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`);
+
+interface GateOptions {
+  /** The edit changes this sheet's cells: refused on a big (lazy) sheet. */
+  lazySelf?: boolean;
+  /** Formulas of every sheet must be checked: refused while a big sheet has formulas that are not in memory. */
+  lazyOthers?: boolean;
+  /** Refused on a protected sheet. */
+  protect?: boolean;
+  /** Refused on a sheet with content that holds positions FileStudio cannot move (StructureFacts.positionContent). */
+  position?: boolean;
+  /** Refused on a sheet with threaded comments (D-074 a). */
+  threaded?: boolean;
+  /** Refused with workbook structure protection (sheet operations). */
+  structure?: boolean;
+}
+
+/** The common refusals of a structural edit of `sheets` (first one found, or undefined). */
+function structureGate(m: WorkbookModel, kind: string, sheets: readonly SheetId[], o: GateOptions): BlockReason[] | undefined {
+  const what = STRUCTURE_WHAT[kind] ?? 'This change';
+  const one = (code: BlockReason['code'], message: string, where: string[] = []): BlockReason[] => [{ code, message, where }];
+  const nameOf = (id: SheetId): string => quoteSheetForRef(m.sheetNames()[m.sheetIndexOf(id)] ?? '');
+  const facts = m.structureFacts;
+  if (!facts) return one('unsupported', `FileStudio has not checked this workbook for content that holds cell positions, so ${what.toLowerCase()} is not available.`);
+  const lossy = facts.lossy.filter((l) => !LOSSY_WITHOUT_POSITIONS.includes(l));
+  if (lossy.length) return one('lossy', `This workbook has ${listText(lossy.map((l) => l.toLowerCase()))} that may use these cells. ${what} is blocked so they are not broken.`);
+  if (o.structure) {
+    const wb = m.workbookFacts();
+    if (!wb) return one('unsupported', `FileStudio cannot read the workbook settings of this file, so ${what.toLowerCase()} is not available.`);
+    if (wb.lockStructure) return one('protected', STRUCTURE_PROTECTED_TEXT);
+  }
+  if (m.definedNamesNow() === undefined) return one('unsupported', `FileStudio cannot read the defined names of this file, so ${what.toLowerCase()} is not available.`);
+  for (const id of sheets) {
+    if (o.lazySelf && m.isLazy(id)) return one('limit', `${what} is not available for very large sheets yet.`, [nameOf(id)]);
+  }
+  if (o.lazyOthers && m.lazyFormulas()) return one('limit', `A very large sheet of this workbook has formulas FileStudio has not read. ${what} is not available.`);
+  for (const id of sheets) {
+    if (o.protect && m.sheetProtected(id)) return one('protected', 'The sheet is protected in Excel.', [nameOf(id)]);
+    const content = o.position ? facts.positionContent.get(id) : undefined;
+    if (content?.length) return one('unsupported', `This sheet has ${listText([...content])} that FileStudio cannot move. ${what} is blocked.`, [nameOf(id)]);
+    if (o.threaded && m.hasThreadedNotes(id)) return one('unsupported', `This sheet has threaded comments. ${what} is not available for them yet.`, [nameOf(id)]);
+  }
+  return undefined;
+}
+
+/**
+ * Blocks whose `where` lists are sorted (tab order, then row, then column) before the first 12 are kept: the passes
+ * visit loaded formulas before typed ones, and moved cells are no longer in row order.
+ */
+class SortedBlocks {
+  private readonly hits: { code: BlockReason['code']; message: string; order: number[]; where: string }[] = [];
+
+  add(code: BlockReason['code'], message: string, order: number[], where: string): void {
+    this.hits.push({ code, message, order, where });
+  }
+
+  get any(): boolean {
+    return this.hits.length > 0;
+  }
+
+  result(): BlockReason[] {
+    const byKey = new Map<string, typeof this.hits>();
+    for (const h of this.hits) {
+      const key = `${h.code}\n${h.message}`;
+      const list = byKey.get(key);
+      if (list) list.push(h);
+      else byKey.set(key, [h]);
+    }
+    const cmp = (a: number[], b: number[]): number => {
+      for (let k = 0; k < Math.max(a.length, b.length); k++) if ((a[k] ?? -1) !== (b[k] ?? -1)) return (a[k] ?? -1) - (b[k] ?? -1);
+      return 0;
+    };
+    const out = new BlockCollector();
+    for (const list of byKey.values()) {
+      const seen = new Set<string>();
+      for (const h of list.sort((a, b) => cmp(a.order, b.order))) {
+        if (seen.has(h.where)) continue;
+        seen.add(h.where);
+        out.add(h.code, h.message, h.where);
+      }
+    }
+    return out.result();
+  }
+}
+
+/** "Row 3" / "Rows 2-3" / "Column A" / "Columns A-B" (a band of an axis op); `lower`: "row 3". */
+function bandText(axis: 'row' | 'col', at: number, count: number, lower = false): string {
+  const name = (n: number): string => (axis === 'row' ? String(n + 1) : indexToCol(n));
+  const word = axis === 'row' ? (count > 1 ? 'Rows' : 'Row') : count > 1 ? 'Columns' : 'Column';
+  return `${lower ? word.toLowerCase() : word} ${name(at)}${count > 1 ? `-${name(at + count - 1)}` : ''}`;
+}
+
+const PUSH_OFF_TEXT = 'This would push cells off the end of the sheet.';
+const PUSH_OFF_REFS_TEXT = 'This would push references of these formulas off the end of the sheet.';
+const UNREADABLE_TEXT = 'FileStudio cannot read a formula that may use these cells. Change it in Excel first.';
+const TOO_LONG_TEXT = `A formula would be longer than ${FX_MAX_FORMULA_CHARS.toLocaleString('en-US')} characters.`;
+
+/** The display changes of a structural edit (positions at edit time), applied by applyStructureChange. */
+interface StructureChange {
+  /** SheetView.formulas entries: new text, undefined = the cell is deleted. */
+  formulas: [sheet: SheetId, key: number, text: string | undefined][];
+  /** Overlay entries replaced (typed formulas rewritten, deleted typed formulas removed). */
+  overs: [sheet: SheetId, key: number, o: CellOverride | undefined][];
+  /** Object fields of a sheet after the edit. */
+  objects: [sheet: SheetId, next: Partial<SheetObjects>][];
+  /** The defined names after the edit (undefined = unchanged). */
+  names?: DefinedName[];
+}
+
+/** The change a plan computed, reused by the first applyEdit (redo computes it again from the same state). */
+const plannedChanges = new WeakMap<Edit, StructureChange>();
+
+const emptyChange = (): StructureChange => ({ formulas: [], overs: [], objects: [] });
+
+/** Where a formula cell is now, for messages; [order, where]. */
+function cellWhereById(m: WorkbookModel, sheetId: SheetId, rowId: number, colId: number): [number[], string] {
+  const view = m.viewOf(sheetId);
+  const index = m.sheetIndexOf(sheetId);
+  const r = view ? view.contentMap.positionOf(rowId) : rowId;
+  const c = view ? view.colMap.positionOf(colId) : colId;
+  return [[index, 0, r, c], `${quoteSheetForRef(m.sheetNames()[index] ?? '')}!${indexToCol(Math.max(0, c))}${Math.max(0, r) + 1}`];
+}
+
+/**
+ * Every reference site of the workbook through `rewrite` (cell formulas, conditional formats, validations, names):
+ * changed texts go into `change`, refusals into `blocks` (`blockOf` turns a ShiftBlock into a code and message).
+ * `skipCell`: cells that the edit deletes (their formulas do not matter). `sites`: what the rewrite of a CF / DV rule is.
+ */
+function referencePass(
+  m: WorkbookModel,
+  sheets: readonly SheetId[],
+  change: StructureChange,
+  blocks: SortedBlocks,
+  rewrite: {
+    cell: (text: string, host: string) => FormulaResult;
+    rule: ((text: string, ranges: readonly Range[], host: string, id: SheetId) => FormulaResult) | undefined;
+    name: ((text: string, local: string | null) => FormulaResult) | undefined;
+  },
+  blockOf: (b: ShiftBlock, site: 'cell' | 'cf' | 'dv' | 'name', where: string) => [BlockReason['code'], string] | undefined,
+  skipCell?: (id: SheetId, rowId: number, colId: number) => boolean,
+): void {
+  const names = m.sheetNames();
+  m.ensureFormulaIndex();
+  for (const id of sheets) {
+    const host = names[m.sheetIndexOf(id)];
+    m.forEachFormula(id, (key, rowId, colId, text, o) => {
+      if (skipCell?.(id, rowId, colId)) return;
+      const res = rewrite.cell(text, host);
+      if (isShiftBlock(res)) {
+        const [order, where] = cellWhereById(m, id, rowId, colId);
+        const b = blockOf(res, 'cell', where);
+        if (b) blocks.add(b[0], b[1], order, where);
+        return;
+      }
+      if (!res.changed) return;
+      if (o) change.overs.push([id, key, { ...o, f: res.text }]);
+      else change.formulas.push([id, key, res.text]);
+    });
+  }
+  if (rewrite.rule) {
+    for (const id of sheets) {
+      const host = names[m.sheetIndexOf(id)];
+      const objects = m.objectsOf(id);
+      const where = (g: readonly Range[]): string => `${quoteSheetForRef(host)}!${g.map(rangeText).join(' ')}`;
+      let cfChanged = false;
+      const cfs = objects.conditionalFormats.map((rule, k) => {
+        const next = { ...rule };
+        const texts = [...(rule.formulae ?? [])];
+        let changed = false;
+        texts.forEach((f, j) => {
+          const res = rewrite.rule?.(f, rule.ranges, host, id);
+          if (!res) return;
+          if (isShiftBlock(res)) {
+            const b = blockOf(res, 'cf', where(rule.ranges));
+            if (b) blocks.add(b[0], b[1], [m.sheetIndexOf(id), 1, k], where(rule.ranges));
+          } else if (res.changed) {
+            texts[j] = res.text;
+            changed = true;
+          }
+        });
+        if (changed) {
+          next.formulae = texts;
+          cfChanged = true;
+        }
+        return next;
+      });
+      let dvChanged = false;
+      const dvs = objects.validations.map((v, k) => {
+        const texts = [...v.formulae];
+        let changed = false;
+        texts.forEach((f, j) => {
+          const res = rewrite.rule?.(f, v.ranges, host, id);
+          if (!res) return;
+          if (isShiftBlock(res)) {
+            const b = blockOf(res, 'dv', where(v.ranges));
+            if (b) blocks.add(b[0], b[1], [m.sheetIndexOf(id), 2, k], where(v.ranges));
+          } else if (res.changed) {
+            texts[j] = res.text;
+            changed = true;
+          }
+        });
+        if (!changed) return v;
+        dvChanged = true;
+        return { ...v, formulae: texts };
+      });
+      const next: Partial<SheetObjects> = {};
+      if (cfChanged) next.conditionalFormats = cfs;
+      if (dvChanged) next.validations = dvs;
+      if (cfChanged || dvChanged) change.objects.push([id, next]);
+    }
+  }
+  if (rewrite.name) {
+    const list = m.definedNamesNow() ?? [];
+    let changed = false;
+    const out = list.map((n, k) => {
+      const local = n.local === undefined ? null : (m.sheetIdOfLocal(n.local) ?? null);
+      const localName = local === null ? null : (names[m.sheetIndexOf(local)] ?? null);
+      const res = rewrite.name?.(n.text, localName);
+      if (!res) return n;
+      if (isShiftBlock(res)) {
+        const b = blockOf(res, 'name', n.name);
+        if (b) blocks.add(b[0], b[1], [Number.MAX_SAFE_INTEGER, k], n.name);
+        return n;
+      }
+      if (!res.changed) return n;
+      changed = true;
+      return { ...n, text: res.text };
+    });
+    if (changed) change.names = out;
+  }
+}
+
+// ----- structure -----
+// (v0.2.2, P4 S2b) Insert / delete rows and columns (contract §5.4). Cells, notes, hyperlinks and row / column sizes
+// follow their ids: the maps move (IndexMap.splice), nothing is copied. Every formula of every sheet (loaded:
+// SheetView.formulas, typed: the overlay), every conditional format, validation and defined name goes through the S1
+// shifter; merges, arrays, tables, the autoFilter, frozen panes and pictures move with it (SheetView.objects). Inserted
+// cells are unformatted (a documented difference from Excel, which copies the neighbour format). The last rows /
+// columns leave the grid on an insert: that is refused when they hold anything.
+
+type AxisKind = 'insertRows' | 'deleteRows' | 'insertCols' | 'deleteCols';
+
+function axisOfKind(kind: AxisKind): { axis: 'row' | 'col'; insert: boolean } {
+  return { axis: kind === 'insertRows' || kind === 'deleteRows' ? 'row' : 'col', insert: kind === 'insertRows' || kind === 'insertCols' };
+}
+
+function planAxis(m: WorkbookModel, i: Extract<EditIntent, { kind: AxisKind }>): PlanResult {
+  const { axis, insert } = axisOfKind(i.kind);
+  const max = axis === 'row' ? MAX_ROWS : MAX_COLS;
+  const { at, count } = i;
+  if (!Number.isInteger(at) || !Number.isInteger(count) || at < 0 || count < 1 || at + count > max) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const gate = structureGate(m, i.kind, [i.sheetId], { lazySelf: true, lazyOthers: true, protect: true, position: true, threaded: true });
+  if (gate) return { blocked: gate };
+  if (i.kind === 'deleteRows' && m.filterHidesSomeRow(i.sheetId)) {
+    // Excel's Delete Row on a filtered range deletes only the visible rows (not proven yet): refused, like the paste.
+    const blocks = new BlockCollector();
+    const name = quoteSheetForRef(m.sheetNames()[m.sheetIndexOf(i.sheetId)]);
+    const hidden = Object.keys((m.sheetMeta(i.sheetId) as SheetMeta).rows).map(Number).filter((r) => r >= at && r < at + count).sort((a, b) => a - b);
+    for (const r of hidden) if (m.filterHidesRow(i.sheetId, r)) blocks.add('unsupported', 'A filter hides some of these rows. Clear the filter before deleting rows.', `${name}!${r + 1}:${r + 1}`);
+    if (blocks.any) return { blocked: blocks.result() };
+  }
+  const res = computeAxis(m, i.sheetId, axis, at, count, insert);
+  if ('blocked' in res) return res;
+  const view = m.viewOf(i.sheetId) as SheetView;
+  const start = axis === 'row' ? view.nextRowId : view.nextColId;
+  const word = axis === 'row' ? 'row' : 'column';
+  const edit: Edit = {
+    id: 0,
+    kind: i.kind,
+    sheetId: i.sheetId,
+    range: null,
+    label: `${insert ? 'Insert' : 'Delete'} ${count > 1 ? `${count.toLocaleString('en-US')} ${word}s` : word}`,
+    structural: true,
+    after: { ops: [{ kind: i.kind, sheet: sheetNumber(i.sheetId), at, count }], newIds: axis === 'row' ? { rows: [start, count] } : { cols: [start, count] } },
+  };
+  plannedChanges.set(edit, res);
+  return edit;
+}
+
+/**
+ * (v0.2.2) For the host's idle time after an xlsx load (S4): builds the formula index and the loaded used range, then plans
+ * (and drops) an insert of row 1 on the sheet with the most formulas. The first real structural edit then runs on compiled
+ * code: on 100,000 x 50 with 10,000 formulas it took 140-200 ms cold and ~60 ms warm. Changes nothing the user sees.
+ */
+export function prepareStructureEdits(m: WorkbookModel): void {
+  m.ensureFormulaIndex();
+  let best: SheetId | undefined;
+  let most = 0;
+  for (const id of m.sheetOrder()) {
+    if (m.isLazy(id)) return; // structural edits are refused anyway
+    let n = 0;
+    m.forEachFormula(id, () => n++);
+    if (n > most) [best, most] = [id, n];
+  }
+  if (best !== undefined) computeAxis(m, best, 'row', 0, 1, true);
+}
+
+/** Column ids for WorkbookModel.rowCellIdsIn: the list, a flag per id and the smallest id. */
+type ColSet = { ids: ArrayLike<number>; flag: Uint8Array; from: number };
+
+function colSet(ids: ArrayLike<number>): ColSet {
+  let max = -1;
+  let from = 0;
+  for (let k = 0; k < ids.length; k++) {
+    max = Math.max(max, ids[k]);
+    from = k ? Math.min(from, ids[k]) : ids[k];
+  }
+  const flag = new Uint8Array(max + 1);
+  for (let k = 0; k < ids.length; k++) flag[ids[k]] = 1;
+  return { ids, flag, from };
+}
+
+/** The display change of an insert / delete on one axis of a sheet, or why it is refused. Reads the model as it is now. */
+function computeAxis(m: WorkbookModel, sheetId: SheetId, axis: 'row' | 'col', at: number, count: number, insert: boolean): StructureChange | { blocked: BlockReason[] } {
+  const view = m.viewOf(sheetId);
+  if (!view) throw new Error('computeAxis: unknown sheet');
+  const names = m.sheetNames();
+  const index = m.sheetIndexOf(sheetId);
+  const sheetName = names[index];
+  const q = quoteSheetForRef(sheetName);
+  const rows = axis === 'row';
+  const max = rows ? MAX_ROWS : MAX_COLS;
+  const e = at + count - 1;
+  const aop: AxisOp = { sheet: sheetName, axis, at, count, insert };
+  const op: RefOp = { kind: 'axis', ...aop };
+  const blocks = new SortedBlocks();
+  const change = emptyChange();
+  const band = bandText(axis, at, count);
+  const cellText = (r: number, c: number): string => `${q}!${indexToCol(c)}${r + 1}`;
+  // Cells that would leave the grid (insert) or notes that would be deleted with their cells (delete).
+  const map = rows ? view.contentMap : view.colMap;
+  if (insert) {
+    for (let p = max - count; rows && p < max; p++) {
+      const id = map.get(p);
+      {
+        const cols = m.rowCellIds(sheetId, id);
+        if (cols.length) {
+          const c = Math.min(...cols.map((colId) => view.colMap.positionOf(colId)).filter((x) => x >= 0));
+          if (Number.isFinite(c)) blocks.add('ref', PUSH_OFF_TEXT, [index, 0, p, c], cellText(p, c));
+        }
+      }
+    }
+    if (!rows) {
+      const tail = colSet(view.colMap.ids(max - count, max - 1));
+      for (const rowId of m.contentRowIds(sheetId)) {
+        m.rowCellIdsIn(sheetId, rowId, tail, (colId) => {
+          const r = view.contentMap.positionOf(rowId);
+          const c = view.colMap.positionOf(colId);
+          if (r >= 0) blocks.add('ref', PUSH_OFF_TEXT, [index, 0, r, c], cellText(r, c));
+        });
+      }
+    }
+  } else {
+    const notesText = `${band} ${count > 1 ? 'have' : 'has'} notes. Delete ${count > 1 ? 'them' : 'it'} in Excel.`;
+    if (rows) {
+      for (let p = at; p <= e; p++) {
+        const rowId = view.contentMap.get(p);
+        for (const colId of m.rowCellIds(sheetId, rowId)) {
+          if (!m.noteById(sheetId, rowId, colId)) continue;
+          const c = view.colMap.positionOf(colId);
+          if (c >= 0) blocks.add('unsupported', notesText, [index, 0, p, c], cellText(p, c));
+        }
+      }
+    } else {
+      const dead = colSet(view.colMap.ids(at, e));
+      for (const rowId of m.contentRowIds(sheetId)) {
+        m.rowCellIdsIn(sheetId, rowId, dead, (colId) => {
+          if (!m.noteById(sheetId, rowId, colId)) return;
+          const r = view.contentMap.positionOf(rowId);
+          if (r >= 0) blocks.add('unsupported', notesText, [index, 0, r, view.colMap.positionOf(colId)], cellText(r, view.colMap.positionOf(colId)));
+        });
+      }
+    }
+  }
+  // Formulas of every sheet, conditional formats, validations, names.
+  const refText = `${band} ${count > 1 ? 'are' : 'is'} used by formulas. Deleting ${count > 1 ? 'them' : 'it'} would break these formulas. Clear the cells instead, or change the formulas first.`;
+  const ruleText = (site: 'cf' | 'dv', where: string): string =>
+    `The ${site === 'cf' ? 'conditional format' : 'data validation'} on ${where.slice(where.indexOf('!') + 1)} compares each ${rows ? 'row' : 'column'} with another ${rows ? 'row' : 'column'}. ${STRUCTURE_WHAT[`${insert ? 'insert' : 'delete'}${rows ? 'Rows' : 'Cols'}`]} here is not supported yet.`;
+  const blockOf = (b: ShiftBlock, site: 'cell' | 'cf' | 'dv' | 'name', where: string): [BlockReason['code'], string] => {
+    switch (b.block) {
+      case 'ref':
+      case 'uneven':
+        return site === 'cf' || site === 'dv' ? ['rule', ruleText(site, where)] : ['ref', refText];
+      case 'offSheet':
+        return ['ref', PUSH_OFF_REFS_TEXT];
+      case 'tooLong':
+        return ['unsupported', TOO_LONG_TEXT];
+      default:
+        return ['unsupported', UNREADABLE_TEXT];
+    }
+  };
+  const dead = (id: SheetId, rowId: number, colId: number): boolean => {
+    if (insert || id !== sheetId) return false;
+    const p = rows ? view.contentMap.positionOf(rowId) : view.colMap.positionOf(colId);
+    return p >= at && p <= e;
+  };
+  referencePass(
+    m,
+    m.sheetOrder(),
+    change,
+    blocks,
+    {
+      cell: (text, host) => rewriteFormula(text, op, { sheet: host, r: 0, c: 0 }),
+      rule: (text, ranges, host) => shiftAnchoredFormula(text, ranges, op, host),
+      name: (text, local) => shiftName(text, op, local),
+    },
+    blockOf,
+    dead,
+  );
+  // The deleted cells' formulas go (undo brings them back): later passes must not see them.
+  if (!insert) {
+    m.forEachFormula(sheetId, (key, rowId, colId, _text, o) => {
+      if (!dead(sheetId, rowId, colId)) return;
+      if (o) change.overs.push([sheetId, key, undefined]);
+      else change.formulas.push([sheetId, key, undefined]);
+    });
+  }
+  // Objects of the op sheet at their new positions.
+  const ob = m.objectsOf(sheetId);
+  const range = (g: Range): string => `${q}!${rangeText(g)}`;
+  const next: Partial<SheetObjects> = {};
+  const merges: Range[] = [];
+  for (const g of ob.merges) {
+    const n = shiftMerge(g, aop);
+    if (isShiftBlock(n)) blocks.add('ref', PUSH_OFF_TEXT, [index, 3, g.r0, g.c0], range(g));
+    else if (n) merges.push(n);
+  }
+  next.merges = merges;
+  next.arrays = [];
+  for (const a of ob.arrays) {
+    const n = shiftArrayRef(a.range, aop);
+    if (isShiftBlock(n)) {
+      if (n.block === 'cut') blocks.add('array', `${rangeText(a.range)} is an array formula. Change the whole array in Excel.`, [index, 3, a.range.r0, a.range.c0], range(a.range));
+      else blocks.add('ref', PUSH_OFF_TEXT, [index, 3, a.range.r0, a.range.c0], range(a.range));
+    } else if (n) next.arrays.push({ ...a, range: n });
+  }
+  next.tables = [];
+  for (const t of ob.tables) {
+    const n = shiftTable({ ref: t.range, header: t.header, totals: t.totals }, aop);
+    if (isShiftBlock(n)) {
+      if (n.block === 'table') {
+        const cross = insert ? band : bandText(axis, at, count);
+        const verb = count > 1 ? 'cross' : 'crosses';
+        blocks.add('table', `${cross} ${verb} table “${t.name}”. Insert or delete ${rows ? 'rows above or below' : 'columns left or right of'} the table.`, [index, 3, t.range.r0, t.range.c0], range(t.range));
+      } else blocks.add('ref', PUSH_OFF_TEXT, [index, 3, t.range.r0, t.range.c0], range(t.range));
+    } else next.tables.push({ ...t, range: n });
+  }
+  const sqrefOf = (ranges: readonly Range[], site: 'cf' | 'dv', k: number): Range[] | null => {
+    const res = shiftSqref(ranges.map(rangeText).join(' '), aop);
+    const where = `${q}!${ranges.map(rangeText).join(' ')}`;
+    if (isShiftBlock(res)) {
+      const b = blockOf(res, site, where);
+      blocks.add(b[0], b[1], [index, site === 'cf' ? 1 : 2, k], where);
+      return null;
+    }
+    return parseSqref(res);
+  };
+  // CF / DV formulas were rewritten by the pass (same order); their ranges move here.
+  const cfNow = change.objects.find(([id, o]) => id === sheetId && o.conditionalFormats)?.[1].conditionalFormats ?? ob.conditionalFormats;
+  next.conditionalFormats = [];
+  cfNow.forEach((rule, k) => {
+    const g = sqrefOf(rule.ranges, 'cf', k);
+    if (g?.length) next.conditionalFormats?.push({ ...rule, ranges: g });
+  });
+  const dvNow = change.objects.find(([id, o]) => id === sheetId && o.validations)?.[1].validations ?? ob.validations;
+  next.validations = [];
+  dvNow.forEach((v, k) => {
+    const g = sqrefOf(v.ranges, 'dv', k);
+    if (g?.length) next.validations?.push({ ...v, ranges: g });
+  });
+  next.autoFilter = ob.autoFilter;
+  next.filterCols = ob.filterCols;
+  if (ob.autoFilter) {
+    const f = ob.autoFilter;
+    const cols = ob.filterCols ?? Array.from({ length: f.c1 - f.c0 + 1 }, (_, k) => k);
+    const n = shiftAutoFilter(f, cols, aop);
+    if (isShiftBlock(n)) {
+      if (n.block === 'filter') {
+        const header = rows && !insert && at <= f.r0 && f.r0 <= e;
+        blocks.add('unsupported', header ? `${bandText('row', f.r0, 1)} is the header row of the filter. Clear the filter before deleting it.` : `${band} ${count > 1 ? 'have' : 'has'} a filter. Clear the filter before deleting ${count > 1 ? 'them' : 'it'}.`, [index, 3, f.r0, f.c0], range(f));
+      } else blocks.add('ref', PUSH_OFF_TEXT, [index, 3, f.r0, f.c0], range(f));
+    } else {
+      next.autoFilter = n.ref;
+      if (ob.filterCols) next.filterCols = ob.filterCols.map((k) => n.colIds.get(k) ?? k);
+    }
+  }
+  next.pane = ob.pane ? shiftPane(ob.pane, aop) : null;
+  next.images = [];
+  for (const img of ob.images) {
+    const a = img.anchor;
+    const anchor: DrawingAnchor = {
+      kind: img.kind,
+      editAs: img.editAs,
+      from: { r: a.from.r, c: a.from.c, rOff: a.from.dy, cOff: a.from.dx },
+      to: a.to ? { r: a.to.r, c: a.to.c, rOff: a.to.dy, cOff: a.to.dx } : undefined,
+    };
+    const n = shiftAnchor(anchor, aop);
+    if (isShiftBlock(n)) {
+      if (n.block === 'anchor' && img.kind === 'oneCell') {
+        blocks.add('unsupported', `A picture on this sheet is anchored to one cell. ${STRUCTURE_WHAT[`${insert ? 'insert' : 'delete'}${rows ? 'Rows' : 'Cols'}`]} is not supported for it yet.`, [index, 4, a.from.r, a.from.c], `${q}!${indexToCol(a.from.c)}${a.from.r + 1}`);
+      } else if (n.block === 'anchor') {
+        blocks.add('unsupported', `A picture is placed on ${bandText(axis, at, count, true)}. Move or delete the picture in Excel first.`, [index, 4, a.from.r, a.from.c], `${q}!${indexToCol(a.from.c)}${a.from.r + 1}`);
+      } else blocks.add('ref', PUSH_OFF_TEXT, [index, 4, a.from.r, a.from.c], `${q}!${indexToCol(a.from.c)}${a.from.r + 1}`);
+      continue;
+    }
+    const moved: ImageAnchor = { ...a, from: { ...a.from, r: n.from?.r ?? a.from.r, c: n.from?.c ?? a.from.c } };
+    if (a.to && n.to) moved.to = { ...a.to, r: n.to.r, c: n.to.c };
+    next.images.push({ ...img, anchor: moved });
+  }
+  if (blocks.any) return { blocked: blocks.result() };
+  // The op sheet's object entry: the moved objects with the rewritten CF / DV formulas (replaces the pass's entry).
+  change.objects = change.objects.filter(([id]) => id !== sheetId);
+  change.objects.push([sheetId, next]);
+  return change;
+}
+
+/** Splices the maps of an insert / delete (ids from `after.newIds`); returns the undo entries in the order they were done. */
+function spliceAxis(view: SheetView, axis: 'row' | 'col', at: number, count: number, insert: boolean, start: number): NonNullable<UndoData['maps']> {
+  const max = axis === 'row' ? MAX_ROWS : MAX_COLS;
+  const out: NonNullable<UndoData['maps']> = [];
+  const maps: ['rows' | 'content' | 'cols', IndexMap][] = axis === 'row' ? [['rows', view.rowMap], ['content', view.contentMap]] : [['cols', view.colMap]];
+  for (const [name, map] of maps) {
+    const fresh: IndexPiece[] = [{ s: start, n: count }];
+    if (insert) {
+      out.push({ axis: name, at: max - count, removed: map.splice(max - count, count, []), insertedCount: 0 });
+      out.push({ axis: name, at, removed: map.splice(at, 0, fresh), insertedCount: count });
+    } else {
+      out.push({ axis: name, at, removed: map.splice(at, count, []), insertedCount: 0 });
+      out.push({ axis: name, at: max - count, removed: map.splice(max - count, 0, fresh), insertedCount: count });
+    }
+  }
+  return out;
+}
+
+/** Applies a StructureChange; records what it replaced into `before` (first run). */
+function applyStructureChange(m: WorkbookModel, ch: StructureChange, before: UndoData | undefined, inverse?: RefOp): void {
+  const hosts = new Map<SheetId, { sheet: string; r: number; c: number }>();
+  const back = (id: SheetId, text: string): string | undefined => {
+    let at = hosts.get(id);
+    if (!at) hosts.set(id, (at = { sheet: m.sheetNames()[m.sheetIndexOf(id)], r: 0, c: 0 }));
+    const res = rewriteFormula(text, inverse as RefOp, at);
+    return isShiftBlock(res) ? undefined : res.text;
+  };
+  const done = new Map<SheetId, Set<number>>();
+  for (const [id, key, text] of ch.formulas) {
+    const prev = m.setFormulaEntry(id, key, text);
+    if (!before) continue;
+    if (inverse) {
+      let keys = done.get(id);
+      if (!keys) done.set(id, (keys = new Set()));
+      keys.add(key);
+      if (text !== undefined && prev !== undefined && back(id, text) === prev) continue;
+    }
+    (before.formulas ??= []).push([id, key, prev]);
+  }
+  if (before && inverse) {
+    // The undo rewrite reaches every entry: keep the ones it would change although this edit did not.
+    for (const id of m.sheetOrder()) {
+      const keys = done.get(id);
+      m.forEachFormula(id, (key, _rowId, _colId, text, o) => {
+        if (!o && !keys?.has(key) && back(id, text) !== text) (before.formulas ??= []).push([id, key, text]);
+      });
+    }
+    before.formulaShift = inverse;
+  }
+  for (const [id, key, o] of ch.overs) {
+    const prev = m.setOverrideById(id, key, o);
+    if (before) (before.overs ??= []).push([id, key, prev]);
+  }
+  for (const [id, next] of ch.objects) {
+    const view = m.viewOf(id);
+    if (!view) throw new Error('applyEdit: unknown sheet');
+    if (before) {
+      const prev: Partial<SheetObjects> = {};
+      for (const k of Object.keys(next) as (keyof SheetObjects)[]) (prev as Record<string, unknown>)[k] = view.objects[k];
+      (before.objects ??= []).push([id, prev]);
+    }
+    m.setObjects(id, next);
+  }
+  if (ch.names) {
+    if (before) before.names = { prev: m.definedNamesEdited() };
+    m.setDefinedNames(ch.names);
+  }
+}
+
+// ----- sort -----
+// (v0.2.2, P4 S2b) Sort (D-017, contract §5.4): the visible rows of the range change places through the content map
+// (cells, styles, notes, hyperlinks move with their row; row heights, hidden rows, CF and DV stay). A moved formula is
+// translated by its row offset, references with a sheet prefix stay (S1 fxTranslate onlyUnprefixed); references from
+// outside into the range do not change (D-074 b). Order like Excel: numbers, text (case ignored), FALSE / TRUE, errors,
+// blanks last in both directions; equal keys keep their order. Refused: merged cells, arrays, tables in the range, and
+// other cells of the sorted rows outside the range (they would move with their row).
+
+function planSort(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sort' }>): PlanResult {
+  const sheetId = i.sheetId;
+  if (!isRange(i.range) || !Number.isInteger(i.key) || typeof i.desc !== 'boolean' || typeof i.header !== 'boolean') return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const g = i.range;
+  if (i.key < g.c0 || i.key > g.c1) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const gate = structureGate(m, 'sort', [sheetId], { lazySelf: true, lazyOthers: true, protect: true, position: true, threaded: true });
+  if (gate) return { blocked: gate };
+  const view = m.viewOf(sheetId) as SheetView;
+  const meta = m.sheetMeta(sheetId) as SheetMeta;
+  const end = Math.min(g.r1, meta.rowCount - 1);
+  const start = i.header ? g.r0 + 1 : g.r0;
+  if (start > end) return { noop: true };
+  const body: Range = { r0: start, c0: g.c0, r1: end, c1: g.c1 };
+  const names = m.sheetNames();
+  const index = m.sheetIndexOf(sheetId);
+  const q = quoteSheetForRef(names[index]);
+  const blocks = new SortedBlocks();
+  const ob = m.objectsOf(sheetId);
+  for (const mg of ob.merges) if (overlaps(mg, body)) blocks.add('merge', `The sort range contains merged cells (${rangeText(mg)}).`, [index, 1, mg.r0, mg.c0], `${q}!${rangeText(mg)}`);
+  for (const a of ob.arrays) if (overlaps(a.range, body)) blocks.add('array', `${rangeText(a.range)} is an array formula. Change the whole array in Excel.`, [index, 1, a.range.r0, a.range.c0], `${q}!${rangeText(a.range)}`);
+  for (const t of ob.tables) if (overlaps(t.range, body)) blocks.add('table', `The sort range crosses table “${t.name}”. Sort the table in Excel.`, [index, 1, t.range.r0, t.range.c0], `${q}!${rangeText(t.range)}`);
+  // Position of each column id (a sorted row's cells outside the range would move with it).
+  const colPos = new Int32Array(view.nextColId).fill(-1);
+  let p = 0;
+  for (const pc of view.colMap.pieces) {
+    if ('ids' in pc) for (let k = 0; k < pc.ids.length; k++) colPos[pc.ids[k]] = p + k;
+    else for (let k = 0; k < pc.n; k++) colPos[pc.s + k] = p + k;
+    p += 'ids' in pc ? pc.ids.length : pc.n;
+  }
+  const ids: number[] = [];
+  for (let k = 0; k < colPos.length; k++) if (colPos[k] >= 0 && (colPos[k] < g.c0 || colPos[k] > g.c1)) ids.push(k);
+  const outside = colSet(ids);
+  const rowIds = idsOf(view.rowMap, start, end);
+  const contentIds = idsOf(view.contentMap, start, end);
+  const hidden = m.hiddenRowIds(sheetId);
+  const visible: number[] = [];
+  for (let r = start; r <= end; r++) {
+    if (hidden.size && hidden.has(rowIds[r - start])) continue;
+    visible.push(r);
+    if (ids.length) m.rowCellIdsIn(sheetId, contentIds[r - start], outside, (colId) => {
+      const c = colPos[colId];
+      blocks.add('unsupported', 'Other cells of these rows are outside the sort range. Select all the columns of the data, or sort in Excel.', [index, 0, r, c], `${q}!${indexToCol(c)}${r + 1}`);
+    });
+  }
+  if (blocks.any) return { blocked: blocks.result() };
+  // Sort keys: rank (0 number, 1 text, 2 boolean, 3 error, 4 blank) and value.
+  const keyCol = view.colMap.get(i.key);
+  const n = visible.length;
+  const rank = new Int8Array(n);
+  const num = new Float64Array(n);
+  const str: string[] = new Array(n);
+  const keyRows = new Int32Array(n);
+  for (let k = 0; k < n; k++) keyRows[k] = contentIds[visible[k] - start];
+  m.numbersById(sheetId, keyRows, keyCol, num); // rank 0 already for plain numbers
+  const odd: number[] = []; // text keys Excel may order differently (see below)
+  for (let k = 0; k < n; k++) {
+    if (!Number.isNaN(num[k])) continue;
+    const v = m.valueById(sheetId, keyRows[k], keyCol);
+    if (!v) {
+      rank[k] = 4;
+      // A formula with no known result ("" is not kept by the loader, a new formula is not calculated): Excel sorts it by its result.
+      if (m.cellState(sheetId, visible[k], i.key)?.formula !== undefined) blocks.add('unsupported', 'FileStudio does not know the result of this formula, so it cannot sort by it like Excel. Sort this range in Excel.', [index, 0, visible[k], i.key], `${q}!${indexToCol(i.key)}${visible[k] + 1}`);
+    } else if (v.t === 'n') {
+      rank[k] = 0;
+      num[k] = v.v;
+    } else if (v.t === 's') {
+      // Excel: "" (a formula result) is text, the first of the texts; blanks are only cells with nothing.
+      rank[k] = 1;
+      // Excel compares only the first 255 characters (Excel COM): texts equal there keep their order.
+      str[k] = v.v.slice(0, 255).toLowerCase();
+      if (/[^A-Za-z0-9 ]/.test(v.v)) odd.push(k);
+    } else if (v.t === 'b') {
+      rank[k] = 2;
+      num[k] = v.v ? 1 : 0;
+    } else rank[k] = 3;
+  }
+  // Excel's text order is its own collation (punctuation first, hyphens ignored, accents with their letter): proven equal to
+  // ours (case ignored, by code unit) only for ASCII letters, digits and spaces (probe xl2.ps1). Other texts are refused.
+  if (blocks.any) return { blocked: blocks.result() };
+  let texts = 0;
+  for (let k = 0; k < n && texts < 2; k++) if (rank[k] === 1) texts++;
+  if (texts > 1 && odd.length) {
+    const keyName = indexToCol(i.key);
+    for (const k of odd) blocks.add('unsupported', 'Excel sorts text with punctuation or accented letters in its own order. Sort this range in Excel.', [index, 0, visible[k], i.key], `${q}!${keyName}${visible[k] + 1}`);
+    if (blocks.any) return { blocked: blocks.result() };
+  }
+  const order = sortOrder(rank, num, str, i.desc);
+  const byRow = new Int32Array(end - g.r0 + 1);
+  for (let k = 0; k < byRow.length; k++) byRow[k] = g.r0 + k;
+  let moved = false;
+  for (let k = 0; k < n; k++) {
+    byRow[visible[k] - g.r0] = visible[order[k]];
+    if (order[k] !== k) moved = true;
+  }
+  if (!moved) return { noop: true };
+  const range: Range = { r0: g.r0, c0: g.c0, r1: end, c1: g.c1 };
+  const res = computeSort(m, sheetId, range, byRow);
+  if ('blocked' in res) return res;
+  const edit: Edit = { id: 0, kind: 'sort', sheetId, range: null, label: 'Sort', structural: true, after: { ops: [{ kind: 'sort', sheet: sheetNumber(sheetId), range, byRow: byRow.map((r) => r - g.r0) }] } };
+  plannedChanges.set(edit, res);
+  return edit;
+}
+
+/** = map.ids(p0, p1), by walking the pieces (map.ids does a search per position: too slow for 100,000 rows). */
+function idsOf(map: IndexMap, p0: number, p1: number): Int32Array {
+  if (p0 < 0 || p1 >= map.len) return map.ids(p0, p1); // throws like get
+  const out = new Int32Array(p1 - p0 + 1);
+  let p = 0; // position of the piece's first entry
+  for (const pc of map.pieces) {
+    const n = 'ids' in pc ? pc.ids.length : pc.n;
+    for (let k = Math.max(p0 - p, 0); k < n && p + k <= p1; k++) out[p + k - p0] = 'ids' in pc ? pc.ids[k] : pc.s + k;
+    p += n;
+    if (p > p1) break;
+  }
+  return out;
+}
+
+/**
+ * Positions 0..n-1 in sort order. rank: 0 number, 1 text, 2 boolean (num 0 / 1), 3 error, 4 blank. Ranks ascending
+ * (descending: 3, 2, 1, 0), blanks last in both directions; equal keys keep their order (Excel's sort is stable).
+ */
+function sortOrder(rank: Int8Array, num: Float64Array, str: string[], desc: boolean): Int32Array {
+  const parts: number[][] = [[], [], [], [], []];
+  for (let k = 0; k < rank.length; k++) parts[rank[k]].push(k);
+  const dir = desc ? -1 : 1;
+  parts[1].sort((a, b) => (str[a] < str[b] ? -dir : str[a] > str[b] ? dir : a - b));
+  const out = new Int32Array(rank.length);
+  let p = 0;
+  for (const r of desc ? [3, 2, 1, 0, 4] : [0, 1, 2, 3, 4]) {
+    const ids = r === 0 || r === 2 ? radixByNumber(parts[r], num, desc) : parts[r];
+    for (let k = 0; k < ids.length; k++) out[p++] = ids[k];
+  }
+  return out;
+}
+
+/** Stable LSD radix sort (4 passes of 16 bits) of positions by num[k]: 100,000 keys in a few ms (a comparator sort: ~100 ms). */
+function radixByNumber(ids: number[], num: Float64Array, desc: boolean): ArrayLike<number> {
+  const n = ids.length;
+  if (n < 2) return ids;
+  const dv = new DataView(new ArrayBuffer(8));
+  const hi = new Uint32Array(n);
+  const lo = new Uint32Array(n);
+  for (let k = 0; k < n; k++) {
+    dv.setFloat64(0, num[ids[k]] || 0); // -0 sorts as 0 (equal, like Excel)
+    let h = dv.getUint32(0);
+    let l = dv.getUint32(4);
+    // IEEE bits -> unsigned order: negatives flip all bits, positives flip the sign bit; descending flips again.
+    if (h >>> 31) {
+      h = ~h >>> 0;
+      l = ~l >>> 0;
+    } else h = (h | 0x80000000) >>> 0;
+    if (desc) {
+      h = ~h >>> 0;
+      l = ~l >>> 0;
+    }
+    hi[k] = h;
+    lo[k] = l;
+  }
+  let src = new Int32Array(n);
+  let dst = new Int32Array(n);
+  for (let k = 0; k < n; k++) src[k] = k;
+  const count = new Uint32Array(65537);
+  for (let pass = 0; pass < 4; pass++) {
+    const word = pass < 2 ? lo : hi;
+    const shift = pass % 2 ? 16 : 0;
+    count.fill(0);
+    for (let k = 0; k < n; k++) count[((word[src[k]] >>> shift) & 0xffff) + 1]++;
+    for (let d = 1; d < 65537; d++) count[d] += count[d - 1];
+    for (let k = 0; k < n; k++) dst[count[(word[src[k]] >>> shift) & 0xffff]++] = src[k];
+    [src, dst] = [dst, src];
+  }
+  const out = new Int32Array(n);
+  for (let k = 0; k < n; k++) out[k] = ids[src[k]];
+  return out;
+}
+
+/** Test-only: the sort order (sortOrder). */
+export function sortOrderForTest(rank: Int8Array, num: Float64Array, str: string[], desc: boolean): Int32Array {
+  return sortOrder(rank, num, str, desc);
+}
+
+/** The formulas a sort moves, translated by their row offset (references with a sheet prefix stay). */
+function computeSort(m: WorkbookModel, sheetId: SheetId, range: Range, byRow: Int32Array): StructureChange | { blocked: BlockReason[] } {
+  const view = m.viewOf(sheetId) as SheetView;
+  m.ensureFormulaIndex();
+  // Row offset by content row id (0 = not moved): a typed array, new rows (ids from NEW_ROW_BASE) in a Map.
+  const before = idsOf(view.contentMap, range.r0, range.r0 + byRow.length - 1);
+  let top = 0;
+  for (let k = 0; k < before.length; k++) if (before[k] < NEW_ROW_BASE && before[k] > top) top = before[k];
+  const offset = new Int32Array(top + 1);
+  const newOffset = new Map<number, number>();
+  for (let k = 0; k < byRow.length; k++) {
+    if (byRow[k] === range.r0 + k) continue;
+    const rowId = before[byRow[k] - range.r0];
+    if (rowId < NEW_ROW_BASE) offset[rowId] = range.r0 + k - byRow[k];
+    else newOffset.set(rowId, range.r0 + k - byRow[k]);
+  }
+  const change = emptyChange();
+  const blocks = new SortedBlocks();
+  m.forEachFormula(sheetId, (key, rowId, colId, text, o) => {
+    const dr = (rowId < NEW_ROW_BASE ? offset[rowId] : newOffset.get(rowId)) ?? 0;
+    if (!dr) return;
+    const res = sortTranslate(text, dr);
+    if (isShiftBlock(res)) {
+      const [order, where] = cellWhereById(m, sheetId, rowId, colId);
+      blocks.add('ref', 'Sorting would move a reference of these formulas off the sheet.', order, where);
+      return;
+    }
+    if (!res.changed) return;
+    if (o) change.overs.push([sheetId, key, { ...o, f: res.text }]);
+    else change.formulas.push([sheetId, key, res.text]);
+  });
+  return blocks.any ? { blocked: blocks.result() } : change;
+}
+
+/**
+ * = fxTranslate(text, dr, 0, { onlyUnprefixed: true }), faster (scale: 10,000 moved formulas): a plain formula
+ * (fxPlainRefs) is read without the fx tokenizer; anything else, or a reference moved off the sheet, goes to fxTranslate.
+ */
+function sortTranslate(text: string, dr: number): FormulaResult {
+  const plain = dr ? fxPlainRefs(text) : null;
+  if (!plain) return fxTranslate(text, dr, 0, { onlyUnprefixed: true });
+  let out = '';
+  let last = 0; // text before `last` is in `out`
+  for (const t of plain) {
+    const a = t.ref;
+    if (!a || a.prefix || (a.$r0 && a.$r1)) continue;
+    const next: FxArea = { kind: a.kind, r0: a.$r0 ? a.r0 : a.r0 + dr, c0: a.c0, r1: a.$r1 ? a.r1 : a.r1 + dr, c1: a.c1, $r0: a.$r0, $c0: a.$c0, $r1: a.$r1, $c1: a.$c1 };
+    if (Math.min(next.r0, next.r1) < 0 || Math.max(next.r0, next.r1) >= MAX_ROWS) return fxTranslate(text, dr, 0, { onlyUnprefixed: true });
+    out += text.slice(last, t.start) + fxEmitRef(text, t, { area: next });
+    last = t.end;
+  }
+  return last ? finishFormula(text, out + text.slice(last), true) : { text, changed: false };
+}
+
+/** Test-only: the sort translator (it must equal fxTranslate with onlyUnprefixed). */
+export function sortTranslateForTest(text: string, dr: number): FormulaResult {
+  return sortTranslate(text, dr);
+}
+
+/** New content ids of the sort range (from the map before the sort). */
+function sortedIds(view: SheetView, range: Range, byRow: Int32Array): Int32Array {
+  const before = idsOf(view.contentMap, range.r0, range.r0 + byRow.length - 1);
+  const ids = new Int32Array(byRow.length);
+  for (let k = 0; k < byRow.length; k++) ids[k] = before[byRow[k] - range.r0];
+  return ids;
+}
+
+// ----- sheet ops (S2b) -----
+// (v0.2.2, P4 S2b) Rename (every prefix naming the sheet: formulas, CF, DV, names), delete (refused while anything
+// uses the sheet or a 3D span would change; the sheet's own local names go with it), duplicate (a copy of the view on
+// the same loaded worksheet; refused for what the copy cannot carry yet) and the real 3D check of sheetMove.
+
+function planSheetRename(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sheetRename' }>): PlanResult {
+  const names = m.sheetNames();
+  const index = m.sheetIndexOf(i.sheetId);
+  const from = names[index];
+  if (i.name === from) return { noop: true };
+  const problem = sheetNameBlockText(i.name, names.filter((_, k) => k !== index));
+  if (problem) return { blocked: [{ code: 'name', message: problem, where: [] }] };
+  const gate = structureGate(m, 'sheetRename', [i.sheetId], { lazyOthers: true, structure: true });
+  if (gate) return { blocked: gate };
+  if (m.hasOtherSheetTypes()) return { blocked: [{ code: 'unsupported', message: 'This workbook has chart sheets. Rename sheets in Excel.', where: [] }] };
+  const res = computeRename(m, from, i.name);
+  if ('blocked' in res) return res;
+  const edit: Edit = { id: 0, kind: 'sheetRename', sheetId: i.sheetId, range: null, label: 'Rename sheet', structural: true, after: { ops: [{ kind: 'sheetRename', sheet: sheetNumber(i.sheetId), name: i.name }] } };
+  plannedChanges.set(edit, res);
+  return edit;
+}
+
+function computeRename(m: WorkbookModel, from: string, to: string): StructureChange | { blocked: BlockReason[] } {
+  const op: RefOp = { kind: 'rename', from, to };
+  const change = emptyChange();
+  const blocks = new SortedBlocks();
+  referencePass(
+    m,
+    m.sheetOrder(),
+    change,
+    blocks,
+    {
+      cell: (text, host) => rewriteFormula(text, op, { sheet: host, r: 0, c: 0 }),
+      rule: (text, ranges, host) => shiftAnchoredFormula(text, ranges, op, host),
+      name: (text, local) => shiftName(text, op, local),
+    },
+    (b) => (b.block === 'tooLong' ? ['unsupported', TOO_LONG_TEXT] : ['unsupported', UNREADABLE_TEXT]),
+  );
+  return blocks.any ? { blocked: blocks.result() } : change;
+}
+
+function planSheetDelete(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sheetDelete' | 'sheetDuplicate' }>): PlanResult {
+  const metas = m.getMeta().sheets;
+  const index = m.sheetIndexOf(i.sheetId);
+  const meta = metas[index];
+  const q = quoteSheetForRef(meta.name);
+  const gate = structureGate(m, 'sheetDelete', [], { lazyOthers: true, structure: true });
+  if (gate) return { blocked: gate };
+  if (m.hasOtherSheetTypes()) return { blocked: [{ code: 'unsupported', message: 'This workbook has chart sheets. Delete sheets in Excel.', where: [] }] };
+  if (!metas.some((s, k) => k !== index && s.state === 'visible')) return { blocked: [{ code: 'unsupported', message: 'A workbook needs at least one visible sheet.', where: [q] }] };
+  const res = computeSheetDelete(m, i.sheetId);
+  if ('blocked' in res) return res;
+  const edit: Edit = { id: 0, kind: 'sheetDelete', sheetId: i.sheetId, range: null, label: 'Delete sheet', structural: true, confirm: 'sheetDelete', after: { ops: [{ kind: 'sheetDelete', sheet: sheetNumber(i.sheetId) }] } };
+  plannedChanges.set(edit, res);
+  return edit;
+}
+
+function computeSheetDelete(m: WorkbookModel, sheetId: SheetId): StructureChange | { blocked: BlockReason[] } {
+  const names = m.sheetNames();
+  const name = names[m.sheetIndexOf(sheetId)];
+  const op: RefOp = { kind: 'sheetDelete', sheet: name, order: names };
+  const change = emptyChange();
+  const blocks = new SortedBlocks();
+  const inUse = `Sheet “${name}” is used by formulas. Change them before you delete the sheet.`;
+  const own = (n: DefinedName): boolean => n.local !== undefined && m.sheetIdOfLocal(n.local) === sheetId;
+  referencePass(
+    m,
+    m.sheetOrder().filter((id) => id !== sheetId),
+    change,
+    blocks,
+    {
+      cell: (text, host) => rewriteFormula(text, op, { sheet: host, r: 0, c: 0 }),
+      rule: (text, ranges, host) => shiftAnchoredFormula(text, ranges, op, host),
+      name: undefined,
+    },
+    (b) => (b.block === 'sheetInUse' ? ['ref', inUse] : b.block === 'sheet3d' ? ['sheet3d', `Deleting this sheet would change ${b.detail}.`] : ['unsupported', UNREADABLE_TEXT]),
+  );
+  // Names: those of other sheets and the workbook must not use the sheet; the sheet's own names go with it (Excel).
+  const list = m.definedNamesNow() ?? [];
+  list.forEach((n, k) => {
+    if (own(n)) return;
+    const local = n.local === undefined ? null : (m.sheetIdOfLocal(n.local) ?? null);
+    const res = shiftName(n.text, op, local === null ? null : (names[m.sheetIndexOf(local)] ?? null));
+    if (!isShiftBlock(res)) return;
+    blocks.add(res.block === 'sheet3d' ? 'sheet3d' : res.block === 'sheetInUse' ? 'ref' : 'unsupported', res.block === 'sheet3d' ? `Deleting this sheet would change ${res.detail}.` : res.block === 'sheetInUse' ? inUse : UNREADABLE_TEXT, [Number.MAX_SAFE_INTEGER, k], n.name);
+  });
+  if (blocks.any) return { blocked: blocks.result() };
+  if (list.some(own)) change.names = list.filter((n) => !own(n));
+  return change;
+}
+
+/** A free "Name (k)" copy name (Excel shortens the name to stay within 31 characters). */
+function copyName(name: string, names: readonly string[]): string {
+  const base = name.replace(/ \(\d+\)$/, '');
+  for (let k = 2; ; k++) {
+    const tail = ` (${k})`;
+    const next = `${base.slice(0, SHEET_NAME_MAX - tail.length)}${tail}`;
+    if (!sheetNameBlockText(next, names)) return next;
+  }
+}
+
+function planSheetDuplicate(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sheetDelete' | 'sheetDuplicate' }>): PlanResult {
+  const sheetId = i.sheetId;
+  const names = m.sheetNames();
+  const index = m.sheetIndexOf(sheetId);
+  const name = names[index];
+  const q = quoteSheetForRef(name);
+  const gate = structureGate(m, 'sheetDuplicate', [sheetId], { lazySelf: true, position: true, threaded: true, structure: true });
+  if (gate) return { blocked: gate };
+  if (m.hasOtherSheetTypes()) return { blocked: [{ code: 'unsupported', message: 'This workbook has chart sheets. Duplicate sheets in Excel.', where: [] }] };
+  const ob = m.objectsOf(sheetId);
+  if (ob.tables.length) return { blocked: [{ code: 'unsupported', message: 'Sheets with tables or charts cannot be duplicated in FileStudio yet.', where: ob.tables.map((t) => `${q}!${rangeText(t.range)}`).slice(0, 12) }] };
+  if (ob.images.length) return { blocked: [{ code: 'unsupported', message: 'Sheets with pictures cannot be duplicated in FileStudio yet.', where: [q] }] };
+  const own = (m.definedNamesNow() ?? []).filter((n) => n.local !== undefined && m.sheetIdOfLocal(n.local) === sheetId);
+  if (own.length) return { blocked: [{ code: 'unsupported', message: 'This sheet has names of its own (such as a print area). Duplicate it in Excel.', where: own.map((n) => n.name).slice(0, 12) }] };
+  // Excel gives the copy a sheet name for every workbook name that refers to the sheet (formulas there then read the copy).
+  const refersHere = (text: string): boolean => {
+    const res = renameInFormula(text, name, `${name}\u0001`);
+    return isShiftBlock(res) || res.changed;
+  };
+  const named = (m.definedNamesNow() ?? []).filter((n) => n.local === undefined && refersHere(n.text));
+  if (named.length) return { blocked: [{ code: 'unsupported', message: 'Workbook names refer to this sheet, and Excel would copy them as names of the new sheet. Duplicate it in Excel.', where: named.map((n) => n.name).slice(0, 12) }] };
+  // References that name the sheet itself: Excel's rule for them in the copy is not checked yet (SPEC-0.2.2 §3.3).
+  const blocks = new SortedBlocks();
+  const self = (text: string): FormulaResult => {
+    const res = renameInFormula(text, name, `${name}\u0001`);
+    return isShiftBlock(res) || res.changed ? shiftBlock('sheetInUse', text) : { text, changed: false };
+  };
+  referencePass(m, [sheetId], emptyChange(), blocks, { cell: self, rule: self, name: undefined }, () => ['unsupported', 'Formulas in this sheet name the sheet itself. Duplicate it in Excel.']);
+  if (blocks.any) return { blocked: blocks.result() };
+  const n = m.nextSheetNumber();
+  const copy = copyName(name, names);
+  return {
+    id: 0,
+    kind: 'sheetDuplicate',
+    sheetId: `s${n}`,
+    range: null,
+    label: 'Duplicate sheet',
+    structural: true,
+    after: { ops: [{ kind: 'sheetDuplicate', sheet: sheetNumber(sheetId), newSheet: n, name: copy, index: index + 1 }], newIds: { sheet: n } },
+  };
+}
+
+/** sheetMove: refused when the move would change the sheets a 3D reference spans (contract §5.5). */
+function sheetMoveBlocks(m: WorkbookModel, sheetId: SheetId, index: number): BlockReason[] | undefined {
+  if (m.lazyFormulas()) return [{ code: 'limit', message: 'A very large sheet of this workbook has formulas FileStudio has not read. Move sheets in Excel.', where: [] }];
+  if (m.definedNamesNow() === undefined) return [{ code: 'unsupported', message: 'FileStudio cannot read the defined names of this file, so moving sheets is not available.', where: [] }];
+  const before = m.sheetNames();
+  const after = before.slice();
+  const [moved] = after.splice(m.sheetIndexOf(sheetId), 1);
+  after.splice(index, 0, moved);
+  const op: RefOp = { kind: 'sheetMove', before, after };
+  const check = (text: string): FormulaResult => {
+    if (!text.includes('!') || !text.includes(':')) return { text, changed: false };
+    return sheetSpanChange(op, text) ?? { text, changed: false };
+  };
+  const blocks = new SortedBlocks();
+  referencePass(m, m.sheetOrder(), emptyChange(), blocks, { cell: check, rule: check, name: check }, (b) =>
+    b.block === 'sheet3d' ? ['sheet3d', `Moving this sheet would change ${b.detail}.`] : ['unsupported', UNREADABLE_TEXT],
+  );
+  return blocks.any ? blocks.result() : undefined;
+}
+
+// ----- replace all -----
+// (v0.2.2, P4 S2b) Replace All: the matching cells of the scope become what typing the replaced text gives (planSetCells:
+// numbers, dates, formulas re-parsed with checkFormulaInput; an invalid formula refuses the whole edit). 'formulas'
+// looks at formula text ('=' + the formula) and constants; 'values' at constants only. Refused when the scope has a date
+// or time constant, or a percentage the query could match (Excel searches their formula-bar text), or a replace would
+// drop formatting runs (rich text), or the scope has more than REPLACE_MAX_CELLS cells (planning is synchronous). Rows a
+// filter hides are skipped (as Clear Contents does).
+
+const REPLACE_PATTERN_TEXT = 'This search pattern is not valid.';
+/** Cells one Replace All may read: planning is synchronous (~1 µs a cell; 100,000 x 50 took 4-6 s). */
+const REPLACE_MAX_CELLS = 500_000;
+const REPLACE_DATE_TEXT = 'Replace All cannot search dates and times the way Excel shows them yet. Use Replace All in Excel.';
+const REPLACE_PERCENT_TEXT = 'Replace All cannot search percentages the way Excel shows them yet. Use Replace All in Excel.';
+
+/**
+ * A number as Excel's formula bar shows it (what Find / Replace read): 15 significant digits, plain decimals, E notation
+ * from 1E+21 and up to 1E-20 down (Excel COM, probe xl2.ps1). undefined = not proven (very small numbers with more digits).
+ */
+function excelNumberText(v: number): string | undefined {
+  if (v === 0) return '0';
+  const sign = v < 0 ? '-' : '';
+  const { digits, point } = toDecimal15(Math.abs(v));
+  if (!digits) return undefined;
+  const e = point - 1;
+  if (e >= 21 || e <= -20) return `${sign}${digits[0]}${digits.length > 1 ? `.${digits.slice(1)}` : ''}E${e < 0 ? '-' : '+'}${String(Math.abs(e)).padStart(2, '0')}`;
+  if (e <= -16 && digits.length > 2) return undefined;
+  if (point <= 0) return `${sign}0.${'0'.repeat(-point)}${digits}`;
+  if (point >= digits.length) return sign + digits + '0'.repeat(point - digits.length);
+  return `${sign}${digits.slice(0, point)}.${digits.slice(point)}`;
+}
+
+function planReplaceAll(m: WorkbookModel, i: Extract<EditIntent, { kind: 'replaceAll' }>): PlanResult {
+  const q = i.query as FindQuery | undefined;
+  if (!q || typeof q.text !== 'string' || !q.text || q.text.length > 1000 || typeof i.replace !== 'string' || i.replace.length > MAX_CELL_TEXT) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  if (q.lookIn !== 'values' && q.lookIn !== 'formulas') return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const sheets = q.scope === 'workbook' ? m.sheetOrder() : [q.scope];
+  if (sheets.some((id) => m.sheetIndexOf(id) < 0)) return { invalid: EDIT_UNKNOWN_SHEET_TEXT };
+  let re: RegExp;
+  try {
+    const source = q.regex ? q.text : q.text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    re = new RegExp(q.wholeCell ? `^(?:${source})$` : source, q.matchCase ? 'g' : 'gi');
+  } catch {
+    return { invalid: REPLACE_PATTERN_TEXT };
+  }
+  for (const id of sheets) {
+    if (m.isLazy(id)) return { blocked: [{ code: 'limit', message: 'Replace All is not available for very large sheets yet.', where: [quoteSheetForRef(m.sheetNames()[m.sheetIndexOf(id)])] }] };
+  }
+  const blocks = new BlockCollector();
+  const reasons: BlockReason[] = [];
+  const ops: PackageOp[] = [];
+  let changed = 0;
+  let seen = 0;
+  const STOP = new Error('stop');
+  for (const id of sheets) {
+    const meta = m.sheetMeta(id) as SheetMeta;
+    const name = quoteSheetForRef(meta.name);
+    const cells: [number, number, string][] = [];
+    let rowSeen = -1;
+    let rowHidden = false;
+    try {
+      m.forEachExistingCell(id, { r0: 0, c0: 0, r1: meta.rowCount - 1, c1: meta.colCount - 1 }, (r, c) => {
+        if (++seen > REPLACE_MAX_CELLS) throw STOP;
+        if (r !== rowSeen) {
+          rowSeen = r;
+          rowHidden = m.filterHidesRow(id, r);
+        }
+        if (rowHidden) return;
+        const st = m.cellState(id, r, c);
+        if (!st || (st.value === undefined && st.formula === undefined)) return;
+        let subject: string;
+        if (st.formula !== undefined) {
+          if (q.lookIn !== 'formulas') return;
+          subject = `=${displayFormula(st.formula)}`;
+        } else {
+          const v = st.value as FileValue;
+          if (v.t === 'n' && m.numberEditsDifferently(st.numFmt)) {
+            // Excel searches the formula-bar text (2024-01-02, 50%), not the serial. A date's text depends on the system's
+            // date settings: every date blocks. A percentage ('%' is all that makes the format special) blocks when the
+            // query could be in its text (digits . + - E %).
+            if (m.numberEditsDifferently(st.numFmt.replace(/%/g, ''))) blocks.add('unsupported', REPLACE_DATE_TEXT, `${name}!${indexToCol(c)}${r + 1}`);
+            else if (q.regex || /^[0-9.eE+\-%]*$/.test(q.text)) blocks.add('unsupported', REPLACE_PERCENT_TEXT, `${name}!${indexToCol(c)}${r + 1}`);
+            return;
+          }
+          const text = v.t === 'n' ? excelNumberText(v.v) : v.t === 'b' ? (v.v ? 'TRUE' : 'FALSE') : String(v.v);
+          if (text === undefined) {
+            // Its text has only digits . + - E: a query with another character cannot match it.
+            if (q.regex || /^[0-9.eE+\-]*$/.test(q.text)) blocks.add('unsupported', 'Replace All cannot read this number the way Excel shows it. Replace it in Excel.', `${name}!${indexToCol(c)}${r + 1}`);
+            return;
+          }
+          subject = text;
+        }
+        re.lastIndex = 0;
+        if (!re.test(subject)) return;
+        const where = `${name}!${indexToCol(c)}${r + 1}`;
+        // Excel keeps a quote-prefixed text as text ('001' stays text); FileStudio re-reads the new text like typed text.
+        let quoted = st.formula === undefined && st.value?.t === 's' ? m.quotePrefixAt(id, r, c) : false;
+        re.lastIndex = 0;
+        const next = q.regex ? subject.replace(re, i.replace) : subject.replace(re, () => i.replace);
+        if (quoted === undefined) {
+          // An edited text that typing would not keep as text was typed with an apostrophe; otherwise it matters only when the new text would change type.
+          if (parseCellInput(subject, { numFmt: st.numFmt }).kind !== 'text') quoted = true;
+          else if (parseCellInput(next, { numFmt: st.numFmt }).kind === 'text') quoted = false;
+          else {
+            blocks.add('unsupported', 'FileStudio cannot tell if this text was typed with a leading apostrophe. Replace it in Excel.', where);
+            return;
+          }
+        }
+        if (st.formula === undefined && m.isRichTextAt(id, r, c)) {
+          blocks.add('unsupported', 'This cell has text with mixed formatting. Replace it in Excel so the formatting is kept.', where);
+          return;
+        }
+        if (next !== subject) cells.push([r, c, quoted && st.numFmt !== '@' ? `'${next}` : next]);
+      });
+    } catch (err) {
+      if (err !== STOP) throw err;
+      return { blocked: [{ code: 'limit', message: `Replace All is not available for more than ${REPLACE_MAX_CELLS.toLocaleString('en-US')} cells yet. Use Replace All in Excel.`, where: [name] }] };
+    }
+    if (!cells.length) continue;
+    const plan = planSetCells(m, { kind: 'setCells', sheetId: id, cells });
+    if ('invalid' in plan) return plan;
+    if ('blocked' in plan) {
+      reasons.push(...plan.blocked);
+      continue;
+    }
+    if ('noop' in plan) continue;
+    ops.push(...plan.after.ops);
+    changed += (plan.after.ops[plan.after.ops.length - 1] as Extract<PackageOp, { kind: 'cells' }>).cells.length;
+  }
+  if (blocks.any || reasons.length) return { blocked: [...blocks.result(), ...reasons] };
+  if (!ops.length) return { noop: true };
+  return {
+    id: 0,
+    kind: 'replaceAll',
+    sheetId: q.scope === 'workbook' ? null : q.scope,
+    range: null,
+    label: changed === 1 ? 'Replace 1 cell' : `Replace ${changed.toLocaleString('en-US')} cells`,
+    structural: false,
+    after: { ops },
+  };
+}
+
+// ----- paste over filtered rows -----
+
+/** A paste (several cells) that reaches rows a filter hides is refused (contract §5.5; Excel pastes into them too). */
+function pasteFilterBlock(m: WorkbookModel, i: Extract<EditIntent, { kind: 'setCells' }>): BlockReason[] | undefined {
+  if (!Array.isArray(i.cells) || i.cells.length < 2 || m.sheetIndexOf(i.sheetId) < 0) return undefined;
+  const blocks = new BlockCollector();
+  const name = quoteSheetForRef(m.sheetNames()[m.sheetIndexOf(i.sheetId)]);
+  const seen = new Set<number>();
+  for (const entry of i.cells) {
+    if (!Array.isArray(entry) || !Number.isInteger(entry[0]) || !Number.isInteger(entry[1]) || entry[0] < 0 || entry[0] >= MAX_ROWS) continue;
+    const [r, c] = entry;
+    if (seen.has(r * MAX_COLS + c) || !m.filterHidesRow(i.sheetId, r)) continue;
+    seen.add(r * MAX_COLS + c);
+    blocks.add('unsupported', 'Clear the filter before pasting into this range.', `${name}!${indexToCol(c)}${r + 1}`);
+  }
+  return blocks.any ? blocks.result() : undefined;
+}
+
+// ----- P4 apply / invert -----
+
+/** Meta of a row / column map entry, merged with what edits set (S2a: positions = ids; S2b maps moved ids). */
+function withLineProps<T extends RowInfo | ColInfo>(infos: Record<number, T>, props: ReadonlyMap<number, LineProps>, map: IndexMap, defaultPx: number, styleLimit: number): Record<number, T> {
+  if (!map.identity) {
+    // (S2b) Rows / columns moved: loaded infos are keyed by id (= loaded position); a deleted one is gone.
+    const moved: Record<number, T> = {};
+    for (const key in infos) {
+      const p = map.positionOf(Number(key));
+      if (p >= 0) moved[p] = infos[key];
+    }
+    infos = moved;
+  }
+  if (!props.size) return infos;
+  const sizeKey = map.len === MAX_ROWS ? 'h' : 'w';
+  for (const [lineId, p] of props) {
+    const id = map.positionOf(lineId);
+    if (id < 0) continue;
+    const info = { ...infos[id] } as RowInfo & ColInfo;
+    if (p.size !== undefined) {
+      if (p.size === null || p.size === defaultPx) delete info[sizeKey];
+      else info[sizeKey] = p.size;
+    }
+    if (p.s !== undefined) {
+      if (p.s && id < styleLimit) info.s = p.s;
+      else delete info.s;
+    }
+    if (info.h !== undefined || info.w !== undefined || info.hidden || info.s) infos[id] = info as T;
+    else delete infos[id];
+  }
+  return infos;
+}
+
+const S2A_EDIT_KINDS: ReadonlySet<string> = new Set([...S2A_KINDS, ...S2B_KINDS]);
+
+/** The sheet list before a sheet operation (order, active sheet). */
+function sheetSnapshot(m: WorkbookModel): SheetListSnapshot {
+  return { order: m.sheetOrder(), active: m.sheetIdAt(m.getMeta().activeSheet) };
+}
+
+/** The change a plan computed for this edit, or the same change computed again now (redo); a refusal now is a bug. */
+function changeFor(e: Edit, compute: () => StructureChange | { blocked: BlockReason[] }): StructureChange {
+  const planned = plannedChanges.get(e);
+  plannedChanges.delete(e);
+  const ch = planned ?? compute();
+  if ('blocked' in ch) throw new Error(`applyEdit: the edit no longer applies (${ch.blocked[0]?.message ?? ''})`);
+  return ch;
+}
+
+/** True for the edits applyEdit / invertEdit run through applyP4 / invertP4 (all file operations, not only the last). */
+function isP4Edit(e: Edit): boolean {
+  return S2A_EDIT_KINDS.has(e.kind) || (e.kind === 'clear' && e.after.ops.some((op) => op.kind !== 'cells' || op.cells.some(([, , p]) => p.styleFrom !== undefined)));
+}
+
+const sheetIdOfOp = (op: { sheet: number }): SheetId => `s${op.sheet}`;
+
+/** The display overlay entry of a cell patch that may change only the format (P4), given the cell now and the style `styleFrom` names. */
+function overrideOfFormatPatch(m: WorkbookModel, st: CellState, patch: CellPatch, fromStyle: number | undefined): CellOverride {
+  const content = patch.value !== undefined || patch.formula !== undefined;
+  let o: CellOverride;
+  if (content) {
+    o = overrideOfPatch(m, st, { ...patch, style: undefined, styleFrom: undefined });
+    delete o.s;
+  } else {
+    o = st.override && !isStyleOnly(st.override) ? { ...st.override } : {};
+    delete o.s;
+  }
+  const base = patch.styleFrom === 'default' ? m.defaultXfStyle() : patch.styleFrom ? (fromStyle ?? st.style) : st.style;
+  o.s = patch.style?.length ? m.deriveStyle(base, patch.style) : base;
+  return o;
+}
+
+/** Ops that move cells: cell positions of a later op in the same edit depend on them. */
+const CELL_MOVING_OP_KINDS: ReadonlySet<string> = new Set(['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetDelete', 'sheetDuplicate', 'sheetAdd']);
+
+/** Applies a P4 edit (first run records `e.before`, later runs are redo). */
+function applyP4(m: WorkbookModel, e: Edit): RowsChange {
+  const record = e.before === undefined;
+  // The plan (cached change, new ids, cells) read the model as it was: another edit since then makes it stale.
+  if (record && plannedAt.has(e) && plannedAt.get(e) !== (editSerial.get(m) ?? 0)) throw new Error('applyEdit: the workbook changed after this edit was planned. Plan it again.');
+  // A throw must leave the model as it was: read every cell first (a lazy sheet throws LazyRowError for rows not loaded).
+  if (!e.after.ops.some((op) => CELL_MOVING_OP_KINDS.has(op.kind))) {
+    for (const op of e.after.ops) {
+      if (op.kind !== 'cells') continue;
+      for (const [r, c] of op.cells) if (!m.cellState(sheetIdOfOp(op), r, c)) throw new Error('applyEdit: unknown cell');
+    }
+  }
+  const cellsBefore: [number, CellOverride | undefined][] = [];
+  const props: NonNullable<UndoData['props']> = [];
+  const objects: NonNullable<UndoData['objects']> = [];
+  let sheets: SheetListSnapshot | undefined;
+  const touched = new Set<SheetId>();
+  let meta = false;
+  const s2b: UndoData = {};
+  const maps: NonNullable<UndoData['maps']> = [];
+  const structure = S2B_KINDS.has(e.kind) && e.kind !== 'replaceAll';
+  for (const op of e.after.ops) {
+    switch (op.kind) {
+      case 'insertRows':
+      case 'deleteRows':
+      case 'insertCols':
+      case 'deleteCols': {
+        const id = sheetIdOfOp(op);
+        const view = m.viewOf(id);
+        if (!view) throw new Error('applyEdit: unknown sheet');
+        const { axis, insert } = axisOfKind(op.kind);
+        const ids = axis === 'row' ? e.after.newIds?.rows : e.after.newIds?.cols;
+        if (!ids) throw new Error('applyEdit: the edit has no new ids');
+        const ch = changeFor(e, () => computeAxis(m, id, axis, op.at, op.count, insert));
+        maps.push(...spliceAxis(view, axis, op.at, op.count, insert, ids[0]));
+        m.claimIds(id, axis, ids[0] + ids[1]);
+        const inverse: RefOp | undefined = e.after.ops.length === 1 ? { kind: 'axis', sheet: m.sheetNames()[m.sheetIndexOf(id)], axis, at: op.at, count: op.count, insert: !insert } : undefined;
+        applyStructureChange(m, ch, record ? s2b : undefined, inverse);
+        break;
+      }
+      case 'sort': {
+        const id = sheetIdOfOp(op);
+        const view = m.viewOf(id);
+        if (!view) throw new Error('applyEdit: unknown sheet');
+        const byRow = op.byRow.map((r) => r + op.range.r0); // the op holds rows relative to range.r0 (XLSX PATCH stageSort)
+        const ch = changeFor(e, () => computeSort(m, id, op.range, byRow));
+        const ids = sortedIds(view, op.range, byRow);
+        maps.push({ axis: 'content', at: op.range.r0, removed: view.contentMap.splice(op.range.r0, ids.length, [{ ids }]), insertedCount: ids.length });
+        applyStructureChange(m, ch, record ? s2b : undefined);
+        break;
+      }
+      case 'sheetRename': {
+        const id = sheetIdOfOp(op);
+        const from = m.sheetNames()[m.sheetIndexOf(id)];
+        const ch = changeFor(e, () => computeRename(m, from, op.name));
+        sheets ??= sheetSnapshot(m);
+        const prev = m.sheetPropsOf(id);
+        if (!sheets.props?.some(([sid]) => sid === id)) (sheets.props ??= []).push([id, prev]);
+        m.setSheetProps(id, { ...prev, name: op.name });
+        applyStructureChange(m, ch, record ? s2b : undefined);
+        break;
+      }
+      case 'sheetDelete': {
+        const id = sheetIdOfOp(op);
+        const ch = changeFor(e, () => computeSheetDelete(m, id));
+        sheets ??= sheetSnapshot(m);
+        m.setSheetOrder(m.sheetOrder().filter((s) => s !== id));
+        applyStructureChange(m, ch, record ? s2b : undefined);
+        break;
+      }
+      case 'sheetDuplicate':
+        sheets ??= sheetSnapshot(m);
+        m.ensureFormulaIndex();
+        m.duplicateSheet(`s${op.sheet}`, op.newSheet, op.name, op.index);
+        break;
+      case 'cells': {
+        const id = sheetIdOfOp(op);
+        const view = m.viewOf(id);
+        if (!view) throw new Error('applyEdit: unknown sheet');
+        const done = new Map<number, number>(); // r * MAX_COLS + c -> style index this op gave it
+        const writes: [number, number, CellOverride][] = [];
+        for (const [r, c, patch] of op.cells) {
+          const st = m.cellState(id, r, c);
+          if (!st) throw new Error('applyEdit: unknown cell');
+          let from: number | undefined;
+          if (Array.isArray(patch.styleFrom)) {
+            const [fr, fc] = patch.styleFrom;
+            from = done.get(fr * MAX_COLS + fc) ?? m.cellState(id, fr, fc)?.style;
+          }
+          const o = patch.styleFrom !== undefined || (patch.style?.length && patch.value === undefined && patch.formula === undefined) ? overrideOfFormatPatch(m, st, patch, from) : overrideOfPatch(m, st, patch);
+          done.set(r * MAX_COLS + c, o.s ?? st.style);
+          writes.push([st.rowId, st.colId, o]);
+        }
+        for (const [rowId, colId, o] of writes) {
+          // Replace All changes several sheets: its overlay entries are kept with their sheet.
+          if (record && e.kind === 'replaceAll') (s2b.overs ??= []).push([id, cellKey(rowId, colId), view.over.get(cellKey(rowId, colId))]);
+          else if (record) cellsBefore.push([cellKey(rowId, colId), view.over.get(cellKey(rowId, colId))]);
+          setOverride(view, rowId, colId, o);
+        }
+        touched.add(id);
+        break;
+      }
+      case 'merge':
+      case 'unmerge': {
+        const id = sheetIdOfOp(op);
+        const view = m.viewOf(id);
+        if (!view) throw new Error('applyEdit: unknown sheet');
+        if (record && !objects.some(([sid]) => sid === id)) objects.push([id, { merges: view.objects.merges?.slice() }]);
+        const now = m.mergesOf(id);
+        m.setMerges(id, op.kind === 'merge' ? [...now, op.range] : now.filter((g) => !sameRange(g, op.range)));
+        touched.add(id);
+        meta = true;
+        break;
+      }
+      case 'rowProps':
+      case 'colProps': {
+        const id = sheetIdOfOp(op);
+        const view = m.viewOf(id);
+        if (!view) throw new Error('applyEdit: unknown sheet');
+        const row = op.kind === 'rowProps';
+        const map = row ? view.rowMap : view.colMap;
+        const store = row ? view.rowProps : view.colProps;
+        const lines = row ? (op as Extract<PackageOp, { kind: 'rowProps' }>).rows : (op as Extract<PackageOp, { kind: 'colProps' }>).cols;
+        const size = row ? (op as Extract<PackageOp, { kind: 'rowProps' }>).height : (op as Extract<PackageOp, { kind: 'colProps' }>).width;
+        for (const n of lines) {
+          const lineId = map.get(n);
+          const prev = store.get(lineId);
+          if (record) props.push([id, row ? 'row' : 'col', lineId, prev]);
+          const next: LineProps = { ...prev };
+          if (size !== undefined) next.size = size === null ? null : row ? ptToPx(size) : widthToPx(size);
+          if (op.style?.length) next.s = m.deriveStyle(m.lineStyleOf(id, row ? 'row' : 'col', lineId) ?? 0, op.style);
+          store.set(lineId, next);
+        }
+        touched.add(id);
+        meta = true;
+        break;
+      }
+      case 'sheetAdd':
+        sheets ??= sheetSnapshot(m);
+        m.addSheet(op.sheet, op.name, op.index);
+        meta = true;
+        break;
+      case 'sheetMove': {
+        sheets ??= sheetSnapshot(m);
+        const order = m.sheetOrder().filter((s) => s !== sheetIdOfOp(op));
+        order.splice(op.index, 0, sheetIdOfOp(op));
+        m.setSheetOrder(order);
+        meta = true;
+        break;
+      }
+      case 'sheetState':
+      case 'tabColor': {
+        const id = sheetIdOfOp(op);
+        const prev = m.sheetPropsOf(id);
+        sheets ??= sheetSnapshot(m);
+        if (!sheets.props?.some(([sid]) => sid === id)) (sheets.props ??= []).push([id, prev]);
+        m.setSheetProps(id, op.kind === 'sheetState' ? { ...prev, state: op.state } : { ...prev, tabColor: op.argb === null ? null : argbToHex(op.argb) });
+        meta = true;
+        break;
+      }
+      default:
+        throw new Error(`applyEdit: unsupported operation '${(op as PackageOp).kind}'`);
+    }
+  }
+  if (structure) {
+    for (const id of m.sheetOrder()) touched.add(id);
+    meta = true;
+  }
+  if (record) {
+    const before: UndoData = {};
+    if (cellsBefore.length) before.cells = cellsBefore;
+    if (props.length) before.props = props;
+    if (objects.length || s2b.objects?.length) before.objects = [...objects, ...(s2b.objects ?? [])];
+    if (sheets) before.sheets = sheets;
+    if (maps.length) before.maps = maps;
+    if (s2b.formulas?.length) before.formulas = s2b.formulas;
+    if (s2b.formulaShift) before.formulaShift = s2b.formulaShift;
+    if (s2b.overs?.length) before.overs = s2b.overs;
+    if (s2b.names) before.names = s2b.names;
+    e.before = before;
+  } else if (e.before) {
+    // Redo: the maps hold other piece objects now; undo must put those back.
+    if (maps.length) e.before.maps = maps;
+  }
+  return p4Change(m, e, touched, meta);
+}
+
+/** Takes an applied P4 edit back from `e.before`, in the reverse order of applyP4. */
+function invertP4(m: WorkbookModel, e: Edit): RowsChange {
+  const b = e.before;
+  if (!b) throw new Error('invertEdit: the edit was never applied');
+  const touched = new Set<SheetId>();
+  let meta = false;
+  // (S2b) In the reverse order of applyP4: names, objects, overlay entries, formula entries, maps, then the sheet list.
+  if (b.names) m.setDefinedNames(b.names.prev);
+  for (let k = (b.objects ?? []).length - 1; k >= 0; k--) {
+    const [id, prev] = (b.objects ?? [])[k];
+    m.setObjects(id, prev);
+    touched.add(id);
+    meta = true;
+  }
+  for (let k = (b.overs ?? []).length - 1; k >= 0; k--) {
+    const [id, key, prev] = (b.overs ?? [])[k];
+    m.setOverrideById(id, key, prev);
+    touched.add(id);
+  }
+  if (b.formulaShift) {
+    const op = b.formulaShift;
+    const names = m.sheetNames();
+    for (const id of m.sheetOrder()) {
+      const host = names[m.sheetIndexOf(id)];
+      const next: [number, string][] = [];
+      m.forEachFormula(id, (key, _rowId, _colId, text, o) => {
+        if (o) return;
+        const res = rewriteFormula(text, op, { sheet: host, r: 0, c: 0 });
+        if (!isShiftBlock(res) && res.changed) next.push([key, res.text]);
+      });
+      for (const [key, text] of next) m.setFormulaEntry(id, key, text);
+    }
+  }
+  for (let k = (b.formulas ?? []).length - 1; k >= 0; k--) {
+    const [id, key, prev] = (b.formulas ?? [])[k];
+    m.setFormulaEntry(id, key, prev);
+  }
+  if (b.maps?.length) {
+    const view = e.sheetId ? m.viewOf(e.sheetId) : undefined;
+    if (!view) throw new Error('invertEdit: unknown sheet');
+    for (let k = b.maps.length - 1; k >= 0; k--) {
+      const { axis, at, removed, insertedCount } = b.maps[k];
+      (axis === 'rows' ? view.rowMap : axis === 'content' ? view.contentMap : view.colMap).splice(at, insertedCount, removed);
+    }
+  }
+  if (b.sheets) {
+    m.setSheetOrder(b.sheets.order, b.sheets.active);
+    for (const [id, prev] of b.sheets.props ?? []) m.setSheetProps(id, prev);
+    meta = true;
+  }
+  for (let k = (b.props ?? []).length - 1; k >= 0; k--) {
+    const [id, axis, lineId, prev] = (b.props ?? [])[k];
+    const view = m.viewOf(id);
+    if (!view) throw new Error('invertEdit: unknown sheet');
+    const store = axis === 'row' ? view.rowProps : view.colProps;
+    if (prev === undefined) store.delete(lineId);
+    else store.set(lineId, prev);
+    touched.add(id);
+    meta = true;
+  }
+  const cells = b.cells ?? [];
+  if (cells.length) {
+    const id = e.after.ops.find((op) => op.kind === 'cells')?.sheet;
+    const view = id === undefined ? undefined : m.viewOf(`s${id}`);
+    if (!view) throw new Error('invertEdit: unknown sheet');
+    for (let k = cells.length - 1; k >= 0; k--) {
+      const [key, prev] = cells[k];
+      const rowId = Math.floor(key / CELL_KEY_COLS);
+      setOverride(view, rowId, key - rowId * CELL_KEY_COLS, prev);
+    }
+    touched.add(view.id);
+  }
+  return p4Change(m, e, touched, meta);
+}
+
+function p4Change(m: WorkbookModel, e: Edit, touched: Set<SheetId>, meta: boolean): RowsChange {
+  if (S2B_KINDS.has(e.kind) && e.kind !== 'replaceAll') {
+    for (const id of m.sheetOrder()) touched.add(id);
+    meta = true;
+  }
+  m.dropListCaches();
+  for (const id of touched) {
+    if (meta) m.refreshSheet(id);
+    else if (m.updateExtent(id)) meta = true;
+  }
+  return { sheetId: e.sheetId, rows: e.range ? [e.range.r0, e.range.r1 + 1] : undefined, structural: e.structural, meta };
 }
 
 // ===== SELECTION STATS =====
@@ -14286,6 +17401,8 @@ async function buildPatchStage(
           if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || r >= MAX_ROWS || c < 0 || c >= MAX_COLS) {
             throw new PatchError(`a change has an invalid cell position (${r}, ${c})`);
           }
+          // (v0.2.2 dark launch) Format copies (Clear Formats, merge) are not written yet: never save the old format silently.
+          if (patch.styleFrom !== undefined) throw new PatchError('saving format changes (styleFrom) is not supported yet');
           if (patch.value && patch.value.t === 's') needSst = true;
           if (patch.style?.length) needStyles = true;
         }
@@ -16265,6 +19382,8 @@ interface LazySheet {
   usedCols: number;
   /** Shared formula masters: si -> { index of the master row, last row of its range }. */
   masters: Map<number, { idx: number; r1: number; c0: number }>;
+  /** (v0.2.2) A cell of the sheet has a formula (<f>); undefined = not scanned yet. Its formulas are not in memory (SPEC-0.2.2 §1.3). */
+  hasFormula: boolean | undefined;
   /** Rows that carry row properties (height, hidden, style), as ExcelJS read them from the stub. */
   attr: (XRow | undefined)[];
   /** The loaded rows (what ws._rows shows), their last use, and the rows that must stay loaded. */
@@ -16283,6 +19402,30 @@ export function isLazyWorksheet(ws: object): boolean {
 }
 
 const LAZY_NEEDLES = ['<!--', '<![CDATA[', ' cm="', ' vm="', 't="array"'].map((s) => Buffer.from(s));
+/** Start of a cell formula tag (a lazy sheet has no tag prefix): '<f' + '>', '/' or white space. */
+const LAZY_FORMULA_NEEDLE = Buffer.from('<f');
+
+/**
+ * (v0.2.2) Does this lazy worksheet have a formula? undefined = not a lazy sheet (its formulas are in memory). The rows are
+ * scanned on the first call (one pass, ~130 ms on 190 MB), not at load: only structural edits ask (load time stays as in 0.2.1).
+ */
+export function lazySheetHasFormula(ws: object): boolean | undefined {
+  const lz = lazySheets.get(ws);
+  if (!lz) return undefined;
+  if (lz.hasFormula === undefined) {
+    // An <f inside a text value is escaped as &lt;f, so any '<f' tag in the rows is a formula.
+    lz.hasFormula = false;
+    const end = lz.n ? lz.end[lz.n - 1] : 0;
+    for (let at = lz.n ? lz.buf.indexOf(LAZY_FORMULA_NEEDLE, lz.start[0]) : -1; at >= 0 && at < end; at = lz.buf.indexOf(LAZY_FORMULA_NEEDLE, at + 2)) {
+      const next = lz.buf[at + 2];
+      if (next === 0x3e || next === 0x2f || next === 0x20 || next === 0x09 || next === 0x0a || next === 0x0d) {
+        lz.hasFormula = true;
+        break;
+      }
+    }
+  }
+  return lz.hasFormula;
+}
 
 /** Index of the first row whose number is >= r (0-based), or n. */
 function lazyFirstAtOrAfter(lz: LazySheet, r: number): number {
@@ -16414,6 +19557,8 @@ async function indexLazySheet(
       if (pause) await pause;
     }
     for (const si of childSi) if (!masters.has(si)) return 'a shared formula has no first cell';
+    // (v0.2.2) Shared formulas: the sheet has formulas. Otherwise lazySheetHasFormula scans the rows when first asked.
+    const hasFormula = masters.size > 0 ? true : undefined;
     const slot = new Int32Array(prevR + 2);
     for (let i = 0; i < n; i++) slot[num[i]] = i + 1;
     const lz: LazySheet = {
@@ -16432,6 +19577,7 @@ async function indexLazySheet(
       usedRows,
       usedCols,
       masters,
+      hasFormula,
       attr: [],
       target: [],
       loaded: 0,
