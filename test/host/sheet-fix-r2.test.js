@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const childProcess = require('node:child_process');
+const { execFileSync } = childProcess;
 const ExcelJS = require('exceljs');
 const JSZip = require('jszip');
 
@@ -155,6 +156,28 @@ test('R2-8: a custom Windows ACL (not inherited) survives Save', win, async () =
   await doc.save(token);
   assert.equal(aclOf(uri.fsPath), before);
   assert.equal(doc.hasUnsavedChanges, false);
+});
+
+test('Save does not wait for account names when the domain cannot be reached, and keeps a custom ACL', win, async () => {
+  const { uri, doc } = await open('slow-domain.xlsx');
+  execFileSync('icacls', [uri.fsPath, '/inheritance:r']);
+  execFileSync('icacls', [uri.fsPath, '/grant:r', `${process.env.USERNAME}:(F)`]);
+  const before = aclOf(uri.fsPath);
+  await api.pushPackageOps(uri.toString(), [A1('mine')]);
+  // icacls without /save turns every account id into a name: with an unreachable domain it hangs until the time limit.
+  const real = childProcess.execFile;
+  childProcess.execFile = (cmd, args, options, done) => {
+    if (cmd !== 'icacls' || args.includes('/save')) return real(cmd, args, options, done);
+    return real(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], options, done);
+  };
+  const started = Date.now();
+  try {
+    await doc.save(token);
+  } finally {
+    childProcess.execFile = real;
+  }
+  assert.equal(aclOf(uri.fsPath), before, 'the ACL');
+  assert.ok(Date.now() - started < 4500, `the save took ${Date.now() - started} ms`);
 });
 
 test('R2-9: the Hidden attribute survives Save', win, async () => {

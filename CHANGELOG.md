@@ -81,6 +81,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+#### Spreadsheets (`.xlsx`)
+
+- On Windows, **saving** no longer waits up to 10 seconds when the company network (domain) does not answer, for example
+  without VPN. In that case a save could also reset special file permissions. Now they stay.
+
 #### Spreadsheets and delimited text (`.xlsx`, `.csv`, `.tsv`, `.psv`, `.ssv`)
 
 - Ctrl+A and then fast typing in a cell, the name box or the Find bar keeps every letter. Before, VS Code could select

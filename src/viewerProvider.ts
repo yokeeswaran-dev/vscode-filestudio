@@ -2867,20 +2867,25 @@ async function findPreImages(file: string, storageDir: string | undefined): Prom
  * of the tools gives '' (the normal path).
  */
 async function windowsMetadataOf(file: string): Promise<string> {
-  const run = (cmd: string): Promise<string> =>
+  const run = (cmd: string, ...args: string[]): Promise<string> =>
     new Promise((resolve, reject) => {
-      execFile(cmd, [file], { windowsHide: true, timeout: 5000 }, (err, out) => (err ? reject(err) : resolve(String(out))));
+      execFile(cmd, [file, ...args], { windowsHide: true, timeout: 5000 }, (err, out) => (err ? reject(err) : resolve(String(out))));
     });
+  const saved = path.join(os.tmpdir(), `fs-acl-${randomTag()}.txt`);
   try {
-    // The file path is in the first line: a name like "Budget (I).xlsx" must not look like an inherited entry.
-    const acl = (await run('icacls')).split(file).join('').split(/\r?\n/).map((line) => line.trim());
-    const own = acl.filter((line) => line.includes(':(') && !line.includes('(I)')).sort();
+    // /save writes account ids (SDDL). Plain icacls asks the domain for the names: 10-25 s when it cannot be reached.
+    await run('icacls', '/save', saved);
+    // Line 1 is the file name, line 2 the entries: (type;flags;rights;;;account). Flag ID = inherited.
+    const acl = (await fsp.readFile(saved, 'utf16le')).split(/\r?\n/)[1] ?? '';
+    const own = acl.split(/(?=\(\w+;\w*;)/).filter((entry) => entry.startsWith('(') && !/^\(\w+;(?:\w\w)*ID/.test(entry)).sort();
     const attrs = await run('attrib');
     const at = attrs.toLowerCase().indexOf(file.toLowerCase());
     const flags = at > 0 ? (attrs.slice(0, at).toUpperCase().match(/[HS]/g) ?? []).join('') : '';
     return [...own, flags].join('|');
   } catch {
     return '';
+  } finally {
+    await fsp.unlink(saved).catch(() => undefined);
   }
 }
 
