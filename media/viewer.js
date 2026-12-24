@@ -11003,6 +11003,7 @@ function showMarkdown(msg) {
     view.append(status);
     mdWatchImages(view);
     mdWatchLinks(view);
+    for (const type of ['pointerover', 'focusin']) view.addEventListener(type, mdOfferCodeWrap);
 
     mdState.view = view;
     mdState.article = null;
@@ -11469,6 +11470,7 @@ async function mdPatchArticle(html, sameSource) {
   const focus = mdCaptureFocus(article, plan, next);
   const removedNodes = removed.flatMap((block) => block.nodes);
   mdDiagramKeepHeights(removedNodes, Array.from(added, (block) => block.nodes).flat());
+  mdKeepCodeWrap(removedNodes, Array.from(added, (block) => block.nodes).flat());
   for (const node of removedNodes) node.parentNode?.removeChild(node);
   let cursor = article.firstChild;
   for (const node of next.flatMap((block) => block.nodes)) {
@@ -11502,9 +11504,9 @@ async function mdPatchArticle(html, sameSource) {
 }
 
 /**
- * @typedef {{ el: Element, target: MdBlock | null, selector: string, nth: number }} MdFocusMemo
+ * @typedef {{ el: Element, target: MdBlock | null, selector: string, nth: number, wrap: boolean }} MdFocusMemo
  *   Keyboard focus inside a block an update replaces: the `nth` element matching `selector` of that block, to be
- *   focused in `target` (the block that takes its place) once the update is on screen.
+ *   focused in `target` (the block that takes its place) once the update is on screen. `wrap`: the wrap button beside it.
  */
 
 /**
@@ -11528,8 +11530,12 @@ function mdCaptureFocus(article, plan, next) {
     const newEnd = plan.order.length - (mdBlocks.length - plan.end);
     slot = newEnd > plan.start ? clamp(index, plan.start, newEnd - 1) : -1;
   }
-  const selector = active instanceof HTMLInputElement ? `input[type="${CSS.escape(active.type)}"]` : active.localName;
-  return { el: active, target: slot >= 0 ? next[slot] : null, selector, nth: mdBlockElements(block, selector).indexOf(active) };
+  // Wrap buttons do not count, a new code block has none: the focus on one is kept as its Copy button.
+  const wraps = mdWrapBlocks.get(active);
+  const el = (wraps && wraps.querySelector('.md-copy-button')) ?? active;
+  const selector =
+    el instanceof HTMLInputElement ? `input[type="${CSS.escape(el.type)}"]` : el.localName === 'button' ? 'button:not(.md-wrap-button)' : el.localName;
+  return { el: active, target: slot >= 0 ? next[slot] : null, selector, nth: mdBlockElements(block, selector).indexOf(el), wrap: !!wraps };
 }
 
 /**
@@ -11543,7 +11549,12 @@ function mdRestoreFocus(memo, view) {
   const active = document.activeElement;
   if (active && active !== document.body) return;
   const candidates = memo.target ? mdBlockElements(memo.target, memo.selector) : [];
-  const el = memo.nth >= 0 ? candidates[Math.min(memo.nth, candidates.length - 1)] : undefined;
+  let el = memo.nth >= 0 ? candidates[Math.min(memo.nth, candidates.length - 1)] : undefined;
+  const code = memo.wrap && el ? el.closest('.md-code-block') : null;
+  if (memo.wrap) {
+    if (code && mdCodeBlocks.has(code)) mdSetCodeWrapButton(code, true);
+    el = code?.querySelector('.md-wrap-button') ?? undefined; // never Copy: the next Space would replace the clipboard
+  }
   if (el instanceof HTMLElement || el instanceof SVGElement) el.focus({ preventScroll: true });
   if (document.activeElement !== el) view.focus({ preventScroll: true }); // no counterpart, or not focusable
 }
@@ -12495,6 +12506,7 @@ const MD_DIAGRAM_TAB_SOURCE_MAX = 200_000;
 /**
  * @typedef {{ s: number, x: number, y: number }} MdDiagramView  zoom and offset (px) of the SVG inside its box
  * @typedef {{ act: string, label: string, keys?: string }} MdDiagramTool
+ * @typedef {'full' | 'tab' | 'image'} MdDiagramPlace  what fills the panel: a diagram, the tab of a diagram, an image
  */
 
 /** @type {MdDiagramTool[]} */
@@ -12510,6 +12522,8 @@ const MD_DIAGRAM_TOOLS = [
 ];
 const MD_DIAGRAM_TOOLS_HINT =
   'Plus and minus zoom, 0 fits the diagram. Drag, or hold Shift and press an arrow key, to move a zoomed diagram. Left and right arrow keys move between the tools.';
+/** The tools of an image in full screen (0.2.2); copy and open are in the image menu. */
+const MD_IMAGE_TOOLS = ['zoomIn', 'zoomOut', 'fit', 'full'];
 
 /** Zoom and offset of each diagram box (or full-screen stage); kept when the diagram is drawn again (theme change). @type {WeakMap<HTMLElement, MdDiagramView>} */
 const mdDiagramViews = new WeakMap();
@@ -12553,19 +12567,20 @@ function mdDiagramKeepFocus(host) {
 }
 
 /**
- * @param {'box' | 'full' | 'tab'} place  over the diagram, in the full-screen view (its last tool closes the view instead of
- *   opening it) or in the tab of the diagram
+ * @param {MdDiagramPlace | 'box'} place  over the diagram, in the full-screen view (its last tool closes the view instead of
+ *   opening it), in the tab of the diagram, or in the full-screen view of an image
  * @returns {HTMLElement}
  */
 function mdDiagramToolbar(place) {
-  const full = place === 'full';
-  const tools = MD_DIAGRAM_TOOLS.filter((tool) => place === 'box' || (tool.act !== 'openTab' && (full || tool.act !== 'full')));
+  const image = place === 'image';
+  const full = place === 'full' || image;
+  const tools = MD_DIAGRAM_TOOLS.filter((tool) => (image ? MD_IMAGE_TOOLS.includes(tool.act) : place === 'box' || (tool.act !== 'openTab' && (full || tool.act !== 'full'))));
   const bar = h('div', {
     class: 'md-diagram-tools',
     role: 'toolbar',
-    'aria-label': 'Diagram tools',
+    'aria-label': image ? 'Image tools' : 'Diagram tools',
     'aria-orientation': 'horizontal',
-    'aria-description': MD_DIAGRAM_TOOLS_HINT,
+    'aria-description': mdDiagramHint(place),
   });
   tools.forEach((tool, index) => {
     const act = full && tool.act === 'full' ? 'closeFull' : tool.act;
@@ -12584,6 +12599,11 @@ function mdDiagramToolbar(place) {
     bar.append(button);
   });
   return bar;
+}
+
+/** @param {MdDiagramPlace | 'box'} place */
+function mdDiagramHint(place) {
+  return place === 'image' ? MD_DIAGRAM_TOOLS_HINT.replaceAll('diagram', 'image') : MD_DIAGRAM_TOOLS_HINT;
 }
 
 /**
@@ -12615,6 +12635,17 @@ function mdDiagramSvg(host) {
   return svg instanceof SVGSVGElement ? svg : null;
 }
 
+/** What the zoom and the drag act on: the SVG of a diagram, or the image in full screen. @param {HTMLElement} host */
+function mdDiagramShown(host) {
+  const img = host.classList.contains('md-diagram-stage') ? host.querySelector(':scope > img') : null;
+  return img instanceof HTMLImageElement ? img : mdDiagramSvg(host);
+}
+
+/** The largest zoom. An image can always be seen at its own size, also a very tall one. @param {SVGSVGElement | HTMLImageElement} shown */
+function mdDiagramZoomMax(shown) {
+  return shown instanceof HTMLImageElement ? Math.max(MD_DIAGRAM_ZOOM_MAX, shown.naturalWidth / (shown.offsetWidth || 1)) : MD_DIAGRAM_ZOOM_MAX;
+}
+
 /**
  * @param {HTMLElement} host
  * @returns {MdDiagramView}
@@ -12631,7 +12662,7 @@ function mdDiagramState(host) {
 /**
  * Where the SVG sits in its box without the view (zoom and offset), measured in the padding box of the box.
  * @param {HTMLElement} host
- * @param {SVGSVGElement} svg
+ * @param {SVGSVGElement | HTMLImageElement} svg
  * @returns {{ left: number, top: number, width: number, height: number }}
  */
 function mdDiagramBase(host, svg) {
@@ -12647,7 +12678,7 @@ function mdDiagramBase(host, svg) {
 /**
  * Keeps the zoomed SVG over its box: larger than the box it covers it, smaller it stays inside.
  * @param {HTMLElement} host
- * @param {SVGSVGElement} svg
+ * @param {SVGSVGElement | HTMLImageElement} svg
  * @param {MdDiagramView} state
  */
 function mdDiagramClamp(host, svg, state) {
@@ -12667,7 +12698,7 @@ function mdDiagramClamp(host, svg, state) {
  * @param {HTMLElement} host
  */
 function mdDiagramApply(host) {
-  const svg = mdDiagramSvg(host);
+  const svg = mdDiagramShown(host);
   const state = mdDiagramViews.get(host);
   if (!svg) return;
   const moved = !!state && (state.s !== 1 || state.x !== 0 || state.y !== 0);
@@ -12683,7 +12714,7 @@ function mdDiagramApply(host) {
   const bar = host.classList.contains('md-diagram-stage') ? host.parentElement && host.parentElement.querySelector('.md-diagram-tools') : host.querySelector(':scope > .md-diagram-tools');
   if (!bar) return;
   const zoom = state ? state.s : 1;
-  const limit = { zoomIn: zoom >= MD_DIAGRAM_ZOOM_MAX, zoomOut: zoom <= MD_DIAGRAM_ZOOM_MIN };
+  const limit = { zoomIn: zoom >= mdDiagramZoomMax(svg), zoomOut: zoom <= MD_DIAGRAM_ZOOM_MIN };
   for (const [act, off] of Object.entries(limit)) {
     const button = bar.querySelector(`[data-act="${act}"]`);
     if (button) button.setAttribute('aria-disabled', off ? 'true' : 'false');
@@ -12697,10 +12728,10 @@ function mdDiagramApply(host) {
  * @param {{ x: number, y: number }} [at]
  */
 function mdDiagramZoom(host, factor, at) {
-  const svg = mdDiagramSvg(host);
+  const svg = mdDiagramShown(host);
   if (!svg) return;
   const state = mdDiagramState(host);
-  let next = clamp(state.s * factor, MD_DIAGRAM_ZOOM_MIN, MD_DIAGRAM_ZOOM_MAX);
+  let next = clamp(state.s * factor, MD_DIAGRAM_ZOOM_MIN, mdDiagramZoomMax(svg));
   if (Math.abs(next - 1) < 1e-6) next = 1; // 1.25 up and 1.25 down meet again at exactly 1
   if (next === state.s) return;
   const box = host.getBoundingClientRect();
@@ -12856,7 +12887,7 @@ function mdDiagramOnFocusIn(event) {
 function mdDiagramOnWheel(event) {
   if (!event.ctrlKey || !(event.target instanceof Element)) return;
   const host = mdDiagramHostOf(event.target);
-  if (!host || !mdDiagramSvg(host)) return;
+  if (!host || !mdDiagramShown(host)) return;
   event.preventDefault();
   mdDiagramZoom(host, Math.exp(-event.deltaY * 0.0025), { x: event.clientX, y: event.clientY });
 }
@@ -13041,21 +13072,36 @@ async function mdDiagramSave(host, format, button) {
  * @param {Element | null} opener
  */
 function mdDiagramOpenFull(host, opener) {
-  mdDiagramCloseFull();
-  const app = mdFrame && mdFrame.app;
   const svg = mdDiagramSvg(host);
-  if (!app || !svg) return;
+  if (!svg) return;
   // A copy with fresh ids, so the ids of the page stay unique while both are on screen.
   const picture = mdDiagramPicture(svg.outerHTML, svg.id);
   if (!picture) return;
-  const { overlay, stage, status } = mdDiagramOverlay('full', host.dataset.mermaidSource || '', mdDiagramIndex(host));
+  mdShowFull('full', picture, opener, host.dataset.mermaidSource || '', mdDiagramIndex(host));
+}
+
+/**
+ * Opens the full-screen view with a picture in it.
+ * @param {'full' | 'image'} place
+ * @param {SVGSVGElement | HTMLImageElement} picture
+ * @param {Element | null} opener  gets the focus back
+ * @param {string} [source]  of a diagram
+ * @param {string} [index]  of a diagram
+ * @returns {HTMLElement | null}  the stage around the picture
+ */
+function mdShowFull(place, picture, opener, source = '', index = '') {
+  mdDiagramCloseFull();
+  const app = mdFrame && mdFrame.app;
+  if (!app) return null;
+  const { overlay, stage, status } = mdDiagramOverlay(place, source, index);
   stage.append(picture);
   for (const el of [app.querySelector('.md-toolbar'), app.querySelector('.md-body')]) if (el instanceof HTMLElement) el.inert = true;
   app.append(overlay);
   mdDiagramFull = { overlay, opener, status };
   document.addEventListener('keydown', mdDiagramFullOnKeyDown);
   stage.focus();
-  mdAnnounce('Diagram in full screen. Press Escape to close.');
+  mdAnnounce(`${place === 'image' ? 'Image' : 'Diagram'} in full screen. Press Escape to close.`);
+  return stage;
 }
 
 /**
@@ -13075,24 +13121,25 @@ function mdDiagramPicture(svg, id) {
 }
 
 /**
- * One diagram over the whole panel with its tools: the full-screen dialog, or (0.2.2) the only content of a diagram tab.
- * @param {'full' | 'tab'} place
+ * One diagram or image over the whole panel with its tools: the full-screen dialog, or (0.2.2) the only content of a diagram tab.
+ * @param {MdDiagramPlace} place
  * @param {string} source
  * @param {string} index
  * @returns {{ overlay: HTMLElement, stage: HTMLElement, status: HTMLElement }}  the stage is empty: the caller adds the picture
  */
 function mdDiagramOverlay(place, source, index) {
+  const what = place === 'image' ? 'Image' : 'Diagram';
   const stage = h('div', {
     class: 'md-diagram-stage',
     tabindex: '0',
     role: 'group',
-    'aria-label': 'Diagram',
-    'aria-description': MD_DIAGRAM_TOOLS_HINT,
+    'aria-label': what,
+    'aria-description': mdDiagramHint(place),
     dataset: { mermaidSource: source, diagramIndex: index },
   });
   const status = h('div', { class: 'fv-sr-only', role: 'status', 'aria-live': 'polite' });
   const role =
-    place === 'full' ? { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Diagram, full screen' } : { role: 'region', 'aria-label': `Diagram ${index} of ${mdState.fileName}` };
+    place === 'tab' ? { role: 'region', 'aria-label': `Diagram ${index} of ${mdState.fileName}` } : { role: 'dialog', 'aria-modal': 'true', 'aria-label': `${what}, full screen` };
   const overlay = h('div', { class: 'md-diagram-full', ...role }, stage, mdDiagramToolbar(place), status);
   overlay.addEventListener('click', (event) => {
     if (mdDiagramDrag.suppressClick) {
@@ -13109,7 +13156,12 @@ function mdDiagramOverlay(place, source, index) {
     } else if (link) mdDiagramFollowLink(event, link, overlay, status);
   });
   overlay.addEventListener('keydown', mdDiagramOnKeyDown);
-  if (place === 'full') overlay.addEventListener('keydown', mdDiagramTrapTab);
+  if (place !== 'tab') overlay.addEventListener('keydown', mdDiagramTrapTab);
+  overlay.addEventListener('contextmenu', (event) => {
+    const selection = document.getSelection();
+    // VS Code's own menu has only Cut / Copy / Paste and takes the focus: of use for selected text only.
+    if (!selection || selection.isCollapsed || !overlay.contains(selection.anchorNode)) event.preventDefault();
+  });
   overlay.addEventListener('focusin', mdDiagramOnFocusIn);
   overlay.addEventListener('pointerdown', mdDiagramOnPointerDown);
   overlay.addEventListener('wheel', mdDiagramOnWheel, { passive: false });
@@ -13316,7 +13368,7 @@ function mdDiagramKeepHeights(removed, added) {
 }
 
 // ----- MARKDOWN: IMAGES -----
-// (0.2.2, M4) Copy image and Open image, like the menu of VS Code's own preview: right click, or Enter / Shift+F10 / the Menu key
+// (0.2.2, M4) Copy image, Open image (like the menu of VS Code's own preview) and Open full screen: right click, or Enter / Shift+F10 / the Menu key
 // on an image. Opening goes to the host as `openLink` with the path of the document, so the link policy decides. Copying
 // loads the picture again inside the page (the CSP decides) and never asks the host.
 
@@ -13454,6 +13506,7 @@ function mdImageOpenMenu(img, x, y) {
     h('button', { class: 'fv-menu-item', type: 'button', role: 'menuitem', onclick: () => (mdImageCloseMenu(true), run()) }, h('span', { class: 'fv-menu-label' }, label));
   const items = [item('Copy image', () => void mdImageCopy(img))];
   if (href) items.push(item(/^https?:/i.test(href) ? 'Open image in browser' : 'Open image', () => post({ type: 'openLink', href })));
+  items.push(item('Open full screen', () => mdImageOpenFull(img)));
   const menu = h('div', { class: 'fv-menu', role: 'menu', 'aria-label': 'Image menu' }, ...items);
   menu.addEventListener('contextmenu', (event) => event.preventDefault()); // the Menu key: the browser's event comes after ours
   menu.addEventListener('keydown', (event) => {
@@ -13491,6 +13544,26 @@ function mdImageCloseMenu(focusBack = false) {
   open.stop.abort();
   open.el.remove();
   if (focusBack) (open.back && open.back.isConnected ? open.back : mdState.view)?.focus({ preventScroll: true });
+}
+
+/**
+ * (0.2.2) The image in the full-screen view of the diagrams. A new element with the address that is shown and the text only:
+ * nothing else of the document (style, size, events) comes along, and the CSP decides again.
+ * @param {HTMLImageElement} img
+ */
+function mdImageOpenFull(img) {
+  const picture = new Image();
+  picture.alt = (img.getAttribute('alt') || '').trim() || mdImageName(img);
+  picture.draggable = false; // a drag moves the image
+  const stage = mdShowFull('image', picture, img.closest('a, summary') ?? img);
+  if (!stage) return;
+  picture.addEventListener('load', () => mdDiagramApply(stage));
+  picture.addEventListener('error', () => {
+    if (!stage.isConnected) return;
+    mdDiagramCloseFull();
+    mdFlash('The image could not be shown.');
+  });
+  picture.src = img.currentSrc || img.src;
 }
 
 /**
@@ -13551,6 +13624,8 @@ const mdCopyTimers = new WeakMap();
 const mdCopySources = new WeakMap();
 /** Wrappers made by mdAddCopyButtons. @type {WeakSet<Element>} */
 const mdCodeBlocks = new WeakSet();
+/** (0.2.2) Wrap buttons made by mdSetCodeWrapButton -> their wrapper. @type {WeakMap<Element, Element>} */
+const mdWrapBlocks = new WeakMap();
 /** Attributes kept on a code block (the <pre> and everything in it); `class` is filtered with MD_CODE_CLASS_RE. */
 const MD_CODE_ATTR_RE = /^(?:href|title|lang|id|name|open|hidden|data-[^\s=]+)$/i;
 /** highlight.js classes (tokens, sub-scopes such as `title function_`, the language). */
@@ -13577,7 +13652,7 @@ function mdHardenCodeBlocks(container) {
       }
     }
   });
-  container.querySelectorAll('.md-copy-button').forEach((el) => el.classList.remove('md-copy-button'));
+  container.querySelectorAll('.md-copy-button, .md-wrap-button').forEach((el) => el.classList.remove('md-copy-button', 'md-wrap-button'));
 }
 
 /**
@@ -13607,8 +13682,90 @@ function mdAddCopyButtons(container) {
     const button = /** @type {HTMLButtonElement} */ (h('button', { class: 'md-copy-button', type: 'button', title: 'Copy code' }));
     mdSetCopyState(button, MD_COPY_STATES.idle);
     mdCopySources.set(button, code);
-    block.append(pre, button);
+    block.append(pre, h('div', { class: 'md-code-tools' }, button));
   });
+}
+
+/**
+ * (0.2.2) The pointer or the focus comes into a code block: it gets its wrap button if a line does not fit. Not made with the
+ * block: a large file has thousands of them. The focus of the keyboard is on the code (it scrolls) before it is on the buttons.
+ * @param {Event} event
+ */
+function mdOfferCodeWrap(event) {
+  const block = event.target instanceof Element ? event.target.closest('.md-code-block') : null;
+  const pre = block && mdCodeBlocks.has(block) && block.querySelector(':scope > pre');
+  if (block && pre) mdSetCodeWrapButton(block, block.classList.contains('md-code-wrap') || pre.scrollWidth > pre.clientWidth);
+}
+
+/** @param {Element} block  a wrapper of mdAddCopyButtons @param {boolean} shown */
+function mdSetCodeWrapButton(block, shown) {
+  const tools = block.querySelector(':scope > .md-code-tools');
+  let wrap = tools && tools.querySelector('.md-wrap-button');
+  if (!tools || (!wrap && !shown)) return;
+  if (!wrap) {
+    wrap = h('button', { class: 'md-wrap-button', type: 'button', title: 'Wrap long lines', 'aria-label': 'Wrap long lines' });
+    mdWrapBlocks.set(wrap, block);
+    tools.prepend(wrap);
+  }
+  wrap.setAttribute('aria-pressed', String(block.classList.contains('md-code-wrap')));
+  if (wrap instanceof HTMLElement && (shown || wrap !== document.activeElement)) wrap.hidden = !shown;
+}
+
+/** @param {Element} block  a wrapper of mdAddCopyButtons @param {boolean} on */
+function mdSetCodeWrap(block, on) {
+  block.classList.toggle('md-code-wrap', on);
+  mdSetCodeWrapButton(block, true);
+}
+
+/** Wraps or unwraps the long lines of a code block, in this view only. The line at the top of the view stays there. @param {Element} block */
+function mdToggleCodeWrap(block) {
+  const view = mdState.view;
+  const pre = block.querySelector('pre');
+  if (!view || !pre) return;
+  const box = pre.getBoundingClientRect();
+  const top = view.getBoundingClientRect().top;
+  const at = box.top < top ? document.caretPositionFromPoint(Math.max(box.left, 0) + 12, top + 3) : null;
+  const text = at && at.offsetNode instanceof Text && at.offsetNode.data && pre.contains(at.offsetNode) ? at.offsetNode : null;
+  // One character, not an empty range: that has no box on a blank line, and at a soft wrap it is on the row before.
+  const held = document.createRange();
+  if (at && text) {
+    const start = Math.min(at.offset, text.data.length - 1);
+    held.setStart(text, start);
+    held.setEnd(text, start + 1);
+  }
+  const rowTop = () => Array.from(held.getClientRects()).pop()?.top ?? 0;
+  const before = rowTop();
+  mdSetCodeWrap(block, !block.classList.contains('md-code-wrap'));
+  view.scrollTop += rowTop() - before;
+}
+
+/**
+ * An update replaces blocks: a code block that was wrapped stays wrapped when its code is still there, or when only the code
+ * was edited (then the block in its place). Equal blocks are matched in their order, each one once.
+ * @param {Node[]} removed
+ * @param {Node[]} added
+ */
+function mdKeepCodeWrap(removed, added) {
+  const blocksIn = (/** @type {Node[]} */ nodes) =>
+    nodes.flatMap((node) => (node instanceof Element ? [node, ...Array.from(node.querySelectorAll('.md-code-block'))] : [])).filter((el) => mdCodeBlocks.has(el));
+  const before = blocksIn(removed);
+  if (!before.some((block) => block.classList.contains('md-code-wrap'))) return;
+  const after = blocksIn(added);
+  const oldText = before.map((block) => block.textContent);
+  const newText = after.map((block) => block.textContent);
+  const inPlace = before.length === after.length;
+  /** @type {(number | undefined)[]} index in `before` -> index in `after` */
+  const match = [];
+  const used = new Set();
+  const take = (/** @type {number} */ i, /** @type {number} */ at) => {
+    if (match[i] !== undefined || at < 0 || used.has(at)) return;
+    match[i] = at;
+    used.add(at);
+  };
+  if (inPlace) oldText.forEach((text, i) => text === newText[i] && take(i, i));
+  oldText.forEach((text, i) => match[i] === undefined && take(i, newText.findIndex((other, at) => other === text && !used.has(at))));
+  if (inPlace) oldText.forEach((_, i) => take(i, i));
+  match.forEach((at, i) => at !== undefined && before[i].classList.contains('md-code-wrap') && mdSetCodeWrap(after[at], true));
 }
 
 /**
@@ -13965,6 +14122,13 @@ function mdOnClick(event) {
     if (button instanceof HTMLButtonElement && mdCopySources.has(button) && mdState.view && mdState.view.contains(button)) {
       event.preventDefault();
       void mdCopyCode(button);
+      return;
+    }
+    const wrap = target.closest('.md-wrap-button');
+    const code = wrap && mdWrapBlocks.get(wrap);
+    if (code && mdState.view && mdState.view.contains(code)) {
+      event.preventDefault();
+      mdToggleCodeWrap(code);
       return;
     }
   } else if (event.button !== 1) {
@@ -14970,7 +15134,10 @@ function mdZoomGuard(on) {
 }
 
 function mdZoomShow() {
-  if (mdState.article) mdState.article.style.zoom = mdZoom.value === 1 ? '' : String(mdZoom.value);
+  if (mdState.article) {
+    mdState.article.style.zoom = mdZoom.value === 1 ? '' : String(mdZoom.value);
+    mdState.article.style.setProperty('--md-zoom', String(mdZoom.value)); // for lengths that do not grow with the page
+  }
   if (!mdZoom.label) return;
   const percent = `${Math.round(mdZoom.value * 100)}%`;
   mdZoom.label.textContent = percent;
@@ -15092,10 +15259,12 @@ function mdFindOpen() {
   if (!bar || !input || !mdState.article) return;
   if (bar.hidden) {
     bar.hidden = false;
+    mdState.view?.classList.add('md-find-open');
     mdFind.btn?.setAttribute('aria-expanded', 'true');
     // Updates, diagrams drawn later and theme changes: search again, stay on the match.
     const again = debounce(() => mdFindSearch(false), MD_FIND_DEBOUNCE_MS);
-    mdFind.observer = new MutationObserver(() => {
+    mdFind.observer = new MutationObserver((records) => {
+      if (records.every(({ target }) => target instanceof Element && target.matches('.md-code-tools'))) return; // a button, no text
       mdFind.index = null;
       again();
     });
@@ -15113,6 +15282,7 @@ function mdFindClose() {
   const focused = bar.contains(document.activeElement);
   const match = mdFind.current >= 0 ? mdFind.at?.node.parentElement : null;
   bar.hidden = true;
+  mdState.view?.classList.remove('md-find-open');
   mdFind.btn?.setAttribute('aria-expanded', 'false');
   mdFindReset();
   if (!focused) return;

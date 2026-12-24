@@ -55,7 +55,7 @@ H.suite('markdown images: copy and open (M4)', ({ test }) => {
   test('right click on an image: copy it as a picture, open its file through the host', async (h) => {
     await imageDoc(h, {}, async (view) => {
       await view.page.click('img[alt="Local"]', { button: 'right' });
-      assert.deepEqual(await menu(view), { label: 'Image menu', items: ['Copy image', 'Open image'], focus: true });
+      assert.deepEqual(await menu(view), { label: 'Image menu', items: ['Copy image', 'Open image', 'Open full screen'], focus: true });
       await view.page.click('.fv-menu [role="menuitem"]');
       assert.deepEqual(await clip(view), [['image', 'image/png', 64, 64]]);
       await view.page.waitForFunction(() => document.querySelector('.md-status').textContent === 'Image copied.', { timeout: 3000, polling: 50 });
@@ -104,12 +104,12 @@ H.suite('markdown images: copy and open (M4)', ({ test }) => {
   test('an embedded image is copied but has no file to open; a remote one opens in the browser and, when its server refuses, its address is copied', async (h) => {
     await imageDoc(h, {}, async (view) => {
       await view.page.click('img[alt="Embedded"]', { button: 'right' });
-      assert.deepEqual((await menu(view)).items, ['Copy image']);
+      assert.deepEqual((await menu(view)).items, ['Copy image', 'Open full screen']);
       await pick(view, 'Copy image');
       assert.deepEqual(await clip(view), [['image', 'image/png', 64, 64]]);
       const remote = () => view.eval(() => document.querySelector('img[alt="Remote"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 50 })));
       await remote();
-      assert.deepEqual((await menu(view)).items, ['Copy image', 'Open image in browser']);
+      assert.deepEqual((await menu(view)).items, ['Copy image', 'Open image in browser', 'Open full screen']);
       await pick(view, 'Copy image');
       assert.deepEqual(await clip(view), [['text', 'https://remote.invalid/r.png']]);
       await view.page.waitForFunction(() => /address was copied/.test(document.querySelector('.md-status').textContent), { timeout: 3000, polling: 50 });
@@ -557,7 +557,7 @@ H.suite('markdown media: fixes after the review', ({ test }) => {
         await view.page.keyboard.down('Shift');
         await view.page.keyboard.press('F10');
         await view.page.keyboard.up('Shift');
-        assert.deepEqual((await menu(view))?.items, ['Copy image', 'Open image'], sel);
+        assert.deepEqual((await menu(view))?.items, ['Copy image', 'Open image', 'Open full screen'], sel);
         await view.page.keyboard.press('Escape');
         assert.ok(await view.eval((s) => document.activeElement === document.querySelector(s), sel), `${sel}: the focus is back`);
       }
@@ -594,7 +594,7 @@ H.suite('markdown media: fixes after the review', ({ test }) => {
       await view.settle();
       const ask = (alt) => view.eval((a) => void document.querySelector(`img[alt="${a}"]`).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 50 })), alt);
       await ask('Pic');
-      assert.deepEqual((await menu(view)).items, ['Copy image']);
+      assert.deepEqual((await menu(view)).items, ['Copy image', 'Open full screen']);
       for (const alt of ['Rel', 'Cmd']) {
         await ask(alt);
         await pick(view, 'Open image in browser');

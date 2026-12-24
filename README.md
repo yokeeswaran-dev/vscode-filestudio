@@ -101,7 +101,10 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
   PNG**, **open in a new tab** and **full screen**. It does not move the text. The Preview looks the same as the **Edit** mode.
 - Drag the **bottom edge of a diagram** to change its height, or Tab to the edge and press the up and down arrow keys. The
   height is not saved in the file. A diagram in its own tab does not follow later edits: click the button again to update it.
-- Right-click an **image** (or Tab to it and press Enter) to **copy it as a picture** or **open** the image file.
+- Right-click an **image** (or Tab to it and press Enter) to **copy it as a picture**, **open** the image file, or show it in
+  **full screen** with zoom (+, -, Ctrl+wheel), pan (drag or arrow keys) and fit (0). Esc closes it.
+- Point at a **code block** to see its buttons: **Copy**, and **Wrap long lines** when a line does not fit. They stay in reach
+  while you read a long block. Wrapping changes only the view, never the file or the copied text.
 - Toolbar: **Preview**, **Edit** (edit the formatted document directly) and **Text edit** (switch this tab to VS Code's
   plain text editor at the same place). To come back in the same mode and at the same place, press **Ctrl+Shift+V**
   (**Cmd+Shift+V** on macOS) or click **Back to Preview** / **Back to Edit** in the status bar.

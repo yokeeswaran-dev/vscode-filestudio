@@ -61,6 +61,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the text of the note.
 - **Missing images say which file:** an image that cannot be loaded shows a box with its alt text and its path, not only a
   broken icon.
+- **Images in full screen:** choose **Open full screen** in the menu of an image. Zoom with + and - or Ctrl+wheel, move with
+  the mouse or the arrow keys, fit with 0, close with Esc. A click on an image with a link still opens the link.
+- **Wrap long lines of a code block:** a new button beside **Copy** wraps or unwraps the lines of one block in the Preview.
+  It appears when a line does not fit. The file and the copied text do not change, and the place you read stays.
 
 ### Changed
 
@@ -71,6 +75,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   Before, it opened in the text editor. To keep that, set `markdown.preview.openMarkdownLinks` to `inEditor`.
 - A link in a diagram now opens from the full-screen view too, with the same link rules as in the Preview. Tab reaches the
   links there. A link to a heading closes the full-screen view and shows the heading.
+- The **Copy** button of a code block stays in reach while you read a long block. Before, you had to scroll to its top.
 - Code blocks and tables have space around them, and code blocks have a thin border, in Preview and Edit. Before, two code
   blocks in a row looked like one block.
 

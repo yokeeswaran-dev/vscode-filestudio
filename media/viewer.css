@@ -2474,18 +2474,31 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light) .md-view .md-article 
   border: 0;
 }
 
-/* Copy button (sits outside the horizontally scrolling <pre>) */
+/* The buttons sit outside the horizontally scrolling <pre>, in a box beside its whole height: there they are sticky, so they
+   stay in reach while a long block is read (0.2.2). */
 .md-view .md-code-block {
   position: relative;
 }
 .md-view .md-code-block > pre {
   margin-bottom: 0;
 }
-.md-view .md-copy-button {
-  --md-copy-tint: var(--vscode-button-secondaryBackground, var(--vscode-editorWidget-background, transparent));
+.md-view .md-code-tools {
   position: absolute;
   top: 6px;
   right: 6px;
+  bottom: 6px;
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  direction: ltr; /* as the code */
+  pointer-events: none;
+}
+.md-view :is(.md-copy-button, .md-wrap-button) {
+  --md-copy-tint: var(--vscode-button-secondaryBackground, var(--vscode-editorWidget-background, transparent));
+  position: sticky;
+  top: 6px;
+  scroll-margin-top: calc(-16px / var(--md-zoom, 1)); /* against the scroll padding of the view: Tab does not move the text */
+  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -2509,7 +2522,28 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light) .md-view .md-article 
 .md-view .md-copy-button::after {
   content: attr(data-label);
 }
-.md-view .md-copy-button::before {
+.md-view.md-find-open :is(.md-copy-button, .md-wrap-button) {
+  top: calc(44px / var(--md-zoom, 1)); /* below the find bar, which does not zoom */
+}
+/* Long lines continue on the next row. */
+.md-view .md-article .md-code-wrap > pre code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.md-view .md-wrap-button {
+  height: 24px;
+  box-sizing: border-box;
+}
+.md-view .md-wrap-button[aria-pressed='true'] {
+  --md-copy-tint: var(--vscode-inputOption-activeBackground, transparent);
+  color: var(--vscode-inputOption-activeForeground, var(--vscode-editor-foreground));
+  border-color: var(--vscode-focusBorder); /* inputOption.activeBorder is transparent in some themes */
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-view .md-wrap-button[aria-pressed='true'] {
+  padding: 1px 6px;
+  border: 3px solid var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
+}
+.md-view :is(.md-copy-button, .md-wrap-button)::before {
   content: '';
   flex: none;
   width: 14px;
@@ -2518,20 +2552,24 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light) .md-view .md-article 
   -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z'/%3E%3Cpath d='M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z'/%3E%3C/svg%3E") center / contain no-repeat;
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z'/%3E%3Cpath d='M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z'/%3E%3C/svg%3E") center / contain no-repeat;
 }
+.md-view .md-wrap-button::before {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1.75 3.25h12.5M1.75 8h9.75a2.4 2.4 0 0 1 0 4.8H8.25M10 10.75 7.9 12.8l2.1 2M1.75 12.8H4.5'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1.75 3.25h12.5M1.75 8h9.75a2.4 2.4 0 0 1 0 4.8H8.25M10 10.75 7.9 12.8l2.1 2M1.75 12.8H4.5'/%3E%3C/svg%3E");
+}
 .md-view .md-copy-button.is-copied::before {
   -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z'/%3E%3C/svg%3E");
   mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z'/%3E%3C/svg%3E");
 }
-.md-view .md-code-block:hover .md-copy-button,
-.md-view .md-copy-button:focus-visible,
+.md-view .md-code-block:hover :is(.md-copy-button, .md-wrap-button),
+.md-view .md-code-tools:has(:focus-visible) > :is(.md-copy-button, .md-wrap-button),
 .md-view .md-copy-button.is-copied,
 .md-view .md-copy-button.is-failed {
   opacity: 1;
 }
-.md-view .md-copy-button:hover {
+.md-view :is(.md-copy-button, .md-wrap-button):not([aria-pressed='true']):hover {
   --md-copy-tint: var(--vscode-button-secondaryHoverBackground, var(--vscode-toolbar-hoverBackground, var(--md-subtle-bg)));
 }
-.md-view .md-copy-button:focus-visible {
+.md-view :is(.md-copy-button, .md-wrap-button):focus-visible {
   outline: 1px solid var(--vscode-focusBorder);
   outline-offset: 1px;
 }
@@ -2542,17 +2580,17 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light) .md-view .md-article 
   color: var(--vscode-errorForeground, var(--vscode-button-secondaryForeground));
 }
 @media (hover: none) {
-  .md-view .md-copy-button {
+  .md-view :is(.md-copy-button, .md-wrap-button) {
     opacity: 1;
   }
 }
 /* Animations off (the OS setting, or VS Code's "Reduce Motion", which reaches the webview as a body class): no fade. */
 @media (prefers-reduced-motion: reduce) {
-  .md-view .md-copy-button {
+  .md-view :is(.md-copy-button, .md-wrap-button) {
     transition: none;
   }
 }
-body.vscode-reduce-motion .md-view .md-copy-button {
+body.vscode-reduce-motion .md-view :is(.md-copy-button, .md-wrap-button) {
   transition: none;
 }
 
@@ -2853,7 +2891,7 @@ body.vscode-reduce-motion .md-view .md-copy-button {
   padding: 8px 12px;
   border-color: var(--vscode-contrastBorder, transparent);
 }
-.md-view .md-mermaid-error .md-copy-button {
+.md-view .md-mermaid-error .md-code-tools {
   top: 4px;
   right: 4px;
 }
@@ -2988,11 +3026,11 @@ body.vscode-reduce-motion .md-view .md-copy-button {
 .md-view .md-article .mermaid.md-diagram-moved {
   overflow: hidden;
 }
-.md-app .md-diagram-moved > svg {
+.md-app .md-diagram-moved > :is(svg, img) {
   cursor: grab;
   touch-action: none;
 }
-.md-app .md-diagram-dragging > svg {
+.md-app .md-diagram-dragging > :is(svg, img) {
   cursor: grabbing;
 }
 /* (0.2.2 M5) The bottom edge changes the height; a diagram with the user's height fills its box, as in the full-screen view. */
@@ -3061,6 +3099,16 @@ body.vscode-reduce-motion .md-view .md-copy-button {
   width: 100%;
   height: 100%;
   max-width: none !important; /* Mermaid sets an inline max-width */
+}
+/* (0.2.2) An image: as large as the panel allows, but not larger than it is. */
+.md-app .md-diagram-stage:has(> img) {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+}
+.md-app .md-diagram-stage > img {
+  max-width: 100%;
+  max-height: 100%;
 }
 .md-app .md-diagram-full > .md-diagram-tools {
   top: 8px;
