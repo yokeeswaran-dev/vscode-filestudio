@@ -125,6 +125,7 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 - Point at a link to see the **address** it opens, or at a footnote number to see its text. A link to a heading that does not
   exist says so in the toolbar, or at the bottom of a narrow panel.
 - An image that cannot be loaded shows a box with its **file path** as written in the document.
+- The **header row of a long table** stays at the top of the Preview while you scroll through the table.
 
 ### 🔀 Works with Git
 - **Open Changes** shows the old and the new version of a workbook, document, PDF or presentation side by side.
@@ -257,6 +258,8 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   the change is refused ("could not read this change") and nothing is written. Use Text edit.
 - In Markdown Edit mode, raw HTML, front matter and some special blocks are shown as protected blocks. You edit
   them as plain Markdown text.
+- In the Markdown Preview, the header row does not stay in view in an HTML table with a caption or joined cells, or when
+  the header is higher than 40 % of the panel.
 - Charts and pivot tables in `.xlsx`, and video and animations in `.pptx`, are not shown yet.
 - `.docx` shows the content, not the exact Word page layout.
 

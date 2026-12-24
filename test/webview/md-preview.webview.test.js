@@ -116,7 +116,9 @@ const scrollToText = async (view, text) => {
 H.suite('markdown preview: find (M1)', ({ test }) => {
   test('Ctrl+F opens the find bar; every match is counted, also over formatting; Enter, Shift+Enter, F3 and Ctrl+G move and wrap', async (h) => {
     await h.use(mdHost('find.md', FIND_DOC), { height: 500 }, async (view) => {
-      const html = await view.eval(() => document.querySelector('.md-article').innerHTML);
+      // (not the header of a table at the top of the view: it follows the scroll position)
+      const page = () => view.eval(() => document.querySelector('.md-article').innerHTML.replace(' open=""', '').replace(/ md-head-moves|(?<=<thead[^>]*) style="[^"]*"/g, ''));
+      const html = await page();
       await openFind(view, 'needle');
       let s = await findState(view);
       assert.ok(s.open && /pdf-find-input/.test(s.focus), 'the field has the focus');
@@ -141,7 +143,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
         await press(view, 'Enter');
         assert.equal((await findState(view)).shown, true, `match ${i + 1} is in view`);
       }
-      const after = await view.eval(() => document.querySelector('.md-article').innerHTML.replace(' open=""', ''));
+      const after = await page();
       assert.equal(after, html, 'find does not change the page');
       await press(view, 'Escape');
       s = await findState(view);

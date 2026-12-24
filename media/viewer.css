@@ -2497,7 +2497,7 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light) .md-view .md-article 
   --md-copy-tint: var(--vscode-button-secondaryBackground, var(--vscode-editorWidget-background, transparent));
   position: sticky;
   top: 6px;
-  scroll-margin-top: calc(-16px / var(--md-zoom, 1)); /* against the scroll padding of the view: Tab does not move the text */
+  scroll-margin-top: calc(-1 * var(--md-room, 16px) / var(--md-zoom, 1)); /* against the scroll padding of the view: Tab does not move the text */
   pointer-events: auto;
   display: inline-flex;
   align-items: center;
@@ -3776,6 +3776,60 @@ body.vscode-high-contrast-light .md-wysiwyg .milkdown .ProseMirror :not(pre) > c
 .md-view .md-article img,
 .md-view .md-article video {
   height: auto;
+}
+/* ----- MARKDOWN: TABLE HEADERS (0.2.2) ----- */
+/* The header row moves with the view while the reader scrolls through its table: an animation driven by the scroll position,
+   from where the top of the table passes the top of the view, over the free way below the header (viewer.js, mdWatchHeads). */
+@property --md-head-way {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+@keyframes md-head-moves {
+  to {
+    transform: translateY(var(--md-head-way));
+  }
+}
+.md-view .md-article .md-long-table {
+  /* Joined borders are drawn by the table and do not move with the header. The cells draw the same lines, each its own. */
+  border-collapse: separate !important; /* also over a style in the HTML of the file */
+  border-spacing: 0 !important;
+}
+/* Two layers: the header is above what is positioned in the rows, and a scroll step does not visit every row again. */
+.md-view .md-article .md-long-table > * {
+  position: relative;
+  z-index: 0;
+}
+.md-view .md-article .md-long-table > thead {
+  z-index: 1;
+  overflow-anchor: none; /* always at the same place in the view: the browser must hold a row when something above grows */
+}
+.md-selecting .md-article .md-head-moves > thead {
+  pointer-events: none;
+}
+.md-view .md-article .md-head-moves {
+  view-timeline: --md-table block;
+  view-timeline-inset: 0px; /* not the scroll padding of the view */
+}
+.md-view .md-article .md-head-moves > thead {
+  background: var(--vscode-editor-background);
+  animation: md-head-moves auto both; /* its range and steps: mdWatchHeads */
+  animation-timeline: --md-table;
+}
+.md-view .md-article .md-long-table:dir(ltr) > * > tr > * {
+  border-width: 0 1px 1px 0;
+}
+.md-view .md-article .md-long-table:dir(rtl) > * > tr > * {
+  border-width: 0 0 1px 1px;
+}
+.md-view .md-article .md-long-table:dir(ltr) > * > tr > :first-child {
+  border-left-width: 1px;
+}
+.md-view .md-article .md-long-table:dir(rtl) > * > tr > :first-child {
+  border-right-width: 1px;
+}
+.md-view .md-article .md-long-table > thead > tr:first-child > * {
+  border-top-width: 1px;
 }
 .md-wysiwyg .milkdown {
   --crepe-font-code: var(--vscode-editor-font-family, monospace);

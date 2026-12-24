@@ -10948,6 +10948,8 @@ const mdState = {
   diagramObserver: /** @type {IntersectionObserver | null} */ (null),
   /** Measures rendered diagrams (placeholder height of their next render). */
   diagramSizes: /** @type {ResizeObserver | null} */ (null),
+  /** Finds the tables at the top of the view: only their headers move (see mdWatchHeads). */
+  tablesNear: /** @type {IntersectionObserver | null} */ (null),
   /** Diagrams of the current article that are within MD_DIAGRAM_ROOT_MARGIN of the viewport. @type {Set<Element>} */
   nearby: new Set(),
 };
@@ -11003,6 +11005,7 @@ function showMarkdown(msg) {
     view.append(status);
     mdWatchImages(view);
     mdWatchLinks(view);
+    mdWatchHeads(view);
     for (const type of ['pointerover', 'focusin']) view.addEventListener(type, mdOfferCodeWrap);
 
     mdState.view = view;
@@ -11074,6 +11077,7 @@ function mdDispose() {
   mdState.article = null;
   mdState.pending = null;
   mdState.status = null;
+  mdState.tablesNear = null;
   mdState.nearby.clear();
   mdBlocks = [];
   mdResetTasks();
@@ -11235,6 +11239,7 @@ function mdMaterializeBlocks(raws, theme, staging) {
   mdSetTasksReadOnly(holder);
   mdAddImageStops(holder);
   mdWatchMissingImages(holder);
+  mdMarkHeads(holder);
   for (const div of mdCollectDiagrams(holder)) mdShowCachedDiagram(div, theme);
   for (const wrapper of Array.from(holder.children)) {
     const block = blocks[Number(wrapper.getAttribute('data-md-block'))];
@@ -11468,6 +11473,9 @@ async function mdPatchArticle(html, sameSource) {
   const anchor = mdPickScrollAnchor(view, article, (el) => surviving.has(el));
   const place = sameSource ? mdTakePlace(view, article) : null;
   const focus = mdCaptureFocus(article, plan, next);
+  const box = view.getBoundingClientRect();
+  const replaced = removed.filter(({ nodes: [el] }) => el instanceof Element && el.getBoundingClientRect().top < box.bottom && el.getBoundingClientRect().bottom > box.top);
+  const inView = replaced.map((block) => mdBlocks.indexOf(block));
   const removedNodes = removed.flatMap((block) => block.nodes);
   mdDiagramKeepHeights(removedNodes, Array.from(added, (block) => block.nodes).flat());
   mdKeepCodeWrap(removedNodes, Array.from(added, (block) => block.nodes).flat());
@@ -11496,7 +11504,10 @@ async function mdPatchArticle(html, sameSource) {
   article.dataset.version = String(mdState.version); // the latest version that rendered to this html
   mdState.pending = null;
 
+  // Large document: what comes in place of a block on screen has its real height now, not a picture later.
+  for (const i of inView) if (next[i] && added.has(next[i])) for (const node of next[i].nodes) mdLayOutBlock(article, node);
   if (!mdPutPlace(view, article, place)) mdKeepScroll(view, mdState.scroll, anchor ? anchor.anchor : null, anchor ? anchor.offset : 0, null);
+  mdPlaceNewHeads(view, added);
   mdRestoreFocus(focus, view);
   mdWatchDiagrams(Array.from(added, (block) => block.nodes).flat(), removedNodes);
   mdTasksAfterRender(article);
@@ -11790,13 +11801,15 @@ const MD_ROWS = 'li, tr, pre, :is(p, h1, h2, h3, h4, h5, h6):not(td *, th *, svg
 
 /**
  * (0.2.2) Index in `block.querySelectorAll(MD_ROWS)` of the last row that starts at or above `top`; -1 = none. The rows of a
- * tall block do not all grow alike, so the place in the block is kept by its row.
+ * tall block do not all grow alike, so the place in the block is kept by its row (not a table header that moves with the view).
  * @param {Element} block
  * @param {number} top
  */
 function mdRowAt(block, top) {
   const rows = block.querySelectorAll(MD_ROWS);
-  for (let i = rows.length - 1; i >= 0; i--) if (rows[i].getBoundingClientRect().top <= top && rows[i].checkVisibility()) return i;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].getBoundingClientRect().top <= top && rows[i].checkVisibility() && !rows[i].closest('.md-head-moves > thead')) return i;
+  }
   return -1;
 }
 
@@ -11845,7 +11858,7 @@ function mdPutPlace(view, article, place) {
 /**
  * Large document: lays a block out for real now, not with the content-visibility estimate.
  * @param {HTMLElement} article
- * @param {Element | null} block
+ * @param {Node | null} block
  */
 function mdLayOutBlock(article, block) {
   if (!(block instanceof HTMLElement) || !article.classList.contains('md-large')) return;
@@ -11945,6 +11958,153 @@ function mdRestoreScroll(view, article, saved) {
   // and never get its real height).
   mdLayOutBlock(article, anchor);
   mdKeepScroll(view, mdState.scroll, anchor, saved.offset, saved.top);
+}
+
+// ----- MARKDOWN: TABLE HEADERS -----
+// (0.2.2) The header row of a table stays at the top of the view while the reader scrolls through that table. CSS moves the real
+// <thead> with a scroll-driven animation (viewer.css, TABLE HEADERS): `position: sticky` cannot do it, a table scrolls sideways
+// on its own. This code only tells the CSS which tables are at the top of the view and how far their header can
+// go, and keeps what the reader is taken to out from under it.
+
+/** A header higher than this part of the view stays in its place: it would leave too little room for the rows. */
+const MD_HEAD_MAX_SHARE = 0.4;
+
+/** Room (px) above what a link or a page jumps to (.md-view scroll-padding-top). */
+const MD_JUMP_ROOM = 16;
+
+/** The tables in the view (see mdWatchHeads), each with the height (px) of its header when that moves, else 0. @type {Map<Element, number>} */
+const mdHeads = new Map();
+
+/**
+ * Marks the tables whose header stays in view (.md-long-table): plain rows with the same number of cells, as every Markdown
+ * table. HTML tables with a caption or joined cells stay as they are.
+ * @param {HTMLElement} holder
+ */
+function mdMarkHeads(holder) {
+  for (const table of holder.querySelectorAll('table')) {
+    table.classList.remove('md-long-table'); // a class of the file's own HTML
+    const head = table.tHead;
+    if (!head?.rows.length || !table.tBodies.length || table.caption || table.querySelector('[rowspan], [colspan]')) continue;
+    const cells = head.rows[0].cells.length;
+    if (Array.from(table.rows).some((row) => row.cells.length !== cells)) continue;
+    table.classList.add('md-long-table');
+    mdState.tablesNear?.observe(table);
+  }
+}
+
+/** @param {HTMLElement} view */
+function mdWatchHeads(view) {
+  // Away from the view nothing is measured or moved: a file with thousands of tables.
+  const sizes = new ResizeObserver((entries) =>
+    mdPlaceHeads(view, entries.some((e) => e.target === view) ? mdHeads.keys() : new Set(entries.map((e) => e.target.closest('table')))),
+  );
+  sizes.observe(view);
+  const observer = new IntersectionObserver(
+    (entries) => {
+      for (const { target: table, isIntersecting } of entries) {
+        if (!(table instanceof HTMLTableElement) || !table.tHead) continue;
+        if (isIntersecting) {
+          if (!mdHeads.has(table)) mdHeads.set(table, 0);
+          sizes.observe(table);
+          sizes.observe(table.tHead);
+        } else if (mdHeads.delete(table)) {
+          sizes.unobserve(table);
+          sizes.unobserve(table.tHead);
+          table.classList.remove('md-head-moves');
+        }
+      }
+      mdHeadRoom(view);
+    },
+    { root: view, rootMargin: '0px 0px -12% 0px' }, // what one Page Down (87.5 % of the view) can bring to the top
+  );
+  mdState.tablesNear = observer;
+  onDispose(() => {
+    sizes.disconnect();
+    observer.disconnect();
+    mdHeads.clear();
+  });
+  // A selection dragged up over the header goes on in the row under it: the header is before all rows, they would all be selected.
+  view.addEventListener('pointerdown', ({ target }) => view.classList.toggle('md-selecting', target instanceof Element && !!target.closest('tbody')));
+  for (const type of ['pointerup', 'pointercancel']) listen(window, type, () => view.classList.remove('md-selecting'));
+}
+
+/**
+ * Measures these tables and lets their headers move (or not).
+ * @param {HTMLElement} view
+ * @param {Iterable<Element | null>} tables
+ */
+function mdPlaceHeads(view, tables) {
+  /** @type {{ table: Element, head: HTMLElement, way: number, scale: number, height: number }[]} */
+  const found = [];
+  for (const table of tables) {
+    const head = table instanceof HTMLTableElement ? table.tHead : null;
+    // Not drawn yet (large document): its header is reported again when it is.
+    if (!table || !head?.checkVisibility(/** @type {any} */ ({ contentVisibilityAuto: true }))) continue;
+    const way = table.clientHeight - head.offsetHeight - 1;
+    found.push({ table, head, way, scale: devicePixelRatio * mdCssZoom(head), height: way > 0 && mdHeadFits(head, view) ? head.getBoundingClientRect().height : 0 });
+  }
+  for (const { table, head, way, scale, height } of found) {
+    mdHeads.set(table, height);
+    table.classList.toggle('md-head-moves', height > 0);
+    if (!height) continue;
+    // In steps of one pixel of the screen: between two pixels its text and lines are not sharp. The start is a part of a
+    // pixel that no layout position has, so that rounding never moves it up and down by one.
+    const steps = Math.floor(way * scale);
+    const start = -0.3 / scale;
+    head.style.setProperty('--md-head-way', `${steps / scale}px`);
+    head.style.setProperty('animation-timing-function', `steps(${steps})`);
+    head.style.setProperty('animation-range', `exit-crossing ${start}px exit-crossing ${start + steps / scale}px`);
+  }
+  mdHeadRoom(view);
+}
+
+/**
+ * Tells the browser how much of the view the header covers: a page (Page Down, Space) is shorter by that, and what the browser
+ * brings into view (the focus, the end of a selection) stops below it. 4 px more for a focus ring.
+ * @param {HTMLElement} view
+ */
+function mdHeadRoom(view) {
+  let height = 0;
+  for (const [table, high] of mdHeads) if (high > height && table.isConnected) height = high;
+  const room = height + 4 > MD_JUMP_ROOM ? `${height + 4}px` : '';
+  if (view.style.scrollPaddingTop === room) return;
+  view.style.scrollPaddingTop = room;
+  view.style.setProperty('--md-room', room); // the buttons of a code block take it off again
+}
+
+/**
+ * An update replaced a table the reader is in: its header is at the top in the same picture, not one or more later.
+ * @param {HTMLElement} view
+ * @param {Set<MdBlock>} blocks
+ */
+function mdPlaceNewHeads(view, blocks) {
+  const box = view.getBoundingClientRect();
+  const tables = Array.from(blocks, (block) => block.nodes)
+    .flat()
+    .flatMap((node) => (node instanceof Element ? [...(node.matches('.md-long-table') ? [node] : []), ...node.querySelectorAll('.md-long-table')] : []));
+  mdPlaceHeads(view, tables.filter((table) => table.getBoundingClientRect().top < box.top && table.getBoundingClientRect().bottom > box.top));
+}
+
+/** @param {HTMLElement} head @param {Element} view */
+function mdHeadFits(head, view) {
+  return head.getBoundingClientRect().height <= view.clientHeight * MD_HEAD_MAX_SHARE;
+}
+
+/** Height (px) of the header that covers the top of the view while the row of `el` is there; 0 = none. @param {Element} el */
+function mdHeadOver(el) {
+  let height = 0;
+  for (let table = el.closest('table'); table; table = table.parentElement?.closest('table') ?? null) {
+    const { view } = mdState;
+    const head = table.classList.contains('md-long-table') && !table.tHead?.contains(el) ? table.tHead : null;
+    if (head && view && mdHeadFits(head, view)) height = Math.max(height, head.getBoundingClientRect().height);
+  }
+  return height;
+}
+
+/** How far (px) the table header around `el` is from its own place now; 0 when `el` is in none. @param {Element} el */
+function mdHeadMoved(el) {
+  const head = el.closest('.md-head-moves > thead');
+  return head?.parentElement ? head.getBoundingClientRect().top - head.parentElement.getBoundingClientRect().top : 0;
 }
 
 // ----- MARKDOWN: MERMAID -----
@@ -14387,13 +14547,17 @@ function mdScrollToFragment(scope, fragment, toc, keeper) {
   // The anchor's own line when it is inside the marked block (an anchor in the middle of a paragraph), else that block.
   const shown = marked !== target && marked.contains(target) && target.getClientRects().length ? target : marked;
   if (scope === mdState.article && view instanceof HTMLElement) {
+    // A row of a long table of a large document is far below the estimated height of its block.
+    mdLayOutBlock(mdState.article, shown.closest('.md-article > *'));
     // Not scrollIntoView: in VS Code it also moves the page around the view (the toolbar loses some px at the top).
     mdScrollSideways(shown, view, () => shown.getBoundingClientRect());
-    view.scrollTop += shown.getBoundingClientRect().top - view.getBoundingClientRect().top - (parseFloat(getComputedStyle(view).scrollPaddingTop) || 0);
+    const room = MD_JUMP_ROOM + mdHeadOver(shown);
+    view.scrollTop += shown.getBoundingClientRect().top - mdHeadMoved(shown) - view.getBoundingClientRect().top - room;
   } else shown.scrollIntoView({ block: 'start', inline: 'nearest' });
   // Held where it landed while the blocks around it get their real height (a large document's blocks just built).
   if (view instanceof HTMLElement) {
-    mdKeepScroll(view, keeper, shown, shown.getBoundingClientRect().top - view.getBoundingClientRect().top, null);
+    const held = shown.closest('.md-long-table > thead')?.parentElement ?? shown;
+    mdKeepScroll(view, keeper, held, held.getBoundingClientRect().top - view.getBoundingClientRect().top, null);
   }
   mdFlashTarget(marked);
   mdFocusTarget(marked);
@@ -15056,7 +15220,8 @@ function mdFocusPlace(view, article, link) {
   const box = view.getBoundingClientRect();
   const starts = (/** @type {Element} */ el) => {
     const rect = el.getBoundingClientRect();
-    return rect.height > 0 && rect.top >= box.top - 1 && rect.top < box.bottom;
+    const from = rect.top - mdHeadMoved(el) - mdHeadOver(el);
+    return rect.height > 0 && from >= box.top - 1 && rect.top < box.bottom;
   };
   let target = link && article.contains(link) && starts(link) ? link : mdReadingPlace(view, article).block;
   // A long block that starts above the view (a list, a table): the part of it that is in view.
@@ -15423,7 +15588,9 @@ function mdFindTopOfView() {
   let hi = mdFind.matches.length;
   while (lo < hi) {
     const mid = (lo + hi) >> 1;
-    if (mdFindRange(mid).getBoundingClientRect().bottom <= top) lo = mid + 1;
+    const range = mdFindRange(mid);
+    const cell = range.startContainer.parentElement;
+    if (range.getBoundingClientRect().bottom - (cell ? mdHeadMoved(cell) + mdHeadOver(cell) : 0) <= top) lo = mid + 1;
     else hi = mid;
   }
   return lo < mdFind.matches.length ? mdFind.matches[lo][0] : 0;
@@ -15495,15 +15662,14 @@ function mdFindReveal(range, node) {
   mdOpenDetails(node);
   mdScrollSideways(parent, view, () => range.getBoundingClientRect());
   const box = view.getBoundingClientRect();
-  let at = range.getBoundingClientRect();
-  // The find bar covers the top right corner.
-  const covered = mdFind.bar ? mdFind.bar.getBoundingClientRect().height : 0;
-  if (at.top < box.top + covered || at.bottom > box.bottom) {
-    view.scrollTop += at.top - box.top - view.clientHeight / 2;
-    at = range.getBoundingClientRect();
-  }
+  const at = range.getBoundingClientRect();
+  // The find bar covers the top right corner, the header of a long table the top. A match in such a header: its own place.
+  const covered = Math.max(mdFind.bar ? mdFind.bar.getBoundingClientRect().height : 0, mdHeadOver(parent));
+  const moved = mdHeadMoved(parent);
+  if (at.top - moved < box.top + covered || at.bottom - moved > box.bottom) view.scrollTop += at.top - moved - box.top - view.clientHeight / 2;
   // Held there while the blocks of a large document around it get their real height.
-  mdKeepScroll(view, mdState.scroll, parent, parent.getBoundingClientRect().top - box.top, null);
+  const held = parent.closest('.md-long-table > thead')?.parentElement ?? parent;
+  mdKeepScroll(view, mdState.scroll, held, held.getBoundingClientRect().top - box.top, null);
 }
 
 // ----- double-click -----

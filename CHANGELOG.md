@@ -61,6 +61,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the text of the note.
 - **Missing images say which file:** an image that cannot be loaded shows a box with its alt text and its path, not only a
   broken icon.
+- **Long tables keep their header row in view:** while you scroll through a table in the Preview, its header row stays at the
+  top. Links, Find and the Back button stop below the header, not under it.
 - **Images in full screen:** choose **Open full screen** in the menu of an image. Zoom with + and - or Ctrl+wheel, move with
   the mouse or the arrow keys, fit with 0, close with Esc. A click on an image with a link still opens the link.
 - **Wrap long lines of a code block:** a new button beside **Copy** wraps or unwraps the lines of one block in the Preview.
@@ -111,6 +113,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - In the **High Contrast Light** theme, the text of code blocks in Edit is dark. Before, it was white on light grey.
 - A link to a heading that does not exist now says so in the toolbar. Before, a click did nothing.
 - A link or a contents entry to a heading inside a closed `<details>` block opens the block. Before, nothing happened.
+- In a very large file, a link to a row far down in a long table goes to that row. Before, it stopped in another place.
+- In a very large file, a change in a long table you are reading keeps your place. Before, the Preview could jump to the top.
 - The contents panel scrolls to the heading you read and marks it clearly. If the heading is in a collapsed entry, that
   entry is marked. Before, the mark was out of sight in long files.
 - In a narrow panel, a short message that has no room in the toolbar is shown at the bottom. Before, it was cut off or not
