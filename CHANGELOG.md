@@ -15,7 +15,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   or use the toolbar) and **sort** all rows by a column (right-click; row 1 is the header and stays on top). Formulas, defined names, conditional formats, data validation, merged cells,
   links, notes, the filter range and frozen panes move with the cells, as in Excel, on every sheet.
 - A **toolbar** above the grid: bold, italic, underline, font colour, fill colour, borders, alignment, wrap text,
-  number formats, unmerge, and insert or delete a row or column. Ctrl+B, Ctrl+I and Ctrl+U work too.
+  number formats, merge and unmerge, and insert or delete a row or column. Ctrl+B, Ctrl+I and Ctrl+U work too.
+- **Merge cells** (toolbar or right-click). FileStudio asks first when other cells than the upper-left one have a value,
+  because only that value stays. The format and the borders of the merged cells are the same as in Excel.
+- **Clear formats** and **Clear all** (contents and formats) in the right-click menu. Both also unmerge merged cells.
 - **Sheet tabs:** right-click a tab to insert, rename, duplicate, delete, move, colour, hide or unhide a sheet, or drag
   a tab to move it. Formulas that use a renamed sheet get the new name. Deleting a sheet asks first.
 - **Row height and column width:** drag the border between two row or column headers, or double-click it to fit the text.
@@ -27,7 +30,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   (for example "Rows 5-6 are used by formulas. Deleting them would break these formulas. Clear the cells instead, or
   change the formulas first. Where: Data!A2."). See **Known limitations**
   in the README.
-- Merging cells, Clear formats and Clear all are not available in `.xlsx` yet.
 
 #### Markdown (`.md`, `.markdown`)
 

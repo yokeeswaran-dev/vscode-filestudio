@@ -1,7 +1,7 @@
 // xlsx structure edits of 0.2.2 (SPEC-0.2.2 S4 part A) in a REAL VS Code: each kind through the test API -> Save ->
 // the saved file has it (and a reopened editor shows it); undo / redo across a save (VS Code commands); split panels
 // both get `invalidate` after an insert; sheet rename / move by id from panel B after panel A reordered the tabs;
-// Cancel on the sheetDelete prompt changes nothing; merge (not offered yet) is refused by the host.
+// Cancel on the sheetDelete and mergeClears prompts changes nothing.
 // Set FS_P4_OUT to a folder to keep a copy of every saved workbook there (the Excel check opens them read-only).
 'use strict';
 const assert = require('node:assert/strict');
@@ -117,6 +117,28 @@ const KINDS = [
   ['style', [{ kind: 'style', sheetId: 's1', ranges: [rg(0, 0, 1, 0)], delta: { bold: true, fill: 'FFFFFF00' } }], [], (wb) => {
     assert.equal(wb.getWorksheet('Data').getCell('A2').font?.bold, true);
   }],
+  ['merge', [{ kind: 'merge', sheetId: 's1', range: rg(0, 0, 1, 2) }], [['mergeClears', 'Merge']], (wb) => {
+    const ws = wb.getWorksheet('Data');
+    assert.deepEqual([ws.getCell('C2').isMerged, ws.getCell('A1').value, ws.getCell('A3').value], [true, 1, 3]);
+    // The outline stays on the outer cells, the format of A1 is on every cell.
+    assert.deepEqual(['A1', 'C1', 'A2', 'C2'].map((a) => [ws.getCell(a).font?.bold, Object.keys(ws.getCell(a).border ?? {}).filter((k) => ws.getCell(a).border[k]).sort().join()]), [[true, 'left'], [true, ''], [true, 'left'], [true, '']]);
+  }, (wb) => {
+    const ws = wb.getWorksheet('Data');
+    ws.getCell('A1').font = { bold: true };
+    for (const a of ['A1', 'A2']) ws.getCell(a).border = { left: { style: 'thin', color: { argb: 'FFFF0000' } }, right: { style: 'thin', color: { argb: 'FFFF0000' } } };
+  }],
+  ['clearFormats', [{ kind: 'clear', sheetId: 's1', ranges: [rg(0, 0, 1, 2)], what: 'formats' }], [], (wb) => {
+    const ws = wb.getWorksheet('Data');
+    assert.deepEqual([ws.getCell('A1').value, ws.getCell('A1').font?.bold, ws.getCell('A2').fill?.fgColor, ws.getCell('D2').fill?.fgColor?.argb], [1, undefined, undefined, 'FFFFFF00']);
+  }, (wb) => {
+    wb.getWorksheet('Data').getCell('A1').font = { bold: true };
+    wb.getWorksheet('Data').getRow(2).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFF00' } };
+    wb.getWorksheet('Data').getCell('D2').value = 'end';
+  }],
+  ['clearAll', [{ kind: 'clear', sheetId: 's1', ranges: [rg(0, 0, 1, 2)], what: 'all' }], [], (wb) => {
+    const ws = wb.getWorksheet('Data');
+    assert.deepEqual([ws.getCell('A1').value, ws.getCell('C1').value, ws.getCell('B1').isMerged, ws.getCell('A3').value], [null, null, false, 3]);
+  }, (wb) => wb.getWorksheet('Data').mergeCells('A1:B1')],
   ['unmerge', [{ kind: 'unmerge', sheetId: 's1', range: rg(0, 1) }], [], (wb) => assert.equal(wb.getWorksheet('Data').getCell('B2').isMerged, false), (wb) => wb.getWorksheet('Data').mergeCells('B1:B2')],
   ['resize', [{ kind: 'resize', sheetId: 's1', axis: 'col', index: [0], size: 140 }, { kind: 'resize', sheetId: 's1', axis: 'row', index: [1], size: 40 }], [], (wb) => {
     assert.ok(wb.getWorksheet('Data').getColumn(1).width > 15);
@@ -258,15 +280,16 @@ suite('xlsx structure edits (P4 S4)', () => {
     }
   }
 
-  test('Cancel on the sheetDelete prompt changes nothing; merge (not offered) is refused by the host', async () => {
+  test('Cancel on the sheetDelete and mergeClears prompts changes nothing', async () => {
     const ctx = await openBook(undefined, 'cancel');
     const cancel = await post(ctx, { kind: 'sheetDelete', sheetId: 's2' }); // no queued answer = Cancel
     assert.deepEqual([cancel.result.accepted, cancel.result.code], [false, 'blocked']);
     assert.deepEqual(names(ctx), ['Data', 'Two']);
     assert.equal(api.state(ctx.key).dirty, false);
-    assert.equal(api.state(ctx.key).editState.kinds.includes('merge'), false);
+    const before = await rowsOf(ctx);
     const merge = await post(ctx, { kind: 'merge', sheetId: 's1', range: rg(0, 0, 1, 0) });
-    assert.deepEqual([merge.result.accepted, merge.result.code, merge.result.reason], [false, 'blocked', 'This action is not available.']);
+    assert.deepEqual([merge.result.accepted, merge.result.code, merge.result.reason], [false, 'blocked', 'Cancelled. Nothing was changed.']);
+    assert.deepEqual(await rowsOf(ctx), before);
     assert.equal(api.state(ctx.key).dirty, false);
   });
 });

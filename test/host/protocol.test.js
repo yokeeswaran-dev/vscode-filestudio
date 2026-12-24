@@ -274,11 +274,13 @@ function openText(name, text, kind) {
 test('xlsx editing is on (P2, P4 S4); an intent the host does not offer is answered blocked, a malformed one invalid', async () => {
   const sheet = await openSheet('view-only.xlsx');
   assert.equal(sheet.init.readOnly, false);
-  assert.deepEqual(sheet.init.editState, { editable: true, kinds: ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'unmerge', 'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor'] });
+  assert.deepEqual(sheet.init.editState, { editable: true, kinds: ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor'] });
   assert.equal(sheet.init.version, 0);
   sheet.panel.posted.length = 0;
+  host.sheetEditHooks.kinds = ['setCells'];
   sheet.panel.send(edit({ kind: 'merge', sheetId: 's1', range: { r0: 0, c0: 0, r1: 0, c1: 1 } }));
   const blocked = await waitFor(() => lastOf(sheet.panel, 'editResult'), 3000, 'editResult');
+  delete host.sheetEditHooks.kinds;
   assert.deepEqual(blocked, { type: 'editResult', editId: 7, accepted: false, code: 'blocked', reason: EDIT_TEXT.notAvailable, version: 0 });
   sheet.panel.posted.length = 0;
   sheet.panel.send({ type: 'edit', editId: 8, baseVersion: 0, intent: { kind: 'setCells', sheetId: 's1', cells: [[-1, 0, 'b']] } });

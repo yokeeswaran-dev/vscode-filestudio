@@ -405,6 +405,62 @@ test('unmerge: every merged area the range touches; none = no edit', async () =>
   assert.deepEqual(P(model, { kind: 'unmerge', sheetId: 's1', range: rg(20, 0) }), { noop: true });
 });
 
+test('merge: blocked when a conditional format or a data validation covers another cell than the upper-left one (Excel cuts the rule there)', async () => {
+  const cf = (ref) => ({ ref, rules: [{ type: 'expression', formulae: ['TRUE'], style: { font: { bold: true } } }] });
+  const { model } = await builtModel((wb) => {
+    const ws = wb.addWorksheet('Data');
+    ws.addConditionalFormatting(cf('B2:D6'));
+    ws.addConditionalFormatting(cf('F2'));
+    for (const a of ['H3', 'I3', 'H4', 'I4', 'K2']) ws.getCell(a).dataValidation = { type: 'list', formulae: ['"a,b"'] };
+  });
+  const merge = (g) => ({ kind: 'merge', sheetId: 's1', range: g });
+  const b = blocked(model, merge(rg(1, 1, 2, 2)), 'rule', /conditional formatting/);
+  assert.deepEqual(b.where, ['Data!B2:D6']);
+  blocked(model, merge(rg(0, 0, 1, 1)), 'rule', /conditional formatting/); // A1:B2: B2 is not the upper-left cell
+  blocked(model, merge(rg(1, 7, 2, 7)), 'rule', /data validation/);
+  assert.equal(P(model, merge(rg(1, 5, 2, 6))).kind, 'merge', 'a rule only on the upper-left cell stays (Excel)');
+  assert.equal(P(model, merge(rg(1, 10, 1, 11))).kind, 'merge', 'a validation only on the upper-left cell stays (Excel)');
+});
+
+test('merge / clear: rules Excel keeps in the extension list of the sheet count too', async () => {
+  const { model } = await builtModel((wb) => { wb.addWorksheet('Data').getCell('A1').value = 1; });
+  const xml = '<extLst><ext uri="{CCE6A557-97BC-4B89-ADB6-D9C93CAAB3DF}"><x14:dataValidations count="1"><x14:dataValidation type="list"><x14:formula1><xm:f>Two!A1:A3</xm:f></x14:formula1><xm:sqref>C3 C5:C6</xm:sqref></x14:dataValidation></x14:dataValidations></ext>'
+    + '<ext uri="{78C0D931-6437-407D-A8EE-F0AAD7539E65}"><x14:conditionalFormattings><x14:conditionalFormatting><x14:cfRule type="expression" id="{1}"><xm:f>Two!A1</xm:f></x14:cfRule><xm:sqref>E1:E9</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst>';
+  model.structureFacts = { lossy: [], positionContent: new Map(), filterColumns: new Map(), foreignRefs: new Map([['s1', [{ local: 'extLst', xml }]]]) };
+  blocked(model, { kind: 'merge', sheetId: 's1', range: rg(3, 2, 4, 2) }, 'rule', /data validation/);
+  blocked(model, { kind: 'merge', sheetId: 's1', range: rg(0, 3, 0, 4) }, 'rule', /conditional formatting/);
+  assert.equal(P(model, { kind: 'merge', sheetId: 's1', range: rg(2, 2, 3, 2) }).kind, 'merge', 'only the upper-left cell C3');
+  blocked(model, { kind: 'clear', sheetId: 's1', ranges: [rg(4, 2)], what: 'all' }, 'unsupported', /data validation/);
+  blocked(model, { kind: 'clear', sheetId: 's1', ranges: [rg(4, 4)], what: 'formats' }, 'rule', /conditional formatting/);
+});
+
+test('merge: whole rows and whole columns are refused with their own text; the same merge again changes nothing', async () => {
+  const { model } = await builtModel((wb) => { wb.addWorksheet('Data').mergeCells('B2:C3'); });
+  const text = /^FileStudio cannot merge whole rows or columns\. Select only the cells to merge, or merge in Excel\.$/;
+  blocked(model, { kind: 'merge', sheetId: 's1', range: rg(19, 0, 19, MAX_COLS - 1) }, 'unsupported', text);
+  blocked(model, { kind: 'merge', sheetId: 's1', range: rg(0, 2, MAX_ROWS - 1, 3) }, 'unsupported', text);
+  assert.deepEqual(P(model, { kind: 'merge', sheetId: 's1', range: rg(1, 1, 2, 2) }), { noop: true });
+});
+
+test('clear formats / all: blocked over the whole header row of the filter (Excel removes the filter); a part of it or the body is fine', async () => {
+  const { model } = await builtModel((wb) => {
+    const ws = wb.addWorksheet('Data');
+    for (let r = 1; r <= 8; r++) ws.getRow(r).values = [`k${r % 2}`, r];
+    for (const a of ['A1', 'A3']) ws.getCell(a).font = { bold: true };
+    ws.autoFilter = 'A1:B8';
+    ws.getRow(4).hidden = true;
+  });
+  const clear = (ranges, what = 'formats') => ({ kind: 'clear', sheetId: 's1', ranges, what });
+  for (const what of ['formats', 'all']) {
+    const b = blocked(model, clear([rg(0, 0, 0, 1)], what), 'unsupported', /header row of the filter/);
+    assert.deepEqual(b.where, ['Data!A1:B1']);
+    blocked(model, clear([rg(0, 0, 7, 5)], what), 'unsupported', /header row of the filter/);
+    blocked(model, clear([rg(0, 0), rg(0, 1, 2, 1)], what), 'unsupported', /header row of the filter/);
+  }
+  assert.equal(P(model, clear([rg(1, 0, 7, 1)])).kind, 'clear');
+  assert.equal(P(model, clear([rg(0, 0)])).kind, 'clear');
+});
+
 // ----- resize -----
 
 test('resize: rows in points, columns in character units; null = default; undo / redo exact', async () => {

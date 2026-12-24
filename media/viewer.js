@@ -6935,7 +6935,7 @@ function onEditResult(msg) {
     if (msg.select) selectResult(msg.select);
     // Delete and paste change cells the user may not see: the live status says it was done (typing says nothing).
     const it = sent.intent;
-    if (it.kind === 'clear') setStatusMessage('Cleared.', 'info');
+    if (it.kind === 'clear') setStatusMessage(it.what === 'formats' ? 'Cleared the formats.' : it.what === 'all' ? 'Cleared the contents and the formats.' : 'Cleared.', 'info');
     else if (it.kind === 'setCells' && it.cells.length > 1) setStatusMessage(`Changed ${formatCount(it.cells.length)} cells.`, 'info');
     else if (STRUCTURE_DONE[it.kind]) setStatusMessage(structureDoneText(it), 'info');
     else if (it.kind === 'replaceAll') setStatusMessage(replaceAllDoneText(msg.editId, msg.replaced), 'info');
@@ -6950,6 +6950,8 @@ function onEditResult(msg) {
     reopenRejectedDraft(msg.editId);
     if (sent.intent.kind === 'sheetRename') reopenRefusedRename(sent.intent);
   }
+  // The host may have asked a question: when VS Code's dialog closes, the focus can stay outside this frame.
+  if ((sent.intent.kind === 'merge' || sent.intent.kind === 'sheetDelete') && !document.hasFocus() && (document.activeElement === g.dom.scroller || document.activeElement === document.body)) g.dom.scroller.focus({ preventScroll: true });
   if (waits) keepNewSheet();
   scheduleRender();
   updateFormulaBar();
@@ -7081,6 +7083,13 @@ function applySheetMeta(sm) {
       g.dom.scroller.setAttribute('aria-rowcount', String(view.maxR));
       g.dom.scroller.setAttribute('aria-colcount', String(view.maxC));
       g.selVersion++;
+      // A merge can cover the active cell (a range selected from right to left): its top-left cell is the active one.
+      const { active, ranges } = view.sel;
+      const m = masterOf(view, active.r, active.c);
+      if (m.r !== active.r || m.c !== active.c) {
+        const last = ranges[ranges.length - 1];
+        setSelection(view, ranges, m, { anchor: m, cursor: { r: last.r1, c: last.c1 }, reveal: null });
+      }
     }
   }
   renderTabs();
@@ -7551,7 +7560,7 @@ function pasteTable(view, table) {
 // columns, clear contents, sort. It offers only the kinds in editState.kinds; the host still checks every edit and may
 // refuse it (for example column edits in a file split on spaces). One menu action = one `edit` = one undo step.
 // (0.2.2 S5) xlsx: the same menu once the host offers the P4 kinds (xlsxToolsOn), plus xlsx-only items: Clear formats,
-// Merge / Unmerge cells, Filter… / Clear filter, Auto-fit row height / column width.
+// Clear all, Merge / Unmerge cells, Filter… / Clear filter, Auto-fit row height / column width.
 
 /** The live status text of a finished structure edit. @type {Partial<Record<EditKind, true>>} */
 const STRUCTURE_DONE = { insertRows: true, deleteRows: true, insertCols: true, deleteCols: true, sort: true };
@@ -7681,14 +7690,19 @@ function xlsxMenuEntries(view, scope) {
   if (sheetId === undefined || !xlsxToolsOn()) return [];
   /** @type {MenuEntry[]} */
   const out = [];
-  // The save cannot write cleared formats yet (the host refuses them too): the item says so instead of failing.
-  if (hasEditKind('clear')) out.push({ label: 'Clear formats', disabled: true, title: 'FileStudio cannot save cleared formats yet. Use Clear contents, or clear the formats in Excel.', run: () => undefined });
+  if (hasEditKind('clear')) {
+    out.push({ label: 'Clear formats', run: () => runClearFormats(view, 'formats') });
+    out.push({ label: 'Clear all', title: 'Clears the contents and the formats.', run: () => runClearFormats(view, 'all') });
+  }
   const rg = view.sel.ranges[view.sel.ranges.length - 1];
   if (scope === 'cell' && hasEditKind('merge')) {
-    const one = !rg || (rg.r0 === rg.r1 && rg.c0 === rg.c1);
-    out.push({ label: 'Merge cells', disabled: one, title: one ? 'Select two or more cells to merge.' : undefined, run: () => runMerge(view) });
+    const why = mergeProblem(view);
+    out.push({ label: 'Merge cells', disabled: !!why, title: why || undefined, run: () => runMerge(view) });
   }
-  if (hasEditKind('unmerge') && selectionMerge(view) >= 0) out.push({ label: 'Unmerge cells', run: () => runUnmerge(view) });
+  if (hasEditKind('unmerge') && selectionMerge(view) >= 0) {
+    const many = view.sel.ranges.length > 1;
+    out.push({ label: 'Unmerge cells', disabled: many, title: many ? UNMERGE_ONE_RANGE_TEXT : undefined, run: () => runUnmerge(view) });
+  }
   if (hasEditKind('resize') && rg) {
     // The lines of the last range within the used area; null when more than one resize may change.
     /** @param {number} a @param {number} b @returns {number[] | null} */
@@ -7721,6 +7735,17 @@ function runClear() {
   closeMenu();
   G?.dom.scroller.focus({ preventScroll: true });
   clearSelectionContents(activeView());
+}
+
+/** The menu's Clear formats / Clear all, one edit for all ranges of the selection. @param {SheetView} view @param {'formats' | 'all'} what */
+function runClearFormats(view, what) {
+  if (view.meta.id === undefined) return;
+  if (view.sel.ranges.length > 1000) {
+    closeMenu();
+    setStatusMessage('This change is too large (max 1,000 ranges).', 'warn');
+    return;
+  }
+  runStructureEdit({ kind: 'clear', sheetId: view.meta.id, ranges: view.sel.ranges.map((rg) => ({ r0: rg.r0, c0: rg.c0, r1: rg.r1, c1: rg.c1 })), what });
 }
 
 /** Sends a structure edit; the focus goes back to the grid. @param {EditIntent} intent */
@@ -9946,23 +9971,37 @@ function selectionMerge(view) {
   return view.meta.merges.findIndex((m) => view.sel.ranges.some((rg) => m.r0 <= rg.r1 && m.r1 >= rg.r0 && m.c0 <= rg.c1 && m.c1 >= rg.c0));
 }
 
-/** @param {SheetView} view merge the last selected range (Excel's Merge Cells) */
+const UNMERGE_ONE_RANGE_TEXT = 'Select one range to unmerge.';
+
+/** Why the selection cannot be merged ('' = it can): several ranges, one cell, or exactly one merged cell. @param {SheetView} view */
+function mergeProblem(view) {
+  if (view.sel.ranges.length > 1) return 'Select one range to merge.';
+  const rg = view.sel.ranges[0];
+  const a = cellArea(view, view.sel.active.r, view.sel.active.c);
+  return !rg || (rg.r0 === a.r0 && rg.c0 === a.c0 && rg.r1 === a.r1 && rg.c1 === a.c1) ? 'Select two or more cells to merge.' : '';
+}
+
+/** @param {SheetView} view merge the selected range (Excel's Merge Cells) */
 function runMerge(view) {
   const rg = view.sel.ranges[view.sel.ranges.length - 1];
   if (!rg || view.meta.id === undefined) return;
-  if (rg.r0 === rg.r1 && rg.c0 === rg.c1) {
-    setStatusMessage('Select two or more cells to merge.', 'info');
+  const why = mergeProblem(view);
+  if (why) {
+    setStatusMessage(why, 'info');
     return;
   }
   runStructureEdit({ kind: 'merge', sheetId: view.meta.id, range: { r0: rg.r0, c0: rg.c0, r1: rg.r1, c1: rg.c1 } });
 }
 
-/** @param {SheetView} view unmerge the merge at the active cell (or the first one the selection overlaps) */
+/** @param {SheetView} view unmerge every merge in the selected range, like Excel (the host finds them) */
 function runUnmerge(view) {
-  const i = selectionMerge(view);
-  const m = view.meta.merges[i];
-  if (!m || view.meta.id === undefined) return;
-  runStructureEdit({ kind: 'unmerge', sheetId: view.meta.id, range: { r0: m.r0, c0: m.c0, r1: m.r1, c1: m.c1 } });
+  if (selectionMerge(view) < 0 || view.meta.id === undefined) return;
+  if (view.sel.ranges.length > 1) {
+    setStatusMessage(UNMERGE_ONE_RANGE_TEXT, 'info');
+    return;
+  }
+  const rg = view.sel.ranges[0];
+  runStructureEdit({ kind: 'unmerge', sheetId: view.meta.id, range: { r0: rg.r0, c0: rg.c0, r1: rg.r1, c1: rg.c1 } });
 }
 
 /**

@@ -59,8 +59,8 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 - **Rows, columns and sorting:** insert and delete rows and columns (right-click, or the toolbar). Right-click a column
   to sort all rows by it (row 1 is the header and stays on top).
   Formulas, names, conditional formats, data validation, merged cells, links and notes move with the cells, as in Excel.
-- **Formatting toolbar:** bold, italic, underline, font and fill colour, borders, alignment, wrap text, number formats
-  and unmerge. Drag a header border to change a row height or column width, or double-click it to fit the text.
+- **Formatting toolbar:** bold, italic, underline, font and fill colour, borders, alignment, wrap text, number formats,
+  merge and unmerge. Right-click for **Clear formats** and **Clear all**. Drag a header border to change a row height or column width, or double-click it to fit the text.
 - **Find and Replace:** values or formulas, one sheet or all sheets, Excel's wildcards (`*` `?` `~`) or a regular
   expression. **Column filter:** hides rows in your view only, never in the file.
 - **Sheet tabs:** insert, rename, duplicate, delete, move (also by drag), colour, hide and unhide sheets. Formulas
@@ -224,7 +224,8 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
     comments, and workbooks with charts, pivot tables, slicers or other content FileStudio does not show: rows,
     columns and sorting are refused there. Protected sheets and workbooks are not changed.
   - Sort: only text of plain letters, digits and spaces is sorted (other text needs Excel's collation); a formula
-    without a saved result cannot be a sort key; merged cells in the range are refused. Hidden rows stay in place.
+    without a saved result cannot be a sort key; merged cells in the range are refused, and so are rows with their own
+    format (a format of the whole row) that would change places. Hidden rows stay in place.
   - Inserting rows or columns when the last row or column of the sheet has a formatted cell.
   - Deleting a sheet that formulas or names use, or deleting or moving a sheet inside a 3D reference (`Jan:Dec!A1`).
   - A workbook with a very large sheet (more than about 3 MB of sheet data): no insert, delete or sort of rows and
@@ -232,8 +233,12 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
     moving, hiding and colouring sheets work.
   - A workbook with threaded comments: no insert, delete or sort, and no rename, delete or duplicate, on any sheet.
   - Duplicating a sheet that has links, notes, pictures, tables, charts or printer settings.
-- In `.xlsx`, **merging cells**, **Clear formats** and **Clear all** are not available yet (FileStudio cannot save
-  them yet). Unmerge works.
+- In `.xlsx`, some merges and clears are refused, with the reason:
+  - **Merge cells** over a table, an array formula, a pivot table or a part of other merged cells, when a cell that is not
+    the upper-left one has a note, a link, conditional formatting or data validation, or when only other cells than the
+    upper-left one have a value. Whole rows and columns, and several ranges at once, are refused too.
+  - **Clear formats** and **Clear all** on a part of merged cells, on cells with conditional formatting, on the whole header
+    row of a filter, and on whole rows or columns that have a format. **Clear all** also on cells with notes, links or data validation, and on pivot tables.
 - In `.xlsx`, the column filter is cleared after rows, columns or sheets change, and after Replace All. The filter and
   Replace All are not available for very large sheets, and Find stops there after 10 seconds with a message.
 - Replace All in `.xlsx` is refused if the searched sheets contain dates or times, or if a match has mixed formatting.

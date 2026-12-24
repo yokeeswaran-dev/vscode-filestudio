@@ -263,20 +263,49 @@ suite('xlsx UI against the real host (0.2.2 S5b)', () => {
     assert.deepEqual([wb.getWorksheet('Data').getCell('G3').isMerged, wb.getWorksheet('Data').getCell('F2').value], [false, 'merged']);
   });
 
-  uiTest('what the save cannot write is not offered: no Merge cells in the toolbar or menu, Clear formats is disabled', async () => {
-    const ctx = await open('not-offered');
+  uiTest('Merge cells (toolbar and menu), Clear formats and Clear all (menu): undo, redo, save, reopen; a merge over a table is refused', { timeout: 120_000 }, async () => {
+    const ctx = await open('merge', (wb) => {
+      const ws = wb.getWorksheet('Data');
+      ws.addTable({ name: 'Tab', ref: 'I1', headerRow: true, columns: [{ name: 'x' }], rows: [[1]] });
+      for (const a of ['A2', 'B2', 'C2', 'A5']) ws.getCell(a).font = { bold: true };
+      for (const a of ['B5', 'C5']) ws.getCell(a).border = { bottom: { style: 'thin', color: { argb: 'FFFF0000' } } };
+    });
     const { t } = ctx;
-    await t.cell('A', 2);
-    await t.cell('B', 2, { shift: true });
-    await t.need('box', '.fv-toolbar button', 'Unmerge cells');
-    assert.equal(await t.box('.fv-toolbar button', 'Merge cells'), null);
-    await t.cell('A', 2, { button: 'right' });
-    await t.need('box', '.fv-menu-item', 'Clear contents');
-    const items = await t.eval(() => [...document.querySelectorAll('.fv-menu-item')].map((e) => [e.textContent, e.getAttribute('aria-disabled') === 'true' || e.disabled === true]));
-    assert.equal(items.some(([label]) => /^Merge/.test(label)), false);
-    assert.deepEqual(items.filter(([label]) => /^Clear formats/.test(label)).map((x) => x[1]), [true]);
-    await t.press('Escape');
-    assert.equal(state(ctx).dirty, false);
+    const select = async (from, to) => {
+      await t.cell(from[0], Number(from[1]));
+      await t.cell(to[0], Number(to[1]), { shift: true });
+    };
+    await select('H2', 'I2');
+    await refused(ctx, () => t.tool('Merge cells'), /overlaps table “Tab” \(I1:I2\)/);
+    // A5 = cherry stays, 5 and red are removed (asked).
+    api.answer('mergeClears', 'Merge');
+    await select('A5', 'C5');
+    await act(ctx, () => t.tool('Merge cells'));
+    assert.equal(await t.status(), 'Merged the cells.');
+    await undo(ctx);
+    await shows(ctx, BASE);
+    await redo(ctx);
+    await select('A6', 'B6');
+    await rightClick(ctx, 'A', 6);
+    await act(ctx, () => t.menu('Merge cells')); // empty cells: no question
+    await select('A2', 'B2');
+    await rightClick(ctx, 'A', 2);
+    await act(ctx, () => t.menu('Clear formats'));
+    await rightClick(ctx, 'F', 2);
+    await act(ctx, () => t.menu('Clear all'));
+    await rightClick(ctx, 'C', 2);
+    await act(ctx, () => t.menu('Clear all'));
+    await undo(ctx, 2);
+    await redo(ctx, 2);
+    const wb = await save(ctx);
+    const ws = wb.getWorksheet('Data');
+    assert.deepEqual([ws.getCell('C5').isMerged, ws.getCell('B6').isMerged, ws.getCell('G3').isMerged], [true, true, false]);
+    assert.deepEqual([ws.getCell('A5').value, ws.getCell('C5').font?.bold, ws.getCell('F2').value, ws.getCell('C2').value], ['cherry', true, null, null]);
+    assert.deepEqual([ws.getCell('A2').value, ws.getCell('A2').font?.bold, ws.getCell('B2').font?.bold], ['pear', undefined, undefined]);
+    await reopen(ctx);
+    await ctx.t.need('cell', 'A', 5);
+    await ctx.t.cell('A', 5);
+    await act(ctx, () => ctx.t.tool('Unmerge cells')); // it is still a merge after the reopen
   });
 
   // ----- cell / row / column menu -----

@@ -433,6 +433,24 @@ test('sort: blocks (merged cells, array, table crossing, other cells of the rows
   assert.ok(P(model, { kind: 'sort', sheetId: 's1', range: rg(0, 0, 5, 3), key: 5, desc: false, header: false }).invalid, 'key outside the range');
 });
 
+test('sort: blocked when a row would move to a row with another format (Excel moves the format of its empty cells too)', async () => {
+  const yellow = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFF00' } };
+  const build = (rows) => builtModel((wb) => {
+    const ws = wb.addWorksheet('Data');
+    [10, 30, 20, 40].forEach((v, k) => { ws.getCell(k + 5, 3).value = v; });
+    for (const r of rows) ws.getRow(r).fill = yellow;
+  });
+  const sort = { kind: 'sort', sheetId: 's1', range: rg(4, 0, 7, 2), key: 2, desc: false, header: false };
+  const b = blocked((await build([6])).model, sort, 'unsupported', /^A row with its own format would change places/);
+  assert.deepEqual(b.where, ['Data!A6']);
+  // Rows that stay (5, 8), and rows that change places but have the same format, are fine.
+  for (const rows of [[], [5, 8], [6, 7]]) roundTrip((await build(rows)).model, sort);
+  // A row format made in this session counts too.
+  const { model } = await build([]);
+  doP4(model, { kind: 'style', sheetId: 's1', ranges: [rg(6, 0, 6, MAX_COLS - 1)], delta: { bold: true } });
+  assert.deepEqual(blocked(model, sort, 'unsupported', /own format/).where, ['Data!A7']);
+});
+
 // ----- sheet rename / delete / duplicate / move -----
 
 test('sheetRename: every formula, name, conditional format and validation naming the sheet follows; undo / redo exact', async () => {
@@ -761,12 +779,15 @@ async function runFuzz(seed, steps, { invert = S.invertEdit } = {}) {
 }
 
 test('structure fuzz: random structural edits with undo / redo (3 seeds x 2,000): exact undo, undo-all = loaded, redo-all = same', async () => {
+  let sorts = 0; // a sort is refused while a row format is in its rows, so one seed can be without any
   for (const seed of [1, 2, 3]) {
     const { failures, applied, kinds } = await runFuzz(seed, 2000);
     assert.equal(failures, 0, `seed ${seed}`);
     assert.ok(applied > 100, `seed ${seed} applied ${applied} edits`);
-    for (const k of ['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetRename', 'sheetDuplicate', 'style', 'clear']) assert.ok(kinds.get(k) > 0, `seed ${seed}: no ${k} was applied`);
+    for (const k of ['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sheetRename', 'sheetDuplicate', 'style', 'clear']) assert.ok(kinds.get(k) > 0, `seed ${seed}: no ${k} was applied`);
+    sorts += kinds.get('sort') ?? 0;
   }
+  assert.ok(sorts >= 3, `only ${sorts} sorts were applied`);
 });
 
 test('structure fuzz bites: a broken inverse is caught (mutation check)', async () => {
@@ -1071,16 +1092,6 @@ test('merge: blocked when a cell other than the upper-left one has a note or a l
   const b = blocked(model, { kind: 'merge', sheetId: 's1', range: rg(0, 0, 0, 2) }, 'unsupported', /notes or links/);
   assert.deepEqual(b.where, ['Data!B1', 'Data!C1']);
   assert.ok(P(model, { kind: 'merge', sheetId: 's1', range: rg(2, 0, 2, 1) }).kind, 'a note on the upper-left cell stays (Excel keeps it)');
-});
-
-test('buildXlsx refuses CellPatch.styleFrom until XLSX PATCH writes it (dark launch: never saves the old format silently)', async () => {
-  const { bytes } = await builtModel((wb) => {
-    const ws = wb.addWorksheet('Data');
-    ws.getCell('A1').value = 1;
-    ws.getCell('A1').font = { bold: true };
-  });
-  await assert.rejects(S.buildXlsx(bytes, [{ kind: 'cells', sheet: 1, cells: [[0, 0, { styleFrom: 'default' }]] }]), (e) => e instanceof S.PatchError && /format/.test(e.message));
-  await assert.rejects(S.buildXlsx(bytes, [{ kind: 'cells', sheet: 1, cells: [[0, 0, { value: null, styleFrom: 'default' }]] }]), S.PatchError);
 });
 
 test('deleteRows: blocked when the rows include rows a filter hides (Excel deletes only the visible ones)', async () => {

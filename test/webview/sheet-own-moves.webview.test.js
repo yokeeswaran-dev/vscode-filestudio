@@ -9,7 +9,7 @@ const H = require('./harness');
 
 const sleep = H.sleep;
 const KINDS = [
-  'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'unmerge',
+  'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
   'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor',
 ];
 const MOVES = new Set(['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove']);
@@ -309,19 +309,19 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
     assert.equal(host.edits.at(-1).kind, 'deleteRows');
   }));
 
-  test('Ctrl+B says "Bold on." / "Bold off."; Clear formats is disabled and says why', withView(async ({ view, g, p }) => {
+  test('Ctrl+B says "Bold on." / "Bold off."; Clear formats and Clear all send one edit for every selected range', withView(async ({ host, view, g, p }) => {
     await g.clickCell(1, 1);
     await g.press('KeyB', ['Control']);
     assert.equal(await status(view), 'Bold on.');
     await g.press('KeyB', ['Control']);
     assert.equal(await status(view), 'Bold off.');
     const xy = await g.cellXY(1, 1);
-    await p.mouse.click(xy.x, xy.y, { button: 'right' });
-    const item = await view.eval(() => {
-      const e = [...document.querySelectorAll('.fv-menu-item')].find((x) => /^Clear formats/.test(x.textContent));
-      return [e.classList.contains('fv-menu-disabled') || e.getAttribute('aria-disabled') === 'true', e.title];
-    });
-    assert.deepEqual(item, [true, 'FileStudio cannot save cleared formats yet. Use Clear contents, or clear the formats in Excel.']);
+    for (const [label, what] of [['Clear formats', 'formats'], ['Clear all', 'all']]) {
+      await p.mouse.click(xy.x, xy.y, { button: 'right' });
+      await view.eval((l) => [...document.querySelectorAll('.fv-menu-item')].find((x) => x.textContent.startsWith(l)).click(), label);
+      await sleep(100);
+      assert.deepEqual(host.edits.at(-1), { kind: 'clear', sheetId: 's1', ranges: [{ r0: 1, c0: 1, r1: 1, c1: 1 }], what });
+    }
   }));
 
   // p18-s5b (found in real VS Code)

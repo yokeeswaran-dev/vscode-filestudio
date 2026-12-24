@@ -488,7 +488,15 @@ export interface CellPatch {
    * that cell comes first in the operation).
    */
   styleFrom?: 'default' | [r: number, c: number];
+  /**
+   * (v0.2.2 merge; additive) The whole border of the cell, after `style` / `styleFrom`: each line listed is a copy of the line
+   * `from` that cell (r, c) of the same sheet had before this operation; a line that is not listed is removed.
+   */
+  edges?: CellEdges;
 }
+
+export type BorderLine = 'left' | 'right' | 'top' | 'bottom' | 'diagonal';
+export type CellEdges = { [line in BorderLine]?: [r: number, c: number, from: BorderLine] };
 
 /** `sheet` = the numeric <sheet sheetId> attribute (SheetId = 's' + sheet). Positions are those at edit time. */
 export type PackageOp =
@@ -611,6 +619,8 @@ interface XValueModel {
 
 /** A cell as parsed from sheet XML, before ExcelJS turns it into a Cell (see patchCellParser). */
 interface XCellLoadModel {
+  /** The value type the parser found (VT). */
+  type?: number;
   address?: string;
   shareType?: string;
   ref?: string;
@@ -4123,6 +4133,9 @@ function patchCellParser(): void {
   proto.parseClose = function parseCloseDecodingText(this: XCellParser, name: string): boolean {
     const handled = parseClose.call(this, name);
     const model = this.model;
+    // A cell with the default format and no content (<c r="B2"/>): ExcelJS takes it for a merged cell and drops it, and the grid
+    // then shows the format of its row / column there.
+    if (name === 'c' && model?.type === VT.Merge) model.type = VT.Null;
     if (name === 'c' && model && (this.t === 'str' || this.t === 'inlineStr')) {
       if (typeof model.value === 'string') model.value = decodeXstring(model.value);
       if (typeof model.result === 'string') model.result = decodeXstring(model.result);
@@ -5507,6 +5520,59 @@ export class WorkbookModel implements GridSource {
     return JSON.stringify(next) === JSON.stringify(from) ? base : this.styleTable.add(next);
   }
 
+  /** (v0.2.2) The format cell (r, c) shows now (its own, or its row / column's). */
+  lookOf(id: SheetId, r: number, c: number): CellStyle {
+    return this.styleTable.styles[this.cellState(id, r, c)?.style ?? 0] ?? {};
+  }
+
+  /** (v0.2.2 merge) Style-table index of `base` with its border replaced by these lines. */
+  styleWithBorder(base: number, lines: { [line in BorderLine]?: NonNullable<CellStyle['border']>[line] }): number {
+    const { border, ...from } = this.styleTable.styles[base] ?? {};
+    const kept = (['top', 'right', 'bottom', 'left', 'diagonal'] as const).filter((k) => lines[k]);
+    if (!border && !kept.length) return base;
+    const out: CellStyle = {};
+    for (const key of ['font', 'fill', 'pattern', 'gradient', 'border', 'align', 'numFmt'] as const) {
+      if (key === 'border') {
+        if (kept.length) out.border = Object.fromEntries(kept.map((k) => [k, lines[k]])) as CellStyle['border'];
+      } else if (from[key] !== undefined) {
+        Object.assign(out, { [key]: from[key] });
+      }
+    }
+    return this.styleTable.add(out);
+  }
+
+  /** (v0.2.2 merge) A border line cell (r, c) shows, and its colour as the file names it (`raw`; undefined = made by an edit). */
+  borderLineOf(id: SheetId, r: number, c: number, line: BorderLine): { edge: NonNullable<CellStyle['border']>[BorderLine] & object; raw?: string } | undefined {
+    const st = this.cellState(id, r, c);
+    const edge = st && this.styleTable.styles[st.style].border?.[line];
+    const ctx = this.ctxOf(id);
+    if (!st || !edge || !ctx) return undefined;
+    if (st.override?.s !== undefined) return { edge };
+    const row = st.rowId < NEW_ROW_BASE ? ctx.ws._rows[st.rowId] : undefined;
+    const cell = st.colId < NEW_COL_BASE ? row?._cells[st.colId] : undefined;
+    let style = cell?.style;
+    if (!cell) {
+      if (ctx.view.rowProps.get(st.rowId)?.s !== undefined) return { edge };
+      if (row && !isStyleEmpty(row.style)) style = row.style;
+      else if (ctx.view.colProps.get(st.colId)?.s !== undefined) return { edge };
+      else style = st.colId < NEW_COL_BASE ? ctx.ws._columns?.[st.colId]?.style : undefined;
+    }
+    const color = style?.border?.[line]?.color;
+    const raw = color?.theme !== undefined ? `theme${color.theme}:${color.tint ?? 0}` : color?.argb ? `#${color.argb.slice(-6).toUpperCase()}` : color?.indexed !== undefined && color.indexed !== 64 ? `indexed${color.indexed}` : 'auto';
+    return { edge, raw };
+  }
+
+  /** (v0.2.2 merge) Row r is not in the file at all: no cell, no height, no format (see leftEdgeRows). */
+  rowIsBlank(id: SheetId, r: number): boolean {
+    const ctx = this.ctxOf(id);
+    if (!ctx) return true;
+    const rowId = ctx.view.contentMap.get(r);
+    if (ctx.view.rowProps.has(ctx.view.rowMap.get(r)) || (rowId < NEW_ROW_BASE && ctx.ws._rows[rowId])) return false;
+    let blank = true;
+    this.forEachExistingCell(id, { r0: r, c0: 0, r1: r, c1: MAX_COLS - 1 }, () => (blank = false));
+    return blank;
+  }
+
   /** Recomputes how far the overlay reaches and, when that changed the used range of the sheet, its meta. true = meta changed. */
   updateExtent(id: SheetId): boolean {
     const index = this.sheetById.get(id);
@@ -6314,7 +6380,7 @@ export class WorkbookModel implements GridSource {
     if (s) out.s = s;
     const note = ctx.threadedNotes?.get(rowId * MAX_COLS + colId) ?? (cell ? noteText(cell) : undefined);
     if (note) out.note = note;
-    if (out.t === 'z' && !out.s && !out.note) return undefined;
+    if (out.t === 'z' && !out.s && !out.note && !this.lineHasFormat(ctx, rowId, colId)) return undefined;
     return out;
   }
 
@@ -6327,8 +6393,12 @@ export class WorkbookModel implements GridSource {
     if (s) out.s = s;
     else delete out.s;
     // An empty cell in a formatted row / column is sent even with the default style: else the grid shows the line's format.
-    if (out.t === 'z' && !out.s && !out.note && !this.lineStyle(ctx, 'row', rowId) && !this.lineStyle(ctx, 'col', colId)) return undefined;
+    if (out.t === 'z' && !out.s && !out.note && !this.lineHasFormat(ctx, rowId, colId)) return undefined;
     return out;
+  }
+
+  private lineHasFormat(ctx: SheetContext, rowId: number, colId: number): boolean {
+    return !!this.lineStyle(ctx, 'row', rowId) || !!this.lineStyle(ctx, 'col', colId);
   }
 
   private overrideValueCell(c: number, o: CellOverride, fmt: string): CellData {
@@ -6894,7 +6964,7 @@ export class WorkbookModel implements GridSource {
     if (s) out.s = s;
     const note = ctx.threadedNotes?.get(r * MAX_COLS + c) ?? noteText(cell);
     if (note) out.note = note;
-    if (out.t === 'z' && !out.s && !out.note) {
+    if (out.t === 'z' && !out.s && !out.note && !this.lineHasFormat(ctx, r, c)) {
       return undefined;
     }
     return out;
@@ -7944,6 +8014,8 @@ export interface StructureFacts {
   workbookContent?: string;
   /** sheets with relationships (links, notes, printer settings: not duplicated), */
   sheetsWithRels?: ReadonlySet<SheetId>;
+  /** the ranges of the pivot tables of a sheet (merge and Clear All are refused there), */
+  pivotRanges?: ReadonlyMap<SheetId, readonly Range[]>;
   /** and the extLst / dataConsolidate elements of a sheet, which can name other sheets and are not rewritten. */
   foreignRefs?: ReadonlyMap<SheetId, readonly { local: string; xml: string }[]>;
 }
@@ -8475,8 +8547,8 @@ function invertEditNow(m: WorkbookModel, e: Edit): RowsChange {
 // (v0.2.2, P4 S2a) Formatting and sheet operations: style, clear formats / all, merge / unmerge, resize, sheetAdd,
 // sheetMove, sheetHide, tabColor. SPEC-0.2.2 §1.2 "dark launch" ended with S4: planEdit plans these kinds, and the host
 // offers them (XLSX_EDIT_KINDS) and refuses a kind it does not offer before planEdit. Excel facts behind
-// the rules (COM probe, Excel 16 build 20625): merging gives every cell of the area the upper-left cell's format and
-// creates the missing ones; with an empty upper-left cell Excel moves another value there (blocked here); Clear Formats of
+// the rules (COM probe, Excel 16 build 20625): merging gives every cell of the area the upper-left cell's format (its
+// borders follow mergeEdges) and creates the missing ones; with an empty upper-left cell Excel moves another value there (blocked here); Clear Formats of
 // a whole merged area unmerges it, of a part is refused; Clear All also removes notes, links and data validation;
 // formatting a whole column creates the cells where a formatted row crosses it (and the other way round); the whole sheet
 // sets every column and every formatted row. Every edit here is one Edit whose `after.ops` the display follows exactly
@@ -8576,7 +8648,7 @@ function lazyRowsBlock(m: WorkbookModel, sheetId: SheetId, ranges: readonly Rang
 }
 
 /** Grows a range until no merged area sticks out of it (Excel selects merged areas whole). */
-function expandToMerges(merges: readonly Range[], g: Range): Range {
+export function expandToMerges(merges: readonly Range[], g: Range): Range {
   const out = { ...g };
   for (let changed = true; changed; ) {
     changed = false;
@@ -8722,6 +8794,18 @@ function styleWithDeltas(from: CellStyle, deltas: readonly StyleDelta[]): CellSt
   return out;
 }
 
+/** The cells of the conditional formats and data validations Excel keeps in the sheet's extLst (the model does not hold them all). */
+function extRuleRanges(m: WorkbookModel, sheetId: SheetId): { cf: Range[]; dv: Range[] } {
+  const out = { cf: [] as Range[], dv: [] as Range[] };
+  for (const { local, xml } of m.structureFacts?.foreignRefs?.get(sheetId) ?? []) {
+    if (local !== 'extLst') continue;
+    for (const [, kind, sqref] of xml.matchAll(/<(?:[\w.-]+:)?(conditionalFormatting|dataValidation)\b[^>]*>[\s\S]*?<(?:[\w.-]+:)?sqref\b[^>]*>([^<]*)</g)) {
+      out[kind === 'dataValidation' ? 'dv' : 'cf'].push(...parseSqref(sqref.trim()));
+    }
+  }
+  return out;
+}
+
 function planStyle(m: WorkbookModel, i: Extract<EditIntent, { kind: 'style' }>): PlanResult {
   const sheetId = i.sheetId;
   const delta = checkStyleDelta(i.delta);
@@ -8798,8 +8882,17 @@ function planClearFormats(m: WorkbookModel, i: Extract<EditIntent, { kind: 'clea
   const where = (g: Range): string => `${quoteSheetForRef(sheetName)}!${rangeText(g)}`;
   const merges = m.mergesOf(sheetId);
   const unmerge: Range[] = [];
-  const cfRanges = m.conditionalRanges(sheetId);
-  const dvRanges = all ? m.validationRanges(sheetId) : [];
+  const ext = extRuleRanges(m, sheetId);
+  const cfRanges = [...m.conditionalRanges(sheetId), ...ext.cf];
+  const loadedDv = all ? m.validationRanges(sheetId) : [];
+  const dvRanges = loadedDv && all ? [...loadedDv, ...ext.dv] : loadedDv;
+  const filter = m.sheetMeta(sheetId)?.autoFilter;
+  if (filter) {
+    // Excel removes the filter (and shows its rows) when its whole header row is cleared, also with several ranges.
+    let c = filter.c0;
+    for (let g: Range | undefined; c <= filter.c1 && (g = ranges.find((x) => x.r0 <= filter.r0 && x.r1 >= filter.r0 && x.c0 <= c && x.c1 >= c)); ) c = g.c1 + 1;
+    if (c > filter.c1) blocks.add('unsupported', 'The range covers the header row of the filter, and Excel would remove the filter. Clear it in Excel.', where({ r0: filter.r0, r1: filter.r0, c0: filter.c0, c1: filter.c1 }));
+  }
   for (const g of ranges) {
     // Row / column formats would have to go too: the patch operations cannot take a row / column format away.
     for (const [axis, lo, hi] of [['row', g.r0, g.r1], ['col', g.c0, g.c1]] as const) {
@@ -8815,6 +8908,7 @@ function planClearFormats(m: WorkbookModel, i: Extract<EditIntent, { kind: 'clea
         blocks.add('merge', `${rangeText(mg)} is a merged cell. Select all of it, or unmerge it first.`, where(mg));
       }
     }
+    for (const p of (all && m.structureFacts?.pivotRanges?.get(sheetId)) || []) if (overlaps(p, g)) blocks.add('unsupported', `The range overlaps a pivot table (${rangeText(p)}). Clear it in Excel.`, where(p));
     for (const cf of cfRanges) if (overlaps(cf, g)) blocks.add('rule', 'The range has conditional formatting. Clear its formats in Excel.', where(cf));
     if (dvRanges === undefined) blocks.add('unsupported', 'The range has data validation. Use Clear All in Excel.', where(g));
     else for (const dv of dvRanges) if (overlaps(dv, g)) blocks.add('unsupported', 'The range has data validation. Use Clear All in Excel.', where(dv));
@@ -8867,11 +8961,88 @@ type MergeIntent = Extract<EditIntent, { kind: 'merge' | 'unmerge' }>;
 
 const MERGE_EMPTY_ANCHOR_TEXT = 'The upper-left cell is empty, so Excel would move another value there. Put the value in the upper-left cell first.';
 
+/** Line styles as Excel ranks them when two cells that touch draw the same line: the first one wins (COM probe, all pairs). */
+const EDGE_RANK: readonly BorderLineStyle[] = [
+  'double', 'thick', 'medium', 'mediumDashed', 'mediumDashDot', 'slantDashDot', 'mediumDashDotDot', 'thin', 'dashed', 'dotted', 'dashDot', 'dashDotDot', 'hair',
+];
+
+const MERGE_WHOLE_LINES_TEXT = 'FileStudio cannot merge whole rows or columns. Select only the cells to merge, or merge in Excel.';
+
+type EdgeSource = [r: number, c: number, from: BorderLine];
+type EdgeLine = NonNullable<ReturnType<WorkbookModel['borderLineOf']>>;
+
+/** Does the line of the cell itself show, and not the line of the cell next to it? Same style: the darker colour (weights and ties as in Excel). */
+function ownLineWins(own: EdgeLine, next: EdgeLine): boolean {
+  const rank = EDGE_RANK.indexOf(own.edge.style) - EDGE_RANK.indexOf(next.edge.style);
+  if (rank !== 0) return rank < 0;
+  const rgb = (l: EdgeLine): number[] => [1, 3, 5].map((k) => parseInt((l.edge.color ?? '#000000').slice(k, k + 2), 16));
+  const a = rgb(own);
+  const b = rgb(next);
+  const light = (x: number[]): number => 2 * x[0] + 5 * x[1] + x[2];
+  if (light(a) !== light(b)) return light(a) < light(b);
+  if (a[2] !== b[2]) return a[2] > b[2];
+  return a[0] > b[0];
+}
+
+/**
+ * The border a merge leaves (COM probe): no line inside the area; an outer edge stays when the same line (style and colour)
+ * runs along the whole edge, drawn by the cells of the area or by the cells next to them; a diagonal stays when every cell has it.
+ * undefined = no line on any outer edge, and no diagonal or the same one everywhere: Excel then leaves the border of the upper-left cell on every cell.
+ */
+function mergeEdges(m: WorkbookModel, sheetId: SheetId, g: Range): { [line in BorderLine]?: EdgeSource } | undefined {
+  const same = (a: EdgeLine, b: EdgeLine): boolean =>
+    a.edge.style === b.edge.style && (a.raw !== undefined && b.raw !== undefined ? a.raw === b.raw : a.edge.color === b.edge.color);
+  const out: { [line in BorderLine]?: EdgeSource } = {};
+  let outer = false; // some outer edge has a line, or only some cells have a diagonal
+  const uniform = (line: BorderLine, n: number, sources: (k: number) => EdgeSource[]): void => {
+    let first: { line: EdgeLine; src: EdgeSource } | undefined;
+    let all = true;
+    for (let k = 0; k < n && (all || !outer); k++) {
+      let shown: { line: EdgeLine; src: EdgeSource } | undefined;
+      for (const src of sources(k)) {
+        const l = m.borderLineOf(sheetId, ...src);
+        if (l && (!shown || !ownLineWins(shown.line, l))) shown = { line: l, src };
+      }
+      if (shown) outer = true;
+      if (k === 0) first = shown;
+      else if (!shown || !first || !same(first.line, shown.line)) all = false;
+    }
+    if (first && all) out[line] = first.src;
+  };
+  const rows = g.r1 - g.r0 + 1;
+  const cols = g.c1 - g.c0 + 1;
+  // Excel does not look at the left edge of the last rows when the sheet has nothing in them.
+  let left = rows;
+  while (left > 1 && m.rowIsBlank(sheetId, g.r0 + left - 1)) left--;
+  uniform('left', left, (k) => [[g.r0 + k, g.c0, 'left'], ...(g.c0 > 0 ? [[g.r0 + k, g.c0 - 1, 'right'] as EdgeSource] : [])]);
+  uniform('right', rows, (k) => [[g.r0 + k, g.c1, 'right'], ...(g.c1 < MAX_COLS - 1 ? [[g.r0 + k, g.c1 + 1, 'left'] as EdgeSource] : [])]);
+  uniform('top', cols, (k) => [[g.r0, g.c0 + k, 'top'], ...(g.r0 > 0 ? [[g.r0 - 1, g.c0 + k, 'bottom'] as EdgeSource] : [])]);
+  uniform('bottom', cols, (k) => [[g.r1, g.c0 + k, 'bottom'], ...(g.r1 < MAX_ROWS - 1 ? [[g.r1 + 1, g.c0 + k, 'top'] as EdgeSource] : [])]);
+  const diagonal = m.borderLineOf(sheetId, g.r0, g.c0, 'diagonal');
+  if (!diagonal && !outer) {
+    for (let r = g.r0; r <= g.r1 && !outer; r++) for (let c = g.c0; c <= g.c1 && !outer; c++) outer = !!m.borderLineOf(sheetId, r, c, 'diagonal');
+  }
+  if (diagonal) {
+    const flags = (l: EdgeLine): string => JSON.stringify([(l.edge as { up?: boolean }).up ?? false, (l.edge as { down?: boolean }).down ?? false]);
+    let all = true;
+    for (let r = g.r0; r <= g.r1 && all; r++) {
+      for (let c = g.c0; c <= g.c1 && all; c++) {
+        const l = m.borderLineOf(sheetId, r, c, 'diagonal');
+        all = !!l && same(diagonal, l) && flags(diagonal) === flags(l);
+      }
+    }
+    if (all) out.diagonal = [g.r0, g.c0, 'diagonal'];
+    else outer = true;
+  }
+  return outer ? out : undefined;
+}
+
 function planMerge(m: WorkbookModel, i: MergeIntent): PlanResult {
   const sheetId = i.sheetId;
   if (!isRange(i.range)) return { invalid: EDIT_BAD_REQUEST_TEXT };
   const g: Range = { r0: i.range.r0, c0: i.range.c0, r1: i.range.r1, c1: i.range.c1 };
-  if (g.r0 === g.r1 && g.c0 === g.c1) return { noop: true };
+  if ((g.r0 === g.r1 && g.c0 === g.c1) || m.mergesOf(sheetId).some((mg) => sameRange(mg, g))) return { noop: true };
+  if (wholeRows(g) || wholeColumns(g)) return { blocked: [{ code: 'unsupported', message: MERGE_WHOLE_LINES_TEXT, where: [sheetWhere(m, sheetId, g)] }] };
   if ((g.r1 - g.r0 + 1) * (g.c1 - g.c0 + 1) > MAX_EDIT_CELLS) return { invalid: EDIT_TOO_LARGE_TEXT };
   const sheetName = m.sheetNames()[m.sheetIndexOf(sheetId)];
   const where = (x: Range): string => `${quoteSheetForRef(sheetName)}!${rangeText(x)}`;
@@ -8887,7 +9058,13 @@ function planMerge(m: WorkbookModel, i: MergeIntent): PlanResult {
   }
   for (const a of m.arrayRangesOf(sheetId)) if (overlaps(a, g)) blocks.add('array', `Cannot merge: the range overlaps an array formula (${rangeText(a)}).`, where(a));
   for (const t of m.tablesOf(sheetId)) if (overlaps(t.range, g)) blocks.add('table', `Cannot merge: the range overlaps table “${t.name}” (${rangeText(t.range)}).`, where(t.range));
-  // Pivot ranges and other facts the host knows are asked for each cell (value cells only: the rest has nothing to lose).
+  for (const p of m.structureFacts?.pivotRanges?.get(sheetId) ?? []) if (overlaps(p, g)) blocks.add('unsupported', `Cannot merge: the range overlaps a pivot table (${rangeText(p)}).`, where(p));
+  // Excel keeps a rule only on the upper-left cell of the merged area (it cuts the other cells out of the rule's range).
+  const ext = extRuleRanges(m, sheetId);
+  const covers = (x: Range): boolean => overlaps(x, g) && (Math.min(x.r1, g.r1) > g.r0 || Math.min(x.c1, g.c1) > g.c0);
+  for (const cf of [...m.conditionalRanges(sheetId), ...ext.cf]) if (covers(cf)) blocks.add('rule', 'Cells in the range have conditional formatting, and Excel would remove it from the merged cells. Merge in Excel.', where(cf));
+  const dvRanges = m.validationRanges(sheetId);
+  for (const dv of dvRanges ? [...dvRanges, ...ext.dv] : [g]) if (covers(dv)) blocks.add('rule', 'Cells in the range have data validation, and Excel would remove it from the merged cells. Merge in Excel.', where(dv));
   const anchor = m.cellState(sheetId, g.r0, g.c0);
   if (!anchor) return { invalid: EDIT_UNKNOWN_SHEET_TEXT };
   const anchorFilled = anchor.value !== undefined || anchor.formula !== undefined;
@@ -8907,12 +9084,29 @@ function planMerge(m: WorkbookModel, i: MergeIntent): PlanResult {
   });
   if (clears && !anchorFilled) blocks.add('merge', MERGE_EMPTY_ANCHOR_TEXT, where({ r0: g.r0, c0: g.c0, r1: g.r0, c1: g.c0 }));
   if (blocks.any) return { blocked: blocks.result() };
+  const lines = mergeEdges(m, sheetId, g);
+  // The patches say nothing about the border when it is the one of the upper-left cell.
+  const bordered = !!lines && (Object.keys(lines).length > 0 || (['left', 'right', 'top', 'bottom', 'diagonal'] as const).some((line) => m.borderLineOf(sheetId, g.r0, g.c0, line)));
+  const edgesByPlace = new Map<string, CellEdges>(); // one object per kind of place (corner, side, inside)
+  const edgesAt = (r: number, c: number): { edges?: CellEdges } => {
+    if (!lines || !bordered) return {};
+    const kept = (['left', 'right', 'top', 'bottom', 'diagonal'] as const).filter(
+      (line) => lines[line] && (line === 'diagonal' || (line === 'left' ? c === g.c0 : line === 'right' ? c === g.c1 : line === 'top' ? r === g.r0 : r === g.r1)),
+    );
+    const key = kept.join();
+    let edges = edgesByPlace.get(key);
+    if (!edges) edgesByPlace.set(key, (edges = Object.fromEntries(kept.map((line) => [line, lines[line]])) as CellEdges));
+    return { edges };
+  };
   for (let r = g.r0; r <= g.r1; r++) {
     for (let c = g.c0; c <= g.c1; c++) {
-      if (r === g.r0 && c === g.c0) continue;
+      if (r === g.r0 && c === g.c0) {
+        if (bordered) cells.push([r, c, edgesAt(r, c)]);
+        continue;
+      }
       const st = existing.has(r * MAX_COLS + c) ? m.cellState(sheetId, r, c) : undefined;
       const content = !!st && (st.value !== undefined || st.formula !== undefined);
-      cells.push([r, c, content ? { value: null, styleFrom: [g.r0, g.c0] } : { styleFrom: [g.r0, g.c0] }]);
+      cells.push([r, c, { ...(content ? { value: null } : {}), styleFrom: [g.r0, g.c0], ...edgesAt(r, c) }]);
     }
   }
   const sheet = sheetNumber(sheetId);
@@ -9808,6 +10002,21 @@ function planSort(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sort' }>): P
     if (order[k] !== k) moved = true;
   }
   if (!moved) return { noop: true };
+  // Excel moves the format of a formatted row's empty cells too, but only inside the range: neither the grid (rows move whole)
+  // nor the save (it moves the cells in the file) can do that.
+  if (m.styledLines(sheetId, 'row').length) {
+    const styleAt = (r: number): number | undefined => m.lineStyleOf(sheetId, 'row', contentIds[r - start]);
+    const named = new Set<number>();
+    for (let r = start; r <= end; r++) {
+      const from = byRow[r - g.r0];
+      if (from === r || styleAt(from) === styleAt(r)) continue;
+      const formatted = styleAt(r) !== undefined ? r : from;
+      if (named.has(formatted)) continue;
+      named.add(formatted);
+      blocks.add('unsupported', 'A row with its own format would change places, and Excel would move only the format of the sorted cells. Sort this range in Excel.', [index, 0, formatted, g.c0], `${q}!${indexToCol(g.c0)}${formatted + 1}`);
+    }
+    if (blocks.any) return { blocked: blocks.result() };
+  }
   const range: Range = { r0: g.r0, c0: g.c0, r1: end, c1: g.c1 };
   const res = computeSort(m, sheetId, range, byRow);
   if ('blocked' in res) return res;
@@ -10432,11 +10641,11 @@ function isP4Edit(e: Edit): boolean {
 const sheetIdOfOp = (op: { sheet: number }): SheetId => `s${op.sheet}`;
 
 /** The display overlay entry of a cell patch that may change only the format (P4), given the cell now and the style `styleFrom` names. */
-function overrideOfFormatPatch(m: WorkbookModel, st: CellState, patch: CellPatch, fromStyle: number | undefined): CellOverride {
+function overrideOfFormatPatch(m: WorkbookModel, st: CellState, patch: CellPatch, fromStyle: number | undefined, borderOf: (base: number, edges: CellEdges) => number): CellOverride {
   const content = patch.value !== undefined || patch.formula !== undefined;
   let o: CellOverride;
   if (content) {
-    o = overrideOfPatch(m, st, { ...patch, style: undefined, styleFrom: undefined });
+    o = overrideOfPatch(m, st, { ...patch, style: undefined, styleFrom: undefined, edges: undefined });
     delete o.s;
   } else {
     o = st.override && !isStyleOnly(st.override) ? { ...st.override } : {};
@@ -10444,6 +10653,7 @@ function overrideOfFormatPatch(m: WorkbookModel, st: CellState, patch: CellPatch
   }
   const base = patch.styleFrom === 'default' ? m.defaultXfStyle() : patch.styleFrom ? (fromStyle ?? st.style) : st.style;
   o.s = patch.style?.length ? m.deriveStyle(base, patch.style) : base;
+  if (patch.edges) o.s = borderOf(o.s, patch.edges);
   return o;
 }
 
@@ -10459,7 +10669,13 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
   if (!e.after.ops.some((op) => CELL_MOVING_OP_KINDS.has(op.kind))) {
     for (const op of e.after.ops) {
       if (op.kind !== 'cells') continue;
-      for (const [r, c] of op.cells) if (!m.cellState(sheetIdOfOp(op), r, c)) throw new Error('applyEdit: unknown cell');
+      const seen = new Set<CellEdges>();
+      for (const [r, c, { edges }] of op.cells) {
+        if (!m.cellState(sheetIdOfOp(op), r, c)) throw new Error('applyEdit: unknown cell');
+        if (!edges || seen.has(edges)) continue;
+        seen.add(edges);
+        for (const src of Object.values(edges)) if (!m.cellState(sheetIdOfOp(op), src[0], src[1])) throw new Error('applyEdit: unknown cell');
+      }
     }
   }
   const cellsBefore: [number, CellOverride | undefined][] = [];
@@ -10531,6 +10747,18 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
         if (!view) throw new Error('applyEdit: unknown sheet');
         const done = new Map<number, number>(); // r * MAX_COLS + c -> style index this op gave it
         const writes: [number, number, CellOverride][] = [];
+        // The lines are read before the writes below: as they were before this operation.
+        const bordered = new Map<CellEdges, Map<number, number>>();
+        const borderOf = (base: number, edges: CellEdges): number => {
+          let byBase = bordered.get(edges);
+          if (!byBase) bordered.set(edges, (byBase = new Map()));
+          let s = byBase.get(base);
+          if (s === undefined) {
+            const lines = Object.fromEntries(Object.entries(edges).map(([line, src]) => [line, m.borderLineOf(id, ...src)?.edge]));
+            byBase.set(base, (s = m.styleWithBorder(base, lines)));
+          }
+          return s;
+        };
         for (const [r, c, patch] of op.cells) {
           const st = m.cellState(id, r, c);
           if (!st) throw new Error('applyEdit: unknown cell');
@@ -10539,7 +10767,7 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
             const [fr, fc] = patch.styleFrom;
             from = done.get(fr * MAX_COLS + fc) ?? m.cellState(id, fr, fc)?.style;
           }
-          const o = patch.styleFrom !== undefined || (patch.style?.length && patch.value === undefined && patch.formula === undefined) ? overrideOfFormatPatch(m, st, patch, from) : overrideOfPatch(m, st, patch);
+          const o = patch.styleFrom !== undefined || patch.edges || (patch.style?.length && patch.value === undefined && patch.formula === undefined) ? overrideOfFormatPatch(m, st, patch, from, borderOf) : overrideOfPatch(m, st, patch);
           done.set(r * MAX_COLS + c, o.s ?? st.style);
           writes.push([st.rowId, st.colId, o]);
         }
@@ -12891,7 +13119,7 @@ export function opsGrowthBytes(ops: readonly PackageOp[]): number {
     for (const [, , patch] of op.cells) {
       const v = patch.value;
       const c = patch.cached;
-      if (patch.value === null && !patch.formula) continue; // a clear removes the cell: no growth
+      if (patch.value === null && !patch.formula && !Array.isArray(patch.styleFrom)) continue; // a clear removes the cell: no growth
       n += 96 + xmlTextBytes(patch.formula ?? '') + (v?.t === 's' ? xmlTextBytes(v.v) : 24) + (c?.t === 's' ? xmlTextBytes(c.v) : 0) + (patch.style ? 64 : 0);
     }
   }
@@ -14502,10 +14730,10 @@ function valueXml(value: FileValue, attrs: Map<string, XmlAttr>, ctx: CellPatchC
 /**
  * Applies one CellPatch to a cell (§4.3): value / clear keep `s`; a formula is written in file syntax with its
  * cached <v>; a cached-only patch keeps the <f> element bytes; style deltas derive a new xf from the cell's xf (a
- * new cell starts from its row/column style). Refused: content changes of a cell with `vm` (picture / linked data
+ * new cell starts from its row/column style); `xf` = the cell format itself (resolveCellFormats). Refused: content changes of a cell with `vm` (picture / linked data
  * type) or inside a multi-cell array / data-table range. A shared-formula master is recorded for the de-share check.
  */
-function applyCellPatch(oldXml: string | undefined, patch: CellPatch, r: number, c: number, inheritS: number, ctx: CellPatchContext): string | null {
+function applyCellPatch(oldXml: string | undefined, patch: CellPatch & { xf?: number }, r: number, c: number, inheritS: number, ctx: CellPatchContext): string | null {
   const P = ctx.P;
   const addr = indexToCol(c) + (r + 1);
   const where = `${ctx.where}!${addr}`;
@@ -14530,6 +14758,8 @@ function applyCellPatch(oldXml: string | undefined, patch: CellPatch, r: number,
   if (patch.style?.length) {
     const base = oldXml !== undefined ? Number(xmlAttrText(attrs, 's') ?? 0) : inheritS;
     setStyle(ctx.styles().deriveXf(base, patch.style, where));
+  } else if (patch.xf !== undefined) {
+    setStyle(patch.xf);
   } else if (oldXml === undefined && inheritS > 0) {
     setStyle(inheritS);
   }
@@ -14690,6 +14920,14 @@ function mergeStyleDeltas(deltas: readonly StyleDelta[]): StyleDelta {
   return out;
 }
 
+/** A border line of an xf (StylesPatch.borderLine): the element text, and for a diagonal its direction attributes. */
+interface XfBorderLine {
+  local: BorderLine;
+  xml: string;
+  up?: XmlAttr;
+  down?: XmlAttr;
+}
+
 /** styles.xml, append-only: derived fonts / fills / borders / number formats / cell xfs are added (deduplicated). */
 class StylesPatch {
   private readonly P: string;
@@ -14838,6 +15076,53 @@ class StylesPatch {
       if (d.quotePrefix) setXmlAttr(xf.attrs, 'quotePrefix', '1');
       else xf.attrs.delete('quotePrefix');
     }
+    const index = this.push('cellXfs', buildXmlElement(xf));
+    if (index >= MAX_CELL_XFS) throw new PatchError(`${where}: the file has too many cell formats`);
+    this.memo.set(key, index);
+    return index;
+  }
+
+  private borderOf(xf: XmlElement, where: string): XmlElement {
+    const id = Number(xmlAttrText(xf.attrs, 'borderId') ?? 0);
+    const xml = this.item('borders', id);
+    if (xml === undefined) throw new PatchError(`${where}: the border ${id} does not exist`);
+    return parseXmlElement(xml, this.where);
+  }
+
+  /** One line of the border of xf `index`, to be copied by withBorder; undefined = no line. */
+  borderLine(index: number, line: BorderLine, where: string): XfBorderLine | undefined {
+    const xfXml = this.item('cellXfs', index);
+    if (xfXml === undefined) throw new PatchError(`${where}: the cell format ${index} does not exist`);
+    const border = this.borderOf(parseXmlElement(xfXml, this.where), where);
+    const child = border.children.find((c) => c.local === line);
+    const style = child && xmlAttrText(parseXmlAttrs(child.open), 'style');
+    if (!child || !style || style === 'none') return undefined;
+    return line === 'diagonal' ? { local: line, xml: child.xml, up: border.attrs.get('diagonalUp'), down: border.attrs.get('diagonalDown') } : { local: line, xml: child.xml };
+  }
+
+  /** The xf that is xf `base` with its border replaced by these lines (none given = no border line). */
+  withBorder(base: number, lines: { [line in BorderLine]?: XfBorderLine }, where: string): number {
+    const key = `${base}|edges|${JSON.stringify(lines)}`;
+    const memo = this.memo.get(key);
+    if (memo !== undefined) return memo;
+    const P = this.P;
+    const xfXml = this.item('cellXfs', base);
+    if (xfXml === undefined) throw new PatchError(`${where}: the cell format ${base} does not exist`);
+    const xf = parseXmlElement(xfXml, this.where);
+    const border = this.borderOf(xf, where);
+    for (const line of ['left', 'right', 'top', 'bottom', 'diagonal'] as const) {
+      const from = lines[line];
+      const xml = from
+        ? from.xml.replace(new RegExp(`^<${regexEscape(P + from.local)}(?=[\\s/>])`), `<${P}${line}`).replace(new RegExp(`</${regexEscape(P + from.local)}\\s*>$`), `</${P}${line}>`)
+        : `<${P}${line}/>`;
+      setXmlChild(border, line, xml, BORDER_CHILD_ORDER);
+    }
+    for (const [name, value] of [['diagonalUp', lines.diagonal?.up], ['diagonalDown', lines.diagonal?.down]] as const) {
+      if (value) border.attrs.set(name, value);
+      else border.attrs.delete(name);
+    }
+    setXmlAttr(xf.attrs, 'borderId', String(this.push('borders', buildXmlElement(border))));
+    setXmlAttr(xf.attrs, 'applyBorder', '1');
     const index = this.push('cellXfs', buildXmlElement(xf));
     if (index >= MAX_CELL_XFS) throw new PatchError(`${where}: the file has too many cell formats`);
     this.memo.set(key, index);
@@ -15122,6 +15407,132 @@ async function contentCellsIn(buf: Buffer, L: SheetXmlLayout, ranges: readonly R
     pos = row.end;
     const pause = step();
     if (pause) await pause;
+  }
+  return out;
+}
+
+// ----- format copies -----
+
+/** Does the patch copy a format (Clear Formats, merge)? Such a patch needs the formats of other cells (resolveCellFormats). */
+const copiesFormat = (patch: CellPatch): boolean => patch.styleFrom !== undefined || patch.edges !== undefined;
+
+/** A row / column op that changes a format: a cell that is not in the file then takes the format the line has at that moment. */
+const changesLineFormat = (op: PackageOp): op is RowPropsOp | ColPropsOp => (op.kind === 'rowProps' || op.kind === 'colProps') && !!op.style?.length;
+
+/** The cells whose format is resolved (`targets`: the format copies; every edited cell when a line format changes too) or read, by row. */
+function formatCopyCells(ops: readonly PackageOp[]): { targets: Set<number>; rows: Map<number, Set<number>> } {
+  const targets = new Set<number>();
+  const rows = new Map<number, Set<number>>();
+  const add = (r: number, c: number): void => {
+    let cols = rows.get(r);
+    if (!cols) rows.set(r, (cols = new Set()));
+    cols.add(c);
+  };
+  const lines = ops.some(changesLineFormat);
+  for (const op of ops) {
+    if (op.kind !== 'cells') continue;
+    for (const [r, c, patch] of op.cells) {
+      if (!lines && !copiesFormat(patch)) continue;
+      targets.add(r * MAX_COLS + c);
+      add(r, c);
+      const sources = [...(Array.isArray(patch.styleFrom) ? [patch.styleFrom] : []), ...Object.values(patch.edges ?? {})];
+      for (const [sr, sc] of sources) {
+        if (!Number.isInteger(sr) || !Number.isInteger(sc) || sr < 0 || sr >= MAX_ROWS || sc < 0 || sc >= MAX_COLS) throw new PatchError(`a change has an invalid cell position (${sr}, ${sc})`);
+        add(sr, sc);
+      }
+    }
+  }
+  return { targets, rows };
+}
+
+/** The own format (s) of these cells in a sheet part (a cell that is not in the file is not in the map), and the tags of their rows. */
+async function readCellFormats(buf: Buffer, L: SheetXmlLayout, rows: ReadonlyMap<number, ReadonlySet<number>>, onYield?: SaveYieldHook): Promise<{ own: Map<number, number>; tags: Map<number, string> }> {
+  const own = new Map<number, number>();
+  const tags = new Map<number, string>();
+  if (L.sdSelfClosing || !rows.size) return { own, tags };
+  let last = -1;
+  for (const r of rows.keys()) last = Math.max(last, r);
+  const step = saveSlicer(onYield, SAVE_YIELD_ROWS);
+  for (let pos = L.sdOpenEnd; ;) {
+    const rs = findStartTag(buf, L.rowTag, pos, L.sdClose);
+    if (rs < 0) break;
+    const row = readRowAt(buf, L, rs);
+    if (row.r > last) break;
+    const cols = rows.get(row.r);
+    if (cols) {
+      tags.set(row.r, row.tag);
+      for (const cell of rowCells(row.selfClosing ? '' : decodeRowText(buf, row, L.where), row, L.P, L.where)) {
+        if (cols.has(cell.c)) own.set(row.r * MAX_COLS + cell.c, Number(xmlAttrText(parseXmlAttrs(cell.xml.slice(0, startTagEnd(cell.xml) + 1)), 's') ?? 0));
+      }
+    }
+    pos = row.end;
+    const pause = step();
+    if (pause) await pause;
+  }
+  return { own, tags };
+}
+
+/** The row's own format (undefined = none), from the attributes of its tag. */
+function rowFormatOf(attrs: Map<string, XmlAttr>): number | undefined {
+  const custom = xmlAttrText(attrs, 'customFormat');
+  return custom === '1' || custom === 'true' ? Number(xmlAttrText(attrs, 's') ?? 0) : undefined;
+}
+
+/**
+ * The final cell format (xf) of every cell a format copy writes: the cell patches of the sheet are followed in order, so a
+ * copy takes the format its source has at that moment (earlier edits included), and a cell that is not in the file the
+ * format its row / column has at that moment.
+ */
+async function resolveCellFormats(
+  buf: Buffer,
+  L: SheetXmlLayout,
+  ops: readonly PackageOp[],
+  styles: () => StylesPatch,
+  where: string,
+  onYield?: SaveYieldHook,
+): Promise<ReadonlyMap<number, number>> {
+  const { targets, rows } = formatCopyCells(ops);
+  const out = new Map<number, number>();
+  if (!targets.size) return out;
+  const file = await readCellFormats(buf, L, rows, onYield);
+  const now = new Map<number, number>();
+  const colStyle = columnStyles(buf, L);
+  const rowNow = new Map<number, number | undefined>();
+  const colNow = new Map<number, number>();
+  const rowFormat = (r: number): number | undefined => (rowNow.has(r) ? rowNow.get(r) : rowFormatOf(parseXmlAttrs(file.tags.get(r) ?? '<row>')));
+  const formatOf = (r: number, c: number): number => {
+    const key = r * MAX_COLS + c;
+    return now.get(key) ?? file.own.get(key) ?? rowFormat(r) ?? colNow.get(c) ?? colStyle(c);
+  };
+  const step = saveSlicer(onYield, SAVE_YIELD_ROWS);
+  for (const op of ops) {
+    if (changesLineFormat(op)) {
+      const style = op.style as readonly StyleDelta[];
+      if (op.kind === 'rowProps') for (const r of op.rows) rowNow.set(r, styles().deriveXf(rowFormat(r) ?? 0, style, where) || undefined);
+      else for (const c of op.cols) colNow.set(c, styles().deriveXf(colNow.get(c) ?? colStyle(c), style, where));
+      continue;
+    }
+    if (op.kind !== 'cells') continue;
+    // The lines are read first: as they were before this operation.
+    const lines = new Map<CellEdges, { [line in BorderLine]?: XfBorderLine }>();
+    for (const [, , { edges }] of op.cells) {
+      if (!edges || lines.has(edges)) continue;
+      lines.set(edges, Object.fromEntries(Object.entries(edges).map(([line, [r, c, from]]) => [line, styles().borderLine(formatOf(r, c), from, where)])));
+    }
+    for (const [r, c, patch] of op.cells) {
+      const key = r * MAX_COLS + c;
+      if (!copiesFormat(patch) && !(patch.style?.length ? rows.get(r)?.has(c) : targets.has(key) && isContentPatch(patch) && !(patch.value === null && !patch.formula))) continue;
+      let xf = patch.styleFrom === 'default' ? 0 : patch.styleFrom ? formatOf(patch.styleFrom[0], patch.styleFrom[1]) : formatOf(r, c);
+      if (patch.style?.length) xf = styles().deriveXf(xf, patch.style, where);
+      if (patch.edges) xf = styles().withBorder(xf, lines.get(patch.edges) ?? {}, where);
+      now.set(key, xf);
+      const pause = step();
+      if (pause) await pause;
+    }
+  }
+  for (const key of targets) {
+    const xf = now.get(key);
+    if (xf !== undefined) out.set(key, xf);
   }
   return out;
 }
@@ -17257,12 +17668,23 @@ export async function scanStructureFacts(
   const largeSheets: SheetId[] = [];
   const sheetsWithRels = new Set<SheetId>();
   const foreignRefs = new Map<SheetId, { local: string; xml: string }[]>();
+  const pivotRanges = new Map<SheetId, Range[]>();
   for (const ref of pkg.sheets) {
     if (!WORKSHEET_REL_RE.test(ref.type)) continue;
     const id: SheetId = `s${ref.sheetId}`;
     if (isLargeSheet(zip, ref)) largeSheets.push(id);
     const relsPath = ref.part ? entryNameOf(zip, relsPartOf(ref.part)) : undefined;
-    if (relsPath && hasRelationships(await readPartText(zip, relsPath, o?.onYield))) sheetsWithRels.add(id);
+    const relsXml = relsPath ? await readPartText(zip, relsPath, o?.onYield) : undefined;
+    if (hasRelationships(relsXml)) sheetsWithRels.add(id);
+    for (const rel of relsXml && ref.part ? parseRels(relsXml) : []) {
+      if (rel.external || !/\/pivotTable$/.test(rel.type)) continue;
+      const pivotPath = entryNameOf(zip, resolvePartTarget(ref.part as string, rel.target));
+      const xml = pivotPath ? await readPartText(zip, pivotPath, o?.onYield) : undefined;
+      const location = /<(?:[\w.-]+:)?location\b[^>]*>/.exec(xml ?? '')?.[0];
+      // A pivot table whose place cannot be read: the whole sheet counts (fail closed).
+      const g = decodeRange((location && xmlAttrText(parseXmlAttrs(location), 'ref')) ?? '') ?? { r0: 0, c0: 0, r1: MAX_ROWS - 1, c1: MAX_COLS - 1 };
+      pivotRanges.set(id, [...(pivotRanges.get(id) ?? []), g]);
+    }
     const entry = ref.part ? zip.get(ref.part) : undefined;
     if (!entry) {
       positionContent.set(id, ['a missing part']);
@@ -17299,7 +17721,7 @@ export async function scanStructureFacts(
     if (found.size) positionContent.set(id, [...found]);
     if (filters) filterColumns.set(id, [...new Set(filters)].sort((a, b) => a - b));
   }
-  return { lossy: [...lossy], positionContent, filterColumns, largeSheets, workbookContent: structureLossyProblem(zip), sheetsWithRels, foreignRefs };
+  return { lossy: [...lossy], positionContent, filterColumns, largeSheets, workbookContent: structureLossyProblem(zip), sheetsWithRels, foreignRefs, pivotRanges };
 }
 
 // ===== XLSX SAVE =====
@@ -17329,6 +17751,8 @@ export interface CellExpectation {
   value?: FileValue | null;
   formula?: string;
   styleIndex?: number;
+  /** (v0.2.2) The format the grid shows for the cell (Clear Formats, merge); compared after the reload (V4). */
+  look?: CellStyle;
 }
 
 /** One journal entry, for currentExpectations. */
@@ -17362,7 +17786,20 @@ export function currentExpectations(steps: readonly ExpectationStep[], formulaAt
     for (const op of ops) {
       if (op.kind === 'cells') {
         // Written without an expectation (the test API, a merge): what an earlier edit left there is not known any more.
-        if (!expect.length) for (const [r, c, p] of op.cells) if (p.value !== undefined || p.formula !== undefined) now.delete(keyOf({ sheet: op.sheet, r, c }));
+        if (!expect.length) {
+          for (const [r, c, p] of op.cells) {
+            const key = keyOf({ sheet: op.sheet, r, c });
+            const e = now.get(key);
+            if (!e) continue;
+            if (p.value !== undefined || p.formula !== undefined) now.delete(key);
+            else if (e.look && (p.style?.length || copiesFormat(p))) {
+              // A row / column format edit: the content is still the one expected, the format is not.
+              const next = { ...e, look: undefined };
+              if (rewritten.has(e)) rewritten.add(next);
+              now.set(key, next);
+            }
+          }
+        }
       } else if (op.kind === 'insertRows' || op.kind === 'deleteRows' || op.kind === 'insertCols' || op.kind === 'deleteCols') {
         const axis = axisOpOf(op, '');
         remap((e) => {
@@ -17553,6 +17990,8 @@ interface SheetOps {
   seq: Extract<PackageOp, { kind: 'cells' | 'merge' | 'unmerge' }>[];
   rowOps: RowPropsOp[];
   colOps: ColPropsOp[];
+  /** cells, rowProps and colProps, in op order (resolveCellFormats). */
+  formats: PackageOp[];
   tabColors: (string | null)[];
   /** tabSelected on (true) or off (false) after a sheet was hidden. */
   select?: boolean;
@@ -17663,7 +18102,7 @@ async function buildPatchStage(
   const bySheet = new Map<number, SheetOps>();
   const work = (sheetId: number): SheetOps => {
     let w = bySheet.get(sheetId);
-    if (!w) bySheet.set(sheetId, (w = { seq: [], rowOps: [], colOps: [], tabColors: [] }));
+    if (!w) bySheet.set(sheetId, (w = { seq: [], rowOps: [], colOps: [], formats: [], tabColors: [] }));
     return w;
   };
   let needSst = false;
@@ -17672,14 +18111,13 @@ async function buildPatchStage(
     switch (op.kind) {
       case 'cells':
         work(op.sheet).seq.push(op);
+        work(op.sheet).formats.push(op);
         for (const [r, c, patch] of op.cells) {
           if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || r >= MAX_ROWS || c < 0 || c >= MAX_COLS) {
             throw new PatchError(`a change has an invalid cell position (${r}, ${c})`);
           }
-          // (v0.2.2 dark launch) Format copies (Clear Formats, merge) are not written yet: never save the old format silently.
-          if (patch.styleFrom !== undefined) throw new PatchError('saving format changes (styleFrom) is not supported yet');
           if (patch.value && patch.value.t === 's') needSst = true;
-          if (patch.style?.length) needStyles = true;
+          if (patch.style?.length || patch.edges) needStyles = true;
         }
         break;
       case 'merge':
@@ -17693,6 +18131,7 @@ async function buildPatchStage(
       case 'colProps':
         checkPropsOp(op, `the sheet with id ${op.sheet}`);
         if (op.style?.length) needStyles = true;
+        work(op.sheet).formats.push(op);
         if (op.kind === 'rowProps') work(op.sheet).rowOps.push(op);
         else work(op.sheet).colOps.push(op);
         break;
@@ -17815,13 +18254,19 @@ async function buildPatchStage(
       arrays: contentCells.size ? arrays : [],
       masters: [],
     };
+    let formats: ReadonlyMap<number, number> = new Map(); // of the cells a format copy writes (set below, before the rows are walked)
     const fns = new Map<number, Map<number, CellPatchFn>>();
     for (const [r, cols] of rows) {
       const rowFns = new Map<number, CellPatchFn>();
       for (const [c, list] of cols) {
         rowFns.set(c, (oldXml, rr, cc, inheritS) => {
           let xml = oldXml;
-          for (const patch of list) xml = applyCellPatch(xml, patch, rr, cc, inheritS, ctx) ?? undefined;
+          const xf = formats.get(rr * MAX_COLS + cc);
+          for (const patch of list) {
+            if (xf !== undefined && !isContentPatch(patch) && patch.cached === undefined) continue;
+            xml = applyCellPatch(xml, xf === undefined ? patch : { ...patch, style: undefined }, rr, cc, inheritS, ctx) ?? undefined;
+          }
+          if (xf !== undefined) xml = applyCellPatch(xml, { xf }, rr, cc, inheritS, ctx) ?? undefined;
           return xml ?? null;
         });
       }
@@ -17847,6 +18292,7 @@ async function buildPatchStage(
       if (w.select !== undefined) head = setTabSelectedXml(head, L.P, w.select, L.where);
     }
     if (merges.length) tail = patchMergeCellsXml(partSliceText(buf, sheetTailStart(L), buf.length, L.where), L.P, merges, L.where);
+    formats = await resolveCellFormats(buf, L, w.formats, stylesOf, L.where, onYield);
     const res = await patchSheetCells(buf, L, fns, { yieldEvery, onYield }, {
       rowTags,
       head,
@@ -18394,6 +18840,67 @@ function sharedStringReader(text: string | undefined, where: string): ((i: numbe
   return Object.assign(read, { prepare });
 }
 
+/**
+ * V3 of the format copies (Clear Formats, merge): the cell patches are followed by name, not by format index: cells that must
+ * have the same format (copied from the same place, same changes since) have the same xf in the new file, a cell whose
+ * formats were cleared has xf 0, and a copy of a format of the original file has that xf.
+ */
+async function verifyFormatCopies(baseZip: ZipPackage, basePkg: XlsxPackage, zip: ZipPackage, ops: readonly PackageOp[], cache: ReadonlyMap<string, Buffer>, onYield?: SaveYieldHook): Promise<void> {
+  const sheets = new Set(ops.flatMap((op) => (op.kind === 'cells' && op.cells.some(([, , p]) => copiesFormat(p)) ? [op.sheet] : [])));
+  if (!sheets.size) return;
+  try {
+    const pkg = await openXlsxPackage(zip, onYield);
+    for (const id of sheets) {
+      const own = ops.filter((op) => (op.kind === 'cells' || changesLineFormat(op)) && op.sheet === id);
+      const { rows } = formatCopyCells(own);
+      const { targets } = formatCopyCells(own.filter((op) => op.kind === 'cells'));
+      const old = basePkg.sheets.find((s) => s.sheetId === id);
+      const oldEntry = old?.part ? baseZip.get(old.part) : undefined;
+      const sheet = worksheetOf(pkg, id);
+      const entry = zip.get(sheet.part) as ZipEntry;
+      const where = `the sheet "${sheetLabel(sheet)}"`;
+      const oldBuf = oldEntry ? await readEntry(baseZip, oldEntry, onYield) : undefined;
+      const before = oldBuf ? (await readCellFormats(oldBuf, await sheetLayout(oldBuf, where, onYield), rows, onYield)).own : new Map<number, number>();
+      const buf = cache.get(entry.name) ?? (await readEntry(zip, entry, onYield));
+      const L = await sheetLayout(buf, where, onYield);
+      const after = await readCellFormats(buf, L, rows, onYield);
+      const colStyle = columnStyles(buf, L);
+      const names = new Map<number, string>();
+      let lineChanges = 0;
+      const nameOf = (r: number, c: number): string => names.get(r * MAX_COLS + c) ?? (before.has(r * MAX_COLS + c) ? `xf ${before.get(r * MAX_COLS + c)}` : `new ${r},${c} ${lineChanges}`);
+      for (const op of own) {
+        if (op.kind !== 'cells') {
+          lineChanges++; // a cell that is not in the file has another format from here on
+          continue;
+        }
+        const lines = new Map<CellEdges, string>();
+        for (const [, , { edges }] of op.cells) if (edges && !lines.has(edges)) lines.set(edges, JSON.stringify(Object.entries(edges).map(([line, [r, c, from]]) => [line, nameOf(r, c), from]).sort()));
+        for (const [r, c, patch] of op.cells) {
+          if (!copiesFormat(patch) && !(patch.style?.length && rows.get(r)?.has(c))) continue;
+          let name = patch.styleFrom === 'default' ? 'xf 0' : patch.styleFrom ? nameOf(patch.styleFrom[0], patch.styleFrom[1]) : nameOf(r, c);
+          if (patch.style?.length) name = `[${name}] ${JSON.stringify(patch.style)}`;
+          if (patch.edges) name = `[${name}] ${lines.get(patch.edges)}`;
+          names.set(r * MAX_COLS + c, name);
+        }
+      }
+      const byName = new Map<string, number>();
+      for (const key of targets) {
+        const r = Math.floor(key / MAX_COLS);
+        const c = key % MAX_COLS;
+        const name = names.get(key) as string;
+        const tag = after.tags.get(r);
+        const got = after.own.get(key) ?? (tag === undefined ? undefined : rowFormatOf(parseXmlAttrs(tag))) ?? colStyle(c);
+        const want = /^xf \d+$/.test(name) ? Number(name.slice(3)) : (byName.get(name) ?? got);
+        byName.set(name, got);
+        if (got !== want) throw new SaveVerifyError('V3', `${where}: ${indexToCol(c)}${r + 1} has the cell format ${got}, expected ${want}`);
+      }
+    }
+  } catch (err) {
+    if (err instanceof PatchError || err instanceof ZipError) throw new SaveVerifyError('V3', saveErrorText(err));
+    throw err;
+  }
+}
+
 /** V3: every expected cell is in the new sheet XML with the expected value / formula / style index. */
 async function verifyReadBack(zip: ZipPackage, expect: readonly CellExpectation[], cache: ReadonlyMap<string, Buffer>, onYield?: SaveYieldHook): Promise<void> {
   if (!expect.length) return;
@@ -18679,8 +19186,15 @@ function replayFail(why: string): never {
 }
 
 /** A cell after a cell patch (V3s replay of a 'cells' op). */
-function replayCellPatch(cell: ReplayCell | undefined, patch: CellPatch): ReplayCell | undefined {
+function replayCellPatch(cell: ReplayCell | undefined, patch: CellPatch, from?: ReplayCell): ReplayCell | undefined {
   const out: ReplayCell = cell ? { ...cell } : { s: 0, t: 'n', anyStyle: true };
+  if (patch.styleFrom !== undefined) {
+    // Clear Formats: cell format 0. A copy: the format of its source (not known when that cell is not in the file).
+    out.s = patch.styleFrom === 'default' ? 0 : (from?.s ?? 0);
+    if (patch.styleFrom === 'default' || (from && !from.anyStyle)) delete out.anyStyle;
+    else out.anyStyle = true;
+  }
+  if (patch.edges) out.anyStyle = true;
   if (patch.style?.length) out.anyStyle = true;
   const put = (value: FileValue | null | undefined, cached: boolean): void => {
     delete out.v;
@@ -18746,7 +19260,8 @@ function replayOp(book: ReplayBook, op: PackageOp): void {
       const sheet = byId(op.sheet);
       for (const [r, c, patch] of op.cells) {
         const key = r * MAX_COLS + c;
-        const cell = replayCellPatch(sheet.cells.get(key), patch);
+        const from = Array.isArray(patch.styleFrom) ? sheet.cells.get(patch.styleFrom[0] * MAX_COLS + patch.styleFrom[1]) : undefined;
+        const cell = replayCellPatch(sheet.cells.get(key), patch, from);
         if (cell) sheet.cells.set(key, cell);
         else sheet.cells.delete(key);
       }
@@ -19021,6 +19536,13 @@ async function learnStructuralParts(zip: ZipPackage, pkg: XlsxPackage, ops: read
   }
 }
 
+/** Two display styles with the same content (the order of their keys does not matter). */
+function sameLook(a: CellStyle, b: CellStyle): boolean {
+  const flat = (x: unknown): unknown =>
+    x && typeof x === 'object' ? (Array.isArray(x) ? x.map(flat) : Object.entries(x).filter(([, v]) => v !== undefined).sort(([p], [q]) => (p < q ? -1 : 1)).map(([k, v]) => [k, flat(v)])) : x;
+  return JSON.stringify(flat(a)) === JSON.stringify(flat(b));
+}
+
 /** V4: the new bytes load with the loader and every expected cell shows the expected value / formula (D-008). */
 async function verifyDeep(bytes: Uint8Array, expect: readonly CellExpectation[]): Promise<void> {
   if (!expect.length) return;
@@ -19035,6 +19557,9 @@ async function verifyDeep(bytes: Uint8Array, expect: readonly CellExpectation[])
     const index = worksheets.findIndex((ws) => ws.id === e.sheet);
     const where = `${index >= 0 ? worksheets[index].name : `sheet ${e.sheet}`}!${indexToCol(e.c)}${e.r + 1}`;
     if (index < 0) throw new SaveVerifyError('V4', `${where}: the sheet is missing after reload`);
+    if (e.look && !sameLook(e.look, model.lookOf(model.sheetOrder()[index], e.r, e.c))) {
+      throw new SaveVerifyError('V4', `${where} does not have the expected cell format after reload`);
+    }
     if (e.value === undefined && e.formula === undefined) continue;
     const cell = model.getRows(index, e.r, e.r + 1, e.c, e.c).rows.find((row) => row.r === e.r)?.cells.find((x) => x.c === e.c);
     // Cases where the loader shows something else for correct XML (V3 still checks the XML): not comparable here.
@@ -19457,6 +19982,7 @@ async function verifyXlsxHere(
   }
   // ----- V3: read back the edited cells and the structure the ops wrote -----
   await verifyReadBack(zip, expect, rewritten, onYield);
+  if (basePkg && !structural) await verifyFormatCopies(baseZip, basePkg, zip, ops, rewritten, onYield);
   if (basePkg && structural) await verifyReplay(baseZip, basePkg, zip, ops, rewritten, addedParts, onYield);
   else if (basePkg && ops.some((op) => op.kind !== 'cells')) await verifyStructure(baseZip, basePkg, zip, ops, rewritten, onYield);
   // ----- V4: reload with the loader (small files) -----

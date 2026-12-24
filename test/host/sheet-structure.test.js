@@ -16,9 +16,8 @@ const S = require('../.out/sheet.js');
 
 const api = host.createTestApi();
 
-// 'merge' is not offered: the save cannot write its format copies yet (CellPatch.styleFrom).
 const P4_KINDS = [
-  'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'unmerge',
+  'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
   'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor',
 ];
 
@@ -137,6 +136,19 @@ const KIND_CASES = [
   ['style', [{ kind: 'style', sheetId: 's1', ranges: [rg(0, 0)], delta: { bold: true } }], [], (wb) => {
     assert.equal(wb.getWorksheet('Data').getCell('A1').font?.bold, true);
   }],
+  ['merge', [{ kind: 'merge', sheetId: 's1', range: rg(0, 2, 1, 3) }], [], async (wb, file) => {
+    assert.match(await xmlOf(file, 'xl/worksheets/sheet1.xml'), /<mergeCells count="1"><mergeCell ref="C1:D2"\/><\/mergeCells>/);
+    for (const a of ['C1', 'D1', 'C2', 'D2']) assert.equal(wb.getWorksheet('Data').getCell(a).font?.bold, true, a);
+  }, (wb) => { wb.getWorksheet('Data').getCell('C1').font = { bold: true }; }],
+  ['clear formats', [{ kind: 'clear', sheetId: 's1', ranges: [rg(0, 0, 1, 0)], what: 'formats' }], [], async (wb, file) => {
+    assert.match(await xmlOf(file, 'xl/worksheets/sheet1.xml'), /<c r="A1"><v>1<\/v><\/c>.*<c r="A2"><v>2<\/v><\/c>/);
+    assert.equal(wb.getWorksheet('Data').getCell('A3').font?.bold, true);
+  }, (wb) => { for (const a of ['A1', 'A2', 'A3']) wb.getWorksheet('Data').getCell(a).font = { bold: true }; }],
+  ['clear all', [{ kind: 'clear', sheetId: 's1', ranges: [rg(0, 0, 0, 2), rg(3, 0)], what: 'all' }], [], async (wb, file) => {
+    const xml = await xmlOf(file, 'xl/worksheets/sheet1.xml');
+    assert.doesNotMatch(xml, /r="A1"|r="C1"|r="A4"|<mergeCell /);
+    assert.equal(wb.getWorksheet('Data').getCell('A2').value, 2);
+  }, (wb) => { wb.getWorksheet('Data').getCell('A1').font = { bold: true }; wb.getWorksheet('Data').mergeCells('B1:C1'); }],
   ['unmerge', [{ kind: 'unmerge', sheetId: 's1', range: rg(0, 1) }], [], async (wb, file) => {
     assert.doesNotMatch(await xmlOf(file, 'xl/worksheets/sheet1.xml'), /<mergeCell /);
   }, (wb) => wb.getWorksheet('Data').mergeCells('B1:B2')],
@@ -179,19 +191,64 @@ for (const [label, intents, answers, check, fill] of KIND_CASES) {
   });
 }
 
-test('merge is not offered and Clear formats / Clear all are refused: the save cannot write their format copies yet', async () => {
-  const o = await openBook();
-  const merge = await sendEdit(o, { kind: 'merge', sheetId: 's1', range: rg(0, 1, 1, 1) });
-  assert.deepEqual([merge.accepted, merge.code, merge.reason], [false, 'blocked', 'This action is not available.']);
-  assert.equal((await sendEdit(o, { kind: 'style', sheetId: 's1', ranges: [rg(0, 0)], delta: { bold: true } })).accepted, true);
-  for (const what of ['formats', 'all']) {
-    const r = await sendEdit(o, { kind: 'clear', sheetId: 's1', ranges: [rg(0, 0)], what });
-    assert.deepEqual([r.accepted, r.code], [false, 'blocked'], what);
-    assert.match(r.reason, /cannot save cleared formats/);
+test('merge, then Clear formats that unmerges it: every panel gets the rows and the merges; undo and redo too', async () => {
+  const o = await openBook(await bookBytes((wb) => { wb.getWorksheet('Data').getCell('A1').font = { bold: true }; }), 2);
+  const [a, b] = o.panels;
+  const steps = [
+    [{ kind: 'merge', sheetId: 's1', range: rg(0, 0, 0, 1) }, [rg(0, 0, 0, 1)]],
+    [{ kind: 'clear', sheetId: 's1', ranges: [rg(0, 0, 0, 1)], what: 'formats' }, []],
+  ];
+  for (const [intent, merges] of steps) {
+    b.posted.length = 0;
+    const r = await sendEdit(o, intent, a);
+    assert.equal(r.accepted, true, r.reason);
+    assert.equal(o.doc.versions.structureVersion, r.version, 'later edits of an old view are stale');
+    const patch = await waitFor(() => lastOf(b, 'patch'), 3000, `patch of ${intent.kind}`);
+    for (const [name, m] of [['sender', r], ['other', patch]]) {
+      assert.deepEqual(m.sheets?.[0].merges, merges, `${name}: ${intent.kind}`);
+      assert.equal(m.patches?.[0].start, 0, name);
+    }
   }
-  assert.equal(o.events.length, 1, 'only the bold edit');
-  await o.doc.save(token);
-  assert.equal((await reopen(o.uri.fsPath)).getWorksheet('Data').getCell('A1').font?.bold, true);
+  b.posted.length = 0;
+  await o.events[1].undo();
+  assert.deepEqual((await waitFor(() => lastOf(b, 'patch'), 3000, 'patch after undo')).sheets[0].merges, [rg(0, 0, 0, 1)]);
+  assert.deepEqual(o.doc.model.lookOf('s1', 0, 1).font, { bold: true });
+  await o.events[1].redo();
+  assert.deepEqual(o.doc.model.getMeta().sheets[0].merges, []);
+  assert.deepEqual(o.doc.model.lookOf('s1', 0, 1), {});
+});
+
+test('the document expects the cell formats of a merge: a save whose format copy is wrong is refused and the file stays', async () => {
+  const o = await openBook(await bookBytes((wb) => { wb.getWorksheet('Data').getCell('A1').font = { bold: true }; }));
+  const before = fs.readFileSync(o.uri.fsPath);
+  host.sheetEditHooks.afterApply = (plan) => { plan.after.ops.find((op) => op.kind === 'cells').cells.at(-1)[2].styleFrom = 'default'; };
+  try {
+    assert.equal((await sendEdit(o, { kind: 'merge', sheetId: 's1', range: rg(0, 0, 0, 1) })).accepted, true);
+  } finally {
+    delete host.sheetEditHooks.afterApply;
+  }
+  await assert.rejects(o.doc.save(token), /check V4 failed/);
+  assert.ok(before.equals(fs.readFileSync(o.uri.fsPath)));
+  assert.equal(o.doc.hasUnsavedChanges, true);
+});
+
+test('merge over a table is blocked before the question and before any change; Clear all of a part of a merge too', async () => {
+  const o = await openBook(await bookBytes((wb) => {
+    const ws = wb.getWorksheet('Data');
+    ws.addTable({ name: 'Sales', ref: 'E1', headerRow: true, columns: [{ name: 'x' }, { name: 'y' }], rows: [[1, 2], [3, 4]] });
+    ws.mergeCells('H1:I2');
+  }));
+  for (const [intent, text] of [
+    [{ kind: 'merge', sheetId: 's1', range: rg(1, 3, 1, 5) }, /overlaps table “Sales” \(E1:F3\)/],
+    [{ kind: 'merge', sheetId: 's1', range: rg(1, 8, 3, 9) }, /overlaps merged cells \(H1:I2\)/],
+    [{ kind: 'clear', sheetId: 's1', ranges: [rg(0, 7)], what: 'all' }, /H1:I2 is a merged cell/],
+  ]) {
+    const r = await sendEdit(o, intent);
+    assert.deepEqual([r.accepted, r.code], [false, 'blocked']);
+    assert.match(r.reason, text);
+  }
+  assert.ok(!T.logLines.some((l) => l.includes("ask('mergeClears')")));
+  assert.equal(o.doc.hasUnsavedChanges, false);
 });
 
 // ===== undo / redo across a save =====
@@ -290,7 +347,6 @@ const mergeBook = () => bookBytes((wb) => {
 });
 
 test('Cancel on mergeClears changes nothing; Merge merges (the question is asked with the contract text)', async () => {
-  host.sheetEditHooks.kinds = [...P4_KINDS, 'merge']; // the prompt is ready for the day the save writes merges
   const o = await openBook(await mergeBook());
   const before = await rowsOf(o);
   const merge = { kind: 'merge', sheetId: 's1', range: rg(0, 0, 0, 1) };
@@ -307,6 +363,9 @@ test('Cancel on mergeClears changes nothing; Merge merges (the question is asked
   assert.equal(ok.accepted, true, ok.reason);
   assert.deepEqual(o.doc.model.getMeta().sheets[0].merges, [rg(0, 0, 0, 1)]);
   assert.equal(textAt(await rowsOf(o), 0, 1), undefined, 'the other value is removed');
+  await o.doc.save(token);
+  const ws = (await reopen(o.uri.fsPath)).getWorksheet('Data');
+  assert.deepEqual([ws.getCell('B1').isMerged, ws.getCell('A1').value, ws.getCell('B1').value], [true, 1, 1]);
 });
 
 test('Cancel on sheetDelete changes nothing; Delete deletes, undo brings the sheet back with its id', async () => {

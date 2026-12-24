@@ -46,6 +46,8 @@ import {
   opsGrowthBytes,
   opsTextProblem,
   LazyLimitError,
+  LazyRowError,
+  expandToMerges,
 
   loadWorkbookLazy,
   xlsxEditCostBytes,
@@ -3022,13 +3024,9 @@ export interface JournalEdit {
   invert?(): RowsChange | void | Promise<RowsChange | void>;
 }
 
-/**
- * The intents the xlsx editor implements (P2: cells; P4 S4: structure, sort, formatting, sheet operations, Replace All).
- * 'merge' is not offered yet: the save cannot write the format copies of a merge (CellPatch.styleFrom, XLSX PATCH), so
- * a merge could never be saved. Clear formats / Clear all have the same gap and are refused by the host (unsavedFormatText).
- */
+/** The intents the xlsx editor implements (P2: cells; P4 S4: structure, sort, formatting, merge, sheet operations, Replace All). */
 const XLSX_EDIT_KINDS: readonly EditKind[] = [
-  'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'unmerge',
+  'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
   'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor',
 ];
 
@@ -4250,7 +4248,9 @@ function editRowRanges(intent: EditIntent): { sheetId: SheetId; ranges: { r0: nu
   if (intent.kind === 'clear') return { sheetId: intent.sheetId, ranges: intent.ranges.map((g) => ({ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1) })) };
   // (S4) Formatting a big sheet reads the cells of its rows too (SPEC-0.2.2 §1.3: the row-window rule).
   const boxes = formatBoxes(intent);
-  if (boxes) return { sheetId: (intent as { sheetId: SheetId }).sheetId, ranges: boxes.map((g) => ({ r0: g.r0, r1: g.r1 })) };
+  // A merge also reads the borders of the cells above and below it.
+  const more = intent.kind === 'merge' ? 1 : 0;
+  if (boxes) return { sheetId: (intent as { sheetId: SheetId }).sheetId, ranges: boxes.map((g) => ({ r0: Math.max(0, g.r0 - more), r1: g.r1 + more })) };
   return undefined;
 }
 
@@ -4275,11 +4275,23 @@ function editCellBoxes(intent: EditIntent): Range[] | undefined {
 async function ensureEditRows(model: WorkbookModel, intent: EditIntent): Promise<void> {
   const need = editRowRanges(intent);
   if (!need || !model.isLazy(need.sheetId) || need.ranges.length === 0) return;
+  const merges = model.getMeta().sheets.find((sh) => sh.id === need.sheetId)?.merges ?? [];
+  if (intent.kind === 'unmerge') {
+    // Only the merged areas change, not the whole range (it can be a column).
+    const hit = merges.filter((mg) => formatBoxes(intent)?.some((g) => mg.r0 <= g.r1 && mg.r1 >= g.r0 && mg.c0 <= g.c1 && mg.c1 >= g.c0));
+    if (hit.length) await model.ensureRows(need.sheetId, hit, true, true, hit);
+    return;
+  }
   // The planner looks at the whole box of the cells (merges, tables, arrays), so every row of the box is loaded,
   // plus the first row of a merged area that touches the box (the planner moves an edit to its top-left cell).
   const ranges = need.ranges.slice();
   const cellsOut = editCellBoxes(intent) ?? [];
-  const merges = model.getMeta().sheets.find((sh) => sh.id === need.sheetId)?.merges ?? [];
+  // A format reaches every cell of the merged areas it touches: all their rows (planStyle grows its ranges the same way).
+  for (const g of intent.kind === 'style' ? (formatBoxes(intent) ?? []) : []) {
+    const box = expandToMerges(merges, g);
+    ranges.push(box);
+    cellsOut.push(box);
+  }
   for (const mg of merges) {
     if (need.ranges.some((g) => mg.r0 <= g.r1 && mg.r1 >= g.r0 && (mg.r0 < g.r0 || mg.r1 > g.r1))) ranges.push({ r0: mg.r0, r1: mg.r0 });
     // The planner may write the top-left cell of a merged area the edit touches: its row is written too.
@@ -4309,7 +4321,10 @@ export const sheetEditHooks: { afterApply?: (plan: Edit) => void; kinds?: readon
 /** A change of more rows than this on a lazy sheet is sent as a stale range, not as rows (rowsPatchOf). */
 const STALE_ROWS_OVER = 400;
 
-/** The rows an edit changed, as `RowsPatch`es (plus the sheet meta when its used range changed). */
+/**
+ * The rows an edit changed, as `RowsPatch`es (plus the sheet meta when its used range changed). The edit is already recorded:
+ * rows that cannot be read here (not loaded between two ranges of a big sheet) are sent as stale, this never throws.
+ */
 function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: RowsPatch[]; stale?: RowsStale[]; sheets?: SheetMeta[] } {
   const out: { patches?: RowsPatch[]; stale?: RowsStale[]; sheets?: SheetMeta[] } = {};
   const id = change.sheetId;
@@ -4321,12 +4336,21 @@ function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: Rows
     // gets the range as stale and reads back only the rows it shows (0.2.1).
     out.stale = [{ sheetId: id, start: change.rows[0], end: change.rows[1] }];
   } else if (change.rows && change.rows[1] > change.rows[0]) {
-    const { rows, styles } = model.getRows(index, change.rows[0], change.rows[1]);
-    out.patches = [{ sheetId: id, start: change.rows[0], end: change.rows[1], rows, styles }];
+    try {
+      const { rows, styles } = model.getRows(index, change.rows[0], change.rows[1]);
+      out.patches = [{ sheetId: id, start: change.rows[0], end: change.rows[1], rows, styles }];
+    } catch (err) {
+      if (!(err instanceof LazyRowError)) logError('[sheet] Could not read the rows an edit changed', err);
+      out.stale = [{ sheetId: id, start: change.rows[0], end: change.rows[1] }];
+    }
   }
   if (change.meta) {
-    const meta = model.refreshSheet(id);
-    if (meta) out.sheets = [meta];
+    try {
+      const meta = model.refreshSheet(id);
+      if (meta) out.sheets = [meta];
+    } catch (err) {
+      logError('[sheet] Could not read the sheet an edit changed', err);
+    }
   }
   return out;
 }
@@ -4334,19 +4358,22 @@ function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: Rows
 /**
  * What the file must hold after `plan` (check V3, contract §4.2), read from the DISPLAY model after the edit was applied:
  * a cell the user changed has the value the grid shows, or the formula (its cached value is not checked until P5).
- * Those cells are in the last operation, of each sheet for a Replace All over the workbook.
+ * Those cells are in the last operation (a merge adds its area after them), of each sheet for a Replace All over the workbook.
+ * A cell that takes the format of another cell (merge, Clear formats) has the format the grid shows too.
  */
 function displayExpectations(model: WorkbookModel, plan: Edit): CellExpectation[] {
   const { ops } = plan.after;
-  if (ops[ops.length - 1]?.kind !== 'cells') return [];
+  const last = ops[ops.length - 1]?.kind;
+  if (last !== 'cells' && last !== 'merge') return [];
   const lastOf = new Map<number, Extract<PackageOp, { kind: 'cells' }>>();
   for (const op of ops) if (op.kind === 'cells') lastOf.set(op.sheet, op);
   const out: CellExpectation[] = [];
   for (const op of lastOf.values()) {
-    for (const [r, c] of op.cells) {
+    for (const [r, c, patch] of op.cells) {
       const st = model.cellState(`s${op.sheet}`, r, c);
       if (!st) continue;
-      out.push(st.formula !== undefined ? { sheet: op.sheet, r, c, formula: st.formula } : { sheet: op.sheet, r, c, value: st.value ?? null });
+      const look = patch.styleFrom !== undefined || patch.edges ? { look: model.lookOf(`s${op.sheet}`, r, c) } : {};
+      out.push(st.formula !== undefined ? { sheet: op.sheet, r, c, formula: st.formula, ...look } : { sheet: op.sheet, r, c, value: st.value ?? null, ...look });
     }
   }
   return out;
@@ -4377,16 +4404,6 @@ function needsStructureFacts(intent: EditIntent): boolean {
 }
 
 const EDIT_CANCELLED_TEXT = 'Cancelled. Nothing was changed.';
-
-/**
- * Clear formats / Clear all copy a format into cells (CellPatch.styleFrom), which the save cannot write yet: refused
- * before the display changes, so no edit is made that could never be saved (data safety, contract §5.5).
- */
-function unsavedFormatText(plan: Edit): string | undefined {
-  if (plan.kind !== 'clear') return undefined;
-  const copies = plan.after.ops.some((op) => op.kind === 'cells' && op.cells.some(([, , p]) => p.styleFrom !== undefined));
-  return copies ? 'FileStudio cannot save cleared formats yet. Use Clear contents, or clear the formats in Excel.' : undefined;
-}
 
 /** Asks the question of an edit that needs one (contract §5.5 prompts, D-018); true = go on. */
 async function confirmSheetEdit(model: WorkbookModel, plan: Edit): Promise<boolean> {
@@ -5156,8 +5173,6 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       }
       const tooLarge = editGrowsTooLarge(model, plan) ?? document.editBytesTooLarge(plan); // cells grown past the open-time rule; unpacked bytes (B1)
       if (tooLarge) return reject('blocked', tooLarge);
-      const unsaved = unsavedFormatText(plan);
-      if (unsaved) return reject('blocked', unsaved);
       if (plan.confirm) return await this.confirmAndCommit(document, session, msg, model, plan, reject);
       return this.commitSheetEdit(document, session, msg, model, plan, reject);
     } catch (err) {
@@ -5202,9 +5217,9 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       logError(`[sheet] The display could not apply edit ${msg.editId} of ${document.fileName}`, err);
       return reject('internal', EDIT_TEXT.internal);
     }
-    const expect = displayExpectations(model, plan);
-    sheetEditHooks.afterApply?.(plan);
     try {
+      const expect = displayExpectations(model, plan);
+      sheetEditHooks.afterApply?.(plan);
       document.commit({
         label: plan.label,
         structural: plan.structural,

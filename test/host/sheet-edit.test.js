@@ -14,7 +14,7 @@ const { vscode, T, host, extensionUri, token, writeTmp, lastOf, waitFor, tick } 
 const api = host.createTestApi();
 const EDIT_TEXT = host.EDIT_TEXT;
 /** (0.2.2 S4) The kinds the xlsx editor offers. */
-const XLSX_KINDS = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'unmerge', 'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor'];
+const XLSX_KINDS = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor'];
 
 beforeEach(() => T.reset());
 afterEach(() => {
@@ -138,12 +138,12 @@ test('typed numbers become numbers; a formula is journaled with its file syntax;
   assert.match(saved, /<f>B1\*2<\/f>/);
 });
 
-test('every failure path answers exactly once: invalid, blocked, not yet implemented, unknown sheet', async () => {
+test('every failure path answers exactly once: invalid, blocked, unknown sheet', async () => {
   const o = await openBook();
   const checks = [
     [setCell(0, 0, '=1+', 's1'), 'invalid'],
     [setCell(0, 0, '=SUM(A1:A2)+[1]Sheet1!A1', 's1'), undefined], // external reference: blocked or invalid, never accepted
-    [{ kind: 'clear', sheetId: 's1', ranges: [{ r0: 0, c0: 0, r1: 0, c1: 0 }], what: 'formats' }, 'blocked'],
+    [{ kind: 'merge', sheetId: 's1', range: { r0: 6, c0: 0, r1: 7, c1: 200000 } }, 'invalid'],
     [setCell(0, 0, 'x', 's77'), 'invalid'],
   ];
   for (const [intent, code] of checks) {

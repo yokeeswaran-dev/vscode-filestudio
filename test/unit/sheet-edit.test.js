@@ -480,7 +480,7 @@ test('clear contents: values and formulas go, styles stay; notes and links of ot
   assert.deepEqual(edit.after.ops[0].cells, [[r, c, { value: null }]]);
   S.invertEdit(model, edit);
   assert.deepEqual(grid(model, 0), before);
-  // (S4) Clear formats is planned by the P4 planner now (sheet-format.test.js); the host refuses it until the save writes it.
+  // (S4) Clear formats is planned by the P4 planner now (sheet-format.test.js).
 });
 
 // ----- blocks -----

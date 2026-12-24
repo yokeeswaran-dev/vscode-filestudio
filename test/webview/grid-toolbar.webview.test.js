@@ -693,10 +693,13 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await p.mouse.click(xy.x, xy.y, { button: 'right' });
       await view.settle();
       const labels = await menuLabels(view, '.fv-ctx');
-      for (const l of ['Insert 2 rows above', 'Delete 2 columns', 'Clear contents', 'Clear formats', 'Merge cells', 'Filter…', 'Auto-fit row height', 'Auto-fit column width', 'Sort A to Z']) assert.ok(labels.includes(l), `menu has ${l}: ${labels.join(', ')}`);
+      for (const l of ['Insert 2 rows above', 'Delete 2 columns', 'Clear contents', 'Clear formats', 'Clear all', 'Merge cells', 'Filter…', 'Auto-fit row height', 'Auto-fit column width', 'Sort A to Z']) assert.ok(labels.includes(l), `menu has ${l}: ${labels.join(', ')}`);
       await menuPick(view, 'Clear formats', '.fv-ctx');
-      assert.deepEqual(intents(host), [], 'disabled: the save cannot clear formats yet');
-      await p.keyboard.press('Escape');
+      assert.deepEqual(lastIntent(host), { kind: 'clear', sheetId: 's1', ranges: [{ r0: 1, c0: 1, r1: 2, c1: 2 }], what: 'formats' });
+      await p.mouse.click(xy.x, xy.y, { button: 'right' });
+      await view.settle();
+      await menuPick(view, 'Clear all', '.fv-ctx');
+      assert.deepEqual(lastIntent(host), { kind: 'clear', sheetId: 's1', ranges: [{ r0: 1, c0: 1, r1: 2, c1: 2 }], what: 'all' });
       await p.mouse.click(xy.x, xy.y, { button: 'right' });
       await view.settle();
       await menuPick(view, 'Merge cells', '.fv-ctx');
@@ -1013,6 +1016,106 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await view.settle();
       const box = await view.eval(() => ({ top: document.querySelector('.fv-filter').getBoundingClientRect().top, bottom: document.querySelector('.fv-filter').getBoundingClientRect().bottom, h: innerHeight }));
       assert.ok(box.top >= 0 && box.bottom <= box.h, `the dialog fits in the panel (${JSON.stringify(box)})`);
+    });
+  });
+
+  test('MC1 merge and unmerge follow the selection: one range only, every merge of it; the same merge again and two ranges send nothing', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const menuItem = async (label) => {
+        await g.press('F10', ['Shift']);
+        const it = await view.eval((l) => {
+          const el = [...document.querySelectorAll('.fv-ctx .fv-menu-item')].find((e) => (e.querySelector('.fv-menu-label') ?? e).textContent === l);
+          return el ? { off: el.getAttribute('aria-disabled') === 'true' || el.disabled, title: el.title } : null;
+        }, label);
+        await g.press('Escape');
+        return it;
+      };
+      // Unmerge sends the selected range: the host unmerges every merge in it (Excel).
+      await g.goto('D1:F6');
+      await tbClick(view, 'Unmerge cells');
+      assert.deepEqual(lastIntent(host), { kind: 'unmerge', sheetId: 's1', range: { r0: 0, c0: 3, r1: 5, c1: 5 } });
+      // The selection is exactly one merged cell: there is nothing to merge.
+      await g.goto('E2');
+      const sent = host.edits.length;
+      await tbClick(view, 'Merge cells');
+      assert.equal(await status(view), 'Select two or more cells to merge.');
+      assert.deepEqual(await menuItem('Merge cells'), { off: true, title: 'Select two or more cells to merge.' });
+      // Two ranges (Ctrl+click): Excel merges each one, FileStudio asks for one range.
+      await g.goto('E2:F3');
+      await g.clickCell(4, 0, ['Control']);
+      await g.clickCell(4, 1, ['Shift']);
+      await tbClick(view, 'Merge cells');
+      assert.equal(await status(view), 'Select one range to merge.');
+      await tbClick(view, 'Unmerge cells');
+      assert.equal(await status(view), 'Select one range to unmerge.');
+      assert.deepEqual(await menuItem('Merge cells'), { off: true, title: 'Select one range to merge.' });
+      assert.deepEqual(await menuItem('Unmerge cells'), { off: true, title: 'Select one range to unmerge.' });
+      assert.equal(host.edits.length, sent, 'nothing was sent');
+    });
+  });
+
+  test('MC2 after a merge of a range selected from right to left the active cell is the upper-left one; the status says what was cleared', (h) => {
+    const host = toolHost();
+    const receive = host.receive;
+    host.receive = async (msg) => {
+      const out = await receive(msg);
+      if (msg.type === 'edit' && msg.intent.kind === 'merge') {
+        const meta = (await receive({ type: 'ready' }))[0].meta;
+        out[0].sheets = [{ ...meta.sheets[0], merges: [...meta.sheets[0].merges, msg.intent.range] }];
+      }
+      return out;
+    };
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.clickCell(4, 2);
+      await g.clickCell(4, 0, ['Shift']);
+      await tbClick(view, 'Merge cells');
+      await sleep(400);
+      const s = await view.eval(() => ({ name: document.querySelector('.fv-namebox').value, fx: document.querySelector('.fv-formula').textContent, aria: document.querySelector('[role=gridcell]').getAttribute('aria-label') }));
+      assert.deepEqual(s, { name: 'A5', fx: 'date', aria: 'A5, date' });
+      const texts = [];
+      for (const label of ['Clear formats', 'Clear all', 'Clear contents']) {
+        await g.press('F10', ['Shift']);
+        await menuPick(view, label, '.fv-ctx');
+        await sleep(150);
+        texts.push(await status(view));
+      }
+      assert.deepEqual(texts, ['Cleared the formats.', 'Cleared the contents and the formats.', 'Cleared.']);
+    });
+  });
+
+  test('MC3 the grid takes the focus back after an edit that can ask a question (VS Code leaves it outside when its dialog closes)', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('A5:B5');
+      const run = async (label) => {
+        // The state after VS Code's own dialog: this frame has no focus, its active element is still the grid.
+        await view.eval(() => {
+          window.__focus = 0;
+          document.hasFocus = () => false;
+          const sc = document.querySelector('.fv-scroller');
+          sc.focus = () => { if (window.__counting) window.__focus++; };
+        });
+        await tbClick(view, label);
+        await sleep(300);
+        return view.eval(() => window.__focus);
+      };
+      // Count only what follows the answer of the host.
+      const receive = host.receive;
+      host.receive = async (msg) => {
+        if (msg.type === 'edit') {
+          await sleep(100);
+          await view.eval(() => (window.__counting = true));
+          await sleep(50);
+        }
+        return receive(msg);
+      };
+      assert.ok((await run('Merge cells')) > 0, 'accepted');
+      host.reject = 'Cancelled. Nothing was changed.';
+      assert.ok((await run('Merge cells')) > 0, 'cancelled');
     });
   });
 

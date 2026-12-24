@@ -342,3 +342,31 @@ test('find, filter and measure in a view without a handler for them are answered
     assert.equal(m.error, 'This action is not available.');
   }
 });
+
+// ===== merge / clear formats (0.2.2) =====
+
+test('merge, clear formats and clear all with other edits: save, backup, restore and reopen show the same', async () => {
+  const merge = (r0, c0, r1, c1) => {
+    api.answer('mergeClears', 'Merge');
+    return { kind: 'merge', sheetId: 's1', range: { r0, c0, r1, c1 } };
+  };
+  const clear = (what, r0, c0, r1 = r0, c1 = c0) => ({ kind: 'clear', sheetId: 's1', ranges: [{ r0, c0, r1, c1 }], what });
+  const line = { style: 'thin', color: { argb: 'FFFF0000' } };
+  const bytes = await bookBytes((wb) => {
+    const ws = wb.getWorksheet('Data');
+    ws.getCell('A1').font = { bold: true };
+    ws.getCell('C1').border = { left: line };
+    ws.getCell('C2').border = { left: line };
+    ws.getRow(4).font = { italic: true };
+  });
+  const wb = await runSaved(bytes, [bold('s1', 1, 0), merge(0, 0, 1, 1), 'save', set('s1', 0, 0, 'kept'), clear('formats', 3, 0, 3, 3), clear('all', 4, 0), axis('insertRows', 's1', 0)]);
+  const ws = wb.worksheets[0];
+  assert.deepEqual([ws.getCell('A2').value, ws.getCell('B3').isMerged, ws.getCell('B3').font?.bold, ws.getCell('B3').border?.right?.style], ['kept', true, true, 'thin']);
+  assert.deepEqual([ws.getCell('A5').value, ws.getCell('A5').font?.italic, ws.getCell('A6').value], [4, undefined, null]);
+
+  // The merge itself is in the backup, and a row format comes after it.
+  const wb2 = await runSaved(bytes, [merge(0, 0, 1, 1), merge(2, 3, 3, 4), { kind: 'style', sheetId: 's1', ranges: [{ r0: 2, c0: 0, r1: 2, c1: 16383 }], delta: { fill: 'FF00FF00' } }]);
+  const ws2 = wb2.worksheets[0];
+  assert.deepEqual([ws2.getCell('B2').isMerged, ws2.getCell('B2').border?.right?.style, ws2.getCell('A2').border?.right], [true, 'thin', undefined]);
+  assert.deepEqual([ws2.getCell('D3').fill?.fgColor?.argb, ws2.getCell('E4').isMerged, ws2.getCell('E4').fill?.pattern ?? 'none'], ['FF00FF00', true, 'none']);
+});
