@@ -119,6 +119,70 @@ test('M7: Edit mode does not depend on the settings: no update on a change, same
   assert.equal(update.preview.lineHeight, 3);
 });
 
+// ===== L2 (SPEC-0.2.2-md-preview-plus) =====
+
+const FONT = ['fontSize', 'fontFamily'];
+/** A setting in one scope of the user's settings (undefined = not set there). */
+const setIn = (scope, key, value) => {
+  T.config.set(`markdown.preview.${key}`, value);
+  T.configScopes.set(`markdown.preview.${key}`, { defaultValue: 'x', [scope]: value });
+};
+
+test('L2: the init has markdown.preview.fontSize and fontFamily only when the user set them, in any scope', async () => {
+  // VS Code always has a default value for both
+  T.config.set('markdown.preview.fontSize', 14);
+  T.config.set('markdown.preview.fontFamily', 'system-ui');
+  let n = 0;
+  const preview = async () => (await openMd(`font${n++}.md`)).init.preview ?? {};
+  for (const key of FONT) assert.equal(key in (await preview()), false, key);
+  for (const scope of ['globalValue', 'workspaceValue', 'workspaceFolderValue', 'globalLanguageValue', 'workspaceLanguageValue', 'workspaceFolderLanguageValue']) {
+    setIn(scope, 'fontSize', 20);
+    setIn(scope, 'fontFamily', ' Georgia, serif ');
+    const got = await preview();
+    assert.deepEqual([got.fontSize, got.fontFamily], [20, 'Georgia, serif'], scope);
+  }
+});
+
+test('L2: bad values are ignored, a size is kept between 6 and 72', async () => {
+  let n = 0;
+  const get = async (key, value) => {
+    setIn('globalValue', key, value);
+    return (await openMd(`bad${n++}.md`)).init.preview?.[key];
+  };
+  for (const [value, want] of [[0, 6], [-3, 6], [1000, 72], [15.5, 15.5], [NaN, undefined], [Infinity, undefined], ['20', undefined], [null, undefined]]) assert.equal(await get('fontSize', value), want, String(value));
+  for (const [value, want] of [['', undefined], ['   ', undefined], [12, undefined], ['a'.repeat(500), 'a'.repeat(500)], ['a'.repeat(501), undefined]]) assert.equal(await get('fontFamily', value), want, String(value).slice(0, 9));
+});
+
+test('L2: a changed font setting reaches an open Preview at once; the document is not changed', async () => {
+  const { document, panel } = await openMd('fontchange.md');
+  for (const [key, value] of [['fontSize', 20], ['fontFamily', 'Georgia']]) {
+    panel.posted.length = 0;
+    setIn('globalValue', key, value);
+    T.fireConfigChange([`markdown.preview.${key}`]);
+    assert.equal((await waitFor(() => lastOf(panel, 'markdownUpdate'), 1000, key)).preview[key], value);
+  }
+  assert.equal(document.getText(), DOC);
+});
+
+test('L2: a changed font setting reaches an open Edit mode at once, without a new rendering of the document', async () => {
+  const { document, panel } = await openMd('fontedit.md');
+  panel.posted.length = 0;
+  panel.send({ type: 'setMode', mode: 'wysiwyg' });
+  await waitFor(() => lastOf(panel, 'markdownUpdate'), 1000, 'Edit');
+  for (const [key, value] of [['fontSize', 24], ['fontFamily', 'Georgia']]) {
+    panel.posted.length = 0;
+    setIn('globalValue', key, value);
+    T.fireConfigChange([`markdown.preview.${key}`]);
+    assert.equal((await waitFor(() => lastOf(panel, 'previewSettings'), 1000, key)).preview[key], value);
+    assert.equal(lastOf(panel, 'markdownUpdate'), undefined, 'an update could cross an edit on its way');
+  }
+  panel.posted.length = 0;
+  T.fireConfigChange(['markdown.preview.breaks', 'markdown.preview.lineHeight']);
+  await tick(20);
+  assert.deepEqual(panel.posted.map((m) => m.type), [], 'Edit does not use the other settings');
+  assert.equal(document.getText(), DOC);
+});
+
 // ===== M8 =====
 // (Panels of earlier tests stay open: each test links to a file of its own.)
 

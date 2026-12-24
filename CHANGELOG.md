@@ -45,6 +45,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the line you double-click in the Preview.
 - The Preview follows VS Code's settings `markdown.preview.breaks`, `markdown.preview.linkify`,
   `markdown.preview.typographer` and `markdown.preview.lineHeight`, also when you change them while the file is open.
+- The Preview and the Edit mode now use your `markdown.preview.fontSize` and `markdown.preview.fontFamily`. If you did not
+  set them, the text looks as before. Code keeps the editor font. A change shows at once, and the place you read stays.
 - **Images in the Preview:** right-click an image to **copy it as a picture** or **open the image file** in VS Code (a web
   image opens in your browser). With the keyboard: Tab to the image and press Enter or Shift+F10. If a web image cannot be
   copied as a picture, its address is copied.
@@ -69,6 +71,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   Before, it opened in the text editor. To keep that, set `markdown.preview.openMarkdownLinks` to `inEditor`.
 - A link in a diagram now opens from the full-screen view too, with the same link rules as in the Preview. Tab reaches the
   links there. A link to a heading closes the full-screen view and shows the heading.
+- Code blocks and tables have space around them, and code blocks have a thin border, in Preview and Edit. Before, two code
+  blocks in a row looked like one block.
 
 #### Delimited text and Markdown
 
@@ -90,6 +94,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - A switch between **Preview** and **Edit** keeps the place you were reading. Before, Edit started at the top of the file.
 - When Edit starts at a place in the file, the cursor is there too. Before, the first arrow key jumped to the top.
+- The text in **Mermaid** diagram boxes is complete and centred. Before, letters such as "g" and "p" lost their bottom part.
+- **Right-to-left text** (`dir="rtl"`): task checkboxes and the bars of quotes and alerts are on the right side of the text.
+  Before, the checkbox covered the first word. Code in such text stays left-to-right.
+- In the **High Contrast Dark** theme, a done task in the Preview shows its box. Before, it showed only the tick.
+- In the **High Contrast Light** theme, the text of code blocks in Edit is dark. Before, it was white on light grey.
 - A link to a heading that does not exist now says so in the toolbar. Before, a click did nothing.
 - A link or a contents entry to a heading inside a closed `<details>` block opens the block. Before, nothing happened.
 - The contents panel scrolls to the heading you read and marks it clearly. If the heading is in a collapsed entry, that

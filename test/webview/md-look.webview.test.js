@@ -29,6 +29,18 @@ const a = 1;
 | - | - |
 | 1 | 2 |
 
+| c | d |
+| - | - |
+| 3 | 4 |
+
+\`\`\`js
+const b = 2;
+\`\`\`
+
+\`\`\`js
+const c = 3;
+\`\`\`
+
 Last paragraph.
 `;
 const waitEditor = (view) => view.page.waitForFunction(() => document.querySelector('.md-wysiwyg:not([hidden]) .milkdown .ProseMirror'), { timeout: 20000, polling: 50 });
@@ -62,6 +74,12 @@ async function look(view, which) {
         const s = getComputedStyle(el);
         out[k] = Object.fromEntries(PROPS.map((p) => [p, s[p]]));
         out[k].bg = s.backgroundColor;
+        if (k === 'pre') {
+          out[k].border = `${s.borderTopWidth} ${s.borderTopColor}`;
+          // Preview: the space around the code is on the box that also holds the Copy button
+          const outer = getComputedStyle(el.closest('.md-code-block') || el);
+          Object.assign(out[k], { marginTop: outer.marginTop, marginBottom: outer.marginBottom });
+        }
       }
       return out;
     },
@@ -86,7 +104,7 @@ H.suite('markdown look (D3, D4)', ({ test }) => {
             diffs.push(`${k}: missing (${!!preview[k]}/${!!edit[k]})`);
             continue;
           }
-          for (const p of [...PROPS, 'bg']) if (preview[k][p] !== edit[k][p]) diffs.push(`${k}.${p}: preview ${preview[k][p]} | edit ${edit[k][p]}`);
+          for (const p of [...PROPS, 'bg', 'border']) if (preview[k][p] !== edit[k][p]) diffs.push(`${k}.${p}: preview ${preview[k][p]} | edit ${edit[k][p]}`);
         }
         if (process.env.FS_PROBE) console.log(theme, diffs.join('\n'));
         assert.deepEqual(diffs, []);
@@ -105,8 +123,8 @@ async function rhythm(view, root) {
 }
 
 H.suite('markdown look: layout, caret, resizing (D3, D4)', ({ test }) => {
-  test('Preview and Edit put every block at the same height', async (h) => {
-    await h.use(mdHost('look.md', DOC), {}, async (view) => {
+  for (const fontSize of [undefined, 10, 24, 36]) test(`Preview and Edit put every block at the same height, font size ${fontSize ?? 'not set'}`, async (h) => {
+    await h.use(mdHost('look.md', DOC.replace('1. first', '* [ ] task\n* [x] done\n\n1. first'), { preview: fontSize ? { fontSize } : {} }), {}, async (view) => {
       const preview = await rhythm(view, '.md-article');
       await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
       await waitEditor(view);
@@ -114,7 +132,7 @@ H.suite('markdown look: layout, caret, resizing (D3, D4)', ({ test }) => {
       const edit = await rhythm(view, '.ProseMirror');
       if (process.env.FS_PROBE) console.log('rhythm', preview.join(','), '|', edit.join(','));
       assert.equal(preview.length, edit.length);
-      preview.forEach((t, i) => assert.ok(Math.abs(t - edit[i]) <= 3, `block ${i}: preview ${t} vs edit ${edit[i]}`));
+      preview.forEach((t, i) => assert.ok(Math.abs(t - edit[i]) <= (fontSize === 10 ? 4 : 3) /* the task box does not get smaller */, `block ${i}: preview ${t} vs edit ${edit[i]}`));
     });
   });
 });

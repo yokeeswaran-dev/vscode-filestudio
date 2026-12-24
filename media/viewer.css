@@ -2244,7 +2244,7 @@ body.vscode-high-contrast-light .md-view {
 /* Lists */
 .md-view .md-article ul,
 .md-view .md-article ol {
-  padding-left: 2em;
+  padding-inline-start: 2em;
 }
 .md-view .md-article ul ul,
 .md-view .md-article ul ol,
@@ -2291,14 +2291,25 @@ body.vscode-high-contrast-light .md-view {
   list-style-type: none;
 }
 .md-view .md-article .task-list-item-checkbox {
-  margin: 0 0.35em 0.25em -1.5em;
+  margin: 0 0 0.25em;
+  margin-inline: -1.5em 0.35em;
   vertical-align: middle;
+  /* the browser's size (13px, em = 13.33px) at a text size of 14px or less; it grows with a bigger text */
+  width: max(13px, calc(var(--md-size) * 13 / 14));
+  height: max(13px, calc(var(--md-size) * 13 / 14));
+  font-size: calc(max(14px, var(--md-size)) * 20 / 21);
   cursor: pointer;
   accent-color: var(--vscode-button-background, var(--vscode-focusBorder));
 }
 .md-view .md-article .task-list-item-checkbox:focus-visible {
   outline: 1px solid var(--vscode-focusBorder);
   outline-offset: 1px;
+}
+/* High contrast dark: the box is filled with the button colour, black on black. Its edge is a shadow, so the text does not
+   move, and the focus outline stays outside it. */
+body.vscode-high-contrast:not(.vscode-high-contrast-light) .md-view .md-article .task-list-item-checkbox {
+  box-shadow: 0 0 0 1px var(--vscode-contrastBorder);
+  outline-offset: 2px;
 }
 /* A read-only document's tasks (and raw-HTML checkboxes) cannot be clicked. */
 .md-view .md-article .task-list-item-checkbox:disabled {
@@ -2312,7 +2323,7 @@ body.vscode-high-contrast-light .md-view {
   padding: 0.5em 1em;
   color: var(--vscode-editor-foreground);
   background: var(--vscode-textBlockQuote-background, transparent);
-  border-left: 0.25em solid var(--vscode-textBlockQuote-border, var(--md-border));
+  border-inline-start: 0.25em solid var(--vscode-textBlockQuote-border, var(--md-border));
 }
 .md-view .md-article blockquote > :first-child {
   margin-top: 0;
@@ -2336,7 +2347,7 @@ body.vscode-high-contrast-light .md-view {
 .md-view .md-article kbd {
   display: inline-block;
   padding: 3px 5px;
-  font: 11px/10px var(--md-code-font);
+  font: calc(var(--md-size) * 11 / 14) / calc(10 / 11) var(--md-code-font);
   vertical-align: middle;
   color: var(--vscode-keybindingLabel-foreground, var(--vscode-editor-foreground));
   background-color: var(--vscode-keybindingLabel-background, var(--md-subtle-bg));
@@ -2392,7 +2403,7 @@ body.vscode-high-contrast-light .md-view {
 
 /* Front matter (YAML block rendered as a key/value table) */
 .md-view .md-article table.front-matter {
-  font-size: 12px;
+  font-size: calc(var(--md-size) * 12 / 14);
   line-height: 1.5;
   color: var(--md-muted);
 }
@@ -2446,7 +2457,7 @@ body.vscode-high-contrast-light .md-view {
   line-height: 1.45;
   color: var(--vscode-editor-foreground);
   background-color: var(--vscode-textCodeBlock-background, var(--md-subtle-bg));
-  border: 1px solid var(--vscode-contrastBorder, transparent);
+  border: 1px solid var(--md-code-border);
   border-radius: 6px;
   tab-size: 4;
 }
@@ -2650,11 +2661,11 @@ body.vscode-reduce-motion .md-view .md-copy-button {
   background-color: var(--md-border-muted);
 }
 .md-view .md-article .footnotes {
-  font-size: 12px;
+  font-size: calc(var(--md-size) * 12 / 14);
   color: var(--md-muted);
 }
 .md-view .md-article .footnotes ol {
-  padding-left: 16px;
+  padding-inline-start: max(16px, calc(16em / 12));
 }
 .md-view .md-article .footnotes li {
   position: relative;
@@ -2668,7 +2679,7 @@ body.vscode-reduce-motion .md-view .md-copy-button {
   --md-alert-color: var(--vscode-charts-blue, var(--vscode-editorInfo-foreground));
   padding: 8px 16px;
   color: inherit;
-  border-left: 0.25em solid var(--md-alert-color);
+  border-inline-start: 0.25em solid var(--md-alert-color);
 }
 .md-view .md-article .markdown-alert > :first-child {
   margin-top: 0;
@@ -2689,8 +2700,8 @@ body.vscode-reduce-motion .md-view .md-copy-button {
 .md-view .md-article .markdown-alert .markdown-alert-title::before {
   content: '';
   flex: none;
-  width: 16px;
-  height: 16px;
+  width: max(16px, calc(16em / 14));
+  height: max(16px, calc(16em / 14));
   background-color: var(--md-alert-color);
   -webkit-mask: var(--md-alert-icon) center / contain no-repeat;
   mask: var(--md-alert-icon) center / contain no-repeat;
@@ -2754,7 +2765,7 @@ body.vscode-reduce-motion .md-view .md-copy-button {
   border: 1px dashed var(--md-muted);
   border-radius: 3px;
   color: var(--md-muted);
-  font-size: 12px;
+  font-size: calc(var(--md-size) * 12 / 14);
   line-height: 1.5;
   text-align: start;
   vertical-align: middle;
@@ -2840,6 +2851,7 @@ body.vscode-reduce-motion .md-view .md-copy-button {
 .md-view .md-article pre.md-mermaid-error-source {
   margin: 0;
   padding: 8px 12px;
+  border-color: var(--vscode-contrastBorder, transparent);
 }
 .md-view .md-mermaid-error .md-copy-button {
   top: 4px;
@@ -3537,6 +3549,7 @@ body.vscode-high-contrast-light .md-wysiwyg {
   --md-code-bg: color-mix(in srgb, var(--vscode-textCodeBlock-background, var(--vscode-editorWidget-background)), transparent 40%);
   /* the same tint as --md-border of .md-view (defined here too: the Edit view is not inside .md-view) */
   --md-table-border: color-mix(in srgb, var(--vscode-editor-foreground) 22%, transparent);
+  --md-code-border: var(--vscode-contrastBorder, color-mix(in srgb, var(--vscode-editor-foreground) 13%, transparent)); /* = --md-border-muted */
   --md-quote-bar: var(--vscode-textBlockQuote-border, var(--md-table-border));
   --md-page-pad: clamp(16px, 5vw, 48px);
 }
@@ -3563,6 +3576,11 @@ body.vscode-high-contrast-light .md-app {
    keeps moving while the blocks above get their real size. */
 .md-view .md-article.md-large > p {
   contain-intrinsic-size: auto 1.5em;
+}
+/* A diagram label is a paragraph in a box that Mermaid measured without our padding and line height: it would be cut. */
+.md-view .md-article .mermaid p {
+  padding: 0;
+  line-height: inherit;
 }
 .md-view .md-article h1,
 .md-view .md-article h2,
@@ -3609,21 +3627,43 @@ body.vscode-high-contrast-light .md-wysiwyg .milkdown .ProseMirror :not(pre) > c
   border-radius: 4px;
   background-color: var(--md-code-bg);
 }
-/* List rows are 32px tall in Edit (a 24px line and 4px above and below); the indent is 34px per level. */
+.md-wysiwyg .milkdown .ProseMirror pre:not(.fs-raw) {
+  border: 1px solid var(--md-code-border);
+}
+/* The colour of the block, as in the Preview: Crepe's inline-code colour is white in High Contrast Light. */
+.md-wysiwyg .milkdown .ProseMirror pre:not(.fs-raw) code {
+  color: inherit;
+}
+/* Code stays left-to-right in right-to-left text. */
+.md-view .md-article pre:not([dir]) {
+  direction: ltr;
+}
+/* List rows are 32px tall at 14px text and the indent is 34px per level; both grow with the text, the same in Edit (below).
+   A large document cuts what is outside the list box: a three-digit number must fit in the indent. */
 .md-view .md-article ul,
 .md-view .md-article ol {
   margin: 0;
-  padding-left: 34px;
+  padding-inline-start: max(34px, calc(34em / 14));
 }
 .md-view .md-article li > ul,
 .md-view .md-article li > ol {
-  margin-top: -3px; /* Edit: a row that holds a list is 29px high */
+  margin-top: calc(-0.1em - 1.6px); /* Edit: a row that holds a list is 29px high at 14px text */
 }
 .md-view .md-article li {
   padding: 4.8px 0;
 }
 .md-view .md-article li + li {
   margin-top: 0;
+}
+/* Crepe's marker box is 24px x 32px at every text size. */
+.md-wysiwyg .milkdown .milkdown-list-item-block li .label-wrapper,
+.md-wysiwyg .milkdown .milkdown-list-item-block li .label-wrapper .label {
+  width: max(24px, calc(34em / 14 - 10px));
+  height: calc(1.6em + 9.6px);
+}
+.md-wysiwyg .milkdown .milkdown-list-item-block li .label-wrapper svg {
+  width: max(24px, calc(24em / 14));
+  height: max(24px, calc(24em / 14));
 }
 .md-view .md-article li > p,
 .md-view .md-article li > p:first-child {
@@ -3637,14 +3677,15 @@ body.vscode-high-contrast-light .md-wysiwyg .milkdown .ProseMirror :not(pre) > c
 .md-view .md-article blockquote {
   position: relative;
   margin: 4px 0;
-  padding: 0 0 0 40px;
+  padding: 0;
+  padding-inline-start: 40px;
   background: transparent;
-  border-left: 0;
+  border-inline-start: 0;
 }
 .md-view .md-article blockquote::before {
   content: '';
   position: absolute;
-  left: 0;
+  inset-inline-start: 0;
   top: 4px;
   bottom: 4px;
   width: 4px;
@@ -3659,12 +3700,26 @@ body.vscode-high-contrast-light .md-wysiwyg .milkdown .ProseMirror :not(pre) > c
 .md-view .md-article table {
   margin: 4px 0;
 }
+/* Code blocks and tables of the page do not touch the blocks around them (the same in Edit). */
+.md-view .md-article > .md-code-block,
+.md-view .md-article > pre,
+.md-view .md-article > table:not(.front-matter),
+.md-wysiwyg .milkdown .ProseMirror > pre,
+.md-wysiwyg .milkdown .ProseMirror > table,
+.md-wysiwyg .milkdown .ProseMirror > .milkdown-table-block {
+  margin: 8px 0;
+}
+/* Two code blocks in a row do not touch in a list item or a quote either. */
+.md-view .md-article .md-code-block + .md-code-block,
+.md-wysiwyg .milkdown .ProseMirror pre + pre {
+  margin-top: 8px;
+}
 .md-view .md-article th {
   font-weight: 700;
 }
 .md-view .md-article th,
 .md-view .md-article td {
-  padding: 7.3px 16px; /* Edit: 4px cell + a paragraph with 4px above and below */
+  padding: calc(8px - 0.05em) 16px; /* Edit: 4px cell + a paragraph with 4px above and below and a lower line */
   border: 1px solid var(--md-table-border);
 }
 .md-view .md-article tbody tr:nth-child(2n) {
@@ -3680,6 +3735,10 @@ body.vscode-high-contrast-light .md-wysiwyg .milkdown .ProseMirror :not(pre) > c
 .md-wysiwyg .milkdown pre,
 .md-wysiwyg .milkdown .cm-editor {
   font-family: var(--crepe-font-code);
+}
+/* The handles have a fixed size: their icon must not move with the line of a bigger text. */
+.md-wysiwyg .milkdown .milkdown-table-block .handle {
+  font-size: 12.25px;
 }
 .md-wysiwyg .milkdown .milkdown-table-block th,
 .md-wysiwyg .milkdown .milkdown-table-block td {

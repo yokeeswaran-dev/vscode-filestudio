@@ -37,7 +37,7 @@ suite('Markdown Preview: links and settings (0.2.2, real VS Code)', () => {
   });
   teardown(async () => {
     await vscode.workspace.getConfiguration('markdown.preview').update('openMarkdownLinks', undefined, vscode.ConfigurationTarget.Global);
-    await vscode.workspace.getConfiguration('markdown.preview').update('breaks', undefined, vscode.ConfigurationTarget.Global);
+    for (const key of ['breaks', 'fontSize', 'fontFamily']) await vscode.workspace.getConfiguration('markdown.preview').update(key, undefined, vscode.ConfigurationTarget.Global);
     assert.equal(h.readBytes(from).toString(), FROM);
     assert.equal(h.readBytes(to).toString(), TO);
     await h.closeAll();
@@ -77,5 +77,30 @@ suite('Markdown Preview: links and settings (0.2.2, real VS Code)', () => {
     const update = record.stop()[0].find((m) => m.type === 'markdownUpdate');
     assert.ok(update, 'the Preview was rendered again');
     assert.match(update.html, /one<br>/);
+  });
+
+  test('L2: markdown.preview.fontSize and fontFamily reach the open Preview only while the user has set them', async () => {
+    const config = () => vscode.workspace.getConfiguration('markdown.preview');
+    assert.equal(typeof config().get('fontSize'), 'number', 'VS Code has a default size');
+    const after = async (key, value) => {
+      const record = t.record(from.toString());
+      await config().update(key, value, vscode.ConfigurationTarget.Global);
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      const { fontSize, fontFamily } = record.stop()[0].findLast((m) => m.type === 'markdownUpdate').preview;
+      return { fontSize, fontFamily };
+    };
+    assert.deepEqual(await after('fontSize', 20), { fontSize: 20, fontFamily: undefined });
+    assert.deepEqual(await after('fontFamily', 'Georgia'), { fontSize: 20, fontFamily: 'Georgia' });
+    assert.deepEqual(await after('fontSize', undefined), { fontSize: undefined, fontFamily: 'Georgia' });
+    assert.deepEqual(await after('fontFamily', undefined), { fontSize: undefined, fontFamily: undefined });
+  });
+
+  test('L2: a changed font size reaches Edit mode without a new rendering', async () => {
+    await t.post(from.toString(), { type: 'setMode', mode: 'wysiwyg' });
+    const record = t.record(from.toString());
+    await vscode.workspace.getConfiguration('markdown.preview').update('fontSize', 24, vscode.ConfigurationTarget.Global);
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const sent = record.stop()[0].filter((m) => m.type === 'previewSettings' || m.type === 'markdownUpdate');
+    assert.deepEqual(sent.map((m) => [m.type, m.preview.fontSize]), [['previewSettings', 24]]);
   });
 });

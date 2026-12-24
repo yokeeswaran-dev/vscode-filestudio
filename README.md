@@ -109,7 +109,8 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
   Ctrl+0, Ctrl+wheel or the buttons in the toolbar. Ctrl+wheel over a diagram zooms the diagram.
 - A link to another Markdown file opens in the FileStudio Preview, at the linked heading. To open it in the text editor,
   set VS Code's `markdown.preview.openMarkdownLinks` to `inEditor`.
-- The Preview follows VS Code's settings `markdown.preview.breaks`, `linkify`, `typographer` and `lineHeight`.
+- The Preview follows VS Code's settings `markdown.preview.breaks`, `linkify`, `typographer`, `lineHeight`, `fontSize` and
+  `fontFamily`. The Edit mode uses the same font size and family.
 - Edit writes back only the parts you change. Line endings, spaces and everything you did not touch stay as
   they were.
 - Edit mode shows a clear text caret in the theme's cursor colour. The Preview scales with the panel: wide tables and

@@ -134,6 +134,9 @@ export interface RowsStale {
 export interface MdPreviewSettings {
   /** markdown.preview.lineHeight, when it is not VS Code's default (then FileStudio's own line heights are used). */
   lineHeight?: number;
+  /** markdown.preview.fontSize (px) and fontFamily, only when the user set them (then FileStudio's own font is not used). */
+  fontSize?: number;
+  fontFamily?: string;
   /** fileStudio.markdown.doubleClickToTextEdit is on. */
   doubleClickToTextEdit?: boolean;
 }
@@ -347,6 +350,8 @@ export type HostMessage =
    */
   | { type: 'patch'; version: number; patches: RowsPatch[]; stale?: RowsStale[]; sheets?: SheetMeta[]; styles?: [number, CellStyle][] }
   | { type: 'editState'; state: EditState }
+  /** (0.2.2) Markdown in Edit mode: a font setting changed. Not a markdownUpdate: that one could cross an edit on its way. */
+  | { type: 'previewSettings'; preview: MdPreviewSettings }
   /** P5: recalculation progress. */
   | { type: 'recalcState'; busy: boolean; done?: number; total?: number; circular?: string }
   /** P3/P4: answer to `find`. */
@@ -6620,12 +6625,14 @@ function resolveMarkdownResource(href: string, documentUri: vscode.Uri, webview:
 const MD_DOUBLE_CLICK_SETTING = 'fileStudio.markdown.doubleClickToTextEdit';
 /** VS Code's default of markdown.preview.lineHeight: FileStudio then keeps its own line heights (the look of Edit mode). */
 const MD_DEFAULT_LINE_HEIGHT = 1.6;
-/** Settings an open Preview follows. */
+/** Settings an open Preview follows; Edit mode follows only the font. */
+const MD_FONT_SETTINGS = ['markdown.preview.fontSize', 'markdown.preview.fontFamily'];
 const MD_PREVIEW_SETTINGS = [
   'markdown.preview.breaks',
   'markdown.preview.linkify',
   'markdown.preview.typographer',
   'markdown.preview.lineHeight',
+  ...MD_FONT_SETTINGS,
   MD_DOUBLE_CLICK_SETTING,
 ];
 
@@ -6639,11 +6646,25 @@ function mdRenderSettings(uri: vscode.Uri): { breaks: boolean; linkify: boolean;
   };
 }
 
-function mdPreviewSettings(uri: vscode.Uri): MdPreviewSettings {
+/** The value of a markdown.preview setting that the user set in any scope; undefined for VS Code's default. */
+function mdUserSetting(document: vscode.TextDocument, key: string): unknown {
+  const config = vscode.workspace.getConfiguration('markdown.preview', document);
+  const set = config.inspect(key);
+  const values = [set?.globalValue, set?.workspaceValue, set?.workspaceFolderValue, set?.globalLanguageValue, set?.workspaceLanguageValue, set?.workspaceFolderLanguageValue];
+  return values.some((value) => value !== undefined) ? config.get<unknown>(key) : undefined;
+}
+
+function mdPreviewSettings(document: vscode.TextDocument): MdPreviewSettings {
+  const { uri } = document;
+  const fontSize = mdUserSetting(document, 'fontSize');
+  const family = mdUserSetting(document, 'fontFamily');
+  const fontFamily = typeof family === 'string' ? family.trim() : '';
   const lineHeight = vscode.workspace.getConfiguration('markdown.preview', uri).get<unknown>('lineHeight');
   return {
     // 0.6 is the smallest line height of VS Code's own preview too.
     ...(typeof lineHeight === 'number' && Number.isFinite(lineHeight) && lineHeight !== MD_DEFAULT_LINE_HEIGHT ? { lineHeight: Math.max(0.6, lineHeight) } : {}),
+    ...(typeof fontSize === 'number' && Number.isFinite(fontSize) ? { fontSize: Math.min(72, Math.max(6, fontSize)) } : {}),
+    ...(fontFamily && fontFamily.length <= 500 ? { fontFamily } : {}),
     ...(vscode.workspace.getConfiguration('fileStudio', uri).get<boolean>('markdown.doubleClickToTextEdit') === true ? { doubleClickToTextEdit: true } : {}),
   };
 }
@@ -7229,7 +7250,7 @@ class MarkdownView {
         version,
         eol,
         limits,
-        preview: mdPreviewSettings(this.document.uri),
+        preview: mdPreviewSettings(this.document),
         ...(this.document.uri.scheme === 'untitled' ? {} : { resourceBase: resourceBaseOf(this.document.uri, this.session.webview) }),
       };
       if (this.mode === 'wysiwyg') {
@@ -7269,9 +7290,14 @@ class MarkdownView {
     if (link?.fragment) this.session.post({ ...link, opened: true });
   }
 
-  /** (0.2.2) A preview setting changed. Edit mode does not use them: the switch to Preview renders with the new ones. */
+  /** (0.2.2) A preview setting changed. Edit mode uses only the font: the switch to Preview renders with the other ones. */
   private onPreviewSettings(e: vscode.ConfigurationChangeEvent): void {
-    if (this.mode !== 'preview' || !MD_PREVIEW_SETTINGS.some((setting) => e.affectsConfiguration(setting, this.document.uri))) return;
+    const changed = (settings: string[]): boolean => settings.some((setting) => e.affectsConfiguration(setting, this.document));
+    if (this.mode === 'wysiwyg') {
+      if (this.session.isReady && changed(MD_FONT_SETTINGS)) this.session.post({ type: 'previewSettings', preview: mdPreviewSettings(this.document) });
+      return;
+    }
+    if (!changed(MD_PREVIEW_SETTINGS)) return;
     this.rerender.cancel();
     this.pushUpdate();
   }

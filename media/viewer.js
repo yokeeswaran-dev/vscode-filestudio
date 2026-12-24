@@ -172,6 +172,9 @@ function dispatch(msg) {
       mdOnEditState(msg); // P6 (ignored unless the view is Markdown)
       if (currentKind() !== 'markdown' && acceptsViewMessage(msg.type, ['sheet', 'csv'])) onEditState(msg);
       break;
+    case 'previewSettings':
+      mdOnPreviewSettings(msg);
+      break;
     case 'recalcState':
       /* P5 */ break;
     case 'findResult':
@@ -10832,7 +10835,7 @@ function formatCount(n) {
  *   returnMode?: string, preview?: MdPreviewSettings }} MdMessage  Fields shared by `init` (kind 'markdown') and
  *   `markdownUpdate` (`readOnly`: the document cannot be edited, task checkboxes are disabled; an update without it
  *   keeps the current state). `startLine` / `returnMode` (0.2.2, init only): the way back from Text edit.
- * @typedef {{ lineHeight?: number, doubleClickToTextEdit?: boolean }} MdPreviewSettings  (0.2.2) settings the Preview follows
+ * @typedef {{ lineHeight?: number, fontSize?: number, fontFamily?: string, doubleClickToTextEdit?: boolean }} MdPreviewSettings  (0.2.2) settings the Preview follows
  * @typedef {{ key: string, dark: boolean, variables: Record<string, string | boolean> }} MdMermaidTheme
  *   Mermaid 'base' theme whose themeVariables are derived from the VS Code theme's colours (see mdMermaidTheme);
  *   `key` identifies it in the SVG cache and tells when diagrams must be re-themed.
@@ -11040,6 +11043,7 @@ function showMarkdown(msg) {
     mdState.article = article;
     mdBlocks = [...blocks, ...deferred];
     root.replaceChildren(mdBuildFrame(view));
+    mdApplyFont();
     mdZoomInit();
     listen(window, 'keydown', mdPreviewOnKeyDown, true);
     listen(window, 'keydown', mdJumpOnKeyDown, true);
@@ -11096,9 +11100,7 @@ function updateMarkdown(msg) {
     const html = typeof msg.html === 'string' ? msg.html : '';
     // (0.2.2) The same source: a setting changed. The blocks are the same ones, only drawn in another way.
     const sameSource = !mdState.pending && msg.source === mdState.source;
-    const place = msg.preview?.lineHeight !== mdx.preview.lineHeight ? mdTakePlace(mdState.view, mdState.article) : null;
     mdAcceptMessage(msg);
-    mdPutPlace(mdState.view, mdState.article, place);
     if (mdFrameOnUpdate(msg)) return; // WYSIWYG / frame (P6)
     if (html === mdState.html) {
       // Same output (the change did not affect the rendering): only the document version moved on. A pending
@@ -11132,10 +11134,42 @@ function mdAcceptMessage(msg) {
   mdState.version = Number.isFinite(msg.version) ? msg.version : mdState.version;
   mdState.toc = Array.isArray(msg.toc) ? msg.toc : [];
   mdState.source = typeof msg.source === 'string' ? msg.source : '';
-  mdx.preview = msg.preview && typeof msg.preview === 'object' ? msg.preview : {};
-  const lineHeight = mdx.preview.lineHeight;
-  mdState.view?.classList.toggle('md-line-height', typeof lineHeight === 'number');
-  mdState.view?.style.setProperty('--md-line-height', typeof lineHeight === 'number' ? String(lineHeight) : '');
+  mdApplyPreview(msg.preview);
+}
+
+/**
+ * (0.2.2) The settings of the preview (an init / update, or `previewSettings` in Edit): the view on screen keeps its place.
+ * @param {MdPreviewSettings | undefined} preview
+ */
+function mdApplyPreview(preview) {
+  const { view, article } = mdState;
+  const old = mdx.preview;
+  mdx.preview = preview && typeof preview === 'object' ? preview : {};
+  const { lineHeight, fontSize, fontFamily } = mdx.preview;
+  const newFont = fontSize !== old.fontSize || fontFamily !== old.fontFamily;
+  const place = view && article && !view.hidden && (newFont || lineHeight !== old.lineHeight) ? mdTakePlace(view, article) : null;
+  const putEditor = newFont ? mdwTakePlace() : null;
+  view?.classList.toggle('md-line-height', typeof lineHeight === 'number');
+  view?.style.setProperty('--md-line-height', typeof lineHeight === 'number' ? String(lineHeight) : '');
+  mdApplyFont();
+  if (view && article) mdPutPlace(view, article, place);
+  putEditor?.();
+}
+
+/** `previewSettings` (Edit only). @param {Extract<HostMessage, { type: 'previewSettings' }>} msg */
+function mdOnPreviewSettings(msg) {
+  if (currentKind() === 'markdown' && mdFrame) mdApplyPreview(msg.preview);
+}
+
+/** (0.2.2) markdown.preview.fontSize and fontFamily: the frame hands them to Preview and Edit (viewer.css, SHARED LOOK). */
+function mdApplyFont() {
+  const style = mdFrame?.app.style;
+  const { fontSize, fontFamily } = mdx.preview;
+  // setProperty ignores a text with other CSS in it (`x; color: red`): without the removal the old value would stay.
+  for (const [name, value] of [['size', typeof fontSize === 'number' ? `${fontSize}px` : ''], ['family', typeof fontFamily === 'string' ? fontFamily : '']]) {
+    style?.removeProperty(`--vscode-markdown-font-${name}`);
+    style?.setProperty(`--vscode-markdown-font-${name}`, value);
+  }
 }
 
 // ----- MARKDOWN: BLOCKS -----
@@ -11740,6 +11774,32 @@ function mdPickScrollAnchor(view, article, survives) {
   return { anchor, offset: anchor.getBoundingClientRect().top - view.getBoundingClientRect().top };
 }
 
+/** The parts of a list, table or quote that grow on their own (not the text in a table cell or a diagram). */
+const MD_ROWS = 'li, tr, pre, :is(p, h1, h2, h3, h4, h5, h6):not(td *, th *, svg *)';
+
+/**
+ * (0.2.2) Index in `block.querySelectorAll(MD_ROWS)` of the last row that starts at or above `top`; -1 = none. The rows of a
+ * tall block do not all grow alike, so the place in the block is kept by its row.
+ * @param {Element} block
+ * @param {number} top
+ */
+function mdRowAt(block, top) {
+  const rows = block.querySelectorAll(MD_ROWS);
+  for (let i = rows.length - 1; i >= 0; i--) if (rows[i].getBoundingClientRect().top <= top && rows[i].checkVisibility()) return i;
+  return -1;
+}
+
+/**
+ * Where a block or row must start (px from the top of the view) after its height changed: its part above the view grows with it.
+ * @param {number} offset the start before the change
+ * @param {number} height the height before the change
+ * @param {number} now the height after it
+ */
+function mdGrownOffset(offset, height, now) {
+  const above = clamp(-offset, 0, height);
+  return height > 0 ? offset + above - (above * now) / height : offset;
+}
+
 /**
  * (0.2.2) The reading place before the same blocks are drawn in another way (page zoom, a setting of the preview), for
  * mdPutPlace. Null at the very top.
@@ -11750,7 +11810,10 @@ function mdTakePlace(view, article) {
   const at = mdPickScrollAnchor(view, article, () => true);
   if (!at) return null;
   const blocks = Array.from(article.children);
-  return { index: blocks.indexOf(at.anchor), count: blocks.length, offset: at.offset, height: at.anchor.getBoundingClientRect().height };
+  const top = view.getBoundingClientRect().top;
+  const row = mdRowAt(at.anchor, top);
+  const rect = (at.anchor.querySelectorAll(MD_ROWS)[row] ?? at.anchor).getBoundingClientRect();
+  return { index: blocks.indexOf(at.anchor), row, count: blocks.length, offset: rect.top - top, height: rect.height };
 }
 
 /**
@@ -11763,9 +11826,8 @@ function mdPutPlace(view, article, place) {
   if (!place || article.children.length !== place.count) return false;
   const block = article.children[place.index];
   mdLayOutBlock(article, block);
-  // The part of the block above the view grows with it.
-  const grown = place.offset < 0 && place.height > 0 ? block.getBoundingClientRect().height / place.height : 1;
-  mdKeepScroll(view, mdState.scroll, block, place.offset * grown, null);
+  const row = block.querySelectorAll(MD_ROWS)[place.row] ?? block;
+  mdKeepScroll(view, mdState.scroll, row, mdGrownOffset(place.offset, place.height, row.getBoundingClientRect().height), null);
   return true;
 }
 
@@ -17445,9 +17507,18 @@ function mdwScrollToLine(line) {
     if (dom && !dom.isConnected) dom = mdwItemDom(line);
     if (dom) scroller.scrollTop += dom.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
   };
+  mdwKeepAligned(scroller, align);
+  mdTocCurrentSoon();
+}
+
+/**
+ * Runs `align` now and in the next frame. The lite editor: the blocks near the new view get their real height a few frames
+ * later (viewer.css): keep aligning, until the user scrolls or clicks.
+ * @param {HTMLElement} scroller
+ * @param {() => void} align
+ */
+function mdwKeepAligned(scroller, align) {
   align();
-  // The lite editor: the blocks near the new view get their real height a few frames later (viewer.css): keep aligning,
-  // until the user scrolls or clicks.
   let frames = mdw.lite ? 10 : 0;
   const user = ['wheel', 'keydown', 'pointerdown', 'touchstart'];
   const stop = () => {
@@ -17461,7 +17532,39 @@ function mdwScrollToLine(line) {
     requestAnimationFrame(again);
   };
   requestAnimationFrame(again);
-  mdTocCurrentSoon();
+}
+
+/**
+ * (0.2.2) The reading place of the editor before its font changes. The returned function puts it back: the same row at the
+ * top, and the caret in view if it was in view. Null when the editor is not on screen.
+ * @returns {(() => void) | null}
+ */
+function mdwTakePlace() {
+  const scroller = mdFrame?.wysiwyg;
+  const mw = mdw.mw;
+  if (!scroller || scroller.hidden || !mdw.ready || !mdw.editor || !mw) return null;
+  const view = mdw.editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
+  const box = () => scroller.getBoundingClientRect();
+  /** How far the caret is below (+) or above (-) the view. */
+  const caretOut = () => {
+    const caret = view.coordsAtPos(view.state.selection.head);
+    const { top, bottom } = box();
+    return Math.max(0, caret.bottom - bottom) || Math.min(0, caret.top - top);
+  };
+  const seen = caretOut() === 0;
+  const block = scroller.scrollTop > 0 ? mdwBlockDom().find(({ dom }) => dom && dom.getBoundingClientRect().bottom > box().top)?.dom : null;
+  const row = block ? (block.querySelectorAll(MD_ROWS)[mdRowAt(block, box().top)] ?? block) : null;
+  const rect = row?.getBoundingClientRect();
+  const offset = rect ? rect.top - box().top : 0;
+  return () =>
+    mdwKeepAligned(scroller, () => {
+      if (row && rect && row.isConnected) {
+        const now = row.getBoundingClientRect();
+        scroller.scrollTop += now.top - box().top - mdGrownOffset(offset, rect.height, now.height);
+      }
+      const out = seen ? caretOut() : 0;
+      if (out) scroller.scrollTop += out + Math.sign(out) * 8;
+    });
 }
 
 /** The source line of the block at the top of the editor (for the highlighted TOC entry). */
