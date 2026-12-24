@@ -10960,6 +10960,7 @@ function showMarkdown(msg) {
     const status = h('div', { class: 'fv-sr-only', role: 'status', 'aria-live': 'polite' });
     view.append(status);
     mdWatchImages(view);
+    mdWatchLinks(view);
 
     mdState.view = view;
     mdState.article = null;
@@ -11002,6 +11003,8 @@ function showMarkdown(msg) {
     root.replaceChildren(mdBuildFrame(view));
     mdZoomInit();
     listen(window, 'keydown', mdPreviewOnKeyDown, true);
+    listen(window, 'keydown', mdJumpOnKeyDown, true);
+    listen(window, 'resize', mdShowStatus);
 
     mdHoldOnResize(view, article, mdState.scroll);
     mdRestoreScroll(view, article, saved);
@@ -11070,6 +11073,7 @@ function updateMarkdown(msg) {
     mdState.html = html;
     mdPatchArticle(html, sameSource)
       .then(mdPreviewToStartLine)
+      .then(mdTocCurrentSoon)
       .catch((err) => mdFail(err, 'Could not update the Markdown preview.', true));
   } catch (err) {
     mdFail(err, 'Could not update the Markdown preview.', true);
@@ -11156,6 +11160,7 @@ function mdMaterializeBlocks(raws, theme, staging) {
   mdAddCopyButtons(holder);
   mdSetTasksReadOnly(holder);
   mdAddImageStops(holder);
+  mdWatchMissingImages(holder);
   for (const div of mdCollectDiagrams(holder)) mdShowCachedDiagram(div, theme);
   for (const wrapper of Array.from(holder.children)) {
     const block = blocks[Number(wrapper.getAttribute('data-md-block'))];
@@ -11756,10 +11761,20 @@ function mdBlockLine(block) {
 function mdSaveScroll(view) {
   const article = mdState.article;
   if (!article || view !== mdState.view) return;
+  const { line, offset, top } = mdReadingPlace(view, article);
+  setStateKey(MD_STATE_SCROLL_KEY, { line, offset, top });
+}
+
+/**
+ * The position mdSaveScroll keeps, and its block.
+ * @param {HTMLElement} view
+ * @param {HTMLElement} article
+ */
+function mdReadingPlace(view, article) {
   const blocks = Array.from(article.children);
   const viewRect = view.getBoundingClientRect();
-  /** @type {MdSavedScroll} */
-  const saved = { line: null, offset: 0, top: Math.round(view.scrollTop) };
+  /** @type {MdSavedScroll & { block: Element | null }} */
+  const saved = { line: null, offset: 0, top: Math.round(view.scrollTop), block: null };
   const first = Math.min(mdFirstVisibleBlock(view, blocks), blocks.length - 1);
   /** @param {number} i */
   const pick = (i) => {
@@ -11767,6 +11782,7 @@ function mdSaveScroll(view) {
     if (line === null) return false;
     saved.line = line;
     saved.offset = Math.round(blocks[i].getBoundingClientRect().top - viewRect.top);
+    saved.block = blocks[i];
     return true;
   };
   let found = false;
@@ -11776,7 +11792,7 @@ function mdSaveScroll(view) {
     if (top >= viewRect.top) found = pick(i);
   }
   for (let i = first; i >= 0 && !found; i--) found = pick(i);
-  setStateKey(MD_STATE_SCROLL_KEY, saved);
+  return saved;
 }
 
 /** @returns {MdSavedScroll | null} the position persisted by a previous view of this webview, if any */
@@ -13216,6 +13232,59 @@ function mdAddImageStops(container) {
   });
 }
 
+/**
+ * (0.2.2) An image that cannot be loaded is hidden and a box says which file it is. Called before the blocks take their nodes: an
+ * image can fail before it is in the article, and one at the top level needs a parent, so that its box is part of the block.
+ * @param {HTMLElement} holder
+ */
+function mdWatchMissingImages(holder) {
+  holder.querySelectorAll('img').forEach((img) => {
+    if (img.hidden || img.closest('.mermaid')) return; // hidden by the document: it stays so
+    const place = img.closest('picture') ?? img;
+    if (place.parentElement?.hasAttribute('data-md-block')) {
+      const wrapper = h('span');
+      place.replaceWith(wrapper);
+      wrapper.append(place);
+    }
+    /** @type {HTMLElement | null} */
+    let box = null;
+    img.addEventListener('error', () => {
+      box?.remove();
+      box = mdMissingImageBox(img);
+      img.hidden = true;
+      place.after(box);
+      if (mdState.view) mdHoldScroll(mdState.view, mdState.scroll);
+    });
+    img.addEventListener('load', () => {
+      if (!box) return;
+      box.remove();
+      box = null;
+      img.hidden = false;
+    });
+  });
+}
+
+/** @param {HTMLImageElement} img */
+function mdMissingImageBox(img) {
+  const src = (img.getAttribute('src') || '').trim();
+  const original = img.getAttribute('data-src') || '';
+  // The path of the document, like mdImageHref: a data-src of raw HTML beside a web address is not it.
+  let path = original && mdIsRelativeReference(original) && mdIsResourceUri(img.src) ? original : src;
+  if (img.currentSrc && img.currentSrc !== img.src) path = mdResourcePath(img.currentSrc); // the file of <picture> or srcset
+  const shown = path.length > 200 ? `${path.slice(0, 98)}...${path.slice(-98)}` : path;
+  const why = !path || /^data:/i.test(path) ? 'Image cannot be shown.' : `${/^http:/i.test(path) ? 'Only https images are shown' : 'Image not found or cannot be shown'}: ${shown}`;
+  const alt = (img.getAttribute('alt') || '').trim();
+  return h('span', { class: 'md-img-missing' }, alt ? h('span', { class: 'md-img-missing-alt' }, alt) : null, alt ? ' \u2013 ' : null, why);
+}
+
+/** The path from the folder of the document for a resource address (above the folder: the file name); another address as it is. @param {string} url */
+function mdResourcePath(url) {
+  if (!mdIsResourceUri(url)) return url;
+  const path = url.replace(/[?#].*$/s, '');
+  const base = mdx.resourceBase ? new URL(mdx.resourceBase, location.href).href : '';
+  return base && path.startsWith(base) ? path.slice(base.length) : path.slice(path.lastIndexOf('/') + 1);
+}
+
 /** The name of an image without alt text: its title, else "Image" and the file name. @param {HTMLImageElement} img @returns {string} */
 function mdImageName(img) {
   const title = (img.getAttribute('title') || '').trim();
@@ -13254,7 +13323,7 @@ function mdImageOf(target) {
   if (!(target instanceof Element) || !mdState.article || !mdState.article.contains(target) || target.closest('.mermaid')) return null;
   const images = target.matches('a, summary') ? target.querySelectorAll('img') : [target];
   const img = images.length === 1 || !(target.textContent || '').trim() ? images[0] : null;
-  return img instanceof HTMLImageElement ? img : null;
+  return img instanceof HTMLImageElement && !img.hidden ? img : null;
 }
 
 /**
@@ -13818,16 +13887,22 @@ function mdOnClick(event) {
 function mdRouteLink(event, link, scope, toc, keeper) {
   event.preventDefault();
   event.stopPropagation();
+  const target = mdLinkTarget(link);
+  if (target.startsWith('#')) {
+    const go = () => mdScrollToFragment(scope, target.slice(1), toc, keeper);
+    if (scope === mdState.article) mdJump(go);
+    else go();
+  } else if (target) post({ type: 'openLink', href: target });
+}
+
+/**
+ * What a click on the link opens: `#fragment`, or the address for the host. '' for a plain named anchor.
+ * @param {Element} link
+ */
+function mdLinkTarget(link) {
   // SVG links (e.g. inside an inline <svg>) may still use the legacy xlink:href attribute.
-  const raw = link.getAttribute('href') ?? link.getAttributeNS(MD_XLINK_NS, 'href');
-  if (raw === null) return; // plain named anchor
-  const href = raw.trim();
-  if (href.startsWith('#')) {
-    mdScrollToFragment(scope, href.slice(1), toc, keeper);
-    return;
-  }
-  const target = mdOriginalHref(link, href) ?? href;
-  if (target) post({ type: 'openLink', href: target });
+  const href = (link.getAttribute('href') ?? link.getAttributeNS(MD_XLINK_NS, 'href') ?? '').trim();
+  return href.startsWith('#') ? href : (mdOriginalHref(link, href) ?? href);
 }
 
 /**
@@ -13868,6 +13943,65 @@ function mdIsResourceUri(href) {
 }
 
 /**
+ * (0.2.2) While the pointer is over a link, its tooltip shows the address that a click opens, after the author's own titles
+ * (they cannot hide it); a footnote number shows its note. Set only then and taken back, so a link reached with Tab is read as before.
+ * @param {HTMLElement} view
+ */
+function mdWatchLinks(view) {
+  /** @type {Element | null} */
+  let over = null;
+  /** @type {(() => void)[]} */
+  let undo = [];
+  const show = (/** @type {Element | null} */ link) => {
+    if (link === over) return;
+    for (const back of undo) back();
+    undo = [];
+    over = link;
+    const text = link ? mdLinkTip(link) : '';
+    if (!link || !text) return;
+    const tip = (/** @type {string | null} */ title) => {
+      const own = mdCut((title ?? '').replace(/\s+/g, ' ').trim(), 200);
+      return own ? `${own}\n${text}` : text;
+    };
+    for (const el of [link, ...link.querySelectorAll('[title]')]) {
+      const title = el.getAttribute('title');
+      el.setAttribute('title', tip(title));
+      undo.push(() => (title === null ? el.removeAttribute('title') : el.setAttribute('title', title)));
+    }
+    // In an SVG the tooltip is the nearest <title> element, not the attribute.
+    if (link instanceof SVGElement && !link.querySelector('title')) {
+      const own = document.createElementNS(link.namespaceURI, 'title');
+      link.prepend(own);
+      undo.push(() => own.remove());
+    }
+    for (const el of link.querySelectorAll('title')) {
+      const title = el.textContent;
+      el.textContent = tip(title);
+      undo.push(() => (el.textContent = title));
+    }
+  };
+  view.addEventListener('pointerover', (event) => {
+    const link = event.target instanceof Element ? event.target.closest(MD_LINK_SELECTOR) : null;
+    show(link && mdState.article?.contains(link) && !link.closest('.mermaid') ? link : null);
+  });
+  view.addEventListener('pointerleave', () => show(null));
+}
+
+/** @param {Element} link */
+function mdLinkTip(link) {
+  const target = mdLinkTarget(link);
+  const note = target.startsWith('#') && link.closest('.footnote-ref') ? mdState.article?.querySelector(`#${CSS.escape(MD_ID_PREFIX + target.slice(1))}`) : null;
+  if (note) {
+    const copy = /** @type {Element} */ (note.cloneNode(true));
+    copy.querySelectorAll(`.footnote-backref, ${MD_FIND_SKIP}`).forEach((el) => el.remove());
+    const text = (copy.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (text) return mdCut(text, 200);
+  }
+  // Line breaks and characters that turn the direction of the text could show another address.
+  return mdCut(target.replace(/[\s\u0000-\u001f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, encodeURIComponent), 300);
+}
+
+/**
  * `scrollToFragment`: the host found that a clicked link points to this very document (`readme.md#usage`,
  * `self.docx#bookmark`): behave like an in-page `#usage` link.
  * @param {Extract<HostMessage, { type: 'scrollToFragment' }>} msg
@@ -13877,7 +14011,10 @@ function mdOnScrollToFragment(msg) {
   if (currentKind() === 'docx') {
     if (docxState.page) mdScrollToFragment(docxState.page, fragment, null, docxState.scroll);
   } else if (mdState.article) {
-    mdGoToLink(mdState.article, msg.fragment, fragment, msg.line);
+    const article = mdState.article;
+    const go = () => mdGoToLink(article, msg.fragment, fragment, msg.line);
+    if (msg.opened || mdState.mode !== 'preview') go();
+    else mdJump(go);
   }
 }
 
@@ -13890,9 +14027,13 @@ function mdOnScrollToFragment(msg) {
  */
 function mdGoToLink(article, id, fragment, line) {
   if (mdState.mode === 'wysiwyg') {
-    const entry = mdState.toc.find((t) => t.slug === id) ?? mdState.toc.find((t) => t.slug.toLowerCase() === id.toLowerCase());
-    const to = entry?.line ?? line;
-    if (to === undefined) return;
+    const name = id.replace(/^user-content-/i, '');
+    const entry = mdState.toc.find((t) => t.slug === name) ?? mdState.toc.find((t) => t.slug.toLowerCase() === name.toLowerCase());
+    const to = entry?.line ?? line ?? mdAnchorLine(name);
+    if (to === undefined) {
+      mdNoTarget(id);
+      return;
+    }
     if (mdw.ready) mdwScrollToLine(to);
     else mdx.startLine = to;
     return;
@@ -13905,6 +14046,41 @@ function mdGoToLink(article, id, fragment, line) {
     }
   }
   mdScrollToFragment(article, fragment, mdState.toc, mdState.scroll);
+}
+
+/** Comments, fenced code and inline code of a source: matched before the anchor, so that one inside them is passed over. */
+const MD_NOT_HTML = '<!--[\\s\\S]*?-->|(`{3,}|~{3,})[\\s\\S]*?(?:\\1|$)|(``?)(?!`)(?:(?!\\r?\\n[ \\t]*\\r?\\n)[\\s\\S])*?\\2';
+
+/** The source line of an anchor written in HTML (`<a id="x">`): Edit mode shows raw HTML as text. @param {string} name */
+function mdAnchorLine(name) {
+  if (!name) return undefined;
+  const anchor = `<[a-z][^<>]*\\s(?:id|name)\\s*=\\s*["']?${name.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&')}["'\\s>]`;
+  for (const m of mdState.source.matchAll(new RegExp(`${MD_NOT_HTML}|(${anchor})`, 'gi'))) {
+    if (m[3]) return mdState.source.slice(0, m.index).split(/\r\n|\r|\n/).length - 1;
+  }
+  return undefined;
+}
+
+/** `#` and `#top` are the top of the page. @param {string} id decoded fragment */
+function mdIsTop(id) {
+  return !id || id.toLowerCase() === 'top';
+}
+
+/** Says that a link of this file, or to it, names nothing in it. @param {string} id decoded fragment */
+function mdNoTarget(id) {
+  if (!mdIsTop(id)) mdFlash(`This file has no heading or anchor "${mdCut(id, 80)}".`);
+}
+
+/** @param {string} text @param {number} max characters kept from the start */
+function mdCut(text, max) {
+  return text.length > max ? `${text.slice(0, max).replace(/[\ud800-\udbff]$/, '')}...` : text;
+}
+
+/** Opens the closed <details> around an element or text (not the one whose summary it is in). @param {Node} node */
+function mdOpenDetails(node) {
+  for (let el = node.parentElement?.closest('details'); el; el = el.parentElement?.closest('details')) {
+    if (!el.open && !el.querySelector(':scope > summary')?.contains(node)) el.open = true;
+  }
 }
 
 /**
@@ -13920,16 +14096,23 @@ function mdScrollToFragment(scope, fragment, toc, keeper) {
   } catch {
     // malformed escape: use the raw text
   }
-  keeper.anchor = null; // an explicit jump replaces any held position
-  keeper.top = null;
   let target = id ? mdFindAnchorTarget(scope, id, toc) : null;
   if (!target && id && scope === mdState.article && mdState.deferred) {
     mdFinishDeferredBlocks(); // the target may be in a block not built yet
     target = mdFindAnchorTarget(scope, id, toc);
   }
+  if (scope === mdState.article) {
+    if (target) mdOpenDetails(target);
+    else if (!mdIsTop(id)) {
+      mdNoTarget(id);
+      return;
+    }
+  }
+  keeper.anchor = null; // an explicit jump replaces any held position
+  keeper.top = null;
   const view = scope.closest('.md-view, .docx-view');
   if (!target) {
-    if (view instanceof HTMLElement && (!id || id.toLowerCase() === 'top')) {
+    if (view instanceof HTMLElement && mdIsTop(id)) {
       view.scrollTop = 0;
       view.focus({ preventScroll: true }); // the next Tab starts at the top, like the browser's own "#top"
     }
@@ -13938,7 +14121,11 @@ function mdScrollToFragment(scope, fragment, toc, keeper) {
   const marked = mdMarkedElement(target, scope);
   // The anchor's own line when it is inside the marked block (an anchor in the middle of a paragraph), else that block.
   const shown = marked !== target && marked.contains(target) && target.getClientRects().length ? target : marked;
-  shown.scrollIntoView({ block: 'start', inline: 'nearest' });
+  if (scope === mdState.article && view instanceof HTMLElement) {
+    // Not scrollIntoView: in VS Code it also moves the page around the view (the toolbar loses some px at the top).
+    mdScrollSideways(shown, view, () => shown.getBoundingClientRect());
+    view.scrollTop += shown.getBoundingClientRect().top - view.getBoundingClientRect().top - (parseFloat(getComputedStyle(view).scrollPaddingTop) || 0);
+  } else shown.scrollIntoView({ block: 'start', inline: 'nearest' });
   // Held where it landed while the blocks around it get their real height (a large document's blocks just built).
   if (view instanceof HTMLElement) {
     mdKeepScroll(view, keeper, shown, shown.getBoundingClientRect().top - view.getBoundingClientRect().top, null);
@@ -14112,6 +14299,7 @@ const MD_TEXT_EDIT_TITLE = `Text edit: show this file in VS Code's text editor i
 /** A message in the status line (an edit that was refused, a mode that is off) stays this long, then the base text returns. */
 const MD_STATUS_MS = 6000;
 const MD_FRAME_ICONS = {
+  back: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 8h-11M7 3.5 2.5 8 7 12.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   toc: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h1M2.5 8h1M2.5 12h1M6 4h7.5M6 8h7.5M6 12h7.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
 };
 
@@ -14129,6 +14317,7 @@ const mdx = {
   preview: {},
   /** A message for the status line and when it goes away. */
   flash: '',
+  flashQuiet: false,
   flashTimer: 0,
   /** (0.2.2) The way back from Text edit into Edit mode: the editor scrolls to this source line once it is ready. @type {number | null} */
   startLine: /** @type {number | null} */ (null),
@@ -14265,6 +14454,9 @@ function mdShowStatus() {
     else if (!mdw.ready) text = mdw.progress || 'Loading Edit mode…';
   }
   if (frame.status.textContent !== text) frame.status.textContent = text;
+  // A message that has no room in the toolbar (a narrow panel) is shown at the bottom, over the page.
+  frame.status.classList.remove('md-status-over');
+  frame.status.classList.toggle('md-status-over', mdx.flash !== '' && !mdx.flashQuiet && frame.status.scrollWidth > frame.status.clientWidth);
 }
 
 /** The title the host gave for a read-only WYSIWYG (the reason is long; the details are in the button's tooltip). */
@@ -14276,15 +14468,21 @@ function mdReadonlyText(/** @type {string} */ reason) {
 /**
  * A message in the status line for a few seconds (live region: read by screen readers).
  * @param {string} text
+ * @param {boolean} [quiet] what it says can be seen: without room in the toolbar it is only read out
  */
-function mdFlash(text) {
+function mdFlash(text, quiet = false) {
+  const again = text !== '' && mdFrame?.status.textContent === text;
   mdx.flash = text;
+  mdx.flashQuiet = quiet;
   window.clearTimeout(mdx.flashTimer);
   mdx.flashTimer = window.setTimeout(() => {
     mdx.flash = '';
     mdShowStatus();
   }, MD_STATUS_MS);
-  mdShowStatus();
+  if (again && mdFrame) {
+    mdFrame.status.textContent = ''; // empty for a moment: the same message is read again
+    window.setTimeout(mdShowStatus, 50);
+  } else mdShowStatus();
 }
 
 /** Toolbar choice (click, Enter, Space or arrow key on a radio). @param {MdMode} mode */
@@ -14447,6 +14645,8 @@ function mdFrameDispose() {
   window.clearTimeout(mdx.flashTimer);
   mdx.flash = '';
   mdFrame = null;
+  mdJumps.back = [];
+  mdJumps.forward = [];
   mdFindReset();
   mdTocDispose();
   mdPosDispose();
@@ -14454,19 +14654,23 @@ function mdFrameDispose() {
 }
 
 // ----- MARKDOWN: PREVIEW KEYS & TOOLS (0.2.2) -----
-// Find, zoom and double-click of the Preview (0.2.2). None of them changes the document or exists in Edit mode, which
+// Back, find, zoom and double-click of the Preview (0.2.2). None of them changes the document or exists in Edit mode, which
 // keeps its keys.
 
-/** The find and zoom buttons at the end of the toolbar (viewer.css hides them in Edit mode). @returns {HTMLElement} */
+/** The Back, find and zoom buttons at the end of the toolbar (viewer.css hides them in Edit mode). @returns {HTMLElement} */
 function mdBuildViewTools() {
   const button = (/** @type {string} */ title, /** @type {string} */ label, /** @type {Node | string} */ content, /** @type {string} */ cls, /** @type {() => void} */ run) =>
     /** @type {HTMLButtonElement} */ (h('button', { class: `fv-icon-btn ${cls}`, type: 'button', title, 'aria-label': label, onclick: run }, content));
   mdFind.btn = button('Find (Ctrl+F)', 'Find', icon(PDF_ICONS.search), 'md-find-btn', () => (mdFind.bar?.hidden === false ? mdFindClose() : mdFindOpen()));
   mdFind.btn.setAttribute('aria-expanded', 'false');
+  const altLeft = /Mac/.test(navigator.platform) ? 'Option+Left' : 'Alt+Left';
+  mdJumps.btn = button(`Back to where you were (${altLeft})`, 'Back', icon(MD_FRAME_ICONS.back), 'md-back-btn', () => mdJumpBack(-1));
+  mdJumps.btn.hidden = true;
   mdZoom.label = h('button', { class: 'fv-zoom-label', type: 'button', title: 'Reset zoom (Ctrl+0)', onclick: () => mdZoomSet(1) });
   return h(
     'div',
     { class: 'md-view-tools' },
+    mdJumps.btn,
     mdFind.btn,
     h(
       'div',
@@ -14506,6 +14710,115 @@ function mdPreviewOnKeyDown(e) {
   e.preventDefault();
   e.stopPropagation();
   action();
+}
+
+// ----- back after a jump -----
+// The reading places before the last jumps inside the file (a link, a footnote, an entry of the contents). In memory only.
+
+const MD_JUMPS_MAX = 20;
+/** @typedef {ReturnType<typeof mdReadingPlace> & { focus?: Element | null }} MdPlace `focus`: what had the focus, e.g. the link */
+const mdJumps = {
+  /** @type {MdPlace[]} */
+  back: [],
+  /** @type {MdPlace[]} */
+  forward: [],
+  /** @type {HTMLElement | null} */
+  btn: null,
+  /** The arrow key that is down was ours. */
+  taken: false,
+};
+
+/** Runs a jump inside the Preview and keeps the place before it, if the page moved. @param {() => void} go */
+function mdJump(go) {
+  const { view, article } = mdState;
+  if (!view || !article) return;
+  const place = { ...mdReadingPlace(view, article), focus: document.activeElement };
+  const top = view.scrollTop;
+  go();
+  if (Math.abs(view.scrollTop - top) < 1) return;
+  if (mdx.flash) mdFlash(''); // of an action before
+  mdJumps.back = [...mdJumps.back, place].slice(-MD_JUMPS_MAX);
+  mdJumps.forward = [];
+  mdJumpsShow();
+}
+
+function mdJumpsShow() {
+  const { btn } = mdJumps;
+  if (!btn) return;
+  if (!mdJumps.back.length && document.activeElement === btn) mdState.view?.focus({ preventScroll: true });
+  btn.hidden = !mdJumps.back.length;
+}
+
+/** Leaves out the last places that are the present one: the reader scrolled there by hand. @param {MdPlace[]} list */
+function mdJumpsPrune(list) {
+  const { view, article } = mdState;
+  if (!view || !article || !list.length) return;
+  const now = mdReadingPlace(view, article);
+  for (let last = list.at(-1); last && last.block && last.block === now.block && Math.abs(last.offset - now.offset) <= 1; last = list.at(-1)) list.pop();
+  mdJumpsShow();
+}
+
+/** Back (-1) to the place before the last jump, or forward (1) again. @param {1 | -1} dir */
+function mdJumpBack(dir) {
+  const { view, article } = mdState;
+  const [from, to] = dir < 0 ? [mdJumps.back, mdJumps.forward] : [mdJumps.forward, mdJumps.back];
+  const last = from.at(-1);
+  if (!view || !article || !last) return;
+  mdJumpsPrune(from);
+  const place = from.pop() ?? last;
+  to.push({ ...mdReadingPlace(view, article), focus: document.activeElement });
+  if (place.block && article.contains(place.block)) {
+    mdLayOutBlock(article, place.block);
+    mdKeepScroll(view, mdState.scroll, place.block, place.offset, null);
+  } else {
+    mdFinishDeferredBlocks(); // the block was drawn again or is gone: the one with its line
+    mdKeepScroll(view, mdState.scroll, null, 0, place.top);
+    mdRestoreScroll(view, article, place);
+  }
+  mdFocusPlace(view, article, place.focus ?? null); // before the button goes
+  mdJumpsShow();
+  mdFlash(dir < 0 ? 'Went back.' : 'Went forward.', true);
+}
+
+/**
+ * The focus on what had it at this place (a link) if it is in view, else on the first element that starts in the view: the
+ * next Tab goes on from there. On the view itself it would go to the first link of the file.
+ * @param {HTMLElement} view
+ * @param {HTMLElement} article
+ * @param {Element | null} link
+ */
+function mdFocusPlace(view, article, link) {
+  const box = view.getBoundingClientRect();
+  const starts = (/** @type {Element} */ el) => {
+    const rect = el.getBoundingClientRect();
+    return rect.height > 0 && rect.top >= box.top - 1 && rect.top < box.bottom;
+  };
+  let target = link && article.contains(link) && starts(link) ? link : mdReadingPlace(view, article).block;
+  // A long block that starts above the view (a list, a table): the part of it that is in view.
+  if (target && !starts(target)) target = Array.from(target.querySelectorAll('*')).find((el) => el instanceof HTMLElement && starts(el)) ?? target;
+  if (target) mdFocusTarget(target);
+  if (!target || document.activeElement !== target) view.focus({ preventScroll: true });
+}
+
+/**
+ * Alt+Left / Alt+Right, only when there is a place to go to: else the key is VS Code's (Go Back between editors). One press is one
+ * step: the repeats of a press that was ours do not go to VS Code.
+ * @param {KeyboardEvent} e
+ */
+function mdJumpOnKeyDown(e) {
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing || mdState.mode !== 'preview' || !mdFrame || mdDiagramFull) return;
+  const dir = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
+  if (!dir) return;
+  if (!e.repeat) {
+    const list = dir < 0 ? mdJumps.back : mdJumps.forward;
+    mdJumps.taken = !(e.target instanceof Element && e.target.matches('input:not([type="checkbox"]), textarea, select'));
+    if (mdJumps.taken) mdJumpsPrune(list);
+    if (!list.length) mdJumps.taken = false;
+  }
+  if (!mdJumps.taken) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (!e.repeat) mdJumpBack(dir);
 }
 
 // ----- zoom -----
@@ -14611,8 +14924,8 @@ function mdZoomOnWheel(e) {
 /** At most this many matches are looked up ("1 of 20000+"). */
 const MD_FIND_MAX = 20_000;
 const MD_FIND_DEBOUNCE_MS = 150;
-/** Not shown as text of the document: controls, the hidden MathML copy of a formula, a diagram not drawn yet. */
-const MD_FIND_SKIP = 'style, script, [hidden], .katex-mathml, .md-copy-button, .md-diagram-tools, .md-mermaid-pending';
+/** Not shown as text of the document: controls, the box of a missing image, the hidden MathML copy of a formula, a diagram not drawn yet. */
+const MD_FIND_SKIP = 'style, script, [hidden], .md-img-missing, .katex-mathml, .md-copy-button, .md-diagram-tools, .md-mermaid-pending';
 /** Elements inside a line of text; any other element ends it (a match never goes over two blocks). */
 const MD_FIND_INLINE = new Set('a abbr b bdi bdo cite code data del dfn em font i ins kbd label mark q s samp small span strong sub sup time tt tspan u var wbr'.split(' '));
 
@@ -14885,6 +15198,21 @@ function mdFindPaint() {
 }
 
 /**
+ * Scrolls the wide tables and code blocks around something sideways until it is in view.
+ * @param {Element} from the innermost element that may scroll
+ * @param {HTMLElement} view
+ * @param {() => DOMRect} rect where it is now
+ */
+function mdScrollSideways(from, view, rect) {
+  for (let el = /** @type {Element | null} */ (from); el && el !== view; el = el.parentElement) {
+    if (el.scrollWidth <= el.clientWidth || !/auto|scroll/.test(getComputedStyle(el).overflowX)) continue;
+    const box = el.getBoundingClientRect();
+    const at = rect();
+    if (at.left < box.left || at.right > box.right) el.scrollLeft += (at.left - box.left - box.width / 2) / mdCssZoom(el);
+  }
+}
+
+/**
  * Scrolls a match into view (to the middle when it is outside), also sideways in a wide table or code block.
  * @param {DomRange} range
  * @param {Text} node
@@ -14893,15 +15221,8 @@ function mdFindReveal(range, node) {
   const view = mdState.view;
   const parent = node.parentElement;
   if (!view || !parent) return;
-  for (let el = parent.closest('details'); el; el = el.parentElement?.closest('details') ?? null) {
-    if (!el.open && !el.querySelector(':scope > summary')?.contains(node)) el.open = true;
-  }
-  for (let el = /** @type {HTMLElement | null} */ (parent); el && el !== view; el = el.parentElement) {
-    if (el.scrollWidth <= el.clientWidth || !/auto|scroll/.test(getComputedStyle(el).overflowX)) continue;
-    const box = el.getBoundingClientRect();
-    const at = range.getBoundingClientRect();
-    if (at.left < box.left || at.right > box.right) el.scrollLeft += (at.left - box.left - box.width / 2) / mdCssZoom(el);
-  }
+  mdOpenDetails(node);
+  mdScrollSideways(parent, view, () => range.getBoundingClientRect());
   const box = view.getBoundingClientRect();
   let at = range.getBoundingClientRect();
   // The find bar covers the top right corner.
@@ -14965,6 +15286,8 @@ const mdToc = {
   /** @type {MdTocNode[]} */
   tree: [],
   raf: 0,
+  /** The panel was opened: it scrolls to the marked entry also when the pointer or the focus is in it. */
+  opened: false,
 };
 
 function mdTocInit() {
@@ -15022,7 +15345,10 @@ function mdTocShow(open, save = true) {
   frame.toc.hidden = !open;
   frame.tocBtn.setAttribute('aria-pressed', String(open));
   if (save) mdTocSave();
-  if (open) mdTocCurrentSoon();
+  if (open) {
+    mdToc.opened = true;
+    mdTocCurrentSoon();
+  }
 }
 
 function mdTocToggle() {
@@ -15030,12 +15356,13 @@ function mdTocToggle() {
   if (!frame) return;
   const open = Boolean(frame.toc.hidden);
   mdTocShow(open);
-  if (open) mdTocFocusActive();
-}
-
-function mdTocFocusActive() {
-  const item = mdToc.items.get(mdToc.active) ?? mdToc.items.values().next().value;
-  if (item) item.focus({ preventScroll: true });
+  if (!open) return;
+  // The focus starts at the entry of the reading place: the panel shows that one.
+  mdTocMarkCurrent();
+  const item = mdToc.items.get(mdTocShownKey(mdToc.current)) ?? mdToc.items.values().next().value;
+  if (!item) return;
+  mdTocRovingTo(item);
+  item.focus({ preventScroll: true });
 }
 
 /** Rebuilds the tree from mdState.toc, keeping collapse state, focus and the heading in view. */
@@ -15144,6 +15471,7 @@ function mdTocSetExpanded(node, row, expanded) {
   if (expanded) mdTocState.collapsed.delete(node.key);
   else mdTocState.collapsed.add(node.key);
   mdTocSave();
+  mdTocMarkCurrent(); // the mark goes to the parent, or back
 }
 
 /**
@@ -15231,7 +15559,7 @@ function mdTocGo(entry, row) {
   }
   const article = mdState.article;
   if (!article) return;
-  mdScrollToFragment(article, encodeURIComponent(entry.slug), mdState.toc, mdState.scroll);
+  mdJump(() => mdScrollToFragment(article, encodeURIComponent(entry.slug), mdState.toc, mdState.scroll));
   if (row && document.activeElement !== row) row.focus({ preventScroll: true });
 }
 
@@ -15255,6 +15583,37 @@ function mdTocCurrentSoon() {
   });
 }
 
+/** The entry shown for `key`: its own, or the nearest parent that is not in a collapsed one. @param {string} key */
+function mdTocShownKey(key) {
+  let shown = '';
+  let nodes = mdToc.tree;
+  const line = Number(key.slice(key.lastIndexOf('@') + 1));
+  while (nodes.length) {
+    // The entries are in document order: the last one that is not after `key` holds it.
+    const node = nodes.filter((n) => n.entry.line <= line).pop();
+    if (!node || !mdToc.items.has(node.key)) break;
+    shown = node.key;
+    if (shown === key || mdTocState.collapsed.has(shown)) break;
+    nodes = node.children;
+  }
+  return shown;
+}
+
+/**
+ * Scrolls the panel (never the document) so that the marked row is in view. Not under the pointer or the keyboard focus. The
+ * focus a mouse click left on a row does not count: the panel would never follow again.
+ * @param {HTMLElement} row
+ */
+function mdTocFollow(row) {
+  const toc = mdFrame?.toc;
+  if (!toc) return;
+  if (!mdToc.opened && (toc.matches(':hover') || toc.querySelector(':focus-visible'))) return;
+  mdToc.opened = false;
+  const box = toc.getBoundingClientRect();
+  const at = row.getBoundingClientRect();
+  if (at.top < box.top || at.bottom > box.top + toc.clientHeight) toc.scrollTop += at.top - box.top - (toc.clientHeight - at.height) / 2;
+}
+
 /** Marks the entry of the last heading above the top of the view (`aria-current="location"`). */
 function mdTocMarkCurrent() {
   const frame = mdFrame;
@@ -15265,9 +15624,10 @@ function mdTocMarkCurrent() {
     if (entry.line <= line) current = entry;
     else break;
   }
-  const key = `${current.slug}@${current.line}`;
-  if (key === mdToc.current && mdToc.items.get(key)?.getAttribute('aria-current')) return;
-  mdToc.current = key;
+  mdToc.current = `${current.slug}@${current.line}`;
+  const key = mdTocShownKey(mdToc.current);
+  const row = mdToc.items.get(key);
+  if (!row || (row.hasAttribute('aria-current') && !mdToc.opened)) return;
   for (const [k, item] of mdToc.items) {
     if (k === key) {
       item.setAttribute('aria-current', 'location');
@@ -15277,6 +15637,7 @@ function mdTocMarkCurrent() {
       item.setAttribute('aria-selected', 'false');
     }
   }
+  mdTocFollow(row);
 }
 
 // ----- MARKDOWN: SOURCE LINE AT THE TOP -----
@@ -15333,6 +15694,7 @@ function mdPosList() {
 
 /** Top of `el` in the scroller's content coordinates. @param {HTMLElement} view @param {Element} el */
 function mdElementTop(view, el) {
+  if (el instanceof HTMLImageElement && el.hidden) el = el.parentElement ?? el; // a missing image: its box
   return el.getBoundingClientRect().top - view.getBoundingClientRect().top + view.scrollTop;
 }
 
@@ -16412,7 +16774,7 @@ async function mdwEnter() {
     mdwShow(true);
     if (!(/** @type {any} */ (globalThis).__fsTestHooks?.mdwHoldDraw)) mdw.draw?.start();
     mdwApplyReadonly();
-    if (announce) mdFlash('Edit mode is ready.'); // the live region only said "Loading" before
+    if (announce && !mdx.flash) mdFlash('Edit mode is ready.', true); // the live region only said "Loading" before
     mdFrameRefresh();
     // (0.2.2) The way back from Text edit: the editor starts at the text editor's line (once).
     const startLine = mdx.startLine;

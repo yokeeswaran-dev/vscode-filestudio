@@ -150,7 +150,7 @@ test('M8: a view made only after the command ended still gets the heading; a lin
   await waitFor(() => commandsRun('vscode.openWith').length === 1, 3000, 'openWith');
   await tick(10);
   const late = await resolvePanel(next);
-  assert.deepEqual(lastOf(late, 'scrollToFragment'), { type: 'scrollToFragment', fragment: 'L7', line: 6 });
+  assert.deepEqual(lastOf(late, 'scrollToFragment'), { type: 'scrollToFragment', fragment: 'L7', line: 6, opened: true });
   panel.send({ type: 'openLink', href: 'late.md' });
   await waitFor(() => commandsRun('vscode.openWith').length === 2, 3000, 'openWith');
   await tick(10);

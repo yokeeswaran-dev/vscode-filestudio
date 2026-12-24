@@ -232,4 +232,4 @@ async function gridDriver() {
   return t;
 }
 
-module.exports = { gridDriver };
+module.exports = { connection, gridDriver };

@@ -297,9 +297,9 @@ export type HostMessage =
    * A link to the document itself was followed (`readme.md#usage` in readme.md, `file:///C:/x/self.docx#intro` in
    * self.docx): scroll the markdown / docx view to `fragment` (decoded; '' = the top), like an in-page `#usage` link.
    * (0.2.2) Also sent to the view a link to another Markdown file opened. `line`: the source line a `#L10` link means, used
-   * when the document has no such heading.
+   * when the document has no such heading. `opened`: the link opened this view, so there is no earlier place to go back to.
    */
-  | { type: 'scrollToFragment'; fragment: string; line?: number }
+  | { type: 'scrollToFragment'; fragment: string; line?: number; opened?: true }
   | {
       /**
        * Answer to every toggleTask (`line` / `version` echo the request). `applied`: the document now has the requested
@@ -7251,7 +7251,7 @@ class MarkdownView {
     });
     const link = this.link;
     this.link = undefined;
-    if (link?.fragment) this.session.post(link);
+    if (link?.fragment) this.session.post({ ...link, opened: true });
   }
 
   /** (0.2.2) A preview setting changed. Edit mode does not use them: the switch to Preview renders with the new ones. */

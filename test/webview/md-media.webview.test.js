@@ -27,8 +27,15 @@ function recordClipboard() {
     window.__clip.push(['image', items[0].types.join(), bmp.width, bmp.height]);
   };
 }
+/** remote.invalid serves the picture, but does not allow to read it (no CORS header): it is shown and cannot be copied. */
+async function serveRemote(page) {
+  await page.setRequestInterception(true);
+  page.on('request', (request) =>
+    /remote\.invalid/.test(request.url()) ? request.respond({ status: 200, contentType: 'image/png', body: Buffer.from(DATA.split(',')[1], 'base64') }) : request.continue(),
+  );
+}
 const imageDoc = (h, opts, fn) =>
-  h.use(mdHost('pics.md', IMAGE_DOC), { ignoreErrors: /remote\.invalid|ERR_/, ...opts }, async (view) => {
+  h.use(mdHost('pics.md', IMAGE_DOC), { ignoreErrors: /remote\.invalid|ERR_/, before: serveRemote, ...opts }, async (view) => {
     await view.settle();
     await view.eval(recordClipboard);
     await fn(view);
@@ -583,7 +590,7 @@ H.suite('markdown media: fixes after the review', ({ test }) => {
     const doc =
       '<picture><source media="(min-width: 1px)" srcset="images/sample.png"><img alt="Pic" src="images/light.png"></picture>\n\n' +
       '<img alt="Rel" src="https://remote.invalid/r.png" data-src="../../evil.md">\n\n<img alt="Cmd" src="https://remote.invalid/c.png" data-src="command:evil">\n';
-    await h.use(mdHost('false.md', doc), { ignoreErrors: /remote\.invalid|ERR_|light\.png/ }, async (view) => {
+    await h.use(mdHost('false.md', doc), { ignoreErrors: /remote\.invalid|ERR_|light\.png/, before: serveRemote }, async (view) => {
       await view.settle();
       const ask = (alt) => view.eval((a) => void document.querySelector(`img[alt="${a}"]`).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 50 })), alt);
       await ask('Pic');

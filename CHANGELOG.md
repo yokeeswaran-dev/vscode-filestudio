@@ -50,6 +50,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   down arrow keys. The height stays while you edit the text. It is not saved in the file.
 - **Diagram in its own tab:** a new button in the diagram toolbar opens the diagram in a new editor tab, with zoom and pan.
   The tab shows the diagram as it was when you opened it. Click the button again to show the current diagram.
+- **Go back after a jump in the Preview:** after a click on a link, a footnote or a contents entry, a **Back** button (or
+  Alt+Left; Option+Left on macOS) goes back to where you were. Alt+Right goes forward again. With no place to go back to,
+  Alt+Left is still VS Code's own Go Back.
+- **See where a link goes:** point at a link in the Preview to see the address it opens. Point at a footnote number to see
+  the text of the note.
+- **Missing images say which file:** an image that cannot be loaded shows a box with its alt text and its path, not only a
+  broken icon.
 
 ### Changed
 
@@ -81,6 +88,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - A switch between **Preview** and **Edit** keeps the place you were reading. Before, Edit started at the top of the file.
 - When Edit starts at a place in the file, the cursor is there too. Before, the first arrow key jumped to the top.
+- A link to a heading that does not exist now says so in the toolbar. Before, a click did nothing.
+- A link or a contents entry to a heading inside a closed `<details>` block opens the block. Before, nothing happened.
+- The contents panel scrolls to the heading you read and marks it clearly. If the heading is in a collapsed entry, that
+  entry is marked. Before, the mark was out of sight in long files.
+- In a narrow panel, a short message that has no room in the toolbar is shown at the bottom. Before, it was cut off or not
+  shown.
 
 ## [0.2.1] - 2026-12-07
 

@@ -2744,6 +2744,27 @@ body.vscode-reduce-motion .md-view .md-copy-button {
   outline-offset: 2px;
 }
 
+/* (0.2.2) In place of an image that cannot be loaded: its alt text and which file it is. */
+.md-view .md-article .md-img-missing {
+  display: inline-block;
+  box-sizing: border-box;
+  max-width: 100%;
+  margin: 2px 0;
+  padding: 2px 8px;
+  border: 1px dashed var(--md-muted);
+  border-radius: 3px;
+  color: var(--md-muted);
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: start;
+  vertical-align: middle;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.md-view .md-article .md-img-missing-alt {
+  color: var(--vscode-editor-foreground);
+}
+
 /* ----- MARKDOWN: MERMAID ----- */
 .md-view .md-article .mermaid {
   overflow-x: auto;
@@ -3262,6 +3283,25 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   }
 }
 
+/* (0.2.2) A message that has no room in the toolbar is shown at the bottom, over the page: nothing moves, and the find bar and
+   the line at the top stay free. */
+.md-status.md-status-over {
+  position: fixed;
+  z-index: 7;
+  inset: auto 0 0;
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 4px 8px;
+  clip-path: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  background: var(--fv-chrome-bg);
+  border-top: 1px solid var(--fv-chrome-border);
+  color: var(--vscode-foreground);
+  pointer-events: none;
+}
+
 /* (0.2.2) Find and zoom of the Preview (the find bar has the look of the PDF find bar). Not in Edit mode. */
 .md-view-tools,
 .md-zoom {
@@ -3327,6 +3367,10 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
 }
 .md-toc-row[aria-current='location'] {
   font-weight: 600;
+}
+.md-toc-row[aria-current='location']:not(:hover) {
+  background: var(--vscode-list-inactiveSelectionBackground, transparent);
+  color: var(--vscode-list-inactiveSelectionForeground, inherit);
 }
 .md-toc-row:focus-visible {
   outline: 1px solid var(--vscode-focusBorder);
