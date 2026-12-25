@@ -7,6 +7,17 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Changed
+
+#### All formats
+
+- **A new, modern look.** The tools sit in soft groups on one calm surface, without grey bars. Buttons are larger, corners
+  are round, and colour marks only what is on.
+- Menus, dialogs, the find bar and tooltips have one look in every format, and all icons have the same line width.
+- Text in the tools is easier to read in tinted themes, for example Solarized Light.
+- The control with the keyboard focus has a clear ring around it.
+- In a low panel the toolbar is smaller, so you see more of the file.
+
 ## [0.2.2] - 2026-12-25
 
 ### Added

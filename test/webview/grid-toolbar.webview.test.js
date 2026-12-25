@@ -738,8 +738,8 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
           const tcs = getComputedStyle(tb);
           return { h: tb.getBoundingClientRect().height, color: cs.color, bg: tcs.backgroundColor, border: cs.borderTopStyle + ' ' + cs.borderTopColor, before: tb.nextElementSibling?.className };
         });
-        assert.ok(look.h >= 24 && look.h <= 40, `${theme}: toolbar height ${look.h}`);
-        assert.equal(look.before, 'fv-formula-bar', 'the toolbar sits above the formula bar');
+        assert.ok(look.h >= 24 && look.h <= 52, `${theme}: toolbar height ${look.h}`);
+        assert.match(look.before, /^fv-formula-bar\b/, 'the toolbar sits above the formula bar');
         if (theme === 'hc' || theme === 'hcl') assert.match(look.border, /^solid rgba?\((?!0, 0, 0, 0\))/, `HC buttons have a visible border (${look.border})`);
         if (theme === 'hc' || theme === 'hcl') {
           await view.eval(() => document.querySelector('.fv-toolbar button[aria-label="Fill colour"]').click());

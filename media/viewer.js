@@ -422,12 +422,16 @@ function icon(markup, className = 'fv-icon') {
 }
 
 const ICONS = {
-  chevronLeft: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M10 3.5 5.5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
-  chevronRight: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
-  eyeClosed: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.5 6.5C3 8.6 5.3 10 8 10s5-1.4 6.5-3.5M4 9l-1.3 1.8M8 10v2.2M12 9l1.3 1.8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
-  info: '<svg viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 7v4.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="8" cy="4.9" r=".9" fill="currentColor"/></svg>',
+  chevronLeft: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M10 3.5 5.5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  chevronRight: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  chevronUp: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 10 8 5.5l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  chevronDown: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 6 8 10.5 12.5 6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  minus: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  plus: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8h9M8 3.5v9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  eyeClosed: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.5 6.5C3 8.6 5.3 10 8 10s5-1.4 6.5-3.5M4 9l-1.3 1.8M8 10v2.2M12 9l1.3 1.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  info: '<svg viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 7v4.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="4.9" r=".9" fill="currentColor"/></svg>',
   error: '<svg viewBox="0 0 16 16" width="32" height="32"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M5.6 5.6l4.8 4.8M10.4 5.6l-4.8 4.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>',
-  close: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+  close: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
 };
 
 /**
@@ -7993,11 +7997,11 @@ function disposeFindBar() {
 
 /** @returns {FindUi} */
 function buildFindBar() {
-  /** @param {string} label @param {string} text @param {string} title @param {() => void} onclick */
-  const button = (label, text, title, onclick) => /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-find-btn', type: 'button', 'aria-label': label, title, onclick }, text));
+  /** @param {string} label @param {string | Node} text @param {string} title @param {() => void} onclick */
+  const button = (label, text, title, onclick) => /** @type {HTMLButtonElement} */ (h('button', { class: typeof text === 'string' ? 'fv-find-btn fv-btn fv-btn-secondary' : 'fv-find-btn fv-icon-btn', type: 'button', 'aria-label': label, title, onclick }, text));
   /** @param {string} label @param {string} text @param {string} title @param {'matchCase' | 'wholeCell' | 'regex' | 'formulas' | 'workbook'} opt */
   const toggleBtn = (label, text, title, opt) => {
-    const b = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-find-btn fv-find-opt', type: 'button', 'aria-label': label, 'aria-pressed': String(findOpts[opt]), title }, text));
+    const b = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-find-btn fv-icon-btn fv-find-opt', type: 'button', 'aria-label': label, 'aria-pressed': String(findOpts[opt]), title }, text));
     b.addEventListener('click', (ev) => {
       findOpts[opt] = !findOpts[opt];
       b.setAttribute('aria-pressed', String(findOpts[opt]));
@@ -8007,14 +8011,14 @@ function buildFindBar() {
     return b;
   };
   const find = /** @type {HTMLInputElement} */ (
-    h('input', { class: 'fv-find-input', type: 'text', spellcheck: 'false', autocomplete: 'off', maxlength: '1000', 'aria-label': 'Find', placeholder: 'Find', value: findOpts.text })
+    h('input', { class: 'fv-find-input fv-field', type: 'text', spellcheck: 'false', autocomplete: 'off', maxlength: '1000', 'aria-label': 'Find', placeholder: 'Find', value: findOpts.text })
   );
   const replace = /** @type {HTMLInputElement} */ (
-    h('input', { class: 'fv-find-input', type: 'text', spellcheck: 'false', autocomplete: 'off', maxlength: '1000', 'aria-label': 'Replace with', placeholder: 'Replace', value: findOpts.replace })
+    h('input', { class: 'fv-find-input fv-field', type: 'text', spellcheck: 'false', autocomplete: 'off', maxlength: '1000', 'aria-label': 'Replace with', placeholder: 'Replace', value: findOpts.replace })
   );
   const count = h('span', { class: 'fv-find-count', role: 'status', 'aria-live': 'polite' });
   const toggle = /** @type {HTMLButtonElement} */ (
-    h('button', { class: 'fv-find-btn fv-find-toggle', type: 'button', 'aria-label': 'Show Replace', 'aria-expanded': 'false', title: 'Show Replace (Ctrl+H)', onclick: () => toggleReplaceRow() }, '▸')
+    h('button', { class: 'fv-find-btn fv-icon-btn fv-find-toggle', type: 'button', 'aria-label': 'Show Replace', 'aria-expanded': 'false', title: 'Show Replace (Ctrl+H)', onclick: () => toggleReplaceRow() }, icon(ICONS.chevronRight))
   );
   const caseBtn = toggleBtn('Match case', 'Aa', 'Match case (Alt+C)', 'matchCase');
   const wholeBtn = toggleBtn('Match the whole cell', 'Cell', 'Match the whole cell (Alt+W)', 'wholeCell');
@@ -8028,7 +8032,7 @@ function buildFindBar() {
   const replaceRow = h('div', { class: 'fv-find-row fv-find-replace', hidden: true }, replace, replaceBtn, replaceAllBtn);
   const el = h(
     'div',
-    { class: 'fv-find', role: 'search', 'aria-label': 'Find and replace', hidden: true },
+    { class: 'fv-find fv-float', role: 'search', 'aria-label': 'Find and replace', hidden: true },
     h(
       'div',
       { class: 'fv-find-row' },
@@ -8040,9 +8044,9 @@ function buildFindBar() {
       formulasBtn,
       workbookBtn,
       count,
-      button('Previous match', '↑', 'Previous match (Shift+Enter)', () => findStep('prev')),
-      button('Next match', '↓', 'Next match (Enter)', () => findStep('next')),
-      button('Close', '✕', 'Close (Escape)', () => closeFindBar()),
+      button('Previous match', icon(ICONS.chevronUp), 'Previous match (Shift+Enter)', () => findStep('prev')),
+      button('Next match', icon(ICONS.chevronDown), 'Next match (Enter)', () => findStep('next')),
+      button('Close', icon(ICONS.close), 'Close (Escape)', () => closeFindBar()),
     ),
     replaceRow,
   );
@@ -8104,7 +8108,7 @@ function updateFindBar() {
   ui.find.title = G?.kind === 'sheet' ? '* finds any characters, ? finds one character; type ~* or ~? to find * or ? itself' : '';
   ui.replaceRow.hidden = !open;
   ui.toggle.hidden = !canReplace;
-  ui.toggle.textContent = open ? '▾' : '▸';
+  ui.toggle.replaceChildren(icon(open ? ICONS.chevronDown : ICONS.chevronRight));
   ui.toggle.setAttribute('aria-expanded', String(open));
   ui.toggle.setAttribute('aria-label', open ? 'Hide Replace' : 'Show Replace');
   ui.toggle.title = open ? 'Hide Replace' : 'Show Replace (Ctrl+H)';
@@ -8614,8 +8618,8 @@ function openFilter(view, c) {
   const button = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
   const el = h(
     'div',
-    { class: 'fv-filter', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Filter column ${colName(c)}`, tabindex: '-1', dir: view.L.rtl ? 'rtl' : 'ltr' },
-    h('div', { class: 'fv-filter-title', 'aria-hidden': 'true' }, `Filter column ${colName(c)}`),
+    { class: 'fv-filter fv-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Filter column ${colName(c)}`, tabindex: '-1', dir: view.L.rtl ? 'rtl' : 'ltr' },
+    h('div', { class: 'fv-filter-title fv-dialog-title', 'aria-hidden': 'true' }, `Filter column ${colName(c)}`),
     note,
     list,
     h(
@@ -8971,7 +8975,7 @@ function resizeMouseDown(e, vx, vy) {
   const orig = hit.axis === 'col' ? colWidth(L, hit.index) : rowHeight(L, hit.index);
   const line = h('div', { class: `fv-resize-line fv-resize-line-${hit.axis}`, 'aria-hidden': 'true' });
   // The tip changes on every move: screen readers hear only the final size (endResize).
-  const tip = h('div', { class: 'fv-resize-tip', 'aria-hidden': 'true' });
+  const tip = h('div', { class: 'fv-resize-tip fv-tooltip', 'aria-hidden': 'true' });
   root.append(line, tip);
   /** @param {MouseEvent} ev */
   const move = (ev) => onResizeMove(ev);
@@ -9171,7 +9175,7 @@ function openSizeDialog(view, axis, indexes) {
   const max = col ? MAX_COL_PX : MAX_ROW_PX;
   const title = col ? 'Column width' : 'Row height';
   const now = Math.round((col ? colWidth(L, indexes[0]) : rowHeight(L, indexes[0])) / (L.z || 1));
-  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-size-input', type: 'text', inputmode: 'numeric', value: String(now), 'aria-label': col ? 'Width in pixels' : 'Height in pixels', autocomplete: 'off' }));
+  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-size-input fv-field', type: 'text', inputmode: 'numeric', value: String(now), 'aria-label': col ? 'Width in pixels' : 'Height in pixels', autocomplete: 'off' }));
   const note = h('div', { class: 'fv-filter-note fv-size-note', role: 'status', 'aria-live': 'polite' });
   const ok = () => {
     const px = /^\d+$/.test(input.value.trim()) ? Number(input.value.trim()) : -1;
@@ -9187,8 +9191,8 @@ function openSizeDialog(view, axis, indexes) {
   const button = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
   const el = h(
     'div',
-    { class: 'fv-filter fv-size', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1', dir: L.rtl ? 'rtl' : 'ltr' },
-    h('div', { class: 'fv-filter-title', 'aria-hidden': 'true' }, `${title} (px)`),
+    { class: 'fv-filter fv-size fv-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1', dir: L.rtl ? 'rtl' : 'ltr' },
+    h('div', { class: 'fv-filter-title fv-dialog-title', 'aria-hidden': 'true' }, `${title} (px)`),
     input,
     note,
     h('div', { class: 'fv-filter-buttons' }, button('OK', ok, true), button('Cancel', () => closeSizeDialog(true))),
@@ -9914,7 +9918,7 @@ const TOOL_NUMBER_FORMATS = /** @type {[string, string][]} */ ([
 /** Small 16px line icons of the toolbar (the text buttons B / I / U / A need none). */
 const TOOL_ICONS = (() => {
   /** @param {string} d */
-  const svg = (d) => `<svg viewBox="0 0 16 16" width="16" height="16"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+  const svg = (d) => `<svg viewBox="0 0 16 16" width="16" height="16"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
   return {
     fill: svg('M3 9l5-5 5 5-5 5zM13 11.5v2'),
     borders: svg('M2.5 2.5h11v11h-11zM8 2.5v11M2.5 8h11'),
@@ -10111,11 +10115,11 @@ function buildToolbar() {
   /** @type {HTMLElement[]} */
   const groups = [];
   const names = ['Font', 'Alignment', 'Number', 'Merge', 'Rows and columns'];
-  let group = h('div', { class: 'fv-tb-group', role: 'group', 'aria-label': names[0] });
+  let group = h('div', { class: 'fv-tb-group fv-group', role: 'group', 'aria-label': names[0] });
   groups.push(group);
   for (const it of TOOL_ITEMS) {
     if (!it) {
-      group = h('div', { class: 'fv-tb-group', role: 'group', 'aria-label': names[groups.length] ?? null });
+      group = h('div', { class: 'fv-tb-group fv-group', role: 'group', 'aria-label': names[groups.length] ?? null });
       groups.push(group);
       continue;
     }
@@ -10123,7 +10127,7 @@ function buildToolbar() {
       h(
         'button',
         {
-          class: `fv-tb-btn${it.svg ? '' : ` fv-tb-text fv-tb-${it.label.toLowerCase().replace(/\W+/g, '-')}`}`,
+          class: `fv-tb-btn fv-icon-btn${it.svg ? '' : ` fv-tb-text fv-tb-${it.label.toLowerCase().replace(/\W+/g, '-')}`}`,
           type: 'button',
           tabindex: '-1',
           'aria-label': it.label,
@@ -10155,7 +10159,7 @@ function buildToolbar() {
     buttons.push(btn);
     group.append(btn);
   }
-  const bar = h('div', { class: 'fv-toolbar', role: 'toolbar', 'aria-label': 'Formatting', hidden: true }, ...groups);
+  const bar = h('div', { class: 'fv-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Formatting', hidden: true }, ...groups);
   bar.addEventListener('keydown', onToolbarKeyDown);
   // Roving tabindex: the control that had the focus last is the toolbar's tab stop.
   bar.addEventListener('focusin', (e) => {
@@ -10407,7 +10411,7 @@ function isMenuOwner(target) {
 
 function buildFormulaBar() {
   const nameBox = /** @type {HTMLInputElement} */ (
-    h('input', { class: 'fv-namebox', type: 'text', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Name Box', title: 'Name Box: type a reference such as B12, A1:C5 or Sheet2!A1 and press Enter' })
+    h('input', { class: 'fv-namebox fv-field', type: 'text', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Name Box', title: 'Name Box: type a reference such as B12, A1:C5 or Sheet2!A1 and press Enter' })
   );
   nameBox.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
@@ -10435,16 +10439,15 @@ function buildFormulaBar() {
   nameBox.addEventListener('blur', () => updateFormulaBar());
   // Formula text box: focusable so keyboard and screen-reader users can read (and select) the whole value;
   // Escape / Enter go back to the grid like Excel; editable when cell is editable.
-  const formula = h('div', { class: 'fv-formula', role: 'textbox', tabindex: '0', 'aria-readonly': 'true', 'aria-label': 'Formula Bar' });
+  const formula = h('div', { class: 'fv-formula fv-field', role: 'textbox', tabindex: '0', 'aria-readonly': 'true', 'aria-label': 'Formula Bar' });
   formula.addEventListener('keydown', onFormulaKeyDown);
   formula.addEventListener('input', onFormulaInput);
   formula.addEventListener('focus', onFormulaFocus);
   formula.addEventListener('blur', onFormulaBlur);
   const bar = h(
     'div',
-    { class: 'fv-formula-bar' },
+    { class: 'fv-formula-bar fv-bar' },
     nameBox,
-    h('div', { class: 'fv-fx-sep', 'aria-hidden': 'true' }),
     h('span', { class: 'fv-fx', 'aria-hidden': 'true', title: 'Cell value or formula (read-only)' }, 'fx'),
     formula,
   );
@@ -10494,9 +10497,9 @@ function buildStatusBar(msg) {
   const zoom = h(
     'span',
     { class: 'fv-status-item fv-zoom', role: 'group', 'aria-label': 'Zoom' },
-    h('button', { class: 'fv-icon-btn fv-zoom-btn', type: 'button', title: 'Zoom out (Ctrl+Wheel)', 'aria-label': 'Zoom out', onclick: () => G && setZoom(activeView().zoom - 10) }, '−'),
+    h('button', { class: 'fv-icon-btn fv-zoom-btn', type: 'button', title: 'Zoom out (Ctrl+Wheel)', 'aria-label': 'Zoom out', onclick: () => G && setZoom(activeView().zoom - 10) }, icon(ICONS.minus)),
     zoomLabel,
-    h('button', { class: 'fv-icon-btn fv-zoom-btn', type: 'button', title: 'Zoom in (Ctrl+Wheel)', 'aria-label': 'Zoom in', onclick: () => G && setZoom(activeView().zoom + 10) }, '+'),
+    h('button', { class: 'fv-icon-btn fv-zoom-btn', type: 'button', title: 'Zoom in (Ctrl+Wheel)', 'aria-label': 'Zoom in', onclick: () => G && setZoom(activeView().zoom + 10) }, icon(ICONS.plus)),
   );
   const delimiter = msg.kind === 'csv' && msg.delimited ? buildDelimiterStatus(msg.delimited) : null;
   const bar = h('div', { class: 'fv-statusbar' }, mode, info, ...(delimiter ? [delimiter] : []), filter, msgEl, h('span', { class: 'fv-status-spacer' }), stats, zoom);
@@ -14758,8 +14761,8 @@ const MD_TEXT_EDIT_TITLE = `Text edit: show this file in VS Code's text editor i
 /** A message in the status line (an edit that was refused, a mode that is off) stays this long, then the base text returns. */
 const MD_STATUS_MS = 6000;
 const MD_FRAME_ICONS = {
-  back: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 8h-11M7 3.5 2.5 8 7 12.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  toc: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h1M2.5 8h1M2.5 12h1M6 4h7.5M6 8h7.5M6 12h7.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+  back: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 8h-11M7 3.5 2.5 8 7 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  toc: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h1M2.5 8h1M2.5 12h1M6 4h7.5M6 8h7.5M6 12h7.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
 };
 
 /** What the webview knows besides the preview: edit state, limits, line break, blocks (only while the host is in WYSIWYG). */
@@ -14838,25 +14841,25 @@ function mdWysiwygAvailability() {
 function mdBuildFrame(view) {
   /** @type {Record<string, HTMLButtonElement>} */
   const radios = {};
-  const group = h('div', { class: 'md-modes', role: 'radiogroup', 'aria-label': 'Markdown view' });
+  const group = h('div', { class: 'md-modes fv-group fv-seg', role: 'radiogroup', 'aria-label': 'Markdown view' });
   for (const mode of MD_MODES) {
     const button = /** @type {HTMLButtonElement} */ (
-      h('button', { class: 'md-mode-btn', type: 'button', role: 'radio', 'aria-checked': 'false', tabindex: '-1', dataset: { mode }, onclick: () => mdChooseMode(mode) }, MD_MODE_LABELS[mode])
+      h('button', { class: 'md-mode-btn fv-seg-btn', type: 'button', role: 'radio', 'aria-checked': 'false', tabindex: '-1', dataset: { mode, label: MD_MODE_LABELS[mode] }, onclick: () => mdChooseMode(mode) }, MD_MODE_LABELS[mode])
     );
     radios[mode] = button;
     group.append(button);
   }
   group.addEventListener('keydown', mdOnModeKeyDown);
   // "Text edit" is an action, not a mode: a plain button with its own look, no radio state and no data-mode.
-  const textBtn = h('button', { class: 'md-text-btn', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text', line: mdTopLine() }) }, 'Text edit');
+  const textBtn = h('button', { class: 'md-text-btn fv-btn fv-btn-secondary', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text', line: mdTopLine() }) }, 'Text edit');
   const tocBtn = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'fv-icon-btn md-toc-btn', type: 'button', title: 'Table of contents', 'aria-label': 'Table of contents', 'aria-pressed': 'false', 'aria-controls': 'md-toc', onclick: () => mdTocToggle() }, icon(MD_FRAME_ICONS.toc))
   );
   const status = h('span', { class: 'md-status', role: 'status', 'aria-live': 'polite' });
   const anyway = /** @type {HTMLButtonElement} */ (
-    h('button', { class: 'md-anyway', type: 'button', hidden: true, onclick: () => post({ type: 'editAnyway' }) }, 'Edit anyway…')
+    h('button', { class: 'md-anyway fv-btn fv-btn-secondary', type: 'button', hidden: true, onclick: () => post({ type: 'editAnyway' }) }, 'Edit anyway…')
   );
-  const toolbar = h('div', { class: 'md-toolbar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway, mdBuildViewTools());
+  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway, mdBuildViewTools());
   const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true });
   const wysiwyg = h('div', { class: 'md-wysiwyg', hidden: true });
   const body = h('div', { class: 'md-body' }, toc, view, wysiwyg, mdBuildFind());
@@ -15137,10 +15140,10 @@ function mdBuildViewTools() {
     mdFind.btn,
     h(
       'div',
-      { class: 'md-zoom', role: 'group', 'aria-label': 'Zoom' },
-      button('Zoom out (Ctrl+-)', 'Zoom out', '−', 'fv-zoom-btn', () => mdZoomStep(-1)),
+      { class: 'md-zoom fv-group', role: 'group', 'aria-label': 'Zoom' },
+      button('Zoom out (Ctrl+-)', 'Zoom out', icon(ICONS.minus), 'fv-zoom-btn', () => mdZoomStep(-1)),
       mdZoom.label,
-      button('Zoom in (Ctrl+=)', 'Zoom in', '+', 'fv-zoom-btn', () => mdZoomStep(1)),
+      button('Zoom in (Ctrl+=)', 'Zoom in', icon(ICONS.plus), 'fv-zoom-btn', () => mdZoomStep(1)),
     ),
   );
 }
@@ -15439,7 +15442,7 @@ function mdBuildFind() {
   const button = (/** @type {string} */ title, /** @type {string} */ label, /** @type {string} */ svg, /** @type {() => void} */ run) =>
     h('button', { class: 'fv-icon-btn', type: 'button', title, 'aria-label': label, onclick: run }, icon(svg));
   const input = /** @type {HTMLInputElement} */ (
-    h('input', { class: 'pdf-find-input', type: 'text', placeholder: 'Find', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Find in document' })
+    h('input', { class: 'pdf-find-input fv-field', type: 'text', placeholder: 'Find', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Find in document' })
   );
   const typed = debounce(() => mdFindSearch(true), MD_FIND_DEBOUNCE_MS);
   mdFind.typed = typed;
@@ -15453,11 +15456,11 @@ function mdBuildFind() {
   mdFind.count = h('span', { class: 'pdf-find-status', role: 'status', 'aria-live': 'polite' });
   mdFind.bar = h(
     'div',
-    { class: 'pdf-findbar md-find', role: 'search', hidden: true },
+    { class: 'pdf-findbar md-find fv-float', role: 'search', hidden: true },
     input,
     mdFind.count,
-    button('Previous match (Shift+Enter)', 'Previous match', PDF_ICONS.chevronUp, () => mdFindStep(-1)),
-    button('Next match (Enter)', 'Next match', PDF_ICONS.chevronDown, () => mdFindStep(1)),
+    button('Previous match (Shift+Enter)', 'Previous match', ICONS.chevronUp, () => mdFindStep(-1)),
+    button('Next match (Enter)', 'Next match', ICONS.chevronDown, () => mdFindStep(1)),
     button('Close (Escape)', 'Close', ICONS.close, mdFindClose),
   );
   // Typing in the field is undone by the browser, not by the document: the keys do not reach VS Code (D-026). Ctrl+A too: VS Code's
@@ -15660,7 +15663,7 @@ function mdFindShow(reveal) {
   const { current, matches, input, count } = mdFind;
   const none = !matches.length && !!input?.value;
   if (count) count.textContent = matches.length ? `${current + 1} of ${matches.length}${matches.length === MD_FIND_MAX ? '+' : ''}` : none ? 'No results' : '';
-  input?.classList.toggle('pdf-find-none', none);
+  input?.classList.toggle('fv-invalid', none);
   mdFindPaint();
   if (current < 0) return;
   const range = mdFindRange(current);
@@ -18377,12 +18380,10 @@ const PDF_MAX_OUTLINE_DEPTH = 32;
 const PDF_FIND_STATE = { FOUND: 0, NOT_FOUND: 1, WRAPPED: 2, PENDING: 3 };
 
 const PDF_ICONS = {
-  outline: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h1M2.5 8h1M2.5 12h1M6 4h7.5M6 8h7.5M6 12h7.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
-  chevronUp: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 10 8 5.5l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
-  chevronDown: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 6 8 10.5 12.5 6" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
-  fitWidth: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="3.5" width="13" height="9" rx="1" fill="none" stroke="currentColor"/><path d="M4 8h8M4 8l1.8-1.8M4 8l1.8 1.8M12 8l-1.8-1.8M12 8l-1.8 1.8" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  fitPage: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="3.5" y="1.5" width="9" height="13" rx="1" fill="none" stroke="currentColor"/><path d="M8 4v8M8 4 6.2 5.8M8 4l1.8 1.8M8 12l-1.8-1.8M8 12l1.8-1.8" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  search: '<svg viewBox="0 0 16 16" width="16" height="16"><circle cx="6.8" cy="6.8" r="4.3" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="m10 10 4 4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
+  outline: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h1M2.5 8h1M2.5 12h1M6 4h7.5M6 8h7.5M6 12h7.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  fitWidth: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="3.5" width="13" height="9" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M4 8h8M4 8l1.8-1.8M4 8l1.8 1.8M12 8l-1.8-1.8M12 8l-1.8 1.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  fitPage: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="3.5" y="1.5" width="9" height="13" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4v8M8 4 6.2 5.8M8 4l1.8 1.8M8 12l-1.8-1.8M8 12l1.8-1.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  search: '<svg viewBox="0 0 16 16" width="16" height="16"><circle cx="6.8" cy="6.8" r="4.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="m10 10 4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
 };
 
 /**
@@ -18662,7 +18663,7 @@ function pdfShowPasswordPrompt(view, reason, update) {
   const incorrect = reason === (view.lib?.PasswordResponses?.INCORRECT_PASSWORD ?? 2);
   const input = /** @type {HTMLInputElement} */ (
     h('input', {
-      class: 'pdf-password-input',
+      class: 'pdf-password-input fv-field',
       type: 'password',
       autocomplete: 'off',
       spellcheck: 'false',
@@ -18868,26 +18869,26 @@ function pdfBuildDom(fileName) {
   return {
     app: root,
     outlineBtn: button('Outline', 'Outline', icon(PDF_ICONS.outline), { 'aria-pressed': 'false', 'aria-controls': 'pdf-sidebar' }),
-    prevBtn: button('Previous page', 'Previous page', icon(PDF_ICONS.chevronUp)),
-    nextBtn: button('Next page', 'Next page', icon(PDF_ICONS.chevronDown)),
+    prevBtn: button('Previous page', 'Previous page', icon(ICONS.chevronUp)),
+    nextBtn: button('Next page', 'Next page', icon(ICONS.chevronDown)),
     pageInput: /** @type {HTMLInputElement} */ (
-      h('input', { class: 'pdf-page-input', type: 'text', inputmode: 'numeric', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Page number', title: 'Page number', disabled: true })
+      h('input', { class: 'pdf-page-input fv-field', type: 'text', inputmode: 'numeric', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Page number', title: 'Page number', disabled: true })
     ),
     pageCount: h('span', { class: 'pdf-page-count' }),
-    zoomOutBtn: button('Zoom out (Ctrl+-)', 'Zoom out', '−', { class: 'fv-icon-btn fv-zoom-btn' }),
+    zoomOutBtn: button('Zoom out (Ctrl+-)', 'Zoom out', icon(ICONS.minus), { class: 'fv-icon-btn fv-zoom-btn' }),
     zoomLabel: /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-zoom-label pdf-zoom-label', type: 'button', title: 'Reset zoom (Ctrl+0)', 'aria-label': 'Reset zoom', disabled: true }, '100%')),
-    zoomInBtn: button('Zoom in (Ctrl+=)', 'Zoom in', '+', { class: 'fv-icon-btn fv-zoom-btn' }),
+    zoomInBtn: button('Zoom in (Ctrl+=)', 'Zoom in', icon(ICONS.plus), { class: 'fv-icon-btn fv-zoom-btn' }),
     fitWidthBtn: button('Fit width', 'Fit width', icon(PDF_ICONS.fitWidth), { 'aria-pressed': 'false' }),
     fitPageBtn: button('Fit page', 'Fit page', icon(PDF_ICONS.fitPage), { 'aria-pressed': 'false' }),
     findBtn: button('Find (Ctrl+F)', 'Find', icon(PDF_ICONS.search), { 'aria-expanded': 'false', 'aria-controls': 'pdf-findbar' }),
-    findBar: h('div', { class: 'pdf-findbar', id: 'pdf-findbar', role: 'search', hidden: true }),
+    findBar: h('div', { class: 'pdf-findbar fv-float', id: 'pdf-findbar', role: 'search', hidden: true }),
     findInput: /** @type {HTMLInputElement} */ (
-      h('input', { class: 'pdf-find-input', type: 'text', placeholder: 'Find', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Find in document' })
+      h('input', { class: 'pdf-find-input fv-field', type: 'text', placeholder: 'Find', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Find in document' })
     ),
-    findCaseBtn: /** @type {HTMLButtonElement} */ (h('button', { class: 'pdf-find-option', type: 'button', title: 'Match Case', 'aria-label': 'Match case', 'aria-pressed': 'false' }, 'Aa')),
+    findCaseBtn: /** @type {HTMLButtonElement} */ (h('button', { class: 'pdf-find-option fv-icon-btn', type: 'button', title: 'Match Case', 'aria-label': 'Match case', 'aria-pressed': 'false' }, 'Aa')),
     findStatus: h('span', { class: 'pdf-find-status', role: 'status', 'aria-live': 'polite' }),
-    findPrevBtn: button('Previous match (Shift+Enter)', 'Previous match', icon(PDF_ICONS.chevronUp), { disabled: false }),
-    findNextBtn: button('Next match (Enter)', 'Next match', icon(PDF_ICONS.chevronDown), { disabled: false }),
+    findPrevBtn: button('Previous match (Shift+Enter)', 'Previous match', icon(ICONS.chevronUp), { disabled: false }),
+    findNextBtn: button('Next match (Enter)', 'Next match', icon(ICONS.chevronDown), { disabled: false }),
     sidebar: h('nav', { class: 'pdf-sidebar', id: 'pdf-sidebar', 'aria-label': 'Outline', hidden: true }),
     outline: h('div', { class: 'pdf-outline' }),
     container: h('div', { class: 'pdf-container', tabindex: '0', role: 'document', 'aria-label': fileName }, viewer),
@@ -18913,12 +18914,10 @@ function pdfBuildFrame(view) {
 
   const toolbar = h(
     'div',
-    { class: 'pdf-toolbar', role: 'toolbar', 'aria-label': 'PDF toolbar' },
+    { class: 'pdf-toolbar fv-bar', role: 'toolbar', 'aria-label': 'PDF toolbar' },
     d.outlineBtn,
-    h('span', { class: 'pdf-sep' }),
-    h('span', { class: 'pdf-group', role: 'group', 'aria-label': 'Pages' }, d.prevBtn, d.nextBtn, d.pageInput, d.pageCount),
-    h('span', { class: 'pdf-sep' }),
-    h('span', { class: 'pdf-group fv-zoom', role: 'group', 'aria-label': 'Zoom' }, d.zoomOutBtn, d.zoomLabel, d.zoomInBtn, d.fitWidthBtn, d.fitPageBtn),
+    h('span', { class: 'pdf-group fv-group', role: 'group', 'aria-label': 'Pages' }, d.prevBtn, d.nextBtn, d.pageInput, d.pageCount),
+    h('span', { class: 'pdf-group fv-group', role: 'group', 'aria-label': 'Zoom' }, d.zoomOutBtn, d.zoomLabel, d.zoomInBtn, d.fitWidthBtn, d.fitPageBtn),
     h('span', { class: 'pdf-spacer' }),
     d.findBtn,
   );
@@ -19276,7 +19275,7 @@ function pdfUpdateFindStatus(view, state, matchesCount) {
     else if (view.findState === PDF_FIND_STATE.NOT_FOUND) text = 'No results';
   }
   d.findStatus.textContent = text;
-  d.findInput.classList.toggle('pdf-find-none', text === 'No results');
+  d.findInput.classList.toggle('fv-invalid', text === 'No results');
 }
 
 // ----- PDF: OUTLINE -----
@@ -19653,12 +19652,10 @@ const PPTX_CHART_NAMES = {
 /** Icons of this view (trusted, static markup). */
 const PPTX_ICONS = {
   thumbnails:
-    '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="2.5" width="13" height="11" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M5.5 2.5v11" stroke="currentColor" stroke-width="1.2"/><path d="M2.8 4.8h1.5M2.8 7h1.5M2.8 9.2h1.5" stroke="currentColor" stroke-width="1.1"/></svg>',
-  minus: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
-  plus: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8h9M8 3.5v9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
-  fit: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2 5.5V2h3.5M10.5 2H14v3.5M14 10.5V14h-3.5M5.5 14H2v-3.5" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="5" y="5.5" width="6" height="5" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>',
+    '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="2.5" width="13" height="11" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5.5 2.5v11" stroke="currentColor" stroke-width="1.5"/><path d="M2.8 4.8h1.5M2.8 7h1.5M2.8 9.2h1.5" stroke="currentColor" stroke-width="1.5"/></svg>',
+  fit: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2 5.5V2h3.5M10.5 2H14v3.5M14 10.5V14h-3.5M5.5 14H2v-3.5" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="5" y="5.5" width="6" height="5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   notes:
-    '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="2.5" y="1.5" width="11" height="13" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M5 5h6M5 7.8h6M5 10.6h4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>',
+    '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="2.5" y="1.5" width="11" height="13" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5 5h6M5 7.8h6M5 10.6h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
   film: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="3" width="13" height="10" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M6.5 5.8v4.4L10.3 8z" fill="currentColor"/></svg>',
   speaker:
     '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 6h2.3L8 3.3v9.4L4.8 10H2.5z" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/><path d="M10.4 5.6a3.4 3.4 0 0 1 0 4.8M12 4a5.6 5.6 0 0 1 0 8" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>',
@@ -19959,7 +19956,7 @@ function pptxBuildApp(msg, deck) {
   const nextBtn = button(ICONS.chevronRight, 'Next slide (Right Arrow / Page Down)', () => pptxGoTo(pptxState.current + 1));
   const pageInput = /** @type {HTMLInputElement} */ (
     h('input', {
-      class: 'pptx-page-input',
+      class: 'pptx-page-input fv-field',
       type: 'text',
       inputmode: 'numeric',
       autocomplete: 'off',
@@ -19968,29 +19965,22 @@ function pptxBuildApp(msg, deck) {
       title: 'Go to slide (Enter)',
     })
   );
-  const pageTotal = h('span', { class: 'pptx-page-total' }, `/ ${deck.slideCount}`);
+  const pageTotal = h('span', { class: 'pptx-page-total' }, `of ${deck.slideCount}`);
   const title = h('span', { class: 'pptx-title' });
   const hiddenBadge = h('span', { class: 'pptx-hidden-badge', hidden: true, title: 'This slide is hidden in the slide show' }, icon(ICONS.eyeClosed), 'Hidden');
-  const zoomOutBtn = button(PPTX_ICONS.minus, `Zoom out (${IS_MAC ? 'Cmd' : 'Ctrl'}+-)`, () => pptxZoomBy(-1));
-  const zoomInBtn = button(PPTX_ICONS.plus, `Zoom in (${IS_MAC ? 'Cmd' : 'Ctrl'}+=)`, () => pptxZoomBy(1));
+  const zoomOutBtn = button(ICONS.minus, `Zoom out (${IS_MAC ? 'Cmd' : 'Ctrl'}+-)`, () => pptxZoomBy(-1));
+  const zoomInBtn = button(ICONS.plus, `Zoom in (${IS_MAC ? 'Cmd' : 'Ctrl'}+=)`, () => pptxZoomBy(1));
   const zoomLabel = h('span', { class: 'pptx-zoom-label', title: 'Zoom' }, '100%');
   const fitBtn = button(PPTX_ICONS.fit, `Fit slide to window (${IS_MAC ? 'Cmd' : 'Ctrl'}+0)`, () => pptxSetZoom('fit'));
   const notesBtn = button(PPTX_ICONS.notes, 'Speaker notes', () => pptxToggleNotes());
 
   const toolbar = h(
     'div',
-    { class: 'pptx-toolbar', role: 'toolbar', 'aria-label': 'Presentation' },
+    { class: 'pptx-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Presentation' },
     thumbsBtn,
-    h('span', { class: 'pptx-sep', 'aria-hidden': 'true' }),
-    prevBtn,
-    h('span', { class: 'pptx-page' }, pageInput, pageTotal),
-    nextBtn,
+    h('span', { class: 'fv-group', role: 'group', 'aria-label': 'Slides' }, prevBtn, nextBtn, pageInput, pageTotal),
     h('span', { class: 'pptx-title-wrap' }, title, hiddenBadge),
-    zoomOutBtn,
-    zoomLabel,
-    zoomInBtn,
-    fitBtn,
-    h('span', { class: 'pptx-sep', 'aria-hidden': 'true' }),
+    h('span', { class: 'fv-group', role: 'group', 'aria-label': 'Zoom' }, zoomOutBtn, zoomLabel, zoomInBtn, fitBtn),
     notesBtn,
   );
 

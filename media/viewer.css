@@ -5,39 +5,67 @@
  * themes. Workbook content keeps the workbook's own fonts and explicit colours; the chrome (headers, tabs, bars,
  * menus) uses the VS Code UI font.
  *
+ * Colours, sizes and shapes come from the --fs-* tokens (BASE); bars, buttons, fields, menus and dialogs from the shared
+ * classes (CONTROLS).
+ *
  * Sections: BASE · ERROR VIEW · BANNER · CONTROLS · GRID (layout, panes, cells, selection, headers) ·
  * FORMULA BAR · SHEET TABS · STATUS BAR · TOOLTIP & MENUS · HIGH CONTRAST · MARKDOWN · DOCX · PDF · PPTX
  */
 
 /* ===== BASE ===== */
 
-:root {
+/* On <body>, not :root: the theme classes of <body> change some tokens, and the values derived from them must follow. */
+body {
+  /* ----- design tokens: every view uses these, no loose numbers ----- */
+  --fs-pole: black; /* what ink and accents are pulled towards for contrast */
+  --fs-page: var(--vscode-editor-background, #ffffff);
+  --fs-ink: color-mix(in srgb, var(--vscode-foreground, #1f1f1f) 85%, var(--fs-pole));
+  --fs-muted-l: 0.5; /* a fixed lightness: 4.5:1 or more on page, soft and mid in every theme */
+  --fs-muted: color-mix(in srgb, oklch(from var(--fs-ink) var(--fs-muted-l) c h) 100%, black);
+  --fs-soft: color-mix(in srgb, var(--fs-ink) 5%, var(--fs-page));
+  --fs-mid: color-mix(in srgb, var(--fs-ink) 9%, var(--fs-page));
+  --fs-line: color-mix(in srgb, var(--fs-ink) 11%, var(--fs-page));
+  --fs-raised: white; /* the selected part of a group */
+  --fs-float: white; /* menus, dialogs, find bar, tooltip */
+  --fs-accent: var(--vscode-focusBorder, #0078d4); /* fills and lines */
+  --fs-accent-ink: color-mix(in srgb, var(--vscode-textLink-foreground, #005fb8) 85%, var(--fs-pole)); /* text and icons */
+  --fs-ring: var(--fs-accent-ink);
+  --fs-r-small: 6px;
+  --fs-r-control: 8px;
+  --fs-r-group: 10px;
+  --fs-r-card: 12px;
+  --fs-1: 4px;
+  --fs-2: 8px;
+  --fs-3: 12px;
+  --fs-4: 16px;
+  --fs-5: 24px;
+  --fs-6: 32px;
+  --fs-7: 48px;
+  --fs-control: 28px;
+  --fs-group: 34px; /* a control and the 3px around it */
+  --fs-bar: 48px;
+  --fs-bar-pad: 6px;
+  --fs-shadow: 0 1px 2px rgb(0 0 0 / 8%), 0 8px 24px var(--vscode-widget-shadow, rgb(0 0 0 / 16%));
+  --fs-shadow-raised: 0 1px 2px rgb(0 0 0 / 14%);
+  --fs-motion: 140ms;
+
   /* Grid palette, derived from the theme. Cells without a fill use the editor colours (readable in dark themes). */
   --fv-cell-bg: var(--vscode-editor-background, #ffffff);
   --fv-cell-fg: var(--vscode-editor-foreground, #1f1f1f);
   --fv-auto-border: var(--vscode-editor-foreground, #1f1f1f);
-  --fv-gridline: color-mix(in srgb, var(--fv-cell-fg) 13%, var(--fv-cell-bg));
+  --fv-gridline: color-mix(in srgb, var(--fv-cell-fg) 9%, var(--fv-cell-bg));
   --fv-frozen-line: color-mix(in srgb, var(--fv-cell-fg) 45%, var(--fv-cell-bg));
-  --fv-chrome-bg: var(--vscode-editorGroupHeader-tabsBackground, var(--vscode-sideBar-background, #f3f3f3));
-  --fv-chrome-border: var(--vscode-editorGroupHeader-tabsBorder, var(--vscode-panel-border, rgba(128, 128, 128, 0.35)));
-  --fv-hdr-bg: var(--fv-chrome-bg);
-  /*
-   * Header labels: the line-number colour pulled halfway to the foreground. The line-number colour alone is below
-   * 4.5:1 on the header background in the default themes (Dark Modern 3.9:1, Light Modern 4.3:1).
-   */
-  --fv-hdr-fg: color-mix(in srgb, var(--vscode-editorLineNumber-foreground, #6e7681), var(--vscode-foreground, var(--fv-cell-fg)));
-  --fv-hdr-border: color-mix(in srgb, var(--fv-cell-fg) 18%, var(--fv-hdr-bg));
-  /* Header highlight: the theme's list selection over the header colour, tinted towards the accent. */
-  --fv-hdr-sel-bg: color-mix(
-    in srgb,
-    var(--vscode-focusBorder, #0078d4) 10%,
-    color-mix(in srgb, var(--vscode-list-activeSelectionBackground, #0060c0) 55%, var(--fv-hdr-bg))
-  );
-  --fv-hdr-sel-fg: var(--vscode-editorLineNumber-activeForeground, var(--fv-cell-fg));
-  --fv-hdr-full-bg: color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 30%, var(--fv-hdr-bg));
-  --fv-accent: var(--vscode-focusBorder, #0078d4);
+  --fv-chrome-bg: var(--fs-page);
+  --fv-chrome-border: var(--fs-line);
+  --fv-hdr-bg: var(--fs-soft);
+  --fv-hdr-fg: var(--fs-muted);
+  --fv-hdr-border: var(--fs-line);
+  --fv-hdr-sel-bg: color-mix(in srgb, var(--fs-accent) 14%, var(--fs-page));
+  --fv-hdr-sel-fg: var(--fs-ink);
+  --fv-hdr-full-bg: color-mix(in srgb, var(--fs-accent) 28%, var(--fs-page));
+  --fv-accent: var(--fs-accent);
   /* Selection fill: translucent accent, visible over any cell fill in light and dark themes. */
-  --fv-sel-bg: color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 15%, transparent);
+  --fv-sel-bg: color-mix(in srgb, var(--fs-accent) 12%, transparent);
   --fv-loading-a: color-mix(in srgb, var(--fv-cell-fg) 4%, var(--fv-cell-bg));
   --fv-loading-b: color-mix(in srgb, var(--fv-cell-fg) 8%, var(--fv-cell-bg));
   --fv-ui-font: var(--vscode-font-family, system-ui, -apple-system, 'Segoe UI', sans-serif);
@@ -45,9 +73,45 @@
   --fv-mono-font: var(--vscode-editor-font-family, Consolas, 'Courier New', monospace);
 }
 
+/* :where: the high contrast block below must win. */
+body:where(.vscode-dark, .vscode-high-contrast:not(.vscode-high-contrast-light)) {
+  --fs-pole: white;
+  --fs-muted-l: 0.76;
+  --fs-raised: color-mix(in srgb, white 14%, var(--fs-page));
+  --fs-float: color-mix(in srgb, white 6%, var(--fs-page));
+}
+
+/* High contrast: one flat colour, real lines, no shadow. */
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
+  --fs-ink: var(--vscode-foreground);
+  --fs-muted: color-mix(in srgb, var(--fs-ink) 80%, var(--fs-page));
+  --fs-soft: var(--fs-page);
+  --fs-mid: var(--fs-page);
+  --fs-raised: var(--fs-page);
+  --fs-float: var(--fs-page);
+  --fs-line: var(--vscode-contrastBorder, var(--fs-ink));
+  --fs-accent: var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
+  --fs-ring: var(--fs-accent);
+  --fs-shadow: none;
+  --fs-shadow-raised: none;
+}
+
+/* A low panel: the tools give their space to the file. */
+@media (max-height: 480px) {
+  body {
+    --fs-bar: 40px;
+    --fs-bar-pad: 2px;
+  }
+}
+
 html,
 body {
   height: 100%;
+}
+
+/* VS Code sets scrollbar-color, which turns ::-webkit-scrollbar off: the shared scroll bar below needs it on. */
+html {
+  scrollbar-color: auto;
 }
 
 body {
@@ -95,6 +159,8 @@ body[data-kind='csv'] {
 
 .fv-icon svg {
   display: block;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 /* Static loading message from the extension's HTML (spinner added once this stylesheet loads). */
@@ -172,11 +238,6 @@ body[data-kind='csv'] {
   padding: 2px 0;
 }
 
-.fv-error-detail summary:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: 2px;
-}
-
 .fv-error-detail pre {
   margin: 6px 0 0;
   padding: 8px 10px;
@@ -201,19 +262,19 @@ body[data-kind='csv'] {
 .fv-banner {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--fs-2);
   flex: none;
-  min-height: 26px;
-  padding: 2px 4px 2px 10px;
+  min-height: 36px;
+  padding: 3px var(--fs-2) 3px 14px;
   box-sizing: border-box;
-  background: var(--vscode-inputValidation-infoBackground, var(--vscode-editorWidget-background));
-  color: var(--vscode-foreground);
-  border-bottom: 1px solid var(--vscode-inputValidation-infoBorder, var(--fv-chrome-border));
+  background: color-mix(in srgb, var(--fs-accent) 10%, var(--fs-page));
+  color: var(--fs-ink);
+  border-bottom: 1px solid var(--fs-line);
   font-size: var(--fv-ui-size);
 }
 
 .fv-banner > .fv-icon {
-  color: var(--vscode-notificationsInfoIcon-foreground, var(--fv-accent));
+  color: var(--fs-accent-ink);
 }
 
 .fv-banner-text {
@@ -225,66 +286,437 @@ body[data-kind='csv'] {
 }
 
 /* ===== CONTROLS ===== */
+/* Shared by all formats (how to use them: UI-DESIGN in the project notes). A view adds only placement and widths. */
 
+/* ----- bar: the row of tools above the file; it wraps in a narrow panel ----- */
+.fv-bar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fs-1) var(--fs-2);
+  min-height: var(--fs-bar);
+  padding: var(--fs-bar-pad) var(--fs-3);
+  box-sizing: border-box;
+  background: var(--fs-page);
+  border-bottom: 1px solid var(--fs-line);
+  color: var(--fs-ink);
+  font-family: var(--fv-ui-font);
+  font-size: var(--fv-ui-size);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ----- group: tools that belong together ----- */
+.fv-group {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  min-height: var(--fs-group);
+  padding: 2px;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: var(--fs-r-group);
+  background: var(--fs-soft);
+}
+
+/* ----- icon button (also a short text such as "Aa"); aria-pressed = on ----- */
+.fv-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: var(--fs-control);
+  height: var(--fs-control);
+  padding: 0 5px;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: var(--fs-r-control);
+  background: transparent;
+  color: var(--fs-ink);
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color var(--fs-motion);
+}
+
+.fv-icon-btn:hover {
+  background: var(--fs-mid);
+}
+
+.fv-icon-btn[aria-pressed='true'],
+.fv-bar .fv-icon-btn[aria-expanded='true'] {
+  background: var(--fs-mid);
+  color: var(--fs-accent-ink);
+}
+
+.fv-group .fv-icon-btn[aria-pressed='true'],
+.fv-group .fv-icon-btn[aria-expanded='true'] {
+  background: var(--fs-raised);
+  box-shadow: var(--fs-shadow-raised);
+}
+
+.fv-icon-btn:is(:disabled, [aria-disabled='true']) {
+  opacity: 0.4;
+  background: transparent;
+  cursor: default;
+}
+
+/* ----- segmented switch: .fv-group.fv-seg with .fv-seg-btn (role=radio, aria-checked, data-label = its text) ----- */
+.fv-seg-btn {
+  display: inline-grid;
+  align-content: center;
+  justify-items: center;
+  height: var(--fs-control);
+  margin: 0;
+  padding: 0 14px;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: var(--fs-r-control);
+  background: transparent;
+  color: var(--fs-muted);
+  font: inherit;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color var(--fs-motion), color var(--fs-motion);
+}
+
+/* Keeps the width of the bold label, so the switch does not move when the selection changes. */
+.fv-seg-btn::after {
+  content: attr(data-label);
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  font-weight: 600;
+}
+
+.fv-seg-btn:hover:not([aria-disabled='true']) {
+  color: var(--fs-ink);
+}
+
+.fv-seg-btn[aria-checked='true'] {
+  background: var(--fs-raised);
+  color: var(--fs-ink);
+  font-weight: 600;
+  box-shadow: var(--fs-shadow-raised);
+}
+
+.fv-seg-btn[aria-disabled='true'] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* ----- text button: primary; .fv-btn-secondary = quiet ----- */
 .fv-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 26px;
-  padding: 4px 14px;
+  flex: none;
+  min-height: 30px;
+  padding: 0 14px;
   box-sizing: border-box;
   border: 1px solid var(--vscode-button-border, transparent);
-  border-radius: 2px;
+  border-radius: var(--fs-r-control);
   background: var(--vscode-button-background, #0e639c);
   color: var(--vscode-button-foreground, #ffffff);
   font: inherit;
   line-height: 18px;
+  white-space: nowrap;
   cursor: pointer;
+  transition: background-color var(--fs-motion);
 }
 
 .fv-btn:hover {
   background: var(--vscode-button-hoverBackground, #1177bb);
 }
 
-.fv-btn:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: 2px;
-}
-
-.fv-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  min-width: 22px;
-  height: 22px;
-  padding: 0 3px;
-  box-sizing: border-box;
-  border: 1px solid transparent;
-  border-radius: 4px;
+.fv-btn-secondary {
+  border-color: transparent;
   background: transparent;
-  color: var(--vscode-icon-foreground, var(--vscode-foreground));
-  font: inherit;
-  line-height: 1;
-  cursor: pointer;
+  color: var(--fs-ink);
 }
 
-.fv-icon-btn:hover:not(:disabled) {
-  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.2));
+.fv-btn-secondary:hover {
+  background: var(--fs-mid);
 }
 
-.fv-icon-btn:active:not(:disabled) {
-  background: var(--vscode-toolbar-activeBackground, rgba(128, 128, 128, 0.3));
+.fv-bar > .fv-btn {
+  min-height: var(--fs-group);
 }
 
-.fv-icon-btn:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
+/* In a dialog or a floating bar a quiet button has a fill: there is no bar that shows it is a control. */
+:is(.fv-dialog, .fv-float) .fv-btn-secondary {
+  background: var(--fs-mid);
+}
+
+:is(.fv-dialog, .fv-float) .fv-btn-secondary:hover {
+  background: color-mix(in srgb, var(--fs-ink) 15%, var(--fs-page));
+}
+
+.fv-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@media (max-width: 560px) {
+  .fv-bar {
+    gap: var(--fs-1);
+    padding-inline: var(--fs-2);
+  }
+
+  .fv-bar :is(.fv-btn, .fv-seg-btn) {
+    padding-inline: 10px;
+  }
+}
+
+/* ----- text field; aria-invalid or .fv-invalid = wrong value ----- */
+.fv-field {
+  height: var(--fs-control);
+  min-width: 0;
+  padding: 0 10px;
+  box-sizing: border-box;
+  border: 1px solid var(--fs-line);
+  border-radius: var(--fs-r-control);
+  background: var(--fs-page);
+  color: var(--fs-ink);
+  font-family: var(--fv-ui-font);
+  font-size: var(--fv-ui-size);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.fv-field::placeholder {
+  color: var(--fs-muted);
+  opacity: 1;
+}
+
+.fv-field:hover:not(:focus, :disabled) {
+  border-color: color-mix(in srgb, var(--fs-ink) 28%, var(--fs-page));
+}
+
+.fv-field:focus {
+  outline: 2px solid var(--fs-ring);
   outline-offset: -1px;
 }
 
-.fv-icon-btn:disabled {
-  opacity: 0.4;
+.fv-field:is(.fv-invalid, [aria-invalid='true']) {
+  border-color: var(--vscode-errorForeground, #be1100);
+  outline-color: var(--vscode-errorForeground, #be1100);
+}
+
+.fv-field:disabled {
+  opacity: 0.45;
+}
+
+/* ----- what floats: menu, dialog, find bar, tooltip ----- */
+.fv-menu,
+.fv-dialog,
+.fv-float,
+.fv-tooltip {
+  box-sizing: border-box;
+  border: 1px solid var(--fs-line);
+  border-radius: var(--fs-r-card);
+  background: var(--fs-float);
+  color: var(--fs-ink);
+  box-shadow: var(--fs-shadow);
+  font-family: var(--fv-ui-font);
+  font-size: var(--fv-ui-size);
+}
+
+.fv-dialog {
+  padding: var(--fs-4);
+  outline: none;
+}
+
+.fv-dialog-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+/* A bar over the file (find). */
+.fv-float {
+  position: absolute;
+  top: var(--fs-2);
+  right: 18px;
+  z-index: 6;
+  max-width: calc(100% - 28px);
+  padding: 5px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.fv-tooltip {
+  position: fixed;
+  z-index: 1000;
+  max-width: min(380px, calc(100vw - 16px));
+  padding: 6px 10px;
+  border-radius: var(--fs-r-control);
+  line-height: 1.4;
+  pointer-events: none;
+}
+
+.fv-menu {
+  position: fixed;
+  z-index: 1001;
+  display: flex;
+  flex-direction: column;
+  min-width: 200px;
+  max-width: min(360px, calc(100vw - 8px));
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 5px;
+}
+
+.fv-menu-title {
+  padding: 6px 10px;
+  color: var(--fs-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.fv-menu-item {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  min-height: 30px;
+  padding: 0 10px;
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: var(--fs-r-control);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.fv-menu-item:hover,
+.fv-menu-item:focus {
+  outline: none;
+  background: color-mix(in srgb, var(--fs-ink) 9%, var(--fs-float));
+}
+
+.fv-menu-item[aria-checked='true'] {
+  color: var(--fs-accent-ink);
+  font-weight: 600;
+}
+
+.fv-menu-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fv-menu-hint {
+  flex: none;
+  color: var(--fs-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.fv-menu-sep {
+  flex: none;
+  height: 1px;
+  margin: 5px 10px;
+  background: var(--fs-line);
+}
+
+.fv-menu-item.fv-menu-disabled {
+  opacity: 0.5;
+  background: transparent;
   cursor: default;
+}
+
+/* ----- keyboard focus: one ring; rows and scroll areas (their box is clipped) draw it inside ----- */
+:is(.fv-icon-btn, .fv-btn, .fv-seg-btn, .fv-zoom-label, .fv-error-detail summary):focus-visible {
+  outline: 2px solid var(--fs-ring);
+  outline-offset: 0;
+}
+
+/* A disabled item too: the arrow keys reach it, to show the reason. */
+.fv-menu-item:is(:focus-visible, .fv-menu-disabled:focus) {
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
+}
+
+/* ----- scroll bar ----- */
+body ::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+body ::-webkit-scrollbar-track,
+body ::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+body ::-webkit-scrollbar-thumb {
+  min-width: 32px;
+  min-height: 32px;
+  border: 3px solid transparent;
+  border-radius: 6px;
+  background-color: var(--vscode-scrollbarSlider-background, rgba(121, 121, 121, 0.4));
+  background-clip: padding-box;
+}
+
+body ::-webkit-scrollbar-thumb:hover {
+  background-color: var(--vscode-scrollbarSlider-hoverBackground, rgba(100, 100, 100, 0.7));
+}
+
+body ::-webkit-scrollbar-thumb:active {
+  background-color: var(--vscode-scrollbarSlider-activeBackground, rgba(191, 191, 191, 0.4));
+}
+
+/* ----- high contrast: lines for every control; on = a thick line, not only a colour ----- */
+body:is(.vscode-high-contrast, .vscode-high-contrast-light)
+  :is(.fv-bar .fv-icon-btn, .fv-float .fv-icon-btn, .fv-seg, .fv-btn, .fv-zoom-label) {
+  border-color: var(--fs-line);
+}
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.fv-icon-btn, .fv-seg-btn, .fv-btn, .fv-zoom-label, .fv-menu-item):hover:not(:disabled, :focus-visible) {
+  outline: 1px dashed var(--fs-accent);
+  outline-offset: -1px;
+}
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.fv-icon-btn[aria-pressed='true'], .fv-seg-btn[aria-checked='true']):not(:focus-visible) {
+  border-color: var(--fs-accent);
+  outline: 2px solid var(--fs-accent);
+  outline-offset: -3px;
+}
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .fv-menu-item[aria-checked='true'] {
+  text-decoration: underline;
+}
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .fv-menu-item.fv-menu-disabled {
+  opacity: 1;
+  text-decoration: line-through;
+}
+
+@media (forced-colors: active) {
+  .fv-seg-btn[aria-checked='true'] {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
+}
+
+/* ----- motion ----- */
+@media (prefers-reduced-motion: reduce) {
+  body {
+    --fs-motion: 0s;
+  }
+}
+
+/* VS Code's "Reduce Motion" setting (workbench.reduceMotion: on) reaches the webview as a body class, not as the media
+   query (which follows the OS setting only). */
+body.vscode-reduce-motion {
+  --fs-motion: 0s;
 }
 
 /* ===== GRID ===== */
@@ -336,28 +768,6 @@ body[data-kind='csv'] {
   inset: 0;
   border: 1px solid var(--vscode-focusBorder);
   pointer-events: none;
-}
-
-.fv-scroller::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
-}
-
-.fv-scroller::-webkit-scrollbar-thumb {
-  background-color: var(--vscode-scrollbarSlider-background, rgba(121, 121, 121, 0.4));
-}
-
-.fv-scroller::-webkit-scrollbar-thumb:hover {
-  background-color: var(--vscode-scrollbarSlider-hoverBackground, rgba(100, 100, 100, 0.7));
-}
-
-.fv-scroller::-webkit-scrollbar-thumb:active {
-  background-color: var(--vscode-scrollbarSlider-activeBackground, rgba(191, 191, 191, 0.4));
-}
-
-.fv-scroller::-webkit-scrollbar-corner,
-.fv-scroller::-webkit-scrollbar-track {
-  background: var(--fv-hdr-bg);
 }
 
 /* Sheet-sized box; overflow: clip (not hidden) so it does not become the sticky bands' scroll container. */
@@ -914,11 +1324,8 @@ body[data-kind='csv'] {
 
 /* "Edit anyway" in the banner: a small button of the banner's height. */
 .fv-banner-action {
-  flex: none;
-  min-height: 20px;
-  height: 20px;
-  padding: 0 10px;
-  font-size: var(--fv-ui-size);
+  min-height: 26px;
+  padding: 0 var(--fs-3);
 }
 
 /* The formula bar is editable while the grid is (contenteditable="plaintext-only"); it already has its focus frame. */
@@ -933,66 +1340,30 @@ body.vscode-high-contrast-light .fv-cellbox[aria-readonly='false'] {
   box-shadow: none;
 }
 
-body.vscode-high-contrast .fv-banner-action,
-body.vscode-high-contrast-light .fv-banner-action {
-  border: 1px solid var(--vscode-contrastBorder, var(--vscode-button-border, currentColor));
-}
-
 /* ===== FORMULA BAR ===== */
 
 .fv-formula-bar {
-  display: flex;
-  align-items: center;
-  flex: none;
-  gap: 0;
-  height: 28px;
-  padding: 0 6px;
-  box-sizing: border-box;
-  background: var(--fv-chrome-bg);
-  border-bottom: 1px solid var(--fv-chrome-border);
-  font-family: var(--fv-ui-font);
-  font-size: var(--fv-ui-size);
+  gap: var(--fs-2);
+  min-height: 0;
+}
+
+/* The tools and the formula bar are one surface: no line between them. */
+.fv-toolbar:not([hidden]) + .fv-formula-bar {
+  padding-top: 0;
 }
 
 .fv-namebox {
   flex: none;
   width: 112px;
-  height: 22px;
-  padding: 0 6px;
-  box-sizing: border-box;
-  border: 1px solid var(--vscode-input-border, var(--fv-chrome-border));
-  border-radius: 2px;
-  background: var(--vscode-input-background, var(--fv-cell-bg));
-  color: var(--vscode-input-foreground, var(--vscode-foreground));
-  font-family: var(--fv-ui-font);
-  font-size: var(--fv-ui-size);
   font-variant-numeric: tabular-nums;
-}
-
-.fv-namebox:focus {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
-  border-color: var(--vscode-focusBorder);
-}
-
-.fv-namebox.fv-invalid {
-  border-color: var(--vscode-inputValidation-errorBorder, #be1100);
-  outline-color: var(--vscode-inputValidation-errorBorder, #be1100);
-}
-
-.fv-fx-sep {
-  flex: none;
-  width: 1px;
-  height: 16px;
-  margin: 0 8px;
-  background: var(--fv-chrome-border);
 }
 
 .fv-fx {
   flex: none;
-  padding-right: 8px;
-  color: var(--vscode-descriptionForeground);
+  padding-inline: 6px 2px;
+  color: var(--fs-muted);
   font-family: Georgia, 'Times New Roman', serif;
+  font-size: 14px;
   font-style: italic;
   font-weight: 600;
   user-select: none;
@@ -1000,20 +1371,10 @@ body.vscode-high-contrast-light .fv-banner-action {
 
 .fv-formula {
   flex: 1 1 auto;
-  min-width: 0;
-  height: 22px;
-  padding: 0 6px;
-  box-sizing: border-box;
-  line-height: 20px;
-  border: 1px solid var(--vscode-input-border, var(--fv-chrome-border));
-  border-radius: 2px;
-  background: var(--vscode-input-background, var(--fv-cell-bg));
-  color: var(--vscode-input-foreground, var(--vscode-foreground));
+  line-height: 26px;
   overflow: hidden;
   white-space: pre;
   text-overflow: ellipsis;
-  user-select: text;
-  -webkit-user-select: text;
   cursor: text;
 }
 
@@ -1022,94 +1383,13 @@ body.vscode-high-contrast-light .fv-banner-action {
   font-size: var(--vscode-editor-font-size, var(--fv-ui-size));
 }
 
-.fv-formula:focus {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
-  border-color: var(--vscode-focusBorder);
-}
-
 /* ===== TOOLBAR ===== */
 /* (0.2.2 S5) xlsx formatting toolbar (above the formula bar), colour swatches of its menus, the sheet tab tools (rename
    box, "+" button, drag marker), the resize line and the filter dialog. Shown only while the host offers the P4 kinds.
    The section has its own high-contrast rules at its end. */
 
 .fv-toolbar {
-  display: flex;
-  flex: none;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 2px;
-  min-height: 30px;
-  padding: 2px 6px;
-  box-sizing: border-box;
-  background: var(--fv-chrome-bg);
-  border-bottom: 1px solid var(--fv-chrome-border);
-  font-family: var(--fv-ui-font);
-  font-size: var(--fv-ui-size);
-}
-
-.fv-toolbar[hidden],
-.fv-tb-group[hidden],
-.fv-tb-btn[hidden],
-.fv-tab-add[hidden] {
-  display: none;
-}
-
-.fv-tb-group {
-  display: flex;
-  align-items: center;
-  gap: 1px;
-  padding-inline-end: 4px;
-  margin-inline-end: 2px;
-  border-inline-end: 1px solid var(--fv-chrome-border);
-}
-
-.fv-tb-group:last-child {
-  border-inline-end: none;
-}
-
-.fv-tb-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 24px;
-  padding: 0;
-  box-sizing: border-box;
-  border: 1px solid transparent;
-  border-radius: 3px;
-  background: transparent;
-  color: var(--vscode-icon-foreground, var(--vscode-foreground));
-  font: inherit;
-  cursor: pointer;
-}
-
-.fv-tb-btn:hover {
-  background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
-}
-
-.fv-tb-btn:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
-}
-
-.fv-tb-btn[aria-pressed='true'] {
-  background: var(--vscode-inputOption-activeBackground, rgba(0, 127, 212, 0.4));
-  border-color: var(--vscode-inputOption-activeBorder, transparent);
-  color: var(--vscode-inputOption-activeForeground, inherit);
-}
-
-.fv-tb-btn[aria-disabled='true'] {
-  opacity: 0.4;
-  cursor: default;
-}
-
-.fv-tb-btn[aria-disabled='true']:hover {
-  background: transparent;
-}
-
-.fv-tb-btn[aria-expanded='true'] {
-  background: var(--vscode-toolbar-activeBackground, rgba(99, 102, 103, 0.31));
+  border-bottom: 0;
 }
 
 .fv-tb-glyph {
@@ -1139,10 +1419,11 @@ body.vscode-high-contrast-light .fv-banner-action {
 /* colour squares of the font / fill / tab colour menus; the "none" square is crossed out */
 .fv-swatch {
   flex: none;
-  width: 12px;
-  height: 12px;
+  width: 16px;
+  height: 16px;
   box-sizing: border-box;
-  border: 1px solid var(--fv-chrome-border);
+  border: 1px solid color-mix(in srgb, var(--fs-ink) 25%, transparent);
+  border-radius: 5px;
   background: var(--fv-swatch, transparent);
 }
 
@@ -1229,17 +1510,9 @@ body.fv-resizing-row * {
 }
 
 .fv-resize-tip {
-  position: fixed;
   z-index: 1003;
-  padding: 2px 6px;
-  background: var(--vscode-editorHoverWidget-background, var(--vscode-editorWidget-background, #f3f3f3));
-  color: var(--vscode-editorHoverWidget-foreground, var(--vscode-foreground));
-  border: 1px solid var(--vscode-editorHoverWidget-border, var(--fv-chrome-border));
-  border-radius: 3px;
-  font-family: var(--fv-ui-font);
-  font-size: var(--fv-ui-size);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  pointer-events: none;
 }
 
 /* ----- filter dialog ----- */
@@ -1249,29 +1522,15 @@ body.fv-resizing-row * {
   z-index: 1001;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  width: 240px;
+  gap: var(--fs-2);
+  width: 260px;
   max-width: calc(100vw - 8px);
   max-height: calc(100vh - 8px);
   overflow-y: auto;
-  padding: 8px;
-  box-sizing: border-box;
-  background: var(--vscode-editorWidget-background, var(--fv-chrome-bg));
-  color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
-  border: 1px solid var(--vscode-editorWidget-border, var(--fv-chrome-border));
-  border-radius: 4px;
-  box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.3));
-  font-family: var(--fv-ui-font);
-  font-size: var(--fv-ui-size);
-  outline: none;
-}
-
-.fv-filter-title {
-  font-weight: 600;
 }
 
 .fv-filter-note {
-  color: var(--vscode-descriptionForeground);
+  color: var(--fs-muted);
 }
 
 .fv-filter-note[hidden] {
@@ -1313,62 +1572,18 @@ body.fv-resizing-row * {
 }
 
 .fv-size-input {
-  box-sizing: border-box;
   width: 100%;
-  padding: 3px 6px;
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  border: 1px solid var(--vscode-input-border, transparent);
-  border-radius: 2px;
-  font: inherit;
-}
-
-.fv-size-input:focus {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
-}
-
-body.vscode-high-contrast .fv-size-input,
-body.vscode-high-contrast-light .fv-size-input {
-  border-color: var(--vscode-contrastBorder, currentColor);
 }
 
 .fv-filter-buttons {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 6px;
+  gap: var(--fs-2);
+  margin-top: var(--fs-1);
 }
 
 /* ----- toolbar: high contrast ----- */
-
-body.vscode-high-contrast .fv-tb-btn,
-body.vscode-high-contrast-light .fv-tb-btn {
-  border-color: var(--vscode-contrastBorder, currentColor);
-}
-
-body.vscode-high-contrast .fv-tb-btn:hover,
-body.vscode-high-contrast-light .fv-tb-btn:hover,
-body.vscode-high-contrast .fv-tb-btn:focus-visible,
-body.vscode-high-contrast-light .fv-tb-btn:focus-visible {
-  border-style: dashed;
-  border-color: var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
-  background: transparent;
-}
-
-body.vscode-high-contrast .fv-tb-btn[aria-pressed='true'],
-body.vscode-high-contrast-light .fv-tb-btn[aria-pressed='true'] {
-  outline: 2px solid var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
-  outline-offset: -3px;
-  background: transparent;
-}
-
-body.vscode-high-contrast .fv-toolbar,
-body.vscode-high-contrast-light .fv-toolbar,
-body.vscode-high-contrast .fv-filter,
-body.vscode-high-contrast-light .fv-filter {
-  border-color: var(--vscode-contrastBorder, currentColor);
-}
 
 body.vscode-high-contrast .fv-swatch,
 body.vscode-high-contrast-light .fv-swatch {
@@ -1465,8 +1680,8 @@ body.vscode-high-contrast-light .fv-tab-drop {
 }
 
 .fv-tab:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
 }
 
 /* The tint moves the background away from the tab bar's, so the label uses the full foreground (the inactive tab
@@ -1656,52 +1871,42 @@ body.vscode-high-contrast-light .fv-tab-drop {
   padding-right: 2px;
 }
 
-.fv-zoom-btn {
-  min-width: 20px;
+.fv-statusbar .fv-zoom-btn {
+  min-width: 24px;
   height: 20px;
-  font-size: 14px;
+  padding: 0;
 }
 
 .fv-zoom-label {
-  min-width: 44px;
-  height: 20px;
-  padding: 0 4px;
+  flex: none;
+  min-width: 46px;
+  height: var(--fs-control);
+  padding: 0 var(--fs-1);
+  box-sizing: border-box;
   border: 1px solid transparent;
-  border-radius: 3px;
+  border-radius: var(--fs-r-control);
   background: transparent;
-  color: var(--vscode-foreground);
+  color: var(--fs-ink);
   font: inherit;
   font-variant-numeric: tabular-nums;
+  text-align: center;
   cursor: pointer;
 }
 
-.fv-zoom-label:hover {
-  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.2));
+.fv-statusbar .fv-zoom-label {
+  height: 20px;
 }
 
-.fv-zoom-label:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
+.fv-zoom-label:hover:not(:disabled) {
+  background: var(--fs-mid);
+}
+
+.fv-zoom-label:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 /* ===== TOOLTIP & MENUS ===== */
-
-.fv-tooltip {
-  position: fixed;
-  z-index: 1000;
-  max-width: min(380px, calc(100vw - 16px));
-  padding: 6px 9px;
-  box-sizing: border-box;
-  background: var(--vscode-editorHoverWidget-background, var(--vscode-editorWidget-background, #f3f3f3));
-  color: var(--vscode-editorHoverWidget-foreground, var(--vscode-foreground));
-  border: 1px solid var(--vscode-editorHoverWidget-border, var(--fv-chrome-border));
-  border-radius: 3px;
-  box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.25));
-  font-family: var(--fv-ui-font);
-  font-size: var(--fv-ui-size);
-  line-height: 1.4;
-  pointer-events: none;
-}
 
 .fv-tip-note {
   white-space: pre-wrap;
@@ -1713,7 +1918,7 @@ body.vscode-high-contrast-light .fv-tab-drop {
 .fv-tip-note + .fv-tip-link {
   margin-top: 6px;
   padding-top: 6px;
-  border-top: 1px solid var(--vscode-editorHoverWidget-border, var(--fv-chrome-border));
+  border-top: 1px solid var(--fs-line);
 }
 
 .fv-tip-link {
@@ -1732,122 +1937,16 @@ body.vscode-high-contrast-light .fv-tab-drop {
   font-size: 0.92em;
 }
 
-.fv-menu {
-  position: fixed;
-  z-index: 1001;
-  display: flex;
-  flex-direction: column;
-  min-width: 180px;
-  max-width: min(360px, calc(100vw - 8px));
-  max-height: 60vh;
-  overflow-y: auto;
-  padding: 4px 0;
-  box-sizing: border-box;
-  background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
-  color: var(--vscode-menu-foreground, var(--vscode-foreground));
-  border: 1px solid var(--vscode-menu-border, var(--fv-chrome-border));
-  border-radius: 5px;
-  box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.3));
-  font-family: var(--fv-ui-font);
-  font-size: var(--fv-ui-size);
-}
-
-.fv-menu-title {
-  padding: 4px 12px 6px;
-  color: var(--vscode-descriptionForeground);
-  font-size: 0.9em;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
-.fv-menu-item {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin: 0 4px;
-  padding: 4px 8px;
-  border: 1px solid transparent;
-  border-radius: 3px;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.fv-menu-item:hover,
-.fv-menu-item:focus {
-  outline: none;
-  background: var(--vscode-menu-selectionBackground, var(--vscode-list-activeSelectionBackground));
-  color: var(--vscode-menu-selectionForeground, var(--vscode-list-activeSelectionForeground));
-}
-
-.fv-menu-label {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.fv-menu-hint {
-  flex: none;
-  opacity: 0.7;
-  font-size: 0.9em;
-}
-
-.fv-menu-sep {
-  flex: none;
-  height: 1px;
-  margin: 4px 8px;
-  background: var(--vscode-menu-separatorBackground, var(--fv-chrome-border));
-}
-
 /* ===== STRUCTURE MENU & FIND BAR (csv editing, P3; shared with xlsx structure in P4) ===== */
 
 .fv-ctx {
   min-width: 220px;
 }
 
-.fv-ctx .fv-menu-item {
-  text-align: start;
-}
-
-.fv-menu-item.fv-menu-disabled,
-.fv-menu-item.fv-menu-disabled:hover,
-.fv-menu-item.fv-menu-disabled:focus {
-  opacity: 0.5;
-  cursor: default;
-  background: transparent;
-  color: inherit;
-}
-
-/* a focused disabled item (arrow keys reach it to show the reason) needs a visible focus mark */
-.fv-menu-item.fv-menu-disabled:focus {
-  outline: 1px solid var(--vscode-focusBorder, currentColor);
-  outline-offset: -1px;
-}
-
 .fv-find {
-  position: absolute;
-  top: 0;
-  right: 18px;
-  z-index: 6;
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  max-width: calc(100% - 28px);
-  box-sizing: border-box;
-  padding: 4px 6px;
-  background: var(--vscode-editorWidget-background, var(--fv-chrome-bg));
-  color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
-  border: 1px solid var(--vscode-editorWidget-border, var(--fv-chrome-border));
-  border-top: none;
-  border-radius: 0 0 4px 4px;
-  box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.3));
-  font-family: var(--fv-ui-font);
-  font-size: var(--fv-ui-size);
-  user-select: none;
-  -webkit-user-select: none;
+  gap: var(--fs-1);
 }
 
 .fv-find[hidden],
@@ -1864,6 +1963,7 @@ body.vscode-high-contrast-light .fv-tab-drop {
 .fv-find-row {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   flex-wrap: wrap;
   gap: 2px;
 }
@@ -1872,68 +1972,11 @@ body.vscode-high-contrast-light .fv-tab-drop {
   flex: 1 1 140px;
   min-width: 90px;
   width: 200px;
-  box-sizing: border-box;
-  padding: 3px 6px;
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  border: 1px solid var(--vscode-input-border, transparent);
-  border-radius: 2px;
-  font: inherit;
-  user-select: text;
-  -webkit-user-select: text;
-}
-
-.fv-find-input:focus {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
-}
-
-.fv-find-input::placeholder {
-  color: var(--vscode-input-placeholderForeground);
-}
-
-.fv-find-input:disabled {
-  opacity: 0.6;
-}
-
-.fv-find-btn {
-  flex: none;
-  min-width: 22px;
-  height: 22px;
-  padding: 0 4px;
-  background: transparent;
-  color: inherit;
-  border: 1px solid transparent;
-  border-radius: 3px;
-  font: inherit;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.fv-find-btn:hover:not(:disabled) {
-  background: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground));
-}
-
-.fv-find-btn:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
-}
-
-.fv-find-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.fv-find-opt[aria-pressed='true'] {
-  background: var(--vscode-inputOption-activeBackground, color-mix(in srgb, var(--vscode-focusBorder, #0078d4) 30%, transparent));
-  color: var(--vscode-inputOption-activeForeground, inherit);
-  border-color: var(--vscode-inputOption-activeBorder, transparent);
 }
 
 .fv-find-replace .fv-find-btn {
-  padding: 0 8px;
-  background: var(--vscode-button-secondaryBackground, transparent);
-  color: var(--vscode-button-secondaryForeground, inherit);
+  min-height: var(--fs-control);
+  padding: 0 var(--fs-3);
 }
 
 .fv-find-count {
@@ -1944,7 +1987,8 @@ body.vscode-high-contrast-light .fv-tab-drop {
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: center;
-  font-size: 0.92em;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 .fv-find-count.fv-find-bad {
@@ -1961,10 +2005,7 @@ body.vscode-high-contrast-light .fv-tab-drop {
 body.vscode-high-contrast,
 body.vscode-high-contrast-light {
   --fv-gridline: color-mix(in srgb, var(--fv-cell-fg) 40%, var(--fv-cell-bg));
-  --fv-hdr-border: var(--vscode-contrastBorder, var(--fv-cell-fg));
-  --fv-chrome-border: var(--vscode-contrastBorder, var(--fv-cell-fg));
   --fv-frozen-line: var(--vscode-contrastBorder, var(--fv-cell-fg));
-  --fv-accent: var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
   --fv-hdr-sel-bg: var(--fv-hdr-bg);
   --fv-hdr-full-bg: var(--fv-hdr-bg);
   --fv-sel-bg: color-mix(in srgb, var(--vscode-contrastActiveBorder, var(--vscode-focusBorder)) 18%, transparent);
@@ -1989,69 +2030,14 @@ body.vscode-high-contrast-light .fv-tab.fv-tab-active {
 }
 
 body.vscode-high-contrast .fv-tab:hover,
-body.vscode-high-contrast-light .fv-tab:hover,
-body.vscode-high-contrast .fv-menu-item:hover,
-body.vscode-high-contrast-light .fv-menu-item:hover,
-body.vscode-high-contrast .fv-menu-item:focus,
-body.vscode-high-contrast-light .fv-menu-item:focus {
+body.vscode-high-contrast-light .fv-tab:hover {
   outline: 1px dashed var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
   outline-offset: -1px;
-}
-
-body.vscode-high-contrast .fv-btn,
-body.vscode-high-contrast-light .fv-btn {
-  border-color: var(--vscode-contrastBorder, var(--vscode-button-border, transparent));
-}
-
-body.vscode-high-contrast .fv-banner,
-body.vscode-high-contrast-light .fv-banner,
-body.vscode-high-contrast .fv-tooltip,
-body.vscode-high-contrast-light .fv-tooltip,
-body.vscode-high-contrast .fv-menu,
-body.vscode-high-contrast-light .fv-menu {
-  border-color: var(--vscode-contrastBorder);
-}
-
-body.vscode-high-contrast .fv-find,
-body.vscode-high-contrast-light .fv-find {
-  border-color: var(--vscode-contrastBorder);
-  box-shadow: none;
-}
-
-body.vscode-high-contrast .fv-find-input,
-body.vscode-high-contrast-light .fv-find-input {
-  border-color: var(--vscode-contrastBorder, var(--vscode-input-border));
-}
-
-body.vscode-high-contrast .fv-find-btn,
-body.vscode-high-contrast-light .fv-find-btn {
-  border-color: var(--vscode-contrastBorder, transparent);
-}
-
-body.vscode-high-contrast .fv-find-btn:hover:not(:disabled),
-body.vscode-high-contrast-light .fv-find-btn:hover:not(:disabled) {
-  background: transparent;
-  outline: 1px dashed var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
-  outline-offset: -1px;
-}
-
-body.vscode-high-contrast .fv-find-opt[aria-pressed='true'],
-body.vscode-high-contrast-light .fv-find-opt[aria-pressed='true'] {
-  background: transparent;
-  border-color: var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
-  outline: 1px solid var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
-  outline-offset: -2px;
 }
 
 body.vscode-high-contrast .fv-find-count.fv-find-bad,
 body.vscode-high-contrast-light .fv-find-count.fv-find-bad {
   text-decoration: underline;
-}
-
-body.vscode-high-contrast .fv-menu-item.fv-menu-disabled,
-body.vscode-high-contrast-light .fv-menu-item.fv-menu-disabled {
-  opacity: 1;
-  text-decoration: line-through;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2065,8 +2051,6 @@ body.vscode-high-contrast-light .fv-menu-item.fv-menu-disabled {
   }
 }
 
-/* VS Code's "Reduce Motion" setting (workbench.reduceMotion: on) reaches the webview as a body class, not as the media
-   query (which follows the OS setting only). */
 body.vscode-reduce-motion .fv-loading-rows,
 body.vscode-reduce-motion .fv-boot-message::before {
   animation: none;
@@ -2523,7 +2507,7 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light) .md-view .md-article 
   content: attr(data-label);
 }
 .md-view.md-find-open :is(.md-copy-button, .md-wrap-button) {
-  top: calc(44px / var(--md-zoom, 1)); /* below the find bar, which does not zoom */
+  top: calc(56px / var(--md-zoom, 1)); /* below the find bar, which does not zoom */
 }
 /* Long lines continue on the next row. */
 .md-view .md-article .md-code-wrap > pre code {
@@ -2966,8 +2950,8 @@ body.vscode-reduce-motion .md-view :is(.md-copy-button, .md-wrap-button) {
   outline: 1px dashed var(--vscode-contrastActiveBorder, transparent);
 }
 .md-app .md-diagram-btn:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
 }
 .md-app .md-diagram-btn[aria-disabled='true'] {
   opacity: 0.4;
@@ -3072,8 +3056,8 @@ body.vscode-reduce-motion .md-view :is(.md-copy-button, .md-wrap-button) {
   opacity: 1;
 }
 .md-app .md-diagram-resize:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
 }
 /* Full screen: a dialog over the whole preview, the diagram fitted to it. */
 .md-app .md-diagram-full {
@@ -3091,8 +3075,8 @@ body.vscode-reduce-motion .md-view :is(.md-copy-button, .md-wrap-button) {
   padding: 40px 16px 16px;
 }
 .md-app .md-diagram-stage:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
 }
 .md-app .md-diagram-stage > svg {
   display: block;
@@ -3230,66 +3214,6 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
 .md-app [hidden] {
   display: none !important;
 }
-.md-toolbar {
-  flex: none;
-  display: flex;
-  align-items: center;
-  /* A narrow panel: the controls wrap to a second line instead of being cut off. */
-  flex-wrap: wrap;
-  gap: 2px 8px;
-  min-height: 30px;
-  padding: 2px 8px;
-  box-sizing: border-box;
-  background: var(--fv-chrome-bg);
-  border-bottom: 1px solid var(--fv-chrome-border);
-  color: var(--vscode-foreground);
-  font-family: var(--fv-ui-font);
-  font-size: var(--fv-ui-size);
-  user-select: none;
-}
-.md-toolbar .md-toc-btn[aria-pressed='true'] {
-  background: var(--vscode-inputOption-activeBackground, rgba(128, 128, 128, 0.25));
-  color: var(--vscode-inputOption-activeForeground, var(--vscode-foreground));
-  border-color: var(--vscode-inputOption-activeBorder, transparent);
-}
-.md-modes {
-  flex: none;
-  display: inline-flex;
-  border: 1px solid var(--vscode-contrastBorder, var(--vscode-widget-border, var(--fv-chrome-border)));
-  border-radius: 4px;
-  overflow: hidden;
-}
-.md-mode-btn {
-  margin: 0;
-  padding: 2px 10px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--vscode-foreground);
-  font: inherit;
-  line-height: 18px;
-  cursor: pointer;
-}
-.md-mode-btn + .md-mode-btn {
-  border-left: 1px solid var(--vscode-contrastBorder, var(--vscode-widget-border, var(--fv-chrome-border)));
-}
-.md-mode-btn:hover:not([aria-checked='true']):not([aria-disabled='true']) {
-  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.18));
-}
-.md-mode-btn[aria-checked='true'] {
-  background: var(--vscode-button-background);
-  color: var(--vscode-button-foreground);
-}
-.md-mode-btn[aria-disabled='true'] {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-.md-mode-btn:focus-visible,
-.md-text-btn:focus-visible,
-.md-anyway:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
-}
 .md-status {
   /* Basis 0: a long message is cut with an ellipsis; it never wraps the toolbar (no layout shift). */
   flex: 1 1 0;
@@ -3298,23 +3222,6 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--vscode-descriptionForeground);
-}
-/* Text edit is an action (it opens the text editor), so it looks like a secondary button, not like a mode segment. */
-.md-text-btn,
-.md-anyway {
-  flex: none;
-  padding: 2px 10px;
-  border: 1px solid var(--vscode-button-border, transparent);
-  border-radius: 2px;
-  background: var(--vscode-button-secondaryBackground);
-  color: var(--vscode-button-secondaryForeground);
-  font: inherit;
-  line-height: 18px;
-  cursor: pointer;
-}
-.md-text-btn:hover,
-.md-anyway:hover {
-  background: var(--vscode-button-secondaryHoverBackground);
 }
 .md-body {
   position: relative;
@@ -3363,14 +3270,11 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
 }
 
 /* (0.2.2) Find and zoom of the Preview (the find bar has the look of the PDF find bar). Not in Edit mode. */
-.md-view-tools,
-.md-zoom {
+.md-view-tools {
   flex: none;
   display: inline-flex;
   align-items: center;
-}
-.md-view-tools {
-  gap: 4px;
+  gap: var(--fs-1);
   margin-left: auto;
 }
 .md-app[data-mode='wysiwyg'] .md-view-tools {
@@ -3433,8 +3337,8 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   color: var(--vscode-list-inactiveSelectionForeground, inherit);
 }
 .md-toc-row:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
 }
 .md-toc-toggle {
   flex: none;
@@ -3526,8 +3430,8 @@ body.vscode-high-contrast-light .md-wysiwyg {
 }
 /* Focus ring (Crepe removes the browser's). */
 .md-wysiwyg .milkdown :focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
 }
 .md-wysiwyg .milkdown .ProseMirror:focus-visible {
   outline: none;
@@ -3920,20 +3824,9 @@ body.vscode-high-contrast-light ::highlight(md-find-current) {
   background-color: var(--vscode-editor-foreground);
   color: var(--vscode-editor-background);
 }
-body.vscode-high-contrast .md-mode-btn[aria-checked='true'],
-body.vscode-high-contrast-light .md-mode-btn[aria-checked='true'] {
-  outline: 1px solid var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
-  outline-offset: -2px;
-}
 body.vscode-high-contrast .md-toc-row:hover,
-body.vscode-high-contrast-light .md-toc-row:hover,
-body.vscode-high-contrast .md-mode-btn:hover:not([aria-checked='true']):not([aria-disabled='true']),
-body.vscode-high-contrast-light .md-mode-btn:hover:not([aria-checked='true']):not([aria-disabled='true']),
-body.vscode-high-contrast .md-text-btn:hover,
-body.vscode-high-contrast-light .md-text-btn:hover,
-body.vscode-high-contrast .md-anyway:hover,
-body.vscode-high-contrast-light .md-anyway:hover {
-  outline: 1px dashed var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
+body.vscode-high-contrast-light .md-toc-row:hover {
+  outline: 1px dashed var(--fs-accent);
   outline-offset: -1px;
   background: transparent;
 }
@@ -3947,11 +3840,6 @@ body.vscode-high-contrast-light .md-wysiwyg .milkdown pre.fs-raw {
   border-left-width: 3px;
 }
 @media (forced-colors: active) {
-  .md-mode-btn[aria-checked='true'] {
-    forced-color-adjust: none;
-    background: Highlight;
-    color: HighlightText;
-  }
   .md-toc-row[aria-current='location'] {
     text-decoration: underline;
   }
@@ -4285,8 +4173,8 @@ body.vscode-reduce-motion .docx-view .docx-warnings summary::after {
   transition: none;
 }
 .docx-view .docx-warnings summary:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
 }
 .docx-view .docx-warnings-title {
   font-weight: 600;
@@ -4362,83 +4250,26 @@ body.vscode-high-contrast-light #app.pdf-app {
 }
 
 /* ----- PDF: TOOLBAR ----- */
-.pdf-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-  min-height: 30px;
-  padding: 2px 6px;
-  box-sizing: border-box;
-  background: var(--fv-chrome-bg);
-  border-bottom: 1px solid var(--fv-chrome-border);
-  color: var(--vscode-foreground);
-  font-family: var(--fv-ui-font);
-  font-size: var(--fv-ui-size);
-  white-space: nowrap;
-  /* A narrow editor (a three-column split): the controls that do not fit go on a second row, so Find and the fit
-     buttons stay reachable. */
-  flex-wrap: wrap;
-  overflow: hidden;
-  user-select: none;
-}
-.pdf-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-.pdf-sep {
-  flex: none;
-  width: 1px;
-  height: 16px;
-  margin: 0 4px;
-  background: var(--fv-chrome-border);
-}
 .pdf-spacer {
   flex: 1;
 }
-.pdf-toolbar .fv-icon-btn[aria-pressed='true'],
-.pdf-toolbar .fv-icon-btn[aria-expanded='true'] {
-  background: var(--vscode-inputOption-activeBackground, rgba(128, 128, 128, 0.25));
-  color: var(--vscode-inputOption-activeForeground, var(--vscode-foreground));
-  border-color: var(--vscode-inputOption-activeBorder, transparent);
-}
-.pdf-page-input {
+.pdf-page-input,
+.pptx-page-input {
   width: 4.5ch;
   min-width: 36px;
-  height: 22px;
-  margin-left: 4px;
-  padding: 0 4px;
-  box-sizing: border-box;
-  border: 1px solid var(--vscode-input-border, var(--fv-chrome-border));
-  border-radius: 2px;
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  font: inherit;
+  height: 24px;
+  margin-inline: var(--fs-1);
+  padding: 0 var(--fs-1);
+  border-radius: var(--fs-r-small);
   font-variant-numeric: tabular-nums;
-  text-align: right;
-}
-.pdf-page-input:focus {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
-  border-color: var(--vscode-focusBorder);
-}
-.pdf-page-input:disabled {
-  opacity: 0.4;
+  text-align: center;
 }
 .pdf-page-count {
-  margin: 0 4px;
-  color: var(--vscode-descriptionForeground);
+  margin-inline: 2px var(--fs-2);
+  color: var(--fs-muted);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-.pdf-zoom-label:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-.pdf-zoom-label:disabled:hover {
-  background: transparent;
-}
-
 /* ----- PDF: PAGES ----- */
 /* PDFViewer's container must be absolutely positioned (pdf.js checks it). */
 .pdf-container {
@@ -4458,8 +4289,8 @@ body.vscode-high-contrast-light #app.pdf-app {
   outline: none;
 }
 .pdf-container:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
 }
 .pdf-container .pdfViewer .page {
   box-shadow: 0 1px 4px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.2));
@@ -4506,112 +4337,35 @@ body.vscode-high-contrast-light #app.pdf-app {
 }
 .pdf-password-input {
   flex: 1;
-  min-width: 0;
-  height: 26px;
-  padding: 0 6px;
-  box-sizing: border-box;
-  border: 1px solid var(--vscode-input-border, var(--fv-chrome-border));
-  border-radius: 2px;
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  font: inherit;
+  height: 30px;
 }
-.pdf-password-input:focus {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
-  border-color: var(--vscode-focusBorder);
-}
-.pdf-password-input[aria-invalid='true'] {
-  border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground, #f14c4c));
-}
-
 /* ----- PDF: FIND BAR (floats over the pages, like the editor's find widget) ----- */
 .pdf-findbar {
-  position: absolute;
-  top: 0;
-  right: 18px;
-  z-index: 3;
   display: flex;
   align-items: center;
   gap: 2px;
-  max-width: calc(100% - 36px);
-  padding: 4px 4px 4px 6px;
-  box-sizing: border-box;
-  background: var(--vscode-editorWidget-background, var(--fv-chrome-bg));
-  color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
-  border: 1px solid var(--vscode-editorWidget-border, var(--vscode-contrastBorder, transparent));
-  border-top: none;
-  border-radius: 0 0 4px 4px;
-  box-shadow: 0 0 8px 2px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.16));
-  font-family: var(--fv-ui-font);
-  font-size: var(--fv-ui-size);
 }
 .pdf-find-input {
+  flex: 0 1 auto;
   width: 220px;
   min-width: 80px;
-  flex: 0 1 auto;
-  height: 24px;
-  padding: 0 6px;
-  box-sizing: border-box;
-  border: 1px solid var(--vscode-input-border, transparent);
-  border-radius: 2px;
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  font: inherit;
-}
-.pdf-find-input::placeholder {
-  color: var(--vscode-input-placeholderForeground);
-}
-.pdf-find-input:focus {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
-  border-color: var(--vscode-focusBorder);
-}
-.pdf-find-input.pdf-find-none,
-.pdf-find-input.pdf-find-none:focus {
-  border-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground, #f14c4c));
-  outline-color: var(--vscode-inputValidation-errorBorder, var(--vscode-errorForeground, #f14c4c));
-}
-/* Match Case toggle ("Aa"), styled like the editor's find options. */
-.pdf-find-option {
-  flex: none;
-  min-width: 22px;
-  height: 22px;
-  padding: 0 3px;
-  box-sizing: border-box;
-  border: 1px solid transparent;
-  border-radius: 3px;
-  background: transparent;
-  color: var(--vscode-icon-foreground, var(--vscode-foreground));
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-.pdf-find-option:hover {
-  background: var(--vscode-inputOption-hoverBackground, var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.2)));
-}
-.pdf-find-option[aria-pressed='true'] {
-  background: var(--vscode-inputOption-activeBackground, rgba(128, 128, 128, 0.25));
-  color: var(--vscode-inputOption-activeForeground, var(--vscode-foreground));
-  border-color: var(--vscode-inputOption-activeBorder, transparent);
-}
-.pdf-find-option:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
 }
 .pdf-find-status {
+  flex: none;
   min-width: 64px;
-  margin: 0 4px;
-  color: var(--vscode-descriptionForeground);
+  margin: 0 var(--fs-1);
+  color: var(--fs-muted);
+  font-size: 12px;
   font-variant-numeric: tabular-nums;
+  text-align: center;
   white-space: nowrap;
 }
 /* A narrow editor: the find bar takes the whole width and the field gives way, so the count and the buttons
    (next, previous, close) stay visible. */
 @media (max-width: 420px) {
   .pdf-findbar {
-    right: 0;
-    max-width: 100%;
+    right: var(--fs-2);
+    max-width: calc(100% - 16px);
   }
   .pdf-find-input {
     width: auto;
@@ -4686,8 +4440,8 @@ body.vscode-high-contrast-light #app.pdf-app {
   cursor: pointer;
 }
 .pdf-outline-link:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
 }
 .pdf-outline-bold {
   font-weight: 600;
@@ -4769,61 +4523,11 @@ body[data-kind='pptx'] {
 }
 
 /* ----- PPTX: TOOLBAR ----- */
-.pptx-toolbar {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  min-height: 30px;
-  padding: 2px 6px;
-  box-sizing: border-box;
-  background: var(--fv-chrome-bg);
-  border-bottom: 1px solid var(--fv-chrome-border);
-  font-size: var(--fv-ui-size);
-  user-select: none;
-}
-
-.pptx-toolbar .fv-icon-btn[aria-pressed='true'] {
-  background: var(--vscode-inputOption-activeBackground, rgba(0, 120, 212, 0.2));
-  border-color: var(--vscode-inputOption-activeBorder, transparent);
-  color: var(--vscode-inputOption-activeForeground, var(--vscode-icon-foreground, var(--vscode-foreground)));
-}
-
-.pptx-sep {
-  flex: none;
-  width: 1px;
-  height: 16px;
-  margin: 0 4px;
-  background: var(--fv-chrome-border);
-}
-
-.pptx-page {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin: 0 2px;
-  color: var(--vscode-descriptionForeground);
+.pptx-page-total {
+  margin-inline-end: 6px;
+  color: var(--fs-muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-}
-
-.pptx-page-input {
-  min-width: 2.6em;
-  height: 22px;
-  box-sizing: border-box;
-  padding: 0 4px;
-  border: 1px solid var(--vscode-input-border, var(--fv-chrome-border));
-  border-radius: 2px;
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  font: inherit;
-  font-variant-numeric: tabular-nums;
-  text-align: center;
-}
-
-.pptx-page-input:focus {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
 }
 
 .pptx-title-wrap {
@@ -4861,10 +4565,9 @@ body[data-kind='pptx'] {
 }
 
 .pptx-zoom-label {
-  flex: none;
-  min-width: 3.4em;
+  min-width: 46px;
   text-align: center;
-  color: var(--vscode-descriptionForeground);
+  color: var(--fs-ink);
   font-variant-numeric: tabular-nums;
 }
 
@@ -4887,8 +4590,8 @@ body[data-kind='pptx'] {
 }
 
 .pptx-thumbs:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
 }
 
 .pptx-thumbs-inner {
@@ -5311,8 +5014,8 @@ body[data-kind='pptx'] {
 }
 
 .pptx-notes-body:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: -1px;
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
 }
 
 .pptx-notes-body.pptx-notes-empty {

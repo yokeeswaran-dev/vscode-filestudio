@@ -893,7 +893,7 @@ H.suite('markdown preview: review fixes', ({ test }) => {
       await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
       await view.page.waitForFunction(() => document.querySelector('.md-status').textContent === 'Edit mode is ready.', { timeout: 30000, polling: 50 });
       assert.equal(await strip(view), false);
-      await view.page.mouse.click(100, 42);
+      await view.page.mouse.click(100, (await view.eval(() => document.querySelector('.md-toolbar').getBoundingClientRect().bottom)) + 12);
       assert.equal(await view.eval(() => !!document.activeElement.closest('.ProseMirror')), true);
     });
   });
