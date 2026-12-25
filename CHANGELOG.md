@@ -7,6 +7,136 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-25
+
+### Added
+
+#### Spreadsheets (`.xlsx`)
+
+- You can now **insert and delete rows and columns** in `.xlsx` workbooks (right-click a cell or a row or column header,
+  or use the toolbar) and **sort** all rows by a column (right-click; row 1 is the header and stays on top). Formulas,
+  defined names, conditional formats, data validation, merged cells, links, notes, the filter range and frozen panes move
+  with the cells, as in Excel. Formulas on other sheets change too.
+- A **toolbar** above the grid: bold, italic, underline, font colour, fill colour, borders, alignment, wrap text,
+  number formats, merge and unmerge, and insert or delete a row or column. Ctrl+B, Ctrl+I and Ctrl+U work too.
+- **Merge cells** (toolbar or right-click). Only the value of the upper-left cell stays, so FileStudio asks first when
+  other cells have a value too. The format and the borders of the merged cells are the same as in Excel.
+- **Clear formats** and **Clear all** (contents and formats) in the right-click menu. Both also unmerge merged cells.
+- **Sheet tabs:** right-click a tab to insert, rename, duplicate, delete, move, colour, hide or unhide a sheet, or drag
+  a tab to move it. Formulas that use a renamed sheet get the new name. Deleting a sheet asks first.
+- **Row height and column width:** drag the border between two row or column headers, or double-click it to fit the text.
+  You can also right-click a header and type the size.
+- **Find and Replace** (Ctrl+F, Ctrl+H): search values or formulas, in one sheet or in all sheets, with Excel's wildcards
+  `*`, `?` and `~`, or with a regular expression.
+- **Column filter:** show only the rows with the values you choose. It changes only your view, never the file.
+- Every change is one undo step, and only the changed parts of the file are written when you save.
+- If a change cannot be made exactly as Excel makes it, FileStudio does not make it and says why in the status bar.
+  For example, it does not delete a row that a formula uses. In a workbook with a very large sheet (more than about 3 MB
+  of sheet data), threaded comments, charts or pivot tables, you cannot insert, delete or sort rows and columns, or
+  rename, delete or duplicate sheets. See **Known limitations** in the README.
+
+#### Markdown (`.md`, `.markdown`)
+
+- After **Text edit**, an easy way back: press **Ctrl+Shift+V** (**Cmd+Shift+V** on macOS) in the text editor, or click
+  **Back to Preview** / **Back to Edit** in the status bar. The file comes back in the same tab, in the mode you left
+  (Preview or Edit), at the place you were reading. Unsaved changes and undo are kept. Ctrl+Shift+V works like this only
+  in a file that you switched with Text edit; everywhere else it still opens VS Code's own Markdown preview.
+- **Find in the Preview:** press Ctrl+F or click the search button. FileStudio marks every match and shows the count (for
+  example "3 of 12"). Enter or F3 goes to the next match, Shift+Enter or Shift+F3 to the previous one.
+- **Zoom the Preview:** Ctrl+=, Ctrl+- and Ctrl+0 (reset), Ctrl+wheel, or the buttons in the toolbar. The place you read
+  stays. Ctrl+wheel over a diagram still zooms only the diagram.
+- **Double-click to edit:** the new setting `fileStudio.markdown.doubleClickToTextEdit` (off by default) opens Text edit at
+  the line you double-click in the Preview.
+- The Preview follows VS Code's settings `markdown.preview.breaks`, `markdown.preview.linkify`,
+  `markdown.preview.typographer` and `markdown.preview.lineHeight`, also when you change them while the file is open.
+- The Preview and the Edit mode now use your `markdown.preview.fontSize` and `markdown.preview.fontFamily`. If you did not
+  set them, the text looks as before. Code keeps the editor font. A change shows at once, and the place you read stays.
+- **Images in the Preview:** right-click an image to **copy it as a picture** or **open the image file** in VS Code (a web
+  image opens in your browser). With the keyboard: Tab to the image and press Enter or Shift+F10. If a web image cannot be
+  copied as a picture, its address is copied.
+- **Diagram height:** drag the bottom edge of a diagram to make it higher or lower, or Tab to the edge and press the up and
+  down arrow keys. The height stays while you edit the text. It is not saved in the file.
+- **Diagram in its own tab:** a new button in the diagram toolbar opens the diagram in a new editor tab, with zoom and pan.
+  The tab shows the diagram as it was when you opened it. Click the button again to show the current diagram.
+- **Go back after a jump in the Preview:** after a click on a link, a footnote or a contents entry, a **Back** button (or
+  Alt+Left; Option+Left on macOS) goes back to where you were. Alt+Right goes forward again. With no place to go back to,
+  Alt+Left is still VS Code's own Go Back.
+- **See where a link goes:** point at a link in the Preview to see the address it opens. Point at a footnote number to see
+  the text of the note.
+- **Missing images say which file:** an image that cannot be loaded shows a box with its alt text and its path, not only a
+  broken icon.
+- **Long tables keep their header row in view:** while you scroll through a table in the Preview, its header row stays at the
+  top. Links, Find and the Back button stop below the header, not under it.
+- **Images in full screen:** choose **Open full screen** in the menu of an image. Zoom with + and - or Ctrl+wheel, move with
+  the mouse or the arrow keys, fit with 0, close with Esc. A click on an image with a link still opens the link.
+- **Wrap long lines of a code block:** a new button beside **Copy** wraps or unwraps the lines of one block in the Preview.
+  It appears when a line does not fit. The file and the copied text do not change, and the place you read stays.
+
+### Changed
+
+#### Markdown (`.md`, `.markdown`)
+
+- **Text edit** opens the text editor at the place you were reading, with the cursor on that line.
+- A link to another Markdown file now opens in the FileStudio Preview, at the linked heading, as in VS Code's own preview.
+  Before, it opened in the text editor. To keep that, set `markdown.preview.openMarkdownLinks` to `inEditor`.
+- A link in a diagram now opens from the full-screen view too, with the same link rules as in the Preview. Tab reaches the
+  links there. A link to a heading closes the full-screen view and shows the heading.
+- The **Copy** button of a code block stays in reach while you read a long block. Before, you had to scroll to its top.
+- Code blocks and tables have space around them, and code blocks have a thin border, in Preview and Edit. Before, two code
+  blocks in a row looked like one block.
+
+#### Delimited text and Markdown
+
+- **Open with FileStudio** on a text tab now shows FileStudio in the same tab, also when the file has unsaved changes.
+  Before, a file with unsaved changes got a second tab.
+
+### Fixed
+
+#### Spreadsheets (`.xlsx`)
+
+- A workbook made to do harm can no longer change how FileStudio shows and saves the workbooks you open after it.
+- A small file with a name or a merged area over a whole sheet, or with a row number that Excel does not allow, no longer
+  stops VS Code's extensions. FileStudio opens it, or says why it cannot.
+- On Windows, a hidden file stays hidden after a save when its name has letters such as "ü".
+- On Windows, **saving** no longer waits up to 10 seconds when the company network (domain) does not answer, for example
+  without VPN. In that case a save could also reset special file permissions. Now they stay.
+
+#### Spreadsheets and delimited text (`.xlsx`, `.csv`, `.tsv`, `.psv`, `.ssv`)
+
+- Ctrl+A and then fast typing in a cell, the name box or the Find bar keeps every letter. Before, a later letter could
+  replace the first ones.
+- Ctrl+Z in the name box undoes the typing there. Before, it undid the last change of the file.
+- In `.csv`, `.tsv`, `.psv` and `.ssv` files, a right click on a row or column header always acts on that row or column.
+  Before, it could act on the selected cells instead, for example "Delete 4 columns" when A1:D1 was selected.
+- Screen readers no longer announce an editable grid as read-only.
+- **Find** with a regular expression that has many optional parts (`?`) says that the pattern is too slow. Before, it could
+  block VS Code's extensions.
+
+#### Markdown (`.md`, `.markdown`)
+
+- A switch between **Preview** and **Edit** keeps the place you were reading, also inside a long Markdown table or code
+  block. Before, Edit started at the top of the file. Some blocks go to their first line: see **Known limitations** in
+  the README.
+- If VS Code delivers a part of the Edit mode editor incorrectly, FileStudio loads the page again by itself and opens Edit
+  at the same place. Before, it went back to Preview, and Edit did not work in that tab any more.
+- When Edit starts at a place in the file, the cursor is there too. Before, the first arrow key jumped to the top.
+- In Edit, keys pressed right after the editor gets the focus (for example with Tab) work at the cursor. Before, on a busy
+  PC they could change the top of the file.
+- In Edit, fast typing right after **Enter** stays in the new paragraph. Before, a part of it could go into the next one.
+- The text in **Mermaid** diagram boxes is complete and centred. Before, letters such as "g" and "p" lost their bottom part.
+- **Right-to-left text** (`dir="rtl"`): task checkboxes and the bars of quotes and alerts are on the right side of the text.
+  Before, the checkbox covered the first word. Code in such text stays left-to-right.
+- In the **High Contrast Dark** theme, a done task in the Preview shows its box. Before, it showed only the tick.
+- In the **High Contrast Light** theme, the text of code blocks in Edit is dark. Before, it was white on light grey.
+- A link to a heading that does not exist now says so in the toolbar. Before, a click did nothing.
+- A link or a contents entry to a heading inside a closed `<details>` block opens the block. Before, nothing happened.
+- In a very large file, a link to a row far down in a long table goes to that row. Before, it stopped in another place.
+- In a very large file, a change in a long table you are reading keeps your place. Before, the Preview could jump to the top.
+- The contents panel scrolls to the heading you read and marks it clearly. If the heading is in a collapsed entry, that
+  entry is marked. Before, the mark was out of sight in long files.
+- In a narrow panel, a short message that has no room in the toolbar is shown at the bottom. Before, it was cut off or not
+  shown.
+
 ## [0.2.1] - 2026-12-07
 
 ### Added
@@ -419,7 +549,8 @@ First public release. This version is **view-only**.
 - Links to other slides and to web pages.
 - Banner that lists content the viewer does not show (video, audio, embedded objects and more).
 
-[Unreleased]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.1.1...v0.1.2

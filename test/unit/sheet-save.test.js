@@ -267,7 +267,7 @@ test('cells: patches of one cell apply in order; positions outside the sheet are
   assert.equal(await sheetData(bytes), '<row r="1"><c r="A1" s="3"><v>3</v></c></row>');
   await assert.rejects(S.buildXlsx(base, [cells(1, [[1048576, 0, { value: num(1) }]])]), /invalid cell position/);
   await assert.rejects(S.buildXlsx(base, [cells(9, [[0, 0, { value: num(1) }]])]), /no sheet with id 9/);
-  await assert.rejects(S.buildXlsx(base, [{ kind: 'insertRows', sheet: 1, at: 0, count: 1 }]), /not supported yet/);
+  await assert.rejects(S.buildXlsx(base, [{ kind: 'replaceAll', sheet: 1 }]), /not supported yet/);
 });
 
 test('cells: a new cell takes the style of its row (customFormat) or column', async () => {

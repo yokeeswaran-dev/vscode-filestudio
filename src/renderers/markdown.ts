@@ -88,6 +88,10 @@ export interface RenderOptions {
    * the webview can load. Return undefined to leave the href unchanged.
    */
   resolveResource?: (href: string) => string | undefined;
+  /** (0.2.2) The options of markdown.preview.*; absent = VS Code's defaults (breaks off, linkify on, typographer off). */
+  breaks?: boolean;
+  linkify?: boolean;
+  typographer?: boolean;
 }
 
 /**
@@ -1020,6 +1024,7 @@ function inlineText(tokens: Token[] | null, withAlt: boolean): string {
   for (const t of tokens) {
     switch (t.type) {
       case 'text':
+      case 'text_special': // an escape (`\_`) before markdown-it joins the text tokens (slugTextPass)
       case 'code_inline':
       case 'math_inline':
       case 'math_inline_display':
@@ -1047,6 +1052,18 @@ function inlineText(tokens: Token[] | null, withAlt: boolean): string {
   return out;
 }
 
+/**
+ * (0.2.2) typographer changes the text of a heading (`--` -> `–`): its slug source is kept before that, so the ids stay
+ * the ones GitHub and links in the file use.
+ */
+function slugTextPass(state: StateCore): void {
+  if (!state.md.options.typographer) return;
+  state.tokens.forEach((t, i) => {
+    const inline = state.tokens[i + 1];
+    if (t.type === 'heading_open' && inline?.type === 'inline') t.meta = { ...(t.meta as object | null), slugText: inlineText(inline.children, false) };
+  });
+}
+
 function headingPass(state: StateCore): void {
   const env = getEnv(state.env);
   const tokens = state.tokens;
@@ -1056,7 +1073,8 @@ function headingPass(state: StateCore): void {
     const inline = tokens[i + 1];
     const children = inline && inline.type === 'inline' ? inline.children : null;
     // Not trimmed: like GitHub, "🚀 Features" -> "-features" (links written for GitHub keep working).
-    const slug = uniqueSlug(githubSlug(inlineText(children, false)) || 'heading', env.slugs);
+    const slugText = (t.meta as { slugText?: string } | null)?.slugText ?? inlineText(children, false);
+    const slug = uniqueSlug(githubSlug(slugText) || 'heading', env.slugs);
     t.attrSet('id', slug);
     env.toc.push({
       level: Number(t.tag.slice(1)) || 1,
@@ -1096,7 +1114,9 @@ function resolveRelative(href: string, env: RenderEnv): string | undefined {
 }
 
 const RAW_TAG_RE = /<(img|a|source|video|audio|track)\b((?:[^>"']|"[^"]*"|'[^']*')*)>/gi;
-const RAW_URL_ATTR_RE = /(\s)(src|href|poster|srcset)(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
+/** A URL attribute (with groups), else any other attribute as a whole, so `src=` inside a quoted title or alt is not seen as one. */
+const RAW_URL_ATTR_RE =
+  /(\s)(src|href|poster|srcset)(\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))|[^\s=>/]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'>][^\s>]*))?/gi;
 
 /**
  * `srcset` (`<img>`, `<picture><source>`): "url [descriptor], url [descriptor]" — each URL runs to
@@ -1158,10 +1178,13 @@ function rewriteRawHtml(html: string, env: RenderEnv, md: MarkdownItInstance): s
   html = html.replace(RAW_INPUT_RE, '<input disabled');
   return html.replace(RAW_TAG_RE, (whole, name: string, attrs: string) => {
     const isAnchor = name.toLowerCase() === 'a';
+    const isImage = name.toLowerCase() === 'img';
     let original: string | undefined;
+    let imageSrc: string | undefined;
     const newAttrs = attrs.replace(
       RAW_URL_ATTR_RE,
-      (attrWhole, ws: string, attr: string, _eq: string, dq?: string, sq?: string, uq?: string) => {
+      (attrWhole: string, ws?: string, attr?: string, _eq?: string, dq?: string, sq?: string, uq?: string) => {
+        if (!attr) return attrWhole;
         const lower = attr.toLowerCase();
         if (isAnchor ? lower !== 'href' : lower === 'href') return attrWhole;
         if (lower === 'srcset') {
@@ -1172,12 +1195,15 @@ function rewriteRawHtml(html: string, env: RenderEnv, md: MarkdownItInstance): s
         if (!isRelativeReference(value)) return attrWhole;
         if (isAnchor) original = value;
         const resolved = resolveRelative(value, env);
+        if (resolved && isImage && lower === 'src') imageSrc ??= value;
         return resolved ? `${ws}${attr}="${escapeHtml(resolved)}"` : attrWhole;
       },
     );
     if (original === undefined && newAttrs === attrs) return whole;
     const dataHref = original !== undefined && !/\sdata-href\s*=/i.test(attrs) ? ` data-href="${escapeHtml(original)}"` : '';
-    return `<${name}${dataHref}${newAttrs}>`;
+    // First, so it wins over a data-src of the document (of two attributes with one name the first counts).
+    const dataSrc = imageSrc !== undefined ? ` data-src="${escapeHtml(imageSrc)}"` : '';
+    return `<${name}${dataHref}${dataSrc}${newAttrs}>`;
   });
 }
 
@@ -1194,7 +1220,10 @@ function rewriteInlineChildren(children: Token[], env: RenderEnv, md: MarkdownIt
       const src = child.attrGet('src');
       if (typeof src === 'string') {
         const resolved = resolveRelative(src, env);
-        if (resolved) child.attrSet('src', resolved);
+        if (resolved) {
+          child.attrSet('src', resolved);
+          child.attrSet('data-src', src); // (0.2.2) "Open image" sends this path to the host
+        }
       }
     } else if (child.type === 'html_inline') {
       child.content = rewriteRawHtml(child.content, env, md);
@@ -1406,6 +1435,7 @@ function createMarkdownIt(): MarkdownItInstance {
 
   // Core rules
   md.core.ruler.after('block', 'github_alerts', alertsRule);
+  md.core.ruler.before('replacements', 'fv_slug_text', slugTextPass);
   md.core.ruler.push('fv_task_lists', taskListPass);
   md.core.ruler.push('fv_headings', headingPass);
   md.core.ruler.push('fv_resources', resourcePass);
@@ -1433,6 +1463,18 @@ let sharedMarkdownIt: MarkdownItInstance | undefined;
 function getMarkdownIt(): MarkdownItInstance {
   sharedMarkdownIt ??= createMarkdownIt();
   return sharedMarkdownIt;
+}
+
+let previewMarkdownIt: MarkdownItInstance | undefined;
+
+/**
+ * (0.2.2) The instance that renders the Preview, set to the options of this rendering. Separate from the shared one: the
+ * block map and the edit check of Edit mode never see the preview settings.
+ */
+function getPreviewMarkdownIt(opts: RenderOptions | undefined): MarkdownItInstance {
+  previewMarkdownIt ??= createMarkdownIt();
+  previewMarkdownIt.set({ breaks: opts?.breaks ?? false, linkify: opts?.linkify ?? true, typographer: opts?.typographer ?? false });
+  return previewMarkdownIt;
 }
 
 // ===== EDIT BLOCKS =====
@@ -1821,7 +1863,7 @@ export function renderMarkdown(source: string, opts?: RenderOptions): RenderResu
     tasks: [],
   };
   try {
-    const md = getMarkdownIt();
+    const md = getPreviewMarkdownIt(opts);
     // A leading BOM is not part of the text (VS Code's TextDocument has none either): task columns are counted without it.
     const src = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
     const tokens = md.parse(src, env);

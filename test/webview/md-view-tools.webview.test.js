@@ -134,10 +134,10 @@ H.suite('markdown diagram toolbar (D5)', ({ test }) => {
       assert.equal(bar.opacity, bar.noHover ? '1' : '0', bar.noHover ? 'always shown without a hover device' : 'hidden until hover or focus');
       assert.deepEqual(
         bar.tools.map((t) => t[0]),
-        ['zoomIn', 'zoomOut', 'fit', 'copy', 'saveSvg', 'savePng', 'full'],
+        ['zoomIn', 'zoomOut', 'fit', 'copy', 'saveSvg', 'savePng', 'openTab', 'full'],
       );
       assert.ok(bar.tools.every((t) => t[1]), 'every tool has a label');
-      assert.deepEqual(bar.tools.map((t) => t[2]), [0, -1, -1, -1, -1, -1, -1], 'one tab stop (roving focus)');
+      assert.deepEqual(bar.tools.map((t) => t[2]), [0, -1, -1, -1, -1, -1, -1, -1], 'one tab stop (roving focus)');
       await view.page.hover('.md-article .mermaid');
       await view.page.waitForFunction(() => getComputedStyle(document.querySelector('.md-diagram-tools')).opacity === '1', { timeout: 2000, polling: 50 });
       assert.deepEqual(await boxOf(view), before, 'hovering moves nothing');

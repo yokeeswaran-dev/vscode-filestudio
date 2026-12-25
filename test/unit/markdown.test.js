@@ -60,6 +60,20 @@ test('footnotes: references and the footnote list', () => {
   assert.equal(count(/class="footnote-item"/g), 3);
 });
 
+test('a rewritten image keeps the path of the document in data-src (Open image); the document cannot set another one', () => {
+  const html = (src) => renderMarkdown(src, { resolveResource: (href) => `https://res.test/${href}` }).html;
+  assert.match(html('![a](images/a%20b.png)'), /<img src="https:\/\/res\.test\/images\/a%20b\.png"[^>]* data-src="images\/a%20b\.png"/);
+  assert.match(html('<img src="b.png" data-src="other.png">'), /<img data-source-line="0" data-src="b\.png" src="https:\/\/res\.test\/b\.png"/);
+  assert.doesNotMatch(html('![r](https://a.example/r.png)'), /data-src/);
+  assert.doesNotMatch(renderMarkdown('![a](a.png)').html, /data-src/);
+  // Text that looks like an attribute inside a quoted value is text (it also stays as written).
+  for (const [attr, tail] of [['title="see src=images/other.png now"', ' alt="ti"'], ['alt="x src=images/other.png y"', ''], ["title='a src=\"o.png\" b'", ''], ['hidden data-x=" src=o.png"', '']]) {
+    const out = html(`<img ${attr}${tail} src="images/sample.png">`);
+    assert.match(out, /data-src="images\/sample\.png"/, attr);
+    assert.ok(out.includes(`${attr}${tail} src="https://res.test/images/sample.png"`), out);
+  }
+});
+
 test('resolveResource rewrites relative image paths', () => {
   const seen = [];
   const result = renderMarkdown(source, {

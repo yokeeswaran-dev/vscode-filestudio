@@ -25,6 +25,7 @@ function mdHost(fileName, text, opts = {}) {
     undoStack: [],
     redoStack: [],
     modes: [],
+    inits: 0,
   });
   const wysiwygOn = () => host.mode === 'wysiwyg' && host.editState.editable && host.limits.wysiwyg && (host.editState.kinds?.includes('mdText') || host.editState.code === 'fidelity');
   host.payload = () => {
@@ -40,6 +41,8 @@ function mdHost(fileName, text, opts = {}) {
       resourceBase: `${host.origin || ''}/res/`,
       readOnly: !host.editState.editable,
       editState: host.editState,
+      // (0.2.2) opts.preview: lineHeight, doubleClickToTextEdit (the settings the host reads)
+      ...(opts.preview ? { preview: opts.preview } : {}),
       ...(host.mode === 'wysiwyg' ? { blocks: M.markdownBlocks(host.text, { contextCheck: true }) } : {}),
     };
   };
@@ -47,8 +50,14 @@ function mdHost(fileName, text, opts = {}) {
   const base = host.receive.bind(host);
   host.receive = async (msg) => {
     switch (msg.type) {
-      case 'ready':
-        return [{ type: 'init', kind: 'markdown', fileName, mode: host.mode, ...host.payload() }];
+      case 'ready': {
+        // (0.2.2) opts.startLine / opts.returnMode: the init of the way back from Text edit (first init only, like the host)
+        const back = host.inits++ === 0 ? { ...(opts.startLine === undefined ? {} : { startLine: opts.startLine }), ...(opts.returnMode ? { returnMode: opts.returnMode } : {}) } : {};
+        return [{ type: 'init', kind: 'markdown', fileName, mode: host.mode, ...host.payload(), ...back, ...host.reload }];
+      }
+      case 'reloadPage': // the real host loads the page again; the test does it with view.reload()
+        host.reload = { startLine: msg.line, returnMode: 'wysiwyg', reloaded: true };
+        return [];
       case 'setMode':
         host.modes.push(msg.mode);
         if (msg.mode === 'text') return []; // the real host reopens the tab as a text editor: no rendering follows

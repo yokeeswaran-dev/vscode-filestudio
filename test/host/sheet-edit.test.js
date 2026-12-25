@@ -13,6 +13,8 @@ const { vscode, T, host, extensionUri, token, writeTmp, lastOf, waitFor, tick } 
 
 const api = host.createTestApi();
 const EDIT_TEXT = host.EDIT_TEXT;
+/** (0.2.2 S4) The kinds the xlsx editor offers. */
+const XLSX_KINDS = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor'];
 
 beforeEach(() => T.reset());
 afterEach(() => {
@@ -76,7 +78,7 @@ test('init carries version, readOnly = !editable and editState with the implemen
   const o = await openBook();
   assert.equal(o.init.readOnly, false);
   assert.equal(o.init.version, 0);
-  assert.deepEqual(o.init.editState, { editable: true, kinds: ['setCells', 'clear'] });
+  assert.deepEqual(o.init.editState, { editable: true, kinds: XLSX_KINDS });
   assert.equal(o.init.meta.sheets[0].id, 's1');
 });
 
@@ -136,12 +138,12 @@ test('typed numbers become numbers; a formula is journaled with its file syntax;
   assert.match(saved, /<f>B1\*2<\/f>/);
 });
 
-test('every failure path answers exactly once: invalid, blocked, not yet implemented, unknown sheet', async () => {
+test('every failure path answers exactly once: invalid, blocked, unknown sheet', async () => {
   const o = await openBook();
   const checks = [
     [setCell(0, 0, '=1+', 's1'), 'invalid'],
     [setCell(0, 0, '=SUM(A1:A2)+[1]Sheet1!A1', 's1'), undefined], // external reference: blocked or invalid, never accepted
-    [{ kind: 'clear', sheetId: 's1', ranges: [{ r0: 0, c0: 0, r1: 0, c1: 0 }], what: 'formats' }, 'blocked'],
+    [{ kind: 'merge', sheetId: 's1', range: { r0: 6, c0: 0, r1: 7, c1: 200000 } }, 'invalid'],
     [setCell(0, 0, 'x', 's77'), 'invalid'],
   ];
   for (const [intent, code] of checks) {
@@ -307,7 +309,7 @@ test('lossy workbook: edit refused `lossy` until Edit anyway is answered in the 
   api.answer('editAnyway', 'Edit anyway');
   o.panel.send({ type: 'editAnyway' });
   const state = await waitFor(() => [...o.panel.posted].reverse().find((m) => m.type === 'editState' && m.state.editable), 3000, 'editable');
-  assert.deepEqual(state.state.kinds, ['setCells', 'clear']);
+  assert.deepEqual(state.state.kinds, XLSX_KINDS);
   const ok = await sendEdit(o, setCell(0, 0, 'x'));
   assert.equal(ok.accepted, true);
 });
@@ -399,7 +401,7 @@ test('revert: invalidate with the new version and editState; the old undo step i
   await o.provider.revertCustomDocument(o.doc, token);
   const inv = await waitFor(() => lastOf(o.panel, 'invalidate'), 3000, 'invalidate');
   assert.equal(inv.version, o.doc.versions.version);
-  assert.deepEqual(inv.editState, { editable: true, kinds: ['setCells', 'clear'] });
+  assert.deepEqual(inv.editState, { editable: true, kinds: XLSX_KINDS });
   assert.equal(o.doc.hasUnsavedChanges, false);
   await o.events[0].undo();
   assert.equal(o.doc.hasUnsavedChanges, false, 'the old step belongs to the version before the revert');

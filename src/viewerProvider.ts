@@ -30,7 +30,11 @@ import {
   CsvEditBlocked,
   CsvGridModel,
   csvFindPattern,
+  xlsxFindPattern,
   csvQuotePolicy,
+  excelNumberText,
+  lazyTuning,
+  replaceAllSteps,
   decodeCsvRecord,
   detectLossyFeatures,
   hardReadOnlyText,
@@ -42,6 +46,8 @@ import {
   opsGrowthBytes,
   opsTextProblem,
   LazyLimitError,
+  LazyRowError,
+  expandToMerges,
 
   loadWorkbookLazy,
   xlsxEditCostBytes,
@@ -61,8 +67,11 @@ import {
   type CsvQuotePolicy,
   type CsvTextEdit,
   type GridSource,
+  type PlanResult,
   type WorkbookModel,
 } from './renderers/sheet';
+// (v0.2.2 S4) xlsx structure edits: the host offers the P4 kinds, reads the structure facts and warms the planner.
+import { currentExpectations, prepareStructureEdits, scanStructureFacts } from './renderers/sheet';
 import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_WEIGHT_LIMIT, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
 import { renderDocx, type DocxResult } from './renderers/docx';
 import { checkPdf, PDF_HEADER_SEARCH_BYTES } from './renderers/pdf';
@@ -121,6 +130,17 @@ export interface RowsStale {
   end: number;
 }
 
+/** (0.2.2) Settings of the Markdown Preview the webview applies itself (breaks, linkify, typographer change the html). */
+export interface MdPreviewSettings {
+  /** markdown.preview.lineHeight, when it is not VS Code's default (then FileStudio's own line heights are used). */
+  lineHeight?: number;
+  /** markdown.preview.fontSize (px) and fontFamily, only when the user set them (then FileStudio's own font is not used). */
+  fontSize?: number;
+  fontFamily?: string;
+  /** fileStudio.markdown.doubleClickToTextEdit is on. */
+  doubleClickToTextEdit?: boolean;
+}
+
 /** Every modal question the host asks (`ask()`); integration tests answer them through the test API. */
 export type AskId =
   | 'editAnyway'
@@ -176,6 +196,14 @@ export type HostMessage =
       limits?: { wysiwyg: boolean; reason?: string; weight?: number };
       /** (v0.2.0, P6) Webview URI base for relative resources in WYSIWYG mode. */
       resourceBase?: string;
+      /** (0.2.2) The settings the Preview follows; also in markdownUpdate. */
+      preview?: MdPreviewSettings;
+      /** (0.2.2) Only on the way back from Text edit: the source line the text editor showed at the top. */
+      startLine?: number;
+      /** (0.2.2) Only on the way back from Text edit: the mode the user left in (`mode` is Preview when Edit is off now). */
+      returnMode?: MarkdownMode;
+      /** (0.2.2) The answer to `reloadPage`: a second failure shows the Preview instead of loading the page again. */
+      reloaded?: true;
     }
   | {
       type: 'init';
@@ -250,6 +278,8 @@ export type HostMessage =
       version?: number;
       /** (v0.2.0) Edit state after the change. */
       editState?: EditState;
+      /** (v0.2.2) The change is this panel's own structural edit: its open cell editor and queued edits stay. */
+      editId?: number;
     }
   /**
    * `readOnly`: as in the markdown init (sent again with every update, so a change of the state reaches the view).
@@ -268,12 +298,15 @@ export type HostMessage =
       /** (v0.2.0, P6) As in the markdown init (additive, decisions P6-12). */
       limits?: { wysiwyg: boolean; reason?: string };
       resourceBase?: string;
+      preview?: MdPreviewSettings;
     }
   /**
    * A link to the document itself was followed (`readme.md#usage` in readme.md, `file:///C:/x/self.docx#intro` in
    * self.docx): scroll the markdown / docx view to `fragment` (decoded; '' = the top), like an in-page `#usage` link.
+   * (0.2.2) Also sent to the view a link to another Markdown file opened. `line`: the source line a `#L10` link means, used
+   * when the document has no such heading. `opened`: the link opened this view, so there is no earlier place to go back to.
    */
-  | { type: 'scrollToFragment'; fragment: string }
+  | { type: 'scrollToFragment'; fragment: string; line?: number; opened?: true }
   | {
       /**
        * Answer to every toggleTask (`line` / `version` echo the request). `applied`: the document now has the requested
@@ -308,6 +341,8 @@ export type HostMessage =
       /** (P2, additive) Meta of the sheets whose used range changed (replaces them by id, like `patch.sheets`). */
       sheets?: SheetMeta[];
       select?: { sheetId: SheetId; range: Range };
+      /** (0.2.2, additive) xlsx Replace All: how many cells it changed. */
+      replaced?: number;
     }
   /** Answer to one `edit`: not applied; the webview rolls back its overlay and shows `reason` in the status line. */
   | { type: 'editResult'; editId: number; accepted: false; code: EditRejectCode; reason: string; version: number; where?: string[] }
@@ -317,6 +352,8 @@ export type HostMessage =
    */
   | { type: 'patch'; version: number; patches: RowsPatch[]; stale?: RowsStale[]; sheets?: SheetMeta[]; styles?: [number, CellStyle][] }
   | { type: 'editState'; state: EditState }
+  /** (0.2.2) Markdown in Edit mode: a font setting changed. Not a markdownUpdate: that one could cross an edit on its way. */
+  | { type: 'previewSettings'; preview: MdPreviewSettings }
   /** P5: recalculation progress. */
   | { type: 'recalcState'; busy: boolean; done?: number; total?: number; circular?: string }
   /** P3/P4: answer to `find`. */
@@ -326,6 +363,8 @@ export type HostMessage =
       version: number;
       matches: { sheetId: SheetId; r: number; c: number }[];
       total: number;
+      /** (0.2.2, additive) An xlsx 'next' / 'prev' stops at its match: `total` was not counted ('all' counts). */
+      totalUnknown?: true;
       truncated: boolean;
       error?: string;
     }
@@ -344,7 +383,9 @@ export type HostMessage =
   /** P4 auto-fit: answer to `measure` (the longest texts of a row / column). */
   | { type: 'columnTexts'; reqId: number; version: number; sheetId: SheetId; axis: 'row' | 'col'; index: number; texts: { text: string; s?: number }[]; error?: string }
   /** P6 WYSIWYG: send pending typing now (answered by `edit` messages, then `flushed`). */
-  | { type: 'flushRequest'; id: number };
+  | { type: 'flushRequest'; id: number }
+  /** (0.2.2 M6) Only to the tab of one Mermaid diagram (openDiagramTab): the diagram to show, instead of an `init`. */
+  | { type: 'diagram'; fileName: string; index: number; source: string };
 
 /** Webview -> extension. */
 export type WebviewMessage =
@@ -378,20 +419,30 @@ export type WebviewMessage =
   | { type: 'editAnyway' }
   /** P3/P4: find cells (answered with `findResult`). */
   | { type: 'find'; reqId: number; query: FindQuery; from?: { sheetId: SheetId; r: number; c: number }; direction: 'next' | 'prev' | 'all' }
-  /** P4: list a column's values (`keep` absent), filter to `keep`, or clear the filter (`keep` null). */
-  | { type: 'filter'; reqId: number; sheetId: SheetId; col: number; keep?: string[] | null }
+  /**
+   * P4: list a column's values (no `keep`, no `drop`), filter to `keep`, or clear the filter (`keep` null). (0.2.2, additive)
+   * `drop`: hide only these values (the value list was cut, so `keep` cannot name every value that stays).
+   */
+  | { type: 'filter'; reqId: number; sheetId: SheetId; col: number; keep?: string[] | null; drop?: string[] }
   /** P4 auto-fit: the longest texts of a row / column (answered with `columnTexts`). */
   | { type: 'measure'; reqId: number; sheetId: SheetId; axis: 'row' | 'col'; index: number }
   /** P6 WYSIWYG; P2 grid while an edit is in flight (D-067). The host runs it after the queued edits. */
   | { type: 'command'; id: 'undo' | 'redo' | 'save' }
   /** (0.2.1 B5) The user typed into the xlsx cell editor: the tab is marked unsaved, so closing it asks first. Never changes the file. */
   | { type: 'draftTyped' }
-  /** P6: switch the Markdown mode of this panel; 'text' (0.2.1, "Text edit") reopens this tab in VS Code's text editor. */
-  | { type: 'setMode'; mode: MarkdownModeRequest }
+  /**
+   * P6: switch the Markdown mode of this panel; 'text' (0.2.1, "Text edit") reopens this tab in VS Code's text editor.
+   * `line` (0.2.2, 'text' only): the source line at the top of the panel; the text editor shows it at the top.
+   */
+  | { type: 'setMode'; mode: MarkdownModeRequest; line?: number }
+  /** (0.2.2) The Edit mode editor did not load: load the page again and open Edit at `line`. A page cannot load a broken module twice. */
+  | { type: 'reloadPage'; line?: number }
   /** P6 WYSIWYG: answer to `flushRequest`, sent after the flush's edit message. */
   | { type: 'flushed'; id: number }
   /** (0.2.1 D5) Save a Mermaid diagram as an image: `data` is the SVG text, or the PNG bytes as base64. The host asks where. */
-  | { type: 'saveDiagram'; format: 'svg' | 'png'; name: string; data: string };
+  | { type: 'saveDiagram'; format: 'svg' | 'png'; name: string; data: string }
+  /** (0.2.2 M6) Show a Mermaid diagram in its own tab: its number in the document (1 = the first) and its source. */
+  | { type: 'openDiagram'; index: number; source: string };
 
 // ===== IMPLEMENTATION =====
 
@@ -602,7 +653,11 @@ const MAX_STATS_RANGES = 1_024;
 const MAX_HREF_LENGTH = 8_192;
 /** (0.2.1 D5) Largest diagram image the webview may send to be saved (the SVG text, or the PNG as base64). */
 const MAX_DIAGRAM_IMAGE_LENGTH = 32 * 1024 * 1024;
+/** (0.2.2 M6) Longest diagram source for the diagram tab (Mermaid itself draws at most 50,000 characters). */
+const MAX_DIAGRAM_SOURCE_LENGTH = 200_000;
 const MAX_LOG_LENGTH = 10_000;
+/** (0.2.2) setMode text: a `line` at or above this is dropped. */
+const MD_MAX_LINE = 10_000_000;
 
 type MessageOf<T extends WebviewMessage['type']> = Extract<WebviewMessage, { type: T }>;
 
@@ -1002,17 +1057,20 @@ function parseFilterMessage(raw: Record<string, unknown>): MessageOf<'filter'> |
   const col = toIndex(raw.col, MAX_INDEX);
   if (reqId === undefined || sheetId === undefined || col === undefined) return undefined;
   const msg: MessageOf<'filter'> = { type: 'filter', reqId, sheetId, col };
-  if (raw.keep === null) msg.keep = null;
-  else if (raw.keep !== undefined) {
-    if (!Array.isArray(raw.keep) || raw.keep.length > EDIT_LIMITS.filterValues) return undefined;
+  const texts = (value: unknown): string[] | undefined => {
+    if (!Array.isArray(value) || value.length > EDIT_LIMITS.filterValues) return undefined;
     let chars = 0;
-    for (const item of raw.keep) {
+    for (const item of value) {
       if (typeof item !== 'string') return undefined;
       chars += item.length;
       if (chars > EDIT_LIMITS.totalChars) return undefined;
     }
-    msg.keep = raw.keep.slice() as string[];
-  }
+    return value.slice() as string[];
+  };
+  if (raw.keep !== undefined && raw.drop !== undefined) return undefined;
+  if (raw.keep === null) msg.keep = null;
+  else if (raw.keep !== undefined && !(msg.keep = texts(raw.keep))) return undefined;
+  if (raw.drop !== undefined && !(msg.drop = texts(raw.drop))) return undefined;
   return msg;
 }
 
@@ -1112,8 +1170,18 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
       return raw.id === 'undo' || raw.id === 'redo' || raw.id === 'save' ? { type: 'command', id: raw.id } : undefined;
     case 'draftTyped':
       return kind === 'sheet' ? { type: 'draftTyped' } : undefined;
-    case 'setMode':
-      return raw.mode === 'preview' || raw.mode === 'wysiwyg' || raw.mode === 'text' ? { type: 'setMode', mode: raw.mode } : undefined;
+    case 'setMode': {
+      if (raw.mode === 'preview' || raw.mode === 'wysiwyg') return { type: 'setMode', mode: raw.mode };
+      if (raw.mode !== 'text') return undefined;
+      const line = raw.line;
+      const valid = typeof line === 'number' && Number.isInteger(line) && line >= 0 && line < MD_MAX_LINE;
+      return valid ? { type: 'setMode', mode: 'text', line } : { type: 'setMode', mode: 'text' };
+    }
+    case 'reloadPage': {
+      if (kind !== 'markdown') return undefined;
+      const line = toInt(raw.line, 0, MD_MAX_LINE - 1);
+      return line === undefined ? { type: 'reloadPage' } : { type: 'reloadPage', line };
+    }
     case 'flushed': {
       const id = toIndex(raw.id, Number.MAX_SAFE_INTEGER);
       return id === undefined ? undefined : { type: 'flushed', id };
@@ -1127,6 +1195,12 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
         raw.data.length <= MAX_DIAGRAM_IMAGE_LENGTH
         ? { type: 'saveDiagram', format: raw.format, name: raw.name.slice(0, 200), data: raw.data }
         : undefined;
+    case 'openDiagram': {
+      const index = toIndex(raw.index, MAX_INDEX);
+      return kind === 'markdown' && index && typeof raw.source === 'string' && raw.source.length > 0 && raw.source.length <= MAX_DIAGRAM_SOURCE_LENGTH
+        ? { type: 'openDiagram', index, source: raw.source }
+        : undefined;
+    }
     default:
       return undefined;
   }
@@ -1285,6 +1359,13 @@ class ViewerSession implements vscode.Disposable {
     return this.disposed;
   }
 
+  /** Loads the page again; nothing is posted until the new page reports 'ready'. */
+  reload(html: string): void {
+    this.ready = false;
+    this.armReadyTimer();
+    this.panel.webview.html = html;
+  }
+
   /** Disposes `disposable` together with the panel. */
   onDispose(disposable: vscode.Disposable): void {
     if (this.disposed) disposable.dispose();
@@ -1356,6 +1437,12 @@ class ViewerSession implements vscode.Disposable {
     return captured;
   }
 
+  /** (0.2.2 S4, test API) Records every message posted to this panel into `list` until the returned function is called. */
+  recordForTest(list: HostMessage[]): () => void {
+    this.captures.add(list);
+    return () => void this.captures.delete(list);
+  }
+
   /** Answers an edit with a rejection (the status line shows `reason`; never the error view, contract §0 rule 6). */
   rejectEdit(editId: number, code: EditRejectCode, reason: string, where?: string[]): void {
     const version = this.editHandlers.version?.() ?? 0;
@@ -1390,7 +1477,7 @@ class ViewerSession implements vscode.Disposable {
       msg = parseWebviewMessage(raw, this.kind);
     }
     if (!msg) {
-      this.answerBadRead(raw);
+      this.answerRead(raw, EDIT_TEXT.badRequest);
       const type = isRecord(raw) && typeof raw.type === 'string' ? `'${raw.type.slice(0, 64)}'` : 'malformed';
       getLog().debug(`[${this.kind}] Ignored ${type} message from the viewer of ${this.fileName}`);
       return Promise.resolve();
@@ -1438,11 +1525,11 @@ class ViewerSession implements vscode.Disposable {
       case 'editAnyway':
         return h.onEditAnyway ? h.onEditAnyway(msg) : this.notAvailable(msg);
       case 'find':
-        return h.onFind ? h.onFind(msg) : this.notAvailable(msg);
+        return h.onFind ? h.onFind(msg) : this.answerRead(msg, EDIT_TEXT.notAvailable);
       case 'filter':
-        return h.onFilter ? h.onFilter(msg) : this.notAvailable(msg);
+        return h.onFilter ? h.onFilter(msg) : this.answerRead(msg, EDIT_TEXT.notAvailable);
       case 'measure':
-        return h.onMeasure ? h.onMeasure(msg) : this.notAvailable(msg);
+        return h.onMeasure ? h.onMeasure(msg) : this.answerRead(msg, EDIT_TEXT.notAvailable);
       case 'command':
         return h.onCommand ? h.onCommand(msg) : this.notAvailable(msg);
       case 'draftTyped':
@@ -1456,13 +1543,12 @@ class ViewerSession implements vscode.Disposable {
     }
   }
 
-  /** A find / filter / measure that cannot be read but names its reqId is answered with an error: the webview is waiting for it. */
-  private answerBadRead(raw: unknown): void {
+  /** A find / filter / measure that cannot be read, or that this view has no handler for, is answered with an error: the webview is waiting for it. */
+  private answerRead(raw: unknown, error: string): void {
     if (!isRecord(raw)) return;
     const reqId = toInt(raw.reqId, 0, Number.MAX_SAFE_INTEGER);
     if (reqId === undefined) return;
     const version = this.editHandlers.version?.() ?? 0;
-    const error = EDIT_TEXT.badRequest;
     const sheetId = toSheetId(raw.sheetId) ?? '';
     if (raw.type === 'find') this.post({ type: 'findResult', reqId, version, matches: [], total: 0, truncated: false, error });
     else if (raw.type === 'filter') this.post({ type: 'filterResult', reqId, version, sheetId, error });
@@ -1679,9 +1765,9 @@ function isFileNotFound(err: unknown): boolean {
 /**
  * Opens a local target: directories are revealed in the explorer, files open in their default editor. Like VS Code's
  * Markdown links, a fragment is first the heading it names in a Markdown file (`#l2` -> `## L2`), else a line
- * (`#L10`, `#10`, `#L10,5`, `#L10-L20`).
+ * (`#L10`, `#10`, `#L10,5`, `#L10-L20`). A Markdown file goes to `openMarkdown` when given.
  */
-async function openLocalTarget(target: vscode.Uri, fragment: string): Promise<void> {
+async function openLocalTarget(target: vscode.Uri, fragment: string, openMarkdown?: LinkPolicy['openMarkdown']): Promise<void> {
   let stat: vscode.FileStat;
   try {
     stat = await vscode.workspace.fs.stat(target);
@@ -1698,6 +1784,10 @@ async function openLocalTarget(target: vscode.Uri, fragment: string): Promise<vo
   }
   if (stat.type & vscode.FileType.Directory) {
     await vscode.commands.executeCommand('revealInExplorer', target);
+    return;
+  }
+  if (openMarkdown && viewKindForUri(target) === 'markdown') {
+    await openMarkdown(target, fragment);
     return;
   }
   const selection = (await headingFromFragment(target, fragment)) ?? selectionFromFragment(fragment);
@@ -1734,6 +1824,8 @@ interface LinkPolicy {
   allowLocal: boolean;
   /** A local link to the document itself (`readme.md#usage` in readme.md): handled by the viewer, not opened again. */
   onSameDocument?: (fragment: string) => void;
+  /** (0.2.2) Opens a link to another Markdown file (absent: like any other file). */
+  openMarkdown?: (target: vscode.Uri, fragment: string) => Promise<void>;
 }
 
 /**
@@ -1777,7 +1869,7 @@ export async function openLink(href: string, policy: LinkPolicy): Promise<void> 
       policy.onSameDocument(fragment);
       return;
     }
-    await openLocalTarget(target, fragment);
+    await openLocalTarget(target, fragment, policy.openMarkdown);
   } catch (err) {
     logError(`Could not open link "${link.slice(0, 200)}"`, err);
     void vscode.window.showErrorMessage(`FileStudio could not open the link: ${errorMessageOf(err)}`);
@@ -2604,7 +2696,7 @@ export type SafeFs = Pick<
 >;
 
 /** Seam for tests only: lowers the sizes of the row-by-row load of big sheets so that small files use it. */
-export { lazyTuning } from './renderers/sheet';
+export { lazyCounters, lazyTuning } from './renderers/sheet';
 
 /** Seams for tests only (nothing in the product sets them): a faulty file system, a pause after the verify step. */
 export const sheetSaveHooks: {
@@ -2791,20 +2883,25 @@ async function findPreImages(file: string, storageDir: string | undefined): Prom
  * of the tools gives '' (the normal path).
  */
 async function windowsMetadataOf(file: string): Promise<string> {
-  const run = (cmd: string): Promise<string> =>
+  const run = (cmd: string, ...args: string[]): Promise<string> =>
     new Promise((resolve, reject) => {
-      execFile(cmd, [file], { windowsHide: true, timeout: 5000 }, (err, out) => (err ? reject(err) : resolve(String(out))));
+      execFile(cmd, [file, ...args], { windowsHide: true, timeout: 5000 }, (err, out) => (err ? reject(err) : resolve(String(out))));
     });
+  const saved = path.join(os.tmpdir(), `fs-acl-${randomTag()}.txt`);
   try {
-    // The file path is in the first line: a name like "Budget (I).xlsx" must not look like an inherited entry.
-    const acl = (await run('icacls')).split(file).join('').split(/\r?\n/).map((line) => line.trim());
-    const own = acl.filter((line) => line.includes(':(') && !line.includes('(I)')).sort();
+    // /save writes account ids (SDDL). Plain icacls asks the domain for the names: 10-25 s when it cannot be reached.
+    await run('icacls', '/save', saved);
+    // Line 1 is the file name, line 2 the entries: (type;flags;rights;;;account). Flag ID = inherited.
+    const acl = (await fsp.readFile(saved, 'utf16le')).split(/\r?\n/)[1] ?? '';
+    const own = acl.split(/(?=\(\w+;\w*;)/).filter((entry) => entry.startsWith('(') && !/^\(\w+;(?:\w\w)*ID/.test(entry)).sort();
     const attrs = await run('attrib');
-    const at = attrs.toLowerCase().indexOf(file.toLowerCase());
-    const flags = at > 0 ? (attrs.slice(0, at).toUpperCase().match(/[HS]/g) ?? []).join('') : '';
+    // The flags are before the path. The path itself is in the console code page: it can differ from `file`.
+    const flags = (/^(.*?)(?:[a-z]:|\\\\)/i.exec(attrs)?.[1].toUpperCase().match(/[HS]/g) ?? []).join('');
     return [...own, flags].join('|');
   } catch {
     return '';
+  } finally {
+    await fsp.unlink(saved).catch(() => undefined);
   }
 }
 
@@ -2953,8 +3050,16 @@ export interface JournalEdit {
   invert?(): RowsChange | void | Promise<RowsChange | void>;
 }
 
-/** The intents the xlsx editor implements (P2: cells; P4 adds the rest). */
-const XLSX_EDIT_KINDS: readonly EditKind[] = ['setCells', 'clear'];
+/** The intents the xlsx editor implements (P2: cells; P4 S4: structure, sort, formatting, merge, sheet operations, Replace All). */
+const XLSX_EDIT_KINDS: readonly EditKind[] = [
+  'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
+  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor',
+];
+
+/** The kinds offered now (host tests narrow them through sheetEditHooks.kinds to prove the host's own kind check). */
+function xlsxEditKinds(): readonly EditKind[] {
+  return sheetEditHooks.kinds ?? XLSX_EDIT_KINDS;
+}
 
 /** The sidecar next to a hot-exit backup (contract §4.6); v 2 = the fields of a BackupManifest. */
 interface BackupSidecar {
@@ -2990,20 +3095,6 @@ function sameStamp(a: DiskStamp | undefined, b: DiskStamp | undefined): boolean 
 
 function sha256Of(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
-}
-
-/**
- * One expectation per cell: the file holds the LAST state of a cell, so an earlier edit of the same cell must not be
- * checked against the file (edit A1 twice: only the second value is there).
- */
-function lastExpectations(list: readonly CellExpectation[]): CellExpectation[] {
-  const byCell = new Map<string, CellExpectation>();
-  for (const e of list) {
-    const key = `${e.sheet}:${e.r}:${e.c}`;
-    byCell.delete(key);
-    byCell.set(key, e);
-  }
-  return [...byCell.values()];
 }
 
 /** The cells a list of ops writes, as V3 expectations (used where the display model gives none: the test API). */
@@ -3183,7 +3274,7 @@ export class SheetDocument implements vscode.CustomDocument {
     if (this._loadError !== undefined || !this._model) return viewOnlyEditState();
     const result = await checkEditable('xlsx', this.uri, this.gateState);
     return {
-      ...editStateOf(result, [...XLSX_EDIT_KINDS]),
+      ...editStateOf(result, [...xlsxEditKinds()]),
       ...(!result.ok && result.code === 'lossy' ? { canEditAnyway: lossyEditAnyway(this._lossyFeatures) } : {}),
     };
   }
@@ -3440,7 +3531,7 @@ export class SheetDocument implements vscode.CustomDocument {
     return {
       base: this.base,
       ops: applied.flatMap((e) => e.after.ops),
-      expect: lastExpectations(applied.flatMap((e) => e.after.expect)),
+      expect: currentExpectations(applied.map((e) => e.after), (sheet, r, c) => this._model?.cellState(`s${sheet}`, r, c)?.formula),
       generation: this.generation,
       stateId: this.stateId,
     };
@@ -3864,6 +3955,49 @@ export class SheetDocument implements vscode.CustomDocument {
     this.hardReadOnlyReason = model ? xlsxTooLargeReason(model.getMeta(), this.baseCostBytes, (i) => model.isLazyIndex(i)) : undefined;
     this.tooLarge = this.hardReadOnlyReason !== undefined;
     if (this.tooLarge) this.scan = Promise.resolve();
+    this.prepareWhenIdle();
+  }
+
+  // ----- structure facts and the idle warm-up (v0.2.2 S4) -----
+
+  private factsScan: Promise<void> | undefined;
+  private factsModel: WorkbookModel | undefined;
+
+  /**
+   * Reads the StructureFacts of the loaded file once per load (lossy content, content that holds positions, filtered
+   * columns), so the planner blocks what the save would refuse. Never rejects: a failed read leaves the facts unset, and
+   * the planner then refuses structural edits (fail closed).
+   */
+  ensureStructureFacts(): Promise<void> {
+    const model = this._model;
+    if (!model || model.structureFacts) return Promise.resolve();
+    if (this.factsModel !== model || !this.factsScan) {
+      this.factsModel = model;
+      this.factsScan = scanStructureFacts(this.base, this._lossyFeatures, { skipSheetParts: lazyPartsOf(this._workbook) }).then(
+        (facts) => {
+          if (this._model === model) model.structureFacts = facts;
+        },
+        (err: unknown) => logError(`[sheet] Could not read the structure facts of ${this.fileName}; structural edits stay blocked`, err),
+      );
+    }
+    return this.factsScan;
+  }
+
+  /** After a load, in idle time: builds the formula index and warms the planner (S2 note), in the queue, so no edit waits on it twice. */
+  private prepareWhenIdle(): void {
+    const model = this._model;
+    if (!model || this.tooLarge || !editingEnabled('xlsx', this.uri)) return;
+    const timer = setTimeout(() => {
+      void this.queue.run(() => {
+        if (this.disposed || this._model !== model) return;
+        try {
+          prepareStructureEdits(model);
+        } catch (err) {
+          logError(`[sheet] Could not prepare structure edits of ${this.fileName}`, err);
+        }
+      });
+    }, sheetEditHooks.prepareDelayMs ?? STRUCTURE_PREPARE_IDLE_MS);
+    timer.unref?.();
   }
 
   /** Bytes the applied edits add to the unpacked parts (an upper estimate; goes down with undo, up with redo). */
@@ -4138,6 +4272,21 @@ function editRowRanges(intent: EditIntent): { sheetId: SheetId; ranges: { r0: nu
     return { sheetId: intent.sheetId, ranges: intent.cells.length ? [{ r0, r1 }] : [] };
   }
   if (intent.kind === 'clear') return { sheetId: intent.sheetId, ranges: intent.ranges.map((g) => ({ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1) })) };
+  // (S4) Formatting a big sheet reads the cells of its rows too (SPEC-0.2.2 §1.3: the row-window rule).
+  const boxes = formatBoxes(intent);
+  // A merge also reads the borders of the cells above and below it.
+  const more = intent.kind === 'merge' ? 1 : 0;
+  if (boxes) return { sheetId: (intent as { sheetId: SheetId }).sheetId, ranges: boxes.map((g) => ({ r0: Math.max(0, g.r0 - more), r1: g.r1 + more })) };
+  return undefined;
+}
+
+/** (S4) The ranges a style / merge / unmerge reads and writes; undefined for other edits. */
+function formatBoxes(intent: EditIntent): Range[] | undefined {
+  if (intent.kind === 'style') return intent.ranges.map((g) => ({ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1), c0: Math.min(g.c0, g.c1), c1: Math.max(g.c0, g.c1) }));
+  if (intent.kind === 'merge' || intent.kind === 'unmerge') {
+    const g = intent.range;
+    return [{ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1), c0: Math.min(g.c0, g.c1), c1: Math.max(g.c0, g.c1) }];
+  }
   return undefined;
 }
 
@@ -4145,18 +4294,30 @@ function editRowRanges(intent: EditIntent): { sheetId: SheetId; ranges: { r0: nu
 function editCellBoxes(intent: EditIntent): Range[] | undefined {
   if (intent.kind === 'setCells') return intent.cells.map(([r, c]) => ({ r0: r, r1: r, c0: c, c1: c }));
   if (intent.kind === 'clear') return intent.ranges.map((g) => ({ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1), c0: Math.min(g.c0, g.c1), c1: Math.max(g.c0, g.c1) }));
-  return undefined;
+  return formatBoxes(intent);
 }
 
 /** Loads (and keeps) the rows of a big sheet that an edit reads. Throws LazyLimitError when it reaches too many rows. */
 async function ensureEditRows(model: WorkbookModel, intent: EditIntent): Promise<void> {
   const need = editRowRanges(intent);
   if (!need || !model.isLazy(need.sheetId) || need.ranges.length === 0) return;
+  const merges = model.getMeta().sheets.find((sh) => sh.id === need.sheetId)?.merges ?? [];
+  if (intent.kind === 'unmerge') {
+    // Only the merged areas change, not the whole range (it can be a column).
+    const hit = merges.filter((mg) => formatBoxes(intent)?.some((g) => mg.r0 <= g.r1 && mg.r1 >= g.r0 && mg.c0 <= g.c1 && mg.c1 >= g.c0));
+    if (hit.length) await model.ensureRows(need.sheetId, hit, true, true, hit);
+    return;
+  }
   // The planner looks at the whole box of the cells (merges, tables, arrays), so every row of the box is loaded,
   // plus the first row of a merged area that touches the box (the planner moves an edit to its top-left cell).
   const ranges = need.ranges.slice();
   const cellsOut = editCellBoxes(intent) ?? [];
-  const merges = model.getMeta().sheets.find((sh) => sh.id === need.sheetId)?.merges ?? [];
+  // A format reaches every cell of the merged areas it touches: all their rows (planStyle grows its ranges the same way).
+  for (const g of intent.kind === 'style' ? (formatBoxes(intent) ?? []) : []) {
+    const box = expandToMerges(merges, g);
+    ranges.push(box);
+    cellsOut.push(box);
+  }
   for (const mg of merges) {
     if (need.ranges.some((g) => mg.r0 <= g.r1 && mg.r1 >= g.r0 && (mg.r0 < g.r0 || mg.r1 > g.r1))) ranges.push({ r0: mg.r0, r1: mg.r0 });
     // The planner may write the top-left cell of a merged area the edit touches: its row is written too.
@@ -4176,13 +4337,20 @@ async function ensureStatsRows(model: WorkbookModel, index: number, ranges: Rang
   }
 }
 
-/** Test hook: runs on the planned edit after its display change was applied and before it is journaled (host tests corrupt the ops to prove check V3). */
-export const sheetEditHooks: { afterApply?: (plan: Edit) => void } = {};
+/**
+ * Test hooks. `afterApply`: runs on the planned edit after its display change was applied and before it is journaled (host
+ * tests corrupt the ops to prove check V3). `kinds`: (S4) the kinds the host offers instead of XLSX_EDIT_KINDS.
+ * `prepareDelayMs`: (S4) the idle wait before prepareStructureEdits after a load.
+ */
+export const sheetEditHooks: { afterApply?: (plan: Edit) => void; kinds?: readonly EditKind[]; prepareDelayMs?: number } = {};
 
 /** A change of more rows than this on a lazy sheet is sent as a stale range, not as rows (rowsPatchOf). */
 const STALE_ROWS_OVER = 400;
 
-/** The rows an edit changed, as `RowsPatch`es (plus the sheet meta when its used range changed). */
+/**
+ * The rows an edit changed, as `RowsPatch`es (plus the sheet meta when its used range changed). The edit is already recorded:
+ * rows that cannot be read here (not loaded between two ranges of a big sheet) are sent as stale, this never throws.
+ */
 function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: RowsPatch[]; stale?: RowsStale[]; sheets?: SheetMeta[] } {
   const out: { patches?: RowsPatch[]; stale?: RowsStale[]; sheets?: SheetMeta[] } = {};
   const id = change.sheetId;
@@ -4194,12 +4362,21 @@ function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: Rows
     // gets the range as stale and reads back only the rows it shows (0.2.1).
     out.stale = [{ sheetId: id, start: change.rows[0], end: change.rows[1] }];
   } else if (change.rows && change.rows[1] > change.rows[0]) {
-    const { rows, styles } = model.getRows(index, change.rows[0], change.rows[1]);
-    out.patches = [{ sheetId: id, start: change.rows[0], end: change.rows[1], rows, styles }];
+    try {
+      const { rows, styles } = model.getRows(index, change.rows[0], change.rows[1]);
+      out.patches = [{ sheetId: id, start: change.rows[0], end: change.rows[1], rows, styles }];
+    } catch (err) {
+      if (!(err instanceof LazyRowError)) logError('[sheet] Could not read the rows an edit changed', err);
+      out.stale = [{ sheetId: id, start: change.rows[0], end: change.rows[1] }];
+    }
   }
   if (change.meta) {
-    const meta = model.refreshSheet(id);
-    if (meta) out.sheets = [meta];
+    try {
+      const meta = model.refreshSheet(id);
+      if (meta) out.sheets = [meta];
+    } catch (err) {
+      logError('[sheet] Could not read the sheet an edit changed', err);
+    }
   }
   return out;
 }
@@ -4207,18 +4384,538 @@ function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: Rows
 /**
  * What the file must hold after `plan` (check V3, contract §4.2), read from the DISPLAY model after the edit was applied:
  * a cell the user changed has the value the grid shows, or the formula (its cached value is not checked until P5).
+ * Those cells are in the last operation (a merge adds its area after them), of each sheet for a Replace All over the workbook.
+ * A cell that takes the format of another cell (merge, Clear formats) has the format the grid shows too. The content of a cell
+ * with only a new format is not expected here: the grid does not know it exactly (verifyKeptContent compares it with the file).
  */
 function displayExpectations(model: WorkbookModel, plan: Edit): CellExpectation[] {
-  const op = plan.after.ops[plan.after.ops.length - 1];
-  const id = plan.sheetId;
-  if (!id || !op || op.kind !== 'cells') return [];
+  const { ops } = plan.after;
+  const last = ops[ops.length - 1]?.kind;
+  if (last !== 'cells' && last !== 'merge') return [];
+  const lastOf = new Map<number, Extract<PackageOp, { kind: 'cells' }>>();
+  for (const op of ops) if (op.kind === 'cells') lastOf.set(op.sheet, op);
   const out: CellExpectation[] = [];
-  for (const [r, c] of op.cells) {
-    const st = model.cellState(id, r, c);
-    if (!st) continue;
-    out.push(st.formula !== undefined ? { sheet: op.sheet, r, c, formula: st.formula } : { sheet: op.sheet, r, c, value: st.value ?? null });
+  for (const op of lastOf.values()) {
+    for (const [r, c, patch] of op.cells) {
+      const st = model.cellState(`s${op.sheet}`, r, c);
+      if (!st) continue;
+      const look = patch.styleFrom !== undefined || patch.edges ? { look: model.lookOf(`s${op.sheet}`, r, c) } : {};
+      if (patch.value === undefined && patch.formula === undefined) out.push({ sheet: op.sheet, r, c, ...look });
+      else out.push(st.formula !== undefined ? { sheet: op.sheet, r, c, formula: st.formula, ...look } : { sheet: op.sheet, r, c, value: st.value ?? null, ...look });
+    }
   }
   return out;
+}
+
+// ----- structure edits (v0.2.2 S4) -----
+
+/** Kinds that move cells or sheets: every panel gets `invalidate {meta, version}` (contract §5.1). */
+const INVALIDATE_KINDS: ReadonlySet<EditKind> = new Set<EditKind>([
+  'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove',
+]);
+/** Kinds that change a sheet's meta in place (sizes, tab colour, hidden, merges): `patch {sheets}` (contract §5.1). */
+const SHEETS_PATCH_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['resize', 'tabColor', 'sheetHide', 'merge', 'unmerge']);
+
+/** A display change, with how the other panels follow it (S4). */
+type SheetChange = RowsChange & { invalidate?: boolean };
+
+/** The change of an edit of `kind`, marked for the broadcast. */
+function sheetChangeOf(kind: EditKind, change: RowsChange): SheetChange {
+  if (INVALIDATE_KINDS.has(kind)) return { ...change, invalidate: true };
+  if (SHEETS_PATCH_KINDS.has(kind)) return { ...change, meta: true };
+  return change;
+}
+
+/** Cell edits (values, Clear contents) need no structure facts; every other kind does (StructureFacts, fail closed). */
+function needsStructureFacts(intent: EditIntent): boolean {
+  return intent.kind !== 'setCells' && !(intent.kind === 'clear' && intent.what === 'contents');
+}
+
+const EDIT_CANCELLED_TEXT = 'Cancelled. Nothing was changed.';
+
+/** Asks the question of an edit that needs one (contract §5.5 prompts, D-018); true = go on. */
+async function confirmSheetEdit(model: WorkbookModel, plan: Edit): Promise<boolean> {
+  if (plan.confirm === 'mergeClears') {
+    return (await ask('mergeClears', 'Merging keeps only the upper-left value. The other values are removed.', { modal: true }, 'Merge')) === 'Merge';
+  }
+  if (plan.confirm === 'sheetDelete') {
+    const name = plan.sheetId ? model.sheetNames()[model.sheetIndexOf(plan.sheetId)] : undefined;
+    return (await ask('sheetDelete', `Delete sheet “${name ?? ''}”? You can undo this.`, { modal: true }, 'Delete')) === 'Delete';
+  }
+  return true;
+}
+
+/** Wait after a load before the planner is warmed (prepareStructureEdits), so opening stays fast. */
+const STRUCTURE_PREPARE_IDLE_MS = 1500;
+
+// ----- find, filter, measure (xlsx; 0.2.2 S4 part B, SPEC-0.2.2 §S4, §1.3) -----
+// Reads of the grid that do not wait for the edit queue (answered only when the editor offers the matching edit kind). They read
+// through the sheet view (what the panel shows) in windows of rows and give the event loop back after a short slice, so a
+// big workbook never blocks the host. Find: the count ('all') and the move ('next' / 'prev') of a panel run side by side;
+// a new one stops the older one of its kind, a new query stops both; a big (lazy) sheet loads its rows window by window
+// and the search stops after the time budget. Filter is view-only (D-042): each panel keeps its own filters here; the
+// document is never changed. Measure gives the widest texts (estimated) of a row / column; the webview measures them.
+
+/** Test hook: slice length, time budgets, rows per window (big sheets: about lazyStepCells cells, at most lazyStepRows rows), list sizes. */
+export const xlsxFindTuning = { sliceMs: 12, budgetMs: 10_000, replaceBudgetMs: 10_000, rowsPerStep: 500, lazyStepCells: 5000, lazyStepRows: 2000, maxValues: 10_000, measureTexts: 200 };
+/** Test hook: called each time Replace All gives the event loop back while it plans. */
+export const sheetReplaceHooks: { onSlice?: () => void } = {};
+
+const XLSX_FIND_MAX_MATCHES = 10_000;
+const XLSX_READ_TEXT = {
+  lazyStopped: 'Find stopped: this sheet is very large.',
+  stopped: 'The search took too long and was stopped. Showing the matches found so far.',
+  newer: 'Find stopped: a newer search started.',
+  skippedLong: 'Some values are too long for this regular expression and were skipped.',
+  skippedLongWildcard: 'Some values are too long for a search with * and were skipped.',
+  filterLazy: 'Filter is not available for very large sheets yet.',
+  filterStopped: 'The filter took too long and was stopped; this view was not changed.',
+  measureStopped: 'Auto-fit stopped: this sheet is very large.',
+  replaceFiltered: 'Replace All would also change the rows hidden by the filter in this view. Clear the filter first.',
+  replaceFilterPending: 'The filter in this view is still being applied. Wait a moment, then try Replace All again.',
+  replaceStopped: 'Replace All took too long and was stopped; nothing was changed. Simplify the pattern.',
+} as const;
+
+/** Does the host offer this kind now? A read that belongs to a kind it does not offer is answered with an error. */
+function xlsxOffers(kind: EditKind): boolean {
+  return xlsxEditKinds().includes(kind);
+}
+
+const yieldToHost = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+type XlsxCell = RowData['cells'][number];
+type WalkEnd = 'done' | 'found' | 'budget' | 'cancelled' | 'changed';
+interface SheetWalk {
+  sheetId: SheetId;
+  /** Rows [r0, r1), columns c0..c1 (all when undefined). */
+  r0: number;
+  r1: number;
+  c0?: number;
+  c1?: number;
+  /** From the last cell to the first. */
+  reverse?: boolean;
+  /** One cell can take milliseconds (a regular expression): the clock is checked after every cell, not every row. */
+  slow?: boolean;
+  deadline: number;
+  live: () => boolean;
+}
+
+/** The text of a cell as the grid shows it. */
+const shownText = (cell: XlsxCell): string => cell.w ?? (cell.v === null || cell.v === undefined ? '' : String(cell.v));
+
+/**
+ * Reads the cells of a sheet window by window and calls `visit` per cell (true = stop, 'found'). A big sheet's windows are
+ * loaded first (not kept). `live` false = stop ('cancelled'); a version change = 'changed'.
+ */
+async function walkSheetRows(
+  document: SheetDocument,
+  model: WorkbookModel,
+  walk: SheetWalk,
+  visit: (r: number, cell: XlsxCell, styles: Map<number, CellStyle>) => boolean | void,
+): Promise<WalkEnd> {
+  const { sheetId, r0, r1, reverse, deadline, live } = walk;
+  const version = document.versions.version;
+  const lazy = model.isLazy(sheetId);
+  const cols = Math.max(1, model.sheetMeta(sheetId)?.colCount ?? 1);
+  const step = Math.max(1, lazy ? Math.min(xlsxFindTuning.lazyStepRows, Math.max(100, Math.floor(xlsxFindTuning.lazyStepCells / cols))) : xlsxFindTuning.rowsPerStep);
+  const stopped = (): WalkEnd | undefined => {
+    if (!live()) return 'cancelled';
+    if (document.model !== model || document.versions.version !== version) return 'changed';
+    return Date.now() > deadline ? 'budget' : undefined;
+  };
+  let sliceStart = performance.now();
+  const sliceUsed = (): boolean => performance.now() - sliceStart >= xlsxFindTuning.sliceMs;
+  /** Gives the event loop back, then checks everything again (also after the last cell). */
+  const pause = async (): Promise<WalkEnd | undefined> => {
+    await yieldToHost();
+    sliceStart = performance.now();
+    return stopped();
+  };
+  for (let k = 0; k < r1 - r0; k += step) {
+    const a = reverse ? Math.max(r0, r1 - k - step) : r0 + k;
+    const b = reverse ? r1 - k : Math.min(r1, a + step);
+    if (lazy) await model.ensureRows(sheetId, [{ r0: a, r1: b - 1 }], false, false, undefined, step);
+    let end = stopped();
+    if (end) return end;
+    const index = model.sheetIndexOf(sheetId);
+    if (index < 0) return 'changed';
+    const read = model.getRows(index, a, b, walk.c0, walk.c1);
+    const styles = new Map(read.styles);
+    for (const row of reverse ? read.rows.reverse() : read.rows) {
+      for (const cell of reverse ? row.cells.reverse() : row.cells) {
+        if (visit(row.r, cell, styles)) return 'found';
+        if (walk.slow && sliceUsed() && (end = await pause())) return end;
+      }
+      if (sliceUsed() && (end = await pause())) return end;
+    }
+    if (sliceUsed() && (end = await pause())) return end; // a window without rows takes time too
+  }
+  return 'done';
+}
+
+/** The text Excel's Find reads: the shown text ('values'), or the formula / the formula-bar text of a constant ('formulas'). */
+function xlsxFindText(model: WorkbookModel, cell: XlsxCell, styles: Map<number, CellStyle>, lookIn: FindQuery['lookIn']): string {
+  const shown = shownText(cell);
+  if (lookIn === 'values') return shown;
+  if (cell.f !== undefined) return `=${cell.f}`;
+  if (typeof cell.v === 'number') {
+    const fmt = styles.get(cell.s ?? 0)?.numFmt ?? 'General';
+    // a date or percentage reads differently in the formula bar (locale): its shown text is the best we know
+    return model.numberEditsDifferently(fmt) ? shown : (excelNumberText(cell.v) ?? shown);
+  }
+  if (typeof cell.v === 'boolean') return cell.v ? 'TRUE' : 'FALSE';
+  return shown;
+}
+
+/** A part of the search: the cells of rows [r0, r1) that `accept` takes (all when undefined). */
+interface FindPart {
+  sheetId: SheetId;
+  r0: number;
+  r1: number;
+  accept?: (r: number, c: number) => boolean;
+}
+
+/** What a find reads, in order: 'next' from the cell after `from` to the end, then round to `from` itself; 'prev' the other way. */
+function findParts(model: WorkbookModel, scope: SheetId[], order: SheetId[], msg: MessageOf<'find'>): FindPart[] {
+  const rowsIn = (id: SheetId): number => model.sheetMeta(id)?.rowCount ?? 0;
+  const whole = (ids: SheetId[]): FindPart[] => ids.map((sheetId) => ({ sheetId, r0: 0, r1: rowsIn(sheetId) }));
+  const back = msg.direction === 'prev';
+  const from = msg.from;
+  if (msg.direction === 'all' || !from) return whole(back ? [...scope].reverse() : scope);
+  const pos = order.indexOf(from.sheetId);
+  const before = scope.filter((id) => order.indexOf(id) < pos);
+  const after = scope.filter((id) => order.indexOf(id) > pos);
+  const count = rowsIn(from.sheetId);
+  const cut = Math.min(from.r, count);
+  const cutEnd = Math.min(from.r + 1, count);
+  const cmp = (r: number, c: number): number => r - from.r || c - from.c;
+  const own = (r0: number, r1: number, accept: FindPart['accept']): FindPart[] => (scope.includes(from.sheetId) ? [{ sheetId: from.sheetId, r0, r1, accept }] : []);
+  return back
+    ? [...own(0, cutEnd, (r, c) => cmp(r, c) < 0), ...whole(before.reverse()), ...whole(after.reverse()), ...own(cut, count, (r, c) => cmp(r, c) >= 0)]
+    : [...own(cut, count, (r, c) => cmp(r, c) > 0), ...whole(after), ...whole(before), ...own(0, cutEnd, (r, c) => cmp(r, c) <= 0)];
+}
+
+/** The running finds of each panel: the count ('all') and the move ('next' / 'prev') belong to one search and run side by side. */
+interface XlsxFindRun {
+  query: string;
+  stopped: boolean;
+}
+const xlsxFindRuns = new WeakMap<ViewerSession, { all?: XlsxFindRun; move?: XlsxFindRun }>();
+
+/** `find` for xlsx (contract §8.4 rules with the xlsx options): answers exactly one findResult. */
+async function answerXlsxFind(document: SheetDocument, session: ViewerSession, msg: MessageOf<'find'>): Promise<void> {
+  const run: XlsxFindRun = { query: JSON.stringify(msg.query), stopped: false };
+  const slot = msg.direction === 'all' ? 'all' : 'move';
+  const runs = xlsxFindRuns.get(session) ?? {};
+  xlsxFindRuns.set(session, runs);
+  for (const key of ['all', 'move'] as const) {
+    const other = runs[key];
+    if (other && (key === slot || other.query !== run.query)) other.stopped = true;
+  }
+  runs[slot] = run;
+  const reply = (r: Partial<Extract<HostMessage, { type: 'findResult' }>>): void =>
+    session.post({ type: 'findResult', reqId: msg.reqId, version: document.versions.version, matches: [], total: 0, truncated: false, ...r });
+  try {
+    if (!xlsxOffers('replaceAll')) return reply({ error: EDIT_TEXT.notAvailable });
+    await document.loading;
+    const query = msg.query;
+    const found = xlsxFindPattern(query);
+    if ('invalid' in found) return reply({ error: found.invalid });
+    const { re, maxCell } = found;
+    const values = query.lookIn === 'values';
+    const deadline = Date.now() + xlsxFindTuning.budgetMs;
+    const live = (): boolean => !run.stopped && !session.isDisposed;
+    for (;;) {
+      // Read again on every start: a reload replaces the model, an edit can change the sheets.
+      const model = document.model;
+      if (!model) return reply({ error: EDIT_TEXT.internal });
+      const version = document.versions.version;
+      const meta = model.getMeta();
+      const order = meta.sheets.map((s) => s.id as SheetId);
+      if (query.scope !== 'workbook' && !order.includes(query.scope)) return reply({ error: EDIT_TEXT.badRequest });
+      // Search all sheets skips hidden ones (Excel does not open them); a hidden sheet that is the scope itself is searched.
+      const scope = query.scope === 'workbook' ? meta.sheets.filter((s) => s.state === 'visible').map((s) => s.id as SheetId) : [query.scope];
+      const matches: { sheetId: SheetId; r: number; c: number }[] = [];
+      let total = 0;
+      let skippedLong = false;
+      let end: WalkEnd = 'done';
+      let lazyHit = false;
+      for (const { sheetId, r0, r1, accept } of findParts(model, scope, order, msg)) {
+        const sm = model.sheetMeta(sheetId);
+        if (!sm) continue;
+        const panelHides = panelHiddenRow(document, session, sheetId);
+        let rowSeen = -1;
+        let rowSkipped = false;
+        const walk: SheetWalk = { sheetId, r0, r1, reverse: msg.direction === 'prev', slow: maxCell < Infinity, deadline, live };
+        end = await walkSheetRows(document, model, walk, (r, cell, styles) => {
+          if (r !== rowSeen) {
+            rowSeen = r;
+            // Excel: rows that a filter hides are never found; other hidden rows and columns only by their formulas
+            rowSkipped = model.filterHidesRow(sheetId, r) || panelHides(r) || (values && !!sm.rows[r]?.hidden);
+          }
+          if (rowSkipped || (values && sm.cols[cell.c]?.hidden) || (accept && !accept(r, cell.c))) return;
+          const text = xlsxFindText(model, cell, styles, query.lookIn);
+          if (text === '') return; // like Replace All: an empty value is never a match
+          if (text.length > maxCell) {
+            skippedLong = true;
+            return;
+          }
+          re.lastIndex = 0;
+          if (!re.test(text)) return;
+          total++;
+          if (matches.length < XLSX_FIND_MAX_MATCHES) matches.push({ sheetId, r, c: cell.c });
+          return msg.direction !== 'all'; // a move stops at its match
+        });
+        if (end === 'done' && (document.model !== model || document.versions.version !== version)) end = 'changed'; // between two parts
+        if (end !== 'done') {
+          lazyHit = model.isLazy(sheetId);
+          break;
+        }
+      }
+      if (end === 'changed') continue; // an edit or a reload while searching: search the new state
+      if (end === 'cancelled') return reply({ truncated: true, error: XLSX_READ_TEXT.newer });
+      const partial = end === 'budget';
+      const error = partial
+        ? lazyHit ? XLSX_READ_TEXT.lazyStopped : XLSX_READ_TEXT.stopped
+        : !skippedLong ? undefined : query.regex ? XLSX_READ_TEXT.skippedLong : XLSX_READ_TEXT.skippedLongWildcard;
+      return reply({
+        matches,
+        total,
+        ...(msg.direction !== 'all' && end !== 'done' ? { totalUnknown: true as const } : {}),
+        truncated: partial || skippedLong || (msg.direction === 'all' && total > matches.length),
+        ...(error ? { error } : {}),
+      });
+    }
+  } catch (err) {
+    if (err instanceof LazyLimitError) return reply({ truncated: true, error: err.message });
+    logError(`[sheet] Find failed for ${document.fileName}`, err);
+    reply({ error: EDIT_TEXT.internal });
+  } finally {
+    if (runs[slot] === run) delete runs[slot];
+  }
+}
+
+/** One filtered column: the rows whose text is in `texts` are the shown ones (`keep`) or the hidden ones. */
+interface XlsxColumnFilter {
+  keep: boolean;
+  texts: Set<string>;
+}
+/** The filters of one panel (view-only, D-042) and the rows they hide. Dropped when the structure changes (the webview drops them on invalidate). */
+interface XlsxPanelFilters {
+  structureVersion: number;
+  sheets: Map<SheetId, { cols: Map<number, XlsxColumnFilter>; hidden: [number, number][] }>;
+}
+const xlsxPanelFilters = new WeakMap<ViewerSession, XlsxPanelFilters>();
+function panelFiltersNow(document: SheetDocument, session: ViewerSession): XlsxPanelFilters | undefined {
+  const state = xlsxPanelFilters.get(session);
+  return state && state.structureVersion === document.versions.structureVersion ? state : undefined;
+}
+/** Does this panel filter a sheet that Replace All would change? Excel replaces only in the shown rows. */
+function panelFiltersScope(document: SheetDocument, session: ViewerSession, scope: FindQuery['scope']): boolean {
+  const state = panelFiltersNow(document, session);
+  if (!state) return false;
+  return scope === 'workbook' ? state.sheets.size > 0 : state.sheets.has(scope);
+}
+/** Is a row hidden by the filters of this panel? */
+function panelHiddenRow(document: SheetDocument, session: ViewerSession, sheetId: SheetId): (r: number) => boolean {
+  const rows = new Set<number>();
+  for (const [a, b] of panelFiltersNow(document, session)?.sheets.get(sheetId)?.hidden ?? []) for (let r = a; r < b; r++) rows.add(r);
+  return (r) => rows.has(r);
+}
+/** One filter request of a panel at a time, in order (each answer carries the hidden rows of all its filters). */
+const xlsxFilterChains = new WeakMap<ViewerSession, Promise<void>>();
+/** The sheets of the filters a panel asked for that are not answered yet (noted when the request arrives). */
+const xlsxFiltersPending = new WeakMap<ViewerSession, SheetId[]>();
+function filterPendingIn(session: ViewerSession, scope: FindQuery['scope']): boolean {
+  const pending = xlsxFiltersPending.get(session) ?? [];
+  return scope === 'workbook' ? pending.length > 0 : pending.includes(scope);
+}
+
+function answerXlsxFilter(document: SheetDocument, session: ViewerSession, msg: MessageOf<'filter'>): Promise<void> {
+  const pending = xlsxFiltersPending.get(session) ?? [];
+  xlsxFiltersPending.set(session, pending);
+  const applies = msg.keep !== undefined || msg.drop !== undefined;
+  if (applies) pending.push(msg.sheetId);
+  const next = (xlsxFilterChains.get(session) ?? Promise.resolve())
+    .then(() => runXlsxFilter(document, session, msg))
+    .finally(() => {
+      if (applies) pending.splice(pending.indexOf(msg.sheetId), 1);
+    });
+  xlsxFilterChains.set(session, next);
+  return next;
+}
+
+/** Excel's filter treats these texts as one value: case and spaces at the ends do not matter (Excel COM; also ß = ss). */
+const filterKey = (text: string): string => text.replace(/^ +| +$/g, '').toUpperCase();
+
+/**
+ * The rows [r0, r1) a filter works on: the file's filter range without its header, plus the rows below it up to the first
+ * empty one (Excel extends the range when a filter is applied: content in the columns of the range or next to them).
+ * Without a filter in the file: every row below row 1.
+ */
+async function filterRows(document: SheetDocument, model: WorkbookModel, sm: SheetMeta, walk: Omit<SheetWalk, 'r0' | 'r1'>): Promise<{ r0: number; r1: number; end: WalkEnd }> {
+  const range = sm.autoFilter;
+  if (!range) return { r0: 1, r1: sm.rowCount, end: 'done' };
+  let r1 = Math.min(range.r1 + 1, sm.rowCount);
+  const below: SheetWalk = { ...walk, r0: r1, r1: sm.rowCount, c0: Math.max(0, range.c0 - 1), c1: range.c1 + 1 };
+  const end = await walkSheetRows(document, model, below, (r, cell) => {
+    if (r < r1 || (cell.f === undefined && (cell.v === null || cell.v === undefined))) return;
+    if (r === r1) r1++;
+    else return true; // the row before is empty
+    return false;
+  });
+  return { r0: range.r0 + 1, r1, end: end === 'found' ? 'done' : end };
+}
+
+async function runXlsxFilter(document: SheetDocument, session: ViewerSession, msg: MessageOf<'filter'>): Promise<void> {
+  const reply = (r: Partial<Extract<HostMessage, { type: 'filterResult' }>>): void =>
+    session.post({ type: 'filterResult', reqId: msg.reqId, version: document.versions.version, sheetId: msg.sheetId, ...r });
+  try {
+    if (!xlsxOffers('sort')) return reply({ error: EDIT_TEXT.notAvailable });
+    await document.loading;
+    const walk = { sheetId: msg.sheetId, deadline: Date.now() + xlsxFindTuning.budgetMs, live: (): boolean => !session.isDisposed };
+    const chosen = msg.keep ?? msg.drop;
+    const listOnly = msg.keep === undefined && msg.drop === undefined;
+    for (;;) {
+      // Read again on every start: an edit or a reload during the scan starts it again.
+      const model = document.model;
+      if (!model) return reply({ error: EDIT_TEXT.internal });
+      const version = document.versions.version;
+      const sm = model.sheetMeta(msg.sheetId);
+      if (!sm) return reply({ error: EDIT_TEXT.badRequest });
+      if (model.isLazy(msg.sheetId)) return reply({ error: XLSX_READ_TEXT.filterLazy });
+      // The new filters are stored only when the whole scan is done: a filter that fails changes nothing.
+      const cols = new Map(panelFiltersNow(document, session)?.sheets.get(msg.sheetId)?.cols);
+      if (chosen) cols.set(msg.col, { keep: !msg.drop, texts: new Set(chosen.map(filterKey)) });
+      else if (!listOnly) cols.delete(msg.col);
+      const range = await filterRows(document, model, sm, walk);
+      const { r0, r1 } = range;
+      let end = range.end;
+      const texts = new Map<number, Map<number, string>>(); // column -> row -> shown text
+      const numbers = new Map<string, number>(); // the value of a text that is a number, by filterKey
+      for (const col of listOnly ? [msg.col] : cols.keys()) {
+        if (end !== 'done') break;
+        const rows = new Map<number, string>();
+        texts.set(col, rows);
+        end = await walkSheetRows(document, model, { ...walk, r0, r1, c0: col, c1: col }, (r, cell) => {
+          const text = shownText(cell);
+          rows.set(r, text);
+          if (listOnly && typeof cell.v === 'number') numbers.set(filterKey(text), cell.v);
+        });
+      }
+      if (end === 'cancelled') return;
+      if (end === 'budget') return reply({ error: XLSX_READ_TEXT.filterStopped });
+      if (end === 'changed' || document.model !== model || document.versions.version !== version) continue;
+      if (listOnly) return reply(filterValues(texts.get(msg.col) as Map<number, string>, numbers, r0, r1));
+      // A row is hidden when one filtered column does not keep its text (Excel: filters of several columns are AND).
+      const hidden: [number, number][] = [];
+      for (let r = r0; r < r1; r++) {
+        let hide = false;
+        for (const [col, filter] of cols) if (filter.texts.has(filterKey(texts.get(col)?.get(r) ?? '')) !== filter.keep) hide = true;
+        if (!hide) continue;
+        const last = hidden[hidden.length - 1];
+        if (last && last[1] === r) last[1] = r + 1;
+        else hidden.push([r, r + 1]);
+      }
+      const state = panelFiltersNow(document, session) ?? { structureVersion: document.versions.structureVersion, sheets: new Map() };
+      xlsxPanelFilters.set(session, state);
+      if (cols.size) state.sheets.set(msg.sheetId, { cols, hidden });
+      else state.sheets.delete(msg.sheetId);
+      return reply({ hidden });
+    }
+  } catch (err) {
+    logError(`[sheet] Filter failed for ${document.fileName}`, err);
+    reply({ error: EDIT_TEXT.internal });
+  }
+}
+
+/** The value list of a filter dialog in Excel's order: numbers by value, then texts A to Z, blanks last. */
+function filterValues(texts: Map<number, string>, numbers: Map<string, number>, r0: number, r1: number): { values: { text: string; count: number }[]; truncated?: true } {
+  const counts = new Map<string, { text: string; count: number }>();
+  for (let r = r0; r < r1; r++) {
+    const text = texts.get(r) ?? '';
+    const key = filterKey(text);
+    const seen = counts.get(key);
+    if (seen) seen.count++;
+    else counts.set(key, { text: key === '' ? '' : text, count: 1 });
+  }
+  const rank = (key: string): number => (key === '' ? 2 : numbers.has(key) ? 0 : 1);
+  const list = [...counts].sort(
+    ([a], [b]) => rank(a) - rank(b) || (numbers.has(a) && numbers.has(b) ? (numbers.get(a) as number) - (numbers.get(b) as number) : a.localeCompare(b, 'en', { sensitivity: 'base' })),
+  );
+  const values = list.slice(0, xlsxFindTuning.maxValues).map(([, value]) => value);
+  return { values, ...(list.length > values.length ? { truncated: true as const } : {}) };
+}
+
+const NARROW_CHARS = 'iljftrI.,:;\'`|!()[]{} -"/\\';
+const WIDE_CHARS = 'WMmw@%\u2014\u2026';
+/** Estimated width of a line in em (like Calibri): only to choose the texts that the webview measures exactly. */
+function estimatedWidth(line: string): number {
+  let em = 0;
+  for (let i = 0; i < line.length; i++) {
+    const code = line.charCodeAt(i);
+    if (code >= 0x1100) em += 1; // CJK, Hangul, full-width forms; an emoji is two units
+    else if (NARROW_CHARS.includes(line[i])) em += 0.28;
+    else if (WIDE_CHARS.includes(line[i])) em += 0.88;
+    else em += code >= 65 && code <= 90 ? 0.6 : 0.51;
+  }
+  return em;
+}
+
+/** `measure` (auto-fit): the widest texts of a column (or the tallest of a row) with their style; merged areas are skipped, as in Excel. */
+async function answerXlsxMeasure(document: SheetDocument, session: ViewerSession, msg: MessageOf<'measure'>): Promise<void> {
+  const reply = (r: Partial<Extract<HostMessage, { type: 'columnTexts' }>>): void =>
+    session.post({ type: 'columnTexts', reqId: msg.reqId, version: document.versions.version, sheetId: msg.sheetId, axis: msg.axis, index: msg.index, texts: [], ...r });
+  try {
+    if (!xlsxOffers('resize')) return reply({ error: EDIT_TEXT.notAvailable });
+    await document.loading;
+    const model = document.model;
+    if (!model) return reply({ error: EDIT_TEXT.internal });
+    const sm = model.sheetMeta(msg.sheetId);
+    if (!sm) return reply({ error: EDIT_TEXT.badRequest });
+    const col = msg.axis === 'col';
+    const spans = sm.merges.filter((g) => (col ? g.c0 <= msg.index && msg.index <= g.c1 && g.c1 > g.c0 : g.r0 <= msg.index && msg.index <= g.r1 && g.r1 > g.r0));
+    let best = new Map<string, { text: string; s?: number; score: number }>(); // one entry per style + text
+    /** Keeps only the best ones (the webview measures these exactly). */
+    const cut = (): void => {
+      best = new Map([...best].sort(([, a], [, b]) => b.score - a.score).slice(0, xlsxFindTuning.measureTexts));
+    };
+    const walk: SheetWalk = {
+      sheetId: msg.sheetId,
+      r0: col ? 0 : msg.index,
+      r1: col ? sm.rowCount : msg.index + 1,
+      ...(col ? { c0: msg.index, c1: msg.index } : {}),
+      deadline: Date.now() + xlsxFindTuning.budgetMs,
+      live: () => !session.isDisposed,
+    };
+    const end = await walkSheetRows(document, model, walk, (r, cell, styles) => {
+      if (col && sm.rows[r]?.hidden) return; // Excel fits the shown rows
+      if (spans.some((g) => g.r0 <= r && r <= g.r1 && g.c0 <= cell.c && cell.c <= g.c1)) return;
+      const text = shownText(cell);
+      const key = `${cell.s ?? 0} ${text}`;
+      if (text === '' || best.has(key)) return;
+      const font = styles.get(cell.s ?? 0)?.font;
+      const size = (font?.size ?? 11) * (font?.bold ? 1.1 : 1);
+      const lines = text.split('\n');
+      const units = col ? lines.reduce((max, line) => Math.max(max, estimatedWidth(line)), 0) : lines.length;
+      best.set(key, { text, ...(cell.s ? { s: cell.s } : {}), score: units * size });
+      if (best.size > xlsxFindTuning.measureTexts * 4) cut();
+    });
+    if (end === 'budget') return reply({ error: XLSX_READ_TEXT.measureStopped });
+    if (end !== 'done') return reply({ error: EDIT_TEXT.stale });
+    cut();
+    return reply({ texts: [...best.values()].map(({ text, s }) => (s ? { text, s } : { text })) });
+  } catch (err) {
+    if (err instanceof LazyLimitError) return reply({ error: err.message });
+    logError(`[sheet] Measure failed for ${document.fileName}`, err);
+    reply({ error: EDIT_TEXT.internal });
+  }
+}
+
+/** The `replaced` count of a Replace All's editResult; nothing for another edit. */
+function replacedCells(plan: Edit): { replaced?: number } {
+  if (plan.kind !== 'replaceAll') return {};
+  return { replaced: plan.after.ops.reduce((n, op) => n + (op.kind === 'cells' ? op.cells.length : 0), 0) };
 }
 
 export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDocument> {
@@ -4288,6 +4985,9 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       onEditAnyway: () => this.onEditAnyway(document),
       onCommand: (msg) => this.onCommand(document, msg),
       onFlushed: (msg) => this.onSheetFlushed(document, msg),
+      onFind: (msg) => answerXlsxFind(document, session, msg),
+      onFilter: (msg) => answerXlsxFilter(document, session, msg),
+      onMeasure: (msg) => answerXlsxMeasure(document, session, msg),
       onDraftTyped: () => {
         document.markDraftTyped();
         // (0.2.1 B8) The patch check is the cost of a cold first edit (80-150 ms near the size limit): the user is typing now,
@@ -4444,7 +5144,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
    */
   private async onEdit(document: SheetDocument, session: ViewerSession, msg: MessageOf<'edit'>): Promise<void> {
     await document.loading; // outside the queue: a queued reload is behind this edit, not in front of it
-    const accepted = await document.queue.run(() => this.applySheetEdit(document, session, msg));
+    const accepted = await document.queue.run(() => (msg.intent.kind === 'replaceAll' && xlsxOffers('replaceAll') ? this.applySheetReplaceAll(document, session, msg) : this.applySheetEdit(document, session, msg)));
     if (accepted && msg.then === 'save') await this.runVsCodeCommand(document, 'save');
   }
 
@@ -4470,8 +5170,12 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     try {
       const model = document.model;
       if (!model) return reject('internal', EDIT_TEXT.internal);
+      // (S4) Defense in depth: a kind the host does not offer is refused before planEdit (SPEC-0.2.2 §1.2).
+      if (!xlsxEditKinds().includes(msg.intent.kind)) return reject('blocked', EDIT_TEXT.notAvailable);
       // The check of every worksheet part (§4.7) is finished before the edit is judged.
       await document.lazyScan();
+      // (S4) What the planner must know from the file (lossy content, page breaks, filters) before a structural edit.
+      if (needsStructureFacts(msg.intent)) await document.ensureStructureFacts();
       // A big sheet: the rows the edit reads are loaded (and kept loaded for undo / redo) before the synchronous steps below.
       try {
         await ensureEditRows(model, msg.intent);
@@ -4497,11 +5201,33 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       }
       const tooLarge = editGrowsTooLarge(model, plan) ?? document.editBytesTooLarge(plan); // cells grown past the open-time rule; unpacked bytes (B1)
       if (tooLarge) return reject('blocked', tooLarge);
+      if (plan.confirm) return await this.confirmAndCommit(document, session, msg, model, plan, reject);
       return this.commitSheetEdit(document, session, msg, model, plan, reject);
     } catch (err) {
       logError(`[sheet] Edit ${msg.editId} of ${document.fileName} failed`, err);
       return reject('internal', EDIT_TEXT.internal);
     }
+  }
+
+  /**
+   * (S4) A merge that removes values, a sheet delete: asks first, still in the document's queue (contract §3.6). Cancel
+   * changes nothing. The question is an await: the gate is checked again, and the plan is used only if nothing changed.
+   */
+  private async confirmAndCommit(
+    document: SheetDocument,
+    session: ViewerSession,
+    msg: MessageOf<'edit'>,
+    model: WorkbookModel,
+    plan: Edit,
+    reject: (code: EditRejectCode, reason: string, where?: string[], refresh?: boolean) => false,
+  ): Promise<boolean> {
+    const version = document.versions.version;
+    if (!(await confirmSheetEdit(model, plan))) return reject('blocked', EDIT_CANCELLED_TEXT);
+    const gate = await checkEditable('xlsx', document.uri, document.gateState);
+    if (!gate.ok) return reject(gate.code, gate.reason);
+    // No await from here to the commit. Edits, undo and reloads run in this queue, so the model can only be the same.
+    if (document.model !== model || document.versions.version !== version) return reject('stale', EDIT_TEXT.stale, undefined, true);
+    return this.commitSheetEdit(document, session, msg, model, plan, reject);
   }
 
   private commitSheetEdit(
@@ -4512,22 +5238,22 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     plan: Edit,
     reject: (code: EditRejectCode, reason: string, where?: string[], refresh?: boolean) => false,
   ): boolean {
-    let change: RowsChange;
+    let change: SheetChange;
     try {
-      change = applyEdit(model, plan); // validates before its first change: a throw leaves the display as it was
+      change = sheetChangeOf(plan.kind, applyEdit(model, plan)); // validates before its first change: a throw leaves the display as it was
     } catch (err) {
       logError(`[sheet] The display could not apply edit ${msg.editId} of ${document.fileName}`, err);
       return reject('internal', EDIT_TEXT.internal);
     }
-    const expect = displayExpectations(model, plan);
-    sheetEditHooks.afterApply?.(plan);
     try {
+      const expect = displayExpectations(model, plan);
+      sheetEditHooks.afterApply?.(plan);
       document.commit({
         label: plan.label,
         structural: plan.structural,
         after: { ops: plan.after.ops, expect },
-        apply: () => applyEdit(model, plan),
-        invert: () => invertEdit(model, plan),
+        apply: () => sheetChangeOf(plan.kind, applyEdit(model, plan)),
+        invert: () => sheetChangeOf(plan.kind, invertEdit(model, plan)),
       });
     } catch (err) {
       // Not journaled (poisoned, or the file cannot be edited safely): take the display change back.
@@ -4540,15 +5266,40 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       return reject('blocked', errorMessageOf(err));
     }
     const { version } = document.versions;
+    if (change.invalidate) {
+      // (S4) Cells or sheets moved: the sender too drops its rows and reads the new meta (contract §5.1).
+      // Its own invalidate names the edit, so what the user typed meanwhile is kept.
+      session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...replacedCells(plan) });
+      this.broadcastInvalidate(document, model, version, { session, editId: msg.editId });
+      return true;
+    }
     session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...rowsPatchOf(model, change) });
     this.broadcastChange(document, change, version, session);
     return true;
+  }
+
+  /** (S4) `invalidate {meta, version}` to every panel of the document (structural edits, their undo / redo); `own`: the panel that made the edit. */
+  private broadcastInvalidate(document: SheetDocument, model: WorkbookModel, version: number, own?: { session: ViewerSession; editId: number }): void {
+    let meta: WorkbookMeta;
+    try {
+      meta = model.getMeta();
+    } catch (err) {
+      logError(`[sheet] Could not read the sheets of ${document.fileName}`, err);
+      return;
+    }
+    for (const panel of document.panels) {
+      const other = this.sessions.get(panel);
+      if (!other || !other.isReady || other.shown !== 'content') continue;
+      xlsxPanelFilters.delete(other); // the webview drops its filters on this message
+      other.post({ type: 'invalidate', meta, version, ...(own?.session === other ? { editId: own.editId } : {}) });
+    }
   }
 
   /** A `patch` to every panel of the document except `except` (the sender, who got an editResult). */
   private broadcastChange(document: SheetDocument, change: RowsChange, version: number, except: ViewerSession | undefined): void {
     const model = document.model;
     if (!model) return;
+    if ((change as SheetChange).invalidate) return this.broadcastInvalidate(document, model, version);
     let rows: ReturnType<typeof rowsPatchOf>;
     try {
       rows = rowsPatchOf(model, change);
@@ -4622,6 +5373,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   }
 
   private async sendInit(document: SheetDocument, session: ViewerSession): Promise<void> {
+    xlsxPanelFilters.delete(session); // a new view starts without filters
     const model = document.model;
     if (!model) {
       // SheetDocument.load logged the failure once; every panel and every 'ready' only shows it.
@@ -4679,6 +5431,66 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       session.postError(`Could not reload "${document.fileName}"`, err);
     }
   }
+
+  // ----- Replace All in slices (0.2.2 S4 part B) -----
+
+  /**
+   * Replace All: planned in short slices (replaceAllSteps) inside the document queue, so a big scope does not block the
+   * host; no edit, undo or reload runs meanwhile (they wait in the queue). Then the same checks and commit as applySheetEdit.
+   */
+  private async applySheetReplaceAll(document: SheetDocument, session: ViewerSession, msg: MessageOf<'edit'>): Promise<boolean> {
+    const reject = (code: EditRejectCode, reason: string, where?: string[], refresh = false): false =>
+      this.rejectSheetEdit(document, session, msg, code, reason, where, refresh);
+    try {
+      const model = document.model;
+      if (!model || msg.intent.kind !== 'replaceAll') return reject('internal', EDIT_TEXT.internal);
+      await document.lazyScan();
+      await document.ensureStructureFacts();
+      if (msg.baseVersion < document.versions.structureVersion) return reject('stale', EDIT_TEXT.stale, undefined, true);
+      // A filter sent before this edit counts. Never wait for it here: it can wait for a reload that waits for this queue job.
+      if (filterPendingIn(session, msg.intent.query.scope)) return reject('blocked', XLSX_READ_TEXT.replaceFilterPending);
+      if (panelFiltersScope(document, session, msg.intent.query.scope)) return reject('blocked', XLSX_READ_TEXT.replaceFiltered);
+      const version = document.versions.version;
+      const steps = replaceAllSteps(model, msg.intent);
+      const found = xlsxFindPattern(msg.intent.query);
+      // Only a pattern can be slow (a finite maxCell).
+      const deadline = 'maxCell' in found && found.maxCell < Infinity ? Date.now() + xlsxFindTuning.replaceBudgetMs : Infinity;
+      let plan: PlanResult;
+      let sliceStart = performance.now();
+      for (;;) {
+        const step = steps.next();
+        if (step.done) {
+          plan = step.value;
+          break;
+        }
+        if (performance.now() - sliceStart >= xlsxFindTuning.sliceMs) {
+          if (Date.now() > deadline) return reject('blocked', XLSX_READ_TEXT.replaceStopped);
+          sheetReplaceHooks.onSlice?.();
+          await yieldToHost();
+          sliceStart = performance.now();
+        }
+      }
+      const gate = await checkEditable('xlsx', document.uri, document.gateState);
+      if (!gate.ok) {
+        for (const panel of document.panels) void this.gates.get(panel)?.doc.refresh();
+        return reject(gate.code, gate.reason);
+      }
+      // No await from here to the end of the commit. The queue keeps every other change out; this proves it.
+      if (document.model !== model || document.versions.version !== version) return reject('stale', EDIT_TEXT.stale, undefined, true);
+      if ('noop' in plan) {
+        session.post({ type: 'editResult', editId: msg.editId, accepted: true, version: document.versions.version, replaced: 0 });
+        return true;
+      }
+      if ('invalid' in plan) return reject('invalid', plan.invalid);
+      if ('blocked' in plan) return reject('blocked', plan.blocked.map((b) => b.message).join(' '), plan.blocked.flatMap((b) => b.where));
+      const tooLarge = editGrowsTooLarge(model, plan) ?? document.editBytesTooLarge(plan);
+      if (tooLarge) return reject('blocked', tooLarge);
+      return this.commitSheetEdit(document, session, msg, model, plan, reject);
+    } catch (err) {
+      logError(`[sheet] Replace All ${msg.editId} of ${document.fileName} failed`, err);
+      return reject('internal', EDIT_TEXT.internal);
+    }
+  }
 }
 
 // ===== TEXT (CSV / MARKDOWN) =====
@@ -4730,7 +5542,7 @@ export class TextViewerProvider implements vscode.CustomTextEditorProvider {
     panel.webview.html = getHtml(panel.webview, this.extensionUri, kind, fileNameOf(document.uri));
     if (kind === 'csv') new CsvView(document, panel);
     else {
-      new MarkdownView(document, panel);
+      new MarkdownView(document, panel, this.extensionUri);
       if (!this.oldModeOffered) this.oldModeOffered = offerMarkdownModeUpdate(document.uri);
     }
   }
@@ -5831,6 +6643,247 @@ function resolveMarkdownResource(href: string, documentUri: vscode.Uri, webview:
   return target ? webview.asWebviewUri(target).toString() : undefined;
 }
 
+// ----- markdown: preview settings, links to other Markdown files (0.2.2) -----
+
+const MD_DOUBLE_CLICK_SETTING = 'fileStudio.markdown.doubleClickToTextEdit';
+/** VS Code's default of markdown.preview.lineHeight: FileStudio then keeps its own line heights (the look of Edit mode). */
+const MD_DEFAULT_LINE_HEIGHT = 1.6;
+/** Settings an open Preview follows; Edit mode follows only the font. */
+const MD_FONT_SETTINGS = ['markdown.preview.fontSize', 'markdown.preview.fontFamily'];
+const MD_PREVIEW_SETTINGS = [
+  'markdown.preview.breaks',
+  'markdown.preview.linkify',
+  'markdown.preview.typographer',
+  'markdown.preview.lineHeight',
+  ...MD_FONT_SETTINGS,
+  MD_DOUBLE_CLICK_SETTING,
+];
+
+/** The options of one Preview rendering, from VS Code's own Markdown preview settings. */
+function mdRenderSettings(uri: vscode.Uri): { breaks: boolean; linkify: boolean; typographer: boolean } {
+  const config = vscode.workspace.getConfiguration('markdown.preview', uri);
+  return {
+    breaks: config.get<boolean>('breaks', false) === true,
+    linkify: config.get<boolean>('linkify', true) !== false,
+    typographer: config.get<boolean>('typographer', false) === true,
+  };
+}
+
+/** The value of a markdown.preview setting that the user set in any scope; undefined for VS Code's default. */
+function mdUserSetting(document: vscode.TextDocument, key: string): unknown {
+  const config = vscode.workspace.getConfiguration('markdown.preview', document);
+  const set = config.inspect(key);
+  const values = [set?.globalValue, set?.workspaceValue, set?.workspaceFolderValue, set?.globalLanguageValue, set?.workspaceLanguageValue, set?.workspaceFolderLanguageValue];
+  return values.some((value) => value !== undefined) ? config.get<unknown>(key) : undefined;
+}
+
+function mdPreviewSettings(document: vscode.TextDocument): MdPreviewSettings {
+  const { uri } = document;
+  const fontSize = mdUserSetting(document, 'fontSize');
+  const family = mdUserSetting(document, 'fontFamily');
+  const fontFamily = typeof family === 'string' ? family.trim() : '';
+  const lineHeight = vscode.workspace.getConfiguration('markdown.preview', uri).get<unknown>('lineHeight');
+  return {
+    // 0.6 is the smallest line height of VS Code's own preview too.
+    ...(typeof lineHeight === 'number' && Number.isFinite(lineHeight) && lineHeight !== MD_DEFAULT_LINE_HEIGHT ? { lineHeight: Math.max(0.6, lineHeight) } : {}),
+    ...(typeof fontSize === 'number' && Number.isFinite(fontSize) ? { fontSize: Math.min(72, Math.max(6, fontSize)) } : {}),
+    ...(fontFamily && fontFamily.length <= 500 ? { fontFamily } : {}),
+    ...(vscode.workspace.getConfiguration('fileStudio', uri).get<boolean>('markdown.doubleClickToTextEdit') === true ? { doubleClickToTextEdit: true } : {}),
+  };
+}
+
+/** A followed link whose view was not there yet: the next MarkdownView of `uri` starts in Preview at its heading. */
+let mdLinkPending: { uri: vscode.Uri; message: Extract<HostMessage, { type: 'scrollToFragment' }>; at: number } | undefined;
+/** After this time a view was opened by something else, not by the link. */
+const MD_LINK_PENDING_MS = 10_000;
+
+function mdLinkTake(uri: vscode.Uri): Extract<HostMessage, { type: 'scrollToFragment' }> | undefined {
+  const link = mdLinkPending;
+  if (!link || !isSameFile(link.uri, uri)) return undefined;
+  mdLinkPending = undefined;
+  return Date.now() - link.at < MD_LINK_PENDING_MS ? link.message : undefined;
+}
+
+/** The part of the link policy that follows markdown.preview.openMarkdownLinks: the Preview and the tab of a diagram. */
+function mdLinkOpener(uri: vscode.Uri): Pick<LinkPolicy, 'openMarkdown'> {
+  const inEditor = vscode.workspace.getConfiguration('markdown.preview', uri).get<string>('openMarkdownLinks') === 'inEditor';
+  return inEditor ? {} : { openMarkdown: openMarkdownInPreview };
+}
+
+/** Opens a linked Markdown file in FileStudio, at the linked heading or line (markdown.preview.openMarkdownLinks = inPreview). */
+async function openMarkdownInPreview(target: vscode.Uri, fragment: string): Promise<void> {
+  const line = selectionFromFragment(fragment)?.start.line;
+  const link = { uri: target, message: { type: 'scrollToFragment' as const, fragment, ...(line === undefined ? {} : { line }) }, at: Date.now() };
+  mdLinkPending = link;
+  try {
+    await vscode.commands.executeCommand('vscode.openWith', target, VIEW_TYPES.markdown);
+  } catch (err) {
+    if (mdLinkPending === link) mdLinkPending = undefined;
+    throw err;
+  }
+  if (mdLinkPending !== link) return; // a new view took it
+  // The file was open in this group already: VS Code showed that tab. (Otherwise its view is still to be made.)
+  const column = vscode.window.tabGroups.activeTabGroup.viewColumn;
+  const shown = [...liveSessions].find((s) => !s.isDisposed && s.kind === 'markdown' && s.isReady && s.panel.viewColumn === column && isSameFile(s.uri, target));
+  if (!shown) return;
+  mdLinkPending = undefined;
+  if (fragment) shown.post(link.message);
+}
+
+// ----- markdown: the way back from Text edit (0.2.2) -----
+
+/** Where a Markdown file was left with Text edit. In memory only: never written to disk or globalState. */
+interface MdReturn {
+  mode: MarkdownMode;
+  /** The source line at the top (of the panel at Text edit; of the text editor when the way back starts). */
+  line?: number;
+  /** The line Text edit revealed in the text editor (clamped to the document). */
+  revealed?: number;
+  /** The editor group of the swapped tab: other groups do not get the key and the status item. */
+  column?: vscode.ViewColumn;
+  /** The way back runs: the next MarkdownView of this file takes the entry. */
+  back: boolean;
+}
+
+/** By document URI. A second Text edit overwrites the entry. */
+const mdReturn = new Map<string, MdReturn>();
+const MD_RETURN_CONTEXT = 'fileStudio.markdownReturn';
+/** In a remote window the extension host's platform is not the keyboard's: both keys are named. */
+function mdReturnKey(): string {
+  if (vscode.env.remoteName) return 'Ctrl+Shift+V, Cmd+Shift+V on macOS';
+  return process.platform === 'darwin' ? 'Cmd+Shift+V' : 'Ctrl+Shift+V';
+}
+let mdReturnItem: vscode.StatusBarItem | undefined;
+
+/**
+ * The context key and the "Back to Preview / Edit" status item follow the active tab: only a plain text tab of the file
+ * in the group of the swapped tab (a diff shows the same URI on its right side, but the way back cannot replace it).
+ */
+function mdReturnRefresh(): void {
+  const group = vscode.window.tabGroups.activeTabGroup;
+  const input = group.activeTab?.input;
+  const uri = input instanceof vscode.TabInputText ? input.uri : undefined;
+  const found = uri ? mdReturn.get(uri.toString()) : undefined;
+  const entry = found && (found.column === undefined || found.column === group.viewColumn) ? found : undefined;
+  void Promise.resolve(vscode.commands.executeCommand('setContext', MD_RETURN_CONTEXT, entry !== undefined)).catch((err: unknown) =>
+    logError('[markdown] Could not set the context key of the way back', err),
+  );
+  if (!entry || !uri) {
+    mdReturnItem?.hide();
+    return;
+  }
+  mdReturnItem ??= vscode.window.createStatusBarItem('fileStudio.markdownReturn', vscode.StatusBarAlignment.Right, 100);
+  const label = entry.mode === 'wysiwyg' ? 'Edit' : 'Preview';
+  const words = `FileStudio: show this file in ${label} again (${mdReturnKey()})`;
+  mdReturnItem.name = 'FileStudio: Back to Preview / Edit';
+  mdReturnItem.text = `$(${entry.mode === 'wysiwyg' ? 'edit' : 'eye'}) Back to ${label}`;
+  mdReturnItem.tooltip = words;
+  // The accessible name starts with the visible words (WCAG 2.5.3, voice control "click Back to Preview").
+  mdReturnItem.accessibilityInformation = { label: `Back to ${label}: ${words}` };
+  mdReturnItem.command = { title: `Back to ${label}`, command: 'fileStudio.openWith', arguments: [uri] };
+  mdReturnItem.show();
+}
+
+function mdReturnForget(key: string): void {
+  if (mdReturn.delete(key)) mdReturnRefresh();
+}
+
+/**
+ * fileStudio.openWith calls this before it brings FileStudio back in place of the active text tab of `uri`: the
+ * entry (if Text edit made one) takes the top line of the text editor and is marked for the next MarkdownView.
+ * Returns the function that ends the way back (the entry is deleted, whether a view took it or not).
+ */
+export function markdownReturnStart(uri: vscode.Uri): () => void {
+  const key = uri.toString();
+  const entry = mdReturn.get(key);
+  if (!entry) return () => undefined;
+  const editor = vscode.window.activeTextEditor;
+  const ranges = editor?.document.uri.toString() === key ? editor.visibleRanges : [];
+  // The line Text edit revealed is still in view (the user did not scroll it away): keep it. The first visible line is
+  // up to 5 lines above it (sticky scroll headers), so taking that line would move up on every round trip.
+  const revealed = entry.revealed;
+  const kept = revealed !== undefined && ranges.some((range) => range.start.line <= revealed && revealed <= range.end.line);
+  const top = ranges[0]?.start.line;
+  if (kept) entry.line = revealed;
+  else if (top !== undefined) entry.line = top;
+  entry.back = true;
+  return () => {
+    if (mdReturn.get(key) === entry) mdReturnForget(key);
+  };
+}
+
+/** The MarkdownView made by the way back takes the entry (once). */
+function mdReturnTake(uri: vscode.Uri): MdReturn | undefined {
+  const key = uri.toString();
+  const entry = mdReturn.get(key);
+  if (!entry?.back) return undefined;
+  mdReturnForget(key);
+  return entry;
+}
+
+/** Deletes an entry when its text tab or its document closes; follows the active text editor. Registered by activate(). */
+export function watchMarkdownReturn(): vscode.Disposable {
+  const subscriptions = [
+    vscode.window.onDidChangeActiveTextEditor(() => mdReturnRefresh()),
+    vscode.workspace.onDidCloseTextDocument((document) => mdReturnForget(document.uri.toString())),
+    vscode.window.tabGroups.onDidChangeTabs((e) => {
+      // The active tab can change without a new active text editor (text tab <-> diff of the same file).
+      if (mdReturn.size) mdReturnRefresh();
+      for (const tab of e.closed) {
+        if (!(tab.input instanceof vscode.TabInputText)) continue;
+        const key = tab.input.uri.toString();
+        // The way back swaps this tab itself and ends the entry when it is done.
+        if (mdReturn.get(key)?.back) continue;
+        const open = vscode.window.tabGroups.all.some((group) =>
+          group.tabs.some((other) => other.input instanceof vscode.TabInputText && other.input.uri.toString() === key),
+        );
+        if (!open) mdReturnForget(key);
+      }
+    }),
+  ];
+  return {
+    dispose: () => {
+      for (const subscription of subscriptions) subscription.dispose();
+      mdReturnItem?.dispose();
+      mdReturnItem = undefined;
+      mdReturn.clear();
+    },
+  };
+}
+
+/**
+ * After Text edit: the text editor of `uri` shows `line` at the top, with the cursor at its start. The editor of the
+ * swapped tab may reach the extension a moment after the swap, so this waits for it (up to a second).
+ */
+async function mdRevealLine(uri: vscode.Uri, line: number, column: vscode.ViewColumn | undefined): Promise<number | undefined> {
+  const key = uri.toString();
+  // Only the editor in the group of the swapped tab: a text editor of the file in another group keeps its cursor.
+  const find = (): vscode.TextEditor | undefined =>
+    [vscode.window.activeTextEditor, ...vscode.window.visibleTextEditors].find(
+      (e) => e?.document.uri.toString() === key && (column === undefined || e.viewColumn === column),
+    );
+  const editor =
+    find() ??
+    (await new Promise<vscode.TextEditor | undefined>((resolve) => {
+      const done = (found: vscode.TextEditor | undefined): void => {
+        clearTimeout(timer);
+        subscription.dispose();
+        resolve(found);
+      };
+      const subscription = vscode.window.onDidChangeActiveTextEditor((e) => {
+        if (e?.document.uri.toString() === key && (column === undefined || e.viewColumn === column)) done(e);
+      });
+      const timer = setTimeout(() => done(find()), 1_000);
+    }));
+  if (!editor) return undefined;
+  const target = new vscode.Position(Math.min(line, Math.max(0, editor.document.lineCount - 1)), 0);
+  editor.selection = new vscode.Selection(target, target);
+  // VS Code keeps up to 5 lines above the line for its sticky scroll headers (editor.stickyScroll): the line is the first
+  // one below them.
+  editor.revealRange(new vscode.Range(target, target), vscode.TextEditorRevealType.AtTop);
+  return target.line;
+}
+
 // ----- markdown: WYSIWYG, Split, commands (v0.2.0, P6; contract §9) -----
 
 /** WYSIWYG is off above this many characters or top-level blocks (contract §9.3). */
@@ -5979,9 +7032,97 @@ function mdLimitsOf(source: string, blockCount?: number, weight?: number): { wys
   return weight === undefined ? { wysiwyg: true } : { wysiwyg: true, weight };
 }
 
+/** (0.2.2) The mode of each Markdown panel, for the test API. */
+const mdViewModes = new WeakMap<ViewerSession, () => MarkdownMode>();
+
 /** Whether the edit state allows showing the WYSIWYG editor (read-only while the save check is open: "Edit anyway"). */
 function mdWysiwygShown(state: EditState): boolean {
   return state.editable && (state.kinds?.includes('mdText') === true || state.code === 'fidelity');
+}
+
+// ----- markdown: save a diagram (0.2.1, D5), show it in its own tab (0.2.2, M6) -----
+
+/**
+ * The webview sends a Mermaid diagram as an image (SVG text or PNG bytes). The user picks the file; it always gets the
+ * right extension, is checked to be what it claims to be, and never goes over the Markdown file itself. Nothing in the
+ * Markdown document changes.
+ */
+async function saveDiagramImage(documentUri: vscode.Uri, msg: MessageOf<'saveDiagram'>): Promise<void> {
+  const ext = msg.format;
+  const bytes = decodeDiagramImage(msg.format, msg.data);
+  if (!bytes) {
+    void vscode.window.showErrorMessage('FileStudio could not save the diagram: the image is not valid. Nothing was saved.');
+    return;
+  }
+  const name = msg.name.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(svg|png)$/i, '').trim() || 'diagram';
+  let target = await vscode.window.showSaveDialog({
+    defaultUri: vscode.Uri.joinPath(documentUri, '..', `${name}.${ext}`),
+    filters: ext === 'svg' ? { 'SVG image': ['svg'] } : { 'PNG image': ['png'] },
+    saveLabel: 'Save diagram',
+    title: `Save the diagram as ${ext.toUpperCase()}`,
+  });
+  if (!target) return;
+  try {
+    if (!target.path.toLowerCase().endsWith(`.${ext}`)) {
+      // The save dialog asked about the name without the extension: a file with the extension may already exist.
+      target = target.with({ path: `${target.path}.${ext}` });
+      const exists = await vscode.workspace.fs.stat(target).then(
+        () => true,
+        () => false,
+      );
+      if (exists) {
+        void vscode.window.showErrorMessage(`FileStudio did not save the diagram: ${path.posix.basename(target.path)} already exists. Choose another name.`);
+        return;
+      }
+    }
+    if (target.toString() === documentUri.toString()) {
+      void vscode.window.showErrorMessage('FileStudio did not save the diagram: it would replace the Markdown file.');
+      return;
+    }
+    await vscode.workspace.fs.writeFile(target, bytes);
+    void vscode.window.showInformationMessage(`Diagram saved as ${path.posix.basename(target.path)}.`);
+  } catch (err) {
+    logError(`[markdown] Could not save a diagram of ${documentUri.toString(true)}`, err);
+    void vscode.window.showErrorMessage(`FileStudio could not save the diagram: ${errorMessageOf(err)}`);
+  }
+}
+
+/**
+ * The open diagram tabs, by document and diagram number. `source` is what the tab shows: a snapshot. An edit of the
+ * Markdown text does not change it, and it stays open when the Markdown tab closes; "Open in a new tab" on the same
+ * diagram shows the tab again, with the diagram as it is then.
+ */
+const diagramTabs = new Map<string, { session: ViewerSession; source: string }>();
+
+/** Shows one Mermaid diagram in its own tab: the page and the policy of the Preview, no folder but the bundled ones, nothing to edit. */
+function openDiagramTab(extensionUri: vscode.Uri, documentUri: vscode.Uri, msg: MessageOf<'openDiagram'>, column: vscode.ViewColumn | undefined): void {
+  const key = `${documentUri.toString()}#${msg.index}`;
+  const fileName = fileNameOf(documentUri);
+  const send = (tab: { session: ViewerSession; source: string }): void =>
+    tab.session.post({ type: 'diagram', fileName, index: msg.index, source: tab.source });
+  const open = diagramTabs.get(key);
+  if (open) {
+    if (open.source !== msg.source) {
+      open.source = msg.source;
+      if (open.session.isReady) send(open);
+    }
+    open.session.panel.reveal();
+    return;
+  }
+  const title = `Diagram ${msg.index} - ${fileName}`;
+  const panel = vscode.window.createWebviewPanel('fileStudio.diagram', title, column ?? vscode.ViewColumn.Active, {
+    ...webviewOptions(baseResourceRoots(extensionUri)),
+    retainContextWhenHidden: true,
+  });
+  const session = new ViewerSession(panel, documentUri, 'markdown', (m) => {
+    if (m.type === 'ready') return send(tab);
+    if (m.type === 'saveDiagram') return saveDiagramImage(documentUri, m);
+    return handleCommonMessage(session, m, { allowLocal: true, ...mdLinkOpener(documentUri) });
+  });
+  const tab = { session, source: msg.source };
+  diagramTabs.set(key, tab);
+  session.onDispose({ dispose: () => diagramTabs.delete(key) });
+  panel.webview.html = getHtml(panel.webview, extensionUri, 'markdown', title);
 }
 
 /** One Markdown preview panel: renders on 'ready', re-renders (debounced) on change, applies task toggles and WYSIWYG edits. */
@@ -6012,6 +7153,12 @@ class MarkdownView {
   private editStateKnown = false;
   /** (v0.2.0, P6) What this panel shows (the toolbar choice); starts with fileStudio.markdown.defaultMode. */
   private mode: MarkdownMode;
+  /** (0.2.2) Set when the way back from Text edit made this view; the first init carries it, then it is cleared. */
+  private back: MdReturn | undefined;
+  /** (0.2.2) The Edit mode editor did not load and the page is loaded again; the next init says so, then it is cleared. */
+  private reloaded = false;
+  /** (0.2.2) Set when a link opened this view: the heading or line to show after the first init. */
+  private link: Extract<HostMessage, { type: 'scrollToFragment' }> | undefined;
   private readonly docState: MdDocState;
   /** The size limits of the last rendering (an edit is refused when WYSIWYG is not allowed for the document any more). */
   private limits: { wysiwyg: boolean; reason?: string; weight?: number } = { wysiwyg: true };
@@ -6024,9 +7171,15 @@ class MarkdownView {
   constructor(
     private readonly document: vscode.TextDocument,
     panel: vscode.WebviewPanel,
+    private readonly extensionUri: vscode.Uri,
   ) {
     this.session = new ViewerSession(panel, document.uri, 'markdown', (msg) => this.onMessage(msg));
-    this.mode = markdownMode(document.uri);
+    // (0.2.2) Made by the way back from Text edit: the mode and the line the user left in.
+    this.back = mdReturnTake(document.uri);
+    this.link = mdLinkTake(document.uri);
+    this.mode = this.back?.mode ?? (this.link ? 'preview' : markdownMode(document.uri));
+    if (this.back) getLog().info(`[markdown] ${this.session.fileName}: back from Text edit (mode ${this.back.mode}, top line ${this.back.line ?? 'not known'})`);
+    mdViewModes.set(this.session, () => this.mode);
     this.docState = mdDocState(document);
     if (this.docState.refreshers.size === 0) {
       // The first panel of this document (again): the save check is made once per open, so start from "pending".
@@ -6037,6 +7190,7 @@ class MarkdownView {
     this.rerender = debounce(() => this.pushUpdate(), TEXT_DEBOUNCE_MS);
     this.session.onDispose(this.rerender);
     this.session.onDispose(onTextDocumentChanged(document, () => this.onDocumentChanged()));
+    this.session.onDispose(vscode.workspace.onDidChangeConfiguration((e) => this.onPreviewSettings(e)));
     // (v0.2.0) Kill switch + read-only through the edit gate; its one settings listener re-checks every open document.
     this.gate = attachEditGateDoc(
       {
@@ -6075,60 +7229,22 @@ class MarkdownView {
       case 'toggleTask':
         return this.toggleTask(msg);
       case 'saveDiagram':
-        return this.saveDiagram(msg);
+        return saveDiagramImage(this.document.uri, msg);
+      case 'openDiagram':
+        return openDiagramTab(this.extensionUri, this.document.uri, msg, this.session.panel.viewColumn);
+      case 'reloadPage':
+        getLog().warn(`[markdown] ${this.session.fileName}: the Edit mode editor did not load; loading the page again`);
+        this.mode = 'wysiwyg';
+        this.back = { mode: 'wysiwyg', line: msg.line, back: false, column: this.session.panel.viewColumn };
+        this.reloaded = true;
+        return this.session.reload(getHtml(this.session.webview, this.extensionUri, 'markdown', this.session.fileName));
       default:
         // A link to this very document (readme.md#usage) scrolls the preview instead of opening the source.
         return handleCommonMessage(this.session, msg, {
           allowLocal: true,
           onSameDocument: (fragment) => this.session.post({ type: 'scrollToFragment', fragment }),
+          ...mdLinkOpener(this.document.uri),
         });
-    }
-  }
-
-  // ----- save a diagram (0.2.1, D5) -----
-
-  /**
-   * The webview sends a Mermaid diagram as an image (SVG text or PNG bytes). The user picks the file; it always gets the
-   * right extension, is checked to be what it claims to be, and never goes over the Markdown file itself. Nothing in the
-   * Markdown document changes.
-   */
-  private async saveDiagram(msg: MessageOf<'saveDiagram'>): Promise<void> {
-    const ext = msg.format;
-    const bytes = decodeDiagramImage(msg.format, msg.data);
-    if (!bytes) {
-      void vscode.window.showErrorMessage('FileStudio could not save the diagram: the image is not valid. Nothing was saved.');
-      return;
-    }
-    const name = msg.name.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/\.(svg|png)$/i, '').trim() || 'diagram';
-    let target = await vscode.window.showSaveDialog({
-      defaultUri: vscode.Uri.joinPath(this.document.uri, '..', `${name}.${ext}`),
-      filters: ext === 'svg' ? { 'SVG image': ['svg'] } : { 'PNG image': ['png'] },
-      saveLabel: 'Save diagram',
-      title: `Save the diagram as ${ext.toUpperCase()}`,
-    });
-    if (!target) return;
-    try {
-      if (!target.path.toLowerCase().endsWith(`.${ext}`)) {
-        // The save dialog asked about the name without the extension: a file with the extension may already exist.
-        target = target.with({ path: `${target.path}.${ext}` });
-        const exists = await vscode.workspace.fs.stat(target).then(
-          () => true,
-          () => false,
-        );
-        if (exists) {
-          void vscode.window.showErrorMessage(`FileStudio did not save the diagram: ${path.posix.basename(target.path)} already exists. Choose another name.`);
-          return;
-        }
-      }
-      if (target.toString() === this.document.uri.toString()) {
-        void vscode.window.showErrorMessage('FileStudio did not save the diagram: it would replace the Markdown file.');
-        return;
-      }
-      await vscode.workspace.fs.writeFile(target, bytes);
-      void vscode.window.showInformationMessage(`Diagram saved as ${path.posix.basename(target.path)}.`);
-    } catch (err) {
-      logError(`[markdown] Could not save a diagram of ${this.document.uri.toString(true)}`, err);
-      void vscode.window.showErrorMessage(`FileStudio could not save the diagram: ${errorMessageOf(err)}`);
     }
   }
 
@@ -6160,11 +7276,12 @@ class MarkdownView {
       }
       this.limits = limits;
       const eol: '\n' | '\r\n' = this.document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
-      const base: Pick<MdPayload, 'source' | 'version' | 'eol' | 'limits' | 'resourceBase'> = {
+      const base: Pick<MdPayload, 'source' | 'version' | 'eol' | 'limits' | 'resourceBase' | 'preview'> = {
         source,
         version,
         eol,
         limits,
+        preview: mdPreviewSettings(this.document),
         ...(this.document.uri.scheme === 'untitled' ? {} : { resourceBase: resourceBaseOf(this.document.uri, this.session.webview) }),
       };
       if (this.mode === 'wysiwyg') {
@@ -6172,6 +7289,7 @@ class MarkdownView {
         return { ...base, html: '', toc: markdownHeadings(source), blocks: blocks ?? [] };
       }
       const result = renderMarkdown(source, {
+        ...mdRenderSettings(this.document.uri),
         resolveResource: (href: string) => resolveMarkdownResource(href, this.document.uri, this.session.webview),
       });
       this.rendered = { version, tasks: new Map((result.tasks ?? []).map((task) => [task.line, task])) };
@@ -6185,6 +7303,10 @@ class MarkdownView {
   private sendInit(): void {
     const rendered = this.render();
     if (!rendered) return;
+    const back = this.back;
+    this.back = undefined;
+    const reloaded = this.reloaded;
+    this.reloaded = false;
     this.session.post({
       type: 'init',
       kind: 'markdown',
@@ -6193,7 +7315,25 @@ class MarkdownView {
       mode: this.mode,
       readOnly: !this.editState.editable,
       editState: this.editState,
+      ...(back?.line === undefined ? {} : { startLine: back.line }),
+      ...(back ? { returnMode: back.mode } : {}),
+      ...(reloaded ? { reloaded } : {}),
     });
+    const link = this.link;
+    this.link = undefined;
+    if (link?.fragment) this.session.post({ ...link, opened: true });
+  }
+
+  /** (0.2.2) A preview setting changed. Edit mode uses only the font: the switch to Preview renders with the other ones. */
+  private onPreviewSettings(e: vscode.ConfigurationChangeEvent): void {
+    const changed = (settings: string[]): boolean => settings.some((setting) => e.affectsConfiguration(setting, this.document));
+    if (this.mode === 'wysiwyg') {
+      if (this.session.isReady && changed(MD_FONT_SETTINGS)) this.session.post({ type: 'previewSettings', preview: mdPreviewSettings(this.document) });
+      return;
+    }
+    if (!changed(MD_PREVIEW_SETTINGS)) return;
+    this.rerender.cancel();
+    this.pushUpdate();
   }
 
   /**
@@ -6269,13 +7409,20 @@ class MarkdownView {
   private async onSetMode(msg: MessageOf<'setMode'>): Promise<void> {
     if (msg.mode === 'text') {
       // "Text edit": the SAME tab becomes VS Code's text editor (like Reopen as Text). Typing the Edit mode has not sent
-      // yet is flushed first; the TextDocument is shared, so nothing is lost. The user comes back with "Open with FileStudio".
+      // yet is flushed first; the TextDocument is shared, so nothing is lost. The user comes back with "Open with FileStudio"
+      // (0.2.2: Ctrl+Shift+V or the status bar item, in the mode and at the line they left).
       // Closing the tab destroys the webview: if its typing did not arrive, the tab must stay open.
       if (this.mode === 'wysiwyg' && this.session.isReady && this.session.shown === 'content' && !(await this.requestFlush())) {
         void vscode.window.showWarningMessage(MD_TEXT_EDIT_NOT_FLUSHED);
         return;
       }
-      await reopenAsText(this.session.uri, this.session.panel.viewColumn);
+      const uri = this.session.uri;
+      const column = this.session.panel.viewColumn;
+      const entry: MdReturn = { mode: this.mode, line: msg.line, back: false, column };
+      mdReturn.set(uri.toString(), entry);
+      await reopenAsText(uri, column);
+      if (msg.line !== undefined) entry.revealed = await mdRevealLine(uri, msg.line, column);
+      mdReturnRefresh();
       return;
     }
     // The settings and the read-only state are read again now: a mode that is off must not be shown.
@@ -6581,6 +7728,7 @@ interface MdPayload {
   eol: '\n' | '\r\n';
   limits: { wysiwyg: boolean; reason?: string; weight?: number };
   resourceBase?: string;
+  preview?: MdPreviewSettings;
 }
 
 /** Webview URI of the document's folder (with a final "/"): WYSIWYG shows relative images from there (display only). */
@@ -6984,8 +8132,15 @@ export class PptxViewerProvider implements vscode.CustomReadonlyEditorProvider<R
 
 export interface FileStudioTestApi {
   version: 1;
-  /** Deliver a WebviewMessage as if from the first panel of that document; resolves with the messages posted back to it while handling. */
-  post(uri: string, msg: WebviewMessage): Promise<HostMessage[]>;
+  /**
+   * Deliver a WebviewMessage as if from the first panel of that document; resolves with the messages posted back to it while
+   * handling. (0.2.2 S4) `panel`: from the n-th open panel of that document instead (0 = the first; split editors).
+   */
+  post(uri: string, msg: WebviewMessage, panel?: number): Promise<HostMessage[]>;
+  /** (0.2.2 S4) Records what the host posts to every open panel of the document; `stop()` gives one list per panel (as `post` counts them). */
+  record?(uri: string): { stop(): HostMessage[][] };
+  /** (0.2.2 S4) The sheets of an open workbook now, in tab order (structural edits address them by id). */
+  sheets?(uri: string): { id: SheetId; name: string; state: string }[];
   /** Host state of an open document (`version` 0 / `dirty` false until the owning phase registers them). */
   state(uri: string): {
     version: number;
@@ -6997,6 +8152,10 @@ export interface FileStudioTestApi {
     poisoned?: boolean;
     /** The panel that post() delivers to has said 'ready' (an edit sent before that is answered to a webview that is gone). */
     viewReady: boolean;
+    /** (0.2.2 S4) The same for every open panel of the document, in `post` order (split editors). */
+    viewsReady?: boolean[];
+    /** (0.2.2) Markdown: the mode of that panel (the webview tells the host when it is in another mode). */
+    markdownMode?: MarkdownMode;
   };
   /** Queue answers for the next ask() prompts (button text, or undefined = Cancel). */
   answer(id: AskId, button: string | undefined): void;
@@ -7017,11 +8176,33 @@ export function createTestApi(): FileStudioTestApi {
   const key = (uri: string): string => vscode.Uri.parse(uri, true).toString();
   return {
     version: 1,
-    post(uri: string, msg: WebviewMessage): Promise<HostMessage[]> {
+    post(uri: string, msg: WebviewMessage, panel = 0): Promise<HostMessage[]> {
       const target = key(uri);
-      const session = [...liveSessions].find((s) => !s.isDisposed && s.uri.toString() === target);
-      if (!session) return Promise.reject(new Error(`No FileStudio panel shows ${uri}`));
+      const session = [...liveSessions].filter((s) => !s.isDisposed && s.uri.toString() === target)[panel];
+      if (!session) return Promise.reject(new Error(`No FileStudio panel shows ${uri}${panel ? ` (panel ${panel})` : ''}`));
       return session.deliverForTest(msg);
+    },
+    record(uri: string): { stop(): HostMessage[][] } {
+      const target = key(uri);
+      const lists: HostMessage[][] = [];
+      const stops = [...liveSessions]
+        .filter((s) => !s.isDisposed && s.uri.toString() === target)
+        .map((s) => {
+          const list: HostMessage[] = [];
+          lists.push(list);
+          return s.recordForTest(list);
+        });
+      return {
+        stop(): HostMessage[][] {
+          for (const stop of stops) stop();
+          return lists;
+        },
+      };
+    },
+    sheets(uri: string): { id: SheetId; name: string; state: string }[] {
+      const model = sheetDocs.get(key(uri))?.model;
+      if (!model) throw new Error(`FileStudio has no open workbook ${uri}`);
+      return model.getMeta().sheets.map((sh) => ({ id: sh.id ?? '', name: sh.name, state: sh.state }));
     },
     state(uri: string) {
       const target = key(uri);
@@ -7030,12 +8211,15 @@ export function createTestApi(): FileStudioTestApi {
       if (!doc && !sheet) throw new Error(`FileStudio has no open document ${uri}`);
       const s = sheet?.testState;
       const view = [...liveSessions].find((v) => !v.isDisposed && v.uri.toString() === target);
+      const markdownMode = view ? mdViewModes.get(view)?.() : undefined;
       return {
         version: doc?.spec.version?.() ?? sheet?.versions.version ?? 0,
         dirty: doc?.spec.dirty?.() ?? sheet?.hasUnsavedChanges ?? false,
         ...(doc?.state ? { editState: doc.state } : {}),
         ...(s ? { stateId: s.stateId, savedStateId: s.savedStateId, generation: s.generation, poisoned: s.poisoned } : {}),
         viewReady: view?.isReady ?? false,
+        viewsReady: [...liveSessions].filter((v) => !v.isDisposed && v.uri.toString() === target).map((v) => v.isReady),
+        ...(markdownMode ? { markdownMode } : {}),
       };
     },
     async pushPackageOps(uri: string, ops: PackageOp[], label = 'Test edit'): Promise<void> {

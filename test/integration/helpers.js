@@ -53,8 +53,16 @@ function copyFile(from, to) {
   return uri;
 }
 
+let deleted = 0;
+/** On Windows a deleted file keeps its name while any program still reads it, and the next test cannot write it (EPERM). A moved file does not. */
 function deleteFile(file) {
-  fs.rmSync(fileUri(file).fsPath, { force: true });
+  let { fsPath } = fileUri(file);
+  if (process.platform === 'win32' && fs.existsSync(fsPath)) {
+    const moved = path.join(workspaceUri().fsPath, '..', `deleted-${deleted++}`);
+    fs.renameSync(fsPath, moved);
+    fsPath = moved;
+  }
+  fs.rmSync(fsPath, { force: true });
 }
 
 // ----- FileStudio editors and tabs -----

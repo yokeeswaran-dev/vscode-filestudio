@@ -52,6 +52,8 @@ import DOMPurify from 'dompurify';
 /** @typedef {import('../src/renderers/sheet').FillLayout} FillLayout */
 /** @typedef {import('../src/renderers/sheet').RowData} RowData */
 /** @typedef {import('../src/renderers/sheet').SheetMeta} SheetMeta */
+/** @typedef {import('../src/renderers/sheet').ColInfo} ColInfo */
+/** @typedef {import('../src/renderers/sheet').RowInfo} RowInfo */
 /** @typedef {import('../src/renderers/sheet').WorkbookMeta} WorkbookMeta */
 /** @typedef {import('../src/renderers/sheet').SelectionStats} SelectionStats */
 /** @typedef {import('../src/viewerProvider').HostMessage} HostMessage */
@@ -140,6 +142,12 @@ function dispatch(msg) {
     case 'markdownUpdate':
       if (acceptsViewMessage(msg.type, ['markdown'])) updateMarkdown(msg);
       break;
+    case 'diagram':
+      if (acceptsViewMessage(msg.type, ['markdown'])) {
+        disposeView();
+        mdShowDiagramTab(msg); // 0.2.2 M6: this webview is the tab of one diagram
+      }
+      break;
     case 'toggleTaskResult':
       if (acceptsViewMessage(msg.type, ['markdown'])) mdOnToggleResult(msg);
       break;
@@ -164,15 +172,20 @@ function dispatch(msg) {
       mdOnEditState(msg); // P6 (ignored unless the view is Markdown)
       if (currentKind() !== 'markdown' && acceptsViewMessage(msg.type, ['sheet', 'csv'])) onEditState(msg);
       break;
+    case 'previewSettings':
+      mdOnPreviewSettings(msg);
+      break;
     case 'recalcState':
       /* P5 */ break;
     case 'findResult':
       if (acceptsViewMessage(msg.type, ['sheet', 'csv'])) onFindResult(msg); // P3 (csv); P4 reuses it
       break;
     case 'filterResult':
-      /* P4 */ break;
+      if (acceptsViewMessage(msg.type, ['sheet'])) onFilterResult(msg); // 0.2.2 S5 (FILTER)
+      break;
     case 'columnTexts':
-      /* P4 */ break;
+      if (acceptsViewMessage(msg.type, ['sheet'])) onColumnTexts(msg); // 0.2.2 S5 (RESIZE auto-fit)
+      break;
     case 'flushRequest':
       if (currentKind() === 'sheet') sheetOnFlushRequest(msg.id); // 0.2.1 B5
       else mdwOnFlushRequest(msg.id); // P6
@@ -608,6 +621,7 @@ const NO_CELLS = [];
  * @property {number} scrollDir       1 = scrolling down, -1 = up, 0 = not scrolled yet
  * @property {number} scrollLeft
  * @property {{ x: number, y: number, w: number, h: number, src: string }[]} images  content-coordinate rects
+ * @property {[number, number][]} [filterHidden]  (0.2.2) rows [start, end) hidden by this panel's column filter (FILTER)
  */
 
 /** @typedef {{ r: number, c: number }} Cell */
@@ -689,9 +703,13 @@ const NO_CELLS = [];
  * @property {HTMLButtonElement} tabPrev
  * @property {HTMLButtonElement} tabNext
  * @property {HTMLButtonElement} hiddenBtn
+ * @property {HTMLButtonElement} tabAdd    (0.2.2) "+" new sheet (SHEET TABS: menu, rename, drag)
+ * @property {HTMLElement} toolbar         (0.2.2) formatting toolbar (TOOLBAR)
+ * @property {HTMLButtonElement[]} toolButtons  its buttons, in TOOL_ITEMS order
  * @property {HTMLElement} statusMsg
  * @property {HTMLElement} statusStats
  * @property {HTMLElement} statusInfo
+ * @property {HTMLElement} statusFilter  (0.2.2) which columns of the sheet are filtered
  * @property {HTMLButtonElement} zoomLabel
  * @property {HTMLElement} tooltip
  * @property {HTMLElement} ariaRow    screen-reader structure of the grid: role=row holding the active cell
@@ -812,6 +830,10 @@ function showGrid(msg) {
     hideTooltip();
     closeMenu();
     disposeFindBar();
+    closeFilter(false);
+    cancelTabTools();
+    cancelResize();
+    editRollback.clear();
     saveGridState.flush();
     scheduleStats.cancel();
     announceActive.cancel();
@@ -917,6 +939,7 @@ function buildGridDom(msg) {
   );
   const fb = buildFormulaBar();
   const tabs = buildTabBar();
+  const tb = buildToolbar();
   const status = buildStatusBar(msg);
   return {
     scroller,
@@ -935,9 +958,13 @@ function buildGridDom(msg) {
     tabPrev: tabs.prev,
     tabNext: tabs.next,
     hiddenBtn: tabs.hiddenBtn,
+    tabAdd: tabs.addBtn,
+    toolbar: tb.bar,
+    toolButtons: tb.buttons,
     statusMsg: status.msg,
     statusStats: status.stats,
     statusInfo: status.info,
+    statusFilter: status.filter,
     statusMode: status.mode,
     zoomLabel: status.zoomLabel,
     tooltip: h('div', { class: 'fv-tooltip', role: 'tooltip', hidden: true }),
@@ -962,7 +989,7 @@ function buildGridApp(msg, dom) {
   const parts = [];
   const text = gridBannerText(msg.banner, msg.editState?.canEditAnyway);
   if (text) parts.push(buildGridBanner(text, dom, msg.editState?.canEditAnyway ? { label: 'Edit anyway', onClick: () => post({ type: 'editAnyway' }) } : null));
-  parts.push(dom.formulaBar, h('div', { class: 'fv-grid-host' }, dom.scroller), dom.tabBar, dom.statusBar, dom.tooltip, dom.ariaDesc);
+  parts.push(dom.toolbar, dom.formulaBar, h('div', { class: 'fv-grid-host' }, dom.scroller), dom.tabBar, dom.statusBar, dom.tooltip, dom.ariaDesc);
   return parts;
 }
 
@@ -1055,7 +1082,10 @@ function wireGridEvents() {
   listen(sc, 'scroll', onGridScroll, { passive: true });
   listen(sc, 'mousedown', onGridMouseDown);
   listen(sc, 'mousemove', onGridHover);
-  listen(sc, 'mouseleave', () => hoverReset());
+  listen(sc, 'mouseleave', () => {
+    hoverReset();
+    resizeHover(-1, -1);
+  });
   listen(sc, 'keydown', onGridKeyDown);
   listen(sc, 'wheel', onGridWheel, { passive: false });
   listen(sc, 'dblclick', onGridDblClick);
@@ -1077,6 +1107,8 @@ function wireGridEvents() {
   listen(window, 'mousemove', onWindowMouseMove);
   listen(window, 'mouseup', onWindowMouseUp);
   listen(window, 'keydown', (e) => trackModifier(e, true));
+  listen(window, 'keydown', onStatusAction, true);
+  listen(window, 'mousedown', onStatusAction, true);
   listen(window, 'keyup', (e) => trackModifier(e, false));
   listen(window, 'blur', () => {
     trackModifier(null, false);
@@ -1107,7 +1139,7 @@ function wireGridEvents() {
     const box = G?.cellBox;
     if (G && box && !box.el.contains(/** @type {Node} */ (e.target)) && !(box.mode !== 'view' && G.dom.formula.contains(/** @type {Node} */ (e.target)))) closeCellBox(box.mode === 'view' ? 'close' : 'blur');
     const menu = G?.dom.menu;
-    if (menu && !menu.contains(/** @type {Node} */ (e.target)) && e.target !== G?.dom.hiddenBtn && !G?.dom.hiddenBtn.contains(/** @type {Node} */ (e.target))) closeMenu();
+    if (menu && !menu.contains(/** @type {Node} */ (e.target)) && e.target !== G?.dom.hiddenBtn && !G?.dom.hiddenBtn.contains(/** @type {Node} */ (e.target)) && !isMenuOwner(e.target)) closeMenu();
   });
   listen(root, 'keydown', onGridAppKeyDown);
   // Clicking the bars (their buttons, labels, empty space) keeps the keyboard focus where it is, so arrow keys go on
@@ -1115,7 +1147,7 @@ function wireGridEvents() {
   // Delegated from #app: mountGrid builds a new banner when the grid comes back after showNoSheets.
   listen(root, 'mousedown', (/** @type {MouseEvent} */ e) => {
     const target = /** @type {HTMLElement} */ (e.target);
-    if (e.button === 0 && target.closest('.fv-banner, .fv-formula-bar, .fv-tabbar, .fv-statusbar') && !target.closest('.fv-namebox, .fv-formula')) e.preventDefault();
+    if (e.button === 0 && target.closest('.fv-banner, .fv-toolbar, .fv-formula-bar, .fv-tabbar, .fv-statusbar') && !target.closest('.fv-namebox, .fv-formula')) e.preventDefault();
     // A press elsewhere ends a text selection in the formula bar, like leaving Excel's formula bar (the grid's press
     // is default-prevented, which would keep it highlighted).
     const s = window.getSelection();
@@ -1131,6 +1163,7 @@ function wireGridEvents() {
     if (G.cellBox && (sc.clientWidth !== G.viewW || sc.clientHeight !== G.viewH)) closeCellBox('resize');
     G.viewW = sc.clientWidth;
     G.viewH = sc.clientHeight;
+    fitStatusMessage();
     scheduleRender();
     if (!arrowsRaf) {
       arrowsRaf = requestAnimationFrame(() => {
@@ -1189,6 +1222,7 @@ function activateSheet(index, force = false) {
   if (!G) return;
   if (index < 0 || index >= G.meta.sheets.length) return;
   if (index === G.sheet && !force) return;
+  if (newSheet) newSheet.sheet = undefined; // the user went to another tab (onInvalidate sets it again)
   closeCellBox('sheetSwitch');
   hideTooltip();
   closeMenu();
@@ -1199,6 +1233,7 @@ function activateSheet(index, force = false) {
   setVirtualScroll(view, view.scrollTop, view.scrollLeft);
   G.dom.scroller.setAttribute('aria-rowcount', String(view.maxR));
   G.dom.scroller.setAttribute('aria-colcount', String(view.maxC));
+  G.dom.scroller.setAttribute('aria-readonly', String(!isCellEditable()));
   G.selVersion++;
   computeHeaderSel(view);
   renderTabs();
@@ -1421,6 +1456,7 @@ function onRows(msg) {
   }
   rowCache.blocks.set(key, block);
   evictBlocks();
+  if (foundCell) sayFound();
   G.dataVersion++;
   if (msg.sheet === G.sheet) {
     scheduleRender();
@@ -1535,20 +1571,39 @@ function countCells(sheet, ranges) {
 /** @param {InvalidateMessage} msg */
 function onInvalidate(msg) {
   if (!G) return;
-  closeCellBox('invalidate');
+  // (0.2.2) This panel's own structural edit: what the user typed or asked for meanwhile stays (EDITING: own moves).
+  const own = msg.meta && msg.editId !== undefined && ownMove?.editId === msg.editId ? ownMove.intent : null;
+  if (!own) dropDoneText();
+  const waits = newSheetWaits();
+  const opened = own && newSheet?.editId === msg.editId ? newSheet : null;
+  if (opened) newSheet = null;
+  ownMove = null;
+  const held = own && msg.meta ? holdCellBox(own, msg.meta) : null;
+  if (!held) {
+    const box = G.cellBox;
+    const typed = !!box && box.mode !== 'view' && box.el.value !== box.initialValue;
+    closeCellBox('invalidate');
+    if (typed) setStatusMessage('The cells changed; the text you typed was not kept.', 'warn');
+  }
   resetRowCache();
   hideTooltip();
   if (msg.version !== undefined) G.version = Math.max(G.version, msg.version);
-  dropQueuedEdits();
+  if (!own) dropQueuedEdits();
   G.overlay.clear();
   findDataChanged();
   if (msg.editState) onEditState({ type: 'editState', state: msg.editState });
   if (msg.banner !== undefined) updateBanner(msg.banner ?? undefined);
   if (msg.meta) {
+    // (0.2.2 S5) positions changed: a rename / drag / resize in progress, the filters and the pending rollbacks go
+    cancelTabTools(own ? msg.meta : undefined);
+    cancelResize();
+    resetFilters();
+    editRollback.clear();
     rowCache.metaFloor = rowCache.reqSeq;
     G.saved = snapshotState();
     const activeName = G.saved.activeSheet;
     const revealedNames = new Set(Array.isArray(G.saved.revealed) ? G.saved.revealed : []);
+    const oldIds = new Set(G.meta.sheets.map((s) => s.id));
     G.meta = msg.meta;
     G.styles = msg.meta.styles.slice();
     G.styleCache.clear();
@@ -1581,8 +1636,22 @@ function onInvalidate(msg) {
       const visible = msg.meta.sheets.findIndex((s) => s.state === 'visible');
       if (msg.meta.sheets[index].state !== 'visible' && !G.revealed.has(index) && visible >= 0) index = visible;
     }
+    // A sheet this panel added or duplicated opens, like in Excel: what is typed next belongs there. Not when the user
+    // went on elsewhere meanwhile (EDITING: new sheet).
+    if (opened && waits) {
+      const added = msg.meta.sheets.findIndex((s) => !oldIds.has(s.id));
+      if (added >= 0) index = added;
+    }
     G.sheet = -1;
     activateSheet(index, true);
+    if (own) {
+      for (const m of [G.inFlightEdit, ...G.sendQueue]) if (m && m.type === 'edit') showIntentOverlay(m.intent);
+      if (!movePending()) drawnPoint = false; // the view is up to date again
+    }
+    if (held) releaseCellBox(held);
+    if (opened && waits) replayKeys(opened.keys);
+    else if (opened?.keys.length) setStatusMessage('What you typed for the new sheet was not kept: you went on elsewhere before it opened.', 'warn');
+    else if (own && waits) keepNewSheet();
   } else {
     G.dataVersion++;
     scheduleRender();
@@ -1627,6 +1696,8 @@ function buildLayout(view) {
     const info = sm.rows[r];
     rowTop[r + 1] = info.hidden ? 0 : info.h !== undefined && info.h !== null ? Math.max(0, Math.round(info.h * z)) : defH;
   }
+  // (0.2.2) rows hidden by this panel's filter (FILTER)
+  if (view.filterHidden) for (const [a, b] of view.filterHidden) for (let r = Math.max(0, a); r < Math.min(b, nRows); r++) rowTop[r + 1] = 0;
   for (let r = 1; r <= nRows; r++) rowTop[r] += rowTop[r - 1];
 
   const defW = Math.max(0, Math.round((sm.defaultColWidth || 64) * z));
@@ -3114,6 +3185,7 @@ function renderHeaders(p, L, cols, rows) {
   if (p.sigHdr === sig) return;
   p.sigHdr = sig;
   const rc = p.hdrs;
+  const view = activeView();
   rcBegin(rc);
   if (cols) {
     for (let c = cols[0]; c <= cols[1]; c++) {
@@ -3121,7 +3193,7 @@ function renderHeaders(p, L, cols, rows) {
       if (!w) continue;
       const el = rcGet(rc, 'c' + c);
       setCss(el, `left:${L.hdrW + L.colLeft[c] - p.ox}px;top:${-p.oy}px;width:${w}px;height:${L.hdrH}px;`);
-      setCls(el, 'fv-ch' + headerClass(g.hdrSel.cols, c));
+      setCls(el, 'fv-ch' + headerClass(g.hdrSel.cols, c) + (columnFilter(view, c) ? ' fv-filtered' : ''));
       if (L.rtl) setHtml(el, `<span class="fv-g">${colName(c)}</span>`);
       else setText(el, colName(c));
     }
@@ -4340,6 +4412,8 @@ function onGridMouseDown(e) {
   hoverReset();
   closeMenu();
   G.keyNav = false;
+  drawnPoint = movePending();
+  if (resizeMouseDown(e, vx, vy)) return; // (0.2.2) a row / column edge (RESIZE)
   const view = activeView();
   const hit = hitTest(vx, vy);
   if (e.button === 2) {
@@ -4512,6 +4586,7 @@ function onGridHover(e) {
   const vx = scrollerX(rect, e.clientX);
   const vy = e.clientY - rect.top;
   const L = /** @type {Layout} */ (activeView().L);
+  resizeHover(vx, vy); // (0.2.2) the resize cursor on a row / column edge (RESIZE)
   if (vx < L.hdrW || vy < L.hdrH || vx >= sc.clientWidth || vy >= sc.clientHeight) {
     hoverReset();
     return;
@@ -4654,6 +4729,7 @@ const announceActive = debounce(() => {
   const desc = [];
   if (cell?.note) desc.push(`Note: ${cell.note}`);
   if (cell?.link) desc.push(`Link: ${linkTarget(cell.link)}, ${IS_MAC ? 'Cmd' : 'Ctrl'}+Enter to follow`);
+  if (columnFilter(view, a.c)) desc.push(`Column ${colName(a.c)} is filtered`);
   d.ariaDesc.textContent = desc.join('. ');
   d.ariaRow.setAttribute('aria-rowindex', String(a.r + 1));
   d.ariaCell.setAttribute('aria-colindex', String(a.c + 1));
@@ -4674,7 +4750,7 @@ function onGridKeyDown(e) {
   if (e.target !== G.dom.scroller && !(e.target === document.body && document.activeElement === G.dom.scroller)) return;
   const view = activeView();
   const L = view.L;
-  if (!L) return;
+  if (!L || holdKey(e)) return;
   const ctrl = e.ctrlKey || e.metaKey;
   const shift = e.shiftKey;
   // An edit of this panel is in flight (or queued): VS Code's undo would hit the edit BEFORE it, so Ctrl+Z / Ctrl+Y are
@@ -4700,6 +4776,12 @@ function onGridKeyDown(e) {
     }
   } else if (editStartKey(e)) {
     sayReadOnly();
+  }
+  // (0.2.2) Alt+Down: the column filter (Excel's AutoFilter key)
+  if (e.key === 'ArrowDown' && e.altKey && !ctrl && !shift && openFilter(view, view.sel.active.c)) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
   }
   switch (e.key) {
     case 'ArrowUp':
@@ -4800,7 +4882,9 @@ function onGridKeyDown(e) {
         e.stopPropagation();
         return;
       } else if (ctrl && !e.altKey && !shift && e.key === '.') nextCorner(view);
-      else return;
+      else if (ctrl && !e.altKey && !shift && (k === 'b' || k === 'i' || k === 'u') && toolbarShortcut(view, k)) {
+        // (0.2.2) bold / italic / underline (TOOLBAR)
+      } else return;
     }
   }
   // The previous cell's tooltip goes; announceActive shows the new active cell's note / link (keyboard users get
@@ -4821,6 +4905,10 @@ function onGridKeyDown(e) {
 function onGridAppKeyDown(e) {
   if (!G || G.sheet < 0 || e.defaultPrevented || e.isComposing) return;
   const ctrl = e.ctrlKey || e.metaKey;
+  if (ctrl && !e.altKey && ['z', 'y'].includes(e.key.toLowerCase()) && /** @type {HTMLElement} */ (e.target).closest('input, textarea, [aria-modal="true"]')) {
+    e.stopPropagation(); // the browser undoes the typing; VS Code would undo the document behind the box (D-026)
+    return;
+  }
   if (e.key === 'F6' && !ctrl && !e.altKey) {
     if (!focusRegion(e.shiftKey ? -1 : 1)) return;
   } else if (ctrl && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'g') {
@@ -4829,6 +4917,11 @@ function onGridAppKeyDown(e) {
   } else if (ctrl && !e.altKey && !e.shiftKey && (e.key === 'PageDown' || e.key === 'PageUp')) {
     const focus = document.activeElement;
     const inTabs = !!focus && G.dom.tabBar.contains(focus);
+    if (focus?.closest('[aria-modal="true"]')) {
+      e.preventDefault(); // a dialog belongs to the sheet it was opened on
+      e.stopPropagation();
+      return;
+    }
     if (!switchSheet(e.key === 'PageDown' ? 1 : -1)) return;
     // The tab strip was rebuilt: keep the focus on the (new) active tab; from the menu, go back to the grid.
     if (inTabs) /** @type {HTMLElement | null} */ (G.dom.tabStrip.querySelector('.fv-tab-active'))?.focus();
@@ -4840,9 +4933,10 @@ function onGridAppKeyDown(e) {
     if (G.cellBox || !findStep(e.shiftKey ? 'prev' : 'next')) return;
   } else if (ctrl && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'a') {
     // On a tab, a bar button or the menu, select-all would highlight the whole view's text (the browser's, or VS
-    // Code's run on the page): nothing to select there. The name box and the cell text box select their own text.
+    // Code's run on the page): nothing to select there. A text box selects its own text, here: VS Code's select-all
+    // would come late and select what the user typed after the key, so the next character would replace it.
     const t = /** @type {HTMLElement} */ (e.target);
-    if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA') return;
+    if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) t.select();
   } else return;
   e.preventDefault();
   e.stopPropagation();
@@ -4886,10 +4980,11 @@ function focusRegion(dir) {
   /** @type {[HTMLElement | null, HTMLElement | null][]} region container, element that takes the focus */
   const all = [
     [d.banner?.isConnected ? d.banner : null, d.banner?.querySelector('button') ?? null],
+    [d.toolbar.hidden ? null : d.toolbar, toolbarFocusTarget()],
     [d.formulaBar, d.nameBox],
     [findUi && findUi.el.isConnected && !findUi.el.hidden ? findUi.el : null, findUi ? findUi.find : null],
     [d.scroller, d.scroller],
-    [d.tabBar, d.tabStrip.querySelector('.fv-tab-active')],
+    [d.tabBar, d.tabStrip.querySelector('.fv-tab-active') ?? d.tabStrip.querySelector('.fv-tab')],
     [d.statusBar, d.statusBar.querySelector('button')],
   ];
   const regions = all.filter((x) => x[0] && x[1]);
@@ -5871,6 +5966,8 @@ async function writeClipboard(text, cells) {
  * @property {string} initialValue  an editor: the text the edit started from (what "unchanged" means)
  * @property {boolean} [draftSent]  an editor: the host was told (once) that the text was typed in (B5)
  * @property {boolean} composing    an IME composition is running (it never commits)
+ * @property {boolean} [drawn]      (0.2.2) an editor: it belongs to the cell the user saw (F2, a click), not to the position; see own moves
+ * @property {boolean} [held]       (0.2.2) the grid is rebuilt under it (holdCellBox): nothing closes it
  */
 
 /** @param {MouseEvent} e */
@@ -5924,7 +6021,7 @@ function openCellBox(view, r, c, opts = {}) {
   const el = mode === 'view' ? buildViewCellBox(r, c, text) : buildEditCellBox(r, c);
   el.value = text;
   const sc = g.dom.scroller;
-  g.cellBox = { el, sheet: view.index, r, c, st: sc.scrollTop, sl: sc.scrollLeft, loaded: cell !== undefined, menu: false, mode, initialValue: original, composing: false };
+  g.cellBox = { el, sheet: view.index, r, c, st: sc.scrollTop, sl: sc.scrollLeft, loaded: cell !== undefined, menu: false, mode, initialValue: original, composing: false, drawn: mode === 'edit' || drawnPoint };
   host.appendChild(el);
   layoutCellBox(view, el, r, c, cell);
   if (opts.focus !== false) {
@@ -6110,6 +6207,10 @@ function sheetOnFlushRequest(id) {
   if (box && box.mode !== 'view' && !typing && box.el.value !== box.initialValue) closeCellBox('blur', false);
   // A save may make the tab clean while the editor stays open: more typing must tell the host again (B5).
   if (box && typing) box.draftSent = false;
+  if (tabRename) {
+    if (document.hasFocus() && document.activeElement === tabRename.input) tabRename.draftSent = false;
+    else finishTabRename(true);
+  }
   // The committed edit may wait behind an edit in flight: the host is told once every edit has been sent and answered.
   const started = Date.now();
   const answer = () => {
@@ -6156,7 +6257,7 @@ const CELLBOX_RULES = {
  */
 function closeCellBox(reason = 'close', focusGrid = true, then) {
   const box = G?.cellBox;
-  if (!G || !box) return;
+  if (!G || !box || box.held) return;
   const rule = box.mode === 'view' ? 'cancel' : CELLBOX_RULES[reason] || 'cancel';
   if (rule === 'keep') {
     relayoutSoon(); // moved in the next frame (a zoom or theme change is applied right after this call)
@@ -6169,7 +6270,11 @@ function closeCellBox(reason = 'close', focusGrid = true, then) {
   box.el.remove();
   if (focusGrid && (hadFocus || document.activeElement === document.body) && G.dom.scroller.isConnected) G.dom.scroller.focus({ preventScroll: true });
   if (box.mode === 'view') return;
-  if (rule === 'commit') submitCellText(box.sheet, box.r, box.c, text, box.initialValue ?? '', then);
+  if (rule === 'commit') {
+    const id = nextEditId;
+    submitCellText(box.sheet, box.r, box.c, text, box.initialValue ?? '', then);
+    if (box.drawn && nextEditId !== id && movePending()) drawnEdits.add(id);
+  }
   updateFormulaBar();
 }
 
@@ -6525,8 +6630,46 @@ let nextEditId = 1;
  */
 function sendEdit(intent, then) {
   const g = G;
-  if (!g) return;
+  if (!g || hitsFilterHidden(intent)) return;
+  if (drawnPoint && movePending()) drawnEdits.add(nextEditId);
   enqueueSend({ type: 'edit', editId: nextEditId++, baseVersion: g.version, intent, ...(then ? { then } : {}) });
+}
+
+/**
+ * (0.2.2) What the view showed at once for an edit (a tab name, a column width), by editId: one undo per target (key)
+ * that puts back the value shown before the edit, run when the host refuses the edit or it is dropped; `after` redraws.
+ * @type {Map<number, { parts: Map<string, () => void>, after: () => void }>}
+ */
+const editRollback = new Map();
+
+/**
+ * Sends an edit whose change the view already shows; each part puts one target back when the host refuses the edit.
+ * @param {EditIntent} intent @param {[string, () => void][]} parts [target key, undo] @param {() => void} after @param {'save'} [then]
+ */
+function sendUiEdit(intent, parts, after, then) {
+  const id = nextEditId;
+  sendEdit(intent, then);
+  if (nextEditId !== id) editRollback.set(id, { parts: new Map(parts), after });
+}
+
+/** @param {number} editId @param {boolean} refused run the edit's rollback (refused / dropped) or forget it (applied) */
+function settleRollback(editId, refused) {
+  const e = editRollback.get(editId);
+  editRollback.delete(editId);
+  if (!refused || !e) return;
+  // Edits settle in send order, so every edit left here is later. A later edit of the same target saved THIS edit's
+  // value as its "before": it gets this edit's older value instead (else two refusals end on a value the file never had).
+  const later = [...editRollback.values()];
+  let ran = false;
+  for (const [key, undo] of e.parts) {
+    const next = later.find((x) => x.parts.has(key));
+    if (next) next.parts.set(key, undo);
+    else {
+      undo();
+      ran = true;
+    }
+  }
+  if (ran) e.after();
 }
 
 /** A document command, in order with the edits (D-067: a Ctrl+Z pressed while an edit is in flight undoes THAT edit). @param {'undo' | 'redo' | 'save'} id */
@@ -6555,6 +6698,209 @@ function pumpSendQueue() {
   }
 }
 
+// ----- EDITING: own moves -----
+// (0.2.2) After an accepted structural edit the host sends this panel `editResult`, then `invalidate` with the edit's id.
+// The user goes on working meanwhile (Insert row, then types at once; five quick clicks on Insert row). The keyboard and
+// the toolbar act on the selection, which keeps its position: such edits stay as they are, like in Excel. An edit of a
+// cell the user pointed at in the old drawing (a click, F2) follows that cell; when that is not possible it is dropped
+// with a message.
+
+/** Kinds after which the host sends this panel its own `invalidate`. @type {ReadonlySet<EditKind>} */
+const MOVE_KINDS = new Set(/** @type {EditKind[]} */ (['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove']));
+/** Kinds with cell positions: a queued one that points at the old drawing is dropped (setCells: moved). @type {ReadonlySet<EditKind>} */
+const POSITION_KINDS = new Set(/** @type {EditKind[]} */ (['clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'style', 'merge', 'unmerge', 'resize']));
+
+/** The accepted structural edit whose `invalidate` comes next. @type {{ editId: number, intent: EditIntent } | null} */
+let ownMove = null;
+/** The selection was made with the mouse while a structural edit was on its way: it points at the old drawing. */
+let drawnPoint = false;
+/** Queued edits (editId) that point at the old drawing. @type {Set<number>} */
+const drawnEdits = new Set();
+
+/** Is a structural edit of this panel sent or queued, or its new drawing not here yet? */
+function movePending() {
+  const g = G;
+  if (!g || g.kind !== 'sheet') return false;
+  return !!ownMove || [g.inFlightEdit, ...g.sendQueue].some((m) => !!m && m.type === 'edit' && MOVE_KINDS.has(m.intent.kind));
+}
+
+/** Where the cell (r, c) of the sheet of `move` is after it; null = deleted, or not known (sort). @param {EditIntent} move @param {number} r @param {number} c @returns {Cell | null} */
+function movedCell(move, r, c) {
+  switch (move.kind) {
+    case 'insertRows':
+      return { r: r >= move.at ? r + move.count : r, c };
+    case 'insertCols':
+      return { r, c: c >= move.at ? c + move.count : c };
+    case 'deleteRows':
+      return r < move.at ? { r, c } : r < move.at + move.count ? null : { r: r - move.count, c };
+    case 'deleteCols':
+      return c < move.at ? { r, c } : c < move.at + move.count ? null : { r, c: c - move.count };
+    case 'sort':
+      return r >= move.range.r0 + (move.header ? 1 : 0) && r <= move.range.r1 && c >= move.range.c0 && c <= move.range.c1 ? null : { r, c };
+    default:
+      return { r, c };
+  }
+}
+
+/** A queued edit that points at the drawing before `move`, changed to follow its cells; null = it cannot. @param {EditIntent} it @param {EditIntent} move @returns {EditIntent | null} */
+function movedIntent(it, move) {
+  if (!('sheetId' in it) || !('sheetId' in move) || it.sheetId !== move.sheetId || !POSITION_KINDS.has(move.kind)) return it;
+  if (it.kind !== 'setCells') return POSITION_KINDS.has(it.kind) ? null : it;
+  /** @type {[number, number, string][]} */
+  const cells = [];
+  for (const [r, c, text] of it.cells) {
+    const p = movedCell(move, r, c);
+    if (!p) return null;
+    cells.push([p.r, p.c, text]);
+  }
+  return { ...it, cells };
+}
+
+/** The structural edit `editId` was accepted: the queued edits that point at the old drawing follow it. @param {number} editId @param {EditIntent} move */
+function moveQueuedEdits(editId, move) {
+  const g = G;
+  if (!g || g.kind !== 'sheet' || !MOVE_KINDS.has(move.kind)) return;
+  ownMove = { editId, intent: move };
+  let lost = 0;
+  g.sendQueue = g.sendQueue.filter((msg) => {
+    if (msg.type !== 'edit' || !drawnEdits.has(msg.editId)) return true;
+    const next = movedIntent(msg.intent, move);
+    if (next) {
+      msg.intent = next;
+      if (editorDraft?.editId === msg.editId && next.kind === 'setCells') [editorDraft.r, editorDraft.c] = next.cells[0];
+      return true;
+    }
+    lost++;
+    drawnEdits.delete(msg.editId);
+    dropIntentOverlay(msg.intent);
+    settleRollback(msg.editId, true);
+    return false;
+  });
+  if (lost) setStatusMessage('The cells moved before your next change; that change was not applied. Do it again.', 'warn');
+}
+
+/** The texts a queued edit shows before the host answers (the overlay was cleared). @param {EditIntent} intent */
+function showIntentOverlay(intent) {
+  if (intent.kind !== 'setCells' && !(intent.kind === 'clear' && intent.what === 'contents')) return;
+  const sheet = sheetIndexById(intent.sheetId);
+  if (sheet < 0) return;
+  if (intent.kind === 'setCells') {
+    if (intent.cells.length <= OVERLAY_MAX_CELLS) for (const [r, c, text] of intent.cells) setCellOverlay(sheet, r, c, text);
+  } else if (rangesCellCount(intent.ranges) <= OVERLAY_MAX_CELLS) {
+    for (const rg of intent.ranges) for (let r = rg.r0; r <= rg.r1; r++) for (let c = rg.c0; c <= rg.c1; c++) setCellOverlay(sheet, r, c, '');
+  }
+}
+
+/**
+ * Keeps an open cell editor through the invalidate of this panel's own structural edit: the box stays in the page (focus,
+ * caret and IME too) while the grid is rebuilt; releaseCellBox places it again. null = there is none, or its cell is gone.
+ * @param {EditIntent} move @param {WorkbookMeta} meta @returns {CellBox | null}
+ */
+function holdCellBox(move, meta) {
+  const box = G?.cellBox;
+  const id = box && box.mode !== 'view' ? G?.meta.sheets[box.sheet]?.id : undefined;
+  if (!box || id === undefined) return null;
+  const sheet = meta.sheets.findIndex((s) => s.id === id);
+  const here = 'sheetId' in move && move.sheetId === id;
+  const at = here && box.drawn ? movedCell(move, box.r, box.c) : { r: box.r, c: box.c };
+  if (sheet < 0 || !at) return null;
+  box.sheet = sheet;
+  [box.r, box.c] = [at.r, at.c];
+  // Another cell may be at this position now: its text is compared with once it is loaded (fillCellBox); until then any text counts as changed.
+  if (!box.drawn) box.initialValue = '\u0000';
+  box.loaded = false;
+  box.held = true;
+  return box;
+}
+
+/** @param {CellBox} box */
+function releaseCellBox(box) {
+  const g = G;
+  box.held = false;
+  if (!g || g.cellBox !== box) return;
+  const view = activeView();
+  const a = view.sel.active;
+  if (box.drawn && (a.r !== box.r || a.c !== box.c)) selectRange(view, { r0: box.r, c0: box.c, r1: box.r, c1: box.c });
+  box.el.setAttribute('aria-label', `${colName(box.c)}${box.r + 1} cell text`);
+  syncFormulaFromBox();
+  relayoutSoon();
+}
+
+// ----- EDITING: new sheet -----
+// (0.2.2) "+", Insert sheet and Duplicate open the new sheet when the host has it, which can take a second while a save
+// runs. Keys pressed before that belong to the new sheet (Excel shows it at once), so they wait and run there. A click
+// on a cell or tab, an edit or another box means that the user went on elsewhere: then the sheet does not open.
+
+/** The sheet this panel waits for. `sheet` / `sel`: what was active when it was asked for. @type {{ editId: number, sheet: SheetId | undefined, sel: Selection, keys: KeyboardEventInit[] } | null} */
+let newSheet = null;
+
+const NOT_OPEN_YET = 'The new sheet is not open yet. Do it again.';
+
+/** @param {EditIntent} intent  sheetAdd or sheetDuplicate */
+function addNewSheet(intent) {
+  const g = G;
+  if (!g) return;
+  g.dom.scroller.focus({ preventScroll: true }); // before the edit: an open editor commits first
+  if (newSheet?.keys.length && newSheetWaits()) return setStatusMessage(NOT_OPEN_YET, 'info');
+  const editId = nextEditId;
+  sendEdit(intent);
+  if (nextEditId === editId) return;
+  newSheet = { editId, sheet: undefined, sel: activeView().sel, keys: [] };
+  keepNewSheet();
+}
+
+/** Is a new sheet on its way, and the user still where it was asked for? */
+function newSheetWaits() {
+  const g = G;
+  const n = newSheet;
+  if (!g || !n || g.sheet < 0 || g.cellBox) return false;
+  const edits = [g.inFlightEdit, ...g.sendQueue].filter((m) => m?.type === 'edit');
+  const at = edits.findIndex((m) => m?.type === 'edit' && m.editId === n.editId);
+  if ((at < 0 && ownMove?.editId !== n.editId) || at < edits.length - 1) return false; // gone, or another edit after it
+  const focus = document.activeElement;
+  return n.sheet !== undefined && g.meta.sheets[g.sheet]?.id === n.sheet && activeView().sel === n.sel && (!focus || focus === document.body || focus === g.dom.scroller);
+}
+
+/** An earlier edit of this panel changed the drawing, not the user: the new sheet still opens. */
+function keepNewSheet() {
+  if (!G || !newSheet || G.sheet < 0) return;
+  newSheet.sheet = G.meta.sheets[G.sheet]?.id;
+  newSheet.sel = activeView().sel;
+}
+
+/** A key on the grid while a new sheet is on its way: kept for it, or refused when it cannot wait. @param {KeyboardEvent} e @returns {boolean} true when handled */
+function holdKey(e) {
+  const n = newSheet;
+  if (!n || !newSheetWaits()) return false;
+  const ctrl = e.ctrlKey || e.metaKey;
+  const plain = !ctrl && !e.altKey;
+  const k = e.key.toLowerCase();
+  const typed = editStartKey(e);
+  if (typed || (plain && /^( |Enter|Tab|Backspace|Delete|Escape)$/.test(e.key)) || (n.keys.length && ctrl && !e.altKey && !e.shiftKey && k === 's')) {
+    n.keys.push({ key: e.key, code: e.code, shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, altKey: e.altKey, metaKey: e.metaKey, modifierAltGraph: e.getModifierState('AltGraph') });
+    setStatusMessage('Adding the sheet…', 'info', 0);
+  } else if (typed === '' || (plain && e.key === 'F2') || (ctrl && ['v', 'x', 'b', 'i', 'u'].includes(k)) || (e.altKey && e.key === 'ArrowDown') || (n.keys.length && (/^(Arrow|Page|Home|End|Enter|Backspace|Delete)/.test(e.key) || (ctrl && (k === 'z' || k === 'y'))))) {
+    setStatusMessage(NOT_OPEN_YET, 'info');
+  } else return false;
+  e.preventDefault();
+  e.stopPropagation();
+  return true;
+}
+
+/** The new sheet is open: the keys that waited for it run now. @param {KeyboardEventInit[]} keys */
+function replayKeys(keys) {
+  for (const init of keys) {
+    if (!G) return;
+    const el = G.cellBox?.el;
+    const key = init.key ?? '';
+    // Text for an open editor (the caret is at the end): a script's key event types nothing.
+    if (el && (key === 'Backspace' || (key.length <= 2 && !(init.ctrlKey && key.toLowerCase() === 's')))) {
+      el.value = key === 'Backspace' ? [...el.value].slice(0, -1).join('') : el.value + key;
+      onCellBoxInput(el);
+    } else if ((el ?? G.dom.scroller).dispatchEvent(new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true })) && init.ctrlKey) sendCommand('save');
+  }
+}
+
 /** Drops the queued edits (and their overlay) because the file changed under them; a command that waited goes too. */
 function dropQueuedEdits() {
   const g = G;
@@ -6564,8 +6910,11 @@ function dropQueuedEdits() {
     if (msg.type !== 'edit') continue;
     edits++;
     dropIntentOverlay(msg.intent);
+    settleRollback(msg.editId, true);
   }
+  if (newSheet && g.sendQueue.some((m) => m.type === 'edit' && m.editId === newSheet?.editId)) newSheet = null;
   g.sendQueue = [];
+  drawnEdits.clear();
   if (edits > 0) setStatusMessage('The file changed; your last change was not applied.', 'warn');
   scheduleRender();
 }
@@ -6576,8 +6925,12 @@ function onEditResult(msg) {
   if (!g) return;
   const sent = g.inFlightEdit;
   if (!sent || sent.editId !== msg.editId) return;
+  const waits = newSheetWaits();
   g.inFlightEdit = null;
+  if (!msg.accepted && newSheet?.editId === msg.editId) newSheet = null;
   g.version = Math.max(g.version, msg.version);
+  drawnEdits.delete(msg.editId);
+  settleRollback(msg.editId, !msg.accepted);
   if (msg.accepted) {
     if (msg.sheets) for (const sm of msg.sheets) applySheetMeta(sm);
     if (msg.patches) applyPatches(msg.patches);
@@ -6586,21 +6939,50 @@ function onEditResult(msg) {
     if (msg.select) selectResult(msg.select);
     // Delete and paste change cells the user may not see: the live status says it was done (typing says nothing).
     const it = sent.intent;
-    if (it.kind === 'clear') setStatusMessage('Cleared.', 'info');
+    if (it.kind === 'clear') setStatusMessage(it.what === 'formats' ? 'Cleared the formats.' : it.what === 'all' ? 'Cleared the contents and the formats.' : 'Cleared.', 'info');
     else if (it.kind === 'setCells' && it.cells.length > 1) setStatusMessage(`Changed ${formatCount(it.cells.length)} cells.`, 'info');
     else if (STRUCTURE_DONE[it.kind]) setStatusMessage(structureDoneText(it), 'info');
-    else if (it.kind === 'replaceAll') setStatusMessage(replaceAllDoneText(msg.editId), 'info');
+    else if (it.kind === 'replaceAll') setStatusMessage(replaceAllDoneText(msg.editId, msg.replaced), 'info');
+    else if (toolDoneText(it)) setStatusMessage(toolDoneText(it), 'info');
+    moveQueuedEdits(msg.editId, it);
     findDataChanged();
   } else {
     dropIntentOverlay(sent.intent);
-    lastRejectReason = msg.reason || 'The change was not applied.';
-    setStatusMessage(lastRejectReason, 'warn');
+    const [text, title] = refusalText(msg.reason || 'The change was not applied.', msg.where);
+    lastRejectReason = text;
+    setStatusMessage(text, 'warn', 0, title);
     reopenRejectedDraft(msg.editId);
+    if (sent.intent.kind === 'sheetRename') reopenRefusedRename(sent.intent);
   }
+  // The host may have asked a question: when VS Code's dialog closes, the focus can stay outside this frame.
+  if ((sent.intent.kind === 'merge' || sent.intent.kind === 'sheetDelete') && !document.hasFocus() && (document.activeElement === g.dom.scroller || document.activeElement === document.body)) g.dom.scroller.focus({ preventScroll: true });
+  if (waits) keepNewSheet();
   scheduleRender();
   updateFormulaBar();
   scheduleStats();
   pumpSendQueue();
+}
+
+/**
+ * The status text of a refused edit with the first places the host names, and its tooltip with all of them.
+ * @param {string} reason @param {string[]} [where] places, or "+3 more" @returns {[string, string]}
+ */
+function refusalText(reason, where = []) {
+  /** @type {string[]} */
+  const places = [];
+  let more = 0;
+  for (const w of where) {
+    const n = /^\+(\d+) more$/.exec(w);
+    if (n) more += Number(n[1]);
+    else if (!reason.includes(w) && !places.includes(w)) places.push(w);
+  }
+  if (!places.length) return [reason, reason];
+  /** @param {number} n */
+  const list = (n) => {
+    const rest = Math.max(0, places.length - n) + more;
+    return `${reason} Where: ${places.slice(0, n).join(', ')}${rest ? `, +${rest} more` : ''}.`;
+  };
+  return [list(3), list(places.length)];
 }
 
 /** A patch from another source (another panel, undo / redo, recalc). @param {PatchMessage} msg */
@@ -6608,6 +6990,7 @@ function onPatch(msg) {
   const g = G;
   if (!g || msg.version < g.version) return;
   g.version = msg.version;
+  dropDoneText();
   dropQueuedEdits();
   findDataChanged();
   if (msg.styles) mergeStyles(msg.styles);
@@ -6680,6 +7063,16 @@ function applySheetMeta(sm) {
   const index = sheetIndexById(sm.id);
   if (!g || index < 0) return;
   g.meta.sheets[index] = sm;
+  if (sm.state === 'visible') g.revealed.delete(index);
+  else if (index === g.sheet && !g.revealed.has(index)) {
+    // The active sheet was hidden: the next visible one opens, else the one before it (Excel).
+    const next = g.meta.sheets.findIndex((s, i) => i > index && s.state === 'visible');
+    const to = next >= 0 ? next : g.meta.sheets.reduce((last, s, i) => (i < index && s.state === 'visible' ? i : last), -1);
+    if (to >= 0) {
+      activateSheet(to);
+      return;
+    }
+  }
   const view = g.views.get(index);
   if (view) {
     view.meta = sm;
@@ -6695,6 +7088,13 @@ function applySheetMeta(sm) {
       g.dom.scroller.setAttribute('aria-rowcount', String(view.maxR));
       g.dom.scroller.setAttribute('aria-colcount', String(view.maxC));
       g.selVersion++;
+      // A merge can cover the active cell (a range selected from right to left): its top-left cell is the active one.
+      const { active, ranges } = view.sel;
+      const m = masterOf(view, active.r, active.c);
+      if (m.r !== active.r || m.c !== active.c) {
+        const last = ranges[ranges.length - 1];
+        setSelection(view, ranges, m, { anchor: m, cursor: { r: last.r1, c: last.c1 }, reveal: null });
+      }
     }
   }
   renderTabs();
@@ -6763,6 +7163,7 @@ function clearSelectionContents(view) {
   const sheetId = view.meta.id;
   if (sheetId === undefined || !canClear()) return;
   const ranges = view.sel.ranges.map((rg) => ({ r0: rg.r0, c0: rg.c0, r1: rg.r1, c1: rg.c1 }));
+  if (hitsFilterHidden({ kind: 'clear', sheetId, ranges, what: 'contents' })) return; // before the overlay shows it
   if (ranges.length > 1000) {
     setStatusMessage('This change is too large (max 1,000 ranges).', 'warn');
     return;
@@ -6933,6 +7334,7 @@ function onGridPaste(e) {
   if (!g || !dt || g.cellBox || !isCellEditable()) return;
   e.preventDefault();
   e.stopPropagation();
+  if (newSheetWaits()) return setStatusMessage(NOT_OPEN_YET, 'info');
   const table = clipboardTable(dt);
   if (table === 'tooLarge') setStatusMessage(PASTE_TOO_LARGE, 'warn');
   else if (table && table.length > 0) pasteTable(activeView(), table);
@@ -7162,6 +7564,8 @@ function pasteTable(view, table) {
 // The row / column / cell context menu (contract §10; built for CSV in P3, reused by P4): insert and delete rows and
 // columns, clear contents, sort. It offers only the kinds in editState.kinds; the host still checks every edit and may
 // refuse it (for example column edits in a file split on spaces). One menu action = one `edit` = one undo step.
+// (0.2.2 S5) xlsx: the same menu once the host offers the P4 kinds (xlsxToolsOn), plus xlsx-only items: Clear formats,
+// Clear all, Merge / Unmerge cells, Filter… / Clear filter, Auto-fit row height / column width.
 
 /** The live status text of a finished structure edit. @type {Partial<Record<EditKind, true>>} */
 const STRUCTURE_DONE = { insertRows: true, deleteRows: true, insertCols: true, deleteCols: true, sort: true };
@@ -7268,6 +7672,7 @@ function structureEntries(view, scope) {
   }
   addGroup(del);
   if (canClear()) addGroup([{ label: 'Clear contents', hint: 'Delete', run: () => runClear() }]);
+  if (G?.kind === 'sheet') addGroup(xlsxMenuEntries(view, scope));
   if (scope !== 'row' && hasEditKind('sort')) {
     const key = view.sel.active.c;
     const sortRange = { r0: 0, c0: 0, r1: Math.max(0, nRows - 1), c1: Math.max(0, nCols - 1) };
@@ -7281,11 +7686,71 @@ function structureEntries(view, scope) {
   return out;
 }
 
+/**
+ * (0.2.2) The xlsx-only items of the row / column / cell menu, each only while the host offers its kind.
+ * @param {SheetView} view @param {'row' | 'col' | 'cell'} scope @returns {MenuEntry[]}
+ */
+function xlsxMenuEntries(view, scope) {
+  const sheetId = view.meta.id;
+  if (sheetId === undefined || !xlsxToolsOn()) return [];
+  /** @type {MenuEntry[]} */
+  const out = [];
+  if (hasEditKind('clear')) {
+    out.push({ label: 'Clear formats', run: () => runClearFormats(view, 'formats') });
+    out.push({ label: 'Clear all', title: 'Clears the contents and the formats.', run: () => runClearFormats(view, 'all') });
+  }
+  const rg = view.sel.ranges[view.sel.ranges.length - 1];
+  if (scope === 'cell' && hasEditKind('merge')) {
+    const why = mergeProblem(view);
+    out.push({ label: 'Merge cells', disabled: !!why, title: why || undefined, run: () => runMerge(view) });
+  }
+  if (hasEditKind('unmerge') && selectionMerge(view) >= 0) {
+    const many = view.sel.ranges.length > 1;
+    out.push({ label: 'Unmerge cells', disabled: many, title: many ? UNMERGE_ONE_RANGE_TEXT : undefined, run: () => runUnmerge(view) });
+  }
+  if (hasEditKind('resize') && rg) {
+    // The lines of the last range within the used area; null when more than one resize may change.
+    /** @param {number} a @param {number} b @returns {number[] | null} */
+    const lines = (a, b) => (b - a >= RESIZE_MAX_LINES ? null : Array.from({ length: Math.max(0, b - a + 1) }, (_, k) => a + k));
+    const rows = lines(rg.r0, Math.min(rg.r1, view.meta.rowCount - 1));
+    const cols = lines(rg.c0, Math.min(rg.c1, view.meta.colCount - 1));
+    /** @param {'row' | 'col'} axis @param {number[] | null} list @returns {MenuEntry[]} */
+    const items = (axis, list) => {
+      const name = axis === 'col' ? 'column' : 'row';
+      const off = !list || !list.length;
+      const title = list ? undefined : `Select at most ${formatCount(RESIZE_MAX_LINES)} ${name}s.`;
+      return [
+        { label: axis === 'col' ? 'Column width…' : 'Row height…', disabled: off, title, run: () => list && openSizeDialog(view, axis, list) },
+        { label: `Auto-fit ${name} ${axis === 'col' ? 'width' : 'height'}`, disabled: off, title, run: () => list && autoFit(view, axis, list) },
+      ];
+    };
+    if (scope !== 'col') out.push(...items('row', rows));
+    if (scope !== 'row') out.push(...items('col', cols));
+  }
+  if (scope !== 'row' && canFilter()) {
+    const c = view.sel.active.c;
+    out.push({ label: 'Filter…', hint: 'Alt+Down', run: () => openFilter(view, c) });
+    if (columnFilter(view, c)) out.push({ label: 'Clear filter', hint: `column ${colName(c)}`, run: () => clearFilter(view, c) });
+  }
+  return out;
+}
+
 /** The menu's Clear contents (the same edit as the Delete key). */
 function runClear() {
   closeMenu();
   G?.dom.scroller.focus({ preventScroll: true });
   clearSelectionContents(activeView());
+}
+
+/** The menu's Clear formats / Clear all, one edit for all ranges of the selection. @param {SheetView} view @param {'formats' | 'all'} what */
+function runClearFormats(view, what) {
+  if (view.meta.id === undefined) return;
+  if (view.sel.ranges.length > 1000) {
+    closeMenu();
+    setStatusMessage('This change is too large (max 1,000 ranges).', 'warn');
+    return;
+  }
+  runStructureEdit({ kind: 'clear', sheetId: view.meta.id, ranges: view.sel.ranges.map((rg) => ({ r0: rg.r0, c0: rg.c0, r1: rg.r1, c1: rg.c1 })), what });
 }
 
 /** Sends a structure edit; the focus goes back to the grid. @param {EditIntent} intent */
@@ -7301,7 +7766,8 @@ let ctxKeyAt = 0;
 /** @param {MouseEvent} e */
 function onGridContextMenu(e) {
   const g = G;
-  if (!g || g.sheet < 0 || g.kind !== 'csv') return; // an xlsx grid keeps VS Code's own menu (Cut / Copy / Paste)
+  // An xlsx grid keeps VS Code's own menu (Cut / Copy / Paste) until the host offers the P4 kinds (0.2.2, dark launch).
+  if (!g || g.sheet < 0 || (g.kind !== 'csv' && !xlsxToolsOn())) return;
   if (Date.now() - ctxKeyAt < 500) {
     e.preventDefault();
     return;
@@ -7319,11 +7785,13 @@ function onGridContextMenu(e) {
   const scope = hit.area === 'rowhdr' ? 'row' : hit.area === 'colhdr' ? 'col' : 'cell';
   if (structureEntries(view, scope).length === 0) return; // nothing to offer: VS Code's own menu, and the selection stays
   // A right click inside the selection keeps it (the menu acts on it); else it selects the cell / row / column first.
+  // On a header: only whole rows / columns count, and only the last range, the one the menu inserts at and deletes.
+  const last = view.sel.ranges[view.sel.ranges.length - 1];
   if (scope === 'cell') {
     if (!selectionContains(view, hit.r, hit.c)) selectCell(view, hit.r, hit.c);
   } else if (scope === 'row') {
-    if (!view.sel.ranges.some((rg) => hit.r >= rg.r0 && hit.r <= rg.r1 && rg.c0 === 0)) selectLines(view, 'rows', hit.r, hit.r, false);
-  } else if (!view.sel.ranges.some((rg) => hit.c >= rg.c0 && hit.c <= rg.c1 && rg.r0 === 0)) selectLines(view, 'cols', hit.c, hit.c, false);
+    if (!last || !isFullRows(view, last) || hit.r < last.r0 || hit.r > last.r1) selectLines(view, 'rows', hit.r, hit.r, false);
+  } else if (!last || !isFullCols(view, last) || hit.c < last.c0 || hit.c > last.c1) selectLines(view, 'cols', hit.c, hit.c, false);
   if (!openStructureMenu(view, scope, e.clientX, e.clientY)) return; // nothing to offer: VS Code's own menu
   e.preventDefault();
   e.stopPropagation();
@@ -7336,7 +7804,7 @@ function onGridContextMenu(e) {
  */
 function openContextMenuAtActive(view) {
   const g = G;
-  if (!g || g.kind !== 'csv' || !view.L) return false;
+  if (!g || (g.kind !== 'csv' && !xlsxToolsOn()) || !view.L) return false;
   const a = view.sel.active;
   scrollCellIntoView(view, a.r, a.c);
   const L = /** @type {Layout} */ (view.L);
@@ -7377,6 +7845,8 @@ function openStructureMenu(view, scope, x, y) {
         title: en.title,
         onclick: () => {
           if (en.disabled) return;
+          closeMenu();
+          G?.dom.scroller.focus({ preventScroll: true });
           en.run();
         },
       },
@@ -7428,9 +7898,11 @@ function openStructureMenu(view, scope, x, y) {
 // the file text): `find` answers with the matches (`all`, for the count) or one match (`next` / `prev`, from the active
 // cell). Replace changes the active cell if it matches (one `setCells`), then moves on; Replace All is ONE `replaceAll`
 // edit (one undo step) that the host plans over every value.
+// (0.2.2 S5) xlsx: the same bar, with two more options shown only for xlsx: Search formulas (lookIn) and Search all
+// sheets (scope); a match on another sheet opens that sheet. Offered only with the P4 kinds (xlsxToolsOn, dark launch).
 
 /** Options kept while the view is open (also when the bar is closed and opened again). */
-const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, regex: false };
+const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, regex: false, formulas: false, workbook: false };
 
 /**
  * @typedef {object} FindUi
@@ -7443,6 +7915,8 @@ const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, re
  * @property {HTMLButtonElement} caseBtn
  * @property {HTMLButtonElement} wholeBtn
  * @property {HTMLButtonElement} regexBtn
+ * @property {HTMLButtonElement} formulasBtn  xlsx: search the formulas instead of the values
+ * @property {HTMLButtonElement} workbookBtn  xlsx: search every sheet
  * @property {HTMLButtonElement} replaceBtn
  * @property {HTMLButtonElement} replaceAllBtn
  * @property {boolean} replaceOpen
@@ -7452,8 +7926,11 @@ const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, re
  * @property {number} [replaceAfterFind]  id of the 'all' request whose answer Replace all waits for (0 = none)
  * @property {number} navSeq  id of the last next / prev request
  * @property {ReturnType<typeof setTimeout> | undefined} timer
- * @property {{ r: number, c: number }[]} all  matches of the last 'all' answer (row-major)
+ * @property {{ r: number, c: number, sheetId: SheetId }[]} all  matches of the last 'all' answer (row-major)
  * @property {number} total  cells that match (all of them, even when `all` is cut)
+ * @property {string} allQuery  the query of the last 'all' request (JSON)
+ * @property {string} listQuery  the query `all` and `total` belong to (JSON)
+ * @property {boolean} counting  xlsx: a next / prev match came first; the count of this query is still on its way
  * @property {boolean} truncated
  * @property {string} error  the host's message about the pattern / a stopped search, '' when fine
  * @property {{ editId: number, total: number } | null} replacing  the Replace All in flight
@@ -7462,9 +7939,9 @@ const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, re
 /** @type {FindUi | null} */
 let findUi = null;
 
-/** @returns {boolean} Is Find available in this view? (delimited text; xlsx gets it with its own host handler) */
+/** @returns {boolean} Is Find available in this view? (delimited text; xlsx once the host offers the P4 kinds) */
 function canFind() {
-  return !!G && G.kind === 'csv' && G.sheet >= 0;
+  return !!G && G.sheet >= 0 && (G.kind === 'csv' || xlsxToolsOn());
 }
 
 /**
@@ -7518,7 +7995,7 @@ function disposeFindBar() {
 function buildFindBar() {
   /** @param {string} label @param {string} text @param {string} title @param {() => void} onclick */
   const button = (label, text, title, onclick) => /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-find-btn', type: 'button', 'aria-label': label, title, onclick }, text));
-  /** @param {string} label @param {string} text @param {string} title @param {'matchCase' | 'wholeCell' | 'regex'} opt */
+  /** @param {string} label @param {string} text @param {string} title @param {'matchCase' | 'wholeCell' | 'regex' | 'formulas' | 'workbook'} opt */
   const toggleBtn = (label, text, title, opt) => {
     const b = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-find-btn fv-find-opt', type: 'button', 'aria-label': label, 'aria-pressed': String(findOpts[opt]), title }, text));
     b.addEventListener('click', (ev) => {
@@ -7542,6 +8019,10 @@ function buildFindBar() {
   const caseBtn = toggleBtn('Match case', 'Aa', 'Match case (Alt+C)', 'matchCase');
   const wholeBtn = toggleBtn('Match the whole cell', 'Cell', 'Match the whole cell (Alt+W)', 'wholeCell');
   const regexBtn = toggleBtn('Use regular expression', '.*', 'Use regular expression (Alt+R)', 'regex');
+  const formulasBtn = toggleBtn('Search formulas', 'fx', 'Search formulas instead of values (Alt+L)', 'formulas');
+  const workbookBtn = toggleBtn('Search all sheets', 'All', 'Search all sheets (Alt+B)', 'workbook');
+  formulasBtn.hidden = true;
+  workbookBtn.hidden = true;
   const replaceBtn = button('Replace', 'Replace', 'Replace this cell, then go to the next match (Enter)', () => findReplaceOne());
   const replaceAllBtn = button('Replace all', 'Replace all', 'Replace in every matching cell: one undo step (Ctrl+Alt+Enter)', () => findReplaceAll());
   const replaceRow = h('div', { class: 'fv-find-row fv-find-replace', hidden: true }, replace, replaceBtn, replaceAllBtn);
@@ -7556,6 +8037,8 @@ function buildFindBar() {
       caseBtn,
       wholeBtn,
       regexBtn,
+      formulasBtn,
+      workbookBtn,
       count,
       button('Previous match', '↑', 'Previous match (Shift+Enter)', () => findStep('prev')),
       button('Next match', '↓', 'Next match (Enter)', () => findStep('next')),
@@ -7564,7 +8047,7 @@ function buildFindBar() {
     replaceRow,
   );
   /** @type {FindUi} */
-  const ui = { el, find, replace, replaceRow, toggle, count, caseBtn, wholeBtn, regexBtn, replaceBtn, replaceAllBtn, replaceOpen: false, seq: 0, allSeq: 0, navSeq: 0, timer: undefined, all: [], total: 0, truncated: false, error: '', replacing: null };
+  const ui = { el, find, replace, replaceRow, toggle, count, caseBtn, wholeBtn, regexBtn, formulasBtn, workbookBtn, replaceBtn, replaceAllBtn, replaceOpen: false, seq: 0, allSeq: 0, navSeq: 0, timer: undefined, all: [], total: 0, allQuery: '', listQuery: '', counting: false, truncated: false, error: '', replacing: null };
   find.addEventListener('input', () => {
     findOpts.text = find.value;
     scheduleFind(150);
@@ -7588,7 +8071,7 @@ function onFindKeyDown(e) {
     return;
   }
   // Alt+C / W / R by physical key: on macOS Option+C types another character, so `key` is not 'c'
-  const altLetter = e.altKey && !ctrl && !e.shiftKey ? (e.code === 'KeyC' ? 'c' : e.code === 'KeyW' ? 'w' : e.code === 'KeyR' ? 'r' : key) : '';
+  const altLetter = e.altKey && !ctrl && !e.shiftKey ? (e.code === 'KeyC' ? 'c' : e.code === 'KeyW' ? 'w' : e.code === 'KeyR' ? 'r' : e.code === 'KeyL' ? 'l' : e.code === 'KeyB' ? 'b' : key) : '';
   // Enter belongs to the two boxes only: on a button it must keep its own click (Close, Replace all, the options)
   const inBox = e.target === ui.find || e.target === ui.replace;
   if (e.key === 'Escape') closeFindBar();
@@ -7596,6 +8079,7 @@ function onFindKeyDown(e) {
   else if (e.key === 'Enter' && !ctrl && !e.altKey && inBox && e.target === ui.replace) findReplaceOne();
   else if (e.key === 'Enter' && !ctrl && !e.altKey && inBox) findStep(e.shiftKey ? 'prev' : 'next');
   else if (altLetter === 'c' || altLetter === 'w' || altLetter === 'r') (altLetter === 'c' ? ui.caseBtn : altLetter === 'w' ? ui.wholeBtn : ui.regexBtn).click();
+  else if ((altLetter === 'l' || altLetter === 'b') && G?.kind === 'sheet') (altLetter === 'l' ? ui.formulasBtn : ui.workbookBtn).click();
   else return;
   e.preventDefault();
   e.stopPropagation();
@@ -7615,6 +8099,9 @@ function updateFindBar() {
   if (!ui) return;
   const canReplace = hasEditKind('replaceAll') || hasEditKind('setCells');
   const open = ui.replaceOpen && canReplace;
+  ui.formulasBtn.hidden = G?.kind !== 'sheet';
+  ui.workbookBtn.hidden = G?.kind !== 'sheet';
+  ui.find.title = G?.kind === 'sheet' ? '* finds any characters, ? finds one character; type ~* or ~? to find * or ? itself' : '';
   ui.replaceRow.hidden = !open;
   ui.toggle.hidden = !canReplace;
   ui.toggle.textContent = open ? '▾' : '▸';
@@ -7631,7 +8118,14 @@ function updateFindBar() {
 
 /** @returns {FindQuery} */
 function currentFindQuery() {
-  return { scope: 'csv', text: findOpts.text, matchCase: findOpts.matchCase, regex: findOpts.regex, wholeCell: findOpts.wholeCell, lookIn: 'values' };
+  const xlsx = G?.kind === 'sheet';
+  const scope = !xlsx ? 'csv' : findOpts.workbook ? 'workbook' : (activeView().meta.id ?? 'workbook');
+  return { scope, text: findOpts.text, matchCase: findOpts.matchCase, regex: findOpts.regex, wholeCell: findOpts.wholeCell, lookIn: xlsx && findOpts.formulas ? 'formulas' : 'values' };
+}
+
+/** @returns {SheetId} the sheet id a Find match / request is about ('csv' for delimited text) */
+function findSheetId() {
+  return G?.kind === 'sheet' ? (activeView().meta.id ?? '') : 'csv';
 }
 
 /** Looks again for the matches shortly (typing, an option changed). @param {number} delay */
@@ -7661,11 +8155,14 @@ function requestAll() {
     ui.truncated = false;
     ui.error = '';
     ui.stale = false;
+    ui.counting = false;
     updateFindCount();
     return;
   }
   ui.allSeq = ++ui.seq;
-  post({ type: 'find', reqId: ui.allSeq, query: currentFindQuery(), direction: 'all' });
+  const query = currentFindQuery();
+  ui.allQuery = JSON.stringify(query);
+  post({ type: 'find', reqId: ui.allSeq, query, direction: 'all' });
 }
 
 /**
@@ -7688,8 +8185,25 @@ function findStep(direction) {
   const a = activeView().sel.active;
   ui.navSeq = ++ui.seq;
   findNavAt = Date.now();
-  post({ type: 'find', reqId: ui.navSeq, query: currentFindQuery(), from: { sheetId: 'csv', r: a.r, c: a.c }, direction });
+  post({ type: 'find', reqId: ui.navSeq, query: currentFindQuery(), from: { sheetId: findSheetId(), r: a.r, c: a.c }, direction });
   return true;
+}
+
+/** The match to name in the status, `name`: its sheet ('' = not needed). Its rows may still be on their way (onRows). @type {{ sheet: number, r: number, c: number, name: string } | null} */
+let foundCell = null;
+
+/** The focus stays in the Find box, so the grid does not announce the match: the status says it (again with the text once the rows are here). */
+function sayFound() {
+  const f = foundCell;
+  if (!f || !G) return;
+  const a = G.sheet === f.sheet ? activeView().sel.active : null;
+  if (!a || a.r !== f.r || a.c !== f.c) {
+    foundCell = null;
+    return;
+  }
+  if (getRow(f.sheet, f.r) !== undefined) foundCell = null;
+  const shown = displayText(cellAt(activeView(), f.r, f.c));
+  setStatusMessage(`${f.name ? `${f.name}, ` : ''}${colName(f.c)}${f.r + 1}${shown ? ': ' + shown.slice(0, 60) : ''}`, 'info');
 }
 
 /** When the last next / prev request was sent (0 = answered): Replace waits for the answer, else it would replace the same cell twice. */
@@ -7700,8 +8214,10 @@ function onFindResult(msg) {
   const ui = findUi;
   if (!ui || !G || !canFind()) return;
   if (msg.reqId === ui.allSeq) {
-    ui.all = msg.matches.map((m) => ({ r: m.r, c: m.c }));
+    ui.all = msg.matches.map((m) => ({ r: m.r, c: m.c, sheetId: m.sheetId }));
     ui.total = msg.total;
+    ui.listQuery = ui.allQuery;
+    ui.counting = false;
     ui.truncated = msg.truncated;
     ui.error = msg.error ?? '';
     if (ui.timer === undefined) ui.stale = false; // else a newer search is still waiting to be sent
@@ -7714,20 +8230,34 @@ function onFindResult(msg) {
     findNavAt = 0;
     ui.error = msg.error ?? '';
     const m = msg.matches[0];
-    if (m) {
+    if (!msg.totalUnknown) {
+      if (m || !ui.error) ui.total = msg.total;
+      ui.counting = false;
+    } else if (ui.listQuery !== JSON.stringify(currentFindQuery())) {
+      // the list is for another search; the count of this one comes with its 'all' answer
+      ui.all = [];
+      ui.total = 0;
+      ui.counting = true;
+    } else if (m && ui.total === 0) {
+      ui.total = 1; // the count was stopped before this match
+      ui.truncated = true;
+    }
+    // xlsx: a match on another sheet opens it (Search all sheets); Excel skips hidden sheets, so one is never opened
+    const at = m && G.kind === 'sheet' ? sheetIndexById(m.sheetId) : -1;
+    const onHidden = !!m && at >= 0 && G.meta.sheets[at].state !== 'visible' && !G.revealed.has(at);
+    if (m && !onHidden) {
+      if (at >= 0 && at !== G.sheet) activateSheet(at);
       const view = activeView();
       selectCell(view, m.r, m.c);
       scrollCellIntoView(view, m.r, m.c);
-      ui.total = msg.total;
-    } else if (!ui.error) {
-      ui.total = 0;
     }
     updateFindCount();
     if (ui.error) setStatusMessage(ui.error, 'warn');
+    else if (onHidden) setStatusMessage('The match is on a hidden sheet. Unhide the sheet to see it.', 'info');
     else if (m) {
-      // the focus stays in the Find box, so the grid does not announce the cell: say it here (the count says "No results" itself)
-      const shown = displayText(cellAt(activeView(), m.r, m.c));
-      setStatusMessage(`${colName(m.c)}${m.r + 1}${shown ? ': ' + shown.slice(0, 60) : ''}`, 'info');
+      const a = activeView().sel.active; // the top-left cell when the match is in a merged area
+      foundCell = { sheet: G.sheet, r: a.r, c: a.c, name: G.kind === 'sheet' && findOpts.workbook ? activeView().meta.name : '' };
+      sayFound(); // the count says "No results" itself
     }
   }
 }
@@ -7738,11 +8268,13 @@ function updateFindCount() {
   if (!ui) return;
   let text = '';
   if (findOpts.text !== '') {
-    if (ui.error && ui.total === 0) text = ui.truncated ? 'Stopped' : 'Invalid'; // a stopped search had a valid pattern
+    if (ui.counting) text = 'Searching…';
+    else if (ui.error && ui.total === 0) text = ui.truncated ? 'Stopped' : 'Invalid'; // a stopped search had a valid pattern
     else if (ui.total === 0) text = 'No results';
     else {
       const a = G && G.sheet >= 0 ? activeView().sel.active : null;
-      const at = a && !ui.truncated ? ui.all.findIndex((m) => m.r === a.r && m.c === a.c) : -1;
+      const id = a ? findSheetId() : '';
+      const at = a && !ui.truncated ? ui.all.findIndex((m) => m.r === a.r && m.c === a.c && (m.sheetId === id || G?.kind === 'csv')) : -1;
       const total = `${formatCount(ui.total)}${ui.truncated ? '+' : ''}`;
       text = at >= 0 ? `${formatCount(at + 1)} of ${total}` : `${total} found`;
     }
@@ -7752,12 +8284,47 @@ function updateFindCount() {
   ui.count.classList.toggle('fv-find-bad', ui.error !== '' && ui.total === 0);
 }
 
+/** @returns {boolean} xlsx: the search text has Excel's wildcards (* ? ~) */
+function findHasWildcards() {
+  return G?.kind === 'sheet' && !findOpts.regex && /[*?~]/.test(findOpts.text);
+}
+
 /**
- * The expression for the current options, the same rules as the host's csvFindPattern (only used on ONE cell value of a
- * pattern the host has already accepted). @returns {RegExp | null}
+ * Excel's wildcards as a regular expression source, the same rules as the host's xlsxFindPattern (src/renderers/sheet.ts).
+ * @param {string} text @param {boolean} wholeCell @returns {string} '' when nothing is left to search
+ */
+function findWildcardSource(text, wholeCell) {
+  const parts = [''];
+  for (let i = 0; i < text.length; i++) {
+    let ch = text[i];
+    if (ch === '*') {
+      parts.push('');
+      continue;
+    }
+    const any = ch === '?';
+    if (ch === '~') ch = text[++i] ?? '';
+    parts[parts.length - 1] += any ? '[\\s\\S]' : ch.replace(/[.*+?^${}()|[\]\\/]/, '\\$&');
+  }
+  const openEnd = parts.length > 1 && parts[parts.length - 1] === '';
+  const middle = parts.slice(1).filter((part) => part !== '');
+  let source = parts[0];
+  middle.forEach((part, k) => {
+    source += wholeCell && !openEnd && k === middle.length - 1 ? `[\\s\\S]*${part}` : `(?=([\\s\\S]*?${part}))(?:\\${k + 1})`;
+  });
+  if (openEnd) source += source ? '[\\s\\S]*' : '[\\s\\S]+';
+  return source;
+}
+
+/**
+ * The expression for the current options, the same rules as the host's csvFindPattern / xlsxFindPattern (only used on ONE
+ * cell value of a pattern the host has already accepted). @returns {RegExp | null}
  */
 function findRegexLocal() {
   if (findOpts.text === '' || findUi?.error) return null;
+  if (findHasWildcards()) {
+    const wild = findWildcardSource(findOpts.text, findOpts.wholeCell);
+    return wild ? new RegExp(findOpts.wholeCell ? `^(?:${wild})$` : wild, findOpts.matchCase ? 'g' : 'gi') : null;
+  }
   let source = findOpts.regex ? findOpts.text : findOpts.text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
   if (findOpts.wholeCell) source = `^(?:${source})$`;
   try {
@@ -7800,10 +8367,16 @@ function findReplaceOne() {
   const re = findRegexLocal();
   if (!re || sheetId === undefined) return;
   const cell = cellAt(view, a.r, a.c);
+  // xlsx: a formula is replaced only when the search looks in formulas (its value is the formula's result)
+  if (G?.kind === 'sheet' && cell?.f && !findOpts.formulas) {
+    setStatusMessage('This cell has a formula: turn on Search formulas to replace in it.', 'info');
+    findStep('next');
+    return;
+  }
   const value = cell ? rawValue(cell) : '';
   // the host bounds regex work by cell length (many * + in a row backtrack for ever on a long value): the same guard here
-  if (findOpts.regex && value.length > findRegexCellLimit(findOpts.text)) {
-    setStatusMessage('This value is too long for this regular expression; it was not replaced.', 'warn');
+  if (value.length > (findOpts.regex ? findRegexCellLimit(findOpts.text) : findHasWildcards() && !findOpts.wholeCell ? 2000 : Infinity)) {
+    setStatusMessage(`This value is too long for this ${findOpts.regex ? 'regular expression' : 'search pattern'}; it was not replaced.`, 'warn');
     return;
   }
   re.lastIndex = 0;
@@ -7852,12 +8425,13 @@ function findReplaceAll() {
   if (nextEditId !== editId) ui.replacing = { editId, total: ui.total }; // only when an edit was really sent
 }
 
-/** @param {number} editId @returns {string} the live status after a Replace All */
-function replaceAllDoneText(editId) {
+/** @param {number} editId @param {number | undefined} replaced  the host's count (xlsx) @returns {string} the live status after a Replace All */
+function replaceAllDoneText(editId, replaced) {
   const r = findUi?.replacing;
   if (findUi && r && r.editId === editId) {
     findUi.replacing = null;
-    return `Replaced in ${countOf(r.total, 'cell')}.`;
+    if (replaced === 0) return 'Nothing to replace.';
+    return `Replaced in ${countOf(replaced ?? r.total, 'cell')}.`;
   }
   return 'Replaced.';
 }
@@ -7984,6 +8558,679 @@ function parseRangeRef(ref, view) {
   return null;
 }
 
+// ----- FILTER -----
+// (0.2.2 S5) Column filter, view-only (D-042): it hides rows in THIS panel only and never changes the document. Alt+Down
+// on a cell or "Filter…" in the column / cell menu asks the host for the column's values (`filter` without `keep`) and
+// shows them as check boxes; OK sends the kept values (`keep`), Clear filter sends `keep: null`; the host answers with the
+// rows to hide (`filterResult.hidden`), which the layout gives zero height. Dark launch: only while the host offers
+// `sort` (Excel's Sort & Filter group). A reload of the sheet (invalidate with meta) drops the panel's filters.
+
+/**
+ * @typedef {object} FilterDialog
+ * @property {HTMLElement} el
+ * @property {HTMLElement} list
+ * @property {HTMLElement} note
+ * @property {SheetId} sheetId
+ * @property {number} col
+ * @property {number} reqId  the value-list request
+ * @property {HTMLInputElement} [others]  "Values not listed": only when the host cut the list
+ */
+
+/** What a filtered column shows: the values in `keep`, or every value except `drop` (the list was cut). @typedef {{ keep: string[] } | { drop: string[] }} ColumnFilter */
+
+/** @type {FilterDialog | null} */
+let filterUi = null;
+let filterSeq = 0;
+/** Filters applied in this panel: sheet id -> column -> filter. @type {Map<SheetId, Map<number, ColumnFilter>>} */
+const panelFilters = new Map();
+/** Requests that apply / clear a filter, by reqId. @type {Map<number, { sheetId: SheetId, col: number, filter: ColumnFilter | null }>} */
+const filterApplies = new Map();
+
+/** @returns {boolean} the column filter is offered (xlsx, host offers `sort`) */
+function canFilter() {
+  return xlsxToolsOn() && hasEditKind('sort');
+}
+
+/** @param {SheetView} view @param {number} c @returns {ColumnFilter | undefined} the filter of column c */
+function columnFilter(view, c) {
+  return view.meta.id === undefined ? undefined : panelFilters.get(view.meta.id)?.get(c);
+}
+
+/**
+ * Opens the filter dialog of column `c` under its header and asks the host for the values.
+ * @param {SheetView} view @param {number} c @returns {boolean} false when filtering is not offered
+ */
+function openFilter(view, c) {
+  const g = G;
+  if (!g || !canFilter() || view.meta.id === undefined || !view.L) return false;
+  closeFilter(false);
+  closeMenu();
+  const sheetId = view.meta.id;
+  const reqId = ++filterSeq;
+  const filtered = !!columnFilter(view, c);
+  const list = h('div', { class: 'fv-filter-list', role: 'group', 'aria-label': 'Values' });
+  const note = h('div', { class: 'fv-filter-note', role: 'status', 'aria-live': 'polite' }, 'Loading the values…');
+  /** @param {string} text @param {() => void} run @param {boolean} [primary] */
+  const button = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
+  const el = h(
+    'div',
+    { class: 'fv-filter', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Filter column ${colName(c)}`, tabindex: '-1', dir: view.L.rtl ? 'rtl' : 'ltr' },
+    h('div', { class: 'fv-filter-title', 'aria-hidden': 'true' }, `Filter column ${colName(c)}`),
+    note,
+    list,
+    h(
+      'div',
+      { class: 'fv-filter-buttons' },
+      button('OK', () => applyFilterDialog(), true),
+      button('Cancel', () => closeFilter(true)),
+      filtered ? button('Clear filter', () => clearFilter(view, c)) : null,
+    ),
+  );
+  el.addEventListener('keydown', (e) => {
+    if (trapTab(el, e)) return;
+    if (e.key === 'Escape') closeFilter(true);
+    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) applyFilterDialog();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  el.addEventListener('focusout', (e) => {
+    const to = /** @type {Node | null} */ (e.relatedTarget);
+    if (filterUi && filterUi.el === el && to && !el.contains(to)) closeFilter(false);
+  });
+  filterUi = { el, list, note, sheetId, col: c, reqId };
+  root.appendChild(el);
+  // Under the column's header cell (screen coordinates: mirrored on a right-to-left sheet).
+  const L = view.L;
+  const sc = g.dom.scroller;
+  const rect = sc.getBoundingClientRect();
+  const vx = L.hdrW + L.colLeft[c] - (c >= L.fc ? sc.scrollLeft : 0);
+  const x = view.L.rtl ? clientXOf(rect, vx) - el.offsetWidth : clientXOf(rect, vx);
+  el.style.left = `${clamp(x, 4, Math.max(4, window.innerWidth - el.offsetWidth - 4))}px`;
+  el.style.top = `${clamp(rect.top + L.hdrH, 4, Math.max(4, window.innerHeight - el.offsetHeight - 4))}px`;
+  el.focus({ preventScroll: true });
+  post({ type: 'filter', reqId, sheetId, col: c });
+  return true;
+}
+
+/**
+ * Tab / Shift+Tab in a modal dialog: from the last control back to the first (and the other way).
+ * @param {HTMLElement} el @param {KeyboardEvent} e @returns {boolean} true when handled
+ */
+function trapTab(el, e) {
+  if (e.key !== 'Tab' || e.ctrlKey || e.altKey || e.metaKey) return false;
+  const list = /** @type {HTMLElement[]} */ ([...el.querySelectorAll('input, button')]).filter((x) => x.offsetParent !== null && !(/** @type {HTMLButtonElement} */ (x).disabled));
+  const at = list.indexOf(/** @type {HTMLElement} */ (document.activeElement));
+  if (!list.length || (e.shiftKey ? at > 0 : at >= 0 && at < list.length - 1)) return false;
+  e.preventDefault();
+  e.stopPropagation();
+  list[e.shiftKey ? list.length - 1 : 0].focus();
+  return true;
+}
+
+/** @param {boolean} focusGrid give the focus back to the grid (Escape, Cancel, OK) */
+function closeFilter(focusGrid) {
+  const ui = filterUi;
+  if (!ui) return;
+  filterUi = null;
+  ui.el.remove();
+  if (focusGrid) G?.dom.scroller.focus({ preventScroll: true });
+}
+
+/** Excel's filter treats these texts as one value: case and spaces at the ends do not matter (same as the host's filterKey). @param {string} text */
+const filterKey = (text) => text.replace(/^ +| +$/g, '').toUpperCase();
+
+/** The value list arrived: one check box per value (checked = shown), "Select all" first. @param {FilterDialog} ui @param {FilterResultMessage} msg */
+function fillFilterDialog(ui, msg) {
+  const view = G?.views.get(sheetIndexById(ui.sheetId));
+  const kept = view ? columnFilter(view, ui.col) : undefined;
+  const named = kept && new Set(('keep' in kept ? kept.keep : kept.drop).map(filterKey));
+  /** @param {string} text */
+  const isShown = (text) => !kept || !named || named.has(filterKey(text)) === 'keep' in kept;
+  const values = msg.values ?? [];
+  ui.note.textContent = msg.error ? msg.error : msg.truncated ? 'Only the first values are listed.' : values.length ? '' : 'This column has no values.';
+  ui.note.hidden = ui.note.textContent === '';
+  /** @param {string} text @param {boolean} checked @param {string} [value] @param {number} [count] */
+  const box = (text, checked, value, count) => {
+    const input = /** @type {HTMLInputElement} */ (h('input', { type: 'checkbox', dataset: value !== undefined ? { value } : {} }));
+    input.checked = checked;
+    // <bdi>: on a right-to-left sheet the value keeps its own direction and does not mix with the count.
+    return { label: h('label', { class: 'fv-filter-item' }, input, h('bdi', { class: 'fv-filter-value' }, text), count === undefined ? null : h('bdi', {}, ` (${formatCount(count)})`)), input };
+  };
+  const all = box('Select all', true);
+  const items = values.map((v) => box(v.text === '' ? '(Blanks)' : v.text, isShown(v.text), v.text, v.count));
+  if (msg.truncated) {
+    const others = box('(Values not listed)', !kept || 'drop' in kept);
+    ui.others = others.input;
+    items.push(others);
+  }
+  const sync = () => {
+    const on = items.filter((i) => i.input.checked).length;
+    all.input.checked = on === items.length;
+    all.input.indeterminate = on > 0 && on < items.length;
+  };
+  all.input.addEventListener('change', () => {
+    for (const i of items) i.input.checked = all.input.checked;
+    sync();
+  });
+  for (const i of items) i.input.addEventListener('change', sync);
+  sync();
+  ui.list.replaceChildren(all.label, ...items.map((i) => i.label));
+  // Taller now: keep it inside the panel (it was placed while it showed only "Loading").
+  const top = parseFloat(ui.el.style.top) || 4;
+  ui.el.style.top = `${clamp(top, 4, Math.max(4, window.innerHeight - ui.el.offsetHeight - 4))}px`;
+  if (document.activeElement === ui.el) all.input.focus({ preventScroll: true });
+}
+
+/** OK: the checked values are kept (all checked = no filter). */
+function applyFilterDialog() {
+  const ui = filterUi;
+  if (!ui) return;
+  const boxes = /** @type {HTMLInputElement[]} */ ([...ui.list.querySelectorAll('input[data-value]')]);
+  if (!boxes.length) {
+    closeFilter(true);
+    return;
+  }
+  const keep = boxes.filter((b) => b.checked).map((b) => b.dataset.value ?? '');
+  const others = !!ui.others?.checked; // the values that did not fit in the list stay: name the hidden ones
+  if (keep.length === 0 && !others) {
+    ui.note.hidden = false;
+    ui.note.textContent = 'Choose at least one value.';
+    return;
+  }
+  closeFilter(true);
+  const everything = keep.length === boxes.length && (others || !ui.others);
+  sendFilter(ui.sheetId, ui.col, everything ? null : others ? { drop: boxes.filter((b) => !b.checked).map((b) => b.dataset.value ?? '') } : { keep });
+}
+
+/** @param {SheetId} sheetId @param {number} col @param {ColumnFilter | null} filter  null = clear */
+function sendFilter(sheetId, col, filter) {
+  const reqId = ++filterSeq;
+  filterApplies.set(reqId, { sheetId, col, filter });
+  post({ type: 'filter', reqId, sheetId, col, ...(filter ?? { keep: null }) });
+}
+
+/** Clear filter (dialog button, menu item). @param {SheetView} view @param {number} c */
+function clearFilter(view, c) {
+  closeFilter(true);
+  if (view.meta.id !== undefined) sendFilter(view.meta.id, c, null);
+}
+
+/** @param {FilterResultMessage} msg */
+function onFilterResult(msg) {
+  const g = G;
+  if (!g) return;
+  if (filterUi && msg.reqId === filterUi.reqId) {
+    fillFilterDialog(filterUi, msg);
+    return;
+  }
+  const ap = filterApplies.get(msg.reqId);
+  if (!ap) return;
+  filterApplies.delete(msg.reqId);
+  if (msg.error) {
+    setStatusMessage(msg.error, 'warn');
+    return;
+  }
+  let cols = panelFilters.get(ap.sheetId);
+  if (ap.filter) {
+    if (!cols) panelFilters.set(ap.sheetId, (cols = new Map()));
+    cols.set(ap.col, ap.filter);
+  } else if (cols) {
+    cols.delete(ap.col);
+    if (!cols.size) panelFilters.delete(ap.sheetId);
+  }
+  const hidden = msg.hidden ?? [];
+  const view = g.views.get(sheetIndexById(ap.sheetId));
+  if (view) {
+    view.filterHidden = hidden.length ? hidden.map(([a, b]) => /** @type {[number, number]} */ ([a, b])) : undefined;
+    relayoutView(view);
+    leaveFilterHiddenRow(view);
+  }
+  updateFilterStatus();
+  announceActive();
+  let n = 0;
+  for (const [a, b] of hidden) n += Math.max(0, b - a);
+  setStatusMessage(ap.filter ? `Filter on column ${colName(ap.col)}: ${countOf(n, 'row')} hidden.` : n ? `Filter on column ${colName(ap.col)} cleared; ${countOf(n, 'row')} still hidden.` : 'Filter cleared.', 'info');
+}
+
+/**
+ * True, with a message, when `intent` would change rows this panel's filter hides. Excel changes only the shown rows
+ * of a filtered range; the host does not know this filter (D-042), so such an edit is blocked, never sent.
+ * Whole columns (insert / delete columns) are not blocked: Excel changes them whole too.
+ * @param {EditIntent} intent
+ */
+function hitsFilterHidden(intent) {
+  if (!G || !('sheetId' in intent)) return false;
+  const hidden = G.views.get(sheetIndexById(intent.sheetId))?.filterHidden;
+  if (!hidden) return false;
+  /** @type {[number, number][]} rows [first, last] the edit changes */
+  let rows = [];
+  if (intent.kind === 'clear' || intent.kind === 'style') rows = intent.ranges.map((rg) => [rg.r0, rg.r1]);
+  else if (intent.kind === 'merge' || intent.kind === 'unmerge' || intent.kind === 'sort') rows = [[intent.range.r0, intent.range.r1]];
+  else if (intent.kind === 'insertRows' || intent.kind === 'deleteRows') rows = [[intent.at, intent.at + intent.count - 1]];
+  else if (intent.kind === 'resize' && intent.axis === 'row') rows = intent.index.map((i) => [i, i]);
+  const hit = rows.some(([a, b]) => hidden.some(([h0, h1]) => h0 <= b && h1 > a));
+  if (hit) setStatusMessage('Not changed: the selection includes rows hidden by the filter. Select only the shown rows, or clear the filter.', 'warn');
+  return hit;
+}
+
+/** After a filter: an active cell on a hidden row moves to the nearest shown row of its column (below first). @param {SheetView} view */
+function leaveFilterHiddenRow(view) {
+  const hidden = view.filterHidden;
+  const a = view.sel.active;
+  /** @param {number} r */
+  const shown = (r) => r >= 0 && r < view.maxR && !hidden?.some(([h0, h1]) => r >= h0 && r < h1);
+  if (!hidden || shown(a.r)) return;
+  for (let d = 1; a.r + d < view.maxR || a.r - d >= 0; d++) {
+    const r = shown(a.r + d) ? a.r + d : shown(a.r - d) ? a.r - d : -1;
+    if (r < 0) continue;
+    selectCell(view, r, a.c);
+    scrollCellIntoView(view, r, a.c);
+    return;
+  }
+}
+
+/** The sheets were reloaded (invalidate with meta): the panel's filters and the dialog go. */
+function resetFilters() {
+  closeFilter(false);
+  if (panelFilters.size) setStatusMessage('The workbook changed: the filter was cleared.', 'info');
+  panelFilters.clear();
+  filterApplies.clear();
+}
+
+/** A sheet's layout is rebuilt for new sizes (filter, resize); scroll position and selection stay. @param {SheetView} view */
+function relayoutView(view) {
+  const g = G;
+  if (!g) return;
+  if (view.index !== g.sheet || !view.L) {
+    view.L = null;
+    return;
+  }
+  const top = virtualScrollTop();
+  const left = g.dom.scroller.scrollLeft;
+  view.L = null;
+  applyLayout(view);
+  setVirtualScroll(view, top, left);
+  g.selVersion++;
+  scheduleRender();
+}
+
+// ----- RESIZE -----
+// (0.2.2 S5) Row height / column width by dragging the edge of a header (Excel): the resize zones come from a hitTest
+// hook (resizeHitTest, in scroller coordinates, so frozen bands and right-to-left sheets need nothing special), a line
+// over the grid follows the pointer, and the release sends ONE `resize` (px at 100 %; every selected whole row / column
+// when the edge belongs to one of them). The new size shows at once and goes back when the host refuses it. A
+// double-click on an edge auto-fits: `measure` gets the column's longest texts from the host, measured here with the
+// cells' fonts. Dark launch: only while the host offers `resize`.
+
+/** Half width of a resize zone, px. */
+const RESIZE_ZONE = 4;
+/** Text padding of an auto-fit column (Excel adds a few px around the text), px. */
+const AUTOFIT_PAD = 10;
+
+/**
+ * @typedef {object} ResizeDrag
+ * @property {SheetView} view
+ * @property {'row' | 'col'} axis
+ * @property {number[]} indexes
+ * @property {number} start   clientX / clientY at the press
+ * @property {number} orig    size at the press, px at the current zoom
+ * @property {number} size
+ * @property {number} edge    scroller coordinate of the edge at the press
+ * @property {HTMLElement} line
+ * @property {HTMLElement} tip
+ * @property {() => void} stop
+ */
+
+/** @type {ResizeDrag | null} */
+let resizeDrag = null;
+/** Auto-fit requests by reqId. @type {Map<number, { sheetId: SheetId, axis: 'row' | 'col' }>} */
+const measureReqs = new Map();
+let measureSeq = 0;
+
+/**
+ * The hitTest hook: the row / column edge under a scroller point, or null (no zone, or the host does not offer resize).
+ * @param {number} vx @param {number} vy @returns {{ axis: 'row' | 'col', index: number, edge: number } | null}
+ */
+function resizeHitTest(vx, vy) {
+  const g = G;
+  if (!g || !xlsxToolsOn() || !hasEditKind('resize')) return null;
+  const L = activeView().L;
+  if (!L) return null;
+  const sc = g.dom.scroller;
+  if (vy < L.hdrH && vx >= L.hdrW && vx < sc.clientWidth) {
+    const c = edgeIndex(L.colLeft, L.nCols, vx, L.B, L.hdrW, L.fc, sc.scrollLeft);
+    if (c < 0) return null;
+    return { axis: 'col', index: c, edge: L.hdrW + L.colLeft[c + 1] - (c >= L.fc ? sc.scrollLeft : 0) };
+  }
+  if (vx < L.hdrW && vy >= L.hdrH && vy < sc.clientHeight) {
+    const top = virtualScrollTop();
+    const r = edgeIndex(L.rowTop, L.nRows, vy, L.A, L.hdrH, L.fr, top);
+    if (r < 0) return null;
+    return { axis: 'row', index: r, edge: L.hdrH + L.rowTop[r + 1] - (r >= L.fr ? top : 0) };
+  }
+  return null;
+}
+
+/**
+ * The row / column whose END edge is within RESIZE_ZONE of `v` (one axis), -1 when none. A zero-size (hidden) entry is
+ * never picked: its edge is the previous entry's.
+ * @param {Float64Array} prefix @param {number} n @param {number} v scroller coordinate @param {number} band frozen band end
+ * @param {number} hdr header size @param {number} frozen frozen count @param {number} scroll
+ */
+function edgeIndex(prefix, n, v, band, hdr, frozen, scroll) {
+  const at = (/** @type {number} */ i) => hdr + prefix[i + 1] - (i >= frozen ? scroll : 0);
+  // The frozen band's last edge stays where it is drawn while the rest scrolls under it.
+  if (frozen > 0 && Math.abs(v - band) <= RESIZE_ZONE) {
+    let i = frozen - 1;
+    while (i > 0 && prefix[i + 1] === prefix[i]) i--;
+    return prefix[i + 1] > prefix[i] ? i : -1;
+  }
+  const pos = v < band ? v - hdr : v - hdr + scroll;
+  let i = findIndex(prefix, n, pos);
+  if (Math.abs(at(i) - v) > RESIZE_ZONE) {
+    i--;
+    while (i >= 0 && prefix[i + 1] === prefix[i]) i--;
+    if (i < 0 || Math.abs(at(i) - v) > RESIZE_ZONE) return -1;
+  }
+  return prefix[i + 1] > prefix[i] ? i : -1;
+}
+
+/** The resize cursor over an edge (called on every grid hover). @param {number} vx @param {number} vy */
+function resizeHover(vx, vy) {
+  const g = G;
+  if (!g || resizeDrag) return;
+  const hit = vx >= 0 && vy >= 0 ? resizeHitTest(vx, vy) : null;
+  g.dom.scroller.classList.toggle('fv-resize-col', hit?.axis === 'col');
+  g.dom.scroller.classList.toggle('fv-resize-row', hit?.axis === 'row');
+}
+
+/**
+ * The mousedown hook: a press on an edge starts a resize (a double-click auto-fits) instead of a selection.
+ * @param {MouseEvent} e @param {number} vx @param {number} vy @returns {boolean} true when the press was a resize
+ */
+function resizeMouseDown(e, vx, vy) {
+  const g = G;
+  if (!g || e.button !== 0) return false;
+  const hit = resizeHitTest(vx, vy);
+  if (!hit) return false;
+  e.preventDefault();
+  g.dom.scroller.focus({ preventScroll: true });
+  const view = activeView();
+  const L = /** @type {Layout} */ (view.L);
+  const indexes = resizeTargets(view, hit.axis, hit.index);
+  if (!indexes.length) {
+    setStatusMessage(`Too many ${hit.axis === 'col' ? 'columns' : 'rows'} are selected to resize at once (max ${formatCount(RESIZE_MAX_LINES)}).`, 'warn');
+    return true;
+  }
+  if (e.detail >= 2) {
+    autoFit(view, hit.axis, indexes);
+    return true;
+  }
+  const rect = g.dom.scroller.getBoundingClientRect();
+  const orig = hit.axis === 'col' ? colWidth(L, hit.index) : rowHeight(L, hit.index);
+  const line = h('div', { class: `fv-resize-line fv-resize-line-${hit.axis}`, 'aria-hidden': 'true' });
+  // The tip changes on every move: screen readers hear only the final size (endResize).
+  const tip = h('div', { class: 'fv-resize-tip', 'aria-hidden': 'true' });
+  root.append(line, tip);
+  /** @param {MouseEvent} ev */
+  const move = (ev) => onResizeMove(ev);
+  const up = () => endResize(true);
+  const key = escapeCancels(() => endResize(false));
+  window.addEventListener('mousemove', move, true);
+  window.addEventListener('mouseup', up, true);
+  window.addEventListener('keydown', key, true);
+  resizeDrag = {
+    view,
+    axis: hit.axis,
+    indexes,
+    start: hit.axis === 'col' ? e.clientX : e.clientY,
+    orig,
+    size: orig,
+    edge: hit.edge,
+    line,
+    tip,
+    stop: () => {
+      window.removeEventListener('mousemove', move, true);
+      window.removeEventListener('mouseup', up, true);
+      window.removeEventListener('keydown', key, true);
+    },
+  };
+  document.body.classList.add(`fv-resizing-${hit.axis}`);
+  placeResizeLine(rect);
+  return true;
+}
+
+/** Excel's largest column width (255 characters) and row height (409 pt) in px; planResize refuses larger sizes. */
+const MAX_COL_PX = 1785;
+const MAX_ROW_PX = 546;
+/** The most rows (columns) one resize changes; more is refused with a message, never cut short silently. */
+const RESIZE_MAX_LINES = 10000;
+
+/** A keydown listener (capture) that runs `cancel` on Escape, as Excel cancels a drag. @param {() => void} cancel */
+function escapeCancels(cancel) {
+  return (/** @type {KeyboardEvent} */ e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    cancel();
+  };
+}
+
+/**
+ * Every selected whole column (row) when the edge belongs to one of them, else the one; [] when more than
+ * RESIZE_MAX_LINES. @param {SheetView} view @param {'row' | 'col'} axis @param {number} index
+ */
+function resizeTargets(view, axis, index) {
+  const full = view.sel.ranges.filter((rg) => (axis === 'col' ? isFullCols(view, rg) && index >= rg.c0 && index <= rg.c1 : isFullRows(view, rg) && index >= rg.r0 && index <= rg.r1));
+  if (!full.length) return [index];
+  /** @type {Set<number>} */
+  const out = new Set();
+  for (const rg of view.sel.ranges) {
+    if (axis === 'col' ? !isFullCols(view, rg) : !isFullRows(view, rg)) continue;
+    const [a, b] = axis === 'col' ? [rg.c0, rg.c1] : [rg.r0, rg.r1];
+    for (let i = a; i <= b; i++) {
+      out.add(i);
+      if (out.size > RESIZE_MAX_LINES) return [];
+    }
+  }
+  return [...out].sort((x, y) => x - y);
+}
+
+/** @param {MouseEvent} e */
+function onResizeMove(e) {
+  const d = resizeDrag;
+  if (!d || !G) return;
+  if (!(e.buttons & 1)) {
+    endResize(false);
+    return;
+  }
+  const rtl = !!d.view.L?.rtl;
+  const delta = d.axis === 'col' ? (rtl ? d.start - e.clientX : e.clientX - d.start) : e.clientY - d.start;
+  d.size = clamp(d.orig + delta, 0, (d.axis === 'col' ? MAX_COL_PX : MAX_ROW_PX) * (d.view.L?.z || 1));
+  placeResizeLine(G.dom.scroller.getBoundingClientRect());
+}
+
+/** The line at the dragged edge and the size tip next to it. @param {DOMRect} rect the scroller's */
+function placeResizeLine(rect) {
+  const d = resizeDrag;
+  if (!d) return;
+  const z = d.view.L?.z || 1;
+  const v = d.edge + d.size - d.orig;
+  if (d.axis === 'col') {
+    const x = clientXOf(rect, v);
+    d.line.style.left = `${Math.round(x) - 1}px`;
+    d.line.style.top = `${Math.round(rect.top)}px`;
+    d.line.style.height = `${Math.round(rect.height)}px`;
+    d.tip.textContent = `Width: ${Math.round(d.size / z)} px`;
+    d.tip.style.left = `${Math.round(x) + 6}px`;
+    d.tip.style.top = `${Math.round(rect.top) + 2}px`;
+  } else {
+    const y = rect.top + v;
+    d.line.style.top = `${Math.round(y) - 1}px`;
+    d.line.style.left = `${Math.round(rect.left)}px`;
+    d.line.style.width = `${Math.round(rect.width)}px`;
+    d.tip.textContent = `Height: ${Math.round(d.size / z)} px`;
+    d.tip.style.top = `${Math.round(y) + 4}px`;
+    d.tip.style.left = `${Math.round(rect.left) + 2}px`;
+  }
+}
+
+/** @param {boolean} apply send the new size (false: cancelled) */
+function endResize(apply) {
+  const d = resizeDrag;
+  if (!d) return;
+  resizeDrag = null;
+  d.stop();
+  d.line.remove();
+  d.tip.remove();
+  document.body.classList.remove('fv-resizing-col', 'fv-resizing-row');
+  if (!apply) return;
+  const z = d.view.L?.z || 1;
+  const px = Math.round(d.size / z);
+  if (px === Math.round(d.orig / z)) return;
+  setStatusMessage(`${d.axis === 'col' ? 'Width' : 'Height'}: ${px} px`, 'info');
+  sendResize(d.view, d.axis, d.indexes, px);
+}
+
+/**
+ * One resize intent; the sizes show at once and go back on a refusal.
+ * @param {SheetView} view @param {'row' | 'col'} axis @param {number[]} indexes @param {number} px
+ */
+function sendResize(view, axis, indexes, px) {
+  const sheetId = view.meta.id;
+  if (sheetId === undefined || !hasEditKind('resize') || hitsFilterHidden({ kind: 'resize', sheetId, axis, index: indexes, size: px })) return;
+  const sm = view.meta;
+  const table = axis === 'col' ? sm.cols : sm.rows;
+  /** @type {[string, () => void][]} */
+  const parts = indexes.map((i) => {
+    const info = table[i];
+    return [`size:${sheetId}:${axis}:${i}`, () => (info === undefined ? delete table[i] : (table[i] = info))];
+  });
+  for (const i of indexes) table[i] = axis === 'col' ? { ...sm.cols[i], w: px, hidden: px === 0 ? true : undefined } : { ...sm.rows[i], h: px, hidden: px === 0 ? true : undefined };
+  relayoutView(view);
+  sendUiEdit({ kind: 'resize', sheetId, axis, index: indexes.slice(), size: px }, parts, () => relayoutView(view));
+}
+
+/**
+ * Auto-fit of one row / column through `measure` (the host answers with its longest texts; see onColumnTexts).
+ * Several are refused: each can need its own size, and one resize intent carries one size, so it would take one edit
+ * (one undo step) per row / column, where Excel takes one.
+ * @param {SheetView} view @param {'row' | 'col'} axis @param {number[]} indexes
+ */
+function autoFit(view, axis, indexes) {
+  const sheetId = view.meta.id;
+  if (sheetId === undefined || !hasEditKind('resize') || !indexes.length) return;
+  if (indexes.length > 1) {
+    setStatusMessage(`Auto-fit one ${axis === 'col' ? 'column' : 'row'} at a time: several in one step are not supported yet.`, 'info');
+    return;
+  }
+  const reqId = ++measureSeq;
+  measureReqs.set(reqId, { sheetId, axis });
+  post({ type: 'measure', reqId, sheetId, axis, index: indexes[0] });
+}
+
+/** The texts of an auto-fit arrived: the width (height) that fits the longest one, sent as a resize. @param {ColumnTextsMessage} msg */
+function onColumnTexts(msg) {
+  const g = G;
+  const req = measureReqs.get(msg.reqId);
+  if (!g || !req) return;
+  measureReqs.delete(msg.reqId);
+  if (msg.error) {
+    setStatusMessage(msg.error, 'warn');
+    return;
+  }
+  const view = g.views.get(sheetIndexById(req.sheetId));
+  if (!view) return;
+  let size = 0;
+  for (const t of msg.texts) {
+    const st = styleInfoRaw(g.styles[t.s ?? 0] || {}, 1);
+    const lines = t.text.split('\n');
+    if (req.axis === 'col') for (const line of lines) size = Math.max(size, measureText(st.font, line));
+    else size = Math.max(size, lines.length * Math.ceil(st.fontPx * 1.25));
+  }
+  if (req.axis === 'col') size = msg.texts.length ? Math.ceil(size) + AUTOFIT_PAD : Math.round(view.meta.defaultColWidth || 64);
+  else size = Math.max(Math.round(view.meta.defaultRowHeight || 20), size + 4);
+  sendResize(view, req.axis, [msg.index], Math.min(size, req.axis === 'col' ? MAX_COL_PX : MAX_ROW_PX));
+}
+
+/** The open Column width / Row height box (Excel's Format > Column Width), or null. @type {HTMLElement | null} */
+let sizeDialog = null;
+
+/**
+ * The keyboard way to resize: a box with the size in px (the first line's size filled in); OK sends one resize for
+ * all `indexes`. @param {SheetView} view @param {'row' | 'col'} axis @param {number[]} indexes
+ */
+function openSizeDialog(view, axis, indexes) {
+  const g = G;
+  const L = view.L;
+  if (!g || !L || !indexes.length) return;
+  closeSizeDialog(false);
+  closeMenu();
+  const col = axis === 'col';
+  const max = col ? MAX_COL_PX : MAX_ROW_PX;
+  const title = col ? 'Column width' : 'Row height';
+  const now = Math.round((col ? colWidth(L, indexes[0]) : rowHeight(L, indexes[0])) / (L.z || 1));
+  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-size-input', type: 'text', inputmode: 'numeric', value: String(now), 'aria-label': col ? 'Width in pixels' : 'Height in pixels', autocomplete: 'off' }));
+  const note = h('div', { class: 'fv-filter-note fv-size-note', role: 'status', 'aria-live': 'polite' });
+  const ok = () => {
+    const px = /^\d+$/.test(input.value.trim()) ? Number(input.value.trim()) : -1;
+    if (px < 0 || px > max) {
+      note.textContent = `Type a whole number from 0 to ${max}.`;
+      input.focus();
+      return;
+    }
+    closeSizeDialog(true);
+    sendResize(view, axis, indexes, px);
+  };
+  /** @param {string} text @param {() => void} run @param {boolean} [primary] */
+  const button = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
+  const el = h(
+    'div',
+    { class: 'fv-filter fv-size', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1', dir: L.rtl ? 'rtl' : 'ltr' },
+    h('div', { class: 'fv-filter-title', 'aria-hidden': 'true' }, `${title} (px)`),
+    input,
+    note,
+    h('div', { class: 'fv-filter-buttons' }, button('OK', ok, true), button('Cancel', () => closeSizeDialog(true))),
+  );
+  el.addEventListener('keydown', (e) => {
+    if (e.isComposing || trapTab(el, e)) return;
+    if (e.key === 'Escape') closeSizeDialog(true);
+    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) ok();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  el.addEventListener('focusout', (e) => {
+    const to = /** @type {Node | null} */ (e.relatedTarget);
+    if (sizeDialog === el && to && !el.contains(to)) closeSizeDialog(false);
+  });
+  sizeDialog = el;
+  root.appendChild(el);
+  const rect = g.dom.scroller.getBoundingClientRect();
+  const x = clientXOf(rect, L.hdrW + 8);
+  el.style.left = `${clamp(L.rtl ? x - el.offsetWidth : x, 4, Math.max(4, window.innerWidth - el.offsetWidth - 4))}px`;
+  el.style.top = `${clamp(rect.top + L.hdrH + 8, 4, Math.max(4, window.innerHeight - el.offsetHeight - 4))}px`;
+  input.focus();
+  input.select();
+}
+
+/** @param {boolean} focusGrid give the focus back to the grid (Escape, Cancel, OK) */
+function closeSizeDialog(focusGrid) {
+  const el = sizeDialog;
+  if (!el) return;
+  sizeDialog = null;
+  el.remove();
+  if (focusGrid) G?.dom.scroller.focus({ preventScroll: true });
+}
+
+/** Resize, auto-fit and their requests end (view disposed or reloaded). */
+function cancelResize() {
+  endResize(false);
+  closeSizeDialog(false);
+  measureReqs.clear();
+}
+
 // ----- VIEW STATE -----
 
 /** Snapshot of per-sheet view state (persisted with vscode.setState). */
@@ -8021,11 +9268,6 @@ const saveGridState = debounce(() => {
   G.saved = snapshotState();
   setStateKey('grid', G.saved);
 }, 400);
-
-/** Phase 3 hook: sheet tab context menu (rename, insert, delete, move, colour). @param {number} _index @param {MouseEvent} _e */
-function onTabContextMenu(_index, _e) {
-  // Read-only in phase 1: the default webview context menu is kept.
-}
 
 // ===== SHEET TABS =====
 
@@ -8073,13 +9315,17 @@ function buildTabBar() {
       icon(ICONS.eyeClosed),
     )
   );
-  const bar = h('div', { class: 'fv-tabbar' }, nav, strip, hiddenBtn);
-  return { bar, nav, strip, prev, next, hiddenBtn };
+  // (0.2.2) New sheet, at the end (shown while the host offers sheetAdd: updateTabTools)
+  const addBtn = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'fv-icon-btn fv-tab-add', type: 'button', title: 'New sheet', 'aria-label': 'New sheet', hidden: true, onclick: () => G && addNewSheet({ kind: 'sheetAdd', index: G.meta.sheets.length }) }, '+')
+  );
+  const bar = h('div', { class: 'fv-tabbar' }, nav, strip, addBtn, hiddenBtn);
+  return { bar, nav, strip, prev, next, hiddenBtn, addBtn };
 }
 
 /** Rebuilds the tab strip (visible sheets + hidden sheets revealed for viewing). */
 function renderTabs() {
-  if (!G) return;
+  if (!G || tabsBusy()) return;
   const d = G.dom;
   /** @type {HTMLElement[]} */
   const tabs = [];
@@ -8102,9 +9348,11 @@ function renderTabs() {
         'aria-label': revealed ? `${sm.name}, ${hiddenSheetLabel(sm)}` : null,
         dataset: { index: String(sm.index), ...(sm.id != null ? { id: String(sm.id) } : {}) },
         onclick: () => {
+          if (tabDragEndAt && Date.now() - tabDragEndAt < 300) return; // the end of a tab drag (SHEET TABS: drag)
           activateSheet(sm.index);
           G?.dom.scroller.focus({ preventScroll: true });
         },
+        onmousedown: (/** @type {MouseEvent} */ e) => onTabMouseDown(sm.index, e),
         oncontextmenu: (/** @type {MouseEvent} */ e) => onTabContextMenu(sm.index, e),
       },
       h('span', { class: 'fv-tab-label' }, sm.name),
@@ -8112,7 +9360,11 @@ function renderTabs() {
     if (sm.tabColor) tab.style.setProperty('--fv-tab-color', sm.tabColor);
     tabs.push(tab);
   }
+  // A focused tab keeps the focus (by sheet id): the host's answer to a tab edit comes while the user is on the tab.
+  const focused = /** @type {HTMLElement | null} */ (document.activeElement);
+  const focusId = focused && d.tabStrip.contains(focused) ? focused.dataset.id ?? '' : undefined;
   d.tabStrip.replaceChildren(...tabs);
+  if (focusId !== undefined) (tabs.find((t) => t.dataset.id === focusId) ?? tabs.find((t) => t.classList.contains('fv-tab-active')) ?? d.scroller).focus({ preventScroll: true });
   // Like Excel, a right-to-left sheet mirrors the tab bar: tabs start at the right (the formula bar stays as is).
   d.tabBar.dir = isRtl() ? 'rtl' : 'ltr';
   // Every hidden sheet of the workbook counts, also those shown as tabs: the menu lists them all.
@@ -8179,6 +9431,7 @@ function onTabKeyDown(e) {
   const tabs = /** @type {HTMLElement[]} */ ([...G.dom.tabStrip.querySelectorAll('.fv-tab')]);
   const pos = tabs.indexOf(/** @type {HTMLElement} */ (document.activeElement));
   if (pos < 0) return;
+  if (onTabToolKey(e, Number(tabs[pos].dataset.index))) return; // (0.2.2) F2 rename, the tab menu
   let next = -1;
   const rtl = tabsRtl();
   if (e.key === (rtl ? 'ArrowLeft' : 'ArrowRight')) next = Math.min(tabs.length - 1, pos + 1);
@@ -8309,7 +9562,845 @@ function closeMenu() {
   const menu = G.dom.menu;
   G.dom.menu = null;
   G.dom.hiddenBtn.setAttribute('aria-expanded', 'false');
+  onToolMenuClosed();
   menu.remove();
+}
+
+// ----- SHEET TABS: menu, rename, drag (0.2.2 S5) -----
+// The xlsx sheet tab menu (right click, Shift+F10 / the Menu key on a tab): Insert sheet, Rename (inline, F2), Duplicate,
+// Delete, Move left / right, Tab colour, Hide, Unhide; a "+" button adds a sheet; a tab can be dragged to a new place.
+// Each item sends one intent; a name or colour shows at once and goes back when the host refuses it (sendUiEdit). A move
+// is not shown before the host answers (sheet positions key the views and the row cache). Dark launch: every item needs
+// its kind in editState.kinds; without any, the browser's (VS Code's) own menu stays. renderTabs waits while a tab is
+// renamed or dragged (its elements must stay), then runs once.
+
+/** Kinds of the tab menu. @type {EditKind[]} */
+const TAB_KINDS = ['sheetAdd', 'sheetRename', 'sheetDuplicate', 'sheetDelete', 'sheetMove', 'tabColor', 'sheetHide'];
+
+/** @type {{ id: SheetId, index: number, input: HTMLInputElement, tab: HTMLElement, draftSent?: boolean } | null} the tab being renamed */
+let tabRename = null;
+/** @type {{ index: number, id: SheetId, x: number, moved: boolean, tab: HTMLElement, marker: HTMLElement | null, before: number, stop: () => void } | null} */
+let tabDrag = null;
+/** renderTabs was asked for while a tab was renamed / dragged. */
+let tabsDirty = false;
+/** End of the last tab drag: the click that follows it is not a tab switch. */
+let tabDragEndAt = 0;
+
+/** @returns {boolean} renderTabs must wait (and runs when the rename / drag ends) */
+function tabsBusy() {
+  if (!tabRename && !(tabDrag && tabDrag.moved)) return false;
+  tabsDirty = true;
+  return true;
+}
+
+/** The "+" button (shown while the host offers sheetAdd). */
+function updateTabTools() {
+  const g = G;
+  if (!g || !g.dom.tabAdd) return;
+  g.dom.tabAdd.hidden = !(xlsxToolsOn() && hasEditKind('sheetAdd'));
+  // Screen readers hear the tab menu keys while the menu is offered.
+  const keys = xlsxToolsOn() && TAB_KINDS.some(hasEditKind) ? (hasEditKind('sheetRename') ? 'F2 Shift+F10' : 'Shift+F10') : null;
+  for (const tab of g.dom.tabStrip.querySelectorAll('.fv-tab')) {
+    if (keys) tab.setAttribute('aria-keyshortcuts', keys);
+    else tab.removeAttribute('aria-keyshortcuts');
+  }
+}
+
+/** @param {number} index a sheet position @returns {HTMLElement | null} its tab */
+function tabElement(index) {
+  return G ? /** @type {HTMLElement | null} */ (G.dom.tabStrip.querySelector(`.fv-tab[data-index="${index}"]`)) : null;
+}
+
+/** Right click on a tab: the xlsx tab menu when the host offers sheet kinds, else VS Code's own menu. @param {number} index @param {MouseEvent} e */
+function onTabContextMenu(index, e) {
+  if (!xlsxToolsOn() || !TAB_KINDS.some(hasEditKind) || tabRename) return;
+  e.preventDefault();
+  e.stopPropagation();
+  openTabMenu(index, e.clientX, e.clientY - 4);
+}
+
+/**
+ * Keys on a focused tab: F2 renames, Shift+F10 / the Menu key open the tab menu. @param {KeyboardEvent} e @param {number} index
+ * @returns {boolean} true when handled
+ */
+function onTabToolKey(e, index) {
+  if (!xlsxToolsOn()) return false;
+  if (e.key === 'F2' && !e.shiftKey && !e.ctrlKey && !e.altKey && hasEditKind('sheetRename')) startTabRename(index);
+  else if ((e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey && !e.ctrlKey && !e.altKey)) && TAB_KINDS.some(hasEditKind)) {
+    const tab = tabElement(index);
+    if (!tab) return false;
+    const r = tab.getBoundingClientRect();
+    openTabMenu(index, tabsRtl() ? r.right - 8 : r.left + 8, r.top - 4);
+    ctxKeyAt = Date.now(); // the browser's contextmenu event that follows the Menu key is not ours to show again
+  } else return false;
+  e.preventDefault();
+  e.stopPropagation();
+  return true;
+}
+
+/** @param {number} index @param {number} x @param {number} y */
+function openTabMenu(index, x, y) {
+  const g = G;
+  const sm = g?.meta.sheets[index];
+  if (!g || !sm || sm.id === undefined) return;
+  const id = sm.id;
+  const rtl = tabsRtl();
+  const back = tabElement(index);
+  /** @param {UiMenuItem[]} items @param {string} title */
+  const sub = (items, title) => () => showMenu(items, { label: title, title, cls: 'fv-tab-menu', x, y, back });
+  const hidden = g.meta.sheets.filter((s) => s.state === 'hidden' && s.id !== undefined);
+  /** @param {number} step @returns {number} the next position in that direction with a shown tab (hidden sheets skipped), -1 when none */
+  const shownNext = (step) => {
+    for (let i = index + step; i >= 0 && i < g.meta.sheets.length; i += step) if (g.meta.sheets[i].state === 'visible' || g.revealed.has(i)) return i;
+    return -1;
+  };
+  // Visual left / right: on a right-to-left tab bar "left" is the later position.
+  const left = shownNext(rtl ? 1 : -1);
+  const right = shownNext(rtl ? -1 : 1);
+  /** @param {number} to @param {string} label @returns {UiMenuItem} */
+  const moveItem = (to, label) => ({ label, disabled: to < 0 || to >= g.meta.sheets.length, run: () => sendEdit({ kind: 'sheetMove', sheetId: id, index: to }) });
+  /** @type {(UiMenuItem | null)[]} */
+  const items = [];
+  /** @param {(UiMenuItem | null | false)[]} group */
+  const add = (group) => {
+    const list = /** @type {UiMenuItem[]} */ (group.filter(Boolean));
+    if (!list.length) return;
+    if (items.length) items.push(null);
+    items.push(...list);
+  };
+  add([
+    hasEditKind('sheetAdd') && { label: 'Insert sheet', run: () => addNewSheet({ kind: 'sheetAdd', index: index + 1 }) },
+    hasEditKind('sheetRename') && { label: 'Rename', hint: 'F2', run: () => startTabRename(index) },
+    hasEditKind('sheetDuplicate') && { label: 'Duplicate', run: () => addNewSheet({ kind: 'sheetDuplicate', sheetId: id }) },
+    hasEditKind('sheetDelete') && { label: 'Delete', run: () => sendEdit({ kind: 'sheetDelete', sheetId: id }) },
+  ]);
+  add([hasEditKind('sheetMove') && moveItem(left, 'Move left'), hasEditKind('sheetMove') && moveItem(right, 'Move right')]);
+  add([
+    hasEditKind('tabColor') && {
+      label: 'Tab colour',
+      sub: true,
+      run: sub(
+        [{ label: 'No colour', swatch: '', run: () => setTabColor(id, null) }, ...TOOL_COLORS.map(([name, argb]) => ({ label: name, swatch: argbCss(argb), run: () => setTabColor(id, argb) }))],
+        'Tab colour',
+      ),
+    },
+    hasEditKind('sheetHide') && { label: 'Hide', run: () => sendEdit({ kind: 'sheetHide', sheetId: id, hidden: true }) },
+    hasEditKind('sheetHide') &&
+      hidden.length > 0 && {
+        label: 'Unhide',
+        sub: true,
+        run: sub(
+          hidden.map((s) => ({ label: s.name, run: () => sendEdit({ kind: 'sheetHide', sheetId: /** @type {SheetId} */ (s.id), hidden: false }) })),
+          'Unhide',
+        ),
+      },
+  ]);
+  if (items.length) showMenu(items, { label: 'Sheet menu', cls: 'fv-tab-menu', x, y, back });
+}
+
+/** Tab colour: shown at once, back when the host refuses. @param {SheetId} id @param {string | null} argb */
+function setTabColor(id, argb) {
+  const sm = G?.meta.sheets[sheetIndexById(id)];
+  if (!sm) return;
+  const before = sm.tabColor;
+  if (argb) sm.tabColor = argbCss(argb);
+  else delete sm.tabColor;
+  renderTabs();
+  sendUiEdit(
+    { kind: 'tabColor', sheetId: id, argb },
+    [[`color:${id}`, () => (before === undefined ? delete sm.tabColor : (sm.tabColor = before))]],
+    renderTabs,
+  );
+}
+
+/** The host refused a sheet name: the name box opens again with it, unless the user moved on. @param {Extract<EditIntent, { kind: 'sheetRename' }>} it */
+function reopenRefusedRename(it) {
+  const focus = document.activeElement;
+  if (!G || tabRename || (focus && focus !== document.body && !G.dom.tabStrip.contains(focus))) return;
+  startTabRename(sheetIndexById(it.sheetId), it.name);
+}
+
+/** Inline rename: the tab becomes a text box with the name selected (Excel). @param {number} index @param {string} [text] the text to start with (default: the sheet's name) */
+function startTabRename(index, text) {
+  const g = G;
+  const sm = g?.meta.sheets[index];
+  if (!g || !sm || sm.id === undefined || !hasEditKind('sheetRename') || tabRename) return;
+  closeMenu();
+  renderTabs();
+  const tab = tabElement(index);
+  if (!tab) return;
+  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-tab-rename', type: 'text', value: text ?? sm.name, maxlength: '31', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Sheet name' }));
+  input.style.setProperty('width', `${Math.max(60, tab.offsetWidth)}px`);
+  tabRename = { id: sm.id, index, input, tab };
+  tab.replaceWith(input);
+  input.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    // Every key belongs to the box: typing is undone by the browser, not by the document (D-026), and no grid key runs.
+    e.stopPropagation();
+    if (e.key === 'Enter') finishTabRename(true);
+    else if (e.key === 'Escape') finishTabRename(false);
+    else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 's') finishTabRename(true, 'save');
+    else return;
+    e.preventDefault();
+  });
+  input.addEventListener('blur', () => finishTabRename(true));
+  // Like the cell editor (B5): the typed name marks the tab unsaved, so closing it asks first.
+  input.addEventListener('input', () => {
+    if (!tabRename || tabRename.draftSent || input.value === sm.name) return;
+    tabRename.draftSent = true;
+    post({ type: 'draftTyped' });
+  });
+  input.focus();
+  input.select();
+}
+
+/** Ends the rename; `commit` sends the new name (shown at once, back on a refusal). @param {boolean} commit @param {'save'} [then] Ctrl+S */
+function finishTabRename(commit, then) {
+  const r = tabRename;
+  if (!r || !G) return;
+  tabRename = null;
+  const hadFocus = document.activeElement === r.input;
+  const sm = G.meta.sheets[sheetIndexById(r.id)];
+  const name = r.input.value;
+  if (r.input.isConnected) r.input.replaceWith(r.tab);
+  if (commit && sm && name !== sm.name) {
+    const before = sm.name;
+    sm.name = name;
+    sendUiEdit({ kind: 'sheetRename', sheetId: r.id, name }, [[`name:${r.id}`, () => (sm.name = before)]], renderTabs, then);
+  } else if (then) sendCommand(then);
+  tabsDirty = false;
+  renderTabs();
+  if (hadFocus) (tabElement(sheetIndexById(r.id)) ?? G.dom.scroller).focus({ preventScroll: true });
+}
+
+/** Mouse down on a tab: a drag to another place sends sheetMove (a press without a move stays a click). @param {number} index @param {MouseEvent} e */
+function onTabMouseDown(index, e) {
+  tabDragEndAt = 0; // a new press: its click is a click
+  const g = G;
+  const sm = g?.meta.sheets[index];
+  if (!g || !sm || sm.id === undefined || e.button !== 0 || !xlsxToolsOn() || !hasEditKind('sheetMove') || tabRename) return;
+  const tab = /** @type {HTMLElement} */ (e.currentTarget);
+  /** @param {MouseEvent} ev */
+  const move = (ev) => onTabDragMove(ev);
+  const up = () => endTabDrag(true);
+  const key = escapeCancels(() => endTabDrag(false));
+  window.addEventListener('mousemove', move, true);
+  window.addEventListener('mouseup', up, true);
+  window.addEventListener('keydown', key, true);
+  tabDrag = {
+    index,
+    id: sm.id,
+    x: e.clientX,
+    moved: false,
+    tab,
+    marker: null,
+    before: index,
+    stop: () => {
+      window.removeEventListener('mousemove', move, true);
+      window.removeEventListener('mouseup', up, true);
+      window.removeEventListener('keydown', key, true);
+    },
+  };
+}
+
+/** @param {MouseEvent} e */
+function onTabDragMove(e) {
+  const d = tabDrag;
+  if (!d || !G) return;
+  if (!(e.buttons & 1)) {
+    endTabDrag(false);
+    return;
+  }
+  if (!d.moved && Math.abs(e.clientX - d.x) < 5) return;
+  d.moved = true;
+  d.tab.classList.add('fv-tab-dragging');
+  // The drop goes before the first tab whose middle is past the pointer (in reading order), else after the last one.
+  const rtl = tabsRtl();
+  const tabs = /** @type {HTMLElement[]} */ ([...G.dom.tabStrip.querySelectorAll('.fv-tab')]);
+  let edge = 0;
+  d.before = G.meta.sheets.length;
+  for (const t of tabs) {
+    const r = t.getBoundingClientRect();
+    if (rtl ? e.clientX > r.left + r.width / 2 : e.clientX < r.left + r.width / 2) {
+      d.before = Number(t.dataset.index);
+      edge = rtl ? r.right : r.left;
+      break;
+    }
+    edge = rtl ? r.left : r.right;
+  }
+  if (!d.marker) {
+    d.marker = h('div', { class: 'fv-tab-drop', 'aria-hidden': 'true' });
+    root.appendChild(d.marker);
+  }
+  const bar = G.dom.tabStrip.getBoundingClientRect();
+  d.marker.style.left = `${Math.round(edge) - 1}px`;
+  d.marker.style.top = `${Math.round(bar.top)}px`;
+  d.marker.style.height = `${Math.round(bar.height)}px`;
+}
+
+/** @param {boolean} drop send the move (false: the button was released elsewhere, cancel) */
+function endTabDrag(drop) {
+  const d = tabDrag;
+  if (!d) return;
+  tabDrag = null;
+  d.stop();
+  d.marker?.remove();
+  d.tab.classList.remove('fv-tab-dragging');
+  if (!d.moved) return;
+  tabDragEndAt = Date.now();
+  const to = d.before > d.index ? d.before - 1 : d.before;
+  if (drop && to !== d.index) sendEdit({ kind: 'sheetMove', sheetId: d.id, index: to });
+  tabsDirty = false;
+  renderTabs();
+}
+
+/** Ends a rename / drag (view disposed or reloaded): nothing is sent. `keep`: the new meta of this panel's own edit; a rename of a sheet that is in it goes on. @param {WorkbookMeta} [keep] */
+function cancelTabTools(keep) {
+  const renaming = tabRename;
+  if (renaming && !keep?.sheets.some((s) => s.id === renaming.id)) {
+    tabRename = null; // first: removing the focused box fires its blur, which must not commit the rename
+    renaming.input.remove();
+  }
+  if (tabDrag) {
+    tabDrag.stop();
+    tabDrag.marker?.remove();
+    tabDrag = null;
+  }
+  if (!tabRename) tabsDirty = false;
+}
+
+// ===== TOOLBAR =====
+// (0.2.2 S5) The xlsx formatting toolbar above the formula bar (SPEC-0.2.2 §S5, contract §10): bold / italic / underline,
+// font colour, fill, borders, alignment, wrap, number-format presets, merge / unmerge, insert / delete row and column.
+// Each control sends ONE intent of sheet.ts `edit intents` (one undo step); the host is the authority, and a refusal is
+// shown in the status line (EDITING: onEditResult). Dark launch (SPEC §1.2): a control shows only when editState.kinds
+// lists its kind, so nothing shows until the host offers the P4 kinds. Keyboard: one tab stop (roving tabindex), arrows /
+// Home / End move, ArrowDown opens a menu button, Escape goes back to the grid; F6 reaches it (focusRegion); Ctrl+B / I / U
+// work on the grid. The same small menu (showMenu) serves the toolbar and the sheet tab menu.
+
+/**
+ * Is the xlsx structure and formatting UI on? Only when the host offers a kind beyond today's cell kinds (setCells, clear):
+ * the P4 kinds come with S4, so until then the toolbar, tab menu, resize, filter, xlsx Find and xlsx menus stay hidden.
+ */
+function xlsxToolsOn() {
+  const s = G?.editState;
+  return !!G && G.kind === 'sheet' && G.sheet >= 0 && !!s && s.editable && !!s.kinds && s.kinds.some((k) => k !== 'setCells' && k !== 'clear');
+}
+
+/** Colour presets of the font colour, fill and tab colour menus: name, ARGB. */
+const TOOL_COLORS = /** @type {[string, string][]} */ ([
+  ['Black', 'FF000000'],
+  ['White', 'FFFFFFFF'],
+  ['Red', 'FFFF0000'],
+  ['Orange', 'FFFFC000'],
+  ['Yellow', 'FFFFFF00'],
+  ['Green', 'FF00B050'],
+  ['Blue', 'FF0070C0'],
+  ['Purple', 'FF7030A0'],
+  ['Gray', 'FF808080'],
+]);
+
+/** Number-format presets: name, OOXML code (already escaped, as StyleDelta.numFmt expects). */
+const TOOL_NUMBER_FORMATS = /** @type {[string, string][]} */ ([
+  ['General', 'General'],
+  ['Number', '0.00'],
+  ['Currency', '"$"#,##0.00'],
+  ['Percentage', '0%'],
+  ['Date', 'm/d/yyyy'],
+  ['Time', 'h:mm:ss AM/PM'],
+  ['Text', '@'],
+]);
+
+/** Small 16px line icons of the toolbar (the text buttons B / I / U / A need none). */
+const TOOL_ICONS = (() => {
+  /** @param {string} d */
+  const svg = (d) => `<svg viewBox="0 0 16 16" width="16" height="16"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+  return {
+    fill: svg('M3 9l5-5 5 5-5 5zM13 11.5v2'),
+    borders: svg('M2.5 2.5h11v11h-11zM8 2.5v11M2.5 8h11'),
+    alignLeft: svg('M2.5 4h11M2.5 7h7M2.5 10h11M2.5 13h7'),
+    alignCenter: svg('M2.5 4h11M4.5 7h7M2.5 10h11M4.5 13h7'),
+    alignRight: svg('M2.5 4h11M6.5 7h7M2.5 10h11M6.5 13h7'),
+    alignTop: svg('M2.5 2.5h11M8 5v8M5.5 7.5 8 5l2.5 2.5'),
+    alignMiddle: svg('M2.5 8h11M8 2.5v3.5M8 10v3.5'),
+    alignBottom: svg('M2.5 13.5h11M8 3v8M5.5 8.5 8 11l2.5-2.5'),
+    wrap: svg('M2.5 4h11M2.5 8h9a2 2 0 0 1 0 4H9M10.5 10.5 9 12l1.5 1.5M2.5 12h4'),
+    numFmt: svg('M3 5h4M5 3v4M9.5 12.5l4-4M10 9h.01M13 12h.01M3 11.5h4'),
+    merge: svg('M2.5 3.5h11v9h-11zM5 8h6M9.5 6.5 11 8l-1.5 1.5M6.5 6.5 5 8l1.5 1.5'),
+    unmerge: svg('M2.5 3.5h11v9h-11zM8 3.5v9M4.5 8h2M9.5 8h2'),
+    rowAdd: svg('M2.5 6.5h11v4h-11zM8 1.5v3M6.5 3h3'),
+    rowDel: svg('M2.5 6.5h11v4h-11zM6.5 3h3'),
+    colAdd: svg('M6.5 2.5v11h4v-11zM1.5 8h3M3 6.5v3'),
+    colDel: svg('M6.5 2.5v11h4v-11zM1.5 8h3'),
+  };
+})();
+
+/**
+ * One toolbar control.
+ * @typedef {object} ToolItem
+ * @property {string} label   accessible name; the tooltip adds `keys`
+ * @property {EditKind} kind  shown only when the host offers this kind
+ * @property {string} glyph   text, or SVG markup (`svg`)
+ * @property {boolean} [svg]
+ * @property {string} [keys]
+ * @property {(view: SheetView, btn: HTMLButtonElement) => void} run
+ * @property {(st: CellStyle) => boolean} [pressed]  a toggle: its state from the active cell's style
+ * @property {boolean} [menu]  opens a menu (aria-haspopup)
+ * @property {(view: SheetView) => boolean} [enabled]  else shown with aria-disabled (Unmerge: the selection holds a merge); it keeps its place, so the grid does not move
+ */
+
+/** @param {SheetView} view @returns {Range[]} the selected ranges, copied (the intents carry plain ranges) */
+function toolRanges(view) {
+  return view.sel.ranges.map((rg) => ({ r0: rg.r0, c0: rg.c0, r1: rg.r1, c1: rg.c1 }));
+}
+
+/** @param {SheetView} view @returns {CellStyle} the style of the active cell (its merge's top-left cell) */
+function activeCellStyle(view) {
+  const a = view.sel.active;
+  const m = masterOf(view, a.r, a.c);
+  const cell = cellAt(view, m.r, m.c);
+  return (G && G.styles[cell?.s ?? 0]) || {};
+}
+
+/** Sends a style change for the whole selection. @param {SheetView} view @param {StyleDelta} delta */
+function sendStyle(view, delta) {
+  if (!hasEditKind('style') || view.meta.id === undefined) return;
+  sendEdit({ kind: 'style', sheetId: view.meta.id, ranges: toolRanges(view), delta });
+}
+
+/** @param {SheetView} view @returns {number} index into meta.merges of a merge the selection overlaps, -1 when none */
+function selectionMerge(view) {
+  const a = view.sel.active;
+  const at = mergeAt(view, a.r, a.c);
+  if (at >= 0) return at;
+  return view.meta.merges.findIndex((m) => view.sel.ranges.some((rg) => m.r0 <= rg.r1 && m.r1 >= rg.r0 && m.c0 <= rg.c1 && m.c1 >= rg.c0));
+}
+
+const UNMERGE_ONE_RANGE_TEXT = 'Select one range to unmerge.';
+
+/** Why the selection cannot be merged ('' = it can): several ranges, one cell, or exactly one merged cell. @param {SheetView} view */
+function mergeProblem(view) {
+  if (view.sel.ranges.length > 1) return 'Select one range to merge.';
+  const rg = view.sel.ranges[0];
+  const a = cellArea(view, view.sel.active.r, view.sel.active.c);
+  return !rg || (rg.r0 === a.r0 && rg.c0 === a.c0 && rg.r1 === a.r1 && rg.c1 === a.c1) ? 'Select two or more cells to merge.' : '';
+}
+
+/** @param {SheetView} view merge the selected range (Excel's Merge Cells) */
+function runMerge(view) {
+  const rg = view.sel.ranges[view.sel.ranges.length - 1];
+  if (!rg || view.meta.id === undefined) return;
+  const why = mergeProblem(view);
+  if (why) {
+    setStatusMessage(why, 'info');
+    return;
+  }
+  runStructureEdit({ kind: 'merge', sheetId: view.meta.id, range: { r0: rg.r0, c0: rg.c0, r1: rg.r1, c1: rg.c1 } });
+}
+
+/** @param {SheetView} view unmerge every merge in the selected range, like Excel (the host finds them) */
+function runUnmerge(view) {
+  if (selectionMerge(view) < 0 || view.meta.id === undefined) return;
+  if (view.sel.ranges.length > 1) {
+    setStatusMessage(UNMERGE_ONE_RANGE_TEXT, 'info');
+    return;
+  }
+  const rg = view.sel.ranges[0];
+  runStructureEdit({ kind: 'unmerge', sheetId: view.meta.id, range: { r0: rg.r0, c0: rg.c0, r1: rg.r1, c1: rg.c1 } });
+}
+
+/**
+ * Insert / delete rows or columns at the selection, with the counts of the structure menu (the last range, within the
+ * used area). @param {SheetView} view @param {'insertRows' | 'deleteRows' | 'insertCols' | 'deleteCols'} kind
+ */
+function runLineEdit(view, kind) {
+  const rg = view.sel.ranges[view.sel.ranges.length - 1];
+  if (!rg || view.meta.id === undefined) return;
+  const rows = kind === 'insertRows' || kind === 'deleteRows';
+  const n = rows ? Math.min(rg.r1, view.meta.rowCount - 1) - rg.r0 + 1 : Math.min(rg.c1, view.meta.colCount - 1) - rg.c0 + 1;
+  runStructureEdit({ kind, sheetId: view.meta.id, at: rows ? rg.r0 : rg.c0, count: Math.max(1, n) });
+}
+
+/** @param {string} argb @returns {string} '#rrggbb' */
+const argbCss = (argb) => `#${argb.slice(2)}`;
+
+/**
+ * The colour menu of a toolbar button. @param {SheetView} view @param {HTMLButtonElement} btn
+ * @param {'fontColor' | 'fill'} prop
+ */
+function openColorMenu(view, btn, prop) {
+  /** @type {UiMenuItem[]} */
+  const items = [{ label: prop === 'fill' ? 'No fill' : 'Automatic', swatch: '', run: () => sendStyle(view, { [prop]: null }) }];
+  for (const [name, argb] of TOOL_COLORS) items.push({ label: name, swatch: argbCss(argb), run: () => sendStyle(view, { [prop]: argb }) });
+  showMenu(items, { label: btn.getAttribute('aria-label') || '', cls: 'fv-tb-menu fv-swatch-menu', anchor: btn });
+}
+
+/** @param {SheetView} view @param {HTMLButtonElement} btn */
+function openBorderMenu(view, btn) {
+  /** @type {BorderSide} */
+  const thin = { style: 'thin' };
+  /** @param {'top' | 'bottom' | 'left' | 'right'} side the cells of that edge of each range */
+  const edge = (side) => () => {
+    if (view.meta.id === undefined || !hasEditKind('style')) return;
+    const ranges = toolRanges(view).map((rg) =>
+      side === 'top' ? { ...rg, r1: rg.r0 } : side === 'bottom' ? { ...rg, r0: rg.r1 } : side === 'left' ? { ...rg, c1: rg.c0 } : { ...rg, c0: rg.c1 },
+    );
+    sendEdit({ kind: 'style', sheetId: view.meta.id, ranges, delta: { border: { [side]: thin } } });
+  };
+  showMenu(
+    [
+      { label: 'All borders', run: () => sendStyle(view, { border: { top: thin, bottom: thin, left: thin, right: thin } }) },
+      { label: 'Top border', run: edge('top') },
+      { label: 'Bottom border', run: edge('bottom') },
+      { label: 'Left border', run: edge('left') },
+      { label: 'Right border', run: edge('right') },
+      null,
+      { label: 'No border', run: () => sendStyle(view, { border: { top: null, bottom: null, left: null, right: null } }) },
+    ],
+    { label: 'Borders', cls: 'fv-tb-menu', anchor: btn },
+  );
+}
+
+/** @param {SheetView} view @param {HTMLButtonElement} btn */
+function openNumberFormatMenu(view, btn) {
+  const current = activeCellStyle(view).numFmt || 'General';
+  showMenu(
+    TOOL_NUMBER_FORMATS.map(([name, code]) => ({ label: name, hint: code === 'General' ? '' : code, checked: current === code, run: () => sendStyle(view, { numFmt: code }) })),
+    { label: 'Number format', cls: 'fv-tb-menu', anchor: btn },
+  );
+}
+
+/** The toolbar's controls, in order; `null` starts a new group. @type {(ToolItem | null)[]} */
+const TOOL_ITEMS = [
+  { label: 'Bold', keys: 'Ctrl+B', kind: 'style', glyph: 'B', pressed: (st) => !!st.font?.bold, run: (v) => sendStyle(v, { bold: !activeCellStyle(v).font?.bold }) },
+  { label: 'Italic', keys: 'Ctrl+I', kind: 'style', glyph: 'I', pressed: (st) => !!st.font?.italic, run: (v) => sendStyle(v, { italic: !activeCellStyle(v).font?.italic }) },
+  { label: 'Underline', keys: 'Ctrl+U', kind: 'style', glyph: 'U', pressed: (st) => !!st.font?.underline, run: (v) => sendStyle(v, { underline: activeCellStyle(v).font?.underline ? null : 'single' }) },
+  { label: 'Font colour', kind: 'style', glyph: 'A', menu: true, run: (v, b) => openColorMenu(v, b, 'fontColor') },
+  { label: 'Fill colour', kind: 'style', glyph: TOOL_ICONS.fill, svg: true, menu: true, run: (v, b) => openColorMenu(v, b, 'fill') },
+  { label: 'Borders', kind: 'style', glyph: TOOL_ICONS.borders, svg: true, menu: true, run: (v, b) => openBorderMenu(v, b) },
+  null,
+  ...(/** @type {['left' | 'center' | 'right', string, string][]} */ ([['left', 'Align left', TOOL_ICONS.alignLeft], ['center', 'Center', TOOL_ICONS.alignCenter], ['right', 'Align right', TOOL_ICONS.alignRight]])).map(
+    ([value, label, glyph]) =>
+      /** @type {ToolItem} */ ({ label, kind: 'style', glyph, svg: true, pressed: (st) => st.align?.h === value, run: (v) => sendStyle(v, { hAlign: activeCellStyle(v).align?.h === value ? null : value }) }),
+  ),
+  // Excel's vertical default is bottom: these buttons set a value (no "off" state).
+  ...(/** @type {['top' | 'center' | 'bottom', string, string][]} */ ([['top', 'Align top', TOOL_ICONS.alignTop], ['center', 'Align middle', TOOL_ICONS.alignMiddle], ['bottom', 'Align bottom', TOOL_ICONS.alignBottom]])).map(
+    ([value, label, glyph]) =>
+      /** @type {ToolItem} */ ({ label, kind: 'style', glyph, svg: true, pressed: (st) => (st.align?.v ?? 'bottom') === (value === 'center' ? 'middle' : value), run: (v) => sendStyle(v, { vAlign: value }) }),
+  ),
+  { label: 'Wrap text', kind: 'style', glyph: TOOL_ICONS.wrap, svg: true, pressed: (st) => !!st.align?.wrap, run: (v) => sendStyle(v, { wrap: !activeCellStyle(v).align?.wrap }) },
+  null,
+  { label: 'Number format', kind: 'style', glyph: TOOL_ICONS.numFmt, svg: true, menu: true, run: (v, b) => openNumberFormatMenu(v, b) },
+  null,
+  { label: 'Merge cells', kind: 'merge', glyph: TOOL_ICONS.merge, svg: true, run: (v) => runMerge(v) },
+  { label: 'Unmerge cells', kind: 'unmerge', glyph: TOOL_ICONS.unmerge, svg: true, enabled: (v) => selectionMerge(v) >= 0, run: (v) => runUnmerge(v) },
+  null,
+  { label: 'Insert row', kind: 'insertRows', glyph: TOOL_ICONS.rowAdd, svg: true, run: (v) => runLineEdit(v, 'insertRows') },
+  { label: 'Delete row', kind: 'deleteRows', glyph: TOOL_ICONS.rowDel, svg: true, run: (v) => runLineEdit(v, 'deleteRows') },
+  { label: 'Insert column', kind: 'insertCols', glyph: TOOL_ICONS.colAdd, svg: true, run: (v) => runLineEdit(v, 'insertCols') },
+  { label: 'Delete column', kind: 'deleteCols', glyph: TOOL_ICONS.colDel, svg: true, run: (v) => runLineEdit(v, 'deleteCols') },
+];
+
+/**
+ * Builds the (hidden) toolbar: one `role=group` per group of controls, buttons in TOOL_ITEMS order.
+ * @returns {{ bar: HTMLElement, buttons: HTMLButtonElement[] }}  buttons[i] belongs to the i-th non-null TOOL_ITEMS entry
+ */
+function buildToolbar() {
+  /** @type {HTMLButtonElement[]} */
+  const buttons = [];
+  /** @type {HTMLElement[]} */
+  const groups = [];
+  const names = ['Font', 'Alignment', 'Number', 'Merge', 'Rows and columns'];
+  let group = h('div', { class: 'fv-tb-group', role: 'group', 'aria-label': names[0] });
+  groups.push(group);
+  for (const it of TOOL_ITEMS) {
+    if (!it) {
+      group = h('div', { class: 'fv-tb-group', role: 'group', 'aria-label': names[groups.length] ?? null });
+      groups.push(group);
+      continue;
+    }
+    const btn = /** @type {HTMLButtonElement} */ (
+      h(
+        'button',
+        {
+          class: `fv-tb-btn${it.svg ? '' : ` fv-tb-text fv-tb-${it.label.toLowerCase().replace(/\W+/g, '-')}`}`,
+          type: 'button',
+          tabindex: '-1',
+          'aria-label': it.label,
+          title: it.keys ? `${it.label} (${it.keys})` : it.label,
+          'aria-pressed': it.pressed ? 'false' : null,
+          'aria-haspopup': it.menu ? 'menu' : null,
+          'aria-expanded': it.menu ? 'false' : null,
+        },
+        it.svg ? icon(it.glyph) : h('span', { class: 'fv-tb-glyph', 'aria-hidden': 'true' }, it.glyph),
+      )
+    );
+    const item = it;
+    btn.addEventListener('click', () => {
+      if (!G || G.sheet < 0 || btn.getAttribute('aria-disabled') === 'true') return;
+      // A second click on an open menu's button closes it (the press outside the menu leaves it open for this).
+      if (item.menu && G.dom.menu && toolMenuClosed.owner === btn) {
+        closeMenu();
+        return;
+      }
+      item.run(activeView(), btn);
+    });
+    btn.addEventListener('keydown', (e) => {
+      if (item.menu && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && !e.altKey && !e.ctrlKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (G && G.sheet >= 0) item.run(activeView(), btn);
+      }
+    });
+    buttons.push(btn);
+    group.append(btn);
+  }
+  const bar = h('div', { class: 'fv-toolbar', role: 'toolbar', 'aria-label': 'Formatting', hidden: true }, ...groups);
+  bar.addEventListener('keydown', onToolbarKeyDown);
+  // Roving tabindex: the control that had the focus last is the toolbar's tab stop.
+  bar.addEventListener('focusin', (e) => {
+    const t = /** @type {HTMLElement} */ (e.target);
+    if (!(t instanceof HTMLButtonElement)) return;
+    for (const b of buttons) b.tabIndex = b === t ? 0 : -1;
+  });
+  return { bar, buttons };
+}
+
+/** The toolbar buttons that are shown now. @returns {HTMLButtonElement[]} */
+function shownToolButtons() {
+  return G ? G.dom.toolButtons.filter((b) => !b.hidden && !(/** @type {HTMLElement} */ (b.parentElement).hidden)) : [];
+}
+
+/** Arrow keys / Home / End move between the controls (mirrored on a right-to-left sheet); Escape goes back to the grid. @param {KeyboardEvent} e */
+function onToolbarKeyDown(e) {
+  if (!G || e.isComposing) return;
+  const list = shownToolButtons();
+  const pos = list.indexOf(/** @type {HTMLButtonElement} */ (document.activeElement));
+  const rtl = G.dom.toolbar.dir === 'rtl';
+  let next = -1;
+  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') next = (pos + ((e.key === 'ArrowRight') !== rtl ? 1 : list.length - 1)) % list.length;
+  else if (e.key === 'Home') next = 0;
+  else if (e.key === 'End') next = list.length - 1;
+  else if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    G.dom.scroller.focus({ preventScroll: true });
+    return;
+  } else if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && toolbarShortcut(activeView(), e.key.toLowerCase())) {
+    e.preventDefault(); // the tooltips promise Ctrl+B / I / U here too
+    e.stopPropagation();
+    return;
+  } else return;
+  e.preventDefault();
+  e.stopPropagation();
+  list[next]?.focus();
+}
+
+/**
+ * Shows the controls the host offers now (dark launch), their pressed state for the active cell and the mirror of a
+ * right-to-left sheet. Called with every formula-bar update (selection, sheet switch, edit state, host rows).
+ */
+function updateToolbar() {
+  const g = G;
+  if (!g || !g.dom.toolbar) return;
+  const tb = g.dom.toolbar;
+  updateTabTools();
+  const on = xlsxToolsOn();
+  const view = on ? activeView() : null;
+  let any = false;
+  let i = 0;
+  const st = view ? activeCellStyle(view) : {};
+  for (const it of TOOL_ITEMS) {
+    if (!it) continue;
+    const btn = g.dom.toolButtons[i++];
+    const show = !!view && hasEditKind(it.kind);
+    btn.hidden = !show;
+    if (show) any = true;
+    if (show && it.enabled) btn.setAttribute('aria-disabled', String(!it.enabled(view)));
+    if (show && it.pressed) btn.setAttribute('aria-pressed', String(it.pressed(st)));
+  }
+  for (const grp of tb.querySelectorAll('.fv-tb-group')) /** @type {HTMLElement} */ (grp).hidden = ![...grp.children].some((b) => !(/** @type {HTMLElement} */ (b).hidden));
+  const was = !tb.hidden;
+  tb.hidden = !any;
+  if (!any) {
+    // Editing stopped while the focus was on the toolbar: the grid takes it (never <body>).
+    if (was && tb.contains(document.activeElement)) g.dom.scroller.focus({ preventScroll: true });
+    return;
+  }
+  tb.dir = isRtl() ? 'rtl' : 'ltr';
+  const shown = shownToolButtons();
+  if (!shown.some((b) => b.tabIndex === 0)) shown.forEach((b, k) => (b.tabIndex = k === 0 ? 0 : -1));
+}
+
+/** The toolbar's tab stop (F6), or null when the toolbar is hidden. @returns {HTMLElement | null} */
+function toolbarFocusTarget() {
+  const g = G;
+  if (!g || g.dom.toolbar.hidden) return null;
+  const shown = shownToolButtons();
+  return shown.find((b) => b.tabIndex === 0) ?? shown[0] ?? null;
+}
+
+/**
+ * Ctrl+B / Ctrl+I / Ctrl+U on the grid: the toolbar's toggles (only while the host offers `style`).
+ * @param {SheetView} view @param {string} key @returns {boolean} true when handled
+ */
+function toolbarShortcut(view, key) {
+  if (!xlsxToolsOn() || !hasEditKind('style')) return false;
+  const label = key === 'b' ? 'Bold' : key === 'i' ? 'Italic' : key === 'u' ? 'Underline' : '';
+  const it = TOOL_ITEMS.find((x) => x && x.label === label);
+  if (!it || !G) return false;
+  it.run(view, G.dom.toolButtons[0]);
+  return true;
+}
+
+/** Live status after an accepted xlsx-only edit ('' = nothing to say: the change is visible). @param {EditIntent} it */
+function toolDoneText(it) {
+  switch (it.kind) {
+    case 'merge':
+      return 'Merged the cells.';
+    case 'unmerge':
+      return 'Unmerged the cells.';
+    case 'sheetAdd':
+      return 'Added a sheet.';
+    case 'sheetRename':
+      return `Renamed the sheet to “${it.name}”.`;
+    case 'sheetDelete':
+      return 'Deleted the sheet.';
+    case 'sheetDuplicate':
+      return 'Duplicated the sheet.';
+    case 'sheetMove':
+      return 'Moved the sheet.';
+    case 'sheetHide':
+      return it.hidden ? 'Hid the sheet.' : 'Unhid the sheet.';
+    case 'resize': {
+      const i = it.index[0];
+      const what = it.index.length > 1 ? countOf(it.index.length, it.axis === 'col' ? 'column' : 'row') : it.axis === 'col' ? `Column ${colName(i)}` : `Row ${i + 1}`;
+      return `${what}: ${it.size} px.`;
+    }
+    case 'tabColor':
+      return it.argb ? `Tab colour: ${TOOL_COLORS.find(([, argb]) => argb === it.argb)?.[0] ?? 'changed'}.` : 'Tab colour removed.';
+    case 'style': {
+      // Screen readers do not see the pressed state of the toolbar from the grid.
+      const d = it.delta;
+      const names = /** @type {const} */ ([['bold', 'Bold'], ['italic', 'Italic'], ['underline', 'Underline'], ['strike', 'Strikethrough'], ['wrap', 'Wrap text']]);
+      const one = Object.keys(d).length === 1 ? names.find(([key]) => key in d) : undefined;
+      return one ? `${one[1]} ${d[one[0]] ? 'on' : 'off'}.` : 'Format changed.';
+    }
+    default:
+      return '';
+  }
+}
+
+// ----- TOOLBAR: menus -----
+
+/**
+ * One item of a small menu (toolbar menus, sheet tab menu).
+ * @typedef {object} UiMenuItem
+ * @property {string} label
+ * @property {() => void} run
+ * @property {string} [swatch]  a colour square ('#rrggbb'; '' = the "none" mark); the label is then the accessible name
+ * @property {string} [hint]
+ * @property {boolean} [checked]
+ * @property {boolean} [disabled]
+ * @property {string} [title]
+ * @property {boolean} [sub]  opens another menu
+ */
+
+/** The toolbar button whose menu is open (aria-expanded). @type {{ owner: HTMLElement | null }} */
+const toolMenuClosed = { owner: null };
+
+/**
+ * Shows a menu: below `anchor` (a toolbar button) or at a point (`x`, `y`); the first enabled item takes the focus.
+ * Arrows / Home / End move, Escape / Tab close it and give the focus to `back` (default: the anchor, else the grid).
+ * Picking an item closes the menu, gives the focus to the grid (unless the item moves it itself) and runs it.
+ * @param {(UiMenuItem | null)[]} items  null = separator
+ * @param {{ label: string, cls: string, anchor?: HTMLElement, x?: number, y?: number, back?: HTMLElement | null, title?: string }} o
+ */
+function showMenu(items, o) {
+  const g = G;
+  if (!g) return;
+  closeMenu();
+  const els = items.map((it) => {
+    if (!it) return h('div', { class: 'fv-menu-sep', role: 'separator' });
+    const el = h(
+      'button',
+      {
+        class: it.disabled ? 'fv-menu-item fv-menu-disabled' : 'fv-menu-item',
+        type: 'button',
+        role: it.checked !== undefined ? 'menuitemradio' : 'menuitem',
+        'aria-checked': it.checked !== undefined ? String(it.checked) : null,
+        'aria-disabled': it.disabled ? 'true' : null,
+        'aria-haspopup': it.sub ? 'menu' : null,
+        'aria-label': it.swatch !== undefined ? it.label : null,
+        title: it.title,
+        onclick: () => {
+          if (it.disabled) return;
+          closeMenu();
+          G?.dom.scroller.focus({ preventScroll: true });
+          it.run();
+        },
+      },
+      it.swatch !== undefined ? h('span', { class: it.swatch ? 'fv-swatch' : 'fv-swatch fv-swatch-none', 'aria-hidden': 'true' }) : null,
+      h('span', { class: 'fv-menu-label' }, it.label),
+      it.hint ? h('span', { class: 'fv-menu-hint' }, it.hint) : null,
+    );
+    if (it.swatch) /** @type {HTMLElement} */ (el.firstChild).style.setProperty('--fv-swatch', it.swatch);
+    return el;
+  });
+  const rtl = isRtl();
+  const menu = h('div', { class: `fv-menu ${o.cls}`, role: 'menu', 'aria-label': o.label, dir: rtl ? 'rtl' : 'ltr' }, o.title ? h('div', { class: 'fv-menu-title', 'aria-hidden': 'true' }, o.title) : null, ...els);
+  const back = o.back !== undefined ? o.back : o.anchor ?? null;
+  menu.addEventListener('focusin', (e) => {
+    const t = /** @type {HTMLElement} */ (e.target);
+    if (t.classList?.contains('fv-menu-disabled') && t.title) setStatusMessage(t.title, 'info');
+  });
+  menu.addEventListener('keydown', (e) => {
+    const list = /** @type {HTMLElement[]} */ ([...menu.querySelectorAll('.fv-menu-item')]);
+    const pos = list.indexOf(/** @type {HTMLElement} */ (document.activeElement));
+    if (e.key === 'Escape' || e.key === 'Tab') {
+      closeMenu();
+      (back && back.isConnected ? back : G?.dom.scroller)?.focus({ preventScroll: true });
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (list.length) list[(pos + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length]?.focus();
+    } else if (e.key === 'Home' || e.key === 'End') {
+      list[e.key === 'Home' ? 0 : list.length - 1]?.focus();
+    } else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  menu.addEventListener('focusout', (e) => {
+    const to = /** @type {Node | null} */ (e.relatedTarget);
+    if (G?.dom.menu === menu && !(to && menu.contains(to))) closeMenu();
+  });
+  g.dom.menu = menu;
+  root.appendChild(menu);
+  const mw = menu.offsetWidth;
+  const mh = menu.offsetHeight;
+  let x = o.x ?? 0;
+  let y = o.y ?? 0;
+  if (o.anchor) {
+    const r = o.anchor.getBoundingClientRect();
+    x = rtl ? r.right - mw : r.left;
+    y = r.bottom + 2;
+    if (o.anchor.hasAttribute('aria-expanded')) {
+      o.anchor.setAttribute('aria-expanded', 'true');
+      toolMenuClosed.owner = o.anchor;
+    }
+  }
+  menu.style.left = `${clamp(x, 4, Math.max(4, window.innerWidth - mw - 4))}px`;
+  menu.style.top = `${clamp(y, 4, Math.max(4, window.innerHeight - mh - 4))}px`;
+  /** @type {HTMLElement | null} */ (menu.querySelector('.fv-menu-item:not(.fv-menu-disabled)'))?.focus({ preventScroll: true });
+}
+
+/** closeMenu's hook: the menu button is collapsed again. */
+function onToolMenuClosed() {
+  toolMenuClosed.owner?.setAttribute('aria-expanded', 'false');
+  toolMenuClosed.owner = null;
+}
+
+/** @param {EventTarget | null} target @returns {boolean} the press is on the button of the open menu (its click closes it) */
+function isMenuOwner(target) {
+  return !!toolMenuClosed.owner && toolMenuClosed.owner.contains(/** @type {Node} */ (target));
 }
 
 // ===== FORMULA BAR =====
@@ -8366,6 +10457,7 @@ function buildFormulaBar() {
  */
 function updateFormulaBar() {
   if (!G || G.sheet < 0) return;
+  updateToolbar(); // (0.2.2) pressed states and shown controls follow the active cell and the edit state
   const view = activeView();
   const d = G.dom;
   if (document.activeElement !== d.nameBox) d.nameBox.value = selectionLabel(view);
@@ -8388,7 +10480,15 @@ function buildStatusBar(msg) {
   const reason = msg.editState?.reason;
   const modeTitle = isReadOnly ? (reason ? `This view is read-only: ${reason}` : 'This view is read-only') : '';
   const mode = h('span', { class: 'fv-status-item fv-status-mode', title: modeTitle }, isReadOnly ? 'Read-only' : 'Ready');
-  const msgEl = h('span', { class: 'fv-status-item fv-status-msg', role: 'status', 'aria-live': 'polite' });
+  statusWarn = null;
+  ownMove = null;
+  newSheet = null;
+  drawnPoint = false;
+  drawnEdits.clear();
+  // A click closes a warning shown over the grid (a drag selects its text).
+  const closeWide = () => msgEl.classList.contains('fv-status-wide') && !String(getSelection()) && setStatusMessage('', 'info');
+  const msgEl = h('span', { class: 'fv-status-item fv-status-msg', role: 'status', 'aria-live': 'polite', onclick: closeWide });
+  const filter = h('span', { class: 'fv-status-item fv-status-filter' });
   const stats = h('span', { class: 'fv-status-item fv-status-stats', 'aria-live': 'polite' });
   const zoomLabel = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-zoom-label', type: 'button', title: 'Reset zoom to the sheet setting', onclick: () => resetZoom() }, '100%'));
   const zoom = h(
@@ -8399,8 +10499,8 @@ function buildStatusBar(msg) {
     h('button', { class: 'fv-icon-btn fv-zoom-btn', type: 'button', title: 'Zoom in (Ctrl+Wheel)', 'aria-label': 'Zoom in', onclick: () => G && setZoom(activeView().zoom + 10) }, '+'),
   );
   const delimiter = msg.kind === 'csv' && msg.delimited ? buildDelimiterStatus(msg.delimited) : null;
-  const bar = h('div', { class: 'fv-statusbar' }, mode, info, ...(delimiter ? [delimiter] : []), msgEl, h('span', { class: 'fv-status-spacer' }), stats, zoom);
-  return { bar, mode, msg: msgEl, stats, info, zoomLabel };
+  const bar = h('div', { class: 'fv-statusbar' }, mode, info, ...(delimiter ? [delimiter] : []), filter, msgEl, h('span', { class: 'fv-status-spacer' }), stats, zoom);
+  return { bar, mode, msg: msgEl, stats, info, filter, zoomLabel };
 }
 
 /** Names of the delimiters parseDelimited uses (' ' = runs of spaces). */
@@ -8428,6 +10528,17 @@ function updateStatusInfo() {
   const hidden = sm.state !== 'visible' ? ` · ${hiddenSheetLabel(sm)}` : '';
   G.dom.statusInfo.textContent = `${formatCount(sm.rowCount)} × ${formatCount(sm.colCount)}${hidden}`;
   G.dom.statusInfo.title = `${sm.name}: ${formatCount(sm.rowCount)} rows × ${formatCount(sm.colCount)} columns in the used range`;
+  updateFilterStatus();
+}
+
+/** The filtered columns of the active sheet stay in the status bar as long as the filter does. */
+function updateFilterStatus() {
+  if (!G || G.sheet < 0) return;
+  const view = activeView();
+  const cols = [...(panelFilters.get(view.meta.id ?? '')?.keys() ?? [])].sort((a, b) => a - b).map(colName);
+  const hidden = (view.filterHidden ?? []).reduce((n, [a, b]) => n + Math.max(0, b - a), 0);
+  const list = `${cols.slice(0, 3).join(', ')}${cols.length > 3 ? `, +${cols.length - 3} more` : ''}`;
+  G.dom.statusFilter.textContent = cols.length ? `Filtered: column${cols.length > 1 ? 's' : ''} ${list}, ${countOf(hidden, 'row')} hidden` : '';
 }
 
 function updateZoomLabel() {
@@ -8444,17 +10555,60 @@ function resetZoom() {
 /** @type {ReturnType<typeof setTimeout> | undefined} */
 let statusMsgTimer;
 
+/** Shortest time a warning is shown. */
+const STATUS_WARN_MS = 4000;
+/** The warning shown now; `acted`: the user pressed a key or the mouse since. @type {{ at: number, acted: boolean } | null} */
+let statusWarn = null;
+
 /**
- * Transient message in the status bar (copy feedback, navigation errors).
- * @param {string} text @param {'info' | 'warn'} kind @param {number} [ms] 0 = until replaced
+ * Transient message in the status bar (copy feedback, navigation errors). A warning (why something was not done) stays
+ * until the user's next action and at least STATUS_WARN_MS; until that action no 'info' text replaces it (the result of
+ * an edit sent before it).
+ * @param {string} text @param {'info' | 'warn'} kind @param {number} [ms] an info text: 0 = until replaced @param {string} [title] the tooltip (default: the text)
  */
-function setStatusMessage(text, kind, ms = 4000) {
-  if (!G) return;
+function setStatusMessage(text, kind, ms = 4000, title = text) {
+  if (!G || (kind === 'info' && text && statusWarn && !statusWarn.acted)) return;
   const el = G.dom.statusMsg;
   el.textContent = text;
+  el.title = title;
   el.className = `fv-status-item fv-status-msg fv-status-${kind}`;
+  statusWarn = kind === 'warn' && text ? { at: Date.now(), acted: false } : null;
+  fitStatusMessage();
+  clearStatusLater(statusWarn ? 0 : ms);
+}
+
+/** After an undo (or a change in another panel) the message of the last action, such as "Bold on.", is not true any more. */
+function dropDoneText() {
+  if (!statusWarn) setStatusMessage('', 'info');
+}
+
+/** @param {number} ms 0 = not */
+function clearStatusLater(ms) {
   if (statusMsgTimer !== undefined) clearTimeout(statusMsgTimer);
-  statusMsgTimer = ms ? setTimeout(() => G && (G.dom.statusMsg.textContent = ''), ms) : undefined;
+  statusMsgTimer = ms ? setTimeout(() => setStatusMessage('', 'info'), ms) : undefined;
+}
+
+/** A warning that the bar cuts (a narrow panel) is shown in full above the bar and the sheet tabs. */
+function fitStatusMessage() {
+  const el = G?.dom.statusMsg;
+  if (!G || !el) return;
+  el.classList.remove('fv-status-wide');
+  if (!statusWarn || el.scrollWidth <= el.clientWidth + 1) return;
+  el.classList.add('fv-status-wide');
+  el.style.bottom = `${G.dom.statusBar.offsetHeight + G.dom.tabBar.offsetHeight}px`; // the sheet tabs stay free
+}
+
+/** Any key or mouse press: a warning may go now (Escape: at once, unless it closes a menu). @param {KeyboardEvent | MouseEvent} e */
+function onStatusAction(e) {
+  const w = statusWarn;
+  if (!w || !G) return;
+  if (e instanceof KeyboardEvent) {
+    if (/^(Shift|Control|Alt|Meta|AltGraph)$/.test(e.key)) return;
+    if (e.key === 'Escape' && !document.querySelector('.fv-menu-item')) return setStatusMessage('', 'info');
+  } else if (G.dom.statusMsg.contains(/** @type {Node} */ (e.target))) return;
+  if (w.acted) return;
+  w.acted = true;
+  clearStatusLater(Math.max(1, STATUS_WARN_MS - (Date.now() - w.at)));
 }
 
 /**
@@ -8684,9 +10838,12 @@ function formatCount(n) {
  * @typedef {{ level: number, text: string, slug: string, line: number }} MdTocEntry
  * @typedef {{ type?: string, kind?: string, fileName?: string, html: string, toc?: MdTocEntry[], source?: string,
  *   mode?: string, version: number, readOnly?: boolean, editState?: EditState, blocks?: MdSourceBlock[], eol?: string,
- *   limits?: { wysiwyg: boolean, reason?: string, weight?: number }, resourceBase?: string }} MdMessage  Fields shared by `init` (kind 'markdown') and
+ *   limits?: { wysiwyg: boolean, reason?: string, weight?: number }, resourceBase?: string, startLine?: number,
+ *   returnMode?: string, reloaded?: boolean, preview?: MdPreviewSettings }} MdMessage  Fields shared by `init` (kind 'markdown') and
  *   `markdownUpdate` (`readOnly`: the document cannot be edited, task checkboxes are disabled; an update without it
- *   keeps the current state).
+ *   keeps the current state). `startLine` / `returnMode` (0.2.2, init only): the way back from Text edit.
+ *   `reloaded` (0.2.2, init only): the page was loaded again because the Edit mode editor did not load.
+ * @typedef {{ lineHeight?: number, fontSize?: number, fontFamily?: string, doubleClickToTextEdit?: boolean }} MdPreviewSettings  (0.2.2) settings the Preview follows
  * @typedef {{ key: string, dark: boolean, variables: Record<string, string | boolean> }} MdMermaidTheme
  *   Mermaid 'base' theme whose themeVariables are derived from the VS Code theme's colours (see mdMermaidTheme);
  *   `key` identifies it in the SVG cache and tells when diagrams must be re-themed.
@@ -8799,6 +10956,8 @@ const mdState = {
   diagramObserver: /** @type {IntersectionObserver | null} */ (null),
   /** Measures rendered diagrams (placeholder height of their next render). */
   diagramSizes: /** @type {ResizeObserver | null} */ (null),
+  /** Finds the tables at the top of the view: only their headers move (see mdWatchHeads). */
+  tablesNear: /** @type {IntersectionObserver | null} */ (null),
   /** Diagrams of the current article that are within MD_DIAGRAM_ROOT_MARGIN of the viewport. @type {Set<Element>} */
   nearby: new Set(),
 };
@@ -8842,6 +11001,7 @@ function showMarkdown(msg) {
       dataset: { mode },
       onclick: mdOnClick,
       onauxclick: mdOnClick,
+      ondblclick: mdOnDoubleClick,
       onkeydown: mdDiagramOnKeyDown,
       onfocusin: mdDiagramOnFocusIn,
       onpointerdown: mdDiagramOnPointerDown,
@@ -8851,6 +11011,10 @@ function showMarkdown(msg) {
 
     const status = h('div', { class: 'fv-sr-only', role: 'status', 'aria-live': 'polite' });
     view.append(status);
+    mdWatchImages(view);
+    mdWatchLinks(view);
+    mdWatchHeads(view);
+    for (const type of ['pointerover', 'focusin']) view.addEventListener(type, mdOfferCodeWrap);
 
     mdState.view = view;
     mdState.article = null;
@@ -8870,7 +11034,13 @@ function showMarkdown(msg) {
     const html = typeof msg.html === 'string' ? msg.html : '';
     mdState.html = html;
     const large = html.length > MD_LARGE_DOCUMENT_CHARS;
-    const saved = mdReadSavedScroll();
+    // (0.2.2) The way back from Text edit starts at the text editor's line; a position this webview saved itself wins.
+    const startLine = typeof msg.startLine === 'number' && Number.isInteger(msg.startLine) && msg.startLine >= 0 ? msg.startLine : null;
+    mdx.reloaded = msg.reloaded === true;
+    mdx.reloading = false;
+    const own = mdx.reloaded && startLine !== null ? null : mdReadSavedScroll();
+    const saved = own ?? (startLine === null ? null : { line: startLine, offset: 0, top: 0 });
+    mdx.startLine = !own && mode === 'wysiwyg' ? startLine : null;
     const raws = mdParseBlocks(html);
     // Large documents: the first blocks now (through the restored position), the rest progressively (MD_FIRST_PAINT_CHARS).
     const eager = large ? mdEagerBlockCount(raws, saved) : raws.length;
@@ -8887,6 +11057,11 @@ function showMarkdown(msg) {
     mdState.article = article;
     mdBlocks = [...blocks, ...deferred];
     root.replaceChildren(mdBuildFrame(view));
+    mdApplyFont();
+    mdZoomInit();
+    listen(window, 'keydown', mdPreviewOnKeyDown, true);
+    listen(window, 'keydown', mdJumpOnKeyDown, true);
+    listen(window, 'resize', mdShowStatus);
 
     mdHoldOnResize(view, article, mdState.scroll);
     mdRestoreScroll(view, article, saved);
@@ -8904,6 +11079,7 @@ function showMarkdown(msg) {
 /** View disposal (new `init`, error page): stop async work and observers that belong to the old view. */
 function mdDispose() {
   mdDiagramCloseFull();
+  mdImageCloseMenu();
   mdFrameDispose();
   mdState.generation++; // drops updates still waiting for diagrams
   mdCancelDeferredBlocks();
@@ -8911,6 +11087,7 @@ function mdDispose() {
   mdState.article = null;
   mdState.pending = null;
   mdState.status = null;
+  mdState.tablesNear = null;
   mdState.nearby.clear();
   mdBlocks = [];
   mdResetTasks();
@@ -8936,6 +11113,8 @@ function updateMarkdown(msg) {
   }
   try {
     const html = typeof msg.html === 'string' ? msg.html : '';
+    // (0.2.2) The same source: a setting changed. The blocks are the same ones, only drawn in another way.
+    const sameSource = !mdState.pending && msg.source === mdState.source;
     mdAcceptMessage(msg);
     if (mdFrameOnUpdate(msg)) return; // WYSIWYG / frame (P6)
     if (html === mdState.html) {
@@ -8948,7 +11127,10 @@ function updateMarkdown(msg) {
       return;
     }
     mdState.html = html;
-    mdPatchArticle(html).catch((err) => mdFail(err, 'Could not update the Markdown preview.', true));
+    mdPatchArticle(html, sameSource)
+      .then(mdPreviewToStartLine)
+      .then(mdTocCurrentSoon)
+      .catch((err) => mdFail(err, 'Could not update the Markdown preview.', true));
   } catch (err) {
     mdFail(err, 'Could not update the Markdown preview.', true);
   }
@@ -8966,7 +11148,45 @@ function mdAcceptMessage(msg) {
   else if (typeof msg.readOnly === 'boolean') mdState.readOnly = msg.readOnly;
   mdState.version = Number.isFinite(msg.version) ? msg.version : mdState.version;
   mdState.toc = Array.isArray(msg.toc) ? msg.toc : [];
-  mdState.source = typeof msg.source === 'string' ? msg.source : '';
+  const source = typeof msg.source === 'string' ? msg.source : '';
+  mdJumpsMove(mdState.source, source);
+  mdState.source = source;
+  mdApplyPreview(msg.preview);
+}
+
+/**
+ * (0.2.2) The settings of the preview (an init / update, or `previewSettings` in Edit): the view on screen keeps its place.
+ * @param {MdPreviewSettings | undefined} preview
+ */
+function mdApplyPreview(preview) {
+  const { view, article } = mdState;
+  const old = mdx.preview;
+  mdx.preview = preview && typeof preview === 'object' ? preview : {};
+  const { lineHeight, fontSize, fontFamily } = mdx.preview;
+  const newFont = fontSize !== old.fontSize || fontFamily !== old.fontFamily;
+  const place = view && article && !view.hidden && (newFont || lineHeight !== old.lineHeight) ? mdTakePlace(view, article) : null;
+  const putEditor = newFont ? mdwTakePlace() : null;
+  view?.classList.toggle('md-line-height', typeof lineHeight === 'number');
+  view?.style.setProperty('--md-line-height', typeof lineHeight === 'number' ? String(lineHeight) : '');
+  mdApplyFont();
+  if (view && article) mdPutPlace(view, article, place);
+  putEditor?.();
+}
+
+/** `previewSettings` (Edit only). @param {Extract<HostMessage, { type: 'previewSettings' }>} msg */
+function mdOnPreviewSettings(msg) {
+  if (currentKind() === 'markdown' && mdFrame) mdApplyPreview(msg.preview);
+}
+
+/** (0.2.2) markdown.preview.fontSize and fontFamily: the frame hands them to Preview and Edit (viewer.css, SHARED LOOK). */
+function mdApplyFont() {
+  const style = mdFrame?.app.style;
+  const { fontSize, fontFamily } = mdx.preview;
+  // setProperty ignores a text with other CSS in it (`x; color: red`): without the removal the old value would stay.
+  for (const [name, value] of [['size', typeof fontSize === 'number' ? `${fontSize}px` : ''], ['family', typeof fontFamily === 'string' ? fontFamily : '']]) {
+    style?.removeProperty(`--vscode-markdown-font-${name}`);
+    style?.setProperty(`--vscode-markdown-font-${name}`, value);
+  }
 }
 
 // ----- MARKDOWN: BLOCKS -----
@@ -9029,6 +11249,9 @@ function mdMaterializeBlocks(raws, theme, staging) {
   mdHardenCodeBlocks(holder);
   mdAddCopyButtons(holder);
   mdSetTasksReadOnly(holder);
+  mdAddImageStops(holder);
+  mdWatchMissingImages(holder);
+  mdMarkHeads(holder);
   for (const div of mdCollectDiagrams(holder)) mdShowCachedDiagram(div, theme);
   for (const wrapper of Array.from(holder.children)) {
     const block = blocks[Number(wrapper.getAttribute('data-md-block'))];
@@ -9188,8 +11411,9 @@ function mdLineSync(block, raw) {
  * materialized off-DOM and swapped in. Changed diagrams near the viewport get up to MD_DIAGRAM_SWAP_WAIT_MS to
  * render first, so the page does not jump twice. The block at the top of the view stays where it was.
  * @param {string} html
+ * @param {boolean} sameSource only the settings of the preview changed (0.2.2)
  */
-async function mdPatchArticle(html) {
+async function mdPatchArticle(html, sameSource) {
   const view = mdState.view;
   const article = mdState.article;
   if (!view || !article) return;
@@ -9259,8 +11483,14 @@ async function mdPatchArticle(html) {
   // back where it was and the focus on the element that replaced the focused one.
   const surviving = new Set(next.filter((block) => !added.has(block)).flatMap((block) => block.nodes));
   const anchor = mdPickScrollAnchor(view, article, (el) => surviving.has(el));
+  const place = sameSource ? mdTakePlace(view, article) : null;
   const focus = mdCaptureFocus(article, plan, next);
+  const box = view.getBoundingClientRect();
+  const replaced = removed.filter(({ nodes: [el] }) => el instanceof Element && el.getBoundingClientRect().top < box.bottom && el.getBoundingClientRect().bottom > box.top);
+  const inView = replaced.map((block) => mdBlocks.indexOf(block));
   const removedNodes = removed.flatMap((block) => block.nodes);
+  mdDiagramKeepHeights(removedNodes, Array.from(added, (block) => block.nodes).flat());
+  mdKeepCodeWrap(removedNodes, Array.from(added, (block) => block.nodes).flat());
   for (const node of removedNodes) node.parentNode?.removeChild(node);
   let cursor = article.firstChild;
   for (const node of next.flatMap((block) => block.nodes)) {
@@ -9286,7 +11516,10 @@ async function mdPatchArticle(html) {
   article.dataset.version = String(mdState.version); // the latest version that rendered to this html
   mdState.pending = null;
 
-  mdKeepScroll(view, mdState.scroll, anchor ? anchor.anchor : null, anchor ? anchor.offset : 0, null);
+  // Large document: what comes in place of a block on screen has its real height now, not a picture later.
+  for (const i of inView) if (next[i] && added.has(next[i])) for (const node of next[i].nodes) mdLayOutBlock(article, node);
+  if (!mdPutPlace(view, article, place)) mdKeepScroll(view, mdState.scroll, anchor ? anchor.anchor : null, anchor ? anchor.offset : 0, null);
+  mdPlaceNewHeads(view, added);
   mdRestoreFocus(focus, view);
   mdWatchDiagrams(Array.from(added, (block) => block.nodes).flat(), removedNodes);
   mdTasksAfterRender(article);
@@ -9294,9 +11527,9 @@ async function mdPatchArticle(html) {
 }
 
 /**
- * @typedef {{ el: Element, target: MdBlock | null, selector: string, nth: number }} MdFocusMemo
+ * @typedef {{ el: Element, target: MdBlock | null, selector: string, nth: number, wrap: boolean }} MdFocusMemo
  *   Keyboard focus inside a block an update replaces: the `nth` element matching `selector` of that block, to be
- *   focused in `target` (the block that takes its place) once the update is on screen.
+ *   focused in `target` (the block that takes its place) once the update is on screen. `wrap`: the wrap button beside it.
  */
 
 /**
@@ -9320,8 +11553,12 @@ function mdCaptureFocus(article, plan, next) {
     const newEnd = plan.order.length - (mdBlocks.length - plan.end);
     slot = newEnd > plan.start ? clamp(index, plan.start, newEnd - 1) : -1;
   }
-  const selector = active instanceof HTMLInputElement ? `input[type="${CSS.escape(active.type)}"]` : active.localName;
-  return { el: active, target: slot >= 0 ? next[slot] : null, selector, nth: mdBlockElements(block, selector).indexOf(active) };
+  // Wrap buttons do not count, a new code block has none: the focus on one is kept as its Copy button.
+  const wraps = mdWrapBlocks.get(active);
+  const el = (wraps && wraps.querySelector('.md-copy-button')) ?? active;
+  const selector =
+    el instanceof HTMLInputElement ? `input[type="${CSS.escape(el.type)}"]` : el.localName === 'button' ? 'button:not(.md-wrap-button)' : el.localName;
+  return { el: active, target: slot >= 0 ? next[slot] : null, selector, nth: mdBlockElements(block, selector).indexOf(el), wrap: !!wraps };
 }
 
 /**
@@ -9335,7 +11572,12 @@ function mdRestoreFocus(memo, view) {
   const active = document.activeElement;
   if (active && active !== document.body) return;
   const candidates = memo.target ? mdBlockElements(memo.target, memo.selector) : [];
-  const el = memo.nth >= 0 ? candidates[Math.min(memo.nth, candidates.length - 1)] : undefined;
+  let el = memo.nth >= 0 ? candidates[Math.min(memo.nth, candidates.length - 1)] : undefined;
+  const code = memo.wrap && el ? el.closest('.md-code-block') : null;
+  if (memo.wrap) {
+    if (code && mdCodeBlocks.has(code)) mdSetCodeWrapButton(code, true);
+    el = code?.querySelector('.md-wrap-button') ?? undefined; // never Copy: the next Space would replace the clipboard
+  }
   if (el instanceof HTMLElement || el instanceof SVGElement) el.focus({ preventScroll: true });
   if (document.activeElement !== el) view.focus({ preventScroll: true }); // no counterpart, or not focusable
 }
@@ -9566,6 +11808,76 @@ function mdPickScrollAnchor(view, article, survives) {
   return { anchor, offset: anchor.getBoundingClientRect().top - view.getBoundingClientRect().top };
 }
 
+/** The parts of a list, table or quote that grow on their own (not the text in a table cell or a diagram). */
+const MD_ROWS = 'li, tr, pre, :is(p, h1, h2, h3, h4, h5, h6):not(td *, th *, svg *)';
+
+/**
+ * (0.2.2) Index in `block.querySelectorAll(MD_ROWS)` of the last row that starts at or above `top`; -1 = none. The rows of a
+ * tall block do not all grow alike, so the place in the block is kept by its row (not a table header that moves with the view).
+ * @param {Element} block
+ * @param {number} top
+ */
+function mdRowAt(block, top) {
+  const rows = block.querySelectorAll(MD_ROWS);
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].getBoundingClientRect().top <= top && rows[i].checkVisibility() && !rows[i].closest('.md-head-moves > thead')) return i;
+  }
+  return -1;
+}
+
+/**
+ * Where a block or row must start (px from the top of the view) after its height changed: its part above the view grows with it.
+ * @param {number} offset the start before the change
+ * @param {number} height the height before the change
+ * @param {number} now the height after it
+ */
+function mdGrownOffset(offset, height, now) {
+  const above = clamp(-offset, 0, height);
+  return height > 0 ? offset + above - (above * now) / height : offset;
+}
+
+/**
+ * (0.2.2) The reading place before the same blocks are drawn in another way (page zoom, a setting of the preview), for
+ * mdPutPlace. Null at the very top.
+ * @param {HTMLElement} view
+ * @param {HTMLElement} article
+ */
+function mdTakePlace(view, article) {
+  const at = mdPickScrollAnchor(view, article, () => true);
+  if (!at) return null;
+  const blocks = Array.from(article.children);
+  const top = view.getBoundingClientRect().top;
+  const row = mdRowAt(at.anchor, top);
+  const rect = (at.anchor.querySelectorAll(MD_ROWS)[row] ?? at.anchor).getBoundingClientRect();
+  return { index: blocks.indexOf(at.anchor), row, count: blocks.length, offset: rect.top - top, height: rect.height };
+}
+
+/**
+ * Puts the view back on the block of mdTakePlace. False when there is none, or the blocks are not the same ones.
+ * @param {HTMLElement} view
+ * @param {HTMLElement} article
+ * @param {ReturnType<typeof mdTakePlace>} place
+ */
+function mdPutPlace(view, article, place) {
+  if (!place || article.children.length !== place.count) return false;
+  const block = article.children[place.index];
+  mdLayOutBlock(article, block);
+  const row = block.querySelectorAll(MD_ROWS)[place.row] ?? block;
+  mdKeepScroll(view, mdState.scroll, row, mdGrownOffset(place.offset, place.height, row.getBoundingClientRect().height), null);
+  return true;
+}
+
+/**
+ * Large document: lays a block out for real now, not with the content-visibility estimate.
+ * @param {HTMLElement} article
+ * @param {Node | null} block
+ */
+function mdLayOutBlock(article, block) {
+  if (!(block instanceof HTMLElement) || !article.classList.contains('md-large')) return;
+  block.style.contentVisibility = 'visible';
+  window.setTimeout(() => block.style.removeProperty('content-visibility'), MD_SCROLL_SETTLE_MS);
+}
+
 /**
  * Source line of a top-level block (its own `data-source-line`, else its first descendant's).
  * @param {Element} block
@@ -9586,10 +11898,20 @@ function mdBlockLine(block) {
 function mdSaveScroll(view) {
   const article = mdState.article;
   if (!article || view !== mdState.view) return;
+  const { line, offset, top } = mdReadingPlace(view, article);
+  setStateKey(MD_STATE_SCROLL_KEY, { line, offset, top });
+}
+
+/**
+ * The position mdSaveScroll keeps, and its block.
+ * @param {HTMLElement} view
+ * @param {HTMLElement} article
+ */
+function mdReadingPlace(view, article) {
   const blocks = Array.from(article.children);
   const viewRect = view.getBoundingClientRect();
-  /** @type {MdSavedScroll} */
-  const saved = { line: null, offset: 0, top: Math.round(view.scrollTop) };
+  /** @type {MdSavedScroll & { block: Element | null }} */
+  const saved = { line: null, offset: 0, top: Math.round(view.scrollTop), block: null };
   const first = Math.min(mdFirstVisibleBlock(view, blocks), blocks.length - 1);
   /** @param {number} i */
   const pick = (i) => {
@@ -9597,6 +11919,7 @@ function mdSaveScroll(view) {
     if (line === null) return false;
     saved.line = line;
     saved.offset = Math.round(blocks[i].getBoundingClientRect().top - viewRect.top);
+    saved.block = blocks[i];
     return true;
   };
   let found = false;
@@ -9606,7 +11929,7 @@ function mdSaveScroll(view) {
     if (top >= viewRect.top) found = pick(i);
   }
   for (let i = first; i >= 0 && !found; i--) found = pick(i);
-  setStateKey(MD_STATE_SCROLL_KEY, saved);
+  return saved;
 }
 
 /** @returns {MdSavedScroll | null} the position persisted by a previous view of this webview, if any */
@@ -9643,14 +11966,173 @@ function mdRestoreScroll(view, article, saved) {
       anchor = block;
     }
   }
-  if (anchor instanceof HTMLElement && article.classList.contains('md-large')) {
-    // Laid out for real now, not with the content-visibility estimate: even a block taller than the view, which starts
-    // above it, lands where it was (an estimated one could stay out of view and never get its real height).
-    const block = anchor;
-    block.style.contentVisibility = 'visible';
-    window.setTimeout(() => block.style.removeProperty('content-visibility'), MD_SCROLL_SETTLE_MS);
+  // Even a block taller than the view, which starts above it, lands where it was (an estimated one could stay out of view
+  // and never get its real height).
+  mdLayOutBlock(article, anchor);
+  // A line inside a long table, list or code block (a mode switch, Text edit): the view starts at that line, not at the block.
+  const inner = anchor && saved.offset === 0 && saved.line !== null ? mdPosAt(saved.line) : null;
+  if (inner && anchor !== inner.el && anchor?.contains(inner.el) && saved.line !== null) {
+    const code = mdCodeLines(inner.el, mdFirstCodeLine(inner));
+    const down = code && saved.line >= code.first ? code.top(saved.line) - inner.el.getBoundingClientRect().top : 0;
+    mdKeepScroll(view, mdState.scroll, inner.el, -down, null);
+    return;
   }
   mdKeepScroll(view, mdState.scroll, anchor, saved.offset, saved.top);
+}
+
+// ----- MARKDOWN: TABLE HEADERS -----
+// (0.2.2) The header row of a table stays at the top of the view while the reader scrolls through that table. CSS moves the real
+// <thead> with a scroll-driven animation (viewer.css, TABLE HEADERS): `position: sticky` cannot do it, a table scrolls sideways
+// on its own. This code only tells the CSS which tables are at the top of the view and how far their header can
+// go, and keeps what the reader is taken to out from under it.
+
+/** A header higher than this part of the view stays in its place: it would leave too little room for the rows. */
+const MD_HEAD_MAX_SHARE = 0.4;
+
+/** Room (px) above what a link or a page jumps to (.md-view scroll-padding-top). */
+const MD_JUMP_ROOM = 16;
+
+/** The tables in the view (see mdWatchHeads), each with the height (px) of its header when that moves, else 0. @type {Map<Element, number>} */
+const mdHeads = new Map();
+
+/**
+ * Marks the tables whose header stays in view (.md-long-table): plain rows with the same number of cells, as every Markdown
+ * table. HTML tables with a caption or joined cells stay as they are.
+ * @param {HTMLElement} holder
+ */
+function mdMarkHeads(holder) {
+  for (const table of holder.querySelectorAll('table')) {
+    table.classList.remove('md-long-table'); // a class of the file's own HTML
+    const head = table.tHead;
+    if (!head?.rows.length || !table.tBodies.length || table.caption || table.querySelector('[rowspan], [colspan]')) continue;
+    const cells = head.rows[0].cells.length;
+    if (Array.from(table.rows).some((row) => row.cells.length !== cells)) continue;
+    table.classList.add('md-long-table');
+    mdState.tablesNear?.observe(table);
+  }
+}
+
+/** @param {HTMLElement} view */
+function mdWatchHeads(view) {
+  // Away from the view nothing is measured or moved: a file with thousands of tables.
+  const sizes = new ResizeObserver((entries) =>
+    mdPlaceHeads(view, entries.some((e) => e.target === view) ? mdHeads.keys() : new Set(entries.map((e) => e.target.closest('table')))),
+  );
+  sizes.observe(view);
+  const observer = new IntersectionObserver(
+    (entries) => {
+      for (const { target: table, isIntersecting } of entries) {
+        if (!(table instanceof HTMLTableElement) || !table.tHead) continue;
+        if (isIntersecting) {
+          if (!mdHeads.has(table)) mdHeads.set(table, 0);
+          sizes.observe(table);
+          sizes.observe(table.tHead);
+        } else if (mdHeads.delete(table)) {
+          sizes.unobserve(table);
+          sizes.unobserve(table.tHead);
+          table.classList.remove('md-head-moves');
+        }
+      }
+      mdHeadRoom(view);
+    },
+    { root: view, rootMargin: '0px 0px -12% 0px' }, // what one Page Down (87.5 % of the view) can bring to the top
+  );
+  mdState.tablesNear = observer;
+  onDispose(() => {
+    sizes.disconnect();
+    observer.disconnect();
+    mdHeads.clear();
+  });
+  // A selection dragged up over the header goes on in the row under it: the header is before all rows, they would all be selected.
+  view.addEventListener('pointerdown', ({ target }) => view.classList.toggle('md-selecting', target instanceof Element && !!target.closest('tbody')));
+  for (const type of ['pointerup', 'pointercancel']) listen(window, type, () => view.classList.remove('md-selecting'));
+}
+
+/**
+ * Measures these tables and lets their headers move (or not).
+ * @param {HTMLElement} view
+ * @param {Iterable<Element | null>} tables
+ */
+function mdPlaceHeads(view, tables) {
+  /** @type {{ table: Element, head: HTMLElement, way: number, scale: number, height: number }[]} */
+  const found = [];
+  for (const table of tables) {
+    const head = table instanceof HTMLTableElement ? table.tHead : null;
+    // Not drawn yet (large document): its header is reported again when it is.
+    if (!table || !head?.checkVisibility(/** @type {any} */ ({ contentVisibilityAuto: true }))) continue;
+    const way = table.clientHeight - head.offsetHeight - 1;
+    found.push({ table, head, way, scale: devicePixelRatio * mdCssZoom(head), height: way > 0 && mdHeadFits(head, view) ? head.getBoundingClientRect().height : 0 });
+  }
+  for (const { table, head, way, scale, height } of found) {
+    mdHeads.set(table, height);
+    table.classList.toggle('md-head-moves', height > 0);
+    if (!height) continue;
+    // In steps of one pixel of the screen: between two pixels its text and lines are not sharp. The start is a part of a
+    // pixel that no layout position has, so that rounding never moves it up and down by one.
+    const steps = Math.floor(way * scale);
+    const start = -0.3 / scale;
+    head.style.setProperty('--md-head-way', `${steps / scale}px`);
+    head.style.setProperty('animation-timing-function', `steps(${steps})`);
+    head.style.setProperty('animation-range', `exit-crossing ${start}px exit-crossing ${start + steps / scale}px`);
+  }
+  mdHeadRoom(view);
+}
+
+/**
+ * Tells the browser how much of the view the header covers: a page (Page Down, Space) is shorter by that, and what the browser
+ * brings into view (the focus, the end of a selection) stops below it. 4 px more for a focus ring.
+ * @param {HTMLElement} view
+ */
+function mdHeadRoom(view) {
+  let height = 0;
+  for (const [table, high] of mdHeads) if (high > height && table.isConnected) height = high;
+  const room = height + 4 > MD_JUMP_ROOM ? `${height + 4}px` : '';
+  if (view.style.scrollPaddingTop === room) return;
+  view.style.scrollPaddingTop = room;
+  for (const tools of view.querySelectorAll('.md-code-tools')) mdSetToolsRoom(tools);
+}
+
+/**
+ * The buttons of a code block take the room off again (viewer.css). The variable is on them only: on the view, every element of
+ * the article got its style again (a stop of 20-90 ms while scrolling). @param {Element} tools
+ */
+function mdSetToolsRoom(tools) {
+  if (tools instanceof HTMLElement) tools.style.setProperty('--md-room', mdState.view?.style.scrollPaddingTop ?? '');
+}
+
+/**
+ * An update replaced a table the reader is in: its header is at the top in the same picture, not one or more later.
+ * @param {HTMLElement} view
+ * @param {Set<MdBlock>} blocks
+ */
+function mdPlaceNewHeads(view, blocks) {
+  const box = view.getBoundingClientRect();
+  const tables = Array.from(blocks, (block) => block.nodes)
+    .flat()
+    .flatMap((node) => (node instanceof Element ? [...(node.matches('.md-long-table') ? [node] : []), ...node.querySelectorAll('.md-long-table')] : []));
+  mdPlaceHeads(view, tables.filter((table) => table.getBoundingClientRect().top < box.top && table.getBoundingClientRect().bottom > box.top));
+}
+
+/** @param {HTMLElement} head @param {Element} view */
+function mdHeadFits(head, view) {
+  return head.getBoundingClientRect().height <= view.clientHeight * MD_HEAD_MAX_SHARE;
+}
+
+/** Height (px) of the header that covers the top of the view while the row of `el` is there; 0 = none. @param {Element} el */
+function mdHeadOver(el) {
+  let height = 0;
+  for (let table = el.closest('table'); table; table = table.parentElement?.closest('table') ?? null) {
+    const { view } = mdState;
+    const head = table.classList.contains('md-long-table') && !table.tHead?.contains(el) ? table.tHead : null;
+    if (head && view && mdHeadFits(head, view)) height = Math.max(height, head.getBoundingClientRect().height);
+  }
+  return height;
+}
+
+/** How far (px) the table header around `el` is from its own place now; 0 when `el` is in none. @param {Element} el */
+function mdHeadMoved(el) {
+  const head = el.closest('.md-head-moves > thead');
+  return head?.parentElement ? head.getBoundingClientRect().top - head.parentElement.getBoundingClientRect().top : 0;
 }
 
 // ----- MARKDOWN: MERMAID -----
@@ -9802,11 +12284,13 @@ function mdRelativeLuminance(rgb) {
  * Watches the theme: VS Code swaps the body class (vscode-light / vscode-dark / vscode-high-contrast) and rewrites the
  * --vscode-* variables on <html> (only the latter when switching between two themes of the same kind). When the
  * derived mermaid theme changes, the diagrams are re-rendered. Lives as long as the current view.
+ * @param {() => void} [redraw]  (0.2.2) the diagram tab draws its one diagram itself
  */
-function mdObserveTheme() {
+function mdObserveTheme(redraw) {
   const observer = new MutationObserver(() => {
     mdMermaid.current = null;
-    if (mdState.view && mdMermaidTheme().key !== mdState.theme.key) mdRethemeDiagrams();
+    if (redraw) redraw();
+    else if (mdState.view && mdMermaidTheme().key !== mdState.theme.key) mdRethemeDiagrams();
   });
   observer.observe(document.body, { attributes: true, attributeFilter: ['class', 'style'] });
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
@@ -10059,7 +12543,9 @@ function mdRemoveMermaidLeftovers(id) {
 function mdShowDiagramResult(div, key, source, result) {
   div.classList.remove('md-mermaid-pending');
   div.style.removeProperty('height'); // the placeholder height (mdCollectDiagrams)
+  div.classList.remove('md-diagram-sized');
   div.removeAttribute('aria-busy');
+  const refocus = mdDiagramKeepFocus(div);
   if (typeof result.svg === 'string') {
     // Parse inertly, strip anything executable (defense in depth on top of securityLevel 'strict' + CSP), insert.
     const template = document.createElement('template');
@@ -10068,6 +12554,7 @@ function mdShowDiagramResult(div, key, source, result) {
     div.classList.remove('md-mermaid-failed');
     div.replaceChildren(template.content);
     mdAttachDiagramTools(div);
+    refocus();
   } else {
     div.classList.add('md-mermaid-failed');
     div.replaceChildren(mdDiagramErrorBox(result.error || 'Unknown error.', source));
@@ -10108,6 +12595,8 @@ function mdOnDiagramResize(entries) {
     const box = entry.borderBoxSize && entry.borderBoxSize[0];
     const height = Math.round(box ? box.blockSize : entry.contentRect.height);
     if (source === undefined || height <= 0 || div.classList.contains('md-mermaid-pending')) continue;
+    div.querySelector(':scope > .md-diagram-resize')?.setAttribute('aria-valuenow', String(height));
+    if (div.classList.contains('md-diagram-sized')) continue; // the user's height, not the diagram's
     heights.delete(source); // refresh LRU position
     heights.set(source, height);
   }
@@ -10199,10 +12688,13 @@ const MD_DIAGRAM_PNG_BAND_PIXELS = 1e6;
 /** The pointer must move this far (px) before a press on a zoomed diagram is a drag (and not a click on a link in it). */
 const MD_DIAGRAM_DRAG_SLOP = 4;
 const MD_DIAGRAM_DONE_MS = 1600;
+/** The same limit as MAX_DIAGRAM_SOURCE_LENGTH in viewerProvider.ts: the host ignores a longer source. */
+const MD_DIAGRAM_TAB_SOURCE_MAX = 200_000;
 
 /**
  * @typedef {{ s: number, x: number, y: number }} MdDiagramView  zoom and offset (px) of the SVG inside its box
  * @typedef {{ act: string, label: string, keys?: string }} MdDiagramTool
+ * @typedef {'full' | 'tab' | 'image'} MdDiagramPlace  what fills the panel: a diagram, the tab of a diagram, an image
  */
 
 /** @type {MdDiagramTool[]} */
@@ -10213,14 +12705,21 @@ const MD_DIAGRAM_TOOLS = [
   { act: 'copy', label: 'Copy diagram' },
   { act: 'saveSvg', label: 'Save as SVG' },
   { act: 'savePng', label: 'Save as PNG' },
+  { act: 'openTab', label: 'Open in a new tab' },
   { act: 'full', label: 'Open full screen' },
 ];
 const MD_DIAGRAM_TOOLS_HINT =
   'Plus and minus zoom, 0 fits the diagram. Drag, or hold Shift and press an arrow key, to move a zoomed diagram. Left and right arrow keys move between the tools.';
+/** The tools of an image in full screen (0.2.2); copy and open are in the image menu. */
+const MD_IMAGE_TOOLS = ['zoomIn', 'zoomOut', 'fit', 'full'];
 
 /** Zoom and offset of each diagram box (or full-screen stage); kept when the diagram is drawn again (theme change). @type {WeakMap<HTMLElement, MdDiagramView>} */
 const mdDiagramViews = new WeakMap();
-/** The full-screen view that is open, if any; `status` is its own live region (the page behind it is inert). @type {{ overlay: HTMLElement, opener: Element | null, status: HTMLElement } | null} */
+/**
+ * The full-screen view that is open, if any; `status` is its own live region (the page behind it is inert). (0.2.2) `tab`: this
+ * webview is the tab of one diagram, the view stays open.
+ * @type {{ overlay: HTMLElement, opener: Element | null, status: HTMLElement, tab?: true } | null}
+ */
 let mdDiagramFull = null;
 /** The tools that mdDiagramToolbar made: a button of the document with the same class does nothing (no pastejacking). @type {WeakSet<Element>} */
 const mdDiagramButtons = new WeakSet();
@@ -10234,25 +12733,44 @@ const mdDiagramDoneTimers = new WeakMap();
  * @param {HTMLElement} div  the `.mermaid` box
  */
 function mdAttachDiagramTools(div) {
-  div.append(mdDiagramToolbar(false));
+  div.append(mdDiagramToolbar('box'), mdDiagramResizeHandle(div));
   // Not on the whole preview: a blocking wheel listener there would make every scroll wait for the page's main thread.
   div.addEventListener('wheel', mdDiagramOnWheel, { passive: false });
+  mdDiagramApplyHeight(div);
   mdDiagramApply(div);
 }
 
 /**
- * @param {boolean} full  the toolbar of the full-screen view: its last tool closes the view instead of opening it
+ * (0.2.2) A redraw (theme change) replaces the links and the tools of a diagram: the control that had the focus gets it back.
+ * @param {HTMLElement} host
+ * @returns {() => void}  call it when the new picture and its tools are in place
+ */
+function mdDiagramKeepFocus(host) {
+  const controls = () => Array.from(host.querySelectorAll('a, .md-diagram-btn, .md-diagram-resize'));
+  const at = controls().findIndex((el) => el === document.activeElement);
+  return () => {
+    const el = controls()[at];
+    if (el instanceof HTMLElement || el instanceof SVGElement) el.focus({ preventScroll: true });
+  };
+}
+
+/**
+ * @param {MdDiagramPlace | 'box'} place  over the diagram, in the full-screen view (its last tool closes the view instead of
+ *   opening it), in the tab of the diagram, or in the full-screen view of an image
  * @returns {HTMLElement}
  */
-function mdDiagramToolbar(full) {
+function mdDiagramToolbar(place) {
+  const image = place === 'image';
+  const full = place === 'full' || image;
+  const tools = MD_DIAGRAM_TOOLS.filter((tool) => (image ? MD_IMAGE_TOOLS.includes(tool.act) : place === 'box' || (tool.act !== 'openTab' && (full || tool.act !== 'full'))));
   const bar = h('div', {
     class: 'md-diagram-tools',
     role: 'toolbar',
-    'aria-label': 'Diagram tools',
+    'aria-label': image ? 'Image tools' : 'Diagram tools',
     'aria-orientation': 'horizontal',
-    'aria-description': MD_DIAGRAM_TOOLS_HINT,
+    'aria-description': mdDiagramHint(place),
   });
-  MD_DIAGRAM_TOOLS.forEach((tool, index) => {
+  tools.forEach((tool, index) => {
     const act = full && tool.act === 'full' ? 'closeFull' : tool.act;
     const label = full && tool.act === 'full' ? 'Close full screen' : tool.label;
     const keys = full && tool.act === 'full' ? 'Escape' : tool.keys;
@@ -10271,6 +12789,11 @@ function mdDiagramToolbar(full) {
   return bar;
 }
 
+/** @param {MdDiagramPlace | 'box'} place */
+function mdDiagramHint(place) {
+  return place === 'image' ? MD_DIAGRAM_TOOLS_HINT.replaceAll('diagram', 'image') : MD_DIAGRAM_TOOLS_HINT;
+}
+
 /**
  * The box a tool acts on: the `.mermaid` div, or the stage of the full-screen view.
  * @param {Element} el  the toolbar, a button of it, or the box itself
@@ -10286,6 +12809,11 @@ function mdDiagramHostOf(el) {
   return box instanceof HTMLElement ? box : null;
 }
 
+/** The number of a diagram in the document (1 = the first). @param {HTMLElement} host @returns {string} */
+function mdDiagramIndex(host) {
+  return host.dataset.diagramIndex || String(Array.from(mdState.article ? mdState.article.querySelectorAll('.mermaid') : []).indexOf(host) + 1);
+}
+
 /**
  * @param {HTMLElement} host
  * @returns {SVGSVGElement | null}
@@ -10293,6 +12821,17 @@ function mdDiagramHostOf(el) {
 function mdDiagramSvg(host) {
   const svg = host.querySelector(':scope > svg');
   return svg instanceof SVGSVGElement ? svg : null;
+}
+
+/** What the zoom and the drag act on: the SVG of a diagram, or the image in full screen. @param {HTMLElement} host */
+function mdDiagramShown(host) {
+  const img = host.classList.contains('md-diagram-stage') ? host.querySelector(':scope > img') : null;
+  return img instanceof HTMLImageElement ? img : mdDiagramSvg(host);
+}
+
+/** The largest zoom. An image can always be seen at its own size, also a very tall one. @param {SVGSVGElement | HTMLImageElement} shown */
+function mdDiagramZoomMax(shown) {
+  return shown instanceof HTMLImageElement ? Math.max(MD_DIAGRAM_ZOOM_MAX, shown.naturalWidth / (shown.offsetWidth || 1)) : MD_DIAGRAM_ZOOM_MAX;
 }
 
 /**
@@ -10311,7 +12850,7 @@ function mdDiagramState(host) {
 /**
  * Where the SVG sits in its box without the view (zoom and offset), measured in the padding box of the box.
  * @param {HTMLElement} host
- * @param {SVGSVGElement} svg
+ * @param {SVGSVGElement | HTMLImageElement} svg
  * @returns {{ left: number, top: number, width: number, height: number }}
  */
 function mdDiagramBase(host, svg) {
@@ -10320,13 +12859,14 @@ function mdDiagramBase(host, svg) {
   const at = svg.getBoundingClientRect();
   const box = host.getBoundingClientRect();
   svg.style.transform = kept;
-  return { left: at.left - box.left - host.clientLeft, top: at.top - box.top - host.clientTop, width: at.width, height: at.height };
+  const zoom = mdCssZoom(host); // of the page (0.2.2)
+  return { left: (at.left - box.left) / zoom - host.clientLeft, top: (at.top - box.top) / zoom - host.clientTop, width: at.width / zoom, height: at.height / zoom };
 }
 
 /**
  * Keeps the zoomed SVG over its box: larger than the box it covers it, smaller it stays inside.
  * @param {HTMLElement} host
- * @param {SVGSVGElement} svg
+ * @param {SVGSVGElement | HTMLImageElement} svg
  * @param {MdDiagramView} state
  */
 function mdDiagramClamp(host, svg, state) {
@@ -10346,7 +12886,7 @@ function mdDiagramClamp(host, svg, state) {
  * @param {HTMLElement} host
  */
 function mdDiagramApply(host) {
-  const svg = mdDiagramSvg(host);
+  const svg = mdDiagramShown(host);
   const state = mdDiagramViews.get(host);
   if (!svg) return;
   const moved = !!state && (state.s !== 1 || state.x !== 0 || state.y !== 0);
@@ -10362,7 +12902,7 @@ function mdDiagramApply(host) {
   const bar = host.classList.contains('md-diagram-stage') ? host.parentElement && host.parentElement.querySelector('.md-diagram-tools') : host.querySelector(':scope > .md-diagram-tools');
   if (!bar) return;
   const zoom = state ? state.s : 1;
-  const limit = { zoomIn: zoom >= MD_DIAGRAM_ZOOM_MAX, zoomOut: zoom <= MD_DIAGRAM_ZOOM_MIN };
+  const limit = { zoomIn: zoom >= mdDiagramZoomMax(svg), zoomOut: zoom <= MD_DIAGRAM_ZOOM_MIN };
   for (const [act, off] of Object.entries(limit)) {
     const button = bar.querySelector(`[data-act="${act}"]`);
     if (button) button.setAttribute('aria-disabled', off ? 'true' : 'false');
@@ -10376,17 +12916,18 @@ function mdDiagramApply(host) {
  * @param {{ x: number, y: number }} [at]
  */
 function mdDiagramZoom(host, factor, at) {
-  const svg = mdDiagramSvg(host);
+  const svg = mdDiagramShown(host);
   if (!svg) return;
   const state = mdDiagramState(host);
-  let next = clamp(state.s * factor, MD_DIAGRAM_ZOOM_MIN, MD_DIAGRAM_ZOOM_MAX);
+  let next = clamp(state.s * factor, MD_DIAGRAM_ZOOM_MIN, mdDiagramZoomMax(svg));
   if (Math.abs(next - 1) < 1e-6) next = 1; // 1.25 up and 1.25 down meet again at exactly 1
   if (next === state.s) return;
   const box = host.getBoundingClientRect();
   const base = mdDiagramBase(host, svg);
+  const zoom = mdCssZoom(host);
   // The point in the box, measured from where the SVG starts without the view.
-  const qx = (at ? at.x - box.left - host.clientLeft : host.clientWidth / 2) - base.left;
-  const qy = (at ? at.y - box.top - host.clientTop : host.clientHeight / 2) - base.top;
+  const qx = (at ? (at.x - box.left) / zoom - host.clientLeft : host.clientWidth / 2) - base.left;
+  const qy = (at ? (at.y - box.top) / zoom - host.clientTop : host.clientHeight / 2) - base.top;
   const ratio = next / state.s;
   state.x = qx - ratio * (qx - state.x);
   state.y = qy - ratio * (qy - state.y);
@@ -10443,6 +12984,13 @@ function mdDiagramToolClick(button) {
     case 'savePng':
       mdDiagramBusy(button, () => mdDiagramSave(host, 'png', button));
       break;
+    case 'openTab':
+      if ((host.dataset.mermaidSource || '').length > MD_DIAGRAM_TAB_SOURCE_MAX) {
+        mdFlash('This diagram is too long to open in a new tab.');
+        break;
+      }
+      post({ type: 'openDiagram', index: Number(mdDiagramIndex(host)), source: host.dataset.mermaidSource || '' });
+      break;
     case 'full':
       mdDiagramOpenFull(host, button);
       break;
@@ -10477,7 +13025,7 @@ function mdDiagramOnKeyDown(event) {
   const bar = target.closest('.md-diagram-tools');
   const stage = target.closest('.md-diagram-stage');
   if (!bar && !stage) return;
-  if (event.key === 'Escape' && mdDiagramFull) {
+  if (event.key === 'Escape' && mdDiagramFull && !mdDiagramFull.tab) {
     event.preventDefault();
     event.stopPropagation();
     mdDiagramCloseFull();
@@ -10527,7 +13075,7 @@ function mdDiagramOnFocusIn(event) {
 function mdDiagramOnWheel(event) {
   if (!event.ctrlKey || !(event.target instanceof Element)) return;
   const host = mdDiagramHostOf(event.target);
-  if (!host || !mdDiagramSvg(host)) return;
+  if (!host || !mdDiagramShown(host)) return;
   event.preventDefault();
   mdDiagramZoom(host, Math.exp(-event.deltaY * 0.0025), { x: event.clientX, y: event.clientY });
 }
@@ -10544,23 +13092,29 @@ function mdDiagramOnPointerDown(event) {
   event.preventDefault();
   let last = { x: event.clientX, y: event.clientY };
   let travelled = 0;
-  host.setPointerCapture(event.pointerId);
   host.classList.add('md-diagram-dragging');
   const move = (/** @type {PointerEvent} */ e) => {
+    if (!e.buttons) return end(e); // released outside the window, before the capture
     travelled += Math.abs(e.clientX - last.x) + Math.abs(e.clientY - last.y);
-    mdDiagramPan(host, e.clientX - last.x, e.clientY - last.y);
+    // Not at the press: the browser sends the click to the element with the capture, so a link would never open.
+    if (travelled > MD_DIAGRAM_DRAG_SLOP && !host.hasPointerCapture(e.pointerId)) host.setPointerCapture(e.pointerId);
+    const zoom = mdCssZoom(host);
+    mdDiagramPan(host, (e.clientX - last.x) / zoom, (e.clientY - last.y) / zoom);
     last = { x: e.clientX, y: e.clientY };
   };
-  const end = () => {
-    host.removeEventListener('pointermove', move);
-    host.removeEventListener('pointerup', end);
-    host.removeEventListener('pointercancel', end);
+  const end = (/** @type {PointerEvent} */ e) => {
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', end);
+    document.removeEventListener('pointercancel', end);
     host.classList.remove('md-diagram-dragging');
-    if (travelled > MD_DIAGRAM_DRAG_SLOP) mdDiagramDrag.suppressClick = true;
+    if (e.type !== 'pointerup' || travelled <= MD_DIAGRAM_DRAG_SLOP) return;
+    mdDiagramDrag.suppressClick = true;
+    window.setTimeout(() => (mdDiagramDrag.suppressClick = false)); // only the click of this release, not a later key press
   };
-  host.addEventListener('pointermove', move);
-  host.addEventListener('pointerup', end);
-  host.addEventListener('pointercancel', end);
+  // On the document: a short press can end outside the box, before the capture.
+  document.addEventListener('pointermove', move);
+  document.addEventListener('pointerup', end);
+  document.addEventListener('pointercancel', end);
 }
 
 // ----- diagram image: SVG text, PNG, copy, save -----
@@ -10676,7 +13230,7 @@ async function mdDiagramCopy(host, button) {
 async function mdDiagramSave(host, format, button) {
   const svg = mdDiagramSvg(host);
   if (!svg) return;
-  const index = host.dataset.diagramIndex || String(Array.from(mdState.article ? mdState.article.querySelectorAll('.mermaid') : []).indexOf(host) + 1);
+  const index = mdDiagramIndex(host);
   const name = `${(mdState.fileName || 'diagram').replace(/\.[^./\\]*$/, '') || 'diagram'}-diagram-${index}`;
   try {
     if (format === 'svg') {
@@ -10706,61 +13260,147 @@ async function mdDiagramSave(host, format, button) {
  * @param {Element | null} opener
  */
 function mdDiagramOpenFull(host, opener) {
+  const svg = mdDiagramSvg(host);
+  if (!svg) return;
+  // A copy with fresh ids, so the ids of the page stay unique while both are on screen.
+  const picture = mdDiagramPicture(svg.outerHTML, svg.id);
+  if (!picture) return;
+  mdShowFull('full', picture, opener, host.dataset.mermaidSource || '', mdDiagramIndex(host));
+}
+
+/**
+ * Opens the full-screen view with a picture in it.
+ * @param {'full' | 'image'} place
+ * @param {SVGSVGElement | HTMLImageElement} picture
+ * @param {Element | null} opener  gets the focus back
+ * @param {string} [source]  of a diagram
+ * @param {string} [index]  of a diagram
+ * @returns {HTMLElement | null}  the stage around the picture
+ */
+function mdShowFull(place, picture, opener, source = '', index = '') {
   mdDiagramCloseFull();
   const app = mdFrame && mdFrame.app;
-  const svg = mdDiagramSvg(host);
-  if (!app || !svg) return;
-  // A copy with fresh ids, so the ids of the page stay unique while both are on screen.
-  const template = document.createElement('template');
-  template.innerHTML = mdFreshSvgIds(svg.outerHTML, svg.id);
-  mdHardenSvg(template.content);
-  const picture = template.content.firstElementChild;
-  if (!(picture instanceof SVGSVGElement)) return;
-  picture.style.removeProperty('transform');
-  picture.style.removeProperty('transform-origin');
-  const index = host.dataset.diagramIndex || String(Array.from(mdState.article ? mdState.article.querySelectorAll('.mermaid') : []).indexOf(host) + 1);
-  const stage = h('div', {
-    class: 'md-diagram-stage',
-    tabindex: '0',
-    role: 'group',
-    'aria-label': 'Diagram',
-    'aria-description': MD_DIAGRAM_TOOLS_HINT,
-    dataset: { mermaidSource: host.dataset.mermaidSource || '', diagramIndex: index },
-  }, picture);
-  const status = h('div', { class: 'fv-sr-only', role: 'status', 'aria-live': 'polite' });
-  const overlay = h('div', { class: 'md-diagram-full', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Diagram, full screen' }, stage, mdDiagramToolbar(true), status);
-  overlay.addEventListener('click', (event) => {
-    const button = event.target instanceof Element ? event.target.closest('.md-diagram-btn') : null;
-    if (button instanceof HTMLElement) {
-      event.preventDefault();
-      mdDiagramToolClick(button);
-    }
-  });
-  overlay.addEventListener('keydown', mdDiagramOnKeyDown);
-  overlay.addEventListener('keydown', mdDiagramTrapTab);
-  overlay.addEventListener('focusin', mdDiagramOnFocusIn);
-  overlay.addEventListener('pointerdown', mdDiagramOnPointerDown);
-  overlay.addEventListener('wheel', mdDiagramOnWheel, { passive: false });
+  if (!app) return null;
+  const { overlay, stage, status } = mdDiagramOverlay(place, source, index);
+  stage.append(picture);
   for (const el of [app.querySelector('.md-toolbar'), app.querySelector('.md-body')]) if (el instanceof HTMLElement) el.inert = true;
   app.append(overlay);
   mdDiagramFull = { overlay, opener, status };
   document.addEventListener('keydown', mdDiagramFullOnKeyDown);
   stage.focus();
-  mdAnnounce('Diagram in full screen. Press Escape to close.');
+  mdAnnounce(`${place === 'image' ? 'Image' : 'Diagram'} in full screen. Press Escape to close.`);
+  return stage;
 }
 
-/** Tab stays inside the full-screen view: from the last tool to the diagram, from the diagram back to the tools. @param {KeyboardEvent} event */
+/**
+ * @param {string} svg  drawn by Mermaid
+ * @param {string | undefined} id  its render id
+ * @returns {SVGSVGElement | null}  a copy with fresh ids, nothing executable, no zoom
+ */
+function mdDiagramPicture(svg, id) {
+  const template = document.createElement('template');
+  template.innerHTML = mdFreshSvgIds(svg, id);
+  mdHardenSvg(template.content);
+  const picture = template.content.firstElementChild;
+  if (!(picture instanceof SVGSVGElement)) return null;
+  picture.style.removeProperty('transform');
+  picture.style.removeProperty('transform-origin');
+  return picture;
+}
+
+/**
+ * One diagram or image over the whole panel with its tools: the full-screen dialog, or (0.2.2) the only content of a diagram tab.
+ * @param {MdDiagramPlace} place
+ * @param {string} source
+ * @param {string} index
+ * @returns {{ overlay: HTMLElement, stage: HTMLElement, status: HTMLElement }}  the stage is empty: the caller adds the picture
+ */
+function mdDiagramOverlay(place, source, index) {
+  const what = place === 'image' ? 'Image' : 'Diagram';
+  const stage = h('div', {
+    class: 'md-diagram-stage',
+    tabindex: '0',
+    role: 'group',
+    'aria-label': what,
+    'aria-description': mdDiagramHint(place),
+    dataset: { mermaidSource: source, diagramIndex: index },
+  });
+  const status = h('div', { class: 'fv-sr-only', role: 'status', 'aria-live': 'polite' });
+  const role =
+    place === 'tab' ? { role: 'region', 'aria-label': `Diagram ${index} of ${mdState.fileName}` } : { role: 'dialog', 'aria-modal': 'true', 'aria-label': `${what}, full screen` };
+  const overlay = h('div', { class: 'md-diagram-full', ...role }, stage, mdDiagramToolbar(place), status);
+  overlay.addEventListener('click', (event) => {
+    if (mdDiagramDrag.suppressClick) {
+      mdDiagramDrag.suppressClick = false; // the click that ends a drag, see mdOnClick
+      event.preventDefault();
+      return;
+    }
+    const target = event.target instanceof Element ? event.target : null;
+    const button = target && target.closest('.md-diagram-btn');
+    const link = target && target.closest(MD_LINK_SELECTOR);
+    if (button instanceof HTMLElement) {
+      event.preventDefault();
+      mdDiagramToolClick(button);
+    } else if (link) mdDiagramFollowLink(event, link, overlay, status);
+  });
+  overlay.addEventListener('keydown', mdDiagramOnKeyDown);
+  if (place !== 'tab') overlay.addEventListener('keydown', mdDiagramTrapTab);
+  overlay.addEventListener('contextmenu', (event) => {
+    const selection = document.getSelection();
+    // VS Code's own menu has only Cut / Copy / Paste and takes the focus: of use for selected text only.
+    if (!selection || selection.isCollapsed || !overlay.contains(selection.anchorNode)) event.preventDefault();
+  });
+  overlay.addEventListener('focusin', mdDiagramOnFocusIn);
+  overlay.addEventListener('pointerdown', mdDiagramOnPointerDown);
+  overlay.addEventListener('wheel', mdDiagramOnWheel, { passive: false });
+  return { overlay, stage, status };
+}
+
+/**
+ * A link of the diagram in the full-screen view or in the diagram tab: the link rules of the Preview. A `#heading` is in the
+ * Preview behind the full-screen view, which closes; the tab has no document, so it says where the link works.
+ * @param {MouseEvent} event
+ * @param {Element} link
+ * @param {HTMLElement} overlay
+ * @param {HTMLElement} status
+ */
+function mdDiagramFollowLink(event, link, overlay, status) {
+  const href = link.getAttribute('href') ?? link.getAttributeNS(MD_XLINK_NS, 'href') ?? '';
+  if (!href.trim().startsWith('#')) return mdRouteLink(event, link, overlay, null, mdState.scroll);
+  if (mdDiagramFull && !mdDiagramFull.tab) {
+    mdDiagramCloseFull();
+    if (mdState.article) mdRouteLink(event, link, mdState.article, mdState.toc, mdState.scroll);
+    return;
+  }
+  event.preventDefault();
+  status.className = 'md-diagram-note'; // visible for a moment, not only read aloud
+  window.clearTimeout(mdDiagramDoneTimers.get(status));
+  mdDiagramDoneTimers.set(status, window.setTimeout(() => (status.className = 'fv-sr-only'), MD_STATUS_MS));
+  mdAnnounce('This link goes to a heading. It works only in the Markdown Preview.');
+}
+
+/** Moves a zoomed diagram so that a link with the focus is in view. @param {HTMLElement} host @param {Element} link */
+function mdDiagramShowLink(host, link) {
+  const box = host.getBoundingClientRect();
+  const at = link.getBoundingClientRect();
+  const shift = (/** @type {number} */ lo, /** @type {number} */ hi, /** @type {number} */ min, /** @type {number} */ max) => (lo < min ? min - lo : hi > max ? max - hi : 0);
+  mdDiagramPan(host, shift(at.left, at.right, box.left, box.right), shift(at.top, at.bottom, box.top, box.bottom));
+}
+
+/** Tab stays inside the full-screen view: the diagram, its links, the tools, and the diagram again. @param {KeyboardEvent} event */
 function mdDiagramTrapTab(event) {
   if (event.key !== 'Tab' || !mdDiagramFull) return;
-  /** @type {HTMLElement[]} */
+  /** @type {(HTMLElement | SVGElement)[]} */
   const stops = [];
-  mdDiagramFull.overlay.querySelectorAll('.md-diagram-stage, .md-diagram-btn[tabindex="0"]').forEach((el) => {
-    if (el instanceof HTMLElement) stops.push(el);
+  mdDiagramFull.overlay.querySelectorAll('.md-diagram-stage, .md-diagram-stage a, .md-diagram-btn[tabindex="0"]').forEach((el) => {
+    if (el.localName === 'a' && !el.hasAttribute('href') && !el.hasAttributeNS(MD_XLINK_NS, 'href')) return;
+    if (el instanceof HTMLElement || el instanceof SVGElement) stops.push(el);
   });
   const at = stops.findIndex((el) => el === document.activeElement);
   const next = (at + (event.shiftKey ? -1 : 1) + stops.length) % stops.length;
   event.preventDefault();
-  stops[next].focus();
+  stops[next].focus({ preventScroll: true });
+  if (stops[next].localName === 'a' && stops[0] instanceof HTMLElement) mdDiagramShowLink(stops[0], stops[next]);
 }
 
 /** Escape with the focus outside the view (a click on the toolbar padding moves it to the body) also closes it. @param {KeyboardEvent} event */
@@ -10783,6 +13423,383 @@ function mdDiagramCloseFull() {
   if (back) back.focus({ preventScroll: true });
 }
 
+// ----- a diagram in its own tab (0.2.2, M6) -----
+
+/**
+ * `diagram`: this webview is the tab of one diagram (openDiagramTab in viewerProvider.ts). It shows the full-screen view, drawn
+ * here from the source, so it follows the theme. The tab is a snapshot: an edit of the Markdown text does not change it.
+ * @param {Extract<HostMessage, { type: 'diagram' }>} msg
+ */
+function mdShowDiagramTab(msg) {
+  mdState.fileName = msg.fileName;
+  const { overlay, stage, status } = mdDiagramOverlay('tab', msg.source, String(msg.index));
+  root.replaceChildren(h('div', { class: 'md-app md-diagram-tab' }, overlay));
+  mdDiagramFull = { overlay, opener: null, status, tab: true };
+  mdMermaid.current = null;
+  let shown = '';
+  const draw = async () => {
+    const theme = mdMermaidTheme();
+    if (theme.key === shown) return;
+    shown = theme.key;
+    const live = () => stage.isConnected && shown === theme.key;
+    const result = await mdRenderMermaidSource(msg.source, theme, live);
+    if (!result || !live()) return;
+    const picture = typeof result.svg === 'string' ? mdDiagramPicture(result.svg, result.id) : null;
+    if (!picture) {
+      showError({ message: 'The diagram could not be drawn.', detail: result.error, canReopenAsText: false });
+      return;
+    }
+    const refocus = mdDiagramKeepFocus(stage);
+    stage.replaceChildren(picture);
+    refocus();
+    mdDiagramApply(stage); // a new theme keeps the zoom
+  };
+  mdObserveTheme(() => void draw());
+  onDispose(() => (mdDiagramFull = null));
+  keepScrollerFocus(stage);
+  stage.focus();
+  void draw();
+}
+
+// ----- diagram height (0.2.2, M5) -----
+// The bottom edge of a drawn diagram is a separator: drag it, or press the up and down arrow keys on it. The diagram fills the
+// box it gets. The height belongs to this view only: updates of the preview keep it, nothing is written or saved.
+
+const MD_DIAGRAM_HEIGHT_MIN = 40;
+const MD_DIAGRAM_HEIGHT_MAX = 4000;
+const MD_DIAGRAM_HEIGHT_STEP = 20;
+/** The height (px) the user gave a diagram. @type {WeakMap<Element, number>} */
+const mdDiagramHeights = new WeakMap();
+
+/** @param {HTMLElement} div  the `.mermaid` box @returns {HTMLElement} */
+function mdDiagramResizeHandle(div) {
+  const handle = h('div', {
+    class: 'md-diagram-resize',
+    role: 'separator',
+    tabindex: '0',
+    title: 'Drag to change the height (Up, Down)',
+    'aria-label': 'Diagram height',
+    'aria-orientation': 'horizontal',
+    'aria-valuemin': MD_DIAGRAM_HEIGHT_MIN,
+    'aria-valuemax': MD_DIAGRAM_HEIGHT_MAX,
+    'aria-valuenow': MD_DIAGRAM_HEIGHT_MIN, // the real one comes with the layout (mdOnDiagramResize)
+  });
+  /** @param {number} height */
+  const set = (height) => {
+    // Room for the tools with their 6 px margins: they wrap to more rows in a narrow panel.
+    const tools = div.querySelector(':scope > .md-diagram-tools');
+    const min = Math.max(MD_DIAGRAM_HEIGHT_MIN, tools instanceof HTMLElement ? tools.offsetHeight + 12 : 0);
+    handle.setAttribute('aria-valuemin', String(min));
+    mdDiagramHeights.set(div, Math.round(clamp(height, min, MD_DIAGRAM_HEIGHT_MAX)));
+    mdDiagramApplyHeight(div);
+    mdDiagramApply(div); // a zoomed diagram stays in its box
+  };
+  handle.addEventListener('keydown', (event) => {
+    const step = event.key === 'ArrowDown' ? MD_DIAGRAM_HEIGHT_STEP : event.key === 'ArrowUp' ? -MD_DIAGRAM_HEIGHT_STEP : 0;
+    if (!step || event.ctrlKey || event.metaKey || event.altKey) return;
+    event.preventDefault();
+    set(div.offsetHeight + step);
+  });
+  handle.addEventListener('pointerdown', (event) => {
+    event.stopPropagation(); // not a drag of the zoomed diagram
+    if (event.button !== 0) return;
+    event.preventDefault();
+    handle.focus({ preventScroll: true });
+    const height = parseFloat(getComputedStyle(div).height) || div.offsetHeight;
+    const from = { y: event.clientY, height, zoom: div.getBoundingClientRect().height / height || 1 }; // the page can be zoomed
+    const move = (/** @type {PointerEvent} */ e) => set(from.height + (e.clientY - from.y) / from.zoom);
+    const end = () => {
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', end);
+      handle.removeEventListener('pointercancel', end);
+    };
+    handle.setPointerCapture(event.pointerId);
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+  });
+  return handle;
+}
+
+/** Puts the user's height on a drawn diagram, or on the placeholder of one that is still drawn. @param {HTMLElement} div */
+function mdDiagramApplyHeight(div) {
+  const height = mdDiagramHeights.get(div);
+  if (height === undefined) return;
+  if (mdDiagramSvg(div)) div.classList.add('md-diagram-sized');
+  else if (!div.classList.contains('md-mermaid-pending')) return; // the error box keeps its own height
+  div.style.height = `${height}px`;
+}
+
+/**
+ * An update replaces blocks: a diagram keeps the height the user gave it when its source is still there, or when its source was
+ * edited (then the new diagram in its place gets it).
+ * @param {Node[]} removed
+ * @param {Node[]} added
+ */
+function mdDiagramKeepHeights(removed, added) {
+  const before = removed.flatMap(mdDiagramsIn);
+  if (!before.some((div) => mdDiagramHeights.has(div))) return;
+  const after = added.flatMap(mdDiagramsIn);
+  /** @param {Element} from @param {Element} to */
+  const move = (from, to) => {
+    const height = mdDiagramHeights.get(from);
+    if (height === undefined || !(to instanceof HTMLElement)) return;
+    mdDiagramHeights.set(to, height);
+    mdDiagramApplyHeight(to);
+  };
+  const edited = before.filter((div) => {
+    const same = after.findIndex((el) => el.getAttribute('data-mermaid-source') === div.getAttribute('data-mermaid-source'));
+    if (same >= 0) move(div, after.splice(same, 1)[0]);
+    return same < 0;
+  });
+  if (edited.length === after.length) edited.forEach((div, i) => move(div, after[i]));
+}
+
+// ----- MARKDOWN: IMAGES -----
+// (0.2.2, M4) Copy image, Open image (like the menu of VS Code's own preview) and Open full screen: right click, or Enter / Shift+F10 / the Menu key
+// on an image. Opening goes to the host as `openLink` with the path of the document, so the link policy decides. Copying
+// loads the picture again inside the page (the CSP decides) and never asks the host.
+
+/** @type {{ el: HTMLElement, back: HTMLElement | SVGElement | null, stop: AbortController } | null} */
+let mdImageMenu = null;
+
+/** Every image is a tab stop, except in a link (the link is one already). @param {ParentNode} container */
+function mdAddImageStops(container) {
+  container.querySelectorAll('img').forEach((img) => {
+    if (img.closest('a, button, summary, .mermaid')) return;
+    img.tabIndex = 0;
+    img.setAttribute('aria-keyshortcuts', 'Enter Shift+F10');
+    if (!(img.getAttribute('alt') || img.getAttribute('aria-label') || '').trim()) img.setAttribute('aria-label', mdImageName(img));
+  });
+}
+
+/**
+ * (0.2.2) An image that cannot be loaded is hidden and a box says which file it is. Called before the blocks take their nodes: an
+ * image can fail before it is in the article, and one at the top level needs a parent, so that its box is part of the block.
+ * @param {HTMLElement} holder
+ */
+function mdWatchMissingImages(holder) {
+  holder.querySelectorAll('img').forEach((img) => {
+    if (img.hidden || img.closest('.mermaid')) return; // hidden by the document: it stays so
+    const place = img.closest('picture') ?? img;
+    if (place.parentElement?.hasAttribute('data-md-block')) {
+      const wrapper = h('span');
+      place.replaceWith(wrapper);
+      wrapper.append(place);
+    }
+    /** @type {HTMLElement | null} */
+    let box = null;
+    img.addEventListener('error', () => {
+      box?.remove();
+      box = mdMissingImageBox(img);
+      img.hidden = true;
+      place.after(box);
+      if (mdState.view) mdHoldScroll(mdState.view, mdState.scroll);
+    });
+    img.addEventListener('load', () => {
+      if (!box) return;
+      box.remove();
+      box = null;
+      img.hidden = false;
+    });
+  });
+}
+
+/** @param {HTMLImageElement} img */
+function mdMissingImageBox(img) {
+  const src = (img.getAttribute('src') || '').trim();
+  const original = img.getAttribute('data-src') || '';
+  // The path of the document, like mdImageHref: a data-src of raw HTML beside a web address is not it.
+  let path = original && mdIsRelativeReference(original) && mdIsResourceUri(img.src) ? original : src;
+  if (img.currentSrc && img.currentSrc !== img.src) path = mdResourcePath(img.currentSrc); // the file of <picture> or srcset
+  const shown = path.length > 200 ? `${path.slice(0, 98)}...${path.slice(-98)}` : path;
+  const why = !path || /^data:/i.test(path) ? 'Image cannot be shown.' : `${/^http:/i.test(path) ? 'Only https images are shown' : 'Image not found or cannot be shown'}: ${shown}`;
+  const alt = (img.getAttribute('alt') || '').trim();
+  return h('span', { class: 'md-img-missing' }, alt ? h('span', { class: 'md-img-missing-alt' }, alt) : null, alt ? ' \u2013 ' : null, why);
+}
+
+/** The path from the folder of the document for a resource address (above the folder: the file name); another address as it is. @param {string} url */
+function mdResourcePath(url) {
+  if (!mdIsResourceUri(url)) return url;
+  const path = url.replace(/[?#].*$/s, '');
+  const base = mdx.resourceBase ? new URL(mdx.resourceBase, location.href).href : '';
+  return base && path.startsWith(base) ? path.slice(base.length) : path.slice(path.lastIndexOf('/') + 1);
+}
+
+/** The name of an image without alt text: its title, else "Image" and the file name. @param {HTMLImageElement} img @returns {string} */
+function mdImageName(img) {
+  const title = (img.getAttribute('title') || '').trim();
+  if (title) return title;
+  const src = img.getAttribute('data-src') || img.getAttribute('src') || '';
+  let file = /^data:/i.test(src) ? '' : src.replace(/[?#].*$/s, '').replace(/^.*[\\/]/s, '');
+  try {
+    file = decodeURIComponent(file);
+  } catch {
+    // malformed escape: the name as written
+  }
+  return `Image ${file}`.trim();
+}
+
+/** @param {HTMLElement} view */
+function mdWatchImages(view) {
+  view.addEventListener('contextmenu', (event) => {
+    const img = event.target instanceof HTMLImageElement ? mdImageOf(event.target) : null;
+    if (!img) return; // VS Code's own menu
+    event.preventDefault();
+    mdImageOpenMenu(img, event.clientX, event.clientY);
+  });
+  view.addEventListener('keydown', (event) => {
+    const menuKey = event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey);
+    if (!menuKey && !(event.key === 'Enter' && event.target instanceof HTMLImageElement)) return;
+    const img = mdImageOf(event.target);
+    if (!img) return;
+    event.preventDefault();
+    const box = img.getBoundingClientRect();
+    mdImageOpenMenu(img, Math.max(box.left, 0) + 8, Math.max(box.top, 0) + 8);
+  });
+}
+
+/** The image a menu is asked for: the target, or the only image of a link or a summary that has the focus. @param {EventTarget | null} target @returns {HTMLImageElement | null} */
+function mdImageOf(target) {
+  if (!(target instanceof Element) || !mdState.article || !mdState.article.contains(target) || target.closest('.mermaid')) return null;
+  const images = target.matches('a, summary') ? target.querySelectorAll('img') : [target];
+  const img = images.length === 1 || !(target.textContent || '').trim() ? images[0] : null;
+  return img instanceof HTMLImageElement && !img.hidden ? img : null;
+}
+
+/**
+ * What "Open image" sends: the path as written in the document (`data-src` of the renderer, only when the image really shows a
+ * file of this webview), else the address. '' for an image inside the document (data:).
+ * @param {HTMLImageElement} img
+ */
+function mdImageHref(img) {
+  const src = (img.getAttribute('src') || '').trim();
+  const original = img.getAttribute('data-src') || '';
+  // <picture> or srcset shows another file: its path in the document is not known here, only a web address can be opened.
+  if (img.currentSrc && img.currentSrc !== img.src) return /^https?:/i.test(img.currentSrc) && !mdIsResourceUri(img.currentSrc) ? img.currentSrc : '';
+  if (original && mdIsRelativeReference(original) && mdIsResourceUri(img.src)) return original;
+  return /^data:/i.test(src) ? '' : src;
+}
+
+/**
+ * @param {HTMLImageElement} img
+ * @param {number} x
+ * @param {number} y
+ */
+function mdImageOpenMenu(img, x, y) {
+  mdImageCloseMenu();
+  const href = mdImageHref(img);
+  /** @param {string} label @param {() => void} run */
+  const item = (label, run) =>
+    h('button', { class: 'fv-menu-item', type: 'button', role: 'menuitem', onclick: () => (mdImageCloseMenu(true), run()) }, h('span', { class: 'fv-menu-label' }, label));
+  const items = [item('Copy image', () => void mdImageCopy(img))];
+  if (href) items.push(item(/^https?:/i.test(href) ? 'Open image in browser' : 'Open image', () => post({ type: 'openLink', href })));
+  items.push(item('Open full screen', () => mdImageOpenFull(img)));
+  const menu = h('div', { class: 'fv-menu', role: 'menu', 'aria-label': 'Image menu' }, ...items);
+  menu.addEventListener('contextmenu', (event) => event.preventDefault()); // the Menu key: the browser's event comes after ours
+  menu.addEventListener('keydown', (event) => {
+    const at = items.findIndex((el) => el === document.activeElement);
+    const next = { ArrowDown: at + 1, ArrowUp: at - 1 + items.length, Home: 0, End: items.length - 1 }[event.key];
+    if (event.key === 'Escape' || event.key === 'Tab') mdImageCloseMenu(true);
+    else if (event.key === 'Enter' && event.repeat) void 0; // still the key press that opened the menu
+    else if (next !== undefined) items[next % items.length].focus();
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  });
+  menu.addEventListener('focusout', (event) => {
+    if (!(event.relatedTarget instanceof Node && menu.contains(event.relatedTarget))) mdImageCloseMenu();
+  });
+  /** @type {HTMLElement | SVGElement} */
+  const back = img.closest('a, summary') ?? img;
+  const stop = new AbortController();
+  mdImageMenu = { el: menu, back, stop };
+  root.append(menu);
+  // The image moves away. The position is compared: the scroll event of the Tab press before can come late.
+  const view = mdState.view;
+  const top = view ? view.scrollTop : 0;
+  view?.addEventListener('scroll', () => view.scrollTop !== top && mdImageCloseMenu(true), { signal: stop.signal });
+  menu.style.left = `${clamp(x, 4, Math.max(4, window.innerWidth - menu.offsetWidth - 4))}px`;
+  menu.style.top = `${clamp(y, 4, Math.max(4, window.innerHeight - menu.offsetHeight - 4))}px`;
+  items[0].focus({ preventScroll: true });
+}
+
+/** @param {boolean} [focusBack]  give the focus back to the image (or its link) */
+function mdImageCloseMenu(focusBack = false) {
+  const open = mdImageMenu;
+  if (!open) return;
+  mdImageMenu = null; // first: removing the focused menu fires its focusout
+  open.stop.abort();
+  open.el.remove();
+  if (focusBack) (open.back && open.back.isConnected ? open.back : mdState.view)?.focus({ preventScroll: true });
+}
+
+/**
+ * (0.2.2) The image in the full-screen view of the diagrams. A new element with the address that is shown and the text only:
+ * nothing else of the document (style, size, events) comes along, and the CSP decides again.
+ * @param {HTMLImageElement} img
+ */
+function mdImageOpenFull(img) {
+  const picture = new Image();
+  picture.alt = (img.getAttribute('alt') || '').trim() || mdImageName(img);
+  picture.draggable = false; // a drag moves the image
+  const stage = mdShowFull('image', picture, img.closest('a, summary') ?? img);
+  if (!stage) return;
+  picture.addEventListener('load', () => mdDiagramApply(stage));
+  picture.addEventListener('error', () => {
+    if (!stage.isConnected) return;
+    mdDiagramCloseFull();
+    mdFlash('The image could not be shown.');
+  });
+  picture.src = img.currentSrc || img.src;
+}
+
+/**
+ * Copies the image as a picture (PNG). A remote image whose server does not allow it: its address, as text.
+ * @param {HTMLImageElement} img
+ */
+async function mdImageCopy(img) {
+  const src = img.currentSrc || img.src;
+  try {
+    const png = await mdImagePng(img, src);
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+    mdFlash('Image copied.');
+  } catch (err) {
+    log('info', `Could not copy an image as a picture: ${mdErrorMessage(err)}`);
+    if (!/^https?:/i.test(src) || mdIsResourceUri(src)) return mdFlash('The image could not be copied.');
+    try {
+      await mdWriteClipboard(src);
+      mdFlash('The picture could not be copied. Its address was copied.');
+    } catch {
+      mdFlash('The image could not be copied.');
+    }
+  }
+}
+
+/**
+ * @param {HTMLImageElement} img
+ * @param {string} src
+ * @returns {Promise<Blob>}
+ */
+async function mdImagePng(img, src) {
+  // Loaded again with CORS: the canvas of an image from another origin cannot be read otherwise. VS Code allows it for local files.
+  const picture = new Image();
+  picture.crossOrigin = 'anonymous';
+  await new Promise((resolve, reject) => {
+    picture.onload = resolve;
+    picture.onerror = () => reject(new Error('The image could not be loaded for a copy.'));
+    picture.src = src;
+  });
+  const width = picture.naturalWidth || img.width || 1;
+  const height = picture.naturalHeight || img.height || 1;
+  const scale = Math.min(1, MD_DIAGRAM_PNG_MAX_SIDE / Math.max(width, height), Math.sqrt(MD_DIAGRAM_PNG_MAX_PIXELS / (width * height)));
+  const canvas = new OffscreenCanvas(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)));
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('No canvas.');
+  context.drawImage(picture, 0, 0, canvas.width, canvas.height);
+  return canvas.convertToBlob({ type: 'image/png' });
+}
+
 // ----- MARKDOWN: CODE COPY -----
 // A copy button copies exactly the code that is shown (no pastejacking): only the buttons this section made count, each
 // copies its own <code> as rendered (innerText: no display:none / hidden / closed <details> text), and a code block of
@@ -10795,6 +13812,8 @@ const mdCopyTimers = new WeakMap();
 const mdCopySources = new WeakMap();
 /** Wrappers made by mdAddCopyButtons. @type {WeakSet<Element>} */
 const mdCodeBlocks = new WeakSet();
+/** (0.2.2) Wrap buttons made by mdSetCodeWrapButton -> their wrapper. @type {WeakMap<Element, Element>} */
+const mdWrapBlocks = new WeakMap();
 /** Attributes kept on a code block (the <pre> and everything in it); `class` is filtered with MD_CODE_CLASS_RE. */
 const MD_CODE_ATTR_RE = /^(?:href|title|lang|id|name|open|hidden|data-[^\s=]+)$/i;
 /** highlight.js classes (tokens, sub-scopes such as `title function_`, the language). */
@@ -10821,7 +13840,7 @@ function mdHardenCodeBlocks(container) {
       }
     }
   });
-  container.querySelectorAll('.md-copy-button').forEach((el) => el.classList.remove('md-copy-button'));
+  container.querySelectorAll('.md-copy-button, .md-wrap-button').forEach((el) => el.classList.remove('md-copy-button', 'md-wrap-button'));
 }
 
 /**
@@ -10851,8 +13870,92 @@ function mdAddCopyButtons(container) {
     const button = /** @type {HTMLButtonElement} */ (h('button', { class: 'md-copy-button', type: 'button', title: 'Copy code' }));
     mdSetCopyState(button, MD_COPY_STATES.idle);
     mdCopySources.set(button, code);
-    block.append(pre, button);
+    const tools = h('div', { class: 'md-code-tools' }, button);
+    mdSetToolsRoom(tools);
+    block.append(pre, tools);
   });
+}
+
+/**
+ * (0.2.2) The pointer or the focus comes into a code block: it gets its wrap button if a line does not fit. Not made with the
+ * block: a large file has thousands of them. The focus of the keyboard is on the code (it scrolls) before it is on the buttons.
+ * @param {Event} event
+ */
+function mdOfferCodeWrap(event) {
+  const block = event.target instanceof Element ? event.target.closest('.md-code-block') : null;
+  const pre = block && mdCodeBlocks.has(block) && block.querySelector(':scope > pre');
+  if (block && pre) mdSetCodeWrapButton(block, block.classList.contains('md-code-wrap') || pre.scrollWidth > pre.clientWidth);
+}
+
+/** @param {Element} block  a wrapper of mdAddCopyButtons @param {boolean} shown */
+function mdSetCodeWrapButton(block, shown) {
+  const tools = block.querySelector(':scope > .md-code-tools');
+  let wrap = tools && tools.querySelector('.md-wrap-button');
+  if (!tools || (!wrap && !shown)) return;
+  if (!wrap) {
+    wrap = h('button', { class: 'md-wrap-button', type: 'button', title: 'Wrap long lines', 'aria-label': 'Wrap long lines' });
+    mdWrapBlocks.set(wrap, block);
+    tools.prepend(wrap);
+  }
+  wrap.setAttribute('aria-pressed', String(block.classList.contains('md-code-wrap')));
+  if (wrap instanceof HTMLElement && (shown || wrap !== document.activeElement)) wrap.hidden = !shown;
+}
+
+/** @param {Element} block  a wrapper of mdAddCopyButtons @param {boolean} on */
+function mdSetCodeWrap(block, on) {
+  block.classList.toggle('md-code-wrap', on);
+  mdSetCodeWrapButton(block, true);
+}
+
+/** Wraps or unwraps the long lines of a code block, in this view only. The line at the top of the view stays there. @param {Element} block */
+function mdToggleCodeWrap(block) {
+  const view = mdState.view;
+  const pre = block.querySelector('pre');
+  if (!view || !pre) return;
+  const box = pre.getBoundingClientRect();
+  const top = view.getBoundingClientRect().top;
+  const at = box.top < top ? document.caretPositionFromPoint(Math.max(box.left, 0) + 12, top + 3) : null;
+  const text = at && at.offsetNode instanceof Text && at.offsetNode.data && pre.contains(at.offsetNode) ? at.offsetNode : null;
+  // One character, not an empty range: that has no box on a blank line, and at a soft wrap it is on the row before.
+  const held = document.createRange();
+  if (at && text) {
+    const start = Math.min(at.offset, text.data.length - 1);
+    held.setStart(text, start);
+    held.setEnd(text, start + 1);
+  }
+  const rowTop = () => Array.from(held.getClientRects()).pop()?.top ?? 0;
+  const before = rowTop();
+  mdSetCodeWrap(block, !block.classList.contains('md-code-wrap'));
+  view.scrollTop += rowTop() - before;
+}
+
+/**
+ * An update replaces blocks: a code block that was wrapped stays wrapped when its code is still there, or when only the code
+ * was edited (then the block in its place). Equal blocks are matched in their order, each one once.
+ * @param {Node[]} removed
+ * @param {Node[]} added
+ */
+function mdKeepCodeWrap(removed, added) {
+  const blocksIn = (/** @type {Node[]} */ nodes) =>
+    nodes.flatMap((node) => (node instanceof Element ? [node, ...Array.from(node.querySelectorAll('.md-code-block'))] : [])).filter((el) => mdCodeBlocks.has(el));
+  const before = blocksIn(removed);
+  if (!before.some((block) => block.classList.contains('md-code-wrap'))) return;
+  const after = blocksIn(added);
+  const oldText = before.map((block) => block.textContent);
+  const newText = after.map((block) => block.textContent);
+  const inPlace = before.length === after.length;
+  /** @type {(number | undefined)[]} index in `before` -> index in `after` */
+  const match = [];
+  const used = new Set();
+  const take = (/** @type {number} */ i, /** @type {number} */ at) => {
+    if (match[i] !== undefined || at < 0 || used.has(at)) return;
+    match[i] = at;
+    used.add(at);
+  };
+  if (inPlace) oldText.forEach((text, i) => text === newText[i] && take(i, i));
+  oldText.forEach((text, i) => match[i] === undefined && take(i, newText.findIndex((other, at) => other === text && !used.has(at))));
+  if (inPlace) oldText.forEach((_, i) => take(i, i));
+  match.forEach((at, i) => at !== undefined && before[i].classList.contains('md-code-wrap') && mdSetCodeWrap(after[at], true));
 }
 
 /**
@@ -11211,6 +14314,13 @@ function mdOnClick(event) {
       void mdCopyCode(button);
       return;
     }
+    const wrap = target.closest('.md-wrap-button');
+    const code = wrap && mdWrapBlocks.get(wrap);
+    if (code && mdState.view && mdState.view.contains(code)) {
+      event.preventDefault();
+      mdToggleCodeWrap(code);
+      return;
+    }
   } else if (event.button !== 1) {
     return; // auxclick: only the middle button opens links
   }
@@ -11232,16 +14342,22 @@ function mdOnClick(event) {
 function mdRouteLink(event, link, scope, toc, keeper) {
   event.preventDefault();
   event.stopPropagation();
+  const target = mdLinkTarget(link);
+  if (target.startsWith('#')) {
+    const go = () => mdScrollToFragment(scope, target.slice(1), toc, keeper);
+    if (scope === mdState.article) mdJump(go);
+    else go();
+  } else if (target) post({ type: 'openLink', href: target });
+}
+
+/**
+ * What a click on the link opens: `#fragment`, or the address for the host. '' for a plain named anchor.
+ * @param {Element} link
+ */
+function mdLinkTarget(link) {
   // SVG links (e.g. inside an inline <svg>) may still use the legacy xlink:href attribute.
-  const raw = link.getAttribute('href') ?? link.getAttributeNS(MD_XLINK_NS, 'href');
-  if (raw === null) return; // plain named anchor
-  const href = raw.trim();
-  if (href.startsWith('#')) {
-    mdScrollToFragment(scope, href.slice(1), toc, keeper);
-    return;
-  }
-  const target = mdOriginalHref(link, href) ?? href;
-  if (target) post({ type: 'openLink', href: target });
+  const href = (link.getAttribute('href') ?? link.getAttributeNS(MD_XLINK_NS, 'href') ?? '').trim();
+  return href.startsWith('#') ? href : (mdOriginalHref(link, href) ?? href);
 }
 
 /**
@@ -11282,6 +14398,65 @@ function mdIsResourceUri(href) {
 }
 
 /**
+ * (0.2.2) While the pointer is over a link, its tooltip shows the address that a click opens, after the author's own titles
+ * (they cannot hide it); a footnote number shows its note. Set only then and taken back, so a link reached with Tab is read as before.
+ * @param {HTMLElement} view
+ */
+function mdWatchLinks(view) {
+  /** @type {Element | null} */
+  let over = null;
+  /** @type {(() => void)[]} */
+  let undo = [];
+  const show = (/** @type {Element | null} */ link) => {
+    if (link === over) return;
+    for (const back of undo) back();
+    undo = [];
+    over = link;
+    const text = link ? mdLinkTip(link) : '';
+    if (!link || !text) return;
+    const tip = (/** @type {string | null} */ title) => {
+      const own = mdCut((title ?? '').replace(/\s+/g, ' ').trim(), 200);
+      return own ? `${own}\n${text}` : text;
+    };
+    for (const el of [link, ...link.querySelectorAll('[title]')]) {
+      const title = el.getAttribute('title');
+      el.setAttribute('title', tip(title));
+      undo.push(() => (title === null ? el.removeAttribute('title') : el.setAttribute('title', title)));
+    }
+    // In an SVG the tooltip is the nearest <title> element, not the attribute.
+    if (link instanceof SVGElement && !link.querySelector('title')) {
+      const own = document.createElementNS(link.namespaceURI, 'title');
+      link.prepend(own);
+      undo.push(() => own.remove());
+    }
+    for (const el of link.querySelectorAll('title')) {
+      const title = el.textContent;
+      el.textContent = tip(title);
+      undo.push(() => (el.textContent = title));
+    }
+  };
+  view.addEventListener('pointerover', (event) => {
+    const link = event.target instanceof Element ? event.target.closest(MD_LINK_SELECTOR) : null;
+    show(link && mdState.article?.contains(link) && !link.closest('.mermaid') ? link : null);
+  });
+  view.addEventListener('pointerleave', () => show(null));
+}
+
+/** @param {Element} link */
+function mdLinkTip(link) {
+  const target = mdLinkTarget(link);
+  const note = target.startsWith('#') && link.closest('.footnote-ref') ? mdState.article?.querySelector(`#${CSS.escape(MD_ID_PREFIX + target.slice(1))}`) : null;
+  if (note) {
+    const copy = /** @type {Element} */ (note.cloneNode(true));
+    copy.querySelectorAll(`.footnote-backref, ${MD_FIND_SKIP}`).forEach((el) => el.remove());
+    const text = (copy.textContent ?? '').replace(/\s+/g, ' ').trim();
+    if (text) return mdCut(text, 200);
+  }
+  // Line breaks and characters that turn the direction of the text could show another address.
+  return mdCut(target.replace(/[\s\u0000-\u001f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, encodeURIComponent), 300);
+}
+
+/**
  * `scrollToFragment`: the host found that a clicked link points to this very document (`readme.md#usage`,
  * `self.docx#bookmark`): behave like an in-page `#usage` link.
  * @param {Extract<HostMessage, { type: 'scrollToFragment' }>} msg
@@ -11291,7 +14466,75 @@ function mdOnScrollToFragment(msg) {
   if (currentKind() === 'docx') {
     if (docxState.page) mdScrollToFragment(docxState.page, fragment, null, docxState.scroll);
   } else if (mdState.article) {
-    mdScrollToFragment(mdState.article, fragment, mdState.toc, mdState.scroll);
+    const article = mdState.article;
+    const go = () => mdGoToLink(article, msg.fragment, fragment, msg.line);
+    if (msg.opened || mdState.mode !== 'preview') go();
+    else mdJump(go);
+  }
+}
+
+/**
+ * (0.2.2) The heading (or anchor) a link names, else its line (`#L10`); in Edit mode the block of it.
+ * @param {HTMLElement} article
+ * @param {string} id decoded fragment
+ * @param {string} fragment encoded fragment
+ * @param {number | undefined} line
+ */
+function mdGoToLink(article, id, fragment, line) {
+  if (mdState.mode === 'wysiwyg') {
+    const name = id.replace(/^user-content-/i, '');
+    const entry = mdState.toc.find((t) => t.slug === name) ?? mdState.toc.find((t) => t.slug.toLowerCase() === name.toLowerCase());
+    const to = entry?.line ?? line ?? mdAnchorLine(name);
+    if (to === undefined) {
+      mdNoTarget(id);
+      return;
+    }
+    if (mdw.ready) mdwScrollToLine(to);
+    else mdx.startLine = to;
+    return;
+  }
+  if (typeof line === 'number') {
+    mdFinishDeferredBlocks(); // the line may be in a block not built yet
+    if (!mdFindAnchorTarget(article, id, mdState.toc) && mdState.view) {
+      mdRestoreScroll(mdState.view, article, { line, offset: 0, top: 0 });
+      return;
+    }
+  }
+  mdScrollToFragment(article, fragment, mdState.toc, mdState.scroll);
+}
+
+/** Comments, fenced code and inline code of a source: matched before the anchor, so that one inside them is passed over. */
+const MD_NOT_HTML = '<!--[\\s\\S]*?(?:-->|$)|(`{3,}|~{3,})[\\s\\S]*?(?:\\1|$)|(``?)(?!`)(?:(?!\\r?\\n[ \\t]*\\r?\\n)[\\s\\S])*?\\2';
+
+/** The source line of an anchor written in HTML (`<a id="x">`): Edit mode shows raw HTML as text. @param {string} name */
+function mdAnchorLine(name) {
+  if (!name) return undefined;
+  const anchor = `<[a-z][^<>]*\\s(?:id|name)\\s*=\\s*["']?${name.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&')}["'\\s>]`;
+  for (const m of mdState.source.matchAll(new RegExp(`${MD_NOT_HTML}|(${anchor})`, 'gi'))) {
+    if (m[3]) return mdState.source.slice(0, m.index).split(/\r\n|\r|\n/).length - 1;
+  }
+  return undefined;
+}
+
+/** `#` and `#top` are the top of the page. @param {string} id decoded fragment */
+function mdIsTop(id) {
+  return !id || id.toLowerCase() === 'top';
+}
+
+/** Says that a link of this file, or to it, names nothing in it. @param {string} id decoded fragment */
+function mdNoTarget(id) {
+  if (!mdIsTop(id)) mdFlash(`This file has no heading or anchor "${mdCut(id, 80)}".`);
+}
+
+/** @param {string} text @param {number} max characters kept from the start */
+function mdCut(text, max) {
+  return text.length > max ? `${text.slice(0, max).replace(/[\ud800-\udbff]$/, '')}...` : text;
+}
+
+/** Opens the closed <details> around an element or text (not the one whose summary it is in). @param {Node} node */
+function mdOpenDetails(node) {
+  for (let el = node.parentElement?.closest('details'); el; el = el.parentElement?.closest('details')) {
+    if (!el.open && !el.querySelector(':scope > summary')?.contains(node)) el.open = true;
   }
 }
 
@@ -11308,16 +14551,23 @@ function mdScrollToFragment(scope, fragment, toc, keeper) {
   } catch {
     // malformed escape: use the raw text
   }
-  keeper.anchor = null; // an explicit jump replaces any held position
-  keeper.top = null;
   let target = id ? mdFindAnchorTarget(scope, id, toc) : null;
   if (!target && id && scope === mdState.article && mdState.deferred) {
     mdFinishDeferredBlocks(); // the target may be in a block not built yet
     target = mdFindAnchorTarget(scope, id, toc);
   }
+  if (scope === mdState.article) {
+    if (target) mdOpenDetails(target);
+    else if (!mdIsTop(id)) {
+      mdNoTarget(id);
+      return;
+    }
+  }
+  keeper.anchor = null; // an explicit jump replaces any held position
+  keeper.top = null;
   const view = scope.closest('.md-view, .docx-view');
   if (!target) {
-    if (view instanceof HTMLElement && (!id || id.toLowerCase() === 'top')) {
+    if (view instanceof HTMLElement && mdIsTop(id)) {
       view.scrollTop = 0;
       view.focus({ preventScroll: true }); // the next Tab starts at the top, like the browser's own "#top"
     }
@@ -11326,10 +14576,18 @@ function mdScrollToFragment(scope, fragment, toc, keeper) {
   const marked = mdMarkedElement(target, scope);
   // The anchor's own line when it is inside the marked block (an anchor in the middle of a paragraph), else that block.
   const shown = marked !== target && marked.contains(target) && target.getClientRects().length ? target : marked;
-  shown.scrollIntoView({ block: 'start', inline: 'nearest' });
+  if (scope === mdState.article && view instanceof HTMLElement) {
+    // A row of a long table of a large document is far below the estimated height of its block.
+    mdLayOutBlock(mdState.article, shown.closest('.md-article > *'));
+    // Not scrollIntoView: in VS Code it also moves the page around the view (the toolbar loses some px at the top).
+    mdScrollSideways(shown, view, () => shown.getBoundingClientRect());
+    const room = MD_JUMP_ROOM + mdHeadOver(shown);
+    view.scrollTop += shown.getBoundingClientRect().top - mdHeadMoved(shown) - view.getBoundingClientRect().top - room;
+  } else shown.scrollIntoView({ block: 'start', inline: 'nearest' });
   // Held where it landed while the blocks around it get their real height (a large document's blocks just built).
   if (view instanceof HTMLElement) {
-    mdKeepScroll(view, keeper, shown, shown.getBoundingClientRect().top - view.getBoundingClientRect().top, null);
+    const held = shown.closest('.md-long-table > thead')?.parentElement ?? shown;
+    mdKeepScroll(view, keeper, held, held.getBoundingClientRect().top - view.getBoundingClientRect().top, null);
   }
   mdFlashTarget(marked);
   mdFocusTarget(marked);
@@ -11496,10 +14754,11 @@ function mdFail(err, message, canReopenAsText) {
 const MD_STATE_MODE_KEY = 'markdownMode';
 const MD_MODES = /** @type {MdMode[]} */ (['preview', 'wysiwyg']);
 const MD_MODE_LABELS = { preview: 'Preview', wysiwyg: 'Edit' };
-const MD_TEXT_EDIT_TITLE = "Text edit: show this file in VS Code's plain text editor in this tab. Use \"Open with FileStudio\" in the editor title to come back.";
+const MD_TEXT_EDIT_TITLE = `Text edit: show this file in VS Code's text editor in this tab. To come back: ${/Mac/.test(navigator.platform) ? 'Cmd' : 'Ctrl'}+Shift+V, or Back to Preview / Edit in the status bar.`;
 /** A message in the status line (an edit that was refused, a mode that is off) stays this long, then the base text returns. */
 const MD_STATUS_MS = 6000;
 const MD_FRAME_ICONS = {
+  back: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 8h-11M7 3.5 2.5 8 7 12.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   toc: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h1M2.5 8h1M2.5 12h1M6 4h7.5M6 8h7.5M6 12h7.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
 };
 
@@ -11513,9 +14772,20 @@ const mdx = {
   /** @type {MdSourceBlock[] | null} */
   blocks: null,
   resourceBase: '',
+  /** (0.2.2) @type {MdPreviewSettings} */
+  preview: {},
   /** A message for the status line and when it goes away. */
   flash: '',
+  flashQuiet: false,
   flashTimer: 0,
+  /** (0.2.2) The way back from Text edit into Edit mode: the editor scrolls to this source line once it is ready. @type {number | null} */
+  startLine: /** @type {number | null} */ (null),
+  /** (0.2.2) Edit -> Preview: the preview scrolls to this source line when its rendering arrives. @type {number | null} */
+  previewLine: /** @type {number | null} */ (null),
+  /** (0.2.2) This page was loaded again after the Edit mode editor did not load. */
+  reloaded: false,
+  /** (0.2.2) The host was asked to load the page again. */
+  reloading: false,
 };
 
 /** @type {MdFrame | null} */
@@ -11538,6 +14808,11 @@ function mdStartMode(/** @type {string | undefined} */ hostMode) {
   const stored = /** @type {unknown} */ (getStateKey(MD_STATE_MODE_KEY));
   const wanted = MD_MODES.find((m) => m === stored) ?? MD_MODES.find((m) => m === hostMode) ?? 'preview';
   return wanted === 'wysiwyg' && mdWysiwygAvailability().state === 'disabled' ? /** @type {MdMode} */ ('preview') : wanted;
+}
+
+/** (0.2.2) The source line at the top of the panel, for Text edit (the Preview stays on screen while Edit loads). */
+function mdTopLine() {
+  return Math.floor(mdState.mode === 'wysiwyg' && mdw.ready ? mdwLineAtTop() : mdLineAtTop());
 }
 
 /**
@@ -11573,7 +14848,7 @@ function mdBuildFrame(view) {
   }
   group.addEventListener('keydown', mdOnModeKeyDown);
   // "Text edit" is an action, not a mode: a plain button with its own look, no radio state and no data-mode.
-  const textBtn = h('button', { class: 'md-text-btn', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text' }) }, 'Text edit');
+  const textBtn = h('button', { class: 'md-text-btn', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text', line: mdTopLine() }) }, 'Text edit');
   const tocBtn = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'fv-icon-btn md-toc-btn', type: 'button', title: 'Table of contents', 'aria-label': 'Table of contents', 'aria-pressed': 'false', 'aria-controls': 'md-toc', onclick: () => mdTocToggle() }, icon(MD_FRAME_ICONS.toc))
   );
@@ -11581,10 +14856,10 @@ function mdBuildFrame(view) {
   const anyway = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'md-anyway', type: 'button', hidden: true, onclick: () => post({ type: 'editAnyway' }) }, 'Edit anyway…')
   );
-  const toolbar = h('div', { class: 'md-toolbar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway);
+  const toolbar = h('div', { class: 'md-toolbar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway, mdBuildViewTools());
   const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true });
   const wysiwyg = h('div', { class: 'md-wysiwyg', hidden: true });
-  const body = h('div', { class: 'md-body' }, toc, view, wysiwyg);
+  const body = h('div', { class: 'md-body' }, toc, view, wysiwyg, mdBuildFind());
   const app = h('div', { class: 'md-app', dataset: { mode: mdState.mode } }, toolbar, body);
   mdFrame = { app, body, toc, tocBtn, radios: /** @type {Record<MdMode, HTMLButtonElement>} */ (radios), status, anyway, wysiwyg };
   return app;
@@ -11598,6 +14873,11 @@ function mdFrameStart(/** @type {MdMessage} */ msg) {
   // The host starts in its default mode: tell it the mode this panel is really in.
   if (mdState.mode !== msg.mode) post({ type: 'setMode', mode: mdState.mode });
   if (mdState.mode === 'wysiwyg') mdwEnter();
+  // (0.2.2) Back from Text edit, but Edit is off now: say why the panel shows the Preview.
+  else if (msg.returnMode === 'wysiwyg') {
+    const availability = mdWysiwygAvailability();
+    if (availability.state === 'disabled') mdFlash(`Edit is not available: ${availability.reason}`);
+  }
 }
 
 /** Radio states, status text, "Edit anyway", the table of contents and the task checkboxes follow the latest state. */
@@ -11637,6 +14917,9 @@ function mdShowStatus() {
     else if (!mdw.ready) text = mdw.progress || 'Loading Edit mode…';
   }
   if (frame.status.textContent !== text) frame.status.textContent = text;
+  // A message that has no room in the toolbar (a narrow panel) is shown at the bottom, over the page.
+  frame.status.classList.remove('md-status-over');
+  frame.status.classList.toggle('md-status-over', mdx.flash !== '' && !mdx.flashQuiet && frame.status.scrollWidth > frame.status.clientWidth);
 }
 
 /** The title the host gave for a read-only WYSIWYG (the reason is long; the details are in the button's tooltip). */
@@ -11648,15 +14931,21 @@ function mdReadonlyText(/** @type {string} */ reason) {
 /**
  * A message in the status line for a few seconds (live region: read by screen readers).
  * @param {string} text
+ * @param {boolean} [quiet] what it says can be seen: without room in the toolbar it is only read out
  */
-function mdFlash(text) {
+function mdFlash(text, quiet = false) {
+  const again = text !== '' && mdFrame?.status.textContent === text;
   mdx.flash = text;
+  mdx.flashQuiet = quiet;
   window.clearTimeout(mdx.flashTimer);
   mdx.flashTimer = window.setTimeout(() => {
     mdx.flash = '';
     mdShowStatus();
   }, MD_STATUS_MS);
-  mdShowStatus();
+  if (again && mdFrame) {
+    mdFrame.status.textContent = ''; // empty for a moment: the same message is read again
+    window.setTimeout(mdShowStatus, 50);
+  } else mdShowStatus();
 }
 
 /** Toolbar choice (click, Enter, Space or arrow key on a radio). @param {MdMode} mode */
@@ -11684,7 +14973,12 @@ function mdSwitchMode(mode) {
   mdSwitching = mdSwitching.then(async () => {
     const previous = mdState.mode;
     if (previous === mode || !mdFrame) return;
+    // (0.2.2) The new mode starts at the source line at the top of the old one (until Edit is ready, Preview is shown).
+    const line = Math.floor(previous === 'wysiwyg' && mdw.ready ? mdwLineAtTop() : mdLineAtTop());
+    mdx.startLine = mode === 'wysiwyg' ? line : null;
+    mdx.previewLine = mode === 'wysiwyg' ? null : line;
     if (previous === 'wysiwyg') await mdwLeave();
+    mdFindClose();
     mdState.mode = mode;
     if (mdState.view) mdState.view.dataset.mode = mode;
     post({ type: 'setMode', mode });
@@ -11692,10 +14986,19 @@ function mdSwitchMode(mode) {
     if (mode === 'wysiwyg') mdwEnter();
     else {
       mdwShow(false);
+      mdPreviewToStartLine();
       mdTocCurrentSoon();
     }
   });
   return mdSwitching.catch((err) => logError('Could not switch the Markdown mode', err));
+}
+
+/** (0.2.2) After Edit -> Preview: the preview scrolls to the line Edit showed, once it has a rendering (Edit sends none). */
+function mdPreviewToStartLine() {
+  const line = mdx.previewLine;
+  if (line === null || mdState.mode !== 'preview' || !mdState.view || !mdState.article || !mdState.html) return;
+  mdx.previewLine = null;
+  mdRestoreScroll(mdState.view, mdState.article, { line, offset: 0, top: 0 });
 }
 
 /**
@@ -11805,9 +15108,642 @@ function mdFrameDispose() {
   window.clearTimeout(mdx.flashTimer);
   mdx.flash = '';
   mdFrame = null;
+  mdJumps.back = [];
+  mdJumps.forward = [];
+  mdFindReset();
   mdTocDispose();
   mdPosDispose();
   mdwDispose();
+}
+
+// ----- MARKDOWN: PREVIEW KEYS & TOOLS (0.2.2) -----
+// Back, find, zoom and double-click of the Preview (0.2.2). None of them changes the document or exists in Edit mode, which
+// keeps its keys.
+
+/** The Back, find and zoom buttons at the end of the toolbar (viewer.css hides them in Edit mode). @returns {HTMLElement} */
+function mdBuildViewTools() {
+  const button = (/** @type {string} */ title, /** @type {string} */ label, /** @type {Node | string} */ content, /** @type {string} */ cls, /** @type {() => void} */ run) =>
+    /** @type {HTMLButtonElement} */ (h('button', { class: `fv-icon-btn ${cls}`, type: 'button', title, 'aria-label': label, onclick: run }, content));
+  mdFind.btn = button('Find (Ctrl+F)', 'Find', icon(PDF_ICONS.search), 'md-find-btn', () => (mdFind.bar?.hidden === false ? mdFindClose() : mdFindOpen()));
+  mdFind.btn.setAttribute('aria-expanded', 'false');
+  const altLeft = /Mac/.test(navigator.platform) ? 'Option+Left' : 'Alt+Left';
+  mdJumps.btn = button(`Back to where you were (${altLeft})`, 'Back', icon(MD_FRAME_ICONS.back), 'md-back-btn', () => mdJumpBack(-1));
+  mdJumps.btn.hidden = true;
+  mdZoom.label = h('button', { class: 'fv-zoom-label', type: 'button', title: 'Reset zoom (Ctrl+0)', onclick: () => mdZoomSet(1) });
+  return h(
+    'div',
+    { class: 'md-view-tools' },
+    mdJumps.btn,
+    mdFind.btn,
+    h(
+      'div',
+      { class: 'md-zoom', role: 'group', 'aria-label': 'Zoom' },
+      button('Zoom out (Ctrl+-)', 'Zoom out', '−', 'fv-zoom-btn', () => mdZoomStep(-1)),
+      mdZoom.label,
+      button('Zoom in (Ctrl+=)', 'Zoom in', '+', 'fv-zoom-btn', () => mdZoomStep(1)),
+    ),
+  );
+}
+
+/**
+ * Keys of the Preview, the same as in the PDF view: Ctrl+F find, F3 / Ctrl+G (with Shift: previous) next match, Escape
+ * closes the find bar, Ctrl+= / Ctrl+- / Ctrl+0 zoom (the diagram, when one is in full screen). On `window`, before
+ * VS Code's own key handling of the page.
+ * @param {KeyboardEvent} e
+ */
+function mdPreviewOnKeyDown(e) {
+  if (mdState.mode !== 'preview' || e.isComposing || e.altKey || !mdFrame) return;
+  const stage = mdDiagramFull && mdDiagramHostOf(mdDiagramFull.overlay);
+  const ctrl = e.ctrlKey || e.metaKey;
+  const key = e.key;
+  const open = mdFind.bar?.hidden === false;
+  /** @type {(() => void) | null} */
+  let action = null;
+  if (ctrl) {
+    if (key === '+' || key === '=' || e.code === 'NumpadAdd') action = () => (stage ? mdDiagramZoom(stage, MD_DIAGRAM_ZOOM_STEP) : mdZoomStep(1));
+    else if (key === '-' || key === '_' || e.code === 'NumpadSubtract') action = () => (stage ? mdDiagramZoom(stage, 1 / MD_DIAGRAM_ZOOM_STEP) : mdZoomStep(-1));
+    else if (key === '0' || e.code === 'Numpad0') action = () => (stage ? mdDiagramFit(stage) : mdZoomSet(1));
+    else if (stage) return;
+    else if (!e.shiftKey && (key === 'f' || key === 'F')) action = mdFindOpen;
+    else if ((key === 'g' || key === 'G') && open) action = () => mdFindStep(e.shiftKey ? -1 : 1);
+  } else if (stage) return;
+  else if (key === 'F3') action = open ? () => mdFindStep(e.shiftKey ? -1 : 1) : mdFindOpen;
+  else if (key === 'Escape' && open && !(e.target instanceof Element && e.target.closest('.md-toc-row, .fv-menu'))) action = mdFindClose; // these close themselves
+  if (!action) return;
+  e.preventDefault();
+  e.stopPropagation();
+  action();
+}
+
+// ----- back after a jump -----
+// The reading places before the last jumps inside the file (a link, a footnote, an entry of the contents). In memory only.
+
+const MD_JUMPS_MAX = 20;
+/** @typedef {ReturnType<typeof mdReadingPlace> & { focus?: Element | null }} MdPlace `focus`: what had the focus, e.g. the link */
+const mdJumps = {
+  /** @type {MdPlace[]} */
+  back: [],
+  /** @type {MdPlace[]} */
+  forward: [],
+  /** @type {HTMLElement | null} */
+  btn: null,
+  /** The arrow key that is down was ours. */
+  taken: false,
+};
+
+/** Runs a jump inside the Preview and keeps the place before it, if the page moved. @param {() => void} go */
+function mdJump(go) {
+  const { view, article } = mdState;
+  if (!view || !article) return;
+  const place = { ...mdReadingPlace(view, article), focus: document.activeElement };
+  const top = view.scrollTop;
+  go();
+  if (Math.abs(view.scrollTop - top) < 1) return;
+  if (mdx.flash) mdFlash(''); // of an action before
+  mdJumps.back = [...mdJumps.back, place].slice(-MD_JUMPS_MAX);
+  mdJumps.forward = [];
+  mdJumpsShow();
+}
+
+function mdJumpsShow() {
+  const { btn } = mdJumps;
+  if (!btn) return;
+  if (!mdJumps.back.length && document.activeElement === btn) mdState.view?.focus({ preventScroll: true });
+  btn.hidden = !mdJumps.back.length;
+}
+
+/** The source changed: the places below the change move with their lines. @param {string} before @param {string} after */
+function mdJumpsMove(before, after) {
+  const places = [...mdJumps.back, ...mdJumps.forward];
+  if (!places.length || before === after) return;
+  const max = Math.min(before.length, after.length);
+  let start = 0;
+  while (start < max && before.charCodeAt(start) === after.charCodeAt(start)) start++;
+  let same = 0;
+  while (same < max - start && before.charCodeAt(before.length - 1 - same) === after.charCodeAt(after.length - 1 - same)) same++;
+  const end = mdwLineOfOffset(before, before.length - same);
+  const by = mdwLineOfOffset(after, after.length - same) - end;
+  for (const place of places) if (place.line !== null && place.line >= end) place.line += by;
+}
+
+/** Leaves out the last places that are the present one: the reader scrolled there by hand. @param {MdPlace[]} list */
+function mdJumpsPrune(list) {
+  const { view, article } = mdState;
+  if (!view || !article || !list.length) return;
+  const now = mdReadingPlace(view, article);
+  for (let last = list.at(-1); last && last.block && last.block === now.block && Math.abs(last.offset - now.offset) <= 1; last = list.at(-1)) list.pop();
+  mdJumpsShow();
+}
+
+/** Back (-1) to the place before the last jump, or forward (1) again. @param {1 | -1} dir */
+function mdJumpBack(dir) {
+  const { view, article } = mdState;
+  const [from, to] = dir < 0 ? [mdJumps.back, mdJumps.forward] : [mdJumps.forward, mdJumps.back];
+  const last = from.at(-1);
+  if (!view || !article || !last) return;
+  mdJumpsPrune(from);
+  const place = from.pop() ?? last;
+  to.push({ ...mdReadingPlace(view, article), focus: document.activeElement });
+  if (place.block && article.contains(place.block)) {
+    mdLayOutBlock(article, place.block);
+    mdKeepScroll(view, mdState.scroll, place.block, place.offset, null);
+  } else {
+    mdFinishDeferredBlocks(); // the block was drawn again or is gone: the one with its line
+    mdKeepScroll(view, mdState.scroll, null, 0, place.top);
+    mdRestoreScroll(view, article, place);
+  }
+  mdFocusPlace(view, article, place.focus ?? null); // before the button goes
+  mdJumpsShow();
+  mdFlash(dir < 0 ? 'Went back.' : 'Went forward.', true);
+}
+
+/**
+ * The focus on what had it at this place (a link) if it is in view, else on the first element that starts in the view: the
+ * next Tab goes on from there. On the view itself it would go to the first link of the file.
+ * @param {HTMLElement} view
+ * @param {HTMLElement} article
+ * @param {Element | null} link
+ */
+function mdFocusPlace(view, article, link) {
+  const box = view.getBoundingClientRect();
+  const starts = (/** @type {Element} */ el) => {
+    const rect = el.getBoundingClientRect();
+    const from = rect.top - mdHeadMoved(el) - mdHeadOver(el);
+    return rect.height > 0 && from >= box.top - 1 && rect.top < box.bottom;
+  };
+  let target = link && article.contains(link) && starts(link) ? link : mdReadingPlace(view, article).block;
+  // A long block that starts above the view (a list, a table): the part of it that is in view.
+  if (target && !starts(target)) target = Array.from(target.querySelectorAll('*')).find((el) => el instanceof HTMLElement && starts(el)) ?? target;
+  if (target) mdFocusTarget(target);
+  if (!target || document.activeElement !== target) view.focus({ preventScroll: true });
+}
+
+/**
+ * Alt+Left / Alt+Right, only when there is a place to go to: else the key is VS Code's (Go Back between editors). One press is one
+ * step: the repeats of a press that was ours do not go to VS Code.
+ * @param {KeyboardEvent} e
+ */
+function mdJumpOnKeyDown(e) {
+  if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing || mdState.mode !== 'preview' || !mdFrame || mdDiagramFull) return;
+  const dir = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0;
+  if (!dir) return;
+  if (!e.repeat) {
+    const list = dir < 0 ? mdJumps.back : mdJumps.forward;
+    mdJumps.taken = !(e.target instanceof Element && e.target.matches('input:not([type="checkbox"]), textarea, select'));
+    if (mdJumps.taken) mdJumpsPrune(list);
+    if (!list.length) mdJumps.taken = false;
+  }
+  if (!mdJumps.taken) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (!e.repeat) mdJumpBack(dir);
+}
+
+// ----- zoom -----
+// The CSS zoom of the article: text, pictures and spaces grow together and the text wraps to the panel. Rects are then in
+// screen px but clientWidth and transforms in px of the zoomed box: mdCssZoom converts (used by the diagram tools).
+
+const MD_STATE_ZOOM_KEY = 'markdownZoom';
+const MD_ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+const mdZoom = {
+  value: 1,
+  /** Zoom asked for by Ctrl+wheel, applied once per frame. */
+  wheel: 0,
+  /** The wheel listener of the view may stop the scroll (see mdZoomGuard). */
+  guard: false,
+  /** @type {HTMLElement | null} */
+  label: null,
+};
+
+/** @param {Element} el */
+function mdCssZoom(el) {
+  return /** @type {{ currentCSSZoom?: number }} */ (/** @type {unknown} */ (el)).currentCSSZoom || 1;
+}
+
+/** Init: the zoom this webview had before (a reload). Before the scroll position is restored. */
+function mdZoomInit() {
+  const saved = Number(getStateKey(MD_STATE_ZOOM_KEY));
+  mdZoom.value = saved ? clamp(saved, MD_ZOOM_STEPS[0], MD_ZOOM_STEPS[MD_ZOOM_STEPS.length - 1]) : 1;
+  mdZoom.wheel = 0;
+  mdZoomShow();
+  mdZoom.guard = true;
+  mdZoomGuard(false);
+  const follow = (/** @type {KeyboardEvent} */ e) => mdZoomGuard(e.ctrlKey);
+  listen(window, 'keydown', follow, true);
+  listen(window, 'keyup', follow, true);
+  listen(window, 'blur', () => mdZoomGuard(false));
+}
+
+/**
+ * A wheel with Ctrl would scroll the page too. A listener that can stop it makes every scroll wait for this script, so
+ * the view has one only while Ctrl is held. @param {boolean} on
+ */
+function mdZoomGuard(on) {
+  const view = mdState.view;
+  if (!view || on === mdZoom.guard) return;
+  mdZoom.guard = on;
+  view.removeEventListener('wheel', mdZoomOnWheel);
+  view.addEventListener('wheel', mdZoomOnWheel, { passive: !on });
+}
+
+function mdZoomShow() {
+  if (mdState.article) {
+    mdState.article.style.zoom = mdZoom.value === 1 ? '' : String(mdZoom.value);
+    mdState.article.style.setProperty('--md-zoom', String(mdZoom.value)); // for lengths that do not grow with the page
+  }
+  if (!mdZoom.label) return;
+  const percent = `${Math.round(mdZoom.value * 100)}%`;
+  mdZoom.label.textContent = percent;
+  mdZoom.label.setAttribute('aria-label', `Zoom ${percent}, reset`);
+}
+
+/** Sets the zoom; the text at the top of the view stays there. @param {number} value */
+function mdZoomSet(value) {
+  const { view, article } = mdState;
+  const next = clamp(value, MD_ZOOM_STEPS[0], MD_ZOOM_STEPS[MD_ZOOM_STEPS.length - 1]);
+  if (!view || !article || next === mdZoom.value) return;
+  const place = mdTakePlace(view, article);
+  mdZoom.value = next;
+  mdZoomShow();
+  mdPutPlace(view, article, place);
+  if (mdState.status) mdState.status.textContent = `Zoom ${Math.round(next * 100)}%`;
+  setStateKey(MD_STATE_ZOOM_KEY, next);
+}
+
+/** The next zoom step above or below. @param {1 | -1} dir */
+function mdZoomStep(dir) {
+  const next = dir > 0 ? MD_ZOOM_STEPS.find((z) => z > mdZoom.value * 1.001) : [...MD_ZOOM_STEPS].reverse().find((z) => z < mdZoom.value * 0.999);
+  if (next) mdZoomSet(next);
+}
+
+/**
+ * Ctrl+wheel (also a pinch) zooms the page; over a diagram it zooms the diagram (mdDiagramOnWheel).
+ * @param {WheelEvent} e
+ */
+function mdZoomOnWheel(e) {
+  const overDiagram = e.defaultPrevented;
+  if (mdZoom.guard && e.ctrlKey) e.preventDefault();
+  else mdZoomGuard(e.ctrlKey); // Ctrl was pressed outside of this page
+  if (!e.ctrlKey || overDiagram || e.deltaY === 0) return;
+  if (!mdZoom.wheel) {
+    mdZoom.wheel = mdZoom.value;
+    requestAnimationFrame(() => {
+      const next = mdZoom.wheel;
+      mdZoom.wheel = 0;
+      if (next) mdZoomSet(next);
+    });
+  }
+  const lines = e.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? 1 : 33;
+  mdZoom.wheel *= Math.exp(-clamp(e.deltaY * lines, -100, 100) * 0.001);
+}
+
+// ----- find -----
+// VS Code's own find widget for webviews (enableFindWidget) shows no number of matches and would also take Ctrl+F in Edit
+// mode, so the Preview has the find bar of the PDF view. The matches are painted with the CSS Custom Highlight API: the
+// page itself is not changed, so updates, copy and the scroll position do not notice it.
+
+/** At most this many matches are looked up ("1 of 20000+"). */
+const MD_FIND_MAX = 20_000;
+const MD_FIND_DEBOUNCE_MS = 150;
+/** Not shown as text of the document: controls, the box of a missing image, the hidden MathML copy of a formula, a diagram not drawn yet. */
+const MD_FIND_SKIP = 'style, script, [hidden], .md-img-missing, .katex-mathml, .md-copy-button, .md-diagram-tools, .md-mermaid-pending';
+/** Elements inside a line of text; any other element ends it (a match never goes over two blocks). */
+const MD_FIND_INLINE = new Set('a abbr b bdi bdo cite code data del dfn em font i ins kbd label mark q s samp small span strong sub sup time tt tspan u var wbr'.split(' '));
+
+/** @typedef {ReturnType<Document['createRange']>} DomRange  (`Range` is the cell range of the grid in this file) */
+
+const mdFind = {
+  /** @type {HTMLElement | null} */
+  bar: null,
+  /** @type {HTMLElement | null} */
+  btn: null,
+  /** @type {HTMLInputElement | null} */
+  input: null,
+  /** @type {HTMLElement | null} */
+  count: null,
+  /** The text of the article and the text nodes it was made from; null = read it again (the article changed). */
+  index: /** @type {{ text: string, nodes: Text[], starts: number[] } | null} */ (null),
+  /** Start and end of every match in the text. @type {[number, number][]} */
+  matches: [],
+  current: -1,
+  /** Where the current match starts, in the search it was shown by: it stays the current one when the article changes. */
+  at: /** @type {{ node: Text, offset: number, current: number, matches: [number, number][], nodes: Text[], starts: number[] } | null} */ (null),
+  /** The search that waits for the end of the typing. @type {{ flush: () => void } | null} */
+  typed: null,
+  /** @type {MutationObserver | null} */
+  observer: null,
+};
+
+/** The bar (hidden) over the preview. @returns {HTMLElement} */
+function mdBuildFind() {
+  const button = (/** @type {string} */ title, /** @type {string} */ label, /** @type {string} */ svg, /** @type {() => void} */ run) =>
+    h('button', { class: 'fv-icon-btn', type: 'button', title, 'aria-label': label, onclick: run }, icon(svg));
+  const input = /** @type {HTMLInputElement} */ (
+    h('input', { class: 'pdf-find-input', type: 'text', placeholder: 'Find', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Find in document' })
+  );
+  const typed = debounce(() => mdFindSearch(true), MD_FIND_DEBOUNCE_MS);
+  mdFind.typed = typed;
+  input.addEventListener('input', () => typed());
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
+    e.preventDefault();
+    mdFindStep(e.shiftKey ? -1 : 1);
+  });
+  mdFind.input = input;
+  mdFind.count = h('span', { class: 'pdf-find-status', role: 'status', 'aria-live': 'polite' });
+  mdFind.bar = h(
+    'div',
+    { class: 'pdf-findbar md-find', role: 'search', hidden: true },
+    input,
+    mdFind.count,
+    button('Previous match (Shift+Enter)', 'Previous match', PDF_ICONS.chevronUp, () => mdFindStep(-1)),
+    button('Next match (Enter)', 'Next match', PDF_ICONS.chevronDown, () => mdFindStep(1)),
+    button('Close (Escape)', 'Close', ICONS.close, mdFindClose),
+  );
+  // Typing in the field is undone by the browser, not by the document: the keys do not reach VS Code (D-026). Ctrl+A too: VS Code's
+  // Select All came a moment later, and the next letter replaced the first ones.
+  mdFind.bar.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zya]$/i.test(e.key)) e.stopPropagation();
+  });
+  return mdFind.bar;
+}
+
+function mdFindOpen() {
+  const { bar, input } = mdFind;
+  if (!bar || !input || !mdState.article) return;
+  if (bar.hidden) {
+    bar.hidden = false;
+    mdState.view?.classList.add('md-find-open');
+    mdFind.btn?.setAttribute('aria-expanded', 'true');
+    // Updates, diagrams drawn later and theme changes: search again, stay on the match.
+    const again = debounce(() => mdFindSearch(false), MD_FIND_DEBOUNCE_MS);
+    mdFind.observer = new MutationObserver((records) => {
+      if (records.every(({ target }) => target instanceof Element && target.matches('.md-code-tools'))) return; // a button, no text
+      mdFind.index = null;
+      again();
+    });
+    mdFind.observer.observe(mdState.article, { childList: true, characterData: true, subtree: true });
+    mdFindSearch(true);
+  }
+  input.focus();
+  input.select();
+}
+
+function mdFindClose() {
+  const { bar } = mdFind;
+  if (!bar || bar.hidden) return;
+  mdFind.typed?.flush();
+  const focused = bar.contains(document.activeElement);
+  const match = mdFind.current >= 0 ? mdFind.at?.node.parentElement : null;
+  bar.hidden = true;
+  mdState.view?.classList.remove('md-find-open');
+  mdFind.btn?.setAttribute('aria-expanded', 'false');
+  mdFindReset();
+  if (!focused) return;
+  // On the text of the match (or the link it is in), so Tab goes on from there and not from the top of the file.
+  const target = match?.closest('a, summary') ?? match;
+  if (target) mdFocusTarget(target);
+  if (!target || document.activeElement !== target) mdState.view?.focus({ preventScroll: true });
+}
+
+/** Stops watching the article and forgets the matches (closed, or the view is disposed). */
+function mdFindReset() {
+  mdFind.observer?.disconnect();
+  mdFind.observer = null;
+  mdFind.index = null;
+  mdFind.matches = [];
+  mdFind.current = -1;
+  mdFind.at = null;
+  mdFindPaint();
+}
+
+/** The text of the article: blocks are separated by a line break, a line break inside a paragraph is a space. */
+function mdFindIndex() {
+  if (mdFind.index) return mdFind.index;
+  mdFinishDeferredBlocks(); // a large document still being built
+  /** @type {string[]} */
+  const parts = [];
+  /** @type {Text[]} */
+  const nodes = [];
+  /** @type {number[]} */
+  const starts = [];
+  let length = 0;
+  const add = (/** @type {string} */ text) => {
+    parts.push(text);
+    length += text.length;
+  };
+  const walk = (/** @type {Node} */ parent, /** @type {boolean} */ pre) => {
+    for (let node = parent.firstChild; node; node = node.nextSibling) {
+      if (node instanceof Text) {
+        nodes.push(node);
+        starts.push(length);
+        add(pre ? node.data : node.data.replace(/[\n\t\u00a0]/g, ' '));
+      } else if (node instanceof Element && !node.matches(MD_FIND_SKIP)) {
+        const inline = MD_FIND_INLINE.has(node.localName);
+        if (!inline) add('\n');
+        walk(node, pre || node.localName === 'pre');
+        if (!inline) add('\n');
+      }
+    }
+  };
+  if (mdState.article) walk(mdState.article, false);
+  mdFind.index = { text: parts.join(''), nodes, starts };
+  return mdFind.index;
+}
+
+/** Index of the text node that holds text position `pos`. @param {number[]} starts @param {number} pos */
+function mdFindNodeAt(starts, pos) {
+  let lo = 0;
+  let hi = starts.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (starts[mid] <= pos) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
+/** @param {number} i index of a match @returns {DomRange} */
+function mdFindRange(i) {
+  const { nodes, starts } = mdFindIndex();
+  const [from, to] = mdFind.matches[i];
+  const a = mdFindNodeAt(starts, from);
+  const b = mdFindNodeAt(starts, to - 1);
+  const range = document.createRange();
+  range.setStart(nodes[a], from - starts[a]);
+  range.setEnd(nodes[b], to - starts[b]);
+  return range;
+}
+
+/**
+ * Finds every match of the query. The current match stays the current one; a new query goes on from it, and the first one
+ * starts at the top of the view.
+ * @param {boolean} reveal scroll to the current match (false: the article changed under the bar)
+ */
+function mdFindSearch(reveal) {
+  const query = mdFind.input?.value ?? '';
+  if (!mdFind.bar || mdFind.bar.hidden || !mdState.article) return;
+  mdFind.matches = [];
+  mdFind.current = -1;
+  if (query) {
+    const { text, nodes, starts } = mdFindIndex();
+    const pattern = new RegExp(query.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&').replace(/[ \t\u00a0]/g, '[ \\t\\u00a0]'), 'giu');
+    for (const m of text.matchAll(pattern)) {
+      if (mdFind.matches.length === MD_FIND_MAX) break;
+      mdFind.matches.push([m.index, m.index + m[0].length]);
+    }
+    if (mdFind.matches.length) {
+      const at = mdFind.at;
+      const node = at ? nodes.indexOf(at.node) : -1;
+      if (at && node < 0) mdFind.current = mdFindSameMatch(at);
+      else {
+        const from = at ? starts[node] + at.offset : mdFindTopOfView();
+        mdFind.current = Math.max(0, mdFind.matches.findIndex(([start]) => start >= from));
+      }
+    }
+  } else mdFind.at = null;
+  mdFindShow(reveal);
+}
+
+/**
+ * The match that takes the place of the current one after its text was drawn again: between the nearest texts before and
+ * after it that are still on the page, the one with the same number.
+ * @param {NonNullable<typeof mdFind.at>} at
+ */
+function mdFindSameMatch(at) {
+  const { text, nodes, starts } = mdFindIndex();
+  const now = new Map(nodes.map((node, i) => [node, starts[i]]));
+  const kept = (/** @type {Text | undefined} */ node) => !!node && now.has(node) && node.data.trim() !== ''; // blank ones are reused anywhere
+  const end = at.nodes.length;
+  let before = at.nodes.indexOf(at.node) - 1;
+  while (before >= 0 && !kept(at.nodes[before])) before--;
+  let after = before + 1;
+  while (after < end && !kept(at.nodes[after])) after++;
+  const length = before >= 0 ? at.nodes[before].data.length : 0;
+  const oldFrom = before >= 0 ? at.starts[before] + length : 0;
+  const from = before >= 0 ? (now.get(at.nodes[before]) ?? 0) + length : 0;
+  const to = after < end ? (now.get(at.nodes[after]) ?? 0) : text.length;
+  const first = mdFind.matches.findIndex(([start]) => start >= from);
+  if (first < 0) return 0;
+  const number = at.current - at.matches.findIndex(([start]) => start >= oldFrom);
+  const last = mdFind.matches.filter(([start]) => start < to).length - 1;
+  return last < first ? first : Math.min(first + number, last);
+}
+
+/** Text position of the first match that is not above the view. */
+function mdFindTopOfView() {
+  const top = mdState.view ? mdState.view.getBoundingClientRect().top : 0;
+  let lo = 0;
+  let hi = mdFind.matches.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const range = mdFindRange(mid);
+    const cell = range.startContainer.parentElement;
+    if (range.getBoundingClientRect().bottom - (cell ? mdHeadMoved(cell) + mdHeadOver(cell) : 0) <= top) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < mdFind.matches.length ? mdFind.matches[lo][0] : 0;
+}
+
+/** Next (1) or previous (-1) match, round the end. @param {1 | -1} dir */
+function mdFindStep(dir) {
+  mdFind.typed?.flush();
+  if (!mdFind.index) mdFindSearch(false); // the article changed a moment ago
+  const total = mdFind.matches.length;
+  if (!total) return;
+  mdFind.current = (mdFind.current + dir + total) % total;
+  mdFindShow(true);
+}
+
+/** The count, the painted matches and (with `reveal`) the scroll to the current one. @param {boolean} reveal */
+function mdFindShow(reveal) {
+  const { current, matches, input, count } = mdFind;
+  const none = !matches.length && !!input?.value;
+  if (count) count.textContent = matches.length ? `${current + 1} of ${matches.length}${matches.length === MD_FIND_MAX ? '+' : ''}` : none ? 'No results' : '';
+  input?.classList.toggle('pdf-find-none', none);
+  mdFindPaint();
+  if (current < 0) return;
+  const range = mdFindRange(current);
+  const node = /** @type {Text} */ (range.startContainer);
+  const { nodes, starts } = mdFindIndex();
+  mdFind.at = { node, offset: range.startOffset, current, matches, nodes, starts };
+  if (reveal) mdFindReveal(range, node);
+}
+
+function mdFindPaint() {
+  const registry = /** @type {Map<string, any>} */ (/** @type {unknown} */ (CSS.highlights));
+  registry.delete('md-find');
+  registry.delete('md-find-current');
+  if (!mdFind.matches.length) return;
+  const all = /** @type {Set<AbstractRange>} */ (/** @type {unknown} */ (new Highlight()));
+  // Static ranges: the browser does not have to keep thousands of live ones up to date.
+  mdFind.matches.forEach((_, i) => all.add(new StaticRange(mdFindRange(i))));
+  registry.set('md-find', all);
+  const one = new Highlight(mdFindRange(mdFind.current));
+  one.priority = 1;
+  registry.set('md-find-current', one);
+}
+
+/**
+ * Scrolls the wide tables and code blocks around something sideways until it is in view.
+ * @param {Element} from the innermost element that may scroll
+ * @param {HTMLElement} view
+ * @param {() => DOMRect} rect where it is now
+ */
+function mdScrollSideways(from, view, rect) {
+  for (let el = /** @type {Element | null} */ (from); el && el !== view; el = el.parentElement) {
+    if (el.scrollWidth <= el.clientWidth || !/auto|scroll/.test(getComputedStyle(el).overflowX)) continue;
+    const box = el.getBoundingClientRect();
+    const at = rect();
+    if (at.left < box.left || at.right > box.right) el.scrollLeft += (at.left - box.left - box.width / 2) / mdCssZoom(el);
+  }
+}
+
+/**
+ * Scrolls a match into view (to the middle when it is outside), also sideways in a wide table or code block.
+ * @param {DomRange} range
+ * @param {Text} node
+ */
+function mdFindReveal(range, node) {
+  const view = mdState.view;
+  const parent = node.parentElement;
+  if (!view || !parent) return;
+  mdOpenDetails(node);
+  mdScrollSideways(parent, view, () => range.getBoundingClientRect());
+  const box = view.getBoundingClientRect();
+  const at = range.getBoundingClientRect();
+  // The find bar covers the top right corner, the header of a long table the top. A match in such a header: its own place.
+  const covered = Math.max(mdFind.bar ? mdFind.bar.getBoundingClientRect().height : 0, mdHeadOver(parent));
+  const moved = mdHeadMoved(parent);
+  if (at.top - moved < box.top + covered || at.bottom - moved > box.bottom) view.scrollTop += at.top - moved - box.top - view.clientHeight / 2;
+  // Held there while the blocks of a large document around it get their real height.
+  const held = parent.closest('.md-long-table > thead')?.parentElement ?? parent;
+  mdKeepScroll(view, mdState.scroll, held, held.getBoundingClientRect().top - box.top, null);
+}
+
+// ----- double-click -----
+
+/** A double-click on these is their own. */
+const MD_DOUBLE_CLICK_SKIP = 'a, area, button, input, select, textarea, label, summary, audio, video, .mermaid';
+
+/** (fileStudio.markdown.doubleClickToTextEdit) Double-click in the text: Text edit at that line. @param {MouseEvent} event */
+function mdOnDoubleClick(event) {
+  const target = event.target instanceof Element ? event.target : null;
+  if (!mdx.preview.doubleClickToTextEdit || !target || !mdState.article?.contains(target) || target.closest(MD_DOUBLE_CLICK_SKIP)) return;
+  post({ type: 'setMode', mode: 'text', line: mdLineAtPoint(target, event.clientY) });
+}
+
+/** The source line at height `y` of the block `target` is in. @param {Element} target @param {number} y */
+function mdLineAtPoint(target, y) {
+  const el = target.closest('[data-source-line]');
+  if (!el) return Math.floor(mdLineAtTop(mdState.view ? y - mdState.view.getBoundingClientRect().top : 0));
+  const first = Number(el.getAttribute('data-source-line')) || 0;
+  const lines = mdState.source.split(/\r\n|\r|\n/);
+  let last = (mdPosList().find((p) => p.line > first)?.line ?? lines.length) - 1;
+  while (last > first && !(lines[last] ?? '').trim()) last--; // blank lines after the block
+  const box = el.getBoundingClientRect();
+  const part = box.height > 0 ? (y - box.top) / box.height : 0;
+  return clamp(first + Math.floor(part * (last - first + 1)), first, Math.max(first, last));
 }
 
 // ----- MARKDOWN: TOC -----
@@ -11836,6 +15772,8 @@ const mdToc = {
   /** @type {MdTocNode[]} */
   tree: [],
   raf: 0,
+  /** The panel was opened: it scrolls to the marked entry also when the pointer or the focus is in it. */
+  opened: false,
 };
 
 function mdTocInit() {
@@ -11893,7 +15831,10 @@ function mdTocShow(open, save = true) {
   frame.toc.hidden = !open;
   frame.tocBtn.setAttribute('aria-pressed', String(open));
   if (save) mdTocSave();
-  if (open) mdTocCurrentSoon();
+  if (open) {
+    mdToc.opened = true;
+    mdTocCurrentSoon();
+  }
 }
 
 function mdTocToggle() {
@@ -11901,12 +15842,13 @@ function mdTocToggle() {
   if (!frame) return;
   const open = Boolean(frame.toc.hidden);
   mdTocShow(open);
-  if (open) mdTocFocusActive();
-}
-
-function mdTocFocusActive() {
-  const item = mdToc.items.get(mdToc.active) ?? mdToc.items.values().next().value;
-  if (item) item.focus({ preventScroll: true });
+  if (!open) return;
+  // The focus starts at the entry of the reading place: the panel shows that one.
+  mdTocMarkCurrent();
+  const item = mdToc.items.get(mdTocShownKey(mdToc.current)) ?? mdToc.items.values().next().value;
+  if (!item) return;
+  mdTocRovingTo(item);
+  item.focus({ preventScroll: true });
 }
 
 /** Rebuilds the tree from mdState.toc, keeping collapse state, focus and the heading in view. */
@@ -12015,6 +15957,7 @@ function mdTocSetExpanded(node, row, expanded) {
   if (expanded) mdTocState.collapsed.delete(node.key);
   else mdTocState.collapsed.add(node.key);
   mdTocSave();
+  mdTocMarkCurrent(); // the mark goes to the parent, or back
 }
 
 /**
@@ -12102,7 +16045,7 @@ function mdTocGo(entry, row) {
   }
   const article = mdState.article;
   if (!article) return;
-  mdScrollToFragment(article, encodeURIComponent(entry.slug), mdState.toc, mdState.scroll);
+  mdJump(() => mdScrollToFragment(article, encodeURIComponent(entry.slug), mdState.toc, mdState.scroll));
   if (row && document.activeElement !== row) row.focus({ preventScroll: true });
 }
 
@@ -12126,6 +16069,37 @@ function mdTocCurrentSoon() {
   });
 }
 
+/** The entry shown for `key`: its own, or the nearest parent that is not in a collapsed one. @param {string} key */
+function mdTocShownKey(key) {
+  let shown = '';
+  let nodes = mdToc.tree;
+  const line = Number(key.slice(key.lastIndexOf('@') + 1));
+  while (nodes.length) {
+    // The entries are in document order: the last one that is not after `key` holds it.
+    const node = nodes.filter((n) => n.entry.line <= line).pop();
+    if (!node || !mdToc.items.has(node.key)) break;
+    shown = node.key;
+    if (shown === key || mdTocState.collapsed.has(shown)) break;
+    nodes = node.children;
+  }
+  return shown;
+}
+
+/**
+ * Scrolls the panel (never the document) so that the marked row is in view. Not under the pointer or the keyboard focus. The
+ * focus a mouse click left on a row does not count: the panel would never follow again.
+ * @param {HTMLElement} row
+ */
+function mdTocFollow(row) {
+  const toc = mdFrame?.toc;
+  if (!toc) return;
+  if (!mdToc.opened && (toc.matches(':hover') || toc.querySelector(':focus-visible'))) return;
+  mdToc.opened = false;
+  const box = toc.getBoundingClientRect();
+  const at = row.getBoundingClientRect();
+  if (at.top < box.top || at.bottom > box.top + toc.clientHeight) toc.scrollTop += at.top - box.top - (toc.clientHeight - at.height) / 2;
+}
+
 /** Marks the entry of the last heading above the top of the view (`aria-current="location"`). */
 function mdTocMarkCurrent() {
   const frame = mdFrame;
@@ -12136,9 +16110,10 @@ function mdTocMarkCurrent() {
     if (entry.line <= line) current = entry;
     else break;
   }
-  const key = `${current.slug}@${current.line}`;
-  if (key === mdToc.current && mdToc.items.get(key)?.getAttribute('aria-current')) return;
-  mdToc.current = key;
+  mdToc.current = `${current.slug}@${current.line}`;
+  const key = mdTocShownKey(mdToc.current);
+  const row = mdToc.items.get(key);
+  if (!row || (row.hasAttribute('aria-current') && !mdToc.opened)) return;
   for (const [k, item] of mdToc.items) {
     if (k === key) {
       item.setAttribute('aria-current', 'location');
@@ -12148,6 +16123,7 @@ function mdTocMarkCurrent() {
       item.setAttribute('aria-selected', 'false');
     }
   }
+  mdTocFollow(row);
 }
 
 // ----- MARKDOWN: SOURCE LINE AT THE TOP -----
@@ -12204,7 +16180,51 @@ function mdPosList() {
 
 /** Top of `el` in the scroller's content coordinates. @param {HTMLElement} view @param {Element} el */
 function mdElementTop(view, el) {
+  if (el instanceof HTMLImageElement && el.hidden) el = el.parentElement ?? el; // a missing image: its box
   return el.getBoundingClientRect().top - view.getBoundingClientRect().top + view.scrollTop;
+}
+
+/** The last element of mdPosList that starts at or before a source line. @param {number} line */
+function mdPosAt(line) {
+  const list = mdPosList();
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid].line <= line) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo ? list[lo - 1] : null;
+}
+
+/** The source line of the first code line of a block: after the line of a fence. @param {{ line: number, el: Element }} at */
+function mdFirstCodeLine({ line, el }) {
+  if (el.tagName !== 'PRE') return line;
+  const at = mdwOffsetOfLine(mdState.source, line);
+  return /^[^\r\n]*(?:`{3}|~{3})/.test(mdState.source.slice(at, at + 1000)) ? line + 1 : line;
+}
+
+/**
+ * Where the lines of a code block are (px on the screen), when `el` is one; long lines that wrap make it less exact.
+ * @param {Element} el
+ * @param {number} first source line of its first code line
+ */
+function mdCodeLines(el, first) {
+  const code = el.tagName === 'PRE' ? el.querySelector('code') : null;
+  if (!code) return null;
+  const count = (code.textContent ?? '').replace(/\r?\n$/, '').split('\n').length;
+  const zoom = mdCssZoom(el);
+  const style = getComputedStyle(el);
+  const [above, below] = [parseFloat(style.paddingTop) || 0, parseFloat(style.paddingBottom) || 0];
+  const start = el.getBoundingClientRect().top + (el.clientTop + above) * zoom;
+  const step = ((el.clientHeight - above - below) * zoom) / count;
+  return {
+    first,
+    /** @param {number} line */
+    top: (line) => start + clamp(line - first, 0, count - 1) * step,
+    /** @param {number} y */
+    line: (y) => (y < start || !(step > 0) ? null : first + Math.min((y - start) / step, count)),
+  };
 }
 
 /**
@@ -12230,6 +16250,8 @@ function mdLineAtTop(slack = 0) {
   if (i < 0) return 0;
   const top = mdElementTop(view, list[i].el);
   const next = list[i + 1];
+  const inCode = list[i].el.tagName === 'PRE' ? mdCodeLines(list[i].el, mdFirstCodeLine(list[i]))?.line(y - view.scrollTop + view.getBoundingClientRect().top) : null;
+  if (inCode) return next ? Math.min(inCode, next.line) : inCode;
   if (!next) return list[i].line;
   const span = mdElementTop(view, next.el) - top;
   const fraction = span > 0 ? clamp((y - top) / span, 0, 1) : 0;
@@ -13246,8 +17268,17 @@ async function mdwEnter() {
   try {
     mw = await mdwLoad();
   } catch (err) {
+    if (session !== mdw.session || mdx.reloading) return;
+    // VS Code can deliver a broken program file once, and a page keeps a broken module: only a new page can load it again.
+    if (!mdx.reloaded) {
+      mdx.reloading = true;
+      log('warn', `Could not load the Edit mode editor, loading the page again: ${mdErrorMessage(err)}`);
+      post(mdx.startLine === null ? { type: 'reloadPage' } : { type: 'reloadPage', line: mdx.startLine });
+      return;
+    }
+    mdx.reloaded = false; // choosing Edit again loads the page again
     logError('Could not load the Edit mode editor', err);
-    if (session === mdw.session) mdFallbackToPreview(MD_WYSIWYG_LOAD_FAILED);
+    mdFallbackToPreview(MD_WYSIWYG_LOAD_FAILED);
     return;
   }
   if (session !== mdw.session || mdState.mode !== 'wysiwyg' || mdFrame !== frame) return;
@@ -13283,8 +17314,15 @@ async function mdwEnter() {
     mdwShow(true);
     if (!(/** @type {any} */ (globalThis).__fsTestHooks?.mdwHoldDraw)) mdw.draw?.start();
     mdwApplyReadonly();
-    if (announce) mdFlash('Edit mode is ready.'); // the live region only said "Loading" before
+    if (announce && !mdx.flash) mdFlash('Edit mode is ready.', true); // the live region only said "Loading" before
     mdFrameRefresh();
+    // (0.2.2) The way back from Text edit: the editor starts at the text editor's line (once).
+    const startLine = mdx.startLine;
+    mdx.startLine = null;
+    if (startLine !== null) {
+      mdwScrollToLine(startLine);
+      mdwCaretToLine(startLine);
+    }
     mdTocCurrentSoon();
   } catch (err) {
     logError('Could not open the Edit mode editor', err);
@@ -13370,6 +17408,7 @@ async function mdwCreate(mw, frame, session) {
   listen(holder, 'click', mdwOnClick, true);
   listen(holder, 'auxclick', mdwOnClick, true);
   listen(holder, 'focusout', () => void mdwFlush(), true);
+  mdwKeepCaretOnFocus(holder, builder.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx)));
   listen(frame.wysiwyg, 'scroll', mdTocCurrentSoon, { passive: true });
   listen(document, 'visibilitychange', () => {
     if (document.visibilityState === 'hidden') void mdwFlush();
@@ -13636,6 +17675,8 @@ function mdwOnUpdate(msg) {
 
 /** The update of a ready editor (see mdwOnUpdate). */
 function mdwOnUpdateNow() {
+  // An update that waited for the answer to a later edit: older than the editor. The update of that edit follows.
+  if (mdState.version < mdw.version) return;
   const model = mdw.model;
   if (model && model.source === mdState.source) {
     mdw.version = mdState.version;
@@ -13852,8 +17893,34 @@ function mdwBlockDom() {
   return out;
 }
 
-/** The source item (and its first DOM node) that holds source line `line`. @param {number} line */
-function mdwItemDom(line) {
+/** The rows of a table block of the editor (not of the picture that is shown while a row is dragged). @param {Element} dom */
+function mdwRows(dom) {
+  return Array.from(dom.querySelectorAll('tr')).filter((row) => !row.closest('.drag-preview'));
+}
+
+/** The lines of a code block or protected block of the editor. @param {Element} dom @param {number} start its first source line */
+function mdwCode(dom, start) {
+  const pre = dom.tagName === 'PRE' ? dom : dom.querySelector('pre');
+  return pre ? mdCodeLines(pre, pre.classList.contains('fs-raw') ? start : start + 1) : null;
+}
+
+/**
+ * Where a source line is on the screen (px): the row of a table, the line of a code block, else the start of its block.
+ * @param {{ dom: HTMLElement | null, start: number }} block @param {number} line
+ */
+function mdwLineTop({ dom, start }, line) {
+  if (!dom) return 0;
+  if (line > start) {
+    const rows = mdwRows(dom);
+    if (rows.length) return rows[clamp(line - start - 1, 0, rows.length - 1)].getBoundingClientRect().top;
+    const code = mdwCode(dom, start);
+    if (code && line >= code.first) return code.top(line);
+  }
+  return dom.getBoundingClientRect().top;
+}
+
+/** The first top-level node (position, DOM, first source line) of the source item that holds source line `line`. @param {number} line */
+function mdwItemBlock(line) {
   const model = mdw.model;
   if (!model) return null;
   const offset = mdwOffsetOfLine(model.source, line);
@@ -13861,28 +17928,87 @@ function mdwItemDom(line) {
   let index = 0;
   let found = null;
   for (const item of model.items) {
-    const dom = blocks[index]?.dom ?? null;
-    if (dom && item.start <= offset) found = dom;
+    const block = blocks[index];
+    if (block?.dom && item.start <= offset) found = { ...block, item };
     if (item.start > offset) break;
     index += item.nodes.length;
   }
-  return found;
+  return found && { pos: found.pos, dom: found.dom, start: mdwLineOfOffset(model.source, found.item.start) };
 }
 
-/** Scrolls the editor to the block of a source line (a heading of the table of contents). @param {number} line */
+/**
+ * (0.2.2) The caret goes to the block of source line `line`, without a scroll: the first focus or arrow key then
+ * goes on from the line in view, not from the top of the document. @param {number} line
+ */
+function mdwCaretToLine(line) {
+  const mw = mdw.mw;
+  const block = mdwItemBlock(line);
+  if (!mw || !mdw.editor || !block) return;
+  try {
+    const view = mdw.editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
+    const { TextSelection } = mw.proseState;
+    let pos = block.pos + 1;
+    if (block.dom && line > block.start) {
+      const rows = mdwRows(block.dom);
+      const cell = rows[clamp(line - block.start - 1, 0, rows.length - 1)]?.cells[0];
+      const code = rows.length ? null : mdwCode(block.dom, block.start);
+      if (cell) pos = view.posAtDOM(cell, 0);
+      else if (code && line > code.first) pos += mdwOffsetOfLine(view.state.doc.nodeAt(block.pos)?.textContent ?? '', line - code.first);
+    }
+    view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(pos))).setMeta('addToHistory', false));
+    // The first keyboard focus scrolls the caret block to the bottom of the view: put the line back at the top,
+    // unless the user moved the caret before (a click keeps the view).
+    const selection = view.state.selection;
+    view.dom.addEventListener('focus', () => requestAnimationFrame(() => {
+      if (view.state.selection.eq(selection)) mdwScrollToLine(line);
+    }), { once: true });
+  } catch (err) {
+    logError('Could not put the caret at the start line', err);
+  }
+}
+
+/**
+ * (0.2.2) The browser puts the caret at the top of the document at a keyboard focus, and ProseMirror moves it back up to
+ * 20 ms later: a key in between (a busy page) worked at the top. So the caret goes back in the focus event itself.
+ * @param {HTMLElement} holder
+ * @param {any} view
+ */
+function mdwKeepCaretOnFocus(holder, view) {
+  let pressed = -Infinity;
+  for (const type of ['mousedown', 'mouseup']) listen(holder, type, () => (pressed = performance.now()), true);
+  listen(view.dom, 'focus', () => {
+    if (performance.now() - pressed < 300) return; // a click (text, block button) sets its own caret
+    // Only the browser's own caret (before the first block): a selection someone made in the text stays.
+    const sel = window.getSelection();
+    if (!sel?.isCollapsed || sel.anchorNode !== view.dom || sel.anchorOffset !== 0) return;
+    view.focus();
+    view.dispatch(view.state.tr.scrollIntoView()); // the browser scrolled to its caret, not to this one
+  });
+}
+
+/** Scrolls the editor to a source line (a heading of the table of contents, a row of a table). @param {number} line */
 function mdwScrollToLine(line) {
-  let dom = mdwItemDom(line);
+  let block = mdwItemBlock(line);
   const frame = mdFrame;
-  if (!dom || !frame) return;
+  if (!block || !frame) return;
   const scroller = frame.wysiwyg;
   const align = () => {
     // The block was drawn again (an edit, a host update): find its new DOM.
-    if (dom && !dom.isConnected) dom = mdwItemDom(line);
-    if (dom) scroller.scrollTop += dom.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    if (block && !block.dom?.isConnected) block = mdwItemBlock(line);
+    if (block) scroller.scrollTop += mdwLineTop(block, line) - scroller.getBoundingClientRect().top;
   };
+  mdwKeepAligned(scroller, align);
+  mdTocCurrentSoon();
+}
+
+/**
+ * Runs `align` now and in the next frame. The lite editor: the blocks near the new view get their real height a few frames
+ * later (viewer.css): keep aligning, until the user scrolls or clicks.
+ * @param {HTMLElement} scroller
+ * @param {() => void} align
+ */
+function mdwKeepAligned(scroller, align) {
   align();
-  // The lite editor: the blocks near the new view get their real height a few frames later (viewer.css): keep aligning,
-  // until the user scrolls or clicks.
   let frames = mdw.lite ? 10 : 0;
   const user = ['wheel', 'keydown', 'pointerdown', 'touchstart'];
   const stop = () => {
@@ -13896,10 +18022,42 @@ function mdwScrollToLine(line) {
     requestAnimationFrame(again);
   };
   requestAnimationFrame(again);
-  mdTocCurrentSoon();
 }
 
-/** The source line of the block at the top of the editor (for the highlighted TOC entry). */
+/**
+ * (0.2.2) The reading place of the editor before its font changes. The returned function puts it back: the same row at the
+ * top, and the caret in view if it was in view. Null when the editor is not on screen.
+ * @returns {(() => void) | null}
+ */
+function mdwTakePlace() {
+  const scroller = mdFrame?.wysiwyg;
+  const mw = mdw.mw;
+  if (!scroller || scroller.hidden || !mdw.ready || !mdw.editor || !mw) return null;
+  const view = mdw.editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
+  const box = () => scroller.getBoundingClientRect();
+  /** How far the caret is below (+) or above (-) the view. */
+  const caretOut = () => {
+    const caret = view.coordsAtPos(view.state.selection.head);
+    const { top, bottom } = box();
+    return Math.max(0, caret.bottom - bottom) || Math.min(0, caret.top - top);
+  };
+  const seen = caretOut() === 0;
+  const block = scroller.scrollTop > 0 ? mdwBlockDom().find(({ dom }) => dom && dom.getBoundingClientRect().bottom > box().top)?.dom : null;
+  const row = block ? (block.querySelectorAll(MD_ROWS)[mdRowAt(block, box().top)] ?? block) : null;
+  const rect = row?.getBoundingClientRect();
+  const offset = rect ? rect.top - box().top : 0;
+  return () =>
+    mdwKeepAligned(scroller, () => {
+      if (row && rect && row.isConnected) {
+        const now = row.getBoundingClientRect();
+        scroller.scrollTop += now.top - box().top - mdGrownOffset(offset, rect.height, now.height);
+      }
+      const out = seen ? caretOut() : 0;
+      if (out) scroller.scrollTop += out + Math.sign(out) * 8;
+    });
+}
+
+/** The source line at the top of the editor: of the table row or code line there, else of the block. */
 function mdwLineAtTop() {
   const model = mdw.model;
   const frame = mdFrame;
@@ -13917,7 +18075,15 @@ function mdwLineAtTop() {
   const nodeIndex = Math.min(lo, blocks.length - 1);
   let index = 0;
   for (const item of model.items) {
-    if (nodeIndex < index + item.nodes.length) return mdwLineOfOffset(model.source, item.start);
+    if (nodeIndex < index + item.nodes.length) {
+      const start = mdwLineOfOffset(model.source, item.start);
+      const dom = nodeIndex === index ? blocks[nodeIndex].dom : null;
+      if (!dom || dom.getBoundingClientRect().top > top) return start;
+      const rows = mdwRows(dom);
+      const row = rows.filter((el) => el.getBoundingClientRect().top <= top + 1).length - 1;
+      if (rows.length) return row > 0 ? start + 1 + row : start;
+      return Math.floor(mdwCode(dom, start)?.line(top + 1) ?? start);
+    }
     index += item.nodes.length;
   }
   return 0;
