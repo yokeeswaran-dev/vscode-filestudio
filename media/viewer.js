@@ -703,6 +703,8 @@ const COPY_CELL_LIMIT = 2_000_000;
 /** Cells one countCells request may cover (the host stops counting at 2,000,000). */
 const PROBE_CELLS = 1_500_000;
 const TOOLTIP_DELAY_MS = 350;
+/** A text table has no design of its own: more room beside the text of each cell, px (a number and the next text do not touch). */
+const CSV_PAD = 4;
 /** @type {CellData[]} */
 const NO_CELLS = [];
 
@@ -838,6 +840,10 @@ const NO_CELLS = [];
  * @property {HTMLElement} statusInfo
  * @property {HTMLElement} statusFilter  (0.2.2) which columns of the sheet are filtered
  * @property {HTMLButtonElement} zoomLabel
+ * @property {HTMLButtonElement} zoomOut
+ * @property {HTMLButtonElement} pageBtn    white page in a dark theme (STATUS BAR)
+ * @property {HTMLElement} emptyHint        what to do in an empty sheet (RENDER)
+ * @property {HTMLButtonElement} tabList    lists all sheets when the tabs do not fit (SHEET TABS)
  * @property {HTMLElement} tooltip
  * @property {HTMLElement} ariaRow    screen-reader structure of the grid: role=row holding the active cell
  * @property {HTMLElement} ariaCell   role=gridcell, the scroller's aria-activedescendant
@@ -862,7 +868,8 @@ const NO_CELLS = [];
  * @property {Set<number>} revealed    hidden sheets shown for viewing
  * @property {Map<number, StyleInfo>} styleCache
  * @property {number} styleZoom        zoom the style cache was built for
- * @property {boolean} dark
+ * @property {boolean} dark             the cells are painted for a dark page
+ * @property {boolean} whitePage        the user chose a white page in dark themes (xlsx)
  * @property {string | undefined} defaultFontColor
  * @property {number} dataVersion
  * @property {number} selVersion
@@ -921,6 +928,7 @@ function showGrid(msg) {
     styleCache: new Map(),
     styleZoom: 0,
     dark: isDarkTheme(),
+    whitePage: msg.kind === 'sheet' && !!msg.whitePage,
     defaultFontColor: normColor(meta.styles[0]?.font?.color),
     dataVersion: 1,
     selVersion: 1,
@@ -976,6 +984,7 @@ function showGrid(msg) {
   }
 
   mountGrid(msg.banner);
+  applyPage();
 
   const g = /** @type {GridState} */ (G);
   // Hidden sheets this panel had revealed for viewing stay revealed (the active one may be among them).
@@ -1098,6 +1107,10 @@ function buildGridDom(msg) {
     statusFilter: status.filter,
     statusMode: status.mode,
     zoomLabel: status.zoomLabel,
+    zoomOut: status.zoomOut,
+    pageBtn: status.pageBtn,
+    emptyHint: h('div', { class: 'fv-empty-hint', hidden: true }),
+    tabList: tabs.listBtn,
     tooltip: h('div', { class: 'fv-tooltip', role: 'tooltip', hidden: true }),
     ariaRow,
     ariaCell,
@@ -1120,7 +1133,7 @@ function buildGridApp(msg, dom) {
   const parts = [];
   const text = gridBannerText(msg.banner, msg.editState?.canEditAnyway);
   if (text) parts.push(buildGridBanner(text, dom, msg.editState?.canEditAnyway ? { label: 'Edit anyway', onClick: () => post({ type: 'editAnyway' }) } : null));
-  parts.push(dom.toolbar, dom.formulaBar, h('div', { class: 'fv-grid-host' }, dom.scroller), dom.tabBar, dom.statusBar, dom.tooltip, dom.ariaDesc);
+  parts.push(dom.toolbar, dom.formulaBar, h('div', { class: 'fv-grid-host' }, dom.scroller, dom.emptyHint), dom.tabBar, dom.statusBar, dom.tooltip, dom.ariaDesc);
   return parts;
 }
 
@@ -1324,18 +1337,38 @@ function wireGridEvents() {
     const key = gridThemeKey();
     if (key === themeKey) return;
     themeKey = key;
-    closeCellBox('theme'); // its colours come from the old theme
-    G.dark = isDarkTheme();
-    darkColorCache.clear();
-    darkBgLuminance = -1;
-    G.styleCache.clear();
-    G.layoutVersion++;
-    for (const p of Object.values(G.dom.panes)) clearPane(p);
-    scheduleRender();
+    applyPage();
   });
   mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
   mo.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
   onDispose(() => mo.disconnect());
+}
+
+/** Paints the cells for the theme and the White page button (a dark theme without high contrast): new colours, all cells again. */
+function applyPage() {
+  const g = G;
+  if (!g) return;
+  closeCellBox('theme'); // its colours come from the old page
+  const can = g.kind === 'sheet' && document.body.classList.contains('vscode-dark');
+  const white = can && g.whitePage;
+  g.dark = isDarkTheme() && !white;
+  g.dom.pageBtn.hidden = !can;
+  g.dom.pageBtn.setAttribute('aria-pressed', String(white));
+  root.classList.toggle('fv-white-page', white);
+  darkColorCache.clear();
+  darkBgLuminance = -1;
+  g.styleCache.clear();
+  g.layoutVersion++;
+  for (const p of Object.values(g.dom.panes)) clearPane(p);
+  scheduleRender();
+}
+
+function togglePage() {
+  if (!G) return;
+  G.whitePage = !G.whitePage;
+  post({ type: 'setWhitePage', on: G.whitePage });
+  applyPage();
+  setStatusMessage(G.whitePage ? 'White page on: the sheet looks as in Excel.' : 'White page off: the sheet follows your theme.', 'info');
 }
 
 function isDarkTheme() {
@@ -1839,13 +1872,14 @@ function buildLayout(view) {
   const defW = Math.max(0, Math.round((sm.defaultColWidth || 64) * z));
   const colLeft = new Float64Array(nCols + 1);
   colLeft.fill(defW, 1);
+  const pad = g.kind === 'csv' ? 2 * CSV_PAD : 0;
   const colStyle = new Int32Array(nCols);
   let colStyleVisual = false;
   for (const key in sm.cols) {
     const c = Number(key);
     if (!(c >= 0 && c < nCols)) continue;
     const info = sm.cols[c];
-    colLeft[c + 1] = info.hidden ? 0 : info.w !== undefined && info.w !== null ? Math.max(0, Math.round(info.w * z)) : defW;
+    colLeft[c + 1] = info.hidden ? 0 : info.w !== undefined && info.w !== null ? Math.max(0, Math.round((info.w + pad) * z)) : defW;
     if (info.s) {
       colStyle[c] = info.s;
       if (styleInfoRaw(g.styles[info.s], z).visual) colStyleVisual = true;
@@ -2284,8 +2318,30 @@ function renderFrame() {
   if (G.sheet < 0) return; // no worksheets (showNoSheets)
   try {
     render();
+    updateEmptyHint();
   } catch (err) {
     logError('Grid render failed', err);
+  }
+}
+
+/** A sheet without any cell says what to do first (not when it may hold a chart or another object of the banner). A full sheet is known by its size, so this costs nothing there. */
+function updateEmptyHint() {
+  const g = /** @type {GridState} */ (G);
+  const view = activeView();
+  const sm = view.meta;
+  const row = sm.rowCount > 1 || sm.colCount > 1 ? undefined : getRow(view.index, 0);
+  const empty = row !== undefined && !g.bannerText && !row?.cells.some((c) => !isEmptyCell(c) || c.s || c.note) && !sm.merges.length && !sm.images.length && !getRowOverlay(view.index, 0) && !g.cellBox;
+  const el = g.dom.emptyHint;
+  if (el.hidden === empty) {
+    setHidden(el, !empty);
+    updateStatusInfo();
+  }
+  if (!empty) return;
+  const can = isCellEditable();
+  const text = can ? `Select a cell and type, or paste a table with ${IS_MAC ? 'Cmd' : 'Ctrl'}+V.` : 'There is nothing to show in it.';
+  if (el.dataset.text !== text) {
+    el.dataset.text = text;
+    el.replaceChildren(h('strong', {}, g.kind === 'csv' ? 'This file is empty' : 'This sheet is empty'), h('span', {}, text));
   }
 }
 
@@ -2450,7 +2506,8 @@ function renderPaneCells(p, view, L, ra, rb, ca, cb) {
       // Text overflowing into the window from the left (a formula returning "" blocks overflow, see overflowTarget).
       for (let j = i - 1, n = 0; j >= 0 && n < 64; j--, n++) {
         if (isEmptyCell(cells[j]) && !cells[j].f) continue;
-        if (cells[j].c >= ownC0) renderCell(p, view, L, r, cells[j], cells, rowS);
+        // From a frozen column too: the text goes on under the frozen band (a title in A1), as in Excel.
+        if (cells[j].c >= ownC0 || overflowsPast(view, L, r, cells[j], cells, ownC0)) renderCell(p, view, L, r, cells[j], cells, rowS);
         break;
       }
       const fillGaps = (rowS !== 0 && styleInfo(rowS).visual) || L.colStyleVisual;
@@ -2492,6 +2549,19 @@ function renderCell(p, view, L, r, cell, cells, rowS) {
     if (!(rowS && styleInfo(rowS).visual) && !(L.colStyle[c] && styleInfo(L.colStyle[c]).visual)) return;
   }
   paintCell(p, view, L, r * MAX_COLS + c, null, r, c, cell, s, cells);
+}
+
+/**
+ * Does the text of a frozen cell reach into column `past`? @param {SheetView} view @param {Layout} L @param {number} r
+ * @param {CellData} cell @param {CellData[]} cells @param {number} past
+ */
+function overflowsPast(view, L, r, cell, cells, past) {
+  const S = styleInfo(cell.s || 0);
+  if (cell.t !== 's' || S.wrap || S.shrink || S.rot || S.h === 'fill' || (view.mergeIndex.size && mergeAt(view, r, cell.c) >= 0)) return false;
+  const align = cellAlign(S, cell);
+  const w = colWidth(L, cell.c);
+  const ov = w ? computeOverflow(view, L, r, cell.c, w, oneLine(displayText(cell)), S, L.rtl ? mirrorAlign(align) : align, cells, cell.rt?.length ? cell.rt : null) : null;
+  return !!ov && L.colLeft[cell.c + 1] + ov.r > L.colLeft[past];
 }
 
 /**
@@ -2920,7 +2990,7 @@ function computeOverflow(view, L, r, c, w, text, S, hEff, rowCells, rich) {
   const tw = (rich ? richTextWidth(rich, S) : measureText(S.font, text)) + 5 + S.indent;
   if (tw <= w) return null;
   const need = hEff === 'center' ? (tw - w) / 2 : tw - w;
-  const lastOwn = c < L.fc ? L.fc - 1 : L.nCols - 1;
+  const lastOwn = L.nCols - 1;
   const firstOwn = c < L.fc ? 0 : L.fc;
   /** @type {[number, number][]} */
   const fills = S.hasFill ? [[0, w]] : [];
@@ -3395,6 +3465,7 @@ function renderPaneSelection(p, view, L, region) {
       drawSelRect(p, rc, 'b', rr, region, 'fv-sel-border', true);
     }
   });
+  for (const m of foundIn(view, L, region)) drawSelRect(p, rc, 'm' + k++, m, region, 'fv-found', false);
   if (act) {
     const single = last === 0 && sel.ranges[0] && sameRect(rangeRect(L, sel.ranges[0]), act);
     drawSelRect(p, rc, 'a', act, region, single ? 'fv-sel-border' : 'fv-sel-active', true);
@@ -3409,6 +3480,37 @@ function renderPaneSelection(p, view, L, region) {
     });
   }
   rcEnd(rc);
+}
+
+/**
+ * The cells of the Find list in a region (the list is in row order for each sheet).
+ * @param {SheetView} view @param {Layout} L @param {{ x0: number, y0: number, x1: number, y1: number }} region
+ */
+function foundIn(view, L, region) {
+  /** @type {{ x0: number, y0: number, x1: number, y1: number }[]} */
+  const out = [];
+  const list = findUi && !findUi.el.hidden && !findUi.stale ? findUi.shown.get(G?.kind === 'csv' ? 'csv' : view.meta.id ?? '') : undefined;
+  if (!list) return out;
+  const top = findIndex(L.rowTop, L.nRows, region.y0 - L.hdrH);
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid].r < top) lo = mid + 1;
+    else hi = mid;
+  }
+  for (; lo < list.length && L.hdrH + (L.rowTop[list[lo].r] ?? Infinity) < region.y1; lo++) {
+    const rr = rangeRect(L, cellArea(view, list[lo].r, list[lo].c));
+    if (rr && rr.x1 > region.x0 && rr.x0 < region.x1) out.push(rr);
+  }
+  return out;
+}
+
+/** The marks of the found cells changed. */
+function paintFound() {
+  if (!G) return;
+  G.selVersion++;
+  scheduleRender();
 }
 
 /**
@@ -3859,7 +3961,7 @@ function styleInfoRaw(st, z) {
     h: hAlign,
     wrap,
     shrink: !!a.shrink && !wrap,
-    indent: Math.max(0, a.indent || 0) * 9 * z,
+    indent: Math.max(0, a.indent || 0) * 9 * z + (G?.kind === 'csv' ? CSV_PAD * z : 0),
     rot,
     top,
     right,
@@ -4078,16 +4180,20 @@ function formatGeneral(n) {
   return s;
 }
 
+/** Excel serial → the same date and time in UTC. @param {number} serial */
+function serialToDate(serial) {
+  const g = /** @type {GridState} */ (G);
+  let days = serial + (g.meta.date1904 ? 1462 : 0);
+  if (!g.meta.date1904 && days < 61) days += 1; // Excel's fictitious 1900-02-29
+  return new Date(Math.round((days - 25569) * 86400000));
+}
+
 /**
  * Excel serial → locale date/time text (formula bar / fallback display).
  * @param {number} serial
  */
 function serialToDateString(serial) {
-  const g = /** @type {GridState} */ (G);
-  let days = serial + (g.meta.date1904 ? 1462 : 0);
-  if (!g.meta.date1904 && days < 61) days += 1; // Excel's fictitious 1900-02-29
-  const ms = Math.round((days - 25569) * 86400000);
-  const date = new Date(ms);
+  const date = serialToDate(serial);
   if (Number.isNaN(date.getTime())) return String(serial);
   const hasTime = Math.abs(serial - Math.floor(serial)) > 1e-9;
   const opts = { timeZone: 'UTC' };
@@ -4102,10 +4208,7 @@ function serialToDateString(serial) {
  * @param {number} serial
  */
 function serialToEditText(serial) {
-  const g = /** @type {GridState} */ (G);
-  let days = serial + (g.meta.date1904 ? 1462 : 0);
-  if (!g.meta.date1904 && days < 61) days += 1; // Excel's fictitious 1900-02-29
-  const date = new Date(Math.round((days - 25569) * 86400000));
+  const date = serialToDate(serial);
   if (Number.isNaN(date.getTime())) return String(serial);
   const two = (/** @type {number} */ n) => String(n).padStart(2, '0');
   const ms = date.getUTCMilliseconds();
@@ -5131,7 +5234,7 @@ function focusRegion(dir) {
     [findUi && findUi.el.isConnected && !findUi.el.hidden ? findUi.el : null, findUi ? findUi.find : null],
     [d.scroller, d.scroller],
     [d.tabBar.hidden ? null : d.tabBar, d.tabStrip.querySelector('.fv-tab-active') ?? d.tabStrip.querySelector('.fv-tab')],
-    [d.statusBar, d.statusBar.querySelector('button')],
+    [d.statusBar, /** @type {HTMLElement | undefined} */ ([...d.statusBar.querySelectorAll('button')].find((b) => b.offsetParent && b.getBoundingClientRect().top < window.innerHeight)) ?? null],
   ];
   const regions = all.filter((x) => x[0] && x[1]);
   // The cell text box belongs to the grid region.
@@ -6180,6 +6283,7 @@ function openCellBox(view, r, c, opts = {}) {
   el.value = text;
   const sc = g.dom.scroller;
   g.cellBox = { el, sheet: view.index, r, c, st: sc.scrollTop, sl: sc.scrollLeft, loaded: cell !== undefined, menu: false, mode, initialValue: original, composing: false, drawn: mode === 'edit' || drawnPoint };
+  if (!g.dom.emptyHint.hidden) scheduleRender(); // the hint goes when typing starts
   host.appendChild(el);
   layoutCellBox(view, el, r, c, cell);
   if (opts.focus !== false) {
@@ -6533,7 +6637,8 @@ function layoutCellBox(view, el, r, c, cell) {
 
   // 2px padding on each side (the accent frame is an outline outside the box); the widest line is measured like the
   // grid measures text (canvas), plus 2px for rounding.
-  const frame = 4;
+  const inset = G?.kind === 'csv' ? S.indent : 0;
+  const frame = 4 + 2 * inset;
   // At least room for two characters (narrow columns).
   let width = Math.max(cellW, frame + Math.ceil(S.fontPx * 2));
   if (!S.wrap && text) {
@@ -6546,7 +6651,7 @@ function layoutCellBox(view, el, r, c, cell) {
   const f = st.font || {};
   // Measured without a scrollbar (it would narrow the text while the height is 0).
   el.style.cssText =
-    `left:${left}px;top:${cellTop}px;width:${width}px;height:0;overflow:hidden;` +
+    `left:${left}px;top:${cellTop}px;width:${width}px;height:0;overflow:hidden;${inset ? `padding:0 ${2 + inset}px;` : ''}` +
     `font:${S.italic ? 'italic ' : ''}${S.bold ? '700 ' : ''}${S.fontPx}px ${S.family};line-height:1.2;text-align:${align};` +
     (color ? `color:${color};` : '') +
     (S.bg ? `background-color:${S.bg};` : '') +
@@ -7496,9 +7601,35 @@ function onGridPaste(e) {
   e.preventDefault();
   e.stopPropagation();
   if (newSheetWaits()) return setStatusMessage(NOT_OPEN_YET, 'info');
+  pasteData(dt);
+}
+
+/** @param {DataTransfer} dt */
+function pasteData(dt) {
   const table = clipboardTable(dt);
   if (table === 'tooLarge') setStatusMessage(PASTE_TOO_LARGE, 'warn');
   else if (table && table.length > 0) pasteTable(activeView(), table);
+  else setStatusMessage('There is no text or table to paste.', 'info'); // a picture, for example
+}
+
+/** Paste from the cell menu: the same data as Ctrl+V, read through the clipboard API. */
+async function pasteFromMenu() {
+  const grid = G;
+  const view = grid && activeView();
+  if (newSheetWaits()) return setStatusMessage(NOT_OPEN_YET, 'info');
+  try {
+    // unsanitized: Excel marks its text cells ("007") in the <style> block, which Chromium cuts by default; the HTML is only parsed (clipboardTable)
+    const items = /** @type {ClipboardItems} */ (await /** @type {any} */ (navigator.clipboard).read({ unsanitized: ['text/html'] }));
+    const dt = new DataTransfer();
+    for (const type of ['text/plain', 'text/html']) {
+      const item = items.find((it) => it.types.includes(type));
+      if (item) dt.setData(type, await (await item.getType(type)).text());
+    }
+    if (G === grid && activeView() === view && isCellEditable() && !G?.cellBox) pasteData(dt);
+  } catch (err) {
+    setStatusMessage(`Press ${IS_MAC ? 'Cmd' : 'Ctrl'}+V to paste.`, 'info');
+    logError('Clipboard read failed', err);
+  }
 }
 
 const PASTE_TOO_LARGE = 'This change is too large (max 1,000,000 cells).';
@@ -7784,15 +7915,21 @@ function structureEntries(view, scope) {
     if (out.length > 0) out.push(null);
     out.push(...group);
   };
+  /** @type {UiMenuItem[]} */
+  const insert = [];
   /** @param {EditIntent} intent @returns {() => void} */
   const run = (intent) => () => runStructureEdit(intent);
+  const key = IS_MAC ? 'Cmd' : 'Ctrl';
+  addGroup([
+    { icon: TOOL_ICONS.duplicate, label: 'Copy', hint: `${key}+C`, run: () => copySelectionFromKeyboard() },
+    ...(isCellEditable() ? [{ icon: TOOL_ICONS.paste, label: 'Paste', hint: `${key}+V`, run: () => void pasteFromMenu() }] : []),
+  ]);
+  const clip = out.length;
   if (scope !== 'col') {
-    /** @type {UiMenuItem[]} */
-    const g = [];
     const n = Math.max(1, rows);
     if (hasEditKind('insertRows')) {
-      g.push({ icon: TOOL_ICONS.rowAdd, label: `Insert ${countOf(n, 'row')} above`, disabled: rows < 1, run: run({ kind: 'insertRows', sheetId, at: rng.r0, count: n }) });
-      g.push({
+      insert.push({ icon: TOOL_ICONS.rowAdd, label: `Insert ${countOf(n, 'row')} above`, disabled: rows < 1, run: run({ kind: 'insertRows', sheetId, at: rng.r0, count: n }) });
+      insert.push({
         icon: TOOL_ICONS.rowAddBelow,
         label: `Insert ${countOf(n, 'row')} below`,
         disabled: rows < 1 || rng.r0 + rows >= nRows,
@@ -7800,15 +7937,12 @@ function structureEntries(view, scope) {
         run: run({ kind: 'insertRows', sheetId, at: rng.r0 + rows, count: n }),
       });
     }
-    addGroup(g);
   }
   if (scope !== 'row') {
-    /** @type {UiMenuItem[]} */
-    const g = [];
     const n = Math.max(1, cols);
     if (hasEditKind('insertCols')) {
-      g.push({ icon: TOOL_ICONS.colAdd, label: `Insert ${countOf(n, 'column')} left`, disabled: cols < 1 || spaceCols, title: spaceCols ? noSpace : undefined, run: run({ kind: 'insertCols', sheetId, at: rng.c0, count: n }) });
-      g.push({
+      insert.push({ icon: TOOL_ICONS.colAdd, label: `Insert ${countOf(n, 'column')} left`, disabled: cols < 1 || spaceCols, title: spaceCols ? noSpace : undefined, run: run({ kind: 'insertCols', sheetId, at: rng.c0, count: n }) });
+      insert.push({
         icon: TOOL_ICONS.colAddRight,
         label: `Insert ${countOf(n, 'column')} right`,
         disabled: cols < 1 || spaceCols || rng.c0 + cols >= nCols,
@@ -7816,8 +7950,8 @@ function structureEntries(view, scope) {
         run: run({ kind: 'insertCols', sheetId, at: rng.c0 + cols, count: n }),
       });
     }
-    addGroup(g);
   }
+  addGroup(insert);
   /** @type {UiMenuItem[]} */
   const del = [];
   if (scope !== 'col' && hasEditKind('deleteRows')) del.push({ icon: TOOL_ICONS.rowDel, label: `Delete ${countOf(Math.max(1, rows), 'row')}`, disabled: rows < 1, run: run({ kind: 'deleteRows', sheetId, at: rng.r0, count: Math.max(1, rows) }) });
@@ -7829,19 +7963,36 @@ function structureEntries(view, scope) {
   addGroup([...(canClear() ? [{ icon: TOOL_ICONS.clear, label: 'Clear contents', hint: 'Delete', run: () => runClear() }] : []), ...xlsx.clear]);
   addGroup(xlsx.merge);
   addGroup(xlsx.size);
+  if (scope !== 'row') addGroup([...sortEntries(view), ...xlsx.filter]);
+  return out.length > clip ? out : []; // Copy alone: VS Code's own menu has it
+}
+
+/** Sort by the column of the active cell. @param {SheetView} view @param {string} [hint] @returns {UiMenuItem[]} */
+function sortEntries(view, hint = `column ${colName(view.sel.active.c)}`) {
+  const sheetId = view.meta.id;
+  if (sheetId === undefined || !hasEditKind('sort')) return [];
+  const { rowCount, colCount } = view.meta;
+  const key = view.sel.active.c;
+  const range = { r0: 0, c0: 0, r1: Math.max(0, rowCount - 1), c1: Math.max(0, colCount - 1) };
+  /** @param {string} label @param {string} glyph @param {boolean} desc @returns {UiMenuItem} */
+  const item = (label, glyph, desc) => ({
+    icon: glyph,
+    label,
+    hint,
+    disabled: key >= colCount || rowCount < 3,
+    title: 'Sorts all rows by this column. Row 1 is the header and stays on top.',
+    run: () => runStructureEdit({ kind: 'sort', sheetId, range, key, desc, header: true }),
+  });
+  return [item('Sort A to Z', TOOL_ICONS.sortUp, false), item('Sort Z to A', TOOL_ICONS.sortDown, true)];
+}
+
+/** Filter… and Clear filter of the active cell's column. @param {SheetView} view @returns {UiMenuItem[]} */
+function filterEntries(view) {
+  if (!canFilter()) return [];
+  const c = view.sel.active.c;
   /** @type {UiMenuItem[]} */
-  const order = [];
-  if (scope !== 'row' && hasEditKind('sort')) {
-    const key = view.sel.active.c;
-    const sortRange = { r0: 0, c0: 0, r1: Math.max(0, nRows - 1), c1: Math.max(0, nCols - 1) };
-    const dis = key >= nCols || nRows < 3;
-    const title = 'Sorts all rows by this column. Row 1 is the header and stays on top.';
-    order.push(
-      { icon: TOOL_ICONS.sortUp, label: 'Sort A to Z', hint: `column ${colName(key)}`, disabled: dis, title, run: run({ kind: 'sort', sheetId, range: sortRange, key, desc: false, header: true }) },
-      { icon: TOOL_ICONS.sortDown, label: 'Sort Z to A', hint: `column ${colName(key)}`, disabled: dis, title, run: run({ kind: 'sort', sheetId, range: sortRange, key, desc: true, header: true }) },
-    );
-  }
-  addGroup([...order, ...xlsx.filter]);
+  const out = [{ icon: TOOL_ICONS.filter, label: 'Filter…', hint: 'Alt+Down', run: () => openFilter(view, c) }];
+  if (columnFilter(view, c)) out.push({ icon: TOOL_ICONS.filterOff, label: 'Clear filter', hint: `column ${colName(c)}`, run: () => clearFilter(view, c) });
   return out;
 }
 
@@ -7886,11 +8037,7 @@ function xlsxMenuEntries(view, scope) {
     if (scope !== 'col') out.size.push(...items('row', rows));
     if (scope !== 'row') out.size.push(...items('col', cols));
   }
-  if (scope !== 'row' && canFilter()) {
-    const c = view.sel.active.c;
-    out.filter.push({ icon: TOOL_ICONS.filter, label: 'Filter…', hint: 'Alt+Down', run: () => openFilter(view, c) });
-    if (columnFilter(view, c)) out.filter.push({ icon: TOOL_ICONS.filterOff, label: 'Clear filter', hint: `column ${colName(c)}`, run: () => clearFilter(view, c) });
-  }
+  if (scope !== 'row') out.filter = filterEntries(view);
   return out;
 }
 
@@ -8030,6 +8177,7 @@ const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, re
  * @property {number} navSeq  id of the last next / prev request
  * @property {ReturnType<typeof setTimeout> | undefined} timer
  * @property {{ r: number, c: number, sheetId: SheetId }[]} all  matches of the last 'all' answer (row-major)
+ * @property {Map<SheetId, { r: number, c: number }[]>} shown  the same by sheet, for the marks in the grid
  * @property {number} total  cells that match (all of them, even when `all` is cut)
  * @property {string} allQuery  the query of the last 'all' request (JSON)
  * @property {string} listQuery  the query `all` and `total` belong to (JSON)
@@ -8086,6 +8234,7 @@ function closeFindBar() {
   findNavAt = 0; // a pending next / prev answer is dropped now: Replace must not wait for it
   ui.replaceAfterFind = 0;
   clearTimeout(ui.timer);
+  paintFound();
   G?.dom.scroller.focus({ preventScroll: true });
 }
 
@@ -8152,7 +8301,7 @@ function buildFindBar() {
     replaceRow,
   );
   /** @type {FindUi} */
-  const ui = { el, find, replace, replaceRow, toggle, count, caseBtn, wholeBtn, regexBtn, formulasBtn, workbookBtn, replaceBtn, replaceAllBtn, replaceOpen: false, seq: 0, allSeq: 0, navSeq: 0, timer: undefined, all: [], total: 0, allQuery: '', listQuery: '', counting: false, truncated: false, error: '', replacing: null };
+  const ui = { el, find, replace, replaceRow, toggle, count, caseBtn, wholeBtn, regexBtn, formulasBtn, workbookBtn, replaceBtn, replaceAllBtn, replaceOpen: false, seq: 0, allSeq: 0, navSeq: 0, timer: undefined, all: [], shown: new Map(), total: 0, allQuery: '', listQuery: '', counting: false, truncated: false, error: '', replacing: null };
   find.addEventListener('input', () => {
     findOpts.text = find.value;
     scheduleFind(150);
@@ -8256,12 +8405,14 @@ function requestAll() {
     ui.seq++;
     ui.allSeq = ui.seq;
     ui.all = [];
+    ui.shown = new Map();
     ui.total = 0;
     ui.truncated = false;
     ui.error = '';
     ui.stale = false;
     ui.counting = false;
     updateFindCount();
+    paintFound();
     return;
   }
   ui.allSeq = ++ui.seq;
@@ -8320,12 +8471,20 @@ function onFindResult(msg) {
   if (!ui || !G || !canFind()) return;
   if (msg.reqId === ui.allSeq) {
     ui.all = msg.matches.map((m) => ({ r: m.r, c: m.c, sheetId: m.sheetId }));
+    ui.shown = new Map();
+    for (const m of ui.all) {
+      const key = G.kind === 'csv' ? 'csv' : m.sheetId;
+      const list = ui.shown.get(key);
+      if (list) list.push(m);
+      else ui.shown.set(key, [m]);
+    }
     ui.total = msg.total;
     ui.listQuery = ui.allQuery;
     ui.counting = false;
     ui.truncated = msg.truncated;
     ui.error = msg.error ?? '';
     if (ui.timer === undefined) ui.stale = false; // else a newer search is still waiting to be sent
+    paintFound();
     updateFindCount();
     if (ui.replaceAfterFind === msg.reqId) {
       ui.replaceAfterFind = 0;
@@ -8675,6 +8834,7 @@ function parseRangeRef(ref, view) {
  * @property {HTMLElement} el
  * @property {HTMLElement} list
  * @property {HTMLElement} note
+ * @property {HTMLInputElement} search  a long list: shows only the values with this text
  * @property {SheetId} sheetId
  * @property {number} col
  * @property {number} reqId  the value-list request
@@ -8683,6 +8843,8 @@ function parseRangeRef(ref, view) {
 
 /** What a filtered column shows: the values in `keep`, or every value except `drop` (the list was cut). @typedef {{ keep: string[] } | { drop: string[] }} ColumnFilter */
 
+/** More values than this: the dialog has a search box. */
+const FILTER_SEARCH_FROM = 8;
 /** @type {FilterDialog | null} */
 let filterUi = null;
 let filterSeq = 0;
@@ -8714,6 +8876,7 @@ function openFilter(view, c) {
   const reqId = ++filterSeq;
   const filtered = !!columnFilter(view, c);
   const list = h('div', { class: 'fv-filter-list', role: 'group', 'aria-label': 'Values' });
+  const search = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-filter-search fv-field', type: 'search', placeholder: 'Search the values', 'aria-label': 'Search the values', spellcheck: 'false', autocomplete: 'off', hidden: true }));
   const note = h('div', { class: 'fv-filter-note', role: 'status', 'aria-live': 'polite' }, 'Loading the values…');
   /** @param {string} text @param {() => void} run @param {boolean} [primary] */
   const button = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
@@ -8721,6 +8884,7 @@ function openFilter(view, c) {
     'div',
     { class: 'fv-filter fv-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Filter column ${colName(c)}`, tabindex: '-1', dir: view.L.rtl ? 'rtl' : 'ltr' },
     h('div', { class: 'fv-filter-title fv-dialog-title', 'aria-hidden': 'true' }, `Filter column ${colName(c)}`),
+    search,
     note,
     list,
     h(
@@ -8733,8 +8897,13 @@ function openFilter(view, c) {
   );
   el.addEventListener('keydown', (e) => {
     if (trapTab(el, e)) return;
+    const down = e.key === 'ArrowDown';
     if (e.key === 'Escape') closeFilter(true);
-    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) applyFilterDialog();
+    else if ((down || e.key === 'ArrowUp') && !(e.target instanceof HTMLButtonElement)) {
+      // The boxes are one long list: Tab goes over it, the arrows go through it.
+      const boxes = /** @type {HTMLElement[]} */ ([search, ...list.querySelectorAll('input')]).filter((x) => x.offsetParent);
+      boxes[boxes.indexOf(/** @type {HTMLElement} */ (document.activeElement)) + (down ? 1 : -1)]?.focus();
+    } else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) applyFilterDialog();
     else return;
     e.preventDefault();
     e.stopPropagation();
@@ -8743,7 +8912,7 @@ function openFilter(view, c) {
     const to = /** @type {Node | null} */ (e.relatedTarget);
     if (filterUi && filterUi.el === el && to && !el.contains(to)) closeFilter(false);
   });
-  filterUi = { el, list, note, sheetId, col: c, reqId };
+  filterUi = { el, list, note, search, sheetId, col: c, reqId };
   root.appendChild(el);
   // Under the column's header cell (screen coordinates: mirrored on a right-to-left sheet).
   const L = view.L;
@@ -8803,31 +8972,59 @@ function fillFilterDialog(ui, msg) {
     return { label: h('label', { class: 'fv-filter-item' }, input, h('bdi', { class: 'fv-filter-value' }, text), count === undefined ? null : h('bdi', { class: 'fv-filter-count' }, ` (${formatCount(count)})`)), input };
   };
   const all = box('Select all', true);
-  const items = values.map((v) => box(v.text === '' ? '(Blanks)' : v.text, isShown(v.text), v.text, v.count));
+  // own: the user's choice without a search; it comes back when the search is cleared
+  const items = values.map((v) => ({ ...box(v.text === '' ? '(Blanks)' : v.text, isShown(v.text), v.text, v.count), own: isShown(v.text) }));
+  const note = ui.note.textContent;
   if (msg.truncated) {
     const others = box('(Values not listed)', !kept || 'drop' in kept);
     ui.others = others.input;
-    items.push(others);
+    items.push({ ...others, own: others.input.checked });
   }
+  const allText = /** @type {HTMLElement} */ (all.label.children[1]);
+  const chosen = h('span', { class: 'fv-filter-count' });
+  all.label.append(chosen);
+  const shown = () => items.filter((i) => !i.label.hidden);
   const sync = () => {
-    const on = items.filter((i) => i.input.checked).length;
-    all.input.checked = on === items.length;
-    all.input.indeterminate = on > 0 && on < items.length;
+    const list = shown();
+    const on = list.filter((i) => i.input.checked).length;
+    all.input.checked = on > 0 && on === list.length;
+    all.input.indeterminate = on > 0 && on < list.length;
+    const named = list.filter((i) => i.input.dataset.value !== undefined);
+    chosen.textContent = ` ${formatCount(named.filter((i) => i.input.checked).length)} of ${formatCount(named.length)}`;
+  };
+  const picked = () => {
+    if (!ui.search.value.trim()) for (const i of items) i.own = i.input.checked;
+    sync();
   };
   all.input.addEventListener('change', () => {
-    for (const i of items) i.input.checked = all.input.checked;
+    for (const i of shown()) i.input.checked = all.input.checked;
+    picked();
+  });
+  for (const i of items) i.input.addEventListener('change', picked);
+  sync();
+  ui.search.hidden = values.length <= FILTER_SEARCH_FROM;
+  ui.search.addEventListener('input', () => {
+    const text = ui.search.value.trim().toLowerCase();
+    // the values of a search start checked, so "type, Enter" shows exactly them (Excel)
+    for (const i of items) {
+      i.label.hidden = !!text && !(i.input.dataset.value !== undefined && (i.input.dataset.value || '(Blanks)').toLowerCase().includes(text));
+      i.input.checked = text ? !i.label.hidden : i.own;
+    }
+    const none = !shown().length;
+    allText.textContent = text ? 'Select all found' : 'Select all';
+    all.label.hidden = none;
+    ui.note.textContent = !none ? note : msg.truncated ? `Not in the first ${formatCount(values.length)} values. Only these are listed.` : 'No value has this text.';
+    ui.note.hidden = ui.note.textContent === '';
     sync();
   });
-  for (const i of items) i.input.addEventListener('change', sync);
-  sync();
   ui.list.replaceChildren(all.label, ...items.map((i) => i.label));
   // Taller now: keep it inside the panel (it was placed while it showed only "Loading").
   const top = parseFloat(ui.el.style.top) || 4;
   ui.el.style.top = `${clamp(top, 4, Math.max(4, window.innerHeight - ui.el.offsetHeight - 4))}px`;
-  if (document.activeElement === ui.el) all.input.focus({ preventScroll: true });
+  if (document.activeElement === ui.el) (ui.search.hidden ? all.input : ui.search).focus({ preventScroll: true });
 }
 
-/** OK: the checked values are kept (all checked = no filter). */
+/** OK: the checked values are kept (all checked = no filter); after a search, the checked ones among those found. */
 function applyFilterDialog() {
   const ui = filterUi;
   if (!ui) return;
@@ -8836,8 +9033,9 @@ function applyFilterDialog() {
     closeFilter(true);
     return;
   }
-  const keep = boxes.filter((b) => b.checked).map((b) => b.dataset.value ?? '');
-  const others = !!ui.others?.checked; // the values that did not fit in the list stay: name the hidden ones
+  const searched = ui.search.value.trim() !== '';
+  const keep = boxes.filter((b) => b.checked && (!searched || b.offsetParent)).map((b) => b.dataset.value ?? '');
+  const others = !searched && !!ui.others?.checked; // the values that did not fit in the list stay: name the hidden ones
   if (keep.length === 0 && !others) {
     ui.note.hidden = false;
     ui.note.textContent = 'Choose at least one value.';
@@ -8896,6 +9094,16 @@ function onFilterResult(msg) {
   let n = 0;
   for (const [a, b] of hidden) n += Math.max(0, b - a);
   setStatusMessage(ap.filter ? `Filter on column ${colName(ap.col)}: ${countOf(n, 'row')} hidden.` : n ? `Filter on column ${colName(ap.col)} cleared; ${countOf(n, 'row')} still hidden.` : 'Filter cleared.', 'info');
+  // the button beside it says the same: only screen readers need the message
+  if (ap.filter) G?.dom.statusMsg.classList.add('fv-sr-only');
+}
+
+/** The button of the status bar: all rows of the sheet are shown again. */
+function clearAllFilters() {
+  if (!G || G.sheet < 0) return;
+  const view = activeView();
+  for (const c of [...(panelFilters.get(view.meta.id ?? '')?.keys() ?? [])]) clearFilter(view, c);
+  G.dom.scroller.focus({ preventScroll: true });
 }
 
 /**
@@ -9383,7 +9591,14 @@ function buildTabBar() {
   const next = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'fv-icon-btn fv-tab-scroll', type: 'button', title: 'Scroll tabs right', 'aria-label': 'Scroll tabs right', onclick: () => scrollTabs(1) }, icon(ICONS.chevronRight))
   );
-  const nav = h('div', { class: 'fv-tab-nav' }, prev, next);
+  const listBtn = /** @type {HTMLButtonElement} */ (
+    h(
+      'button',
+      { class: 'fv-icon-btn fv-tab-list', type: 'button', title: 'All sheets', 'aria-label': 'All sheets', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => (G?.dom.menu && toolMenuClosed.owner === listBtn ? closeMenu() : openSheetList(listBtn)) },
+      icon(TOOL_ICONS.list),
+    )
+  );
+  const nav = h('div', { class: 'fv-tab-nav' }, listBtn, prev, next);
   const strip = h('div', { class: 'fv-tabs', role: 'tablist', 'aria-label': 'Sheets' });
   strip.addEventListener('scroll', () => updateTabArrows(), { passive: true });
   strip.addEventListener(
@@ -9425,7 +9640,17 @@ function buildTabBar() {
     h('button', { class: 'fv-icon-btn fv-tab-add', type: 'button', title: 'New sheet', 'aria-label': 'New sheet', hidden: true, onclick: () => G && addNewSheet({ kind: 'sheetAdd', index: G.meta.sheets.length }) }, icon(ICONS.plus))
   );
   const bar = h('div', { class: 'fv-tabbar' }, nav, strip, addBtn, hiddenBtn);
-  return { bar, nav, strip, prev, next, hiddenBtn, addBtn };
+  return { bar, nav, strip, prev, next, hiddenBtn, addBtn, listBtn };
+}
+
+/** All shown sheets, one under the other: for a workbook with more tabs than the bar has room for. @param {HTMLElement} anchor */
+function openSheetList(anchor) {
+  const g = G;
+  if (!g) return;
+  const items = g.meta.sheets
+    .filter((sm) => sm.state === 'visible' || g.revealed.has(sm.index))
+    .map((sm, _, all) => ({ dot: all.some((s) => s.tabColor) ? sm.tabColor ?? '' : undefined, label: sm.name, title: sm.name, checked: sm.index === g.sheet, run: () => activateSheet(sm.index) }));
+  showMenu(items, { label: 'All sheets', title: `${formatCount(items.length)} sheets`, cls: 'fv-tab-menu', anchor, above: g.dom.tabBar.getBoundingClientRect().top });
 }
 
 /** Rebuilds the tab strip (visible sheets + hidden sheets revealed for viewing). */
@@ -9752,7 +9977,7 @@ function openTabMenu(index, x) {
   const rtl = tabsRtl();
   const above = g.dom.tabBar.getBoundingClientRect().top;
   const back = tabElement(index);
-  /** @param {UiMenuItem[]} items @param {string} title */
+  /** @param {(UiMenuItem | string)[]} items @param {string} title */
   const sub = (items, title) => () => showMenu(items, { label: title, title, cls: 'fv-tab-menu', x, above, back });
   const hidden = g.meta.sheets.filter((s) => s.state === 'hidden' && s.id !== undefined);
   /** @param {number} step @returns {number} the next position in that direction with a shown tab (hidden sheets skipped), -1 when none */
@@ -9787,7 +10012,7 @@ function openTabMenu(index, x) {
       label: 'Tab colour',
       sub: true,
       run: sub(
-        colorItems('No colour', sm.tabColor, (argb) => setTabColor(id, argb)),
+        colorItems('No colour', sm.tabColor, (argb) => setTabColor(id, argb), g.meta.sheets.map((s) => s.tabColor)),
         'Tab colour',
       ),
     },
@@ -9995,49 +10220,94 @@ function xlsxToolsOn() {
   return !!G && G.kind === 'sheet' && G.sheet >= 0 && !!s && s.editable && !!s.kinds && s.kinds.some((k) => k !== 'setCells' && k !== 'clear');
 }
 
-/** Colour presets of the font colour, fill and tab colour menus: name, ARGB. Six per row, as the menu shows them. */
+/** Colour presets of the font colour, fill and tab colour menus: name, ARGB. A column is one colour, from light to dark. */
 const TOOL_COLORS = /** @type {[string, string][]} */ ([
   ['White', 'FFFFFFFF'],
-  ['Light gray', 'FFD9D9D9'],
-  ['Silver', 'FFBFBFBF'],
-  ['Gray', 'FF808080'],
-  ['Dark gray', 'FF404040'],
-  ['Black', 'FF000000'],
   ['Light red', 'FFF8CBCB'],
   ['Light orange', 'FFFCE4C5'],
   ['Light yellow', 'FFFFF2CC'],
   ['Light green', 'FFD5EBD0'],
+  ['Light teal', 'FFCDEBE8'],
   ['Light blue', 'FFD2E4F5'],
   ['Light purple', 'FFE4D7EE'],
+  ['Light gray', 'FFD9D9D9'],
+  ['Soft red', 'FFEE9A9A'],
+  ['Soft orange', 'FFF7C188'],
+  ['Soft yellow', 'FFFFE080'],
+  ['Soft green', 'FFA3D39C'],
+  ['Soft teal', 'FF8ACFC9'],
+  ['Soft blue', 'FF9BC2E6'],
+  ['Soft purple', 'FFBFA3D6'],
+  ['Gray', 'FF808080'],
   ['Red', 'FFFF0000'],
   ['Orange', 'FFFFC000'],
   ['Yellow', 'FFFFFF00'],
   ['Green', 'FF00B050'],
+  ['Teal', 'FF00A3A3'],
   ['Blue', 'FF0070C0'],
   ['Purple', 'FF7030A0'],
+  ['Dark gray', 'FF404040'],
   ['Dark red', 'FF9C0006'],
   ['Dark orange', 'FFB45F06'],
   ['Dark yellow', 'FF7F6000'],
   ['Dark green', 'FF1E6B34'],
+  ['Dark teal', 'FF0B5C5C'],
   ['Dark blue', 'FF1F4E79'],
   ['Dark purple', 'FF4B2070'],
+  ['Black', 'FF000000'],
+  ['Deep red', 'FF5C0004'],
+  ['Deep orange', 'FF6B3803'],
+  ['Deep yellow', 'FF4A3800'],
+  ['Deep green', 'FF0F3D1D'],
+  ['Deep teal', 'FF063838'],
+  ['Deep blue', 'FF10304D'],
+  ['Deep purple', 'FF2C1145'],
 ]);
-const TOOL_COLORS_PER_ROW = 6;
+const TOOL_COLORS_PER_ROW = 8;
 
-/** Number-format presets: name, OOXML code (already escaped, as StyleDelta.numFmt expects), example. */
-const TOOL_NUMBER_FORMATS = /** @type {[string, string, string][]} */ ([
+/** Number-format presets: name, OOXML code (already escaped, as StyleDelta.numFmt expects), example; null = a new group. */
+const TOOL_NUMBER_FORMATS = /** @type {([string, string, string] | null)[]} */ ([
   ['General', 'General', ''],
   ['Number', '0.00', '1234.50'],
-  ['Currency', '"$"#,##0.00', '$1,234.50'],
+  ['Thousands', '#,##0.00', '1,234.50'],
+  ['Whole number', '#,##0', '1,235'],
   ['Percentage', '0%', '12%'],
+  null,
+  ['Currency', '"$"#,##0.00', '$1,234.50'],
+  ['Euro', '[$€-2]#,##0.00', '€1,234.50'],
+  ['Pound', '[$£-809]#,##0.00', '£1,234.50'],
+  ['Rupee', '[$₹-4009]#,##0.00', '₹1,234.50'],
+  null,
   ['Date', 'm/d/yyyy', '3/14/2026'],
+  ['ISO date', 'yyyy-mm-dd', '2026-03-14'],
   ['Time', 'h:mm:ss AM/PM', '1:30:00 PM'],
+  null,
   ['Text', '@', 'As typed'],
 ]);
 
+/** How a number looks in a preset, so the menu shows the user's own value; '' = the fixed example (text, very large numbers, a date for a number that is none). @param {string} code @param {number} v @param {boolean} isDate */
+function numberFormatExample(code, v, isDate) {
+  if (isDate && /[dh]/.test(code)) {
+    if (v < (code.includes('d') ? 1 : 0) || v >= 2958466) return ''; // a time alone has no day; after the year 9999
+    const [y, mo, d, hour, min, sec] = (serialToDate(Math.round(v * 86400) / 86400).toISOString().match(/\d+/g) ?? []).map(Number); // whole seconds, as in the cell
+    const two = (/** @type {number} */ n) => String(n).padStart(2, '0');
+    return code.includes('h') ? `${hour % 12 || 12}:${two(min)}:${two(sec)} ${hour < 12 ? 'AM' : 'PM'}` : code.startsWith('y') ? `${y}-${two(mo)}-${two(d)}` : `${mo}/${d}/${y}`;
+  }
+  if (/[dhy@]/.test(code) || Math.abs(v) >= 1e12) return '';
+  if (code === 'General') return formatGeneral(v);
+  const n = code === '0%' ? v * 100 : v;
+  const digits = code.includes('.00') ? 2 : 0;
+  const text = Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: code.includes(',') });
+  const sign = n < 0 && /[1-9]/.test(text) ? '-' : '';
+  return `${sign}${/[€£₹]/.exec(code)?.[0] ?? (code.includes('$') ? '$' : '')}${text}${code === '0%' ? '%' : ''}`;
+}
+
+/** `$#,##0.00` and `"$"#,##0.00` are the same format. @param {string} code */
+const numberFormatKey = (code) => code.replace(/^\\?\$(?=#)/, '"$"');
+
 /** The kind of a number format, for the button that shows it. @param {string} code */
 function numberFormatName(code) {
-  const preset = TOOL_NUMBER_FORMATS.find((f) => f[1] === code);
+  const preset = TOOL_NUMBER_FORMATS.find((f) => f?.[1] === numberFormatKey(code));
   if (preset) return preset[0];
   if (/[$€£¥₹]/.test(code.replace(/\[\$-[^\]]*\]/g, ''))) return 'Currency';
   const c = code.replace(/"[^"]*"|\\.|[_*].|\[(?!(?:h+|m+|s+)\])[^\]]*\]/gi, ''); // [Red] and [>=100] are not letters of a date; [h] is a time
@@ -10051,7 +10321,7 @@ const TOOL_ICONS = (() => {
   // the line under "A" and the bucket shows the colour of the active cell (updateToolbar)
   const ink = '<rect class="fv-tb-ink" x="2" y="12.5" width="12" height="3" rx="1.2"/>';
   // the box of a border menu item: a quiet outline, the item's own sides drawn over it
-  const box = (/** @type {string} */ d) => `<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.75 2.75h10.5v10.5H2.75z" fill="none" stroke="currentColor" stroke-opacity=".6" stroke-dasharray="1.5 2"/><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.75"/></svg>`;
+  const box = (/** @type {string} */ d, width = 1.75) => `<svg viewBox="0 0 16 16" width="20" height="20"><path d="M2.5 2.5h11v11h-11zM8 2.5v11M2.5 8h11" fill="none" stroke="currentColor" stroke-opacity=".3"/><path class="fv-tb-side" d="${d}" fill="none" stroke-width="${width}"/></svg>`;
   return {
     bold: svg('M4.75 3h3.9a2.4 2.4 0 0 1 0 4.8h-3.9zM4.75 7.8h4.6a2.6 2.6 0 0 1 0 5.2h-4.6z').replace('"1.5"', '"2"'),
     italic: svg('M7 3h5M4 13h5M9.7 3 6.3 13'),
@@ -10059,11 +10329,13 @@ const TOOL_ICONS = (() => {
     fontColor: svg('M4.2 10.2 8 1.8l3.8 8.4M5.5 7.4h5', ink),
     fill: svg('M6.4 1.6l5.8 5.5-4.4 3.5a1 1 0 0 1-1.3-.1L3.2 7.3a1 1 0 0 1 0-1.4l3.9-3.6M3.2 6.6h8.4M14 8.2v1.6', ink.replace('fv-tb-ink', 'fv-tb-ink fv-tb-ink-bg')),
     borders: svg('M2.75 3.75a1 1 0 0 1 1-1h8.5a1 1 0 0 1 1 1v8.5a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1zM8 2.75v10.5M2.75 8h10.5'),
-    borderAll: box('M2.75 2.75h10.5v10.5H2.75zM8 2.75v10.5M2.75 8h10.5'),
-    borderTop: box('M2.75 2.75h10.5'),
-    borderBottom: box('M2.75 13.25h10.5'),
-    borderLeft: box('M2.75 2.75v10.5'),
-    borderRight: box('M13.25 2.75v10.5'),
+    borderAll: box('M2.5 2.5h11v11h-11zM8 2.5v11M2.5 8h11'),
+    borderOutside: box('M2.5 2.5h11v11h-11z'),
+    borderThick: box('M2.5 2.5h11v11h-11z', 2.75),
+    borderTop: box('M2.5 2.5h11'),
+    borderBottom: box('M2.5 13.5h11'),
+    borderLeft: box('M2.5 2.5v11'),
+    borderRight: box('M13.5 2.5v11'),
     borderNone: box(''),
     alignLeft: svg('M2.5 3.5h11M2.5 6.5h7M2.5 9.5h11M2.5 12.5h7'),
     alignCenter: svg('M2.5 3.5h11M4.5 6.5h7M2.5 9.5h11M4.5 12.5h7'),
@@ -10099,6 +10371,9 @@ const TOOL_ICONS = (() => {
     moveLeft: svg('M13 8H3M6.5 4.5 3 8l3.5 3.5'),
     moveRight: svg('M3 8h10M9.5 4.5 13 8l-3.5 3.5'),
     eye: svg('M1.5 8C3 5.4 5.3 4 8 4s5 1.4 6.5 4c-1.5 2.6-3.8 4-6.5 4S3 10.6 1.5 8zM9.8 8a1.8 1.8 0 1 1-3.6 0 1.8 1.8 0 0 1 3.6 0z'),
+    page: svg('M8 5.2a2.8 2.8 0 1 1 0 5.6 2.8 2.8 0 0 1 0-5.6zM8 1.5v1M8 13.5v1M1.5 8h1M13.5 8h1M3.4 3.4l.7.7M11.9 11.9l.7.7M12.6 3.4l-.7.7M4.1 11.9l-.7.7'),
+    list: svg('M5.5 4h8M5.5 8h8M5.5 12h8M2.5 4h.01M2.5 8h.01M2.5 12h.01'),
+    paste: svg('M10 3h1.5a1 1 0 0 1 1 1v8.5a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1H6M6.5 2h3a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-.5.5h-3a.5.5 0 0 1-.5-.5v-1a.5.5 0 0 1 .5-.5z'),
     more: svg('M3.5 8h.01M8 8h.01M12.5 8h.01').replace('"1.5"', '"2"'),
     check: svg('M3.5 8.5l3 3 6-7'),
     caret: '<svg viewBox="0 0 8 8" width="8" height="8"><path d="M1.5 2.75 4 5.25l2.5-2.5" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
@@ -10133,10 +10408,10 @@ function activeCellStyle(view) {
   return (G && G.styles[cell?.s ?? 0]) || {};
 }
 
-/** Sends a style change for the whole selection. @param {SheetView} view @param {StyleDelta} delta */
-function sendStyle(view, delta) {
+/** Sends a style change for the whole selection. @param {SheetView} view @param {StyleDelta} delta @param {{ outline: true }} [how] its borders go around each range only */
+function sendStyle(view, delta, how) {
   if (!hasEditKind('style') || view.meta.id === undefined) return;
-  sendEdit({ kind: 'style', sheetId: view.meta.id, ranges: toolRanges(view), delta });
+  sendEdit({ kind: 'style', sheetId: view.meta.id, ranges: toolRanges(view), delta, ...how });
 }
 
 /** @param {SheetView} view @returns {number} index into meta.merges of a merge the selection overlaps, -1 when none */
@@ -10197,14 +10472,17 @@ const argbCss = (argb) => `#${argb.slice(2)}`;
 
 /**
  * The items of a colour menu: "none" first, then the presets. @param {string} none @param {string | undefined} current '#rrggbb'
- * @param {(argb: string | null) => void} pick @returns {UiMenuItem[]}
+ * @param {(argb: string | null) => void} pick @param {(string | undefined)[]} used  colours of the file for the same thing: those without a preset get their own row
+ * @returns {(UiMenuItem | string)[]}
  */
-function colorItems(none, current, pick) {
+function colorItems(none, current, pick, used) {
   const now = current?.toUpperCase();
-  return [
-    { label: none, swatch: '', run: () => pick(null) },
-    ...TOOL_COLORS.map(([name, argb]) => ({ label: name, title: name, swatch: argbCss(argb), checked: argbCss(argb) === now, run: () => pick(argb) })),
-  ];
+  /** @param {string} name @param {string} css @returns {UiMenuItem} */
+  const item = (name, css) => ({ label: name, title: name, swatch: css, checked: css === now, run: () => pick(`FF${css.slice(1)}`) });
+  const presets = TOOL_COLORS.map(([name, argb]) => item(name, argbCss(argb)));
+  const own = new Set([current, ...used].map((c) => c?.toUpperCase()).filter((c) => c && /^#[0-9A-F]{6}$/.test(c) && !presets.some((p) => p.swatch === c)));
+  const mine = [...own].slice(0, TOOL_COLORS_PER_ROW).map((c) => item(String(c), String(c)));
+  return [{ label: none, swatch: '', run: () => pick(null) }, ...presets, ...(mine.length ? ['In this file', ...mine] : [])];
 }
 
 /**
@@ -10215,7 +10493,7 @@ function openColorMenu(view, btn, prop) {
   const st = activeCellStyle(view);
   const title = prop === 'fill' ? 'Fill colour' : 'Font colour';
   showMenu(
-    colorItems(prop === 'fill' ? 'No fill' : 'Automatic', prop === 'fill' ? st.fill : st.font?.color, (argb) => sendStyle(view, { [prop]: argb })),
+    colorItems(prop === 'fill' ? 'No fill' : 'Automatic', prop === 'fill' ? st.fill : st.font?.color, (argb) => sendStyle(view, { [prop]: argb }), (G?.styles ?? []).map((s) => (prop === 'fill' ? s.fill : s.font?.color))),
     { label: title, title, cls: 'fv-tb-menu', anchor: btn },
   );
 }
@@ -10232,9 +10510,16 @@ function openBorderMenu(view, btn) {
     );
     sendEdit({ kind: 'style', sheetId: view.meta.id, ranges, delta: { border: { [side]: thin } } });
   };
+  /** @param {BorderSide} line */
+  const around = (line) => () => sendStyle(view, { border: { top: line, bottom: line, left: line, right: line } }, { outline: true });
+  const lines = view.sel.ranges.some((rg) => isFullRows(view, rg) || isFullCols(view, rg));
+  const why = lines ? 'Select cells, not whole rows or columns, to draw a border around them.' : undefined;
   showMenu(
     [
       { icon: TOOL_ICONS.borderAll, label: 'All borders', run: () => sendStyle(view, { border: { top: thin, bottom: thin, left: thin, right: thin } }) },
+      { icon: TOOL_ICONS.borderOutside, label: 'Outside borders', disabled: lines, title: why, run: around(thin) },
+      { icon: TOOL_ICONS.borderThick, label: 'Thick outside borders', disabled: lines, title: why, run: around({ style: 'medium' }) },
+      null,
       { icon: TOOL_ICONS.borderTop, label: 'Top border', run: edge('top') },
       { icon: TOOL_ICONS.borderBottom, label: 'Bottom border', run: edge('bottom') },
       { icon: TOOL_ICONS.borderLeft, label: 'Left border', run: edge('left') },
@@ -10249,10 +10534,14 @@ function openBorderMenu(view, btn) {
 /** @param {SheetView} view @param {HTMLButtonElement} btn */
 function openNumberFormatMenu(view, btn) {
   const current = activeCellStyle(view).numFmt || 'General';
+  const now = numberFormatKey(current);
+  const a = view.sel.active;
+  const cell = cellAt(view, masterOf(view, a.r, a.c).r, masterOf(view, a.r, a.c).c);
+  const v = cell?.v;
   /** @type {(UiMenuItem | null)[]} */
-  const items = TOOL_NUMBER_FORMATS.map(([name, code, example]) => ({ label: name, hint: example, checked: current === code, run: () => sendStyle(view, { numFmt: code }) }));
+  const items = TOOL_NUMBER_FORMATS.map((f) => f && { label: f[0], hint: (typeof v === 'number' && numberFormatExample(f[1], v, cell?.t === 'd')) || (now === f[1] && cell?.w) || f[2], checked: now === f[1], run: () => sendStyle(view, { numFmt: f[1] }) });
   // a format of the file that is not a preset: shown as the choice of the cell, it changes nothing
-  if (!TOOL_NUMBER_FORMATS.some((f) => f[1] === current)) items.push(null, { label: 'Custom', hint: current, title: current, checked: true, run: () => {} });
+  if (!TOOL_NUMBER_FORMATS.some((f) => f?.[1] === now)) items.push(null, { label: 'Custom', hint: current, title: current, checked: true, run: () => {} });
   showMenu(
     items,
     { label: 'Number format', title: 'Number format', cls: 'fv-tb-menu', anchor: btn },
@@ -10288,6 +10577,8 @@ const TOOL_ITEMS = [
   { label: 'Delete row', kind: 'deleteRows', glyph: TOOL_ICONS.rowDel, fold: 1, run: (v) => runLineEdit(v, 'deleteRows') },
   { label: 'Insert column', kind: 'insertCols', glyph: TOOL_ICONS.colAdd, fold: 1, run: (v) => runLineEdit(v, 'insertCols') },
   { label: 'Delete column', kind: 'deleteCols', glyph: TOOL_ICONS.colDel, fold: 1, run: (v) => runLineEdit(v, 'deleteCols') },
+  null,
+  { label: 'Sort and filter', kind: 'sort', glyph: TOOL_ICONS.filter, menu: true, fold: 2, run: (v, b) => showMenu([...sortEntries(v, ''), null, ...filterEntries(v)], { label: 'Sort and filter', title: `Column ${colName(v.sel.active.c)}`, cls: 'fv-tb-menu', anchor: b }) },
 ];
 
 /**
@@ -10301,7 +10592,7 @@ function buildToolbar() {
   toolbarFit = '';
   /** @type {HTMLElement[]} */
   const groups = [];
-  const names = ['Font', 'Alignment', 'Number', 'Merge', 'Rows and columns'];
+  const names = ['Font', 'Alignment', 'Number', 'Merge', 'Rows and columns', 'Sort and filter'];
   let group = h('div', { class: 'fv-tb-group fv-group', role: 'group', 'aria-label': names[0] });
   groups.push(group);
   for (const it of TOOL_ITEMS) {
@@ -10314,7 +10605,7 @@ function buildToolbar() {
       h(
         'button',
         {
-          class: `fv-tb-btn fv-icon-btn${it.menu ? ' fv-tb-drop' : ''}`,
+          class: `fv-tb-btn fv-icon-btn${it.menu ? ' fv-tb-drop' : ''}${it.kind === 'sort' ? ' fv-tb-filter' : ''}`,
           type: 'button',
           tabindex: '-1',
           'aria-label': it.label,
@@ -10449,7 +10740,7 @@ function openMoreTools() {
     sep = false;
     items.push({
       icon: it.glyph || TOOL_ICONS.numFmt,
-      label: it.label,
+      label: btn.getAttribute('aria-label') ?? it.label,
       sub: it.menu,
       toggle: it.pressed ? it.pressed(st) : undefined,
       disabled: btn.getAttribute('aria-disabled') === 'true',
@@ -10604,6 +10895,7 @@ function toolDoneText(it) {
  * @property {string} label
  * @property {() => void} run
  * @property {string} [icon]    SVG markup before the label
+ * @property {string} [dot]     a colour line before the label ('' = only its room)
  * @property {string} [swatch]  a colour square ('#rrggbb'; '' = the "none" mark); the label is then the accessible name
  * @property {string} [hint]
  * @property {boolean} [checked]  one of several choices
@@ -10618,17 +10910,21 @@ const toolMenuClosed = { owner: null };
 
 /**
  * Shows a menu: below `anchor` (a toolbar button) or at a point (`x`, `y`, or `above` a line); the current choice, else the first enabled item, takes the focus.
- * Arrows / Home / End move, the arrow of a `sub` item opens its menu, Escape / Tab close it and give the focus to `back` (default: the anchor, else the grid).
+ * Arrows / Home / End move, typing goes to the next item that starts with it, the arrow of a `sub` item opens its menu, Escape / Tab close it and give the focus to `back` (default: the anchor, else the grid).
  * Picking an item closes the menu, gives the focus to the grid (unless the item moves it itself) and runs it.
- * @param {(UiMenuItem | null)[]} items  null = separator
+ * @param {(UiMenuItem | null | string)[]} items  null = separator, a text = the title of a new block of colours
  * @param {{ label: string, cls: string, anchor?: HTMLElement, x?: number, y?: number, above?: number, back?: HTMLElement | null, title?: string }} o
  */
 function showMenu(items, o) {
   const g = G;
   if (!g) return;
   closeMenu();
-  const grid = h('div', { class: 'fv-swatch-grid', role: 'none' });
-  const els = items.map((it) => {
+  let grid = h('div', { class: 'fv-swatch-grid', role: 'none' });
+  const els = items.flatMap((it) => {
+    if (typeof it === 'string') {
+      grid = h('div', { class: 'fv-swatch-grid', role: 'none' });
+      return h('div', { class: 'fv-menu-title', 'aria-hidden': 'true' }, it);
+    }
     if (!it) return h('div', { class: 'fv-menu-sep', role: 'separator' });
     const on = it.checked ?? it.toggle;
     const el = h(
@@ -10650,6 +10946,7 @@ function showMenu(items, o) {
         },
       },
       it.icon ? icon(it.icon, 'fv-icon fv-menu-icon') : null,
+      it.dot !== undefined ? h('span', { class: 'fv-menu-dot', style: { backgroundColor: it.dot }, 'aria-hidden': 'true' }) : null,
       it.swatch !== undefined ? h('span', { class: it.swatch ? 'fv-swatch' : 'fv-swatch fv-swatch-none', 'aria-hidden': 'true' }) : null,
       it.swatch ? null : h('span', { class: 'fv-menu-label' }, it.label),
       it.hint ? h('span', { class: 'fv-menu-hint' }, it.hint) : null,
@@ -10659,10 +10956,23 @@ function showMenu(items, o) {
     if (!it.swatch) return el;
     /** @type {HTMLElement} */ (el.firstChild).style.setProperty('--fv-swatch', it.swatch);
     grid.append(el);
-    return grid;
+    return grid.childElementCount === 1 ? grid : [];
   });
+  // The name of the colour under the pointer or the focus.
+  const swatchName = grid.childElementCount ? h('div', { class: 'fv-swatch-name', 'aria-hidden': 'true' }) : null;
   const rtl = isRtl();
-  const menu = h('div', { class: `fv-menu ${o.cls}`, role: 'menu', 'aria-label': o.label, dir: rtl ? 'rtl' : 'ltr' }, o.title ? h('div', { class: 'fv-menu-title', 'aria-hidden': 'true' }, o.title) : null, ...els);
+  const menu = h('div', { class: `fv-menu ${o.cls}`, role: 'menu', 'aria-label': o.label, dir: rtl ? 'rtl' : 'ltr' }, o.title ? h('div', { class: 'fv-menu-title', 'aria-hidden': 'true' }, o.title) : null, ...els, swatchName);
+  if (swatchName) {
+    const say = (/** @type {Event} */ e) => {
+      const el = /** @type {HTMLElement} */ (e.target).closest('.fv-menu-item');
+      if (el) swatchName.textContent = el.getAttribute('aria-label');
+    };
+    menu.addEventListener('focusin', say);
+    menu.addEventListener('mouseover', say);
+  }
+  const inGrid = () => !!document.activeElement?.closest('.fv-swatch-grid');
+  let typed = '';
+  let typedAt = 0;
   const back = o.back !== undefined ? o.back : o.anchor ?? null;
   menu.addEventListener('focusin', (e) => {
     const t = /** @type {HTMLElement} */ (e.target);
@@ -10677,14 +10987,24 @@ function showMenu(items, o) {
     } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       // The colours are a grid under the "none" item (list[0]): up / down go one row, left / right one colour.
       const down = e.key === 'ArrowDown';
-      const to = !grid.contains(document.activeElement) ? pos + (down ? 1 : -1) : down ? pos + TOOL_COLORS_PER_ROW : Math.max(0, pos - TOOL_COLORS_PER_ROW);
+      const to = !inGrid() ? pos + (down ? 1 : -1) : down ? pos + TOOL_COLORS_PER_ROW : Math.max(0, pos - TOOL_COLORS_PER_ROW);
       if (list.length) list[to < 0 ? list.length - 1 : to >= list.length ? 0 : to]?.focus();
-    } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && grid.contains(document.activeElement)) {
+    } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && inGrid()) {
       list[pos + ((e.key === 'ArrowRight') !== rtl ? 1 : -1)]?.focus();
     } else if (e.key === (rtl ? 'ArrowLeft' : 'ArrowRight') && list[pos]?.hasAttribute('aria-haspopup')) {
       list[pos].click();
     } else if (e.key === 'Home' || e.key === 'End') {
       list[e.key === 'Home' ? 0 : list.length - 1]?.focus();
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      const before = e.timeStamp - typedAt < 700 ? typed : '';
+      const text = before + e.key.toLowerCase();
+      const same = [...text].every((ch) => ch === text[0]); // the same letter again: the next item with it
+      const from = pos + (same ? 1 : 0);
+      const hit = [...list.slice(from), ...list.slice(0, from)].find((el) => (el.getAttribute('aria-label') ?? el.querySelector('.fv-menu-label')?.textContent ?? '').toLowerCase().startsWith(same ? text[0] : text));
+      if (e.key === ' ' && !(before && hit)) return; // Space picks the item
+      typed = text;
+      typedAt = e.timeStamp;
+      hit?.focus();
     } else return;
     e.preventDefault();
     e.stopPropagation();
@@ -10702,7 +11022,7 @@ function showMenu(items, o) {
   if (o.anchor) {
     const r = o.anchor.getBoundingClientRect();
     x = rtl ? r.right - mw : r.left;
-    y = r.bottom + 6;
+    if (o.above === undefined) y = r.bottom + 6;
     if (o.anchor.hasAttribute('aria-expanded')) {
       o.anchor.setAttribute('aria-expanded', 'true');
       toolMenuClosed.owner = o.anchor;
@@ -10817,19 +11137,25 @@ function buildStatusBar(msg) {
   // A click closes a warning shown over the grid (a drag selects its text).
   const closeWide = () => msgEl.classList.contains('fv-status-wide') && !String(getSelection()) && setStatusMessage('', 'info');
   const msgEl = h('span', { class: 'fv-status-item fv-status-msg', role: 'status', 'aria-live': 'polite', onclick: closeWide });
-  const filter = h('span', { class: 'fv-status-item fv-status-filter' });
+  const filter = h('button', { class: 'fv-status-filter', type: 'button', hidden: true, title: 'Clear the filter: show all rows', onclick: () => clearAllFilters() });
   const stats = h('span', { class: 'fv-status-item fv-status-stats', 'aria-live': 'polite' });
   const zoomLabel = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-zoom-label', type: 'button', title: 'Reset zoom to the sheet setting', onclick: () => resetZoom() }, '100%'));
+  const zoomOut = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'fv-icon-btn fv-zoom-btn', type: 'button', title: 'Zoom out (Ctrl+Wheel)', 'aria-label': 'Zoom out', onclick: () => G && setZoom(activeView().zoom - 10) }, icon(ICONS.minus))
+  );
   const zoom = h(
     'span',
     { class: 'fv-status-item fv-zoom', role: 'group', 'aria-label': 'Zoom' },
-    h('button', { class: 'fv-icon-btn fv-zoom-btn', type: 'button', title: 'Zoom out (Ctrl+Wheel)', 'aria-label': 'Zoom out', onclick: () => G && setZoom(activeView().zoom - 10) }, icon(ICONS.minus)),
+    zoomOut,
     zoomLabel,
     h('button', { class: 'fv-icon-btn fv-zoom-btn', type: 'button', title: 'Zoom in (Ctrl+Wheel)', 'aria-label': 'Zoom in', onclick: () => G && setZoom(activeView().zoom + 10) }, icon(ICONS.plus)),
   );
+  const pageBtn = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'fv-page-btn fv-icon-btn', type: 'button', title: 'White page: show the sheet on white, as in Excel', 'aria-label': 'White page', 'aria-pressed': 'false', hidden: true, onclick: () => togglePage() }, icon(TOOL_ICONS.page))
+  );
   const delimiter = msg.kind === 'csv' && msg.delimited ? buildDelimiterStatus(msg.delimited) : null;
-  const bar = h('div', { class: 'fv-statusbar' }, mode, info, ...(delimiter ? [delimiter] : []), filter, msgEl, h('span', { class: 'fv-status-spacer' }), stats, zoom);
-  return { bar, mode, msg: msgEl, stats, info, filter, zoomLabel };
+  const bar = h('div', { class: 'fv-statusbar' }, mode, info, ...(delimiter ? [delimiter] : []), filter, msgEl, h('span', { class: 'fv-status-spacer' }), stats, pageBtn, zoom);
+  return { bar, mode, msg: msgEl, stats, info, filter, zoomLabel, zoomOut, pageBtn };
 }
 
 /** Names of the delimiters parseDelimited uses (' ' = runs of spaces). */
@@ -10857,7 +11183,8 @@ function updateStatusInfo() {
   const hidden = sm.state !== 'visible' ? ` · ${hiddenSheetLabel(sm)}` : '';
   /** @param {number} n @param {string} word @returns {any[]} the words go in a narrow panel (.fv-dims-word) */
   const count = (n, word) => [formatCount(n), h('span', { class: 'fv-dims-word' }, n === 1 ? ` ${word}` : ` ${word}s`)];
-  G.dom.statusInfo.replaceChildren(...count(sm.rowCount, 'row'), ' × ', ...count(sm.colCount, 'column'), hidden);
+  if (!G.dom.emptyHint.hidden) G.dom.statusInfo.replaceChildren('Empty', hidden);
+  else G.dom.statusInfo.replaceChildren(...count(sm.rowCount, 'row'), ' × ', ...count(sm.colCount, 'column'), hidden);
   G.dom.statusInfo.title = `${sm.name}: ${formatCount(sm.rowCount)} rows × ${formatCount(sm.colCount)} columns in the used range`;
   updateFilterStatus();
 }
@@ -10869,7 +11196,19 @@ function updateFilterStatus() {
   const cols = [...(panelFilters.get(view.meta.id ?? '')?.keys() ?? [])].sort((a, b) => a - b).map(colName);
   const hidden = (view.filterHidden ?? []).reduce((n, [a, b]) => n + Math.max(0, b - a), 0);
   const list = `${cols.slice(0, 3).join(', ')}${cols.length > 3 ? `, +${cols.length - 3} more` : ''}`;
-  G.dom.statusFilter.textContent = cols.length ? `Filtered: column${cols.length > 1 ? 's' : ''} ${list}, ${countOf(hidden, 'row')} hidden` : '';
+  const el = G.dom.statusFilter;
+  setHidden(el, !cols.length);
+  const word = (/** @type {string} */ s, cls = 'fv-dims-word') => h('span', { class: cls }, s);
+  const what = `column${cols.length > 1 ? 's' : ''} `;
+  const text = cols.length ? [word(`Filtered: ${what}`), word(`${list}, `, 'fv-filter-word'), formatCount(hidden), word(hidden === 1 ? ' row' : ' rows'), word(' hidden', 'fv-filter-word')] : [];
+  el.replaceChildren(icon(TOOL_ICONS.filter), h('span', { class: 'fv-status-filter-text' }, ...text), icon(ICONS.close));
+  el.setAttribute('aria-label', /** @type {HTMLElement} */ (el.children[1]).textContent ?? '');
+  // the toolbar button shows it too
+  const tool = G.dom.toolButtons.find((b) => b.classList.contains('fv-tb-filter'));
+  if (!tool) return;
+  tool.classList.toggle('fv-tb-on', cols.length > 0);
+  tool.title = cols.length ? `Sort and filter (${what}${list} ${cols.length > 1 ? 'are' : 'is'} filtered)` : 'Sort and filter';
+  tool.setAttribute('aria-label', tool.title);
 }
 
 function updateZoomLabel() {
@@ -11120,7 +11459,24 @@ function onStats(msg) {
     : req.requests === 1 && !req.cut
       ? `The selection is too large to aggregate completely: these values cover only its first ${formatCount(s.scanned ?? 0)} cells (row by row).`
       : 'The selection is too large to aggregate completely: these values cover only part of it.';
-  el.replaceChildren(...items.map(([label, value]) => h('span', { class: 'fv-stat' }, h('span', { class: 'fv-stat-label' }, `${label}:`), ' ', h('span', { class: 'fv-stat-value' }, value))));
+  const why = el.title && `${el.title}\n`;
+  el.replaceChildren(
+    ...items.map(([label, value]) =>
+      h('button', { class: 'fv-stat', type: 'button', title: `${why}Click to copy ${value}`, onclick: () => copyStat(label, value) }, h('span', { class: 'fv-stat-label' }, `${label}:`), ' ', h('span', { class: 'fv-stat-value' }, value)),
+    ),
+  );
+}
+
+/** @param {string} label @param {string} value */
+async function copyStat(label, value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    markCopied(null); // the cells are not on the clipboard any more
+    setStatusMessage(`Copied ${value} (${label.toLowerCase()})`, 'info');
+  } catch (err) {
+    setStatusMessage('Copy failed: the clipboard is not available.', 'warn');
+    logError('Clipboard write failed', err);
+  }
 }
 
 /**

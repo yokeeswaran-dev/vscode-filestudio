@@ -118,19 +118,19 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await g.goto('B3');
       await rightClick(g, 'cell', 2, 1);
       assert.deepEqual(await labels(view), [
-        'Insert 1 row above', 'Insert 1 row below', 'Insert 1 column left', 'Insert 1 column right', 'Delete 1 row', 'Delete 1 column', 'Clear contents', 'Sort A to Z', 'Sort Z to A',
+        'Copy', 'Paste', 'Insert 1 row above', 'Insert 1 row below', 'Insert 1 column left', 'Insert 1 column right', 'Delete 1 row', 'Delete 1 column', 'Clear contents', 'Sort A to Z', 'Sort Z to A',
       ]);
       const attrs = await view.eval(() => {
         const m = document.querySelector('.fv-ctx');
         return { role: m.getAttribute('role'), label: m.getAttribute('aria-label'), items: [...m.querySelectorAll('[role=menuitem]')].length, focus: document.activeElement?.querySelector('.fv-menu-label')?.textContent };
       });
-      assert.deepEqual(attrs, { role: 'menu', label: 'Cell menu', items: 9, focus: 'Insert 1 row above' });
+      assert.deepEqual(attrs, { role: 'menu', label: 'Cell menu', items: 11, focus: 'Copy' });
       await p.keyboard.press('ArrowDown');
       await p.keyboard.press('ArrowUp');
       await p.keyboard.press('ArrowUp');
       assert.equal(await view.eval(() => document.activeElement.querySelector('.fv-menu-label').textContent), 'Sort Z to A', 'ArrowUp wraps to the last item');
       await p.keyboard.press('Home');
-      assert.equal(await view.eval(() => document.activeElement.querySelector('.fv-menu-label').textContent), 'Insert 1 row above');
+      assert.equal(await view.eval(() => document.activeElement.querySelector('.fv-menu-label').textContent), 'Copy');
       await p.keyboard.press('Escape');
       assert.equal(await hasMenu(view), false);
       assert.equal(await g.focus(), 'fv-scroller[' + (await view.eval(() => document.querySelector('.fv-scroller').getAttribute('aria-label'))) + ']', 'the focus is back on the grid');
@@ -152,12 +152,12 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
     return h.use(host, {}, async (view) => {
       const g = H.grid(view);
       await rightClick(g, 'row', '2');
-      assert.deepEqual(await labels(view), ['Insert 1 row above', 'Insert 1 row below', 'Delete 1 row', 'Clear contents']);
+      assert.deepEqual(await labels(view), ['Copy', 'Paste', 'Insert 1 row above', 'Insert 1 row below', 'Delete 1 row', 'Clear contents']);
       assert.deepEqual(await g.full('row'), ['2'], 'the right click selected the row');
       await view.page.keyboard.press('Escape');
 
       await rightClick(g, 'col', 'C');
-      assert.deepEqual(await labels(view), ['Insert 1 column left', 'Insert 1 column right', 'Delete 1 column', 'Clear contents', 'Sort A to Z', 'Sort Z to A']);
+      assert.deepEqual(await labels(view), ['Copy', 'Paste', 'Insert 1 column left', 'Insert 1 column right', 'Delete 1 column', 'Clear contents', 'Sort A to Z', 'Sort Z to A']);
       assert.deepEqual(await g.full('col'), ['C']);
       const sort = (await menuItems(view)).find((i) => i.label === 'Sort Z to A');
       assert.equal(sort.hint, 'column C');
@@ -174,7 +174,7 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       const g = H.grid(view);
       await g.goto('B2:C4');
       await rightClick(g, 'cell', 2, 2);
-      assert.deepEqual((await labels(view)).slice(0, 6), ['Insert 3 rows above', 'Insert 3 rows below', 'Insert 2 columns left', 'Insert 2 columns right', 'Delete 3 rows', 'Delete 2 columns']);
+      assert.deepEqual((await labels(view)).slice(0, 8), ['Copy', 'Paste', 'Insert 3 rows above', 'Insert 3 rows below', 'Insert 2 columns left', 'Insert 2 columns right', 'Delete 3 rows', 'Delete 2 columns']);
       assert.equal(await g.nameBox(), 'B2:C4', 'a click inside the selection keeps it');
       await view.eval(() => [...document.querySelectorAll('.fv-ctx .fv-menu-item')].find((e) => e.textContent === 'Delete 2 columns').click());
       await view.settle();
@@ -214,7 +214,7 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
     await h.use(csvEditHost({ editState: { editable: true, kinds: ['setCells', 'clear'] } }), {}, async (view) => {
       const g = H.grid(view);
       await rightClick(g, 'cell', 1, 1);
-      assert.deepEqual(await labels(view), ['Clear contents']);
+      assert.deepEqual(await labels(view), ['Copy', 'Paste', 'Clear contents']);
     });
     const ro = csvEditHost({ editState: { editable: false, reason: 'Read-only', kinds: [] } });
     await h.use(ro, {}, async (view) => {
@@ -272,7 +272,9 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await p.keyboard.up('Shift');
       await view.settle();
       assert.equal(await hasMenu(view), true);
-      await p.keyboard.press('Enter'); // "Insert 1 row above" has the focus
+      await p.keyboard.press('ArrowDown');
+      await p.keyboard.press('ArrowDown');
+      await p.keyboard.press('Enter'); // "Insert 1 row above", after Copy and Paste
       await view.settle();
       assert.deepEqual(view.host.edits[0].intent, { kind: 'insertRows', sheetId: 'csv', at: 1, count: 1 });
       assert.equal(await hasMenu(view), false);

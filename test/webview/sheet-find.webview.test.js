@@ -252,7 +252,7 @@ H.suite('xlsx Find bar against the real host (0.2.2 S4 part B)', ({ test }) => {
               await p.keyboard.press('ArrowDown');
               await p.keyboard.up('Alt');
               await view.settle();
-              return view.eval(() => [...document.querySelectorAll('.fv-filter label')].map((l) => `${l.textContent}${l.querySelector('input').checked ? '+' : '-'}`));
+              return view.eval(() => [...document.querySelectorAll('.fv-filter label')].map((l) => `${l.textContent.replace(/ \d+ of \d+$/, '')}${l.querySelector('input').checked ? '+' : '-'}`));
             };
             const pick = (text) => view.eval((t) => [...document.querySelectorAll('.fv-filter label')].find((l) => l.textContent === t).querySelector('input').click(), text);
             const ok = async () => {

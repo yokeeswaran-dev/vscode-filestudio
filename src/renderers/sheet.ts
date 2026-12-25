@@ -335,7 +335,8 @@ export type EditIntent =
   | { kind: 'sort'; sheetId: SheetId; range: Range; key: number; desc: boolean; header: boolean } // key = absolute column
   | { kind: 'replaceAll'; query: FindQuery; replace: string } // scope inside the query
   // ---- xlsx only (P4) ----
-  | { kind: 'style'; sheetId: SheetId; ranges: Range[]; delta: StyleDelta }
+  /** `outline`: the border sides of `delta` go on the outer edge of each range only (Excel's Outside Borders). */
+  | { kind: 'style'; sheetId: SheetId; ranges: Range[]; delta: StyleDelta; outline?: boolean }
   | { kind: 'merge' | 'unmerge'; sheetId: SheetId; range: Range }
   | { kind: 'resize'; sheetId: SheetId; axis: 'row' | 'col'; index: number[]; size: number | null } // px; null = default/auto height
   | { kind: 'sheetAdd'; index: number; name?: string }
@@ -8946,17 +8947,30 @@ function planStyle(m: WorkbookModel, i: Extract<EditIntent, { kind: 'style' }>):
   if (whole && m.filterHidesSomeRow(sheetId)) {
     return { blocked: [{ code: 'unsupported', message: 'A filter hides rows of this sheet. Clear the filter before formatting whole rows or columns.', where: [sheetWhere(m, sheetId, ranges[0])] }] };
   }
+  if (whole && i.outline) return { blocked: [{ code: 'unsupported', message: 'Select cells, not whole rows or columns, to draw a border around them.', where: [sheetWhere(m, sheetId, ranges[0])] }] };
   const patch: CellPatch = { style: [delta] };
+  /** `outline`: the sides that lie on the edge of range g, for a cell on it (one shared patch for each combination). */
+  const edgePatches = new Map<string, CellPatch>();
+  const edgePatch = (g: Range, r: number, c: number): CellPatch | undefined => {
+    const on = { top: r === g.r0, bottom: r === g.r1, left: c === g.c0, right: c === g.c1 };
+    const sides = (['top', 'bottom', 'left', 'right'] as const).filter((side) => on[side] && delta.border?.[side] !== undefined);
+    if (!sides.length) return undefined;
+    const key = sides.join();
+    let p = edgePatches.get(key);
+    if (!p) edgePatches.set(key, (p = { style: [{ border: Object.fromEntries(sides.map((side) => [side, delta.border?.[side]])) }] }));
+    return p;
+  };
   const cells = new Map<number, [number, number, CellPatch]>();
   const rows = new Set<number>();
   const cols = new Set<number>();
   let tooMany = false;
-  const add = (r: number, c: number): void => {
+  const set = (r: number, c: number, p: CellPatch): void => {
     const key = r * MAX_COLS + c;
     if (cells.has(key)) return;
-    cells.set(key, [r, c, patch]);
+    cells.set(key, [r, c, p]);
     if (cells.size > MAX_EDIT_CELLS) tooMany = true;
   };
+  const add = (r: number, c: number): void => set(r, c, patch);
   const merges = m.mergesOf(sheetId);
   for (const g0 of ranges) {
     if (tooMany) break;
@@ -8980,7 +8994,10 @@ function planStyle(m: WorkbookModel, i: Extract<EditIntent, { kind: 'style' }>):
     if ((g.r1 - g.r0 + 1) * (g.c1 - g.c0 + 1) > MAX_EDIT_CELLS) return { invalid: EDIT_TOO_LARGE_TEXT };
     for (let r = g.r0; r <= g.r1 && !tooMany; r++) {
       if (m.filterHidesRow(sheetId, r)) continue; // Excel formats the visible cells of a filtered range
-      for (let c = g.c0; c <= g.c1; c++) add(r, c);
+      for (let c = g.c0; c <= g.c1; c++) {
+        const p = i.outline ? edgePatch(g, r, c) : patch;
+        if (p) set(r, c, p);
+      }
     }
   }
   if (tooMany) return { invalid: EDIT_TOO_LARGE_TEXT };

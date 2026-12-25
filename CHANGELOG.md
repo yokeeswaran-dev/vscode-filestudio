@@ -49,14 +49,27 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - **Toolbar:** new icons, and always one row. In a narrow panel the tools that do not fit are in a **More** menu (`…`), with
   their names. The toolbar shows the number format, the font colour and the fill colour of the selected cell.
-- **Colours:** the font, fill and tab colour menus are now a palette of 24 colours. The colour in use has a frame.
-- **Number format:** the menu also shows a format of the file that is not in the list, as **Custom** with its code.
-- **Right-click menus** have icons and clearer groups. The menu of a sheet tab opens above the tabs, so you still see the tab.
+- **Colours:** the font, fill and tab colour menus are now a palette of 40 colours, from light to dark, with the name of
+  each colour. The row **In this file** has the other colours of your workbook. The colour in use has a frame.
+- **Number format:** the menu shows how the number or the date of your cell looks in each format. New: Thousands, Whole number, Euro,
+  Pound, Rupee and ISO date. A format of the file that is not in the list is there as **Custom** with its code.
+- **Borders:** new **Outside borders** and **Thick outside borders** around the selected cells, and clearer pictures.
+- **Sort and filter** has its own toolbar button. A long filter list has a search box: type, then press Enter to see only
+  what was found. When you clear the search, your own choice is back. The list says how many values are on. The button
+  has a full, coloured funnel while the sheet has a filter.
+- **White page:** in a dark theme, the sun button in the status bar shows a workbook on white, as in Excel. FileStudio
+  remembers your choice.
+- **Right-click menus** have icons and clearer groups, and start with **Copy** and **Paste**. The menu of a sheet tab opens above the tabs, so you still see the tab.
 - **Copy:** a dashed line shows the copied cells until you press Escape or change something.
-- **Find:** a new button at the end of the formula bar opens Find (the same as Ctrl+F).
+- **Find:** a new button at the end of the formula bar opens Find (the same as Ctrl+F). All matches have a colour in the grid.
 - **Sheet tabs** are larger and round, and they do not move when you open another sheet. A line shows the tab colour.
-  A `.csv` or other text table has only one sheet, so it has no tab bar now and shows one more row.
-- **Status bar:** the size says "61 rows × 7 columns", and the results (Sum, Average and more) are easier to read.
+  When there are too many tabs, a button lists all sheets with their colours. Type the first letters of a name to go to it.
+- A `.csv` or other text table has only one sheet, so it has no tab bar now and shows one more row. Its columns have more
+  room between them.
+- **Status bar:** the size says "61 rows × 7 columns", and the results (Sum, Average and more) are easier to read. Click a
+  result to copy it. A filter shows as a button: click it to see all rows again.
+- An empty sheet or file says what you can do first.
+- A long title in a frozen column is no longer cut at the frozen line.
 - The blue frame around the grid shows only when you reach the grid with the keyboard.
 - The colours, fonts and sizes of your cells do not change.
 

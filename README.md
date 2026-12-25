@@ -63,6 +63,7 @@ Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
   header and type the size.
 - **Find and Replace** (Ctrl+F, Ctrl+H, or the button at the end of the formula bar): values or formulas, one
   sheet or all sheets, Excel's wildcards (`*` `?` `~`) or a regular expression. **Column filter:** hides rows in your view only, never in the file.
+- **White page:** in a dark theme, the sun button in the status bar shows the sheet on white, as in Excel.
 - **Sheet tabs:** insert, rename, duplicate, delete, move (also by drag), colour, hide and unhide sheets. Formulas
   follow a renamed sheet.
 - **Undo, Redo, Save and Revert** work as in any VS Code editor. One action is one undo step.

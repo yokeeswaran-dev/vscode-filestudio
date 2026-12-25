@@ -28,7 +28,7 @@ import {
 export function activate(context: vscode.ExtensionContext): FileStudioTestApi | undefined {
   const webviewOptions = { retainContextWhenHidden: true };
   context.subscriptions.push(
-    vscode.window.registerCustomEditorProvider(VIEW_TYPES.sheet, new SheetEditorProvider(context.extensionUri, context.globalStorageUri), {
+    vscode.window.registerCustomEditorProvider(VIEW_TYPES.sheet, new SheetEditorProvider(context.extensionUri, context.globalStorageUri, context.globalState), {
       webviewOptions,
       supportsMultipleEditorsPerDocument: true,
     }),

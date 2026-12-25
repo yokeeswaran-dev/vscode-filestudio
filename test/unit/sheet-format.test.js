@@ -170,6 +170,20 @@ test('style: each delta property shows like the file will have it; null removes;
   assert.deepEqual(q.after.ops[0].cells, [[0, 0, { style: [{ quotePrefix: true }] }]]);
 });
 
+test('style with outline: borders on the outer edge of each range only; undo / redo exact; not for whole rows and columns', async () => {
+  const { model } = await builtModel(basicBook);
+  const thin = { style: 'thin' };
+  const all = { border: { top: thin, bottom: thin, left: thin, right: thin } };
+  const plan = roundTrip(model, { ...style('s1', [rg(1, 1, 3, 3), rg(6, 6)], all), outline: true });
+  assert.equal(plan.after.ops[0].cells.length, 9, '8 edge cells and one single cell');
+  const sides = (r, c) => Object.keys(cell(model, 0, r, c)?.style?.border ?? {}).sort().join();
+  assert.deepEqual([sides(1, 1), sides(1, 2), sides(1, 3), sides(2, 1), sides(2, 2), sides(2, 3), sides(3, 1), sides(3, 2), sides(3, 3)], ['left,top', 'top', 'right,top', 'left', '', 'right', 'bottom,left', 'bottom', 'bottom,right']);
+  assert.equal(sides(6, 6), 'bottom,left,right,top');
+  for (const range of [rg(0, 0, 1048575, 0), rg(0, 0, 0, 16383)]) {
+    blocked(model, { ...style('s1', [range], all), outline: true }, 'unsupported', /^Select cells, not whole rows or columns/);
+  }
+});
+
 test('style: bad deltas and bad ranges are invalid; an empty delta is no edit', async () => {
   const { model } = await builtModel(basicBook);
   const bad = [

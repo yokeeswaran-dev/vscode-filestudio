@@ -905,6 +905,46 @@ body.vscode-reduce-motion {
   pointer-events: none;
 }
 
+/* The white page of the "White page" button (dark themes): only the cells, the tools keep the theme. */
+.fv-white-page .fv-grid-host {
+  --fv-cell-bg: #ffffff;
+  --fv-cell-fg: #000000;
+  --fv-auto-border: #000000;
+  --fv-gridline: #e2e2e2;
+  --fv-frozen-line: #a6a6a6;
+  --fv-loading-a: #f5f5f5;
+  --fv-loading-b: #ebebeb;
+}
+
+/* An empty sheet: what to do first. Clicks go to the cells below it. */
+.fv-empty-hint {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: var(--fs-1);
+  padding: var(--fs-5);
+  color: color-mix(in srgb, var(--fv-cell-fg) 70%, var(--fv-cell-bg));
+  font-family: var(--fv-ui-font);
+  font-size: var(--fv-ui-size);
+  line-height: 1.5;
+  text-align: center;
+  pointer-events: none;
+}
+
+.fv-empty-hint > * {
+  padding: 0 var(--fs-2);
+  background: var(--fv-cell-bg);
+}
+
+.fv-empty-hint strong {
+  color: var(--fv-cell-fg);
+  font-size: 15px;
+  font-weight: 600;
+}
+
 /* Sheet-sized box; overflow: clip (not hidden) so it does not become the sticky bands' scroll container. */
 .fv-content {
   position: relative;
@@ -1303,6 +1343,14 @@ body.vscode-reduce-motion {
   border-width: 1px;
 }
 
+/* The cells that Find found. */
+.fv-found {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--vscode-editor-findMatchHighlightBorder, transparent);
+  background: var(--vscode-editor-findMatchHighlightBackground, rgb(234 92 0 / 33%));
+}
+
 /* Copied cells: gaps in the solid line under it. */
 .fv-sel-copy {
   position: absolute;
@@ -1562,6 +1610,20 @@ body.vscode-high-contrast-light .fv-cellbox[aria-readonly='false'] {
   stroke-width: 0.75;
 }
 
+/* The sheet has a filter: the funnel is full. */
+.fv-tb-on {
+  color: var(--fs-accent-ink);
+}
+
+.fv-tb-on .fv-icon:not(.fv-tb-caret) path {
+  fill: currentColor;
+}
+
+/* The sides that a border menu item draws. */
+.fv-tb-side {
+  stroke: var(--fs-accent-ink);
+}
+
 .fv-tb-ink-bg {
   fill: var(--fv-tb-ink, transparent);
 }
@@ -1583,19 +1645,30 @@ body.vscode-high-contrast-light .fv-cellbox[aria-readonly='false'] {
 
 .fv-swatch-grid {
   display: grid;
-  grid-template-columns: repeat(6, 1fr);
-  gap: 2px;
-  padding: var(--fs-1);
+  grid-template-columns: repeat(8, 28px);
+  padding: 0 var(--fs-1);
 }
 
 .fv-swatch-grid .fv-menu-item {
   justify-content: center;
+  min-height: 28px;
   padding: 0;
+  border-radius: var(--fs-r-small);
 }
 
 .fv-swatch-grid .fv-swatch {
   width: 20px;
   height: 20px;
+}
+
+.fv-swatch-name {
+  min-height: 18px;
+  margin-top: var(--fs-1);
+  padding: var(--fs-1) 10px 2px;
+  border-top: 1px solid var(--fs-line);
+  color: var(--fs-muted);
+  font-size: 12px;
+  line-height: 18px;
 }
 
 /* The colour of the active cell: a frame, in high contrast too. */
@@ -1700,6 +1773,10 @@ body.fv-resizing-row * {
   max-width: calc(100vw - 8px);
   max-height: calc(100vh - 8px);
   overflow-y: auto;
+}
+
+.fv-filter-search {
+  flex: none;
 }
 
 .fv-filter-note {
@@ -1816,6 +1893,10 @@ body.vscode-high-contrast-light .fv-tab-drop {
 
 .fv-tab-nav.fv-tab-nav-active {
   display: flex;
+}
+
+.fv-tab-list {
+  color: var(--fs-muted);
 }
 
 /* A press on a disabled arrow goes to the bar behind it: a disabled button gets no mousedown, so the bar's handler that
@@ -1998,12 +2079,21 @@ body.vscode-high-contrast-light .fv-tab-drop {
   }
 }
 
+/* A narrow panel: the results and the filter button need the room more than the mode and the size. */
+@media (max-width: 480px) {
+  .fv-statusbar:has(.fv-stat, .fv-status-filter:not([hidden])) :is(.fv-status-mode:not(.fv-status-ro), .fv-status-dims, .fv-status-delim) {
+    display: none;
+  }
+}
+
 /* The smallest panel: the name box, the text of the cell, one text of the status bar and the zoom keep their room. */
 @media (max-width: 300px) {
   .fv-status-dims,
   .fv-status-delim,
   .fv-status-mode:not(.fv-status-ro):has(~ .fv-status-msg:not(:empty)),
   .fv-status-msg:not(:empty) ~ .fv-status-stats,
+  .fv-statusbar:has(.fv-stat, .fv-status-filter:not([hidden])) .fv-page-btn,
+  .fv-filter-word,
   .fv-fx {
     display: none;
   }
@@ -2048,12 +2138,39 @@ body.vscode-high-contrast-light .fv-tab-drop {
   border-top: 1px solid var(--fs-line);
 }
 
+/* Shown while a filter hides rows; a click shows them again. */
 .fv-status-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   flex: 0 10 auto;
+  min-width: 0;
+  height: 24px;
+  margin: 0 var(--fs-1);
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: var(--fs-r-small);
+  background: color-mix(in srgb, var(--fs-accent) 14%, var(--fs-page));
+  color: var(--fs-ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.fv-status-filter:hover {
+  background: color-mix(in srgb, var(--fs-accent) 24%, var(--fs-page));
+}
+
+.fv-status-filter .fv-icon svg {
+  width: 12px;
+  height: 12px;
+}
+
+.fv-status-filter-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .fv-status-msg:empty,
-.fv-status-filter:empty,
 .fv-status-dims:empty {
   display: none;
 }
@@ -2072,7 +2189,8 @@ body.vscode-high-contrast-light .fv-tab-drop {
 
 /*
  * In a narrow bar the selection stats give way so the zoom controls stay reachable: the stats that do not fit wrap
- * onto a second line, which is clipped (whole stats drop off from the end).
+ * onto a second line, which is clipped (whole stats drop off from the end). The empty first item lets the first result
+ * wrap too, so no word is cut.
  */
 .fv-status-stats {
   flex: 0 100000 auto;
@@ -2082,23 +2200,42 @@ body.vscode-high-contrast-light .fv-tab-drop {
   margin: 0 8px;
   align-self: stretch;
   align-content: flex-start;
-  gap: 0 var(--fs-4);
   overflow: hidden;
   font-variant-numeric: tabular-nums;
   transition: opacity 0.12s;
 }
 
+.fv-status-stats::before {
+  content: '';
+  flex: none;
+  height: 28px;
+}
+
+/* A click copies the value. */
 .fv-stat {
-  line-height: 28px; /* the height of the bar: a second line is clipped */
+  height: 24px;
+  margin: 2px 0; /* 28px, the height of the bar: a second line is clipped */
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--fs-r-small);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.fv-stat:hover {
+  background: var(--fs-mid);
+}
+
+:is(.fv-stat, .fv-status-filter):focus-visible {
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
 }
 
 .fv-status-stats.fv-pending {
   opacity: 0.55;
-}
-
-/* Aggregates of a selection too large to read completely: the labels say "(partial)", the tooltip explains it. */
-.fv-status-stats.fv-stats-partial {
-  cursor: help;
 }
 
 .fv-stat-value {
@@ -2152,6 +2289,15 @@ body.vscode-high-contrast-light .fv-tab-drop {
 .fv-menu-icon,
 .fv-menu-sub {
   color: var(--fs-muted);
+}
+
+/* The colour of a sheet tab, in the list of all sheets. */
+.fv-menu-dot {
+  flex: none;
+  width: 4px;
+  height: 16px;
+  margin-inline-end: -2px;
+  border-radius: 2px;
 }
 
 .fv-menu-end {
@@ -2310,6 +2456,15 @@ body.vscode-high-contrast-light .fv-tab:not(.fv-tab-active):hover {
 body.vscode-high-contrast .fv-find-count.fv-find-bad,
 body.vscode-high-contrast-light .fv-find-count.fv-find-bad {
   text-decoration: underline;
+}
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.fv-found, .fv-status-filter) {
+  border: 1px dashed var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
+}
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .fv-stat:hover {
+  outline: 1px dashed var(--fs-accent);
+  outline-offset: -1px;
 }
 
 @media (prefers-reduced-motion: reduce) {

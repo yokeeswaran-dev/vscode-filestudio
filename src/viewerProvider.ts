@@ -169,6 +169,8 @@ export type HostMessage =
       version?: number;
       /** (v0.2.0) Whether the grid may be edited; `readOnly` stays `!editState.editable`. */
       editState?: EditState;
+      /** (0.2.3) kind 'sheet' only: the user chose a white page in dark themes. */
+      whitePage?: boolean;
     }
   | {
       type: 'init';
@@ -397,6 +399,8 @@ export type WebviewMessage =
   | { type: 'getRows'; reqId: number; sheet: number; start: number; end: number; c0?: number; c1?: number; sheetId?: SheetId }
   /** (v0.2.0) `sheetId` (getRows too): the host resolves the sheet by id when given; `sheet` stays for 0.1.2. */
   | { type: 'getStats'; reqId: number; sheet: number; ranges: Range[]; sheetId?: SheetId }
+  /** (0.2.3) xlsx: the "White page" button. The choice is kept for every workbook. */
+  | { type: 'setWhitePage'; on: boolean }
   /** External URL (http/https/mailto), a path relative to the document, or a workspace file. */
   | { type: 'openLink'; href: string }
   /**
@@ -968,6 +972,7 @@ function editIntentOf(value: unknown, kind: ViewKind | undefined, budget: EditTe
         sheetId: editSheetId(value.sheetId, kind),
         ranges: editRanges(value.ranges, kind),
         delta: editStyleDelta(value.delta, budget),
+        ...(value.outline === true ? { outline: true } : {}),
       };
     case 'merge':
     case 'unmerge':
@@ -1107,6 +1112,8 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
       }
       return msg;
     }
+    case 'setWhitePage':
+      return typeof raw.on === 'boolean' ? { type: 'setWhitePage', on: raw.on } : undefined;
     case 'getStats': {
       const reqId = toInt(raw.reqId, 0, Number.MAX_SAFE_INTEGER);
       const sheet = toInt(raw.sheet, 0, MAX_INDEX);
@@ -4917,6 +4924,9 @@ function replacedCells(plan: Edit): { replaced?: number } {
   return { replaced: plan.after.ops.reduce((n, op) => n + (op.kind === 'cells' ? op.cells.length : 0), 0) };
 }
 
+/** (0.2.3) Where VS Code keeps the choice of the "White page" button (globalState). */
+const WHITE_PAGE_KEY = 'sheet.whitePage';
+
 export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDocument> {
   static readonly viewType = VIEW_TYPES.sheet;
 
@@ -4929,10 +4939,14 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   /** The panel's attachment to the document's edit gate (its `doc.refresh()` gives the fresh edit state). */
   private readonly gates = new Map<vscode.WebviewPanel, EditGateHandle>();
 
-  /** `storageUri`: the extension's global storage (pre-images of in-place saves, failed hot-exit backups). */
+  /**
+   * `storageUri`: the extension's global storage (pre-images of in-place saves, failed hot-exit backups).
+   * `memory`: keeps the choice of the "White page" button.
+   */
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly storageUri?: vscode.Uri,
+    private readonly memory?: vscode.Memento,
   ) {
     // The save builds and checks the new file in a worker thread on this bundle; without it, on the host thread.
     const script = vscode.Uri.joinPath(extensionUri, 'dist', 'sheetWorker.js').fsPath;
@@ -5107,6 +5121,9 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         answerGetRows(session, model, msg, document.loadError, { index, version: document.versions.version });
         return;
       }
+      case 'setWhitePage':
+        void this.memory?.update(WHITE_PAGE_KEY, msg.on);
+        return;
       case 'getStats': {
         await document.loading;
         const model = document.model;
@@ -5391,6 +5408,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         banner: document.tooLargeBanner ?? lossyBanner(document.lossyFeatures),
         version: document.versions.version,
         editState,
+        ...(this.memory?.get<unknown>(WHITE_PAGE_KEY) === true ? { whitePage: true } : {}),
       });
     } catch (err) {
       session.postError(`Could not open "${document.fileName}"`, err);
