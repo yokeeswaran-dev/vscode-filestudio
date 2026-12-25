@@ -104,6 +104,62 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
       assert.match(state.text, /^(## )?(Heading 120|Paragraph at line 12[2-4]\.)$/, state.text);
     }));
 
+  // The key above came sometimes before the editor had its caret back after the focus (up to 20 ms). Here the page is busy
+  // after the focus, so the keys always come first: they went to the top of the document.
+  for (const [name, doc, line] of [
+    ['paragraphs', DOC, 120],
+    ['front matter first', `---\ntitle: x\n---\n\n${DOC}`, 124],
+  ]) {
+    test(`Back to Edit, busy page, ${name}: keys right after the focus work at the caret, not at the top`, async (h) =>
+      h.use(mdHost('flow-busy.md', doc, { mode: 'wysiwyg', startLine: line, returnMode: 'wysiwyg' }), { height: 500 }, async (view) => {
+        await waitEditor(view);
+        await sleep(500);
+        await view.eval(() => {
+          setTimeout(() => {
+            document.querySelector('.ProseMirror').focus();
+            for (const end = performance.now() + 300; performance.now() < end; );
+          }, 20);
+        });
+        await sleep(100);
+        await view.page.keyboard.press('ArrowDown');
+        await view.page.keyboard.press('X');
+        await sleep(300);
+        const state = await view.eval(() => ({
+          top: document.querySelector('.md-wysiwyg').scrollTop,
+          text: [...document.querySelectorAll('.ProseMirror p, .ProseMirror h2')].map((e) => e.textContent).filter((t) => t.includes('X')).join('|'),
+        }));
+        assert.equal(state.text, 'XParagraph at line 122.');
+        assert.ok(state.top > 1000, `scrollTop ${state.top}`);
+      }));
+  }
+
+  test('Edit: focus again after the caret was in another field: the caret is at once back in its block, and in view', async (h) =>
+    h.use(mdHost('flow-again.md', DOC, { mode: 'wysiwyg', startLine: 120, returnMode: 'wysiwyg' }), { height: 500 }, async (view) => {
+      await waitEditor(view);
+      await sleep(500);
+      const at = await view.eval(async () => {
+        const pm = document.querySelector('.ProseMirror');
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        pm.focus();
+        await wait(100);
+        const input = document.body.appendChild(document.createElement('input'));
+        input.focus();
+        input.select();
+        window.getSelection().removeAllRanges();
+        await wait(100);
+        pm.focus();
+        const node = window.getSelection().anchorNode;
+        const block = (node.nodeType === 3 ? node.parentElement : node).closest('p,h2');
+        const text = block?.textContent;
+        await wait(200);
+        const box = document.querySelector('.md-wysiwyg').getBoundingClientRect();
+        const rect = [...pm.querySelectorAll('h2')].find((e) => e.textContent === 'Heading 120').getBoundingClientRect();
+        input.remove();
+        return { text, seen: rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1 };
+      });
+      assert.deepEqual(at, { text: 'Heading 120', seen: true });
+    }));
+
   // Re-check: the first keyboard focus scrolled the caret block to the bottom of the view (about 24 lines higher).
   test('Back to Edit at line 120 -> focus(): the view stays at line 120; Text edit then sends a line within 2 of 120', async (h) =>
     h.use(mdHost('flow-focus.md', DOC, { mode: 'wysiwyg', startLine: 120, returnMode: 'wysiwyg' }), { height: 500 }, async (view) => {

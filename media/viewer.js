@@ -17305,6 +17305,7 @@ async function mdwCreate(mw, frame, session) {
   listen(holder, 'click', mdwOnClick, true);
   listen(holder, 'auxclick', mdwOnClick, true);
   listen(holder, 'focusout', () => void mdwFlush(), true);
+  mdwKeepCaretOnFocus(holder, builder.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx)));
   listen(frame.wysiwyg, 'scroll', mdTocCurrentSoon, { passive: true });
   listen(document, 'visibilitychange', () => {
     if (document.visibilityState === 'hidden') void mdwFlush();
@@ -17830,6 +17831,25 @@ function mdwCaretToLine(line) {
   } catch (err) {
     logError('Could not put the caret at the start line', err);
   }
+}
+
+/**
+ * (0.2.2) The browser puts the caret at the top of the document at a keyboard focus, and ProseMirror moves it back up to
+ * 20 ms later: a key in between (a busy page) worked at the top. So the caret goes back in the focus event itself.
+ * @param {HTMLElement} holder
+ * @param {any} view
+ */
+function mdwKeepCaretOnFocus(holder, view) {
+  let pressed = -Infinity;
+  for (const type of ['mousedown', 'mouseup']) listen(holder, type, () => (pressed = performance.now()), true);
+  listen(view.dom, 'focus', () => {
+    if (performance.now() - pressed < 300) return; // a click (text, block button) sets its own caret
+    // Only the browser's own caret (before the first block): a selection someone made in the text stays.
+    const sel = window.getSelection();
+    if (!sel?.isCollapsed || sel.anchorNode !== view.dom || sel.anchorOffset !== 0) return;
+    view.focus();
+    view.dispatch(view.state.tr.scrollIntoView()); // the browser scrolled to its caret, not to this one
+  });
 }
 
 /** Scrolls the editor to the block of a source line (a heading of the table of contents). @param {number} line */

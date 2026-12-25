@@ -106,6 +106,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - A switch between **Preview** and **Edit** keeps the place you were reading. Before, Edit started at the top of the file.
 - When Edit starts at a place in the file, the cursor is there too. Before, the first arrow key jumped to the top.
+- In Edit, keys pressed right after the editor gets the focus (for example with Tab) work at the cursor. Before, on a busy
+  PC they could change the top of the file.
 - The text in **Mermaid** diagram boxes is complete and centred. Before, letters such as "g" and "p" lost their bottom part.
 - **Right-to-left text** (`dir="rtl"`): task checkboxes and the bars of quotes and alerts are on the right side of the text.
   Before, the checkbox covered the first word. Code in such text stays left-to-right.
