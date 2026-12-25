@@ -98,6 +98,27 @@ H.suite('docx view (0.1.x regressions)', ({ test }) => {
       assert.deepEqual(t, { split: [], over: 0, hScroll: false });
     }));
 
+  test('a table with 8 columns of common words fits the page: no word is cut', (h) => {
+    const names = ['Department', 'Manager', 'Quarter', 'Revenue', 'Forecast', 'Difference', 'Comment', 'Reference'];
+    return h.use(H.docxHost('columns.docx', () => F.docx(`<w:tbl>${row(names).repeat(3)}</w:tbl>`)), { width: 900 }, async (view) => {
+      const s = await view.eval((names) => {
+        const text = document.querySelector('.docx-page').appendChild(Object.assign(document.createElement('span'), { textContent: names.join('') }));
+        text.style.cssText = 'position: absolute; white-space: pre; font-size: 11pt';
+        const page = getComputedStyle(document.querySelector('.docx-page'));
+        const room = document.querySelector('.docx-page').clientWidth - parseFloat(page.paddingLeft) - parseFloat(page.paddingRight);
+        // As in 0.2.2: 11pt, 8px on each side. A runner without Calibri or Segoe UI can have a font that is too wide for it.
+        const fits = text.getBoundingClientRect().width + names.length * 17 + 2 <= room;
+        text.remove();
+        return { fits, wrapped: document.querySelectorAll('.docx-cell-wrap').length };
+      }, names);
+      if (process.platform === 'win32') assert.ok(s.fits, 'the fonts of Windows leave room');
+      if (s.fits) {
+        assert.equal(s.wrapped, 0);
+        assert.deepEqual(await view.eval(tableLayout), { split: [], over: 0, hScroll: false });
+      }
+    });
+  });
+
   test('H7-F3 / R2H3-H right-to-left paragraphs are RTL; English paragraphs starting with a Hebrew / Arabic word stay LTR', (h) =>
     h.use(doc(), { width: 1000 }, async (view) => {
       const d = await view.eval(directions);
@@ -193,7 +214,8 @@ H.suite('docx view (0.1.x regressions)', ({ test }) => {
         document.body.classList.add('vscode-reduce-motion');
         return { off, on: getComputedStyle(s, '::after').transitionDuration };
       });
-      assert.deepEqual(motion, { off: '0.12s', on: '0s' });
+      assert.notEqual(motion.off, '0s');
+      assert.equal(motion.on, '0s');
     }));
 
   test('H7-F12 a markdownUpdate posted to a docx view is ignored; an init of an unknown kind shows an error', (h) =>

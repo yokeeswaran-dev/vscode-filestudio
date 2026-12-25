@@ -624,7 +624,6 @@ export function getHtml(webview: vscode.Webview, extensionUri: vscode.Uri, kind:
 <link rel="stylesheet" href="${asset('dist', 'viewer.css')}">
 <link rel="stylesheet" href="${asset('media', 'viewer.css')}">
 <style>
-  .fv-boot { padding: 24px; font-family: var(--vscode-font-family); color: var(--vscode-descriptionForeground); }
   .fv-boot-hint { visibility: hidden; animation: fv-boot-reveal 0s linear 10s forwards; }
   @keyframes fv-boot-reveal { to { visibility: visible; } }
 </style>

@@ -17,6 +17,33 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Text in the tools is easier to read in tinted themes, for example Solarized Light.
 - The control with the keyboard focus has a clear ring around it.
 - In a low panel the toolbar is smaller, so you see more of the file.
+- The loading message comes only when a file needs more than a moment, and nothing jumps when the file is there.
+- When a file cannot be shown, you see the reason, what you can do and one button. Files without content say so in the
+  same calm way.
+- A long message above the file (for example about content that is not shown) uses up to three lines. Before, it was cut
+  after one line.
+
+#### Word (`.docx`)
+
+- Easier to read: larger text, clear headings, calm tables, quotes and code blocks, on a page over a soft background. In a
+  narrow panel the text uses the full width.
+- The note about formatting that may differ from Word is a small, quiet line above the page. Click it to see the details.
+
+#### PDF (`.pdf`)
+
+- The find button and the zoom tools are now on the right, as in Markdown. The outline has larger rows.
+- In a narrow panel the tools stay on one line: zoom and fit move to a **More** menu, which shows the zoom and stays open
+  while you zoom in or out. The outline lies over the pages. It closes when you choose an entry, press Escape or click the
+  page, and it comes back when the panel is wide.
+- A PDF opens at the very top, with a small gap above the first page.
+- The question for a password is clearer, without tools that do nothing yet, and the pages no longer show a blue
+  frame when the file opens.
+
+#### PowerPoint (`.pptx`)
+
+- Rounded thumbnails with a clear mark on the current slide, and larger speaker notes.
+- In a narrow panel zoom and speaker notes move to the **More** menu, and the thumbnails lie over the slide.
+  They close when you choose a slide (click or Enter), press Escape or click the slide, and come back in a wide panel.
 
 ## [0.2.2] - 2026-12-25
 

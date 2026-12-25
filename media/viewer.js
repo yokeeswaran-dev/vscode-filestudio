@@ -430,8 +430,11 @@ const ICONS = {
   plus: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8h9M8 3.5v9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
   eyeClosed: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.5 6.5C3 8.6 5.3 10 8 10s5-1.4 6.5-3.5M4 9l-1.3 1.8M8 10v2.2M12 9l1.3 1.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
   info: '<svg viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 7v4.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="4.9" r=".9" fill="currentColor"/></svg>',
-  error: '<svg viewBox="0 0 16 16" width="32" height="32"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M5.6 5.6l4.8 4.8M10.4 5.6l-4.8 4.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>',
+  error: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M12 7.5v5.5M12 16.2v.1" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   close: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  more: '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><circle cx="3.5" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.5" cy="8" r="1.25"/></svg>',
+  emptyFile: '<svg viewBox="0 0 24 24"><path d="M13.5 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5zM13.5 3v5.5H19M9 13h6M9 16.5h3.5" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
+  lock: '<svg viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5M12 14.5v2" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
 };
 
 /**
@@ -499,7 +502,124 @@ function setStateKey(key, value) {
 
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
+/**
+ * The "More" button of a bar: shown in a narrow panel only (CSS), it lists the tools of the bar that the CSS hides there
+ * (.fv-overflow). An entry clicks its button, so there is one place for the names, shortcuts, states and actions. The menu
+ * follows the buttons while it is open, and stays open after a zoom step (.fv-zoom-btn). data-value: a value to show.
+ * @param {() => HTMLElement} getBar
+ * @returns {HTMLButtonElement}
+ */
+function buildMoreButton(getBar) {
+  /** @type {HTMLElement | null} */
+  let menu = null;
+  let update = () => {};
+  const follow = new MutationObserver(() => update());
+  const close = (focusBack = false) => {
+    const open = menu;
+    if (!open) return;
+    menu = null; // first: removing the focused menu fires its focusout
+    follow.disconnect();
+    open.remove();
+    btn.setAttribute('aria-expanded', 'false');
+    if (focusBack) btn.focus({ preventScroll: true });
+  };
+  const open = () => {
+    const tools = /** @type {HTMLButtonElement[]} */ ([...getBar().querySelectorAll('button')]).filter((b) => b.offsetParent === null);
+    const items = tools.map((tool) =>
+      h(
+        'button',
+        {
+          class: 'fv-menu-item',
+          type: 'button',
+          role: tool.hasAttribute('aria-pressed') ? 'menuitemcheckbox' : 'menuitem',
+          onclick: () => {
+            if (tool.disabled) return;
+            if (!tool.matches('.fv-zoom-btn')) close(true);
+            tool.click();
+          },
+        },
+        h('span', { class: 'fv-menu-label' }),
+        h('span', { class: 'fv-menu-hint' }, /\(([^()/]+).*\)$/.exec(tool.title)?.[1].trim()),
+      ),
+    );
+    update = () =>
+      tools.forEach((tool, i) => {
+        const item = items[i];
+        const { value } = tool.dataset;
+        /** @type {HTMLElement} */ (item.firstChild).textContent = `${tool.getAttribute('aria-label')?.replace(/ \(.*\)$/, '')}${value ? ` (${value})` : ''}`;
+        item.classList.toggle('fv-menu-disabled', tool.disabled);
+        item.setAttribute('aria-disabled', String(tool.disabled));
+        if (tool.hasAttribute('aria-pressed')) item.setAttribute('aria-checked', String(tool.getAttribute('aria-pressed')));
+      });
+    update();
+    follow.observe(getBar(), { subtree: true, attributes: true });
+    menu = h('div', { class: 'fv-menu', role: 'menu', 'aria-label': 'More' }, items);
+    menu.addEventListener('keydown', (e) => {
+      const at = items.findIndex((el) => el === document.activeElement);
+      const next = { ArrowDown: at + 1, ArrowUp: at - 1 + items.length, Home: 0, End: items.length - 1 }[e.key];
+      if (e.key === 'Escape' || e.key === 'Tab') close(true);
+      else if (next !== undefined) items[next % items.length].focus();
+      else return;
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    menu.addEventListener('focusout', (e) => {
+      const to = e.relatedTarget;
+      if (!(to instanceof Node && (menu?.contains(to) || btn.contains(to)))) close();
+    });
+    root.append(menu);
+    const r = btn.getBoundingClientRect();
+    menu.style.left = `${clamp(r.right - menu.offsetWidth, 4, Math.max(4, window.innerWidth - menu.offsetWidth - 4))}px`;
+    menu.style.top = `${r.bottom + 4}px`;
+    menu.style.maxHeight = `calc(100vh - ${r.bottom + 8}px)`;
+    btn.setAttribute('aria-expanded', 'true');
+    items[0]?.focus({ preventScroll: true });
+  };
+  const btn = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'fv-icon-btn fv-more', type: 'button', title: 'More', 'aria-label': 'More', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => (menu ? close(true) : open()) }, icon(ICONS.more))
+  );
+  listen(window, 'resize', () => close());
+  onDispose(() => close());
+  return btn;
+}
+
+/** Is the panel so narrow that the side panel (outline, thumbnails) lies over the file? (.fv-side in viewer.css) */
+const sideFloats = () => window.matchMedia('(max-width: 480px)').matches;
+
+/**
+ * A side panel that lies over the file is open for a moment only: it starts closed, and closes with Escape or a click in
+ * the file. The user's choice for a wide panel stays as it is and shows again when there is room.
+ * @param {HTMLElement} panel
+ * @param {HTMLElement} btn its button in the toolbar
+ * @param {HTMLElement} file what lies beside / under the panel
+ * @param {(open: boolean) => void} show shows / hides the panel, saves nothing
+ * @param {() => boolean} openWhenWide
+ */
+function wireSidePanel(panel, btn, file, show, openWhenWide) {
+  const covers = () => sideFloats() && !panel.hidden;
+  listen(window.matchMedia('(max-width: 480px)'), 'change', () => show(!sideFloats() && openWhenWide()));
+  listen(file, 'pointerdown', () => {
+    if (covers()) show(false);
+  });
+  listen(document, 'keydown', (/** @type {KeyboardEvent} */ e) => {
+    if (e.key !== 'Escape' || e.defaultPrevented || e.target instanceof HTMLInputElement || !covers()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    show(false);
+    btn.focus({ preventScroll: true });
+  });
+}
+
 // ===== ERROR VIEW =====
+
+/**
+ * The page for a file with nothing to show.
+ * @param {string} title
+ * @param {string} text
+ */
+function buildEmpty(title, text) {
+  return h('div', { class: 'fv-empty fv-state', role: 'status' }, icon(ICONS.emptyFile, 'fv-state-icon'), h('h2', { class: 'fv-state-title' }, title), h('p', { class: 'fv-state-text' }, text));
+}
 
 /**
  * Replaces the whole view with an error panel (never a blank page). Accepts the host's `error` message
@@ -516,12 +636,13 @@ function showError(msg) {
     : h('button', { class: 'fv-btn', type: 'button', onclick: () => post({ type: 'revealInExplorer' }) }, IS_MAC ? 'Reveal in Finder' : 'Reveal in Explorer');
   const view = h(
     'div',
-    { class: 'fv-error', role: 'alert' },
-    icon(ICONS.error, 'fv-error-icon'),
-    h('h2', { class: 'fv-error-title' }, 'Unable to display this file'),
-    h('p', { class: 'fv-error-message' }, info.message || 'An unknown error occurred.'),
-    info.detail ? h('details', { class: 'fv-error-detail' }, h('summary', null, 'Details'), h('pre', null, info.detail)) : null,
+    { class: 'fv-error fv-state', role: 'alert' },
+    icon(ICONS.error, 'fv-state-icon fv-error-icon'),
+    h('h2', { class: 'fv-state-title' }, 'This file cannot be shown'),
+    h('p', { class: 'fv-error-message fv-state-text' }, info.message || 'An unknown error occurred.'),
+    h('p', { class: 'fv-state-text' }, textAction ? 'Your file is not changed. You can open it as text to read or repair it.' : 'Your file is not changed. You can try to open it in another app.'),
     h('div', { class: 'fv-error-actions' }, action),
+    info.detail ? h('details', { class: 'fv-error-detail' }, h('summary', null, 'Technical details'), h('pre', { tabindex: '0' }, info.detail)) : null,
   );
   root.className = 'fv-error-app';
   root.replaceChildren(view);
@@ -887,7 +1008,7 @@ function showNoSheets(banner) {
   root.className = 'fv-grid-app';
   root.replaceChildren(
     ...(banner ? [buildBanner(banner, null)] : []),
-    h('div', { class: 'fv-empty', role: 'status' }, 'This workbook has no worksheets to show. Its sheets are chart sheets (or other sheet types) that FileStudio does not display.'),
+    buildEmpty('This workbook has no worksheets to show', 'Its sheets are chart sheets (or other sheet types) that FileStudio does not display.'),
   );
 }
 
@@ -18141,8 +18262,10 @@ function showDocx(msg) {
     page.querySelectorAll('input, select, textarea, button').forEach((el) => {
       /** @type {HTMLInputElement} */ (el).disabled = true;
     });
-    if (page.childElementCount === 0 && !(page.textContent || '').trim()) {
-      page.replaceChildren(h('p', { class: 'docx-empty' }, 'This document has no displayable content.'));
+    // .doc-empty: the note of docx.ts for a file without content.
+    if (page.matches(':has(> .doc-empty:only-child)') || (page.childElementCount === 0 && !(page.textContent || '').trim())) {
+      page.className = 'docx-empty';
+      page.replaceChildren(buildEmpty('This document is empty', 'It has no text, table or picture to show.'));
     }
     const view = h(
       'div',
@@ -18319,8 +18442,8 @@ function docxBuildWarnings(warnings) {
     h(
       'summary',
       null,
-      h('span', { class: 'docx-warnings-title' }, `${total} conversion warning${total === 1 ? '' : 's'}`),
-      h('span', { class: 'docx-warnings-hint' }, 'Some formatting may differ from Word.'),
+      h('span', { class: 'docx-warnings-title' }, 'Some formatting may differ from Word'),
+      h('span', { class: 'docx-warnings-hint' }, `${total} note${total === 1 ? '' : 's'}`),
     ),
     h(
       'ul',
@@ -18409,6 +18532,7 @@ const PDF_ICONS = {
  * @property {HTMLButtonElement} fitWidthBtn
  * @property {HTMLButtonElement} fitPageBtn
  * @property {HTMLButtonElement} findBtn
+ * @property {HTMLButtonElement} moreBtn
  * @property {HTMLElement} findBar
  * @property {HTMLInputElement} findInput
  * @property {HTMLButtonElement} findCaseBtn
@@ -18441,7 +18565,7 @@ const PDF_ICONS = {
  * @property {string | null} zoomPreset the PDF_ZOOM_PRESETS zoom shown (also when pdfApplyZoom lowered a fit zoom to
  *   a scale factor), null for a zoom factor
  * @property {boolean} fitting set while pdfApplyZoom lowers a fit zoom (the scale change keeps zoomPreset)
- * @property {boolean} outlineOpen
+ * @property {boolean} outlineOpen the user's choice in a wide panel (saved); in a narrow one see wireSidePanel
  * @property {boolean} matchCase
  * @property {number} findState PDF_FIND_STATE of the last find
  * @property {{ pageNumber: number, destArray: any[] } | null} restoreAgain restored position to set once more on
@@ -18466,12 +18590,13 @@ function showPdf(msg) {
   const fileName = typeof msg.fileName === 'string' && msg.fileName ? msg.fileName : 'file.pdf';
   const source = msg.source && typeof msg.source === 'object' ? msg.source : null;
   const baseUrl = source && 'uri' in source && typeof source.uri === 'string' ? source.uri : null;
+  const saved = pdfReadState();
   /** @type {PdfView} */
   const view = {
     disposed: false,
     fileName,
     baseUrl,
-    saved: pdfReadState(),
+    saved,
     dom: pdfBuildDom(fileName),
     abort: new AbortController(),
     lib: null,
@@ -18484,7 +18609,7 @@ function showPdf(msg) {
     location: null,
     zoomPreset: null,
     fitting: false,
-    outlineOpen: false,
+    outlineOpen: saved?.outline ?? false,
     matchCase: false,
     findState: PDF_FIND_STATE.FOUND,
     restoreAgain: null,
@@ -18494,13 +18619,25 @@ function showPdf(msg) {
   onDispose(() => pdfDispose(view));
 
   root.className = 'pdf-app';
-  onDispose(() => root.classList.remove('pdf-app'));
+  onDispose(() => root.classList.remove('pdf-app', 'pdf-locked'));
   root.replaceChildren(...(msg.banner ? [buildBanner(msg.banner, null)] : []), ...pdfBuildFrame(view));
   pdfWireFrame(view);
   pdfShowLoading(view, null);
   keepScrollerFocus(view.dom.container);
-  view.dom.container.focus({ preventScroll: true });
+  pdfFocusQuietly(view.dom.container);
   void pdfOpen(view, msg);
+}
+
+/**
+ * The pages take the focus when the file opens, so the keys scroll at once. Nobody moved the focus there: no ring until it
+ * leaves and comes back.
+ * @param {HTMLElement} container
+ */
+function pdfFocusQuietly(container) {
+  if (document.activeElement === container) return;
+  container.focus({ preventScroll: true });
+  container.classList.add('pdf-quiet');
+  container.addEventListener('blur', () => container.classList.remove('pdf-quiet'), { once: true });
 }
 
 /** @param {PdfView} view */
@@ -18648,7 +18785,12 @@ function pdfShowLoading(view, percent) {
   const text = percent === null ? 'Loading PDF…' : `Loading PDF… ${percent}%`;
   const current = overlay.querySelector('.pdf-loading');
   if (current) current.textContent = text;
-  else overlay.replaceChildren(h('p', { class: 'fv-boot-message pdf-loading', role: 'status', 'aria-live': 'polite' }, text));
+  else {
+    const message = h('p', { class: 'fv-boot-message pdf-loading', role: 'status', 'aria-live': 'polite' }, text);
+    // Counted from the opening of the page: a message that is already on screen does not go away for a moment.
+    message.style.animationDelay = `${Math.round(150 - performance.now())}ms`;
+    overlay.replaceChildren(message);
+  }
   overlay.hidden = false;
 }
 
@@ -18675,7 +18817,7 @@ function pdfShowPasswordPrompt(view, reason, update) {
   const form = h(
     'form',
     {
-      class: 'pdf-password',
+      class: 'pdf-password fv-state',
       onsubmit: (/** @type {SubmitEvent} */ event) => {
         event.preventDefault();
         if (view.disposed) return;
@@ -18684,12 +18826,14 @@ function pdfShowPasswordPrompt(view, reason, update) {
         update(password);
       },
     },
-    h('h2', { class: 'pdf-password-title' }, 'Password required'),
-    h('p', { class: 'pdf-password-message', id: 'pdf-password-message' }, describePdfFailure({ name: 'PasswordException', code: reason })),
+    icon(ICONS.lock, 'fv-state-icon'),
+    h('h2', { class: 'fv-state-title' }, 'This PDF is locked'),
+    h('p', { class: 'fv-state-text', id: 'pdf-password-message' }, describePdfFailure({ name: 'PasswordException', code: reason })),
     h('div', { class: 'pdf-password-row' }, input, h('button', { class: 'fv-btn', type: 'submit' }, 'Open')),
   );
   view.dom.overlay.replaceChildren(form);
   view.dom.overlay.hidden = false;
+  view.dom.app.classList.add('pdf-locked');
   input.focus();
 }
 
@@ -18729,7 +18873,7 @@ function pdfShowDocument(view, viewerLib, pdfDocument) {
   // whole preset again: pdf.js's 'auto' depends on the current page, which may now be a restored landscape page.)
   eventBus.on('pagesloaded', () => {
     if (view.disposed) return;
-    if (view.zoomPreset && PDF_FIT_PRESETS.includes(view.zoomPreset)) pdfFitWidestPage(view);
+    if (view.zoomPreset && PDF_FIT_PRESETS.includes(view.zoomPreset)) pdfKeepTop(view, () => pdfFitWidestPage(view));
     // The restored point was placed with page 1's size for every page: on a page of another size it landed on the
     // wrong spot (even the previous page). Every page has its real size now.
     const again = view.restoreAgain;
@@ -18775,11 +18919,13 @@ function pdfShowDocument(view, viewerLib, pdfDocument) {
 
   dom.overlay.hidden = true;
   dom.overlay.replaceChildren();
+  dom.app.classList.remove('pdf-locked');
   dom.pageCount.textContent = `of ${view.pagesCount}`;
   dom.pageInput.disabled = false;
-  for (const btn of [dom.zoomOutBtn, dom.zoomLabel, dom.zoomInBtn, dom.fitWidthBtn, dom.fitPageBtn, dom.findBtn]) btn.disabled = false;
+  for (const btn of [dom.zoomOutBtn, dom.zoomLabel, dom.zoomInBtn, dom.fitWidthBtn, dom.fitPageBtn, dom.findBtn, dom.moreBtn]) btn.disabled = false;
   pdfUpdatePageControls(view, 1);
-  if (dom.app.contains(document.activeElement) || document.activeElement === document.body) dom.container.focus({ preventScroll: true });
+  // Not away from a tool the user is in (the "More" menu, the outline button).
+  if (document.activeElement === document.body) pdfFocusQuietly(dom.container);
   void pdfLoadOutline(view);
 }
 
@@ -18881,6 +19027,7 @@ function pdfBuildDom(fileName) {
     fitWidthBtn: button('Fit width', 'Fit width', icon(PDF_ICONS.fitWidth), { 'aria-pressed': 'false' }),
     fitPageBtn: button('Fit page', 'Fit page', icon(PDF_ICONS.fitPage), { 'aria-pressed': 'false' }),
     findBtn: button('Find (Ctrl+F)', 'Find', icon(PDF_ICONS.search), { 'aria-expanded': 'false', 'aria-controls': 'pdf-findbar' }),
+    moreBtn: buildMoreButton(() => /** @type {HTMLElement} */ (root.querySelector('.pdf-toolbar'))),
     findBar: h('div', { class: 'pdf-findbar fv-float', id: 'pdf-findbar', role: 'search', hidden: true }),
     findInput: /** @type {HTMLInputElement} */ (
       h('input', { class: 'pdf-find-input fv-field', type: 'text', placeholder: 'Find', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Find in document' })
@@ -18889,7 +19036,7 @@ function pdfBuildDom(fileName) {
     findStatus: h('span', { class: 'pdf-find-status', role: 'status', 'aria-live': 'polite' }),
     findPrevBtn: button('Previous match (Shift+Enter)', 'Previous match', icon(ICONS.chevronUp), { disabled: false }),
     findNextBtn: button('Next match (Enter)', 'Next match', icon(ICONS.chevronDown), { disabled: false }),
-    sidebar: h('nav', { class: 'pdf-sidebar', id: 'pdf-sidebar', 'aria-label': 'Outline', hidden: true }),
+    sidebar: h('nav', { class: 'pdf-sidebar fv-side', id: 'pdf-sidebar', 'aria-label': 'Outline', hidden: true }),
     outline: h('div', { class: 'pdf-outline' }),
     container: h('div', { class: 'pdf-container', tabindex: '0', role: 'document', 'aria-label': fileName }, viewer),
     viewer,
@@ -18916,11 +19063,13 @@ function pdfBuildFrame(view) {
     'div',
     { class: 'pdf-toolbar fv-bar', role: 'toolbar', 'aria-label': 'PDF toolbar' },
     d.outlineBtn,
-    h('span', { class: 'pdf-group fv-group', role: 'group', 'aria-label': 'Pages' }, d.prevBtn, d.nextBtn, d.pageInput, d.pageCount),
-    h('span', { class: 'pdf-group fv-group', role: 'group', 'aria-label': 'Zoom' }, d.zoomOutBtn, d.zoomLabel, d.zoomInBtn, d.fitWidthBtn, d.fitPageBtn),
+    h('span', { class: 'pdf-group-pages fv-group', role: 'group', 'aria-label': 'Pages' }, d.prevBtn, d.nextBtn, d.pageInput, d.pageCount),
     h('span', { class: 'pdf-spacer' }),
     d.findBtn,
+    h('span', { class: 'fv-group fv-overflow', role: 'group', 'aria-label': 'Zoom' }, d.zoomOutBtn, d.zoomLabel, d.zoomInBtn, d.fitWidthBtn, d.fitPageBtn),
+    d.moreBtn,
   );
+  d.moreBtn.disabled = true;
   const main = h('div', { class: 'pdf-main' }, d.container, d.overlay, d.findBar);
   return [toolbar, h('div', { class: 'pdf-body' }, d.sidebar, main)];
 }
@@ -18930,6 +19079,7 @@ function pdfWireFrame(view) {
   const d = view.dom;
   d.outlineBtn.addEventListener('click', () => pdfToggleOutline(view));
   d.outline.addEventListener('keydown', pdfOnOutlineKeyDown);
+  wireSidePanel(d.sidebar, d.outlineBtn, d.container, (open) => pdfShowOutline(view, open), () => view.outlineOpen);
   d.prevBtn.addEventListener('click', () => view.viewer?.previousPage());
   d.nextBtn.addEventListener('click', () => view.viewer?.nextPage());
   d.zoomOutBtn.addEventListener('click', () => pdfZoomBy(view, -1));
@@ -19021,6 +19171,7 @@ function pdfUpdateZoomControls(view, scale) {
   if (view.disposed) return;
   const d = view.dom;
   d.zoomLabel.textContent = `${Math.round(scale * 100)}%`;
+  d.zoomLabel.dataset.value = d.zoomLabel.textContent;
   // The text alone would be read as "125% button": say what the button does.
   d.zoomLabel.setAttribute('aria-label', `Reset zoom (current ${Math.round(scale * 100)}%)`);
   d.fitWidthBtn.setAttribute('aria-pressed', String(view.zoomPreset === 'page-width'));
@@ -19065,9 +19216,27 @@ function pdfSetZoom(view, value) {
 function pdfApplyZoom(view, value) {
   const { viewer } = view;
   if (!viewer) return;
-  viewer.currentScaleValue = value;
-  view.zoomPreset = PDF_ZOOM_PRESETS.includes(value) ? value : null;
-  if (PDF_FIT_PRESETS.includes(value)) pdfFitWidestPage(view);
+  pdfKeepTop(view, () => {
+    viewer.currentScaleValue = value;
+    view.zoomPreset = PDF_ZOOM_PRESETS.includes(value) ? value : null;
+    if (PDF_FIT_PRESETS.includes(value)) pdfFitWidestPage(view);
+  });
+}
+
+/**
+ * A new zoom puts the view at the edge of page 1; at the very top, the gap above the page stays in view (at "Fit page" the
+ * page needs that room).
+ * @param {PdfView} view
+ * @param {() => void} zoom
+ */
+function pdfKeepTop(view, zoom) {
+  const { container } = view.dom;
+  const atTop = container.scrollTop <= 2; // a restored position is rounded
+  zoom();
+  if (!atTop) return;
+  if (view.zoomPreset === 'page-fit') view.viewer.scrollPageIntoView({ pageNumber: 1 });
+  else container.scrollTop = 0;
+  view.viewer.update();
 }
 
 /**
@@ -19138,8 +19307,8 @@ function pdfIsTextField(target) {
  * @param {KeyboardEvent} e
  */
 function pdfOnKeyDown(view, e) {
-  if (e.isComposing || view.disposed) return;
   const ctrl = e.ctrlKey || e.metaKey;
+  if (e.isComposing || view.disposed || (!ctrl && e.target instanceof Element && e.target.closest('.fv-menu'))) return;
   const key = e.key;
   const d = view.dom;
   // Next / previous match work while the find bar is open with a query (else Ctrl+G stays VS Code's).
@@ -19216,6 +19385,7 @@ function pdfScrollToEnd(view, end) {
 function pdfOpenFind(view) {
   if (!view.viewer) return;
   const d = view.dom;
+  if (sideFloats()) pdfShowOutline(view, false); // it lies over the matches
   // Reopened with the last query: its matches are highlighted again (closing removed them), so the "n of m" shown
   // still matches the page, like VS Code's find widget.
   if (d.findBar.hidden && d.findInput.value) pdfFind(view, 'highlightallchange', false);
@@ -19298,7 +19468,7 @@ async function pdfLoadOutline(view) {
   }
   d.outline.replaceChildren(pdfBuildOutlineList(view, outline, 0));
   d.outlineBtn.disabled = false;
-  if (view.saved?.outline) pdfToggleOutline(view, true);
+  if (view.outlineOpen && !sideFloats()) pdfShowOutline(view, true);
 }
 
 /**
@@ -19402,6 +19572,7 @@ function pdfOnOutlineKeyDown(e) {
 function pdfFollowOutlineItem(view, item) {
   const ls = view.linkService;
   if (!ls || view.disposed) return;
+  if (sideFloats()) pdfShowOutline(view, false); // it lies over the page it went to
   if (item.dest) {
     Promise.resolve(ls.goToDestination(item.dest)).catch((/** @type {unknown} */ err) =>
       log('warn', `Outline entry "${String(item.title ?? '')}" points to a missing destination: ${pdfErrorDetail(err)}`),
@@ -19415,18 +19586,26 @@ function pdfFollowOutlineItem(view, item) {
   }
 }
 
+/** @param {PdfView} view */
+function pdfToggleOutline(view) {
+  const open = Boolean(view.dom.sidebar.hidden);
+  if (!sideFloats()) {
+    view.outlineOpen = open;
+    view.saveSoon();
+  }
+  pdfShowOutline(view, open);
+}
+
 /**
  * @param {PdfView} view
- * @param {boolean} [open] default: toggle
+ * @param {boolean} open
  */
-function pdfToggleOutline(view, open) {
+function pdfShowOutline(view, open) {
   const d = view.dom;
-  const show = open ?? Boolean(d.sidebar.hidden);
-  if (show && d.outlineBtn.disabled) return;
-  d.sidebar.hidden = !show;
-  d.outlineBtn.setAttribute('aria-pressed', String(show));
-  view.outlineOpen = show;
-  view.saveSoon();
+  if (open && d.outlineBtn.disabled) return;
+  if (!open && d.sidebar.contains(document.activeElement)) d.container.focus({ preventScroll: true });
+  d.sidebar.hidden = !open;
+  d.outlineBtn.setAttribute('aria-pressed', String(open));
 }
 
 // ----- PDF: LINKS -----
@@ -19531,6 +19710,7 @@ function pdfLinkHref(href, baseUrl) {
  * @property {HTMLButtonElement} notesBtn
  * @property {HTMLElement} thumbs scroller of the thumbnail strip (listbox)
  * @property {HTMLElement} thumbsInner full-height sizer the visible thumbnails are positioned in
+ * @property {HTMLElement} main the slide and its notes
  * @property {HTMLElement} stage scroller of the main slide
  * @property {HTMLElement} frame box of the scaled slide
  * @property {HTMLElement | null} slideEl the slide in the frame (or its loading placeholder)
@@ -19680,6 +19860,7 @@ const pptxState = {
   /** Scale actually applied (fit resolved), 1 = 100 %. */
   scale: 1,
   notesOpen: false,
+  /** The user's choice in a wide panel (saved); in a narrow one see wireSidePanel. */
   thumbsOpen: true,
   /** @type {Map<number, number>} reqId → slide index of the getSlide requests in flight */
   inFlight: new Map(),
@@ -19717,7 +19898,7 @@ function showPptx(msg) {
     s.current = clamp(saved.slide ?? 0, 0, Math.max(0, deck.slideCount - 1));
     s.zoom = saved.zoom ?? 'fit';
     s.notesOpen = saved.notes ?? deck.slides.some((info) => info.hasNotes);
-    s.thumbsOpen = saved.thumbs ?? (root.clientWidth === 0 || root.clientWidth >= 560);
+    s.thumbsOpen = saved.thumbs ?? (sideFloats() || root.clientWidth >= 560);
     s.inFlight = new Map();
     s.requested = new Set();
     s.urgent = [];
@@ -19745,7 +19926,13 @@ function showPptx(msg) {
     pptxWireEvents(dom);
 
     if (deck.slideCount === 0) {
-      dom.stage.replaceChildren(h('p', { class: 'fv-empty pptx-empty' }, 'This presentation has no slides.'));
+      dom.thumbs.hidden = true;
+      dom.notes.hidden = true;
+      for (const btn of [dom.thumbsBtn, dom.notesBtn, dom.fitBtn]) btn.disabled = true;
+      dom.pageInput.disabled = true;
+      s.thumbsOpen = false;
+      s.notesOpen = false;
+      dom.stage.replaceChildren(buildEmpty('This presentation is empty', 'It has no slides to show.'));
       pptxUpdateChrome();
       return;
     }
@@ -19967,36 +20154,40 @@ function pptxBuildApp(msg, deck) {
   );
   const pageTotal = h('span', { class: 'pptx-page-total' }, `of ${deck.slideCount}`);
   const title = h('span', { class: 'pptx-title' });
-  const hiddenBadge = h('span', { class: 'pptx-hidden-badge', hidden: true, title: 'This slide is hidden in the slide show' }, icon(ICONS.eyeClosed), 'Hidden');
+  const hiddenBadge = h('span', { class: 'pptx-hidden-badge', hidden: true, title: 'This slide is hidden in the slide show' }, icon(ICONS.eyeClosed), h('span', null, 'Hidden'));
   const zoomOutBtn = button(ICONS.minus, `Zoom out (${IS_MAC ? 'Cmd' : 'Ctrl'}+-)`, () => pptxZoomBy(-1));
   const zoomInBtn = button(ICONS.plus, `Zoom in (${IS_MAC ? 'Cmd' : 'Ctrl'}+=)`, () => pptxZoomBy(1));
   const zoomLabel = h('span', { class: 'pptx-zoom-label', title: 'Zoom' }, '100%');
+  for (const btn of [zoomOutBtn, zoomInBtn]) btn.classList.add('fv-zoom-btn');
   const fitBtn = button(PPTX_ICONS.fit, `Fit slide to window (${IS_MAC ? 'Cmd' : 'Ctrl'}+0)`, () => pptxSetZoom('fit'));
   const notesBtn = button(PPTX_ICONS.notes, 'Speaker notes', () => pptxToggleNotes());
+  notesBtn.classList.add('fv-overflow');
 
   const toolbar = h(
     'div',
     { class: 'pptx-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Presentation' },
     thumbsBtn,
-    h('span', { class: 'fv-group', role: 'group', 'aria-label': 'Slides' }, prevBtn, nextBtn, pageInput, pageTotal),
+    h('span', { class: 'pptx-group-slides fv-group', role: 'group', 'aria-label': 'Slides' }, prevBtn, nextBtn, pageInput, pageTotal),
     h('span', { class: 'pptx-title-wrap' }, title, hiddenBadge),
-    h('span', { class: 'fv-group', role: 'group', 'aria-label': 'Zoom' }, zoomOutBtn, zoomLabel, zoomInBtn, fitBtn),
+    h('span', { class: 'fv-group fv-overflow', role: 'group', 'aria-label': 'Zoom' }, zoomOutBtn, zoomLabel, zoomInBtn, fitBtn),
     notesBtn,
+    buildMoreButton(() => toolbar),
   );
 
   const thumbsInner = h('div', { class: 'pptx-thumbs-inner' });
-  const thumbs = h('div', { class: 'pptx-thumbs', role: 'listbox', tabindex: '0', 'aria-label': 'Slides' }, thumbsInner);
+  const thumbs = h('div', { class: 'pptx-thumbs fv-side', role: 'listbox', tabindex: '0', 'aria-label': 'Slides' }, thumbsInner);
   const frame = h('div', { class: 'pptx-frame' });
   const stage = h('div', { class: 'pptx-stage', role: 'region', 'aria-label': 'Slide' }, frame);
   const notesBody = h('div', { class: 'pptx-notes-body', tabindex: '0', 'aria-label': 'Speaker notes' });
   const notes = h('div', { class: 'pptx-notes', role: 'region', 'aria-label': 'Speaker notes' }, h('div', { class: 'pptx-notes-title' }, 'Notes'), notesBody);
+  const main = h('div', { class: 'pptx-main' }, stage, notes);
   const live = h('span', { class: 'fv-sr-only', 'aria-live': 'polite' });
   const app = h(
     'div',
     { class: 'pptx-app', tabindex: '-1', 'aria-label': msg.fileName || null },
     msg.banner ? buildBanner(String(msg.banner), null) : null,
     toolbar,
-    h('div', { class: 'pptx-body' }, thumbs, h('div', { class: 'pptx-main' }, stage, notes)),
+    h('div', { class: 'pptx-body' }, thumbs, main),
     live,
   );
 
@@ -20007,7 +20198,7 @@ function pptxBuildApp(msg, deck) {
   thumbsInner.style.height = `${deck.slideCount * s.thumbItemHeight + PPTX_THUMB_GAP}px`;
   thumbs.style.setProperty('--pptx-thumb-w', `${PPTX_THUMB_WIDTH}px`);
   thumbs.style.setProperty('--pptx-thumb-h', `${thumbHeight}px`);
-  thumbs.hidden = !s.thumbsOpen;
+  thumbs.hidden = sideFloats() || !s.thumbsOpen;
   notes.hidden = !s.notesOpen;
 
   return {
@@ -20026,6 +20217,7 @@ function pptxBuildApp(msg, deck) {
     notesBtn,
     thumbs,
     thumbsInner,
+    main,
     stage,
     frame,
     slideEl: null,
@@ -20043,6 +20235,7 @@ function pptxWireEvents(dom) {
   listen(dom.stage, 'auxclick', pptxOnStageClick);
   listen(dom.stage, 'wheel', pptxOnWheel, { passive: false });
   listen(dom.thumbs, 'click', pptxOnThumbClick);
+  wireSidePanel(dom.thumbs, dom.thumbsBtn, dom.main, pptxShowThumbs, () => pptxState.thumbsOpen);
   let thumbFrame = 0;
   listen(dom.thumbs, 'scroll', () => {
     if (thumbFrame) return;
@@ -20102,7 +20295,7 @@ function pptxUpdateChrome() {
   dom.title.textContent = title;
   dom.title.title = title;
   dom.hiddenBadge.hidden = !info?.hidden;
-  dom.thumbsBtn.setAttribute('aria-pressed', String(s.thumbsOpen));
+  dom.thumbsBtn.setAttribute('aria-pressed', String(!dom.thumbs.hidden));
   dom.notesBtn.setAttribute('aria-pressed', String(s.notesOpen));
   dom.stage.setAttribute('aria-label', count ? `Slide ${s.current + 1} of ${count}` : 'Slide');
 }
@@ -20214,10 +20407,22 @@ function pptxToggleNotes() {
 function pptxToggleThumbs() {
   const s = pptxState;
   if (!s.dom) return;
-  s.thumbsOpen = !s.thumbsOpen;
-  s.dom.thumbs.hidden = !s.thumbsOpen;
+  const open = Boolean(s.dom.thumbs.hidden);
+  if (!sideFloats()) {
+    s.thumbsOpen = open;
+    pptxSaveState();
+  }
+  pptxShowThumbs(open);
+}
+
+/** @param {boolean} open */
+function pptxShowThumbs(open) {
+  const s = pptxState;
+  const dom = s.dom;
+  if (!dom || !s.deck?.slideCount) return;
+  if (!open && dom.thumbs.contains(document.activeElement)) dom.app.focus({ preventScroll: true });
+  dom.thumbs.hidden = !open;
   pptxUpdateChrome();
-  pptxSaveState();
   if (s.zoom === 'fit') pptxApplyZoom();
   pptxRenderThumbs();
   pptxSyncThumbSelection(true);
@@ -20249,6 +20454,7 @@ function pptxApplyZoom() {
   dom.frame.style.height = `${Math.max(1, Math.floor(slideH * scale))}px`;
   if (dom.slideEl) dom.slideEl.style.transform = `scale(${scale})`;
   dom.zoomLabel.textContent = `${Math.round(scale * 100)}%`;
+  dom.fitBtn.dataset.value = dom.zoomLabel.textContent;
   dom.fitBtn.setAttribute('aria-pressed', String(s.zoom === 'fit'));
   dom.zoomOutBtn.disabled = s.deck.slideCount === 0 || scale <= PPTX_MIN_ZOOM + 1e-6;
   dom.zoomInBtn.disabled = s.deck.slideCount === 0 || scale >= PPTX_MAX_ZOOM - 1e-6;
@@ -20297,9 +20503,9 @@ function pptxOnKeyDown(event) {
   const dom = s.dom;
   if (!dom || !s.deck || event.defaultPrevented) return;
   const target = event.target instanceof Element ? event.target : null;
-  if (target && !dom.app.contains(target) && target !== document.body) return;
-  const editable = !!target && !!target.closest('input, textarea, select, [contenteditable="true"]');
   const mod = IS_MAC ? event.metaKey : event.ctrlKey;
+  if (target && !dom.app.contains(target) && target !== document.body && !(mod && target.closest('.fv-menu'))) return;
+  const editable = !!target && !!target.closest('input, textarea, select, [contenteditable="true"]');
 
   if (mod && !event.altKey) {
     if (event.key === '+' || event.key === '=') pptxZoomBy(1);
@@ -20324,6 +20530,12 @@ function pptxOnKeyDown(event) {
   const scrollsY = !inThumbs && stage.scrollHeight > stage.clientHeight + 1;
   let next;
   switch (event.key) {
+    case 'Enter':
+    case ' ':
+      if (!inThumbs || !sideFloats()) return;
+      event.preventDefault();
+      pptxShowThumbs(false); // the arrow keys chose the slide under the strip
+      return;
     case 'ArrowLeft':
       if (inNotes || scrollsX) return;
       next = s.current - 1;
@@ -20431,7 +20643,7 @@ function pptxRenderThumbs() {
   const s = pptxState;
   const dom = s.dom;
   if (!dom || !s.deck) return;
-  if (!s.thumbsOpen || s.deck.slideCount === 0) {
+  if (dom.thumbs.hidden || s.deck.slideCount === 0) {
     for (const item of s.thumbItems.values()) item.remove();
     s.thumbItems.clear();
     pptxWantBackground([]);
@@ -20480,7 +20692,7 @@ function pptxVisibleThumbRange(overscan) {
 /** Visible thumbnails whose slide is not loaded yet, in screen order. */
 function pptxMissingThumbs() {
   const s = pptxState;
-  if (!s.thumbsOpen) return [];
+  if (s.dom?.thumbs.hidden) return [];
   const { first, last } = pptxVisibleThumbRange(1);
   /** @type {number[]} */
   const out = [];
@@ -20543,7 +20755,9 @@ function pptxOnThumbClick(event) {
   const item = target?.closest('.pptx-thumb');
   if (!(item instanceof HTMLElement)) return;
   const index = Number(item.dataset.index);
-  if (Number.isInteger(index)) pptxGoTo(index);
+  if (!Number.isInteger(index)) return;
+  pptxGoTo(index);
+  if (sideFloats()) pptxShowThumbs(false); // the strip lies over the slide
 }
 
 /**
@@ -20561,7 +20775,7 @@ function pptxSyncThumbSelection(reveal) {
   }
   if (s.thumbItems.has(s.current)) dom.thumbs.setAttribute('aria-activedescendant', `pptx-thumb-${s.current}`);
   else dom.thumbs.removeAttribute('aria-activedescendant');
-  if (!reveal || !s.thumbsOpen) return;
+  if (!reveal || dom.thumbs.hidden) return;
   const top = PPTX_THUMB_GAP + s.current * s.thumbItemHeight;
   const bottom = top + s.thumbItemHeight;
   const view = dom.thumbs;

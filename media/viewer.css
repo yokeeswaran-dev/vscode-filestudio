@@ -27,6 +27,9 @@ body {
   --fs-line: color-mix(in srgb, var(--fs-ink) 11%, var(--fs-page));
   --fs-raised: white; /* the selected part of a group */
   --fs-float: white; /* menus, dialogs, find bar, tooltip */
+  --fs-canvas: color-mix(in srgb, var(--fs-ink) 6%, var(--fs-page)); /* behind the pages of a document */
+  --fs-paper: var(--fs-page); /* a page without colours of its own (Word) */
+  --fs-edge: color-mix(in srgb, var(--fs-ink) 16%, var(--fs-page)); /* the edge of a page or slide */
   --fs-accent: var(--vscode-focusBorder, #0078d4); /* fills and lines */
   --fs-accent-ink: color-mix(in srgb, var(--vscode-textLink-foreground, #005fb8) 85%, var(--fs-pole)); /* text and icons */
   --fs-ring: var(--fs-accent-ink);
@@ -47,6 +50,7 @@ body {
   --fs-bar-pad: 6px;
   --fs-shadow: 0 1px 2px rgb(0 0 0 / 8%), 0 8px 24px var(--vscode-widget-shadow, rgb(0 0 0 / 16%));
   --fs-shadow-raised: 0 1px 2px rgb(0 0 0 / 14%);
+  --fs-shadow-page: 0 1px 2px rgb(0 0 0 / 7%), 0 4px 14px rgb(0 0 0 / 7%);
   --fs-motion: 140ms;
 
   /* Grid palette, derived from the theme. Cells without a fill use the editor colours (readable in dark themes). */
@@ -79,6 +83,8 @@ body:where(.vscode-dark, .vscode-high-contrast:not(.vscode-high-contrast-light))
   --fs-muted-l: 0.76;
   --fs-raised: color-mix(in srgb, white 14%, var(--fs-page));
   --fs-float: color-mix(in srgb, white 6%, var(--fs-page));
+  --fs-canvas: color-mix(in srgb, black 24%, var(--fs-page));
+  --fs-paper: color-mix(in srgb, white 3%, var(--fs-page));
 }
 
 /* High contrast: one flat colour, real lines, no shadow. */
@@ -89,11 +95,15 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
   --fs-mid: var(--fs-page);
   --fs-raised: var(--fs-page);
   --fs-float: var(--fs-page);
+  --fs-canvas: var(--fs-page);
+  --fs-paper: var(--fs-page);
   --fs-line: var(--vscode-contrastBorder, var(--fs-ink));
+  --fs-edge: var(--fs-line);
   --fs-accent: var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
   --fs-ring: var(--fs-accent);
   --fs-shadow: none;
   --fs-shadow-raised: none;
+  --fs-shadow-page: none;
 }
 
 /* A low panel: the tools give their space to the file. */
@@ -163,18 +173,61 @@ body[data-kind='csv'] {
   stroke-linejoin: round;
 }
 
-/* Static loading message from the extension's HTML (spinner added once this stylesheet loads). */
+/* ----- loading: the page from the extension's HTML, until the first message. Shown after 150ms: most files are faster. ----- */
+.fv-boot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--fs-2);
+  min-height: 100vh;
+  padding: var(--fs-5);
+  box-sizing: border-box;
+  color: var(--fs-muted);
+  text-align: center;
+}
+
+/* The place of the toolbar: its line does not jump in when the view comes. */
+body:is([data-kind='markdown'], [data-kind='pdf'], [data-kind='pptx']) .fv-boot {
+  padding-top: calc(var(--fs-bar) + var(--fs-5));
+  background: linear-gradient(var(--fs-line), var(--fs-line)) 0 calc(var(--fs-bar) - 1px) / 100% 1px no-repeat;
+}
+
+body:is([data-kind='pdf'], [data-kind='pptx']) .fv-boot {
+  background:
+    linear-gradient(var(--fs-line), var(--fs-line)) 0 calc(var(--fs-bar) - 1px) / 100% 1px no-repeat,
+    linear-gradient(var(--fs-page), var(--fs-page)) 0 0 / 100% var(--fs-bar) no-repeat,
+    var(--fs-canvas);
+}
+
+body[data-kind='docx'] .fv-boot {
+  background: var(--fs-canvas);
+}
+
+.fv-boot-message {
+  margin: 0;
+  overflow-wrap: anywhere;
+  animation: fv-appear var(--fs-motion) 150ms both;
+}
+
 .fv-boot-message::before {
   content: '';
   display: inline-block;
-  width: 12px;
-  height: 12px;
-  margin-right: 8px;
+  width: 14px;
+  height: 14px;
+  margin-inline-end: 10px;
+  box-sizing: border-box;
   vertical-align: -2px;
   border: 2px solid color-mix(in srgb, currentColor 25%, transparent);
-  border-top-color: var(--vscode-progressBar-background, var(--fv-accent));
+  border-top-color: var(--fs-accent-ink);
   border-radius: 50%;
   animation: fv-spin 0.8s linear infinite;
+}
+
+.fv-boot-hint {
+  max-width: 440px;
+  margin: 0;
+  line-height: 1.5;
 }
 
 @keyframes fv-spin {
@@ -183,78 +236,111 @@ body[data-kind='csv'] {
   }
 }
 
-.fv-empty {
-  padding: 24px;
-  color: var(--vscode-descriptionForeground);
+@keyframes fv-appear {
+  from {
+    opacity: 0;
+  }
 }
 
 /* ===== ERROR VIEW ===== */
+/* One page for everything that is not the file: error, password, empty file. Icon, title, text, one action. */
 
 #app.fv-error-app {
   display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  min-height: 100vh;
-  padding: 48px 24px;
+  height: 100vh;
+  min-height: 0;
+  overflow: auto;
 }
 
-.fv-error {
+.fv-state {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-  max-width: 640px;
+  align-items: center;
+  gap: var(--fs-2);
   width: 100%;
+  max-width: 480px;
+  margin: auto; /* centred, and a high page can still scroll */
+  padding: var(--fs-6) var(--fs-5);
+  box-sizing: border-box;
+  color: var(--fs-ink);
+  font-family: var(--fv-ui-font);
+  font-size: var(--fv-ui-size);
+  line-height: 1.5;
+  text-align: center;
+}
+
+.fv-state-icon {
+  margin-bottom: var(--fs-1);
+  color: var(--fs-muted);
+}
+
+.fv-state-icon svg {
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  width: 40px;
+  height: 40px;
 }
 
 .fv-error-icon {
-  color: var(--vscode-errorForeground, #f14c4c);
-  margin-bottom: 4px;
+  color: var(--vscode-errorForeground, #be1100);
 }
 
-.fv-error-title {
+.fv-state-title {
   margin: 0;
-  font-size: 1.35em;
-  font-weight: 600;
-  color: var(--vscode-foreground);
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.fv-state-text {
+  margin: 0;
+  color: var(--fs-muted);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .fv-error-message {
-  margin: 0;
-  color: var(--vscode-foreground);
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
+  color: var(--fs-ink);
+}
+
+.fv-error-actions {
+  margin-top: var(--fs-3);
 }
 
 .fv-error-detail {
   width: 100%;
-  color: var(--vscode-descriptionForeground);
+  margin-top: var(--fs-3);
+  color: var(--fs-muted);
 }
 
 .fv-error-detail summary {
+  width: fit-content;
+  margin: 0 auto;
+  padding: var(--fs-1) var(--fs-2);
+  border-radius: var(--fs-r-small);
   cursor: pointer;
   user-select: none;
-  padding: 2px 0;
+}
+
+.fv-error-detail summary:hover {
+  background: var(--fs-soft);
+  color: var(--fs-ink);
 }
 
 .fv-error-detail pre {
-  margin: 6px 0 0;
-  padding: 8px 10px;
   max-height: 40vh;
+  margin: var(--fs-2) 0 0;
+  padding: var(--fs-3) var(--fs-4);
   overflow: auto;
+  border: 1px solid var(--fs-line);
+  border-radius: var(--fs-r-group);
+  background: var(--fs-soft);
+  color: var(--fs-ink);
   font-family: var(--fv-mono-font);
-  font-size: var(--vscode-editor-font-size, 12px);
-  background: var(--vscode-textCodeBlock-background, rgba(128, 128, 128, 0.12));
-  border-radius: 3px;
+  font-size: 12px;
+  text-align: start;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-
-.fv-error-actions {
-  display: flex;
-  gap: 8px;
-  margin-top: 12px;
 }
 
 /* ===== BANNER ===== */
@@ -277,12 +363,17 @@ body[data-kind='csv'] {
   color: var(--fs-accent-ink);
 }
 
+/* Up to 3 lines; the tooltip has the whole text. */
 .fv-banner-text {
+  display: -webkit-box;
   flex: 1;
   min-width: 0;
+  padding: var(--fs-1) 0;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
 
 /* ===== CONTROLS ===== */
@@ -471,6 +562,21 @@ body[data-kind='csv'] {
   }
 }
 
+/* ----- "More" of a narrow bar: a menu of the tools marked .fv-overflow, which have no room (buildMoreButton) ----- */
+.fv-more {
+  display: none;
+}
+
+@media (max-width: 480px) {
+  .fv-bar .fv-overflow {
+    display: none;
+  }
+
+  .fv-more {
+    display: inline-flex;
+  }
+}
+
 /* ----- text field; aria-invalid or .fv-invalid = wrong value ----- */
 .fv-field {
   height: var(--fs-control);
@@ -630,6 +736,29 @@ body[data-kind='csv'] {
   opacity: 0.5;
   background: transparent;
   cursor: default;
+}
+
+/* ----- side panel (outline, thumbnails); in a narrow panel it lies over the file ----- */
+.fv-side {
+  flex: none;
+  box-sizing: border-box;
+  overflow: hidden auto;
+  background: var(--fs-page);
+  border-inline-end: 1px solid var(--fs-line);
+  color: var(--fs-ink);
+  font-family: var(--fv-ui-font);
+  font-size: var(--fv-ui-size);
+}
+
+@media (max-width: 480px) {
+  .fv-side {
+    position: absolute;
+    inset-block: 0;
+    inset-inline-start: 0;
+    z-index: 5;
+    max-width: 88%;
+    box-shadow: var(--fs-shadow);
+  }
 }
 
 /* ----- keyboard focus: one ring; rows and scroll areas (their box is clipped) draw it inside ----- */
@@ -3882,20 +4011,16 @@ body.vscode-reduce-motion .md-wysiwyg * {
 }
 
 /* ===== DOCX ===== */
-/* Read-only Word preview: a page-like sheet centered on the editor-background canvas. */
+/* Read-only Word preview: a page on the soft canvas. The page has the theme's colours; sizes are in Word's points. */
 
 /* ----- DOCX: CANVAS & PAGE ----- */
 .docx-view {
-  --docx-border: var(--vscode-contrastBorder, color-mix(in srgb, var(--vscode-editor-foreground) 25%, transparent));
-  --docx-border-muted: var(--vscode-contrastBorder, color-mix(in srgb, var(--vscode-editor-foreground) 14%, transparent));
-
   position: fixed;
   inset: 0;
   overflow: auto;
-  /* Editor background, very slightly tinted so the sheet reads as paper in both light and dark themes. */
-  background: color-mix(in srgb, var(--vscode-editor-background) 95%, var(--vscode-editor-foreground));
-  color: var(--vscode-editor-foreground);
-  font-family: var(--vscode-font-family, system-ui, sans-serif);
+  background: var(--fs-canvas);
+  color: var(--fs-ink);
+  font-family: var(--fv-ui-font);
   outline: none;
 }
 body.vscode-dark .docx-view,
@@ -3909,21 +4034,25 @@ body.vscode-high-contrast-light .docx-view {
 .docx-view .docx-stack {
   max-width: 816px;
   margin: 0 auto;
-  padding: 24px 16px 48px;
+  padding: var(--fs-5) var(--fs-4) var(--fs-7);
 }
 .docx-view .docx-page {
   box-sizing: border-box;
   min-height: 1056px; /* US Letter 11in at 96dpi: short documents still look like a page */
-  padding: 72px 80px;
-  background: var(--vscode-editor-background);
-  color: var(--vscode-editor-foreground);
-  border: 1px solid var(--docx-border-muted);
-  border-radius: 2px;
-  box-shadow: 0 2px 10px var(--vscode-widget-shadow, transparent);
-  font-family: Calibri, Carlito, 'Segoe UI', var(--vscode-font-family, system-ui), sans-serif;
-  font-size: 11pt;
-  line-height: 1.5;
+  padding: 72px 80px 80px;
+  background: var(--fs-paper);
+  border: 1px solid var(--fs-edge);
+  border-radius: var(--fs-r-small);
+  box-shadow: var(--fs-shadow-page);
+  font-family: Aptos, Calibri, Carlito, 'Segoe UI', var(--fv-ui-font);
+  font-size: 12pt;
+  line-height: 1.6;
   overflow-wrap: break-word;
+}
+/* The empty note has no page around it. */
+.docx-view .docx-empty {
+  display: flex;
+  min-height: calc(100vh - 96px);
 }
 .docx-view .docx-page > :first-child {
   margin-top: 0;
@@ -3931,14 +4060,9 @@ body.vscode-high-contrast-light .docx-view {
 .docx-view .docx-page > :last-child {
   margin-bottom: 0;
 }
-.docx-view .docx-empty {
-  color: var(--vscode-descriptionForeground);
-  font-style: italic;
-}
-
 /* ----- DOCX: CONTENT ----- */
 .docx-view .docx-page p {
-  margin: 0 0 8pt;
+  margin: 0 0 9pt;
 }
 /*
  * Text blocks as Word lays them out: tabs and runs of spaces are kept (mammoth passes them through as text; tab stops
@@ -3949,72 +4073,67 @@ body.vscode-high-contrast-light .docx-view {
   white-space: pre-wrap;
   tab-size: 36pt;
 }
-.docx-view .docx-page h1,
-.docx-view .docx-page h2,
-.docx-view .docx-page h3,
-.docx-view .docx-page h4,
-.docx-view .docx-page h5,
-.docx-view .docx-page h6 {
-  margin: 18pt 0 6pt;
-  font-weight: 600;
+.docx-view .docx-page :is(h1, h2, h3, h4, h5, h6) {
+  margin: 18pt 0 5pt;
+  font-weight: 650;
   line-height: 1.25;
-  color: var(--vscode-editor-foreground);
+  text-wrap: pretty;
 }
 .docx-view .docx-page h1 {
-  font-size: 20pt;
+  margin-top: 26pt;
+  font-size: 21pt;
+  letter-spacing: -0.01em;
 }
 .docx-view .docx-page h2 {
-  font-size: 16pt;
+  margin-top: 22pt;
+  font-size: 17pt;
 }
 .docx-view .docx-page h3 {
-  font-size: 13.5pt;
+  font-size: 14pt;
 }
-.docx-view .docx-page h4 {
+.docx-view .docx-page :is(h4, h5) {
   font-size: 12pt;
 }
-.docx-view .docx-page h5 {
-  font-size: 11pt;
-}
 .docx-view .docx-page h6 {
-  font-size: 11pt;
-  font-style: italic;
+  font-size: 12pt;
+  color: var(--fs-muted);
+}
+.docx-view .docx-page :is(h1, h2, h3, h4) + :is(h2, h3, h4, h5) {
+  margin-top: 8pt;
 }
 /* Paragraph styles from the docx.ts style map (Title, Subtitle, TOC Heading, Caption) */
 .docx-view .docx-page .doc-title {
   margin: 0 0 6pt;
-  padding-bottom: 6pt;
-  font-size: 28pt;
-  font-weight: 400;
+  font-size: 30pt;
   line-height: 1.15;
-  border-bottom: 1px solid var(--docx-border-muted);
+  letter-spacing: -0.02em;
 }
 .docx-view .docx-page .doc-subtitle {
-  margin: 0 0 16pt;
+  margin: 0 0 22pt;
   font-size: 14pt;
-  color: var(--vscode-descriptionForeground);
+  line-height: 1.4;
+  color: var(--fs-muted);
 }
 .docx-view .docx-page .doc-toc-heading {
   font-size: 14pt;
 }
 .docx-view .docx-page .doc-caption {
-  margin-top: -4pt;
-  font-size: 9pt;
-  font-style: italic;
-  color: var(--vscode-descriptionForeground);
-}
-.docx-view .docx-page .doc-empty {
-  color: var(--vscode-descriptionForeground);
+  font-size: 10pt;
+  color: var(--fs-muted);
 }
 .docx-view .docx-page a {
-  color: var(--vscode-textLink-foreground);
+  color: var(--fs-accent-ink);
   text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+  text-underline-offset: 0.18em;
 }
 .docx-view .docx-page a:hover {
-  color: var(--vscode-textLink-activeForeground, var(--vscode-textLink-foreground));
+  text-decoration-color: currentColor;
 }
 .docx-view .docx-page a:focus-visible {
-  outline: 1px solid var(--vscode-focusBorder);
-  outline-offset: 1px;
+  outline: 2px solid var(--fs-ring);
+  outline-offset: 2px;
+  border-radius: 2px;
 }
 .docx-view .docx-page a:not([href]) {
   color: inherit;
@@ -4022,47 +4141,61 @@ body.vscode-high-contrast-light .docx-view {
 }
 .docx-view .docx-page ul,
 .docx-view .docx-page ol {
-  margin: 0 0 8pt;
-  padding-left: 2em;
+  margin: 0 0 9pt;
+  padding-inline-start: 1.9em;
+}
+.docx-view .docx-page li :is(ul, ol) {
+  margin-bottom: 0;
+}
+.docx-view .docx-page li {
+  margin-bottom: 3pt;
+}
+.docx-view .docx-page li::marker {
+  color: var(--fs-muted);
 }
 .docx-view .docx-page li > p {
-  margin-bottom: 2pt;
+  margin-bottom: 3pt;
 }
 .docx-view .docx-page blockquote {
-  margin: 0 0 8pt;
-  padding: 4pt 12pt;
-  font-style: italic;
-  border-left: 3px solid var(--vscode-textBlockQuote-border, var(--docx-border));
-  background: var(--vscode-textBlockQuote-background, transparent);
+  margin: 0 0 12pt;
+  padding: 9pt 14pt;
+  border: 1px solid transparent;
+  border-radius: var(--fs-r-control);
+  background: color-mix(in srgb, var(--fs-ink) 6%, var(--fs-paper));
+}
+.docx-view .docx-page blockquote > :last-child {
+  margin-bottom: 0;
 }
 .docx-view .docx-page blockquote.intense,
 .docx-view .docx-page blockquote.intense-quote {
-  border-left-color: var(--vscode-textLink-foreground);
-  color: var(--vscode-textLink-foreground);
+  background: color-mix(in srgb, var(--fs-accent) 9%, var(--fs-paper));
 }
 .docx-view .docx-page pre,
 .docx-view .docx-page code {
-  font-family: var(--vscode-editor-font-family, monospace);
-  font-size: 0.9em;
+  font-family: var(--fv-mono-font);
+  font-size: 0.88em;
 }
 .docx-view .docx-page pre {
-  margin: 0 0 8pt;
-  padding: 8pt 10pt;
+  margin: 0 0 12pt;
+  padding: 10pt 13pt;
   overflow: auto;
-  background: var(--vscode-textCodeBlock-background, transparent);
-  border: 1px solid var(--vscode-contrastBorder, transparent);
-  border-radius: 4px;
+  border: 1px solid transparent;
+  border-radius: var(--fs-r-group);
+  background: color-mix(in srgb, var(--fs-ink) 6%, var(--fs-paper));
+  line-height: 1.5;
 }
 .docx-view .docx-page table {
-  margin: 0 0 8pt;
+  margin: 4pt 0 14pt;
   max-width: 100%;
   border-collapse: collapse;
+  font-size: 11pt; /* smaller than the text: a table that fits Word's page must fit here, with whole words */
+  line-height: 1.45;
 }
 .docx-view .docx-page th,
 .docx-view .docx-page td {
-  padding: 4px 8px;
+  padding: 6px 8px;
   vertical-align: top;
-  border: 1px solid var(--docx-border);
+  border: 1px solid var(--fs-edge);
 }
 /* Like Word, a long unbreakable word (URL, path) wraps inside its cell instead of widening the table past the page:
    viewer.js (docxFitTables) marks the cells of a too-wide table that need it. Not every cell: the table layout would
@@ -4071,6 +4204,7 @@ body.vscode-high-contrast-light .docx-view {
   overflow-wrap: anywhere;
 }
 .docx-view .docx-page th {
+  background: color-mix(in srgb, var(--fs-ink) 6%, var(--fs-paper));
   font-weight: 600;
   text-align: start;
 }
@@ -4084,9 +4218,9 @@ body.vscode-high-contrast-light .docx-view {
 }
 .docx-view .docx-page hr {
   height: 1px;
-  margin: 12pt 0;
+  margin: 18pt 0;
   border: 0;
-  background: var(--docx-border-muted);
+  background: var(--fs-edge);
 }
 .docx-view .docx-page sup,
 .docx-view .docx-page sub {
@@ -4099,16 +4233,19 @@ body.vscode-high-contrast-light .docx-view {
 .docx-view .docx-page kbd {
   padding: 1px 4px;
   font: 0.85em var(--vscode-editor-font-family, monospace);
-  border: 1px solid var(--docx-border);
-  border-radius: 3px;
+  border: 1px solid var(--fs-edge);
+  border-radius: 4px;
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .docx-page :is(pre, blockquote) {
+  border-color: var(--fs-line);
 }
 /* mammoth footnotes/endnotes (<li id="footnote-1">, ids possibly prefixed by the sanitizer) and comments (<dl>) */
 .docx-view .docx-page li[id*='footnote-'],
 .docx-view .docx-page li[id*='endnote-'],
 .docx-view .docx-page dt[id*='comment-'],
 .docx-view .docx-page dt[id*='comment-'] + dd {
-  font-size: 9pt;
-  color: var(--vscode-descriptionForeground);
+  font-size: 10pt;
+  color: var(--fs-muted);
 }
 .docx-view .docx-page dt[id*='comment-'] {
   margin-top: 6pt;
@@ -4120,19 +4257,21 @@ body.vscode-high-contrast-light .docx-view {
 
 /* ----- DOCX: WARNINGS ----- */
 .docx-view .docx-warnings {
-  margin: 0 0 16px;
-  font-size: 13px;
+  margin: 0 0 var(--fs-3);
+  border: 1px solid var(--fs-edge);
+  border-radius: var(--fs-r-group);
+  background: var(--fs-paper);
+  font-size: var(--fv-ui-size);
   line-height: 1.5;
-  color: var(--vscode-inputValidation-warningForeground, var(--vscode-editor-foreground));
-  background: var(--vscode-inputValidation-warningBackground, var(--vscode-editorWidget-background));
-  border: 1px solid var(--vscode-inputValidation-warningBorder, var(--vscode-editorWarning-foreground));
-  border-radius: 4px;
 }
 .docx-view .docx-warnings summary {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 6px 12px;
+  gap: 10px;
+  min-height: 36px;
+  padding: 6px 14px;
+  box-sizing: border-box;
+  border-radius: var(--fs-r-group);
   cursor: pointer;
   list-style: none;
   user-select: none;
@@ -4158,19 +4297,10 @@ body.vscode-high-contrast-light .docx-view {
   border-right: 1.5px solid currentColor;
   border-bottom: 1.5px solid currentColor;
   transform: rotate(-45deg);
-  transition: transform 120ms ease-in-out;
+  transition: transform var(--fs-motion);
 }
 .docx-view .docx-warnings[open] summary::after {
   transform: rotate(45deg);
-}
-/* Animations off (the OS setting, or VS Code's "Reduce Motion", which reaches the webview as a body class). */
-@media (prefers-reduced-motion: reduce) {
-  .docx-view .docx-warnings summary::after {
-    transition: none;
-  }
-}
-body.vscode-reduce-motion .docx-view .docx-warnings summary::after {
-  transition: none;
 }
 .docx-view .docx-warnings summary:focus-visible {
   outline: 2px solid var(--fs-ring);
@@ -4180,29 +4310,54 @@ body.vscode-reduce-motion .docx-view .docx-warnings summary::after {
   font-weight: 600;
 }
 .docx-view .docx-warnings-hint {
-  color: var(--vscode-descriptionForeground);
+  color: var(--fs-muted);
 }
 .docx-view .docx-warnings-list {
   max-height: 240px;
   margin: 0;
-  padding: 0 16px 10px 40px;
+  padding: 0 14px 10px 40px;
   overflow: auto;
+  color: var(--fs-muted);
 }
 .docx-view .docx-warnings-list li + li {
   margin-top: 2px;
 }
 .docx-view .docx-warning-count {
-  margin-left: 6px;
-  color: var(--vscode-descriptionForeground);
+  margin-inline-start: 6px;
 }
 
 @media (max-width: 720px) {
   .docx-view .docx-stack {
-    padding: 12px 8px 24px;
+    padding: var(--fs-3) var(--fs-2) var(--fs-5);
   }
   .docx-view .docx-page {
     min-height: 0;
-    padding: 24px 20px;
+    padding: var(--fs-6) 28px 40px;
+  }
+  .docx-view .docx-page .doc-title {
+    font-size: 24pt;
+  }
+}
+
+/* A narrow panel: the page is the panel, without an edge around it. */
+@media (max-width: 480px) {
+  .docx-view {
+    background: var(--fs-paper);
+  }
+  .docx-view .docx-stack {
+    padding: var(--fs-2) 0 var(--fs-5);
+  }
+  .docx-view .docx-warnings {
+    margin-inline: var(--fs-2);
+  }
+  .docx-view .docx-warnings summary {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
+  .docx-view .docx-page {
+    padding: var(--fs-3) var(--fs-4) var(--fs-5);
+    border: 0;
+    box-shadow: none;
   }
 }
 
@@ -4239,6 +4394,7 @@ body.vscode-high-contrast-light #app.pdf-app {
   color-scheme: light;
 }
 .pdf-body {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -4270,30 +4426,41 @@ body.vscode-high-contrast-light #app.pdf-app {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+
+/* No room for both: Page Up / Page Down and the "More" menu have the same. */
+@media (max-width: 300px) {
+  .pdf-group-pages .fv-icon-btn,
+  .pptx-group-slides .fv-icon-btn {
+    display: none;
+  }
+}
+
+/* The question for a password is the only thing to do: the bar keeps its place, without tools. */
+.pdf-locked .pdf-toolbar > * {
+  visibility: hidden;
+}
+
 /* ----- PDF: PAGES ----- */
 /* PDFViewer's container must be absolutely positioned (pdf.js checks it). */
 .pdf-container {
-  /* pdf.js page frame (pdf_viewer.css defaults to a 9px transparent border: white pages would vanish on a light editor). */
-  --page-margin: 10px auto 0;
-  --page-border: 1px solid var(--pdf-page-edge);
-  --pdfViewer-padding-bottom: 10px;
-  --pdf-page-edge: var(--vscode-contrastBorder, color-mix(in srgb, var(--vscode-editor-foreground) 22%, transparent));
+  --page-margin: var(--fs-4) auto 0;
+  --page-border: 1px solid var(--fs-edge);
+  --pdfViewer-padding-bottom: var(--fs-4);
 
   position: absolute;
   inset: 0;
   overflow: auto;
   /* Room for the vertical scroll bar is kept, so fitting a page to the width cannot make it come and go in turn. */
   scrollbar-gutter: stable;
-  /* Editor background, slightly tinted towards the foreground (as the DOCX view), so white pages stand out. */
-  background: color-mix(in srgb, var(--vscode-editor-background) 92%, var(--vscode-editor-foreground));
+  background: var(--fs-canvas);
   outline: none;
 }
-.pdf-container:focus-visible {
+.pdf-container:focus-visible:not(.pdf-quiet) {
   outline: 2px solid var(--fs-ring);
   outline-offset: -2px;
 }
 .pdf-container .pdfViewer .page {
-  box-shadow: 0 1px 4px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.2));
+  box-shadow: var(--fs-shadow-page);
 }
 
 /* ----- PDF: OVERLAY (loading, password) ----- */
@@ -4302,43 +4469,26 @@ body.vscode-high-contrast-light #app.pdf-app {
   inset: 0;
   z-index: 2;
   display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  padding: 48px 24px;
-  box-sizing: border-box;
   overflow: auto;
-  background: var(--vscode-editor-background);
-  color: var(--vscode-foreground);
+  background: var(--fs-canvas);
 }
 .pdf-loading {
-  margin: 0;
-  color: var(--vscode-descriptionForeground);
-}
-.pdf-password {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  width: 100%;
-  max-width: 420px;
-}
-.pdf-password-title {
-  margin: 0;
-  font-size: 1.35em;
-  font-weight: 600;
-}
-.pdf-password-message {
-  margin: 0;
-  line-height: 1.5;
+  margin: auto;
+  padding: var(--fs-5);
+  color: var(--fs-muted);
 }
 .pdf-password-row {
   display: flex;
-  gap: 8px;
-  margin-top: 4px;
+  gap: var(--fs-2);
+  width: 100%;
+  max-width: 340px;
+  margin-top: var(--fs-3);
 }
 .pdf-password-input {
   flex: 1;
   height: 30px;
 }
+
 /* ----- PDF: FIND BAR (floats over the pages, like the editor's find widget) ----- */
 .pdf-findbar {
   display: flex;
@@ -4376,21 +4526,29 @@ body.vscode-high-contrast-light #app.pdf-app {
     min-width: 0;
   }
 }
+@media (max-width: 280px) {
+  .pdf-findbar {
+    flex-wrap: wrap;
+  }
+  .pdf-find-input {
+    flex-basis: 100%;
+  }
+  .pdf-find-status {
+    flex: 1;
+  }
+}
 
 /* ----- PDF: OUTLINE SIDEBAR ----- */
 .pdf-sidebar {
-  flex: none;
-  width: 260px;
-  max-width: 40%;
-  overflow: auto;
-  background: var(--vscode-sideBar-background, var(--fv-chrome-bg));
-  color: var(--vscode-sideBar-foreground, var(--vscode-foreground));
-  border-right: 1px solid var(--vscode-sideBar-border, var(--fv-chrome-border));
-  font-family: var(--fv-ui-font);
-  font-size: var(--fv-ui-size);
+  width: 264px;
+}
+@media (min-width: 481px) {
+  .pdf-sidebar {
+    max-width: 40%;
+  }
 }
 .pdf-outline {
-  padding: 4px 0;
+  padding: var(--fs-2);
 }
 .pdf-outline-list {
   margin: 0;
@@ -4398,42 +4556,47 @@ body.vscode-high-contrast-light #app.pdf-app {
   list-style: none;
 }
 .pdf-outline-list .pdf-outline-list {
-  padding-left: 12px;
+  padding-inline-start: var(--fs-3);
 }
 .pdf-outline-row {
   display: flex;
   align-items: center;
-  min-height: 22px;
-  padding-left: 4px;
+  min-height: 30px;
+  padding-inline: 3px;
+  border-radius: var(--fs-r-control);
 }
 .pdf-outline-row:hover {
-  background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.12));
+  background: var(--fs-soft);
 }
 .pdf-outline-toggle {
-  min-width: 18px;
-  width: 18px;
-  height: 18px;
+  min-width: 24px;
+  width: 24px;
+  height: 24px;
   padding: 0;
+  border-radius: var(--fs-r-small);
+  color: var(--fs-muted);
 }
 .pdf-outline-toggle .fv-icon {
-  transition: transform 0.1s ease;
+  transition: transform var(--fs-motion);
 }
 .pdf-outline-toggle[aria-expanded='true'] .fv-icon {
   transform: rotate(90deg);
 }
 .pdf-outline-indent {
   flex: none;
-  width: 18px;
+  width: 24px;
 }
 .pdf-outline-link {
   flex: 1;
   min-width: 0;
-  padding: 2px 6px 2px 2px;
-  border: 1px solid transparent;
+  height: 28px;
+  padding: 0 var(--fs-1);
+  border: 0;
+  border-radius: var(--fs-r-small);
   background: transparent;
   color: inherit;
   font: inherit;
-  text-align: left;
+  text-align: start;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4451,15 +4614,9 @@ body.vscode-high-contrast-light #app.pdf-app {
 }
 
 /* ----- PDF: HIGH CONTRAST ----- */
-body.vscode-high-contrast .pdf-container .pdfViewer .page,
-body.vscode-high-contrast-light .pdf-container .pdfViewer .page {
-  box-shadow: none;
-}
-body.vscode-high-contrast .pdf-outline-row:hover,
-body.vscode-high-contrast-light .pdf-outline-row:hover {
-  outline: 1px dashed var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .pdf-outline-row:hover {
+  outline: 1px dashed var(--fs-accent);
   outline-offset: -1px;
-  background: transparent;
 }
 
 /* ----- PDF: MOTION ----- */
@@ -4467,17 +4624,9 @@ body.vscode-high-contrast-light .pdf-outline-row:hover {
    as a body class only. pdf.js marks a page that is still being drawn with an animated GIF, which cannot be stopped:
    it is left out, and the page stays blank until it is drawn. */
 @media (prefers-reduced-motion: reduce) {
-  .pdf-outline-toggle .fv-icon {
-    transition: none;
-  }
-
   .pdf-container .pdfViewer .page.loadingIcon::after {
     background-image: none;
   }
-}
-
-body.vscode-reduce-motion .pdf-outline-toggle .fv-icon {
-  transition: none;
 }
 
 body.vscode-reduce-motion .pdf-container .pdfViewer .page.loadingIcon::after {
@@ -4497,19 +4646,16 @@ body[data-kind='pptx'] {
 
 /* ----- PPTX: LAYOUT ----- */
 .pptx-app {
-  --pptx-canvas: color-mix(in srgb, var(--vscode-editor-background) 92%, var(--vscode-editor-foreground));
-  --pptx-page-border: var(--vscode-contrastBorder, color-mix(in srgb, var(--vscode-editor-foreground) 22%, transparent));
-  --pptx-thumb-border: var(--vscode-contrastBorder, color-mix(in srgb, var(--vscode-foreground) 22%, transparent));
-
   position: fixed;
   inset: 0;
   display: flex;
   flex-direction: column;
-  color: var(--vscode-foreground);
+  color: var(--fs-ink);
   outline: none;
 }
 
 .pptx-body {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -4550,13 +4696,15 @@ body[data-kind='pptx'] {
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  height: 18px;
-  padding: 0 7px 0 5px;
-  border-radius: 9px;
-  background: var(--vscode-badge-background, rgba(128, 128, 128, 0.3));
-  color: var(--vscode-badge-foreground, var(--vscode-foreground));
-  font-size: 11px;
+  gap: 5px;
+  height: 22px;
+  padding: 0 var(--fs-2);
+  box-sizing: border-box;
+  border: 1px solid transparent;
+  border-radius: var(--fs-r-small);
+  background: var(--fs-mid);
+  color: var(--fs-ink);
+  font-size: 12px;
 }
 
 .pptx-hidden-badge svg {
@@ -4567,25 +4715,34 @@ body[data-kind='pptx'] {
 .pptx-zoom-label {
   min-width: 46px;
   text-align: center;
-  color: var(--fs-ink);
   font-variant-numeric: tabular-nums;
 }
 
 @media (max-width: 480px) {
-  .pptx-title,
-  .pptx-zoom-label {
+  .pptx-title {
     display: none;
+  }
+}
+
+/* The eye alone; its name stays for screen readers. */
+@media (max-width: 300px) {
+  .pptx-title-wrap {
+    padding: 0;
+  }
+
+  .pptx-hidden-badge {
+    position: relative;
+  }
+
+  .pptx-hidden-badge > :last-child {
+    position: absolute;
+    clip-path: inset(50%);
   }
 }
 
 /* ----- PPTX: THUMBNAILS ----- */
 .pptx-thumbs {
-  flex: none;
-  width: calc(var(--pptx-thumb-w, 152px) + 50px);
-  overflow-x: hidden;
-  overflow-y: auto;
-  background: var(--fv-chrome-bg);
-  border-right: 1px solid var(--fv-chrome-border);
+  width: calc(var(--pptx-thumb-w, 152px) + 56px);
   outline: none;
 }
 
@@ -4604,8 +4761,8 @@ body[data-kind='pptx'] {
   right: 0;
   display: flex;
   align-items: flex-start;
-  gap: 6px;
-  padding: 0 12px 0 4px;
+  gap: var(--fs-2);
+  padding: 0 var(--fs-3) 0 var(--fs-1);
   cursor: pointer;
   user-select: none;
 }
@@ -4617,9 +4774,9 @@ body[data-kind='pptx'] {
   align-items: flex-end;
   gap: 2px;
   width: 22px;
-  color: var(--vscode-descriptionForeground);
-  font-size: 11px;
-  line-height: 14px;
+  color: var(--fs-muted);
+  font-size: 12px;
+  line-height: 16px;
   font-variant-numeric: tabular-nums;
 }
 
@@ -4634,22 +4791,24 @@ body[data-kind='pptx'] {
   width: var(--pptx-thumb-w, 152px);
   height: var(--pptx-thumb-h, 86px);
   overflow: hidden;
-  background: var(--fv-loading-a);
-  outline: 1px solid var(--pptx-thumb-border);
+  border-radius: var(--fs-r-small);
+  background: var(--fs-soft);
+  outline: 1px solid var(--fs-edge);
 }
 
 .pptx-thumb:hover .pptx-thumb-pic {
-  outline-color: var(--vscode-list-hoverForeground, var(--vscode-foreground));
+  outline-color: var(--fs-muted);
 }
 
-.pptx-thumb-current .pptx-thumb-pic {
-  outline: 2px solid var(--fv-accent);
-  outline-offset: 1px;
+.pptx-thumb-current .pptx-thumb-pic,
+.pptx-thumb-current:hover .pptx-thumb-pic {
+  outline: 2px solid var(--fs-accent-ink);
+  outline-offset: 2px;
 }
 
 .pptx-thumb-current .pptx-thumb-num {
-  color: var(--vscode-foreground);
-  font-weight: 600;
+  color: var(--fs-ink);
+  font-weight: 650;
 }
 
 /* Hidden slides: faded picture and a struck-through number (as in PowerPoint). */
@@ -4672,10 +4831,16 @@ body[data-kind='pptx'] {
   min-height: 0;
   display: flex;
   overflow: auto;
-  padding: 16px;
+  padding: var(--fs-5);
   box-sizing: border-box;
-  background: var(--pptx-canvas);
+  background: var(--fs-canvas);
   outline: none;
+}
+
+@media (max-width: 480px), (max-height: 480px) {
+  .pptx-stage {
+    padding: var(--fs-3);
+  }
 }
 
 /* margin: auto centres the slide and, unlike align-items: center, keeps an oversized slide fully scrollable. */
@@ -4685,12 +4850,8 @@ body[data-kind='pptx'] {
   margin: auto;
   overflow: hidden;
   background: #ffffff;
-  outline: 1px solid var(--pptx-page-border);
-  box-shadow: 0 2px 10px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.3));
-}
-
-.pptx-empty {
-  margin: auto;
+  outline: 1px solid var(--fs-edge);
+  box-shadow: var(--fs-shadow-page);
 }
 
 /* The slide: points, unscaled; viewer.js sets transform: scale(k). Paper colours in every theme. */
@@ -4725,7 +4886,9 @@ body[data-kind='pptx'] {
   border: 3pt solid rgba(0, 0, 0, 0.12);
   border-top-color: rgba(0, 0, 0, 0.45);
   border-radius: 50%;
-  animation: fv-spin 0.8s linear infinite;
+  animation:
+    fv-spin 0.8s linear infinite,
+    fv-appear var(--fs-motion) 150ms both; /* a slide that comes at once shows no spinner */
 }
 
 .pptx-el {
@@ -4985,18 +5148,16 @@ body[data-kind='pptx'] {
   display: flex;
   flex-direction: column;
   height: clamp(72px, 24%, 280px);
-  border-top: 1px solid var(--fv-chrome-border);
-  background: var(--vscode-editor-background);
+  border-top: 1px solid var(--fs-line);
+  background: var(--fs-page);
 }
 
 .pptx-notes-title {
   flex: none;
-  padding: 5px 12px 0;
-  color: var(--vscode-descriptionForeground);
-  font-size: 11px;
+  padding: var(--fs-3) var(--fs-5) 0;
+  color: var(--fs-muted);
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
   user-select: none;
 }
 
@@ -5004,9 +5165,9 @@ body[data-kind='pptx'] {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 4px 12px 10px;
-  color: var(--vscode-editor-foreground);
-  line-height: 1.5;
+  padding: var(--fs-1) var(--fs-5) var(--fs-4);
+  font-size: 14px;
+  line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
@@ -5019,24 +5180,22 @@ body[data-kind='pptx'] {
 }
 
 .pptx-notes-body.pptx-notes-empty {
-  color: var(--vscode-descriptionForeground);
-  font-style: italic;
+  color: var(--fs-muted);
+}
+
+@media (max-width: 480px), (max-height: 480px) {
+  .pptx-notes-title {
+    padding: var(--fs-2) var(--fs-3) 0;
+  }
+
+  .pptx-notes-body {
+    padding: 2px var(--fs-3) var(--fs-2);
+  }
 }
 
 /* ----- PPTX: HIGH CONTRAST & MOTION ----- */
-body.vscode-high-contrast .pptx-frame,
-body.vscode-high-contrast-light .pptx-frame {
-  box-shadow: none;
-}
-
-body.vscode-high-contrast .pptx-thumb:hover .pptx-thumb-pic,
-body.vscode-high-contrast-light .pptx-thumb:hover .pptx-thumb-pic {
-  outline: 1px dashed var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
-}
-
-body.vscode-high-contrast .pptx-thumb-current .pptx-thumb-pic,
-body.vscode-high-contrast-light .pptx-thumb-current .pptx-thumb-pic {
-  outline: 2px solid var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .pptx-thumb:not(.pptx-thumb-current):hover .pptx-thumb-pic {
+  outline: 1px dashed var(--fs-accent);
 }
 
 @media (prefers-reduced-motion: reduce) {
