@@ -9,12 +9,14 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build and test (${{ matrix.os }})
+  # The parts run at the same time, each on its own machine.
+  test:
+    name: ${{ matrix.part }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        part: [unit, webview 1/3, webview 2/3, webview 3/3, integration]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -26,27 +28,37 @@ jobs:
           cache: npm
 
       - run: npm ci
-      - run: npm run typecheck
-      - run: npm run typecheck:webview
       - run: npm run build
-      - run: npm test
+
+      - name: Type checks and unit tests
+        if: matrix.part == 'unit'
+        shell: bash
+        run: npm run typecheck && npm run typecheck:webview && npm test
 
       # Webview regression tests: the built dist/viewer.js in headless Chrome (puppeteer-core, no browser download).
       # GitHub's Linux and Windows runners have Google Chrome installed (CHROME_BIN). Here a missing browser FAILS the
       # step (FS_WEBVIEW_REQUIRE_BROWSER=1), so the regression net is never turned off silently; on a PC the suites skip.
       - name: Webview regression tests
-        run: npm run test:webview
+        if: startsWith(matrix.part, 'webview')
+        shell: bash
+        run: |
+          node test/build-tests.js
+          cd test/webview
+          node --test --test-concurrency=1 --test-reporter=spec --test-shard="${PART#webview }" "*.webview.test.js"
         env:
+          PART: ${{ matrix.part }}
           FS_WEBVIEW_REQUIRE_BROWSER: '1'
 
       # Integration tests in a real VS Code (@vscode/test-electron, latest stable). The download is cached in
       # .vscode-test, one cache per VS Code version, so a new stable release replaces the cache instead of adding to it.
       - name: Find the current stable VS Code version
         id: vscode
+        if: matrix.part == 'integration'
         shell: bash
         run: node -e "fetch('https://update.code.visualstudio.com/api/releases/stable').then((r) => r.json()).then((v) => console.log('version=' + v[0])).catch(() => console.log('version=unknown'))" >> "$GITHUB_OUTPUT"
 
       - name: Cache VS Code for integration tests
+        if: matrix.part == 'integration'
         uses: actions/cache@v4
         with:
           path: .vscode-test
@@ -54,19 +66,19 @@ jobs:
 
       # A failing run keeps its run folder (profile, logs, workspace copy) in FS_IT_TMPDIR; the next step uploads the logs.
       - name: Integration tests (Linux, virtual display)
-        if: runner.os == 'Linux'
+        if: matrix.part == 'integration' && runner.os == 'Linux'
         env:
           FS_IT_TMPDIR: ${{ runner.temp }}/filestudio-it
         run: xvfb-run -a npm run test:integration
 
       - name: Integration tests (Windows)
-        if: runner.os == 'Windows'
+        if: matrix.part == 'integration' && runner.os == 'Windows'
         env:
           FS_IT_TMPDIR: ${{ runner.temp }}/filestudio-it
         run: npm run test:integration
 
       - name: Upload integration test logs
-        if: failure()
+        if: failure() && matrix.part == 'integration'
         uses: actions/upload-artifact@v4
         with:
           name: integration-logs-${{ matrix.os }}
@@ -76,13 +88,26 @@ jobs:
       # vsce runs the `vscode:prepublish` script (type check + production build) before packaging. The npm
       # dependencies are bundled into dist/, so the package does not need node_modules.
       - name: Package VSIX
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.part == 'unit' && matrix.os == 'ubuntu-latest'
         run: npx --yes @vscode/vsce@4.0.0 package --no-dependencies
 
       - name: Upload VSIX
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.part == 'unit' && matrix.os == 'ubuntu-latest'
         uses: actions/upload-artifact@v4
         with:
           name: vsix
           path: '*.vsix'
           if-no-files-found: error
+
+  # The merge rules of dev and main require these two check names. always(): a skipped check would count as passed.
+  build:
+    name: Build and test (${{ matrix.os }})
+    needs: test
+    if: always()
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ubuntu-latest
+    steps:
+      - name: All parts passed
+        run: test "${{ needs.test.result }}" = success
