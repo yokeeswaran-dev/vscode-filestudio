@@ -15,10 +15,12 @@
 // Every run is isolated: its own --user-data-dir and --extensions-dir, all other extensions disabled, and the workspace
 // is a fresh temporary copy of test/samples (without large.xlsx). Tests never write into test/samples.
 'use strict';
+const { spawn } = require('child_process');
 const fs = require('fs');
+const net = require('net');
 const os = require('os');
 const path = require('path');
-const { runTests } = require('@vscode/test-electron');
+const { downloadAndUnzipVSCode } = require('@vscode/test-electron');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const SAMPLES = path.join(ROOT, 'test', 'samples');
@@ -70,6 +72,49 @@ function staleBuild() {
   return undefined;
 }
 
+/**
+ * Starts VS Code like runTests() of @vscode/test-electron, plus a private DevTools pipe (file descriptors 3 and 4, no TCP
+ * port) that the tests reach through the local socket FS_IT_CDP (webview-driver.js). Resolves with the exit code.
+ */
+async function runVSCode(options, runDir) {
+  const exe = options.vscodeExecutablePath || (await downloadAndUnzipVSCode(options));
+  const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\${path.basename(runDir)}` : path.join(runDir, 'cdp.sock');
+  const args = [
+    ...options.launchArgs,
+    '--remote-debugging-pipe',
+    '--no-sandbox',
+    '--disable-gpu-sandbox',
+    '--disable-updates',
+    '--skip-welcome',
+    '--skip-release-notes',
+    '--no-cached-data',
+    '--disable-workspace-trust',
+    `--extensionTestsPath=${options.extensionTestsPath}`,
+    `--extensionDevelopmentPath=${options.extensionDevelopmentPath}`,
+  ];
+  const child = spawn(exe, args, {
+    env: { ...process.env, ...options.extensionTestsEnv, FS_IT_CDP: socketPath },
+    stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+  });
+  child.stdout.pipe(process.stdout);
+  child.stderr.pipe(process.stderr);
+  const server = net.createServer((socket) => {
+    socket.on('error', () => {});
+    socket.pipe(child.stdio[3], { end: false });
+    child.stdio[4].pipe(socket, { end: false });
+  });
+  for (const pipe of [child.stdio[3], child.stdio[4]]) pipe.on('error', () => {}); // VS Code exited
+  await new Promise((resolve, reject) => server.once('error', reject).listen(socketPath, resolve));
+  return new Promise((resolve, reject) => {
+    child.once('error', reject);
+    child.once('exit', (code) => {
+      server.close();
+      for (const stream of child.stdio) stream?.destroy();
+      resolve(code ?? 1);
+    });
+  });
+}
+
 async function main() {
   const stale = staleBuild();
   if (stale) {
@@ -101,7 +146,6 @@ async function main() {
     extensionDevelopmentPath: ROOT,
     extensionTestsPath: path.join(__dirname, 'suite', 'index.js'),
     cachePath: path.join(ROOT, '.vscode-test'),
-    // runTests adds --disable-workspace-trust, --skip-welcome, --skip-release-notes, --disable-updates, --no-sandbox.
     launchArgs: [
       workspaceDir,
       `--user-data-dir=${userDataDir}`,
@@ -124,7 +168,7 @@ async function main() {
   const started = Date.now();
   let code = 1;
   try {
-    code = await runTests(options);
+    code = await runVSCode(options, runDir);
   } catch (err) {
     console.error(`[integration] ${(err && err.message) || err}`);
     code = 1;

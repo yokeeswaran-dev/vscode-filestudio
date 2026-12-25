@@ -83,7 +83,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
       assert.ok(!labels.some((l) => /split|wysiwyg/i.test(l)), `labels: ${labels}`);
       const textBtn = await view.eval(() => { const b = document.querySelector('.md-text-btn'); return { role: b.getAttribute('role'), checked: b.getAttribute('aria-checked'), mode: b.dataset.mode, title: b.title }; });
       assert.deepEqual([textBtn.role, textBtn.checked, textBtn.mode], [null, null, undefined]);
-      assert.match(textBtn.title, /plain text editor.*Open with FileStudio/);
+      assert.match(textBtn.title, /text editor in this tab\. To come back: Ctrl\+Shift\+V/); // 0.2.2 R7
       assert.deepEqual((await radios(view)).map((r) => [r.mode, r.checked, r.tab]), [['preview', 'true', 0], ['wysiwyg', 'false', -1]]);
       const toc = await view.eval(() => ({ pressed: document.querySelector('.md-toc-btn').getAttribute('aria-pressed'), hidden: document.querySelector('.md-toc').hidden, controls: document.querySelector('.md-toc-btn').getAttribute('aria-controls') }));
       assert.deepEqual(toc, { pressed: 'false', hidden: true, controls: 'md-toc' });

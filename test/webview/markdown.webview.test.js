@@ -237,7 +237,7 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
         await b.evaluate((x) => x.scrollIntoView({ block: 'center' }));
         await b.click();
         await H.sleep(150);
-        out.push(await b.evaluate((x) => ({ shown: (x.parentElement.querySelector('pre > code') || { innerText: '' }).innerText.replace(/\n$/, ''), clip: window.__clip.at(-1) })));
+        out.push(await b.evaluate((x) => ({ shown: (x.closest('.md-code-block').querySelector('pre > code') || { innerText: '' }).innerText.replace(/\n$/, ''), clip: window.__clip.at(-1) })));
       }
       return out;
     };

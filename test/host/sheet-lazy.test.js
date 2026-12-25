@@ -199,3 +199,102 @@ test('p11 r3: an edit over many rows of a sheet that is NOT lazy answers with th
   assert.equal(res.patches.length, 1);
   assert.equal(textAt({ rows: res.patches[0].rows }, 799, 0), 'n699');
 });
+
+test('lazy host: merge and Clear formats in rows not loaded before: the rows and the borders next to them are read; save, reopen', async () => {
+  const line = { style: 'thin', color: { argb: 'FFFF0000' } };
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('Data');
+  for (let r = 1; r <= 400; r++) sheet.getCell(r, 1).value = `v${r}`;
+  sheet.getCell('A301').font = { bold: true };
+  for (const a of ['A300', 'B300']) sheet.getCell(a).border = { bottom: line }; // the row above the merge
+  for (const a of ['A303', 'B303']) sheet.getCell(a).border = { top: line }; // the row below it
+  sheet.getRow(350).font = { italic: true };
+  const o = await openBook(Buffer.from(await workbook.xlsx.writeBuffer()));
+  host.createTestApi().answer('mergeClears', 'Merge');
+  const merge = await sendEdit(o, { kind: 'merge', sheetId: 's1', range: { r0: 300, c0: 0, r1: 301, c1: 1 } });
+  assert.equal(merge.accepted, true, merge.reason);
+  assert.deepEqual(merge.sheets?.[0].merges, [{ r0: 300, c0: 0, r1: 301, c1: 1 }]);
+  assert.equal((await sendEdit(o, { kind: 'clear', sheetId: 's1', ranges: [{ r0: 349, c0: 0, r1: 349, c1: 2 }], what: 'formats' })).accepted, true);
+  for (let a = 0; a < 280; a += 20) await getRows(o, a, a + 20); // far away: rows without edits are dropped
+  await o.events[0].undo();
+  await o.events[0].redo();
+  await o.doc.save(token);
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.readFile(o.uri.fsPath);
+  const ws = wb.getWorksheet('Data');
+  assert.deepEqual(['A301', 'B301', 'A302', 'B302'].map((a) => [ws.getCell(a).font?.bold, Object.keys(ws.getCell(a).border ?? {}).join()]), [[true, 'top'], [true, 'top'], [true, 'bottom'], [true, 'bottom']]);
+  const shown = await getRows(o, 349, 350);
+  const again = await openBook(fs.readFileSync(o.uri.fsPath));
+  assert.deepEqual((await getRows(again, 349, 350)).rows, shown.rows);
+  for (const c of [0, 1, 2]) assert.deepEqual(again.doc.model.lookOf('s1', 349, c), {});
+});
+
+test('lazy host: a merge or Clear formats of too many rows of a big sheet is refused; nothing changes', async () => {
+  host.lazyTuning.maxRequestRows = 50;
+  const o = await openBook(await bookBytes(400, 1));
+  for (const intent of [
+    { kind: 'merge', sheetId: 's1', range: { r0: 0, c0: 0, r1: 300, c1: 1 } },
+    { kind: 'clear', sheetId: 's1', ranges: [{ r0: 0, c0: 0, r1: 300, c1: 1 }], what: 'formats' },
+    { kind: 'clear', sheetId: 's1', ranges: [{ r0: 0, c0: 0, r1: 300, c1: 1 }], what: 'all' },
+  ]) {
+    const res = await sendEdit(o, intent);
+    assert.deepEqual([res.accepted, res.code], [false, 'blocked']);
+    assert.match(res.reason, /more than 10,000 rows|Change fewer rows/);
+  }
+  assert.equal(o.doc.hasUnsavedChanges, false);
+});
+
+// ----- 0.2.2 merge / clear: the answer of an edit whose changed rows have a gap that is not loaded -----
+
+for (const [name, intent, value] of [
+  ['clear contents', { kind: 'clear', what: 'contents' }, null],
+  ['clear formats', { kind: 'clear', what: 'formats' }, 'v350'],
+  ['clear all', { kind: 'clear', what: 'all' }, null],
+  ['style', { kind: 'style', delta: { italic: true } }, 'v350'],
+]) {
+  test(`lazy host: ${name} on two far ranges is accepted (the rows between them are not loaded); undo, redo, save`, async () => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet('Data');
+    for (let r = 1; r <= 400; r++) sheet.getCell(r, 1).value = `v${r}`;
+    for (const r of [5, 350]) sheet.getCell(r, 1).font = { bold: true };
+    const o = await openBook(Buffer.from(await workbook.xlsx.writeBuffer()));
+    const res = await sendEdit(o, { ...intent, sheetId: 's1', ranges: [{ r0: 4, c0: 0, r1: 4, c1: 0 }, { r0: 349, c0: 0, r1: 349, c1: 0 }] });
+    assert.equal(res.accepted, true, JSON.stringify(res));
+    assert.deepEqual(res.stale, [{ sheetId: 's1', start: 4, end: 350 }], 'the view reads the changed rows again');
+    assert.equal(o.doc.hasUnsavedChanges, true);
+    for (const step of ['undo', 'redo']) {
+      o.panel.posted.length = 0;
+      await o.events[0][step]();
+      const patch = await waitFor(() => o.panel.posted.find((m) => m.type === 'patch'), 5000, `patch after ${step}`);
+      assert.ok(patch.stale?.length || patch.patches.length, `${step}: the panel hears which rows changed`);
+    }
+    await o.doc.save(token);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(o.uri.fsPath);
+    const cell = wb.getWorksheet('Data').getCell('A350');
+    assert.equal(cell.value, value);
+    assert.equal(wb.getWorksheet('Data').getCell('A200').value, 'v200');
+  });
+}
+
+test('lazy host: Unmerge and a format on a part of a tall merge read all rows of the merge', async () => {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet('Data');
+  for (let r = 1; r <= 400; r++) sheet.getCell(r, 1).value = `v${r}`;
+  sheet.getCell('E100').value = 'master';
+  sheet.mergeCells('E100:F300');
+  const bytes = Buffer.from(await workbook.xlsx.writeBuffer());
+  const part = { r0: 199, c0: 4, r1: 199, c1: 4 };
+  const styled = await openBook(bytes);
+  const st = await sendEdit(styled, { kind: 'style', sheetId: 's1', ranges: [part], delta: { bold: true } });
+  assert.equal(st.accepted, true, JSON.stringify(st));
+  assert.deepEqual(styled.doc.model.lookOf('s1', 299, 5).font, { bold: true }, 'the whole merged area');
+  const o = await openBook(bytes);
+  const res = await sendEdit(o, { kind: 'unmerge', sheetId: 's1', range: part });
+  assert.equal(res.accepted, true, JSON.stringify(res));
+  assert.deepEqual(res.sheets?.[0].merges, []);
+  // The range of an unmerge can be a whole column: only the rows of its merges count.
+  await o.events[0].undo();
+  const col = await sendEdit(o, { kind: 'unmerge', sheetId: 's1', range: { r0: 0, c0: 4, r1: 1048575, c1: 4 } });
+  assert.equal(col.accepted, true, JSON.stringify(col));
+});

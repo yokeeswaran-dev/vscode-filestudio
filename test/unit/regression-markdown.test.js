@@ -93,6 +93,6 @@ test('H6-F1: srcset of <img> and <picture><source> are rewritten through resolve
   const html = md('<img srcset="img/a.png 1x, img/a@2x.png 2x" src="img/a.png">\n\n<picture><source srcset="img/b.png 1x"><img src="img/c.png"></picture>', {
     resolveResource: (href) => `https://res.test/${href}`,
   });
-  assert.match(html, /<img data-source-line="0" srcset="https:\/\/res\.test\/img\/a\.png 1x, https:\/\/res\.test\/img\/a@2x\.png 2x" src="https:\/\/res\.test\/img\/a\.png">/);
+  assert.match(html, /<img data-source-line="0" data-src="img\/a\.png" srcset="https:\/\/res\.test\/img\/a\.png 1x, https:\/\/res\.test\/img\/a@2x\.png 2x" src="https:\/\/res\.test\/img\/a\.png">/);
   assert.match(html, /<source srcset="https:\/\/res\.test\/img\/b\.png 1x">/);
 });
