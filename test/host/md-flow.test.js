@@ -174,6 +174,25 @@ test('R2: Edit is not available on return (kill switch): Preview, and the init s
   assert.equal(back.init.returnMode, 'wysiwyg');
 });
 
+test('Edit did not load (reloadPage): a new page, nothing posted to the old one, then an init in Edit at the line; the next init is a normal one', async () => {
+  const opened = await openMd('flow-reload.md');
+  await setMode(opened, 'wysiwyg');
+  const html = opened.panel.webview.html;
+  opened.panel.posted.length = 0;
+  opened.panel.send({ type: 'reloadPage', line: 120 });
+  await waitFor(() => opened.panel.webview.html !== html, 3000, 'the new page');
+  opened.panel.send({ type: 'setMode', mode: 'wysiwyg' }); // a late message of the old page
+  await tick(50);
+  assert.deepEqual(opened.panel.posted.filter((m) => m.type !== 'editState'), []);
+  opened.panel.send({ type: 'ready' });
+  const init = await waitFor(() => lastOf(opened.panel, 'init'), 3000, 'init');
+  assert.deepEqual([init.mode, init.startLine, init.returnMode, init.reloaded], ['wysiwyg', 120, 'wysiwyg', true]);
+  opened.panel.posted.length = 0;
+  opened.panel.send({ type: 'ready' });
+  const next = await waitFor(() => lastOf(opened.panel, 'init'), 3000, 'the next init');
+  assert.deepEqual([next.mode, next.startLine, next.reloaded], ['wysiwyg', undefined, undefined]);
+});
+
 // ===== R5, R6: context key and status bar item =====
 
 test('R5/R6: after Text edit the context key is true and the status item says "Back to Edit" / "Back to Preview"', async () => {

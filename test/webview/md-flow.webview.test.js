@@ -320,4 +320,57 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
       assert.ok(status.includes(reason), status);
     });
   });
+
+  // On GitHub VS Code delivered one program file of the editor empty, one time; the page keeps such a module as broken.
+  /** The first shared chunk that is asked for from now on arrives as an empty file, `times` times (raise `times` of the result for more). */
+  async function breakChunks(page, times) {
+    const broken = [];
+    broken.times = times;
+    await page.setCacheEnabled(false);
+    await page.setRequestInterception(true);
+    page.on('request', (req) => {
+      if (broken.length < broken.times && (!broken[0] || broken[0] === req.url()) && /\/dist\/chunks\/chunk-[^/]+\.js$/.test(req.url())) {
+        broken.push(req.url());
+        void req.respond({ status: 200, contentType: 'text/javascript', body: '' });
+      } else void req.continue();
+    });
+    return broken;
+  }
+  const reloadAsked = (view) => view.page.waitForFunction(() => window.__posted.some((m) => m.type === 'reloadPage'), { timeout: 20000, polling: 50 });
+
+  test('Edit does not load one time: the page asks for a reload, then Edit opens at the same line, without a message', async (h) => {
+    const host = mdHost('flow-chunk.md', DOC, { startLine: 120 });
+    return h.use(host, { height: 500 }, async (view) => {
+      await sleep(300);
+      const broken = await breakChunks(view.page, 1);
+      await view.page.click('.md-modes [data-mode="wysiwyg"]');
+      await reloadAsked(view);
+      assert.equal(broken.length, 1);
+      assert.deepEqual(host.modes, ['wysiwyg'], 'the host was not sent back to Preview');
+      const [asked] = await view.posted('reloadPage');
+      assert.ok(Math.abs(asked.line - 120) <= 2, `line ${asked.line}`);
+      await view.reload();
+      await waitEditor(view);
+      await sleep(500);
+      assert.deepEqual(await view.posted('reloadPage'), []);
+      const line = await textEditLine(view);
+      assert.ok(Math.abs(line - 120) <= 2, `line ${line}`);
+    });
+  });
+
+  test('Edit does not load after the reload either: Preview with the message, no endless reload; choosing Edit again asks again', async (h) => {
+    const host = mdHost('flow-chunk2.md', DOC);
+    return h.use(host, { ignoreErrors: /Could not load the Edit mode editor/ }, async (view) => {
+      const broken = await breakChunks(view.page, 1);
+      await view.page.click('.md-modes [data-mode="wysiwyg"]');
+      await reloadAsked(view);
+      broken.times = 2;
+      await view.reload();
+      await view.page.waitForFunction(() => document.querySelector('.md-status')?.textContent.includes('Edit mode could not be loaded.'), { timeout: 20000, polling: 50 });
+      assert.equal(host.mode, 'preview');
+      assert.deepEqual(await view.posted('reloadPage'), []);
+      await view.page.click('.md-modes [data-mode="wysiwyg"]');
+      await reloadAsked(view);
+    });
+  });
 });

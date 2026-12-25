@@ -117,6 +117,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A switch between **Preview** and **Edit** keeps the place you were reading, also inside a long Markdown table or code
   block. Before, Edit started at the top of the file. Some blocks go to their first line: see **Known limitations** in
   the README.
+- If VS Code delivers a part of the Edit mode editor incorrectly, FileStudio loads the page again by itself and opens Edit
+  at the same place. Before, it went back to Preview, and Edit did not work in that tab any more.
 - When Edit starts at a place in the file, the cursor is there too. Before, the first arrow key jumped to the top.
 - In Edit, keys pressed right after the editor gets the focus (for example with Tab) work at the cursor. Before, on a busy
   PC they could change the top of the file.

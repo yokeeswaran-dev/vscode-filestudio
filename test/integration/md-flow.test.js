@@ -162,6 +162,21 @@ suite('Markdown round trip with Text edit (0.2.2, real VS Code)', () => {
     }
   });
 
+  test('Edit did not load (reloadPage): the page really loads again and the panel stays in Edit', async () => {
+    const { uri, t } = await openCopy('zz-flow-reload.md');
+    try {
+      await t.post(uri.toString(), { type: 'setMode', mode: 'wysiwyg' });
+      await t.post(uri.toString(), { type: 'reloadPage', line: 120 });
+      assert.equal(t.state(uri.toString()).viewReady, false, 'the old page is gone');
+      await webviewReady(t, uri);
+      await h.sleep(1000); // the webview would tell the host if it went to another mode
+      assert.equal(t.state(uri.toString()).markdownMode, 'wysiwyg');
+    } finally {
+      await h.closeAll();
+      h.deleteFile(uri);
+    }
+  });
+
   test('R2: kill switch turned on while in text -> back: Preview, and the log says why', async () => {
     const config = vscode.workspace.getConfiguration('fileStudio');
     const { uri, t } = await openCopy('zz-flow-kill.md');

@@ -10839,9 +10839,10 @@ function formatCount(n) {
  * @typedef {{ type?: string, kind?: string, fileName?: string, html: string, toc?: MdTocEntry[], source?: string,
  *   mode?: string, version: number, readOnly?: boolean, editState?: EditState, blocks?: MdSourceBlock[], eol?: string,
  *   limits?: { wysiwyg: boolean, reason?: string, weight?: number }, resourceBase?: string, startLine?: number,
- *   returnMode?: string, preview?: MdPreviewSettings }} MdMessage  Fields shared by `init` (kind 'markdown') and
+ *   returnMode?: string, reloaded?: boolean, preview?: MdPreviewSettings }} MdMessage  Fields shared by `init` (kind 'markdown') and
  *   `markdownUpdate` (`readOnly`: the document cannot be edited, task checkboxes are disabled; an update without it
  *   keeps the current state). `startLine` / `returnMode` (0.2.2, init only): the way back from Text edit.
+ *   `reloaded` (0.2.2, init only): the page was loaded again because the Edit mode editor did not load.
  * @typedef {{ lineHeight?: number, fontSize?: number, fontFamily?: string, doubleClickToTextEdit?: boolean }} MdPreviewSettings  (0.2.2) settings the Preview follows
  * @typedef {{ key: string, dark: boolean, variables: Record<string, string | boolean> }} MdMermaidTheme
  *   Mermaid 'base' theme whose themeVariables are derived from the VS Code theme's colours (see mdMermaidTheme);
@@ -11035,7 +11036,9 @@ function showMarkdown(msg) {
     const large = html.length > MD_LARGE_DOCUMENT_CHARS;
     // (0.2.2) The way back from Text edit starts at the text editor's line; a position this webview saved itself wins.
     const startLine = typeof msg.startLine === 'number' && Number.isInteger(msg.startLine) && msg.startLine >= 0 ? msg.startLine : null;
-    const own = mdReadSavedScroll();
+    mdx.reloaded = msg.reloaded === true;
+    mdx.reloading = false;
+    const own = mdx.reloaded && startLine !== null ? null : mdReadSavedScroll();
     const saved = own ?? (startLine === null ? null : { line: startLine, offset: 0, top: 0 });
     mdx.startLine = !own && mode === 'wysiwyg' ? startLine : null;
     const raws = mdParseBlocks(html);
@@ -14779,6 +14782,10 @@ const mdx = {
   startLine: /** @type {number | null} */ (null),
   /** (0.2.2) Edit -> Preview: the preview scrolls to this source line when its rendering arrives. @type {number | null} */
   previewLine: /** @type {number | null} */ (null),
+  /** (0.2.2) This page was loaded again after the Edit mode editor did not load. */
+  reloaded: false,
+  /** (0.2.2) The host was asked to load the page again. */
+  reloading: false,
 };
 
 /** @type {MdFrame | null} */
@@ -17261,8 +17268,17 @@ async function mdwEnter() {
   try {
     mw = await mdwLoad();
   } catch (err) {
+    if (session !== mdw.session || mdx.reloading) return;
+    // VS Code can deliver a broken program file once, and a page keeps a broken module: only a new page can load it again.
+    if (!mdx.reloaded) {
+      mdx.reloading = true;
+      log('warn', `Could not load the Edit mode editor, loading the page again: ${mdErrorMessage(err)}`);
+      post(mdx.startLine === null ? { type: 'reloadPage' } : { type: 'reloadPage', line: mdx.startLine });
+      return;
+    }
+    mdx.reloaded = false; // choosing Edit again loads the page again
     logError('Could not load the Edit mode editor', err);
-    if (session === mdw.session) mdFallbackToPreview(MD_WYSIWYG_LOAD_FAILED);
+    mdFallbackToPreview(MD_WYSIWYG_LOAD_FAILED);
     return;
   }
   if (session !== mdw.session || mdState.mode !== 'wysiwyg' || mdFrame !== frame) return;

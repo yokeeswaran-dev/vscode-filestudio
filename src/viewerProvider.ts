@@ -202,6 +202,8 @@ export type HostMessage =
       startLine?: number;
       /** (0.2.2) Only on the way back from Text edit: the mode the user left in (`mode` is Preview when Edit is off now). */
       returnMode?: MarkdownMode;
+      /** (0.2.2) The answer to `reloadPage`: a second failure shows the Preview instead of loading the page again. */
+      reloaded?: true;
     }
   | {
       type: 'init';
@@ -433,6 +435,8 @@ export type WebviewMessage =
    * `line` (0.2.2, 'text' only): the source line at the top of the panel; the text editor shows it at the top.
    */
   | { type: 'setMode'; mode: MarkdownModeRequest; line?: number }
+  /** (0.2.2) The Edit mode editor did not load: load the page again and open Edit at `line`. A page cannot load a broken module twice. */
+  | { type: 'reloadPage'; line?: number }
   /** P6 WYSIWYG: answer to `flushRequest`, sent after the flush's edit message. */
   | { type: 'flushed'; id: number }
   /** (0.2.1 D5) Save a Mermaid diagram as an image: `data` is the SVG text, or the PNG bytes as base64. The host asks where. */
@@ -1173,6 +1177,11 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
       const valid = typeof line === 'number' && Number.isInteger(line) && line >= 0 && line < MD_MAX_LINE;
       return valid ? { type: 'setMode', mode: 'text', line } : { type: 'setMode', mode: 'text' };
     }
+    case 'reloadPage': {
+      if (kind !== 'markdown') return undefined;
+      const line = toInt(raw.line, 0, MD_MAX_LINE - 1);
+      return line === undefined ? { type: 'reloadPage' } : { type: 'reloadPage', line };
+    }
     case 'flushed': {
       const id = toIndex(raw.id, Number.MAX_SAFE_INTEGER);
       return id === undefined ? undefined : { type: 'flushed', id };
@@ -1348,6 +1357,13 @@ class ViewerSession implements vscode.Disposable {
 
   get isDisposed(): boolean {
     return this.disposed;
+  }
+
+  /** Loads the page again; nothing is posted until the new page reports 'ready'. */
+  reload(html: string): void {
+    this.ready = false;
+    this.armReadyTimer();
+    this.panel.webview.html = html;
   }
 
   /** Disposes `disposable` together with the panel. */
@@ -7139,6 +7155,8 @@ class MarkdownView {
   private mode: MarkdownMode;
   /** (0.2.2) Set when the way back from Text edit made this view; the first init carries it, then it is cleared. */
   private back: MdReturn | undefined;
+  /** (0.2.2) The Edit mode editor did not load and the page is loaded again; the next init says so, then it is cleared. */
+  private reloaded = false;
   /** (0.2.2) Set when a link opened this view: the heading or line to show after the first init. */
   private link: Extract<HostMessage, { type: 'scrollToFragment' }> | undefined;
   private readonly docState: MdDocState;
@@ -7214,6 +7232,12 @@ class MarkdownView {
         return saveDiagramImage(this.document.uri, msg);
       case 'openDiagram':
         return openDiagramTab(this.extensionUri, this.document.uri, msg, this.session.panel.viewColumn);
+      case 'reloadPage':
+        getLog().warn(`[markdown] ${this.session.fileName}: the Edit mode editor did not load; loading the page again`);
+        this.mode = 'wysiwyg';
+        this.back = { mode: 'wysiwyg', line: msg.line, back: false, column: this.session.panel.viewColumn };
+        this.reloaded = true;
+        return this.session.reload(getHtml(this.session.webview, this.extensionUri, 'markdown', this.session.fileName));
       default:
         // A link to this very document (readme.md#usage) scrolls the preview instead of opening the source.
         return handleCommonMessage(this.session, msg, {
@@ -7281,6 +7305,8 @@ class MarkdownView {
     if (!rendered) return;
     const back = this.back;
     this.back = undefined;
+    const reloaded = this.reloaded;
+    this.reloaded = false;
     this.session.post({
       type: 'init',
       kind: 'markdown',
@@ -7291,6 +7317,7 @@ class MarkdownView {
       editState: this.editState,
       ...(back?.line === undefined ? {} : { startLine: back.line }),
       ...(back ? { returnMode: back.mode } : {}),
+      ...(reloaded ? { reloaded } : {}),
     });
     const link = this.link;
     this.link = undefined;
