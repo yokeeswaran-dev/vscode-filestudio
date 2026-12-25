@@ -97,6 +97,21 @@ H.suite('markdown preview: a link goes there or says why (T1)', ({ test }) => {
     });
   });
 
+  test('Edit mode: a link to a missing name in a file with many comments that never end answers at once', async (h) => {
+    const host = mdHost('comments.md', `# Top\n\na ${'<!--'.repeat(30000)}`, { mode: 'wysiwyg' });
+    await h.use(host, {}, async (view) => {
+      await view.page.waitForFunction(() => document.querySelector('.md-wysiwyg:not([hidden]) .ProseMirror'), { timeout: 20000, polling: 50 });
+      await view.eval(() => {
+        window.addEventListener('message', (e) => e.data.type === 'scrollToFragment' && (window.__t0 = performance.now()), true);
+        window.addEventListener('message', (e) => e.data.type === 'scrollToFragment' && (window.__ms = performance.now() - window.__t0));
+      });
+      await view.push({ type: 'scrollToFragment', fragment: 'nowhere' });
+      await view.page.waitForFunction(() => window.__ms !== undefined);
+      const ms = await view.eval(() => window.__ms);
+      assert.ok(ms < 200, `${Math.round(ms)} ms`);
+    });
+  });
+
   test('# and #top go to the top without a message; Enter on a link does the same as a click', async (h) => {
     await h.use(mdHost('links.md', LINK_DOC), {}, async (view) => {
       for (const name of ['up', 'hash']) {
@@ -408,6 +423,30 @@ H.suite('markdown preview: Back after a jump (T3)', ({ test }) => {
       await press(view, 'Alt+ArrowRight');
       assert.equal(await top(view), now, 'the new jump cleared Forward');
       assert.deepEqual(view.host.edits, []);
+    });
+  });
+
+  test('Back after text was added above and the block of the place was drawn again: the same place', async (h) => {
+    const rows = Array.from({ length: 80 }, (_, r) => `| row ${r}${r === 45 ? ' [go](#end)' : ''} | x |`).join('\n');
+    const doc = `# Start\n\n${fill(10)}\n\n| a | b |\n| --- | --- |\n${rows}\n\n${Array.from({ length: 20 }, (_, i) => `## Part ${i}\n\n${fill(4)}`).join('\n\n')}\n\n## End\n\n${fill(30)}\n`;
+    const host = mdHost('jump.md', doc);
+    await h.use(host, { height: 500 }, async (view) => {
+      const rowTop = () => view.eval(() => [...document.querySelectorAll('.md-article tr')].find((r) => r.textContent.includes('row 40')).getBoundingClientRect().top - document.querySelector('.md-view').getBoundingClientRect().top);
+      await view.eval(() => [...document.querySelectorAll('.md-article tr')].find((r) => r.textContent.includes('row 40')).scrollIntoView());
+      await wait(200);
+      const was = await rowTop();
+      await follow(view, 'go');
+      const change = async (next) => {
+        host.text = next;
+        host.version++;
+        await view.push(host.update());
+        await wait(400);
+      };
+      await change(`${fill(40, 'New')}\n\n${host.text}`);
+      await change(host.text.replace('| row 3 |', '| row 3! |'));
+      await press(view, 'Alt+ArrowLeft');
+      await wait(300);
+      near(await rowTop(), was, 'row 40');
     });
   });
 

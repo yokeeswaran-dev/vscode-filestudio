@@ -12,24 +12,26 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 #### Spreadsheets (`.xlsx`)
 
 - You can now **insert and delete rows and columns** in `.xlsx` workbooks (right-click a cell or a row or column header,
-  or use the toolbar) and **sort** all rows by a column (right-click; row 1 is the header and stays on top). Formulas, defined names, conditional formats, data validation, merged cells,
-  links, notes, the filter range and frozen panes move with the cells, as in Excel, on every sheet.
+  or use the toolbar) and **sort** all rows by a column (right-click; row 1 is the header and stays on top). Formulas,
+  defined names, conditional formats, data validation, merged cells, links, notes, the filter range and frozen panes move
+  with the cells, as in Excel. Formulas on other sheets change too.
 - A **toolbar** above the grid: bold, italic, underline, font colour, fill colour, borders, alignment, wrap text,
   number formats, merge and unmerge, and insert or delete a row or column. Ctrl+B, Ctrl+I and Ctrl+U work too.
-- **Merge cells** (toolbar or right-click). FileStudio asks first when other cells than the upper-left one have a value,
-  because only that value stays. The format and the borders of the merged cells are the same as in Excel.
+- **Merge cells** (toolbar or right-click). Only the value of the upper-left cell stays, so FileStudio asks first when
+  other cells have a value too. The format and the borders of the merged cells are the same as in Excel.
 - **Clear formats** and **Clear all** (contents and formats) in the right-click menu. Both also unmerge merged cells.
 - **Sheet tabs:** right-click a tab to insert, rename, duplicate, delete, move, colour, hide or unhide a sheet, or drag
   a tab to move it. Formulas that use a renamed sheet get the new name. Deleting a sheet asks first.
 - **Row height and column width:** drag the border between two row or column headers, or double-click it to fit the text.
+  You can also right-click a header and type the size.
 - **Find and Replace** (Ctrl+F, Ctrl+H): search values or formulas, in one sheet or in all sheets, with Excel's wildcards
   `*`, `?` and `~`, or with a regular expression.
 - **Column filter:** show only the rows with the values you choose. It changes only your view, never the file.
 - Every change is one undo step, and only the changed parts of the file are written when you save.
-- If a change cannot be made exactly as Excel makes it, FileStudio does not make it and says why in the status bar
-  (for example "Rows 5-6 are used by formulas. Deleting them would break these formulas. Clear the cells instead, or
-  change the formulas first. Where: Data!A2."). See **Known limitations**
-  in the README.
+- If a change cannot be made exactly as Excel makes it, FileStudio does not make it and says why in the status bar.
+  For example, it does not delete a row that a formula uses. In a workbook with a very large sheet (more than about 3 MB
+  of sheet data), threaded comments, charts or pivot tables, you cannot insert, delete or sort rows and columns, or
+  rename, delete or duplicate sheets. See **Known limitations** in the README.
 
 #### Markdown (`.md`, `.markdown`)
 
@@ -90,24 +92,33 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 #### Spreadsheets (`.xlsx`)
 
+- A workbook made to do harm can no longer change how FileStudio shows and saves the workbooks you open after it.
+- A small file with a name or a merged area over a whole sheet, or with a row number that Excel does not allow, no longer
+  stops VS Code's extensions. FileStudio opens it, or says why it cannot.
+- On Windows, a hidden file stays hidden after a save when its name has letters such as "ü".
 - On Windows, **saving** no longer waits up to 10 seconds when the company network (domain) does not answer, for example
   without VPN. In that case a save could also reset special file permissions. Now they stay.
 
 #### Spreadsheets and delimited text (`.xlsx`, `.csv`, `.tsv`, `.psv`, `.ssv`)
 
-- Ctrl+A and then fast typing in a cell, the name box or the Find bar keeps every letter. Before, VS Code could select
-  the new text again, so the next letter replaced the first ones.
+- Ctrl+A and then fast typing in a cell, the name box or the Find bar keeps every letter. Before, a later letter could
+  replace the first ones.
 - Ctrl+Z in the name box undoes the typing there. Before, it undid the last change of the file.
 - In `.csv`, `.tsv`, `.psv` and `.ssv` files, a right click on a row or column header always acts on that row or column.
   Before, it could act on the selected cells instead, for example "Delete 4 columns" when A1:D1 was selected.
 - Screen readers no longer announce an editable grid as read-only.
+- **Find** with a regular expression that has many optional parts (`?`) says that the pattern is too slow. Before, it could
+  block VS Code's extensions.
 
 #### Markdown (`.md`, `.markdown`)
 
-- A switch between **Preview** and **Edit** keeps the place you were reading. Before, Edit started at the top of the file.
+- A switch between **Preview** and **Edit** keeps the place you were reading, also inside a long Markdown table or code
+  block. Before, Edit started at the top of the file. Some blocks go to their first line: see **Known limitations** in
+  the README.
 - When Edit starts at a place in the file, the cursor is there too. Before, the first arrow key jumped to the top.
 - In Edit, keys pressed right after the editor gets the focus (for example with Tab) work at the cursor. Before, on a busy
   PC they could change the top of the file.
+- In Edit, fast typing right after **Enter** stays in the new paragraph. Before, a part of it could go into the next one.
 - The text in **Mermaid** diagram boxes is complete and centred. Before, letters such as "g" and "p" lost their bottom part.
 - **Right-to-left text** (`dir="rtl"`): task checkboxes and the bars of quotes and alerts are on the right side of the text.
   Before, the checkbox covered the first word. Code in such text stays left-to-right.

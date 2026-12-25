@@ -374,6 +374,28 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
     });
   });
 
+  // The room was a CSS variable on the view: every element of the article got its style again when a table came near (20-90 ms).
+  test('the room is set on the buttons of the code blocks only, also on blocks that come later', async (h) => {
+    const host = mdHost('t.md', `\`\`\`js\none\n\`\`\`\n\n${DOC}`);
+    await h.use(host, { width: 900, height: 600 }, async (view) => {
+      const rooms = () => view.eval(() => {
+        const v = document.querySelector('.md-view');
+        const of = (el) => getComputedStyle(el).getPropertyValue('--md-room').trim();
+        return { view: getComputedStyle(v).scrollPaddingTop, article: of(document.querySelector('.md-article')), text: of(document.querySelector('.md-article h1')), tools: [...document.querySelectorAll('.md-code-tools')].map(of) };
+      });
+      await tableAt(view, 'Main', -300);
+      const one = await rooms();
+      assert.ok(parseFloat(one.view) > 30);
+      assert.deepEqual(one, { view: one.view, article: '', text: '', tools: [one.view] });
+      host.text += '\n```js\ntwo\n```\n';
+      host.version++;
+      await view.push(host.update());
+      await settle(view);
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual((await rooms()).tools, [one.view, one.view]);
+    });
+  });
+
   test('an image above that loads late: the rows stay where they are', async (h) => {
     let load;
     const wait = new Promise((r) => (load = r));

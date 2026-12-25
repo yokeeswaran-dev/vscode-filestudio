@@ -2879,8 +2879,8 @@ async function windowsMetadataOf(file: string): Promise<string> {
     const acl = (await fsp.readFile(saved, 'utf16le')).split(/\r?\n/)[1] ?? '';
     const own = acl.split(/(?=\(\w+;\w*;)/).filter((entry) => entry.startsWith('(') && !/^\(\w+;(?:\w\w)*ID/.test(entry)).sort();
     const attrs = await run('attrib');
-    const at = attrs.toLowerCase().indexOf(file.toLowerCase());
-    const flags = at > 0 ? (attrs.slice(0, at).toUpperCase().match(/[HS]/g) ?? []).join('') : '';
+    // The flags are before the path. The path itself is in the console code page: it can differ from `file`.
+    const flags = (/^(.*?)(?:[a-z]:|\\\\)/i.exec(attrs)?.[1].toUpperCase().match(/[HS]/g) ?? []).join('');
     return [...own, flags].join('|');
   } catch {
     return '';
@@ -4369,7 +4369,8 @@ function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: Rows
  * What the file must hold after `plan` (check V3, contract §4.2), read from the DISPLAY model after the edit was applied:
  * a cell the user changed has the value the grid shows, or the formula (its cached value is not checked until P5).
  * Those cells are in the last operation (a merge adds its area after them), of each sheet for a Replace All over the workbook.
- * A cell that takes the format of another cell (merge, Clear formats) has the format the grid shows too.
+ * A cell that takes the format of another cell (merge, Clear formats) has the format the grid shows too. The content of a cell
+ * with only a new format is not expected here: the grid does not know it exactly (verifyKeptContent compares it with the file).
  */
 function displayExpectations(model: WorkbookModel, plan: Edit): CellExpectation[] {
   const { ops } = plan.after;
@@ -4383,7 +4384,8 @@ function displayExpectations(model: WorkbookModel, plan: Edit): CellExpectation[
       const st = model.cellState(`s${op.sheet}`, r, c);
       if (!st) continue;
       const look = patch.styleFrom !== undefined || patch.edges ? { look: model.lookOf(`s${op.sheet}`, r, c) } : {};
-      out.push(st.formula !== undefined ? { sheet: op.sheet, r, c, formula: st.formula, ...look } : { sheet: op.sheet, r, c, value: st.value ?? null, ...look });
+      if (patch.value === undefined && patch.formula === undefined) out.push({ sheet: op.sheet, r, c, ...look });
+      else out.push(st.formula !== undefined ? { sheet: op.sheet, r, c, formula: st.formula, ...look } : { sheet: op.sheet, r, c, value: st.value ?? null, ...look });
     }
   }
   return out;

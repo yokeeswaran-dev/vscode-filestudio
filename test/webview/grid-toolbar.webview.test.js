@@ -282,6 +282,13 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       assert.ok((await menuLabels(view)).includes('Percentage'));
       await menuPick(view, 'Percentage');
       assert.deepEqual(lastIntent(host).delta, { numFmt: '0%' });
+      // an undo (a patch, or an invalidate for rows and sheets that moved): the message of the action goes
+      for (const kind of ['patch', 'invalidate']) {
+        await tbClick(view, 'Insert row');
+        assert.match(await status(view), /^Inserted/);
+        await view.push({ type: kind, version: ++host.version, ...(kind === 'invalidate' ? { meta: await host.meta() } : {}) });
+        assert.equal(await status(view), '', kind);
+      }
       // merge / unmerge
       await tbClick(view, 'Merge cells');
       assert.deepEqual(lastIntent(host), { kind: 'merge', sheetId: 's1', range: { r0: 1, c0: 1, r1: 2, c1: 2 } });

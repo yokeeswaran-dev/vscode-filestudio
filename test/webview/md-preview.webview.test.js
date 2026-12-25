@@ -117,7 +117,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
   test('Ctrl+F opens the find bar; every match is counted, also over formatting; Enter, Shift+Enter, F3 and Ctrl+G move and wrap', async (h) => {
     await h.use(mdHost('find.md', FIND_DOC), { height: 500 }, async (view) => {
       // (not the header of a table at the top of the view: it follows the scroll position)
-      const page = () => view.eval(() => document.querySelector('.md-article').innerHTML.replace(' open=""', '').replace(/ md-head-moves|(?<=<thead[^>]*) style="[^"]*"/g, ''));
+      const page = () => view.eval(() => document.querySelector('.md-article').innerHTML.replace(' open=""', '').replace(/ md-head-moves|(?<=<thead[^>]*|class="md-code-tools") style="[^"]*"/g, ''));
       const html = await page();
       await openFind(view, 'needle');
       let s = await findState(view);
@@ -186,6 +186,20 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
       await view.page.waitForFunction((n) => document.querySelector('.md-find .pdf-find-status').textContent === n, { timeout: 5000 }, `7 of ${NEEDLES + 1}`);
       const s = await findState(view);
       assert.equal(s.all, NEEDLES + 1);
+    });
+  });
+
+  test('Ctrl+A in the find bar selects its text and does not reach VS Code (its own Select All came later and ate the next letters)', async (h) => {
+    await h.use(mdHost('find.md', FIND_DOC), {}, async (view) => {
+      await openFind(view, 'needle');
+      await view.eval(() => {
+        window.__keys = [];
+        window.addEventListener('keydown', (e) => window.__keys.push(e.key));
+      });
+      await press(view, 'Control+KeyA');
+      await view.page.keyboard.type('row');
+      assert.equal(await view.eval(() => document.querySelector('.md-find input').value), 'row');
+      assert.ok(!(await view.eval(() => window.__keys)).includes('a'));
     });
   });
 

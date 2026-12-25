@@ -182,6 +182,133 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
       assert.ok(Math.abs(line - 120) <= 2, `line ${line}`);
     }));
 
+  // Enter is sent at once, the next keys as a second edit. The update of the first edit then waits for the answer to the second one:
+  // it was taken for a change from outside, its older text came back under the caret, and the typing went to another block.
+  const PARAGRAPHS = Array.from({ length: 6 }, (_, i) => `Paragraph ${i}.`).join('\n\n') + '\n';
+  const editorText = (view) => view.eval(() => [...document.querySelectorAll('.ProseMirror p')].map((p) => p.textContent).join('|'));
+  test('Edit: the update of an edit that arrives with a later edit on its way does not bring the older text back', async (h) => {
+    const host = mdHost('flow-race.md', PARAGRAPHS, { mode: 'wysiwyg' });
+    const answer = host.receive;
+    let held;
+    let last;
+    host.receive = async (msg) => {
+      const out = await answer(msg);
+      if (msg.type !== 'edit') return out;
+      if (host.edits.length === 1) {
+        held = out.pop();
+        return out;
+      }
+      last = out.pop();
+      return [held, ...out]; // update 1, the answer to edit 2; update 2 comes later
+    };
+    return h.use(host, { height: 500 }, async (view) => {
+      await waitEditor(view);
+      await sleep(400);
+      await view.page.click('.ProseMirror p:nth-of-type(3)');
+      await view.page.keyboard.press('End');
+      await view.page.keyboard.press('Enter');
+      await sleep(700);
+      assert.equal(host.edits.length, 1);
+      await view.page.keyboard.type('ab');
+      for (let i = 0; i < 40 && !last; i++) await sleep(50);
+      await sleep(200);
+      assert.match(await editorText(view), /Paragraph 2\.\|ab\|Paragraph 3\./);
+      await view.page.keyboard.type('cd');
+      host.receive = answer;
+      await view.push(last);
+      await sleep(900);
+      assert.ok(host.text.includes('Paragraph 2.\n\nabcd\n\nParagraph 3.'), JSON.stringify(host.text));
+
+      // What does not come from this editor still gets there: a change from outside, undo, redo, revert, a refused edit.
+      const outside = async (text) => {
+        host.text = text;
+        host.version++;
+        await view.push(host.update());
+        await sleep(300);
+      };
+      const typed = host.text;
+      await outside(typed.replace('Paragraph 5.', 'Outside.'));
+      assert.match(await editorText(view), /abcd.*Outside\.$/);
+      await outside(typed); // undo
+      assert.match(await editorText(view), /abcd.*Paragraph 5\.$/);
+      await outside(typed.replace('Paragraph 5.', 'Outside.')); // redo
+      assert.match(await editorText(view), /abcd.*Outside\.$/);
+      await outside(PARAGRAPHS); // revert
+      assert.doesNotMatch(await editorText(view), /abcd|Outside/);
+      host.version++; // the host is one step ahead: it refuses the next edit as stale and sends its text
+      host.text = PARAGRAPHS.replace('Paragraph 0.', 'Newer.');
+      await view.page.click('.ProseMirror p:nth-of-type(3)');
+      await view.page.keyboard.type('zz');
+      await sleep(900);
+      assert.equal(host.refused.length, 1);
+      assert.match(await editorText(view), /^Newer\.\|/);
+      assert.doesNotMatch(host.text, /zz/);
+    });
+  });
+
+  const LONG_TABLE = `| Name | Value |\n| --- | --- |\n${Array.from({ length: 120 }, (_, r) => `| row ${r} | ${r} |`).join('\n')}`;
+  const LONG_CODE = `\`\`\`js\n${Array.from({ length: 100 }, (_, i) => `const line${i} = ${i};`).join('\n')}\n\`\`\``;
+  const LONG = `# Top\n\nText.\n\n${LONG_TABLE}\n\n## Code\n\n${LONG_CODE}\n\n${Array.from({ length: 40 }, (_, i) => `Tail ${i}.`).join('\n\n')}\n`;
+  const lineOf = (text) => LONG.split('\n').findIndex((l) => l.includes(text));
+  /** The table row, and the line of the code block, at the top of the view that is shown. */
+  const reading = (view) =>
+    view.eval(() => {
+      const box = [...document.querySelectorAll('.md-view, .md-wysiwyg')].find((e) => e.getClientRects().length > 0 && !e.hidden && e.querySelector('table tr td'));
+      const y = box.getBoundingClientRect().top + 1;
+      const row = [...box.querySelectorAll('tr')].find((r) => r.querySelector('td') && r.getBoundingClientRect().top <= y && r.getBoundingClientRect().bottom > y);
+      const pre = [...box.querySelectorAll('pre')].find((p) => p.textContent.includes('line50'));
+      const code = pre.querySelector('code').getBoundingClientRect();
+      return { row: row ? Number(row.cells[1].textContent) : null, code: Math.floor(((y - code.top) / code.height) * 100) };
+    });
+  const mode = async (view, name) => {
+    await view.page.click(`.md-mode-btn[data-mode="${name}"]`);
+    if (name === 'wysiwyg') await waitEditor(view);
+    await sleep(700);
+  };
+  const near = (a, b, what) => assert.ok(a !== null && Math.abs(a - b) <= 1, `${what}: ${a} instead of ${b}`);
+  test('Preview <-> Edit inside a long table and a long code block: the row and the line at the top stay, also after three switches', async (h) =>
+    h.use(mdHost('flow-inside.md', LONG), { height: 500 }, async (view) => {
+      const scrollTo = (sel, i, n) => view.eval((sel, i, n) => {
+        const v = document.querySelector('.md-view');
+        const r = document.querySelectorAll(sel)[i].getBoundingClientRect();
+        v.scrollTop += r.top - v.getBoundingClientRect().top + (n ? r.height * n : 0);
+      }, sel, i, n);
+      await scrollTo('.md-article tbody tr', 50);
+      await sleep(300);
+      for (const m of ['wysiwyg', 'preview', 'wysiwyg', 'preview']) {
+        await mode(view, m);
+        near((await reading(view)).row, 50, `row in ${m}`);
+      }
+      await scrollTo('.md-article pre code', 0, 0.4);
+      await sleep(300);
+      for (const m of ['wysiwyg', 'preview', 'wysiwyg', 'preview']) {
+        await mode(view, m);
+        near((await reading(view)).code, 40, `code line in ${m}`);
+      }
+    }));
+
+  for (const m of ['preview', 'wysiwyg']) {
+    test(`Text edit from inside a long table or code block and back (${m}): the same line both ways; the caret is there too`, async (h) => {
+      for (const [text, key, want] of [['| row 50 |', 'row', 50], ['line40 ', 'code', 40]]) {
+        const startLine = lineOf(text);
+        await h.use(mdHost('flow-back.md', LONG, { mode: m, startLine, returnMode: m }), { height: 500 }, async (view) => {
+          if (m === 'wysiwyg') await waitEditor(view);
+          await sleep(700);
+          near((await reading(view))[key], want, `${m} ${key}`);
+          near(await textEditLine(view), startLine, `${m} ${key}: Text edit`);
+          if (m === 'preview') return;
+          await view.eval(() => document.querySelector('.ProseMirror').focus());
+          await sleep(100); // the line goes back to the top in the next frame
+          await view.page.keyboard.type('X');
+          await sleep(300);
+          near((await reading(view))[key], want, `${m} ${key} after typing`);
+          const typed = await view.eval(() => [...document.querySelectorAll('.ProseMirror tr')].map((r) => r.textContent).concat(document.querySelector('.ProseMirror pre').textContent.split('\n')).filter((t) => t.includes('X')));
+          assert.deepEqual(typed, [key === 'row' ? 'Xrow 5050' : 'Xconst line40 = 40;']);
+        });
+      }
+    });
+  }
+
   test('R2: the way back wanted Edit but Edit is off now: Preview, and the status line says why', async (h) => {
     const reason = 'Editing is turned off (fileStudio.markdown.editing).';
     const host = mdHost('flow-off.md', DOC, { returnMode: 'wysiwyg', editState: { editable: false, code: 'disabled', reason, kinds: [] } });

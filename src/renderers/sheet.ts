@@ -4008,7 +4008,7 @@ const workbookExtras = new WeakMap<object, WorkbookExtras>();
 /** Shape of the intermediate model handed to XLSX#reconcile (xlsx/xlsx.js). */
 interface XLoadModel {
   styles?: unknown;
-  worksheets?: { id?: number; sheetNo?: string | number; hyperlinks?: XHyperlinkModel[]; rows?: { cells?: XCellLoadModel[] }[] }[];
+  worksheets?: { id?: number; sheetNo?: string | number; hyperlinks?: XHyperlinkModel[]; rows?: { number?: number; cells?: XCellLoadModel[] }[]; cols?: { max?: number }[]; mergeCells?: string[] }[];
   worksheetRels?: Record<string, XRelationship[] | undefined>;
   /** Parsed comments parts by relationship target ('../comments1.xml'). */
   comments?: Record<string, { comments?: XCommentModel[] } | undefined>;
@@ -4071,6 +4071,7 @@ export async function loadWorkbook(data: Uint8Array, options?: LoadOptions): Pro
   patchDisplayFixes();
   const rawParts = readRawParts(buffer, options?.folder);
   const workbook = new ExcelJS.Workbook();
+  (workbook as unknown as { _definedNames: LoadedNames })._definedNames = new LoadedNames();
   const captured: CapturedLoad = { arraysParsedBefore: arrayFormulasParsed };
   const restore = hookReconcile(workbook, captured);
   loadingWorkbooks.add(workbook);
@@ -4093,6 +4094,52 @@ export async function loadWorkbook(data: Uint8Array, options?: LoadOptions): Pro
   const arrayFormulas = captured.arrays ? arrayFormulasById(captured.arrays, dynamicArrayCells) : undefined;
   workbookExtras.set(workbook, { ...buildExtras(styles, captured.styles), externalBooks, arrayFormulas, threadedNotes, workbookFacts, bytes: data });
   return workbook;
+}
+
+/**
+ * (0.2.2) Replaces ExcelJS' defined names of a loaded workbook. ExcelJS makes one object per cell of every named range (a name over a
+ * whole sheet uses all memory) in plain objects keyed by the sheet name of the file: a name on a sheet "__proto__" wrote into
+ * Object.prototype of the extension host. Here the ranges stay text (definedNameRange is their only reader).
+ */
+class LoadedNames {
+  private names = new Map<string, string[]>();
+  get model(): { name: string; ranges: string[] }[] {
+    return [...this.names].map(([name, ranges]) => ({ name, ranges }));
+  }
+  set model(value: { name: string; ranges?: string[] }[] | undefined) {
+    this.names = new Map();
+    for (const { name, ranges } of value ?? []) {
+      const cells = (ranges ?? []).filter((text) => /[$]\w+[$]\d+/.test(text.split('!').pop() ?? ''));
+      if (cells.length) this.names.set(name, cells);
+    }
+  }
+  getRanges(name: string): { name: string; ranges: string[] } {
+    return { name, ranges: this.names.get(name) ?? [] };
+  }
+  getNamesEx(): string[] {
+    return [];
+  }
+}
+
+/** ExcelJS makes one object per merged cell: more of them than this (a merge over a whole sheet) would use all memory. */
+const MAX_MERGED_CELLS = 2_000_000;
+
+/** A file with rows, columns or merged areas past what Excel allows (or memory holds) would block the extension host. */
+class SheetSizeError extends Error {}
+
+/** Refuses such a workbook before ExcelJS (columns, merged cells) and WorkbookModel (rows) go over it one by one. */
+function checkSheetSizes(model: XLoadModel): void {
+  let merged = 0; // of all sheets: they share the memory
+  for (const sheet of model.worksheets ?? []) {
+    for (const row of sheet?.rows ?? []) if ((row?.number ?? 0) > MAX_ROWS) throw new SheetSizeError('This workbook could not be read: a sheet has more rows than Excel allows (1,048,576).');
+    for (const col of sheet?.cols ?? []) if ((col?.max ?? 0) > MAX_COLS) throw new SheetSizeError('This workbook could not be read: a sheet has more columns than Excel allows (16,384).');
+    for (const ref of sheet?.mergeCells ?? []) {
+      const g = decodeRange(ref);
+      if (!g && (ref.match(/\d+/g) ?? []).some((n) => Number(n) > MAX_ROWS)) merged = Infinity;
+      else if (g) merged += (Math.abs(g.r1 - g.r0) + 1) * (Math.abs(g.c1 - g.c0) + 1);
+    }
+    if (merged > MAX_MERGED_CELLS) throw new SheetSizeError('This workbook could not be read: the workbook has more merged cells than FileStudio can show (2,000,000).');
+  }
 }
 
 /** What the reconcile hook captures from ExcelJS' intermediate load model. */
@@ -4428,6 +4475,7 @@ function hookReconcile(workbook: ExcelJS.Workbook, captured: CapturedLoad): () =
   }
   const ownProperty = Object.prototype.hasOwnProperty.call(xlsx, 'reconcile');
   xlsx.reconcile = function reconcileWithSideChannel(this: unknown, model: XLoadModel, options: unknown): void {
+    checkSheetSizes(model);
     try {
       captured.styles = model.styles;
       captured.comments = sheetComments(model);
@@ -4545,6 +4593,8 @@ interface WorkbookXmlFacts {
   lockStructure: boolean;
   /** Every <definedName> with its formula text (file syntax); (v0.2.2, S2b) `local` = its localSheetId. */
   names: DefinedName[];
+  /** <calcPr fullCalcOnLoad="1">: the saved formula results can be out of date (FileStudio writes it with every edit). */
+  recalc: boolean;
 }
 
 /** undefined when the part has XML comments or CDATA (the simple scan could misread it: callers fail closed). */
@@ -4559,7 +4609,9 @@ function readWorkbookFacts(xml: string): WorkbookXmlFacts | undefined {
     if (attrs.localSheetId !== undefined) name.local = /^\d+$/.test(attrs.localSheetId) ? Number(attrs.localSheetId) : -1;
     names.push(name);
   }
-  return { lockStructure: lock === '1' || lock === 'true', names };
+  const calc = [...xmlElements(xml, 'calcPr')][0];
+  const recalc = calc ? parseXmlAttributes(calc.attrs).fullCalcOnLoad : undefined;
+  return { lockStructure: lock === '1' || lock === 'true', names, recalc: recalc === '1' || recalc === 'true' };
 }
 
 /**
@@ -6105,6 +6157,74 @@ export class WorkbookModel implements GridSource {
     ctx.ws._rows.forEach((row, rowId) => {
       if (row && (row.hidden || (row.height === 0 && props.get(rowId)?.size === undefined))) out.add(rowId);
     });
+    return out;
+  }
+
+  /**
+   * (0.2.2) Formula results shown now can be out of date: a value or formula was edited (nothing here calculates), rows or columns
+   * moved (COUNTIF(A:A,A2) and ROW() keep their text, not their result), or the file asks for a full calculation.
+   */
+  resultsOutdated(): boolean {
+    if (this.workbookFacts()?.recalc) return true;
+    for (const { view } of this.sheets) {
+      if (viewMoved(view)) return true;
+      for (const o of view.over.values()) if (!isStyleOnly(o)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * (0.2.2, sort) The borders of the cells of content rows, columns c0..c1, as text per row ('' = none; rows with the same borders have
+   * the same text). ExcelJS shares the style object of a format, so 100,000 rows need one look per object.
+   */
+  rowBorders(id: SheetId, rowIds: ArrayLike<number>, c0: number, c1: number): string[] {
+    const ctx = this.ctxOf(id);
+    if (!ctx) return [];
+    const { view, ws } = ctx;
+    let loaded = borderedSheets.get(ws);
+    if (loaded === undefined) {
+      loaded = (ws._columns ?? []).some((col) => col?.style?.border) || ws._rows.some((row) => !!row && (!!row.style?.border || row._cells.some((cell) => cell?.style?.border)));
+      borderedSheets.set(ws, loaded);
+    }
+    if (!loaded && !this.styleTable.styles.some((style) => style.border)) return new Array<string>(rowIds.length).fill('');
+    const byText = new Map<string, number>();
+    const byStyle = new Map<number, number>();
+    const byObject = new Map<object, number>();
+    const ofIndex = (style: number): number => {
+      let n = byStyle.get(style);
+      if (n === undefined) {
+        const border = this.styleTable.styles[style]?.border;
+        const text = border ? JSON.stringify(Object.entries(border).map(([line, edge]) => [line, edge?.style, edge?.color]).sort()) : '';
+        if (text && !byText.has(text)) byText.set(text, byText.size + 1);
+        byStyle.set(style, (n = text ? (byText.get(text) as number) : 0));
+      }
+      return n;
+    };
+    const colIds = Array.from({ length: c1 - c0 + 1 }, (_, k) => view.colMap.get(c0 + k));
+    const styledCols = this.styledLines(id, 'col').length > 0;
+    const out: string[] = new Array(rowIds.length);
+    for (let i = 0; i < rowIds.length; i++) {
+      const rowId = rowIds[i];
+      const row = rowId < NEW_ROW_BASE ? ws._rows[rowId] : undefined;
+      const over = view.overRows.get(rowId);
+      const styledLine = styledCols || (!!row && !isStyleEmpty(row.style)) || view.rowProps.get(rowId)?.s !== undefined;
+      let text = '';
+      for (const colId of colIds) {
+        const cell = colId < NEW_COL_BASE ? row?._cells[colId] : undefined;
+        const s = over?.has(colId) ? view.over.get(cellKey(rowId, colId))?.s : undefined;
+        let n = 0;
+        if (s !== undefined) n = ofIndex(s);
+        else if (cell) {
+          if (cell.style?.border) {
+            const known = byObject.get(cell.style);
+            n = known ?? ofIndex(this.baseStyleIndex(ctx, cell, rowId, colId));
+            if (known === undefined) byObject.set(cell.style, n);
+          }
+        } else if (styledLine) n = ofIndex(this.baseStyleIndex(ctx, undefined, rowId, colId));
+        if (n) text += `${colId}:${n} `;
+      }
+      out[i] = text;
+    }
     return out;
   }
 
@@ -7755,6 +7875,9 @@ function newSheetView(id: SheetId, ws: XWorksheet): SheetView {
   };
 }
 
+/** Has a loaded sheet a cell, row or column format with a border (rowBorders)? The loaded sheet never changes. */
+const borderedSheets = new WeakMap<object, boolean>();
+
 /** A style-only overlay entry: the content is the loaded cell's, only the style changed (format edits). */
 function isStyleOnly(o: CellOverride): boolean {
   return o.t === undefined && o.f === undefined && o.v === undefined;
@@ -8806,6 +8929,9 @@ function extRuleRanges(m: WorkbookModel, sheetId: SheetId): { cf: Range[]; dv: R
   return out;
 }
 
+/** The runs of such a text have their own fonts, which win over the format of the cell. */
+const RICH_TEXT_FORMAT_TEXT = 'This cell has text with mixed formatting. Change its font in Excel.';
+
 function planStyle(m: WorkbookModel, i: Extract<EditIntent, { kind: 'style' }>): PlanResult {
   const sheetId = i.sheetId;
   const delta = checkStyleDelta(i.delta);
@@ -8858,6 +8984,11 @@ function planStyle(m: WorkbookModel, i: Extract<EditIntent, { kind: 'style' }>):
     }
   }
   if (tooMany) return { invalid: EDIT_TOO_LARGE_TEXT };
+  if (['bold', 'italic', 'strike', 'underline', 'fontColor'].some((key) => key in delta)) {
+    const rich = new BlockCollector();
+    for (const [r, c] of cells.values()) if (m.isRichTextAt(sheetId, r, c)) rich.add('unsupported', RICH_TEXT_FORMAT_TEXT, sheetWhere(m, sheetId, { r0: r, r1: r, c0: c, c1: c }));
+    if (rich.any) return { blocked: rich.result() };
+  }
   const sheet = sheetNumber(sheetId);
   const ops: PackageOp[] = [];
   if (cells.size) ops.push({ kind: 'cells', sheet, cells: sortedCells(cells.values()) });
@@ -8930,7 +9061,7 @@ function planClearFormats(m: WorkbookModel, i: Extract<EditIntent, { kind: 'clea
         separatedMasters.add(st.key);
         separateSharedFormula(m, sheetId, st, r, c, blocks, separated);
       }
-    }
+    } else if (m.isRichTextAt(sheetId, r, c)) blocks.add('unsupported', RICH_TEXT_FORMAT_TEXT, `${quoteSheetForRef(sheetName)}!${indexToCol(c)}${r + 1}`);
     planned.set(st.key, [r, c, all && content ? { value: null, styleFrom: 'default' } : { styleFrom: 'default' }]);
     if (planned.size > MAX_EDIT_CELLS) {
       tooMany = true;
@@ -9564,12 +9695,12 @@ function planAxis(m: WorkbookModel, i: Extract<EditIntent, { kind: AxisKind }>):
   if (!Number.isInteger(at) || !Number.isInteger(count) || at < 0 || count < 1 || at + count > max) return { invalid: EDIT_BAD_REQUEST_TEXT };
   const gate = structureGate(m, i.kind, [i.sheetId], { lazySelf: true, lazyOthers: true, protect: true, position: true, threaded: true });
   if (gate) return { blocked: gate };
-  if (i.kind === 'deleteRows' && m.filterHidesSomeRow(i.sheetId)) {
-    // Excel's Delete Row on a filtered range deletes only the visible rows (not proven yet): refused, like the paste.
+  if ((i.kind === 'deleteRows' || (i.kind === 'insertRows' && count > 1)) && m.filterHidesSomeRow(i.sheetId)) {
+    // Excel deletes only the visible rows of a filtered range and inserts only as many rows as it shows: refused, like the paste.
     const blocks = new BlockCollector();
     const name = quoteSheetForRef(m.sheetNames()[m.sheetIndexOf(i.sheetId)]);
     const hidden = Object.keys((m.sheetMeta(i.sheetId) as SheetMeta).rows).map(Number).filter((r) => r >= at && r < at + count).sort((a, b) => a - b);
-    for (const r of hidden) if (m.filterHidesRow(i.sheetId, r)) blocks.add('unsupported', 'A filter hides some of these rows. Clear the filter before deleting rows.', `${name}!${r + 1}:${r + 1}`);
+    for (const r of hidden) if (m.filterHidesRow(i.sheetId, r)) blocks.add('unsupported', `A filter hides some of these rows. Clear the filter before ${i.kind === 'deleteRows' ? 'deleting' : 'inserting'} rows.`, `${name}!${r + 1}:${r + 1}`);
     if (blocks.any) return { blocked: blocks.result() };
   }
   const op: RefOp = { kind: 'axis', sheet: m.sheetNames()[m.sheetIndexOf(i.sheetId)], axis, at, count, insert };
@@ -9962,9 +10093,13 @@ function planSort(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sort' }>): P
   for (let k = 0; k < n; k++) keyRows[k] = contentIds[visible[k] - start];
   m.numbersById(sheetId, keyRows, keyCol, num); // rank 0 already for plain numbers
   const odd: number[] = []; // text keys Excel may order differently (see below)
+  const outdated = m.resultsOutdated();
   for (let k = 0; k < n; k++) {
     if (!Number.isNaN(num[k])) continue;
     const v = m.valueById(sheetId, keyRows[k], keyCol);
+    if (outdated && v && m.cellState(sheetId, visible[k], i.key)?.formula !== undefined) {
+      blocks.add('unsupported', 'FileStudio does not calculate formulas, so the results of these formulas can be out of date after an edit, an insert, a delete or a sort. Sort this range in Excel.', [index, 0, visible[k], i.key], `${q}!${indexToCol(i.key)}${visible[k] + 1}`);
+    }
     if (!v) {
       rank[k] = 4;
       // A formula with no known result ("" is not kept by the loader, a new formula is not calculated): Excel sorts it by its result.
@@ -10017,6 +10152,15 @@ function planSort(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sort' }>): P
     }
     if (blocks.any) return { blocked: blocks.result() };
   }
+  // Excel sorts the fill, the font and the number format with the cells, but leaves the borders in place. Here rows move whole.
+  const borders = m.rowBorders(sheetId, contentIds, g.c0, g.c1);
+  for (let r = start; r <= end; r++) {
+    const from = byRow[r - g.r0];
+    if (from === r || borders[from - start] === borders[r - start]) continue;
+    const named = borders[r - start] ? r : from;
+    blocks.add('unsupported', 'Rows with different borders would change places, and Excel leaves the borders where they are. Sort this range in Excel.', [index, 0, named, g.c0], `${q}!${indexToCol(g.c0)}${named + 1}`);
+  }
+  if (blocks.any) return { blocked: blocks.result() };
   const range: Range = { r0: g.r0, c0: g.c0, r1: end, c1: g.c1 };
   const res = computeSort(m, sheetId, range, byRow);
   if ('blocked' in res) return res;
@@ -10289,6 +10433,7 @@ function planSheetDuplicate(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sh
   if (gate) return { blocked: gate };
   if (m.hasOtherSheetTypes()) return { blocked: [{ code: 'unsupported', message: 'This workbook has chart sheets. Duplicate sheets in Excel.', where: [] }] };
   if (m.sheetMeta(sheetId)?.state === 'veryHidden') return { blocked: [{ code: 'unsupported', message: VERY_HIDDEN_TEXT, where: [q] }] };
+  if (m.sheetMeta(sheetId)?.state === 'hidden') return { blocked: [{ code: 'unsupported', message: 'This sheet is hidden. Unhide it first.', where: [q] }] };
   const ob = m.objectsOf(sheetId);
   if (ob.tables.length) return { blocked: [{ code: 'unsupported', message: 'Sheets with tables or charts cannot be duplicated in FileStudio yet.', where: ob.tables.map((t) => `${q}!${rangeText(t.range)}`).slice(0, 12) }] };
   if (ob.images.length) return { blocked: [{ code: 'unsupported', message: 'Sheets with pictures cannot be duplicated in FileStudio yet.', where: [q] }] };
@@ -12583,11 +12728,19 @@ function csvRegexQuantifiers(src: string): number {
   return n;
 }
 
+/** Optional parts (?) of a regex source; the lazy mark of a repeat and the ? of a group start do not count. */
+function csvRegexOptionals(src: string): number {
+  const bare = src.replace(/\\[\s\S]|\[\^?\]?(?:\\[\s\S]|[^\]\\])*\]/g, 'x').replace(/\(\?|(?:[*+?]|\{\d[^}]*\})\?/g, (m) => (m[0] === '?' ? '?' : ''));
+  return bare.split('?').length - 1;
+}
+
 /** The longest cell a regex with `q` repeating parts may run on (a few tens of ms at most per cell; measured). */
 function csvRegexCellLimit(q: number): number {
   return q <= 1 ? 2000 : q === 2 ? 300 : q === 3 ? 100 : 40;
 }
 const CSV_REGEX_MAX_QUANTIFIERS = 4;
+/** Each optional part can double the time of one cell, whatever its length (a?a?a?...aaab: 18 parts 70 ms, 24 parts 480 ms). */
+const CSV_REGEX_MAX_OPTIONALS = 12;
 
 /**
  * Find & Replace query -> global RegExp (D-047): at most 1,000 characters, compiled in try, nested-quantifier
@@ -12598,6 +12751,7 @@ export function csvFindPattern(q: FindQuery): { re: RegExp; maxCell: number } | 
   if (typeof q.text !== 'string' || q.text === '') return { invalid: 'Type the text to find.' };
   if (q.text.length > CSV_FIND_MAX_LENGTH) return { invalid: 'The search text is too long (at most 1,000 characters).' };
   if (q.regex && csvRiskyPattern(q.text)) return { invalid: 'This pattern could take too long; simplify it.' };
+  if (q.regex && csvRegexOptionals(q.text) > CSV_REGEX_MAX_OPTIONALS) return { invalid: 'This pattern has too many optional parts (?) and could take too long; simplify it.' };
   const quantifiers = q.regex ? csvRegexQuantifiers(q.text) : 0;
   if (quantifiers > CSV_REGEX_MAX_QUANTIFIERS) return { invalid: 'This pattern has too many repeating parts (* + {n}) and could take too long; simplify it.' };
   let source = q.regex ? q.text : q.text.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
@@ -17818,8 +17972,12 @@ export function currentExpectations(steps: readonly ExpectationStep[], formulaAt
       }
     }
     for (const e of expect) {
+      const prev = now.get(keyOf(e));
+      // A format edit: the content is still the one an earlier edit wrote.
+      const next = prev && e.value === undefined && e.formula === undefined ? { ...prev, look: e.look } : e;
+      if (prev && next !== e && rewritten.has(prev)) rewritten.add(next);
       now.delete(keyOf(e));
-      now.set(keyOf(e), e);
+      now.set(keyOf(e), next);
     }
   }
   return [...now.values()].map((e) => {
@@ -18789,6 +18947,69 @@ function fileValueText(value: FileValue | null | undefined): string {
 function sameFileValue(a: FileValue | null | undefined, b: FileValue | null | undefined): boolean {
   if (!a || !b) return !a && !b;
   return a.t === b.t && (a.t === 'n' ? a.v === b.v || (Number.isNaN(a.v) && Number.isNaN(b.v as number)) : a.v === b.v);
+}
+
+/**
+ * V3 of format edits: a cell whose patches change only the format still has the content of the base file, byte for byte (no
+ * expected value can say that: the grid does not know every digit of a date-time, for example).
+ */
+async function verifyKeptContent(baseZip: ZipPackage, basePkg: XlsxPackage, zip: ZipPackage, ops: readonly PackageOp[], cache: ReadonlyMap<string, Buffer>, onYield?: SaveYieldHook): Promise<void> {
+  const bySheet = new Map<number, Map<number, Set<number>>>();
+  const written = new Set<string>();
+  for (const op of ops) {
+    if (op.kind !== 'cells') continue;
+    let rows = bySheet.get(op.sheet);
+    if (!rows) bySheet.set(op.sheet, (rows = new Map()));
+    for (const [r, c, p] of op.cells) {
+      if (p.value !== undefined || p.formula !== undefined || p.cached !== undefined) written.add(`${op.sheet}:${r}:${c}`);
+      else if (rows.get(r)?.add(c) === undefined) rows.set(r, new Set([c]));
+    }
+  }
+  const read = async (pkgZip: ZipPackage, name: string, rows: ReadonlyMap<number, ReadonlySet<number>>, where: string, from?: ReadonlyMap<string, Buffer>): Promise<Map<number, string>> => {
+    const entry = pkgZip.get(name) as ZipEntry;
+    const buf = from?.get(entry.name) ?? (await readEntry(pkgZip, entry, onYield));
+    const L = await sheetLayout(buf, where, onYield);
+    const out = new Map<number, string>();
+    if (L.sdSelfClosing) return out;
+    let last = -1;
+    for (const r of rows.keys()) last = Math.max(last, r);
+    const step = saveSlicer(onYield, SAVE_YIELD_ROWS);
+    for (let pos = L.sdOpenEnd; ;) {
+      const rs = findStartTag(buf, L.rowTag, pos, L.sdClose);
+      if (rs < 0) break;
+      const row = readRowAt(buf, L, rs);
+      if (row.r > last) break;
+      const cols = row.selfClosing ? undefined : rows.get(row.r);
+      for (const { c, xml } of cols ? rowCells(decodeRowText(buf, row, where), row, L.P, where) : []) {
+        if (!cols?.has(c)) continue;
+        const gt = startTagEnd(xml);
+        const inner = xml[gt - 1] === '/' ? '' : xml.slice(gt + 1, xml.lastIndexOf('</'));
+        if (inner) out.set(row.r * MAX_COLS + c, `${xmlAttrText(parseXmlAttrs(xml.slice(0, gt + 1)), 't') ?? 'n'} ${inner}`);
+      }
+      pos = row.end;
+      const pause = step();
+      if (pause) await pause;
+    }
+    return out;
+  };
+  try {
+    for (const [id, rows] of bySheet) {
+      const old = basePkg.sheets.find((s) => s.sheetId === id);
+      if (!rows.size || !old?.part) continue;
+      const where = `the sheet "${sheetLabel(old)}"`;
+      const before = await read(baseZip, old.part, rows, where);
+      const after = await read(zip, old.part, rows, where, cache);
+      for (const [r, cols] of rows) {
+        for (const c of cols) {
+          if (written.has(`${id}:${r}:${c}`) || before.get(r * MAX_COLS + c) === after.get(r * MAX_COLS + c)) continue;
+          throw new SaveVerifyError('V3', `${where}: the content of ${indexToCol(c)}${r + 1} changed, but only its format was edited`);
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof PatchError || err instanceof ZipError) throw new SaveVerifyError('V3', saveErrorText(err));
+    throw err;
+  }
 }
 
 /** Shared strings of the saved package, read once and indexed lazily (V3). */
@@ -19982,7 +20203,10 @@ async function verifyXlsxHere(
   }
   // ----- V3: read back the edited cells and the structure the ops wrote -----
   await verifyReadBack(zip, expect, rewritten, onYield);
-  if (basePkg && !structural) await verifyFormatCopies(baseZip, basePkg, zip, ops, rewritten, onYield);
+  if (basePkg && !structural) {
+    await verifyFormatCopies(baseZip, basePkg, zip, ops, rewritten, onYield);
+    await verifyKeptContent(baseZip, basePkg, zip, ops, rewritten, onYield);
+  }
   if (basePkg && structural) await verifyReplay(baseZip, basePkg, zip, ops, rewritten, addedParts, onYield);
   else if (basePkg && ops.some((op) => op.kind !== 'cells')) await verifyStructure(baseZip, basePkg, zip, ops, rewritten, onYield);
   // ----- V4: reload with the loader (small files) -----

@@ -1573,6 +1573,7 @@ function onInvalidate(msg) {
   if (!G) return;
   // (0.2.2) This panel's own structural edit: what the user typed or asked for meanwhile stays (EDITING: own moves).
   const own = msg.meta && msg.editId !== undefined && ownMove?.editId === msg.editId ? ownMove.intent : null;
+  if (!own) dropDoneText();
   const waits = newSheetWaits();
   const opened = own && newSheet?.editId === msg.editId ? newSheet : null;
   if (opened) newSheet = null;
@@ -6989,6 +6990,7 @@ function onPatch(msg) {
   const g = G;
   if (!g || msg.version < g.version) return;
   g.version = msg.version;
+  dropDoneText();
   dropQueuedEdits();
   findDataChanged();
   if (msg.styles) mergeStyles(msg.styles);
@@ -10575,6 +10577,11 @@ function setStatusMessage(text, kind, ms = 4000, title = text) {
   clearStatusLater(statusWarn ? 0 : ms);
 }
 
+/** After an undo (or a change in another panel) the message of the last action, such as "Bold on.", is not true any more. */
+function dropDoneText() {
+  if (!statusWarn) setStatusMessage('', 'info');
+}
+
 /** @param {number} ms 0 = not */
 function clearStatusLater(ms) {
   if (statusMsgTimer !== undefined) clearTimeout(statusMsgTimer);
@@ -11138,7 +11145,9 @@ function mdAcceptMessage(msg) {
   else if (typeof msg.readOnly === 'boolean') mdState.readOnly = msg.readOnly;
   mdState.version = Number.isFinite(msg.version) ? msg.version : mdState.version;
   mdState.toc = Array.isArray(msg.toc) ? msg.toc : [];
-  mdState.source = typeof msg.source === 'string' ? msg.source : '';
+  const source = typeof msg.source === 'string' ? msg.source : '';
+  mdJumpsMove(mdState.source, source);
+  mdState.source = source;
   mdApplyPreview(msg.preview);
 }
 
@@ -11957,6 +11966,14 @@ function mdRestoreScroll(view, article, saved) {
   // Even a block taller than the view, which starts above it, lands where it was (an estimated one could stay out of view
   // and never get its real height).
   mdLayOutBlock(article, anchor);
+  // A line inside a long table, list or code block (a mode switch, Text edit): the view starts at that line, not at the block.
+  const inner = anchor && saved.offset === 0 && saved.line !== null ? mdPosAt(saved.line) : null;
+  if (inner && anchor !== inner.el && anchor?.contains(inner.el) && saved.line !== null) {
+    const code = mdCodeLines(inner.el, mdFirstCodeLine(inner));
+    const down = code && saved.line >= code.first ? code.top(saved.line) - inner.el.getBoundingClientRect().top : 0;
+    mdKeepScroll(view, mdState.scroll, inner.el, -down, null);
+    return;
+  }
   mdKeepScroll(view, mdState.scroll, anchor, saved.offset, saved.top);
 }
 
@@ -12069,7 +12086,15 @@ function mdHeadRoom(view) {
   const room = height + 4 > MD_JUMP_ROOM ? `${height + 4}px` : '';
   if (view.style.scrollPaddingTop === room) return;
   view.style.scrollPaddingTop = room;
-  view.style.setProperty('--md-room', room); // the buttons of a code block take it off again
+  for (const tools of view.querySelectorAll('.md-code-tools')) mdSetToolsRoom(tools);
+}
+
+/**
+ * The buttons of a code block take the room off again (viewer.css). The variable is on them only: on the view, every element of
+ * the article got its style again (a stop of 20-90 ms while scrolling). @param {Element} tools
+ */
+function mdSetToolsRoom(tools) {
+  if (tools instanceof HTMLElement) tools.style.setProperty('--md-room', mdState.view?.style.scrollPaddingTop ?? '');
 }
 
 /**
@@ -13842,7 +13867,9 @@ function mdAddCopyButtons(container) {
     const button = /** @type {HTMLButtonElement} */ (h('button', { class: 'md-copy-button', type: 'button', title: 'Copy code' }));
     mdSetCopyState(button, MD_COPY_STATES.idle);
     mdCopySources.set(button, code);
-    block.append(pre, h('div', { class: 'md-code-tools' }, button));
+    const tools = h('div', { class: 'md-code-tools' }, button);
+    mdSetToolsRoom(tools);
+    block.append(pre, tools);
   });
 }
 
@@ -14474,7 +14501,7 @@ function mdGoToLink(article, id, fragment, line) {
 }
 
 /** Comments, fenced code and inline code of a source: matched before the anchor, so that one inside them is passed over. */
-const MD_NOT_HTML = '<!--[\\s\\S]*?-->|(`{3,}|~{3,})[\\s\\S]*?(?:\\1|$)|(``?)(?!`)(?:(?!\\r?\\n[ \\t]*\\r?\\n)[\\s\\S])*?\\2';
+const MD_NOT_HTML = '<!--[\\s\\S]*?(?:-->|$)|(`{3,}|~{3,})[\\s\\S]*?(?:\\1|$)|(``?)(?!`)(?:(?!\\r?\\n[ \\t]*\\r?\\n)[\\s\\S])*?\\2';
 
 /** The source line of an anchor written in HTML (`<a id="x">`): Edit mode shows raw HTML as text. @param {string} name */
 function mdAnchorLine(name) {
@@ -15178,6 +15205,20 @@ function mdJumpsShow() {
   btn.hidden = !mdJumps.back.length;
 }
 
+/** The source changed: the places below the change move with their lines. @param {string} before @param {string} after */
+function mdJumpsMove(before, after) {
+  const places = [...mdJumps.back, ...mdJumps.forward];
+  if (!places.length || before === after) return;
+  const max = Math.min(before.length, after.length);
+  let start = 0;
+  while (start < max && before.charCodeAt(start) === after.charCodeAt(start)) start++;
+  let same = 0;
+  while (same < max - start && before.charCodeAt(before.length - 1 - same) === after.charCodeAt(after.length - 1 - same)) same++;
+  const end = mdwLineOfOffset(before, before.length - same);
+  const by = mdwLineOfOffset(after, after.length - same) - end;
+  for (const place of places) if (place.line !== null && place.line >= end) place.line += by;
+}
+
 /** Leaves out the last places that are the present one: the reader scrolled there by hand. @param {MdPlace[]} list */
 function mdJumpsPrune(list) {
   const { view, article } = mdState;
@@ -15412,9 +15453,10 @@ function mdBuildFind() {
     button('Next match (Enter)', 'Next match', PDF_ICONS.chevronDown, () => mdFindStep(1)),
     button('Close (Escape)', 'Close', ICONS.close, mdFindClose),
   );
-  // Typing in the field is undone by the browser, not by the document: the keys do not reach VS Code (D-026).
+  // Typing in the field is undone by the browser, not by the document: the keys do not reach VS Code (D-026). Ctrl+A too: VS Code's
+  // Select All came a moment later, and the next letter replaced the first ones.
   mdFind.bar.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zy]$/i.test(e.key)) e.stopPropagation();
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zya]$/i.test(e.key)) e.stopPropagation();
   });
   return mdFind.bar;
 }
@@ -16135,6 +16177,49 @@ function mdElementTop(view, el) {
   return el.getBoundingClientRect().top - view.getBoundingClientRect().top + view.scrollTop;
 }
 
+/** The last element of mdPosList that starts at or before a source line. @param {number} line */
+function mdPosAt(line) {
+  const list = mdPosList();
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid].line <= line) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo ? list[lo - 1] : null;
+}
+
+/** The source line of the first code line of a block: after the line of a fence. @param {{ line: number, el: Element }} at */
+function mdFirstCodeLine({ line, el }) {
+  if (el.tagName !== 'PRE') return line;
+  const at = mdwOffsetOfLine(mdState.source, line);
+  return /^[^\r\n]*(?:`{3}|~{3})/.test(mdState.source.slice(at, at + 1000)) ? line + 1 : line;
+}
+
+/**
+ * Where the lines of a code block are (px on the screen), when `el` is one; long lines that wrap make it less exact.
+ * @param {Element} el
+ * @param {number} first source line of its first code line
+ */
+function mdCodeLines(el, first) {
+  const code = el.tagName === 'PRE' ? el.querySelector('code') : null;
+  if (!code) return null;
+  const count = (code.textContent ?? '').replace(/\r?\n$/, '').split('\n').length;
+  const zoom = mdCssZoom(el);
+  const style = getComputedStyle(el);
+  const [above, below] = [parseFloat(style.paddingTop) || 0, parseFloat(style.paddingBottom) || 0];
+  const start = el.getBoundingClientRect().top + (el.clientTop + above) * zoom;
+  const step = ((el.clientHeight - above - below) * zoom) / count;
+  return {
+    first,
+    /** @param {number} line */
+    top: (line) => start + clamp(line - first, 0, count - 1) * step,
+    /** @param {number} y */
+    line: (y) => (y < start || !(step > 0) ? null : first + Math.min((y - start) / step, count)),
+  };
+}
+
 /**
  * The source line (fractional) at the top of the preview (`slack` px below the very top: the table of contents counts a
  * heading that a jump left a little below the top, because of the scroll padding, as the one in view).
@@ -16158,6 +16243,8 @@ function mdLineAtTop(slack = 0) {
   if (i < 0) return 0;
   const top = mdElementTop(view, list[i].el);
   const next = list[i + 1];
+  const inCode = list[i].el.tagName === 'PRE' ? mdCodeLines(list[i].el, mdFirstCodeLine(list[i]))?.line(y - view.scrollTop + view.getBoundingClientRect().top) : null;
+  if (inCode) return next ? Math.min(inCode, next.line) : inCode;
   if (!next) return list[i].line;
   const span = mdElementTop(view, next.el) - top;
   const fraction = span > 0 ? clamp((y - top) / span, 0, 1) : 0;
@@ -17572,6 +17659,8 @@ function mdwOnUpdate(msg) {
 
 /** The update of a ready editor (see mdwOnUpdate). */
 function mdwOnUpdateNow() {
+  // An update that waited for the answer to a later edit: older than the editor. The update of that edit follows.
+  if (mdState.version < mdw.version) return;
   const model = mdw.model;
   if (model && model.source === mdState.source) {
     mdw.version = mdState.version;
@@ -17788,12 +17877,33 @@ function mdwBlockDom() {
   return out;
 }
 
-/** The source item (and its first DOM node) that holds source line `line`. @param {number} line */
-function mdwItemDom(line) {
-  return mdwItemBlock(line)?.dom ?? null;
+/** The rows of a table block of the editor (not of the picture that is shown while a row is dragged). @param {Element} dom */
+function mdwRows(dom) {
+  return Array.from(dom.querySelectorAll('tr')).filter((row) => !row.closest('.drag-preview'));
 }
 
-/** The first top-level node (position and DOM) of the source item that holds source line `line`. @param {number} line */
+/** The lines of a code block or protected block of the editor. @param {Element} dom @param {number} start its first source line */
+function mdwCode(dom, start) {
+  const pre = dom.tagName === 'PRE' ? dom : dom.querySelector('pre');
+  return pre ? mdCodeLines(pre, pre.classList.contains('fs-raw') ? start : start + 1) : null;
+}
+
+/**
+ * Where a source line is on the screen (px): the row of a table, the line of a code block, else the start of its block.
+ * @param {{ dom: HTMLElement | null, start: number }} block @param {number} line
+ */
+function mdwLineTop({ dom, start }, line) {
+  if (!dom) return 0;
+  if (line > start) {
+    const rows = mdwRows(dom);
+    if (rows.length) return rows[clamp(line - start - 1, 0, rows.length - 1)].getBoundingClientRect().top;
+    const code = mdwCode(dom, start);
+    if (code && line >= code.first) return code.top(line);
+  }
+  return dom.getBoundingClientRect().top;
+}
+
+/** The first top-level node (position, DOM, first source line) of the source item that holds source line `line`. @param {number} line */
 function mdwItemBlock(line) {
   const model = mdw.model;
   if (!model) return null;
@@ -17803,11 +17913,11 @@ function mdwItemBlock(line) {
   let found = null;
   for (const item of model.items) {
     const block = blocks[index];
-    if (block?.dom && item.start <= offset) found = block;
+    if (block?.dom && item.start <= offset) found = { ...block, item };
     if (item.start > offset) break;
     index += item.nodes.length;
   }
-  return found;
+  return found && { pos: found.pos, dom: found.dom, start: mdwLineOfOffset(model.source, found.item.start) };
 }
 
 /**
@@ -17821,7 +17931,15 @@ function mdwCaretToLine(line) {
   try {
     const view = mdw.editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
     const { TextSelection } = mw.proseState;
-    view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(block.pos + 1))).setMeta('addToHistory', false));
+    let pos = block.pos + 1;
+    if (block.dom && line > block.start) {
+      const rows = mdwRows(block.dom);
+      const cell = rows[clamp(line - block.start - 1, 0, rows.length - 1)]?.cells[0];
+      const code = rows.length ? null : mdwCode(block.dom, block.start);
+      if (cell) pos = view.posAtDOM(cell, 0);
+      else if (code && line > code.first) pos += mdwOffsetOfLine(view.state.doc.nodeAt(block.pos)?.textContent ?? '', line - code.first);
+    }
+    view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(pos))).setMeta('addToHistory', false));
     // The first keyboard focus scrolls the caret block to the bottom of the view: put the line back at the top,
     // unless the user moved the caret before (a click keeps the view).
     const selection = view.state.selection;
@@ -17852,16 +17970,16 @@ function mdwKeepCaretOnFocus(holder, view) {
   });
 }
 
-/** Scrolls the editor to the block of a source line (a heading of the table of contents). @param {number} line */
+/** Scrolls the editor to a source line (a heading of the table of contents, a row of a table). @param {number} line */
 function mdwScrollToLine(line) {
-  let dom = mdwItemDom(line);
+  let block = mdwItemBlock(line);
   const frame = mdFrame;
-  if (!dom || !frame) return;
+  if (!block || !frame) return;
   const scroller = frame.wysiwyg;
   const align = () => {
     // The block was drawn again (an edit, a host update): find its new DOM.
-    if (dom && !dom.isConnected) dom = mdwItemDom(line);
-    if (dom) scroller.scrollTop += dom.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    if (block && !block.dom?.isConnected) block = mdwItemBlock(line);
+    if (block) scroller.scrollTop += mdwLineTop(block, line) - scroller.getBoundingClientRect().top;
   };
   mdwKeepAligned(scroller, align);
   mdTocCurrentSoon();
@@ -17923,7 +18041,7 @@ function mdwTakePlace() {
     });
 }
 
-/** The source line of the block at the top of the editor (for the highlighted TOC entry). */
+/** The source line at the top of the editor: of the table row or code line there, else of the block. */
 function mdwLineAtTop() {
   const model = mdw.model;
   const frame = mdFrame;
@@ -17941,7 +18059,15 @@ function mdwLineAtTop() {
   const nodeIndex = Math.min(lo, blocks.length - 1);
   let index = 0;
   for (const item of model.items) {
-    if (nodeIndex < index + item.nodes.length) return mdwLineOfOffset(model.source, item.start);
+    if (nodeIndex < index + item.nodes.length) {
+      const start = mdwLineOfOffset(model.source, item.start);
+      const dom = nodeIndex === index ? blocks[nodeIndex].dom : null;
+      if (!dom || dom.getBoundingClientRect().top > top) return start;
+      const rows = mdwRows(dom);
+      const row = rows.filter((el) => el.getBoundingClientRect().top <= top + 1).length - 1;
+      if (rows.length) return row > 0 ? start + 1 + row : start;
+      return Math.floor(mdwCode(dom, start)?.line(top + 1) ?? start);
+    }
     index += item.nodes.length;
   }
   return 0;
