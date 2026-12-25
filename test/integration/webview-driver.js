@@ -212,7 +212,12 @@ async function gridDriver() {
       for (let i = 1; i <= 5; i++) await mouse('mouseMoved', from.cx + ((to.cx - from.cx) * i) / 5, from.cy + ((to.cy - from.cy) * i) / 5, { button: 'left', buttons: 1 });
       await mouse('mouseReleased', to.cx, to.cy, { button: 'left', buttons: 0, clickCount: 1 });
     },
-    tool: (label) => t.click('.fv-toolbar button', label),
+    /** A toolbar control: in the bar, or in the More menu when the panel is too narrow for it. */
+    async tool(label) {
+      if (await t.box('.fv-toolbar button', label)) return t.click('.fv-toolbar button', label);
+      await t.click('.fv-toolbar button', 'More tools');
+      await t.menu(label);
+    },
     menu: (label) => t.click('.fv-menu .fv-menu-item', label),
     async screenshot(file) {
       const { data } = await cdp.send('Page.captureScreenshot', { format: 'png' }, cdp.page);

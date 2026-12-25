@@ -831,6 +831,8 @@ const NO_CELLS = [];
  * @property {HTMLButtonElement} tabAdd    (0.2.2) "+" new sheet (SHEET TABS: menu, rename, drag)
  * @property {HTMLElement} toolbar         (0.2.2) formatting toolbar (TOOLBAR)
  * @property {HTMLButtonElement[]} toolButtons  its buttons, in TOOL_ITEMS order
+ * @property {HTMLButtonElement} toolMore   its More button (the controls that do not fit)
+ * @property {HTMLButtonElement} findBtn    opens Find (FORMULA BAR)
  * @property {HTMLElement} statusMsg
  * @property {HTMLElement} statusStats
  * @property {HTMLElement} statusInfo
@@ -867,6 +869,7 @@ const NO_CELLS = [];
  * @property {number} layoutVersion
  * @property {number} viewW
  * @property {number} viewH
+ * @property {{ view: SheetView, ranges: Range[] } | null} [copied]  the ranges copied last: a dashed border until Escape or an edit
  * @property {any} saved               persisted view state
  * @property {GridDom} dom
  * @property {boolean} wired            the grid's events are wired (first mountGrid)
@@ -1051,7 +1054,7 @@ function buildGridDom(msg) {
   const scroller = h(
     'div',
     {
-      class: 'fv-scroller',
+      class: 'fv-scroller fv-no-frame', // no focus frame when the file opens or after a click (wireGridEvents)
       tabindex: '0',
       role: 'grid',
       'aria-readonly': 'true',
@@ -1064,6 +1067,7 @@ function buildGridDom(msg) {
   );
   const fb = buildFormulaBar();
   const tabs = buildTabBar();
+  tabs.bar.hidden = msg.kind === 'csv'; // one sheet, and the editor tab shows its name
   const tb = buildToolbar();
   const status = buildStatusBar(msg);
   return {
@@ -1086,6 +1090,8 @@ function buildGridDom(msg) {
     tabAdd: tabs.addBtn,
     toolbar: tb.bar,
     toolButtons: tb.buttons,
+    toolMore: tb.more,
+    findBtn: fb.findBtn,
     statusMsg: status.msg,
     statusStats: status.stats,
     statusInfo: status.info,
@@ -1206,6 +1212,9 @@ function wireGridEvents() {
   const sc = g.dom.scroller;
   listen(sc, 'scroll', onGridScroll, { passive: true });
   listen(sc, 'mousedown', onGridMouseDown);
+  // After a click the active cell alone shows the focus (no frame), until the focus goes elsewhere in the page.
+  listen(sc, 'mousedown', () => sc.classList.add('fv-no-frame'));
+  listen(sc, 'blur', () => sc.classList.toggle('fv-no-frame', sc.classList.contains('fv-no-frame') && !document.hasFocus()));
   listen(sc, 'mousemove', onGridHover);
   listen(sc, 'mouseleave', () => {
     hoverReset();
@@ -1288,6 +1297,7 @@ function wireGridEvents() {
     if (G.cellBox && (sc.clientWidth !== G.viewW || sc.clientHeight !== G.viewH)) closeCellBox('resize');
     G.viewW = sc.clientWidth;
     G.viewH = sc.clientHeight;
+    fitToolbar();
     fitStatusMessage();
     scheduleRender();
     if (!arrowsRaf) {
@@ -1712,6 +1722,7 @@ function onInvalidate(msg) {
   }
   resetRowCache();
   hideTooltip();
+  markCopied(null);
   if (msg.version !== undefined) G.version = Math.max(G.version, msg.version);
   if (!own) dropQueuedEdits();
   G.overlay.clear();
@@ -3388,6 +3399,15 @@ function renderPaneSelection(p, view, L, region) {
     const single = last === 0 && sel.ranges[0] && sameRect(rangeRect(L, sel.ranges[0]), act);
     drawSelRect(p, rc, 'a', act, region, single ? 'fv-sel-border' : 'fv-sel-active', true);
   }
+  if (G?.copied?.view === view) {
+    // Dashes in the cell colour over a solid line: they show on the selection border too.
+    G.copied.ranges.forEach((rg, i) => {
+      const rr = rangeRect(L, rg);
+      if (!rr) return;
+      drawSelRect(p, rc, 'c' + i, rr, region, 'fv-sel-border', true);
+      drawSelRect(p, rc, 'd' + i, rr, region, 'fv-sel-copy', true);
+    });
+  }
   rcEnd(rc);
 }
 
@@ -4964,6 +4984,7 @@ function onGridKeyDown(e) {
       break;
     case 'Escape':
       hoverReset();
+      markCopied(null);
       closeMenu();
       return;
     case 'F2': {
@@ -5109,7 +5130,7 @@ function focusRegion(dir) {
     [d.formulaBar, d.nameBox],
     [findUi && findUi.el.isConnected && !findUi.el.hidden ? findUi.el : null, findUi ? findUi.find : null],
     [d.scroller, d.scroller],
-    [d.tabBar, d.tabStrip.querySelector('.fv-tab-active') ?? d.tabStrip.querySelector('.fv-tab')],
+    [d.tabBar.hidden ? null : d.tabBar, d.tabStrip.querySelector('.fv-tab-active') ?? d.tabStrip.querySelector('.fv-tab')],
     [d.statusBar, d.statusBar.querySelector('button')],
   ];
   const regions = all.filter((x) => x[0] && x[1]);
@@ -5753,6 +5774,14 @@ function clipboardKey(text) {
   return text.replace(/\r\n?/g, '\n').replace(/\n$/, '');
 }
 
+/** The dashed border around the copied cells (null: takes it away). @param {{ view: SheetView, ranges: Range[] } | null} plan */
+function markCopied(plan) {
+  if (!G || (!plan && !G.copied)) return;
+  G.copied = plan;
+  G.selVersion++;
+  scheduleRender();
+}
+
 function copySelectionFromKeyboard() {
   if (!G) return;
   const plan = planCopy(activeView());
@@ -5766,6 +5795,7 @@ function copySelectionFromKeyboard() {
     return;
   }
   copyPayload(payload);
+  markCopied(plan);
 }
 
 /**
@@ -5823,6 +5853,7 @@ function onCopyEvent(e) {
       copyAsync(plan);
       return;
     }
+    markCopied(plan);
   }
   e.preventDefault();
   rememberCopy(payload);
@@ -6045,7 +6076,9 @@ async function copyAsync(plan) {
     const rows = await fetchRows(plan.view.index, r0, r1, { c0, c1 });
     if (G !== grid) return;
     const payload = buildCopyPayload(plan.view, plan.ranges, plan.mode, (r) => rows.get(r) ?? null);
-    if (payload) copyPayload(payload);
+    if (!payload) return;
+    copyPayload(payload);
+    markCopied(plan);
   } catch (err) {
     setStatusMessage(`Copy failed: ${err instanceof Error ? err.message : String(err)}`, 'warn');
   }
@@ -6736,6 +6769,7 @@ function updateEditUi() {
   const mode = g.dom.statusMode;
   if (mode) {
     mode.textContent = editable ? 'Ready' : 'Read-only';
+    mode.classList.toggle('fv-status-ro', !editable);
     mode.title = editable ? '' : state?.reason ? `This view is read-only: ${state.reason}` : 'This view is read-only';
   }
   const fx = g.dom.formulaBar.querySelector('.fv-fx');
@@ -6756,6 +6790,7 @@ let nextEditId = 1;
 function sendEdit(intent, then) {
   const g = G;
   if (!g || hitsFilterHidden(intent)) return;
+  markCopied(null);
   if (drawnPoint && movePending()) drawnEdits.add(nextEditId);
   enqueueSend({ type: 'edit', editId: nextEditId++, baseVersion: g.version, intent, ...(then ? { then } : {}) });
 }
@@ -7116,6 +7151,7 @@ function onPatch(msg) {
   if (!g || msg.version < g.version) return;
   g.version = msg.version;
   dropDoneText();
+  markCopied(null);
   dropQueuedEdits();
   findDataChanged();
   if (msg.styles) mergeStyles(msg.styles);
@@ -7725,19 +7761,10 @@ function structureDoneText(it) {
 }
 
 /**
- * @typedef {object} MenuEntry
- * @property {string} label
- * @property {() => void} run
- * @property {boolean} [disabled]
- * @property {string} [hint]   short text at the end of the item
- * @property {string} [title]  tooltip (also says why an item is disabled)
- */
-
-/**
  * The menu items for a click on a row header, a column header or a cell. Groups are separated by `null`.
  * Counts follow the last selected range; a range past the used area changes nothing there, so its items are disabled.
  * @param {SheetView} view @param {'row' | 'col' | 'cell'} scope
- * @returns {(MenuEntry | null)[]}
+ * @returns {(UiMenuItem | null)[]}
  */
 function structureEntries(view, scope) {
   const rng = view.sel.ranges[view.sel.ranges.length - 1];
@@ -7749,9 +7776,9 @@ function structureEntries(view, scope) {
   const cols = Math.min(rng.c1, nCols - 1) - rng.c0 + 1;
   const spaceCols = G?.delimited?.delimiter === ' ';
   const noSpace = 'Not available: this file is split on runs of spaces, so a column cannot be inserted or deleted safely.';
-  /** @type {(MenuEntry | null)[]} */
+  /** @type {(UiMenuItem | null)[]} */
   const out = [];
-  /** @param {(MenuEntry | null)[]} group */
+  /** @param {(UiMenuItem | null)[]} group */
   const addGroup = (group) => {
     if (group.length === 0) return;
     if (out.length > 0) out.push(null);
@@ -7760,12 +7787,13 @@ function structureEntries(view, scope) {
   /** @param {EditIntent} intent @returns {() => void} */
   const run = (intent) => () => runStructureEdit(intent);
   if (scope !== 'col') {
-    /** @type {MenuEntry[]} */
+    /** @type {UiMenuItem[]} */
     const g = [];
     const n = Math.max(1, rows);
     if (hasEditKind('insertRows')) {
-      g.push({ label: `Insert ${countOf(n, 'row')} above`, disabled: rows < 1, run: run({ kind: 'insertRows', sheetId, at: rng.r0, count: n }) });
+      g.push({ icon: TOOL_ICONS.rowAdd, label: `Insert ${countOf(n, 'row')} above`, disabled: rows < 1, run: run({ kind: 'insertRows', sheetId, at: rng.r0, count: n }) });
       g.push({
+        icon: TOOL_ICONS.rowAddBelow,
         label: `Insert ${countOf(n, 'row')} below`,
         disabled: rows < 1 || rng.r0 + rows >= nRows,
         title: rng.r0 + rows >= nRows ? 'This is the last row: type in the row below it to add rows at the end.' : undefined,
@@ -7775,12 +7803,13 @@ function structureEntries(view, scope) {
     addGroup(g);
   }
   if (scope !== 'row') {
-    /** @type {MenuEntry[]} */
+    /** @type {UiMenuItem[]} */
     const g = [];
     const n = Math.max(1, cols);
     if (hasEditKind('insertCols')) {
-      g.push({ label: `Insert ${countOf(n, 'column')} left`, disabled: cols < 1 || spaceCols, title: spaceCols ? noSpace : undefined, run: run({ kind: 'insertCols', sheetId, at: rng.c0, count: n }) });
+      g.push({ icon: TOOL_ICONS.colAdd, label: `Insert ${countOf(n, 'column')} left`, disabled: cols < 1 || spaceCols, title: spaceCols ? noSpace : undefined, run: run({ kind: 'insertCols', sheetId, at: rng.c0, count: n }) });
       g.push({
+        icon: TOOL_ICONS.colAddRight,
         label: `Insert ${countOf(n, 'column')} right`,
         disabled: cols < 1 || spaceCols || rng.c0 + cols >= nCols,
         title: spaceCols ? noSpace : rng.c0 + cols >= nCols ? 'This is the last column: type in the column next to it to add columns at the end.' : undefined,
@@ -7789,49 +7818,54 @@ function structureEntries(view, scope) {
     }
     addGroup(g);
   }
-  /** @type {MenuEntry[]} */
+  /** @type {UiMenuItem[]} */
   const del = [];
-  if (scope !== 'col' && hasEditKind('deleteRows')) del.push({ label: `Delete ${countOf(Math.max(1, rows), 'row')}`, disabled: rows < 1, run: run({ kind: 'deleteRows', sheetId, at: rng.r0, count: Math.max(1, rows) }) });
+  if (scope !== 'col' && hasEditKind('deleteRows')) del.push({ icon: TOOL_ICONS.rowDel, label: `Delete ${countOf(Math.max(1, rows), 'row')}`, disabled: rows < 1, run: run({ kind: 'deleteRows', sheetId, at: rng.r0, count: Math.max(1, rows) }) });
   if (scope !== 'row' && hasEditKind('deleteCols')) {
-    del.push({ label: `Delete ${countOf(Math.max(1, cols), 'column')}`, disabled: cols < 1 || spaceCols, title: spaceCols ? noSpace : undefined, run: run({ kind: 'deleteCols', sheetId, at: rng.c0, count: Math.max(1, cols) }) });
+    del.push({ icon: TOOL_ICONS.colDel, label: `Delete ${countOf(Math.max(1, cols), 'column')}`, disabled: cols < 1 || spaceCols, title: spaceCols ? noSpace : undefined, run: run({ kind: 'deleteCols', sheetId, at: rng.c0, count: Math.max(1, cols) }) });
   }
   addGroup(del);
-  if (canClear()) addGroup([{ label: 'Clear contents', hint: 'Delete', run: () => runClear() }]);
-  if (G?.kind === 'sheet') addGroup(xlsxMenuEntries(view, scope));
+  const xlsx = xlsxMenuEntries(view, scope);
+  addGroup([...(canClear() ? [{ icon: TOOL_ICONS.clear, label: 'Clear contents', hint: 'Delete', run: () => runClear() }] : []), ...xlsx.clear]);
+  addGroup(xlsx.merge);
+  addGroup(xlsx.size);
+  /** @type {UiMenuItem[]} */
+  const order = [];
   if (scope !== 'row' && hasEditKind('sort')) {
     const key = view.sel.active.c;
     const sortRange = { r0: 0, c0: 0, r1: Math.max(0, nRows - 1), c1: Math.max(0, nCols - 1) };
     const dis = key >= nCols || nRows < 3;
     const title = 'Sorts all rows by this column. Row 1 is the header and stays on top.';
-    addGroup([
-      { label: 'Sort A to Z', hint: `column ${colName(key)}`, disabled: dis, title, run: run({ kind: 'sort', sheetId, range: sortRange, key, desc: false, header: true }) },
-      { label: 'Sort Z to A', hint: `column ${colName(key)}`, disabled: dis, title, run: run({ kind: 'sort', sheetId, range: sortRange, key, desc: true, header: true }) },
-    ]);
+    order.push(
+      { icon: TOOL_ICONS.sortUp, label: 'Sort A to Z', hint: `column ${colName(key)}`, disabled: dis, title, run: run({ kind: 'sort', sheetId, range: sortRange, key, desc: false, header: true }) },
+      { icon: TOOL_ICONS.sortDown, label: 'Sort Z to A', hint: `column ${colName(key)}`, disabled: dis, title, run: run({ kind: 'sort', sheetId, range: sortRange, key, desc: true, header: true }) },
+    );
   }
+  addGroup([...order, ...xlsx.filter]);
   return out;
 }
 
 /**
  * (0.2.2) The xlsx-only items of the row / column / cell menu, each only while the host offers its kind.
- * @param {SheetView} view @param {'row' | 'col' | 'cell'} scope @returns {MenuEntry[]}
+ * @param {SheetView} view @param {'row' | 'col' | 'cell'} scope @returns {Record<'clear' | 'merge' | 'size' | 'filter', UiMenuItem[]>}  by menu group
  */
 function xlsxMenuEntries(view, scope) {
   const sheetId = view.meta.id;
-  if (sheetId === undefined || !xlsxToolsOn()) return [];
-  /** @type {MenuEntry[]} */
-  const out = [];
+  /** @type {ReturnType<typeof xlsxMenuEntries>} */
+  const out = { clear: [], merge: [], size: [], filter: [] };
+  if (sheetId === undefined || !xlsxToolsOn()) return out;
   if (hasEditKind('clear')) {
-    out.push({ label: 'Clear formats', run: () => runClearFormats(view, 'formats') });
-    out.push({ label: 'Clear all', title: 'Clears the contents and the formats.', run: () => runClearFormats(view, 'all') });
+    out.clear.push({ icon: TOOL_ICONS.clearFormat, label: 'Clear formats', run: () => runClearFormats(view, 'formats') });
+    out.clear.push({ icon: TOOL_ICONS.clearAll, label: 'Clear all', title: 'Clears the contents and the formats.', run: () => runClearFormats(view, 'all') });
   }
   const rg = view.sel.ranges[view.sel.ranges.length - 1];
   if (scope === 'cell' && hasEditKind('merge')) {
     const why = mergeProblem(view);
-    out.push({ label: 'Merge cells', disabled: !!why, title: why || undefined, run: () => runMerge(view) });
+    out.merge.push({ icon: TOOL_ICONS.merge, label: 'Merge cells', disabled: !!why, title: why || undefined, run: () => runMerge(view) });
   }
   if (hasEditKind('unmerge') && selectionMerge(view) >= 0) {
     const many = view.sel.ranges.length > 1;
-    out.push({ label: 'Unmerge cells', disabled: many, title: many ? UNMERGE_ONE_RANGE_TEXT : undefined, run: () => runUnmerge(view) });
+    out.merge.push({ icon: TOOL_ICONS.unmerge, label: 'Unmerge cells', disabled: many, title: many ? UNMERGE_ONE_RANGE_TEXT : undefined, run: () => runUnmerge(view) });
   }
   if (hasEditKind('resize') && rg) {
     // The lines of the last range within the used area; null when more than one resize may change.
@@ -7839,23 +7873,23 @@ function xlsxMenuEntries(view, scope) {
     const lines = (a, b) => (b - a >= RESIZE_MAX_LINES ? null : Array.from({ length: Math.max(0, b - a + 1) }, (_, k) => a + k));
     const rows = lines(rg.r0, Math.min(rg.r1, view.meta.rowCount - 1));
     const cols = lines(rg.c0, Math.min(rg.c1, view.meta.colCount - 1));
-    /** @param {'row' | 'col'} axis @param {number[] | null} list @returns {MenuEntry[]} */
+    /** @param {'row' | 'col'} axis @param {number[] | null} list @returns {UiMenuItem[]} */
     const items = (axis, list) => {
       const name = axis === 'col' ? 'column' : 'row';
       const off = !list || !list.length;
       const title = list ? undefined : `Select at most ${formatCount(RESIZE_MAX_LINES)} ${name}s.`;
       return [
-        { label: axis === 'col' ? 'Column width…' : 'Row height…', disabled: off, title, run: () => list && openSizeDialog(view, axis, list) },
-        { label: `Auto-fit ${name} ${axis === 'col' ? 'width' : 'height'}`, disabled: off, title, run: () => list && autoFit(view, axis, list) },
+        { icon: axis === 'col' ? TOOL_ICONS.width : TOOL_ICONS.height, label: axis === 'col' ? 'Column width…' : 'Row height…', disabled: off, title, run: () => list && openSizeDialog(view, axis, list) },
+        { icon: axis === 'col' ? TOOL_ICONS.fitWidth : TOOL_ICONS.fitHeight, label: `Auto-fit ${name} ${axis === 'col' ? 'width' : 'height'}`, disabled: off, title, run: () => list && autoFit(view, axis, list) },
       ];
     };
-    if (scope !== 'col') out.push(...items('row', rows));
-    if (scope !== 'row') out.push(...items('col', cols));
+    if (scope !== 'col') out.size.push(...items('row', rows));
+    if (scope !== 'row') out.size.push(...items('col', cols));
   }
   if (scope !== 'row' && canFilter()) {
     const c = view.sel.active.c;
-    out.push({ label: 'Filter…', hint: 'Alt+Down', run: () => openFilter(view, c) });
-    if (columnFilter(view, c)) out.push({ label: 'Clear filter', hint: `column ${colName(c)}`, run: () => clearFilter(view, c) });
+    out.filter.push({ icon: TOOL_ICONS.filter, label: 'Filter…', hint: 'Alt+Down', run: () => openFilter(view, c) });
+    if (columnFilter(view, c)) out.filter.push({ icon: TOOL_ICONS.filterOff, label: 'Clear filter', hint: `column ${colName(c)}`, run: () => clearFilter(view, c) });
   }
   return out;
 }
@@ -7956,64 +7990,8 @@ function openStructureMenu(view, scope, x, y) {
   if (!g) return false;
   const entries = structureEntries(view, scope);
   if (entries.length === 0) return false;
-  closeMenu();
   const label = scope === 'row' ? 'Row' : scope === 'col' ? 'Column' : 'Cell';
-  const items = entries.map((en) => {
-    if (!en) return h('div', { class: 'fv-menu-sep', role: 'separator' });
-    return h(
-      'button',
-      {
-        class: en.disabled ? 'fv-menu-item fv-menu-disabled' : 'fv-menu-item',
-        type: 'button',
-        role: 'menuitem',
-        'aria-disabled': en.disabled ? 'true' : null,
-        title: en.title,
-        onclick: () => {
-          if (en.disabled) return;
-          closeMenu();
-          G?.dom.scroller.focus({ preventScroll: true });
-          en.run();
-        },
-      },
-      h('span', { class: 'fv-menu-label' }, en.label),
-      en.hint ? h('span', { class: 'fv-menu-hint' }, en.hint) : null,
-    );
-  });
-  const menu = h('div', { class: 'fv-menu fv-ctx', role: 'menu', 'aria-label': `${label} menu`, dir: view.L?.rtl ? 'rtl' : 'ltr' }, ...items);
-  menu.addEventListener('focusin', (e) => {
-    const t = /** @type {HTMLElement} */ (e.target);
-    if (t.classList?.contains('fv-menu-disabled') && t.title) setStatusMessage(t.title, 'info');
-  });
-  menu.addEventListener('keydown', (e) => {
-    // disabled items stay in the arrow order (aria-disabled): focusing one says why it is off (see the focusin listener)
-    const list = /** @type {HTMLElement[]} */ ([...menu.querySelectorAll('.fv-menu-item')]);
-    const pos = list.indexOf(/** @type {HTMLElement} */ (document.activeElement));
-    if (e.key === 'Escape' || e.key === 'Tab') {
-      e.preventDefault();
-      e.stopPropagation();
-      closeMenu();
-      G?.dom.scroller.focus({ preventScroll: true });
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      e.stopPropagation();
-      if (list.length) list[(pos + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length]?.focus();
-    } else if (e.key === 'Home' || e.key === 'End') {
-      e.preventDefault();
-      e.stopPropagation();
-      list[e.key === 'Home' ? 0 : list.length - 1]?.focus();
-    }
-  });
-  menu.addEventListener('focusout', (e) => {
-    const to = /** @type {Node | null} */ (e.relatedTarget);
-    if (G?.dom.menu === menu && !(to && menu.contains(to))) closeMenu();
-  });
-  g.dom.menu = menu;
-  root.appendChild(menu);
-  const mw = menu.offsetWidth;
-  const mh = menu.offsetHeight;
-  menu.style.left = `${clamp(x, 4, Math.max(4, window.innerWidth - mw - 4))}px`;
-  menu.style.top = `${clamp(y, 4, Math.max(4, window.innerHeight - mh - 4))}px`;
-  /** @type {HTMLElement | null} */ (menu.querySelector('.fv-menu-item:not(.fv-menu-disabled)'))?.focus({ preventScroll: true });
+  showMenu(entries, { label: `${label} menu`, cls: 'fv-ctx', x, y });
   return true;
 }
 
@@ -8084,6 +8062,7 @@ function openFindBar(withReplace) {
   if (!host) return false;
   if (!ui.el.isConnected) host.appendChild(ui.el);
   ui.el.hidden = false;
+  g.dom.findBtn.setAttribute('aria-expanded', 'true');
   ui.el.dir = isRtl() ? 'rtl' : 'ltr';
   if (withReplace) ui.replaceOpen = true;
   updateFindBar();
@@ -8100,6 +8079,7 @@ function closeFindBar() {
   const ui = findUi;
   if (!ui || ui.el.hidden) return;
   ui.el.hidden = true;
+  G?.dom.findBtn.setAttribute('aria-expanded', 'false');
   ui.seq++;
   ui.allSeq = ui.seq;
   ui.navSeq = ui.seq;
@@ -8820,7 +8800,7 @@ function fillFilterDialog(ui, msg) {
     const input = /** @type {HTMLInputElement} */ (h('input', { type: 'checkbox', dataset: value !== undefined ? { value } : {} }));
     input.checked = checked;
     // <bdi>: on a right-to-left sheet the value keeps its own direction and does not mix with the count.
-    return { label: h('label', { class: 'fv-filter-item' }, input, h('bdi', { class: 'fv-filter-value' }, text), count === undefined ? null : h('bdi', {}, ` (${formatCount(count)})`)), input };
+    return { label: h('label', { class: 'fv-filter-item' }, input, h('bdi', { class: 'fv-filter-value' }, text), count === undefined ? null : h('bdi', { class: 'fv-filter-count' }, ` (${formatCount(count)})`)), input };
   };
   const all = box('Select all', true);
   const items = values.map((v) => box(v.text === '' ? '(Blanks)' : v.text, isShown(v.text), v.text, v.count));
@@ -9442,7 +9422,7 @@ function buildTabBar() {
   );
   // (0.2.2) New sheet, at the end (shown while the host offers sheetAdd: updateTabTools)
   const addBtn = /** @type {HTMLButtonElement} */ (
-    h('button', { class: 'fv-icon-btn fv-tab-add', type: 'button', title: 'New sheet', 'aria-label': 'New sheet', hidden: true, onclick: () => G && addNewSheet({ kind: 'sheetAdd', index: G.meta.sheets.length }) }, '+')
+    h('button', { class: 'fv-icon-btn fv-tab-add', type: 'button', title: 'New sheet', 'aria-label': 'New sheet', hidden: true, onclick: () => G && addNewSheet({ kind: 'sheetAdd', index: G.meta.sheets.length }) }, icon(ICONS.plus))
   );
   const bar = h('div', { class: 'fv-tabbar' }, nav, strip, addBtn, hiddenBtn);
   return { bar, nav, strip, prev, next, hiddenBtn, addBtn };
@@ -9480,7 +9460,7 @@ function renderTabs() {
         onmousedown: (/** @type {MouseEvent} */ e) => onTabMouseDown(sm.index, e),
         oncontextmenu: (/** @type {MouseEvent} */ e) => onTabContextMenu(sm.index, e),
       },
-      h('span', { class: 'fv-tab-label' }, sm.name),
+      h('span', { class: 'fv-tab-label', dataset: { label: sm.name } }, sm.name),
     );
     if (sm.tabColor) tab.style.setProperty('--fv-tab-color', sm.tabColor);
     tabs.push(tab);
@@ -9741,7 +9721,7 @@ function onTabContextMenu(index, e) {
   if (!xlsxToolsOn() || !TAB_KINDS.some(hasEditKind) || tabRename) return;
   e.preventDefault();
   e.stopPropagation();
-  openTabMenu(index, e.clientX, e.clientY - 4);
+  openTabMenu(index, e.clientX);
 }
 
 /**
@@ -9755,7 +9735,7 @@ function onTabToolKey(e, index) {
     const tab = tabElement(index);
     if (!tab) return false;
     const r = tab.getBoundingClientRect();
-    openTabMenu(index, tabsRtl() ? r.right - 8 : r.left + 8, r.top - 4);
+    openTabMenu(index, tabsRtl() ? r.right : r.left);
     ctxKeyAt = Date.now(); // the browser's contextmenu event that follows the Menu key is not ours to show again
   } else return false;
   e.preventDefault();
@@ -9763,16 +9743,17 @@ function onTabToolKey(e, index) {
   return true;
 }
 
-/** @param {number} index @param {number} x @param {number} y */
-function openTabMenu(index, x, y) {
+/** Opens above the tab bar: the tab stays in view. @param {number} index @param {number} x */
+function openTabMenu(index, x) {
   const g = G;
   const sm = g?.meta.sheets[index];
   if (!g || !sm || sm.id === undefined) return;
   const id = sm.id;
   const rtl = tabsRtl();
+  const above = g.dom.tabBar.getBoundingClientRect().top;
   const back = tabElement(index);
   /** @param {UiMenuItem[]} items @param {string} title */
-  const sub = (items, title) => () => showMenu(items, { label: title, title, cls: 'fv-tab-menu', x, y, back });
+  const sub = (items, title) => () => showMenu(items, { label: title, title, cls: 'fv-tab-menu', x, above, back });
   const hidden = g.meta.sheets.filter((s) => s.state === 'hidden' && s.id !== undefined);
   /** @param {number} step @returns {number} the next position in that direction with a shown tab (hidden sheets skipped), -1 when none */
   const shownNext = (step) => {
@@ -9783,7 +9764,7 @@ function openTabMenu(index, x, y) {
   const left = shownNext(rtl ? 1 : -1);
   const right = shownNext(rtl ? -1 : 1);
   /** @param {number} to @param {string} label @returns {UiMenuItem} */
-  const moveItem = (to, label) => ({ label, disabled: to < 0 || to >= g.meta.sheets.length, run: () => sendEdit({ kind: 'sheetMove', sheetId: id, index: to }) });
+  const moveItem = (to, label) => ({ icon: label === 'Move left' ? TOOL_ICONS.moveLeft : TOOL_ICONS.moveRight, label, disabled: to < 0 || to >= g.meta.sheets.length, run: () => sendEdit({ kind: 'sheetMove', sheetId: id, index: to }) });
   /** @type {(UiMenuItem | null)[]} */
   const items = [];
   /** @param {(UiMenuItem | null | false)[]} group */
@@ -9794,24 +9775,26 @@ function openTabMenu(index, x, y) {
     items.push(...list);
   };
   add([
-    hasEditKind('sheetAdd') && { label: 'Insert sheet', run: () => addNewSheet({ kind: 'sheetAdd', index: index + 1 }) },
-    hasEditKind('sheetRename') && { label: 'Rename', hint: 'F2', run: () => startTabRename(index) },
-    hasEditKind('sheetDuplicate') && { label: 'Duplicate', run: () => addNewSheet({ kind: 'sheetDuplicate', sheetId: id }) },
-    hasEditKind('sheetDelete') && { label: 'Delete', run: () => sendEdit({ kind: 'sheetDelete', sheetId: id }) },
+    hasEditKind('sheetAdd') && { icon: TOOL_ICONS.sheetAdd, label: 'Insert sheet', run: () => addNewSheet({ kind: 'sheetAdd', index: index + 1 }) },
+    hasEditKind('sheetRename') && { icon: TOOL_ICONS.rename, label: 'Rename', hint: 'F2', run: () => startTabRename(index) },
+    hasEditKind('sheetDuplicate') && { icon: TOOL_ICONS.duplicate, label: 'Duplicate', run: () => addNewSheet({ kind: 'sheetDuplicate', sheetId: id }) },
+    hasEditKind('sheetDelete') && { icon: TOOL_ICONS.trash, label: 'Delete', run: () => sendEdit({ kind: 'sheetDelete', sheetId: id }) },
   ]);
   add([hasEditKind('sheetMove') && moveItem(left, 'Move left'), hasEditKind('sheetMove') && moveItem(right, 'Move right')]);
   add([
     hasEditKind('tabColor') && {
+      icon: TOOL_ICONS.fill,
       label: 'Tab colour',
       sub: true,
       run: sub(
-        [{ label: 'No colour', swatch: '', run: () => setTabColor(id, null) }, ...TOOL_COLORS.map(([name, argb]) => ({ label: name, swatch: argbCss(argb), run: () => setTabColor(id, argb) }))],
+        colorItems('No colour', sm.tabColor, (argb) => setTabColor(id, argb)),
         'Tab colour',
       ),
     },
-    hasEditKind('sheetHide') && { label: 'Hide', run: () => sendEdit({ kind: 'sheetHide', sheetId: id, hidden: true }) },
+    hasEditKind('sheetHide') && { icon: ICONS.eyeClosed, label: 'Hide', run: () => sendEdit({ kind: 'sheetHide', sheetId: id, hidden: true }) },
     hasEditKind('sheetHide') &&
       hidden.length > 0 && {
+        icon: TOOL_ICONS.eye,
         label: 'Unhide',
         sub: true,
         run: sub(
@@ -9820,7 +9803,7 @@ function openTabMenu(index, x, y) {
         ),
       },
   ]);
-  if (items.length) showMenu(items, { label: 'Sheet menu', cls: 'fv-tab-menu', x, y, back });
+  if (items.length) showMenu(items, { label: 'Sheet menu', cls: 'fv-tab-menu', x, above, back });
 }
 
 /** Tab colour: shown at once, back when the host refuses. @param {SheetId} id @param {string | null} argb */
@@ -10012,51 +9995,113 @@ function xlsxToolsOn() {
   return !!G && G.kind === 'sheet' && G.sheet >= 0 && !!s && s.editable && !!s.kinds && s.kinds.some((k) => k !== 'setCells' && k !== 'clear');
 }
 
-/** Colour presets of the font colour, fill and tab colour menus: name, ARGB. */
+/** Colour presets of the font colour, fill and tab colour menus: name, ARGB. Six per row, as the menu shows them. */
 const TOOL_COLORS = /** @type {[string, string][]} */ ([
-  ['Black', 'FF000000'],
   ['White', 'FFFFFFFF'],
+  ['Light gray', 'FFD9D9D9'],
+  ['Silver', 'FFBFBFBF'],
+  ['Gray', 'FF808080'],
+  ['Dark gray', 'FF404040'],
+  ['Black', 'FF000000'],
+  ['Light red', 'FFF8CBCB'],
+  ['Light orange', 'FFFCE4C5'],
+  ['Light yellow', 'FFFFF2CC'],
+  ['Light green', 'FFD5EBD0'],
+  ['Light blue', 'FFD2E4F5'],
+  ['Light purple', 'FFE4D7EE'],
   ['Red', 'FFFF0000'],
   ['Orange', 'FFFFC000'],
   ['Yellow', 'FFFFFF00'],
   ['Green', 'FF00B050'],
   ['Blue', 'FF0070C0'],
   ['Purple', 'FF7030A0'],
-  ['Gray', 'FF808080'],
+  ['Dark red', 'FF9C0006'],
+  ['Dark orange', 'FFB45F06'],
+  ['Dark yellow', 'FF7F6000'],
+  ['Dark green', 'FF1E6B34'],
+  ['Dark blue', 'FF1F4E79'],
+  ['Dark purple', 'FF4B2070'],
+]);
+const TOOL_COLORS_PER_ROW = 6;
+
+/** Number-format presets: name, OOXML code (already escaped, as StyleDelta.numFmt expects), example. */
+const TOOL_NUMBER_FORMATS = /** @type {[string, string, string][]} */ ([
+  ['General', 'General', ''],
+  ['Number', '0.00', '1234.50'],
+  ['Currency', '"$"#,##0.00', '$1,234.50'],
+  ['Percentage', '0%', '12%'],
+  ['Date', 'm/d/yyyy', '3/14/2026'],
+  ['Time', 'h:mm:ss AM/PM', '1:30:00 PM'],
+  ['Text', '@', 'As typed'],
 ]);
 
-/** Number-format presets: name, OOXML code (already escaped, as StyleDelta.numFmt expects). */
-const TOOL_NUMBER_FORMATS = /** @type {[string, string][]} */ ([
-  ['General', 'General'],
-  ['Number', '0.00'],
-  ['Currency', '"$"#,##0.00'],
-  ['Percentage', '0%'],
-  ['Date', 'm/d/yyyy'],
-  ['Time', 'h:mm:ss AM/PM'],
-  ['Text', '@'],
-]);
+/** The kind of a number format, for the button that shows it. @param {string} code */
+function numberFormatName(code) {
+  const preset = TOOL_NUMBER_FORMATS.find((f) => f[1] === code);
+  if (preset) return preset[0];
+  if (/[$€£¥₹]/.test(code.replace(/\[\$-[^\]]*\]/g, ''))) return 'Currency';
+  const c = code.replace(/"[^"]*"|\\.|[_*].|\[(?!(?:h+|m+|s+)\])[^\]]*\]/gi, ''); // [Red] and [>=100] are not letters of a date; [h] is a time
+  return c.includes('%') ? 'Percentage' : /[dy]|mmm/i.test(c) ? 'Date' : /[hs]|\[m/i.test(c) ? 'Time' : /[0#?]/.test(c) ? 'Number' : c.includes('@') ? 'Text' : 'Custom';
+}
 
-/** Small 16px line icons of the toolbar (the text buttons B / I / U / A need none). */
+/** The 16px line icons of the toolbar and the grid menus: one 1.5px stroke, round ends. */
 const TOOL_ICONS = (() => {
-  /** @param {string} d */
-  const svg = (d) => `<svg viewBox="0 0 16 16" width="16" height="16"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+  /** @param {string} d @param {string} [more] */
+  const svg = (d, more = '') => `<svg viewBox="0 0 16 16" width="16" height="16"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.5"/>${more}</svg>`;
+  // the line under "A" and the bucket shows the colour of the active cell (updateToolbar)
+  const ink = '<rect class="fv-tb-ink" x="2" y="12.5" width="12" height="3" rx="1.2"/>';
+  // the box of a border menu item: a quiet outline, the item's own sides drawn over it
+  const box = (/** @type {string} */ d) => `<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.75 2.75h10.5v10.5H2.75z" fill="none" stroke="currentColor" stroke-opacity=".6" stroke-dasharray="1.5 2"/><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.75"/></svg>`;
   return {
-    fill: svg('M3 9l5-5 5 5-5 5zM13 11.5v2'),
-    borders: svg('M2.5 2.5h11v11h-11zM8 2.5v11M2.5 8h11'),
-    alignLeft: svg('M2.5 4h11M2.5 7h7M2.5 10h11M2.5 13h7'),
-    alignCenter: svg('M2.5 4h11M4.5 7h7M2.5 10h11M4.5 13h7'),
-    alignRight: svg('M2.5 4h11M6.5 7h7M2.5 10h11M6.5 13h7'),
-    alignTop: svg('M2.5 2.5h11M8 5v8M5.5 7.5 8 5l2.5 2.5'),
-    alignMiddle: svg('M2.5 8h11M8 2.5v3.5M8 10v3.5'),
-    alignBottom: svg('M2.5 13.5h11M8 3v8M5.5 8.5 8 11l2.5-2.5'),
-    wrap: svg('M2.5 4h11M2.5 8h9a2 2 0 0 1 0 4H9M10.5 10.5 9 12l1.5 1.5M2.5 12h4'),
-    numFmt: svg('M3 5h4M5 3v4M9.5 12.5l4-4M10 9h.01M13 12h.01M3 11.5h4'),
-    merge: svg('M2.5 3.5h11v9h-11zM5 8h6M9.5 6.5 11 8l-1.5 1.5M6.5 6.5 5 8l1.5 1.5'),
-    unmerge: svg('M2.5 3.5h11v9h-11zM8 3.5v9M4.5 8h2M9.5 8h2'),
-    rowAdd: svg('M2.5 6.5h11v4h-11zM8 1.5v3M6.5 3h3'),
-    rowDel: svg('M2.5 6.5h11v4h-11zM6.5 3h3'),
-    colAdd: svg('M6.5 2.5v11h4v-11zM1.5 8h3M3 6.5v3'),
-    colDel: svg('M6.5 2.5v11h4v-11zM1.5 8h3'),
+    bold: svg('M4.75 3h3.9a2.4 2.4 0 0 1 0 4.8h-3.9zM4.75 7.8h4.6a2.6 2.6 0 0 1 0 5.2h-4.6z').replace('"1.5"', '"2"'),
+    italic: svg('M7 3h5M4 13h5M9.7 3 6.3 13'),
+    underline: svg('M4.5 2.5V7a3.5 3.5 0 0 0 7 0V2.5M3.5 13.5h9'),
+    fontColor: svg('M4.2 10.2 8 1.8l3.8 8.4M5.5 7.4h5', ink),
+    fill: svg('M6.4 1.6l5.8 5.5-4.4 3.5a1 1 0 0 1-1.3-.1L3.2 7.3a1 1 0 0 1 0-1.4l3.9-3.6M3.2 6.6h8.4M14 8.2v1.6', ink.replace('fv-tb-ink', 'fv-tb-ink fv-tb-ink-bg')),
+    borders: svg('M2.75 3.75a1 1 0 0 1 1-1h8.5a1 1 0 0 1 1 1v8.5a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1zM8 2.75v10.5M2.75 8h10.5'),
+    borderAll: box('M2.75 2.75h10.5v10.5H2.75zM8 2.75v10.5M2.75 8h10.5'),
+    borderTop: box('M2.75 2.75h10.5'),
+    borderBottom: box('M2.75 13.25h10.5'),
+    borderLeft: box('M2.75 2.75v10.5'),
+    borderRight: box('M13.25 2.75v10.5'),
+    borderNone: box(''),
+    alignLeft: svg('M2.5 3.5h11M2.5 6.5h7M2.5 9.5h11M2.5 12.5h7'),
+    alignCenter: svg('M2.5 3.5h11M4.5 6.5h7M2.5 9.5h11M4.5 12.5h7'),
+    alignRight: svg('M2.5 3.5h11M6.5 6.5h7M2.5 9.5h11M6.5 12.5h7'),
+    alignTop: svg('M2.5 2.5h11M8 13.5v-8M5.5 8 8 5.5 10.5 8'),
+    alignMiddle: svg('M2.5 8h11M8 1.5v3.7M6.2 3.6 8 5.4l1.8-1.8M8 14.5v-3.7M6.2 12.4 8 10.6l1.8 1.8'),
+    alignBottom: svg('M2.5 13.5h11M8 2.5v8M5.5 8 8 10.5 10.5 8'),
+    numFmt: svg('M6.2 2.5 4.8 13.5M11.2 2.5 9.8 13.5M2.8 6h10.8M2.4 10h10.8'),
+    wrap: svg('M2.5 3.5h11M2.5 8h8.75a2.25 2.25 0 0 1 0 4.5H8.5M10 10.75 8.25 12.5 10 14.25M2.5 12.5h3'),
+    merge: svg('M2.5 6V3.5h11V6M2.5 10v2.5h11V10M1.5 8h5M5 6.5 6.5 8 5 9.5M14.5 8h-5M11 6.5 9.5 8l1.5 1.5'),
+    unmerge: svg('M2.5 5.5v-2h11v2M2.5 10.5v2h11v-2M8 5.5v5M1.5 8h4M3 6.5 1.5 8 3 9.5M14.5 8h-4M13 6.5 14.5 8 13 9.5'),
+    rowAdd: svg('M2.5 9.5h11v4h-11zM8 2v5M5.5 4.5h5'),
+    rowAddBelow: svg('M2.5 2.5h11v4h-11zM8 9v5M5.5 11.5h5'),
+    rowDel: svg('M2.5 9.5h11v4h-11zM6.2 2.7l3.6 3.6M9.8 2.7 6.2 6.3'),
+    colAdd: svg('M9.5 2.5h4v11h-4zM2 8h5M4.5 5.5v5'),
+    colAddRight: svg('M2.5 2.5h4v11h-4zM9 8h5M11.5 5.5v5'),
+    colDel: svg('M9.5 2.5h4v11h-4zM2.7 6.2l3.6 3.6M6.3 6.2 2.7 9.8'),
+    clear: svg('M9.2 2.8l4 4-6 6H4.6L2.3 10.5a1 1 0 0 1 0-1.4l5.5-6.3a1 1 0 0 1 1.4 0zM5.6 5.6l4.6 4.6M7.5 13.5h6'),
+    clearFormat: svg('M3.5 3h8M7.5 3 6 11M9.5 9.5l4 4M13.5 9.5l-4 4'),
+    clearAll: svg('M4 4l8 8M12 4l-8 8'),
+    height: svg('M2.5 2.5h11M2.5 13.5h11M8 5v6M6.4 6.4 8 4.8l1.6 1.6M6.4 9.6 8 11.2l1.6-1.6'),
+    width: svg('M2.5 2.5v11M13.5 2.5v11M5 8h6M6.4 6.4 4.8 8l1.6 1.6M9.6 6.4 11.2 8 9.6 9.6'),
+    fitHeight: svg('M2.5 8h11M8 1.5v4M6.4 4 8 5.6 9.6 4M8 14.5v-4M6.4 12 8 10.4 9.6 12'),
+    fitWidth: svg('M8 2.5v11M1.5 8h4M4 6.4 5.6 8 4 9.6M14.5 8h-4M12 6.4 10.4 8l1.6 1.6'),
+    filter: svg('M2.5 3.5h11L9.5 8.4v3.4l-3 1.7V8.4z'),
+    filterOff: svg('M2.5 3.5h11L9.5 8.4v.6M6.5 13V8.4l-4-4.9M10 11l3 3M13 11l-3 3'),
+    sortUp: svg('M4.5 13V3M2.3 5.2 4.5 3l2.2 2.2M9 3.5h2.5M9 8h4M9 12.5h5.5'),
+    sortDown: svg('M4.5 3v10M2.3 10.8 4.5 13l2.2-2.2M9 3.5h5.5M9 8h4M9 12.5h2.5'),
+    sheetAdd: svg('M8.5 13.5H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1V8M12.5 10.5v4M10.5 12.5h4'),
+    rename: svg('M10.5 3l2.5 2.5-7.5 7.5H3v-2.5zM8.8 4.7l2.5 2.5'),
+    duplicate: svg('M6.5 5.5h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1zM10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2'),
+    trash: svg('M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 8a1 1 0 0 0 1 1h4.8a1 1 0 0 0 1-1l.6-8M6.8 7.3v3.4M9.2 7.3v3.4'),
+    moveLeft: svg('M13 8H3M6.5 4.5 3 8l3.5 3.5'),
+    moveRight: svg('M3 8h10M9.5 4.5 13 8l-3.5 3.5'),
+    eye: svg('M1.5 8C3 5.4 5.3 4 8 4s5 1.4 6.5 4c-1.5 2.6-3.8 4-6.5 4S3 10.6 1.5 8zM9.8 8a1.8 1.8 0 1 1-3.6 0 1.8 1.8 0 0 1 3.6 0z'),
+    more: svg('M3.5 8h.01M8 8h.01M12.5 8h.01').replace('"1.5"', '"2"'),
+    check: svg('M3.5 8.5l3 3 6-7'),
+    caret: '<svg viewBox="0 0 8 8" width="8" height="8"><path d="M1.5 2.75 4 5.25l2.5-2.5" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
   };
 })();
 
@@ -10065,12 +10110,13 @@ const TOOL_ICONS = (() => {
  * @typedef {object} ToolItem
  * @property {string} label   accessible name; the tooltip adds `keys`
  * @property {EditKind} kind  shown only when the host offers this kind
- * @property {string} glyph   text, or SVG markup (`svg`)
- * @property {boolean} [svg]
+ * @property {string} glyph   SVG markup; '' = the button shows the name of the number format
  * @property {string} [keys]
  * @property {(view: SheetView, btn: HTMLButtonElement) => void} run
  * @property {(st: CellStyle) => boolean} [pressed]  a toggle: its state from the active cell's style
  * @property {boolean} [menu]  opens a menu (aria-haspopup)
+ * @property {number} [fold]  a panel too narrow for the toolbar: the lowest number moves to the More menu first (none = stays)
+ * @property {(st: CellStyle) => string | undefined} [ink]  the colour of the active cell that the icon shows
  * @property {(view: SheetView) => boolean} [enabled]  else shown with aria-disabled (Unmerge: the selection holds a merge); it keeps its place, so the grid does not move
  */
 
@@ -10150,14 +10196,28 @@ function runLineEdit(view, kind) {
 const argbCss = (argb) => `#${argb.slice(2)}`;
 
 /**
+ * The items of a colour menu: "none" first, then the presets. @param {string} none @param {string | undefined} current '#rrggbb'
+ * @param {(argb: string | null) => void} pick @returns {UiMenuItem[]}
+ */
+function colorItems(none, current, pick) {
+  const now = current?.toUpperCase();
+  return [
+    { label: none, swatch: '', run: () => pick(null) },
+    ...TOOL_COLORS.map(([name, argb]) => ({ label: name, title: name, swatch: argbCss(argb), checked: argbCss(argb) === now, run: () => pick(argb) })),
+  ];
+}
+
+/**
  * The colour menu of a toolbar button. @param {SheetView} view @param {HTMLButtonElement} btn
  * @param {'fontColor' | 'fill'} prop
  */
 function openColorMenu(view, btn, prop) {
-  /** @type {UiMenuItem[]} */
-  const items = [{ label: prop === 'fill' ? 'No fill' : 'Automatic', swatch: '', run: () => sendStyle(view, { [prop]: null }) }];
-  for (const [name, argb] of TOOL_COLORS) items.push({ label: name, swatch: argbCss(argb), run: () => sendStyle(view, { [prop]: argb }) });
-  showMenu(items, { label: btn.getAttribute('aria-label') || '', cls: 'fv-tb-menu fv-swatch-menu', anchor: btn });
+  const st = activeCellStyle(view);
+  const title = prop === 'fill' ? 'Fill colour' : 'Font colour';
+  showMenu(
+    colorItems(prop === 'fill' ? 'No fill' : 'Automatic', prop === 'fill' ? st.fill : st.font?.color, (argb) => sendStyle(view, { [prop]: argb })),
+    { label: title, title, cls: 'fv-tb-menu', anchor: btn },
+  );
 }
 
 /** @param {SheetView} view @param {HTMLButtonElement} btn */
@@ -10174,65 +10234,71 @@ function openBorderMenu(view, btn) {
   };
   showMenu(
     [
-      { label: 'All borders', run: () => sendStyle(view, { border: { top: thin, bottom: thin, left: thin, right: thin } }) },
-      { label: 'Top border', run: edge('top') },
-      { label: 'Bottom border', run: edge('bottom') },
-      { label: 'Left border', run: edge('left') },
-      { label: 'Right border', run: edge('right') },
+      { icon: TOOL_ICONS.borderAll, label: 'All borders', run: () => sendStyle(view, { border: { top: thin, bottom: thin, left: thin, right: thin } }) },
+      { icon: TOOL_ICONS.borderTop, label: 'Top border', run: edge('top') },
+      { icon: TOOL_ICONS.borderBottom, label: 'Bottom border', run: edge('bottom') },
+      { icon: TOOL_ICONS.borderLeft, label: 'Left border', run: edge('left') },
+      { icon: TOOL_ICONS.borderRight, label: 'Right border', run: edge('right') },
       null,
-      { label: 'No border', run: () => sendStyle(view, { border: { top: null, bottom: null, left: null, right: null } }) },
+      { icon: TOOL_ICONS.borderNone, label: 'No border', run: () => sendStyle(view, { border: { top: null, bottom: null, left: null, right: null } }) },
     ],
-    { label: 'Borders', cls: 'fv-tb-menu', anchor: btn },
+    { label: 'Borders', title: 'Borders', cls: 'fv-tb-menu', anchor: btn },
   );
 }
 
 /** @param {SheetView} view @param {HTMLButtonElement} btn */
 function openNumberFormatMenu(view, btn) {
   const current = activeCellStyle(view).numFmt || 'General';
+  /** @type {(UiMenuItem | null)[]} */
+  const items = TOOL_NUMBER_FORMATS.map(([name, code, example]) => ({ label: name, hint: example, checked: current === code, run: () => sendStyle(view, { numFmt: code }) }));
+  // a format of the file that is not a preset: shown as the choice of the cell, it changes nothing
+  if (!TOOL_NUMBER_FORMATS.some((f) => f[1] === current)) items.push(null, { label: 'Custom', hint: current, title: current, checked: true, run: () => {} });
   showMenu(
-    TOOL_NUMBER_FORMATS.map(([name, code]) => ({ label: name, hint: code === 'General' ? '' : code, checked: current === code, run: () => sendStyle(view, { numFmt: code }) })),
-    { label: 'Number format', cls: 'fv-tb-menu', anchor: btn },
+    items,
+    { label: 'Number format', title: 'Number format', cls: 'fv-tb-menu', anchor: btn },
   );
 }
 
 /** The toolbar's controls, in order; `null` starts a new group. @type {(ToolItem | null)[]} */
 const TOOL_ITEMS = [
-  { label: 'Bold', keys: 'Ctrl+B', kind: 'style', glyph: 'B', pressed: (st) => !!st.font?.bold, run: (v) => sendStyle(v, { bold: !activeCellStyle(v).font?.bold }) },
-  { label: 'Italic', keys: 'Ctrl+I', kind: 'style', glyph: 'I', pressed: (st) => !!st.font?.italic, run: (v) => sendStyle(v, { italic: !activeCellStyle(v).font?.italic }) },
-  { label: 'Underline', keys: 'Ctrl+U', kind: 'style', glyph: 'U', pressed: (st) => !!st.font?.underline, run: (v) => sendStyle(v, { underline: activeCellStyle(v).font?.underline ? null : 'single' }) },
-  { label: 'Font colour', kind: 'style', glyph: 'A', menu: true, run: (v, b) => openColorMenu(v, b, 'fontColor') },
-  { label: 'Fill colour', kind: 'style', glyph: TOOL_ICONS.fill, svg: true, menu: true, run: (v, b) => openColorMenu(v, b, 'fill') },
-  { label: 'Borders', kind: 'style', glyph: TOOL_ICONS.borders, svg: true, menu: true, run: (v, b) => openBorderMenu(v, b) },
+  { label: 'Bold', keys: 'Ctrl+B', kind: 'style', glyph: TOOL_ICONS.bold, pressed: (st) => !!st.font?.bold, run: (v) => sendStyle(v, { bold: !activeCellStyle(v).font?.bold }) },
+  { label: 'Italic', keys: 'Ctrl+I', kind: 'style', glyph: TOOL_ICONS.italic, pressed: (st) => !!st.font?.italic, run: (v) => sendStyle(v, { italic: !activeCellStyle(v).font?.italic }) },
+  { label: 'Underline', keys: 'Ctrl+U', kind: 'style', glyph: TOOL_ICONS.underline, pressed: (st) => !!st.font?.underline, run: (v) => sendStyle(v, { underline: activeCellStyle(v).font?.underline ? null : 'single' }) },
+  { label: 'Font colour', kind: 'style', glyph: TOOL_ICONS.fontColor, menu: true, fold: 8, ink: (st) => st.font?.color, run: (v, b) => openColorMenu(v, b, 'fontColor') },
+  { label: 'Fill colour', kind: 'style', glyph: TOOL_ICONS.fill, menu: true, fold: 7, ink: (st) => st.fill, run: (v, b) => openColorMenu(v, b, 'fill') },
+  { label: 'Borders', kind: 'style', glyph: TOOL_ICONS.borders, menu: true, fold: 6, run: (v, b) => openBorderMenu(v, b) },
   null,
   ...(/** @type {['left' | 'center' | 'right', string, string][]} */ ([['left', 'Align left', TOOL_ICONS.alignLeft], ['center', 'Center', TOOL_ICONS.alignCenter], ['right', 'Align right', TOOL_ICONS.alignRight]])).map(
     ([value, label, glyph]) =>
-      /** @type {ToolItem} */ ({ label, kind: 'style', glyph, svg: true, pressed: (st) => st.align?.h === value, run: (v) => sendStyle(v, { hAlign: activeCellStyle(v).align?.h === value ? null : value }) }),
+      /** @type {ToolItem} */ ({ label, kind: 'style', glyph, fold: 4, pressed: (st) => st.align?.h === value, run: (v) => sendStyle(v, { hAlign: activeCellStyle(v).align?.h === value ? null : value }) }),
   ),
   // Excel's vertical default is bottom: these buttons set a value (no "off" state).
   ...(/** @type {['top' | 'center' | 'bottom', string, string][]} */ ([['top', 'Align top', TOOL_ICONS.alignTop], ['center', 'Align middle', TOOL_ICONS.alignMiddle], ['bottom', 'Align bottom', TOOL_ICONS.alignBottom]])).map(
     ([value, label, glyph]) =>
-      /** @type {ToolItem} */ ({ label, kind: 'style', glyph, svg: true, pressed: (st) => (st.align?.v ?? 'bottom') === (value === 'center' ? 'middle' : value), run: (v) => sendStyle(v, { vAlign: value }) }),
+      /** @type {ToolItem} */ ({ label, kind: 'style', glyph, fold: 3, pressed: (st) => (st.align?.v ?? 'bottom') === (value === 'center' ? 'middle' : value), run: (v) => sendStyle(v, { vAlign: value }) }),
   ),
-  { label: 'Wrap text', kind: 'style', glyph: TOOL_ICONS.wrap, svg: true, pressed: (st) => !!st.align?.wrap, run: (v) => sendStyle(v, { wrap: !activeCellStyle(v).align?.wrap }) },
+  { label: 'Wrap text', kind: 'style', glyph: TOOL_ICONS.wrap, fold: 3, pressed: (st) => !!st.align?.wrap, run: (v) => sendStyle(v, { wrap: !activeCellStyle(v).align?.wrap }) },
   null,
-  { label: 'Number format', kind: 'style', glyph: TOOL_ICONS.numFmt, svg: true, menu: true, run: (v, b) => openNumberFormatMenu(v, b) },
+  { label: 'Number format', kind: 'style', glyph: '', menu: true, fold: 5, run: (v, b) => openNumberFormatMenu(v, b) },
   null,
-  { label: 'Merge cells', kind: 'merge', glyph: TOOL_ICONS.merge, svg: true, run: (v) => runMerge(v) },
-  { label: 'Unmerge cells', kind: 'unmerge', glyph: TOOL_ICONS.unmerge, svg: true, enabled: (v) => selectionMerge(v) >= 0, run: (v) => runUnmerge(v) },
+  { label: 'Merge cells', kind: 'merge', glyph: TOOL_ICONS.merge, fold: 2, run: (v) => runMerge(v) },
+  { label: 'Unmerge cells', kind: 'unmerge', glyph: TOOL_ICONS.unmerge, fold: 2, enabled: (v) => selectionMerge(v) >= 0, run: (v) => runUnmerge(v) },
   null,
-  { label: 'Insert row', kind: 'insertRows', glyph: TOOL_ICONS.rowAdd, svg: true, run: (v) => runLineEdit(v, 'insertRows') },
-  { label: 'Delete row', kind: 'deleteRows', glyph: TOOL_ICONS.rowDel, svg: true, run: (v) => runLineEdit(v, 'deleteRows') },
-  { label: 'Insert column', kind: 'insertCols', glyph: TOOL_ICONS.colAdd, svg: true, run: (v) => runLineEdit(v, 'insertCols') },
-  { label: 'Delete column', kind: 'deleteCols', glyph: TOOL_ICONS.colDel, svg: true, run: (v) => runLineEdit(v, 'deleteCols') },
+  { label: 'Insert row', kind: 'insertRows', glyph: TOOL_ICONS.rowAdd, fold: 1, run: (v) => runLineEdit(v, 'insertRows') },
+  { label: 'Delete row', kind: 'deleteRows', glyph: TOOL_ICONS.rowDel, fold: 1, run: (v) => runLineEdit(v, 'deleteRows') },
+  { label: 'Insert column', kind: 'insertCols', glyph: TOOL_ICONS.colAdd, fold: 1, run: (v) => runLineEdit(v, 'insertCols') },
+  { label: 'Delete column', kind: 'deleteCols', glyph: TOOL_ICONS.colDel, fold: 1, run: (v) => runLineEdit(v, 'deleteCols') },
 ];
 
 /**
  * Builds the (hidden) toolbar: one `role=group` per group of controls, buttons in TOOL_ITEMS order.
- * @returns {{ bar: HTMLElement, buttons: HTMLButtonElement[] }}  buttons[i] belongs to the i-th non-null TOOL_ITEMS entry
+ * @returns {{ bar: HTMLElement, buttons: HTMLButtonElement[], more: HTMLButtonElement }}  buttons[i] belongs to the i-th non-null TOOL_ITEMS entry
  */
 function buildToolbar() {
   /** @type {HTMLButtonElement[]} */
   const buttons = [];
+  toolsInMore.clear();
+  toolbarFit = '';
   /** @type {HTMLElement[]} */
   const groups = [];
   const names = ['Font', 'Alignment', 'Number', 'Merge', 'Rows and columns'];
@@ -10248,7 +10314,7 @@ function buildToolbar() {
       h(
         'button',
         {
-          class: `fv-tb-btn fv-icon-btn${it.svg ? '' : ` fv-tb-text fv-tb-${it.label.toLowerCase().replace(/\W+/g, '-')}`}`,
+          class: `fv-tb-btn fv-icon-btn${it.menu ? ' fv-tb-drop' : ''}`,
           type: 'button',
           tabindex: '-1',
           'aria-label': it.label,
@@ -10257,7 +10323,8 @@ function buildToolbar() {
           'aria-haspopup': it.menu ? 'menu' : null,
           'aria-expanded': it.menu ? 'false' : null,
         },
-        it.svg ? icon(it.glyph) : h('span', { class: 'fv-tb-glyph', 'aria-hidden': 'true' }, it.glyph),
+        it.glyph ? icon(it.glyph) : h('span', { class: 'fv-tb-format', 'aria-hidden': 'true' }),
+        it.menu ? icon(TOOL_ICONS.caret, 'fv-icon fv-tb-caret') : null,
       )
     );
     const item = it;
@@ -10280,20 +10347,121 @@ function buildToolbar() {
     buttons.push(btn);
     group.append(btn);
   }
-  const bar = h('div', { class: 'fv-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Formatting', hidden: true }, ...groups);
+  const more = /** @type {HTMLButtonElement} */ (
+    h(
+      'button',
+      {
+        class: 'fv-tb-more fv-icon-btn',
+        type: 'button',
+        tabindex: '-1',
+        title: 'More tools',
+        'aria-label': 'More tools',
+        'aria-haspopup': 'menu',
+        'aria-expanded': 'false',
+        onclick: () => (G?.dom.menu && toolMenuClosed.owner === more ? closeMenu() : openMoreTools()),
+        onkeydown: (/** @type {KeyboardEvent} */ e) => {
+          if ((e.key !== 'ArrowDown' && e.key !== 'ArrowUp') || e.altKey || e.ctrlKey) return;
+          e.preventDefault();
+          e.stopPropagation();
+          openMoreTools();
+        },
+      },
+      icon(TOOL_ICONS.more),
+    )
+  );
+  const bar = h('div', { class: 'fv-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Formatting', hidden: true }, ...groups, h('div', { class: 'fv-group', hidden: true }, more));
   bar.addEventListener('keydown', onToolbarKeyDown);
   // Roving tabindex: the control that had the focus last is the toolbar's tab stop.
   bar.addEventListener('focusin', (e) => {
     const t = /** @type {HTMLElement} */ (e.target);
     if (!(t instanceof HTMLButtonElement)) return;
-    for (const b of buttons) b.tabIndex = b === t ? 0 : -1;
+    for (const b of [...buttons, more]) b.tabIndex = b === t ? 0 : -1;
   });
-  return { bar, buttons };
+  return { bar, buttons, more };
+}
+
+/** The controls that are in the More menu now. @type {Set<HTMLButtonElement>} */
+const toolsInMore = new Set();
+/** What the last fitToolbar was for: the width of the bar and the controls the host offers. */
+let toolbarFit = '';
+
+/** Writes only a change: this runs on every move of the active cell. @param {HTMLElement} el @param {boolean} hidden */
+function setHidden(el, hidden) {
+  if (el.hidden !== hidden) el.hidden = hidden;
+}
+
+/**
+ * Shows the controls the host offers now, without those in the More menu.
+ * @param {boolean} on the toolbar is on @returns {string} '1' (offered) or '0' for each control
+ */
+function showTools(on) {
+  const d = /** @type {GridState} */ (G).dom;
+  let i = 0;
+  let offered = '';
+  for (const it of TOOL_ITEMS) {
+    if (!it) continue;
+    const btn = d.toolButtons[i++];
+    const show = on && hasEditKind(it.kind);
+    offered += show ? '1' : '0';
+    setHidden(btn, !show || toolsInMore.has(btn));
+  }
+  for (const grp of d.toolbar.querySelectorAll('.fv-tb-group')) setHidden(/** @type {HTMLElement} */ (grp), ![...grp.children].some((b) => !(/** @type {HTMLElement} */ (b).hidden)));
+  setHidden(/** @type {HTMLElement} */ (d.toolMore.parentElement), !toolsInMore.size);
+  return offered;
+}
+
+/** Moves controls to the More menu until the toolbar fits in one row (measured only when its width or its controls change). @param {string} [offered] from showTools */
+function fitToolbar(offered) {
+  const d = G?.dom;
+  if (!d || d.toolbar.hidden) return;
+  offered ??= showTools(true);
+  const key = `${G?.viewW} ${offered}`; // no layout read: this runs on every selection change
+  if (key === toolbarFit) return;
+  toolbarFit = key;
+  const focused = document.activeElement;
+  toolsInMore.clear();
+  showTools(true);
+  for (let fold = 1; fold <= 8 && d.toolbar.scrollWidth > d.toolbar.clientWidth; fold++) {
+    TOOL_ITEMS.filter((it) => it).forEach((it, i) => it?.fold === fold && offered?.[i] === '1' && toolsInMore.add(d.toolButtons[i]));
+    showTools(true);
+  }
+  // The focused control moved to the menu, or the More button went away: the focus stays in the toolbar.
+  if (focused instanceof HTMLElement && d.toolbar.contains(focused) && focused.offsetParent === null) (toolsInMore.size ? d.toolMore : d.toolButtons.find((b) => !b.hidden) ?? d.scroller).focus({ preventScroll: true });
+}
+
+/** The More menu: the controls that do not fit in the toolbar, with their names. */
+function openMoreTools() {
+  const g = G;
+  if (!g || g.sheet < 0) return;
+  const st = activeCellStyle(activeView());
+  /** @type {(UiMenuItem | null)[]} */
+  const items = [];
+  let i = 0;
+  let sep = false;
+  for (const it of TOOL_ITEMS) {
+    if (!it) {
+      sep = items.length > 0;
+      continue;
+    }
+    const btn = g.dom.toolButtons[i++];
+    if (!toolsInMore.has(btn)) continue;
+    if (sep) items.push(null);
+    sep = false;
+    items.push({
+      icon: it.glyph || TOOL_ICONS.numFmt,
+      label: it.label,
+      sub: it.menu,
+      toggle: it.pressed ? it.pressed(st) : undefined,
+      disabled: btn.getAttribute('aria-disabled') === 'true',
+      run: () => it.run(activeView(), g.dom.toolMore),
+    });
+  }
+  showMenu(items, { label: 'More tools', cls: 'fv-tb-menu', anchor: g.dom.toolMore });
 }
 
 /** The toolbar buttons that are shown now. @returns {HTMLButtonElement[]} */
 function shownToolButtons() {
-  return G ? G.dom.toolButtons.filter((b) => !b.hidden && !(/** @type {HTMLElement} */ (b.parentElement).hidden)) : [];
+  return G ? [...G.dom.toolButtons, G.dom.toolMore].filter((b) => !b.hidden && !(/** @type {HTMLElement} */ (b.parentElement).hidden)) : [];
 }
 
 /** Arrow keys / Home / End move between the controls (mirrored on a right-to-left sheet); Escape goes back to the grid. @param {KeyboardEvent} e */
@@ -10332,27 +10500,39 @@ function updateToolbar() {
   updateTabTools();
   const on = xlsxToolsOn();
   const view = on ? activeView() : null;
-  let any = false;
-  let i = 0;
+  const offered = showTools(on);
+  const any = offered.includes('1');
+  /** @param {HTMLElement} btn @param {string} name @param {boolean} state */
+  const setState = (btn, name, state) => {
+    if (btn.getAttribute(name) !== String(state)) btn.setAttribute(name, String(state));
+  };
   const st = view ? activeCellStyle(view) : {};
+  let i = 0;
   for (const it of TOOL_ITEMS) {
     if (!it) continue;
     const btn = g.dom.toolButtons[i++];
-    const show = !!view && hasEditKind(it.kind);
-    btn.hidden = !show;
-    if (show) any = true;
-    if (show && it.enabled) btn.setAttribute('aria-disabled', String(!it.enabled(view)));
-    if (show && it.pressed) btn.setAttribute('aria-pressed', String(it.pressed(st)));
+    if (!view || !hasEditKind(it.kind)) continue;
+    if (it.enabled) setState(btn, 'aria-disabled', !it.enabled(view));
+    if (it.pressed) setState(btn, 'aria-pressed', it.pressed(st));
+    if (it.ink) btn.style.setProperty('--fv-tb-ink', it.ink(st) ?? '');
+    if (!it.glyph) {
+      const name = numberFormatName(st.numFmt || 'General');
+      const text = /** @type {HTMLElement} */ (btn.firstElementChild);
+      if (text.textContent !== name) {
+        text.textContent = name;
+        btn.title = `${it.label}: ${name}`;
+      }
+    }
   }
-  for (const grp of tb.querySelectorAll('.fv-tb-group')) /** @type {HTMLElement} */ (grp).hidden = ![...grp.children].some((b) => !(/** @type {HTMLElement} */ (b).hidden));
   const was = !tb.hidden;
-  tb.hidden = !any;
+  setHidden(tb, !any);
   if (!any) {
     // Editing stopped while the focus was on the toolbar: the grid takes it (never <body>).
     if (was && tb.contains(document.activeElement)) g.dom.scroller.focus({ preventScroll: true });
     return;
   }
   tb.dir = isRtl() ? 'rtl' : 'ltr';
+  fitToolbar(offered);
   const shown = shownToolButtons();
   if (!shown.some((b) => b.tabIndex === 0)) shown.forEach((b, k) => (b.tabIndex = k === 0 ? 0 : -1));
 }
@@ -10423,9 +10603,11 @@ function toolDoneText(it) {
  * @typedef {object} UiMenuItem
  * @property {string} label
  * @property {() => void} run
+ * @property {string} [icon]    SVG markup before the label
  * @property {string} [swatch]  a colour square ('#rrggbb'; '' = the "none" mark); the label is then the accessible name
  * @property {string} [hint]
- * @property {boolean} [checked]
+ * @property {boolean} [checked]  one of several choices
+ * @property {boolean} [toggle]   an on / off item: its state
  * @property {boolean} [disabled]
  * @property {string} [title]
  * @property {boolean} [sub]  opens another menu
@@ -10435,25 +10617,27 @@ function toolDoneText(it) {
 const toolMenuClosed = { owner: null };
 
 /**
- * Shows a menu: below `anchor` (a toolbar button) or at a point (`x`, `y`); the first enabled item takes the focus.
- * Arrows / Home / End move, Escape / Tab close it and give the focus to `back` (default: the anchor, else the grid).
+ * Shows a menu: below `anchor` (a toolbar button) or at a point (`x`, `y`, or `above` a line); the current choice, else the first enabled item, takes the focus.
+ * Arrows / Home / End move, the arrow of a `sub` item opens its menu, Escape / Tab close it and give the focus to `back` (default: the anchor, else the grid).
  * Picking an item closes the menu, gives the focus to the grid (unless the item moves it itself) and runs it.
  * @param {(UiMenuItem | null)[]} items  null = separator
- * @param {{ label: string, cls: string, anchor?: HTMLElement, x?: number, y?: number, back?: HTMLElement | null, title?: string }} o
+ * @param {{ label: string, cls: string, anchor?: HTMLElement, x?: number, y?: number, above?: number, back?: HTMLElement | null, title?: string }} o
  */
 function showMenu(items, o) {
   const g = G;
   if (!g) return;
   closeMenu();
+  const grid = h('div', { class: 'fv-swatch-grid', role: 'none' });
   const els = items.map((it) => {
     if (!it) return h('div', { class: 'fv-menu-sep', role: 'separator' });
+    const on = it.checked ?? it.toggle;
     const el = h(
       'button',
       {
         class: it.disabled ? 'fv-menu-item fv-menu-disabled' : 'fv-menu-item',
         type: 'button',
-        role: it.checked !== undefined ? 'menuitemradio' : 'menuitem',
-        'aria-checked': it.checked !== undefined ? String(it.checked) : null,
+        role: it.checked !== undefined ? 'menuitemradio' : it.toggle !== undefined ? 'menuitemcheckbox' : 'menuitem',
+        'aria-checked': on !== undefined ? String(on) : null,
         'aria-disabled': it.disabled ? 'true' : null,
         'aria-haspopup': it.sub ? 'menu' : null,
         'aria-label': it.swatch !== undefined ? it.label : null,
@@ -10465,12 +10649,17 @@ function showMenu(items, o) {
           it.run();
         },
       },
+      it.icon ? icon(it.icon, 'fv-icon fv-menu-icon') : null,
       it.swatch !== undefined ? h('span', { class: it.swatch ? 'fv-swatch' : 'fv-swatch fv-swatch-none', 'aria-hidden': 'true' }) : null,
-      h('span', { class: 'fv-menu-label' }, it.label),
+      it.swatch ? null : h('span', { class: 'fv-menu-label' }, it.label),
       it.hint ? h('span', { class: 'fv-menu-hint' }, it.hint) : null,
+      on && !it.swatch ? icon(TOOL_ICONS.check, 'fv-icon fv-menu-end') : null,
+      it.sub ? icon(ICONS.chevronRight, 'fv-icon fv-menu-end fv-menu-sub') : null,
     );
-    if (it.swatch) /** @type {HTMLElement} */ (el.firstChild).style.setProperty('--fv-swatch', it.swatch);
-    return el;
+    if (!it.swatch) return el;
+    /** @type {HTMLElement} */ (el.firstChild).style.setProperty('--fv-swatch', it.swatch);
+    grid.append(el);
+    return grid;
   });
   const rtl = isRtl();
   const menu = h('div', { class: `fv-menu ${o.cls}`, role: 'menu', 'aria-label': o.label, dir: rtl ? 'rtl' : 'ltr' }, o.title ? h('div', { class: 'fv-menu-title', 'aria-hidden': 'true' }, o.title) : null, ...els);
@@ -10486,7 +10675,14 @@ function showMenu(items, o) {
       closeMenu();
       (back && back.isConnected ? back : G?.dom.scroller)?.focus({ preventScroll: true });
     } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      if (list.length) list[(pos + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length]?.focus();
+      // The colours are a grid under the "none" item (list[0]): up / down go one row, left / right one colour.
+      const down = e.key === 'ArrowDown';
+      const to = !grid.contains(document.activeElement) ? pos + (down ? 1 : -1) : down ? pos + TOOL_COLORS_PER_ROW : Math.max(0, pos - TOOL_COLORS_PER_ROW);
+      if (list.length) list[to < 0 ? list.length - 1 : to >= list.length ? 0 : to]?.focus();
+    } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && grid.contains(document.activeElement)) {
+      list[pos + ((e.key === 'ArrowRight') !== rtl ? 1 : -1)]?.focus();
+    } else if (e.key === (rtl ? 'ArrowLeft' : 'ArrowRight') && list[pos]?.hasAttribute('aria-haspopup')) {
+      list[pos].click();
     } else if (e.key === 'Home' || e.key === 'End') {
       list[e.key === 'Home' ? 0 : list.length - 1]?.focus();
     } else return;
@@ -10502,11 +10698,11 @@ function showMenu(items, o) {
   const mw = menu.offsetWidth;
   const mh = menu.offsetHeight;
   let x = o.x ?? 0;
-  let y = o.y ?? 0;
+  let y = o.above !== undefined ? o.above - mh - 4 : o.y ?? 0;
   if (o.anchor) {
     const r = o.anchor.getBoundingClientRect();
     x = rtl ? r.right - mw : r.left;
-    y = r.bottom + 2;
+    y = r.bottom + 6;
     if (o.anchor.hasAttribute('aria-expanded')) {
       o.anchor.setAttribute('aria-expanded', 'true');
       toolMenuClosed.owner = o.anchor;
@@ -10514,7 +10710,8 @@ function showMenu(items, o) {
   }
   menu.style.left = `${clamp(x, 4, Math.max(4, window.innerWidth - mw - 4))}px`;
   menu.style.top = `${clamp(y, 4, Math.max(4, window.innerHeight - mh - 4))}px`;
-  /** @type {HTMLElement | null} */ (menu.querySelector('.fv-menu-item:not(.fv-menu-disabled)'))?.focus({ preventScroll: true });
+  const current = menu.querySelector('[role="menuitemradio"][aria-checked="true"]');
+  /** @type {HTMLElement | null} */ (current ?? menu.querySelector('.fv-menu-item:not(.fv-menu-disabled)'))?.focus();
 }
 
 /** closeMenu's hook: the menu button is collapsed again. */
@@ -10565,14 +10762,21 @@ function buildFormulaBar() {
   formula.addEventListener('input', onFormulaInput);
   formula.addEventListener('focus', onFormulaFocus);
   formula.addEventListener('blur', onFormulaBlur);
+  const findBtn = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'fv-find-open fv-icon-btn', type: 'button', title: 'Find (Ctrl+F)', 'aria-label': 'Find', 'aria-expanded': 'false', hidden: true, onclick: () => (findUi && !findUi.el.hidden ? closeFindBar() : openFindBar(false)) }, icon(PDF_ICONS.search))
+  );
+  findBtn.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') G?.dom.scroller.focus({ preventScroll: true });
+  });
   const bar = h(
     'div',
     { class: 'fv-formula-bar fv-bar' },
     nameBox,
     h('span', { class: 'fv-fx', 'aria-hidden': 'true', title: 'Cell value or formula (read-only)' }, 'fx'),
     formula,
+    findBtn,
   );
-  return { bar, nameBox, formula };
+  return { bar, nameBox, formula, findBtn };
 }
 
 /**
@@ -10581,6 +10785,7 @@ function buildFormulaBar() {
  */
 function updateFormulaBar() {
   if (!G || G.sheet < 0) return;
+  setHidden(G.dom.findBtn, !canFind());
   updateToolbar(); // (0.2.2) pressed states and shown controls follow the active cell and the edit state
   const view = activeView();
   const d = G.dom;
@@ -10603,7 +10808,7 @@ function buildStatusBar(msg) {
   const isReadOnly = msg.editState ? !msg.editState.editable : msg.readOnly !== false;
   const reason = msg.editState?.reason;
   const modeTitle = isReadOnly ? (reason ? `This view is read-only: ${reason}` : 'This view is read-only') : '';
-  const mode = h('span', { class: 'fv-status-item fv-status-mode', title: modeTitle }, isReadOnly ? 'Read-only' : 'Ready');
+  const mode = h('span', { class: `fv-status-item fv-status-mode${isReadOnly ? ' fv-status-ro' : ''}`, title: modeTitle }, isReadOnly ? 'Read-only' : 'Ready');
   statusWarn = null;
   ownMove = null;
   newSheet = null;
@@ -10650,7 +10855,9 @@ function updateStatusInfo() {
   if (!G) return;
   const sm = G.meta.sheets[G.sheet];
   const hidden = sm.state !== 'visible' ? ` · ${hiddenSheetLabel(sm)}` : '';
-  G.dom.statusInfo.textContent = `${formatCount(sm.rowCount)} × ${formatCount(sm.colCount)}${hidden}`;
+  /** @param {number} n @param {string} word @returns {any[]} the words go in a narrow panel (.fv-dims-word) */
+  const count = (n, word) => [formatCount(n), h('span', { class: 'fv-dims-word' }, n === 1 ? ` ${word}` : ` ${word}s`)];
+  G.dom.statusInfo.replaceChildren(...count(sm.rowCount, 'row'), ' × ', ...count(sm.colCount, 'column'), hidden);
   G.dom.statusInfo.title = `${sm.name}: ${formatCount(sm.rowCount)} rows × ${formatCount(sm.colCount)} columns in the used range`;
   updateFilterStatus();
 }

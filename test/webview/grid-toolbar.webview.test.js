@@ -1466,6 +1466,229 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await p.keyboard.press('Escape');
     });
   });
+
+  test('UI1 narrow panel: one row, what does not fit is in the More menu with its state, and it comes back in a wide panel', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('B2');
+      const all = (await toolbar(view)).buttons;
+      assert.ok(!all.includes('More tools') && all.length === 20, all.join());
+      for (const width of [900, 600, 420, 220, 1280]) {
+        await p.setViewport({ width, height: 700 });
+        await view.settle();
+        const shown = (await toolbar(view)).buttons;
+        const box = await view.eval(() => {
+          const tb = document.querySelector('.fv-toolbar');
+          return { h: tb.offsetHeight, over: tb.scrollWidth - tb.clientWidth, right: Math.max(...[...tb.querySelectorAll('button')].filter((b) => b.offsetParent).map((b) => b.getBoundingClientRect().right)) };
+        });
+        assert.ok(box.h <= 48 && box.over <= 0 && box.right <= width, `${width}: ${JSON.stringify(box)}`);
+        if (width >= 900) {
+          assert.deepEqual(shown, all, String(width));
+          continue;
+        }
+        assert.ok(['Bold', 'Italic', 'Underline', 'More tools'].every((l) => shown.includes(l)), `${width}: ${shown}`);
+        await tbClick(view, 'More tools');
+        const more = await menuLabels(view);
+        assert.deepEqual([...shown.filter((l) => l !== 'More tools'), ...more].sort(), [...all].sort(), `${width}: each tool is in one place`);
+        await p.keyboard.press('Escape');
+      }
+      await p.setViewport({ width: 420, height: 700 });
+      await view.settle();
+      await tbClick(view, 'More tools');
+      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-menu [role="menuitemcheckbox"][aria-checked="true"]')].map((e) => e.textContent)), ['Align bottom']);
+      assert.equal(await view.eval(() => document.querySelector('.fv-menu .fv-menu-disabled').textContent), 'Unmerge cells');
+      await menuPick(view, 'Align right');
+      assert.deepEqual(lastIntent(host).delta, { hAlign: 'right' });
+      // a tool with its own menu, from the keyboard: the menu opens at the More button, Escape goes back to it
+      await p.setViewport({ width: 220, height: 700 });
+      await view.settle();
+      await view.eval(() => document.querySelector('.fv-tb-more').focus());
+      await p.keyboard.press('ArrowDown');
+      await menuPick(view, 'Fill colour');
+      assert.ok((await menuLabels(view)).includes('No fill'));
+      assert.equal(await view.eval(() => document.querySelector('.fv-tb-more').getAttribute('aria-expanded')), 'true');
+      await p.keyboard.press('Escape');
+      assert.equal(await view.eval(() => document.activeElement.getAttribute('aria-label')), 'More tools');
+      // the More button goes away in a wide panel: the focus stays in the toolbar
+      await p.setViewport({ width: 1280, height: 700 });
+      await view.settle();
+      assert.equal(await view.eval(() => document.activeElement.getAttribute('aria-label')), 'Bold');
+      // a right-to-left sheet
+      await g.clickTab('RTL');
+      await p.setViewport({ width: 420, height: 700 });
+      await view.settle();
+      assert.ok(await view.eval(() => Math.min(...[...document.querySelectorAll('.fv-toolbar button')].filter((b) => b.offsetParent).map((b) => b.getBoundingClientRect().left))) >= 0);
+    });
+  });
+
+  test('UI2 the toolbar shows the number format and the colours of the active cell; the colours are a grid for the arrow keys', (h) => {
+    const host = toolHost({ kinds: P4_KINDS });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('B2');
+      const label = () => view.eval(() => document.querySelector('.fv-toolbar button[aria-label="Number format"]').textContent);
+      const ink = (l) => view.eval((l) => document.querySelector(`.fv-toolbar button[aria-label="${l}"]`).style.getPropertyValue('--fv-tb-ink'), l);
+      assert.equal(await label(), 'General');
+      assert.equal(await ink('Fill colour'), '');
+      const styles = [{}, { numFmt: '#,##0.00 [$€-407]', fill: '#FF0000', font: { color: '#0070C0' } }, { numFmt: 'yyyy-mm-dd' }, { numFmt: '[h]:mm' }, { numFmt: '0.0%' }, { numFmt: '#,##0' }];
+      for (const [s, name] of [[1, 'Currency'], [2, 'Date'], [3, 'Time'], [4, 'Percentage'], [5, 'Number']]) {
+        await view.push({ type: 'patch', version: ++host.version, styles: styles.map((st, i) => [100 + i, st]), patches: [{ sheetId: 's1', start: 1, end: 2, rows: [{ r: 1, cells: [{ c: 1, t: 'n', v: 5, w: '5', s: 100 + s }] }] }] });
+        await view.settle();
+        assert.equal(await label(), name, styles[s].numFmt);
+        if (s === 1) assert.deepEqual([await ink('Fill colour'), await ink('Font colour')], ['#FF0000', '#0070C0']);
+      }
+      await tbClick(view, 'Fill colour');
+      const at = () => view.eval(() => document.activeElement.getAttribute('aria-label'));
+      const walk = [];
+      for (const k of ['ArrowDown', 'ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp', 'ArrowUp', 'ArrowUp']) {
+        await p.keyboard.press(k);
+        walk.push(await at());
+      }
+      assert.deepEqual(walk, ['White', 'Light gray', 'Light orange', 'Light red', 'White', 'No fill', 'Dark purple']);
+    });
+  });
+
+  test('UI3 copy: a dashed border around the copied cells until Escape, an edit or another sheet; the Find button opens and closes Find', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      const marks = () => view.eval(() => [...document.querySelectorAll('.fv-sel-copy')].filter((e) => e.offsetParent).length);
+      const copy = async () => {
+        await g.goto('B2:C3');
+        await ctrlKey(p, 'c');
+        await view.settle();
+      };
+      await copy();
+      assert.equal(await marks(), 1);
+      await p.keyboard.press('ArrowDown');
+      await view.settle();
+      assert.equal(await marks(), 1, 'the border stays when the selection moves');
+      await p.keyboard.press('Escape');
+      await view.settle();
+      assert.equal(await marks(), 0, 'Escape');
+      await copy();
+      await g.clickTab('Second');
+      assert.equal(await marks(), 0, 'another sheet');
+      await g.clickTab('Data');
+      assert.equal(await marks(), 1);
+      await tbClick(view, 'Bold');
+      assert.equal(await marks(), 0, 'an edit');
+      const open = () => view.eval(() => !!document.querySelector('.fv-find:not([hidden])'));
+      const expanded = () => view.eval(() => document.querySelector('.fv-find-open').getAttribute('aria-expanded'));
+      assert.equal(await expanded(), 'false');
+      await p.click('.fv-find-open');
+      assert.equal(await open(), true);
+      assert.equal(await expanded(), 'true');
+      assert.equal(await view.eval(() => document.activeElement.getAttribute('aria-label')), 'Find');
+      await p.click('.fv-find-open');
+      assert.equal(await open(), false);
+      assert.equal(await expanded(), 'false');
+      assert.match(await g.focus(), /^fv-scroller/);
+    });
+  });
+
+  test('UI4 the sheet tabs keep their place when another sheet opens; the tab menu opens above the tabs', (h) =>
+    h.use(toolHost(), {}, async (view) => {
+      const g = H.grid(view);
+      await g.ready();
+      const lefts = () => view.eval(() => [...document.querySelectorAll('.fv-tab')].map((t) => Math.round(t.getBoundingClientRect().left * 10)));
+      const before = await lefts();
+      await g.clickTab('Second');
+      assert.deepEqual(await lefts(), before);
+      const t = await tabRect(view, 'Second');
+      await view.page.mouse.click(t.x, t.y, { button: 'right' });
+      const y = await view.eval(() => [document.querySelector('.fv-tab-menu').getBoundingClientRect().bottom, document.querySelector('.fv-tabbar').getBoundingClientRect().top]);
+      assert.ok(y[0] <= y[1], y.join());
+    }));
+
+  test('UI5 a panel of 500 to 640 px uses its toolbar: the horizontal alignment stays, the vertical alignment and Wrap text go first', (h) =>
+    h.use(toolHost(), {}, async (view) => {
+      await H.grid(view).ready();
+      for (const width of [640, 560, 500]) {
+        await view.page.setViewport({ width, height: 700 });
+        await view.settle();
+        const shown = (await toolbar(view)).buttons;
+        assert.ok(['Align left', 'Center', 'Align right', 'Number format', 'Borders'].every((l) => shown.includes(l)), `${width}: ${shown}`);
+      }
+      assert.ok(!(await toolbar(view)).buttons.includes('Wrap text'));
+    }));
+
+  test('UI6 colour and number format menus start at the choice of the cell; a format that is not a preset has its own checked line; the arrow key opens a menu in the More menu', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      const p = view.page;
+      await H.grid(view).goto('B2');
+      const push = async (st) => {
+        await view.push({ type: 'patch', version: ++host.version, styles: [[200 + host.version, st]], patches: [{ sheetId: 's1', start: 1, end: 2, rows: [{ r: 1, cells: [{ c: 1, t: 'n', v: 5, w: '5', s: 200 + host.version }] }] }] });
+        await view.settle();
+      };
+      const at = () => view.eval(() => [document.activeElement.getAttribute('aria-label') ?? document.activeElement.textContent, document.activeElement.getAttribute('aria-checked')]);
+      await push({ font: { color: '#FFFFFF' }, numFmt: '0%' });
+      await tbClick(view, 'Font colour');
+      assert.deepEqual(await at(), ['White', 'true']);
+      await p.keyboard.press('Escape');
+      await tbClick(view, 'Number format');
+      assert.deepEqual(await at(), ['Percentage12%', 'true']);
+      assert.ok(!(await menuLabels(view)).includes('Custom'));
+      await p.keyboard.press('Escape');
+      const code = '#,##0.00;[Red]-#,##0.00';
+      await push({ numFmt: code });
+      await tbClick(view, 'Number format');
+      assert.deepEqual(await at(), [`Custom${code}`, 'true']);
+      assert.equal(await view.eval(() => document.querySelectorAll('.fv-menu [aria-checked="true"]').length), 1);
+      const sent = host.edits.length;
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.equal(host.edits.length, sent, 'the custom line changes nothing');
+
+      for (const [tab, key, other] of [['Data', 'ArrowRight', 'ArrowLeft'], ['RTL', 'ArrowLeft', 'ArrowRight']]) {
+        await H.grid(view).clickTab(tab);
+        await p.setViewport({ width: 220, height: 700 });
+        await view.settle();
+        await tbClick(view, 'More tools');
+        await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].find((e) => e.textContent === 'Fill colour').focus());
+        await p.keyboard.press(other);
+        assert.ok((await menuLabels(view)).includes('Fill colour'), `${tab}: ${other} does nothing`);
+        await p.keyboard.press(key);
+        assert.ok((await menuLabels(view)).includes('No fill'), `${tab}: ${key}`);
+        await p.keyboard.press('Escape');
+      }
+    });
+  });
+
+  test('UI7 220 px: the cell menu is inside the panel; the status bar shows whole words', (h) =>
+    h.use(toolHost(), { width: 220 }, async (view) => {
+      const p = view.page;
+      const g = H.grid(view);
+      await g.goto('B2:C3');
+      await ctrlKey(p, 'c');
+      await view.settle();
+      const cut = () => view.eval(() => [...document.querySelectorAll('.fv-statusbar > .fv-status-item')].filter((e) => e.offsetWidth && e.scrollWidth > e.clientWidth + 1).map((e) => `${e.textContent}: ${e.clientWidth} of ${e.scrollWidth}`));
+      assert.deepEqual(await cut(), []);
+      const at = await g.cellXY(1, 1);
+      await p.mouse.click(at.x, at.y, { button: 'right' });
+      const box = await view.eval(() => { const r = document.querySelector('.fv-ctx').getBoundingClientRect(); return [r.left, r.right, document.querySelector('.fv-ctx').scrollWidth - document.querySelector('.fv-ctx').clientWidth]; });
+      assert.ok(box[0] >= 0 && box[1] <= 220 && box[2] <= 0, box.join());
+    }));
+
+  test('UI8 a csv has no sheet tab bar (it has one sheet); F6 goes from the grid to the status bar', (h) =>
+    h.use(H.csvHost('a.csv', 'a,b\n1,2\n'), { width: 220 }, async (view) => {
+      const p = view.page;
+      await H.grid(view).ready();
+      const r = await view.eval(() => ({ tabs: document.querySelector('.fv-tabbar').offsetHeight, delim: document.querySelector('.fv-status-delim').offsetWidth }));
+      assert.deepEqual(r, { tabs: 0, delim: 0 });
+      await p.focus('.fv-scroller');
+      await p.keyboard.press('F6');
+      assert.ok(await view.eval(() => !!document.activeElement.closest('.fv-statusbar')));
+      await p.keyboard.down('Shift');
+      await p.keyboard.press('F6');
+      await p.keyboard.up('Shift');
+      assert.match(await H.grid(view).focus(), /^fv-scroller/);
+    }));
 });
 
 async function altDown(p) {

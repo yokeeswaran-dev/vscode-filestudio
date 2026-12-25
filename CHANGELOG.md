@@ -45,6 +45,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - In a narrow panel zoom and speaker notes move to the **More** menu, and the thumbnails lie over the slide.
   They close when you choose a slide (click or Enter), press Escape or click the slide, and come back in a wide panel.
 
+#### Spreadsheets (`.xlsx`, `.csv`, `.tsv`, `.psv`, `.ssv`)
+
+- **Toolbar:** new icons, and always one row. In a narrow panel the tools that do not fit are in a **More** menu (`…`), with
+  their names. The toolbar shows the number format, the font colour and the fill colour of the selected cell.
+- **Colours:** the font, fill and tab colour menus are now a palette of 24 colours. The colour in use has a frame.
+- **Number format:** the menu also shows a format of the file that is not in the list, as **Custom** with its code.
+- **Right-click menus** have icons and clearer groups. The menu of a sheet tab opens above the tabs, so you still see the tab.
+- **Copy:** a dashed line shows the copied cells until you press Escape or change something.
+- **Find:** a new button at the end of the formula bar opens Find (the same as Ctrl+F).
+- **Sheet tabs** are larger and round, and they do not move when you open another sheet. A line shows the tab colour.
+  A `.csv` or other text table has only one sheet, so it has no tab bar now and shows one more row.
+- **Status bar:** the size says "61 rows × 7 columns", and the results (Sum, Average and more) are easier to read.
+- The blue frame around the grid shows only when you reach the grid with the keyboard.
+- The colours, fonts and sizes of your cells do not change.
+
 ## [0.2.2] - 2026-12-25
 
 ### Added

@@ -54,6 +54,27 @@ function copy(spec) {
 
 const range = (r0, c0, r1 = r0, c1 = c0) => ({ r0, c0, r1, c1 });
 
+// ===== TOOLBAR =====
+
+test('the number format button: a colour or a condition in a format is not read as a date or time letter', () => {
+  const cases = [
+    // Excel's built-in formats 37-40 (red negative numbers)
+    ['#,##0 ;(#,##0)', 'Number'],
+    ['#,##0 ;[Red](#,##0)', 'Number'],
+    ['#,##0.00;(#,##0.00)', 'Number'],
+    ['#,##0.00;[Red]-#,##0.00', 'Number'],
+    ['[White]0.00', 'Number'],
+    ['[Yellow]0', 'Number'],
+    ['[>=100][Blue]0;0', 'Number'],
+    ['[Red]0%', 'Percentage'],
+    ['[$-409]d-mmm-yy', 'Date'],
+    ['[h]:mm', 'Time'],
+    ['[mm]:ss', 'Time'],
+    ['[$€-407] #,##0', 'Currency'],
+  ];
+  for (const [code, name] of cases) assert.equal(V.numberFormatName(code), name, code);
+});
+
 // ===== FORMULA BAR =====
 
 test('H5-F16: the formula bar writes exponents like Excel (1E+21), never JavaScript style (1e+21)', () => {

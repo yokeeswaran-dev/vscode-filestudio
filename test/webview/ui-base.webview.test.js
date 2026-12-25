@@ -60,6 +60,33 @@ H.suite('shared look: tokens and classes of all formats', ({ test }) => {
     }
   });
 
+  test('a quiet button on a floating bar shows its fill; a field keeps its clear border on hover in high contrast', async (h) => {
+    for (const theme of ['light', 'dark', 'hc', 'hcl']) {
+      await h.use(VIEWS.csv(), { theme }, async (view) => {
+        await view.settle();
+        const r = await view.eval(() => {
+          const bar = document.body.appendChild(Object.assign(document.createElement('div'), { className: 'fv-float', innerHTML: '<button class="fv-btn fv-btn-secondary">x</button>' }));
+          const ctx = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d');
+          const lum = (e) => {
+            ctx.fillStyle = getComputedStyle(e).backgroundColor;
+            ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b] = [...ctx.getImageData(0, 0, 1, 1).data].map((v) => ((v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+          };
+          const [a, b] = [lum(bar), lum(bar.firstChild)];
+          bar.remove();
+          return Math.max(a, b) / Math.min(a, b);
+        });
+        if (theme.startsWith('hc')) {
+          const border = () => view.eval(() => getComputedStyle(document.querySelector('.fv-namebox')).borderTopColor);
+          await view.page.hover('.fv-namebox');
+          const active = await view.eval(() => { const p = document.body.appendChild(document.createElement('i')); p.style.color = 'var(--fs-ring)'; const c = getComputedStyle(p).color; p.remove(); return c; });
+          assert.equal(await border(), active, theme);
+        } else assert.ok(r >= 1.15, `${theme}: ${r}`);
+      });
+    }
+  });
+
   test('every format has the shared bar: 40 to 48px high at 1280 px, and nothing goes past the edge at 220, 420 and 1280 px', async (h) => {
     for (const [kind, host] of Object.entries(VIEWS)) {
       for (const width of [220, 420, 1280]) {

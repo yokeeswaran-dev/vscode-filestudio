@@ -57,11 +57,12 @@ Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
   to sort all rows by it (row 1 is the header and stays on top). Formulas, names,
   conditional formats, data validation, merged cells, links and notes move with the cells, as in Excel.
 - **Formatting toolbar:** bold, italic, underline, font and fill colour, borders, alignment, wrap text, number formats,
-  merge and unmerge. Right-click for **Clear formats** and **Clear all**.
+  merge and unmerge. Right-click for **Clear formats** and **Clear all**. In a narrow panel, the tools that do not
+  fit are in the **More** menu (`…`).
 - **Row height and column width:** drag a header border, or double-click it to fit the text. You can also right-click a
   header and type the size.
-- **Find and Replace:** values or formulas, one sheet or all sheets, Excel's wildcards (`*` `?` `~`) or a regular
-  expression. **Column filter:** hides rows in your view only, never in the file.
+- **Find and Replace** (Ctrl+F, Ctrl+H, or the button at the end of the formula bar): values or formulas, one
+  sheet or all sheets, Excel's wildcards (`*` `?` `~`) or a regular expression. **Column filter:** hides rows in your view only, never in the file.
 - **Sheet tabs:** insert, rename, duplicate, delete, move (also by drag), colour, hide and unhide sheets. Formulas
   follow a renamed sheet.
 - **Undo, Redo, Save and Revert** work as in any VS Code editor. One action is one undo step.
