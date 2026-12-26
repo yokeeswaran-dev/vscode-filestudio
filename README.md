@@ -100,6 +100,8 @@ Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
 - GitHub-style preview with **math (KaTeX)**, **Mermaid diagrams**, code highlighting and clickable task lists.
 - Each diagram has a small toolbar on hover or focus: **zoom**, **pan**, **fit to screen**, **copy**, **save as SVG or
   PNG**, **open in a new tab** and **full screen**. It does not move the text. The Preview looks the same as the **Edit** mode.
+- The text is in a centred column that is easy to read. The **Full width** button in the toolbar gives it the whole panel.
+  FileStudio remembers your choice.
 - Drag the **bottom edge of a diagram** to change its height, or Tab to the edge and press the up and down arrow keys. The
   height is not saved in the file. A diagram in its own tab does not follow later edits: click the button again to update it.
 - Right-click an **image** (or Tab to it and press Enter) to **copy it as a picture**, **open** the image file, or show it in
@@ -111,6 +113,7 @@ Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
   (**Cmd+Shift+V** on macOS) or click **Back to Preview** / **Back to Edit** in the status bar.
 - In the Preview: **find** with Ctrl+F (Enter / Shift+Enter: next / previous match), and **zoom** with Ctrl+= / Ctrl+- /
   Ctrl+0, Ctrl+wheel or the buttons in the toolbar. Ctrl+wheel over a diagram zooms the diagram.
+  In a narrow panel these buttons and **Text edit** are in the **More** menu (`…`).
 - A link to another Markdown file opens in the FileStudio Preview, at the linked heading. To open it in the text editor,
   set VS Code's `markdown.preview.openMarkdownLinks` to `inEditor`.
 - The Preview follows VS Code's settings `markdown.preview.breaks`, `linkify`, `typographer`, `lineHeight`, `fontSize` and

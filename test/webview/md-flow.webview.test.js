@@ -372,6 +372,7 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
       broken.times = 2;
       await view.reload();
       await view.page.waitForFunction(() => document.querySelector('.md-status')?.textContent.includes('Edit mode could not be loaded.'), { timeout: 20000, polling: 50 });
+      await view.settle(); // the message to the host can come after the text on the page
       assert.equal(host.mode, 'preview');
       assert.deepEqual(await view.posted('reloadPage'), []);
       await view.page.click('.md-modes [data-mode="wysiwyg"]');

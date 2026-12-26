@@ -47,7 +47,7 @@ function measure() {
 }
 
 H.suite('markdown preview resizing (D4)', ({ test }) => {
-  test('the preview fills the panel at every width; tables and code scroll inside their block; images scale', async (h) => {
+  test('the text is in a column that follows the panel; tables and code scroll inside their block; images scale', async (h) => {
     await h.use(mdHost('resize.md', RESIZE_DOC), { width: 1280 }, async (view) => {
       const seen = [];
       for (const width of [1280, 900, 600, 420, 320]) {
@@ -57,7 +57,7 @@ H.suite('markdown preview resizing (D4)', ({ test }) => {
         seen.push(`${width}: ${JSON.stringify(m)}`);
         assert.ok(m.viewOverflow <= 0, `${width}px: no horizontal scroll of the page (${m.viewOverflow}px)`);
         // Fluid: the text column follows the panel up to its readable maximum.
-        assert.ok(m.articleWidth >= Math.min(m.viewWidth, 980) - 2, `${width}px: article ${m.articleWidth} of ${m.viewWidth}`);
+        assert.ok(m.articleWidth >= Math.min(m.viewWidth, 820) - 2, `${width}px: article ${m.articleWidth} of ${m.viewWidth}`);
         assert.ok(m.table.right <= 1 && m.table.scrolls && /auto|scroll/.test(m.table.overflowX), `${width}px: the table scrolls in its block`);
         assert.ok(m.pre.right <= 1 && m.pre.scrolls && /auto|scroll/.test(m.pre.overflowX), `${width}px: the code scrolls in its block`);
         assert.ok(m.img, `${width}px: a wide image scales down`);

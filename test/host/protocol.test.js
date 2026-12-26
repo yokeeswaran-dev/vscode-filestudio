@@ -118,6 +118,12 @@ test('0.2.2: reloadPage is accepted for Markdown only; a bad line is left out', 
   assert.equal(parse({ type: 'reloadPage' }, 'sheet'), undefined);
 });
 
+test('0.2.3: setFullWidth is accepted for Markdown only, with on = true or false', () => {
+  for (const on of [true, false]) assert.deepEqual(parse({ type: 'setFullWidth', on, more: 1 }, 'markdown'), { type: 'setFullWidth', on });
+  for (const on of [undefined, 1, 'true', null]) assert.equal(parse({ type: 'setFullWidth', on }, 'markdown'), undefined);
+  assert.equal(parse({ type: 'setFullWidth', on: true }, 'sheet'), undefined);
+});
+
 test('0.2.1 B5: draftTyped is accepted for xlsx only, with no payload needed', () => {
   assert.deepEqual(parse({ type: 'draftTyped' }, 'sheet'), { type: 'draftTyped' });
   assert.equal(parse({ type: 'draftTyped' }, 'markdown'), undefined);

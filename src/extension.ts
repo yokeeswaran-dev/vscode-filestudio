@@ -38,7 +38,7 @@ export function activate(context: vscode.ExtensionContext): FileStudioTestApi | 
     }),
     vscode.window.registerCustomEditorProvider(
       VIEW_TYPES.markdown,
-      new TextViewerProvider(context.extensionUri, 'markdown'),
+      new TextViewerProvider(context.extensionUri, 'markdown', context.globalState),
       { webviewOptions, supportsMultipleEditorsPerDocument: true },
     ),
     vscode.window.registerCustomEditorProvider(VIEW_TYPES.docx, new DocxViewerProvider(context.extensionUri), {

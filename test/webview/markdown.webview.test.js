@@ -203,7 +203,7 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
       await view.page.hover('.md-article .md-code-block');
       await H.sleep(300);
       const bg = await view.eval(() => getComputedStyle(document.querySelector('.md-article .md-copy-button')).backgroundColor);
-      const m = /rgba?\(([^)]+)\)/.exec(bg);
+      const m = /(?:rgba?|color)\((?:srgb )?([^)]+)\)/.exec(bg);
       const alpha = m ? (m[1].split(/[\s,/]+/).filter(Boolean).map(Number)[3] ?? 1) : 0;
       assert.ok(alpha >= 0.99, `background ${bg}`);
     }));

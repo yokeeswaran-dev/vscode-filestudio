@@ -149,7 +149,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
     }));
 
   for (const width of [226, 180]) {
-    test(`narrow panel (${width}px): the toolbar wraps; Text edit is not cut off and nothing scrolls sideways`, async (h) =>
+    test(`narrow panel (${width}px): no tool is cut off and nothing scrolls sideways; Text edit is in the More menu`, async (h) =>
       h.use(mdHost('narrow.md', DOC), { width }, async (view) => {
         const r = await view.eval(() => {
           const bar = document.querySelector('.md-toolbar');
@@ -157,16 +157,17 @@ H.suite('markdown modes (P6)', ({ test }) => {
           return {
             barScroll: bar.scrollWidth - bar.clientWidth,
             pageScroll: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-            buttons: [...bar.querySelectorAll('button:not([hidden])')].map((b) => {
+            buttons: [...bar.querySelectorAll('button:not([hidden], .md-width-btn)')].map((b) => {
               const x = b.getBoundingClientRect();
               const hit = document.elementFromPoint(x.left + x.width / 2, x.top + x.height / 2);
-              return { text: b.textContent || b.title, inside: x.left >= box.left - 0.5 && x.right <= box.right + 0.5 && x.bottom <= box.bottom + 0.5, hit: !!hit && b.contains(hit) };
+              return { text: b.textContent || b.title, off: b.offsetParent === null, inside: x.left >= box.left - 0.5 && x.right <= box.right + 0.5 && x.bottom <= box.bottom + 0.5, hit: !!hit && b.contains(hit) };
             }),
           };
         });
         assert.ok(r.barScroll <= 0 && r.pageScroll <= 0, JSON.stringify(r));
-        assert.deepEqual(r.buttons.filter((b) => !b.inside || !b.hit), [], 'buttons cut off or covered');
-        assert.ok(r.buttons.some((b) => b.text === 'Text edit'));
+        assert.deepEqual(r.buttons.filter((b) => !b.off && (!b.inside || !b.hit)), [], 'buttons cut off or covered');
+        await view.page.click('.fv-more');
+        assert.ok(await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].some((b) => b.textContent === 'Text edit')));
       }));
   }
 

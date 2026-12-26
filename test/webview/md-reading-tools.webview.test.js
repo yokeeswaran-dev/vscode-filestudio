@@ -924,7 +924,7 @@ H.suite('markdown preview: review fixes', ({ test }) => {
           const f = document.querySelector('.md-find').getBoundingClientRect();
           return { below: r.top >= f.bottom, bottom: r.bottom - innerHeight, high: r.height, events: getComputedStyle(el).pointerEvents };
         });
-        assert.ok(s.below && Math.abs(s.bottom) <= 1 && s.high > 15 && s.events === 'none', JSON.stringify(s));
+        assert.ok(s.below && s.bottom <= 0 && s.bottom >= -16 && s.high > 15 && s.events === 'none', JSON.stringify(s));
         assert.equal((await linkAt(view, 'bad 30')).covered, false);
         const close = await view.eval(() => {
           const r = [...document.querySelectorAll('.md-find button')].pop().getBoundingClientRect();

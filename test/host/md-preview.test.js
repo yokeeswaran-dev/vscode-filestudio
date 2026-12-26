@@ -183,6 +183,27 @@ test('L2: a changed font setting reaches an open Edit mode at once, without a ne
   assert.equal(document.getText(), DOC);
 });
 
+// ===== FULL WIDTH (0.2.3) =====
+
+test('Full width: the choice is kept in globalState for every Markdown file, and the other open views follow it', async () => {
+  const kept = new Map();
+  new host.TextViewerProvider(extensionUri, 'markdown', { get: (key) => kept.get(key), update: async (key, value) => void kept.set(key, value) });
+  const a = await openMd('width-a.md');
+  const b = await openMd('width-b.md');
+  assert.equal(a.init.preview?.fullWidth, undefined);
+  a.panel.posted.length = b.panel.posted.length = 0;
+  a.panel.send({ type: 'setFullWidth', on: true });
+  assert.equal((await waitFor(() => lastOf(b.panel, 'previewSettings'), 1000, 'the other view')).preview.fullWidth, true);
+  assert.equal(lastOf(a.panel, 'previewSettings'), undefined, 'the view of the button has it already');
+  assert.deepEqual([...kept], [['markdown.fullWidth', true]]);
+  assert.equal((await openMd('width-c.md')).init.preview.fullWidth, true);
+  a.panel.dispose();
+  b.panel.send({ type: 'setFullWidth', on: false });
+  await waitFor(() => kept.get('markdown.fullWidth') === false, 1000, 'off');
+  assert.equal((await openMd('width-d.md')).init.preview?.fullWidth, undefined);
+  assert.equal(a.document.getText(), DOC);
+});
+
 // ===== M8 =====
 // (Panels of earlier tests stay open: each test links to a file of its own.)
 

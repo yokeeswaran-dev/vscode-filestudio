@@ -73,6 +73,28 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - The blue frame around the grid shows only when you reach the grid with the keyboard.
 - The colours, fonts and sizes of your cells do not change.
 
+#### Markdown (`.md`, `.markdown`)
+
+- **A page that is easy to read.** The text is larger, with more space, in a centred column. Headings are strong and clear.
+  If you set `markdown.preview.fontSize`, your size stays, and the column grows with it.
+- The new **Full width** button in the toolbar gives the text the whole panel. FileStudio remembers your choice for every
+  Markdown file.
+- Code blocks, tables, quotes, notes, details and front matter are soft, round cards. A code block shows the name of its
+  language, and tags in the front matter are small labels.
+- Diagrams have softer colours and round corners that fit the page.
+- **Edit looks the same as the Preview:** the same text, lists, task boxes, tables and code. When you switch, the text stays
+  in its place.
+- In Edit, a wide table scrolls sideways in its own frame, as in the Preview. The page does not move, and the table stays at
+  its place when you select a row or a column.
+- In a narrow panel the tools stay on one line: **Text edit**, Find and zoom move to the **More** menu.
+- Links are underlined in the high contrast themes. In the other themes, Edit now follows the VS Code setting
+  `accessibility.underlineLinks`, as the Preview does.
+- Scrolling a file with many code blocks and tables costs less work.
+- In Edit, a block that you edit as Markdown text says what it is, for example **Front matter** or **HTML**.
+- The tools for selected text, links, tables and blocks, and the "/" menu, have the look of the other menus.
+- The contents panel is calmer, and it marks the heading you read.
+- A printed page has no toolbar and no panel, and long code lines wrap.
+
 ## [0.2.2] - 2026-12-25
 
 ### Added

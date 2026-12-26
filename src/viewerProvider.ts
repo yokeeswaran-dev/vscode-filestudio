@@ -139,6 +139,8 @@ export interface MdPreviewSettings {
   fontFamily?: string;
   /** fileStudio.markdown.doubleClickToTextEdit is on. */
   doubleClickToTextEdit?: boolean;
+  /** (0.2.3) The "Full width" button of the toolbar is on: no reading column. */
+  fullWidth?: boolean;
 }
 
 /** Every modal question the host asks (`ask()`); integration tests answer them through the test API. */
@@ -354,7 +356,7 @@ export type HostMessage =
    */
   | { type: 'patch'; version: number; patches: RowsPatch[]; stale?: RowsStale[]; sheets?: SheetMeta[]; styles?: [number, CellStyle][] }
   | { type: 'editState'; state: EditState }
-  /** (0.2.2) Markdown in Edit mode: a font setting changed. Not a markdownUpdate: that one could cross an edit on its way. */
+  /** (0.2.2) Markdown: a font setting changed in Edit mode, or (0.2.3) Full width in another panel. Not a markdownUpdate: that one could cross an edit on its way. */
   | { type: 'previewSettings'; preview: MdPreviewSettings }
   /** P5: recalculation progress. */
   | { type: 'recalcState'; busy: boolean; done?: number; total?: number; circular?: string }
@@ -439,6 +441,8 @@ export type WebviewMessage =
    * `line` (0.2.2, 'text' only): the source line at the top of the panel; the text editor shows it at the top.
    */
   | { type: 'setMode'; mode: MarkdownModeRequest; line?: number }
+  /** (0.2.3) Markdown: the "Full width" button. The choice is kept for every Markdown file. */
+  | { type: 'setFullWidth'; on: boolean }
   /** (0.2.2) The Edit mode editor did not load: load the page again and open Edit at `line`. A page cannot load a broken module twice. */
   | { type: 'reloadPage'; line?: number }
   /** P6 WYSIWYG: answer to `flushRequest`, sent after the flush's edit message. */
@@ -1183,6 +1187,8 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
       const valid = typeof line === 'number' && Number.isInteger(line) && line >= 0 && line < MD_MAX_LINE;
       return valid ? { type: 'setMode', mode: 'text', line } : { type: 'setMode', mode: 'text' };
     }
+    case 'setFullWidth':
+      return kind === 'markdown' && typeof raw.on === 'boolean' ? { type: 'setFullWidth', on: raw.on } : undefined;
     case 'reloadPage': {
       if (kind !== 'markdown') return undefined;
       const line = toInt(raw.line, 0, MD_MAX_LINE - 1);
@@ -5545,7 +5551,10 @@ export class TextViewerProvider implements vscode.CustomTextEditorProvider {
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly defaultKind: 'csv' | 'markdown',
-  ) {}
+    memory?: vscode.Memento,
+  ) {
+    if (memory) mdMemory = memory;
+  }
 
   resolveCustomTextEditor(
     document: vscode.TextDocument,
@@ -6676,6 +6685,11 @@ const MD_PREVIEW_SETTINGS = [
   MD_DOUBLE_CLICK_SETTING,
 ];
 
+/** (0.2.3) Where VS Code keeps the choice of the "Full width" button (globalState), and the open views that follow it. */
+let mdMemory: vscode.Memento | undefined;
+const MD_FULL_WIDTH_KEY = 'markdown.fullWidth';
+const mdWidthFollowers = new Set<() => void>();
+
 /** The options of one Preview rendering, from VS Code's own Markdown preview settings. */
 function mdRenderSettings(uri: vscode.Uri): { breaks: boolean; linkify: boolean; typographer: boolean } {
   const config = vscode.workspace.getConfiguration('markdown.preview', uri);
@@ -6706,6 +6720,7 @@ function mdPreviewSettings(document: vscode.TextDocument): MdPreviewSettings {
     ...(typeof fontSize === 'number' && Number.isFinite(fontSize) ? { fontSize: Math.min(72, Math.max(6, fontSize)) } : {}),
     ...(fontFamily && fontFamily.length <= 500 ? { fontFamily } : {}),
     ...(vscode.workspace.getConfiguration('fileStudio', uri).get<boolean>('markdown.doubleClickToTextEdit') === true ? { doubleClickToTextEdit: true } : {}),
+    ...(mdMemory?.get<unknown>(MD_FULL_WIDTH_KEY) === true ? { fullWidth: true } : {}),
   };
 }
 
@@ -7208,6 +7223,8 @@ class MarkdownView {
     this.session.onDispose(this.rerender);
     this.session.onDispose(onTextDocumentChanged(document, () => this.onDocumentChanged()));
     this.session.onDispose(vscode.workspace.onDidChangeConfiguration((e) => this.onPreviewSettings(e)));
+    mdWidthFollowers.add(this.sendPreviewSettings);
+    this.session.onDispose({ dispose: () => mdWidthFollowers.delete(this.sendPreviewSettings) });
     // (v0.2.0) Kill switch + read-only through the edit gate; its one settings listener re-checks every open document.
     this.gate = attachEditGateDoc(
       {
@@ -7245,6 +7262,10 @@ class MarkdownView {
         return this.firstEditStateCheck.then(() => this.sendInit());
       case 'toggleTask':
         return this.toggleTask(msg);
+      case 'setFullWidth':
+        void mdMemory?.update(MD_FULL_WIDTH_KEY, msg.on);
+        for (const follow of mdWidthFollowers) if (follow !== this.sendPreviewSettings) follow();
+        return;
       case 'saveDiagram':
         return saveDiagramImage(this.document.uri, msg);
       case 'openDiagram':
@@ -7341,11 +7362,15 @@ class MarkdownView {
     if (link?.fragment) this.session.post({ ...link, opened: true });
   }
 
+  private readonly sendPreviewSettings = (): void => {
+    if (this.session.isReady) this.session.post({ type: 'previewSettings', preview: mdPreviewSettings(this.document) });
+  };
+
   /** (0.2.2) A preview setting changed. Edit mode uses only the font: the switch to Preview renders with the other ones. */
   private onPreviewSettings(e: vscode.ConfigurationChangeEvent): void {
     const changed = (settings: string[]): boolean => settings.some((setting) => e.affectsConfiguration(setting, this.document));
     if (this.mode === 'wysiwyg') {
-      if (this.session.isReady && changed(MD_FONT_SETTINGS)) this.session.post({ type: 'previewSettings', preview: mdPreviewSettings(this.document) });
+      if (changed(MD_FONT_SETTINGS)) this.sendPreviewSettings();
       return;
     }
     if (!changed(MD_PREVIEW_SETTINGS)) return;

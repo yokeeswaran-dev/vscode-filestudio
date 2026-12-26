@@ -161,11 +161,10 @@ test('H9-F10: Markdown links follow accessibility.underlineLinks (var(--text-lin
     const escaped = selectors.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join(',\\s*');
     return new RegExp(`(?:^|\\})\\s*${escaped}\\s*\\{([^}]*)\\}`, 'm').exec(css)?.[1];
   };
-  for (const selectors of [['.md-view .md-article a'], ['.md-view .md-article .footnote-ref a', '.md-view .md-article .footnote-backref']]) {
-    const body = ruleOf(selectors);
-    assert.ok(body, `rule ${selectors.join(', ')} exists`);
-    assert.match(body, /text-decoration: var\(--text-link-decoration, none\);/, selectors.join(', '));
-  }
+  const body = ruleOf(['.md-app .md-page a']);
+  assert.ok(body, 'the rule of all links, in Preview and Edit');
+  assert.match(body, /text-decoration: var\(--text-link-decoration, none\);/);
+  assert.doesNotMatch(ruleOf(['.md-view .md-article .footnote-ref a']), /text-decoration/);
 });
 
 // ===== SLIDES (PPTX) =====

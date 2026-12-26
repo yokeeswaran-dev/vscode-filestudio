@@ -504,7 +504,7 @@ const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)
 
 /**
  * The "More" button of a bar: shown in a narrow panel only (CSS), it lists the tools of the bar that the CSS hides there
- * (.fv-overflow). An entry clicks its button, so there is one place for the names, shortcuts, states and actions. The menu
+ * (not one that is [hidden]). An entry clicks its button, so there is one place for the names, shortcuts, states and actions. The menu
  * follows the buttons while it is open, and stays open after a zoom step (.fv-zoom-btn). data-value: a value to show.
  * @param {() => HTMLElement} getBar
  * @returns {HTMLButtonElement}
@@ -524,7 +524,7 @@ function buildMoreButton(getBar) {
     if (focusBack) btn.focus({ preventScroll: true });
   };
   const open = () => {
-    const tools = /** @type {HTMLButtonElement[]} */ ([...getBar().querySelectorAll('button')]).filter((b) => b.offsetParent === null);
+    const tools = /** @type {HTMLButtonElement[]} */ ([...getBar().querySelectorAll('button')]).filter((b) => b.offsetParent === null && !b.closest('[hidden], .md-width-btn')); // Full width does nothing there
     const items = tools.map((tool) =>
       h(
         'button',
@@ -546,7 +546,7 @@ function buildMoreButton(getBar) {
       tools.forEach((tool, i) => {
         const item = items[i];
         const { value } = tool.dataset;
-        /** @type {HTMLElement} */ (item.firstChild).textContent = `${tool.getAttribute('aria-label')?.replace(/ \(.*\)$/, '')}${value ? ` (${value})` : ''}`;
+        /** @type {HTMLElement} */ (item.firstChild).textContent = `${(tool.getAttribute('aria-label') ?? tool.textContent ?? '').replace(/ \(.*\)$/, '')}${value ? ` (${value})` : ''}`;
         item.classList.toggle('fv-menu-disabled', tool.disabled);
         item.setAttribute('aria-disabled', String(tool.disabled));
         if (tool.hasAttribute('aria-pressed')) item.setAttribute('aria-checked', String(tool.getAttribute('aria-pressed')));
@@ -11530,7 +11530,7 @@ function formatCount(n) {
  *   `markdownUpdate` (`readOnly`: the document cannot be edited, task checkboxes are disabled; an update without it
  *   keeps the current state). `startLine` / `returnMode` (0.2.2, init only): the way back from Text edit.
  *   `reloaded` (0.2.2, init only): the page was loaded again because the Edit mode editor did not load.
- * @typedef {{ lineHeight?: number, fontSize?: number, fontFamily?: string, doubleClickToTextEdit?: boolean }} MdPreviewSettings  (0.2.2) settings the Preview follows
+ * @typedef {{ lineHeight?: number, fontSize?: number, fontFamily?: string, doubleClickToTextEdit?: boolean, fullWidth?: boolean }} MdPreviewSettings  (0.2.2) settings the Preview follows
  * @typedef {{ key: string, dark: boolean, variables: Record<string, string | boolean> }} MdMermaidTheme
  *   Mermaid 'base' theme whose themeVariables are derived from the VS Code theme's colours (see mdMermaidTheme);
  *   `key` identifies it in the SVG cache and tells when diagrams must be re-themed.
@@ -11543,7 +11543,7 @@ function formatCount(n) {
  *   Scroll position held through late layout changes (images, diagrams) until the user scrolls himself: `anchor`
  *   stays `offset` px below the top of the view; without an anchor, scrollTop stays `top` (null: nothing held). Until
  *   `until` (performance.now()), any size change of the content puts it back too (see mdHoldOnResize).
- * @typedef {{ line: number | null, offset: number, top: number }} MdSavedScroll
+ * @typedef {{ line: number | null, offset: number, top: number, shift?: MdShift | null }} MdSavedScroll  shift: see mdx.shift
  *   Persisted view position: top-level block starting at source `line`, `offset` px from the top of the view.
  */
 
@@ -11736,7 +11736,7 @@ function showMarkdown(msg) {
     const placeholder = deferred.length ? null : mdEmptyPlaceholder(blocks);
     if (placeholder) blocks.push(placeholder);
     const article = h('article', {
-      class: large ? 'md-article md-large' : 'md-article',
+      class: large ? 'md-article md-page md-large' : 'md-article md-page',
       dataset: { version: String(mdState.version) },
     });
     for (const block of blocks) article.append(...block.nodes);
@@ -11849,26 +11849,27 @@ function mdApplyPreview(preview) {
   const { view, article } = mdState;
   const old = mdx.preview;
   mdx.preview = preview && typeof preview === 'object' ? preview : {};
-  const { lineHeight, fontSize, fontFamily } = mdx.preview;
-  const newFont = fontSize !== old.fontSize || fontFamily !== old.fontFamily;
+  const { lineHeight, fontSize, fontFamily, fullWidth } = mdx.preview;
+  const newFont = fontSize !== old.fontSize || fontFamily !== old.fontFamily || fullWidth !== old.fullWidth;
   const place = view && article && !view.hidden && (newFont || lineHeight !== old.lineHeight) ? mdTakePlace(view, article) : null;
   const putEditor = newFont ? mdwTakePlace() : null;
-  view?.classList.toggle('md-line-height', typeof lineHeight === 'number');
   view?.style.setProperty('--md-line-height', typeof lineHeight === 'number' ? String(lineHeight) : '');
   mdApplyFont();
   if (view && article) mdPutPlace(view, article, place);
   putEditor?.();
 }
 
-/** `previewSettings` (Edit only). @param {Extract<HostMessage, { type: 'previewSettings' }>} msg */
+/** `previewSettings` (a font setting in Edit, Full width in another panel). @param {Extract<HostMessage, { type: 'previewSettings' }>} msg */
 function mdOnPreviewSettings(msg) {
   if (currentKind() === 'markdown' && mdFrame) mdApplyPreview(msg.preview);
 }
 
-/** (0.2.2) markdown.preview.fontSize and fontFamily: the frame hands them to Preview and Edit (viewer.css, SHARED LOOK). */
+/** markdown.preview.fontSize and fontFamily, and Full width: the frame hands them to Preview and Edit (viewer.css, TOKENS and PAGE). */
 function mdApplyFont() {
   const style = mdFrame?.app.style;
-  const { fontSize, fontFamily } = mdx.preview;
+  const { fontSize, fontFamily, fullWidth } = mdx.preview;
+  mdFrame?.app.classList.toggle('md-full-width', !!fullWidth);
+  mdFrame?.widthBtn.setAttribute('aria-pressed', String(!!fullWidth));
   // setProperty ignores a text with other CSS in it (`x; color: red`): without the removal the old value would stay.
   for (const [name, value] of [['size', typeof fontSize === 'number' ? `${fontSize}px` : ''], ['family', typeof fontFamily === 'string' ? fontFamily : '']]) {
     style?.removeProperty(`--vscode-markdown-font-${name}`);
@@ -12658,13 +12659,13 @@ function mdRestoreScroll(view, article, saved) {
   mdLayOutBlock(article, anchor);
   // A line inside a long table, list or code block (a mode switch, Text edit): the view starts at that line, not at the block.
   const inner = anchor && saved.offset === 0 && saved.line !== null ? mdPosAt(saved.line) : null;
+  const zoom = mdCssZoom(article);
   if (inner && anchor !== inner.el && anchor?.contains(inner.el) && saved.line !== null) {
-    const code = mdCodeLines(inner.el, mdFirstCodeLine(inner));
-    const down = code && saved.line >= code.first ? code.top(saved.line) - inner.el.getBoundingClientRect().top : 0;
-    mdKeepScroll(view, mdState.scroll, inner.el, -down, null);
+    const down = mdLineDown(inner, saved.line);
+    mdKeepScroll(view, mdState.scroll, inner.el, mdShiftIn(anchor, inner.el.getBoundingClientRect().top + down, saved.shift, zoom) - down, null);
     return;
   }
-  mdKeepScroll(view, mdState.scroll, anchor, saved.offset, saved.top);
+  mdKeepScroll(view, mdState.scroll, anchor, saved.offset + (anchor ? mdShiftIn(anchor, anchor.getBoundingClientRect().top, saved.shift, zoom) : 0), saved.top);
 }
 
 // ----- MARKDOWN: TABLE HEADERS -----
@@ -12776,15 +12777,6 @@ function mdHeadRoom(view) {
   const room = height + 4 > MD_JUMP_ROOM ? `${height + 4}px` : '';
   if (view.style.scrollPaddingTop === room) return;
   view.style.scrollPaddingTop = room;
-  for (const tools of view.querySelectorAll('.md-code-tools')) mdSetToolsRoom(tools);
-}
-
-/**
- * The buttons of a code block take the room off again (viewer.css). The variable is on them only: on the view, every element of
- * the article got its style again (a stop of 20-90 ms while scrolling). @param {Element} tools
- */
-function mdSetToolsRoom(tools) {
-  if (tools instanceof HTMLElement) tools.style.setProperty('--md-room', mdState.view?.style.scrollPaddingTop ?? '');
 }
 
 /**
@@ -12823,6 +12815,9 @@ function mdHeadMoved(el) {
 }
 
 // ----- MARKDOWN: MERMAID -----
+
+/** Round corners, like the cards of the page. */
+const MD_MERMAID_CSS = '.node rect.basic, rect.actor, .cluster rect { rx: 8px; ry: 8px; }';
 
 const mdMermaid = {
   /** @type {Promise<typeof import('mermaid').default> | null} */
@@ -12883,8 +12878,6 @@ function mdComputeMermaidTheme() {
   const palette = [chart('blue', '#3794ff'), chart('orange', '#d18616'), chart('green', '#89d185'), chart('purple', '#b180d7'), chart('red', '#f14c4c'), chart('yellow', '#cca700')];
   probe.style.fontFamily = 'var(--vscode-font-family, system-ui, sans-serif)';
   const fontFamily = getComputedStyle(probe).fontFamily;
-  probe.style.color = 'var(--vscode-widget-shadow, transparent)';
-  const shadow = getComputedStyle(probe).color; // rgba() kept as it is: a translucent shadow
   probe.remove();
 
   const hex = (/** @type {number[]} */ c) => '#' + c.map((v) => Math.round(clamp(v, 0, 255)).toString(16).padStart(2, '0')).join('');
@@ -12897,19 +12890,19 @@ function mdComputeMermaidTheme() {
     darkMode: dark,
     background: hex(bg),
     fontFamily,
-    // flat borders in the node colour (not mermaid's blue-to-orange gradient), the theme's widget shadow (none in HC)
+    // flat, like the page: thin borders in the node colour (not mermaid's blue-to-orange gradient), no shadow
     useGradient: false,
-    dropShadow: /^rgba\(.*,\s*0\)$|^transparent$/.test(shadow) ? 'none' : `drop-shadow(1px 2px 2px ${shadow})`,
-    primaryColor: hex(mix(accent, bg, 0.16)),
+    dropShadow: 'none',
+    primaryColor: hex(mix(accent, bg, 0.1)),
     primaryTextColor: hex(fg),
     primaryBorderColor: hex(hc ? accent : mix(accent, bg, 0.75)), // high contrast: the theme's border colour as is
-    secondaryColor: hex(mix(orange, bg, 0.16)),
+    secondaryColor: hex(mix(orange, bg, 0.12)),
     secondaryTextColor: hex(fg),
-    secondaryBorderColor: hex(mix(orange, bg, 0.7)),
-    tertiaryColor: hex(mix(fg, bg, 0.06)),
+    secondaryBorderColor: hex(mix(orange, bg, 0.6)),
+    tertiaryColor: hex(mix(fg, bg, 0.04)),
     tertiaryTextColor: hex(fg),
-    tertiaryBorderColor: hex(mix(fg, bg, 0.35)),
-    lineColor: hex(hc ? fg : mix(fg, bg, 0.75)),
+    tertiaryBorderColor: hex(hc ? accent : mix(fg, bg, 0.2)),
+    lineColor: hex(hc ? fg : mix(fg, bg, 0.6)),
     textColor: hex(fg),
     nodeTextColor: hex(fg),
     titleColor: hex(fg),
@@ -13189,7 +13182,7 @@ function mdRenderMermaidSource(source, theme, stillWanted) {
       return /** @type {MdDiagramResult} */ ({ error: message, transient: true }); // not cached: retried later
     }
     if (!mdMermaid.initialized || mdMermaid.initialized.key !== theme.key) {
-      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'base', themeVariables: theme.variables, suppressErrorRendering: true });
+      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'base', themeVariables: theme.variables, themeCSS: MD_MERMAID_CSS, suppressErrorRendering: true });
       mdMermaid.initialized = theme;
     }
     const id = 'md-mermaid-' + ++mdMermaid.nextId;
@@ -13518,7 +13511,7 @@ function mdDiagramShown(host) {
 
 /** The largest zoom. An image can always be seen at its own size, also a very tall one. @param {SVGSVGElement | HTMLImageElement} shown */
 function mdDiagramZoomMax(shown) {
-  return shown instanceof HTMLImageElement ? Math.max(MD_DIAGRAM_ZOOM_MAX, shown.naturalWidth / (shown.offsetWidth || 1)) : MD_DIAGRAM_ZOOM_MAX;
+  return shown instanceof HTMLImageElement ? Math.max(MD_DIAGRAM_ZOOM_MAX, shown.naturalWidth / (parseFloat(getComputedStyle(shown).width) || 1)) : MD_DIAGRAM_ZOOM_MAX;
 }
 
 /**
@@ -14501,6 +14494,22 @@ const mdCopySources = new WeakMap();
 const mdCodeBlocks = new WeakSet();
 /** (0.2.2) Wrap buttons made by mdSetCodeWrapButton -> their wrapper. @type {WeakMap<Element, Element>} */
 const mdWrapBlocks = new WeakMap();
+/** (0.2.3) Names of languages for the header of a code block; any other one is shown as written. @type {Record<string, string>} */
+const MD_LANG_NAMES = {
+  js: 'JavaScript', javascript: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript', jsx: 'JSX', ts: 'TypeScript', typescript: 'TypeScript', tsx: 'TSX',
+  json: 'JSON', jsonc: 'JSON', json5: 'JSON5', yaml: 'YAML', yml: 'YAML', toml: 'TOML', xml: 'XML', html: 'HTML', css: 'CSS', scss: 'SCSS', less: 'Less', svg: 'SVG',
+  sh: 'Shell', shell: 'Shell', bash: 'Bash', zsh: 'Zsh', console: 'Console', powershell: 'PowerShell', ps1: 'PowerShell', bat: 'Batch', cmd: 'Batch', dockerfile: 'Dockerfile',
+  py: 'Python', python: 'Python', rb: 'Ruby', ruby: 'Ruby', go: 'Go', rust: 'Rust', rs: 'Rust', java: 'Java', kotlin: 'Kotlin', kt: 'Kotlin', swift: 'Swift', php: 'PHP',
+  c: 'C', cpp: 'C++', 'c++': 'C++', cs: 'C#', csharp: 'C#', 'c#': 'C#', fsharp: 'F#', sql: 'SQL', graphql: 'GraphQL', md: 'Markdown', markdown: 'Markdown',
+  diff: 'Diff', ini: 'INI', text: 'Text', txt: 'Text', plaintext: 'Text', mermaid: 'Mermaid', latex: 'LaTeX', tex: 'TeX',
+};
+
+/** @param {string} lang the word after ``` @returns {string | null} for data-lang; null: no header */
+function mdLangName(lang) {
+  lang = lang.toLowerCase(); // as the renderer writes it
+  return Object.hasOwn(MD_LANG_NAMES, lang) ? MD_LANG_NAMES[lang] : lang || null;
+}
+
 /** Attributes kept on a code block (the <pre> and everything in it); `class` is filtered with MD_CODE_CLASS_RE. */
 const MD_CODE_ATTR_RE = /^(?:href|title|lang|id|name|open|hidden|data-[^\s=]+)$/i;
 /** highlight.js classes (tokens, sub-scopes such as `title function_`, the language). */
@@ -14554,12 +14563,12 @@ function mdAddCopyButtons(container) {
     const block = h('div', { class: 'md-code-block' });
     mdCodeBlocks.add(block);
     parent.insertBefore(block, pre);
+    const lang = mdLangName(/(?:^|\s)language-(\S+)/.exec(code.className)?.[1] ?? '');
+    if (lang) pre.dataset.lang = lang;
     const button = /** @type {HTMLButtonElement} */ (h('button', { class: 'md-copy-button', type: 'button', title: 'Copy code' }));
     mdSetCopyState(button, MD_COPY_STATES.idle);
     mdCopySources.set(button, code);
-    const tools = h('div', { class: 'md-code-tools' }, button);
-    mdSetToolsRoom(tools);
-    block.append(pre, tools);
+    block.append(pre, h('div', { class: 'md-code-tools' }, button));
   });
 }
 
@@ -14571,6 +14580,10 @@ function mdAddCopyButtons(container) {
 function mdOfferCodeWrap(event) {
   const block = event.target instanceof Element ? event.target.closest('.md-code-block') : null;
   const pre = block && mdCodeBlocks.has(block) && block.querySelector(':scope > pre');
+  // Its buttons take the room for a table header off again (viewer.css), before the browser scrolls to the focus. Only here: set on
+  // every block, or on the view, a table that comes near gave the whole page its style again (20-90 ms while scrolling).
+  const tools = pre && event.type === 'focusin' ? block.querySelector(':scope > .md-code-tools') : null;
+  if (tools instanceof HTMLElement) tools.style.setProperty('--md-room', mdState.view?.style.scrollPaddingTop ?? '');
   if (block && pre) mdSetCodeWrapButton(block, block.classList.contains('md-code-wrap') || pre.scrollWidth > pre.clientWidth);
 }
 
@@ -14601,7 +14614,7 @@ function mdToggleCodeWrap(block) {
   if (!view || !pre) return;
   const box = pre.getBoundingClientRect();
   const top = view.getBoundingClientRect().top;
-  const at = box.top < top ? document.caretPositionFromPoint(Math.max(box.left, 0) + 12, top + 3) : null;
+  const at = box.top < top ? document.caretPositionFromPoint(Math.max(pre.firstElementChild?.getBoundingClientRect().left ?? 0, box.left) + 2, top + 3) : null;
   const text = at && at.offsetNode instanceof Text && at.offsetNode.data && pre.contains(at.offsetNode) ? at.offsetNode : null;
   // One character, not an empty range: that has no box on a blank line, and at a soft wrap it is on the row before.
   const held = document.createRange();
@@ -15177,7 +15190,7 @@ function mdGoToLink(article, id, fragment, line) {
       return;
     }
     if (mdw.ready) mdwScrollToLine(to);
-    else mdx.startLine = to;
+    else [mdx.startLine, mdx.shift] = [to, null];
     return;
   }
   if (typeof line === 'number') {
@@ -15429,6 +15442,8 @@ function mdFail(err, message, canReopenAsText) {
  * @property {HTMLButtonElement} tocBtn
  * @property {Record<MdMode, HTMLButtonElement>} radios
  * @property {HTMLElement} status  polite live region of the toolbar
+ * @property {HTMLElement} viewTools  Back, find and zoom (hidden in Edit)
+ * @property {HTMLElement} widthBtn  (0.2.3) "Full width"
  * @property {HTMLButtonElement} anyway  "Edit anyway" (hidden unless the host offers it)
  * @property {HTMLElement} wysiwyg  `.md-wysiwyg`: the editor's holder (hidden unless the mode is WYSIWYG)
  */
@@ -15446,6 +15461,7 @@ const MD_TEXT_EDIT_TITLE = `Text edit: show this file in VS Code's text editor i
 const MD_STATUS_MS = 6000;
 const MD_FRAME_ICONS = {
   back: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 8h-11M7 3.5 2.5 8 7 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  width: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.75 2.5v11M14.25 2.5v11M4.25 8h7.5M6.5 5.75 4.25 8l2.25 2.250M9.500 5.750 11.750 8 9.500 10.250" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   toc: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h1M2.5 8h1M2.5 12h1M6 4h7.5M6 8h7.5M6 12h7.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
 };
 
@@ -15469,6 +15485,11 @@ const mdx = {
   startLine: /** @type {number | null} */ (null),
   /** (0.2.2) Edit -> Preview: the preview scrolls to this source line when its rendering arrives. @type {number | null} */
   previewLine: /** @type {number | null} */ (null),
+  /**
+   * (0.2.3) A mode switch does not move the text: where that line and its block (start, end) were, px below the top of the view
+   * (at 100 % zoom). @typedef {{ line: number, start: number, end: number }} MdShift
+   */
+  shift: /** @type {MdShift | null} */ (null),
   /** (0.2.2) This page was loaded again after the Edit mode editor did not load. */
   reloaded: false,
   /** (0.2.2) The host was asked to load the page again. */
@@ -15535,7 +15556,7 @@ function mdBuildFrame(view) {
   }
   group.addEventListener('keydown', mdOnModeKeyDown);
   // "Text edit" is an action, not a mode: a plain button with its own look, no radio state and no data-mode.
-  const textBtn = h('button', { class: 'md-text-btn fv-btn fv-btn-secondary', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text', line: mdTopLine() }) }, 'Text edit');
+  const textBtn = h('button', { class: 'md-text-btn fv-btn fv-btn-secondary fv-overflow', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text', line: mdTopLine() }) }, 'Text edit');
   const tocBtn = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'fv-icon-btn md-toc-btn', type: 'button', title: 'Table of contents', 'aria-label': 'Table of contents', 'aria-pressed': 'false', 'aria-controls': 'md-toc', onclick: () => mdTocToggle() }, icon(MD_FRAME_ICONS.toc))
   );
@@ -15543,13 +15564,23 @@ function mdBuildFrame(view) {
   const anyway = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'md-anyway fv-btn fv-btn-secondary', type: 'button', hidden: true, onclick: () => post({ type: 'editAnyway' }) }, 'Edit anyway…')
   );
-  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway, mdBuildViewTools());
+  const widthBtn = h('button', { class: 'md-width-btn fv-icon-btn', type: 'button', title: 'Full width: the text uses the whole panel', 'aria-label': 'Full width', 'aria-pressed': 'false', onclick: mdToggleWidth }, icon(MD_FRAME_ICONS.width));
+  const viewTools = mdBuildViewTools();
+  /** @type {HTMLElement} */
+  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway, viewTools, widthBtn, buildMoreButton(() => toolbar));
   const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true });
   const wysiwyg = h('div', { class: 'md-wysiwyg', hidden: true });
   const body = h('div', { class: 'md-body' }, toc, view, wysiwyg, mdBuildFind());
   const app = h('div', { class: 'md-app', dataset: { mode: mdState.mode } }, toolbar, body);
-  mdFrame = { app, body, toc, tocBtn, radios: /** @type {Record<MdMode, HTMLButtonElement>} */ (radios), status, anyway, wysiwyg };
+  mdFrame = { app, body, toc, tocBtn, radios: /** @type {Record<MdMode, HTMLButtonElement>} */ (radios), status, viewTools, widthBtn, anyway, wysiwyg };
   return app;
+}
+
+/** (0.2.3) The reading column or the whole panel, in Preview and Edit; the host keeps the choice for every Markdown file. */
+function mdToggleWidth() {
+  const on = !mdx.preview.fullWidth;
+  mdApplyPreview({ ...mdx.preview, fullWidth: on });
+  post({ type: 'setFullWidth', on });
 }
 
 /** After the first init: the table of contents, the toolbar state and the mode the host has to know about. */
@@ -15585,6 +15616,7 @@ function mdFrameRefresh() {
   // (a panel whose mode is off falls back to the preview: its radio would otherwise stay unreachable)
   if (!MD_MODES.some((mode) => mode === mdState.mode)) frame.radios.preview.tabIndex = 0;
   frame.app.dataset.mode = mdState.mode;
+  frame.viewTools.hidden = mdState.mode === 'wysiwyg';
   const es = mdx.editState;
   const offer = es && es.code === 'fidelity' && es.canEditAnyway && mdState.mode === 'wysiwyg' ? es.canEditAnyway : null;
   frame.anyway.hidden = !offer;
@@ -15664,6 +15696,7 @@ function mdSwitchMode(mode) {
     const line = Math.floor(previous === 'wysiwyg' && mdw.ready ? mdwLineAtTop() : mdLineAtTop());
     mdx.startLine = mode === 'wysiwyg' ? line : null;
     mdx.previewLine = mode === 'wysiwyg' ? null : line;
+    mdx.shift = previous === 'wysiwyg' && mdw.ready ? mdwLineShift(line) : mdLineShift(line);
     if (previous === 'wysiwyg') await mdwLeave();
     mdFindClose();
     mdState.mode = mode;
@@ -15685,7 +15718,7 @@ function mdPreviewToStartLine() {
   const line = mdx.previewLine;
   if (line === null || mdState.mode !== 'preview' || !mdState.view || !mdState.article || !mdState.html) return;
   mdx.previewLine = null;
-  mdRestoreScroll(mdState.view, mdState.article, { line, offset: 0, top: 0 });
+  mdRestoreScroll(mdState.view, mdState.article, { line, offset: 0, top: 0, shift: mdx.shift });
 }
 
 /**
@@ -15807,11 +15840,11 @@ function mdFrameDispose() {
 // Back, find, zoom and double-click of the Preview (0.2.2). None of them changes the document or exists in Edit mode, which
 // keeps its keys.
 
-/** The Back, find and zoom buttons at the end of the toolbar (viewer.css hides them in Edit mode). @returns {HTMLElement} */
+/** The Back, find and zoom buttons at the end of the toolbar (not in Edit mode). @returns {HTMLElement} */
 function mdBuildViewTools() {
   const button = (/** @type {string} */ title, /** @type {string} */ label, /** @type {Node | string} */ content, /** @type {string} */ cls, /** @type {() => void} */ run) =>
     /** @type {HTMLButtonElement} */ (h('button', { class: `fv-icon-btn ${cls}`, type: 'button', title, 'aria-label': label, onclick: run }, content));
-  mdFind.btn = button('Find (Ctrl+F)', 'Find', icon(PDF_ICONS.search), 'md-find-btn', () => (mdFind.bar?.hidden === false ? mdFindClose() : mdFindOpen()));
+  mdFind.btn = button('Find (Ctrl+F)', 'Find', icon(PDF_ICONS.search), 'md-find-btn fv-overflow', () => (mdFind.bar?.hidden === false ? mdFindClose() : mdFindOpen()));
   mdFind.btn.setAttribute('aria-expanded', 'false');
   const altLeft = /Mac/.test(navigator.platform) ? 'Option+Left' : 'Alt+Left';
   mdJumps.btn = button(`Back to where you were (${altLeft})`, 'Back', icon(MD_FRAME_ICONS.back), 'md-back-btn', () => mdJumpBack(-1));
@@ -15824,7 +15857,7 @@ function mdBuildViewTools() {
     mdFind.btn,
     h(
       'div',
-      { class: 'md-zoom fv-group', role: 'group', 'aria-label': 'Zoom' },
+      { class: 'md-zoom fv-group fv-overflow', role: 'group', 'aria-label': 'Zoom' },
       button('Zoom out (Ctrl+-)', 'Zoom out', icon(ICONS.minus), 'fv-zoom-btn', () => mdZoomStep(-1)),
       mdZoom.label,
       button('Zoom in (Ctrl+=)', 'Zoom in', icon(ICONS.plus), 'fv-zoom-btn', () => mdZoomStep(1)),
@@ -16041,7 +16074,8 @@ function mdZoomShow() {
   if (!mdZoom.label) return;
   const percent = `${Math.round(mdZoom.value * 100)}%`;
   mdZoom.label.textContent = percent;
-  mdZoom.label.setAttribute('aria-label', `Zoom ${percent}, reset`);
+  mdZoom.label.dataset.value = percent;
+  mdZoom.label.setAttribute('aria-label', `Reset zoom (current ${percent})`);
 }
 
 /** Sets the zoom; the text at the top of the view stays there. @param {number} value */
@@ -16891,6 +16925,43 @@ function mdFirstCodeLine({ line, el }) {
   return /^[^\r\n]*(?:`{3}|~{3})/.test(mdState.source.slice(at, at + 1000)) ? line + 1 : line;
 }
 
+/** How far (px) source line `line` is below the top of its element: a line of a code block. @param {{ line: number, el: HTMLElement }} at @param {number} line */
+function mdLineDown(at, line) {
+  const code = mdCodeLines(at.el, mdFirstCodeLine(at));
+  return code && line >= code.first ? code.top(line) - at.el.getBoundingClientRect().top : 0;
+}
+
+/** See mdx.shift: of a line in the Preview. @param {number} line @returns {MdShift | null} */
+function mdLineShift(line) {
+  const at = mdPosAt(line) ?? mdPosList()[0];
+  const { view, article } = mdState;
+  if (!at || !view || !article) return null;
+  /** @type {Element} */
+  let block = at.el;
+  while (block.parentElement && block.parentElement !== article) block = block.parentElement;
+  const { top } = view.getBoundingClientRect();
+  const zoom = mdCssZoom(at.el);
+  const box = block.getBoundingClientRect();
+  return { line: (at.el.getBoundingClientRect().top + mdLineDown(at, line) - top) / zoom, start: (box.top - top) / zoom, end: (box.bottom - top) / zoom };
+}
+
+/**
+ * How far below the top of the view a line goes so that the text stays where it was in the other mode. A block can have another
+ * height there: when (nearly) all of it was above the view, its end stays in place, else some of it stays in view.
+ * @param {Element} block
+ * @param {number} lineTop where the line is now
+ * @param {MdShift | null | undefined} shift
+ * @param {number} [zoom]
+ */
+function mdShiftIn(block, lineTop, shift, zoom = 1) {
+  if (!shift) return 0;
+  const box = block.getBoundingClientRect();
+  const rest = box.bottom - lineTop;
+  const end = shift.end * zoom;
+  // At the start of the block: also when this mode does not know where the line is in it (a list in Edit).
+  return end < 24 ? end - rest : Math.max((lineTop === box.top ? shift.start : shift.line) * zoom, Math.min(0, 24 - rest));
+}
+
 /**
  * Where the lines of a code block are (px on the screen), when `el` is one; long lines that wrap make it less exact.
  * @param {Element} el
@@ -16902,7 +16973,9 @@ function mdCodeLines(el, first) {
   const count = (code.textContent ?? '').replace(/\r?\n$/, '').split('\n').length;
   const zoom = mdCssZoom(el);
   const style = getComputedStyle(el);
-  const [above, below] = [parseFloat(style.paddingTop) || 0, parseFloat(style.paddingBottom) || 0];
+  const name = getComputedStyle(el, '::before'); // the language, above the code
+  const above = [style.paddingTop, name.height, name.marginBottom].reduce((sum, px) => sum + (parseFloat(px) || 0), 0);
+  const below = parseFloat(style.paddingBottom) || 0;
   const start = el.getBoundingClientRect().top + (el.clientTop + above) * zoom;
   const step = ((el.clientHeight - above - below) * zoom) / count;
   return {
@@ -16972,6 +17045,12 @@ const mdwNl = (s) => s.replace(/\r\n?/g, '\n');
 /** @param {number} c UTF-16 unit */
 const mdwIsLow = (c) => c >= 0xdc00 && c <= 0xdfff;
 
+/** (0.2.3) What a protected block is, in its header. @type {Record<string, string>} */
+const MD_RAW_NAMES = {
+  front_matter: 'Front matter', html_block: 'HTML', footnote: 'Footnote', math_block: 'Math', alert: 'Alert', code_block: 'Code', gap: 'Not shown in the Preview',
+};
+const MD_RAW_TITLE = 'This part is edited as Markdown text, so it stays exactly as you write it.';
+
 /**
  * The editor's own node types: `fs_raw` (a protected block: exact Markdown text, edited as plain text) and the plugins
  * that guard the editor: no undo / redo of its own (the document's undo is VS Code's), no uploads, pasted HTML sanitized,
@@ -16992,7 +17071,7 @@ function mdwPlugins(mw, hooks) {
     isolating: true,
     attrs: { kind: { default: '' } },
     parseDOM: [{ tag: 'pre.fs-raw', preserveWhitespace: 'full' }],
-    toDOM: (/** @type {any} */ node) => ['pre', { class: 'fs-raw', 'data-kind': node.attrs.kind, spellcheck: 'false' }, ['code', 0]],
+    toDOM: (/** @type {any} */ node) => ['pre', { class: 'fs-raw', 'data-kind': node.attrs.kind, 'data-lang': MD_RAW_NAMES[node.attrs.kind] ?? 'Markdown source', title: MD_RAW_TITLE, spellcheck: 'false' }, ['code', 0]],
     parseMarkdown: { match: () => false, runner: () => {} },
     toMarkdown: {
       match: (/** @type {any} */ n) => n.type.name === 'fs_raw',
@@ -17848,12 +17927,16 @@ function mdwLoad() {
       import('remark-stringify'),
       import('remark-gfm'),
       import('@milkdown/kit/preset/commonmark'),
+      import('@milkdown/kit/component/table-block'),
     ]).then(
       ([builder, listItem, linkTooltip, toolbar, table, cursor, blockEdit, placeholder, core, transformer, utils,
-        proseState, history, trailing, upload, remarkStringify, remarkGfm, commonmark]) => ({
-        builder, listItem, linkTooltip, toolbar, table, cursor, blockEdit, placeholder, core, transformer, utils,
-        proseState, history, trailing, upload, remarkStringify, remarkGfm, commonmark,
-      }),
+        proseState, history, trailing, upload, remarkStringify, remarkGfm, commonmark, tableBlock]) => {
+        mdwKeepTables(tableBlock.TableNodeView);
+        return {
+          builder, listItem, linkTooltip, toolbar, table, cursor, blockEdit, placeholder, core, transformer, utils,
+          proseState, history, trailing, upload, remarkStringify, remarkGfm, commonmark,
+        };
+      },
       (err) => {
         mdwLoading = null; // allow a retry
         throw err;
@@ -17861,6 +17944,20 @@ function mdwLoad() {
     );
   }
   return mdwLoading;
+}
+
+/**
+ * Crepe makes a new element for a table when only the marks of its selected cells change: a wide table lost its scroll place at
+ * every selection. An unchanged table keeps its element here.
+ * @param {typeof import('@milkdown/kit/component/table-block').TableNodeView} View
+ */
+function mdwKeepTables({ prototype }) {
+  const { update } = prototype;
+  prototype.update = function (node) {
+    if (!node.sameMarkup(this.node) || !node.content.eq(this.node.content)) return update.call(this, node);
+    this.node = this.nodeRef.value = node;
+    return true;
+  };
 }
 
 // ----- WYSIWYG state and flow -----
@@ -18005,10 +18102,11 @@ async function mdwEnter() {
     mdFrameRefresh();
     // (0.2.2) The way back from Text edit: the editor starts at the text editor's line (once).
     const startLine = mdx.startLine;
-    mdx.startLine = null;
+    const { shift } = mdx;
+    [mdx.startLine, mdx.shift] = [null, null];
     if (startLine !== null) {
-      mdwScrollToLine(startLine);
-      mdwCaretToLine(startLine);
+      mdwScrollToLine(startLine, shift);
+      mdwCaretToLine(startLine, shift);
     }
     mdTocCurrentSoon();
   } catch (err) {
@@ -18057,15 +18155,16 @@ async function mdwCreate(mw, frame, session) {
   await editor.remove(mw.history.history);
   await editor.remove(mw.trailing.trailing);
   if (lite) await editor.remove(mw.commonmark.syncHeadingIdPlugin);
-  editor.config((/** @type {any} */ ctx) =>
+  editor.config((/** @type {any} */ ctx) => {
+    ctx.set(mw.commonmark.codeBlockAttr.key, (/** @type {any} */ node) => ({ pre: { 'data-lang': mdLangName(node.attrs.language) }, code: {} })); // header, as in the Preview
     ctx.update(mw.upload.uploadConfig.key, (/** @type {any} */ p) => ({
       ...p,
       uploader: async () => {
         mdFlash(MD_WYSIWYG_IMAGE_REFUSED);
         return [];
       },
-    })),
-  );
+    }));
+  });
   await builder.create();
   if (session !== mdw.session || !mdFrame) {
     void builder.destroy();
@@ -18077,6 +18176,7 @@ async function mdwCreate(mw, frame, session) {
   }
   mdw.editor = builder;
   mdw.holder = holder;
+  holder.querySelector('.ProseMirror')?.classList.add('md-page'); // the look of the page (viewer.css)
   // Test seam: a test page defines `globalThis.__fsTestHooks = {}` before this script runs; the editor then registers
   // itself there (the webview tests drive ProseMirror transactions through it). Without it nothing is exposed.
   const testHooks = /** @type {any} */ (globalThis).__fsTestHooks;
@@ -18096,6 +18196,7 @@ async function mdwCreate(mw, frame, session) {
   listen(holder, 'auxclick', mdwOnClick, true);
   listen(holder, 'focusout', () => void mdwFlush(), true);
   mdwKeepCaretOnFocus(holder, builder.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx)));
+  mdwTableTools(holder);
   listen(frame.wysiwyg, 'scroll', mdTocCurrentSoon, { passive: true });
   listen(document, 'visibilitychange', () => {
     if (document.visibilityState === 'hidden') void mdwFlush();
@@ -18625,9 +18726,9 @@ function mdwItemBlock(line) {
 
 /**
  * (0.2.2) The caret goes to the block of source line `line`, without a scroll: the first focus or arrow key then
- * goes on from the line in view, not from the top of the document. @param {number} line
+ * goes on from the line in view, not from the top of the document. @param {number} line @param {MdShift | null} shift see mdx.shift
  */
-function mdwCaretToLine(line) {
+function mdwCaretToLine(line, shift) {
   const mw = mdw.mw;
   const block = mdwItemBlock(line);
   if (!mw || !mdw.editor || !block) return;
@@ -18647,7 +18748,7 @@ function mdwCaretToLine(line) {
     // unless the user moved the caret before (a click keeps the view).
     const selection = view.state.selection;
     view.dom.addEventListener('focus', () => requestAnimationFrame(() => {
-      if (view.state.selection.eq(selection)) mdwScrollToLine(line);
+      if (view.state.selection.eq(selection)) mdwScrollToLine(line, shift);
     }), { once: true });
   } catch (err) {
     logError('Could not put the caret at the start line', err);
@@ -18673,8 +18774,39 @@ function mdwKeepCaretOnFocus(holder, view) {
   });
 }
 
-/** Scrolls the editor to a source line (a heading of the table of contents, a row of a table). @param {number} line */
-function mdwScrollToLine(line) {
+/**
+ * (0.2.3) A wide table scrolls in its own box (viewer.css), which Crepe does not know: its handles are hidden while the box
+ * scrolls, and the buttons of a column at the side of the page move inwards, so that none is cut off.
+ * @param {HTMLElement} holder
+ */
+function mdwTableTools(holder) {
+  listen(holder, 'scroll', ({ target }) => {
+    if (!(target instanceof HTMLElement) || !target.matches('.table-wrapper')) return;
+    target.style.setProperty('--md-scrolled', `${target.scrollLeft}px`);
+    for (const handle of target.parentElement?.querySelectorAll('.handle') ?? []) handle.setAttribute('data-show', 'false');
+  }, { capture: true, passive: true });
+  listen(holder, 'click', ({ target }) => {
+    const handle = target instanceof Element ? target.closest('.cell-handle') : null;
+    const group = handle?.querySelector('.button-group');
+    if (!handle?.parentElement || !(group instanceof HTMLElement)) return;
+    group.style.marginLeft = '0';
+    const box = handle.parentElement.getBoundingClientRect();
+    const { left, right } = group.getBoundingClientRect();
+    group.style.marginLeft = `${clamp(0, box.left + 2 - left, box.right - 2 - right)}px`;
+  });
+}
+
+/** See mdx.shift: of a line in Edit. @param {number} line @returns {MdShift | null} */
+function mdwLineShift(line) {
+  const block = mdwItemBlock(line);
+  if (!block?.dom || !mdFrame) return null;
+  const { top } = mdFrame.wysiwyg.getBoundingClientRect();
+  const box = block.dom.getBoundingClientRect();
+  return { line: mdwLineTop(block, line) - top, start: box.top - top, end: box.bottom - top };
+}
+
+/** Scrolls the editor to a source line (a heading of the table of contents, a row of a table). @param {number} line @param {MdShift | null} [shift] see mdx.shift */
+function mdwScrollToLine(line, shift = null) {
   let block = mdwItemBlock(line);
   const frame = mdFrame;
   if (!block || !frame) return;
@@ -18682,7 +18814,9 @@ function mdwScrollToLine(line) {
   const align = () => {
     // The block was drawn again (an edit, a host update): find its new DOM.
     if (block && !block.dom?.isConnected) block = mdwItemBlock(line);
-    if (block) scroller.scrollTop += mdwLineTop(block, line) - scroller.getBoundingClientRect().top;
+    if (!block?.dom) return;
+    const top = mdwLineTop(block, line);
+    scroller.scrollTop += top - scroller.getBoundingClientRect().top - mdShiftIn(block.dom, top, shift);
   };
   mdwKeepAligned(scroller, align);
   mdTocCurrentSoon();
