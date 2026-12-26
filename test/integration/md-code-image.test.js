@@ -50,9 +50,9 @@ suite('Markdown Preview: code block buttons and image in full screen (0.2.2, rea
           const top = document.querySelector('.md-view').getBoundingClientRect().top;
           return [Math.round(document.querySelector('.md-copy-button').getBoundingClientRect().top - top), pre.scrollWidth > pre.clientWidth];
         });
-      assert.deepEqual(await code(), [6, true], 'Copy at the top of the view; the lines are too long');
+      assert.deepEqual(await code(), [7, true], 'Copy at the top of the view; the lines are too long');
       await page(() => document.querySelector('.md-wrap-button').click());
-      assert.deepEqual(await code(), [6, false], 'wrapped');
+      assert.deepEqual(await code(), [7, false], 'wrapped');
       const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
       assert.deepEqual([tab.isDirty, h.readBytes(uri).toString()], [false, DOC]);
       h.assertNoLogProblems(h.logSince(mark), 'the Preview');

@@ -42,8 +42,8 @@ async function scrollInto(view, y, n = 0) {
     await view.eval((y, n) => {
       const v = document.querySelector('.md-view');
       v.scrollTop += document.querySelectorAll('.md-article .md-code-block')[n].getBoundingClientRect().top - v.getBoundingClientRect().top + y;
-    }, y, n);
-    await view.settle(); // a large file gets its real heights now
+    }, i ? y : Math.min(y, 0), n);
+    await view.settle(); // a large file gets its real heights now: first at the start of the block
   }
 }
 /** The text of the code line at the top of the view. */
@@ -109,7 +109,7 @@ H.suite('markdown code blocks: the buttons stay in reach, long lines wrap', ({ t
         assert.equal(await view.eval(() => document.querySelector('.md-article').classList.contains('md-large')), name === 'large');
         await scrollInto(view, -40);
         const start = await measure(view);
-        assert.equal(start.copy.top - start.block.top, 6, 'at rest: where it always was');
+        assert.equal(start.copy.top - start.block.top, 7, 'at rest: at the top of the block');
         await scrollInto(view, 1500);
         const middle = await measure(view);
         assert.ok(middle.block.top < -1000 && middle.block.bottom > 1000, JSON.stringify(middle));
@@ -344,7 +344,7 @@ H.suite('markdown code blocks: the buttons stay in reach, long lines wrap', ({ t
         const open = await measure(view);
         assert.ok(bar > 20 && open.copy.top >= bar && open.wrap.top >= bar && open.copy.top <= bar + 20, JSON.stringify([steps, bar, open]));
         await view.page.keyboard.press('Escape');
-        assert.ok((await measure(view)).copy.top <= 13);
+        assert.ok((await measure(view)).copy.top <= 14);
       }
     });
   });

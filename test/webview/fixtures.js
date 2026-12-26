@@ -3,6 +3,7 @@
 // The layouts follow the workbooks the 0.1.x bug hunts used (H4 / H5 / fix-D / fix-U); the comments say which test
 // needs which cell.
 'use strict';
+const crypto = require('node:crypto');
 const ExcelJS = require('exceljs');
 const JSZip = require('jszip');
 
@@ -293,12 +294,39 @@ const para = (text, pPr = '') => `<w:p>${pPr ? `<w:pPr>${pPr}</w:pPr>` : ''}<w:r
 
 // ===== PDF =====
 
+/** RC4 (Node's OpenSSL has it no more). @param {Buffer} key @param {Buffer} data */
+function rc4(key, data) {
+  const s = Array.from({ length: 256 }, (_, i) => i);
+  for (let i = 0, j = 0; i < 256; i++) {
+    j = (j + s[i] + key[i % key.length]) & 255;
+    [s[i], s[j]] = [s[j], s[i]];
+  }
+  let i = 0;
+  let j = 0;
+  return Buffer.from(data.map((b) => {
+    i = (i + 1) & 255;
+    j = (j + s[i]) & 255;
+    [s[i], s[j]] = [s[j], s[i]];
+    return b ^ s[(s[i] + s[j]) & 255];
+  }));
+}
+
 /**
  * A minimal PDF: pages = [{ w, h, lines: ['text', ...] }] in Helvetica 18 pt (pdf.js can find the text). No pages
  * gives a valid file with an empty page tree.
+ * With a password the file is encrypted (standard security handler, 40-bit RC4).
  * @param {{ w?: number, h?: number, lines?: string[] }[]} pages
+ * @param {string} [password]
  */
-function pdf(pages) {
+function pdf(pages, password) {
+  const md5 = (...parts) => crypto.createHash('md5').update(Buffer.concat(parts)).digest();
+  const pad = Buffer.from('28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A', 'hex');
+  const id = Buffer.from('0123456789abcdef');
+  const padded = Buffer.concat([Buffer.from(password || '', 'latin1'), pad]).subarray(0, 32);
+  const owner = rc4(md5(padded).subarray(0, 5), padded);
+  const key = md5(padded, owner, Buffer.from([0xfc, 0xff, 0xff, 0xff]), id).subarray(0, 5);
+  /** Bytes of the object with this number, encrypted when there is a password. @param {string} text @param {number} num */
+  const seal = (text, num) => (password ? rc4(md5(key, Buffer.from([num, 0, 0, 0, 0])).subarray(0, 10), Buffer.from(text, 'latin1')).toString('latin1') : text);
   const objs = ['<< /Type /Catalog /Pages 2 0 R >>', '', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
   const kids = [];
   const esc = (t) => t.replace(/[\\()]/g, (c) => `\\${c}`);
@@ -306,7 +334,7 @@ function pdf(pages) {
     const w = p.w || 612;
     const h = p.h || 792;
     const content = `BT /F1 18 Tf ${(p.lines || []).map((t, i) => `1 0 0 1 72 ${h - 72 - i * 28} Tm (${esc(t)}) Tj`).join(' ')} ET`;
-    objs.push(`<< /Length ${Buffer.byteLength(content, 'latin1')} >>\nstream\n${content}\nendstream`);
+    objs.push(`<< /Length ${Buffer.byteLength(content, 'latin1')} >>\nstream\n${seal(content, objs.length + 1)}\nendstream`);
     const c = objs.length;
     objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${w} ${h}] /Resources << /Font << /F1 3 0 R >> >> /Contents ${c} 0 R >>`);
     kids.push(objs.length);
@@ -320,7 +348,9 @@ function pdf(pages) {
   });
   const xref = Buffer.byteLength(out, 'latin1');
   out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
-  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  const hex = (b) => `<${b.toString('hex')}>`;
+  const encrypt = password ? ` /ID [${hex(id)} ${hex(id)}] /Encrypt << /Filter /Standard /V 1 /R 2 /P -4 /O ${hex(owner)} /U ${hex(rc4(key, pad))} >>` : '';
+  out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R${encrypt} >>\nstartxref\n${xref}\n%%EOF\n`;
   return Promise.resolve(Buffer.from(out, 'latin1'));
 }
 

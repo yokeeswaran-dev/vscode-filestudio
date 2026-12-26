@@ -365,8 +365,11 @@ suite('CSV editing (P3)', () => {
         const added = text.slice((before.get(file) || '').length);
         for (const line of added.split('\n')) if (/\[error\]/.test(line) && !/integration test/.test(line)) errors.push(line.slice(0, 160));
       }
+      // VS Code 1.123 writes one error in two lines, 1-2 ms apart.
+      const [first] = errors;
+      const later = errors.slice(1).filter((e) => !(e.endsWith(first.split(': ').pop().trim()) && Date.parse(e.slice(0, 23)) - Date.parse(first.slice(0, 23)) < 100));
       // one error is VS Code's own first open of the custom editor; a second one is the modal "Unable to open" dialog
-      assert.equal(errors.length, 1, `VS Code logged these errors:\n${errors.join('\n')}`);
+      assert.deepEqual([errors.length > 0, later], [true, []], `VS Code logged these errors:\n${errors.join('\n')}`);
       await vscode.commands.executeCommand('workbench.action.closeAllEditors');
     });
   }

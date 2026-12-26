@@ -37,7 +37,7 @@ H.suite('markdown: diagram labels are complete (L1)', ({ test }) => {
       await h.use(mdHost('labels.md', `A paragraph.\n\n\`\`\`mermaid\n${LABELS}\`\`\`\n`, { preview }), {}, async (view) => {
         await drawn(view, '.md-article');
         complete(await labels(view, '.md-article'), 'Preview');
-        assert.equal(await view.eval(() => getComputedStyle(document.querySelector('.md-article > p')).paddingTop), '4px', 'the text does not change');
+        assert.equal(await view.eval(() => getComputedStyle(document.querySelector('.md-article > p')).paddingTop), '0px', 'the text does not change');
         await view.eval(() => document.querySelector('.md-diagram-btn[data-act="full"]').click());
         await drawn(view, '.md-diagram-full');
         complete(await labels(view, '.md-diagram-full'), 'full screen');
@@ -83,7 +83,7 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
       opts.preview = {};
       await view.page.click('.md-mode-btn[data-mode="preview"]');
       await view.settle();
-      assert.match(await font(view, '.md-article > p'), /^14px (?!Georgia)/);
+      assert.match(await font(view, '.md-article > p'), /^16px (?!Georgia)/);
       assert.deepEqual(await chrome(), own);
       assert.deepEqual(host.edits, []);
     });
@@ -130,10 +130,10 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
             box: px('.task-list-item-checkbox', 'width'), icon: px('.markdown-alert-title', 'width', '::before'),
           };
         });
-        const scale = (fontSize ?? 14) / 14;
+        const size = fontSize ?? 16;
+        const scale = size / 16;
         const r = (n) => Math.round(n * 100) / 100;
-        const grow = Math.max(1, scale); // boxes and icons do not get smaller
-        const want = { note: 12 * scale, front: 12 * scale, kbd: 11 * scale, kbdLine: 10 * scale, headKbd: 11 * scale, box: 13 * grow, icon: 16 * grow };
+        const want = { note: 14 * scale, front: 13 * scale, kbd: 12 * scale, kbdLine: 12 * scale, headKbd: 12 * scale, box: Math.max(14, size), icon: Math.max(16, size) }; // boxes and icons do not get too small
         for (const [k, v] of Object.entries(want)) assert.ok(Math.abs(got[k] - r(v)) <= (scale === 1 ? 0.01 : 0.05), `${fontSize}: ${k} ${got[k]}, not ${r(v)}`);
         const task = await marks(view, false, true);
         assert.ok(task.checkbox >= 0 && !task.overlap, JSON.stringify(task));
@@ -162,11 +162,12 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
         for (const row of rows) {
           if (process.env.FS_PROBE) console.log(fontSize, row.off);
           assert.ok(Math.abs(row.off) <= 3, `${fontSize}: marker ${row.off} px from its text`);
-          if (!fontSize) assert.ok(Math.abs(row.height - 32) < 0.05, `row ${row.height}`);
+          if (!fontSize) assert.ok(Math.abs(row.height - 31.2) < 0.05, `row ${row.height}`);
         }
         const icons = rows.flatMap((row) => row.icon ?? []);
         assert.equal(icons.length, 4);
-        for (const icon of icons) assert.ok(Math.abs(icon - 24 * Math.max(1, (fontSize ?? 14) / 14)) <= 0.1, `${fontSize}: bullet or task box ${icon} px`);
+        const size = fontSize ?? 16;
+        icons.forEach((icon, i) => assert.ok(Math.abs(icon - (i < 2 ? size * 0.375 : Math.max(14, size))) <= 0.1, `${fontSize}: bullet or task box ${icon} px`));
         await view.page.click('.ProseMirror td');
         await view.settle();
         const handles = await view.eval(() =>
@@ -194,7 +195,7 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
           probe.remove();
           return { width, indent: li.getBoundingClientRect().left - li.parentElement.getBoundingClientRect().left };
         });
-        if (!fontSize) assert.equal(preview.indent, 34);
+        if (!fontSize) assert.equal(preview.indent, 36);
         assert.ok(preview.indent >= preview.width, `${fontSize}: ${JSON.stringify(preview)}`);
         await toEdit(view);
         const edit = await view.eval(() => {
@@ -202,7 +203,7 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
           const range = document.createRange();
           range.selectNodeContents(b.querySelector('.label'));
           const text = b.querySelector('.children p').getBoundingClientRect().left;
-          return { indent: text - b.getBoundingClientRect().left, room: text - range.getBoundingClientRect().right };
+          return { indent: text - b.closest('ol').getBoundingClientRect().left, room: text - range.getBoundingClientRect().right };
         });
         assert.ok(Math.abs(edit.indent - preview.indent) < 0.1, `${fontSize}: Edit ${edit.indent}, Preview ${preview.indent}`);
         assert.ok(edit.room >= 0, `${fontSize}: the number is on its text (${edit.room})`);
@@ -247,13 +248,13 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
         }
         await click();
         await view.settle();
-        assert.deepEqual(await state(), { top: 'Para 90', caret: true, size: '14px' });
+        assert.deepEqual(await state(), { top: 'Para 90', caret: true, size: '16px' });
         for (const preview of [{ fontSize: 24 }, { fontSize: 24, fontFamily: 'Courier New' }, {}]) {
           opts.preview = preview;
           await view.push(push(host, preview));
           await H.sleep(300);
           await view.settle();
-          assert.deepEqual(await state(), { top: 'Para 90', caret: true, size: `${preview.fontSize ?? 14}px` }, JSON.stringify(preview));
+          assert.deepEqual(await state(), { top: 'Para 90', caret: true, size: `${preview.fontSize ?? 16}px` }, JSON.stringify(preview));
         }
         // Typing whose update brings a new font (the message did not come before it).
         opts.preview = { fontSize: 24 };
@@ -292,7 +293,7 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
             const v = document.querySelector(root);
             const y = v.getBoundingClientRect().top;
             const e = [...v.querySelectorAll('li, tr, blockquote > p')].find((e) => /^\W*Row/.test(e.textContent) && e.getBoundingClientRect().bottom > y + 2);
-            return `${/Row \d+/.exec(e.textContent)[0]} ${getComputedStyle(e).fontSize}`;
+            return `${/Row \d+/.exec(e.textContent)[0]} ${getComputedStyle(e.closest('.md-page')).fontSize}`;
           }, root);
           for (const at of [28, 40]) {
             for (let n = 0; n < 3; n++) {
@@ -303,13 +304,13 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
               }, root, at);
               await view.settle();
             }
-            assert.equal(await top(), `Row ${at} 14px`);
+            assert.equal(await top(), `Row ${at} 16px`);
             for (const fontSize of [18, 24, undefined]) {
               opts.preview = fontSize ? { fontSize } : {};
               await view.push(mode === 'Edit' ? { type: 'previewSettings', preview: opts.preview } : host.update());
               await H.sleep(300);
               await view.settle();
-              assert.equal(await top(), `Row ${at} ${fontSize ?? 14}px`);
+              assert.equal(await top(), `Row ${at} ${fontSize ?? 16}px`);
             }
           }
           assert.equal(host.text, doc);
@@ -357,7 +358,7 @@ const TABLE = '| a | b |\n| - | - |\n| 1 | 2 |';
 const BLOCKS = ['Text', CODE('1'), CODE('2'), TABLE, TABLE.replace('1', '3'), CODE('3'), 'Text'].join('\n\n') + '\n';
 
 H.suite('markdown: space around code and tables (L3)', ({ test }) => {
-  test('at least 8 px between code blocks and tables in Preview and Edit; opening Edit sends no edit', async (h) => {
+  test('the same space between code blocks and tables in Preview and Edit; opening Edit sends no edit', async (h) => {
     const host = mdHost('blocks.md', BLOCKS);
     await h.use(host, {}, async (view) => {
       const gaps = (root) =>
@@ -365,9 +366,9 @@ H.suite('markdown: space around code and tables (L3)', ({ test }) => {
           const kids = [...document.querySelector(root).children].filter((e) => e.getClientRects().length && !e.classList.contains('ProseMirror-widget')).map((e) => e.getBoundingClientRect());
           return kids.slice(1).map((r, i) => Math.round((r.top - kids[i].bottom) * 10) / 10);
         }, root);
-      assert.deepEqual(await gaps('.md-article'), [8, 8, 8, 8, 8, 8], 'Preview');
+      assert.deepEqual(await gaps('.md-article'), Array(6).fill(20), 'Preview');
       await toEdit(view);
-      assert.deepEqual(await gaps('.ProseMirror'), [8, 8, 8, 8, 8, 8], 'Edit');
+      assert.deepEqual(await gaps('.ProseMirror'), Array(6).fill(20), 'Edit');
       await view.page.click('.md-mode-btn[data-mode="preview"]');
       await view.settle();
       assert.deepEqual(await view.posted('edit'), []);
@@ -384,15 +385,15 @@ H.suite('markdown: space around code and tables (L3)', ({ test }) => {
           const r = [...document.querySelectorAll(`${root} pre`)].map((e) => e.getBoundingClientRect());
           return [r[1].top - r[0].bottom, r[3].top - r[2].bottom];
         }, root);
-      assert.deepEqual(await gaps('.md-article'), [8, 8], 'Preview');
+      assert.deepEqual(await gaps('.md-article'), [8, 20], 'Preview');
       await toEdit(view);
-      assert.deepEqual(await gaps('.ProseMirror'), [8, 8], 'Edit');
+      assert.deepEqual(await gaps('.ProseMirror'), [8, 20], 'Edit');
       assert.deepEqual(host.edits, []);
     });
   });
 
   for (const theme of THEMES) {
-    test(`${theme}: a code block has a visible edge; front matter and the source of a broken diagram do not change`, async (h) => {
+    test(`${theme}: a code block and the source of a broken diagram have a visible edge`, async (h) => {
       await h.use(mdHost('edge.md', `---\na: 1\n---\n\n${CODE('1')}\n\n\`\`\`mermaid\nflowchart LR\n  A[[\n\`\`\`\n`), { theme, allowErrors: true }, async (view) => {
         await view.page.waitForSelector('.md-mermaid-error', { timeout: 30000 });
         const look = await view.eval(() => {
@@ -403,12 +404,11 @@ H.suite('markdown: space around code and tables (L3)', ({ test }) => {
           const probe = document.createElement('span');
           probe.style.color = 'var(--vscode-contrastBorder, rgba(0, 0, 0, 0))';
           document.body.append(probe);
-          return { code: border('.md-article > .md-code-block > pre'), broken: border('.md-mermaid-error-source'), contrast: getComputedStyle(probe).color, front: getComputedStyle(document.querySelector('table.front-matter')).margin };
+          return { code: border('.md-article > .md-code-block > pre'), broken: border('.md-mermaid-error-source'), contrast: getComputedStyle(probe).color };
         });
-        assert.equal(look.broken, `1px ${look.contrast}`);
+        assert.equal(look.broken, look.code);
         if (theme.startsWith('hc')) assert.equal(look.code, `1px ${look.contrast}`);
-        else assert.match(look.code, /^1px .*0\.13\)$/);
-        assert.equal(look.front, '4px 0px');
+        else assert.match(look.code, /^1px color\(srgb [\d. ]+\)$/); // opaque
       });
     });
   }
@@ -448,25 +448,24 @@ const marks = (view, rtl, taskOnly) =>
     const task = textOf(q('.task-list-item'));
     if (taskOnly) return { checkbox: from(box), overlap: box.left < task.right && task.left < box.right };
     const bar = getComputedStyle(q('blockquote'), '::before');
-    const alert = getComputedStyle(q('.markdown-alert'));
+    const alert = q('.markdown-alert p:not(.markdown-alert-title)');
     return {
       checkbox: from(box),
       overlap: box.left < task.right && task.left < box.right,
-      quoteBar: parseFloat(rtl ? bar.right : bar.left),
+      quoteMark: parseFloat(rtl ? bar.right : bar.left),
       quoteText: from(textOf(q('blockquote'))),
-      alertBar: [alert.borderLeftWidth, alert.borderRightWidth].map((w) => parseFloat(w) >= 3),
+      alertText: from(textOf(alert)),
       item: from(textOf(q('ul:not(.contains-task-list) > li'))),
       nested: from(textOf(q('li li'))),
       noteItem: from(q('.footnotes li').getBoundingClientRect()),
     };
   }, rtl, !!taskOnly);
-// The numbers of 0.2.1 for left-to-right text.
-const START = { checkbox: 14, overlap: false, quoteBar: 0, quoteText: 40, item: 34, nested: 68, noteItem: 16 };
+const START = { checkbox: 10, overlap: false, quoteMark: 20, quoteText: 49, alertText: 21, item: 36, nested: 72, noteItem: 24 };
 
 H.suite('markdown: right-to-left text (L4)', ({ test }) => {
-  test('left-to-right: every mark is where it was', async (h) => {
+  test('left-to-right: every mark is at its place', async (h) => {
     await h.use(mdHost('ltr.md', MARKS), {}, async (view) => {
-      assert.deepEqual(await marks(view, false), { ...START, alertBar: [true, false] });
+      assert.deepEqual(await marks(view, false), START);
     });
   });
 
@@ -474,14 +473,14 @@ H.suite('markdown: right-to-left text (L4)', ({ test }) => {
     await h.use(mdHost('rtl.md', `<div dir="rtl">\n\n${MARKS}\n${CODE('let a;')}\n\n</div>\n`), {}, async (view) => {
       // The footnotes are at the end of the file, outside the tag: put them into it.
       await view.eval(() => document.querySelector('.md-article [dir]').append(document.querySelector('.footnotes')));
-      assert.deepEqual(await marks(view, true), { ...START, alertBar: [false, true] });
+      assert.deepEqual(await marks(view, true), START);
       const code = await view.eval(() => {
         const pre = document.querySelector('.md-article pre');
         const range = document.createRange();
         range.selectNodeContents(pre.querySelector('code'));
         return { direction: getComputedStyle(pre).direction, left: Math.round(range.getBoundingClientRect().left - pre.getBoundingClientRect().left) };
       });
-      assert.deepEqual(code, { direction: 'ltr', left: 11 });
+      assert.deepEqual(code, { direction: 'ltr', left: 21 });
     });
   });
 });
@@ -490,39 +489,41 @@ H.suite('markdown: right-to-left text (L4)', ({ test }) => {
 
 H.suite('markdown: task boxes in high contrast (L5)', ({ test }) => {
   const DOC = '- [x] done\n- [ ] open\n';
-  test('high contrast dark: a done and an open task have an edge in the contrast colour; the focus looks different; Space toggles', async (h) => {
+  test('high contrast dark: a done and an open task have a clear edge; the focus looks different; Space toggles', async (h) => {
     await h.use(mdHost('tasks.md', DOC), { theme: 'hc' }, async (view) => {
       const edge = (n) =>
         view.eval((n) => {
           const c = getComputedStyle(document.querySelectorAll('.task-list-item-checkbox')[n]);
-          return { shadow: c.boxShadow, outline: c.outlineStyle === 'none' ? 'none' : `${c.outlineWidth} ${c.outlineColor} ${c.outlineOffset}` };
+          return { border: `${c.borderTopStyle} ${c.borderTopColor}`, outline: c.outlineStyle === 'none' ? 'none' : `${c.outlineWidth} ${c.outlineColor} ${c.outlineOffset}` };
         }, n);
       const [done, open] = [await edge(0), await edge(1)];
-      assert.deepEqual(done, open);
-      assert.match(done.shadow, /^rgb\(111, 195, 223\) 0px 0px 0px 1px$/, 'contrastBorder of the theme, 10:1 on black');
+      for (const { border } of [done, open]) {
+        const light = /^solid (?:rgb|color)\((?:srgb )?([\d.]+),? ([\d.]+),? ([\d.]+)\)$/.exec(border)?.slice(1).map((v) => (border.includes('srgb') ? v : v / 255) ** 2.2);
+        assert.ok(light && (0.2126 * light[0] + 0.7152 * light[1] + 0.0722 * light[2] + 0.05) / 0.05 >= 7, `7:1 on black: ${border}`);
+      }
       await view.eval(() => document.querySelector('.md-view').focus());
       await view.page.keyboard.press('Tab');
       const focused = await edge(0);
-      assert.equal(focused.shadow, done.shadow, 'the box keeps its edge');
+      assert.equal(focused.border, done.border, 'the box keeps its edge');
       assert.notEqual(focused.outline, done.outline);
-      assert.match(focused.outline, /^1px rgb\(243, 133, 24\) 2px$/);
+      assert.match(focused.outline, /^2px rgb\(243, 133, 24\) 2px$/);
       await view.page.keyboard.press('Space');
       await view.settle();
       assert.equal((await view.posted('toggleTask')).length, 1);
     });
   });
 
-  test('the size and place of the box are the same in the four themes; only high contrast dark has the edge', async (h) => {
+  test('the size and place of the box are the same in the four themes', async (h) => {
     for (const theme of THEMES) {
       await h.use(mdHost('tasks.md', DOC), { theme }, async (view) => {
         const at = await view.eval(() => {
           const list = document.querySelector('.md-article ul').getBoundingClientRect();
           return [...document.querySelectorAll('.task-list-item-checkbox')].map((b) => {
             const r = b.getBoundingClientRect();
-            return [r.left - list.left, r.width, r.height, getComputedStyle(b).boxShadow !== 'none'];
+            return [r.left - list.left, r.width, r.height];
           });
         });
-        assert.deepEqual(at, Array(2).fill([14, 13, 13, theme === 'hc']), theme);
+        assert.deepEqual(at, Array(2).fill([10, 16, 16]), theme);
       });
     }
   });

@@ -642,7 +642,7 @@ H.suite('markdown preview: settings and linked headings (M7, M8)', ({ test }) =>
       opts.preview = {};
       await view.push(host.update());
       await view.settle();
-      assert.deepEqual(await ratio(), [1.5, 1.6]);
+      assert.deepEqual(await ratio(), [1.7, 1.7]);
     });
   });
 

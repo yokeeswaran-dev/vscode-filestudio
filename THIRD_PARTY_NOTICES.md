@@ -126,7 +126,7 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [glob](#glob-7-2-3) | 7.2.3 | ISC | extension host | https://github.com/isaacs/node-glob |
 | [graceful-fs](#graceful-fs-4-2-11) | 4.2.11 | ISC | extension host | https://github.com/isaacs/node-graceful-fs |
 | [hachure-fill](#hachure-fill-0-5-2) | 0.5.2 | MIT | webview (inside roughjs) | https://github.com/pshihn/hachure-fill |
-| [highlight.js](#highlight-js-11-12-0) | 11.12.0 | BSD-3-Clause | extension host | https://github.com/highlightjs/highlight.js |
+| [highlight.js](#highlight-js-11-12-0) | 11.12.0 | BSD-3-Clause | extension host, webview | https://github.com/highlightjs/highlight.js |
 | [immediate](#immediate-3-0-6) | 3.0.6 | MIT | extension host (also inside pptxtojson) | https://github.com/calvinmetcalf/immediate |
 | [inflight](#inflight-1-0-6) | 1.0.6 | ISC | extension host | https://github.com/npm/inflight |
 | [inherits](#inherits-2-0-4) | 2.0.4 | ISC | extension host (also inside pptxtojson) | https://github.com/isaacs/inherits |

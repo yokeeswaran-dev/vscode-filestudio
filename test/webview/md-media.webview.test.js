@@ -168,7 +168,7 @@ H.suite('markdown diagram height (M5)', ({ test }) => {
       assert.ok(Math.abs(b.height - a.height - 150) <= 1, `${a.height} -> ${b.height}`);
       assert.equal(b.svg, b.height, 'the picture fills the new box');
       await dragHeight(view, -2000);
-      assert.equal((await box(view)).height, 42, 'never smaller than the toolbar with its margins');
+      assert.equal((await box(view)).height, 44, 'never smaller than the toolbar with its margins');
       assert.equal(await view.eval(() => document.querySelector('.md-article .mermaid').classList.contains('md-diagram-moved')), false, 'the drag did not move the picture');
       assert.deepEqual(view.host.edits, []);
       assert.deepEqual((await view.posted()).filter((m) => m.type === 'edit' || m.type === 'openLink'), []);

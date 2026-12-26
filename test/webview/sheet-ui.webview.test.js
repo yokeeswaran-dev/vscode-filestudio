@@ -260,7 +260,7 @@ H.suite('sheet: tabs, zoom, status bar, focus, accessibility (0.1.x regressions)
     }
   });
 
-  test('H9-C6 keyboard focus on the grid shows the focus-border frame (not after a mouse click)', (h) =>
+  test('H9-C6 keyboard focus on the grid shows the focus-border frame (not after a mouse click or when the file opens)', (h) =>
     h.use(styled(), {}, async (view) => {
       const p = view.page;
       const r = await view.eval(() => {
@@ -272,7 +272,10 @@ H.suite('sheet: tabs, zoom, status bar, focus, accessibility (0.1.x regressions)
         const px = [await pixel(p, r.x, r.y + 100), await pixel(p, r.x + 300, r.y), await pixel(p, r.x + r.w - 1, r.y + 100), await pixel(p, r.x + 300, r.y + r.h - 1)];
         return px.every((c) => c === want) ? 'frame' : px.some((c) => c === want) ? `partial ${px.join('|')}` : 'none';
       };
-      await p.focus('.fv-scroller');
+      assert.match(await H.grid(view).focus(), /^fv-scroller/);
+      assert.equal(await framed(), 'none', 'the file just opened');
+      await p.focus('.fv-namebox');
+      await p.keyboard.press('F6');
       assert.equal(await framed(), 'frame', 'keyboard focus');
       await p.click('.fv-namebox');
       await H.sleep(50);

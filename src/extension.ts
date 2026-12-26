@@ -28,7 +28,7 @@ import {
 export function activate(context: vscode.ExtensionContext): FileStudioTestApi | undefined {
   const webviewOptions = { retainContextWhenHidden: true };
   context.subscriptions.push(
-    vscode.window.registerCustomEditorProvider(VIEW_TYPES.sheet, new SheetEditorProvider(context.extensionUri, context.globalStorageUri), {
+    vscode.window.registerCustomEditorProvider(VIEW_TYPES.sheet, new SheetEditorProvider(context.extensionUri, context.globalStorageUri, context.globalState), {
       webviewOptions,
       supportsMultipleEditorsPerDocument: true,
     }),
@@ -38,7 +38,7 @@ export function activate(context: vscode.ExtensionContext): FileStudioTestApi | 
     }),
     vscode.window.registerCustomEditorProvider(
       VIEW_TYPES.markdown,
-      new TextViewerProvider(context.extensionUri, 'markdown'),
+      new TextViewerProvider(context.extensionUri, 'markdown', context.globalState),
       { webviewOptions, supportsMultipleEditorsPerDocument: true },
     ),
     vscode.window.registerCustomEditorProvider(VIEW_TYPES.docx, new DocxViewerProvider(context.extensionUri), {
