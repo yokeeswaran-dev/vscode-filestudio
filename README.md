@@ -122,8 +122,12 @@ Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
   they were.
 - Edit mode shows a clear text caret in the theme's cursor colour. The Preview scales with the panel: wide tables and
   code scroll inside their block, and images get smaller.
+- In Edit mode, the **Insert** button in the toolbar, or **/** on an empty line, adds a table, a list, a code block and more.
+  Press **Esc** to close the menu without a change.
 - In Edit mode, **Tab** stays in the editor. Press **Esc** (or **Shift+Tab**) to move focus out of it.
 - A **table of contents** panel: click a heading to jump to it. The panel follows the place you read and marks its heading.
+  With 10 or more headings you can search them, and collapse or expand all parts.
+- Point at a **heading** and click the link button to copy a link to it, for example `guide.md#install`.
 - After a jump (a link, a footnote or a contents entry), the **Back** button or **Alt+Left** (**Option+Left** on macOS) goes
   back to where you were. **Alt+Right** goes forward again. With no place to go back to, the keys work as usual in VS Code.
 - Point at a link to see the **address** it opens, or at a footnote number to see its text. A link to a heading that does not

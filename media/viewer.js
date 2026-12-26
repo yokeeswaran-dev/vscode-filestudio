@@ -11701,6 +11701,7 @@ function showMarkdown(msg) {
     mdWatchImages(view);
     mdWatchLinks(view);
     mdWatchHeads(view);
+    mdOfferHeadingLinks(view);
     for (const type of ['pointerover', 'focusin']) view.addEventListener(type, mdOfferCodeWrap);
 
     mdState.view = view;
@@ -11957,7 +11958,23 @@ function mdEmptyPlaceholder(blocks) {
   const visible = blocks.some((block) =>
     block.nodes.some((node) => node instanceof Element || (node.textContent || '').trim() !== ''),
   );
-  return visible ? null : { sig: '#placeholder', nodes: [h('p', { class: 'md-empty' }, 'This document is empty.')] };
+  if (visible) return null;
+  const editable = mdWysiwygAvailability().state === 'ok';
+  const empty = !mdState.source.trim(); // else for example only a comment
+  const write = empty && editable;
+  const page = h(
+    'div',
+    { class: 'md-empty fv-state' },
+    icon(ICONS.emptyFile, 'fv-state-icon'),
+    h('div', { class: 'fv-state-title' }, empty ? 'This document is empty' : 'Nothing to show in the Preview'),
+    h(
+      'div',
+      { class: 'fv-state-text' },
+      write ? 'Write here with headings, lists and tables. The file stays plain Markdown.' : empty ? 'It has no text to show.' : `The file has only parts that are not shown, for example a comment. To see them, choose ${editable ? 'Edit or ' : ''}Text edit.`,
+    ),
+    write ? h('div', { class: 'fv-error-actions' }, h('button', { class: 'md-start-btn fv-btn', type: 'button', onclick: mdStartWriting }, 'Start writing')) : null,
+  );
+  return { sig: '#placeholder', nodes: [page] };
 }
 
 /**
@@ -12690,8 +12707,12 @@ const mdHeads = new Map();
  */
 function mdMarkHeads(holder) {
   for (const table of holder.querySelectorAll('table')) {
-    table.classList.remove('md-long-table'); // a class of the file's own HTML
+    table.classList.remove('md-long-table', 'md-no-head'); // a class of the file's own HTML
     const head = table.tHead;
+    if (head && !(head.textContent ?? '').trim() && !head.querySelector('img, input')) {
+      table.classList.add('md-no-head'); // Markdown has no table without a header: an empty one means "none"
+      continue;
+    }
     if (!head?.rows.length || !table.tBodies.length || table.caption || table.querySelector('[rowspan], [colspan]')) continue;
     const cells = head.rows[0].cells.length;
     if (Array.from(table.rows).some((row) => row.cells.length !== cells)) continue;
@@ -15156,6 +15177,57 @@ function mdLinkTip(link) {
   return mdCut(target.replace(/[\s\u0000-\u001f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, encodeURIComponent), 300);
 }
 
+/** (0.2.3) The pointer is over a heading: a button beside its text copies a link to it. One button for the page, outside of the article. @param {HTMLElement} view */
+function mdOfferHeadingLinks(view) {
+  let slug = '';
+  let timer = 0;
+  // Not a tab stop, there can be hundreds of headings: Ctrl+C on an entry of the contents panel does the same.
+  const button = h('button', { class: 'md-head-link', type: 'button', tabindex: '-1', hidden: true, title: 'Copy a link to this heading', 'aria-label': 'Copy a link to this heading' });
+  button.addEventListener('click', async (event) => {
+    event.stopPropagation();
+    if (!(await mdCopyHeadingLink(slug))) return;
+    button.classList.add('is-copied');
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => button.classList.remove('is-copied'), MD_COPY_FEEDBACK_MS);
+  });
+  view.append(button);
+  view.addEventListener('pointerover', ({ target }) => {
+    if (target === button) return;
+    const heading = target instanceof Element ? target.closest('h1, h2, h3, h4, h5, h6') : null;
+    const id = heading && mdState.article?.contains(heading) && heading.id.startsWith(MD_ID_PREFIX) ? heading.id.slice(MD_ID_PREFIX.length) : '';
+    button.hidden = true;
+    if (!heading || !id) return;
+    if (id !== slug) button.classList.remove('is-copied');
+    slug = id;
+    const text = document.createRange();
+    text.selectNodeContents(heading);
+    const line = [...text.getClientRects()].pop();
+    if (!line) return;
+    const box = view.getBoundingClientRect();
+    const rtl = getComputedStyle(heading).direction === 'rtl';
+    const left = clamp((rtl ? line.left - 32 : line.right + 6) - box.left, 2, view.clientWidth - 28) + box.left;
+    // No room beside the last line: no button, it would cover the text.
+    if (rtl ? left + 26 > line.left : left < line.right) return;
+    button.hidden = false;
+    button.style.left = `${left - box.left}px`;
+    button.style.top = `${line.top + line.height / 2 - 13 - box.top + view.scrollTop}px`;
+  });
+  view.addEventListener('pointerleave', () => (button.hidden = true));
+}
+
+/** Copies `file.md#heading`: the link works in this file and in the files beside it. @param {string} slug @returns {Promise<boolean>} */
+async function mdCopyHeadingLink(slug) {
+  const link = `${encodeURIComponent(mdState.fileName)}#${slug}`;
+  try {
+    await mdWriteClipboard(link);
+    mdFlash(`Link copied: ${link}`);
+    return true;
+  } catch {
+    mdFlash('The link could not be copied.');
+    return false;
+  }
+}
+
 /**
  * `scrollToFragment`: the host found that a clicked link points to this very document (`readme.md#usage`,
  * `self.docx#bookmark`): behave like an in-page `#usage` link.
@@ -15443,6 +15515,7 @@ function mdFail(err, message, canReopenAsText) {
  * @property {Record<MdMode, HTMLButtonElement>} radios
  * @property {HTMLElement} status  polite live region of the toolbar
  * @property {HTMLElement} viewTools  Back, find and zoom (hidden in Edit)
+ * @property {HTMLButtonElement} insertBtn  (0.2.3) "Insert" (Edit only)
  * @property {HTMLElement} widthBtn  (0.2.3) "Full width"
  * @property {HTMLButtonElement} anyway  "Edit anyway" (hidden unless the host offers it)
  * @property {HTMLElement} wysiwyg  `.md-wysiwyg`: the editor's holder (hidden unless the mode is WYSIWYG)
@@ -15462,6 +15535,9 @@ const MD_STATUS_MS = 6000;
 const MD_FRAME_ICONS = {
   back: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 8h-11M7 3.5 2.5 8 7 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   width: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.75 2.5v11M14.25 2.5v11M4.25 8h7.5M6.5 5.75 4.25 8l2.25 2.250M9.500 5.750 11.750 8 9.500 10.250" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  insert: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.75" y="1.75" width="12.5" height="12.5" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 5v6M5 8h6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  fold: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4.75 2 8 5.25 11.25 2M4.75 14 8 10.75 11.25 14" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  unfold: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4.75 5 8 1.75 11.25 5M4.75 11 8 14.25 11.25 11" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   toc: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h1M2.5 8h1M2.5 12h1M6 4h7.5M6 8h7.5M6 12h7.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
 };
 
@@ -15566,13 +15642,18 @@ function mdBuildFrame(view) {
   );
   const widthBtn = h('button', { class: 'md-width-btn fv-icon-btn', type: 'button', title: 'Full width: the text uses the whole panel', 'aria-label': 'Full width', 'aria-pressed': 'false', onclick: mdToggleWidth }, icon(MD_FRAME_ICONS.width));
   const viewTools = mdBuildViewTools();
+  const insertBtn = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'md-insert-btn fv-btn fv-btn-secondary fv-overflow', type: 'button', hidden: true, title: 'Insert a heading, list, table or code here. Or type / in an empty line.', onclick: mdwInsert }, icon(MD_FRAME_ICONS.insert), 'Insert')
+  );
   /** @type {HTMLElement} */
-  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway, viewTools, widthBtn, buildMoreButton(() => toolbar));
-  const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true });
+  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway, viewTools, insertBtn, widthBtn, buildMoreButton(() => toolbar));
+  const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true }, ...mdTocParts());
   const wysiwyg = h('div', { class: 'md-wysiwyg', hidden: true });
   const body = h('div', { class: 'md-body' }, toc, view, wysiwyg, mdBuildFind());
+  // In a narrow panel the contents lie over the page: a click on the page closes them.
+  body.addEventListener('pointerdown', ({ target }) => target instanceof Node && !toc.contains(target) && mdTocFloats() && mdTocShow(false));
   const app = h('div', { class: 'md-app', dataset: { mode: mdState.mode } }, toolbar, body);
-  mdFrame = { app, body, toc, tocBtn, radios: /** @type {Record<MdMode, HTMLButtonElement>} */ (radios), status, viewTools, widthBtn, anyway, wysiwyg };
+  mdFrame = { app, body, toc, tocBtn, radios: /** @type {Record<MdMode, HTMLButtonElement>} */ (radios), status, viewTools, insertBtn, widthBtn, anyway, wysiwyg };
   return app;
 }
 
@@ -15611,12 +15692,14 @@ function mdFrameRefresh() {
     const off = mode === 'wysiwyg' && availability.state === 'disabled';
     if (off) button.setAttribute('aria-disabled', 'true');
     else button.removeAttribute('aria-disabled');
-    button.title = off ? `Edit is not available: ${availability.reason}` : mode === 'wysiwyg' ? 'Edit: change the formatted document' : 'Read-only rendering';
+    button.title = off ? `Edit is not available: ${availability.reason}` : mode === 'wysiwyg' ? 'Edit: change the formatted document' : 'Preview: read the document';
   }
   // (a panel whose mode is off falls back to the preview: its radio would otherwise stay unreachable)
   if (!MD_MODES.some((mode) => mode === mdState.mode)) frame.radios.preview.tabIndex = 0;
   frame.app.dataset.mode = mdState.mode;
   frame.viewTools.hidden = mdState.mode === 'wysiwyg';
+  frame.insertBtn.hidden = mdState.mode !== 'wysiwyg';
+  frame.insertBtn.disabled = !mdw.ready || availability.state !== 'ok';
   const es = mdx.editState;
   const offer = es && es.code === 'fidelity' && es.canEditAnyway && mdState.mode === 'wysiwyg' ? es.canEditAnyway : null;
   frame.anyway.hidden = !offer;
@@ -15679,6 +15762,12 @@ function mdChooseMode(mode) {
   if (mode === mdState.mode) return;
   setStateKey(MD_STATE_MODE_KEY, mode);
   void mdSwitchMode(mode);
+}
+
+/** (0.2.3) The button of an empty document: Edit, with the caret in the text. */
+function mdStartWriting() {
+  mdw.focusText = true;
+  mdChooseMode('wysiwyg');
 }
 
 let mdSwitching = Promise.resolve();
@@ -16477,6 +16566,8 @@ const MD_STATE_TOC_KEY = 'markdownToc';
 const MD_TOC_MAX_DEPTH = 8;
 /** A heading this close below the top of the view (the scroll padding) is the one in view. */
 const MD_TOC_TOP_SLACK = 24;
+/** (0.2.3) From this many headings the panel has a search field and "Collapse all". */
+const MD_TOC_FIND_MIN = 10;
 /**
  * @typedef {{ entry: MdTocEntry, key: string, children: MdTocNode[] }} MdTocNode
  * @typedef {{ open: boolean, collapsed: Set<string> }} MdTocState
@@ -16493,9 +16584,108 @@ const mdToc = {
   /** @type {MdTocNode[]} */
   tree: [],
   raf: 0,
+  // (0.2.3) The parts of the panel. mdTocParts() makes them: this file must load without a document (unit tests).
+  head: /** @type {HTMLElement} */ (/** @type {any} */ (null)),
+  /** The search field. */
+  input: /** @type {HTMLInputElement} */ (/** @type {any} */ (null)),
+  /** "Collapse all" / "Expand all" */
+  fold: /** @type {HTMLElement} */ (/** @type {any} */ (null)),
+  list: /** @type {HTMLElement} */ (/** @type {any} */ (null)),
+  /** Says that nothing was found. */
+  none: /** @type {HTMLElement} */ (/** @type {any} */ (null)),
   /** The panel was opened: it scrolls to the marked entry also when the pointer or the focus is in it. */
   opened: false,
 };
+
+/** The content of the panel (0.2.3): the tools stay in view above the tree. @returns {HTMLElement[]} */
+function mdTocParts() {
+  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'md-toc-filter fv-field', type: 'text', placeholder: 'Find a heading', 'aria-label': 'Find a heading', autocomplete: 'off', spellcheck: 'false' }));
+  input.addEventListener('input', () => {
+    mdTocFilter();
+    const { toc } = mdFrame ?? {};
+    if (toc) toc.scrollTop = 0;
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zya]$/i.test(e.key)) e.stopPropagation(); // as in the find bar
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const rows = [...mdToc.items.values()].filter((row) => row.getClientRects().length);
+    if (e.key === 'ArrowDown' && rows[0]) {
+      mdTocRovingTo(rows[0]);
+      rows[0].focus();
+    } else if (e.key === 'Enter') (rows.find((row) => row.classList.contains('md-toc-match')) ?? rows[0])?.click();
+    else if (e.key === 'Escape' && input.value) {
+      input.value = '';
+      mdTocFilter();
+    } else if (e.key === 'Escape') {
+      mdTocShow(false);
+      mdFrame?.tocBtn.focus();
+    } else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  mdToc.input = input;
+  mdToc.fold = h('button', { class: 'md-toc-fold fv-icon-btn', type: 'button', onclick: mdTocFoldAll });
+  mdToc.head = h('div', { class: 'md-toc-head', hidden: true }, input, mdToc.fold);
+  mdToc.list = h('div');
+  mdToc.none = h('p', { class: 'md-toc-empty', role: 'status' });
+  return [mdToc.head, mdToc.list, mdToc.none];
+}
+
+/** Shows the entries that fit the search field, with their parents; without a search the tree with its collapsed parts. */
+function mdTocFilter() {
+  const wanted = mdToc.input.value.trim().toLowerCase();
+  mdFrame?.toc.classList.toggle('md-toc-searching', wanted !== '');
+  /** @param {MdTocNode[]} nodes @returns {boolean} */
+  const show = (nodes) =>
+    nodes.reduce((any, node) => {
+      const below = show(node.children);
+      const match = wanted !== '' && node.entry.text.toLowerCase().includes(wanted);
+      const row = mdToc.items.get(node.key);
+      const item = row?.parentElement;
+      if (!row || !item) return any || below;
+      const shown = !wanted || match || below;
+      item.hidden = !shown;
+      row.classList.toggle('md-toc-match', match);
+      const list = item.querySelector(':scope > ul');
+      if (list instanceof HTMLElement) {
+        const open = wanted ? below : !mdTocState.collapsed.has(node.key);
+        list.hidden = !open;
+        row.setAttribute('aria-expanded', String(open));
+      }
+      return any || shown;
+    }, false);
+  mdToc.none.textContent = show(mdToc.tree) || !wanted ? '' : 'No heading found.';
+  const foldable = mdTocFoldable();
+  const close = foldable.some((node) => !mdTocState.collapsed.has(node.key));
+  mdToc.fold.hidden = !foldable.length;
+  mdToc.fold.title = close ? 'Collapse all' : 'Expand all';
+  mdToc.fold.setAttribute('aria-label', mdToc.fold.title);
+  mdToc.fold.replaceChildren(icon(close ? MD_FRAME_ICONS.fold : MD_FRAME_ICONS.unfold));
+}
+
+/** The entries that "Collapse all" closes: not the title of the document when all others are below it. @returns {MdTocNode[]} */
+function mdTocFoldable() {
+  /** @param {MdTocNode[]} nodes @returns {MdTocNode[]} */
+  const parents = (nodes) => nodes.flatMap((node) => (node.children.length ? [node, ...parents(node.children)] : []));
+  return parents(mdToc.tree.length === 1 ? mdToc.tree[0].children : mdToc.tree);
+}
+
+function mdTocFoldAll() {
+  const foldable = mdTocFoldable();
+  const close = foldable.some((node) => !mdTocState.collapsed.has(node.key));
+  for (const { key } of foldable) {
+    if (close) mdTocState.collapsed.add(key);
+    else mdTocState.collapsed.delete(key);
+  }
+  mdTocSave();
+  mdToc.input.value = '';
+  mdTocFilter();
+  const row = mdToc.items.get(mdTocShownKey(mdToc.active));
+  if (row) mdTocRovingTo(row);
+  mdToc.opened = true; // the reading place stays in view
+  mdTocMarkCurrent();
+}
 
 function mdTocInit() {
   try {
@@ -16555,6 +16745,9 @@ function mdTocShow(open, save = true) {
   if (open) {
     mdToc.opened = true;
     mdTocCurrentSoon();
+  } else if (mdToc.input.value) {
+    mdToc.input.value = '';
+    mdTocFilter();
   }
 }
 
@@ -16603,11 +16796,12 @@ function mdTocRebuild() {
   mdToc.tree = tree;
   mdToc.items.clear();
   if (!keys.has(mdToc.active)) mdToc.active = tree.length ? tree[0].key : '';
-  frame.toc.replaceChildren(
-    tree.length
-      ? mdTocBuildList(tree, 1)
-      : h('p', { class: 'md-toc-empty' }, 'This document has no headings.'),
-  );
+  const list = tree.length ? mdTocBuildList(tree, 1) : h('p', { class: 'md-toc-empty' }, 'This document has no headings.');
+  mdToc.list.replaceWith(list);
+  mdToc.list = list;
+  mdToc.head.hidden = mdToc.items.size < MD_TOC_FIND_MIN;
+  if (mdToc.head.hidden) mdToc.input.value = '';
+  mdTocFilter();
   if (focused && mdToc.items.has(focused)) mdToc.items.get(focused)?.focus({ preventScroll: true });
   mdTocMarkCurrent();
 }
@@ -16672,21 +16866,33 @@ function mdTocRovingTo(row) {
  * @param {boolean} expanded
  */
 function mdTocSetExpanded(node, row, expanded) {
-  row.setAttribute('aria-expanded', String(expanded));
-  const sub = row.parentElement?.querySelector(':scope > ul');
-  if (sub instanceof HTMLElement) sub.hidden = !expanded;
   if (expanded) mdTocState.collapsed.delete(node.key);
   else mdTocState.collapsed.add(node.key);
   mdTocSave();
+  if (mdToc.input.value) {
+    // While searching: only the row changes, the search stays.
+    row.setAttribute('aria-expanded', String(expanded));
+    const sub = row.parentElement?.querySelector(':scope > ul');
+    if (sub instanceof HTMLElement) sub.hidden = !expanded;
+  } else mdTocFilter();
   mdTocMarkCurrent(); // the mark goes to the parent, or back
 }
 
 /**
  * Tree keys like a VS Code tree: Up / Down previous / next entry shown, Right expands (or goes to the first child), Left
- * collapses (or goes to the parent), Home / End first / last entry shown, Enter / Space go to the heading.
+ * collapses (or goes to the parent), Home / End first / last entry shown, Enter / Space go to the heading. (0.2.3) A letter starts
+ * the search, Ctrl+C copies a link to the heading.
  * @param {KeyboardEvent} e
  */
 function mdTocOnKeyDown(e) {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'c') {
+    const node = e.target instanceof HTMLElement ? mdTocFind(e.target.dataset.key ?? '') : undefined;
+    if (!node) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void mdCopyHeadingLink(node.entry.slug);
+    return;
+  }
   if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return;
   const row = e.target instanceof HTMLElement ? e.target.closest('.md-toc-row') : null;
   if (!(row instanceof HTMLElement)) return;
@@ -16733,6 +16939,7 @@ function mdTocOnKeyDown(e) {
       e.stopPropagation();
       return;
     default:
+      if (e.key.length === 1 && !mdToc.head.hidden) mdToc.input.focus(); // the letter goes into the field
       return;
   }
   e.preventDefault();
@@ -16777,9 +16984,15 @@ function mdTocGo(entry, row) {
  */
 function mdTocCloseFloating() {
   const frame = mdFrame;
-  if (!frame || frame.toc.hidden || getComputedStyle(frame.toc).position !== 'absolute') return;
+  if (!frame || !mdTocFloats()) return;
   mdTocShow(false);
   frame.tocBtn.focus({ preventScroll: true });
+}
+
+/** Is the panel open and over the text? */
+function mdTocFloats() {
+  const { toc } = mdFrame ?? {};
+  return !!toc && !toc.hidden && getComputedStyle(toc).position === 'absolute';
 }
 
 function mdTocCurrentSoon() {
@@ -16816,9 +17029,10 @@ function mdTocFollow(row) {
   if (!toc) return;
   if (!mdToc.opened && (toc.matches(':hover') || toc.querySelector(':focus-visible'))) return;
   mdToc.opened = false;
+  if (mdToc.input.value) return; // a search: its results stay where they are
   const box = toc.getBoundingClientRect();
   const at = row.getBoundingClientRect();
-  if (at.top < box.top || at.bottom > box.top + toc.clientHeight) toc.scrollTop += at.top - box.top - (toc.clientHeight - at.height) / 2;
+  if (at.top < box.top + mdToc.head.offsetHeight || at.bottom > box.top + toc.clientHeight) toc.scrollTop += at.top - box.top - (toc.clientHeight - at.height) / 2;
 }
 
 /** Marks the entry of the last heading above the top of the view (`aria-current="location"`). */
@@ -17613,7 +17827,9 @@ function mdwComputeEdits(editor, mw, model) {
     const doc = ctx.get(mw.core.editorViewCtx).state.doc;
     /** @type {any[]} */
     const cur = [];
-    doc.forEach((/** @type {any} */ n) => cur.push(n));
+    doc.forEach((/** @type {any} */ n) => {
+      if (n !== mdw.insert?.line) cur.push(n);
+    });
     /** @type {{ node: any, ii: number }[]} */
     const flat = [];
     model.items.forEach((it, ii) => it.nodes.forEach((n) => flat.push({ node: n, ii })));
@@ -17960,6 +18176,238 @@ function mdwKeepTables({ prototype }) {
   };
 }
 
+// ----- WYSIWYG: the insert menu, names of the tools -----
+
+/** (0.2.3) The "/" menu: what is used most comes first and the small headings last; each entry shows what can be typed instead. */
+const MDW_INSERT_MENU = {
+  textGroup: { label: 'Text', divider: { label: 'Dividing line' } },
+  listGroup: { label: 'Lists', bulletList: { label: 'Bullet list' }, orderedList: { label: 'Ordered list' }, taskList: { label: 'Task list' } },
+  advancedGroup: { label: 'Code and tables', codeBlock: { label: 'Code block' } },
+  /** @param {{ build: () => { key: string, label: string, items: { key: string, icon: string, onRun?: (ctx: any) => void }[] }[] }} builder */
+  buildMenu: (builder) => {
+    const groups = builder.build();
+    groups.push({ key: 'small', label: 'Small headings', items: groups[0].items.splice(4, 3) });
+    for (const item of groups.flatMap((group) => group.items)) {
+      const keys = MDW_TYPED[item.key];
+      if (keys) item.icon += `<kbd>${keys}</kbd>`;
+      const { onRun } = item;
+      item.onRun = (ctx) => {
+        mdw.insert = null; // chosen: the new line stays
+        onRun?.(ctx);
+        mdwSchedule();
+      };
+    }
+  },
+};
+/** @type {Record<string, string>} */
+const MDW_TYPED = { h1: '#', h2: '##', h3: '###', h4: '####', h5: '#####', h6: '######', quote: '&gt;', divider: '---', 'bullet-list': '-', 'ordered-list': '1.', 'task-list': '- [ ]', code: '```' };
+
+/**
+ * (0.2.3) The "Insert" tool: the "/" menu in the empty line of the caret, else in a new line below its block (as the + beside a
+ * block). The new line is not sent to the host (mdwComputeEdits) before something is chosen or typed; if the menu closes without that, it goes away.
+ */
+function mdwInsert() {
+  const mw = mdw.mw;
+  if (!mw || !mdw.editor || !mdw.ready || mdw.readonly) return;
+  mdw.editor.editor.action((/** @type {any} */ ctx) => {
+    const view = ctx.get(mw.core.editorViewCtx);
+    view.focus();
+    const { $head } = view.state.selection;
+    const { tr, schema } = view.state;
+    if ($head.depth !== 1 || $head.parent.type.name !== 'paragraph' || $head.parent.content.size) {
+      const at = $head.depth ? $head.after(1) : $head.pos;
+      const line = schema.nodes.paragraph.create();
+      mdw.insert = { line, caret: view.state.selection.getBookmark() };
+      tr.insert(at, line).setSelection(mw.proseState.TextSelection.near(tr.doc.resolve(at + 1)));
+    }
+    view.dispatch(tr.scrollIntoView());
+    ctx.get('menuAPICtx').show(view.state.selection.from);
+    const menu = mdw.holder?.querySelector('.milkdown-slash-menu');
+    if (!mdw.insert || !(menu instanceof HTMLElement)) return;
+    const closed = new MutationObserver(() => {
+      if (menu.dataset.show === 'true') return;
+      closed.disconnect();
+      mdwInsertUndo(view);
+    });
+    closed.observe(menu, { attributeFilter: ['data-show'] });
+  });
+}
+
+/** The Insert menu closed: a new line that is still empty goes away, and a caret in it goes back to its old place. @param {any} view */
+function mdwInsertUndo(view) {
+  const { insert } = mdw;
+  mdw.insert = null;
+  if (!insert || view.isDestroyed) return;
+  const { tr, doc, selection } = view.state;
+  doc.forEach((/** @type {any} */ node, /** @type {number} */ at) => {
+    if (node !== insert.line) return;
+    tr.delete(at, at + node.nodeSize);
+    if (selection.$head.parent === node) tr.setSelection(insert.caret.resolve(tr.doc)).scrollIntoView();
+    view.dispatch(tr);
+  });
+}
+
+/** (0.2.3) Names of the tools of Crepe that have only an icon; the first selector that fits wins. */
+const MDW_TIPS = Object.entries({
+  '.milkdown-block-handle .operation-item:first-child': 'Insert below',
+  '.milkdown-block-handle .operation-item': 'Drag to move this block',
+  '[data-role="col-drag-handle"]': 'Click for the column tools, drag to move the column',
+  '[data-role="row-drag-handle"]': 'Click for the row tools, drag to move the row',
+});
+/** The buttons of a table: their icons have the names from the start, for the keyboard and a screen reader. @type {Record<string, string>} */
+const MDW_TABLE_BUTTONS = {
+  align_col_left: 'Align left', align_col_center: 'Align center', align_col_right: 'Align right', delete_col: 'Delete column', delete_row: 'Delete row',
+  add_row: 'Add a row here', add_col: 'Add a column here',
+};
+
+/** The pointer comes to a tool of the editor: it gets its tooltip. @param {PointerEvent} event */
+function mdwTip({ target }) {
+  if (!(target instanceof Element)) return;
+  const button = target.closest('.milkdown-table-block button');
+  if (button) return button.setAttribute('title', button.querySelector('svg')?.getAttribute('aria-label') ?? '');
+  for (const [selector, name] of MDW_TIPS) {
+    const tool = target.closest(selector);
+    if (tool) return tool.setAttribute('title', name);
+  }
+}
+
+// ----- WYSIWYG: code colours -----
+// (0.2.3) The code of Edit has the colours of the Preview. They are CSS highlights: the page of the editor is not changed, so
+// nothing of them can come into the file. Painted after the load, typing and scrolling; not in a heavy document.
+// At every change of the page Chrome places every highlight again, line by line of its code block: the cost of a key is lines x
+// coloured parts (300 lines of JavaScript: 2 s). So only code near the view has colours, and a long code block has none.
+
+const MDW_PAINT_MS = 120;
+/** A code block with more characters gets no colours (and is not parsed). */
+const MDW_PAINT_CHARS = 20_000;
+/** The most lines x coloured parts: of one block (about 40 lines of JavaScript), and of all blocks with colours. */
+const MDW_PAINT_BLOCK = 10_000;
+const MDW_PAINT_ALL = 20_000;
+/** highlight.js class -> colour (viewer.css, `md-code-…`), as the rules of the Preview; other classes keep the colour around them. @type {Record<string, string>} */
+const MDW_CODE_COLOURS = {
+  comment: 'comment', quote: 'comment', keyword: 'keyword', 'selector-tag': 'keyword', literal: 'keyword', doctag: 'keyword', 'template-tag': 'keyword', name: 'keyword',
+  string: 'string', char: 'string', link: 'string', regexp: 'regexp', number: 'number', symbol: 'number', bullet: 'number', title: 'function', section: 'function', type: 'type', built_in: 'type',
+  attr: 'variable', attribute: 'variable', variable: 'variable', 'template-variable': 'variable', property: 'variable', 'selector-id': 'variable', 'selector-class': 'variable', 'selector-attr': 'variable',
+  'selector-pseudo': 'variable', meta: 'meta', addition: 'added', deletion: 'deleted',
+  'title class_': 'type', 'variable language_': 'keyword', 'variable constant_': 'number',
+};
+const mdwPaint = {
+  timer: 0,
+  /** The coloured parts of a code block. @type {WeakMap<Element, { code: string, parts: [string, number, number][] }>} */
+  parsed: new WeakMap(),
+  /** The first text of each block that has colours now, and its parts. @type {Map<Node | null, [string, number, number][]>} */
+  shown: new Map(),
+};
+
+/** After a change of the text; while the user scrolls in steps. @param {Event} [scroll] */
+function mdwPaintSoon(scroll) {
+  if (mdw.lite || (scroll && mdwPaint.timer)) return;
+  window.clearTimeout(mdwPaint.timer);
+  mdwPaint.timer = window.setTimeout(() => void mdwPaintCode().catch((err) => logError('Could not colour the code in Edit mode', err)), MDW_PAINT_MS);
+}
+
+function mdwPaintClear() {
+  window.clearTimeout(mdwPaint.timer);
+  mdwPaint.timer = 0;
+  mdwPaint.shown = new Map();
+  for (const colour of new Set(Object.values(MDW_CODE_COLOURS))) mdwHighlight(colour).clear();
+}
+
+/** @param {string} colour @returns {Set<DomRange>} */
+function mdwHighlight(colour) {
+  const registry = /** @type {Map<string, any>} */ (/** @type {unknown} */ (CSS.highlights));
+  const name = `md-code-${colour}`;
+  if (!registry.has(name)) registry.set(name, new (/** @type {any} */ (globalThis)).Highlight());
+  return registry.get(name);
+}
+
+async function mdwPaintCode() {
+  mdwPaint.timer = 0;
+  const { holder } = mdw;
+  if (!holder || !mdw.ready || !holder.querySelector('pre[data-language]')) return;
+  const { default: hljs } = await import('highlight.js/lib/common');
+  if (holder !== mdw.holder || !mdFrame) return;
+  const { top, bottom, height } = mdFrame.wysiwyg.getBoundingClientRect();
+  if (!height) return;
+  /** @param {DOMRect} box */
+  const away = (box) => Math.max(top - box.bottom, box.top - bottom, 0);
+  // One panel above and below the view, the nearest blocks first.
+  const near = [...holder.querySelectorAll('pre[data-language]')]
+    .map((block) => ({ block, box: block.getBoundingClientRect() }))
+    .filter(({ box }) => away(box) < height)
+    .sort((a, b) => away(a.box) - away(b.box));
+  let left = MDW_PAINT_ALL;
+  /** @type {{ text: Element, parts: [string, number, number][] }[]} */
+  const paint = [];
+  for (const { block, box } of near) {
+    const text = block.querySelector('code');
+    const code = text?.textContent ?? '';
+    const language = (block.getAttribute('data-language') ?? '').toLowerCase();
+    if (!text || code.length > MDW_PAINT_CHARS || !hljs.getLanguage(language)) continue;
+    let parsed = mdwPaint.parsed.get(block);
+    if (parsed?.code !== code) {
+      parsed = { code, parts: mdwCodeParts(hljs.highlight(code, { language, ignoreIllegals: true }).value) };
+      mdwPaint.parsed.set(block, parsed);
+    }
+    const cost = (box.height / parseFloat(getComputedStyle(text).lineHeight)) * parsed.parts.length;
+    if (cost > MDW_PAINT_BLOCK || cost > left) continue;
+    left -= cost;
+    paint.push({ text, parts: parsed.parts });
+  }
+  if (paint.length === mdwPaint.shown.size && paint.every(({ text, parts }) => mdwPaint.shown.get(text.firstChild) === parts)) return;
+  mdwPaintClear();
+  mdwPaint.shown = new Map(paint.map(({ text, parts }) => [text.firstChild, parts]));
+  for (const { text, parts } of paint) mdwPaintBlock(text, parts);
+}
+
+/** The coloured parts of a code: colour, start, end. @param {string} html  of highlight.js, only read @returns {[string, number, number][]} */
+function mdwCodeParts(html) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  /** @type {[string, number, number][]} */
+  const parts = [];
+  let at = 0;
+  /** @param {Node} parent @param {string} colour */
+  const read = (parent, colour) => {
+    for (const child of parent.childNodes) {
+      if (child instanceof Element) {
+        const kind = child.className.replace(/^hljs-/, '');
+        read(child, MDW_CODE_COLOURS[kind] ?? MDW_CODE_COLOURS[kind.split(' ')[0]] ?? colour);
+        continue;
+      }
+      const end = at + (child.textContent ?? '').length;
+      if (colour && end > at) parts.push([colour, at, end]);
+      at = end;
+    }
+  };
+  read(template.content, '');
+  return parts;
+}
+
+/** @param {Element} code  in the editor @param {[string, number, number][]} parts */
+function mdwPaintBlock(code, parts) {
+  const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+  /** @type {{ node: Text, start: number }[]} */
+  const texts = [];
+  let length = 0;
+  while (walker.nextNode()) {
+    const node = /** @type {Text} */ (walker.currentNode);
+    texts.push({ node, start: length });
+    length += node.data.length;
+  }
+  let from = 0; // the text node of the last start: the parts come in order
+  for (const [colour, start, end] of parts) {
+    if (end > length) return;
+    while (from + 1 < texts.length && texts[from + 1].start <= start) from++;
+    let to = from;
+    while (to + 1 < texts.length && texts[to + 1].start < end) to++;
+    const range = document.createRange();
+    range.setStart(texts[from].node, start - texts[from].start);
+    range.setEnd(texts[to].node, end - texts[to].start);
+    mdwHighlight(colour).add(range);
+  }
+}
+
 // ----- WYSIWYG state and flow -----
 // (contract §9.3, §9.5) The editor is created on first use and kept while the view lives. Typing is flushed to the host
 // 400 ms after the last change (at once on Enter, blur, a mode switch, `pagehide`, `visibilitychange`, `flushRequest` and
@@ -18028,6 +18476,10 @@ const mdw = {
   loadingSession: 0,
   /** (0.2.1, B2) The status text while a big document is built ("Loading Edit mode… 40%"). */
   progress: '',
+  /** (0.2.3) The text gets the focus when the editor is ready (mdStartWriting). */
+  focusText: false,
+  /** (0.2.3) The empty line that Insert added while its menu is open, and the caret before it (mdwInsert). @type {{ line: any, caret: any } | null} */
+  insert: null,
   /** The editor was made without the cursor feature and the heading-id pass (big document). */
   lite: false,
   /** (0.2.1, B2) The lite editor's draw steps (mdwPlugins, liteDraw): `reset` before a load, `start` when it is shown. @type {{ reset: () => void, start: () => void } | null} */
@@ -18108,7 +18560,10 @@ async function mdwEnter() {
       mdwScrollToLine(startLine, shift);
       mdwCaretToLine(startLine, shift);
     }
+    if (mdw.focusText) mdw.editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx).focus());
+    mdw.focusText = false;
     mdTocCurrentSoon();
+    mdwPaintSoon();
   } catch (err) {
     logError('Could not open the Edit mode editor', err);
     mdw.failure = MD_WYSIWYG_LOAD_FAILED;
@@ -18132,8 +18587,8 @@ async function mdwCreate(mw, frame, session) {
     .addFeature(mw.linkTooltip.linkTooltip)
     .addFeature(mw.toolbar.toolbar)
     .addFeature(mw.table.table)
-    .addFeature(mw.blockEdit.blockEdit)
-    .addFeature(mw.placeholder.placeholder);
+    .addFeature(mw.blockEdit.blockEdit, MDW_INSERT_MENU)
+    .addFeature(mw.placeholder.placeholder, { text: 'Write, or press / to insert' });
   // (0.2.1, B2) A heavy document gets the lighter editor (see MD_WYSIWYG_LITE_WEIGHT): no virtual cursor, no heading-id pass.
   const lite = (mdx.limits?.weight ?? 0) > MD_WYSIWYG_LITE_WEIGHT;
   // The lite editor keeps the gap cursor and the drop indicator (keyboard access before / after a block at the edge); only the
@@ -18157,6 +18612,13 @@ async function mdwCreate(mw, frame, session) {
   if (lite) await editor.remove(mw.commonmark.syncHeadingIdPlugin);
   editor.config((/** @type {any} */ ctx) => {
     ctx.set(mw.commonmark.codeBlockAttr.key, (/** @type {any} */ node) => ({ pre: { 'data-lang': mdLangName(node.attrs.language) }, code: {} })); // header, as in the Preview
+    ctx.update('tableBlockConfigCtx', (/** @type {any} */ p) => ({
+      ...p,
+      renderButton: (/** @type {string} */ type) => {
+        const name = MDW_TABLE_BUTTONS[type];
+        return name ? p.renderButton(type).replace('<svg', `<svg role="img" aria-label="${name}"`) : p.renderButton(type);
+      },
+    }));
     ctx.update(mw.upload.uploadConfig.key, (/** @type {any} */ p) => ({
       ...p,
       uploader: async () => {
@@ -18197,7 +18659,10 @@ async function mdwCreate(mw, frame, session) {
   listen(holder, 'focusout', () => void mdwFlush(), true);
   mdwKeepCaretOnFocus(holder, builder.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx)));
   mdwTableTools(holder);
+  listen(holder, 'pointerover', mdwTip);
   listen(frame.wysiwyg, 'scroll', mdTocCurrentSoon, { passive: true });
+  listen(frame.wysiwyg, 'scroll', mdwPaintSoon, { passive: true });
+  listen(window, 'resize', mdwPaintSoon);
   listen(document, 'visibilitychange', () => {
     if (document.visibilityState === 'hidden') void mdwFlush();
   });
@@ -18304,6 +18769,7 @@ function mdwResolveImage(src) {
 
 /** A change of the editor document (called by the editor plugin for every transaction that changed it). */
 function mdwOnChange() {
+  mdwPaintSoon();
   if (!mdw.ready || mdw.loading) return;
   if (mdw.flushSoon) {
     mdw.flushSoon = false;
@@ -18552,6 +19018,7 @@ async function mdwLeave() {
 
 function mdwDispose() {
   mdw.session++;
+  mdwPaintClear();
   window.clearTimeout(mdw.timer);
   if (mdw.inflight) window.clearTimeout(mdw.inflight.timer);
   mdw.inflight = null;
@@ -18559,6 +19026,7 @@ function mdwDispose() {
   mdw.deferred = null;
   mdw.ready = false;
   mdw.model = null;
+  mdw.insert = null;
   mdw.failure = '';
   const builder = mdw.editor;
   mdw.editor = null;

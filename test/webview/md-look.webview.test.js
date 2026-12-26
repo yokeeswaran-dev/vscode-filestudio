@@ -338,7 +338,7 @@ Text ${i} c.${' and some more'.repeat(20)}
       await waitEditor(view);
       await rows('wysiwyg');
       await view.page.click('.fv-more');
-      assert.deepEqual(await menu(), ['Text edit']);
+      assert.deepEqual(await menu(), ['Text edit', 'Insert']);
       await view.page.keyboard.press('Enter');
       await view.settle();
       assert.equal((await view.posted('setMode')).at(-1).mode, 'text');

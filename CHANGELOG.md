@@ -92,7 +92,21 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Scrolling a file with many code blocks and tables costs less work.
 - In Edit, a block that you edit as Markdown text says what it is, for example **Front matter** or **HTML**.
 - The tools for selected text, links, tables and blocks, and the "/" menu, have the look of the other menus.
-- The contents panel is calmer, and it marks the heading you read.
+- The contents panel is calmer, and it marks the heading you read. With 10 or more headings it has a **search field** (or
+  type a letter in the list) and a button that **collapses or expands all** parts. In a narrow panel, a click on the page
+  closes it.
+- **Link to a heading:** point at a heading in the Preview and click the link button, or press Ctrl+C on an entry of the
+  contents panel. FileStudio copies a link such as `guide.md#install`.
+- **Edit has an Insert button** in the toolbar. It opens the same menu as the "/" key, with lists, code and tables in reach. The
+  menu shows what you can type instead, for example `#` for a heading.
+- Code blocks keep their colours in Edit. A long code block (more than about 40 lines) has one colour there, so typing stays
+  fast. The Preview shows all colours.
+- In Edit, the text of selected table cells stays easy to read.
+- An empty file has a **Start writing** button in the Preview. A file with only parts that are not shown, for example a
+  comment, says so.
+- A table with an empty header row no longer shows an empty grey line in the Preview.
+- The buttons for tables, blocks and selected text in Edit say what they do when you point at them,
+  and a screen reader reads their names.
 - A printed page has no toolbar and no panel, and long code lines wrap.
 
 ## [0.2.2] - 2026-12-25

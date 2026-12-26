@@ -2507,6 +2507,7 @@ body.vscode-reduce-motion .fv-status-stats {
   --md-heading: color-mix(in srgb, var(--fs-ink) 50%, var(--fs-pole));
   --md-icon-copy: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='5.25' y='5.25' width='9' height='9' rx='1.5'/%3E%3Cpath d='M10.75 2.75v-.5a1 1 0 0 0-1-1h-7a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h.5'/%3E%3C/svg%3E");
   --md-icon-done: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.75 8.5 6.25 12l7-8'/%3E%3C/svg%3E");
+  --md-icon-link: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6.75 9.25a2.75 2.750 0 0 0 4 .15l2.200-2.200a2.750 2.750 0 0 0-3.900-3.900l-.8.8M9.25 6.75a2.750 2.750 0 0 0-4-.15l-2.200 2.200a2.750 2.750 0 0 0 3.900 3.900l.8-.8'/%3E%3C/svg%3E");
   --md-icon-wrap: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1.75 3.25h12.5M1.75 8h9.75a2.4 2.4 0 0 1 0 4.8H8.25M10 10.75 7.9 12.8l2.1 2M1.75 12.8H4.5'/%3E%3C/svg%3E");
   --md-icon-stop: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.47.22A.749.749 0 0 1 5 0h6c.199 0 .389.079.53.22l4.25 4.25c.141.14.22.331.22.53v6a.749.749 0 0 1-.22.53l-4.25 4.25A.749.749 0 0 1 11 16H5a.749.749 0 0 1-.53-.22L.22 11.53A.749.749 0 0 1 0 11V5c0-.199.079-.389.22-.53Zm.84 1.28L1.5 5.31v5.38l3.81 3.81h5.38l3.81-3.81V5.31L10.69 1.5ZM8 4a.75.75 0 0 1 .75.75v3.5a.75.75 0 0 1-1.5 0v-3.5A.75.75 0 0 1 8 4Zm0 8a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z'/%3E%3C/svg%3E");
   --md-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 8.4 6.9 11.2 12 5.4'/%3E%3C/svg%3E");
@@ -2521,6 +2522,17 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app {
 }
 /* The scroller of the preview, beside the contents panel. */
 .md-view {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  scroll-padding: 16px 0; /* at the bottom: Page Down keeps one full row of a table */
+  background: var(--fs-page);
+  overflow-wrap: break-word;
+  outline: none;
+}
+:is(.md-view, .md-wysiwyg) {
   /* highlight.js token colors (Dark+/Light+-like hues that VS Code defines for every theme kind). */
   --md-hl-comment: var(--fs-muted);
   --md-hl-keyword: var(--vscode-debugTokenExpression-boolean, var(--vscode-editor-foreground));
@@ -2536,17 +2548,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app {
   --md-hl-deleted: var(--vscode-gitDecoration-deletedResourceForeground, var(--vscode-editor-foreground));
   --md-hl-deleted-bg: var(--vscode-diffEditor-removedTextBackground, transparent);
 
-  position: relative;
-  flex: 1 1 0;
-  min-width: 0;
-  min-height: 0;
-  overflow: auto;
-  scroll-padding: 16px 0; /* at the bottom: Page Down keeps one full row of a table */
-  background: var(--fs-page);
-  overflow-wrap: break-word;
-  outline: none;
-}
-:is(.md-view, .md-wysiwyg) {
   color-scheme: light; /* native controls and scroll bars */
 }
 :is(body.vscode-dark, body.vscode-high-contrast:not(.vscode-high-contrast-light)) :is(.md-view, .md-wysiwyg) {
@@ -2666,13 +2667,25 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app {
   margin: 0;
   padding: 0.15em 0.4em;
   border-radius: 5px;
-  background: var(--fs-mid);
+  background: color-mix(in srgb, var(--fs-ink) 9%, transparent); /* also on a coloured note */
   color: inherit;
   line-height: 1.4;
   white-space: break-spaces;
   box-decoration-break: clone;
   -webkit-box-decoration-break: clone;
   box-shadow: inset 0 0 0 1px var(--vscode-contrastBorder, transparent); /* high contrast: a line, no layout change */
+}
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app .md-page :not(pre) > code {
+  background: none;
+}
+
+/* Selected text: the same colours in both modes. */
+.md-app .md-page ::selection {
+  background: var(--vscode-editor-selectionBackground, Highlight);
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app .md-page ::selection {
+  color: var(--vscode-editor-selectionForeground, HighlightText);
 }
 
 /* Lists. The marks have the link colour; in Edit they are elements of the editor (EDIT, below). */
@@ -2822,6 +2835,21 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app {
 .md-app .md-page table > :last-child > tr:last-child > :last-child {
   border-end-end-radius: var(--fs-r-card);
 }
+/* A header without text (viewer.js, mdMarkHeads) is no row: the first row of the body has the top edge. */
+.md-app .md-page .md-no-head > thead > tr:first-child > th {
+  height: 0;
+  padding: 0;
+  border-width: 0;
+}
+.md-app .md-page .md-no-head > tbody:nth-of-type(1) > tr:first-child > * {
+  border-top-width: 1px;
+}
+.md-app .md-page .md-no-head > tbody:nth-of-type(1) > tr:first-child > :first-child {
+  border-start-start-radius: var(--fs-r-card);
+}
+.md-app .md-page .md-no-head > tbody:nth-of-type(1) > tr:first-child > :last-child {
+  border-start-end-radius: var(--fs-r-card);
+}
 @media (max-width: 520px) {
   .md-app .md-page :is(th, td) {
     padding-inline: calc(var(--md-size) * 0.75);
@@ -2847,8 +2875,13 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app {
 }
 
 /* ----- MARKDOWN: PAGE, PREVIEW ONLY ----- */
-.md-view .md-empty {
-  color: var(--fs-muted);
+/* An empty document: in the middle of the panel */
+.md-view .md-article:has(> .md-empty) {
+  display: flex;
+  position: absolute;
+  inset: 0;
+  align-items: safe center;
+  padding-block: 0;
 }
 /* Very large documents: blocks away from the viewport skip layout, paint and accessibility work. Sizes of blocks
    that were on screen once are remembered (auto); the others use an estimate. */
@@ -3085,6 +3118,40 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app {
 }
 .md-view .md-article summary > :is(h1, h2, h3, h4, h5, h6, p) {
   display: inline;
+}
+
+/* ----- MARKDOWN: LINK TO A HEADING ----- */
+/* Beside the text of the heading under the pointer (viewer.js, mdOfferHeadingLinks) */
+.md-view .md-head-link {
+  position: absolute;
+  z-index: 1;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--vscode-contrastBorder, transparent);
+  border-radius: var(--fs-r-small);
+  background: var(--fs-page);
+  color: var(--fs-muted);
+  cursor: pointer;
+}
+.md-view .md-head-link::before {
+  content: '';
+  position: absolute;
+  inset: 4px;
+  background: currentColor;
+  -webkit-mask: var(--md-icon-link) center / contain no-repeat;
+  mask: var(--md-icon-link) center / contain no-repeat;
+}
+.md-view .md-head-link:hover {
+  background: var(--fs-mid);
+  color: var(--fs-ink);
+}
+.md-view .md-head-link.is-copied {
+  color: color-mix(in srgb, var(--vscode-charts-green, var(--fs-ink)) 60%, var(--fs-ink));
+}
+.md-view .md-head-link.is-copied::before {
+  -webkit-mask-image: var(--md-icon-done);
+  mask-image: var(--md-icon-done);
 }
 
 /* ----- MARKDOWN: CODE TOOLS ----- */
@@ -3820,6 +3887,10 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   align-items: center;
   gap: var(--fs-1);
 }
+.md-insert-btn {
+  gap: 7px;
+  padding-inline: 10px 12px;
+}
 @media (max-width: 260px) {
   .md-view-tools {
     display: none; /* no room for Back either */
@@ -3851,11 +3922,30 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   overflow: auto;
   box-sizing: border-box;
   padding: var(--fs-2);
-  background: var(--fs-page);
+  background: var(--md-toc-bg);
   color: var(--fs-muted);
+  --md-toc-bg: var(--fs-page);
   border-right: 1px solid var(--fs-line);
   font-family: var(--fv-ui-font);
   font-size: var(--fv-ui-size);
+}
+/* A long document: the search field and "Collapse all" stay above the tree. */
+.md-toc-head {
+  position: sticky;
+  top: calc(-1 * var(--fs-2));
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--fs-1);
+  margin: calc(-1 * var(--fs-2)) 0 0;
+  padding: var(--fs-2) 0;
+  background: var(--md-toc-bg);
+}
+.md-toc:has(> .md-toc-head:not([hidden])) {
+  scroll-padding-top: var(--fs-7);
+}
+.md-toc-filter {
+  flex: 1;
 }
 .md-toc-list {
   margin: 0;
@@ -3870,6 +3960,7 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   padding: 0;
 }
 .md-toc-row {
+  position: relative;
   display: flex;
   align-items: center;
   min-height: 28px;
@@ -3879,14 +3970,34 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   cursor: pointer;
   outline: none;
 }
+/* The title and the main parts are dark, what is below them is quiet. */
+.md-toc-row:is([aria-level='1'], [aria-level='2']) {
+  color: var(--fs-ink);
+}
+.md-toc-searching .md-toc-row:not(.md-toc-match) {
+  color: var(--fs-muted);
+}
+.md-toc-row.md-toc-match {
+  color: var(--fs-ink);
+  font-weight: 600;
+}
 .md-toc-row:hover {
-  background: var(--fs-soft);
+  background: color-mix(in srgb, var(--fs-ink) 5%, var(--md-toc-bg));
   color: var(--fs-ink);
 }
 .md-toc-row[aria-current='location'] {
-  background: var(--fs-mid);
+  background: color-mix(in srgb, var(--fs-ink) 9%, var(--md-toc-bg));
   color: var(--fs-ink);
   font-weight: 600;
+}
+.md-toc-row[aria-current='location']::before {
+  content: '';
+  position: absolute;
+  inset-block: 7px;
+  inset-inline-start: 0;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--fs-accent);
 }
 .md-toc-row:focus-visible {
   outline: 2px solid var(--fs-ring);
@@ -3917,6 +4028,9 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
 .md-toc-empty {
   margin: var(--fs-2);
 }
+.md-toc-empty:empty {
+  margin: 0;
+}
 /* Below 520px the contents float over the page (the toolbar button still opens and closes them), so the text keeps the whole
    panel (0.2.1, D4). */
 @media (max-width: 520px) {
@@ -3928,7 +4042,7 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
     z-index: 6;
     width: min(280px, 84%);
     max-width: none;
-    background: var(--fs-float);
+    --md-toc-bg: var(--fs-float);
     box-shadow: var(--fs-shadow);
   }
 }
@@ -4038,6 +4152,49 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
 .md-wysiwyg .milkdown :is(ul, ol) :is(ul, ol) ul .label.bullet svg {
   border-radius: 0;
   background: currentColor;
+}
+
+/* The caret is in an empty line */
+.md-wysiwyg .milkdown .crepe-placeholder::before {
+  color: var(--fs-muted);
+}
+
+/* Code has the colours of the Preview (viewer.js, WYSIWYG: code colours). Only on code: a rule for
+   every element makes each layout of a big document much slower. */
+.md-wysiwyg pre code::highlight(md-code-comment) {
+  color: var(--md-hl-comment);
+}
+.md-wysiwyg pre code::highlight(md-code-keyword) {
+  color: var(--md-hl-keyword);
+}
+.md-wysiwyg pre code::highlight(md-code-string) {
+  color: var(--md-hl-string);
+}
+.md-wysiwyg pre code::highlight(md-code-regexp) {
+  color: var(--md-hl-regexp);
+}
+.md-wysiwyg pre code::highlight(md-code-number) {
+  color: var(--md-hl-number);
+}
+.md-wysiwyg pre code::highlight(md-code-function) {
+  color: var(--md-hl-function);
+}
+.md-wysiwyg pre code::highlight(md-code-type) {
+  color: var(--md-hl-type);
+}
+.md-wysiwyg pre code::highlight(md-code-variable) {
+  color: var(--md-hl-variable);
+}
+.md-wysiwyg pre code::highlight(md-code-meta) {
+  color: var(--md-hl-meta);
+}
+.md-wysiwyg pre code::highlight(md-code-added) {
+  color: color-mix(in srgb, var(--md-hl-added) 50%, var(--vscode-editor-foreground));
+  background-color: var(--md-hl-added-bg);
+}
+.md-wysiwyg pre code::highlight(md-code-deleted) {
+  color: color-mix(in srgb, var(--md-hl-deleted) 50%, var(--vscode-editor-foreground));
+  background-color: var(--md-hl-deleted-bg);
 }
 
 /* A protected block: its Markdown text, in a card with a broken line */
@@ -4172,27 +4329,15 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   height: 28px;
   color: var(--fs-muted);
 }
+/* The "/" menu: one list with the names of its parts. Its tabs had the same names again. */
 .md-wysiwyg .milkdown .milkdown-slash-menu .tab-group {
-  padding: 5px;
-  border-bottom: 1px solid var(--fs-line);
-}
-.md-wysiwyg .milkdown .milkdown-slash-menu .tab-group ul {
-  gap: 2px;
-  padding: 0;
-}
-.md-wysiwyg .milkdown .milkdown-slash-menu .tab-group li {
-  padding: 4px 10px;
-  color: var(--fs-muted);
-  font-size: inherit;
-  font-weight: 400;
-}
-.md-wysiwyg .milkdown .milkdown-slash-menu .tab-group li.selected {
-  background: var(--crepe-color-hover);
-  color: var(--fs-ink);
-  font-weight: 600;
+  display: none;
 }
 .md-wysiwyg .milkdown .milkdown-slash-menu .menu-groups {
-  max-height: 340px;
+  width: 260px;
+  max-width: calc(100vw - 32px);
+  box-sizing: border-box;
+  max-height: min(472px, 60vh);
   padding: 5px;
 }
 .md-wysiwyg .milkdown .milkdown-slash-menu .menu-group h6 {
@@ -4204,8 +4349,19 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
 }
 .md-wysiwyg .milkdown .milkdown-slash-menu .menu-group li {
   gap: 10px;
-  min-height: 32px;
+  min-width: 0;
+  min-height: 30px;
   padding: 0 10px;
+}
+/* What can be typed instead */
+.md-wysiwyg .milkdown .milkdown-slash-menu .menu-group kbd {
+  position: absolute;
+  right: 10px;
+  color: var(--fs-muted);
+  font: 12px / 30px var(--md-code-font);
+}
+.md-wysiwyg .milkdown .milkdown-slash-menu .menu-group li {
+  position: relative;
 }
 .md-wysiwyg .milkdown .milkdown-slash-menu .menu-group li:is(.hover, .active) {
   background: var(--crepe-color-hover);
@@ -4223,6 +4379,13 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
 .md-wysiwyg .milkdown .milkdown-slash-menu .menu-group + .menu-group::before {
   margin: 5px 10px;
   background: var(--fs-line);
+}
+/* A selected cell: the tint lies under the text, so the text keeps its contrast. */
+.md-wysiwyg .milkdown .milkdown-table-block .selectedCell {
+  isolation: isolate;
+}
+.md-wysiwyg .milkdown .milkdown-table-block .selectedCell::after {
+  z-index: -1;
 }
 /* The handles have a fixed size: their icon must not move with the line of a bigger text. */
 .md-wysiwyg .milkdown .milkdown-table-block .handle {
@@ -4354,7 +4517,11 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-toc-row:hover:no
   outline: 1px dashed var(--fs-accent);
   outline-offset: -1px;
 }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-toc-row:hover {
+  background: none;
+}
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-toc-row[aria-current='location'] {
+  background: var(--vscode-list-inactiveSelectionBackground, none);
   text-decoration: underline;
 }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-wysiwyg .milkdown :is(.toolbar-item, .operation-item, .button, .link-icon, .menu-group li, .tab-group li, .button-group button):is(:hover, .hover, .active, .selected) {
