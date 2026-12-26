@@ -248,6 +248,19 @@ H.suite('Word, PDF and PowerPoint: look', ({ test }) => {
       assert.deepEqual(await ring(), [true, 'solid']);
     }));
 
+  test('PDF: a page and a link on a page have a 2px ring when the keyboard comes to them', (h) =>
+    h.use(pdf(), {}, async (view) => {
+      await ready(view);
+      await view.page.waitForSelector('.annotationLayer .linkAnnotation a');
+      const rings = {};
+      for (let i = 0; i < 12 && Object.keys(rings).length < 2; i++) {
+        await view.page.keyboard.press('Tab');
+        const [kind, ring] = await view.eval(() => { const s = getComputedStyle(document.activeElement); return [document.activeElement.closest('.annotationLayer a, .textLayer')?.tagName, `${s.outlineWidth} ${s.outlineStyle}`]; });
+        if (kind) rings[kind] = ring;
+      }
+      assert.deepEqual(rings, { DIV: '2px solid', A: '2px solid' });
+    }));
+
   test('a PDF with a password asks for it, says when it is wrong, and opens', (h) =>
     h.use(H.pdfHost('locked.pdf', () => F.pdf([{ lines: ['Secret text'] }], 'open')), {}, async (view) => {
       const { page } = view;

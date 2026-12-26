@@ -119,8 +119,11 @@ function page(kind, fileName, theme, origin) {
   html { scrollbar-color: var(--vscode-scrollbarSlider-background) var(--vscode-editor-background); }
   body { background-color: transparent; color: var(--vscode-editor-foreground); font-family: var(--vscode-font-family); font-weight: var(--vscode-font-weight); font-size: var(--vscode-font-size); margin: 0; padding: 0 20px; }
   img, video { max-width: 100%; max-height: 100%; }
-  a, a code { color: var(--vscode-textLink-foreground); }
-  code { font-family: var(--monaco-monospace-font); color: var(--vscode-textPreformat-foreground); }
+  a { color: var(--vscode-textLink-foreground); }
+  a code { color: var(--vscode-textPreformat-foreground); text-decoration: underline; }
+  code { font-family: var(--monaco-monospace-font); color: var(--vscode-textPreformat-foreground); background-color: var(--vscode-textPreformat-background); padding: 1px 3px; border-radius: 4px; }
+  pre code { background-color: transparent; padding: 0; }
+  blockquote { background: var(--vscode-textBlockQuote-background); border-color: var(--vscode-textBlockQuote-border); }
 </style>
 <script nonce="${nonce}">
 (function () {

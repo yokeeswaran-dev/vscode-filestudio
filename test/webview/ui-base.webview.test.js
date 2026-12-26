@@ -42,6 +42,26 @@ const pairs = () => {
   return out;
 };
 
+/** In the page: contrast of the text of an element (or of its pseudo-element) with what is behind it. */
+const textRatio = (selector, pseudo) => {
+  const ctx = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d', { willReadFrequently: true });
+  const el = document.querySelector(selector);
+  const backs = pseudo ? [getComputedStyle(el, pseudo).backgroundColor] : [];
+  for (let e = el; e; e = e.parentElement) backs.push(getComputedStyle(e).backgroundColor);
+  const lum = (colours) => {
+    ctx.clearRect(0, 0, 1, 1);
+    for (const c of colours) {
+      ctx.fillStyle = c;
+      ctx.fillRect(0, 0, 1, 1);
+    }
+    const [r, g, b] = [...ctx.getImageData(0, 0, 1, 1).data].map((v) => ((v /= 255) <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+  };
+  const [a, b] = [lum(backs.reverse()), lum([...backs, getComputedStyle(el, pseudo).color])];
+  return Math.round((Math.max(a, b) / Math.min(a, b)) * 100) / 100;
+};
+const setColours = (view, vars) => view.eval((v) => { for (const k in v) document.documentElement.style.setProperty(`--vscode-${k}`, v[k]); }, vars);
+
 H.suite('shared look: tokens and classes of all formats', ({ test }) => {
   test('text tokens have 4.5:1 or more in 8 themes (7:1 in high contrast); icons and the focus ring 3:1 or more', async (h) => {
     const themes = { ...Object.fromEntries(['light', 'dark', 'hc', 'hcl'].map((t) => [t, [t, {}]])), ...TINTED };
@@ -56,6 +76,58 @@ H.suite('shared look: tokens and classes of all formats', ({ test }) => {
           const min = !/^(ink|muted)/.test(pair) && pair !== 'accent-ink/page' ? 3 : theme.startsWith('hc') ? 7 : 4.5;
           assert.ok(ratio >= min, `${name} ${pair}: ${ratio} < ${min}`);
         }
+      });
+    }
+  });
+
+  test('Find: the current match has 4.5:1 with the find colours of the VS Code themes; a PDF marks it with a frame', async (h) => {
+    // editor.findMatchBackground: default light and dark, Dark Modern, Quiet Light, Dark 2026
+    for (const [theme, back] of [['light', '#a8ac94'], ['dark', '#515c6a'], ['dark', '#9e6a03'], ['light', '#bf9cac'], ['dark', '#27678290']]) {
+      await h.use(VIEWS.markdown(), { theme }, async (view) => {
+        await setColours(view, { 'editor-findMatchBackground': back, 'editor-selectionBackground': '#123456' });
+        assert.equal(await view.eval(() => getComputedStyle(document.querySelector('.md-article p'), '::selection').backgroundColor), 'rgb(18, 52, 86)', 'the text inherits the colour of selected text');
+        const ratio = await view.eval(textRatio, '.md-article p', '::highlight(md-find-current)');
+        assert.ok(ratio >= 4.5, `${theme} ${back}: ${ratio}`);
+      });
+    }
+    await h.use(VIEWS.pdf(), {}, async (view) => {
+      await view.page.waitForSelector('.pdfViewer .page canvas');
+      await view.page.keyboard.down('Control');
+      await view.page.keyboard.press('f');
+      await view.page.keyboard.up('Control');
+      await view.page.keyboard.type('the');
+      await view.page.waitForSelector('.textLayer .highlight.selected');
+      const [one, other] = await view.eval(() => ['.selected', ':not(.selected)'].map((s) => { const c = getComputedStyle(document.querySelector(`.textLayer .highlight${s}`)); return [c.backgroundColor, c.outlineStyle]; }));
+      assert.deepEqual([one[1], other[1]], ['solid', 'none']);
+      assert.equal(other[0], 'rgba(234, 92, 0, 0.33)', 'the match colour of the other formats');
+    });
+  });
+
+  test('tinted themes: the number format, its chosen entry, code colours and the text of an empty file are easy to read', async (h) => {
+    const CODE = '```json\n{ "a": true, "b": 1 }\n```\n';
+    for (const [name, [theme, vars]] of Object.entries({ light: ['light', {}], ...TINTED })) {
+      const check = async (view, selector, min = 4.5) => {
+        const ratio = await view.eval(textRatio, selector);
+        assert.ok(ratio >= min, `${name} ${selector}: ${ratio}`);
+      };
+      const styled = VIEWS.sheet();
+      const receive = styled.receive;
+      styled.receive = async (m) => (await receive(m)).map((x) => (x.type === 'init' ? { ...x, readOnly: false, editState: { editable: true, kinds: ['style'] } } : x));
+      await h.use(styled, { theme }, async (view) => {
+        await setColours(view, vars);
+        await view.page.click('.fv-toolbar button:has(.fv-tb-format)');
+        await view.page.waitForSelector('.fv-menu-item[aria-checked="true"]:focus'); // the fill of the button comes in 140 ms
+        await H.sleep(200);
+        await check(view, '.fv-tb-format');
+        await check(view, '.fv-menu-item[aria-checked="true"] .fv-menu-label');
+      });
+      await h.use(mdHost('a.md', CODE), { theme }, async (view) => {
+        await setColours(view, vars);
+        for (const token of ['attr', 'keyword', 'number']) await check(view, `.hljs-${token}`);
+      });
+      await h.use(H.csvHost('empty.csv', ''), { theme }, async (view) => {
+        await setColours(view, vars);
+        await check(view, '.fv-empty-hint span', name === 'Solarized Light' ? 4.1 : 4.5); // 4.13 is the text colour of that theme
       });
     }
   });

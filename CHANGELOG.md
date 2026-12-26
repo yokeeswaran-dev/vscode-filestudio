@@ -15,7 +15,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   are round, and colour marks only what is on.
 - Menus, dialogs, the find bar and tooltips have one look in every format, and all icons have the same line width.
 - Text in the tools is easier to read in tinted themes, for example Solarized Light.
-- The control with the keyboard focus has a clear ring around it.
+- The control with the keyboard focus has a clear ring around it, also a link on a PDF page.
 - In a low panel the toolbar is smaller, so you see more of the file.
 - The loading message comes only when a file needs more than a moment, and nothing jumps when the file is there.
 - When a file cannot be shown, you see the reason, what you can do and one button. Files without content say so in the
@@ -27,6 +27,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Easier to read: larger text, clear headings, calm tables, quotes and code blocks, on a page over a soft background. In a
   narrow panel the text uses the full width.
+- Text in a code font has the same light grey box as in Markdown.
 - The note about formatting that may differ from Word is a small, quiet line above the page. Click it to see the details.
 
 #### PDF (`.pdf`)
@@ -36,6 +37,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   while you zoom in or out. The outline lies over the pages. It closes when you choose an entry, press Escape or click the
   page, and it comes back when the panel is wide.
 - A PDF opens at the very top, with a small gap above the first page.
+- Find marks the matches in the same colour as in the other formats, and the current match has a frame. Before, they were pink
+  and pale green.
 - The question for a password is clearer, without tools that do nothing yet, and the pages no longer show a blue
   frame when the file opens.
 
@@ -81,6 +84,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   Markdown file.
 - Code blocks, tables, quotes, notes, details and front matter are soft, round cards. A code block shows the name of its
   language, and tags in the front matter are small labels.
+- The match that Find is at is easy to read in every theme, and so are the colours of code.
 - Diagrams have softer colours and round corners that fit the page.
 - **Edit looks the same as the Preview:** the same text, lists, task boxes, tables and code. When you switch, the text stays
   in its place.

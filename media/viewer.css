@@ -60,8 +60,6 @@ body {
   --fv-auto-border: var(--vscode-editor-foreground, #1f1f1f);
   --fv-gridline: color-mix(in srgb, var(--fv-cell-fg) 9%, var(--fv-cell-bg));
   --fv-frozen-line: color-mix(in srgb, var(--fv-cell-fg) 32%, var(--fv-cell-bg));
-  --fv-chrome-bg: var(--fs-page);
-  --fv-chrome-border: var(--fs-line);
   --fv-hdr-bg: var(--fs-soft);
   --fv-hdr-fg: var(--fs-muted);
   --fv-hdr-border: var(--fs-line);
@@ -296,6 +294,7 @@ body[data-kind='docx'] .fv-boot {
 
 .fv-state-text {
   margin: 0;
+  text-wrap: balance;
   color: var(--fs-muted);
   overflow-wrap: anywhere;
   white-space: pre-wrap;
@@ -709,8 +708,11 @@ body[data-kind='docx'] .fv-boot {
 }
 
 .fv-menu-item[aria-checked='true'] {
-  color: var(--fs-accent-ink);
   font-weight: 600;
+}
+
+.fv-menu-item[aria-checked='true']:not(:hover, :focus) {
+  color: var(--fs-accent-ink);
 }
 
 .fv-menu-label {
@@ -809,7 +811,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .fv-field:hover:not(
 }
 
 body:is(.vscode-high-contrast, .vscode-high-contrast-light)
-  :is(.fv-bar .fv-icon-btn, .fv-float .fv-icon-btn, .fv-seg, .fv-btn, .fv-zoom-label) {
+  :is(.fv-bar .fv-icon-btn, .fv-float .fv-icon-btn, .fv-zoom-btn, .fv-seg, .fv-btn, .fv-zoom-label) {
   border-color: var(--fs-line);
 }
 
@@ -926,7 +928,7 @@ body.vscode-reduce-motion {
   justify-items: center;
   gap: var(--fs-1);
   padding: var(--fs-5);
-  color: color-mix(in srgb, var(--fv-cell-fg) 70%, var(--fv-cell-bg));
+  color: var(--fv-cell-fg);
   font-family: var(--fv-ui-font);
   font-size: var(--fv-ui-size);
   line-height: 1.5;
@@ -940,7 +942,6 @@ body.vscode-reduce-motion {
 }
 
 .fv-empty-hint strong {
-  color: var(--fv-cell-fg);
   font-size: 15px;
   font-weight: 600;
 }
@@ -1596,6 +1597,7 @@ body.vscode-high-contrast-light .fv-cellbox[aria-readonly='false'] {
 /* The kind of the number format of the active cell; a fixed width, so the tools do not move. */
 .fv-tb-format {
   width: 74px;
+  color: var(--fs-ink);
   overflow: hidden;
   line-height: 1.4;
   text-align: start;
@@ -2535,14 +2537,14 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app {
 :is(.md-view, .md-wysiwyg) {
   /* highlight.js token colors (Dark+/Light+-like hues that VS Code defines for every theme kind). */
   --md-hl-comment: var(--fs-muted);
-  --md-hl-keyword: var(--vscode-debugTokenExpression-boolean, var(--vscode-editor-foreground));
+  --md-hl-keyword: color-mix(in srgb, var(--vscode-debugTokenExpression-boolean, var(--fs-ink)) 85%, var(--fs-pole)); /* 4.5:1 on the card */
   --md-hl-string: var(--vscode-debugTokenExpression-string, var(--vscode-editor-foreground));
-  --md-hl-number: color-mix(in srgb, var(--vscode-debugTokenExpression-number, var(--fs-ink)) 85%, var(--fs-ink)); /* 4.5:1 on the card */
+  --md-hl-number: color-mix(in srgb, var(--vscode-debugTokenExpression-number, var(--fs-ink)) 85%, var(--fs-pole));
   --md-hl-function: var(--vscode-symbolIcon-functionForeground, var(--vscode-editor-foreground));
   --md-hl-type: var(--vscode-gitDecoration-modifiedResourceForeground, var(--vscode-symbolIcon-classForeground, var(--vscode-editor-foreground)));
-  --md-hl-variable: var(--vscode-symbolIcon-variableForeground, var(--vscode-editor-foreground));
+  --md-hl-variable: color-mix(in srgb, var(--vscode-symbolIcon-variableForeground, var(--fs-ink)) 85%, var(--fs-pole));
   --md-hl-meta: var(--vscode-debugTokenExpression-name, var(--vscode-editor-foreground));
-  --md-hl-regexp: var(--vscode-debugTokenExpression-error, var(--vscode-errorForeground, var(--vscode-editor-foreground)));
+  --md-hl-regexp: color-mix(in srgb, var(--vscode-debugTokenExpression-error, var(--vscode-errorForeground, var(--fs-ink))) 85%, var(--fs-pole));
   --md-hl-added: var(--vscode-gitDecoration-addedResourceForeground, var(--vscode-editor-foreground));
   --md-hl-added-bg: var(--vscode-diffEditor-insertedTextBackground, transparent);
   --md-hl-deleted: var(--vscode-gitDecoration-deletedResourceForeground, var(--vscode-editor-foreground));
@@ -2680,11 +2682,12 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app .md-page :no
   background: none;
 }
 
-/* Selected text: the same colours in both modes. */
-.md-app .md-page ::selection {
+/* Selected text: the same colours in both modes. Set on the page only, the text inherits it: a rule for every element costs
+   a style each time the page is shown. */
+.md-app .md-page::selection {
   background: var(--vscode-editor-selectionBackground, Highlight);
 }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app .md-page ::selection {
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app .md-page::selection {
   color: var(--vscode-editor-selectionForeground, HighlightText);
 }
 
@@ -3264,7 +3267,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-view .md-wrap-bu
 
 /* highlight.js tokens */
 .md-view .md-article .hljs {
-  color: var(--vscode-editor-foreground);
+  color: inherit;
   background: transparent;
 }
 .md-view .md-article .hljs-comment,
@@ -3906,12 +3909,12 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
     display: none; /* the contents panel has 264px */
   }
 }
-::highlight(md-find) {
+.md-view::highlight(md-find) {
   background-color: var(--vscode-editor-findMatchHighlightBackground, rgba(234, 92, 0, 0.33));
 }
-::highlight(md-find-current) {
+.md-view::highlight(md-find-current) {
   background-color: var(--vscode-editor-findMatchBackground, #9e6a03);
-  color: var(--vscode-editor-findMatchForeground, var(--vscode-editor-foreground));
+  color: var(--vscode-editor-findMatchForeground, var(--fs-pole));
 }
 
 /* ----- MARKDOWN: CONTENTS ----- */
@@ -4500,13 +4503,13 @@ body.vscode-high-contrast-light .md-wysiwyg .milkdown .ProseMirror .prosemirror-
 
 /* ----- MARKDOWN: HIGH CONTRAST ----- */
 /* High contrast themes have no find colours: the matches are underlined, the current one is inverted. */
-body.vscode-high-contrast ::highlight(md-find),
-body.vscode-high-contrast-light ::highlight(md-find) {
+body.vscode-high-contrast .md-view::highlight(md-find),
+body.vscode-high-contrast-light .md-view::highlight(md-find) {
   background-color: transparent;
   text-decoration: underline 2px var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
 }
-body.vscode-high-contrast ::highlight(md-find-current),
-body.vscode-high-contrast-light ::highlight(md-find-current) {
+body.vscode-high-contrast .md-view::highlight(md-find-current),
+body.vscode-high-contrast-light .md-view::highlight(md-find-current) {
   background-color: var(--vscode-editor-foreground);
   color: var(--vscode-editor-background);
 }
@@ -4753,8 +4756,12 @@ body.vscode-high-contrast-light .docx-view {
 }
 .docx-view .docx-page pre,
 .docx-view .docx-page code {
+  color: inherit;
   font-family: var(--fv-mono-font);
   font-size: 0.88em;
+}
+.docx-view .docx-page :not(pre) > code {
+  background: color-mix(in srgb, var(--fs-ink) 9%, transparent); /* as in Markdown; the text colour of VS Code needs its own box */
 }
 .docx-view .docx-page pre {
   margin: 0 0 12pt;
@@ -5042,6 +5049,21 @@ body.vscode-high-contrast-light #app.pdf-app {
 }
 .pdf-container .pdfViewer .page {
   box-shadow: var(--fs-shadow-page);
+}
+/* The keyboard on a page or a link: the paper is white in every theme. */
+.pdf-container .pdfViewer :is(.textLayer, .annotationLayer a):focus-visible {
+  outline: 2px solid #005fb8;
+  outline-offset: -1px;
+}
+/* Find: the colours of the other formats on white paper; pdf.js has pink and green. (With forced colours, pdf.js marks them.) */
+@media not (forced-colors: active) {
+  .pdf-container .textLayer .highlight {
+    --highlight-bg-color: rgb(234 92 0 / 33%);
+    --highlight-selected-bg-color: rgb(234 92 0 / 33%);
+  }
+  .pdf-container .textLayer .highlight.selected {
+    outline: 2px solid #b34700;
+  }
 }
 
 /* ----- PDF: OVERLAY (loading, password) ----- */

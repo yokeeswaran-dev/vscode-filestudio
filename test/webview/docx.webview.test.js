@@ -176,6 +176,16 @@ H.suite('docx view (0.1.x regressions)', ({ test }) => {
       assert.ok(flash.width >= 1, `flash outline width ${flash.width}`);
     }));
 
+  test('text in a code font keeps the text colour of its paragraph in every theme (VS Code gives <code> a colour made for a filled box)', async (h) => {
+    for (const theme of ['light', 'dark', 'hc', 'hcl']) {
+      await h.use(H.docxHost('sample.docx', () => H.sample('sample.docx')), { theme }, async (view) => {
+        const [code, text, back] = await view.eval(() => { const c = document.querySelector('.docx-page p code'); return [...[c, c.parentElement].map((e) => getComputedStyle(e).color), getComputedStyle(c).backgroundColor]; });
+        assert.equal(code, text, theme);
+        assert.match(back, /\/ 0\.09\)$/, `${theme}: ${back}`); // a light tint of the text colour, never a box of its own colour
+      });
+    }
+  });
+
   test('R2H3-D Word links to drive-letter paths (C:\\..., C:/...) stay links and go to the host', (h) =>
     h.use(doc(), {}, async (view) => {
       await view.clearPosted();
