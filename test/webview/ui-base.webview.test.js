@@ -196,7 +196,10 @@ H.suite('shared look: tokens and classes of all formats', ({ test }) => {
     for (const theme of ['light', 'hc', 'hcl']) {
       await h.use(VIEWS.markdown(), { theme }, async (view) => {
         await view.settle();
+        // Backwards: nothing follows the text, so Tab would leave the page, and without the focus it has no ring.
+        await view.page.keyboard.down('Shift');
         await view.page.keyboard.press('Tab');
+        await view.page.keyboard.up('Shift');
         await view.page.focus('.md-toolbar [aria-label="Find"]');
         const r = await view.eval(() => {
           const s = getComputedStyle(document.activeElement);
