@@ -150,8 +150,7 @@ H.suite('xlsx Find bar against the real host (0.2.2 S4 part B)', ({ test }) => {
         await view.eval(() => document.querySelector('.fv-find input[aria-label="Replace with"]').focus());
         await p.keyboard.type('green');
         await view.eval(() => document.querySelector('.fv-find button[aria-label="Replace all"]').click());
-        await H.sleep(300);
-        await view.settle();
+        for (let i = 0; i < 100 && (await count(view)) !== 'No results'; i++) await H.sleep(50);
         const edits = (await view.posted('edit')).map((m) => m.intent);
         assert.deepEqual(edits[edits.length - 1], { kind: 'replaceAll', query: { scope: 's1', text: 'red', matchCase: false, regex: false, wholeCell: false, lookIn: 'values' }, replace: 'green' });
         assert.equal(host.doc.versions.version, 1, 'the host applied it');

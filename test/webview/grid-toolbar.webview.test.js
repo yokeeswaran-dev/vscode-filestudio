@@ -1909,6 +1909,18 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       assert.deepEqual(lastIntent(host).cells.map(([r, c]) => [r, c]), [[5, 0], [5, 1]]);
       assert.match(JSON.stringify(lastIntent(host).cells[0][2]), /007/);
       const sent = host.edits.length;
+      // The clipboard answers after another cell was selected: nothing is overwritten there.
+      await view.eval(() => {
+        const { read } = navigator.clipboard;
+        navigator.clipboard.read = (o) => new Promise((resolve) => (window.__answer = () => resolve(read(o))));
+      });
+      await paste();
+      await g.clickCell(8, 1);
+      await view.eval(() => window.__answer());
+      await sleep(50);
+      await view.settle();
+      assert.equal(host.edits.length, sent);
+      assert.match(await status(view), /^Press (Ctrl|Cmd)\+V to paste\.$/);
       await view.eval(() => { navigator.clipboard.read = async () => { throw new Error('NotAllowed'); }; });
       await paste();
       assert.equal(host.edits.length, sent);

@@ -53,14 +53,15 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Toolbar:** new icons, and always one row. In a narrow panel the tools that do not fit are in a **More** menu (`…`), with
   their names. The toolbar shows the number format, the font colour and the fill colour of the selected cell.
 - **Colours:** the font, fill and tab colour menus are now a palette of 40 colours, from light to dark, with the name of
-  each colour. The row **In this file** has the other colours of your workbook. The colour in use has a frame.
+  each colour. The row **In this file** has the other colours of the sheets you opened. The colour in use has a
+  frame.
 - **Number format:** the menu shows how the number or the date of your cell looks in each format. New: Thousands, Whole number, Euro,
   Pound, Rupee and ISO date. A format of the file that is not in the list is there as **Custom** with its code.
 - **Borders:** new **Outside borders** and **Thick outside borders** around the selected cells, and clearer pictures.
 - **Sort and filter** has its own toolbar button. A long filter list has a search box: type, then press Enter to see only
   what was found. When you clear the search, your own choice is back. The list says how many values are on. The button
   has a full, coloured funnel while the sheet has a filter.
-- **White page:** in a dark theme, the sun button in the status bar shows a workbook on white, as in Excel. FileStudio
+- **White page:** in a dark theme, the sun button in the status bar shows an `.xlsx` workbook on white, as in Excel. FileStudio
   remembers your choice.
 - **Right-click menus** have icons and clearer groups, and start with **Copy** and **Paste**. The menu of a sheet tab opens above the tabs, so you still see the tab.
 - **Copy:** a dashed line shows the copied cells until you press Escape or change something.
@@ -93,7 +94,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - In a narrow panel the tools stay on one line: **Text edit**, Find and zoom move to the **More** menu.
 - Links are underlined in the high contrast themes. In the other themes, Edit now follows the VS Code setting
   `accessibility.underlineLinks`, as the Preview does.
-- Scrolling a file with many code blocks and tables costs less work.
 - In Edit, a block that you edit as Markdown text says what it is, for example **Front matter** or **HTML**.
 - The tools for selected text, links, tables and blocks, and the "/" menu, have the look of the other menus.
 - The contents panel is calmer, and it marks the heading you read. With 10 or more headings it has a **search field** (or
@@ -117,8 +117,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 #### Spreadsheets (`.xlsx`)
 
+- You can format a whole column or row: click its header, then choose Bold, a colour or a number format. Before, a small
+  workbook refused this with "more than 100,000 cells in use".
+- A column that you insert between two columns with the same column format shows this format and width at once. Before,
+  you saw them only after you saved and opened the file again.
+- The default column width is right in files that set it with `baseColWidth`.
+- A damaged file with a very long number format no longer blocks VS Code for many seconds when it opens.
 - A click on a sheet tab is no longer lost when your last change (for example a duplicated sheet or a new row) is finished
   while the mouse button is down. Before, the wrong sheet could stay open.
+
+#### Markdown (`.md`, `.markdown`)
+
+- In Edit, the "/" menu closes when you click a tool or a place outside the text. Before, it stayed open and took the next
+  Enter, and a block could be added to the file.
+- In Edit, a jump with the contents panel also moves the text cursor there, so typing and **Insert** go on at that heading.
 
 ## [0.2.2] - 2026-12-25
 

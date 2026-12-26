@@ -7622,6 +7622,8 @@ function pasteData(dt) {
 async function pasteFromMenu() {
   const grid = G;
   const view = grid && activeView();
+  const ranges = JSON.stringify(view?.sel.ranges);
+  const nameKey = () => setStatusMessage(`Press ${IS_MAC ? 'Cmd' : 'Ctrl'}+V to paste.`, 'info');
   if (newSheetWaits()) return setStatusMessage(NOT_OPEN_YET, 'info');
   try {
     // unsanitized: Excel marks its text cells ("007") in the <style> block, which Chromium cuts by default; the HTML is only parsed (clipboardTable)
@@ -7631,9 +7633,11 @@ async function pasteFromMenu() {
       const item = items.find((it) => it.types.includes(type));
       if (item) dt.setData(type, await (await item.getType(type)).text());
     }
-    if (G === grid && activeView() === view && isCellEditable() && !G?.cellBox) pasteData(dt);
+    if (G !== grid || !view || activeView() !== view || !isCellEditable() || G?.cellBox) return;
+    if (JSON.stringify(view.sel.ranges) !== ranges) return nameKey(); // another cell was selected meanwhile: not there
+    pasteData(dt);
   } catch (err) {
-    setStatusMessage(`Press ${IS_MAC ? 'Cmd' : 'Ctrl'}+V to paste.`, 'info');
+    nameKey();
     logError('Clipboard read failed', err);
   }
 }
@@ -10304,7 +10308,7 @@ function numberFormatExample(code, v, isDate) {
   }
   if (/[dhy@]/.test(code) || Math.abs(v) >= 1e12) return '';
   if (code === 'General') return formatGeneral(v);
-  const n = code === '0%' ? v * 100 : v;
+  const n = code === '0%' ? Number((v * 100).toPrecision(15)) : v; // 1.005 is 100.5, not 100.49999999999999
   const digits = code.includes('.00') ? 2 : 0;
   const text = Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: code.includes(',') });
   const sign = n < 0 && /[1-9]/.test(text) ? '-' : '';
@@ -10316,6 +10320,7 @@ const numberFormatKey = (code) => code.replace(/^\\?\$(?=#)/, '"$"');
 
 /** The kind of a number format, for the button that shows it. @param {string} code */
 function numberFormatName(code) {
+  code = code.slice(0, 255); // the limit of Excel: the patterns below take seconds for a very long code of a damaged file
   const preset = TOOL_NUMBER_FORMATS.find((f) => f?.[1] === numberFormatKey(code));
   if (preset) return preset[0];
   if (/[$€£¥₹]/.test(code.replace(/\[\$-[^\]]*\]/g, ''))) return 'Currency';
@@ -15226,7 +15231,8 @@ function mdOfferHeadingLinks(view) {
 
 /** Copies `file.md#heading`: the link works in this file and in the files beside it. @param {string} slug @returns {Promise<boolean>} */
 async function mdCopyHeadingLink(slug) {
-  const link = `${encodeURIComponent(mdState.fileName)}#${slug}`;
+  const name = encodeURIComponent(mdState.fileName).replace(/[()]/g, (c) => (c === '(' ? '%28' : '%29')); // a single bracket ends a Markdown link
+  const link = `${name}#${slug}`;
   try {
     await mdWriteClipboard(link);
     mdFlash(`Link copied: ${link}`);
@@ -16978,6 +16984,7 @@ function mdTocFind(key, nodes = mdToc.tree) {
 function mdTocGo(entry, row) {
   if (mdState.mode === 'wysiwyg') {
     mdwScrollToLine(entry.line);
+    mdwCaretToLine(entry.line, null); // Insert and typing go on where the user reads
     return;
   }
   const article = mdState.article;
@@ -18206,6 +18213,8 @@ const MDW_INSERT_MENU = {
         mdwSchedule();
       };
     }
+    // The list is new and its first entry selected, but the menu kept the scroll place of its last use.
+    requestAnimationFrame(() => mdw.holder?.querySelector('.milkdown-slash-menu .menu-groups')?.scrollTo({ top: 0, behavior: 'instant' }));
   },
 };
 /** @type {Record<string, string>} */
@@ -18242,6 +18251,16 @@ function mdwInsert() {
   });
 }
 
+/** Closes the "/" menu: while it is open it takes Enter and the arrow keys of the whole window. */
+function mdwCloseMenu() {
+  const mw = mdw.mw;
+  if (!mw || !mdw.editor) return;
+  mdw.editor.editor.action((/** @type {any} */ ctx) => {
+    ctx.get('menuAPICtx').hide();
+    mdwInsertUndo(ctx.get(mw.core.editorViewCtx));
+  });
+}
+
 /** The Insert menu closed: a new line that is still empty goes away, and a caret in it goes back to its old place. @param {any} view */
 function mdwInsertUndo(view) {
   const { insert } = mdw;
@@ -18251,7 +18270,8 @@ function mdwInsertUndo(view) {
   doc.forEach((/** @type {any} */ node, /** @type {number} */ at) => {
     if (node !== insert.line) return;
     tr.delete(at, at + node.nodeSize);
-    if (selection.$head.parent === node) tr.setSelection(insert.caret.resolve(tr.doc)).scrollIntoView();
+    if (selection.$head.parent === node) tr.setSelection(insert.caret.resolve(tr.doc));
+    if (view.hasFocus()) tr.scrollIntoView();
     view.dispatch(tr);
   });
 }
@@ -18485,6 +18505,8 @@ const mdw = {
   loadingSession: 0,
   /** (0.2.1, B2) The status text while a big document is built ("Loading Edit mode… 40%"). */
   progress: '',
+  /** Time of the last mouse press in the editor: the focus it gives must not scroll. */
+  pressed: -Infinity,
   /** (0.2.3) The text gets the focus when the editor is ready (mdStartWriting). */
   focusText: false,
   /** (0.2.3) The empty line that Insert added while its menu is open, and the caret before it (mdwInsert). @type {{ line: any, caret: any } | null} */
@@ -18665,7 +18687,11 @@ async function mdwCreate(mw, frame, session) {
   }, true);
   listen(holder, 'click', mdwOnClick, true);
   listen(holder, 'auxclick', mdwOnClick, true);
-  listen(holder, 'focusout', () => void mdwFlush(), true);
+  listen(holder, 'focusout', ({ target, relatedTarget }) => {
+    // Not when only the window loses the focus: the text is still the active element then.
+    if (document.activeElement !== target && !holder.contains(/** @type {Node | null} */ (relatedTarget))) mdwCloseMenu();
+    void mdwFlush();
+  }, true);
   mdwKeepCaretOnFocus(holder, builder.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx)));
   mdwTableTools(holder);
   listen(holder, 'pointerover', mdwTip);
@@ -18690,6 +18716,7 @@ function mdwLoadSource(source, blocks, eol) {
   const mw = mdw.mw;
   const editor = mdw.editor?.editor;
   if (!mw || !editor) return false;
+  mdwCloseMenu(); // the line of Insert is not in the file: the caret goes back to its place in the file first
   const view = editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
   const before = view.state.selection.from;
   const model = mdwLoadModel(editor, mw, source, blocks, eol);
@@ -19020,6 +19047,7 @@ function mdwApplyReadonly() {
 /** The toolbar leaves WYSIWYG: pending typing is sent first. */
 async function mdwLeave() {
   mdw.session++;
+  mdwCloseMenu();
   await mdwFlush();
   mdw.ready = false;
   mdwShow(false);
@@ -19224,9 +19252,13 @@ function mdwCaretToLine(line, shift) {
     // The first keyboard focus scrolls the caret block to the bottom of the view: put the line back at the top,
     // unless the user moved the caret before (a click keeps the view).
     const selection = view.state.selection;
-    view.dom.addEventListener('focus', () => requestAnimationFrame(() => {
-      if (view.state.selection.eq(selection)) mdwScrollToLine(line, shift);
-    }), { once: true });
+    // (0.2.3) A mouse press is checked by its time: ProseMirror has the clicked selection only after the next frame.
+    view.dom.addEventListener('focus', () => {
+      if (performance.now() - mdw.pressed < 300) return;
+      requestAnimationFrame(() => {
+        if (view.state.selection.eq(selection)) mdwScrollToLine(line, shift);
+      });
+    }, { once: true });
   } catch (err) {
     logError('Could not put the caret at the start line', err);
   }
@@ -19239,10 +19271,9 @@ function mdwCaretToLine(line, shift) {
  * @param {any} view
  */
 function mdwKeepCaretOnFocus(holder, view) {
-  let pressed = -Infinity;
-  for (const type of ['mousedown', 'mouseup']) listen(holder, type, () => (pressed = performance.now()), true);
+  for (const type of ['mousedown', 'mouseup']) listen(holder, type, () => (mdw.pressed = performance.now()), true);
   listen(view.dom, 'focus', () => {
-    if (performance.now() - pressed < 300) return; // a click (text, block button) sets its own caret
+    if (performance.now() - mdw.pressed < 300) return; // a click (text, block button) sets its own caret
     // Only the browser's own caret (before the first block): a selection someone made in the text stays.
     const sel = window.getSelection();
     if (!sel?.isCollapsed || sel.anchorNode !== view.dom || sel.anchorOffset !== 0) return;

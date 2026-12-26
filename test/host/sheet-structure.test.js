@@ -450,6 +450,89 @@ test('the filtered columns come from the file: deleting an unfiltered column of 
   assert.match(await xmlOf(o.uri.fsPath, 'xl/worksheets/sheet1.xml'), /<autoFilter ref="A1:B5"><filterColumn colId="1">/);
 });
 
+// ===== whole columns and rows =====
+
+// A <col> without a width is hidden in Excel (seen in Excel 2026-12-26).
+test('format a whole column, a whole row and the whole sheet of a small workbook: saved, reopened, undone', async () => {
+  const lines = [
+    { range: rg(0, 1, 1048575, 1), delta: { numFmt: '0%' }, xml: /<col min="2" max="2" style="[1-9]\d*" width="9\.140625"\/>/ },
+    { range: rg(1, 0, 1, 16383), delta: { bold: true }, xml: /<row r="2"[^>]* customFormat="1"/ },
+    { range: rg(0, 0, 1048575, 16383), delta: { fill: 'FFFFFF00' }, xml: /<col min="1" max="16384" style="[1-9]\d*" width="9\.140625"\/>/ },
+  ];
+  for (const { range, delta, xml } of lines) {
+    const o = await openBook(await bookBytes((wb) => { for (let r = 6; r <= 20; r++) wb.getWorksheet('Data').getCell(`B${r}`).value = r; }));
+    const before = await rowsOf(o);
+    const r = await sendEdit(o, { kind: 'style', sheetId: 's1', ranges: [range], delta });
+    assert.equal(r.accepted, true, r.reason);
+    const { rowCount, colCount } = o.doc.model.getMeta().sheets[0];
+    assert.deepEqual([rowCount, colCount], [20, 3], 'the used range does not grow');
+    await o.doc.save(token);
+    assert.match(await xmlOf(o.uri.fsPath, 'xl/worksheets/sheet1.xml'), xml);
+    const again = await openBook(fs.readFileSync(o.uri.fsPath));
+    assert.deepEqual(again.init.editState, { editable: true, kinds: P4_KINDS });
+    assert.deepEqual((await rowsOf(again)).map((row) => row.cells.map((c) => c.v)), before.map((row) => row.cells.map((c) => c.v)));
+    await o.events[0].undo();
+    assert.deepEqual(await rowsOf(o), before);
+  }
+});
+
+test('formats of so many empty rows that the file would open read-only are still refused', async () => {
+  const o = await openBook();
+  const r = await sendEdit(o, { kind: 'style', sheetId: 's1', ranges: [rg(0, 0, 49999, 16383)], delta: { bold: true } });
+  assert.deepEqual([r.accepted, r.code], [false, 'blocked']);
+  assert.match(r.reason, /more than 100,000 cells in use/);
+});
+
+test('a whole row that crosses formatted columns: refused with the real reason when that is too much; cells work', async () => {
+  const o = await openBook(await bookBytes((wb) => { for (let r = 6; r <= 8; r++) wb.getWorksheet('Data').getCell(`B${r}`).value = r; }));
+  assert.equal((await sendEdit(o, { kind: 'style', sheetId: 's1', ranges: [rg(0, 0, 1048575, 16383)], delta: { fill: 'FFFFFF00' } })).accepted, true);
+  const r = await sendEdit(o, { kind: 'style', sheetId: 's1', ranges: [rg(0, 0, 0, 16383)], delta: { bold: true } });
+  assert.deepEqual([r.accepted, r.code], [false, 'blocked']);
+  assert.match(r.reason, /columns of this sheet have a format.*Select only the cells/);
+  assert.equal((await sendEdit(o, { kind: 'style', sheetId: 's1', ranges: [rg(0, 0, 0, 2)], delta: { bold: true } })).accepted, true);
+});
+
+test('a column inserted between two columns with the same format has that format, in the grid and in the saved file', async () => {
+  const cols = (doc) => {
+    const { cols, defaultColWidth } = doc.model.getMeta().sheets[0];
+    const { styles } = doc.model.getMeta();
+    return [0, 1, 2, 3, 4, 5, 6].map((c) => [styles[cols[c]?.s ?? 0].fill ?? null, cols[c]?.w ?? defaultColWidth]);
+  };
+  const wide = (wb) => { for (const c of [2, 3, 4]) wb.getWorksheet('Data').getColumn(c).width = 20; };
+  for (const [fill, c0, c1, at, count, formatted] of [[null, 1, 3, 2, 1, true], [null, 0, 16383, 4, 2, true], [null, 1, 3, 1, 1, false], [null, 1, 3, 4, 1, false], [wide, 1, 3, 3, 2, true]]) {
+    const o = await openBook(await bookBytes(fill));
+    assert.equal((await sendEdit(o, { kind: 'style', sheetId: 's1', ranges: [rg(0, c0, 1048575, c1)], delta: { fill: 'FFFFFF00' } })).accepted, true);
+    const before = cols(o.doc);
+    const r = await sendEdit(o, { kind: 'insertCols', sheetId: 's1', at, count });
+    assert.equal(r.accepted, true, r.reason);
+    const after = cols(o.doc);
+    assert.deepEqual(after[at], formatted ? before[at - 1] : [null, 64], `insert at ${at}`);
+    await o.doc.save(token);
+    assert.deepEqual(cols((await openBook(fs.readFileSync(o.uri.fsPath))).doc), after, 'the saved file shows the same');
+    await o.events[1].undo();
+    assert.deepEqual(cols(o.doc), before);
+    await o.events[1].redo();
+    assert.deepEqual(cols(o.doc), after);
+  }
+});
+
+test('baseColWidth: the default column width is the one of Excel, also for a formatted column after save and reopen', async () => {
+  const widths = (doc) => {
+    const { cols, defaultColWidth } = doc.model.getMeta().sheets[0];
+    return [defaultColWidth, cols[1]?.w ?? defaultColWidth];
+  };
+  for (const [attr, px] of [['baseColWidth="10"', 80], ['baseColWidth="8"', 64], ['baseColWidth="10" defaultColWidth="20"', 140], ['', 64]]) {
+    const o = await openBook(await bookBytes(null, async (zip) => {
+      const part = 'xl/worksheets/sheet1.xml';
+      zip.file(part, (await zip.file(part).async('string')).replace(/<sheetFormatPr[^>]*>/, `<sheetFormatPr ${attr} defaultRowHeight="16"/>`));
+    }));
+    assert.deepEqual(widths(o.doc), [px, px], attr);
+    assert.equal((await sendEdit(o, { kind: 'style', sheetId: 's1', ranges: [rg(0, 1, 1048575, 1)], delta: { bold: true } })).accepted, true);
+    await o.doc.save(token);
+    assert.deepEqual(widths((await openBook(fs.readFileSync(o.uri.fsPath))).doc), [px, px], `${attr} after save`);
+  }
+});
+
 // ===== idle warm-up =====
 
 test('after a load, idle time builds the formula index (prepareStructureEdits)', async () => {

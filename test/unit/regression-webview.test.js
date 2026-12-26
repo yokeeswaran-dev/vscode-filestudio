@@ -75,6 +75,19 @@ test('the number format button: a colour or a condition in a format is not read 
   for (const [code, name] of cases) assert.equal(V.numberFormatName(code), name, code);
 });
 
+test('a very long number format code of a damaged file is named at once', () => {
+  for (const [part, name] of [['[', 'Number'], ['[$-', 'Currency']]) {
+    const start = performance.now();
+    assert.equal(V.numberFormatName(`0${part.repeat(300_000)}`), name);
+    assert.ok(performance.now() - start < 200, `${part}: ${Math.round(performance.now() - start)} ms`);
+  }
+});
+
+test('the Percentage example rounds as the cell does (1.005 x 100 is 100.49999999999999)', () => {
+  assert.equal(V.numberFormatExample('0%', 1.005, false), '101%');
+  assert.equal(V.numberFormatExample('0%', -0.004, false), '0%');
+});
+
 // ===== FORMULA BAR =====
 
 test('H5-F16: the formula bar writes exponents like Excel (1E+21), never JavaScript style (1e+21)', () => {

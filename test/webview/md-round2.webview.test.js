@@ -133,6 +133,16 @@ H.suite('markdown round 2: links to headings, tables, empty document (0.2.3)', (
     });
   });
 
+  test('a copied link works in Markdown when the file name has a single bracket', async (h) => {
+    await h.use(mdHost('plan (old.md', '# One\n\nText.\n'), {}, async (view) => {
+      await copies(view);
+      await view.page.hover('.md-article h1');
+      await view.page.click('.md-head-link');
+      await view.page.waitForSelector('.md-head-link.is-copied');
+      assert.deepEqual(await view.eval(() => window.__copied), ['plan%20%28old.md#one']);
+    });
+  });
+
   test('a table with an empty header shows no empty row, and its first row has the round top edge', async (h) => {
     await h.use(mdHost('table.md', '| | |\n| - | - |\n| a | b |\n\n| x | |\n| - | - |\n| a | b |\n'), {}, async (view) => {
       const [none, some] = await view.eval(() =>
@@ -237,6 +247,41 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
     });
   });
 
+  test('contents jump, then a scroll: a click in the text keeps the view, and a drag selects text', async (h) => {
+    const text = `# Top\n\n${Array.from({ length: 12 }, (_, i) => `## Part ${i + 1}\n\n${'More text.\n\n'.repeat(12)}`).join('')}`;
+    await h.use(mdHost('jump.md', text, { mode: 'wysiwyg' }), {}, async (view) => {
+      await waitEditor(view);
+      const scrollTop = () => view.eval(() => Math.round(document.querySelector('.md-wysiwyg').scrollTop));
+      await view.page.click('.md-toc-btn');
+      const { mouse } = view.page;
+      for (const drag of [false, true]) {
+        await view.eval(() => [...document.querySelectorAll('.md-toc-row')].find((e) => e.textContent === 'Part 9').click());
+        await H.sleep(200);
+        const jumped = await scrollTop();
+        const box = await view.eval(() => document.querySelector('.md-wysiwyg').getBoundingClientRect().toJSON());
+        await mouse.move(box.left + box.width / 2, box.top + box.height / 2);
+        await mouse.wheel({ deltaY: -1500 });
+        await H.sleep(300);
+        const before = await scrollTop();
+        assert.ok(before < jumped - 1000, `scrolled away: ${jumped} -> ${before}`);
+        const at = await view.eval(() => {
+          const top = document.querySelector('.md-wysiwyg').getBoundingClientRect().top + 200;
+          const r = [...document.querySelectorAll('.ProseMirror > p')].map((e) => e.getBoundingClientRect()).find((b) => b.top > top);
+          return { x: r.left + 2, y: r.top + r.height / 2 };
+        });
+        await mouse.move(at.x, at.y);
+        await mouse.down();
+        await H.sleep(60);
+        if (drag) await mouse.move(at.x + 40, at.y, { steps: 4 });
+        await mouse.up();
+        await H.sleep(300);
+        assert.equal(await scrollTop(), before, 'the view stays');
+        assert.equal(await view.eval(() => getSelection().toString().length > 2), drag);
+        await view.eval(() => document.activeElement.blur());
+      }
+    });
+  });
+
   test('Insert, then Escape: no edit, the same text, and the caret is back', async (h) => {
     const text = 'One.\n\n- a\n- b\n';
     const host = mdHost('esc.md', text, { mode: 'wysiwyg' });
@@ -292,6 +337,134 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       await view.page.keyboard.type('new');
       await H.sleep(700);
       assert.equal(host.text, 'One.two\n\nnew\n\nEnd.\n');
+    });
+  });
+
+  const openInsert = async (view) => {
+    await view.page.click('.ProseMirror > p');
+    await view.page.keyboard.press('End');
+    await view.page.click('.md-insert-btn');
+    await view.page.waitForSelector('.milkdown-slash-menu[data-show="true"]');
+  };
+  const scrollTop = (view) => view.eval(() => document.querySelector('.md-wysiwyg').scrollTop);
+
+  test('the Insert menu closes when the focus goes elsewhere: Enter and the arrow keys work there and the file stays the same', async (h) => {
+    const host = mdHost('leave.md', LONG, { mode: 'wysiwyg' });
+    await h.use(host, {}, async (view) => {
+      await waitEditor(view);
+      const keys = async (...list) => { for (const key of list) await view.page.keyboard.press(key); };
+      const closed = async (what) => {
+        await H.sleep(700);
+        assert.equal(await view.eval(() => document.querySelector('.milkdown-slash-menu').dataset.show), 'false', what);
+        assert.deepEqual([host.text === LONG, host.edits.length], [true, 0], what);
+      };
+      await openInsert(view);
+      await view.page.click('.md-toc-btn');
+      await view.page.keyboard.type('export p');
+      await keys('Enter');
+      assert.ok((await scrollTop(view)) > 500, 'Enter in the search goes to the heading');
+      await closed('contents');
+      await view.page.click('.md-toc-btn');
+
+      await openInsert(view);
+      const wide = () => view.eval(() => document.querySelector('.md-width-btn').getAttribute('aria-pressed'));
+      const before = await wide();
+      await view.page.click('.md-width-btn');
+      await keys('Enter');
+      assert.equal(await wide(), before, 'Enter pressed the button again');
+      await closed('Full width');
+
+      await openInsert(view);
+      const box = await view.eval(() => document.querySelector('.md-wysiwyg').getBoundingClientRect().toJSON());
+      await view.page.mouse.click(box.left + 5, box.top + box.height / 2);
+      await keys('ArrowDown', 'Enter');
+      await closed('beside the page');
+
+      await openInsert(view);
+      await view.page.click('.md-mode-btn[data-mode="preview"]');
+      await view.page.waitForSelector('.md-article h1');
+      await closed('Preview');
+      await view.page.click('.md-article p');
+      const top = await view.eval(() => document.querySelector('.md-view').scrollTop);
+      await keys('ArrowDown', 'ArrowDown', 'ArrowDown');
+      await H.sleep(300);
+      assert.ok((await view.eval(() => document.querySelector('.md-view').scrollTop)) > top, 'the arrow keys scroll the Preview');
+    });
+  });
+
+  test('Insert after a jump with the contents adds the block at that heading', async (h) => {
+    const host = mdHost('jump.md', LONG, { mode: 'wysiwyg' });
+    await h.use(host, {}, async (view) => {
+      await waitEditor(view);
+      await view.page.click('.md-toc-btn');
+      await view.page.keyboard.type('export p');
+      await view.page.keyboard.press('Enter');
+      await H.sleep(200);
+      const top = await scrollTop(view);
+      await view.page.click('.md-insert-btn');
+      await view.page.waitForSelector('.milkdown-slash-menu[data-show="true"]');
+      assert.ok(Math.abs((await scrollTop(view)) - top) < 100, 'the page stays there');
+      await view.page.keyboard.press('Enter');
+      await view.page.keyboard.type('NN');
+      await H.sleep(700);
+      assert.equal(host.text, LONG.replace('### Export Payments\n\n', '### Export Payments\n\nNN\n\n'));
+    });
+  });
+
+  test('a change from outside while the Insert menu is open: the menu closes and the next letter goes to the old caret', async (h) => {
+    const host = mdHost('outside.md', '# T\n\nFirst.\n\n- one\n- two\n\nLast.\n', { mode: 'wysiwyg' });
+    await h.use(host, {}, async (view) => {
+      await waitEditor(view);
+      await openInsert(view);
+      host.text = host.text.replace('Last.', 'Changed.');
+      host.version++;
+      await view.push(host.update());
+      await view.settle();
+      await H.sleep(200);
+      assert.equal(await view.eval(() => document.querySelector('.milkdown-slash-menu').dataset.show), 'false');
+      await view.page.keyboard.type('Z');
+      await H.sleep(700);
+      assert.equal(host.text, '# T\n\nFirst.Z\n\n- one\n- two\n\nChanged.\n');
+    });
+  });
+
+  test('the Insert menu opens at its first entry, and its key hints have no box of the VS Code default style', async (h) => {
+    await h.use(mdHost('menu.md', 'One.\n', { mode: 'wysiwyg' }), {}, async (view) => {
+      await waitEditor(view);
+      await view.eval(() => {
+        const style = document.createElement('style'); // as the default style that VS Code puts first into a webview
+        style.textContent = 'kbd { background-color: red; border: 1px solid red; border-radius: 3px; box-shadow: inset 0 -1px 0 red; padding: 1px 3px; }';
+        style.nonce = document.querySelector('[nonce]')?.nonce ?? '';
+        document.head.prepend(style);
+      });
+      const top = () => view.eval(() => document.querySelector('.milkdown-slash-menu .menu-groups').scrollTop);
+      await openInsert(view);
+      const kbd = await view.eval(() => { const s = getComputedStyle(document.querySelector('.menu-group kbd')); return [s.backgroundColor, s.borderTopWidth, s.borderTopLeftRadius, s.boxShadow, s.paddingLeft]; });
+      assert.deepEqual(kbd, ['rgba(0, 0, 0, 0)', '0px', '0px', 'none', '0px']);
+      for (let i = 0; i < 20; i++) await view.page.keyboard.press('ArrowDown');
+      await H.sleep(500); // it scrolls smoothly
+      assert.ok((await top()) > 0);
+      await view.page.keyboard.press('Escape');
+      await openInsert(view);
+      await H.sleep(100);
+      assert.equal(await top(), 0);
+      await view.page.keyboard.press('Escape');
+      // The same for the "/" key.
+      const slash = async () => {
+        await view.page.click('.ProseMirror > p');
+        await view.page.keyboard.press('End');
+        await H.sleep(100);
+        await view.page.keyboard.press('Enter');
+        await view.page.keyboard.type('/');
+        await view.page.waitForSelector('.milkdown-slash-menu[data-show="true"]');
+      };
+      await slash();
+      for (let i = 0; i < 20; i++) await view.page.keyboard.press('ArrowDown');
+      await H.sleep(500);
+      await view.page.keyboard.press('Escape');
+      await slash();
+      await H.sleep(100);
+      assert.equal(await top(), 0);
     });
   });
 

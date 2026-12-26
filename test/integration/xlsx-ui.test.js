@@ -236,6 +236,27 @@ suite('xlsx UI against the real host (0.2.2 S5b)', () => {
     await shows(ctx, edited);
   });
 
+  uiTest('toolbar: a whole column and a whole row, by their headers; undo, redo, save, reopen', async () => {
+    const ctx = await open('whole');
+    const { t } = ctx;
+    await t.click('.fv-ch', 'B');
+    await act(ctx, () => pick('Number format', 'Currency')(t));
+    await t.click('.fv-rh', '3');
+    await act(ctx, () => t.tool('Bold'));
+    const edited = BASE.map((r) => r.slice());
+    for (const row of edited.slice(1)) if (row[1] !== '') row[1] = `$${Number(row[1]).toFixed(2)}`;
+    await shows(ctx, edited);
+    await undo(ctx, 2);
+    await shows(ctx, BASE);
+    await redo(ctx, 2);
+    const data = (await save(ctx)).getWorksheet('Data');
+    assert.equal(data.getColumn(2).numFmt, '"$"#,##0.00');
+    assert.ok(data.getColumn(2).width > 8, 'without a width, Excel hides the column');
+    assert.equal(data.getRow(3).font?.bold, true);
+    await reopen(ctx);
+    await shows(ctx, edited);
+  });
+
   uiTest('toolbar: insert / delete rows and columns (one and three), references follow; undo, redo, save, reopen', { timeout: 120_000 }, async () => {
     const ctx = await open('lines');
     const { t } = ctx;

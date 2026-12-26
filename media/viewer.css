@@ -4360,6 +4360,11 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
 .md-wysiwyg .milkdown .milkdown-slash-menu .menu-group kbd {
   position: absolute;
   right: 10px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none; /* VS Code draws a box around kbd */
+  box-shadow: none;
   color: var(--fs-muted);
   font: 12px / 30px var(--md-code-font);
 }

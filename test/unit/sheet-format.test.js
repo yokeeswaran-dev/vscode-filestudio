@@ -184,6 +184,39 @@ test('style with outline: borders on the outer edge of each range only; undo / r
   }
 });
 
+/** The sides with a border of every visible cell of `range`, as 'A1:left,top'. */
+const borderSides = (model, g) =>
+  grid(model, 0).flatMap((row) =>
+    row.cells.filter((c) => row.r >= g.r0 && row.r <= g.r1 && c.c >= g.c0 && c.c <= g.c1 && c.style?.border).map((c) => `${'ABCDEFGH'[c.c]}${row.r + 1}:${Object.keys(c.style.border).sort().join()}`),
+  );
+
+test('style with outline: rows hidden by a filter do not open the border, each visible block has its own (as Excel BorderAround)', async () => {
+  const thin = { style: 'thin' };
+  const all = { border: { top: thin, bottom: thin, left: thin, right: thin } };
+  const outline = async (g) => {
+    const { model } = await builtModel((wb) => {
+      const ws = wb.addWorksheet('Data');
+      for (let r = 1; r <= 10; r++) ws.getCell(`A${r}`).value = r;
+      ws.autoFilter = 'A1:H10';
+      for (const r of [3, 7]) ws.getRow(r).hidden = true;
+    });
+    roundTrip(model, { ...style('s1', [g], all), outline: true });
+    return borderSides(model, g).join(' ');
+  };
+  assert.equal(await outline(rg(0, 1, 2, 1)), 'B1:left,right,top B2:bottom,left,right', 'the last row is hidden');
+  assert.equal(await outline(rg(2, 0, 3, 1)), 'A4:bottom,left,top B4:bottom,right,top', 'the first row is hidden');
+  assert.equal(await outline(rg(1, 0, 4, 0)), 'A2:bottom,left,right,top A4:left,right,top A5:bottom,left,right', 'a row between is hidden');
+});
+
+test('style with outline: ranges that overlap keep the lines of both', async () => {
+  const { model } = await builtModel(basicBook);
+  const thin = { style: 'thin' };
+  const all = { border: { top: thin, bottom: thin, left: thin, right: thin } };
+  roundTrip(model, { ...style('s1', [rg(3, 3, 6, 6), rg(1, 1, 4, 4)], all), outline: true });
+  const at = (r, c) => borderSides(model, rg(r, c)).join();
+  assert.deepEqual([at(3, 3), at(3, 4), at(4, 3), at(4, 4)], ['D4:left,top', 'E4:right,top', 'D5:bottom,left', 'E5:bottom,right']);
+});
+
 test('style: bad deltas and bad ranges are invalid; an empty delta is no edit', async () => {
   const { model } = await builtModel(basicBook);
   const bad = [
@@ -810,4 +843,23 @@ test('format fuzz bites: a broken inverse is caught (mutation check)', async () 
   let caught = 0;
   for (const seed of [1, 2, 3]) caught += (await runFuzz(seed, 400, { invert: broken })).failures > 0 ? 1 : 0;
   assert.equal(caught, 3);
+});
+
+test('a number with a format of 100,000 characters opens fast, stays a number, and the file keeps the format', async () => {
+  const code = `0${'['.repeat(100_000)}`;
+  const { bytes } = await builtModel((wb) => {
+    const cell = wb.addWorksheet('Data').getCell('B2');
+    cell.value = 5;
+    cell.numFmt = '0.000';
+  }, async (zip) => {
+    const styles = await zip.file('xl/styles.xml').async('string');
+    zip.file('xl/styles.xml', styles.replace('formatCode="0.000"', `formatCode="${code}"`));
+  });
+  const start = performance.now();
+  const model = S.workbookToModel(await S.loadWorkbook(bytes));
+  const ms = performance.now() - start;
+  assert.ok(ms < 1500, `opened in ${Math.round(ms)} ms`);
+  const cell = model.getRows(0, 1, 2).rows[0].cells.find((c) => c.c === 1);
+  assert.equal(cell.t, 'n');
+  assert.equal(model.getMeta().styles[cell.s].numFmt, code);
 });
