@@ -18242,14 +18242,15 @@ function mdwInsert() {
     }
     view.dispatch(tr.scrollIntoView());
     ctx.get('menuAPICtx').show(view.state.selection.from);
-    const menu = mdw.holder?.querySelector('.milkdown-slash-menu');
-    if (!mdw.insert || !(menu instanceof HTMLElement)) return;
+    const { holder } = mdw;
+    if (!mdw.insert || !holder) return;
+    // The holder, not the menu: Crepe adds the menu to the page a moment after its first use.
     const closed = new MutationObserver(() => {
-      if (menu.dataset.show === 'true') return;
+      if (holder.querySelector('.milkdown-slash-menu[data-show="true"]')) return;
       closed.disconnect();
       mdwInsertUndo(view);
     });
-    closed.observe(menu, { attributeFilter: ['data-show'] });
+    closed.observe(holder, { attributeFilter: ['data-show'], subtree: true });
   });
 }
 

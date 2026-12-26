@@ -320,6 +320,32 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
     });
   });
 
+  test('Insert at the moment Edit is ready (the menu is not in the page yet), then Escape: the new line goes away', async (h) => {
+    const host = mdHost('first.md', 'One.\n\nEnd.\n');
+    await h.use(host, {}, async (view) => {
+      await view.eval(() => {
+        const button = document.querySelector('.md-insert-btn');
+        const ready = new MutationObserver(() => {
+          if (button.hidden || button.disabled) return;
+          ready.disconnect();
+          window.__menuWasThere = !!document.querySelector('.milkdown-slash-menu');
+          button.click();
+        });
+        ready.observe(button, { attributes: true });
+      });
+      await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
+      await view.page.waitForSelector('.milkdown-slash-menu[data-show="true"]');
+      assert.equal(await view.eval(() => window.__menuWasThere), false);
+      const lines = () => view.eval(() => document.querySelectorAll('.ProseMirror > p').length);
+      assert.equal(await lines(), 3);
+      await view.page.keyboard.press('Escape');
+      await view.page.waitForSelector('.milkdown-slash-menu[data-show="false"]');
+      await view.settle();
+      assert.equal(await lines(), 2);
+      assert.equal(host.edits.length, 0);
+    });
+  });
+
   test('Insert, then a click on "Text" keeps the new line; text typed before Insert is sent', async (h) => {
     const host = mdHost('text.md', 'One.\n\nEnd.\n', { mode: 'wysiwyg' });
     await h.use(host, {}, async (view) => {
@@ -533,10 +559,15 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       return out;
     };
     for (const blocks of [[300], [1500], Array(20).fill(15)]) {
-      const plain = await keys('nolang', blocks);
-      const js = await keys('js', blocks);
-      console.log(`${blocks.length} x ${blocks[0]} lines: a key in the text / in the code ${js.map(Math.round)} ms, without a language ${plain.map(Math.round)} ms`);
-      js.forEach((ms, i) => assert.ok(ms < plain[i] * 1.5 + 25, `${blocks.length} x ${blocks[0]} lines: ${ms} ms, without a language ${plain[i]} ms`));
+      // A busy machine can slow down one of the two measurements: a real slowdown shows in all 3 tries.
+      for (let tries = 1; ; tries++) {
+        const plain = await keys('nolang', blocks);
+        const js = await keys('js', blocks);
+        const result = `${blocks.length} x ${blocks[0]} lines: a key in the text / in the code ${js.map(Math.round)} ms, without a language ${plain.map(Math.round)} ms`;
+        console.log(result);
+        if (js.every((ms, i) => ms < plain[i] * 1.5 + 25)) break;
+        assert.ok(tries < 3, result);
+      }
     }
     await h.use(mdHost('many.md', Array.from({ length: 30 }, (_, k) => fence('js', code(15, k))).join(''), { mode: 'wysiwyg' }), { width: 900, height: 700 }, async (view) => {
       await waitEditor(view);
