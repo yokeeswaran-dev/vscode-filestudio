@@ -44,6 +44,19 @@ const SETTINGS = {
   'git.enabled': false,
 };
 
+/** The download, with 5 tries: one short network problem of the build machine must not fail the run. */
+async function downloadVSCode(options) {
+  for (let tries = 1; ; tries++) {
+    try {
+      return await downloadAndUnzipVSCode(options);
+    } catch (err) {
+      if (tries === 5) throw err;
+      console.log(`[integration] VS Code download failed (${err.code || err.message || err}), try ${tries + 1} of 5 follows`);
+      await new Promise((resolve) => setTimeout(resolve, tries * 5000));
+    }
+  }
+}
+
 /** The newest file under `dir` (recursive): { file, mtimeMs }, or undefined when there is none. */
 function newestFile(dir) {
   let newest;
@@ -77,7 +90,7 @@ function staleBuild() {
  * port) that the tests reach through the local socket FS_IT_CDP (webview-driver.js). Resolves with the exit code.
  */
 async function runVSCode(options, runDir) {
-  const exe = options.vscodeExecutablePath || (await downloadAndUnzipVSCode(options));
+  const exe = options.vscodeExecutablePath || (await downloadVSCode(options));
   const socketPath = process.platform === 'win32' ? `\\\\.\\pipe\\${path.basename(runDir)}` : path.join(runDir, 'cdp.sock');
   const args = [
     ...options.launchArgs,
