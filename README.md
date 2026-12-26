@@ -18,26 +18,27 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 | 📽️ | **PowerPoint presentations** | `.pptx` `.pptm` `.ppsx` `.ppsm` `.potx` `.potm` | view |
 | 📝 | **Markdown** | `.md` `.markdown` | view and edit |
 
-## 🆕 What's new in 0.2.2
+## 🆕 What's new in 0.2.3
+
+**A new, modern look for all formats.** Calm toolbars, larger buttons, and the same menus and Find bar everywhere. In a narrow
+panel the tools stay on one line, and the rest is in a **More** menu (`…`).
 
 **Excel (`.xlsx`)**
-- **Insert and delete** rows and columns, and **sort** by a column. Formulas and names move with the cells.
-- **Formatting toolbar:** bold, italic, underline, colours, borders, alignment, wrap text, number formats, merge and
-  unmerge. Also **Clear formats** and **Clear all**.
-- **Sheets:** insert, rename, duplicate, delete, move, colour, hide and unhide.
-- **Row height and column width:** drag a header border, or double-click it to fit the text.
-- **Find and Replace**, and a **column filter** for your view.
-- **Faster and safer saving on Windows:** no long wait when the company network does not answer, for example without VPN.
-- Some changes are refused in some workbooks, with the reason. For example, a workbook with a very large sheet or with
-  threaded comments cannot insert, delete or sort rows and columns. See **Known limitations**.
+- **Colours:** a palette of 40 colours, and the other colours of the sheets you opened under **In this file**.
+- **Number formats:** the menu shows your own value in each format. New: Thousands, Whole number, Euro, Pound, Rupee and
+  ISO date.
+- **Borders:** **Outside borders** and **Thick outside borders** around the selected cells.
+- **Sort and filter** button in the toolbar, and a search box in long filter lists.
+- **White page:** shows the sheet on white in a dark theme. **All sheets:** a list of the sheets when there are many.
+- **Copy** and **Paste** in the right-click menu.
 
 **Markdown (`.md`)**
-- **An easy way back from Text edit:** press Ctrl+Shift+V. You come back to the same mode and the same place.
-- **Find**, **zoom**, a **Back** button after a jump, and link addresses when you point at a link.
-- **Images:** copy, open, or show in full screen. **Diagrams:** change the height, or open one in its own tab.
-- **Code blocks:** a Copy button that stays in reach, and a button to wrap long lines.
-- The **header row of a long table** stays in view.
-- The Preview follows VS Code's Markdown preview settings, such as the font and the font size.
+- An easy-to-read text column, or the whole panel with **Full width**. **Edit** has the same look as the **Preview**.
+- **Search the headings** in the table of contents, and **copy a link** to a heading.
+- **Insert** button in Edit, and **Start writing** in an empty file. Code blocks keep their colours in Edit.
+
+**Word, PDF and PowerPoint**
+- Word text is larger and easier to read. PDF and PowerPoint have clearer toolbars, outline, thumbnails and notes.
 
 Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
 
@@ -48,22 +49,27 @@ Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
 ### 📊 Excel / XLSX viewer and editor
 - Excel-like grid with the workbook's **fonts, colours, borders, number formats** and merged cells.
 - **Sheet tabs**, frozen panes, hidden rows, columns and sheets, comments and links.
-- **Formula bar** and status bar with **Sum, Average, Count, Min and Max**, as in Excel.
+- **Formula bar** and status bar with **Sum, Average, Count, Min and Max**, as in Excel. Click a result to copy it.
 - Copy cells and paste them into Excel. Smooth scrolling, even with **100,000 rows**.
 - **Edit cells:** type to start, F2 or double-click to edit in the cell, or edit in the formula bar. Enter, Tab and
   Esc work as in Excel, Delete clears, and you can paste a block from Excel or a text table.
 - Numbers, dates, percentages, `TRUE` / `FALSE` and formulas (`=SUM(A1:A3)`) are understood.
-- **Rows, columns and sorting:** insert and delete rows and columns (right-click, or the toolbar). Right-click a column
-  to sort all rows by it (row 1 is the header and stays on top). Formulas, names,
+- **Rows, columns and sorting:** insert and delete rows and columns (right-click, or the toolbar). To sort all rows by a
+  column, right-click it or use **Sort and filter** in the toolbar (row 1 is the header and stays on top). Formulas, names,
   conditional formats, data validation, merged cells, links and notes move with the cells, as in Excel.
-- **Formatting toolbar:** bold, italic, underline, font and fill colour, borders, alignment, wrap text, number formats,
-  merge and unmerge. Right-click for **Clear formats** and **Clear all**.
+- **Formatting toolbar:** bold, italic, underline, font and fill colour (40 colours, and those of the sheets you opened), borders
+  (also **Outside borders**), alignment, wrap text, number formats, merge and unmerge. Right-click for **Clear formats** and
+  **Clear all**. In a narrow panel, the tools that do not fit are in the **More tools** menu (`…`).
 - **Row height and column width:** drag a header border, or double-click it to fit the text. You can also right-click a
   header and type the size.
-- **Find and Replace:** values or formulas, one sheet or all sheets, Excel's wildcards (`*` `?` `~`) or a regular
-  expression. **Column filter:** hides rows in your view only, never in the file.
+- **Find and Replace** (Ctrl+F, Ctrl+H, or the button at the end of the formula bar): values or formulas, one
+  sheet or all sheets, Excel's wildcards (`*` `?` `~`) or a regular expression.
+- **Column filter** (**Sort and filter** in the toolbar, or Alt+Down): choose or search the values to show. It hides rows in
+  your view only, never in the file.
+- **White page:** in a dark theme, the sun button in the status bar shows the sheet on white, as in Excel. FileStudio
+  remembers your choice.
 - **Sheet tabs:** insert, rename, duplicate, delete, move (also by drag), colour, hide and unhide sheets. Formulas
-  follow a renamed sheet.
+  follow a renamed sheet. When there are too many tabs for the panel, the **All sheets** button lists them.
 - **Undo, Redo, Save and Revert** work as in any VS Code editor. One action is one undo step.
 - **Safe saving:** only the parts you change, and the formulas and rules that must follow them, change in the file.
   Charts, pivot tables, comments and other content stay as they are. The new file is checked before it is written. The first save keeps a copy as `<name>.xlsx.bak`.
@@ -87,17 +93,21 @@ Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
 - Clean reading view with headings, lists, **tables, images** and links.
 
 ### 📕 PDF viewer
-- **Zoom**, fit width or page, page navigation, **outline** (bookmarks) and **Find** (Ctrl+F, F3).
+- **Zoom**, fit width or page, page navigation, **outline** (bookmarks) and **Find** (Ctrl+F, F3). In a narrow panel, zoom
+  and fit are in the **More** menu (`…`).
 - Selectable, copyable text and clickable links.
 
 ### 📽️ PowerPoint / PPTX viewer
 - **Slides** with text, shapes, pictures, **tables and charts**.
-- Slide thumbnails, **speaker notes** and hidden slides.
+- Slide thumbnails, **speaker notes** and hidden slides. In a narrow panel, zoom and speaker notes are in the **More**
+  menu (`…`).
 
 ### 📝 Markdown preview and editor
 - GitHub-style preview with **math (KaTeX)**, **Mermaid diagrams**, code highlighting and clickable task lists.
 - Each diagram has a small toolbar on hover or focus: **zoom**, **pan**, **fit to screen**, **copy**, **save as SVG or
   PNG**, **open in a new tab** and **full screen**. It does not move the text. The Preview looks the same as the **Edit** mode.
+- The text is in a centred column that is easy to read. The **Full width** button in the toolbar gives it the whole panel
+  (a narrow panel is always used in full, so the button is not there). FileStudio remembers your choice.
 - Drag the **bottom edge of a diagram** to change its height, or Tab to the edge and press the up and down arrow keys. The
   height is not saved in the file. A diagram in its own tab does not follow later edits: click the button again to update it.
 - Right-click an **image** (or Tab to it and press Enter) to **copy it as a picture**, **open** the image file, or show it in
@@ -109,6 +119,7 @@ Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
   (**Cmd+Shift+V** on macOS) or click **Back to Preview** / **Back to Edit** in the status bar.
 - In the Preview: **find** with Ctrl+F (Enter / Shift+Enter: next / previous match), and **zoom** with Ctrl+= / Ctrl+- /
   Ctrl+0, Ctrl+wheel or the buttons in the toolbar. Ctrl+wheel over a diagram zooms the diagram.
+  In a narrow panel these buttons and **Text edit** are in the **More** menu (`…`).
 - A link to another Markdown file opens in the FileStudio Preview, at the linked heading. To open it in the text editor,
   set VS Code's `markdown.preview.openMarkdownLinks` to `inEditor`.
 - The Preview follows VS Code's settings `markdown.preview.breaks`, `linkify`, `typographer`, `lineHeight`, `fontSize` and
@@ -117,8 +128,13 @@ Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
   they were.
 - Edit mode shows a clear text caret in the theme's cursor colour. The Preview scales with the panel: wide tables and
   code scroll inside their block, and images get smaller.
+- In Edit mode, the **Insert** button in the toolbar, or **/** on an empty line, adds a table, a list, a code block and more.
+  Press **Esc** to close the menu without a change. An empty file has a **Start writing** button in the Preview.
 - In Edit mode, **Tab** stays in the editor. Press **Esc** (or **Shift+Tab**) to move focus out of it.
 - A **table of contents** panel: click a heading to jump to it. The panel follows the place you read and marks its heading.
+  With 10 or more headings you can search them, and collapse or expand all parts.
+- Point at a **heading** in the Preview and click the link button to copy a link to it, for example `guide.md#install`. Or
+  press Ctrl+C on an entry of the table of contents.
 - After a jump (a link, a footnote or a contents entry), the **Back** button or **Alt+Left** (**Option+Left** on macOS) goes
   back to where you were. **Alt+Right** goes forward again. With no place to go back to, the keys work as usual in VS Code.
 - Point at a link to see the **address** it opens, or at a footnote number to see its text. A link to a heading that does not
@@ -262,6 +278,10 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - In `.xlsx`, a formula or `TRUE` / `FALSE` that you type in a cell with a link is saved correctly, but FileStudio shows
   the cell empty when you open the file again. Excel shows it.
 - New rows and columns are inserted without formatting (Excel copies the format of the row above or column to the left).
+  Only a column between two columns with the same column format and width gets them too.
+- When all columns of an `.xlsx` sheet have a format (for example after Ctrl+A and a colour), a format of a whole row is
+  refused if the sheet has more than about 6 used rows, because each of the 16,384 columns needs a cell. Select only
+  the cells you need, for example `A1:H1`.
 - Cut (Ctrl+X) is not available in the grid: use Copy and then Delete.
 - If you close a tab while a cell is still open for typing, VS Code asks first (the tab shows as unsaved once you type).
   Choose **Save** to save the text too, **Cancel** to go back to the cell, or **Don't Save** to drop it.
@@ -276,29 +296,36 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - In Markdown Edit mode, a file whose line breaks are only carriage returns (old Mac-style files) cannot be edited:
   the change is refused ("could not read this change") and nothing is written. Use Text edit.
 - In Markdown Edit mode, raw HTML, front matter and some special blocks are shown as protected blocks. You edit
-  them as plain Markdown text.
+  them as plain Markdown text. A paragraph with a space at the end of a line is shown in the same way.
+- Find and zoom in Markdown work in the Preview, not in Edit mode.
+- In Markdown Edit mode, a code block of more than about 40 lines has one colour, so typing stays fast. The Preview shows
+  all colours.
 - In the Markdown Preview, the header row does not stay in view in an HTML table with a caption or joined cells, or when
   the header is higher than 40 % of the panel.
 - In Markdown, a switch between Preview and Edit goes to the start of a list, of a code block inside a quote, of an HTML
   block or table, and of a paragraph with many lines, not to the line you were reading inside it.
 - The page zoom of the Markdown Preview goes back to 100 % after **Text edit**. The line wrap of a code block is not
   kept after you close the tab.
+- **White page** is for `.xlsx` files in dark themes. It is not there in light and high contrast themes or for text tables.
+- **Outside borders** need selected cells, not whole rows or columns.
 - Charts and pivot tables in `.xlsx`, and video and animations in `.pptx`, are not shown yet.
-- `.docx` shows the content, not the exact Word page layout.
+- `.docx` shows the content, not the exact Word page layout. In a narrow panel, a table with many columns can break long
+  words.
 
 See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) for more, or to report a bug.
 
 ## 🗺️ Roadmap
 
-**0.1.x** viewer fixes · **0.2.0** to **0.2.2** editing · **1.0.0** stable
+**0.1.x** viewer fixes · **0.2.0** to **0.2.2** editing · **0.2.3** a new look · **1.0.0** stable
 
 - **0.2.0:** edit cells in spreadsheets (`.xlsx`) and edit Markdown.
 - **0.2.1:** edit CSV, TSV, PSV and SSV files in the grid (cells, rows, columns, sort, Find and Replace); faster big
   `.xlsx` sheets; Markdown modes Preview, Edit and Text edit, and a diagram toolbar.
 - **0.2.2:** rows, columns, sorting, cell formatting, sheets, and Find and Replace in `.xlsx`; an easy way back from
   Text edit, and Find, zoom and reading tools in the Markdown Preview.
-- **Under consideration, 0.2.3 (planned, no date):** calculate formulas in `.xlsx` after an edit; show more conditional
-  formats; drop-down lists for data validation.
+- **0.2.3:** a new look for all formats, and small new tools in `.xlsx` and Markdown.
+- **Under consideration (planned, no date):** calculate formulas in `.xlsx` after an edit; show more conditional
+  colours; drop-down lists for data validation.
 - **Later (planned, no date):** fill PDF forms and add notes to PDF pages; change text and table cells in Word files and add
   comments; change slide text and speaker notes in PowerPoint files, hide slides and change their order.
 - **After that (planned, no date):** rotate, delete and reorder PDF pages; track changes in Word files; delete and copy slides.

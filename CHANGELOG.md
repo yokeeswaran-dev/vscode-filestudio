@@ -7,6 +7,137 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-26
+
+### Changed
+
+#### All formats
+
+- **A new, modern look.** The tools sit in soft groups on one calm surface, without grey bars. Buttons are larger, corners
+  are round, and colour marks only what is on.
+- Menus, dialogs, the find bar and tooltips have one look in every format, and all icons have the same line width.
+- Text in the tools is easier to read in tinted themes, for example Solarized Light.
+- The control with the keyboard focus has a clear ring around it, also a link on a PDF page.
+- In a low panel the toolbar is smaller, so you see more of the file.
+- The loading message comes only when a file needs more than a moment, and nothing jumps when the file is there.
+- When a file cannot be shown, you see the reason, what you can do and one button. Files without content say so in the
+  same calm way.
+- A long message above the file (for example about content that is not shown) uses up to three lines. Before, it was cut
+  after one line.
+
+#### Word (`.docx`)
+
+- Easier to read: larger text, clear headings, calm tables, quotes and code blocks, on a page over a soft background. In a
+  narrow panel the text uses the full width.
+- Text in a code font has the same light grey box as in Markdown.
+- The note about formatting that may differ from Word is a small, quiet line above the page. Click it to see the details.
+
+#### PDF (`.pdf`)
+
+- The find button and the zoom tools are now on the right, as in Markdown. The outline has larger rows.
+- In a narrow panel the tools stay on one line: zoom and fit move to a **More** menu, which shows the zoom and stays open
+  while you zoom in or out. The outline lies over the pages. It closes when you choose an entry, press Escape or click the
+  page, and it comes back when the panel is wide.
+- A PDF opens at the very top, with a small gap above the first page.
+- Find marks the matches in the same colour as in the other formats, and the current match has a frame. Before, they were pink
+  and pale green.
+- The question for a password is clearer, without tools that do nothing yet, and the pages no longer show a blue
+  frame when the file opens.
+
+#### PowerPoint (`.pptx`)
+
+- Rounded thumbnails with a clear mark on the current slide, and larger speaker notes.
+- In a narrow panel zoom and speaker notes move to the **More** menu, and the thumbnails lie over the slide.
+  They close when you choose a slide (click or Enter), press Escape or click the slide, and come back in a wide panel.
+
+#### Spreadsheets (`.xlsx`, `.csv`, `.tsv`, `.psv`, `.ssv`)
+
+- **Toolbar:** new icons, and always one row. In a narrow panel the tools that do not fit are in a **More** menu (`…`), with
+  their names. The toolbar shows the number format, the font colour and the fill colour of the selected cell.
+- **Colours:** the font, fill and tab colour menus are now a palette of 40 colours, from light to dark, with the name of
+  each colour. The row **In this file** has the other colours of the sheets you opened. The colour in use has a
+  frame.
+- **Number format:** the menu shows how the number or the date of your cell looks in each format. New: Thousands, Whole number, Euro,
+  Pound, Rupee and ISO date. A format of the file that is not in the list is there as **Custom** with its code.
+- **Borders:** new **Outside borders** and **Thick outside borders** around the selected cells, and clearer pictures.
+- **Sort and filter** has its own toolbar button. A long filter list has a search box: type, then press Enter to see only
+  what was found. When you clear the search, your own choice is back. The list says how many values are on. The button
+  has a full, coloured funnel while the sheet has a filter.
+- **White page:** in a dark theme, the sun button in the status bar shows an `.xlsx` workbook on white, as in Excel. FileStudio
+  remembers your choice.
+- **Right-click menus** have icons and clearer groups, and start with **Copy** and **Paste**. The menu of a sheet tab opens above the tabs, so you still see the tab.
+- **Copy:** a dashed line shows the copied cells until you press Escape or change something.
+- **Find:** a new button at the end of the formula bar opens Find (the same as Ctrl+F). All matches have a colour in the grid.
+- **Sheet tabs** are larger and round, and they do not move when you open another sheet. A line shows the tab colour.
+  When there are too many tabs, a button lists all sheets with their colours. Type the first letters of a name to go to it.
+- A `.csv` or other text table has only one sheet, so it has no tab bar now and shows one more row. Its columns have more
+  room between them.
+- **Status bar:** the size says "61 rows × 7 columns", and the results (Sum, Average and more) are easier to read. Click a
+  result to copy it. A filter shows as a button: click it to see all rows again.
+- An empty sheet or file says what you can do first.
+- A long title in a frozen column is no longer cut at the frozen line.
+- The blue frame around the grid shows only when you reach the grid with the keyboard.
+- The colours, fonts and sizes of your cells do not change.
+
+#### Markdown (`.md`, `.markdown`)
+
+- **A page that is easy to read.** The text is larger, with more space, in a centred column. Headings are strong and clear.
+  If you set `markdown.preview.fontSize`, your size stays, and the column grows with it.
+- The new **Full width** button in the toolbar gives the text the whole panel. FileStudio remembers your choice for every
+  Markdown file.
+- Code blocks, tables, quotes, notes, details and front matter are soft, round cards. A code block shows the name of its
+  language, and tags in the front matter are small labels.
+- The match that Find is at is easy to read in every theme, and so are the colours of code.
+- Diagrams have softer colours and round corners that fit the page.
+- **Edit looks the same as the Preview:** the same text, lists, task boxes, tables and code. When you switch, the text stays
+  in its place.
+- In Edit, a wide table scrolls sideways in its own frame, as in the Preview. The page does not move, and the table stays at
+  its place when you select a row or a column.
+- In a narrow panel the tools stay on one line: **Text edit**, Find and zoom move to the **More** menu.
+- Links are underlined in the high contrast themes. In the other themes, Edit now follows the VS Code setting
+  `accessibility.underlineLinks`, as the Preview does.
+- In Edit, a block that you edit as Markdown text says what it is, for example **Front matter** or **HTML**.
+- The tools for selected text, links, tables and blocks, and the "/" menu, have the look of the other menus.
+- The contents panel is calmer, and it marks the heading you read. With 10 or more headings it has a **search field** (or
+  type a letter in the list) and a button that **collapses or expands all** parts. In a narrow panel, a click on the page
+  closes it.
+- **Link to a heading:** point at a heading in the Preview and click the link button, or press Ctrl+C on an entry of the
+  contents panel. FileStudio copies a link such as `guide.md#install`.
+- **Edit has an Insert button** in the toolbar. It opens the same menu as the "/" key, with lists, code and tables in reach. The
+  menu shows what you can type instead, for example `#` for a heading.
+- Code blocks keep their colours in Edit. A long code block (more than about 40 lines) has one colour there, so typing stays
+  fast. The Preview shows all colours.
+- In Edit, the text of selected table cells stays easy to read.
+- An empty file has a **Start writing** button in the Preview. A file with only parts that are not shown, for example a
+  comment, says so.
+- A table with an empty header row no longer shows an empty grey line in the Preview.
+- The buttons for tables, blocks and selected text in Edit say what they do when you point at them,
+  and a screen reader reads their names.
+- A printed page has no toolbar and no panel, and long code lines wrap.
+
+### Fixed
+
+#### Spreadsheets (`.xlsx`)
+
+- You can format a whole column or row: click its header, then choose Bold, a colour or a number format. Before, a small
+  workbook refused this with "more than 100,000 cells in use".
+- A column that you insert between two columns with the same column format shows this format and width at once. Before,
+  you saw them only after you saved and opened the file again.
+- The default column width is right in files that set it with `baseColWidth`.
+- A damaged file with a very long number format no longer blocks VS Code for many seconds when it opens.
+- A click on a sheet tab is no longer lost when your last change (for example a duplicated sheet or a new row) is finished
+  while the mouse button is down. Before, the wrong sheet could stay open.
+
+#### Markdown (`.md`, `.markdown`)
+
+- In Edit, the "/" menu closes when you click a tool or a place outside the text. Before, it stayed open and took the next
+  Enter, and a block could be added to the file.
+- In Edit, a jump with the contents panel also moves the text cursor there, so typing and **Insert** go on at that heading.
+- Edit opens again after a tab was closed while its files were loading. VS Code can keep such a file cut short, and then
+  FileStudio went back to Preview each time.
+- In Edit, the lines break at the same words as in Preview, so the text no longer moves by a line when you switch.
+- In a panel of about 500 pixels, the toolbar stays on one line when **Edit anyway** shows.
+
 ## [0.2.2] - 2026-12-25
 
 ### Added
@@ -549,7 +680,8 @@ First public release. This version is **view-only**.
 - Links to other slides and to web pages.
 - Banner that lists content the viewer does not show (video, audio, embedded objects and more).
 
-[Unreleased]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.1.2...v0.2.0

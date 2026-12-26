@@ -335,7 +335,8 @@ export type EditIntent =
   | { kind: 'sort'; sheetId: SheetId; range: Range; key: number; desc: boolean; header: boolean } // key = absolute column
   | { kind: 'replaceAll'; query: FindQuery; replace: string } // scope inside the query
   // ---- xlsx only (P4) ----
-  | { kind: 'style'; sheetId: SheetId; ranges: Range[]; delta: StyleDelta }
+  /** `outline`: the border sides of `delta` go on the outer edge of each range only (Excel's Outside Borders). */
+  | { kind: 'style'; sheetId: SheetId; ranges: Range[]; delta: StyleDelta; outline?: boolean }
   | { kind: 'merge' | 'unmerge'; sheetId: SheetId; range: Range }
   | { kind: 'resize'; sheetId: SheetId; axis: 'row' | 'col'; index: number[]; size: number | null } // px; null = default/auto height
   | { kind: 'sheetAdd'; index: number; name?: string }
@@ -451,6 +452,12 @@ interface XCommentParser extends XParser {
   /** The <t> parser of a note written without runs. */
   fvPlainText?: XParser;
 }
+/** ExcelJS' parser of <sheetFormatPr> (an internal module; see patchDisplayFixes). */
+interface XSheetFormatParser {
+  model?: { defaultColWidth?: number };
+  parseOpen(node: { name: string; attributes?: Record<string, string | undefined> }): boolean;
+}
+const SheetFormatXform = require('exceljs/lib/xlsx/xform/sheet/sheet-format-properties-xform') as { prototype: XSheetFormatParser } | undefined;
 const CommentXform = require('exceljs/lib/xlsx/xform/comment/comment-xform') as { prototype: XCommentParser } | undefined;
 const TextXform = require('exceljs/lib/xlsx/xform/strings/text-xform') as (new () => XParser) | undefined;
 
@@ -793,6 +800,11 @@ const COL_STYLE_MARGIN = 256;
 
 const ptToPx = (pt: number): number => Math.round((pt * 4) / 3);
 const widthToPx = (chars: number): number => Math.round(chars * MDW);
+/** The default column width (characters) that Excel makes from `baseColWidth`: whole 8 px steps, 64 px = 9.140625. */
+function baseColWidthChars(base: number): number {
+  const px = Math.ceil(((base > 0 && base < 256 ? base : 8) * MDW + 5) / 8) * 8;
+  return Math.floor((px / MDW) * 256) / 256;
+}
 
 /** Excel's builtin number formats (en-US), by numFmtId. */
 const BUILTIN_NUMFMTS: Record<number, string> = {
@@ -4059,7 +4071,7 @@ export interface LoadOptions {
  * threaded comments are read (readThreadedComments), and the _xHHHH_ escapes
  * of inline strings and formula results are decoded (patchCellParser).
  * Numbers in unit formats with a literal 'm' stay numbers and <b val="0"/> is
- * read as not bold (patchDisplayFixes); loadedBytes(workbook) is `data` itself.
+ * read as not bold, `baseColWidth` gives the default column width (patchDisplayFixes); loadedBytes(workbook) is `data` itself.
  */
 export async function loadWorkbook(data: Uint8Array, options?: LoadOptions): Promise<ExcelJS.Workbook> {
   const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
@@ -5005,7 +5017,21 @@ function patchDisplayFixes(): void {
     numFmt.parseOpen = function parseOpenKeepingCode(this: XNumFmtParser, node): boolean {
       const handled = numFmtOpen.call(this, node);
       const code = node.attributes?.formatCode;
-      if (handled && this.model && typeof this.model === 'object' && typeof code === 'string') rawFormatCodes.set(this.model, code);
+      if (handled && this.model && typeof this.model === 'object' && typeof code === 'string') {
+        rawFormatCodes.set(this.model, code);
+        // Longer than the 255 characters Excel allows: utils.isDateFmt takes quadratic time on it, for every cell (FileStudio uses the raw code).
+        if (code.length > 255) this.model.formatCode = 'General';
+      }
+      return handled;
+    };
+  }
+  const format = SheetFormatXform?.prototype;
+  const formatOpen = format?.parseOpen;
+  if (format && typeof formatOpen === 'function') {
+    format.parseOpen = function parseOpenBaseWidth(this: XSheetFormatParser, node): boolean {
+      const handled = formatOpen.call(this, node);
+      const base = node.attributes?.baseColWidth;
+      if (handled && base && this.model && !((this.model.defaultColWidth ?? 0) > 0)) this.model.defaultColWidth = baseColWidthChars(Number(base));
       return handled;
     };
   }
@@ -5692,6 +5718,24 @@ export class WorkbookModel implements GridSource {
   lineStyleOf(id: SheetId, axis: 'row' | 'col', lineId: number): number | undefined {
     const ctx = this.ctxOf(id);
     return ctx ? this.lineStyle(ctx, axis, lineId) : undefined;
+  }
+
+  /**
+   * (0.2.3) Format and width of columns inserted at `at` (already in the map): a <col> range over both neighbours grows in the
+   * file (shiftColsXml), so the new columns get what the neighbours share. undefined = the neighbours differ, or have nothing.
+   */
+  insertedColProps(id: SheetId, at: number, count: number): LineProps | undefined {
+    const ctx = this.ctxOf(id);
+    if (!ctx || at < 1 || at + count >= MAX_COLS) return undefined;
+    const [left, right] = [at - 1, at + count].map((c) => {
+      const colId = ctx.view.colMap.get(c);
+      const column = colId < NEW_COL_BASE ? ctx.ws._columns?.[colId] : undefined;
+      const set = ctx.view.colProps.get(colId)?.size;
+      const width = column?.isCustomWidth ? column.width : undefined;
+      return { s: this.lineStyle(ctx, 'col', colId), size: set ?? (set === undefined && width !== undefined ? widthToPx(width) : undefined), width: set === undefined ? width : undefined, hidden: !!column?.hidden };
+    });
+    if (left.hidden || right.hidden || left.s !== right.s || left.size !== right.size || left.width !== right.width) return undefined;
+    return left.s === undefined && left.size === undefined ? undefined : { ...(left.s === undefined ? {} : { s: left.s }), ...(left.size === undefined ? {} : { size: left.size }) };
   }
 
   /** Positions of the rows / columns of a sheet that have their own format now (a format edit of a whole column / row crosses them). */
@@ -8946,17 +8990,31 @@ function planStyle(m: WorkbookModel, i: Extract<EditIntent, { kind: 'style' }>):
   if (whole && m.filterHidesSomeRow(sheetId)) {
     return { blocked: [{ code: 'unsupported', message: 'A filter hides rows of this sheet. Clear the filter before formatting whole rows or columns.', where: [sheetWhere(m, sheetId, ranges[0])] }] };
   }
+  if (whole && i.outline) return { blocked: [{ code: 'unsupported', message: 'Select cells, not whole rows or columns, to draw a border around them.', where: [sheetWhere(m, sheetId, ranges[0])] }] };
   const patch: CellPatch = { style: [delta] };
+  /** `outline`: the sides of a cell that get the line (one shared patch for each combination); `top` / `bottom`: its row is an edge of range g. */
+  const edgePatches = new Map<string, CellPatch>();
+  const edgePatch = (g: Range, r: number, c: number, top: boolean, bottom: boolean): CellPatch | undefined => {
+    const on = { top, bottom, left: c === g.c0, right: c === g.c1 };
+    const before = cells.get(r * MAX_COLS + c)?.[2].style?.[0].border; // of a range that overlaps this one
+    const sides = (['top', 'bottom', 'left', 'right'] as const).filter((side) => (on[side] || before?.[side] !== undefined) && delta.border?.[side] !== undefined);
+    if (!sides.length) return undefined;
+    const key = sides.join();
+    let p = edgePatches.get(key);
+    if (!p) edgePatches.set(key, (p = { style: [{ border: Object.fromEntries(sides.map((side) => [side, delta.border?.[side]])) }] }));
+    return p;
+  };
   const cells = new Map<number, [number, number, CellPatch]>();
   const rows = new Set<number>();
   const cols = new Set<number>();
   let tooMany = false;
-  const add = (r: number, c: number): void => {
+  const set = (r: number, c: number, p: CellPatch): void => {
     const key = r * MAX_COLS + c;
-    if (cells.has(key)) return;
-    cells.set(key, [r, c, patch]);
+    if (cells.has(key) && !i.outline) return;
+    cells.set(key, [r, c, p]);
     if (cells.size > MAX_EDIT_CELLS) tooMany = true;
   };
+  const add = (r: number, c: number): void => set(r, c, patch);
   const merges = m.mergesOf(sheetId);
   for (const g0 of ranges) {
     if (tooMany) break;
@@ -8980,7 +9038,13 @@ function planStyle(m: WorkbookModel, i: Extract<EditIntent, { kind: 'style' }>):
     if ((g.r1 - g.r0 + 1) * (g.c1 - g.c0 + 1) > MAX_EDIT_CELLS) return { invalid: EDIT_TOO_LARGE_TEXT };
     for (let r = g.r0; r <= g.r1 && !tooMany; r++) {
       if (m.filterHidesRow(sheetId, r)) continue; // Excel formats the visible cells of a filtered range
-      for (let c = g.c0; c <= g.c1; c++) add(r, c);
+      // Excel (BorderAround): the hidden rows split the range into visible blocks, each with its own border.
+      const top = i.outline && (r === g.r0 || m.filterHidesRow(sheetId, r - 1));
+      const bottom = i.outline && (r === g.r1 || m.filterHidesRow(sheetId, r + 1));
+      for (let c = g.c0; c <= g.c1; c++) {
+        const p = i.outline ? edgePatch(g, r, c, !!top, !!bottom) : patch;
+        if (p) set(r, c, p);
+      }
     }
   }
   if (tooMany) return { invalid: EDIT_TOO_LARGE_TEXT };
@@ -9679,7 +9743,8 @@ function referencePass(
 // follow their ids: the maps move (IndexMap.splice), nothing is copied. Every formula of every sheet (loaded:
 // SheetView.formulas, typed: the overlay), every conditional format, validation and defined name goes through the S1
 // shifter; merges, arrays, tables, the autoFilter, frozen panes and pictures move with it (SheetView.objects). Inserted
-// cells are unformatted (a documented difference from Excel, which copies the neighbour format). The last rows /
+// cells are unformatted (a documented difference from Excel, which copies the neighbour format), but a column between two
+// columns with the same column format gets it (insertedColProps). The last rows /
 // columns leave the grid on an insert: that is refused when they hold anything.
 
 type AxisKind = 'insertRows' | 'deleteRows' | 'insertCols' | 'deleteCols';
@@ -10849,6 +10914,11 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
         m.claimIds(id, axis, ids[0] + ids[1]);
         const inverse: RefOp | undefined = e.after.ops.length === 1 ? { kind: 'axis', sheet: m.sheetNames()[m.sheetIndexOf(id)], axis, at: op.at, count: op.count, insert: !insert } : undefined;
         applyStructureChange(m, ch, record ? s2b : undefined, inverse);
+        const lineProps = op.kind === 'insertCols' ? m.insertedColProps(id, op.at, op.count) : undefined;
+        for (let k = 0; lineProps && k < op.count; k++) {
+          if (record) props.push([id, 'col', ids[0] + k, undefined]);
+          view.colProps.set(ids[0] + k, lineProps);
+        }
         break;
       }
       case 'sort': {
@@ -13305,6 +13375,9 @@ export function editGrowsBytesTooLarge(baseBytes: number, appliedGrowth: number,
   return baseBytes + appliedGrowth + opsGrowthBytes(plan.after.ops) > limit ? XLSX_EDIT_BYTES_TOO_LARGE_TEXT : undefined;
 }
 
+export const XLSX_ROW_STYLE_TOO_LARGE_TEXT =
+  'The columns of this sheet have a format, so a format of the whole row must write a cell in each of these columns (more than 100,000 cells in use). Select only the cells you need. It was not applied.';
+
 export const XLSX_EDIT_GROWS_TOO_LARGE_TEXT =
   'This change would make the workbook too large to edit safely in this version (more than 100,000 cells in use). It was not applied.';
 
@@ -13317,15 +13390,26 @@ export function editGrowsTooLarge(m: WorkbookModel, plan: Edit): string | undefi
   const sheet = plan.sheetId === null ? undefined : m.sheetMeta(plan.sheetId);
   if (!sheet || !plan.range || plan.kind === 'clear') return undefined;
   if (plan.sheetId !== null && m.isLazy(plan.sheetId)) return undefined; // a big sheet: the byte rule (editGrowsBytesTooLarge) applies
-  const rows = Math.max(sheet.rowCount, plan.range.r1 + 1);
-  const cols = Math.max(sheet.colCount, plan.range.c1 + 1);
+  let { r1, c1 } = plan.range;
+  if (plan.kind === 'style') {
+    // The range of a whole row / column reaches to the end of the sheet, but only its cells and formatted rows count as used.
+    r1 = c1 = 0;
+    for (const op of plan.after.ops) {
+      if (op.kind === 'cells') for (const [r, c] of op.cells) [r1, c1] = [Math.max(r1, r), Math.max(c1, c)];
+      else if (op.kind === 'rowProps') r1 = Math.max(r1, op.rows[op.rows.length - 1]);
+    }
+  }
+  const rows = Math.max(sheet.rowCount, r1 + 1);
+  const cols = Math.max(sheet.colCount, c1 + 1);
   if (rows === sheet.rowCount && cols === sheet.colCount) return undefined;
   let cells = rows * cols;
   for (let i = 0, id = m.sheetIdAt(0); id !== undefined; id = m.sheetIdAt(++i)) {
     const other = id === plan.sheetId || m.isLazy(id) ? undefined : m.sheetMeta(id);
     if (other) cells += other.rowCount * other.colCount;
   }
-  return cells > XLSX_EDIT_LIMITS.cells ? XLSX_EDIT_GROWS_TOO_LARGE_TEXT : undefined;
+  if (cells <= XLSX_EDIT_LIMITS.cells) return undefined;
+  const crossing = cols > sheet.colCount && plan.after.ops.some((op) => op.kind === 'rowProps');
+  return crossing ? XLSX_ROW_STYLE_TOO_LARGE_TEXT : XLSX_EDIT_GROWS_TOO_LARGE_TEXT;
 }
 
 /** Text for a workbook the save path cannot patch (`reason` from checkPatchable); there is no "Edit anyway". */
@@ -15742,6 +15826,17 @@ interface ColSegment {
   max: number;
   attrs: Map<string, XmlAttr>;
   xml?: string;
+  /** An op changed it (not only a split). */
+  changed?: boolean;
+}
+
+/** The width attribute of a column with the default width: `defaultColWidth`, else as Excel makes it from `baseColWidth`. */
+function defaultColWidthText(maskedHead: string): string {
+  const tag = /<(?:[\w.-]+:)?sheetFormatPr(?=[\s/>])[^>]*>/.exec(maskedHead)?.[0];
+  const attrs = tag ? parseXmlAttrs(tag) : undefined;
+  const own = Number(attrs && xmlAttrText(attrs, 'defaultColWidth'));
+  if (own > 0) return String(own);
+  return String(baseColWidthChars(Number((attrs && xmlAttrText(attrs, 'baseColWidth')) || 8)));
 }
 
 /** The <cols> element of a sheet head (if any) and its <col> ranges, in order (PatchError when not valid). */
@@ -15780,7 +15875,7 @@ function readColSegments(head: string, P: string, where: string): { masked: stri
 
 /**
  * The sheet head with colProps ops applied: <col> ranges are split where a change starts or ends, changed pieces
- * get width + customWidth (or lose them for width null) and a derived style; equal neighbours are joined again and a
+ * get width + customWidth (or lose them for width null) and a derived style (then always with a width: Excel hides a <col> without one); equal neighbours are joined again and a
  * <col> left without attributes is dropped. Unchanged <col> elements keep their text. A missing <cols> is added just
  * before <sheetData> (its place in the schema order).
  */
@@ -15788,7 +15883,9 @@ function patchColsXml(head: string, P: string, ops: readonly ColPropsOp[], style
   const read = readColSegments(head, P, where);
   const { masked, el } = read;
   let segs = read.segs;
-  const change = (attrs: Map<string, XmlAttr>, op: ColPropsOp): void => {
+  const change = (seg: ColSegment, op: ColPropsOp): void => {
+    const { attrs } = seg;
+    seg.changed = true;
     if (op.width === null) {
       attrs.delete('width');
       attrs.delete('customWidth');
@@ -15816,7 +15913,7 @@ function patchColsXml(head: string, P: string, ops: readonly ColPropsOp[], style
       const gap = (to: number): void => {
         if (pos > to) return;
         const seg: ColSegment = { min: pos, max: to, attrs: new Map() };
-        change(seg.attrs, op);
+        change(seg, op);
         next.push(seg);
         pos = to + 1;
       };
@@ -15831,11 +15928,11 @@ function patchColsXml(head: string, P: string, ops: readonly ColPropsOp[], style
           continue;
         }
         gap(Math.min(b, s.min - 1));
-        if (s.min < a) next.push({ min: s.min, max: a - 1, attrs: new Map(s.attrs) });
+        if (s.min < a) next.push({ min: s.min, max: a - 1, attrs: new Map(s.attrs), changed: s.changed });
         const mid: ColSegment = { min: Math.max(s.min, a), max: Math.min(s.max, b), attrs: new Map(s.attrs) };
-        change(mid.attrs, op);
+        change(mid, op);
         next.push(mid);
-        if (s.max > b) next.push({ min: b + 1, max: s.max, attrs: new Map(s.attrs) });
+        if (s.max > b) next.push({ min: b + 1, max: s.max, attrs: new Map(s.attrs), changed: s.changed });
         pos = mid.max + 1;
       }
       gap(b);
@@ -15846,6 +15943,7 @@ function patchColsXml(head: string, P: string, ops: readonly ColPropsOp[], style
   const joined: ColSegment[] = [];
   for (const s of segs) {
     if (!s.xml && !s.attrs.size) continue;
+    if (s.changed && !s.attrs.has('width')) setXmlAttr(s.attrs, 'width', defaultColWidthText(masked));
     const prev = joined[joined.length - 1];
     if (prev && prev.max + 1 === s.min && (!prev.xml || !s.xml) && emitXmlAttrs(prev.attrs) === emitXmlAttrs(s.attrs)) {
       joined[joined.length - 1] = { min: prev.min, max: s.max, attrs: prev.attrs };
@@ -18748,7 +18846,7 @@ async function verifyStructure(
           const attrs = at(segs, c + 1)?.attrs ?? new Map<string, XmlAttr>();
           const got = xmlAttrText(attrs, 'width');
           const custom = xmlAttrText(attrs, 'customWidth');
-          const ok = width === null ? got === undefined : got !== undefined && Number(got) === Number(numberText(width, where)) && (custom === '1' || custom === 'true');
+          const ok = width === null ? got === undefined || (custom === undefined && got === defaultColWidthText(maskXmlMarkup(head, true, where))) : got !== undefined && Number(got) === Number(numberText(width, where)) && (custom === '1' || custom === 'true');
           if (!ok) fail(`${where}: the width of column ${indexToCol(c)} is not the expected one`);
         }
         // Columns no op changed: same attributes as before (checked once per piece between range edges).

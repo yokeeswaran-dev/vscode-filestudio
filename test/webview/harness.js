@@ -119,8 +119,11 @@ function page(kind, fileName, theme, origin) {
   html { scrollbar-color: var(--vscode-scrollbarSlider-background) var(--vscode-editor-background); }
   body { background-color: transparent; color: var(--vscode-editor-foreground); font-family: var(--vscode-font-family); font-weight: var(--vscode-font-weight); font-size: var(--vscode-font-size); margin: 0; padding: 0 20px; }
   img, video { max-width: 100%; max-height: 100%; }
-  a, a code { color: var(--vscode-textLink-foreground); }
-  code { font-family: var(--monaco-monospace-font); color: var(--vscode-textPreformat-foreground); }
+  a { color: var(--vscode-textLink-foreground); }
+  a code { color: var(--vscode-textPreformat-foreground); text-decoration: underline; }
+  code { font-family: var(--monaco-monospace-font); color: var(--vscode-textPreformat-foreground); background-color: var(--vscode-textPreformat-background); padding: 1px 3px; border-radius: 4px; }
+  pre code { background-color: transparent; padding: 0; }
+  blockquote { background: var(--vscode-textBlockQuote-background); border-color: var(--vscode-textBlockQuote-border); }
 </style>
 <script nonce="${nonce}">
 (function () {
@@ -561,6 +564,26 @@ function docxHost(fileName, build) {
   return host;
 }
 
+/** PowerPoint view: the outline at init, then each slide on request, like PptxViewerProvider. */
+function pptxHost(fileName, build) {
+  let deck;
+  const host = {
+    kind: 'pptx',
+    fileName,
+    log: [],
+    async receive(msg) {
+      if (msg.type === 'log') host.log.push(msg);
+      if (msg.type === 'ready') {
+        deck = await renderer('pptx').renderPptx(new Uint8Array(await build()));
+        return [{ type: 'init', kind: 'pptx', fileName, deck: deck.meta }];
+      }
+      if (msg.type === 'getSlide') return [{ type: 'slide', reqId: msg.reqId, index: msg.index, slide: deck.getSlide(msg.index) }];
+      return [];
+    },
+  };
+  return host;
+}
+
 /** PDF view: header check like PdfViewerProvider, then the bytes served at /res/<fileName> (pdf.js loads them). */
 function pdfHost(fileName, build) {
   const P = renderer('pdf');
@@ -795,5 +818,5 @@ function grid(view) {
 
 module.exports = {
   ROOT, DIST, SAMPLES, BROWSER, SKIP, REQUIRE_BROWSER, sleep, colName,
-  renderer, buildCsp, startHarness, suite, sheetHost, csvHost, markdownHost, docxHost, pdfHost, sample, grid,
+  renderer, buildCsp, startHarness, suite, sheetHost, csvHost, markdownHost, docxHost, pdfHost, pptxHost, sample, grid,
 };
