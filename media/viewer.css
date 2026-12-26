@@ -3846,6 +3846,19 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   white-space: nowrap;
   color: var(--fs-muted);
 }
+@media (min-width: 481px) {
+  /* One row also with the wide letters of some system fonts: "Edit anyway" gives way. */
+  .md-toolbar {
+    flex-wrap: nowrap;
+  }
+  .md-toolbar > .md-anyway {
+    display: block;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
 .md-body {
   position: relative;
   flex: 1 1 auto;
@@ -4086,6 +4099,9 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   --crepe-base-font-size: var(--md-size);
   --crepe-shadow-1: var(--fs-shadow);
   --crepe-shadow-2: var(--fs-shadow);
+}
+.md-wysiwyg .milkdown .ProseMirror {
+  white-space: pre-wrap; /* not break-spaces: with it a space at a line end wraps, and the lines break elsewhere than in the Preview */
 }
 .md-wysiwyg .milkdown .md-page {
   min-height: 100%;

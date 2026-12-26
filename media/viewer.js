@@ -18161,8 +18161,10 @@ function mdwLoad() {
       import('@milkdown/kit/preset/commonmark'),
       import('@milkdown/kit/component/table-block'),
     ]).then(
-      ([builder, listItem, linkTooltip, toolbar, table, cursor, blockEdit, placeholder, core, transformer, utils,
-        proseState, history, trailing, upload, remarkStringify, remarkGfm, commonmark, tableBlock]) => {
+      (modules) => {
+        if (modules.some((module) => !Object.keys(module).length)) throw new Error('A program file is empty.');
+        const [builder, listItem, linkTooltip, toolbar, table, cursor, blockEdit, placeholder, core, transformer, utils,
+          proseState, history, trailing, upload, remarkStringify, remarkGfm, commonmark, tableBlock] = modules;
         mdwKeepTables(tableBlock.TableNodeView);
         return {
           builder, listItem, linkTooltip, toolbar, table, cursor, blockEdit, placeholder, core, transformer, utils,
@@ -18517,6 +18519,15 @@ const mdw = {
   draw: null,
 };
 
+/** A tab that closes while its files load leaves them cut short in VS Code's cache, and every new page gets them again. */
+async function mdwDropFileCache() {
+  try {
+    for (const name of await caches.keys()) if (name.startsWith('vscode-resource-cache')) await caches.delete(name);
+  } catch (err) {
+    logError('Could not clear the file cache', err);
+  }
+}
+
 /**
  * Starts the editor for the current mode (called when the mode becomes WYSIWYG and when the view is shown in it).
  * Loads the lazy chunk, creates the editor once, builds the document from the host's blocks and runs the self-check.
@@ -18533,10 +18544,11 @@ async function mdwEnter() {
   /** @type {MdwModules} */
   let mw;
   try {
+    if (mdx.reloaded) await mdwDropFileCache();
     mw = await mdwLoad();
   } catch (err) {
     if (session !== mdw.session || mdx.reloading) return;
-    // VS Code can deliver a broken program file once, and a page keeps a broken module: only a new page can load it again.
+    // VS Code can deliver a broken program file, and a page keeps a broken module: only a new page can load it again.
     if (!mdx.reloaded) {
       mdx.reloading = true;
       log('warn', `Could not load the Edit mode editor, loading the page again: ${mdErrorMessage(err)}`);

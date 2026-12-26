@@ -253,6 +253,25 @@ const b = 1;
 Text ${i} c.${' and some more'.repeat(20)}
 `).join('\n');
 
+  test('the lines break at the same words in Preview and Edit, at any width', async (h) => {
+    await h.use(mdHost('wrap.md', SECTIONS), { width: 420, height: 600 }, async (view) => {
+      const heights = async (root) => {
+        const all = {};
+        for (let width = 390; width < 410; width++) {
+          await view.page.setViewport({ width, height: 600 });
+          await view.settle();
+          all[width] = await view.eval((root) => [...document.querySelectorAll(`${root} .md-page > p`)].map((p) => Math.round(p.getBoundingClientRect().height)).join(' '), root);
+        }
+        return all;
+      };
+      const preview = await heights('.md-view');
+      assert.ok(preview[400].includes(' '), 'paragraphs found');
+      await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
+      await waitEditor(view);
+      assert.deepEqual(await heights('.md-wysiwyg'), preview);
+    });
+  });
+
   for (const width of [420, 900]) {
     test(`${width} px: at 30 scroll places the text stays where it is, to Edit and back`, async (h) => {
       await h.use(mdHost('places.md', SECTIONS), { width, height: 600 }, async (view) => {
@@ -268,6 +287,7 @@ Text ${i} c.${' and some more'.repeat(20)}
           await view.eval((y) => (document.querySelector('.md-view').scrollTop = y), 37 + i * 83);
           await view.settle();
           const was = await places('.md-view');
+          if (!Object.keys(was).length) continue; // only a list, code and a table in view (depends on the font)
           for (const [mode, root] of [['wysiwyg', '.md-wysiwyg'], ['preview', '.md-view']]) {
             await click(mode);
             if (mode === 'wysiwyg') await waitEditor(view);

@@ -7,6 +7,7 @@
 const assert = require('node:assert/strict');
 const vscode = require('vscode');
 const h = require('./helpers');
+const { connection } = require('./webview-driver');
 
 /** 300 source lines: a paragraph on every even line, a heading every 20 lines. */
 const DOC = Array.from({ length: 150 }, (_, i) => (i % 10 === 0 ? `## Heading ${i * 2}` : `Paragraph at line ${i * 2}.`)).join('\n\n') + '\n';
@@ -170,6 +171,41 @@ suite('Markdown round trip with Text edit (0.2.2, real VS Code)', () => {
       assert.equal(t.state(uri.toString()).viewReady, false, 'the old page is gone');
       await webviewReady(t, uri);
       await h.sleep(1000); // the webview would tell the host if it went to another mode
+      assert.equal(t.state(uri.toString()).markdownMode, 'wysiwyg');
+    } finally {
+      await h.closeAll();
+      h.deleteFile(uri);
+    }
+  });
+
+  test('VS Code kept an empty program file (a tab closed while it loaded): Edit still opens', async () => {
+    const { uri, t } = await openCopy('zz-flow-empty.md');
+    const cdp = await connection();
+    /** Runs `fn` in the frame of our page (`.md-app`). */
+    const inPage = async (fn) => {
+      for (const ctx of cdp.contexts.values()) {
+        const found = await cdp.evaluate(ctx, () => !!document.querySelector('.md-app')).catch(() => false);
+        if (found) return cdp.evaluate(ctx, fn);
+      }
+    };
+    const editShown = () => inPage(() => !!document.querySelector('.md-wysiwyg:not([hidden]) .ProseMirror')).catch(() => false);
+    try {
+      await h.waitFor(() => inPage(() => !document.querySelector('[data-mode="wysiwyg"].md-mode-btn').hasAttribute('aria-disabled')), { message: 'the Edit button' });
+      await inPage(() => document.querySelector('[data-mode="wysiwyg"].md-mode-btn').click());
+      await h.waitFor(editShown, { timeout: 30_000, message: 'Edit' });
+      await textEdit(t, uri);
+      await wayBack(t, uri);
+      await h.waitFor(editShown, { timeout: 30_000, message: 'Edit after Text edit' });
+      const emptied = await inPage(async () => {
+        const cache = await caches.open((await caches.keys()).find((name) => name.startsWith('vscode-resource-cache')));
+        const file = (await cache.keys()).find((request) => /\/chunks\/table-block-/.test(request.url));
+        if (file) await cache.put(file, new Response('', { headers: (await cache.match(file)).headers }));
+        return !!file;
+      });
+      assert.ok(emptied, 'the file is in the cache');
+      await textEdit(t, uri);
+      await wayBack(t, uri);
+      await h.waitFor(editShown, { timeout: 30_000, message: 'Edit with the empty file' });
       assert.equal(t.state(uri.toString()).markdownMode, 'wysiwyg');
     } finally {
       await h.closeAll();

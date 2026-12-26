@@ -176,6 +176,8 @@ H.suite('markdown modes (P6)', ({ test }) => {
       h.use(mdHost('shift.md', DOC), { width }, async (view) => {
         const measure = () =>
           view.eval(() => [document.querySelector('.md-toolbar').getBoundingClientRect().height, document.querySelector('.md-body').getBoundingClientRect().top].map(Math.round));
+        // Verdana: as wide as the system font of many Linux desktops.
+        await view.eval(() => document.querySelectorAll('.md-toolbar, .md-toolbar *').forEach((e) => (e.style.fontFamily = 'Verdana')));
         const before = await measure();
         await view.eval(() => {
           document.querySelector('.md-status').textContent = 'FileStudio could not save your last change. The editor was reloaded from the file.';

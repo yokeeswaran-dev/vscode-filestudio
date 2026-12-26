@@ -133,6 +133,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - In Edit, the "/" menu closes when you click a tool or a place outside the text. Before, it stayed open and took the next
   Enter, and a block could be added to the file.
 - In Edit, a jump with the contents panel also moves the text cursor there, so typing and **Insert** go on at that heading.
+- Edit opens again after a tab was closed while its files were loading. VS Code can keep such a file cut short, and then
+  FileStudio went back to Preview each time.
+- In Edit, the lines break at the same words as in Preview, so the text no longer moves by a line when you switch.
+- In a panel of about 500 pixels, the toolbar stays on one line when **Edit anyway** shows.
 
 ## [0.2.2] - 2026-12-25
 
