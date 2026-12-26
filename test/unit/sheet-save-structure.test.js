@@ -230,9 +230,9 @@ test('colProps: <cols> ranges are split for changed columns and merged back when
   // Width back to 12 for C:D: the pieces are equal again and merge into one <col>.
   const { bytes: b2 } = await save(base, [{ kind: 'colProps', sheet: 1, cols: [2, 3], width: 20 }, { kind: 'colProps', sheet: 1, cols: [2, 3], width: 12 }]);
   assert.match(await part(b2, 'xl/worksheets/sheet1.xml'), /<cols><col min="1" max="5" width="12" customWidth="1"\/><col min="7"/);
-  // A new column (F) between two ranges, and width null: G keeps its style, F:F without anything is dropped.
+  // A new column (F) between two ranges, and width null: G keeps its style and gets the default width, F:F without anything is dropped.
   const { bytes: b3 } = await save(base, [{ kind: 'colProps', sheet: 1, cols: [5], width: 8 }, { kind: 'colProps', sheet: 1, cols: [6], width: null }]);
-  assert.match(await part(b3, 'xl/worksheets/sheet1.xml'), /<col min="1" max="5" width="12" customWidth="1"\/><col min="6" max="6" width="8" customWidth="1"\/><col min="7" max="7" style="1"\/><\/cols>/);
+  assert.match(await part(b3, 'xl/worksheets/sheet1.xml'), /<col min="1" max="5" width="12" customWidth="1"\/><col min="6" max="6" width="8" customWidth="1"\/><col min="7" max="7" style="1" width="9\.140625"\/><\/cols>/);
   const { bytes: b4 } = await save(base, [{ kind: 'colProps', sheet: 1, cols: [0, 1, 2, 3, 4], width: null }]);
   assert.match(await part(b4, 'xl/worksheets/sheet1.xml'), /<cols><col min="7" max="7" width="3" style="1" customWidth="1"\/><\/cols>/);
   const plain = await makeXlsx({ sheets: [{ name: 'S1', xml: sheetXml(ROWS3, { head: '<sheetFormatPr defaultRowHeight="15"/>' }) }] });
@@ -244,12 +244,12 @@ test('colProps: <cols> ranges are split for changed columns and merged back when
   await assert.rejects(S.buildXlsx(plain, [{ kind: 'colProps', sheet: 1, cols: [16384], width: 5 }]), isPatchError());
 });
 
-test('colProps: a style delta derives a column style; a new <col> for style only gets no width', async () => {
+test('colProps: a style delta derives a column style; a new <col> for style only gets the default width (Excel hides a <col> without one)', async () => {
   const head = '<cols><col min="1" max="1" width="12" style="1" customWidth="1"/></cols>';
   const base = await makeXlsx({ sheets: [{ name: 'S1', xml: sheetXml(ROWS3, { head }) }] });
   const { bytes } = await save(base, [{ kind: 'colProps', sheet: 1, cols: [0, 1], style: [{ italic: true }] }]);
   const out = await part(bytes, 'xl/worksheets/sheet1.xml');
-  const m = /<cols><col min="1" max="1" width="12" style="(\d+)" customWidth="1"\/><col min="2" max="2" style="(\d+)"\/><\/cols>/.exec(out);
+  const m = /<cols><col min="1" max="1" width="12" style="(\d+)" customWidth="1"\/><col min="2" max="2" style="(\d+)" width="9\.140625"\/><\/cols>/.exec(out);
   assert.ok(m && m[1] !== m[2] && Number(m[1]) >= 2, out);
   const { meta: mm } = await meta(bytes);
   assert.equal(mm.styles[mm.sheets[0].cols[1].s].font?.italic, true);

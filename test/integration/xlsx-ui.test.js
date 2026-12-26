@@ -5,6 +5,7 @@
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const fsp = require('node:fs/promises');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
 const vscode = require('vscode');
@@ -119,6 +120,22 @@ async function save(ctx) {
   return wb;
 }
 
+let finishSave = () => {};
+/** Stops the next save of this workbook just before its new file replaces the old one, until finishSave(). Returns: is it there? */
+function holdSave(ctx) {
+  const { rename } = fsp;
+  const wait = new Promise((resolve) => (finishSave = () => ((fsp.rename = rename), resolve())));
+  let held = false;
+  fsp.rename = async (from, to) => {
+    if (path.basename(to) === ctx.name) {
+      held = true;
+      await wait;
+    }
+    return rename(from, to);
+  };
+  return () => held;
+}
+
 async function reopen(ctx) {
   await h.closeAll();
   await show(ctx);
@@ -155,6 +172,7 @@ suite('xlsx UI against the real host (0.2.2 S5b)', () => {
   });
   setup(() => (mark = h.logMark()));
   teardown(async () => {
+    finishSave();
     await h.closeAll();
     h.assertNoLogProblems(h.logSince(mark), 'the test');
   });
@@ -214,6 +232,27 @@ suite('xlsx UI against the real host (0.2.2 S5b)', () => {
         throw new Error(`${ref} in the file: ${err.message}`);
       }
     }
+    await reopen(ctx);
+    await shows(ctx, edited);
+  });
+
+  uiTest('toolbar: a whole column and a whole row, by their headers; undo, redo, save, reopen', async () => {
+    const ctx = await open('whole');
+    const { t } = ctx;
+    await t.click('.fv-ch', 'B');
+    await act(ctx, () => pick('Number format', 'Currency')(t));
+    await t.click('.fv-rh', '3');
+    await act(ctx, () => t.tool('Bold'));
+    const edited = BASE.map((r) => r.slice());
+    for (const row of edited.slice(1)) if (row[1] !== '') row[1] = `$${Number(row[1]).toFixed(2)}`;
+    await shows(ctx, edited);
+    await undo(ctx, 2);
+    await shows(ctx, BASE);
+    await redo(ctx, 2);
+    const data = (await save(ctx)).getWorksheet('Data');
+    assert.equal(data.getColumn(2).numFmt, '"$"#,##0.00');
+    assert.ok(data.getColumn(2).width > 8, 'without a width, Excel hides the column');
+    assert.equal(data.getRow(3).font?.bold, true);
     await reopen(ctx);
     await shows(ctx, edited);
   });
@@ -656,7 +695,7 @@ suite('xlsx UI against the real host (0.2.2 S5b)', () => {
       for (let r = 1; r <= 9000; r++) big.addRow([r, `text ${r}`, r * 2, r / 3]);
     });
     const { t } = ctx;
-    /** Types into Big!A3 and saves; the edit that follows has to wait for the save. */
+    /** Types into Big!A3 and saves; the save is held, so the edit that follows has to wait for it until finishSave(). */
     const saving = async (text) => {
       await t.click('.fv-tab', 'Big');
       await t.cell('A', 3);
@@ -664,15 +703,16 @@ suite('xlsx UI against the real host (0.2.2 S5b)', () => {
         await t.type(text);
         await t.press('Enter');
       });
+      const running = holdSave(ctx);
       await t.press('Control+s');
-      await h.sleep(50);
+      await h.waitFor(running, { message: 'the save to write the file' });
     };
     await saving('5000');
     await act(ctx, async () => {
       await t.click('.fv-tab-add');
-      await h.sleep(200);
       await t.type('Title');
       await t.press('Enter');
+      finishSave();
     }, 2);
     assert.equal(await t.text('.fv-tab-active'), 'Sheet6');
     await saving('6000');
@@ -680,6 +720,8 @@ suite('xlsx UI against the real host (0.2.2 S5b)', () => {
       await tabMenu(ctx, 'Sums', 'Duplicate');
       await t.click('.fv-tab', 'Notes');
       await t.cell('B', 2);
+      assert.ok(!names(ctx).includes('Sums (2)'), 'the copy waits for the save');
+      finishSave();
     });
     assert.equal(await t.text('.fv-tab-active'), 'Notes');
     await act(ctx, async () => {

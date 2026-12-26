@@ -103,4 +103,19 @@ suite('Markdown Preview: links and settings (0.2.2, real VS Code)', () => {
     const sent = record.stop()[0].filter((m) => m.type === 'previewSettings' || m.type === 'markdownUpdate');
     assert.deepEqual(sent.map((m) => [m.type, m.preview.fontSize]), [['previewSettings', 24]]);
   });
+
+  test('Full width: the button of one view reaches a second open view, and VS Code keeps the choice', async () => {
+    await h.openWith(to);
+    await ready(t, to);
+    try {
+      for (const on of [true, false]) {
+        const record = t.record(to.toString());
+        await t.post(from.toString(), { type: 'setFullWidth', on });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        assert.deepEqual(record.stop()[0].filter((m) => m.type === 'previewSettings').map((m) => m.preview.fullWidth ?? false), [on]);
+      }
+    } finally {
+      await t.post(from.toString(), { type: 'setFullWidth', on: false });
+    }
+  });
 });

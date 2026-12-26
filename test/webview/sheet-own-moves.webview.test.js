@@ -396,6 +396,41 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
     assert.equal(host.text(host.meta().sheets.find((s) => s.name === 'Data (2)').id, 0, 0), 'r1c1', 'the copy is not touched');
   }));
 
+  test('a tab pressed while the answer arrives opens on release: the click is not lost when the tabs are drawn again', withView(async ({ host, view, g, p }) => {
+    const below = async () => {
+      await g.clickCell(14, 0); // the used range grows: the answer has new sheet data
+      await p.keyboard.type('x');
+      await p.keyboard.press('Enter');
+    };
+    // Duplicate puts the copy at the place of the pressed tab; the others leave the tab where it is.
+    for (const [start, tab, id] of [[below, 'Two', 's2'], [(v) => duplicate(v, 'Data'), 'Two', 's2'], [addSheet, 'Three', 's3'], [(v) => click(v, 'Insert row'), 'Two', 's2']]) {
+      await g.clickTab('Data');
+      await g.clickCell(0, 0);
+      host.hold();
+      await start(view);
+      const at = await view.eval((n) => {
+        const r = [...document.querySelectorAll('.fv-tab')].find((t) => t.textContent === n).getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      }, tab);
+      await p.mouse.move(at.x, at.y);
+      await p.mouse.down();
+      const { version } = host;
+      host.release();
+      await sleep(100);
+      await view.settle();
+      assert.equal(host.version, version + 1, 'the answer came while the button was down');
+      await p.mouse.up();
+      await view.settle();
+      assert.equal(await g.activeTab(), tab);
+      await p.keyboard.type('88');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.equal(host.text(id, 0, 0), 88);
+      await p.keyboard.press('ArrowUp');
+    }
+    assert.equal(host.text(host.meta().sheets.find((s) => s.name === 'Data (2)').id, 0, 0), 'r1c1', 'the copy is not touched');
+  }));
+
   test('keys pressed for a new sheet: gone with a message when the sheet is refused or the user goes elsewhere; paste, F2, an IME and Bold wait', withView(async ({ host, view, g, p }) => {
     await g.clickCell(3, 0);
     host.hold();

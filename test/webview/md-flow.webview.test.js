@@ -3,6 +3,8 @@
 // Text edit tooltip says how to come back, and a remembered Edit mode that is off now says why.
 'use strict';
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const H = require('./harness');
 const { mdHost } = require('./md-host');
 
@@ -322,6 +324,9 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
   });
 
   // On GitHub VS Code delivered one program file of the editor empty, one time; the page keeps such a module as broken.
+  // Some chunks export nothing (only a source map line): the page does not miss those, so they are not broken here.
+  const CHUNKS = path.join(__dirname, '../../dist/chunks');
+  const hasExports = (url) => /\bexport\s*\{/.test(fs.readFileSync(path.join(CHUNKS, path.basename(new URL(url).pathname)), 'utf8'));
   /** The first shared chunk that is asked for from now on arrives as an empty file, `times` times (raise `times` of the result for more). */
   async function breakChunks(page, times) {
     const broken = [];
@@ -329,7 +334,7 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
     await page.setCacheEnabled(false);
     await page.setRequestInterception(true);
     page.on('request', (req) => {
-      if (broken.length < broken.times && (!broken[0] || broken[0] === req.url()) && /\/dist\/chunks\/chunk-[^/]+\.js$/.test(req.url())) {
+      if (broken.length < broken.times && (!broken[0] || broken[0] === req.url()) && /\/dist\/chunks\/chunk-[^/]+\.js$/.test(req.url()) && hasExports(req.url())) {
         broken.push(req.url());
         void req.respond({ status: 200, contentType: 'text/javascript', body: '' });
       } else void req.continue();
@@ -367,6 +372,7 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
       broken.times = 2;
       await view.reload();
       await view.page.waitForFunction(() => document.querySelector('.md-status')?.textContent.includes('Edit mode could not be loaded.'), { timeout: 20000, polling: 50 });
+      await view.settle(); // the message to the host can come after the text on the page
       assert.equal(host.mode, 'preview');
       assert.deepEqual(await view.posted('reloadPage'), []);
       await view.page.click('.md-modes [data-mode="wysiwyg"]');

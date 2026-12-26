@@ -83,6 +83,8 @@ test('new non-edit messages: valid shapes accepted, bad shapes dropped', () => {
     { type: 'setMode', mode: 'text' },
     { type: 'setMode', mode: 'preview' },
     { type: 'flushed', id: 9 },
+    { type: 'setWhitePage', on: true },
+    { type: 'setWhitePage', on: false },
   ];
   for (const msg of ok) assert.deepEqual(parse(msg), msg, JSON.stringify(msg));
   const bad = [
@@ -103,6 +105,8 @@ test('new non-edit messages: valid shapes accepted, bad shapes dropped', () => {
     { type: 'setMode', mode: 'edit' },
     { type: 'previewScrolled', line: 12.5 },
     { type: 'flushed', id: -1 },
+    { type: 'setWhitePage', on: 1 },
+    { type: 'setWhitePage' },
   ];
   for (const msg of bad) assert.equal(parse(msg), undefined, JSON.stringify(msg));
 });
@@ -112,6 +116,12 @@ test('0.2.2: reloadPage is accepted for Markdown only; a bad line is left out', 
   assert.deepEqual(parse({ type: 'reloadPage', line: 120 }, 'markdown'), { type: 'reloadPage', line: 120 });
   assert.deepEqual(parse({ type: 'reloadPage', line: 'x' }, 'markdown'), { type: 'reloadPage' });
   assert.equal(parse({ type: 'reloadPage' }, 'sheet'), undefined);
+});
+
+test('0.2.3: setFullWidth is accepted for Markdown only, with on = true or false', () => {
+  for (const on of [true, false]) assert.deepEqual(parse({ type: 'setFullWidth', on, more: 1 }, 'markdown'), { type: 'setFullWidth', on });
+  for (const on of [undefined, 1, 'true', null]) assert.equal(parse({ type: 'setFullWidth', on }, 'markdown'), undefined);
+  assert.equal(parse({ type: 'setFullWidth', on: true }, 'sheet'), undefined);
 });
 
 test('0.2.1 B5: draftTyped is accepted for xlsx only, with no payload needed', () => {
@@ -258,9 +268,9 @@ async function xlsxFile(name) {
   return writeTmp(name, Buffer.from(await workbook.xlsx.writeBuffer()));
 }
 
-async function openSheet(name) {
+async function openSheet(name, memory) {
   const uri = await xlsxFile(name);
-  const provider = new host.SheetEditorProvider(extensionUri);
+  const provider = new host.SheetEditorProvider(extensionUri, undefined, memory);
   const document = provider.openCustomDocument(uri, {}, token);
   const panel = T.createPanel();
   provider.resolveCustomEditor(document, panel, token);
@@ -277,6 +287,22 @@ function openText(name, text, kind) {
   new host.TextViewerProvider(extensionUri, kind).resolveCustomTextEditor(document, panel, token);
   return { uri, document, panel };
 }
+
+test('the White page choice is kept for the next workbook; only `true` counts', async () => {
+  const kept = new Map([['sheet.whitePage', 'yes']]);
+  const memory = { get: (key) => kept.get(key), update: async (key, value) => void kept.set(key, value) };
+  const first = await openSheet('page1.xlsx', memory);
+  assert.equal(first.init.whitePage, undefined);
+  first.panel.send({ type: 'setWhitePage', on: true });
+  await waitFor(() => kept.get('sheet.whitePage') === true, 3000, 'the choice');
+  assert.equal((await openSheet('page2.xlsx', memory)).init.whitePage, true);
+});
+
+test('an outline style intent keeps its flag; anything but true is left out', () => {
+  const intent = { kind: 'style', sheetId: 's1', ranges: [{ r0: 0, c0: 0, r1: 1, c1: 1 }], delta: { border: { top: { style: 'thin' } } } };
+  assert.equal(parse(edit({ ...intent, outline: true }), 'sheet').intent.outline, true);
+  assert.equal(parse(edit({ ...intent, outline: 'yes' }), 'sheet').intent.outline, undefined);
+});
 
 test('xlsx editing is on (P2, P4 S4); an intent the host does not offer is answered blocked, a malformed one invalid', async () => {
   const sheet = await openSheet('view-only.xlsx');

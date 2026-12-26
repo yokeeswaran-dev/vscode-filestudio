@@ -422,12 +422,19 @@ function icon(markup, className = 'fv-icon') {
 }
 
 const ICONS = {
-  chevronLeft: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M10 3.5 5.5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
-  chevronRight: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
-  eyeClosed: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.5 6.5C3 8.6 5.3 10 8 10s5-1.4 6.5-3.5M4 9l-1.3 1.8M8 10v2.2M12 9l1.3 1.8" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
-  info: '<svg viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 7v4.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="8" cy="4.9" r=".9" fill="currentColor"/></svg>',
-  error: '<svg viewBox="0 0 16 16" width="32" height="32"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M5.6 5.6l4.8 4.8M10.4 5.6l-4.8 4.8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>',
-  close: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+  chevronLeft: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M10 3.5 5.5 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  chevronRight: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M6 3.5 10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  chevronUp: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 10 8 5.5l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  chevronDown: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 6 8 10.5 12.5 6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  minus: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8h9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  plus: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8h9M8 3.5v9" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  eyeClosed: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.5 6.5C3 8.6 5.3 10 8 10s5-1.4 6.5-3.5M4 9l-1.3 1.8M8 10v2.2M12 9l1.3 1.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  info: '<svg viewBox="0 0 16 16" width="16" height="16"><circle cx="8" cy="8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 7v4.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="8" cy="4.9" r=".9" fill="currentColor"/></svg>',
+  error: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M12 7.5v5.5M12 16.2v.1" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  close: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  more: '<svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor"><circle cx="3.5" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.5" cy="8" r="1.25"/></svg>',
+  emptyFile: '<svg viewBox="0 0 24 24"><path d="M13.5 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5zM13.5 3v5.5H19M9 13h6M9 16.5h3.5" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
+  lock: '<svg viewBox="0 0 24 24"><rect x="4.5" y="10.5" width="15" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5M12 14.5v2" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
 };
 
 /**
@@ -495,7 +502,124 @@ function setStateKey(key, value) {
 
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 
+/**
+ * The "More" button of a bar: shown in a narrow panel only (CSS), it lists the tools of the bar that the CSS hides there
+ * (not one that is [hidden]). An entry clicks its button, so there is one place for the names, shortcuts, states and actions. The menu
+ * follows the buttons while it is open, and stays open after a zoom step (.fv-zoom-btn). data-value: a value to show.
+ * @param {() => HTMLElement} getBar
+ * @returns {HTMLButtonElement}
+ */
+function buildMoreButton(getBar) {
+  /** @type {HTMLElement | null} */
+  let menu = null;
+  let update = () => {};
+  const follow = new MutationObserver(() => update());
+  const close = (focusBack = false) => {
+    const open = menu;
+    if (!open) return;
+    menu = null; // first: removing the focused menu fires its focusout
+    follow.disconnect();
+    open.remove();
+    btn.setAttribute('aria-expanded', 'false');
+    if (focusBack) btn.focus({ preventScroll: true });
+  };
+  const open = () => {
+    const tools = /** @type {HTMLButtonElement[]} */ ([...getBar().querySelectorAll('button')]).filter((b) => b.offsetParent === null && !b.closest('[hidden], .md-width-btn')); // Full width does nothing there
+    const items = tools.map((tool) =>
+      h(
+        'button',
+        {
+          class: 'fv-menu-item',
+          type: 'button',
+          role: tool.hasAttribute('aria-pressed') ? 'menuitemcheckbox' : 'menuitem',
+          onclick: () => {
+            if (tool.disabled) return;
+            if (!tool.matches('.fv-zoom-btn')) close(true);
+            tool.click();
+          },
+        },
+        h('span', { class: 'fv-menu-label' }),
+        h('span', { class: 'fv-menu-hint' }, /\(([^()/]+).*\)$/.exec(tool.title)?.[1].trim()),
+      ),
+    );
+    update = () =>
+      tools.forEach((tool, i) => {
+        const item = items[i];
+        const { value } = tool.dataset;
+        /** @type {HTMLElement} */ (item.firstChild).textContent = `${(tool.getAttribute('aria-label') ?? tool.textContent ?? '').replace(/ \(.*\)$/, '')}${value ? ` (${value})` : ''}`;
+        item.classList.toggle('fv-menu-disabled', tool.disabled);
+        item.setAttribute('aria-disabled', String(tool.disabled));
+        if (tool.hasAttribute('aria-pressed')) item.setAttribute('aria-checked', String(tool.getAttribute('aria-pressed')));
+      });
+    update();
+    follow.observe(getBar(), { subtree: true, attributes: true });
+    menu = h('div', { class: 'fv-menu', role: 'menu', 'aria-label': 'More' }, items);
+    menu.addEventListener('keydown', (e) => {
+      const at = items.findIndex((el) => el === document.activeElement);
+      const next = { ArrowDown: at + 1, ArrowUp: at - 1 + items.length, Home: 0, End: items.length - 1 }[e.key];
+      if (e.key === 'Escape' || e.key === 'Tab') close(true);
+      else if (next !== undefined) items[next % items.length].focus();
+      else return;
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    menu.addEventListener('focusout', (e) => {
+      const to = e.relatedTarget;
+      if (!(to instanceof Node && (menu?.contains(to) || btn.contains(to)))) close();
+    });
+    root.append(menu);
+    const r = btn.getBoundingClientRect();
+    menu.style.left = `${clamp(r.right - menu.offsetWidth, 4, Math.max(4, window.innerWidth - menu.offsetWidth - 4))}px`;
+    menu.style.top = `${r.bottom + 4}px`;
+    menu.style.maxHeight = `calc(100vh - ${r.bottom + 8}px)`;
+    btn.setAttribute('aria-expanded', 'true');
+    items[0]?.focus({ preventScroll: true });
+  };
+  const btn = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'fv-icon-btn fv-more', type: 'button', title: 'More', 'aria-label': 'More', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => (menu ? close(true) : open()) }, icon(ICONS.more))
+  );
+  listen(window, 'resize', () => close());
+  onDispose(() => close());
+  return btn;
+}
+
+/** Is the panel so narrow that the side panel (outline, thumbnails) lies over the file? (.fv-side in viewer.css) */
+const sideFloats = () => window.matchMedia('(max-width: 480px)').matches;
+
+/**
+ * A side panel that lies over the file is open for a moment only: it starts closed, and closes with Escape or a click in
+ * the file. The user's choice for a wide panel stays as it is and shows again when there is room.
+ * @param {HTMLElement} panel
+ * @param {HTMLElement} btn its button in the toolbar
+ * @param {HTMLElement} file what lies beside / under the panel
+ * @param {(open: boolean) => void} show shows / hides the panel, saves nothing
+ * @param {() => boolean} openWhenWide
+ */
+function wireSidePanel(panel, btn, file, show, openWhenWide) {
+  const covers = () => sideFloats() && !panel.hidden;
+  listen(window.matchMedia('(max-width: 480px)'), 'change', () => show(!sideFloats() && openWhenWide()));
+  listen(file, 'pointerdown', () => {
+    if (covers()) show(false);
+  });
+  listen(document, 'keydown', (/** @type {KeyboardEvent} */ e) => {
+    if (e.key !== 'Escape' || e.defaultPrevented || e.target instanceof HTMLInputElement || !covers()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    show(false);
+    btn.focus({ preventScroll: true });
+  });
+}
+
 // ===== ERROR VIEW =====
+
+/**
+ * The page for a file with nothing to show.
+ * @param {string} title
+ * @param {string} text
+ */
+function buildEmpty(title, text) {
+  return h('div', { class: 'fv-empty fv-state', role: 'status' }, icon(ICONS.emptyFile, 'fv-state-icon'), h('h2', { class: 'fv-state-title' }, title), h('p', { class: 'fv-state-text' }, text));
+}
 
 /**
  * Replaces the whole view with an error panel (never a blank page). Accepts the host's `error` message
@@ -512,12 +636,13 @@ function showError(msg) {
     : h('button', { class: 'fv-btn', type: 'button', onclick: () => post({ type: 'revealInExplorer' }) }, IS_MAC ? 'Reveal in Finder' : 'Reveal in Explorer');
   const view = h(
     'div',
-    { class: 'fv-error', role: 'alert' },
-    icon(ICONS.error, 'fv-error-icon'),
-    h('h2', { class: 'fv-error-title' }, 'Unable to display this file'),
-    h('p', { class: 'fv-error-message' }, info.message || 'An unknown error occurred.'),
-    info.detail ? h('details', { class: 'fv-error-detail' }, h('summary', null, 'Details'), h('pre', null, info.detail)) : null,
+    { class: 'fv-error fv-state', role: 'alert' },
+    icon(ICONS.error, 'fv-state-icon fv-error-icon'),
+    h('h2', { class: 'fv-state-title' }, 'This file cannot be shown'),
+    h('p', { class: 'fv-error-message fv-state-text' }, info.message || 'An unknown error occurred.'),
+    h('p', { class: 'fv-state-text' }, textAction ? 'Your file is not changed. You can open it as text to read or repair it.' : 'Your file is not changed. You can try to open it in another app.'),
     h('div', { class: 'fv-error-actions' }, action),
+    info.detail ? h('details', { class: 'fv-error-detail' }, h('summary', null, 'Technical details'), h('pre', { tabindex: '0' }, info.detail)) : null,
   );
   root.className = 'fv-error-app';
   root.replaceChildren(view);
@@ -578,6 +703,8 @@ const COPY_CELL_LIMIT = 2_000_000;
 /** Cells one countCells request may cover (the host stops counting at 2,000,000). */
 const PROBE_CELLS = 1_500_000;
 const TOOLTIP_DELAY_MS = 350;
+/** A text table has no design of its own: more room beside the text of each cell, px (a number and the next text do not touch). */
+const CSV_PAD = 4;
 /** @type {CellData[]} */
 const NO_CELLS = [];
 
@@ -706,11 +833,17 @@ const NO_CELLS = [];
  * @property {HTMLButtonElement} tabAdd    (0.2.2) "+" new sheet (SHEET TABS: menu, rename, drag)
  * @property {HTMLElement} toolbar         (0.2.2) formatting toolbar (TOOLBAR)
  * @property {HTMLButtonElement[]} toolButtons  its buttons, in TOOL_ITEMS order
+ * @property {HTMLButtonElement} toolMore   its More button (the controls that do not fit)
+ * @property {HTMLButtonElement} findBtn    opens Find (FORMULA BAR)
  * @property {HTMLElement} statusMsg
  * @property {HTMLElement} statusStats
  * @property {HTMLElement} statusInfo
  * @property {HTMLElement} statusFilter  (0.2.2) which columns of the sheet are filtered
  * @property {HTMLButtonElement} zoomLabel
+ * @property {HTMLButtonElement} zoomOut
+ * @property {HTMLButtonElement} pageBtn    white page in a dark theme (STATUS BAR)
+ * @property {HTMLElement} emptyHint        what to do in an empty sheet (RENDER)
+ * @property {HTMLButtonElement} tabList    lists all sheets when the tabs do not fit (SHEET TABS)
  * @property {HTMLElement} tooltip
  * @property {HTMLElement} ariaRow    screen-reader structure of the grid: role=row holding the active cell
  * @property {HTMLElement} ariaCell   role=gridcell, the scroller's aria-activedescendant
@@ -735,13 +868,15 @@ const NO_CELLS = [];
  * @property {Set<number>} revealed    hidden sheets shown for viewing
  * @property {Map<number, StyleInfo>} styleCache
  * @property {number} styleZoom        zoom the style cache was built for
- * @property {boolean} dark
+ * @property {boolean} dark             the cells are painted for a dark page
+ * @property {boolean} whitePage        the user chose a white page in dark themes (xlsx)
  * @property {string | undefined} defaultFontColor
  * @property {number} dataVersion
  * @property {number} selVersion
  * @property {number} layoutVersion
  * @property {number} viewW
  * @property {number} viewH
+ * @property {{ view: SheetView, ranges: Range[] } | null} [copied]  the ranges copied last: a dashed border until Escape or an edit
  * @property {any} saved               persisted view state
  * @property {GridDom} dom
  * @property {boolean} wired            the grid's events are wired (first mountGrid)
@@ -793,6 +928,7 @@ function showGrid(msg) {
     styleCache: new Map(),
     styleZoom: 0,
     dark: isDarkTheme(),
+    whitePage: msg.kind === 'sheet' && !!msg.whitePage,
     defaultFontColor: normColor(meta.styles[0]?.font?.color),
     dataVersion: 1,
     selVersion: 1,
@@ -848,6 +984,7 @@ function showGrid(msg) {
   }
 
   mountGrid(msg.banner);
+  applyPage();
 
   const g = /** @type {GridState} */ (G);
   // Hidden sheets this panel had revealed for viewing stay revealed (the active one may be among them).
@@ -883,7 +1020,7 @@ function showNoSheets(banner) {
   root.className = 'fv-grid-app';
   root.replaceChildren(
     ...(banner ? [buildBanner(banner, null)] : []),
-    h('div', { class: 'fv-empty', role: 'status' }, 'This workbook has no worksheets to show. Its sheets are chart sheets (or other sheet types) that FileStudio does not display.'),
+    buildEmpty('This workbook has no worksheets to show', 'Its sheets are chart sheets (or other sheet types) that FileStudio does not display.'),
   );
 }
 
@@ -926,7 +1063,7 @@ function buildGridDom(msg) {
   const scroller = h(
     'div',
     {
-      class: 'fv-scroller',
+      class: 'fv-scroller fv-no-frame', // no focus frame when the file opens or after a click (wireGridEvents)
       tabindex: '0',
       role: 'grid',
       'aria-readonly': 'true',
@@ -939,6 +1076,7 @@ function buildGridDom(msg) {
   );
   const fb = buildFormulaBar();
   const tabs = buildTabBar();
+  tabs.bar.hidden = msg.kind === 'csv'; // one sheet, and the editor tab shows its name
   const tb = buildToolbar();
   const status = buildStatusBar(msg);
   return {
@@ -961,12 +1099,18 @@ function buildGridDom(msg) {
     tabAdd: tabs.addBtn,
     toolbar: tb.bar,
     toolButtons: tb.buttons,
+    toolMore: tb.more,
+    findBtn: fb.findBtn,
     statusMsg: status.msg,
     statusStats: status.stats,
     statusInfo: status.info,
     statusFilter: status.filter,
     statusMode: status.mode,
     zoomLabel: status.zoomLabel,
+    zoomOut: status.zoomOut,
+    pageBtn: status.pageBtn,
+    emptyHint: h('div', { class: 'fv-empty-hint', hidden: true }),
+    tabList: tabs.listBtn,
     tooltip: h('div', { class: 'fv-tooltip', role: 'tooltip', hidden: true }),
     ariaRow,
     ariaCell,
@@ -989,7 +1133,7 @@ function buildGridApp(msg, dom) {
   const parts = [];
   const text = gridBannerText(msg.banner, msg.editState?.canEditAnyway);
   if (text) parts.push(buildGridBanner(text, dom, msg.editState?.canEditAnyway ? { label: 'Edit anyway', onClick: () => post({ type: 'editAnyway' }) } : null));
-  parts.push(dom.toolbar, dom.formulaBar, h('div', { class: 'fv-grid-host' }, dom.scroller), dom.tabBar, dom.statusBar, dom.tooltip, dom.ariaDesc);
+  parts.push(dom.toolbar, dom.formulaBar, h('div', { class: 'fv-grid-host' }, dom.scroller, dom.emptyHint), dom.tabBar, dom.statusBar, dom.tooltip, dom.ariaDesc);
   return parts;
 }
 
@@ -1081,6 +1225,9 @@ function wireGridEvents() {
   const sc = g.dom.scroller;
   listen(sc, 'scroll', onGridScroll, { passive: true });
   listen(sc, 'mousedown', onGridMouseDown);
+  // After a click the active cell alone shows the focus (no frame), until the focus goes elsewhere in the page.
+  listen(sc, 'mousedown', () => sc.classList.add('fv-no-frame'));
+  listen(sc, 'blur', () => sc.classList.toggle('fv-no-frame', sc.classList.contains('fv-no-frame') && !document.hasFocus()));
   listen(sc, 'mousemove', onGridHover);
   listen(sc, 'mouseleave', () => {
     hoverReset();
@@ -1163,6 +1310,7 @@ function wireGridEvents() {
     if (G.cellBox && (sc.clientWidth !== G.viewW || sc.clientHeight !== G.viewH)) closeCellBox('resize');
     G.viewW = sc.clientWidth;
     G.viewH = sc.clientHeight;
+    fitToolbar();
     fitStatusMessage();
     scheduleRender();
     if (!arrowsRaf) {
@@ -1189,18 +1337,38 @@ function wireGridEvents() {
     const key = gridThemeKey();
     if (key === themeKey) return;
     themeKey = key;
-    closeCellBox('theme'); // its colours come from the old theme
-    G.dark = isDarkTheme();
-    darkColorCache.clear();
-    darkBgLuminance = -1;
-    G.styleCache.clear();
-    G.layoutVersion++;
-    for (const p of Object.values(G.dom.panes)) clearPane(p);
-    scheduleRender();
+    applyPage();
   });
   mo.observe(document.body, { attributes: true, attributeFilter: ['class'] });
   mo.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
   onDispose(() => mo.disconnect());
+}
+
+/** Paints the cells for the theme and the White page button (a dark theme without high contrast): new colours, all cells again. */
+function applyPage() {
+  const g = G;
+  if (!g) return;
+  closeCellBox('theme'); // its colours come from the old page
+  const can = g.kind === 'sheet' && document.body.classList.contains('vscode-dark');
+  const white = can && g.whitePage;
+  g.dark = isDarkTheme() && !white;
+  g.dom.pageBtn.hidden = !can;
+  g.dom.pageBtn.setAttribute('aria-pressed', String(white));
+  root.classList.toggle('fv-white-page', white);
+  darkColorCache.clear();
+  darkBgLuminance = -1;
+  g.styleCache.clear();
+  g.layoutVersion++;
+  for (const p of Object.values(g.dom.panes)) clearPane(p);
+  scheduleRender();
+}
+
+function togglePage() {
+  if (!G) return;
+  G.whitePage = !G.whitePage;
+  post({ type: 'setWhitePage', on: G.whitePage });
+  applyPage();
+  setStatusMessage(G.whitePage ? 'White page on: the sheet looks as in Excel.' : 'White page off: the sheet follows your theme.', 'info');
 }
 
 function isDarkTheme() {
@@ -1574,7 +1742,9 @@ function onInvalidate(msg) {
   // (0.2.2) This panel's own structural edit: what the user typed or asked for meanwhile stays (EDITING: own moves).
   const own = msg.meta && msg.editId !== undefined && ownMove?.editId === msg.editId ? ownMove.intent : null;
   if (!own) dropDoneText();
-  const waits = newSheetWaits();
+  // A tab with the mouse button down is drawn again below, so the browser sends no click for it: the click is done at the end.
+  const pressed = msg.meta && tabDrag && !tabDrag.moved ? tabDrag.id : undefined;
+  const waits = pressed === undefined && newSheetWaits();
   const opened = own && newSheet?.editId === msg.editId ? newSheet : null;
   if (opened) newSheet = null;
   ownMove = null;
@@ -1587,6 +1757,7 @@ function onInvalidate(msg) {
   }
   resetRowCache();
   hideTooltip();
+  markCopied(null);
   if (msg.version !== undefined) G.version = Math.max(G.version, msg.version);
   if (!own) dropQueuedEdits();
   G.overlay.clear();
@@ -1652,6 +1823,10 @@ function onInvalidate(msg) {
     if (opened && waits) replayKeys(opened.keys);
     else if (opened?.keys.length) setStatusMessage('What you typed for the new sheet was not kept: you went on elsewhere before it opened.', 'warn');
     else if (own && waits) keepNewSheet();
+    if (pressed !== undefined) {
+      activateSheet(sheetIndexById(pressed));
+      G.dom.scroller.focus({ preventScroll: true });
+    }
   } else {
     G.dataVersion++;
     scheduleRender();
@@ -1703,13 +1878,14 @@ function buildLayout(view) {
   const defW = Math.max(0, Math.round((sm.defaultColWidth || 64) * z));
   const colLeft = new Float64Array(nCols + 1);
   colLeft.fill(defW, 1);
+  const pad = g.kind === 'csv' ? 2 * CSV_PAD : 0;
   const colStyle = new Int32Array(nCols);
   let colStyleVisual = false;
   for (const key in sm.cols) {
     const c = Number(key);
     if (!(c >= 0 && c < nCols)) continue;
     const info = sm.cols[c];
-    colLeft[c + 1] = info.hidden ? 0 : info.w !== undefined && info.w !== null ? Math.max(0, Math.round(info.w * z)) : defW;
+    colLeft[c + 1] = info.hidden ? 0 : info.w !== undefined && info.w !== null ? Math.max(0, Math.round((info.w + pad) * z)) : defW;
     if (info.s) {
       colStyle[c] = info.s;
       if (styleInfoRaw(g.styles[info.s], z).visual) colStyleVisual = true;
@@ -2148,8 +2324,30 @@ function renderFrame() {
   if (G.sheet < 0) return; // no worksheets (showNoSheets)
   try {
     render();
+    updateEmptyHint();
   } catch (err) {
     logError('Grid render failed', err);
+  }
+}
+
+/** A sheet without any cell says what to do first (not when it may hold a chart or another object of the banner). A full sheet is known by its size, so this costs nothing there. */
+function updateEmptyHint() {
+  const g = /** @type {GridState} */ (G);
+  const view = activeView();
+  const sm = view.meta;
+  const row = sm.rowCount > 1 || sm.colCount > 1 ? undefined : getRow(view.index, 0);
+  const empty = row !== undefined && !g.bannerText && !row?.cells.some((c) => !isEmptyCell(c) || c.s || c.note) && !sm.merges.length && !sm.images.length && !getRowOverlay(view.index, 0) && !g.cellBox;
+  const el = g.dom.emptyHint;
+  if (el.hidden === empty) {
+    setHidden(el, !empty);
+    updateStatusInfo();
+  }
+  if (!empty) return;
+  const can = isCellEditable();
+  const text = can ? `Select a cell and type, or paste a table with ${IS_MAC ? 'Cmd' : 'Ctrl'}+V.` : 'There is nothing to show in it.';
+  if (el.dataset.text !== text) {
+    el.dataset.text = text;
+    el.replaceChildren(h('strong', {}, g.kind === 'csv' ? 'This file is empty' : 'This sheet is empty'), h('span', {}, text));
   }
 }
 
@@ -2314,7 +2512,8 @@ function renderPaneCells(p, view, L, ra, rb, ca, cb) {
       // Text overflowing into the window from the left (a formula returning "" blocks overflow, see overflowTarget).
       for (let j = i - 1, n = 0; j >= 0 && n < 64; j--, n++) {
         if (isEmptyCell(cells[j]) && !cells[j].f) continue;
-        if (cells[j].c >= ownC0) renderCell(p, view, L, r, cells[j], cells, rowS);
+        // From a frozen column too: the text goes on under the frozen band (a title in A1), as in Excel.
+        if (cells[j].c >= ownC0 || overflowsPast(view, L, r, cells[j], cells, ownC0)) renderCell(p, view, L, r, cells[j], cells, rowS);
         break;
       }
       const fillGaps = (rowS !== 0 && styleInfo(rowS).visual) || L.colStyleVisual;
@@ -2356,6 +2555,19 @@ function renderCell(p, view, L, r, cell, cells, rowS) {
     if (!(rowS && styleInfo(rowS).visual) && !(L.colStyle[c] && styleInfo(L.colStyle[c]).visual)) return;
   }
   paintCell(p, view, L, r * MAX_COLS + c, null, r, c, cell, s, cells);
+}
+
+/**
+ * Does the text of a frozen cell reach into column `past`? @param {SheetView} view @param {Layout} L @param {number} r
+ * @param {CellData} cell @param {CellData[]} cells @param {number} past
+ */
+function overflowsPast(view, L, r, cell, cells, past) {
+  const S = styleInfo(cell.s || 0);
+  if (cell.t !== 's' || S.wrap || S.shrink || S.rot || S.h === 'fill' || (view.mergeIndex.size && mergeAt(view, r, cell.c) >= 0)) return false;
+  const align = cellAlign(S, cell);
+  const w = colWidth(L, cell.c);
+  const ov = w ? computeOverflow(view, L, r, cell.c, w, oneLine(displayText(cell)), S, L.rtl ? mirrorAlign(align) : align, cells, cell.rt?.length ? cell.rt : null) : null;
+  return !!ov && L.colLeft[cell.c + 1] + ov.r > L.colLeft[past];
 }
 
 /**
@@ -2784,7 +2996,7 @@ function computeOverflow(view, L, r, c, w, text, S, hEff, rowCells, rich) {
   const tw = (rich ? richTextWidth(rich, S) : measureText(S.font, text)) + 5 + S.indent;
   if (tw <= w) return null;
   const need = hEff === 'center' ? (tw - w) / 2 : tw - w;
-  const lastOwn = c < L.fc ? L.fc - 1 : L.nCols - 1;
+  const lastOwn = L.nCols - 1;
   const firstOwn = c < L.fc ? 0 : L.fc;
   /** @type {[number, number][]} */
   const fills = S.hasFill ? [[0, w]] : [];
@@ -3259,11 +3471,52 @@ function renderPaneSelection(p, view, L, region) {
       drawSelRect(p, rc, 'b', rr, region, 'fv-sel-border', true);
     }
   });
+  for (const m of foundIn(view, L, region)) drawSelRect(p, rc, 'm' + k++, m, region, 'fv-found', false);
   if (act) {
     const single = last === 0 && sel.ranges[0] && sameRect(rangeRect(L, sel.ranges[0]), act);
     drawSelRect(p, rc, 'a', act, region, single ? 'fv-sel-border' : 'fv-sel-active', true);
   }
+  if (G?.copied?.view === view) {
+    // Dashes in the cell colour over a solid line: they show on the selection border too.
+    G.copied.ranges.forEach((rg, i) => {
+      const rr = rangeRect(L, rg);
+      if (!rr) return;
+      drawSelRect(p, rc, 'c' + i, rr, region, 'fv-sel-border', true);
+      drawSelRect(p, rc, 'd' + i, rr, region, 'fv-sel-copy', true);
+    });
+  }
   rcEnd(rc);
+}
+
+/**
+ * The cells of the Find list in a region (the list is in row order for each sheet).
+ * @param {SheetView} view @param {Layout} L @param {{ x0: number, y0: number, x1: number, y1: number }} region
+ */
+function foundIn(view, L, region) {
+  /** @type {{ x0: number, y0: number, x1: number, y1: number }[]} */
+  const out = [];
+  const list = findUi && !findUi.el.hidden && !findUi.stale ? findUi.shown.get(G?.kind === 'csv' ? 'csv' : view.meta.id ?? '') : undefined;
+  if (!list) return out;
+  const top = findIndex(L.rowTop, L.nRows, region.y0 - L.hdrH);
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid].r < top) lo = mid + 1;
+    else hi = mid;
+  }
+  for (; lo < list.length && L.hdrH + (L.rowTop[list[lo].r] ?? Infinity) < region.y1; lo++) {
+    const rr = rangeRect(L, cellArea(view, list[lo].r, list[lo].c));
+    if (rr && rr.x1 > region.x0 && rr.x0 < region.x1) out.push(rr);
+  }
+  return out;
+}
+
+/** The marks of the found cells changed. */
+function paintFound() {
+  if (!G) return;
+  G.selVersion++;
+  scheduleRender();
 }
 
 /**
@@ -3714,7 +3967,7 @@ function styleInfoRaw(st, z) {
     h: hAlign,
     wrap,
     shrink: !!a.shrink && !wrap,
-    indent: Math.max(0, a.indent || 0) * 9 * z,
+    indent: Math.max(0, a.indent || 0) * 9 * z + (G?.kind === 'csv' ? CSV_PAD * z : 0),
     rot,
     top,
     right,
@@ -3933,16 +4186,20 @@ function formatGeneral(n) {
   return s;
 }
 
+/** Excel serial → the same date and time in UTC. @param {number} serial */
+function serialToDate(serial) {
+  const g = /** @type {GridState} */ (G);
+  let days = serial + (g.meta.date1904 ? 1462 : 0);
+  if (!g.meta.date1904 && days < 61) days += 1; // Excel's fictitious 1900-02-29
+  return new Date(Math.round((days - 25569) * 86400000));
+}
+
 /**
  * Excel serial → locale date/time text (formula bar / fallback display).
  * @param {number} serial
  */
 function serialToDateString(serial) {
-  const g = /** @type {GridState} */ (G);
-  let days = serial + (g.meta.date1904 ? 1462 : 0);
-  if (!g.meta.date1904 && days < 61) days += 1; // Excel's fictitious 1900-02-29
-  const ms = Math.round((days - 25569) * 86400000);
-  const date = new Date(ms);
+  const date = serialToDate(serial);
   if (Number.isNaN(date.getTime())) return String(serial);
   const hasTime = Math.abs(serial - Math.floor(serial)) > 1e-9;
   const opts = { timeZone: 'UTC' };
@@ -3957,10 +4214,7 @@ function serialToDateString(serial) {
  * @param {number} serial
  */
 function serialToEditText(serial) {
-  const g = /** @type {GridState} */ (G);
-  let days = serial + (g.meta.date1904 ? 1462 : 0);
-  if (!g.meta.date1904 && days < 61) days += 1; // Excel's fictitious 1900-02-29
-  const date = new Date(Math.round((days - 25569) * 86400000));
+  const date = serialToDate(serial);
   if (Number.isNaN(date.getTime())) return String(serial);
   const two = (/** @type {number} */ n) => String(n).padStart(2, '0');
   const ms = date.getUTCMilliseconds();
@@ -4839,6 +5093,7 @@ function onGridKeyDown(e) {
       break;
     case 'Escape':
       hoverReset();
+      markCopied(null);
       closeMenu();
       return;
     case 'F2': {
@@ -4984,8 +5239,8 @@ function focusRegion(dir) {
     [d.formulaBar, d.nameBox],
     [findUi && findUi.el.isConnected && !findUi.el.hidden ? findUi.el : null, findUi ? findUi.find : null],
     [d.scroller, d.scroller],
-    [d.tabBar, d.tabStrip.querySelector('.fv-tab-active') ?? d.tabStrip.querySelector('.fv-tab')],
-    [d.statusBar, d.statusBar.querySelector('button')],
+    [d.tabBar.hidden ? null : d.tabBar, d.tabStrip.querySelector('.fv-tab-active') ?? d.tabStrip.querySelector('.fv-tab')],
+    [d.statusBar, /** @type {HTMLElement | undefined} */ ([...d.statusBar.querySelectorAll('button')].find((b) => b.offsetParent && b.getBoundingClientRect().top < window.innerHeight)) ?? null],
   ];
   const regions = all.filter((x) => x[0] && x[1]);
   // The cell text box belongs to the grid region.
@@ -5628,6 +5883,14 @@ function clipboardKey(text) {
   return text.replace(/\r\n?/g, '\n').replace(/\n$/, '');
 }
 
+/** The dashed border around the copied cells (null: takes it away). @param {{ view: SheetView, ranges: Range[] } | null} plan */
+function markCopied(plan) {
+  if (!G || (!plan && !G.copied)) return;
+  G.copied = plan;
+  G.selVersion++;
+  scheduleRender();
+}
+
 function copySelectionFromKeyboard() {
   if (!G) return;
   const plan = planCopy(activeView());
@@ -5641,6 +5904,7 @@ function copySelectionFromKeyboard() {
     return;
   }
   copyPayload(payload);
+  markCopied(plan);
 }
 
 /**
@@ -5698,6 +5962,7 @@ function onCopyEvent(e) {
       copyAsync(plan);
       return;
     }
+    markCopied(plan);
   }
   e.preventDefault();
   rememberCopy(payload);
@@ -5920,7 +6185,9 @@ async function copyAsync(plan) {
     const rows = await fetchRows(plan.view.index, r0, r1, { c0, c1 });
     if (G !== grid) return;
     const payload = buildCopyPayload(plan.view, plan.ranges, plan.mode, (r) => rows.get(r) ?? null);
-    if (payload) copyPayload(payload);
+    if (!payload) return;
+    copyPayload(payload);
+    markCopied(plan);
   } catch (err) {
     setStatusMessage(`Copy failed: ${err instanceof Error ? err.message : String(err)}`, 'warn');
   }
@@ -6022,6 +6289,7 @@ function openCellBox(view, r, c, opts = {}) {
   el.value = text;
   const sc = g.dom.scroller;
   g.cellBox = { el, sheet: view.index, r, c, st: sc.scrollTop, sl: sc.scrollLeft, loaded: cell !== undefined, menu: false, mode, initialValue: original, composing: false, drawn: mode === 'edit' || drawnPoint };
+  if (!g.dom.emptyHint.hidden) scheduleRender(); // the hint goes when typing starts
   host.appendChild(el);
   layoutCellBox(view, el, r, c, cell);
   if (opts.focus !== false) {
@@ -6375,7 +6643,8 @@ function layoutCellBox(view, el, r, c, cell) {
 
   // 2px padding on each side (the accent frame is an outline outside the box); the widest line is measured like the
   // grid measures text (canvas), plus 2px for rounding.
-  const frame = 4;
+  const inset = G?.kind === 'csv' ? S.indent : 0;
+  const frame = 4 + 2 * inset;
   // At least room for two characters (narrow columns).
   let width = Math.max(cellW, frame + Math.ceil(S.fontPx * 2));
   if (!S.wrap && text) {
@@ -6388,7 +6657,7 @@ function layoutCellBox(view, el, r, c, cell) {
   const f = st.font || {};
   // Measured without a scrollbar (it would narrow the text while the height is 0).
   el.style.cssText =
-    `left:${left}px;top:${cellTop}px;width:${width}px;height:0;overflow:hidden;` +
+    `left:${left}px;top:${cellTop}px;width:${width}px;height:0;overflow:hidden;${inset ? `padding:0 ${2 + inset}px;` : ''}` +
     `font:${S.italic ? 'italic ' : ''}${S.bold ? '700 ' : ''}${S.fontPx}px ${S.family};line-height:1.2;text-align:${align};` +
     (color ? `color:${color};` : '') +
     (S.bg ? `background-color:${S.bg};` : '') +
@@ -6611,6 +6880,7 @@ function updateEditUi() {
   const mode = g.dom.statusMode;
   if (mode) {
     mode.textContent = editable ? 'Ready' : 'Read-only';
+    mode.classList.toggle('fv-status-ro', !editable);
     mode.title = editable ? '' : state?.reason ? `This view is read-only: ${state.reason}` : 'This view is read-only';
   }
   const fx = g.dom.formulaBar.querySelector('.fv-fx');
@@ -6631,6 +6901,7 @@ let nextEditId = 1;
 function sendEdit(intent, then) {
   const g = G;
   if (!g || hitsFilterHidden(intent)) return;
+  markCopied(null);
   if (drawnPoint && movePending()) drawnEdits.add(nextEditId);
   enqueueSend({ type: 'edit', editId: nextEditId++, baseVersion: g.version, intent, ...(then ? { then } : {}) });
 }
@@ -6991,6 +7262,7 @@ function onPatch(msg) {
   if (!g || msg.version < g.version) return;
   g.version = msg.version;
   dropDoneText();
+  markCopied(null);
   dropQueuedEdits();
   findDataChanged();
   if (msg.styles) mergeStyles(msg.styles);
@@ -7335,9 +7607,39 @@ function onGridPaste(e) {
   e.preventDefault();
   e.stopPropagation();
   if (newSheetWaits()) return setStatusMessage(NOT_OPEN_YET, 'info');
+  pasteData(dt);
+}
+
+/** @param {DataTransfer} dt */
+function pasteData(dt) {
   const table = clipboardTable(dt);
   if (table === 'tooLarge') setStatusMessage(PASTE_TOO_LARGE, 'warn');
   else if (table && table.length > 0) pasteTable(activeView(), table);
+  else setStatusMessage('There is no text or table to paste.', 'info'); // a picture, for example
+}
+
+/** Paste from the cell menu: the same data as Ctrl+V, read through the clipboard API. */
+async function pasteFromMenu() {
+  const grid = G;
+  const view = grid && activeView();
+  const ranges = JSON.stringify(view?.sel.ranges);
+  const nameKey = () => setStatusMessage(`Press ${IS_MAC ? 'Cmd' : 'Ctrl'}+V to paste.`, 'info');
+  if (newSheetWaits()) return setStatusMessage(NOT_OPEN_YET, 'info');
+  try {
+    // unsanitized: Excel marks its text cells ("007") in the <style> block, which Chromium cuts by default; the HTML is only parsed (clipboardTable)
+    const items = /** @type {ClipboardItems} */ (await /** @type {any} */ (navigator.clipboard).read({ unsanitized: ['text/html'] }));
+    const dt = new DataTransfer();
+    for (const type of ['text/plain', 'text/html']) {
+      const item = items.find((it) => it.types.includes(type));
+      if (item) dt.setData(type, await (await item.getType(type)).text());
+    }
+    if (G !== grid || !view || activeView() !== view || !isCellEditable() || G?.cellBox) return;
+    if (JSON.stringify(view.sel.ranges) !== ranges) return nameKey(); // another cell was selected meanwhile: not there
+    pasteData(dt);
+  } catch (err) {
+    nameKey();
+    logError('Clipboard read failed', err);
+  }
 }
 
 const PASTE_TOO_LARGE = 'This change is too large (max 1,000,000 cells).';
@@ -7600,19 +7902,10 @@ function structureDoneText(it) {
 }
 
 /**
- * @typedef {object} MenuEntry
- * @property {string} label
- * @property {() => void} run
- * @property {boolean} [disabled]
- * @property {string} [hint]   short text at the end of the item
- * @property {string} [title]  tooltip (also says why an item is disabled)
- */
-
-/**
  * The menu items for a click on a row header, a column header or a cell. Groups are separated by `null`.
  * Counts follow the last selected range; a range past the used area changes nothing there, so its items are disabled.
  * @param {SheetView} view @param {'row' | 'col' | 'cell'} scope
- * @returns {(MenuEntry | null)[]}
+ * @returns {(UiMenuItem | null)[]}
  */
 function structureEntries(view, scope) {
   const rng = view.sel.ranges[view.sel.ranges.length - 1];
@@ -7624,89 +7917,116 @@ function structureEntries(view, scope) {
   const cols = Math.min(rng.c1, nCols - 1) - rng.c0 + 1;
   const spaceCols = G?.delimited?.delimiter === ' ';
   const noSpace = 'Not available: this file is split on runs of spaces, so a column cannot be inserted or deleted safely.';
-  /** @type {(MenuEntry | null)[]} */
+  /** @type {(UiMenuItem | null)[]} */
   const out = [];
-  /** @param {(MenuEntry | null)[]} group */
+  /** @param {(UiMenuItem | null)[]} group */
   const addGroup = (group) => {
     if (group.length === 0) return;
     if (out.length > 0) out.push(null);
     out.push(...group);
   };
+  /** @type {UiMenuItem[]} */
+  const insert = [];
   /** @param {EditIntent} intent @returns {() => void} */
   const run = (intent) => () => runStructureEdit(intent);
+  const key = IS_MAC ? 'Cmd' : 'Ctrl';
+  addGroup([
+    { icon: TOOL_ICONS.duplicate, label: 'Copy', hint: `${key}+C`, run: () => copySelectionFromKeyboard() },
+    ...(isCellEditable() ? [{ icon: TOOL_ICONS.paste, label: 'Paste', hint: `${key}+V`, run: () => void pasteFromMenu() }] : []),
+  ]);
+  const clip = out.length;
   if (scope !== 'col') {
-    /** @type {MenuEntry[]} */
-    const g = [];
     const n = Math.max(1, rows);
     if (hasEditKind('insertRows')) {
-      g.push({ label: `Insert ${countOf(n, 'row')} above`, disabled: rows < 1, run: run({ kind: 'insertRows', sheetId, at: rng.r0, count: n }) });
-      g.push({
+      insert.push({ icon: TOOL_ICONS.rowAdd, label: `Insert ${countOf(n, 'row')} above`, disabled: rows < 1, run: run({ kind: 'insertRows', sheetId, at: rng.r0, count: n }) });
+      insert.push({
+        icon: TOOL_ICONS.rowAddBelow,
         label: `Insert ${countOf(n, 'row')} below`,
         disabled: rows < 1 || rng.r0 + rows >= nRows,
         title: rng.r0 + rows >= nRows ? 'This is the last row: type in the row below it to add rows at the end.' : undefined,
         run: run({ kind: 'insertRows', sheetId, at: rng.r0 + rows, count: n }),
       });
     }
-    addGroup(g);
   }
   if (scope !== 'row') {
-    /** @type {MenuEntry[]} */
-    const g = [];
     const n = Math.max(1, cols);
     if (hasEditKind('insertCols')) {
-      g.push({ label: `Insert ${countOf(n, 'column')} left`, disabled: cols < 1 || spaceCols, title: spaceCols ? noSpace : undefined, run: run({ kind: 'insertCols', sheetId, at: rng.c0, count: n }) });
-      g.push({
+      insert.push({ icon: TOOL_ICONS.colAdd, label: `Insert ${countOf(n, 'column')} left`, disabled: cols < 1 || spaceCols, title: spaceCols ? noSpace : undefined, run: run({ kind: 'insertCols', sheetId, at: rng.c0, count: n }) });
+      insert.push({
+        icon: TOOL_ICONS.colAddRight,
         label: `Insert ${countOf(n, 'column')} right`,
         disabled: cols < 1 || spaceCols || rng.c0 + cols >= nCols,
         title: spaceCols ? noSpace : rng.c0 + cols >= nCols ? 'This is the last column: type in the column next to it to add columns at the end.' : undefined,
         run: run({ kind: 'insertCols', sheetId, at: rng.c0 + cols, count: n }),
       });
     }
-    addGroup(g);
   }
-  /** @type {MenuEntry[]} */
+  addGroup(insert);
+  /** @type {UiMenuItem[]} */
   const del = [];
-  if (scope !== 'col' && hasEditKind('deleteRows')) del.push({ label: `Delete ${countOf(Math.max(1, rows), 'row')}`, disabled: rows < 1, run: run({ kind: 'deleteRows', sheetId, at: rng.r0, count: Math.max(1, rows) }) });
+  if (scope !== 'col' && hasEditKind('deleteRows')) del.push({ icon: TOOL_ICONS.rowDel, label: `Delete ${countOf(Math.max(1, rows), 'row')}`, disabled: rows < 1, run: run({ kind: 'deleteRows', sheetId, at: rng.r0, count: Math.max(1, rows) }) });
   if (scope !== 'row' && hasEditKind('deleteCols')) {
-    del.push({ label: `Delete ${countOf(Math.max(1, cols), 'column')}`, disabled: cols < 1 || spaceCols, title: spaceCols ? noSpace : undefined, run: run({ kind: 'deleteCols', sheetId, at: rng.c0, count: Math.max(1, cols) }) });
+    del.push({ icon: TOOL_ICONS.colDel, label: `Delete ${countOf(Math.max(1, cols), 'column')}`, disabled: cols < 1 || spaceCols, title: spaceCols ? noSpace : undefined, run: run({ kind: 'deleteCols', sheetId, at: rng.c0, count: Math.max(1, cols) }) });
   }
   addGroup(del);
-  if (canClear()) addGroup([{ label: 'Clear contents', hint: 'Delete', run: () => runClear() }]);
-  if (G?.kind === 'sheet') addGroup(xlsxMenuEntries(view, scope));
-  if (scope !== 'row' && hasEditKind('sort')) {
-    const key = view.sel.active.c;
-    const sortRange = { r0: 0, c0: 0, r1: Math.max(0, nRows - 1), c1: Math.max(0, nCols - 1) };
-    const dis = key >= nCols || nRows < 3;
-    const title = 'Sorts all rows by this column. Row 1 is the header and stays on top.';
-    addGroup([
-      { label: 'Sort A to Z', hint: `column ${colName(key)}`, disabled: dis, title, run: run({ kind: 'sort', sheetId, range: sortRange, key, desc: false, header: true }) },
-      { label: 'Sort Z to A', hint: `column ${colName(key)}`, disabled: dis, title, run: run({ kind: 'sort', sheetId, range: sortRange, key, desc: true, header: true }) },
-    ]);
-  }
+  const xlsx = xlsxMenuEntries(view, scope);
+  addGroup([...(canClear() ? [{ icon: TOOL_ICONS.clear, label: 'Clear contents', hint: 'Delete', run: () => runClear() }] : []), ...xlsx.clear]);
+  addGroup(xlsx.merge);
+  addGroup(xlsx.size);
+  if (scope !== 'row') addGroup([...sortEntries(view), ...xlsx.filter]);
+  return out.length > clip ? out : []; // Copy alone: VS Code's own menu has it
+}
+
+/** Sort by the column of the active cell. @param {SheetView} view @param {string} [hint] @returns {UiMenuItem[]} */
+function sortEntries(view, hint = `column ${colName(view.sel.active.c)}`) {
+  const sheetId = view.meta.id;
+  if (sheetId === undefined || !hasEditKind('sort')) return [];
+  const { rowCount, colCount } = view.meta;
+  const key = view.sel.active.c;
+  const range = { r0: 0, c0: 0, r1: Math.max(0, rowCount - 1), c1: Math.max(0, colCount - 1) };
+  /** @param {string} label @param {string} glyph @param {boolean} desc @returns {UiMenuItem} */
+  const item = (label, glyph, desc) => ({
+    icon: glyph,
+    label,
+    hint,
+    disabled: key >= colCount || rowCount < 3,
+    title: 'Sorts all rows by this column. Row 1 is the header and stays on top.',
+    run: () => runStructureEdit({ kind: 'sort', sheetId, range, key, desc, header: true }),
+  });
+  return [item('Sort A to Z', TOOL_ICONS.sortUp, false), item('Sort Z to A', TOOL_ICONS.sortDown, true)];
+}
+
+/** Filter… and Clear filter of the active cell's column. @param {SheetView} view @returns {UiMenuItem[]} */
+function filterEntries(view) {
+  if (!canFilter()) return [];
+  const c = view.sel.active.c;
+  /** @type {UiMenuItem[]} */
+  const out = [{ icon: TOOL_ICONS.filter, label: 'Filter…', hint: 'Alt+Down', run: () => openFilter(view, c) }];
+  if (columnFilter(view, c)) out.push({ icon: TOOL_ICONS.filterOff, label: 'Clear filter', hint: `column ${colName(c)}`, run: () => clearFilter(view, c) });
   return out;
 }
 
 /**
  * (0.2.2) The xlsx-only items of the row / column / cell menu, each only while the host offers its kind.
- * @param {SheetView} view @param {'row' | 'col' | 'cell'} scope @returns {MenuEntry[]}
+ * @param {SheetView} view @param {'row' | 'col' | 'cell'} scope @returns {Record<'clear' | 'merge' | 'size' | 'filter', UiMenuItem[]>}  by menu group
  */
 function xlsxMenuEntries(view, scope) {
   const sheetId = view.meta.id;
-  if (sheetId === undefined || !xlsxToolsOn()) return [];
-  /** @type {MenuEntry[]} */
-  const out = [];
+  /** @type {ReturnType<typeof xlsxMenuEntries>} */
+  const out = { clear: [], merge: [], size: [], filter: [] };
+  if (sheetId === undefined || !xlsxToolsOn()) return out;
   if (hasEditKind('clear')) {
-    out.push({ label: 'Clear formats', run: () => runClearFormats(view, 'formats') });
-    out.push({ label: 'Clear all', title: 'Clears the contents and the formats.', run: () => runClearFormats(view, 'all') });
+    out.clear.push({ icon: TOOL_ICONS.clearFormat, label: 'Clear formats', run: () => runClearFormats(view, 'formats') });
+    out.clear.push({ icon: TOOL_ICONS.clearAll, label: 'Clear all', title: 'Clears the contents and the formats.', run: () => runClearFormats(view, 'all') });
   }
   const rg = view.sel.ranges[view.sel.ranges.length - 1];
   if (scope === 'cell' && hasEditKind('merge')) {
     const why = mergeProblem(view);
-    out.push({ label: 'Merge cells', disabled: !!why, title: why || undefined, run: () => runMerge(view) });
+    out.merge.push({ icon: TOOL_ICONS.merge, label: 'Merge cells', disabled: !!why, title: why || undefined, run: () => runMerge(view) });
   }
   if (hasEditKind('unmerge') && selectionMerge(view) >= 0) {
     const many = view.sel.ranges.length > 1;
-    out.push({ label: 'Unmerge cells', disabled: many, title: many ? UNMERGE_ONE_RANGE_TEXT : undefined, run: () => runUnmerge(view) });
+    out.merge.push({ icon: TOOL_ICONS.unmerge, label: 'Unmerge cells', disabled: many, title: many ? UNMERGE_ONE_RANGE_TEXT : undefined, run: () => runUnmerge(view) });
   }
   if (hasEditKind('resize') && rg) {
     // The lines of the last range within the used area; null when more than one resize may change.
@@ -7714,24 +8034,20 @@ function xlsxMenuEntries(view, scope) {
     const lines = (a, b) => (b - a >= RESIZE_MAX_LINES ? null : Array.from({ length: Math.max(0, b - a + 1) }, (_, k) => a + k));
     const rows = lines(rg.r0, Math.min(rg.r1, view.meta.rowCount - 1));
     const cols = lines(rg.c0, Math.min(rg.c1, view.meta.colCount - 1));
-    /** @param {'row' | 'col'} axis @param {number[] | null} list @returns {MenuEntry[]} */
+    /** @param {'row' | 'col'} axis @param {number[] | null} list @returns {UiMenuItem[]} */
     const items = (axis, list) => {
       const name = axis === 'col' ? 'column' : 'row';
       const off = !list || !list.length;
       const title = list ? undefined : `Select at most ${formatCount(RESIZE_MAX_LINES)} ${name}s.`;
       return [
-        { label: axis === 'col' ? 'Column width…' : 'Row height…', disabled: off, title, run: () => list && openSizeDialog(view, axis, list) },
-        { label: `Auto-fit ${name} ${axis === 'col' ? 'width' : 'height'}`, disabled: off, title, run: () => list && autoFit(view, axis, list) },
+        { icon: axis === 'col' ? TOOL_ICONS.width : TOOL_ICONS.height, label: axis === 'col' ? 'Column width…' : 'Row height…', disabled: off, title, run: () => list && openSizeDialog(view, axis, list) },
+        { icon: axis === 'col' ? TOOL_ICONS.fitWidth : TOOL_ICONS.fitHeight, label: `Auto-fit ${name} ${axis === 'col' ? 'width' : 'height'}`, disabled: off, title, run: () => list && autoFit(view, axis, list) },
       ];
     };
-    if (scope !== 'col') out.push(...items('row', rows));
-    if (scope !== 'row') out.push(...items('col', cols));
+    if (scope !== 'col') out.size.push(...items('row', rows));
+    if (scope !== 'row') out.size.push(...items('col', cols));
   }
-  if (scope !== 'row' && canFilter()) {
-    const c = view.sel.active.c;
-    out.push({ label: 'Filter…', hint: 'Alt+Down', run: () => openFilter(view, c) });
-    if (columnFilter(view, c)) out.push({ label: 'Clear filter', hint: `column ${colName(c)}`, run: () => clearFilter(view, c) });
-  }
+  if (scope !== 'row') out.filter = filterEntries(view);
   return out;
 }
 
@@ -7831,64 +8147,8 @@ function openStructureMenu(view, scope, x, y) {
   if (!g) return false;
   const entries = structureEntries(view, scope);
   if (entries.length === 0) return false;
-  closeMenu();
   const label = scope === 'row' ? 'Row' : scope === 'col' ? 'Column' : 'Cell';
-  const items = entries.map((en) => {
-    if (!en) return h('div', { class: 'fv-menu-sep', role: 'separator' });
-    return h(
-      'button',
-      {
-        class: en.disabled ? 'fv-menu-item fv-menu-disabled' : 'fv-menu-item',
-        type: 'button',
-        role: 'menuitem',
-        'aria-disabled': en.disabled ? 'true' : null,
-        title: en.title,
-        onclick: () => {
-          if (en.disabled) return;
-          closeMenu();
-          G?.dom.scroller.focus({ preventScroll: true });
-          en.run();
-        },
-      },
-      h('span', { class: 'fv-menu-label' }, en.label),
-      en.hint ? h('span', { class: 'fv-menu-hint' }, en.hint) : null,
-    );
-  });
-  const menu = h('div', { class: 'fv-menu fv-ctx', role: 'menu', 'aria-label': `${label} menu`, dir: view.L?.rtl ? 'rtl' : 'ltr' }, ...items);
-  menu.addEventListener('focusin', (e) => {
-    const t = /** @type {HTMLElement} */ (e.target);
-    if (t.classList?.contains('fv-menu-disabled') && t.title) setStatusMessage(t.title, 'info');
-  });
-  menu.addEventListener('keydown', (e) => {
-    // disabled items stay in the arrow order (aria-disabled): focusing one says why it is off (see the focusin listener)
-    const list = /** @type {HTMLElement[]} */ ([...menu.querySelectorAll('.fv-menu-item')]);
-    const pos = list.indexOf(/** @type {HTMLElement} */ (document.activeElement));
-    if (e.key === 'Escape' || e.key === 'Tab') {
-      e.preventDefault();
-      e.stopPropagation();
-      closeMenu();
-      G?.dom.scroller.focus({ preventScroll: true });
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      e.preventDefault();
-      e.stopPropagation();
-      if (list.length) list[(pos + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length]?.focus();
-    } else if (e.key === 'Home' || e.key === 'End') {
-      e.preventDefault();
-      e.stopPropagation();
-      list[e.key === 'Home' ? 0 : list.length - 1]?.focus();
-    }
-  });
-  menu.addEventListener('focusout', (e) => {
-    const to = /** @type {Node | null} */ (e.relatedTarget);
-    if (G?.dom.menu === menu && !(to && menu.contains(to))) closeMenu();
-  });
-  g.dom.menu = menu;
-  root.appendChild(menu);
-  const mw = menu.offsetWidth;
-  const mh = menu.offsetHeight;
-  menu.style.left = `${clamp(x, 4, Math.max(4, window.innerWidth - mw - 4))}px`;
-  menu.style.top = `${clamp(y, 4, Math.max(4, window.innerHeight - mh - 4))}px`;
-  /** @type {HTMLElement | null} */ (menu.querySelector('.fv-menu-item:not(.fv-menu-disabled)'))?.focus({ preventScroll: true });
+  showMenu(entries, { label: `${label} menu`, cls: 'fv-ctx', x, y });
   return true;
 }
 
@@ -7927,6 +8187,7 @@ const findOpts = { text: '', replace: '', matchCase: false, wholeCell: false, re
  * @property {number} navSeq  id of the last next / prev request
  * @property {ReturnType<typeof setTimeout> | undefined} timer
  * @property {{ r: number, c: number, sheetId: SheetId }[]} all  matches of the last 'all' answer (row-major)
+ * @property {Map<SheetId, { r: number, c: number }[]>} shown  the same by sheet, for the marks in the grid
  * @property {number} total  cells that match (all of them, even when `all` is cut)
  * @property {string} allQuery  the query of the last 'all' request (JSON)
  * @property {string} listQuery  the query `all` and `total` belong to (JSON)
@@ -7959,6 +8220,7 @@ function openFindBar(withReplace) {
   if (!host) return false;
   if (!ui.el.isConnected) host.appendChild(ui.el);
   ui.el.hidden = false;
+  g.dom.findBtn.setAttribute('aria-expanded', 'true');
   ui.el.dir = isRtl() ? 'rtl' : 'ltr';
   if (withReplace) ui.replaceOpen = true;
   updateFindBar();
@@ -7975,12 +8237,14 @@ function closeFindBar() {
   const ui = findUi;
   if (!ui || ui.el.hidden) return;
   ui.el.hidden = true;
+  G?.dom.findBtn.setAttribute('aria-expanded', 'false');
   ui.seq++;
   ui.allSeq = ui.seq;
   ui.navSeq = ui.seq;
   findNavAt = 0; // a pending next / prev answer is dropped now: Replace must not wait for it
   ui.replaceAfterFind = 0;
   clearTimeout(ui.timer);
+  paintFound();
   G?.dom.scroller.focus({ preventScroll: true });
 }
 
@@ -7993,11 +8257,11 @@ function disposeFindBar() {
 
 /** @returns {FindUi} */
 function buildFindBar() {
-  /** @param {string} label @param {string} text @param {string} title @param {() => void} onclick */
-  const button = (label, text, title, onclick) => /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-find-btn', type: 'button', 'aria-label': label, title, onclick }, text));
+  /** @param {string} label @param {string | Node} text @param {string} title @param {() => void} onclick */
+  const button = (label, text, title, onclick) => /** @type {HTMLButtonElement} */ (h('button', { class: typeof text === 'string' ? 'fv-find-btn fv-btn fv-btn-secondary' : 'fv-find-btn fv-icon-btn', type: 'button', 'aria-label': label, title, onclick }, text));
   /** @param {string} label @param {string} text @param {string} title @param {'matchCase' | 'wholeCell' | 'regex' | 'formulas' | 'workbook'} opt */
   const toggleBtn = (label, text, title, opt) => {
-    const b = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-find-btn fv-find-opt', type: 'button', 'aria-label': label, 'aria-pressed': String(findOpts[opt]), title }, text));
+    const b = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-find-btn fv-icon-btn fv-find-opt', type: 'button', 'aria-label': label, 'aria-pressed': String(findOpts[opt]), title }, text));
     b.addEventListener('click', (ev) => {
       findOpts[opt] = !findOpts[opt];
       b.setAttribute('aria-pressed', String(findOpts[opt]));
@@ -8007,14 +8271,14 @@ function buildFindBar() {
     return b;
   };
   const find = /** @type {HTMLInputElement} */ (
-    h('input', { class: 'fv-find-input', type: 'text', spellcheck: 'false', autocomplete: 'off', maxlength: '1000', 'aria-label': 'Find', placeholder: 'Find', value: findOpts.text })
+    h('input', { class: 'fv-find-input fv-field', type: 'text', spellcheck: 'false', autocomplete: 'off', maxlength: '1000', 'aria-label': 'Find', placeholder: 'Find', value: findOpts.text })
   );
   const replace = /** @type {HTMLInputElement} */ (
-    h('input', { class: 'fv-find-input', type: 'text', spellcheck: 'false', autocomplete: 'off', maxlength: '1000', 'aria-label': 'Replace with', placeholder: 'Replace', value: findOpts.replace })
+    h('input', { class: 'fv-find-input fv-field', type: 'text', spellcheck: 'false', autocomplete: 'off', maxlength: '1000', 'aria-label': 'Replace with', placeholder: 'Replace', value: findOpts.replace })
   );
   const count = h('span', { class: 'fv-find-count', role: 'status', 'aria-live': 'polite' });
   const toggle = /** @type {HTMLButtonElement} */ (
-    h('button', { class: 'fv-find-btn fv-find-toggle', type: 'button', 'aria-label': 'Show Replace', 'aria-expanded': 'false', title: 'Show Replace (Ctrl+H)', onclick: () => toggleReplaceRow() }, '▸')
+    h('button', { class: 'fv-find-btn fv-icon-btn fv-find-toggle', type: 'button', 'aria-label': 'Show Replace', 'aria-expanded': 'false', title: 'Show Replace (Ctrl+H)', onclick: () => toggleReplaceRow() }, icon(ICONS.chevronRight))
   );
   const caseBtn = toggleBtn('Match case', 'Aa', 'Match case (Alt+C)', 'matchCase');
   const wholeBtn = toggleBtn('Match the whole cell', 'Cell', 'Match the whole cell (Alt+W)', 'wholeCell');
@@ -8028,7 +8292,7 @@ function buildFindBar() {
   const replaceRow = h('div', { class: 'fv-find-row fv-find-replace', hidden: true }, replace, replaceBtn, replaceAllBtn);
   const el = h(
     'div',
-    { class: 'fv-find', role: 'search', 'aria-label': 'Find and replace', hidden: true },
+    { class: 'fv-find fv-float', role: 'search', 'aria-label': 'Find and replace', hidden: true },
     h(
       'div',
       { class: 'fv-find-row' },
@@ -8040,14 +8304,14 @@ function buildFindBar() {
       formulasBtn,
       workbookBtn,
       count,
-      button('Previous match', '↑', 'Previous match (Shift+Enter)', () => findStep('prev')),
-      button('Next match', '↓', 'Next match (Enter)', () => findStep('next')),
-      button('Close', '✕', 'Close (Escape)', () => closeFindBar()),
+      button('Previous match', icon(ICONS.chevronUp), 'Previous match (Shift+Enter)', () => findStep('prev')),
+      button('Next match', icon(ICONS.chevronDown), 'Next match (Enter)', () => findStep('next')),
+      button('Close', icon(ICONS.close), 'Close (Escape)', () => closeFindBar()),
     ),
     replaceRow,
   );
   /** @type {FindUi} */
-  const ui = { el, find, replace, replaceRow, toggle, count, caseBtn, wholeBtn, regexBtn, formulasBtn, workbookBtn, replaceBtn, replaceAllBtn, replaceOpen: false, seq: 0, allSeq: 0, navSeq: 0, timer: undefined, all: [], total: 0, allQuery: '', listQuery: '', counting: false, truncated: false, error: '', replacing: null };
+  const ui = { el, find, replace, replaceRow, toggle, count, caseBtn, wholeBtn, regexBtn, formulasBtn, workbookBtn, replaceBtn, replaceAllBtn, replaceOpen: false, seq: 0, allSeq: 0, navSeq: 0, timer: undefined, all: [], shown: new Map(), total: 0, allQuery: '', listQuery: '', counting: false, truncated: false, error: '', replacing: null };
   find.addEventListener('input', () => {
     findOpts.text = find.value;
     scheduleFind(150);
@@ -8104,7 +8368,7 @@ function updateFindBar() {
   ui.find.title = G?.kind === 'sheet' ? '* finds any characters, ? finds one character; type ~* or ~? to find * or ? itself' : '';
   ui.replaceRow.hidden = !open;
   ui.toggle.hidden = !canReplace;
-  ui.toggle.textContent = open ? '▾' : '▸';
+  ui.toggle.replaceChildren(icon(open ? ICONS.chevronDown : ICONS.chevronRight));
   ui.toggle.setAttribute('aria-expanded', String(open));
   ui.toggle.setAttribute('aria-label', open ? 'Hide Replace' : 'Show Replace');
   ui.toggle.title = open ? 'Hide Replace' : 'Show Replace (Ctrl+H)';
@@ -8151,12 +8415,14 @@ function requestAll() {
     ui.seq++;
     ui.allSeq = ui.seq;
     ui.all = [];
+    ui.shown = new Map();
     ui.total = 0;
     ui.truncated = false;
     ui.error = '';
     ui.stale = false;
     ui.counting = false;
     updateFindCount();
+    paintFound();
     return;
   }
   ui.allSeq = ++ui.seq;
@@ -8215,12 +8481,20 @@ function onFindResult(msg) {
   if (!ui || !G || !canFind()) return;
   if (msg.reqId === ui.allSeq) {
     ui.all = msg.matches.map((m) => ({ r: m.r, c: m.c, sheetId: m.sheetId }));
+    ui.shown = new Map();
+    for (const m of ui.all) {
+      const key = G.kind === 'csv' ? 'csv' : m.sheetId;
+      const list = ui.shown.get(key);
+      if (list) list.push(m);
+      else ui.shown.set(key, [m]);
+    }
     ui.total = msg.total;
     ui.listQuery = ui.allQuery;
     ui.counting = false;
     ui.truncated = msg.truncated;
     ui.error = msg.error ?? '';
     if (ui.timer === undefined) ui.stale = false; // else a newer search is still waiting to be sent
+    paintFound();
     updateFindCount();
     if (ui.replaceAfterFind === msg.reqId) {
       ui.replaceAfterFind = 0;
@@ -8570,6 +8844,7 @@ function parseRangeRef(ref, view) {
  * @property {HTMLElement} el
  * @property {HTMLElement} list
  * @property {HTMLElement} note
+ * @property {HTMLInputElement} search  a long list: shows only the values with this text
  * @property {SheetId} sheetId
  * @property {number} col
  * @property {number} reqId  the value-list request
@@ -8578,6 +8853,8 @@ function parseRangeRef(ref, view) {
 
 /** What a filtered column shows: the values in `keep`, or every value except `drop` (the list was cut). @typedef {{ keep: string[] } | { drop: string[] }} ColumnFilter */
 
+/** More values than this: the dialog has a search box. */
+const FILTER_SEARCH_FROM = 8;
 /** @type {FilterDialog | null} */
 let filterUi = null;
 let filterSeq = 0;
@@ -8609,13 +8886,15 @@ function openFilter(view, c) {
   const reqId = ++filterSeq;
   const filtered = !!columnFilter(view, c);
   const list = h('div', { class: 'fv-filter-list', role: 'group', 'aria-label': 'Values' });
+  const search = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-filter-search fv-field', type: 'search', placeholder: 'Search the values', 'aria-label': 'Search the values', spellcheck: 'false', autocomplete: 'off', hidden: true }));
   const note = h('div', { class: 'fv-filter-note', role: 'status', 'aria-live': 'polite' }, 'Loading the values…');
   /** @param {string} text @param {() => void} run @param {boolean} [primary] */
   const button = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
   const el = h(
     'div',
-    { class: 'fv-filter', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Filter column ${colName(c)}`, tabindex: '-1', dir: view.L.rtl ? 'rtl' : 'ltr' },
-    h('div', { class: 'fv-filter-title', 'aria-hidden': 'true' }, `Filter column ${colName(c)}`),
+    { class: 'fv-filter fv-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': `Filter column ${colName(c)}`, tabindex: '-1', dir: view.L.rtl ? 'rtl' : 'ltr' },
+    h('div', { class: 'fv-filter-title fv-dialog-title', 'aria-hidden': 'true' }, `Filter column ${colName(c)}`),
+    search,
     note,
     list,
     h(
@@ -8628,8 +8907,13 @@ function openFilter(view, c) {
   );
   el.addEventListener('keydown', (e) => {
     if (trapTab(el, e)) return;
+    const down = e.key === 'ArrowDown';
     if (e.key === 'Escape') closeFilter(true);
-    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) applyFilterDialog();
+    else if ((down || e.key === 'ArrowUp') && !(e.target instanceof HTMLButtonElement)) {
+      // The boxes are one long list: Tab goes over it, the arrows go through it.
+      const boxes = /** @type {HTMLElement[]} */ ([search, ...list.querySelectorAll('input')]).filter((x) => x.offsetParent);
+      boxes[boxes.indexOf(/** @type {HTMLElement} */ (document.activeElement)) + (down ? 1 : -1)]?.focus();
+    } else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) applyFilterDialog();
     else return;
     e.preventDefault();
     e.stopPropagation();
@@ -8638,7 +8922,7 @@ function openFilter(view, c) {
     const to = /** @type {Node | null} */ (e.relatedTarget);
     if (filterUi && filterUi.el === el && to && !el.contains(to)) closeFilter(false);
   });
-  filterUi = { el, list, note, sheetId, col: c, reqId };
+  filterUi = { el, list, note, search, sheetId, col: c, reqId };
   root.appendChild(el);
   // Under the column's header cell (screen coordinates: mirrored on a right-to-left sheet).
   const L = view.L;
@@ -8695,34 +8979,62 @@ function fillFilterDialog(ui, msg) {
     const input = /** @type {HTMLInputElement} */ (h('input', { type: 'checkbox', dataset: value !== undefined ? { value } : {} }));
     input.checked = checked;
     // <bdi>: on a right-to-left sheet the value keeps its own direction and does not mix with the count.
-    return { label: h('label', { class: 'fv-filter-item' }, input, h('bdi', { class: 'fv-filter-value' }, text), count === undefined ? null : h('bdi', {}, ` (${formatCount(count)})`)), input };
+    return { label: h('label', { class: 'fv-filter-item' }, input, h('bdi', { class: 'fv-filter-value' }, text), count === undefined ? null : h('bdi', { class: 'fv-filter-count' }, ` (${formatCount(count)})`)), input };
   };
   const all = box('Select all', true);
-  const items = values.map((v) => box(v.text === '' ? '(Blanks)' : v.text, isShown(v.text), v.text, v.count));
+  // own: the user's choice without a search; it comes back when the search is cleared
+  const items = values.map((v) => ({ ...box(v.text === '' ? '(Blanks)' : v.text, isShown(v.text), v.text, v.count), own: isShown(v.text) }));
+  const note = ui.note.textContent;
   if (msg.truncated) {
     const others = box('(Values not listed)', !kept || 'drop' in kept);
     ui.others = others.input;
-    items.push(others);
+    items.push({ ...others, own: others.input.checked });
   }
+  const allText = /** @type {HTMLElement} */ (all.label.children[1]);
+  const chosen = h('span', { class: 'fv-filter-count' });
+  all.label.append(chosen);
+  const shown = () => items.filter((i) => !i.label.hidden);
   const sync = () => {
-    const on = items.filter((i) => i.input.checked).length;
-    all.input.checked = on === items.length;
-    all.input.indeterminate = on > 0 && on < items.length;
+    const list = shown();
+    const on = list.filter((i) => i.input.checked).length;
+    all.input.checked = on > 0 && on === list.length;
+    all.input.indeterminate = on > 0 && on < list.length;
+    const named = list.filter((i) => i.input.dataset.value !== undefined);
+    chosen.textContent = ` ${formatCount(named.filter((i) => i.input.checked).length)} of ${formatCount(named.length)}`;
+  };
+  const picked = () => {
+    if (!ui.search.value.trim()) for (const i of items) i.own = i.input.checked;
+    sync();
   };
   all.input.addEventListener('change', () => {
-    for (const i of items) i.input.checked = all.input.checked;
+    for (const i of shown()) i.input.checked = all.input.checked;
+    picked();
+  });
+  for (const i of items) i.input.addEventListener('change', picked);
+  sync();
+  ui.search.hidden = values.length <= FILTER_SEARCH_FROM;
+  ui.search.addEventListener('input', () => {
+    const text = ui.search.value.trim().toLowerCase();
+    // the values of a search start checked, so "type, Enter" shows exactly them (Excel)
+    for (const i of items) {
+      i.label.hidden = !!text && !(i.input.dataset.value !== undefined && (i.input.dataset.value || '(Blanks)').toLowerCase().includes(text));
+      i.input.checked = text ? !i.label.hidden : i.own;
+    }
+    const none = !shown().length;
+    allText.textContent = text ? 'Select all found' : 'Select all';
+    all.label.hidden = none;
+    ui.note.textContent = !none ? note : msg.truncated ? `Not in the first ${formatCount(values.length)} values. Only these are listed.` : 'No value has this text.';
+    ui.note.hidden = ui.note.textContent === '';
     sync();
   });
-  for (const i of items) i.input.addEventListener('change', sync);
-  sync();
   ui.list.replaceChildren(all.label, ...items.map((i) => i.label));
   // Taller now: keep it inside the panel (it was placed while it showed only "Loading").
   const top = parseFloat(ui.el.style.top) || 4;
   ui.el.style.top = `${clamp(top, 4, Math.max(4, window.innerHeight - ui.el.offsetHeight - 4))}px`;
-  if (document.activeElement === ui.el) all.input.focus({ preventScroll: true });
+  if (document.activeElement === ui.el) (ui.search.hidden ? all.input : ui.search).focus({ preventScroll: true });
 }
 
-/** OK: the checked values are kept (all checked = no filter). */
+/** OK: the checked values are kept (all checked = no filter); after a search, the checked ones among those found. */
 function applyFilterDialog() {
   const ui = filterUi;
   if (!ui) return;
@@ -8731,8 +9043,9 @@ function applyFilterDialog() {
     closeFilter(true);
     return;
   }
-  const keep = boxes.filter((b) => b.checked).map((b) => b.dataset.value ?? '');
-  const others = !!ui.others?.checked; // the values that did not fit in the list stay: name the hidden ones
+  const searched = ui.search.value.trim() !== '';
+  const keep = boxes.filter((b) => b.checked && (!searched || b.offsetParent)).map((b) => b.dataset.value ?? '');
+  const others = !searched && !!ui.others?.checked; // the values that did not fit in the list stay: name the hidden ones
   if (keep.length === 0 && !others) {
     ui.note.hidden = false;
     ui.note.textContent = 'Choose at least one value.';
@@ -8791,6 +9104,16 @@ function onFilterResult(msg) {
   let n = 0;
   for (const [a, b] of hidden) n += Math.max(0, b - a);
   setStatusMessage(ap.filter ? `Filter on column ${colName(ap.col)}: ${countOf(n, 'row')} hidden.` : n ? `Filter on column ${colName(ap.col)} cleared; ${countOf(n, 'row')} still hidden.` : 'Filter cleared.', 'info');
+  // the button beside it says the same: only screen readers need the message
+  if (ap.filter) G?.dom.statusMsg.classList.add('fv-sr-only');
+}
+
+/** The button of the status bar: all rows of the sheet are shown again. */
+function clearAllFilters() {
+  if (!G || G.sheet < 0) return;
+  const view = activeView();
+  for (const c of [...(panelFilters.get(view.meta.id ?? '')?.keys() ?? [])]) clearFilter(view, c);
+  G.dom.scroller.focus({ preventScroll: true });
 }
 
 /**
@@ -8971,7 +9294,7 @@ function resizeMouseDown(e, vx, vy) {
   const orig = hit.axis === 'col' ? colWidth(L, hit.index) : rowHeight(L, hit.index);
   const line = h('div', { class: `fv-resize-line fv-resize-line-${hit.axis}`, 'aria-hidden': 'true' });
   // The tip changes on every move: screen readers hear only the final size (endResize).
-  const tip = h('div', { class: 'fv-resize-tip', 'aria-hidden': 'true' });
+  const tip = h('div', { class: 'fv-resize-tip fv-tooltip', 'aria-hidden': 'true' });
   root.append(line, tip);
   /** @param {MouseEvent} ev */
   const move = (ev) => onResizeMove(ev);
@@ -9171,7 +9494,7 @@ function openSizeDialog(view, axis, indexes) {
   const max = col ? MAX_COL_PX : MAX_ROW_PX;
   const title = col ? 'Column width' : 'Row height';
   const now = Math.round((col ? colWidth(L, indexes[0]) : rowHeight(L, indexes[0])) / (L.z || 1));
-  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-size-input', type: 'text', inputmode: 'numeric', value: String(now), 'aria-label': col ? 'Width in pixels' : 'Height in pixels', autocomplete: 'off' }));
+  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-size-input fv-field', type: 'text', inputmode: 'numeric', value: String(now), 'aria-label': col ? 'Width in pixels' : 'Height in pixels', autocomplete: 'off' }));
   const note = h('div', { class: 'fv-filter-note fv-size-note', role: 'status', 'aria-live': 'polite' });
   const ok = () => {
     const px = /^\d+$/.test(input.value.trim()) ? Number(input.value.trim()) : -1;
@@ -9187,8 +9510,8 @@ function openSizeDialog(view, axis, indexes) {
   const button = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
   const el = h(
     'div',
-    { class: 'fv-filter fv-size', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1', dir: L.rtl ? 'rtl' : 'ltr' },
-    h('div', { class: 'fv-filter-title', 'aria-hidden': 'true' }, `${title} (px)`),
+    { class: 'fv-filter fv-size fv-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1', dir: L.rtl ? 'rtl' : 'ltr' },
+    h('div', { class: 'fv-filter-title fv-dialog-title', 'aria-hidden': 'true' }, `${title} (px)`),
     input,
     note,
     h('div', { class: 'fv-filter-buttons' }, button('OK', ok, true), button('Cancel', () => closeSizeDialog(true))),
@@ -9278,7 +9601,14 @@ function buildTabBar() {
   const next = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'fv-icon-btn fv-tab-scroll', type: 'button', title: 'Scroll tabs right', 'aria-label': 'Scroll tabs right', onclick: () => scrollTabs(1) }, icon(ICONS.chevronRight))
   );
-  const nav = h('div', { class: 'fv-tab-nav' }, prev, next);
+  const listBtn = /** @type {HTMLButtonElement} */ (
+    h(
+      'button',
+      { class: 'fv-icon-btn fv-tab-list', type: 'button', title: 'All sheets', 'aria-label': 'All sheets', 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: () => (G?.dom.menu && toolMenuClosed.owner === listBtn ? closeMenu() : openSheetList(listBtn)) },
+      icon(TOOL_ICONS.list),
+    )
+  );
+  const nav = h('div', { class: 'fv-tab-nav' }, listBtn, prev, next);
   const strip = h('div', { class: 'fv-tabs', role: 'tablist', 'aria-label': 'Sheets' });
   strip.addEventListener('scroll', () => updateTabArrows(), { passive: true });
   strip.addEventListener(
@@ -9317,10 +9647,20 @@ function buildTabBar() {
   );
   // (0.2.2) New sheet, at the end (shown while the host offers sheetAdd: updateTabTools)
   const addBtn = /** @type {HTMLButtonElement} */ (
-    h('button', { class: 'fv-icon-btn fv-tab-add', type: 'button', title: 'New sheet', 'aria-label': 'New sheet', hidden: true, onclick: () => G && addNewSheet({ kind: 'sheetAdd', index: G.meta.sheets.length }) }, '+')
+    h('button', { class: 'fv-icon-btn fv-tab-add', type: 'button', title: 'New sheet', 'aria-label': 'New sheet', hidden: true, onclick: () => G && addNewSheet({ kind: 'sheetAdd', index: G.meta.sheets.length }) }, icon(ICONS.plus))
   );
   const bar = h('div', { class: 'fv-tabbar' }, nav, strip, addBtn, hiddenBtn);
-  return { bar, nav, strip, prev, next, hiddenBtn, addBtn };
+  return { bar, nav, strip, prev, next, hiddenBtn, addBtn, listBtn };
+}
+
+/** All shown sheets, one under the other: for a workbook with more tabs than the bar has room for. @param {HTMLElement} anchor */
+function openSheetList(anchor) {
+  const g = G;
+  if (!g) return;
+  const items = g.meta.sheets
+    .filter((sm) => sm.state === 'visible' || g.revealed.has(sm.index))
+    .map((sm, _, all) => ({ dot: all.some((s) => s.tabColor) ? sm.tabColor ?? '' : undefined, label: sm.name, title: sm.name, checked: sm.index === g.sheet, run: () => activateSheet(sm.index) }));
+  showMenu(items, { label: 'All sheets', title: `${formatCount(items.length)} sheets`, cls: 'fv-tab-menu', anchor, above: g.dom.tabBar.getBoundingClientRect().top });
 }
 
 /** Rebuilds the tab strip (visible sheets + hidden sheets revealed for viewing). */
@@ -9355,7 +9695,7 @@ function renderTabs() {
         onmousedown: (/** @type {MouseEvent} */ e) => onTabMouseDown(sm.index, e),
         oncontextmenu: (/** @type {MouseEvent} */ e) => onTabContextMenu(sm.index, e),
       },
-      h('span', { class: 'fv-tab-label' }, sm.name),
+      h('span', { class: 'fv-tab-label', dataset: { label: sm.name } }, sm.name),
     );
     if (sm.tabColor) tab.style.setProperty('--fv-tab-color', sm.tabColor);
     tabs.push(tab);
@@ -9581,14 +9921,14 @@ const TAB_KINDS = ['sheetAdd', 'sheetRename', 'sheetDuplicate', 'sheetDelete', '
 let tabRename = null;
 /** @type {{ index: number, id: SheetId, x: number, moved: boolean, tab: HTMLElement, marker: HTMLElement | null, before: number, stop: () => void } | null} */
 let tabDrag = null;
-/** renderTabs was asked for while a tab was renamed / dragged. */
+/** renderTabs was asked for while a tab was renamed / pressed / dragged. */
 let tabsDirty = false;
 /** End of the last tab drag: the click that follows it is not a tab switch. */
 let tabDragEndAt = 0;
 
-/** @returns {boolean} renderTabs must wait (and runs when the rename / drag ends) */
+/** @returns {boolean} renderTabs must wait (and runs when the rename / press / drag ends) */
 function tabsBusy() {
-  if (!tabRename && !(tabDrag && tabDrag.moved)) return false;
+  if (!tabRename && !tabDrag) return false; // a pressed tab too: without its element the browser sends no click
   tabsDirty = true;
   return true;
 }
@@ -9616,7 +9956,7 @@ function onTabContextMenu(index, e) {
   if (!xlsxToolsOn() || !TAB_KINDS.some(hasEditKind) || tabRename) return;
   e.preventDefault();
   e.stopPropagation();
-  openTabMenu(index, e.clientX, e.clientY - 4);
+  openTabMenu(index, e.clientX);
 }
 
 /**
@@ -9630,7 +9970,7 @@ function onTabToolKey(e, index) {
     const tab = tabElement(index);
     if (!tab) return false;
     const r = tab.getBoundingClientRect();
-    openTabMenu(index, tabsRtl() ? r.right - 8 : r.left + 8, r.top - 4);
+    openTabMenu(index, tabsRtl() ? r.right : r.left);
     ctxKeyAt = Date.now(); // the browser's contextmenu event that follows the Menu key is not ours to show again
   } else return false;
   e.preventDefault();
@@ -9638,16 +9978,17 @@ function onTabToolKey(e, index) {
   return true;
 }
 
-/** @param {number} index @param {number} x @param {number} y */
-function openTabMenu(index, x, y) {
+/** Opens above the tab bar: the tab stays in view. @param {number} index @param {number} x */
+function openTabMenu(index, x) {
   const g = G;
   const sm = g?.meta.sheets[index];
   if (!g || !sm || sm.id === undefined) return;
   const id = sm.id;
   const rtl = tabsRtl();
+  const above = g.dom.tabBar.getBoundingClientRect().top;
   const back = tabElement(index);
-  /** @param {UiMenuItem[]} items @param {string} title */
-  const sub = (items, title) => () => showMenu(items, { label: title, title, cls: 'fv-tab-menu', x, y, back });
+  /** @param {(UiMenuItem | string)[]} items @param {string} title */
+  const sub = (items, title) => () => showMenu(items, { label: title, title, cls: 'fv-tab-menu', x, above, back });
   const hidden = g.meta.sheets.filter((s) => s.state === 'hidden' && s.id !== undefined);
   /** @param {number} step @returns {number} the next position in that direction with a shown tab (hidden sheets skipped), -1 when none */
   const shownNext = (step) => {
@@ -9658,7 +9999,7 @@ function openTabMenu(index, x, y) {
   const left = shownNext(rtl ? 1 : -1);
   const right = shownNext(rtl ? -1 : 1);
   /** @param {number} to @param {string} label @returns {UiMenuItem} */
-  const moveItem = (to, label) => ({ label, disabled: to < 0 || to >= g.meta.sheets.length, run: () => sendEdit({ kind: 'sheetMove', sheetId: id, index: to }) });
+  const moveItem = (to, label) => ({ icon: label === 'Move left' ? TOOL_ICONS.moveLeft : TOOL_ICONS.moveRight, label, disabled: to < 0 || to >= g.meta.sheets.length, run: () => sendEdit({ kind: 'sheetMove', sheetId: id, index: to }) });
   /** @type {(UiMenuItem | null)[]} */
   const items = [];
   /** @param {(UiMenuItem | null | false)[]} group */
@@ -9669,24 +10010,26 @@ function openTabMenu(index, x, y) {
     items.push(...list);
   };
   add([
-    hasEditKind('sheetAdd') && { label: 'Insert sheet', run: () => addNewSheet({ kind: 'sheetAdd', index: index + 1 }) },
-    hasEditKind('sheetRename') && { label: 'Rename', hint: 'F2', run: () => startTabRename(index) },
-    hasEditKind('sheetDuplicate') && { label: 'Duplicate', run: () => addNewSheet({ kind: 'sheetDuplicate', sheetId: id }) },
-    hasEditKind('sheetDelete') && { label: 'Delete', run: () => sendEdit({ kind: 'sheetDelete', sheetId: id }) },
+    hasEditKind('sheetAdd') && { icon: TOOL_ICONS.sheetAdd, label: 'Insert sheet', run: () => addNewSheet({ kind: 'sheetAdd', index: index + 1 }) },
+    hasEditKind('sheetRename') && { icon: TOOL_ICONS.rename, label: 'Rename', hint: 'F2', run: () => startTabRename(index) },
+    hasEditKind('sheetDuplicate') && { icon: TOOL_ICONS.duplicate, label: 'Duplicate', run: () => addNewSheet({ kind: 'sheetDuplicate', sheetId: id }) },
+    hasEditKind('sheetDelete') && { icon: TOOL_ICONS.trash, label: 'Delete', run: () => sendEdit({ kind: 'sheetDelete', sheetId: id }) },
   ]);
   add([hasEditKind('sheetMove') && moveItem(left, 'Move left'), hasEditKind('sheetMove') && moveItem(right, 'Move right')]);
   add([
     hasEditKind('tabColor') && {
+      icon: TOOL_ICONS.fill,
       label: 'Tab colour',
       sub: true,
       run: sub(
-        [{ label: 'No colour', swatch: '', run: () => setTabColor(id, null) }, ...TOOL_COLORS.map(([name, argb]) => ({ label: name, swatch: argbCss(argb), run: () => setTabColor(id, argb) }))],
+        colorItems('No colour', sm.tabColor, (argb) => setTabColor(id, argb), g.meta.sheets.map((s) => s.tabColor)),
         'Tab colour',
       ),
     },
-    hasEditKind('sheetHide') && { label: 'Hide', run: () => sendEdit({ kind: 'sheetHide', sheetId: id, hidden: true }) },
+    hasEditKind('sheetHide') && { icon: ICONS.eyeClosed, label: 'Hide', run: () => sendEdit({ kind: 'sheetHide', sheetId: id, hidden: true }) },
     hasEditKind('sheetHide') &&
       hidden.length > 0 && {
+        icon: TOOL_ICONS.eye,
         label: 'Unhide',
         sub: true,
         run: sub(
@@ -9695,7 +10038,7 @@ function openTabMenu(index, x, y) {
         ),
       },
   ]);
-  if (items.length) showMenu(items, { label: 'Sheet menu', cls: 'fv-tab-menu', x, y, back });
+  if (items.length) showMenu(items, { label: 'Sheet menu', cls: 'fv-tab-menu', x, above, back });
 }
 
 /** Tab colour: shown at once, back when the host refuses. @param {SheetId} id @param {string | null} argb */
@@ -9846,7 +10189,10 @@ function endTabDrag(drop) {
   d.stop();
   d.marker?.remove();
   d.tab.classList.remove('fv-tab-dragging');
-  if (!d.moved) return;
+  if (!d.moved) {
+    if (tabsDirty) setTimeout(() => ((tabsDirty = false), renderTabs())); // after the click
+    return;
+  }
   tabDragEndAt = Date.now();
   const to = d.before > d.index ? d.before - 1 : d.before;
   if (drop && to !== d.index) sendEdit({ kind: 'sheetMove', sheetId: d.id, index: to });
@@ -9887,51 +10233,164 @@ function xlsxToolsOn() {
   return !!G && G.kind === 'sheet' && G.sheet >= 0 && !!s && s.editable && !!s.kinds && s.kinds.some((k) => k !== 'setCells' && k !== 'clear');
 }
 
-/** Colour presets of the font colour, fill and tab colour menus: name, ARGB. */
+/** Colour presets of the font colour, fill and tab colour menus: name, ARGB. A column is one colour, from light to dark. */
 const TOOL_COLORS = /** @type {[string, string][]} */ ([
-  ['Black', 'FF000000'],
   ['White', 'FFFFFFFF'],
+  ['Light red', 'FFF8CBCB'],
+  ['Light orange', 'FFFCE4C5'],
+  ['Light yellow', 'FFFFF2CC'],
+  ['Light green', 'FFD5EBD0'],
+  ['Light teal', 'FFCDEBE8'],
+  ['Light blue', 'FFD2E4F5'],
+  ['Light purple', 'FFE4D7EE'],
+  ['Light gray', 'FFD9D9D9'],
+  ['Soft red', 'FFEE9A9A'],
+  ['Soft orange', 'FFF7C188'],
+  ['Soft yellow', 'FFFFE080'],
+  ['Soft green', 'FFA3D39C'],
+  ['Soft teal', 'FF8ACFC9'],
+  ['Soft blue', 'FF9BC2E6'],
+  ['Soft purple', 'FFBFA3D6'],
+  ['Gray', 'FF808080'],
   ['Red', 'FFFF0000'],
   ['Orange', 'FFFFC000'],
   ['Yellow', 'FFFFFF00'],
   ['Green', 'FF00B050'],
+  ['Teal', 'FF00A3A3'],
   ['Blue', 'FF0070C0'],
   ['Purple', 'FF7030A0'],
-  ['Gray', 'FF808080'],
+  ['Dark gray', 'FF404040'],
+  ['Dark red', 'FF9C0006'],
+  ['Dark orange', 'FFB45F06'],
+  ['Dark yellow', 'FF7F6000'],
+  ['Dark green', 'FF1E6B34'],
+  ['Dark teal', 'FF0B5C5C'],
+  ['Dark blue', 'FF1F4E79'],
+  ['Dark purple', 'FF4B2070'],
+  ['Black', 'FF000000'],
+  ['Deep red', 'FF5C0004'],
+  ['Deep orange', 'FF6B3803'],
+  ['Deep yellow', 'FF4A3800'],
+  ['Deep green', 'FF0F3D1D'],
+  ['Deep teal', 'FF063838'],
+  ['Deep blue', 'FF10304D'],
+  ['Deep purple', 'FF2C1145'],
+]);
+const TOOL_COLORS_PER_ROW = 8;
+
+/** Number-format presets: name, OOXML code (already escaped, as StyleDelta.numFmt expects), example; null = a new group. */
+const TOOL_NUMBER_FORMATS = /** @type {([string, string, string] | null)[]} */ ([
+  ['General', 'General', ''],
+  ['Number', '0.00', '1234.50'],
+  ['Thousands', '#,##0.00', '1,234.50'],
+  ['Whole number', '#,##0', '1,235'],
+  ['Percentage', '0%', '12%'],
+  null,
+  ['Currency', '"$"#,##0.00', '$1,234.50'],
+  ['Euro', '[$€-2]#,##0.00', '€1,234.50'],
+  ['Pound', '[$£-809]#,##0.00', '£1,234.50'],
+  ['Rupee', '[$₹-4009]#,##0.00', '₹1,234.50'],
+  null,
+  ['Date', 'm/d/yyyy', '3/14/2026'],
+  ['ISO date', 'yyyy-mm-dd', '2026-03-14'],
+  ['Time', 'h:mm:ss AM/PM', '1:30:00 PM'],
+  null,
+  ['Text', '@', 'As typed'],
 ]);
 
-/** Number-format presets: name, OOXML code (already escaped, as StyleDelta.numFmt expects). */
-const TOOL_NUMBER_FORMATS = /** @type {[string, string][]} */ ([
-  ['General', 'General'],
-  ['Number', '0.00'],
-  ['Currency', '"$"#,##0.00'],
-  ['Percentage', '0%'],
-  ['Date', 'm/d/yyyy'],
-  ['Time', 'h:mm:ss AM/PM'],
-  ['Text', '@'],
-]);
+/** How a number looks in a preset, so the menu shows the user's own value; '' = the fixed example (text, very large numbers, a date for a number that is none). @param {string} code @param {number} v @param {boolean} isDate */
+function numberFormatExample(code, v, isDate) {
+  if (isDate && /[dh]/.test(code)) {
+    if (v < (code.includes('d') ? 1 : 0) || v >= 2958466) return ''; // a time alone has no day; after the year 9999
+    const [y, mo, d, hour, min, sec] = (serialToDate(Math.round(v * 86400) / 86400).toISOString().match(/\d+/g) ?? []).map(Number); // whole seconds, as in the cell
+    const two = (/** @type {number} */ n) => String(n).padStart(2, '0');
+    return code.includes('h') ? `${hour % 12 || 12}:${two(min)}:${two(sec)} ${hour < 12 ? 'AM' : 'PM'}` : code.startsWith('y') ? `${y}-${two(mo)}-${two(d)}` : `${mo}/${d}/${y}`;
+  }
+  if (/[dhy@]/.test(code) || Math.abs(v) >= 1e12) return '';
+  if (code === 'General') return formatGeneral(v);
+  const n = code === '0%' ? Number((v * 100).toPrecision(15)) : v; // 1.005 is 100.5, not 100.49999999999999
+  const digits = code.includes('.00') ? 2 : 0;
+  const text = Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: code.includes(',') });
+  const sign = n < 0 && /[1-9]/.test(text) ? '-' : '';
+  return `${sign}${/[€£₹]/.exec(code)?.[0] ?? (code.includes('$') ? '$' : '')}${text}${code === '0%' ? '%' : ''}`;
+}
 
-/** Small 16px line icons of the toolbar (the text buttons B / I / U / A need none). */
+/** `$#,##0.00` and `"$"#,##0.00` are the same format. @param {string} code */
+const numberFormatKey = (code) => code.replace(/^\\?\$(?=#)/, '"$"');
+
+/** The kind of a number format, for the button that shows it. @param {string} code */
+function numberFormatName(code) {
+  code = code.slice(0, 255); // the limit of Excel: the patterns below take seconds for a very long code of a damaged file
+  const preset = TOOL_NUMBER_FORMATS.find((f) => f?.[1] === numberFormatKey(code));
+  if (preset) return preset[0];
+  if (/[$€£¥₹]/.test(code.replace(/\[\$-[^\]]*\]/g, ''))) return 'Currency';
+  const c = code.replace(/"[^"]*"|\\.|[_*].|\[(?!(?:h+|m+|s+)\])[^\]]*\]/gi, ''); // [Red] and [>=100] are not letters of a date; [h] is a time
+  return c.includes('%') ? 'Percentage' : /[dy]|mmm/i.test(c) ? 'Date' : /[hs]|\[m/i.test(c) ? 'Time' : /[0#?]/.test(c) ? 'Number' : c.includes('@') ? 'Text' : 'Custom';
+}
+
+/** The 16px line icons of the toolbar and the grid menus: one 1.5px stroke, round ends. */
 const TOOL_ICONS = (() => {
-  /** @param {string} d */
-  const svg = (d) => `<svg viewBox="0 0 16 16" width="16" height="16"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>`;
+  /** @param {string} d @param {string} [more] */
+  const svg = (d, more = '') => `<svg viewBox="0 0 16 16" width="16" height="16"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.5"/>${more}</svg>`;
+  // the line under "A" and the bucket shows the colour of the active cell (updateToolbar)
+  const ink = '<rect class="fv-tb-ink" x="2" y="12.5" width="12" height="3" rx="1.2"/>';
+  // the box of a border menu item: a quiet outline, the item's own sides drawn over it
+  const box = (/** @type {string} */ d, width = 1.75) => `<svg viewBox="0 0 16 16" width="20" height="20"><path d="M2.5 2.5h11v11h-11zM8 2.5v11M2.5 8h11" fill="none" stroke="currentColor" stroke-opacity=".3"/><path class="fv-tb-side" d="${d}" fill="none" stroke-width="${width}"/></svg>`;
   return {
-    fill: svg('M3 9l5-5 5 5-5 5zM13 11.5v2'),
-    borders: svg('M2.5 2.5h11v11h-11zM8 2.5v11M2.5 8h11'),
-    alignLeft: svg('M2.5 4h11M2.5 7h7M2.5 10h11M2.5 13h7'),
-    alignCenter: svg('M2.5 4h11M4.5 7h7M2.5 10h11M4.5 13h7'),
-    alignRight: svg('M2.5 4h11M6.5 7h7M2.5 10h11M6.5 13h7'),
-    alignTop: svg('M2.5 2.5h11M8 5v8M5.5 7.5 8 5l2.5 2.5'),
-    alignMiddle: svg('M2.5 8h11M8 2.5v3.5M8 10v3.5'),
-    alignBottom: svg('M2.5 13.5h11M8 3v8M5.5 8.5 8 11l2.5-2.5'),
-    wrap: svg('M2.5 4h11M2.5 8h9a2 2 0 0 1 0 4H9M10.5 10.5 9 12l1.5 1.5M2.5 12h4'),
-    numFmt: svg('M3 5h4M5 3v4M9.5 12.5l4-4M10 9h.01M13 12h.01M3 11.5h4'),
-    merge: svg('M2.5 3.5h11v9h-11zM5 8h6M9.5 6.5 11 8l-1.5 1.5M6.5 6.5 5 8l1.5 1.5'),
-    unmerge: svg('M2.5 3.5h11v9h-11zM8 3.5v9M4.5 8h2M9.5 8h2'),
-    rowAdd: svg('M2.5 6.5h11v4h-11zM8 1.5v3M6.5 3h3'),
-    rowDel: svg('M2.5 6.5h11v4h-11zM6.5 3h3'),
-    colAdd: svg('M6.5 2.5v11h4v-11zM1.5 8h3M3 6.5v3'),
-    colDel: svg('M6.5 2.5v11h4v-11zM1.5 8h3'),
+    bold: svg('M4.75 3h3.9a2.4 2.4 0 0 1 0 4.8h-3.9zM4.75 7.8h4.6a2.6 2.6 0 0 1 0 5.2h-4.6z').replace('"1.5"', '"2"'),
+    italic: svg('M7 3h5M4 13h5M9.7 3 6.3 13'),
+    underline: svg('M4.5 2.5V7a3.5 3.5 0 0 0 7 0V2.5M3.5 13.5h9'),
+    fontColor: svg('M4.2 10.2 8 1.8l3.8 8.4M5.5 7.4h5', ink),
+    fill: svg('M6.4 1.6l5.8 5.5-4.4 3.5a1 1 0 0 1-1.3-.1L3.2 7.3a1 1 0 0 1 0-1.4l3.9-3.6M3.2 6.6h8.4M14 8.2v1.6', ink.replace('fv-tb-ink', 'fv-tb-ink fv-tb-ink-bg')),
+    borders: svg('M2.75 3.75a1 1 0 0 1 1-1h8.5a1 1 0 0 1 1 1v8.5a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1zM8 2.75v10.5M2.75 8h10.5'),
+    borderAll: box('M2.5 2.5h11v11h-11zM8 2.5v11M2.5 8h11'),
+    borderOutside: box('M2.5 2.5h11v11h-11z'),
+    borderThick: box('M2.5 2.5h11v11h-11z', 2.75),
+    borderTop: box('M2.5 2.5h11'),
+    borderBottom: box('M2.5 13.5h11'),
+    borderLeft: box('M2.5 2.5v11'),
+    borderRight: box('M13.5 2.5v11'),
+    borderNone: box(''),
+    alignLeft: svg('M2.5 3.5h11M2.5 6.5h7M2.5 9.5h11M2.5 12.5h7'),
+    alignCenter: svg('M2.5 3.5h11M4.5 6.5h7M2.5 9.5h11M4.5 12.5h7'),
+    alignRight: svg('M2.5 3.5h11M6.5 6.5h7M2.5 9.5h11M6.5 12.5h7'),
+    alignTop: svg('M2.5 2.5h11M8 13.5v-8M5.5 8 8 5.5 10.5 8'),
+    alignMiddle: svg('M2.5 8h11M8 1.5v3.7M6.2 3.6 8 5.4l1.8-1.8M8 14.5v-3.7M6.2 12.4 8 10.6l1.8 1.8'),
+    alignBottom: svg('M2.5 13.5h11M8 2.5v8M5.5 8 8 10.5 10.5 8'),
+    numFmt: svg('M6.2 2.5 4.8 13.5M11.2 2.5 9.8 13.5M2.8 6h10.8M2.4 10h10.8'),
+    wrap: svg('M2.5 3.5h11M2.5 8h8.75a2.25 2.25 0 0 1 0 4.5H8.5M10 10.75 8.25 12.5 10 14.25M2.5 12.5h3'),
+    merge: svg('M2.5 6V3.5h11V6M2.5 10v2.5h11V10M1.5 8h5M5 6.5 6.5 8 5 9.5M14.5 8h-5M11 6.5 9.5 8l1.5 1.5'),
+    unmerge: svg('M2.5 5.5v-2h11v2M2.5 10.5v2h11v-2M8 5.5v5M1.5 8h4M3 6.5 1.5 8 3 9.5M14.5 8h-4M13 6.5 14.5 8 13 9.5'),
+    rowAdd: svg('M2.5 9.5h11v4h-11zM8 2v5M5.5 4.5h5'),
+    rowAddBelow: svg('M2.5 2.5h11v4h-11zM8 9v5M5.5 11.5h5'),
+    rowDel: svg('M2.5 9.5h11v4h-11zM6.2 2.7l3.6 3.6M9.8 2.7 6.2 6.3'),
+    colAdd: svg('M9.5 2.5h4v11h-4zM2 8h5M4.5 5.5v5'),
+    colAddRight: svg('M2.5 2.5h4v11h-4zM9 8h5M11.5 5.5v5'),
+    colDel: svg('M9.5 2.5h4v11h-4zM2.7 6.2l3.6 3.6M6.3 6.2 2.7 9.8'),
+    clear: svg('M9.2 2.8l4 4-6 6H4.6L2.3 10.5a1 1 0 0 1 0-1.4l5.5-6.3a1 1 0 0 1 1.4 0zM5.6 5.6l4.6 4.6M7.5 13.5h6'),
+    clearFormat: svg('M3.5 3h8M7.5 3 6 11M9.5 9.5l4 4M13.5 9.5l-4 4'),
+    clearAll: svg('M4 4l8 8M12 4l-8 8'),
+    height: svg('M2.5 2.5h11M2.5 13.5h11M8 5v6M6.4 6.4 8 4.8l1.6 1.6M6.4 9.6 8 11.2l1.6-1.6'),
+    width: svg('M2.5 2.5v11M13.5 2.5v11M5 8h6M6.4 6.4 4.8 8l1.6 1.6M9.6 6.4 11.2 8 9.6 9.6'),
+    fitHeight: svg('M2.5 8h11M8 1.5v4M6.4 4 8 5.6 9.6 4M8 14.5v-4M6.4 12 8 10.4 9.6 12'),
+    fitWidth: svg('M8 2.5v11M1.5 8h4M4 6.4 5.6 8 4 9.6M14.5 8h-4M12 6.4 10.4 8l1.6 1.6'),
+    filter: svg('M2.5 3.5h11L9.5 8.4v3.4l-3 1.7V8.4z'),
+    filterOff: svg('M2.5 3.5h11L9.5 8.4v.6M6.5 13V8.4l-4-4.9M10 11l3 3M13 11l-3 3'),
+    sortUp: svg('M4.5 13V3M2.3 5.2 4.5 3l2.2 2.2M9 3.5h2.5M9 8h4M9 12.5h5.5'),
+    sortDown: svg('M4.5 3v10M2.3 10.8 4.5 13l2.2-2.2M9 3.5h5.5M9 8h4M9 12.5h2.5'),
+    sheetAdd: svg('M8.5 13.5H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1V8M12.5 10.5v4M10.5 12.5h4'),
+    rename: svg('M10.5 3l2.5 2.5-7.5 7.5H3v-2.5zM8.8 4.7l2.5 2.5'),
+    duplicate: svg('M6.5 5.5h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1zM10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2'),
+    trash: svg('M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 8a1 1 0 0 0 1 1h4.8a1 1 0 0 0 1-1l.6-8M6.8 7.3v3.4M9.2 7.3v3.4'),
+    moveLeft: svg('M13 8H3M6.5 4.5 3 8l3.5 3.5'),
+    moveRight: svg('M3 8h10M9.5 4.5 13 8l-3.5 3.5'),
+    eye: svg('M1.5 8C3 5.4 5.3 4 8 4s5 1.4 6.5 4c-1.5 2.6-3.8 4-6.5 4S3 10.6 1.5 8zM9.8 8a1.8 1.8 0 1 1-3.6 0 1.8 1.8 0 0 1 3.6 0z'),
+    page: svg('M8 5.2a2.8 2.8 0 1 1 0 5.6 2.8 2.8 0 0 1 0-5.6zM8 1.5v1M8 13.5v1M1.5 8h1M13.5 8h1M3.4 3.4l.7.7M11.9 11.9l.7.7M12.6 3.4l-.7.7M4.1 11.9l-.7.7'),
+    list: svg('M5.5 4h8M5.5 8h8M5.5 12h8M2.5 4h.01M2.5 8h.01M2.5 12h.01'),
+    paste: svg('M10 3h1.5a1 1 0 0 1 1 1v8.5a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1H6M6.5 2h3a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-.5.5h-3a.5.5 0 0 1-.5-.5v-1a.5.5 0 0 1 .5-.5z'),
+    more: svg('M3.5 8h.01M8 8h.01M12.5 8h.01').replace('"1.5"', '"2"'),
+    check: svg('M3.5 8.5l3 3 6-7'),
+    caret: '<svg viewBox="0 0 8 8" width="8" height="8"><path d="M1.5 2.75 4 5.25l2.5-2.5" fill="none" stroke="currentColor" stroke-width="1.25"/></svg>',
   };
 })();
 
@@ -9940,12 +10399,13 @@ const TOOL_ICONS = (() => {
  * @typedef {object} ToolItem
  * @property {string} label   accessible name; the tooltip adds `keys`
  * @property {EditKind} kind  shown only when the host offers this kind
- * @property {string} glyph   text, or SVG markup (`svg`)
- * @property {boolean} [svg]
+ * @property {string} glyph   SVG markup; '' = the button shows the name of the number format
  * @property {string} [keys]
  * @property {(view: SheetView, btn: HTMLButtonElement) => void} run
  * @property {(st: CellStyle) => boolean} [pressed]  a toggle: its state from the active cell's style
  * @property {boolean} [menu]  opens a menu (aria-haspopup)
+ * @property {number} [fold]  a panel too narrow for the toolbar: the lowest number moves to the More menu first (none = stays)
+ * @property {(st: CellStyle) => string | undefined} [ink]  the colour of the active cell that the icon shows
  * @property {(view: SheetView) => boolean} [enabled]  else shown with aria-disabled (Unmerge: the selection holds a merge); it keeps its place, so the grid does not move
  */
 
@@ -9962,10 +10422,10 @@ function activeCellStyle(view) {
   return (G && G.styles[cell?.s ?? 0]) || {};
 }
 
-/** Sends a style change for the whole selection. @param {SheetView} view @param {StyleDelta} delta */
-function sendStyle(view, delta) {
+/** Sends a style change for the whole selection. @param {SheetView} view @param {StyleDelta} delta @param {{ outline: true }} [how] its borders go around each range only */
+function sendStyle(view, delta, how) {
   if (!hasEditKind('style') || view.meta.id === undefined) return;
-  sendEdit({ kind: 'style', sheetId: view.meta.id, ranges: toolRanges(view), delta });
+  sendEdit({ kind: 'style', sheetId: view.meta.id, ranges: toolRanges(view), delta, ...how });
 }
 
 /** @param {SheetView} view @returns {number} index into meta.merges of a merge the selection overlaps, -1 when none */
@@ -10025,14 +10485,31 @@ function runLineEdit(view, kind) {
 const argbCss = (argb) => `#${argb.slice(2)}`;
 
 /**
+ * The items of a colour menu: "none" first, then the presets. @param {string} none @param {string | undefined} current '#rrggbb'
+ * @param {(argb: string | null) => void} pick @param {(string | undefined)[]} used  colours of the file for the same thing: those without a preset get their own row
+ * @returns {(UiMenuItem | string)[]}
+ */
+function colorItems(none, current, pick, used) {
+  const now = current?.toUpperCase();
+  /** @param {string} name @param {string} css @returns {UiMenuItem} */
+  const item = (name, css) => ({ label: name, title: name, swatch: css, checked: css === now, run: () => pick(`FF${css.slice(1)}`) });
+  const presets = TOOL_COLORS.map(([name, argb]) => item(name, argbCss(argb)));
+  const own = new Set([current, ...used].map((c) => c?.toUpperCase()).filter((c) => c && /^#[0-9A-F]{6}$/.test(c) && !presets.some((p) => p.swatch === c)));
+  const mine = [...own].slice(0, TOOL_COLORS_PER_ROW).map((c) => item(String(c), String(c)));
+  return [{ label: none, swatch: '', run: () => pick(null) }, ...presets, ...(mine.length ? ['In this file', ...mine] : [])];
+}
+
+/**
  * The colour menu of a toolbar button. @param {SheetView} view @param {HTMLButtonElement} btn
  * @param {'fontColor' | 'fill'} prop
  */
 function openColorMenu(view, btn, prop) {
-  /** @type {UiMenuItem[]} */
-  const items = [{ label: prop === 'fill' ? 'No fill' : 'Automatic', swatch: '', run: () => sendStyle(view, { [prop]: null }) }];
-  for (const [name, argb] of TOOL_COLORS) items.push({ label: name, swatch: argbCss(argb), run: () => sendStyle(view, { [prop]: argb }) });
-  showMenu(items, { label: btn.getAttribute('aria-label') || '', cls: 'fv-tb-menu fv-swatch-menu', anchor: btn });
+  const st = activeCellStyle(view);
+  const title = prop === 'fill' ? 'Fill colour' : 'Font colour';
+  showMenu(
+    colorItems(prop === 'fill' ? 'No fill' : 'Automatic', prop === 'fill' ? st.fill : st.font?.color, (argb) => sendStyle(view, { [prop]: argb }), (G?.styles ?? []).map((s) => (prop === 'fill' ? s.fill : s.font?.color))),
+    { label: title, title, cls: 'fv-tb-menu', anchor: btn },
+  );
 }
 
 /** @param {SheetView} view @param {HTMLButtonElement} btn */
@@ -10047,75 +10524,94 @@ function openBorderMenu(view, btn) {
     );
     sendEdit({ kind: 'style', sheetId: view.meta.id, ranges, delta: { border: { [side]: thin } } });
   };
+  /** @param {BorderSide} line */
+  const around = (line) => () => sendStyle(view, { border: { top: line, bottom: line, left: line, right: line } }, { outline: true });
+  const lines = view.sel.ranges.some((rg) => isFullRows(view, rg) || isFullCols(view, rg));
+  const why = lines ? 'Select cells, not whole rows or columns, to draw a border around them.' : undefined;
   showMenu(
     [
-      { label: 'All borders', run: () => sendStyle(view, { border: { top: thin, bottom: thin, left: thin, right: thin } }) },
-      { label: 'Top border', run: edge('top') },
-      { label: 'Bottom border', run: edge('bottom') },
-      { label: 'Left border', run: edge('left') },
-      { label: 'Right border', run: edge('right') },
+      { icon: TOOL_ICONS.borderAll, label: 'All borders', run: () => sendStyle(view, { border: { top: thin, bottom: thin, left: thin, right: thin } }) },
+      { icon: TOOL_ICONS.borderOutside, label: 'Outside borders', disabled: lines, title: why, run: around(thin) },
+      { icon: TOOL_ICONS.borderThick, label: 'Thick outside borders', disabled: lines, title: why, run: around({ style: 'medium' }) },
       null,
-      { label: 'No border', run: () => sendStyle(view, { border: { top: null, bottom: null, left: null, right: null } }) },
+      { icon: TOOL_ICONS.borderTop, label: 'Top border', run: edge('top') },
+      { icon: TOOL_ICONS.borderBottom, label: 'Bottom border', run: edge('bottom') },
+      { icon: TOOL_ICONS.borderLeft, label: 'Left border', run: edge('left') },
+      { icon: TOOL_ICONS.borderRight, label: 'Right border', run: edge('right') },
+      null,
+      { icon: TOOL_ICONS.borderNone, label: 'No border', run: () => sendStyle(view, { border: { top: null, bottom: null, left: null, right: null } }) },
     ],
-    { label: 'Borders', cls: 'fv-tb-menu', anchor: btn },
+    { label: 'Borders', title: 'Borders', cls: 'fv-tb-menu', anchor: btn },
   );
 }
 
 /** @param {SheetView} view @param {HTMLButtonElement} btn */
 function openNumberFormatMenu(view, btn) {
   const current = activeCellStyle(view).numFmt || 'General';
+  const now = numberFormatKey(current);
+  const a = view.sel.active;
+  const cell = cellAt(view, masterOf(view, a.r, a.c).r, masterOf(view, a.r, a.c).c);
+  const v = cell?.v;
+  /** @type {(UiMenuItem | null)[]} */
+  const items = TOOL_NUMBER_FORMATS.map((f) => f && { label: f[0], hint: (typeof v === 'number' && numberFormatExample(f[1], v, cell?.t === 'd')) || (now === f[1] && cell?.w) || f[2], checked: now === f[1], run: () => sendStyle(view, { numFmt: f[1] }) });
+  // a format of the file that is not a preset: shown as the choice of the cell, it changes nothing
+  if (!TOOL_NUMBER_FORMATS.some((f) => f?.[1] === now)) items.push(null, { label: 'Custom', hint: current, title: current, checked: true, run: () => {} });
   showMenu(
-    TOOL_NUMBER_FORMATS.map(([name, code]) => ({ label: name, hint: code === 'General' ? '' : code, checked: current === code, run: () => sendStyle(view, { numFmt: code }) })),
-    { label: 'Number format', cls: 'fv-tb-menu', anchor: btn },
+    items,
+    { label: 'Number format', title: 'Number format', cls: 'fv-tb-menu', anchor: btn },
   );
 }
 
 /** The toolbar's controls, in order; `null` starts a new group. @type {(ToolItem | null)[]} */
 const TOOL_ITEMS = [
-  { label: 'Bold', keys: 'Ctrl+B', kind: 'style', glyph: 'B', pressed: (st) => !!st.font?.bold, run: (v) => sendStyle(v, { bold: !activeCellStyle(v).font?.bold }) },
-  { label: 'Italic', keys: 'Ctrl+I', kind: 'style', glyph: 'I', pressed: (st) => !!st.font?.italic, run: (v) => sendStyle(v, { italic: !activeCellStyle(v).font?.italic }) },
-  { label: 'Underline', keys: 'Ctrl+U', kind: 'style', glyph: 'U', pressed: (st) => !!st.font?.underline, run: (v) => sendStyle(v, { underline: activeCellStyle(v).font?.underline ? null : 'single' }) },
-  { label: 'Font colour', kind: 'style', glyph: 'A', menu: true, run: (v, b) => openColorMenu(v, b, 'fontColor') },
-  { label: 'Fill colour', kind: 'style', glyph: TOOL_ICONS.fill, svg: true, menu: true, run: (v, b) => openColorMenu(v, b, 'fill') },
-  { label: 'Borders', kind: 'style', glyph: TOOL_ICONS.borders, svg: true, menu: true, run: (v, b) => openBorderMenu(v, b) },
+  { label: 'Bold', keys: 'Ctrl+B', kind: 'style', glyph: TOOL_ICONS.bold, pressed: (st) => !!st.font?.bold, run: (v) => sendStyle(v, { bold: !activeCellStyle(v).font?.bold }) },
+  { label: 'Italic', keys: 'Ctrl+I', kind: 'style', glyph: TOOL_ICONS.italic, pressed: (st) => !!st.font?.italic, run: (v) => sendStyle(v, { italic: !activeCellStyle(v).font?.italic }) },
+  { label: 'Underline', keys: 'Ctrl+U', kind: 'style', glyph: TOOL_ICONS.underline, pressed: (st) => !!st.font?.underline, run: (v) => sendStyle(v, { underline: activeCellStyle(v).font?.underline ? null : 'single' }) },
+  { label: 'Font colour', kind: 'style', glyph: TOOL_ICONS.fontColor, menu: true, fold: 8, ink: (st) => st.font?.color, run: (v, b) => openColorMenu(v, b, 'fontColor') },
+  { label: 'Fill colour', kind: 'style', glyph: TOOL_ICONS.fill, menu: true, fold: 7, ink: (st) => st.fill, run: (v, b) => openColorMenu(v, b, 'fill') },
+  { label: 'Borders', kind: 'style', glyph: TOOL_ICONS.borders, menu: true, fold: 6, run: (v, b) => openBorderMenu(v, b) },
   null,
   ...(/** @type {['left' | 'center' | 'right', string, string][]} */ ([['left', 'Align left', TOOL_ICONS.alignLeft], ['center', 'Center', TOOL_ICONS.alignCenter], ['right', 'Align right', TOOL_ICONS.alignRight]])).map(
     ([value, label, glyph]) =>
-      /** @type {ToolItem} */ ({ label, kind: 'style', glyph, svg: true, pressed: (st) => st.align?.h === value, run: (v) => sendStyle(v, { hAlign: activeCellStyle(v).align?.h === value ? null : value }) }),
+      /** @type {ToolItem} */ ({ label, kind: 'style', glyph, fold: 4, pressed: (st) => st.align?.h === value, run: (v) => sendStyle(v, { hAlign: activeCellStyle(v).align?.h === value ? null : value }) }),
   ),
   // Excel's vertical default is bottom: these buttons set a value (no "off" state).
   ...(/** @type {['top' | 'center' | 'bottom', string, string][]} */ ([['top', 'Align top', TOOL_ICONS.alignTop], ['center', 'Align middle', TOOL_ICONS.alignMiddle], ['bottom', 'Align bottom', TOOL_ICONS.alignBottom]])).map(
     ([value, label, glyph]) =>
-      /** @type {ToolItem} */ ({ label, kind: 'style', glyph, svg: true, pressed: (st) => (st.align?.v ?? 'bottom') === (value === 'center' ? 'middle' : value), run: (v) => sendStyle(v, { vAlign: value }) }),
+      /** @type {ToolItem} */ ({ label, kind: 'style', glyph, fold: 3, pressed: (st) => (st.align?.v ?? 'bottom') === (value === 'center' ? 'middle' : value), run: (v) => sendStyle(v, { vAlign: value }) }),
   ),
-  { label: 'Wrap text', kind: 'style', glyph: TOOL_ICONS.wrap, svg: true, pressed: (st) => !!st.align?.wrap, run: (v) => sendStyle(v, { wrap: !activeCellStyle(v).align?.wrap }) },
+  { label: 'Wrap text', kind: 'style', glyph: TOOL_ICONS.wrap, fold: 3, pressed: (st) => !!st.align?.wrap, run: (v) => sendStyle(v, { wrap: !activeCellStyle(v).align?.wrap }) },
   null,
-  { label: 'Number format', kind: 'style', glyph: TOOL_ICONS.numFmt, svg: true, menu: true, run: (v, b) => openNumberFormatMenu(v, b) },
+  { label: 'Number format', kind: 'style', glyph: '', menu: true, fold: 5, run: (v, b) => openNumberFormatMenu(v, b) },
   null,
-  { label: 'Merge cells', kind: 'merge', glyph: TOOL_ICONS.merge, svg: true, run: (v) => runMerge(v) },
-  { label: 'Unmerge cells', kind: 'unmerge', glyph: TOOL_ICONS.unmerge, svg: true, enabled: (v) => selectionMerge(v) >= 0, run: (v) => runUnmerge(v) },
+  { label: 'Merge cells', kind: 'merge', glyph: TOOL_ICONS.merge, fold: 2, run: (v) => runMerge(v) },
+  { label: 'Unmerge cells', kind: 'unmerge', glyph: TOOL_ICONS.unmerge, fold: 2, enabled: (v) => selectionMerge(v) >= 0, run: (v) => runUnmerge(v) },
   null,
-  { label: 'Insert row', kind: 'insertRows', glyph: TOOL_ICONS.rowAdd, svg: true, run: (v) => runLineEdit(v, 'insertRows') },
-  { label: 'Delete row', kind: 'deleteRows', glyph: TOOL_ICONS.rowDel, svg: true, run: (v) => runLineEdit(v, 'deleteRows') },
-  { label: 'Insert column', kind: 'insertCols', glyph: TOOL_ICONS.colAdd, svg: true, run: (v) => runLineEdit(v, 'insertCols') },
-  { label: 'Delete column', kind: 'deleteCols', glyph: TOOL_ICONS.colDel, svg: true, run: (v) => runLineEdit(v, 'deleteCols') },
+  { label: 'Insert row', kind: 'insertRows', glyph: TOOL_ICONS.rowAdd, fold: 1, run: (v) => runLineEdit(v, 'insertRows') },
+  { label: 'Delete row', kind: 'deleteRows', glyph: TOOL_ICONS.rowDel, fold: 1, run: (v) => runLineEdit(v, 'deleteRows') },
+  { label: 'Insert column', kind: 'insertCols', glyph: TOOL_ICONS.colAdd, fold: 1, run: (v) => runLineEdit(v, 'insertCols') },
+  { label: 'Delete column', kind: 'deleteCols', glyph: TOOL_ICONS.colDel, fold: 1, run: (v) => runLineEdit(v, 'deleteCols') },
+  null,
+  { label: 'Sort and filter', kind: 'sort', glyph: TOOL_ICONS.filter, menu: true, fold: 2, run: (v, b) => showMenu([...sortEntries(v, ''), null, ...filterEntries(v)], { label: 'Sort and filter', title: `Column ${colName(v.sel.active.c)}`, cls: 'fv-tb-menu', anchor: b }) },
 ];
 
 /**
  * Builds the (hidden) toolbar: one `role=group` per group of controls, buttons in TOOL_ITEMS order.
- * @returns {{ bar: HTMLElement, buttons: HTMLButtonElement[] }}  buttons[i] belongs to the i-th non-null TOOL_ITEMS entry
+ * @returns {{ bar: HTMLElement, buttons: HTMLButtonElement[], more: HTMLButtonElement }}  buttons[i] belongs to the i-th non-null TOOL_ITEMS entry
  */
 function buildToolbar() {
   /** @type {HTMLButtonElement[]} */
   const buttons = [];
+  toolsInMore.clear();
+  toolbarFit = '';
   /** @type {HTMLElement[]} */
   const groups = [];
-  const names = ['Font', 'Alignment', 'Number', 'Merge', 'Rows and columns'];
-  let group = h('div', { class: 'fv-tb-group', role: 'group', 'aria-label': names[0] });
+  const names = ['Font', 'Alignment', 'Number', 'Merge', 'Rows and columns', 'Sort and filter'];
+  let group = h('div', { class: 'fv-tb-group fv-group', role: 'group', 'aria-label': names[0] });
   groups.push(group);
   for (const it of TOOL_ITEMS) {
     if (!it) {
-      group = h('div', { class: 'fv-tb-group', role: 'group', 'aria-label': names[groups.length] ?? null });
+      group = h('div', { class: 'fv-tb-group fv-group', role: 'group', 'aria-label': names[groups.length] ?? null });
       groups.push(group);
       continue;
     }
@@ -10123,7 +10619,7 @@ function buildToolbar() {
       h(
         'button',
         {
-          class: `fv-tb-btn${it.svg ? '' : ` fv-tb-text fv-tb-${it.label.toLowerCase().replace(/\W+/g, '-')}`}`,
+          class: `fv-tb-btn fv-icon-btn${it.menu ? ' fv-tb-drop' : ''}${it.kind === 'sort' ? ' fv-tb-filter' : ''}`,
           type: 'button',
           tabindex: '-1',
           'aria-label': it.label,
@@ -10132,7 +10628,8 @@ function buildToolbar() {
           'aria-haspopup': it.menu ? 'menu' : null,
           'aria-expanded': it.menu ? 'false' : null,
         },
-        it.svg ? icon(it.glyph) : h('span', { class: 'fv-tb-glyph', 'aria-hidden': 'true' }, it.glyph),
+        it.glyph ? icon(it.glyph) : h('span', { class: 'fv-tb-format', 'aria-hidden': 'true' }),
+        it.menu ? icon(TOOL_ICONS.caret, 'fv-icon fv-tb-caret') : null,
       )
     );
     const item = it;
@@ -10155,20 +10652,121 @@ function buildToolbar() {
     buttons.push(btn);
     group.append(btn);
   }
-  const bar = h('div', { class: 'fv-toolbar', role: 'toolbar', 'aria-label': 'Formatting', hidden: true }, ...groups);
+  const more = /** @type {HTMLButtonElement} */ (
+    h(
+      'button',
+      {
+        class: 'fv-tb-more fv-icon-btn',
+        type: 'button',
+        tabindex: '-1',
+        title: 'More tools',
+        'aria-label': 'More tools',
+        'aria-haspopup': 'menu',
+        'aria-expanded': 'false',
+        onclick: () => (G?.dom.menu && toolMenuClosed.owner === more ? closeMenu() : openMoreTools()),
+        onkeydown: (/** @type {KeyboardEvent} */ e) => {
+          if ((e.key !== 'ArrowDown' && e.key !== 'ArrowUp') || e.altKey || e.ctrlKey) return;
+          e.preventDefault();
+          e.stopPropagation();
+          openMoreTools();
+        },
+      },
+      icon(TOOL_ICONS.more),
+    )
+  );
+  const bar = h('div', { class: 'fv-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Formatting', hidden: true }, ...groups, h('div', { class: 'fv-group', hidden: true }, more));
   bar.addEventListener('keydown', onToolbarKeyDown);
   // Roving tabindex: the control that had the focus last is the toolbar's tab stop.
   bar.addEventListener('focusin', (e) => {
     const t = /** @type {HTMLElement} */ (e.target);
     if (!(t instanceof HTMLButtonElement)) return;
-    for (const b of buttons) b.tabIndex = b === t ? 0 : -1;
+    for (const b of [...buttons, more]) b.tabIndex = b === t ? 0 : -1;
   });
-  return { bar, buttons };
+  return { bar, buttons, more };
+}
+
+/** The controls that are in the More menu now. @type {Set<HTMLButtonElement>} */
+const toolsInMore = new Set();
+/** What the last fitToolbar was for: the width of the bar and the controls the host offers. */
+let toolbarFit = '';
+
+/** Writes only a change: this runs on every move of the active cell. @param {HTMLElement} el @param {boolean} hidden */
+function setHidden(el, hidden) {
+  if (el.hidden !== hidden) el.hidden = hidden;
+}
+
+/**
+ * Shows the controls the host offers now, without those in the More menu.
+ * @param {boolean} on the toolbar is on @returns {string} '1' (offered) or '0' for each control
+ */
+function showTools(on) {
+  const d = /** @type {GridState} */ (G).dom;
+  let i = 0;
+  let offered = '';
+  for (const it of TOOL_ITEMS) {
+    if (!it) continue;
+    const btn = d.toolButtons[i++];
+    const show = on && hasEditKind(it.kind);
+    offered += show ? '1' : '0';
+    setHidden(btn, !show || toolsInMore.has(btn));
+  }
+  for (const grp of d.toolbar.querySelectorAll('.fv-tb-group')) setHidden(/** @type {HTMLElement} */ (grp), ![...grp.children].some((b) => !(/** @type {HTMLElement} */ (b).hidden)));
+  setHidden(/** @type {HTMLElement} */ (d.toolMore.parentElement), !toolsInMore.size);
+  return offered;
+}
+
+/** Moves controls to the More menu until the toolbar fits in one row (measured only when its width or its controls change). @param {string} [offered] from showTools */
+function fitToolbar(offered) {
+  const d = G?.dom;
+  if (!d || d.toolbar.hidden) return;
+  offered ??= showTools(true);
+  const key = `${G?.viewW} ${offered}`; // no layout read: this runs on every selection change
+  if (key === toolbarFit) return;
+  toolbarFit = key;
+  const focused = document.activeElement;
+  toolsInMore.clear();
+  showTools(true);
+  for (let fold = 1; fold <= 8 && d.toolbar.scrollWidth > d.toolbar.clientWidth; fold++) {
+    TOOL_ITEMS.filter((it) => it).forEach((it, i) => it?.fold === fold && offered?.[i] === '1' && toolsInMore.add(d.toolButtons[i]));
+    showTools(true);
+  }
+  // The focused control moved to the menu, or the More button went away: the focus stays in the toolbar.
+  if (focused instanceof HTMLElement && d.toolbar.contains(focused) && focused.offsetParent === null) (toolsInMore.size ? d.toolMore : d.toolButtons.find((b) => !b.hidden) ?? d.scroller).focus({ preventScroll: true });
+}
+
+/** The More menu: the controls that do not fit in the toolbar, with their names. */
+function openMoreTools() {
+  const g = G;
+  if (!g || g.sheet < 0) return;
+  const st = activeCellStyle(activeView());
+  /** @type {(UiMenuItem | null)[]} */
+  const items = [];
+  let i = 0;
+  let sep = false;
+  for (const it of TOOL_ITEMS) {
+    if (!it) {
+      sep = items.length > 0;
+      continue;
+    }
+    const btn = g.dom.toolButtons[i++];
+    if (!toolsInMore.has(btn)) continue;
+    if (sep) items.push(null);
+    sep = false;
+    items.push({
+      icon: it.glyph || TOOL_ICONS.numFmt,
+      label: btn.getAttribute('aria-label') ?? it.label,
+      sub: it.menu,
+      toggle: it.pressed ? it.pressed(st) : undefined,
+      disabled: btn.getAttribute('aria-disabled') === 'true',
+      run: () => it.run(activeView(), g.dom.toolMore),
+    });
+  }
+  showMenu(items, { label: 'More tools', cls: 'fv-tb-menu', anchor: g.dom.toolMore });
 }
 
 /** The toolbar buttons that are shown now. @returns {HTMLButtonElement[]} */
 function shownToolButtons() {
-  return G ? G.dom.toolButtons.filter((b) => !b.hidden && !(/** @type {HTMLElement} */ (b.parentElement).hidden)) : [];
+  return G ? [...G.dom.toolButtons, G.dom.toolMore].filter((b) => !b.hidden && !(/** @type {HTMLElement} */ (b.parentElement).hidden)) : [];
 }
 
 /** Arrow keys / Home / End move between the controls (mirrored on a right-to-left sheet); Escape goes back to the grid. @param {KeyboardEvent} e */
@@ -10207,27 +10805,39 @@ function updateToolbar() {
   updateTabTools();
   const on = xlsxToolsOn();
   const view = on ? activeView() : null;
-  let any = false;
-  let i = 0;
+  const offered = showTools(on);
+  const any = offered.includes('1');
+  /** @param {HTMLElement} btn @param {string} name @param {boolean} state */
+  const setState = (btn, name, state) => {
+    if (btn.getAttribute(name) !== String(state)) btn.setAttribute(name, String(state));
+  };
   const st = view ? activeCellStyle(view) : {};
+  let i = 0;
   for (const it of TOOL_ITEMS) {
     if (!it) continue;
     const btn = g.dom.toolButtons[i++];
-    const show = !!view && hasEditKind(it.kind);
-    btn.hidden = !show;
-    if (show) any = true;
-    if (show && it.enabled) btn.setAttribute('aria-disabled', String(!it.enabled(view)));
-    if (show && it.pressed) btn.setAttribute('aria-pressed', String(it.pressed(st)));
+    if (!view || !hasEditKind(it.kind)) continue;
+    if (it.enabled) setState(btn, 'aria-disabled', !it.enabled(view));
+    if (it.pressed) setState(btn, 'aria-pressed', it.pressed(st));
+    if (it.ink) btn.style.setProperty('--fv-tb-ink', it.ink(st) ?? '');
+    if (!it.glyph) {
+      const name = numberFormatName(st.numFmt || 'General');
+      const text = /** @type {HTMLElement} */ (btn.firstElementChild);
+      if (text.textContent !== name) {
+        text.textContent = name;
+        btn.title = `${it.label}: ${name}`;
+      }
+    }
   }
-  for (const grp of tb.querySelectorAll('.fv-tb-group')) /** @type {HTMLElement} */ (grp).hidden = ![...grp.children].some((b) => !(/** @type {HTMLElement} */ (b).hidden));
   const was = !tb.hidden;
-  tb.hidden = !any;
+  setHidden(tb, !any);
   if (!any) {
     // Editing stopped while the focus was on the toolbar: the grid takes it (never <body>).
     if (was && tb.contains(document.activeElement)) g.dom.scroller.focus({ preventScroll: true });
     return;
   }
   tb.dir = isRtl() ? 'rtl' : 'ltr';
+  fitToolbar(offered);
   const shown = shownToolButtons();
   if (!shown.some((b) => b.tabIndex === 0)) shown.forEach((b, k) => (b.tabIndex = k === 0 ? 0 : -1));
 }
@@ -10298,9 +10908,12 @@ function toolDoneText(it) {
  * @typedef {object} UiMenuItem
  * @property {string} label
  * @property {() => void} run
+ * @property {string} [icon]    SVG markup before the label
+ * @property {string} [dot]     a colour line before the label ('' = only its room)
  * @property {string} [swatch]  a colour square ('#rrggbb'; '' = the "none" mark); the label is then the accessible name
  * @property {string} [hint]
- * @property {boolean} [checked]
+ * @property {boolean} [checked]  one of several choices
+ * @property {boolean} [toggle]   an on / off item: its state
  * @property {boolean} [disabled]
  * @property {string} [title]
  * @property {boolean} [sub]  opens another menu
@@ -10310,25 +10923,31 @@ function toolDoneText(it) {
 const toolMenuClosed = { owner: null };
 
 /**
- * Shows a menu: below `anchor` (a toolbar button) or at a point (`x`, `y`); the first enabled item takes the focus.
- * Arrows / Home / End move, Escape / Tab close it and give the focus to `back` (default: the anchor, else the grid).
+ * Shows a menu: below `anchor` (a toolbar button) or at a point (`x`, `y`, or `above` a line); the current choice, else the first enabled item, takes the focus.
+ * Arrows / Home / End move, typing goes to the next item that starts with it, the arrow of a `sub` item opens its menu, Escape / Tab close it and give the focus to `back` (default: the anchor, else the grid).
  * Picking an item closes the menu, gives the focus to the grid (unless the item moves it itself) and runs it.
- * @param {(UiMenuItem | null)[]} items  null = separator
- * @param {{ label: string, cls: string, anchor?: HTMLElement, x?: number, y?: number, back?: HTMLElement | null, title?: string }} o
+ * @param {(UiMenuItem | null | string)[]} items  null = separator, a text = the title of a new block of colours
+ * @param {{ label: string, cls: string, anchor?: HTMLElement, x?: number, y?: number, above?: number, back?: HTMLElement | null, title?: string }} o
  */
 function showMenu(items, o) {
   const g = G;
   if (!g) return;
   closeMenu();
-  const els = items.map((it) => {
+  let grid = h('div', { class: 'fv-swatch-grid', role: 'none' });
+  const els = items.flatMap((it) => {
+    if (typeof it === 'string') {
+      grid = h('div', { class: 'fv-swatch-grid', role: 'none' });
+      return h('div', { class: 'fv-menu-title', 'aria-hidden': 'true' }, it);
+    }
     if (!it) return h('div', { class: 'fv-menu-sep', role: 'separator' });
+    const on = it.checked ?? it.toggle;
     const el = h(
       'button',
       {
         class: it.disabled ? 'fv-menu-item fv-menu-disabled' : 'fv-menu-item',
         type: 'button',
-        role: it.checked !== undefined ? 'menuitemradio' : 'menuitem',
-        'aria-checked': it.checked !== undefined ? String(it.checked) : null,
+        role: it.checked !== undefined ? 'menuitemradio' : it.toggle !== undefined ? 'menuitemcheckbox' : 'menuitem',
+        'aria-checked': on !== undefined ? String(on) : null,
         'aria-disabled': it.disabled ? 'true' : null,
         'aria-haspopup': it.sub ? 'menu' : null,
         'aria-label': it.swatch !== undefined ? it.label : null,
@@ -10340,15 +10959,34 @@ function showMenu(items, o) {
           it.run();
         },
       },
+      it.icon ? icon(it.icon, 'fv-icon fv-menu-icon') : null,
+      it.dot !== undefined ? h('span', { class: 'fv-menu-dot', style: { backgroundColor: it.dot }, 'aria-hidden': 'true' }) : null,
       it.swatch !== undefined ? h('span', { class: it.swatch ? 'fv-swatch' : 'fv-swatch fv-swatch-none', 'aria-hidden': 'true' }) : null,
-      h('span', { class: 'fv-menu-label' }, it.label),
+      it.swatch ? null : h('span', { class: 'fv-menu-label' }, it.label),
       it.hint ? h('span', { class: 'fv-menu-hint' }, it.hint) : null,
+      on && !it.swatch ? icon(TOOL_ICONS.check, 'fv-icon fv-menu-end') : null,
+      it.sub ? icon(ICONS.chevronRight, 'fv-icon fv-menu-end fv-menu-sub') : null,
     );
-    if (it.swatch) /** @type {HTMLElement} */ (el.firstChild).style.setProperty('--fv-swatch', it.swatch);
-    return el;
+    if (!it.swatch) return el;
+    /** @type {HTMLElement} */ (el.firstChild).style.setProperty('--fv-swatch', it.swatch);
+    grid.append(el);
+    return grid.childElementCount === 1 ? grid : [];
   });
+  // The name of the colour under the pointer or the focus.
+  const swatchName = grid.childElementCount ? h('div', { class: 'fv-swatch-name', 'aria-hidden': 'true' }) : null;
   const rtl = isRtl();
-  const menu = h('div', { class: `fv-menu ${o.cls}`, role: 'menu', 'aria-label': o.label, dir: rtl ? 'rtl' : 'ltr' }, o.title ? h('div', { class: 'fv-menu-title', 'aria-hidden': 'true' }, o.title) : null, ...els);
+  const menu = h('div', { class: `fv-menu ${o.cls}`, role: 'menu', 'aria-label': o.label, dir: rtl ? 'rtl' : 'ltr' }, o.title ? h('div', { class: 'fv-menu-title', 'aria-hidden': 'true' }, o.title) : null, ...els, swatchName);
+  if (swatchName) {
+    const say = (/** @type {Event} */ e) => {
+      const el = /** @type {HTMLElement} */ (e.target).closest('.fv-menu-item');
+      if (el) swatchName.textContent = el.getAttribute('aria-label');
+    };
+    menu.addEventListener('focusin', say);
+    menu.addEventListener('mouseover', say);
+  }
+  const inGrid = () => !!document.activeElement?.closest('.fv-swatch-grid');
+  let typed = '';
+  let typedAt = 0;
   const back = o.back !== undefined ? o.back : o.anchor ?? null;
   menu.addEventListener('focusin', (e) => {
     const t = /** @type {HTMLElement} */ (e.target);
@@ -10361,9 +10999,26 @@ function showMenu(items, o) {
       closeMenu();
       (back && back.isConnected ? back : G?.dom.scroller)?.focus({ preventScroll: true });
     } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      if (list.length) list[(pos + (e.key === 'ArrowDown' ? 1 : list.length - 1)) % list.length]?.focus();
+      // The colours are a grid under the "none" item (list[0]): up / down go one row, left / right one colour.
+      const down = e.key === 'ArrowDown';
+      const to = !inGrid() ? pos + (down ? 1 : -1) : down ? pos + TOOL_COLORS_PER_ROW : Math.max(0, pos - TOOL_COLORS_PER_ROW);
+      if (list.length) list[to < 0 ? list.length - 1 : to >= list.length ? 0 : to]?.focus();
+    } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && inGrid()) {
+      list[pos + ((e.key === 'ArrowRight') !== rtl ? 1 : -1)]?.focus();
+    } else if (e.key === (rtl ? 'ArrowLeft' : 'ArrowRight') && list[pos]?.hasAttribute('aria-haspopup')) {
+      list[pos].click();
     } else if (e.key === 'Home' || e.key === 'End') {
       list[e.key === 'Home' ? 0 : list.length - 1]?.focus();
+    } else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      const before = e.timeStamp - typedAt < 700 ? typed : '';
+      const text = before + e.key.toLowerCase();
+      const same = [...text].every((ch) => ch === text[0]); // the same letter again: the next item with it
+      const from = pos + (same ? 1 : 0);
+      const hit = [...list.slice(from), ...list.slice(0, from)].find((el) => (el.getAttribute('aria-label') ?? el.querySelector('.fv-menu-label')?.textContent ?? '').toLowerCase().startsWith(same ? text[0] : text));
+      if (e.key === ' ' && !(before && hit)) return; // Space picks the item
+      typed = text;
+      typedAt = e.timeStamp;
+      hit?.focus();
     } else return;
     e.preventDefault();
     e.stopPropagation();
@@ -10377,11 +11032,11 @@ function showMenu(items, o) {
   const mw = menu.offsetWidth;
   const mh = menu.offsetHeight;
   let x = o.x ?? 0;
-  let y = o.y ?? 0;
+  let y = o.above !== undefined ? o.above - mh - 4 : o.y ?? 0;
   if (o.anchor) {
     const r = o.anchor.getBoundingClientRect();
     x = rtl ? r.right - mw : r.left;
-    y = r.bottom + 2;
+    if (o.above === undefined) y = r.bottom + 6;
     if (o.anchor.hasAttribute('aria-expanded')) {
       o.anchor.setAttribute('aria-expanded', 'true');
       toolMenuClosed.owner = o.anchor;
@@ -10389,7 +11044,8 @@ function showMenu(items, o) {
   }
   menu.style.left = `${clamp(x, 4, Math.max(4, window.innerWidth - mw - 4))}px`;
   menu.style.top = `${clamp(y, 4, Math.max(4, window.innerHeight - mh - 4))}px`;
-  /** @type {HTMLElement | null} */ (menu.querySelector('.fv-menu-item:not(.fv-menu-disabled)'))?.focus({ preventScroll: true });
+  const current = menu.querySelector('[role="menuitemradio"][aria-checked="true"]');
+  /** @type {HTMLElement | null} */ (current ?? menu.querySelector('.fv-menu-item:not(.fv-menu-disabled)'))?.focus();
 }
 
 /** closeMenu's hook: the menu button is collapsed again. */
@@ -10407,7 +11063,7 @@ function isMenuOwner(target) {
 
 function buildFormulaBar() {
   const nameBox = /** @type {HTMLInputElement} */ (
-    h('input', { class: 'fv-namebox', type: 'text', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Name Box', title: 'Name Box: type a reference such as B12, A1:C5 or Sheet2!A1 and press Enter' })
+    h('input', { class: 'fv-namebox fv-field', type: 'text', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Name Box', title: 'Name Box: type a reference such as B12, A1:C5 or Sheet2!A1 and press Enter' })
   );
   nameBox.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
@@ -10435,20 +11091,26 @@ function buildFormulaBar() {
   nameBox.addEventListener('blur', () => updateFormulaBar());
   // Formula text box: focusable so keyboard and screen-reader users can read (and select) the whole value;
   // Escape / Enter go back to the grid like Excel; editable when cell is editable.
-  const formula = h('div', { class: 'fv-formula', role: 'textbox', tabindex: '0', 'aria-readonly': 'true', 'aria-label': 'Formula Bar' });
+  const formula = h('div', { class: 'fv-formula fv-field', role: 'textbox', tabindex: '0', 'aria-readonly': 'true', 'aria-label': 'Formula Bar' });
   formula.addEventListener('keydown', onFormulaKeyDown);
   formula.addEventListener('input', onFormulaInput);
   formula.addEventListener('focus', onFormulaFocus);
   formula.addEventListener('blur', onFormulaBlur);
+  const findBtn = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'fv-find-open fv-icon-btn', type: 'button', title: 'Find (Ctrl+F)', 'aria-label': 'Find', 'aria-expanded': 'false', hidden: true, onclick: () => (findUi && !findUi.el.hidden ? closeFindBar() : openFindBar(false)) }, icon(PDF_ICONS.search))
+  );
+  findBtn.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') G?.dom.scroller.focus({ preventScroll: true });
+  });
   const bar = h(
     'div',
-    { class: 'fv-formula-bar' },
+    { class: 'fv-formula-bar fv-bar' },
     nameBox,
-    h('div', { class: 'fv-fx-sep', 'aria-hidden': 'true' }),
     h('span', { class: 'fv-fx', 'aria-hidden': 'true', title: 'Cell value or formula (read-only)' }, 'fx'),
     formula,
+    findBtn,
   );
-  return { bar, nameBox, formula };
+  return { bar, nameBox, formula, findBtn };
 }
 
 /**
@@ -10457,6 +11119,7 @@ function buildFormulaBar() {
  */
 function updateFormulaBar() {
   if (!G || G.sheet < 0) return;
+  setHidden(G.dom.findBtn, !canFind());
   updateToolbar(); // (0.2.2) pressed states and shown controls follow the active cell and the edit state
   const view = activeView();
   const d = G.dom;
@@ -10479,7 +11142,7 @@ function buildStatusBar(msg) {
   const isReadOnly = msg.editState ? !msg.editState.editable : msg.readOnly !== false;
   const reason = msg.editState?.reason;
   const modeTitle = isReadOnly ? (reason ? `This view is read-only: ${reason}` : 'This view is read-only') : '';
-  const mode = h('span', { class: 'fv-status-item fv-status-mode', title: modeTitle }, isReadOnly ? 'Read-only' : 'Ready');
+  const mode = h('span', { class: `fv-status-item fv-status-mode${isReadOnly ? ' fv-status-ro' : ''}`, title: modeTitle }, isReadOnly ? 'Read-only' : 'Ready');
   statusWarn = null;
   ownMove = null;
   newSheet = null;
@@ -10488,19 +11151,25 @@ function buildStatusBar(msg) {
   // A click closes a warning shown over the grid (a drag selects its text).
   const closeWide = () => msgEl.classList.contains('fv-status-wide') && !String(getSelection()) && setStatusMessage('', 'info');
   const msgEl = h('span', { class: 'fv-status-item fv-status-msg', role: 'status', 'aria-live': 'polite', onclick: closeWide });
-  const filter = h('span', { class: 'fv-status-item fv-status-filter' });
+  const filter = h('button', { class: 'fv-status-filter', type: 'button', hidden: true, title: 'Clear the filter: show all rows', onclick: () => clearAllFilters() });
   const stats = h('span', { class: 'fv-status-item fv-status-stats', 'aria-live': 'polite' });
   const zoomLabel = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-zoom-label', type: 'button', title: 'Reset zoom to the sheet setting', onclick: () => resetZoom() }, '100%'));
+  const zoomOut = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'fv-icon-btn fv-zoom-btn', type: 'button', title: 'Zoom out (Ctrl+Wheel)', 'aria-label': 'Zoom out', onclick: () => G && setZoom(activeView().zoom - 10) }, icon(ICONS.minus))
+  );
   const zoom = h(
     'span',
     { class: 'fv-status-item fv-zoom', role: 'group', 'aria-label': 'Zoom' },
-    h('button', { class: 'fv-icon-btn fv-zoom-btn', type: 'button', title: 'Zoom out (Ctrl+Wheel)', 'aria-label': 'Zoom out', onclick: () => G && setZoom(activeView().zoom - 10) }, '−'),
+    zoomOut,
     zoomLabel,
-    h('button', { class: 'fv-icon-btn fv-zoom-btn', type: 'button', title: 'Zoom in (Ctrl+Wheel)', 'aria-label': 'Zoom in', onclick: () => G && setZoom(activeView().zoom + 10) }, '+'),
+    h('button', { class: 'fv-icon-btn fv-zoom-btn', type: 'button', title: 'Zoom in (Ctrl+Wheel)', 'aria-label': 'Zoom in', onclick: () => G && setZoom(activeView().zoom + 10) }, icon(ICONS.plus)),
+  );
+  const pageBtn = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'fv-page-btn fv-icon-btn', type: 'button', title: 'White page: show the sheet on white, as in Excel', 'aria-label': 'White page', 'aria-pressed': 'false', hidden: true, onclick: () => togglePage() }, icon(TOOL_ICONS.page))
   );
   const delimiter = msg.kind === 'csv' && msg.delimited ? buildDelimiterStatus(msg.delimited) : null;
-  const bar = h('div', { class: 'fv-statusbar' }, mode, info, ...(delimiter ? [delimiter] : []), filter, msgEl, h('span', { class: 'fv-status-spacer' }), stats, zoom);
-  return { bar, mode, msg: msgEl, stats, info, filter, zoomLabel };
+  const bar = h('div', { class: 'fv-statusbar' }, mode, info, ...(delimiter ? [delimiter] : []), filter, msgEl, h('span', { class: 'fv-status-spacer' }), stats, pageBtn, zoom);
+  return { bar, mode, msg: msgEl, stats, info, filter, zoomLabel, zoomOut, pageBtn };
 }
 
 /** Names of the delimiters parseDelimited uses (' ' = runs of spaces). */
@@ -10526,7 +11195,10 @@ function updateStatusInfo() {
   if (!G) return;
   const sm = G.meta.sheets[G.sheet];
   const hidden = sm.state !== 'visible' ? ` · ${hiddenSheetLabel(sm)}` : '';
-  G.dom.statusInfo.textContent = `${formatCount(sm.rowCount)} × ${formatCount(sm.colCount)}${hidden}`;
+  /** @param {number} n @param {string} word @returns {any[]} the words go in a narrow panel (.fv-dims-word) */
+  const count = (n, word) => [formatCount(n), h('span', { class: 'fv-dims-word' }, n === 1 ? ` ${word}` : ` ${word}s`)];
+  if (!G.dom.emptyHint.hidden) G.dom.statusInfo.replaceChildren('Empty', hidden);
+  else G.dom.statusInfo.replaceChildren(...count(sm.rowCount, 'row'), ' × ', ...count(sm.colCount, 'column'), hidden);
   G.dom.statusInfo.title = `${sm.name}: ${formatCount(sm.rowCount)} rows × ${formatCount(sm.colCount)} columns in the used range`;
   updateFilterStatus();
 }
@@ -10538,7 +11210,19 @@ function updateFilterStatus() {
   const cols = [...(panelFilters.get(view.meta.id ?? '')?.keys() ?? [])].sort((a, b) => a - b).map(colName);
   const hidden = (view.filterHidden ?? []).reduce((n, [a, b]) => n + Math.max(0, b - a), 0);
   const list = `${cols.slice(0, 3).join(', ')}${cols.length > 3 ? `, +${cols.length - 3} more` : ''}`;
-  G.dom.statusFilter.textContent = cols.length ? `Filtered: column${cols.length > 1 ? 's' : ''} ${list}, ${countOf(hidden, 'row')} hidden` : '';
+  const el = G.dom.statusFilter;
+  setHidden(el, !cols.length);
+  const word = (/** @type {string} */ s, cls = 'fv-dims-word') => h('span', { class: cls }, s);
+  const what = `column${cols.length > 1 ? 's' : ''} `;
+  const text = cols.length ? [word(`Filtered: ${what}`), word(`${list}, `, 'fv-filter-word'), formatCount(hidden), word(hidden === 1 ? ' row' : ' rows'), word(' hidden', 'fv-filter-word')] : [];
+  el.replaceChildren(icon(TOOL_ICONS.filter), h('span', { class: 'fv-status-filter-text' }, ...text), icon(ICONS.close));
+  el.setAttribute('aria-label', /** @type {HTMLElement} */ (el.children[1]).textContent ?? '');
+  // the toolbar button shows it too
+  const tool = G.dom.toolButtons.find((b) => b.classList.contains('fv-tb-filter'));
+  if (!tool) return;
+  tool.classList.toggle('fv-tb-on', cols.length > 0);
+  tool.title = cols.length ? `Sort and filter (${what}${list} ${cols.length > 1 ? 'are' : 'is'} filtered)` : 'Sort and filter';
+  tool.setAttribute('aria-label', tool.title);
 }
 
 function updateZoomLabel() {
@@ -10789,7 +11473,24 @@ function onStats(msg) {
     : req.requests === 1 && !req.cut
       ? `The selection is too large to aggregate completely: these values cover only its first ${formatCount(s.scanned ?? 0)} cells (row by row).`
       : 'The selection is too large to aggregate completely: these values cover only part of it.';
-  el.replaceChildren(...items.map(([label, value]) => h('span', { class: 'fv-stat' }, h('span', { class: 'fv-stat-label' }, `${label}:`), ' ', h('span', { class: 'fv-stat-value' }, value))));
+  const why = el.title && `${el.title}\n`;
+  el.replaceChildren(
+    ...items.map(([label, value]) =>
+      h('button', { class: 'fv-stat', type: 'button', title: `${why}Click to copy ${value}`, onclick: () => copyStat(label, value) }, h('span', { class: 'fv-stat-label' }, `${label}:`), ' ', h('span', { class: 'fv-stat-value' }, value)),
+    ),
+  );
+}
+
+/** @param {string} label @param {string} value */
+async function copyStat(label, value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    markCopied(null); // the cells are not on the clipboard any more
+    setStatusMessage(`Copied ${value} (${label.toLowerCase()})`, 'info');
+  } catch (err) {
+    setStatusMessage('Copy failed: the clipboard is not available.', 'warn');
+    logError('Clipboard write failed', err);
+  }
 }
 
 /**
@@ -10843,7 +11544,7 @@ function formatCount(n) {
  *   `markdownUpdate` (`readOnly`: the document cannot be edited, task checkboxes are disabled; an update without it
  *   keeps the current state). `startLine` / `returnMode` (0.2.2, init only): the way back from Text edit.
  *   `reloaded` (0.2.2, init only): the page was loaded again because the Edit mode editor did not load.
- * @typedef {{ lineHeight?: number, fontSize?: number, fontFamily?: string, doubleClickToTextEdit?: boolean }} MdPreviewSettings  (0.2.2) settings the Preview follows
+ * @typedef {{ lineHeight?: number, fontSize?: number, fontFamily?: string, doubleClickToTextEdit?: boolean, fullWidth?: boolean }} MdPreviewSettings  (0.2.2) settings the Preview follows
  * @typedef {{ key: string, dark: boolean, variables: Record<string, string | boolean> }} MdMermaidTheme
  *   Mermaid 'base' theme whose themeVariables are derived from the VS Code theme's colours (see mdMermaidTheme);
  *   `key` identifies it in the SVG cache and tells when diagrams must be re-themed.
@@ -10856,7 +11557,7 @@ function formatCount(n) {
  *   Scroll position held through late layout changes (images, diagrams) until the user scrolls himself: `anchor`
  *   stays `offset` px below the top of the view; without an anchor, scrollTop stays `top` (null: nothing held). Until
  *   `until` (performance.now()), any size change of the content puts it back too (see mdHoldOnResize).
- * @typedef {{ line: number | null, offset: number, top: number }} MdSavedScroll
+ * @typedef {{ line: number | null, offset: number, top: number, shift?: MdShift | null }} MdSavedScroll  shift: see mdx.shift
  *   Persisted view position: top-level block starting at source `line`, `offset` px from the top of the view.
  */
 
@@ -11014,6 +11715,7 @@ function showMarkdown(msg) {
     mdWatchImages(view);
     mdWatchLinks(view);
     mdWatchHeads(view);
+    mdOfferHeadingLinks(view);
     for (const type of ['pointerover', 'focusin']) view.addEventListener(type, mdOfferCodeWrap);
 
     mdState.view = view;
@@ -11049,7 +11751,7 @@ function showMarkdown(msg) {
     const placeholder = deferred.length ? null : mdEmptyPlaceholder(blocks);
     if (placeholder) blocks.push(placeholder);
     const article = h('article', {
-      class: large ? 'md-article md-large' : 'md-article',
+      class: large ? 'md-article md-page md-large' : 'md-article md-page',
       dataset: { version: String(mdState.version) },
     });
     for (const block of blocks) article.append(...block.nodes);
@@ -11162,26 +11864,27 @@ function mdApplyPreview(preview) {
   const { view, article } = mdState;
   const old = mdx.preview;
   mdx.preview = preview && typeof preview === 'object' ? preview : {};
-  const { lineHeight, fontSize, fontFamily } = mdx.preview;
-  const newFont = fontSize !== old.fontSize || fontFamily !== old.fontFamily;
+  const { lineHeight, fontSize, fontFamily, fullWidth } = mdx.preview;
+  const newFont = fontSize !== old.fontSize || fontFamily !== old.fontFamily || fullWidth !== old.fullWidth;
   const place = view && article && !view.hidden && (newFont || lineHeight !== old.lineHeight) ? mdTakePlace(view, article) : null;
   const putEditor = newFont ? mdwTakePlace() : null;
-  view?.classList.toggle('md-line-height', typeof lineHeight === 'number');
   view?.style.setProperty('--md-line-height', typeof lineHeight === 'number' ? String(lineHeight) : '');
   mdApplyFont();
   if (view && article) mdPutPlace(view, article, place);
   putEditor?.();
 }
 
-/** `previewSettings` (Edit only). @param {Extract<HostMessage, { type: 'previewSettings' }>} msg */
+/** `previewSettings` (a font setting in Edit, Full width in another panel). @param {Extract<HostMessage, { type: 'previewSettings' }>} msg */
 function mdOnPreviewSettings(msg) {
   if (currentKind() === 'markdown' && mdFrame) mdApplyPreview(msg.preview);
 }
 
-/** (0.2.2) markdown.preview.fontSize and fontFamily: the frame hands them to Preview and Edit (viewer.css, SHARED LOOK). */
+/** markdown.preview.fontSize and fontFamily, and Full width: the frame hands them to Preview and Edit (viewer.css, TOKENS and PAGE). */
 function mdApplyFont() {
   const style = mdFrame?.app.style;
-  const { fontSize, fontFamily } = mdx.preview;
+  const { fontSize, fontFamily, fullWidth } = mdx.preview;
+  mdFrame?.app.classList.toggle('md-full-width', !!fullWidth);
+  mdFrame?.widthBtn.setAttribute('aria-pressed', String(!!fullWidth));
   // setProperty ignores a text with other CSS in it (`x; color: red`): without the removal the old value would stay.
   for (const [name, value] of [['size', typeof fontSize === 'number' ? `${fontSize}px` : ''], ['family', typeof fontFamily === 'string' ? fontFamily : '']]) {
     style?.removeProperty(`--vscode-markdown-font-${name}`);
@@ -11269,7 +11972,23 @@ function mdEmptyPlaceholder(blocks) {
   const visible = blocks.some((block) =>
     block.nodes.some((node) => node instanceof Element || (node.textContent || '').trim() !== ''),
   );
-  return visible ? null : { sig: '#placeholder', nodes: [h('p', { class: 'md-empty' }, 'This document is empty.')] };
+  if (visible) return null;
+  const editable = mdWysiwygAvailability().state === 'ok';
+  const empty = !mdState.source.trim(); // else for example only a comment
+  const write = empty && editable;
+  const page = h(
+    'div',
+    { class: 'md-empty fv-state' },
+    icon(ICONS.emptyFile, 'fv-state-icon'),
+    h('div', { class: 'fv-state-title' }, empty ? 'This document is empty' : 'Nothing to show in the Preview'),
+    h(
+      'div',
+      { class: 'fv-state-text' },
+      write ? 'Write here with headings, lists and tables. The file stays plain Markdown.' : empty ? 'It has no text to show.' : `The file has only parts that are not shown, for example a comment. To see them, choose ${editable ? 'Edit or ' : ''}Text edit.`,
+    ),
+    write ? h('div', { class: 'fv-error-actions' }, h('button', { class: 'md-start-btn fv-btn', type: 'button', onclick: mdStartWriting }, 'Start writing')) : null,
+  );
+  return { sig: '#placeholder', nodes: [page] };
 }
 
 /**
@@ -11971,13 +12690,13 @@ function mdRestoreScroll(view, article, saved) {
   mdLayOutBlock(article, anchor);
   // A line inside a long table, list or code block (a mode switch, Text edit): the view starts at that line, not at the block.
   const inner = anchor && saved.offset === 0 && saved.line !== null ? mdPosAt(saved.line) : null;
+  const zoom = mdCssZoom(article);
   if (inner && anchor !== inner.el && anchor?.contains(inner.el) && saved.line !== null) {
-    const code = mdCodeLines(inner.el, mdFirstCodeLine(inner));
-    const down = code && saved.line >= code.first ? code.top(saved.line) - inner.el.getBoundingClientRect().top : 0;
-    mdKeepScroll(view, mdState.scroll, inner.el, -down, null);
+    const down = mdLineDown(inner, saved.line);
+    mdKeepScroll(view, mdState.scroll, inner.el, mdShiftIn(anchor, inner.el.getBoundingClientRect().top + down, saved.shift, zoom) - down, null);
     return;
   }
-  mdKeepScroll(view, mdState.scroll, anchor, saved.offset, saved.top);
+  mdKeepScroll(view, mdState.scroll, anchor, saved.offset + (anchor ? mdShiftIn(anchor, anchor.getBoundingClientRect().top, saved.shift, zoom) : 0), saved.top);
 }
 
 // ----- MARKDOWN: TABLE HEADERS -----
@@ -12002,8 +12721,12 @@ const mdHeads = new Map();
  */
 function mdMarkHeads(holder) {
   for (const table of holder.querySelectorAll('table')) {
-    table.classList.remove('md-long-table'); // a class of the file's own HTML
+    table.classList.remove('md-long-table', 'md-no-head'); // a class of the file's own HTML
     const head = table.tHead;
+    if (head && !(head.textContent ?? '').trim() && !head.querySelector('img, input')) {
+      table.classList.add('md-no-head'); // Markdown has no table without a header: an empty one means "none"
+      continue;
+    }
     if (!head?.rows.length || !table.tBodies.length || table.caption || table.querySelector('[rowspan], [colspan]')) continue;
     const cells = head.rows[0].cells.length;
     if (Array.from(table.rows).some((row) => row.cells.length !== cells)) continue;
@@ -12089,15 +12812,6 @@ function mdHeadRoom(view) {
   const room = height + 4 > MD_JUMP_ROOM ? `${height + 4}px` : '';
   if (view.style.scrollPaddingTop === room) return;
   view.style.scrollPaddingTop = room;
-  for (const tools of view.querySelectorAll('.md-code-tools')) mdSetToolsRoom(tools);
-}
-
-/**
- * The buttons of a code block take the room off again (viewer.css). The variable is on them only: on the view, every element of
- * the article got its style again (a stop of 20-90 ms while scrolling). @param {Element} tools
- */
-function mdSetToolsRoom(tools) {
-  if (tools instanceof HTMLElement) tools.style.setProperty('--md-room', mdState.view?.style.scrollPaddingTop ?? '');
 }
 
 /**
@@ -12136,6 +12850,9 @@ function mdHeadMoved(el) {
 }
 
 // ----- MARKDOWN: MERMAID -----
+
+/** Round corners, like the cards of the page. */
+const MD_MERMAID_CSS = '.node rect.basic, rect.actor, .cluster rect { rx: 8px; ry: 8px; }';
 
 const mdMermaid = {
   /** @type {Promise<typeof import('mermaid').default> | null} */
@@ -12196,8 +12913,6 @@ function mdComputeMermaidTheme() {
   const palette = [chart('blue', '#3794ff'), chart('orange', '#d18616'), chart('green', '#89d185'), chart('purple', '#b180d7'), chart('red', '#f14c4c'), chart('yellow', '#cca700')];
   probe.style.fontFamily = 'var(--vscode-font-family, system-ui, sans-serif)';
   const fontFamily = getComputedStyle(probe).fontFamily;
-  probe.style.color = 'var(--vscode-widget-shadow, transparent)';
-  const shadow = getComputedStyle(probe).color; // rgba() kept as it is: a translucent shadow
   probe.remove();
 
   const hex = (/** @type {number[]} */ c) => '#' + c.map((v) => Math.round(clamp(v, 0, 255)).toString(16).padStart(2, '0')).join('');
@@ -12210,19 +12925,19 @@ function mdComputeMermaidTheme() {
     darkMode: dark,
     background: hex(bg),
     fontFamily,
-    // flat borders in the node colour (not mermaid's blue-to-orange gradient), the theme's widget shadow (none in HC)
+    // flat, like the page: thin borders in the node colour (not mermaid's blue-to-orange gradient), no shadow
     useGradient: false,
-    dropShadow: /^rgba\(.*,\s*0\)$|^transparent$/.test(shadow) ? 'none' : `drop-shadow(1px 2px 2px ${shadow})`,
-    primaryColor: hex(mix(accent, bg, 0.16)),
+    dropShadow: 'none',
+    primaryColor: hex(mix(accent, bg, 0.1)),
     primaryTextColor: hex(fg),
     primaryBorderColor: hex(hc ? accent : mix(accent, bg, 0.75)), // high contrast: the theme's border colour as is
-    secondaryColor: hex(mix(orange, bg, 0.16)),
+    secondaryColor: hex(mix(orange, bg, 0.12)),
     secondaryTextColor: hex(fg),
-    secondaryBorderColor: hex(mix(orange, bg, 0.7)),
-    tertiaryColor: hex(mix(fg, bg, 0.06)),
+    secondaryBorderColor: hex(mix(orange, bg, 0.6)),
+    tertiaryColor: hex(mix(fg, bg, 0.04)),
     tertiaryTextColor: hex(fg),
-    tertiaryBorderColor: hex(mix(fg, bg, 0.35)),
-    lineColor: hex(hc ? fg : mix(fg, bg, 0.75)),
+    tertiaryBorderColor: hex(hc ? accent : mix(fg, bg, 0.2)),
+    lineColor: hex(hc ? fg : mix(fg, bg, 0.6)),
     textColor: hex(fg),
     nodeTextColor: hex(fg),
     titleColor: hex(fg),
@@ -12502,7 +13217,7 @@ function mdRenderMermaidSource(source, theme, stillWanted) {
       return /** @type {MdDiagramResult} */ ({ error: message, transient: true }); // not cached: retried later
     }
     if (!mdMermaid.initialized || mdMermaid.initialized.key !== theme.key) {
-      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'base', themeVariables: theme.variables, suppressErrorRendering: true });
+      mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'base', themeVariables: theme.variables, themeCSS: MD_MERMAID_CSS, suppressErrorRendering: true });
       mdMermaid.initialized = theme;
     }
     const id = 'md-mermaid-' + ++mdMermaid.nextId;
@@ -12831,7 +13546,7 @@ function mdDiagramShown(host) {
 
 /** The largest zoom. An image can always be seen at its own size, also a very tall one. @param {SVGSVGElement | HTMLImageElement} shown */
 function mdDiagramZoomMax(shown) {
-  return shown instanceof HTMLImageElement ? Math.max(MD_DIAGRAM_ZOOM_MAX, shown.naturalWidth / (shown.offsetWidth || 1)) : MD_DIAGRAM_ZOOM_MAX;
+  return shown instanceof HTMLImageElement ? Math.max(MD_DIAGRAM_ZOOM_MAX, shown.naturalWidth / (parseFloat(getComputedStyle(shown).width) || 1)) : MD_DIAGRAM_ZOOM_MAX;
 }
 
 /**
@@ -13814,6 +14529,22 @@ const mdCopySources = new WeakMap();
 const mdCodeBlocks = new WeakSet();
 /** (0.2.2) Wrap buttons made by mdSetCodeWrapButton -> their wrapper. @type {WeakMap<Element, Element>} */
 const mdWrapBlocks = new WeakMap();
+/** (0.2.3) Names of languages for the header of a code block; any other one is shown as written. @type {Record<string, string>} */
+const MD_LANG_NAMES = {
+  js: 'JavaScript', javascript: 'JavaScript', mjs: 'JavaScript', cjs: 'JavaScript', jsx: 'JSX', ts: 'TypeScript', typescript: 'TypeScript', tsx: 'TSX',
+  json: 'JSON', jsonc: 'JSON', json5: 'JSON5', yaml: 'YAML', yml: 'YAML', toml: 'TOML', xml: 'XML', html: 'HTML', css: 'CSS', scss: 'SCSS', less: 'Less', svg: 'SVG',
+  sh: 'Shell', shell: 'Shell', bash: 'Bash', zsh: 'Zsh', console: 'Console', powershell: 'PowerShell', ps1: 'PowerShell', bat: 'Batch', cmd: 'Batch', dockerfile: 'Dockerfile',
+  py: 'Python', python: 'Python', rb: 'Ruby', ruby: 'Ruby', go: 'Go', rust: 'Rust', rs: 'Rust', java: 'Java', kotlin: 'Kotlin', kt: 'Kotlin', swift: 'Swift', php: 'PHP',
+  c: 'C', cpp: 'C++', 'c++': 'C++', cs: 'C#', csharp: 'C#', 'c#': 'C#', fsharp: 'F#', sql: 'SQL', graphql: 'GraphQL', md: 'Markdown', markdown: 'Markdown',
+  diff: 'Diff', ini: 'INI', text: 'Text', txt: 'Text', plaintext: 'Text', mermaid: 'Mermaid', latex: 'LaTeX', tex: 'TeX',
+};
+
+/** @param {string} lang the word after ``` @returns {string | null} for data-lang; null: no header */
+function mdLangName(lang) {
+  lang = lang.toLowerCase(); // as the renderer writes it
+  return Object.hasOwn(MD_LANG_NAMES, lang) ? MD_LANG_NAMES[lang] : lang || null;
+}
+
 /** Attributes kept on a code block (the <pre> and everything in it); `class` is filtered with MD_CODE_CLASS_RE. */
 const MD_CODE_ATTR_RE = /^(?:href|title|lang|id|name|open|hidden|data-[^\s=]+)$/i;
 /** highlight.js classes (tokens, sub-scopes such as `title function_`, the language). */
@@ -13867,12 +14598,12 @@ function mdAddCopyButtons(container) {
     const block = h('div', { class: 'md-code-block' });
     mdCodeBlocks.add(block);
     parent.insertBefore(block, pre);
+    const lang = mdLangName(/(?:^|\s)language-(\S+)/.exec(code.className)?.[1] ?? '');
+    if (lang) pre.dataset.lang = lang;
     const button = /** @type {HTMLButtonElement} */ (h('button', { class: 'md-copy-button', type: 'button', title: 'Copy code' }));
     mdSetCopyState(button, MD_COPY_STATES.idle);
     mdCopySources.set(button, code);
-    const tools = h('div', { class: 'md-code-tools' }, button);
-    mdSetToolsRoom(tools);
-    block.append(pre, tools);
+    block.append(pre, h('div', { class: 'md-code-tools' }, button));
   });
 }
 
@@ -13884,6 +14615,10 @@ function mdAddCopyButtons(container) {
 function mdOfferCodeWrap(event) {
   const block = event.target instanceof Element ? event.target.closest('.md-code-block') : null;
   const pre = block && mdCodeBlocks.has(block) && block.querySelector(':scope > pre');
+  // Its buttons take the room for a table header off again (viewer.css), before the browser scrolls to the focus. Only here: set on
+  // every block, or on the view, a table that comes near gave the whole page its style again (20-90 ms while scrolling).
+  const tools = pre && event.type === 'focusin' ? block.querySelector(':scope > .md-code-tools') : null;
+  if (tools instanceof HTMLElement) tools.style.setProperty('--md-room', mdState.view?.style.scrollPaddingTop ?? '');
   if (block && pre) mdSetCodeWrapButton(block, block.classList.contains('md-code-wrap') || pre.scrollWidth > pre.clientWidth);
 }
 
@@ -13914,7 +14649,7 @@ function mdToggleCodeWrap(block) {
   if (!view || !pre) return;
   const box = pre.getBoundingClientRect();
   const top = view.getBoundingClientRect().top;
-  const at = box.top < top ? document.caretPositionFromPoint(Math.max(box.left, 0) + 12, top + 3) : null;
+  const at = box.top < top ? document.caretPositionFromPoint(Math.max(pre.firstElementChild?.getBoundingClientRect().left ?? 0, box.left) + 2, top + 3) : null;
   const text = at && at.offsetNode instanceof Text && at.offsetNode.data && pre.contains(at.offsetNode) ? at.offsetNode : null;
   // One character, not an empty range: that has no box on a blank line, and at a soft wrap it is on the row before.
   const held = document.createRange();
@@ -14456,6 +15191,58 @@ function mdLinkTip(link) {
   return mdCut(target.replace(/[\s\u0000-\u001f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, encodeURIComponent), 300);
 }
 
+/** (0.2.3) The pointer is over a heading: a button beside its text copies a link to it. One button for the page, outside of the article. @param {HTMLElement} view */
+function mdOfferHeadingLinks(view) {
+  let slug = '';
+  let timer = 0;
+  // Not a tab stop, there can be hundreds of headings: Ctrl+C on an entry of the contents panel does the same.
+  const button = h('button', { class: 'md-head-link', type: 'button', tabindex: '-1', hidden: true, title: 'Copy a link to this heading', 'aria-label': 'Copy a link to this heading' });
+  button.addEventListener('click', async (event) => {
+    event.stopPropagation();
+    if (!(await mdCopyHeadingLink(slug))) return;
+    button.classList.add('is-copied');
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => button.classList.remove('is-copied'), MD_COPY_FEEDBACK_MS);
+  });
+  view.append(button);
+  view.addEventListener('pointerover', ({ target }) => {
+    if (target === button) return;
+    const heading = target instanceof Element ? target.closest('h1, h2, h3, h4, h5, h6') : null;
+    const id = heading && mdState.article?.contains(heading) && heading.id.startsWith(MD_ID_PREFIX) ? heading.id.slice(MD_ID_PREFIX.length) : '';
+    button.hidden = true;
+    if (!heading || !id) return;
+    if (id !== slug) button.classList.remove('is-copied');
+    slug = id;
+    const text = document.createRange();
+    text.selectNodeContents(heading);
+    const line = [...text.getClientRects()].pop();
+    if (!line) return;
+    const box = view.getBoundingClientRect();
+    const rtl = getComputedStyle(heading).direction === 'rtl';
+    const left = clamp((rtl ? line.left - 32 : line.right + 6) - box.left, 2, view.clientWidth - 28) + box.left;
+    // No room beside the last line: no button, it would cover the text.
+    if (rtl ? left + 26 > line.left : left < line.right) return;
+    button.hidden = false;
+    button.style.left = `${left - box.left}px`;
+    button.style.top = `${line.top + line.height / 2 - 13 - box.top + view.scrollTop}px`;
+  });
+  view.addEventListener('pointerleave', () => (button.hidden = true));
+}
+
+/** Copies `file.md#heading`: the link works in this file and in the files beside it. @param {string} slug @returns {Promise<boolean>} */
+async function mdCopyHeadingLink(slug) {
+  const name = encodeURIComponent(mdState.fileName).replace(/[()]/g, (c) => (c === '(' ? '%28' : '%29')); // a single bracket ends a Markdown link
+  const link = `${name}#${slug}`;
+  try {
+    await mdWriteClipboard(link);
+    mdFlash(`Link copied: ${link}`);
+    return true;
+  } catch {
+    mdFlash('The link could not be copied.');
+    return false;
+  }
+}
+
 /**
  * `scrollToFragment`: the host found that a clicked link points to this very document (`readme.md#usage`,
  * `self.docx#bookmark`): behave like an in-page `#usage` link.
@@ -14490,7 +15277,7 @@ function mdGoToLink(article, id, fragment, line) {
       return;
     }
     if (mdw.ready) mdwScrollToLine(to);
-    else mdx.startLine = to;
+    else [mdx.startLine, mdx.shift] = [to, null];
     return;
   }
   if (typeof line === 'number') {
@@ -14742,6 +15529,9 @@ function mdFail(err, message, canReopenAsText) {
  * @property {HTMLButtonElement} tocBtn
  * @property {Record<MdMode, HTMLButtonElement>} radios
  * @property {HTMLElement} status  polite live region of the toolbar
+ * @property {HTMLElement} viewTools  Back, find and zoom (hidden in Edit)
+ * @property {HTMLButtonElement} insertBtn  (0.2.3) "Insert" (Edit only)
+ * @property {HTMLElement} widthBtn  (0.2.3) "Full width"
  * @property {HTMLButtonElement} anyway  "Edit anyway" (hidden unless the host offers it)
  * @property {HTMLElement} wysiwyg  `.md-wysiwyg`: the editor's holder (hidden unless the mode is WYSIWYG)
  */
@@ -14758,8 +15548,12 @@ const MD_TEXT_EDIT_TITLE = `Text edit: show this file in VS Code's text editor i
 /** A message in the status line (an edit that was refused, a mode that is off) stays this long, then the base text returns. */
 const MD_STATUS_MS = 6000;
 const MD_FRAME_ICONS = {
-  back: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 8h-11M7 3.5 2.5 8 7 12.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  toc: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h1M2.5 8h1M2.5 12h1M6 4h7.5M6 8h7.5M6 12h7.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
+  back: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M13.5 8h-11M7 3.5 2.5 8 7 12.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  width: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.75 2.5v11M14.25 2.5v11M4.25 8h7.5M6.5 5.75 4.25 8l2.25 2.250M9.500 5.750 11.750 8 9.500 10.250" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  insert: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.75" y="1.75" width="12.5" height="12.5" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 5v6M5 8h6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  fold: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4.75 2 8 5.25 11.25 2M4.75 14 8 10.75 11.25 14" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  unfold: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4.75 5 8 1.75 11.25 5M4.75 11 8 14.25 11.25 11" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  toc: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h1M2.5 8h1M2.5 12h1M6 4h7.5M6 8h7.5M6 12h7.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
 };
 
 /** What the webview knows besides the preview: edit state, limits, line break, blocks (only while the host is in WYSIWYG). */
@@ -14782,6 +15576,11 @@ const mdx = {
   startLine: /** @type {number | null} */ (null),
   /** (0.2.2) Edit -> Preview: the preview scrolls to this source line when its rendering arrives. @type {number | null} */
   previewLine: /** @type {number | null} */ (null),
+  /**
+   * (0.2.3) A mode switch does not move the text: where that line and its block (start, end) were, px below the top of the view
+   * (at 100 % zoom). @typedef {{ line: number, start: number, end: number }} MdShift
+   */
+  shift: /** @type {MdShift | null} */ (null),
   /** (0.2.2) This page was loaded again after the Edit mode editor did not load. */
   reloaded: false,
   /** (0.2.2) The host was asked to load the page again. */
@@ -14838,31 +15637,46 @@ function mdWysiwygAvailability() {
 function mdBuildFrame(view) {
   /** @type {Record<string, HTMLButtonElement>} */
   const radios = {};
-  const group = h('div', { class: 'md-modes', role: 'radiogroup', 'aria-label': 'Markdown view' });
+  const group = h('div', { class: 'md-modes fv-group fv-seg', role: 'radiogroup', 'aria-label': 'Markdown view' });
   for (const mode of MD_MODES) {
     const button = /** @type {HTMLButtonElement} */ (
-      h('button', { class: 'md-mode-btn', type: 'button', role: 'radio', 'aria-checked': 'false', tabindex: '-1', dataset: { mode }, onclick: () => mdChooseMode(mode) }, MD_MODE_LABELS[mode])
+      h('button', { class: 'md-mode-btn fv-seg-btn', type: 'button', role: 'radio', 'aria-checked': 'false', tabindex: '-1', dataset: { mode, label: MD_MODE_LABELS[mode] }, onclick: () => mdChooseMode(mode) }, MD_MODE_LABELS[mode])
     );
     radios[mode] = button;
     group.append(button);
   }
   group.addEventListener('keydown', mdOnModeKeyDown);
   // "Text edit" is an action, not a mode: a plain button with its own look, no radio state and no data-mode.
-  const textBtn = h('button', { class: 'md-text-btn', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text', line: mdTopLine() }) }, 'Text edit');
+  const textBtn = h('button', { class: 'md-text-btn fv-btn fv-btn-secondary fv-overflow', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text', line: mdTopLine() }) }, 'Text edit');
   const tocBtn = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'fv-icon-btn md-toc-btn', type: 'button', title: 'Table of contents', 'aria-label': 'Table of contents', 'aria-pressed': 'false', 'aria-controls': 'md-toc', onclick: () => mdTocToggle() }, icon(MD_FRAME_ICONS.toc))
   );
   const status = h('span', { class: 'md-status', role: 'status', 'aria-live': 'polite' });
   const anyway = /** @type {HTMLButtonElement} */ (
-    h('button', { class: 'md-anyway', type: 'button', hidden: true, onclick: () => post({ type: 'editAnyway' }) }, 'Edit anyway…')
+    h('button', { class: 'md-anyway fv-btn fv-btn-secondary', type: 'button', hidden: true, onclick: () => post({ type: 'editAnyway' }) }, 'Edit anyway…')
   );
-  const toolbar = h('div', { class: 'md-toolbar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway, mdBuildViewTools());
-  const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true });
+  const widthBtn = h('button', { class: 'md-width-btn fv-icon-btn', type: 'button', title: 'Full width: the text uses the whole panel', 'aria-label': 'Full width', 'aria-pressed': 'false', onclick: mdToggleWidth }, icon(MD_FRAME_ICONS.width));
+  const viewTools = mdBuildViewTools();
+  const insertBtn = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'md-insert-btn fv-btn fv-btn-secondary fv-overflow', type: 'button', hidden: true, title: 'Insert a heading, list, table or code here. Or type / in an empty line.', onclick: mdwInsert }, icon(MD_FRAME_ICONS.insert), 'Insert')
+  );
+  /** @type {HTMLElement} */
+  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway, viewTools, insertBtn, widthBtn, buildMoreButton(() => toolbar));
+  const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true }, ...mdTocParts());
   const wysiwyg = h('div', { class: 'md-wysiwyg', hidden: true });
   const body = h('div', { class: 'md-body' }, toc, view, wysiwyg, mdBuildFind());
+  // In a narrow panel the contents lie over the page: a click on the page closes them.
+  body.addEventListener('pointerdown', ({ target }) => target instanceof Node && !toc.contains(target) && mdTocFloats() && mdTocShow(false));
   const app = h('div', { class: 'md-app', dataset: { mode: mdState.mode } }, toolbar, body);
-  mdFrame = { app, body, toc, tocBtn, radios: /** @type {Record<MdMode, HTMLButtonElement>} */ (radios), status, anyway, wysiwyg };
+  mdFrame = { app, body, toc, tocBtn, radios: /** @type {Record<MdMode, HTMLButtonElement>} */ (radios), status, viewTools, insertBtn, widthBtn, anyway, wysiwyg };
   return app;
+}
+
+/** (0.2.3) The reading column or the whole panel, in Preview and Edit; the host keeps the choice for every Markdown file. */
+function mdToggleWidth() {
+  const on = !mdx.preview.fullWidth;
+  mdApplyPreview({ ...mdx.preview, fullWidth: on });
+  post({ type: 'setFullWidth', on });
 }
 
 /** After the first init: the table of contents, the toolbar state and the mode the host has to know about. */
@@ -14893,11 +15707,14 @@ function mdFrameRefresh() {
     const off = mode === 'wysiwyg' && availability.state === 'disabled';
     if (off) button.setAttribute('aria-disabled', 'true');
     else button.removeAttribute('aria-disabled');
-    button.title = off ? `Edit is not available: ${availability.reason}` : mode === 'wysiwyg' ? 'Edit: change the formatted document' : 'Read-only rendering';
+    button.title = off ? `Edit is not available: ${availability.reason}` : mode === 'wysiwyg' ? 'Edit: change the formatted document' : 'Preview: read the document';
   }
   // (a panel whose mode is off falls back to the preview: its radio would otherwise stay unreachable)
   if (!MD_MODES.some((mode) => mode === mdState.mode)) frame.radios.preview.tabIndex = 0;
   frame.app.dataset.mode = mdState.mode;
+  frame.viewTools.hidden = mdState.mode === 'wysiwyg';
+  frame.insertBtn.hidden = mdState.mode !== 'wysiwyg';
+  frame.insertBtn.disabled = !mdw.ready || availability.state !== 'ok';
   const es = mdx.editState;
   const offer = es && es.code === 'fidelity' && es.canEditAnyway && mdState.mode === 'wysiwyg' ? es.canEditAnyway : null;
   frame.anyway.hidden = !offer;
@@ -14962,6 +15779,12 @@ function mdChooseMode(mode) {
   void mdSwitchMode(mode);
 }
 
+/** (0.2.3) The button of an empty document: Edit, with the caret in the text. */
+function mdStartWriting() {
+  mdw.focusText = true;
+  mdChooseMode('wysiwyg');
+}
+
 let mdSwitching = Promise.resolve();
 
 /**
@@ -14977,6 +15800,7 @@ function mdSwitchMode(mode) {
     const line = Math.floor(previous === 'wysiwyg' && mdw.ready ? mdwLineAtTop() : mdLineAtTop());
     mdx.startLine = mode === 'wysiwyg' ? line : null;
     mdx.previewLine = mode === 'wysiwyg' ? null : line;
+    mdx.shift = previous === 'wysiwyg' && mdw.ready ? mdwLineShift(line) : mdLineShift(line);
     if (previous === 'wysiwyg') await mdwLeave();
     mdFindClose();
     mdState.mode = mode;
@@ -14998,7 +15822,7 @@ function mdPreviewToStartLine() {
   const line = mdx.previewLine;
   if (line === null || mdState.mode !== 'preview' || !mdState.view || !mdState.article || !mdState.html) return;
   mdx.previewLine = null;
-  mdRestoreScroll(mdState.view, mdState.article, { line, offset: 0, top: 0 });
+  mdRestoreScroll(mdState.view, mdState.article, { line, offset: 0, top: 0, shift: mdx.shift });
 }
 
 /**
@@ -15120,11 +15944,11 @@ function mdFrameDispose() {
 // Back, find, zoom and double-click of the Preview (0.2.2). None of them changes the document or exists in Edit mode, which
 // keeps its keys.
 
-/** The Back, find and zoom buttons at the end of the toolbar (viewer.css hides them in Edit mode). @returns {HTMLElement} */
+/** The Back, find and zoom buttons at the end of the toolbar (not in Edit mode). @returns {HTMLElement} */
 function mdBuildViewTools() {
   const button = (/** @type {string} */ title, /** @type {string} */ label, /** @type {Node | string} */ content, /** @type {string} */ cls, /** @type {() => void} */ run) =>
     /** @type {HTMLButtonElement} */ (h('button', { class: `fv-icon-btn ${cls}`, type: 'button', title, 'aria-label': label, onclick: run }, content));
-  mdFind.btn = button('Find (Ctrl+F)', 'Find', icon(PDF_ICONS.search), 'md-find-btn', () => (mdFind.bar?.hidden === false ? mdFindClose() : mdFindOpen()));
+  mdFind.btn = button('Find (Ctrl+F)', 'Find', icon(PDF_ICONS.search), 'md-find-btn fv-overflow', () => (mdFind.bar?.hidden === false ? mdFindClose() : mdFindOpen()));
   mdFind.btn.setAttribute('aria-expanded', 'false');
   const altLeft = /Mac/.test(navigator.platform) ? 'Option+Left' : 'Alt+Left';
   mdJumps.btn = button(`Back to where you were (${altLeft})`, 'Back', icon(MD_FRAME_ICONS.back), 'md-back-btn', () => mdJumpBack(-1));
@@ -15137,10 +15961,10 @@ function mdBuildViewTools() {
     mdFind.btn,
     h(
       'div',
-      { class: 'md-zoom', role: 'group', 'aria-label': 'Zoom' },
-      button('Zoom out (Ctrl+-)', 'Zoom out', '−', 'fv-zoom-btn', () => mdZoomStep(-1)),
+      { class: 'md-zoom fv-group fv-overflow', role: 'group', 'aria-label': 'Zoom' },
+      button('Zoom out (Ctrl+-)', 'Zoom out', icon(ICONS.minus), 'fv-zoom-btn', () => mdZoomStep(-1)),
       mdZoom.label,
-      button('Zoom in (Ctrl+=)', 'Zoom in', '+', 'fv-zoom-btn', () => mdZoomStep(1)),
+      button('Zoom in (Ctrl+=)', 'Zoom in', icon(ICONS.plus), 'fv-zoom-btn', () => mdZoomStep(1)),
     ),
   );
 }
@@ -15354,7 +16178,8 @@ function mdZoomShow() {
   if (!mdZoom.label) return;
   const percent = `${Math.round(mdZoom.value * 100)}%`;
   mdZoom.label.textContent = percent;
-  mdZoom.label.setAttribute('aria-label', `Zoom ${percent}, reset`);
+  mdZoom.label.dataset.value = percent;
+  mdZoom.label.setAttribute('aria-label', `Reset zoom (current ${percent})`);
 }
 
 /** Sets the zoom; the text at the top of the view stays there. @param {number} value */
@@ -15439,7 +16264,7 @@ function mdBuildFind() {
   const button = (/** @type {string} */ title, /** @type {string} */ label, /** @type {string} */ svg, /** @type {() => void} */ run) =>
     h('button', { class: 'fv-icon-btn', type: 'button', title, 'aria-label': label, onclick: run }, icon(svg));
   const input = /** @type {HTMLInputElement} */ (
-    h('input', { class: 'pdf-find-input', type: 'text', placeholder: 'Find', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Find in document' })
+    h('input', { class: 'pdf-find-input fv-field', type: 'text', placeholder: 'Find', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Find in document' })
   );
   const typed = debounce(() => mdFindSearch(true), MD_FIND_DEBOUNCE_MS);
   mdFind.typed = typed;
@@ -15453,11 +16278,11 @@ function mdBuildFind() {
   mdFind.count = h('span', { class: 'pdf-find-status', role: 'status', 'aria-live': 'polite' });
   mdFind.bar = h(
     'div',
-    { class: 'pdf-findbar md-find', role: 'search', hidden: true },
+    { class: 'pdf-findbar md-find fv-float', role: 'search', hidden: true },
     input,
     mdFind.count,
-    button('Previous match (Shift+Enter)', 'Previous match', PDF_ICONS.chevronUp, () => mdFindStep(-1)),
-    button('Next match (Enter)', 'Next match', PDF_ICONS.chevronDown, () => mdFindStep(1)),
+    button('Previous match (Shift+Enter)', 'Previous match', ICONS.chevronUp, () => mdFindStep(-1)),
+    button('Next match (Enter)', 'Next match', ICONS.chevronDown, () => mdFindStep(1)),
     button('Close (Escape)', 'Close', ICONS.close, mdFindClose),
   );
   // Typing in the field is undone by the browser, not by the document: the keys do not reach VS Code (D-026). Ctrl+A too: VS Code's
@@ -15660,7 +16485,7 @@ function mdFindShow(reveal) {
   const { current, matches, input, count } = mdFind;
   const none = !matches.length && !!input?.value;
   if (count) count.textContent = matches.length ? `${current + 1} of ${matches.length}${matches.length === MD_FIND_MAX ? '+' : ''}` : none ? 'No results' : '';
-  input?.classList.toggle('pdf-find-none', none);
+  input?.classList.toggle('fv-invalid', none);
   mdFindPaint();
   if (current < 0) return;
   const range = mdFindRange(current);
@@ -15756,6 +16581,8 @@ const MD_STATE_TOC_KEY = 'markdownToc';
 const MD_TOC_MAX_DEPTH = 8;
 /** A heading this close below the top of the view (the scroll padding) is the one in view. */
 const MD_TOC_TOP_SLACK = 24;
+/** (0.2.3) From this many headings the panel has a search field and "Collapse all". */
+const MD_TOC_FIND_MIN = 10;
 /**
  * @typedef {{ entry: MdTocEntry, key: string, children: MdTocNode[] }} MdTocNode
  * @typedef {{ open: boolean, collapsed: Set<string> }} MdTocState
@@ -15772,9 +16599,108 @@ const mdToc = {
   /** @type {MdTocNode[]} */
   tree: [],
   raf: 0,
+  // (0.2.3) The parts of the panel. mdTocParts() makes them: this file must load without a document (unit tests).
+  head: /** @type {HTMLElement} */ (/** @type {any} */ (null)),
+  /** The search field. */
+  input: /** @type {HTMLInputElement} */ (/** @type {any} */ (null)),
+  /** "Collapse all" / "Expand all" */
+  fold: /** @type {HTMLElement} */ (/** @type {any} */ (null)),
+  list: /** @type {HTMLElement} */ (/** @type {any} */ (null)),
+  /** Says that nothing was found. */
+  none: /** @type {HTMLElement} */ (/** @type {any} */ (null)),
   /** The panel was opened: it scrolls to the marked entry also when the pointer or the focus is in it. */
   opened: false,
 };
+
+/** The content of the panel (0.2.3): the tools stay in view above the tree. @returns {HTMLElement[]} */
+function mdTocParts() {
+  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'md-toc-filter fv-field', type: 'text', placeholder: 'Find a heading', 'aria-label': 'Find a heading', autocomplete: 'off', spellcheck: 'false' }));
+  input.addEventListener('input', () => {
+    mdTocFilter();
+    const { toc } = mdFrame ?? {};
+    if (toc) toc.scrollTop = 0;
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zya]$/i.test(e.key)) e.stopPropagation(); // as in the find bar
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    const rows = [...mdToc.items.values()].filter((row) => row.getClientRects().length);
+    if (e.key === 'ArrowDown' && rows[0]) {
+      mdTocRovingTo(rows[0]);
+      rows[0].focus();
+    } else if (e.key === 'Enter') (rows.find((row) => row.classList.contains('md-toc-match')) ?? rows[0])?.click();
+    else if (e.key === 'Escape' && input.value) {
+      input.value = '';
+      mdTocFilter();
+    } else if (e.key === 'Escape') {
+      mdTocShow(false);
+      mdFrame?.tocBtn.focus();
+    } else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  mdToc.input = input;
+  mdToc.fold = h('button', { class: 'md-toc-fold fv-icon-btn', type: 'button', onclick: mdTocFoldAll });
+  mdToc.head = h('div', { class: 'md-toc-head', hidden: true }, input, mdToc.fold);
+  mdToc.list = h('div');
+  mdToc.none = h('p', { class: 'md-toc-empty', role: 'status' });
+  return [mdToc.head, mdToc.list, mdToc.none];
+}
+
+/** Shows the entries that fit the search field, with their parents; without a search the tree with its collapsed parts. */
+function mdTocFilter() {
+  const wanted = mdToc.input.value.trim().toLowerCase();
+  mdFrame?.toc.classList.toggle('md-toc-searching', wanted !== '');
+  /** @param {MdTocNode[]} nodes @returns {boolean} */
+  const show = (nodes) =>
+    nodes.reduce((any, node) => {
+      const below = show(node.children);
+      const match = wanted !== '' && node.entry.text.toLowerCase().includes(wanted);
+      const row = mdToc.items.get(node.key);
+      const item = row?.parentElement;
+      if (!row || !item) return any || below;
+      const shown = !wanted || match || below;
+      item.hidden = !shown;
+      row.classList.toggle('md-toc-match', match);
+      const list = item.querySelector(':scope > ul');
+      if (list instanceof HTMLElement) {
+        const open = wanted ? below : !mdTocState.collapsed.has(node.key);
+        list.hidden = !open;
+        row.setAttribute('aria-expanded', String(open));
+      }
+      return any || shown;
+    }, false);
+  mdToc.none.textContent = show(mdToc.tree) || !wanted ? '' : 'No heading found.';
+  const foldable = mdTocFoldable();
+  const close = foldable.some((node) => !mdTocState.collapsed.has(node.key));
+  mdToc.fold.hidden = !foldable.length;
+  mdToc.fold.title = close ? 'Collapse all' : 'Expand all';
+  mdToc.fold.setAttribute('aria-label', mdToc.fold.title);
+  mdToc.fold.replaceChildren(icon(close ? MD_FRAME_ICONS.fold : MD_FRAME_ICONS.unfold));
+}
+
+/** The entries that "Collapse all" closes: not the title of the document when all others are below it. @returns {MdTocNode[]} */
+function mdTocFoldable() {
+  /** @param {MdTocNode[]} nodes @returns {MdTocNode[]} */
+  const parents = (nodes) => nodes.flatMap((node) => (node.children.length ? [node, ...parents(node.children)] : []));
+  return parents(mdToc.tree.length === 1 ? mdToc.tree[0].children : mdToc.tree);
+}
+
+function mdTocFoldAll() {
+  const foldable = mdTocFoldable();
+  const close = foldable.some((node) => !mdTocState.collapsed.has(node.key));
+  for (const { key } of foldable) {
+    if (close) mdTocState.collapsed.add(key);
+    else mdTocState.collapsed.delete(key);
+  }
+  mdTocSave();
+  mdToc.input.value = '';
+  mdTocFilter();
+  const row = mdToc.items.get(mdTocShownKey(mdToc.active));
+  if (row) mdTocRovingTo(row);
+  mdToc.opened = true; // the reading place stays in view
+  mdTocMarkCurrent();
+}
 
 function mdTocInit() {
   try {
@@ -15834,6 +16760,9 @@ function mdTocShow(open, save = true) {
   if (open) {
     mdToc.opened = true;
     mdTocCurrentSoon();
+  } else if (mdToc.input.value) {
+    mdToc.input.value = '';
+    mdTocFilter();
   }
 }
 
@@ -15882,11 +16811,12 @@ function mdTocRebuild() {
   mdToc.tree = tree;
   mdToc.items.clear();
   if (!keys.has(mdToc.active)) mdToc.active = tree.length ? tree[0].key : '';
-  frame.toc.replaceChildren(
-    tree.length
-      ? mdTocBuildList(tree, 1)
-      : h('p', { class: 'md-toc-empty' }, 'This document has no headings.'),
-  );
+  const list = tree.length ? mdTocBuildList(tree, 1) : h('p', { class: 'md-toc-empty' }, 'This document has no headings.');
+  mdToc.list.replaceWith(list);
+  mdToc.list = list;
+  mdToc.head.hidden = mdToc.items.size < MD_TOC_FIND_MIN;
+  if (mdToc.head.hidden) mdToc.input.value = '';
+  mdTocFilter();
   if (focused && mdToc.items.has(focused)) mdToc.items.get(focused)?.focus({ preventScroll: true });
   mdTocMarkCurrent();
 }
@@ -15951,21 +16881,33 @@ function mdTocRovingTo(row) {
  * @param {boolean} expanded
  */
 function mdTocSetExpanded(node, row, expanded) {
-  row.setAttribute('aria-expanded', String(expanded));
-  const sub = row.parentElement?.querySelector(':scope > ul');
-  if (sub instanceof HTMLElement) sub.hidden = !expanded;
   if (expanded) mdTocState.collapsed.delete(node.key);
   else mdTocState.collapsed.add(node.key);
   mdTocSave();
+  if (mdToc.input.value) {
+    // While searching: only the row changes, the search stays.
+    row.setAttribute('aria-expanded', String(expanded));
+    const sub = row.parentElement?.querySelector(':scope > ul');
+    if (sub instanceof HTMLElement) sub.hidden = !expanded;
+  } else mdTocFilter();
   mdTocMarkCurrent(); // the mark goes to the parent, or back
 }
 
 /**
  * Tree keys like a VS Code tree: Up / Down previous / next entry shown, Right expands (or goes to the first child), Left
- * collapses (or goes to the parent), Home / End first / last entry shown, Enter / Space go to the heading.
+ * collapses (or goes to the parent), Home / End first / last entry shown, Enter / Space go to the heading. (0.2.3) A letter starts
+ * the search, Ctrl+C copies a link to the heading.
  * @param {KeyboardEvent} e
  */
 function mdTocOnKeyDown(e) {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'c') {
+    const node = e.target instanceof HTMLElement ? mdTocFind(e.target.dataset.key ?? '') : undefined;
+    if (!node) return;
+    e.preventDefault();
+    e.stopPropagation();
+    void mdCopyHeadingLink(node.entry.slug);
+    return;
+  }
   if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return;
   const row = e.target instanceof HTMLElement ? e.target.closest('.md-toc-row') : null;
   if (!(row instanceof HTMLElement)) return;
@@ -16012,6 +16954,7 @@ function mdTocOnKeyDown(e) {
       e.stopPropagation();
       return;
     default:
+      if (e.key.length === 1 && !mdToc.head.hidden) mdToc.input.focus(); // the letter goes into the field
       return;
   }
   e.preventDefault();
@@ -16041,6 +16984,7 @@ function mdTocFind(key, nodes = mdToc.tree) {
 function mdTocGo(entry, row) {
   if (mdState.mode === 'wysiwyg') {
     mdwScrollToLine(entry.line);
+    mdwCaretToLine(entry.line, null); // Insert and typing go on where the user reads
     return;
   }
   const article = mdState.article;
@@ -16056,9 +17000,15 @@ function mdTocGo(entry, row) {
  */
 function mdTocCloseFloating() {
   const frame = mdFrame;
-  if (!frame || frame.toc.hidden || getComputedStyle(frame.toc).position !== 'absolute') return;
+  if (!frame || !mdTocFloats()) return;
   mdTocShow(false);
   frame.tocBtn.focus({ preventScroll: true });
+}
+
+/** Is the panel open and over the text? */
+function mdTocFloats() {
+  const { toc } = mdFrame ?? {};
+  return !!toc && !toc.hidden && getComputedStyle(toc).position === 'absolute';
 }
 
 function mdTocCurrentSoon() {
@@ -16095,9 +17045,10 @@ function mdTocFollow(row) {
   if (!toc) return;
   if (!mdToc.opened && (toc.matches(':hover') || toc.querySelector(':focus-visible'))) return;
   mdToc.opened = false;
+  if (mdToc.input.value) return; // a search: its results stay where they are
   const box = toc.getBoundingClientRect();
   const at = row.getBoundingClientRect();
-  if (at.top < box.top || at.bottom > box.top + toc.clientHeight) toc.scrollTop += at.top - box.top - (toc.clientHeight - at.height) / 2;
+  if (at.top < box.top + mdToc.head.offsetHeight || at.bottom > box.top + toc.clientHeight) toc.scrollTop += at.top - box.top - (toc.clientHeight - at.height) / 2;
 }
 
 /** Marks the entry of the last heading above the top of the view (`aria-current="location"`). */
@@ -16204,6 +17155,43 @@ function mdFirstCodeLine({ line, el }) {
   return /^[^\r\n]*(?:`{3}|~{3})/.test(mdState.source.slice(at, at + 1000)) ? line + 1 : line;
 }
 
+/** How far (px) source line `line` is below the top of its element: a line of a code block. @param {{ line: number, el: HTMLElement }} at @param {number} line */
+function mdLineDown(at, line) {
+  const code = mdCodeLines(at.el, mdFirstCodeLine(at));
+  return code && line >= code.first ? code.top(line) - at.el.getBoundingClientRect().top : 0;
+}
+
+/** See mdx.shift: of a line in the Preview. @param {number} line @returns {MdShift | null} */
+function mdLineShift(line) {
+  const at = mdPosAt(line) ?? mdPosList()[0];
+  const { view, article } = mdState;
+  if (!at || !view || !article) return null;
+  /** @type {Element} */
+  let block = at.el;
+  while (block.parentElement && block.parentElement !== article) block = block.parentElement;
+  const { top } = view.getBoundingClientRect();
+  const zoom = mdCssZoom(at.el);
+  const box = block.getBoundingClientRect();
+  return { line: (at.el.getBoundingClientRect().top + mdLineDown(at, line) - top) / zoom, start: (box.top - top) / zoom, end: (box.bottom - top) / zoom };
+}
+
+/**
+ * How far below the top of the view a line goes so that the text stays where it was in the other mode. A block can have another
+ * height there: when (nearly) all of it was above the view, its end stays in place, else some of it stays in view.
+ * @param {Element} block
+ * @param {number} lineTop where the line is now
+ * @param {MdShift | null | undefined} shift
+ * @param {number} [zoom]
+ */
+function mdShiftIn(block, lineTop, shift, zoom = 1) {
+  if (!shift) return 0;
+  const box = block.getBoundingClientRect();
+  const rest = box.bottom - lineTop;
+  const end = shift.end * zoom;
+  // At the start of the block: also when this mode does not know where the line is in it (a list in Edit).
+  return end < 24 ? end - rest : Math.max((lineTop === box.top ? shift.start : shift.line) * zoom, Math.min(0, 24 - rest));
+}
+
 /**
  * Where the lines of a code block are (px on the screen), when `el` is one; long lines that wrap make it less exact.
  * @param {Element} el
@@ -16215,7 +17203,9 @@ function mdCodeLines(el, first) {
   const count = (code.textContent ?? '').replace(/\r?\n$/, '').split('\n').length;
   const zoom = mdCssZoom(el);
   const style = getComputedStyle(el);
-  const [above, below] = [parseFloat(style.paddingTop) || 0, parseFloat(style.paddingBottom) || 0];
+  const name = getComputedStyle(el, '::before'); // the language, above the code
+  const above = [style.paddingTop, name.height, name.marginBottom].reduce((sum, px) => sum + (parseFloat(px) || 0), 0);
+  const below = parseFloat(style.paddingBottom) || 0;
   const start = el.getBoundingClientRect().top + (el.clientTop + above) * zoom;
   const step = ((el.clientHeight - above - below) * zoom) / count;
   return {
@@ -16285,6 +17275,12 @@ const mdwNl = (s) => s.replace(/\r\n?/g, '\n');
 /** @param {number} c UTF-16 unit */
 const mdwIsLow = (c) => c >= 0xdc00 && c <= 0xdfff;
 
+/** (0.2.3) What a protected block is, in its header. @type {Record<string, string>} */
+const MD_RAW_NAMES = {
+  front_matter: 'Front matter', html_block: 'HTML', footnote: 'Footnote', math_block: 'Math', alert: 'Alert', code_block: 'Code', gap: 'Not shown in the Preview',
+};
+const MD_RAW_TITLE = 'This part is edited as Markdown text, so it stays exactly as you write it.';
+
 /**
  * The editor's own node types: `fs_raw` (a protected block: exact Markdown text, edited as plain text) and the plugins
  * that guard the editor: no undo / redo of its own (the document's undo is VS Code's), no uploads, pasted HTML sanitized,
@@ -16305,7 +17301,7 @@ function mdwPlugins(mw, hooks) {
     isolating: true,
     attrs: { kind: { default: '' } },
     parseDOM: [{ tag: 'pre.fs-raw', preserveWhitespace: 'full' }],
-    toDOM: (/** @type {any} */ node) => ['pre', { class: 'fs-raw', 'data-kind': node.attrs.kind, spellcheck: 'false' }, ['code', 0]],
+    toDOM: (/** @type {any} */ node) => ['pre', { class: 'fs-raw', 'data-kind': node.attrs.kind, 'data-lang': MD_RAW_NAMES[node.attrs.kind] ?? 'Markdown source', title: MD_RAW_TITLE, spellcheck: 'false' }, ['code', 0]],
     parseMarkdown: { match: () => false, runner: () => {} },
     toMarkdown: {
       match: (/** @type {any} */ n) => n.type.name === 'fs_raw',
@@ -16847,7 +17843,9 @@ function mdwComputeEdits(editor, mw, model) {
     const doc = ctx.get(mw.core.editorViewCtx).state.doc;
     /** @type {any[]} */
     const cur = [];
-    doc.forEach((/** @type {any} */ n) => cur.push(n));
+    doc.forEach((/** @type {any} */ n) => {
+      if (n !== mdw.insert?.line) cur.push(n);
+    });
     /** @type {{ node: any, ii: number }[]} */
     const flat = [];
     model.items.forEach((it, ii) => it.nodes.forEach((n) => flat.push({ node: n, ii })));
@@ -17161,12 +18159,18 @@ function mdwLoad() {
       import('remark-stringify'),
       import('remark-gfm'),
       import('@milkdown/kit/preset/commonmark'),
+      import('@milkdown/kit/component/table-block'),
     ]).then(
-      ([builder, listItem, linkTooltip, toolbar, table, cursor, blockEdit, placeholder, core, transformer, utils,
-        proseState, history, trailing, upload, remarkStringify, remarkGfm, commonmark]) => ({
-        builder, listItem, linkTooltip, toolbar, table, cursor, blockEdit, placeholder, core, transformer, utils,
-        proseState, history, trailing, upload, remarkStringify, remarkGfm, commonmark,
-      }),
+      (modules) => {
+        if (modules.some((module) => !Object.keys(module).length)) throw new Error('A program file is empty.');
+        const [builder, listItem, linkTooltip, toolbar, table, cursor, blockEdit, placeholder, core, transformer, utils,
+          proseState, history, trailing, upload, remarkStringify, remarkGfm, commonmark, tableBlock] = modules;
+        mdwKeepTables(tableBlock.TableNodeView);
+        return {
+          builder, listItem, linkTooltip, toolbar, table, cursor, blockEdit, placeholder, core, transformer, utils,
+          proseState, history, trailing, upload, remarkStringify, remarkGfm, commonmark,
+        };
+      },
       (err) => {
         mdwLoading = null; // allow a retry
         throw err;
@@ -17174,6 +18178,265 @@ function mdwLoad() {
     );
   }
   return mdwLoading;
+}
+
+/**
+ * Crepe makes a new element for a table when only the marks of its selected cells change: a wide table lost its scroll place at
+ * every selection. An unchanged table keeps its element here.
+ * @param {typeof import('@milkdown/kit/component/table-block').TableNodeView} View
+ */
+function mdwKeepTables({ prototype }) {
+  const { update } = prototype;
+  prototype.update = function (node) {
+    if (!node.sameMarkup(this.node) || !node.content.eq(this.node.content)) return update.call(this, node);
+    this.node = this.nodeRef.value = node;
+    return true;
+  };
+}
+
+// ----- WYSIWYG: the insert menu, names of the tools -----
+
+/** (0.2.3) The "/" menu: what is used most comes first and the small headings last; each entry shows what can be typed instead. */
+const MDW_INSERT_MENU = {
+  textGroup: { label: 'Text', divider: { label: 'Dividing line' } },
+  listGroup: { label: 'Lists', bulletList: { label: 'Bullet list' }, orderedList: { label: 'Ordered list' }, taskList: { label: 'Task list' } },
+  advancedGroup: { label: 'Code and tables', codeBlock: { label: 'Code block' } },
+  /** @param {{ build: () => { key: string, label: string, items: { key: string, icon: string, onRun?: (ctx: any) => void }[] }[] }} builder */
+  buildMenu: (builder) => {
+    const groups = builder.build();
+    groups.push({ key: 'small', label: 'Small headings', items: groups[0].items.splice(4, 3) });
+    for (const item of groups.flatMap((group) => group.items)) {
+      const keys = MDW_TYPED[item.key];
+      if (keys) item.icon += `<kbd>${keys}</kbd>`;
+      const { onRun } = item;
+      item.onRun = (ctx) => {
+        mdw.insert = null; // chosen: the new line stays
+        onRun?.(ctx);
+        mdwSchedule();
+      };
+    }
+    // The list is new and its first entry selected, but the menu kept the scroll place of its last use.
+    requestAnimationFrame(() => mdw.holder?.querySelector('.milkdown-slash-menu .menu-groups')?.scrollTo({ top: 0, behavior: 'instant' }));
+  },
+};
+/** @type {Record<string, string>} */
+const MDW_TYPED = { h1: '#', h2: '##', h3: '###', h4: '####', h5: '#####', h6: '######', quote: '&gt;', divider: '---', 'bullet-list': '-', 'ordered-list': '1.', 'task-list': '- [ ]', code: '```' };
+
+/**
+ * (0.2.3) The "Insert" tool: the "/" menu in the empty line of the caret, else in a new line below its block (as the + beside a
+ * block). The new line is not sent to the host (mdwComputeEdits) before something is chosen or typed; if the menu closes without that, it goes away.
+ */
+function mdwInsert() {
+  const mw = mdw.mw;
+  if (!mw || !mdw.editor || !mdw.ready || mdw.readonly) return;
+  mdw.editor.editor.action((/** @type {any} */ ctx) => {
+    const view = ctx.get(mw.core.editorViewCtx);
+    view.focus();
+    const { $head } = view.state.selection;
+    const { tr, schema } = view.state;
+    if ($head.depth !== 1 || $head.parent.type.name !== 'paragraph' || $head.parent.content.size) {
+      const at = $head.depth ? $head.after(1) : $head.pos;
+      const line = schema.nodes.paragraph.create();
+      mdw.insert = { line, caret: view.state.selection.getBookmark() };
+      tr.insert(at, line).setSelection(mw.proseState.TextSelection.near(tr.doc.resolve(at + 1)));
+    }
+    view.dispatch(tr.scrollIntoView());
+    ctx.get('menuAPICtx').show(view.state.selection.from);
+    const menu = mdw.holder?.querySelector('.milkdown-slash-menu');
+    if (!mdw.insert || !(menu instanceof HTMLElement)) return;
+    const closed = new MutationObserver(() => {
+      if (menu.dataset.show === 'true') return;
+      closed.disconnect();
+      mdwInsertUndo(view);
+    });
+    closed.observe(menu, { attributeFilter: ['data-show'] });
+  });
+}
+
+/** Closes the "/" menu: while it is open it takes Enter and the arrow keys of the whole window. */
+function mdwCloseMenu() {
+  const mw = mdw.mw;
+  if (!mw || !mdw.editor) return;
+  mdw.editor.editor.action((/** @type {any} */ ctx) => {
+    ctx.get('menuAPICtx').hide();
+    mdwInsertUndo(ctx.get(mw.core.editorViewCtx));
+  });
+}
+
+/** The Insert menu closed: a new line that is still empty goes away, and a caret in it goes back to its old place. @param {any} view */
+function mdwInsertUndo(view) {
+  const { insert } = mdw;
+  mdw.insert = null;
+  if (!insert || view.isDestroyed) return;
+  const { tr, doc, selection } = view.state;
+  doc.forEach((/** @type {any} */ node, /** @type {number} */ at) => {
+    if (node !== insert.line) return;
+    tr.delete(at, at + node.nodeSize);
+    if (selection.$head.parent === node) tr.setSelection(insert.caret.resolve(tr.doc));
+    if (view.hasFocus()) tr.scrollIntoView();
+    view.dispatch(tr);
+  });
+}
+
+/** (0.2.3) Names of the tools of Crepe that have only an icon; the first selector that fits wins. */
+const MDW_TIPS = Object.entries({
+  '.milkdown-block-handle .operation-item:first-child': 'Insert below',
+  '.milkdown-block-handle .operation-item': 'Drag to move this block',
+  '[data-role="col-drag-handle"]': 'Click for the column tools, drag to move the column',
+  '[data-role="row-drag-handle"]': 'Click for the row tools, drag to move the row',
+});
+/** The buttons of a table: their icons have the names from the start, for the keyboard and a screen reader. @type {Record<string, string>} */
+const MDW_TABLE_BUTTONS = {
+  align_col_left: 'Align left', align_col_center: 'Align center', align_col_right: 'Align right', delete_col: 'Delete column', delete_row: 'Delete row',
+  add_row: 'Add a row here', add_col: 'Add a column here',
+};
+
+/** The pointer comes to a tool of the editor: it gets its tooltip. @param {PointerEvent} event */
+function mdwTip({ target }) {
+  if (!(target instanceof Element)) return;
+  const button = target.closest('.milkdown-table-block button');
+  if (button) return button.setAttribute('title', button.querySelector('svg')?.getAttribute('aria-label') ?? '');
+  for (const [selector, name] of MDW_TIPS) {
+    const tool = target.closest(selector);
+    if (tool) return tool.setAttribute('title', name);
+  }
+}
+
+// ----- WYSIWYG: code colours -----
+// (0.2.3) The code of Edit has the colours of the Preview. They are CSS highlights: the page of the editor is not changed, so
+// nothing of them can come into the file. Painted after the load, typing and scrolling; not in a heavy document.
+// At every change of the page Chrome places every highlight again, line by line of its code block: the cost of a key is lines x
+// coloured parts (300 lines of JavaScript: 2 s). So only code near the view has colours, and a long code block has none.
+
+const MDW_PAINT_MS = 120;
+/** A code block with more characters gets no colours (and is not parsed). */
+const MDW_PAINT_CHARS = 20_000;
+/** The most lines x coloured parts: of one block (about 40 lines of JavaScript), and of all blocks with colours. */
+const MDW_PAINT_BLOCK = 10_000;
+const MDW_PAINT_ALL = 20_000;
+/** highlight.js class -> colour (viewer.css, `md-code-…`), as the rules of the Preview; other classes keep the colour around them. @type {Record<string, string>} */
+const MDW_CODE_COLOURS = {
+  comment: 'comment', quote: 'comment', keyword: 'keyword', 'selector-tag': 'keyword', literal: 'keyword', doctag: 'keyword', 'template-tag': 'keyword', name: 'keyword',
+  string: 'string', char: 'string', link: 'string', regexp: 'regexp', number: 'number', symbol: 'number', bullet: 'number', title: 'function', section: 'function', type: 'type', built_in: 'type',
+  attr: 'variable', attribute: 'variable', variable: 'variable', 'template-variable': 'variable', property: 'variable', 'selector-id': 'variable', 'selector-class': 'variable', 'selector-attr': 'variable',
+  'selector-pseudo': 'variable', meta: 'meta', addition: 'added', deletion: 'deleted',
+  'title class_': 'type', 'variable language_': 'keyword', 'variable constant_': 'number',
+};
+const mdwPaint = {
+  timer: 0,
+  /** The coloured parts of a code block. @type {WeakMap<Element, { code: string, parts: [string, number, number][] }>} */
+  parsed: new WeakMap(),
+  /** The first text of each block that has colours now, and its parts. @type {Map<Node | null, [string, number, number][]>} */
+  shown: new Map(),
+};
+
+/** After a change of the text; while the user scrolls in steps. @param {Event} [scroll] */
+function mdwPaintSoon(scroll) {
+  if (mdw.lite || (scroll && mdwPaint.timer)) return;
+  window.clearTimeout(mdwPaint.timer);
+  mdwPaint.timer = window.setTimeout(() => void mdwPaintCode().catch((err) => logError('Could not colour the code in Edit mode', err)), MDW_PAINT_MS);
+}
+
+function mdwPaintClear() {
+  window.clearTimeout(mdwPaint.timer);
+  mdwPaint.timer = 0;
+  mdwPaint.shown = new Map();
+  for (const colour of new Set(Object.values(MDW_CODE_COLOURS))) mdwHighlight(colour).clear();
+}
+
+/** @param {string} colour @returns {Set<DomRange>} */
+function mdwHighlight(colour) {
+  const registry = /** @type {Map<string, any>} */ (/** @type {unknown} */ (CSS.highlights));
+  const name = `md-code-${colour}`;
+  if (!registry.has(name)) registry.set(name, new (/** @type {any} */ (globalThis)).Highlight());
+  return registry.get(name);
+}
+
+async function mdwPaintCode() {
+  mdwPaint.timer = 0;
+  const { holder } = mdw;
+  if (!holder || !mdw.ready || !holder.querySelector('pre[data-language]')) return;
+  const { default: hljs } = await import('highlight.js/lib/common');
+  if (holder !== mdw.holder || !mdFrame) return;
+  const { top, bottom, height } = mdFrame.wysiwyg.getBoundingClientRect();
+  if (!height) return;
+  /** @param {DOMRect} box */
+  const away = (box) => Math.max(top - box.bottom, box.top - bottom, 0);
+  // One panel above and below the view, the nearest blocks first.
+  const near = [...holder.querySelectorAll('pre[data-language]')]
+    .map((block) => ({ block, box: block.getBoundingClientRect() }))
+    .filter(({ box }) => away(box) < height)
+    .sort((a, b) => away(a.box) - away(b.box));
+  let left = MDW_PAINT_ALL;
+  /** @type {{ text: Element, parts: [string, number, number][] }[]} */
+  const paint = [];
+  for (const { block, box } of near) {
+    const text = block.querySelector('code');
+    const code = text?.textContent ?? '';
+    const language = (block.getAttribute('data-language') ?? '').toLowerCase();
+    if (!text || code.length > MDW_PAINT_CHARS || !hljs.getLanguage(language)) continue;
+    let parsed = mdwPaint.parsed.get(block);
+    if (parsed?.code !== code) {
+      parsed = { code, parts: mdwCodeParts(hljs.highlight(code, { language, ignoreIllegals: true }).value) };
+      mdwPaint.parsed.set(block, parsed);
+    }
+    const cost = (box.height / parseFloat(getComputedStyle(text).lineHeight)) * parsed.parts.length;
+    if (cost > MDW_PAINT_BLOCK || cost > left) continue;
+    left -= cost;
+    paint.push({ text, parts: parsed.parts });
+  }
+  if (paint.length === mdwPaint.shown.size && paint.every(({ text, parts }) => mdwPaint.shown.get(text.firstChild) === parts)) return;
+  mdwPaintClear();
+  mdwPaint.shown = new Map(paint.map(({ text, parts }) => [text.firstChild, parts]));
+  for (const { text, parts } of paint) mdwPaintBlock(text, parts);
+}
+
+/** The coloured parts of a code: colour, start, end. @param {string} html  of highlight.js, only read @returns {[string, number, number][]} */
+function mdwCodeParts(html) {
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  /** @type {[string, number, number][]} */
+  const parts = [];
+  let at = 0;
+  /** @param {Node} parent @param {string} colour */
+  const read = (parent, colour) => {
+    for (const child of parent.childNodes) {
+      if (child instanceof Element) {
+        const kind = child.className.replace(/^hljs-/, '');
+        read(child, MDW_CODE_COLOURS[kind] ?? MDW_CODE_COLOURS[kind.split(' ')[0]] ?? colour);
+        continue;
+      }
+      const end = at + (child.textContent ?? '').length;
+      if (colour && end > at) parts.push([colour, at, end]);
+      at = end;
+    }
+  };
+  read(template.content, '');
+  return parts;
+}
+
+/** @param {Element} code  in the editor @param {[string, number, number][]} parts */
+function mdwPaintBlock(code, parts) {
+  const walker = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+  /** @type {{ node: Text, start: number }[]} */
+  const texts = [];
+  let length = 0;
+  while (walker.nextNode()) {
+    const node = /** @type {Text} */ (walker.currentNode);
+    texts.push({ node, start: length });
+    length += node.data.length;
+  }
+  let from = 0; // the text node of the last start: the parts come in order
+  for (const [colour, start, end] of parts) {
+    if (end > length) return;
+    while (from + 1 < texts.length && texts[from + 1].start <= start) from++;
+    let to = from;
+    while (to + 1 < texts.length && texts[to + 1].start < end) to++;
+    const range = document.createRange();
+    range.setStart(texts[from].node, start - texts[from].start);
+    range.setEnd(texts[to].node, end - texts[to].start);
+    mdwHighlight(colour).add(range);
+  }
 }
 
 // ----- WYSIWYG state and flow -----
@@ -17244,11 +18507,26 @@ const mdw = {
   loadingSession: 0,
   /** (0.2.1, B2) The status text while a big document is built ("Loading Edit mode… 40%"). */
   progress: '',
+  /** Time of the last mouse press in the editor: the focus it gives must not scroll. */
+  pressed: -Infinity,
+  /** (0.2.3) The text gets the focus when the editor is ready (mdStartWriting). */
+  focusText: false,
+  /** (0.2.3) The empty line that Insert added while its menu is open, and the caret before it (mdwInsert). @type {{ line: any, caret: any } | null} */
+  insert: null,
   /** The editor was made without the cursor feature and the heading-id pass (big document). */
   lite: false,
   /** (0.2.1, B2) The lite editor's draw steps (mdwPlugins, liteDraw): `reset` before a load, `start` when it is shown. @type {{ reset: () => void, start: () => void } | null} */
   draw: null,
 };
+
+/** A tab that closes while its files load leaves them cut short in VS Code's cache, and every new page gets them again. */
+async function mdwDropFileCache() {
+  try {
+    for (const name of await caches.keys()) if (name.startsWith('vscode-resource-cache')) await caches.delete(name);
+  } catch (err) {
+    logError('Could not clear the file cache', err);
+  }
+}
 
 /**
  * Starts the editor for the current mode (called when the mode becomes WYSIWYG and when the view is shown in it).
@@ -17266,10 +18544,11 @@ async function mdwEnter() {
   /** @type {MdwModules} */
   let mw;
   try {
+    if (mdx.reloaded) await mdwDropFileCache();
     mw = await mdwLoad();
   } catch (err) {
     if (session !== mdw.session || mdx.reloading) return;
-    // VS Code can deliver a broken program file once, and a page keeps a broken module: only a new page can load it again.
+    // VS Code can deliver a broken program file, and a page keeps a broken module: only a new page can load it again.
     if (!mdx.reloaded) {
       mdx.reloading = true;
       log('warn', `Could not load the Edit mode editor, loading the page again: ${mdErrorMessage(err)}`);
@@ -17318,12 +18597,16 @@ async function mdwEnter() {
     mdFrameRefresh();
     // (0.2.2) The way back from Text edit: the editor starts at the text editor's line (once).
     const startLine = mdx.startLine;
-    mdx.startLine = null;
+    const { shift } = mdx;
+    [mdx.startLine, mdx.shift] = [null, null];
     if (startLine !== null) {
-      mdwScrollToLine(startLine);
-      mdwCaretToLine(startLine);
+      mdwScrollToLine(startLine, shift);
+      mdwCaretToLine(startLine, shift);
     }
+    if (mdw.focusText) mdw.editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx).focus());
+    mdw.focusText = false;
     mdTocCurrentSoon();
+    mdwPaintSoon();
   } catch (err) {
     logError('Could not open the Edit mode editor', err);
     mdw.failure = MD_WYSIWYG_LOAD_FAILED;
@@ -17347,8 +18630,8 @@ async function mdwCreate(mw, frame, session) {
     .addFeature(mw.linkTooltip.linkTooltip)
     .addFeature(mw.toolbar.toolbar)
     .addFeature(mw.table.table)
-    .addFeature(mw.blockEdit.blockEdit)
-    .addFeature(mw.placeholder.placeholder);
+    .addFeature(mw.blockEdit.blockEdit, MDW_INSERT_MENU)
+    .addFeature(mw.placeholder.placeholder, { text: 'Write, or press / to insert' });
   // (0.2.1, B2) A heavy document gets the lighter editor (see MD_WYSIWYG_LITE_WEIGHT): no virtual cursor, no heading-id pass.
   const lite = (mdx.limits?.weight ?? 0) > MD_WYSIWYG_LITE_WEIGHT;
   // The lite editor keeps the gap cursor and the drop indicator (keyboard access before / after a block at the edge); only the
@@ -17370,15 +18653,23 @@ async function mdwCreate(mw, frame, session) {
   await editor.remove(mw.history.history);
   await editor.remove(mw.trailing.trailing);
   if (lite) await editor.remove(mw.commonmark.syncHeadingIdPlugin);
-  editor.config((/** @type {any} */ ctx) =>
+  editor.config((/** @type {any} */ ctx) => {
+    ctx.set(mw.commonmark.codeBlockAttr.key, (/** @type {any} */ node) => ({ pre: { 'data-lang': mdLangName(node.attrs.language) }, code: {} })); // header, as in the Preview
+    ctx.update('tableBlockConfigCtx', (/** @type {any} */ p) => ({
+      ...p,
+      renderButton: (/** @type {string} */ type) => {
+        const name = MDW_TABLE_BUTTONS[type];
+        return name ? p.renderButton(type).replace('<svg', `<svg role="img" aria-label="${name}"`) : p.renderButton(type);
+      },
+    }));
     ctx.update(mw.upload.uploadConfig.key, (/** @type {any} */ p) => ({
       ...p,
       uploader: async () => {
         mdFlash(MD_WYSIWYG_IMAGE_REFUSED);
         return [];
       },
-    })),
-  );
+    }));
+  });
   await builder.create();
   if (session !== mdw.session || !mdFrame) {
     void builder.destroy();
@@ -17390,6 +18681,7 @@ async function mdwCreate(mw, frame, session) {
   }
   mdw.editor = builder;
   mdw.holder = holder;
+  holder.querySelector('.ProseMirror')?.classList.add('md-page'); // the look of the page (viewer.css)
   // Test seam: a test page defines `globalThis.__fsTestHooks = {}` before this script runs; the editor then registers
   // itself there (the webview tests drive ProseMirror transactions through it). Without it nothing is exposed.
   const testHooks = /** @type {any} */ (globalThis).__fsTestHooks;
@@ -17407,9 +18699,17 @@ async function mdwCreate(mw, frame, session) {
   }, true);
   listen(holder, 'click', mdwOnClick, true);
   listen(holder, 'auxclick', mdwOnClick, true);
-  listen(holder, 'focusout', () => void mdwFlush(), true);
+  listen(holder, 'focusout', ({ target, relatedTarget }) => {
+    // Not when only the window loses the focus: the text is still the active element then.
+    if (document.activeElement !== target && !holder.contains(/** @type {Node | null} */ (relatedTarget))) mdwCloseMenu();
+    void mdwFlush();
+  }, true);
   mdwKeepCaretOnFocus(holder, builder.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx)));
+  mdwTableTools(holder);
+  listen(holder, 'pointerover', mdwTip);
   listen(frame.wysiwyg, 'scroll', mdTocCurrentSoon, { passive: true });
+  listen(frame.wysiwyg, 'scroll', mdwPaintSoon, { passive: true });
+  listen(window, 'resize', mdwPaintSoon);
   listen(document, 'visibilitychange', () => {
     if (document.visibilityState === 'hidden') void mdwFlush();
   });
@@ -17428,6 +18728,7 @@ function mdwLoadSource(source, blocks, eol) {
   const mw = mdw.mw;
   const editor = mdw.editor?.editor;
   if (!mw || !editor) return false;
+  mdwCloseMenu(); // the line of Insert is not in the file: the caret goes back to its place in the file first
   const view = editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
   const before = view.state.selection.from;
   const model = mdwLoadModel(editor, mw, source, blocks, eol);
@@ -17516,6 +18817,7 @@ function mdwResolveImage(src) {
 
 /** A change of the editor document (called by the editor plugin for every transaction that changed it). */
 function mdwOnChange() {
+  mdwPaintSoon();
   if (!mdw.ready || mdw.loading) return;
   if (mdw.flushSoon) {
     mdw.flushSoon = false;
@@ -17757,6 +19059,7 @@ function mdwApplyReadonly() {
 /** The toolbar leaves WYSIWYG: pending typing is sent first. */
 async function mdwLeave() {
   mdw.session++;
+  mdwCloseMenu();
   await mdwFlush();
   mdw.ready = false;
   mdwShow(false);
@@ -17764,6 +19067,7 @@ async function mdwLeave() {
 
 function mdwDispose() {
   mdw.session++;
+  mdwPaintClear();
   window.clearTimeout(mdw.timer);
   if (mdw.inflight) window.clearTimeout(mdw.inflight.timer);
   mdw.inflight = null;
@@ -17771,6 +19075,7 @@ function mdwDispose() {
   mdw.deferred = null;
   mdw.ready = false;
   mdw.model = null;
+  mdw.insert = null;
   mdw.failure = '';
   const builder = mdw.editor;
   mdw.editor = null;
@@ -17938,9 +19243,9 @@ function mdwItemBlock(line) {
 
 /**
  * (0.2.2) The caret goes to the block of source line `line`, without a scroll: the first focus or arrow key then
- * goes on from the line in view, not from the top of the document. @param {number} line
+ * goes on from the line in view, not from the top of the document. @param {number} line @param {MdShift | null} shift see mdx.shift
  */
-function mdwCaretToLine(line) {
+function mdwCaretToLine(line, shift) {
   const mw = mdw.mw;
   const block = mdwItemBlock(line);
   if (!mw || !mdw.editor || !block) return;
@@ -17959,9 +19264,13 @@ function mdwCaretToLine(line) {
     // The first keyboard focus scrolls the caret block to the bottom of the view: put the line back at the top,
     // unless the user moved the caret before (a click keeps the view).
     const selection = view.state.selection;
-    view.dom.addEventListener('focus', () => requestAnimationFrame(() => {
-      if (view.state.selection.eq(selection)) mdwScrollToLine(line);
-    }), { once: true });
+    // (0.2.3) A mouse press is checked by its time: ProseMirror has the clicked selection only after the next frame.
+    view.dom.addEventListener('focus', () => {
+      if (performance.now() - mdw.pressed < 300) return;
+      requestAnimationFrame(() => {
+        if (view.state.selection.eq(selection)) mdwScrollToLine(line, shift);
+      });
+    }, { once: true });
   } catch (err) {
     logError('Could not put the caret at the start line', err);
   }
@@ -17974,10 +19283,9 @@ function mdwCaretToLine(line) {
  * @param {any} view
  */
 function mdwKeepCaretOnFocus(holder, view) {
-  let pressed = -Infinity;
-  for (const type of ['mousedown', 'mouseup']) listen(holder, type, () => (pressed = performance.now()), true);
+  for (const type of ['mousedown', 'mouseup']) listen(holder, type, () => (mdw.pressed = performance.now()), true);
   listen(view.dom, 'focus', () => {
-    if (performance.now() - pressed < 300) return; // a click (text, block button) sets its own caret
+    if (performance.now() - mdw.pressed < 300) return; // a click (text, block button) sets its own caret
     // Only the browser's own caret (before the first block): a selection someone made in the text stays.
     const sel = window.getSelection();
     if (!sel?.isCollapsed || sel.anchorNode !== view.dom || sel.anchorOffset !== 0) return;
@@ -17986,8 +19294,39 @@ function mdwKeepCaretOnFocus(holder, view) {
   });
 }
 
-/** Scrolls the editor to a source line (a heading of the table of contents, a row of a table). @param {number} line */
-function mdwScrollToLine(line) {
+/**
+ * (0.2.3) A wide table scrolls in its own box (viewer.css), which Crepe does not know: its handles are hidden while the box
+ * scrolls, and the buttons of a column at the side of the page move inwards, so that none is cut off.
+ * @param {HTMLElement} holder
+ */
+function mdwTableTools(holder) {
+  listen(holder, 'scroll', ({ target }) => {
+    if (!(target instanceof HTMLElement) || !target.matches('.table-wrapper')) return;
+    target.style.setProperty('--md-scrolled', `${target.scrollLeft}px`);
+    for (const handle of target.parentElement?.querySelectorAll('.handle') ?? []) handle.setAttribute('data-show', 'false');
+  }, { capture: true, passive: true });
+  listen(holder, 'click', ({ target }) => {
+    const handle = target instanceof Element ? target.closest('.cell-handle') : null;
+    const group = handle?.querySelector('.button-group');
+    if (!handle?.parentElement || !(group instanceof HTMLElement)) return;
+    group.style.marginLeft = '0';
+    const box = handle.parentElement.getBoundingClientRect();
+    const { left, right } = group.getBoundingClientRect();
+    group.style.marginLeft = `${clamp(0, box.left + 2 - left, box.right - 2 - right)}px`;
+  });
+}
+
+/** See mdx.shift: of a line in Edit. @param {number} line @returns {MdShift | null} */
+function mdwLineShift(line) {
+  const block = mdwItemBlock(line);
+  if (!block?.dom || !mdFrame) return null;
+  const { top } = mdFrame.wysiwyg.getBoundingClientRect();
+  const box = block.dom.getBoundingClientRect();
+  return { line: mdwLineTop(block, line) - top, start: box.top - top, end: box.bottom - top };
+}
+
+/** Scrolls the editor to a source line (a heading of the table of contents, a row of a table). @param {number} line @param {MdShift | null} [shift] see mdx.shift */
+function mdwScrollToLine(line, shift = null) {
   let block = mdwItemBlock(line);
   const frame = mdFrame;
   if (!block || !frame) return;
@@ -17995,7 +19334,9 @@ function mdwScrollToLine(line) {
   const align = () => {
     // The block was drawn again (an edit, a host update): find its new DOM.
     if (block && !block.dom?.isConnected) block = mdwItemBlock(line);
-    if (block) scroller.scrollTop += mdwLineTop(block, line) - scroller.getBoundingClientRect().top;
+    if (!block?.dom) return;
+    const top = mdwLineTop(block, line);
+    scroller.scrollTop += top - scroller.getBoundingClientRect().top - mdShiftIn(block.dom, top, shift);
   };
   mdwKeepAligned(scroller, align);
   mdTocCurrentSoon();
@@ -18138,8 +19479,10 @@ function showDocx(msg) {
     page.querySelectorAll('input, select, textarea, button').forEach((el) => {
       /** @type {HTMLInputElement} */ (el).disabled = true;
     });
-    if (page.childElementCount === 0 && !(page.textContent || '').trim()) {
-      page.replaceChildren(h('p', { class: 'docx-empty' }, 'This document has no displayable content.'));
+    // .doc-empty: the note of docx.ts for a file without content.
+    if (page.matches(':has(> .doc-empty:only-child)') || (page.childElementCount === 0 && !(page.textContent || '').trim())) {
+      page.className = 'docx-empty';
+      page.replaceChildren(buildEmpty('This document is empty', 'It has no text, table or picture to show.'));
     }
     const view = h(
       'div',
@@ -18316,8 +19659,8 @@ function docxBuildWarnings(warnings) {
     h(
       'summary',
       null,
-      h('span', { class: 'docx-warnings-title' }, `${total} conversion warning${total === 1 ? '' : 's'}`),
-      h('span', { class: 'docx-warnings-hint' }, 'Some formatting may differ from Word.'),
+      h('span', { class: 'docx-warnings-title' }, 'Some formatting may differ from Word'),
+      h('span', { class: 'docx-warnings-hint' }, `${total} note${total === 1 ? '' : 's'}`),
     ),
     h(
       'ul',
@@ -18377,12 +19720,10 @@ const PDF_MAX_OUTLINE_DEPTH = 32;
 const PDF_FIND_STATE = { FOUND: 0, NOT_FOUND: 1, WRAPPED: 2, PENDING: 3 };
 
 const PDF_ICONS = {
-  outline: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h1M2.5 8h1M2.5 12h1M6 4h7.5M6 8h7.5M6 12h7.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>',
-  chevronUp: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 10 8 5.5l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
-  chevronDown: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 6 8 10.5 12.5 6" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
-  fitWidth: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="3.5" width="13" height="9" rx="1" fill="none" stroke="currentColor"/><path d="M4 8h8M4 8l1.8-1.8M4 8l1.8 1.8M12 8l-1.8-1.8M12 8l-1.8 1.8" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  fitPage: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="3.5" y="1.5" width="9" height="13" rx="1" fill="none" stroke="currentColor"/><path d="M8 4v8M8 4 6.2 5.8M8 4l1.8 1.8M8 12l-1.8-1.8M8 12l1.8-1.8" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-  search: '<svg viewBox="0 0 16 16" width="16" height="16"><circle cx="6.8" cy="6.8" r="4.3" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="m10 10 4 4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
+  outline: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h1M2.5 8h1M2.5 12h1M6 4h7.5M6 8h7.5M6 12h7.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
+  fitWidth: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="3.5" width="13" height="9" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M4 8h8M4 8l1.8-1.8M4 8l1.8 1.8M12 8l-1.8-1.8M12 8l-1.8 1.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  fitPage: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="3.5" y="1.5" width="9" height="13" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 4v8M8 4 6.2 5.8M8 4l1.8 1.8M8 12l-1.8-1.8M8 12l1.8-1.8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  search: '<svg viewBox="0 0 16 16" width="16" height="16"><circle cx="6.8" cy="6.8" r="4.3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="m10 10 4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
 };
 
 /**
@@ -18408,6 +19749,7 @@ const PDF_ICONS = {
  * @property {HTMLButtonElement} fitWidthBtn
  * @property {HTMLButtonElement} fitPageBtn
  * @property {HTMLButtonElement} findBtn
+ * @property {HTMLButtonElement} moreBtn
  * @property {HTMLElement} findBar
  * @property {HTMLInputElement} findInput
  * @property {HTMLButtonElement} findCaseBtn
@@ -18440,7 +19782,7 @@ const PDF_ICONS = {
  * @property {string | null} zoomPreset the PDF_ZOOM_PRESETS zoom shown (also when pdfApplyZoom lowered a fit zoom to
  *   a scale factor), null for a zoom factor
  * @property {boolean} fitting set while pdfApplyZoom lowers a fit zoom (the scale change keeps zoomPreset)
- * @property {boolean} outlineOpen
+ * @property {boolean} outlineOpen the user's choice in a wide panel (saved); in a narrow one see wireSidePanel
  * @property {boolean} matchCase
  * @property {number} findState PDF_FIND_STATE of the last find
  * @property {{ pageNumber: number, destArray: any[] } | null} restoreAgain restored position to set once more on
@@ -18465,12 +19807,13 @@ function showPdf(msg) {
   const fileName = typeof msg.fileName === 'string' && msg.fileName ? msg.fileName : 'file.pdf';
   const source = msg.source && typeof msg.source === 'object' ? msg.source : null;
   const baseUrl = source && 'uri' in source && typeof source.uri === 'string' ? source.uri : null;
+  const saved = pdfReadState();
   /** @type {PdfView} */
   const view = {
     disposed: false,
     fileName,
     baseUrl,
-    saved: pdfReadState(),
+    saved,
     dom: pdfBuildDom(fileName),
     abort: new AbortController(),
     lib: null,
@@ -18483,7 +19826,7 @@ function showPdf(msg) {
     location: null,
     zoomPreset: null,
     fitting: false,
-    outlineOpen: false,
+    outlineOpen: saved?.outline ?? false,
     matchCase: false,
     findState: PDF_FIND_STATE.FOUND,
     restoreAgain: null,
@@ -18493,13 +19836,25 @@ function showPdf(msg) {
   onDispose(() => pdfDispose(view));
 
   root.className = 'pdf-app';
-  onDispose(() => root.classList.remove('pdf-app'));
+  onDispose(() => root.classList.remove('pdf-app', 'pdf-locked'));
   root.replaceChildren(...(msg.banner ? [buildBanner(msg.banner, null)] : []), ...pdfBuildFrame(view));
   pdfWireFrame(view);
   pdfShowLoading(view, null);
   keepScrollerFocus(view.dom.container);
-  view.dom.container.focus({ preventScroll: true });
+  pdfFocusQuietly(view.dom.container);
   void pdfOpen(view, msg);
+}
+
+/**
+ * The pages take the focus when the file opens, so the keys scroll at once. Nobody moved the focus there: no ring until it
+ * leaves and comes back.
+ * @param {HTMLElement} container
+ */
+function pdfFocusQuietly(container) {
+  if (document.activeElement === container) return;
+  container.focus({ preventScroll: true });
+  container.classList.add('pdf-quiet');
+  container.addEventListener('blur', () => container.classList.remove('pdf-quiet'), { once: true });
 }
 
 /** @param {PdfView} view */
@@ -18647,7 +20002,12 @@ function pdfShowLoading(view, percent) {
   const text = percent === null ? 'Loading PDF…' : `Loading PDF… ${percent}%`;
   const current = overlay.querySelector('.pdf-loading');
   if (current) current.textContent = text;
-  else overlay.replaceChildren(h('p', { class: 'fv-boot-message pdf-loading', role: 'status', 'aria-live': 'polite' }, text));
+  else {
+    const message = h('p', { class: 'fv-boot-message pdf-loading', role: 'status', 'aria-live': 'polite' }, text);
+    // Counted from the opening of the page: a message that is already on screen does not go away for a moment.
+    message.style.animationDelay = `${Math.round(150 - performance.now())}ms`;
+    overlay.replaceChildren(message);
+  }
   overlay.hidden = false;
 }
 
@@ -18662,7 +20022,7 @@ function pdfShowPasswordPrompt(view, reason, update) {
   const incorrect = reason === (view.lib?.PasswordResponses?.INCORRECT_PASSWORD ?? 2);
   const input = /** @type {HTMLInputElement} */ (
     h('input', {
-      class: 'pdf-password-input',
+      class: 'pdf-password-input fv-field',
       type: 'password',
       autocomplete: 'off',
       spellcheck: 'false',
@@ -18674,7 +20034,7 @@ function pdfShowPasswordPrompt(view, reason, update) {
   const form = h(
     'form',
     {
-      class: 'pdf-password',
+      class: 'pdf-password fv-state',
       onsubmit: (/** @type {SubmitEvent} */ event) => {
         event.preventDefault();
         if (view.disposed) return;
@@ -18683,12 +20043,14 @@ function pdfShowPasswordPrompt(view, reason, update) {
         update(password);
       },
     },
-    h('h2', { class: 'pdf-password-title' }, 'Password required'),
-    h('p', { class: 'pdf-password-message', id: 'pdf-password-message' }, describePdfFailure({ name: 'PasswordException', code: reason })),
+    icon(ICONS.lock, 'fv-state-icon'),
+    h('h2', { class: 'fv-state-title' }, 'This PDF is locked'),
+    h('p', { class: 'fv-state-text', id: 'pdf-password-message' }, describePdfFailure({ name: 'PasswordException', code: reason })),
     h('div', { class: 'pdf-password-row' }, input, h('button', { class: 'fv-btn', type: 'submit' }, 'Open')),
   );
   view.dom.overlay.replaceChildren(form);
   view.dom.overlay.hidden = false;
+  view.dom.app.classList.add('pdf-locked');
   input.focus();
 }
 
@@ -18728,7 +20090,7 @@ function pdfShowDocument(view, viewerLib, pdfDocument) {
   // whole preset again: pdf.js's 'auto' depends on the current page, which may now be a restored landscape page.)
   eventBus.on('pagesloaded', () => {
     if (view.disposed) return;
-    if (view.zoomPreset && PDF_FIT_PRESETS.includes(view.zoomPreset)) pdfFitWidestPage(view);
+    if (view.zoomPreset && PDF_FIT_PRESETS.includes(view.zoomPreset)) pdfKeepTop(view, () => pdfFitWidestPage(view));
     // The restored point was placed with page 1's size for every page: on a page of another size it landed on the
     // wrong spot (even the previous page). Every page has its real size now.
     const again = view.restoreAgain;
@@ -18774,11 +20136,13 @@ function pdfShowDocument(view, viewerLib, pdfDocument) {
 
   dom.overlay.hidden = true;
   dom.overlay.replaceChildren();
+  dom.app.classList.remove('pdf-locked');
   dom.pageCount.textContent = `of ${view.pagesCount}`;
   dom.pageInput.disabled = false;
-  for (const btn of [dom.zoomOutBtn, dom.zoomLabel, dom.zoomInBtn, dom.fitWidthBtn, dom.fitPageBtn, dom.findBtn]) btn.disabled = false;
+  for (const btn of [dom.zoomOutBtn, dom.zoomLabel, dom.zoomInBtn, dom.fitWidthBtn, dom.fitPageBtn, dom.findBtn, dom.moreBtn]) btn.disabled = false;
   pdfUpdatePageControls(view, 1);
-  if (dom.app.contains(document.activeElement) || document.activeElement === document.body) dom.container.focus({ preventScroll: true });
+  // Not away from a tool the user is in (the "More" menu, the outline button).
+  if (document.activeElement === document.body) pdfFocusQuietly(dom.container);
   void pdfLoadOutline(view);
 }
 
@@ -18868,27 +20232,28 @@ function pdfBuildDom(fileName) {
   return {
     app: root,
     outlineBtn: button('Outline', 'Outline', icon(PDF_ICONS.outline), { 'aria-pressed': 'false', 'aria-controls': 'pdf-sidebar' }),
-    prevBtn: button('Previous page', 'Previous page', icon(PDF_ICONS.chevronUp)),
-    nextBtn: button('Next page', 'Next page', icon(PDF_ICONS.chevronDown)),
+    prevBtn: button('Previous page', 'Previous page', icon(ICONS.chevronUp)),
+    nextBtn: button('Next page', 'Next page', icon(ICONS.chevronDown)),
     pageInput: /** @type {HTMLInputElement} */ (
-      h('input', { class: 'pdf-page-input', type: 'text', inputmode: 'numeric', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Page number', title: 'Page number', disabled: true })
+      h('input', { class: 'pdf-page-input fv-field', type: 'text', inputmode: 'numeric', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Page number', title: 'Page number', disabled: true })
     ),
     pageCount: h('span', { class: 'pdf-page-count' }),
-    zoomOutBtn: button('Zoom out (Ctrl+-)', 'Zoom out', '−', { class: 'fv-icon-btn fv-zoom-btn' }),
+    zoomOutBtn: button('Zoom out (Ctrl+-)', 'Zoom out', icon(ICONS.minus), { class: 'fv-icon-btn fv-zoom-btn' }),
     zoomLabel: /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-zoom-label pdf-zoom-label', type: 'button', title: 'Reset zoom (Ctrl+0)', 'aria-label': 'Reset zoom', disabled: true }, '100%')),
-    zoomInBtn: button('Zoom in (Ctrl+=)', 'Zoom in', '+', { class: 'fv-icon-btn fv-zoom-btn' }),
+    zoomInBtn: button('Zoom in (Ctrl+=)', 'Zoom in', icon(ICONS.plus), { class: 'fv-icon-btn fv-zoom-btn' }),
     fitWidthBtn: button('Fit width', 'Fit width', icon(PDF_ICONS.fitWidth), { 'aria-pressed': 'false' }),
     fitPageBtn: button('Fit page', 'Fit page', icon(PDF_ICONS.fitPage), { 'aria-pressed': 'false' }),
     findBtn: button('Find (Ctrl+F)', 'Find', icon(PDF_ICONS.search), { 'aria-expanded': 'false', 'aria-controls': 'pdf-findbar' }),
-    findBar: h('div', { class: 'pdf-findbar', id: 'pdf-findbar', role: 'search', hidden: true }),
+    moreBtn: buildMoreButton(() => /** @type {HTMLElement} */ (root.querySelector('.pdf-toolbar'))),
+    findBar: h('div', { class: 'pdf-findbar fv-float', id: 'pdf-findbar', role: 'search', hidden: true }),
     findInput: /** @type {HTMLInputElement} */ (
-      h('input', { class: 'pdf-find-input', type: 'text', placeholder: 'Find', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Find in document' })
+      h('input', { class: 'pdf-find-input fv-field', type: 'text', placeholder: 'Find', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Find in document' })
     ),
-    findCaseBtn: /** @type {HTMLButtonElement} */ (h('button', { class: 'pdf-find-option', type: 'button', title: 'Match Case', 'aria-label': 'Match case', 'aria-pressed': 'false' }, 'Aa')),
+    findCaseBtn: /** @type {HTMLButtonElement} */ (h('button', { class: 'pdf-find-option fv-icon-btn', type: 'button', title: 'Match Case', 'aria-label': 'Match case', 'aria-pressed': 'false' }, 'Aa')),
     findStatus: h('span', { class: 'pdf-find-status', role: 'status', 'aria-live': 'polite' }),
-    findPrevBtn: button('Previous match (Shift+Enter)', 'Previous match', icon(PDF_ICONS.chevronUp), { disabled: false }),
-    findNextBtn: button('Next match (Enter)', 'Next match', icon(PDF_ICONS.chevronDown), { disabled: false }),
-    sidebar: h('nav', { class: 'pdf-sidebar', id: 'pdf-sidebar', 'aria-label': 'Outline', hidden: true }),
+    findPrevBtn: button('Previous match (Shift+Enter)', 'Previous match', icon(ICONS.chevronUp), { disabled: false }),
+    findNextBtn: button('Next match (Enter)', 'Next match', icon(ICONS.chevronDown), { disabled: false }),
+    sidebar: h('nav', { class: 'pdf-sidebar fv-side', id: 'pdf-sidebar', 'aria-label': 'Outline', hidden: true }),
     outline: h('div', { class: 'pdf-outline' }),
     container: h('div', { class: 'pdf-container', tabindex: '0', role: 'document', 'aria-label': fileName }, viewer),
     viewer,
@@ -18913,15 +20278,15 @@ function pdfBuildFrame(view) {
 
   const toolbar = h(
     'div',
-    { class: 'pdf-toolbar', role: 'toolbar', 'aria-label': 'PDF toolbar' },
+    { class: 'pdf-toolbar fv-bar', role: 'toolbar', 'aria-label': 'PDF toolbar' },
     d.outlineBtn,
-    h('span', { class: 'pdf-sep' }),
-    h('span', { class: 'pdf-group', role: 'group', 'aria-label': 'Pages' }, d.prevBtn, d.nextBtn, d.pageInput, d.pageCount),
-    h('span', { class: 'pdf-sep' }),
-    h('span', { class: 'pdf-group fv-zoom', role: 'group', 'aria-label': 'Zoom' }, d.zoomOutBtn, d.zoomLabel, d.zoomInBtn, d.fitWidthBtn, d.fitPageBtn),
+    h('span', { class: 'pdf-group-pages fv-group', role: 'group', 'aria-label': 'Pages' }, d.prevBtn, d.nextBtn, d.pageInput, d.pageCount),
     h('span', { class: 'pdf-spacer' }),
     d.findBtn,
+    h('span', { class: 'fv-group fv-overflow', role: 'group', 'aria-label': 'Zoom' }, d.zoomOutBtn, d.zoomLabel, d.zoomInBtn, d.fitWidthBtn, d.fitPageBtn),
+    d.moreBtn,
   );
+  d.moreBtn.disabled = true;
   const main = h('div', { class: 'pdf-main' }, d.container, d.overlay, d.findBar);
   return [toolbar, h('div', { class: 'pdf-body' }, d.sidebar, main)];
 }
@@ -18931,6 +20296,7 @@ function pdfWireFrame(view) {
   const d = view.dom;
   d.outlineBtn.addEventListener('click', () => pdfToggleOutline(view));
   d.outline.addEventListener('keydown', pdfOnOutlineKeyDown);
+  wireSidePanel(d.sidebar, d.outlineBtn, d.container, (open) => pdfShowOutline(view, open), () => view.outlineOpen);
   d.prevBtn.addEventListener('click', () => view.viewer?.previousPage());
   d.nextBtn.addEventListener('click', () => view.viewer?.nextPage());
   d.zoomOutBtn.addEventListener('click', () => pdfZoomBy(view, -1));
@@ -19022,6 +20388,7 @@ function pdfUpdateZoomControls(view, scale) {
   if (view.disposed) return;
   const d = view.dom;
   d.zoomLabel.textContent = `${Math.round(scale * 100)}%`;
+  d.zoomLabel.dataset.value = d.zoomLabel.textContent;
   // The text alone would be read as "125% button": say what the button does.
   d.zoomLabel.setAttribute('aria-label', `Reset zoom (current ${Math.round(scale * 100)}%)`);
   d.fitWidthBtn.setAttribute('aria-pressed', String(view.zoomPreset === 'page-width'));
@@ -19066,9 +20433,27 @@ function pdfSetZoom(view, value) {
 function pdfApplyZoom(view, value) {
   const { viewer } = view;
   if (!viewer) return;
-  viewer.currentScaleValue = value;
-  view.zoomPreset = PDF_ZOOM_PRESETS.includes(value) ? value : null;
-  if (PDF_FIT_PRESETS.includes(value)) pdfFitWidestPage(view);
+  pdfKeepTop(view, () => {
+    viewer.currentScaleValue = value;
+    view.zoomPreset = PDF_ZOOM_PRESETS.includes(value) ? value : null;
+    if (PDF_FIT_PRESETS.includes(value)) pdfFitWidestPage(view);
+  });
+}
+
+/**
+ * A new zoom puts the view at the edge of page 1; at the very top, the gap above the page stays in view (at "Fit page" the
+ * page needs that room).
+ * @param {PdfView} view
+ * @param {() => void} zoom
+ */
+function pdfKeepTop(view, zoom) {
+  const { container } = view.dom;
+  const atTop = container.scrollTop <= 2; // a restored position is rounded
+  zoom();
+  if (!atTop) return;
+  if (view.zoomPreset === 'page-fit') view.viewer.scrollPageIntoView({ pageNumber: 1 });
+  else container.scrollTop = 0;
+  view.viewer.update();
 }
 
 /**
@@ -19139,8 +20524,8 @@ function pdfIsTextField(target) {
  * @param {KeyboardEvent} e
  */
 function pdfOnKeyDown(view, e) {
-  if (e.isComposing || view.disposed) return;
   const ctrl = e.ctrlKey || e.metaKey;
+  if (e.isComposing || view.disposed || (!ctrl && e.target instanceof Element && e.target.closest('.fv-menu'))) return;
   const key = e.key;
   const d = view.dom;
   // Next / previous match work while the find bar is open with a query (else Ctrl+G stays VS Code's).
@@ -19217,6 +20602,7 @@ function pdfScrollToEnd(view, end) {
 function pdfOpenFind(view) {
   if (!view.viewer) return;
   const d = view.dom;
+  if (sideFloats()) pdfShowOutline(view, false); // it lies over the matches
   // Reopened with the last query: its matches are highlighted again (closing removed them), so the "n of m" shown
   // still matches the page, like VS Code's find widget.
   if (d.findBar.hidden && d.findInput.value) pdfFind(view, 'highlightallchange', false);
@@ -19276,7 +20662,7 @@ function pdfUpdateFindStatus(view, state, matchesCount) {
     else if (view.findState === PDF_FIND_STATE.NOT_FOUND) text = 'No results';
   }
   d.findStatus.textContent = text;
-  d.findInput.classList.toggle('pdf-find-none', text === 'No results');
+  d.findInput.classList.toggle('fv-invalid', text === 'No results');
 }
 
 // ----- PDF: OUTLINE -----
@@ -19299,7 +20685,7 @@ async function pdfLoadOutline(view) {
   }
   d.outline.replaceChildren(pdfBuildOutlineList(view, outline, 0));
   d.outlineBtn.disabled = false;
-  if (view.saved?.outline) pdfToggleOutline(view, true);
+  if (view.outlineOpen && !sideFloats()) pdfShowOutline(view, true);
 }
 
 /**
@@ -19403,6 +20789,7 @@ function pdfOnOutlineKeyDown(e) {
 function pdfFollowOutlineItem(view, item) {
   const ls = view.linkService;
   if (!ls || view.disposed) return;
+  if (sideFloats()) pdfShowOutline(view, false); // it lies over the page it went to
   if (item.dest) {
     Promise.resolve(ls.goToDestination(item.dest)).catch((/** @type {unknown} */ err) =>
       log('warn', `Outline entry "${String(item.title ?? '')}" points to a missing destination: ${pdfErrorDetail(err)}`),
@@ -19416,18 +20803,26 @@ function pdfFollowOutlineItem(view, item) {
   }
 }
 
+/** @param {PdfView} view */
+function pdfToggleOutline(view) {
+  const open = Boolean(view.dom.sidebar.hidden);
+  if (!sideFloats()) {
+    view.outlineOpen = open;
+    view.saveSoon();
+  }
+  pdfShowOutline(view, open);
+}
+
 /**
  * @param {PdfView} view
- * @param {boolean} [open] default: toggle
+ * @param {boolean} open
  */
-function pdfToggleOutline(view, open) {
+function pdfShowOutline(view, open) {
   const d = view.dom;
-  const show = open ?? Boolean(d.sidebar.hidden);
-  if (show && d.outlineBtn.disabled) return;
-  d.sidebar.hidden = !show;
-  d.outlineBtn.setAttribute('aria-pressed', String(show));
-  view.outlineOpen = show;
-  view.saveSoon();
+  if (open && d.outlineBtn.disabled) return;
+  if (!open && d.sidebar.contains(document.activeElement)) d.container.focus({ preventScroll: true });
+  d.sidebar.hidden = !open;
+  d.outlineBtn.setAttribute('aria-pressed', String(open));
 }
 
 // ----- PDF: LINKS -----
@@ -19532,6 +20927,7 @@ function pdfLinkHref(href, baseUrl) {
  * @property {HTMLButtonElement} notesBtn
  * @property {HTMLElement} thumbs scroller of the thumbnail strip (listbox)
  * @property {HTMLElement} thumbsInner full-height sizer the visible thumbnails are positioned in
+ * @property {HTMLElement} main the slide and its notes
  * @property {HTMLElement} stage scroller of the main slide
  * @property {HTMLElement} frame box of the scaled slide
  * @property {HTMLElement | null} slideEl the slide in the frame (or its loading placeholder)
@@ -19653,12 +21049,10 @@ const PPTX_CHART_NAMES = {
 /** Icons of this view (trusted, static markup). */
 const PPTX_ICONS = {
   thumbnails:
-    '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="2.5" width="13" height="11" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M5.5 2.5v11" stroke="currentColor" stroke-width="1.2"/><path d="M2.8 4.8h1.5M2.8 7h1.5M2.8 9.2h1.5" stroke="currentColor" stroke-width="1.1"/></svg>',
-  minus: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
-  plus: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 8h9M8 3.5v9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
-  fit: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2 5.5V2h3.5M10.5 2H14v3.5M14 10.5V14h-3.5M5.5 14H2v-3.5" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="5" y="5.5" width="6" height="5" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>',
+    '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="2.5" width="13" height="11" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5.5 2.5v11" stroke="currentColor" stroke-width="1.5"/><path d="M2.8 4.8h1.5M2.8 7h1.5M2.8 9.2h1.5" stroke="currentColor" stroke-width="1.5"/></svg>',
+  fit: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2 5.5V2h3.5M10.5 2H14v3.5M14 10.5V14h-3.5M5.5 14H2v-3.5" fill="none" stroke="currentColor" stroke-width="1.5"/><rect x="5" y="5.5" width="6" height="5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   notes:
-    '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="2.5" y="1.5" width="11" height="13" rx="1" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M5 5h6M5 7.8h6M5 10.6h4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>',
+    '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="2.5" y="1.5" width="11" height="13" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5 5h6M5 7.8h6M5 10.6h4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>',
   film: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.5" y="3" width="13" height="10" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M6.5 5.8v4.4L10.3 8z" fill="currentColor"/></svg>',
   speaker:
     '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 6h2.3L8 3.3v9.4L4.8 10H2.5z" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/><path d="M10.4 5.6a3.4 3.4 0 0 1 0 4.8M12 4a5.6 5.6 0 0 1 0 8" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>',
@@ -19683,6 +21077,7 @@ const pptxState = {
   /** Scale actually applied (fit resolved), 1 = 100 %. */
   scale: 1,
   notesOpen: false,
+  /** The user's choice in a wide panel (saved); in a narrow one see wireSidePanel. */
   thumbsOpen: true,
   /** @type {Map<number, number>} reqId → slide index of the getSlide requests in flight */
   inFlight: new Map(),
@@ -19720,7 +21115,7 @@ function showPptx(msg) {
     s.current = clamp(saved.slide ?? 0, 0, Math.max(0, deck.slideCount - 1));
     s.zoom = saved.zoom ?? 'fit';
     s.notesOpen = saved.notes ?? deck.slides.some((info) => info.hasNotes);
-    s.thumbsOpen = saved.thumbs ?? (root.clientWidth === 0 || root.clientWidth >= 560);
+    s.thumbsOpen = saved.thumbs ?? (sideFloats() || root.clientWidth >= 560);
     s.inFlight = new Map();
     s.requested = new Set();
     s.urgent = [];
@@ -19748,7 +21143,13 @@ function showPptx(msg) {
     pptxWireEvents(dom);
 
     if (deck.slideCount === 0) {
-      dom.stage.replaceChildren(h('p', { class: 'fv-empty pptx-empty' }, 'This presentation has no slides.'));
+      dom.thumbs.hidden = true;
+      dom.notes.hidden = true;
+      for (const btn of [dom.thumbsBtn, dom.notesBtn, dom.fitBtn]) btn.disabled = true;
+      dom.pageInput.disabled = true;
+      s.thumbsOpen = false;
+      s.notesOpen = false;
+      dom.stage.replaceChildren(buildEmpty('This presentation is empty', 'It has no slides to show.'));
       pptxUpdateChrome();
       return;
     }
@@ -19959,7 +21360,7 @@ function pptxBuildApp(msg, deck) {
   const nextBtn = button(ICONS.chevronRight, 'Next slide (Right Arrow / Page Down)', () => pptxGoTo(pptxState.current + 1));
   const pageInput = /** @type {HTMLInputElement} */ (
     h('input', {
-      class: 'pptx-page-input',
+      class: 'pptx-page-input fv-field',
       type: 'text',
       inputmode: 'numeric',
       autocomplete: 'off',
@@ -19968,45 +21369,42 @@ function pptxBuildApp(msg, deck) {
       title: 'Go to slide (Enter)',
     })
   );
-  const pageTotal = h('span', { class: 'pptx-page-total' }, `/ ${deck.slideCount}`);
+  const pageTotal = h('span', { class: 'pptx-page-total' }, `of ${deck.slideCount}`);
   const title = h('span', { class: 'pptx-title' });
-  const hiddenBadge = h('span', { class: 'pptx-hidden-badge', hidden: true, title: 'This slide is hidden in the slide show' }, icon(ICONS.eyeClosed), 'Hidden');
-  const zoomOutBtn = button(PPTX_ICONS.minus, `Zoom out (${IS_MAC ? 'Cmd' : 'Ctrl'}+-)`, () => pptxZoomBy(-1));
-  const zoomInBtn = button(PPTX_ICONS.plus, `Zoom in (${IS_MAC ? 'Cmd' : 'Ctrl'}+=)`, () => pptxZoomBy(1));
+  const hiddenBadge = h('span', { class: 'pptx-hidden-badge', hidden: true, title: 'This slide is hidden in the slide show' }, icon(ICONS.eyeClosed), h('span', null, 'Hidden'));
+  const zoomOutBtn = button(ICONS.minus, `Zoom out (${IS_MAC ? 'Cmd' : 'Ctrl'}+-)`, () => pptxZoomBy(-1));
+  const zoomInBtn = button(ICONS.plus, `Zoom in (${IS_MAC ? 'Cmd' : 'Ctrl'}+=)`, () => pptxZoomBy(1));
   const zoomLabel = h('span', { class: 'pptx-zoom-label', title: 'Zoom' }, '100%');
+  for (const btn of [zoomOutBtn, zoomInBtn]) btn.classList.add('fv-zoom-btn');
   const fitBtn = button(PPTX_ICONS.fit, `Fit slide to window (${IS_MAC ? 'Cmd' : 'Ctrl'}+0)`, () => pptxSetZoom('fit'));
   const notesBtn = button(PPTX_ICONS.notes, 'Speaker notes', () => pptxToggleNotes());
+  notesBtn.classList.add('fv-overflow');
 
   const toolbar = h(
     'div',
-    { class: 'pptx-toolbar', role: 'toolbar', 'aria-label': 'Presentation' },
+    { class: 'pptx-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Presentation' },
     thumbsBtn,
-    h('span', { class: 'pptx-sep', 'aria-hidden': 'true' }),
-    prevBtn,
-    h('span', { class: 'pptx-page' }, pageInput, pageTotal),
-    nextBtn,
+    h('span', { class: 'pptx-group-slides fv-group', role: 'group', 'aria-label': 'Slides' }, prevBtn, nextBtn, pageInput, pageTotal),
     h('span', { class: 'pptx-title-wrap' }, title, hiddenBadge),
-    zoomOutBtn,
-    zoomLabel,
-    zoomInBtn,
-    fitBtn,
-    h('span', { class: 'pptx-sep', 'aria-hidden': 'true' }),
+    h('span', { class: 'fv-group fv-overflow', role: 'group', 'aria-label': 'Zoom' }, zoomOutBtn, zoomLabel, zoomInBtn, fitBtn),
     notesBtn,
+    buildMoreButton(() => toolbar),
   );
 
   const thumbsInner = h('div', { class: 'pptx-thumbs-inner' });
-  const thumbs = h('div', { class: 'pptx-thumbs', role: 'listbox', tabindex: '0', 'aria-label': 'Slides' }, thumbsInner);
+  const thumbs = h('div', { class: 'pptx-thumbs fv-side', role: 'listbox', tabindex: '0', 'aria-label': 'Slides' }, thumbsInner);
   const frame = h('div', { class: 'pptx-frame' });
   const stage = h('div', { class: 'pptx-stage', role: 'region', 'aria-label': 'Slide' }, frame);
   const notesBody = h('div', { class: 'pptx-notes-body', tabindex: '0', 'aria-label': 'Speaker notes' });
   const notes = h('div', { class: 'pptx-notes', role: 'region', 'aria-label': 'Speaker notes' }, h('div', { class: 'pptx-notes-title' }, 'Notes'), notesBody);
+  const main = h('div', { class: 'pptx-main' }, stage, notes);
   const live = h('span', { class: 'fv-sr-only', 'aria-live': 'polite' });
   const app = h(
     'div',
     { class: 'pptx-app', tabindex: '-1', 'aria-label': msg.fileName || null },
     msg.banner ? buildBanner(String(msg.banner), null) : null,
     toolbar,
-    h('div', { class: 'pptx-body' }, thumbs, h('div', { class: 'pptx-main' }, stage, notes)),
+    h('div', { class: 'pptx-body' }, thumbs, main),
     live,
   );
 
@@ -20017,7 +21415,7 @@ function pptxBuildApp(msg, deck) {
   thumbsInner.style.height = `${deck.slideCount * s.thumbItemHeight + PPTX_THUMB_GAP}px`;
   thumbs.style.setProperty('--pptx-thumb-w', `${PPTX_THUMB_WIDTH}px`);
   thumbs.style.setProperty('--pptx-thumb-h', `${thumbHeight}px`);
-  thumbs.hidden = !s.thumbsOpen;
+  thumbs.hidden = sideFloats() || !s.thumbsOpen;
   notes.hidden = !s.notesOpen;
 
   return {
@@ -20036,6 +21434,7 @@ function pptxBuildApp(msg, deck) {
     notesBtn,
     thumbs,
     thumbsInner,
+    main,
     stage,
     frame,
     slideEl: null,
@@ -20053,6 +21452,7 @@ function pptxWireEvents(dom) {
   listen(dom.stage, 'auxclick', pptxOnStageClick);
   listen(dom.stage, 'wheel', pptxOnWheel, { passive: false });
   listen(dom.thumbs, 'click', pptxOnThumbClick);
+  wireSidePanel(dom.thumbs, dom.thumbsBtn, dom.main, pptxShowThumbs, () => pptxState.thumbsOpen);
   let thumbFrame = 0;
   listen(dom.thumbs, 'scroll', () => {
     if (thumbFrame) return;
@@ -20112,7 +21512,7 @@ function pptxUpdateChrome() {
   dom.title.textContent = title;
   dom.title.title = title;
   dom.hiddenBadge.hidden = !info?.hidden;
-  dom.thumbsBtn.setAttribute('aria-pressed', String(s.thumbsOpen));
+  dom.thumbsBtn.setAttribute('aria-pressed', String(!dom.thumbs.hidden));
   dom.notesBtn.setAttribute('aria-pressed', String(s.notesOpen));
   dom.stage.setAttribute('aria-label', count ? `Slide ${s.current + 1} of ${count}` : 'Slide');
 }
@@ -20224,10 +21624,22 @@ function pptxToggleNotes() {
 function pptxToggleThumbs() {
   const s = pptxState;
   if (!s.dom) return;
-  s.thumbsOpen = !s.thumbsOpen;
-  s.dom.thumbs.hidden = !s.thumbsOpen;
+  const open = Boolean(s.dom.thumbs.hidden);
+  if (!sideFloats()) {
+    s.thumbsOpen = open;
+    pptxSaveState();
+  }
+  pptxShowThumbs(open);
+}
+
+/** @param {boolean} open */
+function pptxShowThumbs(open) {
+  const s = pptxState;
+  const dom = s.dom;
+  if (!dom || !s.deck?.slideCount) return;
+  if (!open && dom.thumbs.contains(document.activeElement)) dom.app.focus({ preventScroll: true });
+  dom.thumbs.hidden = !open;
   pptxUpdateChrome();
-  pptxSaveState();
   if (s.zoom === 'fit') pptxApplyZoom();
   pptxRenderThumbs();
   pptxSyncThumbSelection(true);
@@ -20259,6 +21671,7 @@ function pptxApplyZoom() {
   dom.frame.style.height = `${Math.max(1, Math.floor(slideH * scale))}px`;
   if (dom.slideEl) dom.slideEl.style.transform = `scale(${scale})`;
   dom.zoomLabel.textContent = `${Math.round(scale * 100)}%`;
+  dom.fitBtn.dataset.value = dom.zoomLabel.textContent;
   dom.fitBtn.setAttribute('aria-pressed', String(s.zoom === 'fit'));
   dom.zoomOutBtn.disabled = s.deck.slideCount === 0 || scale <= PPTX_MIN_ZOOM + 1e-6;
   dom.zoomInBtn.disabled = s.deck.slideCount === 0 || scale >= PPTX_MAX_ZOOM - 1e-6;
@@ -20307,9 +21720,9 @@ function pptxOnKeyDown(event) {
   const dom = s.dom;
   if (!dom || !s.deck || event.defaultPrevented) return;
   const target = event.target instanceof Element ? event.target : null;
-  if (target && !dom.app.contains(target) && target !== document.body) return;
-  const editable = !!target && !!target.closest('input, textarea, select, [contenteditable="true"]');
   const mod = IS_MAC ? event.metaKey : event.ctrlKey;
+  if (target && !dom.app.contains(target) && target !== document.body && !(mod && target.closest('.fv-menu'))) return;
+  const editable = !!target && !!target.closest('input, textarea, select, [contenteditable="true"]');
 
   if (mod && !event.altKey) {
     if (event.key === '+' || event.key === '=') pptxZoomBy(1);
@@ -20334,6 +21747,12 @@ function pptxOnKeyDown(event) {
   const scrollsY = !inThumbs && stage.scrollHeight > stage.clientHeight + 1;
   let next;
   switch (event.key) {
+    case 'Enter':
+    case ' ':
+      if (!inThumbs || !sideFloats()) return;
+      event.preventDefault();
+      pptxShowThumbs(false); // the arrow keys chose the slide under the strip
+      return;
     case 'ArrowLeft':
       if (inNotes || scrollsX) return;
       next = s.current - 1;
@@ -20441,7 +21860,7 @@ function pptxRenderThumbs() {
   const s = pptxState;
   const dom = s.dom;
   if (!dom || !s.deck) return;
-  if (!s.thumbsOpen || s.deck.slideCount === 0) {
+  if (dom.thumbs.hidden || s.deck.slideCount === 0) {
     for (const item of s.thumbItems.values()) item.remove();
     s.thumbItems.clear();
     pptxWantBackground([]);
@@ -20490,7 +21909,7 @@ function pptxVisibleThumbRange(overscan) {
 /** Visible thumbnails whose slide is not loaded yet, in screen order. */
 function pptxMissingThumbs() {
   const s = pptxState;
-  if (!s.thumbsOpen) return [];
+  if (s.dom?.thumbs.hidden) return [];
   const { first, last } = pptxVisibleThumbRange(1);
   /** @type {number[]} */
   const out = [];
@@ -20553,7 +21972,9 @@ function pptxOnThumbClick(event) {
   const item = target?.closest('.pptx-thumb');
   if (!(item instanceof HTMLElement)) return;
   const index = Number(item.dataset.index);
-  if (Number.isInteger(index)) pptxGoTo(index);
+  if (!Number.isInteger(index)) return;
+  pptxGoTo(index);
+  if (sideFloats()) pptxShowThumbs(false); // the strip lies over the slide
 }
 
 /**
@@ -20571,7 +21992,7 @@ function pptxSyncThumbSelection(reveal) {
   }
   if (s.thumbItems.has(s.current)) dom.thumbs.setAttribute('aria-activedescendant', `pptx-thumb-${s.current}`);
   else dom.thumbs.removeAttribute('aria-activedescendant');
-  if (!reveal || !s.thumbsOpen) return;
+  if (!reveal || dom.thumbs.hidden) return;
   const top = PPTX_THUMB_GAP + s.current * s.thumbItemHeight;
   const bottom = top + s.thumbItemHeight;
   const view = dom.thumbs;

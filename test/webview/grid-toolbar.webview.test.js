@@ -272,7 +272,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await menuPick(view, 'Automatic');
       assert.deepEqual(lastIntent(host).delta, { fontColor: null });
       await tbClick(view, 'Borders');
-      assert.deepEqual(await menuLabels(view), ['All borders', 'Top border', 'Bottom border', 'Left border', 'Right border', 'No border']);
+      assert.deepEqual(await menuLabels(view), ['All borders', 'Outside borders', 'Thick outside borders', 'Top border', 'Bottom border', 'Left border', 'Right border', 'No border']);
       await menuPick(view, 'Bottom border');
       assert.deepEqual(lastIntent(host), { kind: 'style', sheetId: 's1', ranges: [{ r0: 2, c0: 1, r1: 2, c1: 2 }], delta: { border: { bottom: { style: 'thin' } } } }, 'only the bottom row of the range');
       await tbClick(view, 'Borders');
@@ -330,11 +330,11 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await p.keyboard.press('ArrowRight');
       assert.equal(await view.eval(() => document.activeElement?.getAttribute('aria-label')), 'Italic');
       await p.keyboard.press('End');
-      assert.equal(await view.eval(() => document.activeElement?.getAttribute('aria-label')), 'Delete column');
+      assert.equal(await view.eval(() => document.activeElement?.getAttribute('aria-label')), 'Sort and filter');
       await p.keyboard.press('Home');
       assert.equal(await view.eval(() => [...document.querySelectorAll('.fv-toolbar button')].filter((b) => b.tabIndex === 0).length), 1, 'roving tabindex: one tab stop');
       await p.keyboard.press('ArrowLeft');
-      assert.equal(await view.eval(() => document.activeElement?.getAttribute('aria-label')), 'Delete column', 'ArrowLeft wraps');
+      assert.equal(await view.eval(() => document.activeElement?.getAttribute('aria-label')), 'Sort and filter', 'ArrowLeft wraps');
       await p.keyboard.press('Escape');
       assert.equal(await g.focus(), 'fv-scroller[tools.xlsx spreadsheet]');
       // a menu button opens from the keyboard (ArrowDown), Esc closes the menu and the focus goes back to the button
@@ -611,7 +611,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
         const d = document.querySelector('.fv-filter');
         return { role: d.getAttribute('role'), label: d.getAttribute('aria-label'), items: [...d.querySelectorAll('label')].map((l) => l.textContent), focus: document.activeElement?.closest('.fv-filter') !== null };
       });
-      assert.deepEqual(ui, { role: 'dialog', label: 'Filter column C', items: ['Select all', 'red (2)', 'yellow (1)', 'brown (1)'], focus: true });
+      assert.deepEqual(ui, { role: 'dialog', label: 'Filter column C', items: ['Select all 3 of 3', 'red (2)', 'yellow (1)', 'brown (1)'], focus: true });
       await view.eval(() => [...document.querySelectorAll('.fv-filter label')].find((l) => l.textContent === 'red (2)').querySelector('input').click());
       await view.eval(() => [...document.querySelectorAll('.fv-filter button')].find((b) => b.textContent === 'OK').click());
       await view.settle();
@@ -738,8 +738,8 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
           const tcs = getComputedStyle(tb);
           return { h: tb.getBoundingClientRect().height, color: cs.color, bg: tcs.backgroundColor, border: cs.borderTopStyle + ' ' + cs.borderTopColor, before: tb.nextElementSibling?.className };
         });
-        assert.ok(look.h >= 24 && look.h <= 40, `${theme}: toolbar height ${look.h}`);
-        assert.equal(look.before, 'fv-formula-bar', 'the toolbar sits above the formula bar');
+        assert.ok(look.h >= 24 && look.h <= 52, `${theme}: toolbar height ${look.h}`);
+        assert.match(look.before, /^fv-formula-bar\b/, 'the toolbar sits above the formula bar');
         if (theme === 'hc' || theme === 'hcl') assert.match(look.border, /^solid rgba?\((?!0, 0, 0, 0\))/, `HC buttons have a visible border (${look.border})`);
         if (theme === 'hc' || theme === 'hcl') {
           await view.eval(() => document.querySelector('.fv-toolbar button[aria-label="Fill colour"]').click());
@@ -1156,7 +1156,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       const g = H.grid(view);
       const p = view.page;
       await g.ready();
-      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-toolbar .fv-tb-group')].map((e) => e.getAttribute('aria-label'))), ['Font', 'Alignment', 'Number', 'Merge', 'Rows and columns']);
+      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-toolbar .fv-tb-group')].map((e) => e.getAttribute('aria-label'))), ['Font', 'Alignment', 'Number', 'Merge', 'Rows and columns', 'Sort and filter']);
       assert.equal(await view.eval(() => document.querySelector('.fv-tab').getAttribute('aria-keyshortcuts')), 'F2 Shift+F10');
       const b = await hdrRect(view, 'col', 'B');
       await p.mouse.move(b.right - 1, b.cy);
@@ -1464,6 +1464,671 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       });
       assert.ok(at.gap > 0 && at.gap < 120 && at.dir === 'rtl', JSON.stringify(at));
       await p.keyboard.press('Escape');
+    });
+  });
+
+  test('UI1 narrow panel: one row, what does not fit is in the More menu with its state, and it comes back in a wide panel', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('B2');
+      const all = (await toolbar(view)).buttons;
+      assert.ok(!all.includes('More tools') && all.length === 21, all.join());
+      for (const width of [900, 600, 420, 220, 1280]) {
+        await p.setViewport({ width, height: 700 });
+        await view.settle();
+        const shown = (await toolbar(view)).buttons;
+        const box = await view.eval(() => {
+          const tb = document.querySelector('.fv-toolbar');
+          return { h: tb.offsetHeight, over: tb.scrollWidth - tb.clientWidth, right: Math.max(...[...tb.querySelectorAll('button')].filter((b) => b.offsetParent).map((b) => b.getBoundingClientRect().right)) };
+        });
+        assert.ok(box.h <= 48 && box.over <= 0 && box.right <= width, `${width}: ${JSON.stringify(box)}`);
+        if (width >= 900) {
+          assert.deepEqual(shown, all, String(width));
+          continue;
+        }
+        assert.ok(['Bold', 'Italic', 'Underline', 'More tools'].every((l) => shown.includes(l)), `${width}: ${shown}`);
+        await tbClick(view, 'More tools');
+        const more = await menuLabels(view);
+        assert.deepEqual([...shown.filter((l) => l !== 'More tools'), ...more].sort(), [...all].sort(), `${width}: each tool is in one place`);
+        await p.keyboard.press('Escape');
+      }
+      await p.setViewport({ width: 420, height: 700 });
+      await view.settle();
+      await tbClick(view, 'More tools');
+      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-menu [role="menuitemcheckbox"][aria-checked="true"]')].map((e) => e.textContent)), ['Align bottom']);
+      assert.equal(await view.eval(() => document.querySelector('.fv-menu .fv-menu-disabled').textContent), 'Unmerge cells');
+      await menuPick(view, 'Align right');
+      assert.deepEqual(lastIntent(host).delta, { hAlign: 'right' });
+      // a tool with its own menu, from the keyboard: the menu opens at the More button, Escape goes back to it
+      await p.setViewport({ width: 220, height: 700 });
+      await view.settle();
+      await view.eval(() => document.querySelector('.fv-tb-more').focus());
+      await p.keyboard.press('ArrowDown');
+      await menuPick(view, 'Fill colour');
+      assert.ok((await menuLabels(view)).includes('No fill'));
+      assert.equal(await view.eval(() => document.querySelector('.fv-tb-more').getAttribute('aria-expanded')), 'true');
+      await p.keyboard.press('Escape');
+      assert.equal(await view.eval(() => document.activeElement.getAttribute('aria-label')), 'More tools');
+      // the More button goes away in a wide panel: the focus stays in the toolbar
+      await p.setViewport({ width: 1280, height: 700 });
+      await view.settle();
+      assert.equal(await view.eval(() => document.activeElement.getAttribute('aria-label')), 'Bold');
+      // a right-to-left sheet
+      await g.clickTab('RTL');
+      await p.setViewport({ width: 420, height: 700 });
+      await view.settle();
+      assert.ok(await view.eval(() => Math.min(...[...document.querySelectorAll('.fv-toolbar button')].filter((b) => b.offsetParent).map((b) => b.getBoundingClientRect().left))) >= 0);
+    });
+  });
+
+  test('UI2 the toolbar shows the number format and the colours of the active cell; the colours are a grid for the arrow keys', (h) => {
+    const host = toolHost({ kinds: P4_KINDS });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('B2');
+      const label = () => view.eval(() => document.querySelector('.fv-toolbar button[aria-label="Number format"]').textContent);
+      const ink = (l) => view.eval((l) => document.querySelector(`.fv-toolbar button[aria-label="${l}"]`).style.getPropertyValue('--fv-tb-ink'), l);
+      assert.equal(await label(), 'General');
+      assert.equal(await ink('Fill colour'), '');
+      const styles = [{}, { numFmt: '#,##0.00 [$€-407]', fill: '#FF0000', font: { color: '#0070C0' } }, { numFmt: 'yyyy-mm-dd' }, { numFmt: '[h]:mm' }, { numFmt: '0.0%' }, { numFmt: '#,##0' }];
+      for (const [s, name] of [[1, 'Currency'], [2, 'ISO date'], [3, 'Time'], [4, 'Percentage'], [5, 'Whole number']]) {
+        await view.push({ type: 'patch', version: ++host.version, styles: styles.map((st, i) => [100 + i, st]), patches: [{ sheetId: 's1', start: 1, end: 2, rows: [{ r: 1, cells: [{ c: 1, t: 'n', v: 5, w: '5', s: 100 + s }] }] }] });
+        await view.settle();
+        assert.equal(await label(), name, styles[s].numFmt);
+        if (s === 1) assert.deepEqual([await ink('Fill colour'), await ink('Font colour')], ['#FF0000', '#0070C0']);
+      }
+      await tbClick(view, 'Fill colour');
+      const at = () => view.eval(() => document.activeElement.getAttribute('aria-label'));
+      const walk = [];
+      for (const k of ['ArrowDown', 'ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp', 'ArrowUp', 'ArrowUp']) {
+        await p.keyboard.press(k);
+        walk.push(await at());
+      }
+      assert.deepEqual(walk, ['White', 'Light red', 'Soft red', 'Light gray', 'White', 'No fill', 'Deep purple']);
+    });
+  });
+
+  test('UI3 copy: a dashed border around the copied cells until Escape, an edit or another sheet; the Find button opens and closes Find', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      const marks = () => view.eval(() => [...document.querySelectorAll('.fv-sel-copy')].filter((e) => e.offsetParent).length);
+      const copy = async () => {
+        await g.goto('B2:C3');
+        await ctrlKey(p, 'c');
+        await view.settle();
+      };
+      await copy();
+      assert.equal(await marks(), 1);
+      await p.keyboard.press('ArrowDown');
+      await view.settle();
+      assert.equal(await marks(), 1, 'the border stays when the selection moves');
+      await p.keyboard.press('Escape');
+      await view.settle();
+      assert.equal(await marks(), 0, 'Escape');
+      await copy();
+      await g.clickTab('Second');
+      assert.equal(await marks(), 0, 'another sheet');
+      await g.clickTab('Data');
+      assert.equal(await marks(), 1);
+      await tbClick(view, 'Bold');
+      assert.equal(await marks(), 0, 'an edit');
+      const open = () => view.eval(() => !!document.querySelector('.fv-find:not([hidden])'));
+      const expanded = () => view.eval(() => document.querySelector('.fv-find-open').getAttribute('aria-expanded'));
+      assert.equal(await expanded(), 'false');
+      await p.click('.fv-find-open');
+      assert.equal(await open(), true);
+      assert.equal(await expanded(), 'true');
+      assert.equal(await view.eval(() => document.activeElement.getAttribute('aria-label')), 'Find');
+      await p.click('.fv-find-open');
+      assert.equal(await open(), false);
+      assert.equal(await expanded(), 'false');
+      assert.match(await g.focus(), /^fv-scroller/);
+    });
+  });
+
+  test('UI4 the sheet tabs keep their place when another sheet opens; the tab menu opens above the tabs', (h) =>
+    h.use(toolHost(), {}, async (view) => {
+      const g = H.grid(view);
+      await g.ready();
+      const lefts = () => view.eval(() => [...document.querySelectorAll('.fv-tab')].map((t) => Math.round(t.getBoundingClientRect().left * 10)));
+      const before = await lefts();
+      await g.clickTab('Second');
+      assert.deepEqual(await lefts(), before);
+      const t = await tabRect(view, 'Second');
+      await view.page.mouse.click(t.x, t.y, { button: 'right' });
+      const y = await view.eval(() => [document.querySelector('.fv-tab-menu').getBoundingClientRect().bottom, document.querySelector('.fv-tabbar').getBoundingClientRect().top]);
+      assert.ok(y[0] <= y[1], y.join());
+    }));
+
+  test('UI5 a panel of 500 to 640 px uses its toolbar: the horizontal alignment stays, the vertical alignment and Wrap text go first', (h) =>
+    h.use(toolHost(), {}, async (view) => {
+      await H.grid(view).ready();
+      for (const width of [640, 560, 500]) {
+        await view.page.setViewport({ width, height: 700 });
+        await view.settle();
+        const shown = (await toolbar(view)).buttons;
+        assert.ok(['Align left', 'Center', 'Align right', 'Number format', 'Borders'].every((l) => shown.includes(l)), `${width}: ${shown}`);
+      }
+      assert.ok(!(await toolbar(view)).buttons.includes('Wrap text'));
+    }));
+
+  test('UI6 colour and number format menus start at the choice of the cell; a format that is not a preset has its own checked line; the arrow key opens a menu in the More menu', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      const p = view.page;
+      await H.grid(view).goto('B2');
+      const push = async (st) => {
+        await view.push({ type: 'patch', version: ++host.version, styles: [[200 + host.version, st]], patches: [{ sheetId: 's1', start: 1, end: 2, rows: [{ r: 1, cells: [{ c: 1, t: 'n', v: 5, w: '5', s: 200 + host.version }] }] }] });
+        await view.settle();
+      };
+      const at = () => view.eval(() => [document.activeElement.getAttribute('aria-label') ?? document.activeElement.textContent, document.activeElement.getAttribute('aria-checked')]);
+      await push({ font: { color: '#FFFFFF' }, numFmt: '0%' });
+      await tbClick(view, 'Font colour');
+      assert.deepEqual(await at(), ['White', 'true']);
+      await p.keyboard.press('Escape');
+      await tbClick(view, 'Number format');
+      assert.deepEqual(await at(), ['Percentage500%', 'true']);
+      assert.ok(!(await menuLabels(view)).includes('Custom'));
+      await p.keyboard.press('Escape');
+      const code = '#,##0.00;[Red]-#,##0.00';
+      await push({ numFmt: code });
+      await tbClick(view, 'Number format');
+      assert.deepEqual(await at(), [`Custom${code}`, 'true']);
+      assert.equal(await view.eval(() => document.querySelectorAll('.fv-menu [aria-checked="true"]').length), 1);
+      const sent = host.edits.length;
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.equal(host.edits.length, sent, 'the custom line changes nothing');
+
+      for (const [tab, key, other] of [['Data', 'ArrowRight', 'ArrowLeft'], ['RTL', 'ArrowLeft', 'ArrowRight']]) {
+        await H.grid(view).clickTab(tab);
+        await p.setViewport({ width: 220, height: 700 });
+        await view.settle();
+        await tbClick(view, 'More tools');
+        await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].find((e) => e.textContent === 'Fill colour').focus());
+        await p.keyboard.press(other);
+        assert.ok((await menuLabels(view)).includes('Fill colour'), `${tab}: ${other} does nothing`);
+        await p.keyboard.press(key);
+        assert.ok((await menuLabels(view)).includes('No fill'), `${tab}: ${key}`);
+        await p.keyboard.press('Escape');
+      }
+    });
+  });
+
+  test('UI7 220 px: the cell menu is inside the panel; the status bar shows whole words', (h) =>
+    h.use(toolHost(), { width: 220 }, async (view) => {
+      const p = view.page;
+      const g = H.grid(view);
+      await g.goto('B2:C3');
+      await ctrlKey(p, 'c');
+      await view.settle();
+      const cut = () => view.eval(() => [...document.querySelectorAll('.fv-statusbar > .fv-status-item')].filter((e) => e.offsetWidth && e.scrollWidth > e.clientWidth + 1).map((e) => `${e.textContent}: ${e.clientWidth} of ${e.scrollWidth}`));
+      assert.deepEqual(await cut(), []);
+      const at = await g.cellXY(1, 1);
+      await p.mouse.click(at.x, at.y, { button: 'right' });
+      const box = await view.eval(() => { const r = document.querySelector('.fv-ctx').getBoundingClientRect(); return [r.left, r.right, document.querySelector('.fv-ctx').scrollWidth - document.querySelector('.fv-ctx').clientWidth]; });
+      assert.ok(box[0] >= 0 && box[1] <= 220 && box[2] <= 0, box.join());
+    }));
+
+  test('UI8 a csv has no sheet tab bar (it has one sheet); F6 goes from the grid to the status bar', (h) =>
+    h.use(H.csvHost('a.csv', 'a,b\n1,2\n'), { width: 220 }, async (view) => {
+      const p = view.page;
+      await H.grid(view).ready();
+      const r = await view.eval(() => ({ tabs: document.querySelector('.fv-tabbar').offsetHeight, delim: document.querySelector('.fv-status-delim').offsetWidth }));
+      assert.deepEqual(r, { tabs: 0, delim: 0 });
+      await p.focus('.fv-scroller');
+      await p.keyboard.press('F6');
+      assert.ok(await view.eval(() => !!document.activeElement.closest('.fv-statusbar')));
+      await p.keyboard.down('Shift');
+      await p.keyboard.press('F6');
+      await p.keyboard.up('Shift');
+      assert.match(await H.grid(view).focus(), /^fv-scroller/);
+    }));
+
+  test('UI9 borders around a range are one outline edit; whole columns cannot have one', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('B2:C3');
+      await tbClick(view, 'Borders');
+      await menuPick(view, 'Thick outside borders');
+      const line = { style: 'medium' };
+      assert.deepEqual(lastIntent(host), { kind: 'style', sheetId: 's1', ranges: [{ r0: 1, c0: 1, r1: 2, c1: 2 }], delta: { border: { top: line, bottom: line, left: line, right: line } }, outline: true });
+      const col = await hdrRect(view, 'col', 'B');
+      await view.page.mouse.click(col.cx, col.cy);
+      await tbClick(view, 'Borders');
+      const off = await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].filter((e) => e.disabled || e.getAttribute('aria-disabled') === 'true').map((e) => e.querySelector('.fv-menu-label').textContent));
+      assert.deepEqual(off, ['Outside borders', 'Thick outside borders']);
+    });
+  });
+
+  test('UI10 the colour menu names the colour under the focus and has the colours of the file; number formats show the value of the cell', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      await H.grid(view).goto('B2');
+      await view.push({ type: 'patch', version: ++host.version, styles: [[300, { fill: '#123456' }]], patches: [{ sheetId: 's1', start: 1, end: 2, rows: [{ r: 1, cells: [{ c: 1, t: 'n', v: -1234.5, w: '-1234.5', s: 300 }] }] }] });
+      await view.settle();
+      await tbClick(view, 'Fill colour');
+      const r = await view.eval(() => ({
+        at: document.activeElement.getAttribute('aria-label'),
+        name: document.querySelector('.fv-swatch-name').textContent,
+        rows: [...document.querySelectorAll('.fv-swatch-grid')].map((e) => e.childElementCount),
+      }));
+      assert.deepEqual([r.at, r.name, r.rows.at(-1)], ['#123456', '#123456', 1]);
+      assert.ok(r.rows.includes(40), r.rows.join());
+      await view.page.keyboard.press('Escape');
+      await tbClick(view, 'Number format');
+      const hints = await view.eval(() => Object.fromEntries([...document.querySelectorAll('.fv-menu-item')].map((e) => [...e.querySelectorAll('.fv-menu-label, .fv-menu-hint')].map((x) => x.textContent))));
+      assert.deepEqual([hints.General, hints.Thousands, hints['Whole number'], hints.Percentage, hints.Currency], ['-1234.5', '-1,234.50', '-1,235', '-123450%', '-$1,234.50']);
+    });
+  });
+
+  test('UI11 Sort and filter: sorts by the column of the active cell; the filter chip in the status bar shows all rows again', (h) => {
+    const host = toolHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('C3');
+      await tbClick(view, 'Sort and filter');
+      assert.deepEqual(await menuLabels(view), ['Sort A to Z', 'Sort Z to A', 'Filter…']);
+      await menuPick(view, 'Sort Z to A');
+      const { range, ...sort } = lastIntent(host);
+      assert.deepEqual(sort, { kind: 'sort', sheetId: 's1', key: 2, desc: true, header: true });
+      assert.deepEqual([range.r0, range.c0], [0, 0]);
+      await filterKeep(view, ['red']);
+      const chip = () => view.eval(() => { const e = document.querySelector('.fv-status-filter'); return e.hidden ? null : e.textContent; });
+      assert.match(await chip(), /^Filtered: column C, 2 rows hidden$/);
+      await view.page.setViewport({ width: 420, height: 700 });
+      await view.settle();
+      const cut = await view.eval(() => [...document.querySelectorAll('.fv-status-item:not(.fv-sr-only), .fv-status-filter-text')].filter((e) => e.offsetWidth && e.scrollWidth > e.clientWidth + 1).map((e) => e.textContent));
+      assert.deepEqual(cut, [], 'a narrow panel shows whole words');
+      await view.page.setViewport({ width: 1280, height: 800 });
+      await view.settle();
+      await tbClick(view, 'Sort and filter (column C is filtered)');
+      assert.ok((await menuLabels(view)).includes('Clear filter'));
+      await view.page.keyboard.press('Escape');
+      await view.page.click('.fv-status-filter');
+      await view.settle();
+      assert.equal(await chip(), null);
+      assert.equal(host.filters.at(-1).keep, null);
+      assert.match(await g.focus(), /^fv-scroller/);
+    });
+  });
+
+  test('UI12 the filter dialog searches a long list: count, arrow keys, Enter shows only what was found', (h) => {
+    const host = toolHost();
+    const receive = host.receive;
+    host.receive = async (msg) => {
+      if (msg.type === 'filter' && msg.keep === undefined && msg.drop === undefined) return [{ type: 'filterResult', reqId: msg.reqId, version: host.version, sheetId: msg.sheetId, values: Array.from({ length: 30 }, (_, i) => ({ text: `City ${i + 1}`, count: 1 })) }];
+      return receive(msg);
+    };
+    return h.use(host, {}, async (view) => {
+      const p = view.page;
+      await H.grid(view).goto('B2');
+      await altDown(p);
+      await view.settle();
+      const got = () => view.eval(() => ({
+        focus: document.activeElement.getAttribute('aria-label') ?? document.activeElement.dataset.value,
+        count: document.querySelector('.fv-filter-count').textContent.trim(),
+        rows: [...document.querySelectorAll('.fv-filter-item input')].filter((e) => e.offsetParent && e.dataset.value).map((e) => e.dataset.value),
+      }));
+      assert.deepEqual([(await got()).focus, (await got()).count], ['Search the values', '30 of 30']);
+      await p.keyboard.type('nothing');
+      assert.deepEqual((await got()).rows, []);
+      await p.keyboard.down('Control');
+      await p.keyboard.press('a');
+      await p.keyboard.up('Control');
+      await p.keyboard.type('CITY 3');
+      assert.deepEqual([(await got()).rows, (await got()).count], [['City 3', 'City 30'], '2 of 2']);
+      for (const k of ['ArrowDown', 'ArrowDown', 'ArrowDown']) await p.keyboard.press(k);
+      assert.equal((await got()).focus, 'City 30');
+      await p.keyboard.press('Space');
+      assert.equal((await got()).count, '1 of 2');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.deepEqual(host.filters.at(-1).keep, ['City 3']);
+      // the user's own ticks come back when the search is cleared, not those at open time
+      const applied = host.filters.length;
+      await altDown(p);
+      await view.settle();
+      await view.eval(() => {
+        const boxes = [...document.querySelectorAll('.fv-filter-item input')];
+        boxes[0].click();
+        if (boxes[0].checked) boxes[0].click();
+        for (const v of ['City 7', 'City 9']) boxes.find((b) => b.dataset.value === v).click();
+      });
+      assert.equal((await got()).count, '2 of 30');
+      await p.focus('.fv-filter-search');
+      await p.keyboard.type('city 1');
+      assert.equal((await got()).count, '11 of 11');
+      for (let i = 0; i < 6; i++) await p.keyboard.press('Backspace');
+      assert.equal((await got()).count, '2 of 30');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.deepEqual(host.filters.slice(applied).at(-1).keep, ['City 7', 'City 9']);
+    });
+  });
+
+  test('UI13 White page: only for a workbook in a dark theme; the page is white, the choice goes to the host', async (h) => {
+    const shown = (view) => view.eval(() => !document.querySelector('.fv-page-btn').hidden);
+    for (const theme of ['light', 'hc', 'hcl']) {
+      await h.use(toolHost(), { theme }, async (view) => {
+        await H.grid(view).ready();
+        assert.equal(await shown(view), false, theme);
+      });
+    }
+    await h.use(H.csvHost('a.csv', 'a,b\n1,2\n'), { theme: 'dark' }, async (view) => {
+      await H.grid(view).ready();
+      assert.equal(await shown(view), false, 'csv');
+    });
+    const host = toolHost();
+    const receive = host.receive;
+    const sent = [];
+    host.receive = async (msg) => {
+      if (msg.type === 'setWhitePage') return sent.push(msg.on), [];
+      const out = await receive(msg);
+      return msg.type === 'ready' && sent.at(-1) ? out.map((m) => ({ ...m, whitePage: true })) : out;
+    };
+    const page = (view) => view.eval(() => [getComputedStyle(document.querySelector('.fv-grid-host, .fv-scroller')).backgroundColor, document.querySelector('.fv-page-btn').getAttribute('aria-pressed'), !!document.querySelector('.fv-white-page')]);
+    await h.use(host, { theme: 'dark' }, async (view) => {
+      await H.grid(view).ready();
+      assert.equal(await shown(view), true);
+      assert.deepEqual((await page(view)).slice(1), ['false', false]);
+      await view.page.click('.fv-page-btn');
+      await view.settle();
+      assert.deepEqual((await page(view)).slice(1), ['true', true]);
+      assert.deepEqual(sent, [true]);
+    });
+    await h.use(host, { theme: 'dark' }, async (view) => {
+      await H.grid(view).ready();
+      assert.deepEqual((await page(view)).slice(1), ['true', true], 'the next workbook');
+    });
+  });
+
+  test('UI14 an empty file says what to do until something is typed; a click on a sum copies it', async (h) => {
+    const inner = H.csvHost('empty.csv', '');
+    const typed = {
+      ...inner,
+      receive: async (msg) => {
+        if (msg.type === 'edit') return [{ type: 'editResult', editId: msg.editId, accepted: true, version: 2 }];
+        return (await inner.receive(msg)).map((m) => {
+          if (m.type === 'init') return { ...m, readOnly: false, version: 1, editState: { editable: true, kinds: ['setCells', 'clear'] }, meta: { ...m.meta, sheets: m.meta.sheets.map((sh) => ({ ...sh, id: 'csv' })) } };
+          return m.type === 'rows' ? { ...m, version: 1, sheetId: 'csv' } : m;
+        });
+      },
+    };
+    await h.use(typed, {}, async (view) => {
+      const g = H.grid(view);
+      const hint = () => view.eval(() => { const e = document.querySelector('.fv-empty-hint'); return e.hidden ? null : e.textContent; });
+      await g.ready();
+      assert.match(await hint(), /^This file is empty.*paste a table/);
+      await g.goto('A1');
+      await view.page.keyboard.type('x');
+      await view.settle();
+      assert.equal(await hint(), null);
+    });
+    await h.use(H.csvHost('n.csv', 'a,b\n1,2\n30,4\n'), {}, async (view) => {
+      await H.grid(view).goto('A2:A3');
+      await view.eval(() => { navigator.clipboard.writeText = async (t) => void (window.__copied = t); });
+      for (let i = 0; i < 50 && !(await view.eval(() => document.querySelector('.fv-stat'))); i++) await sleep(20);
+      await view.eval(() => [...document.querySelectorAll('.fv-stat')].find((e) => e.textContent.startsWith('Sum')).click());
+      await view.settle();
+      assert.equal(await view.eval(() => window.__copied), '31');
+      assert.equal(await status(view), 'Copied 31 (sum)');
+    });
+  });
+
+  test('UI15 the cell menu starts with Copy and Paste; Paste reads the clipboard and keeps the text cells of Excel, or names the key', (h) => {
+    const host = toolHost();
+    return h.use(host, { ignoreErrors: /Clipboard read failed/ }, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      const paste = async () => {
+        const at = await g.cellXY(5, 0);
+        await p.mouse.click(at.x, at.y, { button: 'right' });
+        assert.deepEqual((await menuLabels(view)).slice(0, 2), ['Copy', 'Paste']);
+        await menuPick(view, 'Paste');
+        await sleep(50);
+        await view.settle();
+      };
+      await g.ready();
+      await view.eval(() => {
+        const html = '<html><head><style>.t{mso-number-format:"\\@";}</style></head><body><table><tr><td class=t>007</td><td>5</td></tr></table></body></html>';
+        navigator.clipboard.read = async (o) => {
+          window.__raw = o?.unsanitized;
+          return [new ClipboardItem({ 'text/plain': new Blob(['007\t5'], { type: 'text/plain' }), 'text/html': new Blob([html], { type: 'text/html' }) })];
+        };
+      });
+      await paste();
+      assert.deepEqual(await view.eval(() => window.__raw), ['text/html']);
+      assert.equal(lastIntent(host).kind, 'setCells');
+      assert.deepEqual(lastIntent(host).cells.map(([r, c]) => [r, c]), [[5, 0], [5, 1]]);
+      assert.match(JSON.stringify(lastIntent(host).cells[0][2]), /007/);
+      const sent = host.edits.length;
+      // The clipboard answers after another cell was selected: nothing is overwritten there.
+      await view.eval(() => {
+        const { read } = navigator.clipboard;
+        navigator.clipboard.read = (o) => new Promise((resolve) => (window.__answer = () => resolve(read(o))));
+      });
+      await paste();
+      await g.clickCell(8, 1);
+      await view.eval(() => window.__answer());
+      await sleep(50);
+      await view.settle();
+      assert.equal(host.edits.length, sent);
+      assert.match(await status(view), /^Press (Ctrl|Cmd)\+V to paste\.$/);
+      await view.eval(() => { navigator.clipboard.read = async () => { throw new Error('NotAllowed'); }; });
+      await paste();
+      assert.equal(host.edits.length, sent);
+      assert.match(await status(view), /^Press (Ctrl|Cmd)\+V to paste\.$/);
+    });
+  });
+
+  test('UI16 All sheets lists the sheets when the tabs do not fit; Find marks every match in the grid', (h) =>
+    h.use(toolHost(), {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.ready();
+      const list = () => view.eval(() => !!document.querySelector('.fv-tab-list').offsetParent);
+      assert.equal(await list(), false);
+      await ctrlKey(p, 'f');
+      await p.keyboard.type('red');
+      const marks = () => view.eval(() => [...document.querySelectorAll('.fv-found')].filter((e) => e.offsetParent).length);
+      for (let i = 0; i < 100 && (await marks()) !== 2; i++) await sleep(20);
+      assert.equal(await marks(), 2);
+      await p.keyboard.press('Escape');
+      await view.settle();
+      assert.equal(await marks(), 0);
+      await p.setViewport({ width: 260, height: 700 });
+      await view.settle();
+      assert.equal(await list(), true);
+      await p.click('.fv-tab-list');
+      assert.deepEqual(await menuLabels(view), ['Data', 'Second', 'Third', 'Frozen', 'RTL']);
+      await menuPick(view, 'Frozen');
+      assert.equal(await view.eval(() => document.querySelector('.fv-tab[aria-selected="true"]').textContent), 'Frozen');
+    }));
+
+  test('UI17 a long title in a frozen first column goes on over the frozen line', async (h) => {
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('S', { views: [{ state: 'frozen', xSplit: 1, ySplit: 1 }] });
+    ws.getCell('A1').value = 'A long title that needs the room of several columns';
+    ws.getCell('B2').value = 1;
+    await h.use(await H.sheetHost('t.xlsx', async () => Buffer.from(await wb.xlsx.writeBuffer())), {}, async (view) => {
+      await H.grid(view).ready();
+      const drawn = await view.eval(() => [...document.querySelectorAll('.fv-c')].filter((e) => e.textContent.startsWith('A long title') && e.offsetParent).length);
+      assert.equal(drawn, 2, 'in the frozen part and in the part beside it');
+    });
+  });
+
+  test('UI18 a sheet with only a chart or only a note does not say that it is empty', async (h) => {
+    const file = async (note) => {
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet('S');
+      if (note) ws.getCell('A1').note = 'Remember this';
+      const bytes = Buffer.from(await wb.xlsx.writeBuffer());
+      return H.sheetHost(note ? 'note.xlsx' : 'empty.xlsx', async () => bytes);
+    };
+    const look = (view) => view.eval(() => [!document.querySelector('.fv-empty-hint').hidden, document.querySelector('.fv-status-dims').textContent === 'Empty']);
+    const banner = async (host, text) => ({ ...host, receive: async (msg) => (await host.receive(msg)).map((m) => (m.type === 'init' ? { ...m, banner: text } : m)) });
+    const charts = 'This workbook contains content that FileStudio does not display: Charts.';
+    for (const [name, host, want] of [['empty', await file(false), true], ['note', await file(true), false], ['chart', await banner(await file(false), charts), false]]) {
+      await h.use(host, {}, async (view) => {
+        await H.grid(view).goto('A1');
+        await sleep(200);
+        assert.deepEqual(await look(view), [want, want], name);
+      });
+    }
+  });
+
+  test('UI19 the results keep their room in a narrow panel, whole or not at all; the filter button keeps the number of rows', async (h) => {
+    for (const theme of ['light', 'dark']) {
+      await h.use(toolHost(), { theme, width: 420, height: 640 }, async (view) => {
+        const g = H.grid(view);
+        await g.goto('B2:B5');
+        for (let i = 0; i < 50 && !(await view.eval(() => document.querySelector('.fv-stat'))); i++) await sleep(20);
+        const seen = () =>
+          view.eval(() => {
+            const bar = document.querySelector('.fv-statusbar').getBoundingClientRect();
+            const box = document.querySelector('.fv-status-stats').getBoundingClientRect();
+            const all = [...document.querySelectorAll('.fv-stat')].map((e) => [e.textContent, e.getBoundingClientRect()]).filter(([, r]) => r.width && r.top < bar.bottom && r.left < box.right);
+            return { stats: all.map(([t]) => t.split(/[: ]/)[0]), cut: all.filter(([, r]) => r.right > box.right + 1).map(([t]) => t) };
+          });
+        const at420 = await seen();
+        assert.deepEqual([at420.stats.slice(0, 2), at420.cut], [['Count', 'Sum'], []], theme);
+        for (const width of [360, 300, 260, 220]) {
+          await view.page.setViewport({ width, height: 640 });
+          await view.settle();
+          const at = await seen();
+          assert.deepEqual([at.stats[0], at.cut], ['Count', []], `${theme} ${width}`);
+        }
+        await g.goto('C3');
+        await filterKeep(view, ['red']);
+        const chip = await view.eval(() => {
+          const e = document.querySelector('.fv-status-filter');
+          const t = e.querySelector('.fv-status-filter-text');
+          return [t.innerText.trim(), t.scrollWidth <= t.clientWidth, e.getAttribute('aria-label'), document.querySelector('.fv-statusbar').scrollWidth <= document.querySelector('.fv-statusbar').clientWidth];
+        });
+        assert.deepEqual(chip, ['2', true, 'Filtered: column C, 2 rows hidden', true], theme);
+        await g.goto('B2:B5');
+        await sleep(400);
+        assert.deepEqual((await seen()).cut, [], `${theme}: with a filter`);
+      });
+    }
+  });
+
+  test('UI20 the number format menu shows the date of the cell in the date rows, in both date systems', async (h) => {
+    for (const date1904 of [false, true]) {
+      const host = toolHost();
+      const receive = host.receive;
+      host.receive = async (msg) => (await receive(msg)).map((m) => (m.type === 'init' ? { ...m, meta: { ...m.meta, date1904 } } : m));
+      await h.use(host, {}, async (view) => {
+        await H.grid(view).goto('B2');
+        const v = 46026.5625 - (date1904 ? 1462 : 0);
+        await view.push({ type: 'patch', version: ++host.version, styles: [[300, { numFmt: 'yyyy-mm-dd' }]], patches: [{ sheetId: 's1', start: 1, end: 2, rows: [{ r: 1, cells: [{ c: 1, t: 'd', v, w: '2026-01-04', s: 300 }] }] }] });
+        await view.settle();
+        await tbClick(view, 'Number format');
+        const r = await view.eval(() => ({
+          hints: Object.fromEntries([...document.querySelectorAll('.fv-menu-item')].map((e) => [...e.querySelectorAll('.fv-menu-label, .fv-menu-hint')].map((x) => x.textContent))),
+          on: document.querySelector('.fv-menu-item[aria-checked="true"] .fv-menu-label').textContent,
+        }));
+        assert.deepEqual([r.on, r.hints['ISO date'], r.hints.Date, r.hints.Time], ['ISO date', '2026-01-04', '1/4/2026', '1:30:00 PM'], String(date1904));
+      });
+    }
+  });
+
+  test('UI21 a search in a cut filter list does not say that a value is not there; Paste without text says so', (h) => {
+    const host = toolHost();
+    const receive = host.receive;
+    host.receive = async (msg) => {
+      if (msg.type === 'filter' && msg.keep === undefined && msg.drop === undefined) return [{ type: 'filterResult', reqId: msg.reqId, version: host.version, sheetId: msg.sheetId, truncated: true, values: Array.from({ length: 1200 }, (_, i) => ({ text: `A-${i}`, count: 1 })) }];
+      return receive(msg);
+    };
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      const note = () => view.eval(() => document.querySelector('.fv-filter-note').textContent);
+      await g.goto('B2');
+      await altDown(p);
+      await view.settle();
+      await p.keyboard.type('A-1300');
+      assert.equal(await note(), 'Not in the first 1,200 values. Only these are listed.');
+      await p.keyboard.press('Backspace');
+      assert.equal(await note(), 'Only the first values are listed.');
+      await p.keyboard.press('Escape');
+      await view.eval(() => { navigator.clipboard.read = async () => [new ClipboardItem({ 'image/png': new Blob([new Uint8Array(4)], { type: 'image/png' }) })]; });
+      const at = await g.cellXY(5, 0);
+      await p.mouse.click(at.x, at.y, { button: 'right' });
+      await menuPick(view, 'Paste');
+      await sleep(50);
+      await view.settle();
+      assert.equal(await status(view), 'There is no text or table to paste.');
+      assert.equal(host.edits.length, 0);
+    });
+  });
+
+  test('UI22 F6 goes to the first control of the status bar: filter, results, White page, zoom; the Sort and filter button shows the filter', (h) => {
+    const host = toolHost();
+    return h.use(host, { theme: 'dark' }, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      const toBar = async () => {
+        await view.eval(() => document.querySelector('.fv-scroller').focus());
+        await p.keyboard.press('F6');
+        await p.keyboard.press('F6');
+        return view.eval(() => document.activeElement.getAttribute('aria-label') ?? document.activeElement.textContent);
+      };
+      const tool = () => view.eval(() => { const b = [...document.querySelectorAll('.fv-tb-btn')].at(-1); return [b.getAttribute('aria-label'), b.title, getComputedStyle(b.querySelector('path')).fill !== 'none']; });
+      await g.goto('C3');
+      assert.equal(await toBar(), 'White page');
+      assert.deepEqual(await tool(), ['Sort and filter', 'Sort and filter', false]);
+      await g.goto('B2:B5');
+      for (let i = 0; i < 50 && !(await view.eval(() => document.querySelector('.fv-stat'))); i++) await sleep(20);
+      assert.match(await toBar(), /^Count/);
+      await g.goto('C3');
+      await filterKeep(view, ['red']);
+      assert.match(await toBar(), /^Filtered: column C/);
+      assert.deepEqual(await tool(), ['Sort and filter (column C is filtered)', 'Sort and filter (column C is filtered)', true]);
+      await p.setViewport({ width: 300, height: 700 });
+      await view.settle();
+      await p.click('.fv-tb-more');
+      assert.ok((await menuLabels(view)).includes('Sort and filter (column C is filtered)'));
+      await p.keyboard.press('Escape');
+      await p.setViewport({ width: 1280, height: 800 });
+      await view.settle();
+      await p.click('.fv-status-filter');
+      await view.settle();
+      assert.deepEqual(await tool(), ['Sort and filter', 'Sort and filter', false]);
+    });
+  });
+
+  test('UI23 All sheets: typing finds a sheet, and the list has the tab colours', async (h) => {
+    const wb = new ExcelJS.Workbook();
+    for (const n of ['Overview', 'January', 'March', 'May', 'Archive 2024', 'Archive 2025']) wb.addWorksheet(n, n === 'March' ? { properties: { tabColor: { argb: 'FF00B050' } } } : {});
+    const bytes = Buffer.from(await wb.xlsx.writeBuffer());
+    await h.use(H.sheetHost('list.xlsx', async () => bytes), { width: 260, height: 640 }, async (view) => {
+      const p = view.page;
+      await H.grid(view).goto('A1');
+      await p.click('.fv-tab-list');
+      const at = () => view.eval(() => document.activeElement.querySelector('.fv-menu-label')?.textContent);
+      await p.keyboard.type('Mar');
+      assert.equal(await at(), 'March');
+      await sleep(800);
+      await p.keyboard.type('m');
+      assert.equal(await at(), 'May');
+      await p.keyboard.type('m');
+      assert.equal(await at(), 'March', 'the same letter again goes to the next one');
+      await sleep(800);
+      await p.keyboard.type('archive 2025');
+      assert.equal(await at(), 'Archive 2025');
+      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-menu-dot')].map((e) => e.style.backgroundColor)), ['', '', 'rgb(0, 176, 80)', '', '', '']);
+      await sleep(800);
+      await p.keyboard.press('Space');
+      await view.settle();
+      assert.equal(await view.eval(() => document.querySelector('.fv-tab[aria-selected="true"]').textContent), 'Archive 2025');
     });
   });
 });

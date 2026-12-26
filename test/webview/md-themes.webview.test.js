@@ -74,9 +74,9 @@ H.suite('markdown modes in four themes (P6)', ({ test }) => {
       await h.use(mdHost('themes.md', KS), OPTS(theme), async (view) => {
         await view.page.click('.md-toc-btn');
         await view.settle();
-        for (const selector of ['.md-article p', '.md-article p code', '.md-article h2', '.md-mode-btn[aria-checked="true"]', '.md-mode-btn[aria-checked="false"]', '.md-toc-row']) {
+        for (const selector of ['.md-article p', '.md-article p code', '.md-article .hljs-number', '.md-article h2', '.md-mode-btn[aria-checked="true"]', '.md-mode-btn[aria-checked="false"]', '.md-toc-row']) {
           const c = await contrastOf(view, selector);
-          assert.ok(c.ratio >= min, `${theme} ${selector}: contrast ${c.ratio} < ${min} (${JSON.stringify(c)})`);
+          assert.ok(c.ratio >= (selector.endsWith('number') ? 4.5 : min), `${theme} ${selector}: contrast ${c.ratio} < ${min} (${JSON.stringify(c)})`);
         }
         // the chosen button differs from the others in more than text (background, border or outline)
         const look = await view.eval(() => {
@@ -112,11 +112,14 @@ H.suite('markdown modes in four themes (P6)', ({ test }) => {
         const raw = await view.eval(() => {
           const pre = document.querySelector('.md-wysiwyg .ProseMirror pre.fs-raw');
           const s = getComputedStyle(pre);
-          return { label: getComputedStyle(pre, '::before').content, border: s.borderLeftWidth, line: s.borderLeftStyle, other: s.borderTopStyle };
+          return { label: getComputedStyle(pre, '::before').content, title: pre.title, line: s.borderLeftStyle, color: s.borderLeftColor };
         });
-        assert.match(raw.label, /Markdown source: /);
-        assert.equal(raw.border, '3px');
-        if (theme === 'hc' || theme === 'hcl') assert.equal(raw.other, 'solid', `${theme}: a protected block has a full border in high contrast`);
+        const underlined = await view.eval(() => getComputedStyle(document.querySelector('.md-wysiwyg .ProseMirror a')).textDecorationLine);
+        assert.equal(underlined, theme.startsWith('hc') ? 'underline' : 'none', `${theme}: a link is not shown by its colour alone in high contrast`);
+        assert.equal(raw.label, '"Front matter"');
+        assert.match(raw.title, /edited as Markdown text/);
+        assert.equal(raw.line, 'dashed');
+        assert.doesNotMatch(raw.color, /, 0\)$/, 'the border shows');
         // nothing is sent just by looking at it
         assert.deepEqual(await view.posted('edit'), []);
         await shot(view, theme, 'wysiwyg');

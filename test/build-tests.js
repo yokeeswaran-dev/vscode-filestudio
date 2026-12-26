@@ -32,6 +32,8 @@ const VIEWER_EXPORTS = [
   'setCellOverlay',
   'getCellOverlay',
   'dropCellOverlay',
+  'numberFormatName',
+  'numberFormatExample',
   'pptxShapePathData',
   'pptxTextRect',
   'pptxCssGradient',

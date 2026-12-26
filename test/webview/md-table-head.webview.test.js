@@ -197,7 +197,8 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
     test(`${size}: matches of Find are never under the header`, async (h) => {
       await h.use(mdHost('t.md', DOCS[size]), { width: 900, height: 600 }, async (view) => {
         await built(view);
-        await tableAt(view, 'Main', -610);
+        const row = await view.eval(() => document.querySelector('.md-article table').tBodies[0].rows[1].getBoundingClientRect().height);
+        await tableAt(view, 'Main', -15 * row); // no row is half under the header
         const top = await view.eval(() => document.querySelector('.md-view').scrollTop);
         await find(view, 'Main');
         let m = await match(view);
@@ -313,7 +314,7 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
     });
   });
 
-  test('HTML tables with a caption or joined cells, and front matter, are as before', async (h) => {
+  test('the header of HTML tables with a caption or joined cells, and of front matter, stays in its place', async (h) => {
     const rows = '<tr><td>1</td><td>2</td></tr>'.repeat(60);
     const html = (id, inner) => `<table id="${id}">${inner}</table>\n\n`;
     const doc = `---\ntitle: x\n---\n\n${html('cap', `<caption>C</caption><thead><tr><th>a</th><th>b</th></tr></thead><tbody>${rows}</tbody>`)}${html('span', `<thead><tr><th colspan="2">a</th></tr></thead><tbody>${rows}</tbody>`)}${html('nohead', `<tbody>${rows}</tbody>`)}${html('plain', `<thead><tr><th>a</th><th>b</th></tr></thead><tbody>${rows}</tbody>`)}${tail}`;
@@ -329,7 +330,7 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
         }, i);
         o[name] = value;
       }
-      assert.deepEqual(o, { front: 'collapse,0', cap: 'collapse,0', span: 'collapse,0', nohead: 'collapse,0', plain: 'separate,1' });
+      assert.deepEqual(o, { front: 'separate,0', cap: 'separate,0', span: 'separate,0', nohead: 'separate,0', plain: 'separate,1' });
     });
   });
 
@@ -375,16 +376,18 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
   });
 
   // The room was a CSS variable on the view: every element of the article got its style again when a table came near (20-90 ms).
-  test('the room is set on the buttons of the code blocks only, also on blocks that come later', async (h) => {
+  test('the room is set only on the buttons of the code block that has the focus, also on a block that comes later', async (h) => {
     const host = mdHost('t.md', `\`\`\`js\none\n\`\`\`\n\n${DOC}`);
     await h.use(host, { width: 900, height: 600 }, async (view) => {
-      const rooms = () => view.eval(() => {
+      const rooms = (focus) => view.eval((focus) => {
+        document.querySelectorAll('.md-copy-button')[focus]?.focus({ preventScroll: true });
         const v = document.querySelector('.md-view');
         const of = (el) => getComputedStyle(el).getPropertyValue('--md-room').trim();
         return { view: getComputedStyle(v).scrollPaddingTop, article: of(document.querySelector('.md-article')), text: of(document.querySelector('.md-article h1')), tools: [...document.querySelectorAll('.md-code-tools')].map(of) };
-      });
+      }, focus);
       await tableAt(view, 'Main', -300);
-      const one = await rooms();
+      assert.deepEqual((await rooms(-1)).tools, [''], 'scrolling changes no code block');
+      const one = await rooms(0);
       assert.ok(parseFloat(one.view) > 30);
       assert.deepEqual(one, { view: one.view, article: '', text: '', tools: [one.view] });
       host.text += '\n```js\ntwo\n```\n';
@@ -392,7 +395,7 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
       await view.push(host.update());
       await settle(view);
       await new Promise((r) => setTimeout(r, 300));
-      assert.deepEqual((await rooms()).tools, [one.view, one.view]);
+      assert.deepEqual((await rooms(1)).tools, [one.view, one.view]);
     });
   });
 
@@ -509,11 +512,17 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
           const shot = async () => {
             const clip = await view.eval((name) => {
               const r = [...document.querySelectorAll('.md-article table')].find((t) => t.tHead?.textContent.trim().startsWith(name)).tHead.getBoundingClientRect();
-              return { x: Math.floor(r.left) - 1, y: Math.round(r.top), width: Math.ceil(r.width) + 2, height: Math.round(r.height) };
+              return { x: Math.floor(r.left) - 1, y: Math.round(r.top), width: Math.ceil(r.width) + 2, height: Math.floor(r.height) };
             }, name);
             await view.page.mouse.move(890, 590);
-            return view.page.screenshot({ clip, encoding: 'base64' });
+            // Without this option each picture gives the page another size for a moment: now and then the header was not moved in it.
+            return view.page.screenshot({ clip, encoding: 'base64', captureBeyondViewport: false });
           };
+          // The table starts at a whole pixel, else the first one can be under the line of the toolbar.
+          await view.eval((name) => {
+            const t = [...document.querySelectorAll('.md-article table')].find((t) => t.tHead?.textContent.trim().startsWith(name));
+            t.style.marginTop = `${100 - (t.getBoundingClientRect().top % 1)}px`;
+          }, name);
           await tableAt(view, name, 0);
           const own = await shot();
           await tableAt(view, name, -423);

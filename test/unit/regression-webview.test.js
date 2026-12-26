@@ -54,6 +54,40 @@ function copy(spec) {
 
 const range = (r0, c0, r1 = r0, c1 = c0) => ({ r0, c0, r1, c1 });
 
+// ===== TOOLBAR =====
+
+test('the number format button: a colour or a condition in a format is not read as a date or time letter', () => {
+  const cases = [
+    // Excel's built-in formats 37-40 (red negative numbers)
+    ['#,##0 ;(#,##0)', 'Number'],
+    ['#,##0 ;[Red](#,##0)', 'Number'],
+    ['#,##0.00;(#,##0.00)', 'Number'],
+    ['#,##0.00;[Red]-#,##0.00', 'Number'],
+    ['[White]0.00', 'Number'],
+    ['[Yellow]0', 'Number'],
+    ['[>=100][Blue]0;0', 'Number'],
+    ['[Red]0%', 'Percentage'],
+    ['[$-409]d-mmm-yy', 'Date'],
+    ['[h]:mm', 'Time'],
+    ['[mm]:ss', 'Time'],
+    ['[$€-407] #,##0', 'Currency'],
+  ];
+  for (const [code, name] of cases) assert.equal(V.numberFormatName(code), name, code);
+});
+
+test('a very long number format code of a damaged file is named at once', () => {
+  for (const [part, name] of [['[', 'Number'], ['[$-', 'Currency']]) {
+    const start = performance.now();
+    assert.equal(V.numberFormatName(`0${part.repeat(300_000)}`), name);
+    assert.ok(performance.now() - start < 200, `${part}: ${Math.round(performance.now() - start)} ms`);
+  }
+});
+
+test('the Percentage example rounds as the cell does (1.005 x 100 is 100.49999999999999)', () => {
+  assert.equal(V.numberFormatExample('0%', 1.005, false), '101%');
+  assert.equal(V.numberFormatExample('0%', -0.004, false), '0%');
+});
+
 // ===== FORMULA BAR =====
 
 test('H5-F16: the formula bar writes exponents like Excel (1E+21), never JavaScript style (1e+21)', () => {
@@ -140,11 +174,10 @@ test('H9-F10: Markdown links follow accessibility.underlineLinks (var(--text-lin
     const escaped = selectors.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join(',\\s*');
     return new RegExp(`(?:^|\\})\\s*${escaped}\\s*\\{([^}]*)\\}`, 'm').exec(css)?.[1];
   };
-  for (const selectors of [['.md-view .md-article a'], ['.md-view .md-article .footnote-ref a', '.md-view .md-article .footnote-backref']]) {
-    const body = ruleOf(selectors);
-    assert.ok(body, `rule ${selectors.join(', ')} exists`);
-    assert.match(body, /text-decoration: var\(--text-link-decoration, none\);/, selectors.join(', '));
-  }
+  const body = ruleOf(['.md-app .md-page a']);
+  assert.ok(body, 'the rule of all links, in Preview and Edit');
+  assert.match(body, /text-decoration: var\(--text-link-decoration, none\);/);
+  assert.doesNotMatch(ruleOf(['.md-view .md-article .footnote-ref a']), /text-decoration/);
 });
 
 // ===== SLIDES (PPTX) =====
