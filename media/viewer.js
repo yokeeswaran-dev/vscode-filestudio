@@ -1742,7 +1742,9 @@ function onInvalidate(msg) {
   // (0.2.2) This panel's own structural edit: what the user typed or asked for meanwhile stays (EDITING: own moves).
   const own = msg.meta && msg.editId !== undefined && ownMove?.editId === msg.editId ? ownMove.intent : null;
   if (!own) dropDoneText();
-  const waits = newSheetWaits();
+  // A tab with the mouse button down is drawn again below, so the browser sends no click for it: the click is done at the end.
+  const pressed = msg.meta && tabDrag && !tabDrag.moved ? tabDrag.id : undefined;
+  const waits = pressed === undefined && newSheetWaits();
   const opened = own && newSheet?.editId === msg.editId ? newSheet : null;
   if (opened) newSheet = null;
   ownMove = null;
@@ -1821,6 +1823,10 @@ function onInvalidate(msg) {
     if (opened && waits) replayKeys(opened.keys);
     else if (opened?.keys.length) setStatusMessage('What you typed for the new sheet was not kept: you went on elsewhere before it opened.', 'warn');
     else if (own && waits) keepNewSheet();
+    if (pressed !== undefined) {
+      activateSheet(sheetIndexById(pressed));
+      G.dom.scroller.focus({ preventScroll: true });
+    }
   } else {
     G.dataVersion++;
     scheduleRender();
@@ -9911,14 +9917,14 @@ const TAB_KINDS = ['sheetAdd', 'sheetRename', 'sheetDuplicate', 'sheetDelete', '
 let tabRename = null;
 /** @type {{ index: number, id: SheetId, x: number, moved: boolean, tab: HTMLElement, marker: HTMLElement | null, before: number, stop: () => void } | null} */
 let tabDrag = null;
-/** renderTabs was asked for while a tab was renamed / dragged. */
+/** renderTabs was asked for while a tab was renamed / pressed / dragged. */
 let tabsDirty = false;
 /** End of the last tab drag: the click that follows it is not a tab switch. */
 let tabDragEndAt = 0;
 
-/** @returns {boolean} renderTabs must wait (and runs when the rename / drag ends) */
+/** @returns {boolean} renderTabs must wait (and runs when the rename / press / drag ends) */
 function tabsBusy() {
-  if (!tabRename && !(tabDrag && tabDrag.moved)) return false;
+  if (!tabRename && !tabDrag) return false; // a pressed tab too: without its element the browser sends no click
   tabsDirty = true;
   return true;
 }
@@ -10179,7 +10185,10 @@ function endTabDrag(drop) {
   d.stop();
   d.marker?.remove();
   d.tab.classList.remove('fv-tab-dragging');
-  if (!d.moved) return;
+  if (!d.moved) {
+    if (tabsDirty) setTimeout(() => ((tabsDirty = false), renderTabs())); // after the click
+    return;
+  }
   tabDragEndAt = Date.now();
   const to = d.before > d.index ? d.before - 1 : d.before;
   if (drop && to !== d.index) sendEdit({ kind: 'sheetMove', sheetId: d.id, index: to });

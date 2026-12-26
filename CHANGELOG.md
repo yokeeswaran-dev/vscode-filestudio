@@ -113,6 +113,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   and a screen reader reads their names.
 - A printed page has no toolbar and no panel, and long code lines wrap.
 
+### Fixed
+
+#### Spreadsheets (`.xlsx`)
+
+- A click on a sheet tab is no longer lost when your last change (for example a duplicated sheet or a new row) is finished
+  while the mouse button is down. Before, the wrong sheet could stay open.
+
 ## [0.2.2] - 2026-12-25
 
 ### Added
