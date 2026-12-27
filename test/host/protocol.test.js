@@ -81,8 +81,11 @@ test('new non-edit messages: valid shapes accepted, bad shapes dropped', () => {
     { type: 'command', id: 'save' },
     { type: 'setMode', mode: 'wysiwyg' },
     { type: 'setMode', mode: 'text' },
+    { type: 'setMode', mode: 'vscode' },
+    { type: 'edit', editId: 3, baseVersion: 1, intent: { kind: 'mdText', edits: [{ start: 0, end: 1, oldText: 'a', text: 'b' }], raw: true } },
     { type: 'setMode', mode: 'preview' },
     { type: 'flushed', id: 9 },
+    { type: 'flushed', id: 9, ok: false },
     { type: 'setWhitePage', on: true },
     { type: 'setWhitePage', on: false },
   ];

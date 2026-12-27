@@ -114,12 +114,14 @@ Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
   **full screen** with zoom (+, -, Ctrl+wheel), pan (drag or arrow keys) and fit (0). Esc closes it.
 - Point at a **code block** to see its buttons: **Copy**, and **Wrap long lines** when a line does not fit. They stay in reach
   while you read a long block. Wrapping changes only the view, never the file or the copied text.
-- Toolbar: **Preview**, **Edit** (edit the formatted document directly) and **Text edit** (switch this tab to VS Code's
-  plain text editor at the same place). To come back in the same mode and at the same place, press **Ctrl+Shift+V**
-  (**Cmd+Shift+V** on macOS) or click **Back to Preview** / **Back to Edit** in the status bar.
-- In the Preview: **find** with Ctrl+F (Enter / Shift+Enter: next / previous match), and **zoom** with Ctrl+= / Ctrl+- /
+- Toolbar: **Preview**, **Edit** (edit the formatted document directly) and **Text edit** (edit the Markdown source).
+  The reading place, the caret and undo go along when you switch. **More** (`…`) > **Open in VS Code text editor** shows the file in
+  VS Code's own editor in this tab. To come back in the same mode and at the same place, press **Ctrl+Shift+V**
+  (**Cmd+Shift+V** on macOS) or click **Back to Preview** / **Back to Edit** / **Back to Text edit** in the status bar.
+- In the Preview and in Text edit: **find** with Ctrl+F (Enter / Shift+Enter: next / previous match; in Text edit Ctrl+H
+  replaces), and **zoom** with Ctrl+= / Ctrl+- /
   Ctrl+0, Ctrl+wheel or the buttons in the toolbar. Ctrl+wheel over a diagram zooms the diagram.
-  In a narrow panel these buttons and **Text edit** are in the **More** menu (`…`).
+  In a narrow panel these buttons are in the **More** menu (`…`).
 - A link to another Markdown file opens in the FileStudio Preview, at the linked heading. To open it in the text editor,
   set VS Code's `markdown.preview.openMarkdownLinks` to `inEditor`.
 - The Preview follows VS Code's settings `markdown.preview.breaks`, `linkify`, `typographer`, `lineHeight`, `fontSize` and
@@ -208,7 +210,7 @@ Not yet. Save them as `.docx`, `.xlsx` or `.pptx` first.
 **Can I edit the files?**
 Yes: cells, rows, columns, sorting, cell formatting and sheets in `.xlsx` workbooks (cells from 0.2.0, the rest
 from 0.2.2), delimited text files `.csv` `.tsv` `.psv` `.ssv` (from 0.2.1), and
-Markdown files (Edit mode and task checkboxes; Text edit uses VS Code's own text editor). Word, PDF and PowerPoint
+Markdown files (Edit, Text edit and task checkboxes). Word, PDF and PowerPoint
 files are view-only in FileStudio.
 
 **Will saving change parts of my workbook that I did not edit?**
@@ -304,7 +306,7 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   the header is higher than 40 % of the panel.
 - In Markdown, a switch between Preview and Edit goes to the start of a list, of a code block inside a quote, of an HTML
   block or table, and of a paragraph with many lines, not to the line you were reading inside it.
-- The page zoom of the Markdown Preview goes back to 100 % after **Text edit**. The line wrap of a code block is not
+- The page zoom of the Markdown Preview goes back to 100 % after **Open in VS Code text editor**. The line wrap of a code block is not
   kept after you close the tab.
 - **White page** is for `.xlsx` files in dark themes. It is not there in light and high contrast themes or for text tables.
 - **Outside borders** need selected cells, not whole rows or columns.

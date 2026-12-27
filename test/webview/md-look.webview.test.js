@@ -350,7 +350,7 @@ Text ${i} c.${' and some more'.repeat(20)}
       };
       await rows('preview');
       await view.page.click('.fv-more');
-      assert.deepEqual(await menu(), ['Text edit', 'Find', 'Zoom out', 'Reset zoom (100%)', 'Zoom in']);
+      assert.deepEqual(await menu(), ['Find', 'Zoom out', 'Reset zoom (100%)', 'Zoom in', 'Open in VS Code text editor']);
       await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].find((e) => /^Find/.test(e.textContent)).click());
       assert.equal(await view.eval(() => document.activeElement.closest('.md-find') !== null), true, 'find is open and has the focus');
       await view.page.keyboard.press('Escape');
@@ -358,10 +358,11 @@ Text ${i} c.${' and some more'.repeat(20)}
       await waitEditor(view);
       await rows('wysiwyg');
       await view.page.click('.fv-more');
-      assert.deepEqual(await menu(), ['Text edit', 'Insert']);
+      assert.deepEqual(await menu(), ['Insert', 'Open in VS Code text editor']);
+      await view.page.keyboard.press('End');
       await view.page.keyboard.press('Enter');
       await view.settle();
-      assert.equal((await view.posted('setMode')).at(-1).mode, 'text');
+      assert.equal((await view.posted('setMode')).at(-1).mode, 'vscode');
     });
   });
 });

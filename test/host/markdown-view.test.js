@@ -17,9 +17,10 @@ const stateOf = (m) => m.editState ?? m.state;
  * Opens `text` as a Markdown panel (the file on disk holds `disk`, default = the same text) and waits for the init and
  * for the save check to finish (editState.kinds has 'mdText' or the check said something else).
  */
-async function openMd(name, text, { disk = text, settle = true } = {}) {
+async function openMd(name, text, { disk = text, settle = true, encoding = 'utf8' } = {}) {
   const uri = writeTmp(name, disk);
   const document = new T.FakeTextDocument(uri, text);
+  document.encoding = encoding;
   T.textDocuments.set(uri.toString(), document);
   const panel = T.createPanel();
   new host.TextViewerProvider(extensionUri, 'markdown').resolveCustomTextEditor(document, panel, token);
@@ -449,15 +450,15 @@ test('Preview mode: a save does not wait for any flush', async () => {
   assert.equal(lastOf(opened.panel, 'flushRequest'), undefined);
 });
 
-// ===== Text edit =====
+// ===== VS Code's text editor =====
 
 function textEditCalls() {
   return callsOf('executeCommand').filter((c) => c[1] === 'vscode.openWith');
 }
 
-test('Text edit switches the same tab to the plain text editor (vscode.openWith default) and opens no split view', async () => {
+test('"Open in VS Code text editor" switches the same tab to the plain text editor (vscode.openWith default) and opens no split view', async () => {
   const opened = await openMd('textedit.md', DOC);
-  opened.panel.send({ type: 'setMode', mode: 'text' });
+  opened.panel.send({ type: 'setMode', mode: 'vscode' });
   await waitFor(() => textEditCalls().length === 1, 3000, 'vscode.openWith');
   assert.equal(textEditCalls()[0][2].toString(), opened.uri.toString());
   assert.equal(textEditCalls()[0][3], 'default', 'the plain text editor');
@@ -465,11 +466,11 @@ test('Text edit switches the same tab to the plain text editor (vscode.openWith 
   assert.equal(opened.document.getText(), DOC);
 });
 
-test('Text edit in Edit mode: typing the editor has not sent yet is flushed before the tab is switched', async () => {
-  const opened = await openMd('textedit-flush.md', DOC);
-  await setMode(opened, 'wysiwyg');
+for (const mode of ['wysiwyg', 'text']) test(`VS Code's text editor from ${mode} mode: typing the page has not sent yet is flushed before the tab is switched`, async () => {
+  const opened = await openMd(`textedit-flush-${mode}.md`, DOC);
+  await setMode(opened, mode);
   opened.panel.posted.length = 0;
-  opened.panel.send({ type: 'setMode', mode: 'text' });
+  opened.panel.send({ type: 'setMode', mode: 'vscode' });
   const request = await waitFor(() => lastOf(opened.panel, 'flushRequest'), 3000, 'flushRequest');
   await tick(30);
   assert.equal(textEditCalls().length, 0, 'waits for the flush');
@@ -477,14 +478,26 @@ test('Text edit in Edit mode: typing the editor has not sent yet is flushed befo
   await waitFor(() => textEditCalls().length === 1, 3000, 'vscode.openWith');
 });
 
-test('Text edit in Edit mode without a flush answer: the tab stays open (its typing is not lost) and a warning asks to try again', async () => {
-  const opened = await openMd('textedit-noflush.md', DOC);
-  await setMode(opened, 'wysiwyg');
+for (const mode of ['wysiwyg', 'text']) test(`VS Code's text editor from ${mode} mode without a flush answer: the tab stays open (its typing is not lost) and a warning asks to try again`, async () => {
+  const opened = await openMd(`textedit-noflush-${mode}.md`, DOC);
+  await setMode(opened, mode);
   T.calls.length = 0;
-  opened.panel.send({ type: 'setMode', mode: 'text' });
+  opened.panel.send({ type: 'setMode', mode: 'vscode' });
   await waitFor(() => callsOf('warning').length === 1, 3000, 'warning');
-  assert.match(callsOf('warning')[0][1], /last typing is not saved yet\. Try Text edit again/);
+  assert.match(callsOf('warning')[0][1], /last typing is not in the file yet.*Try VS Code's text editor again/);
   await tick(50);
+  assert.equal(textEditCalls().length, 0, 'the FileStudio tab must not be closed');
+});
+
+test('VS Code\'s text editor when the page says its typing was refused (flushed, ok false): the tab stays open', async () => {
+  const opened = await openMd('textedit-refused.md', DOC);
+  await setMode(opened, 'text');
+  opened.panel.posted.length = 0;
+  T.calls.length = 0;
+  opened.panel.send({ type: 'setMode', mode: 'vscode' });
+  const request = await waitFor(() => lastOf(opened.panel, 'flushRequest'), 3000, 'flushRequest');
+  opened.panel.send({ type: 'flushed', id: request.id, ok: false });
+  await waitFor(() => callsOf('warning').length === 1, 900, 'warning before the time limit of the flush');
   assert.equal(textEditCalls().length, 0, 'the FileStudio tab must not be closed');
 });
 
@@ -493,6 +506,91 @@ test('Text edit works for a read-only document and when editing is switched off 
   const opened = await openMd('locked/textedit.md', DOC);
   T.config.set('fileStudio.markdown.editing', false);
   opened.panel.send({ type: 'setMode', mode: 'text' });
+  await waitFor(() => textEditCalls().length === 1, 3000, 'vscode.openWith');
+});
+
+// ===== Text edit in the panel (0.2.4) =====
+
+/** An edit of Text edit. */
+function sendRaw(opened, oldText, text, extra = {}) {
+  const { document, panel } = opened;
+  const start = document.getText().indexOf(oldText);
+  const editId = nextEditId++;
+  panel.posted.length = 0;
+  panel.send({ type: 'edit', editId, baseVersion: extra.baseVersion ?? document.version, intent: { kind: 'mdText', raw: true, edits: [{ start, end: start + oldText.length, oldText, text }] } });
+  return waitFor(() => panel.posted.find((m) => m.type === 'editResult' && m.editId === editId), 3000, 'editResult');
+}
+
+test('Text edit is a mode of the panel: only the source and the headings are sent, and the tab stays', async () => {
+  const opened = await openMd('text14.md', DOC);
+  const update = await setMode(opened, 'text');
+  assert.deepEqual([update.mode, update.html, update.blocks, update.source, update.toc.length], ['text', '', undefined, DOC, 1]);
+  assert.equal(textEditCalls().length, 0);
+});
+
+test('Text edit takes text the check of Edit mode would refuse, keeps CRLF, answers first and sends the headings after a pause', async () => {
+  const source = '# A\r\n\r\n| a | b |\r\n|---|---|\r\n| 1 | 2 |\r\n';
+  const opened = await openMd('text15.md', source);
+  await setMode(opened, 'text');
+  const result = await sendRaw(opened, '|---|---|\r\n', '\n```\n');
+  assert.equal(result.accepted, true);
+  assert.equal(opened.document.getText(), source.replace('|---|---|\r\n', '\r\n```\r\n'));
+  assert.equal(lastOf(opened.panel, 'markdownUpdate'), undefined, 'the page has this text already');
+  const update = await waitFor(() => lastOf(opened.panel, 'markdownUpdate'), 3000, 'the headings');
+  assert.equal(update.version, result.version);
+});
+
+test('Text edit: a character the file encoding cannot hold is named, the save warns, and the page is asked again after it', async () => {
+  const text = '# Z\u00fcrich\n';
+  const opened = await openMd('text15w.md', text, { disk: Buffer.from(text, 'latin1'), encoding: 'windows1252' });
+  await setMode(opened, 'text');
+  const refused = await sendRaw(opened, '\n', ' \u00e9 \u2192 \ud83d\ude00 \u2192\n');
+  assert.equal(refused.accepted, false);
+  assert.deepEqual(refused.lost, ['\u2192', '\ud83d\ude00']);
+  assert.match(refused.reason, /^Not in the file: \u2192 \ud83d\ude00 \(underlined\).*windows1252/);
+  assert.equal((await sendRaw(opened, '\n', ' \u00e9   \n')).accepted, true);
+  // A save: the page tries once more, is refused again, and the user is told.
+  T.calls.length = 0;
+  opened.panel.posted.length = 0;
+  const flushes = () => opened.panel.posted.filter((m) => m.type === 'flushRequest');
+  const saved = opened.document.save();
+  await waitFor(() => flushes().length === 1, 3000, 'flushRequest');
+  const again = flushes()[0];
+  const at = opened.document.getText().length - 1;
+  opened.panel.send({ type: 'edit', editId: nextEditId++, baseVersion: opened.document.version, intent: { kind: 'mdText', raw: true, edits: [{ start: at, end: at, oldText: '', text: '\u2192' }] } });
+  opened.panel.send({ type: 'flushed', id: again.id, ok: false });
+  await saved;
+  assert.match(callsOf('warning')[0]?.[1] ?? '', /saved without \u2192/);
+  await waitFor(() => flushes().length === 2, 3000, 'asked again after the save');
+  opened.panel.send({ type: 'flushed', id: flushes()[1].id });
+});
+
+test('Text edit on an old version is refused as stale, and the new text is sent', async () => {
+  const opened = await openMd('text15b.md', DOC);
+  await setMode(opened, 'text');
+  const result = await sendRaw(opened, 'hello', 'bye', { baseVersion: opened.document.version - 1 });
+  assert.deepEqual([result.accepted, result.code], [false, 'stale']);
+  assert.ok(opened.panel.posted.some((m) => m.type === 'markdownUpdate' && m.mode === 'text'));
+  assert.equal(opened.document.getText(), DOC);
+});
+
+test('Text edit: a save asks the page for its typing first', async () => {
+  const opened = await openMd('text15c.md', DOC);
+  await setMode(opened, 'text');
+  opened.panel.posted.length = 0;
+  const saving = T.fireWillSave(opened.document);
+  const request = await waitFor(() => lastOf(opened.panel, 'flushRequest'), 3000, 'flushRequest');
+  opened.panel.send({ type: 'flushed', id: request.id });
+  await saving;
+});
+
+test('Text edit of a read-only file shows the source here; a file over 2,000,000 characters opens in VS Code\'s text editor', async () => {
+  T.config.set('files.readonlyInclude', { '**/locked/**': true });
+  const locked = await openMd('locked/text20.md', DOC);
+  assert.equal((await setMode(locked, 'text')).mode, 'text');
+  const big = await openMd('text20.md', 'word word\n'.repeat(200_001));
+  assert.equal(big.init.limits.text, false);
+  big.panel.send({ type: 'setMode', mode: 'text' });
   await waitFor(() => textEditCalls().length === 1, 3000, 'vscode.openWith');
 });
 

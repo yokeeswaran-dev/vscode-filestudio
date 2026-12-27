@@ -267,7 +267,7 @@
           "default": true,
           "scope": "resource",
           "order": 3,
-          "description": "Allow FileStudio to change Markdown files (Edit mode and task checkboxes). Text edit uses VS Code's own text editor and is not affected. Has no effect when fileStudio.editing.enabled is off."
+          "description": "Allow FileStudio to change Markdown files (Edit, Text edit and task checkboxes). When it is off, the Text edit button opens VS Code's own text editor. Has no effect when fileStudio.editing.enabled is off."
         },
         "fileStudio.markdown.defaultMode": {
           "type": "string",
@@ -291,13 +291,13 @@
           ],
           "default": "preview",
           "scope": "resource",
-          "description": "Mode used when a Markdown file is opened with FileStudio: preview or edit. The toolbar can switch the mode of each open view, and its Text edit button shows the file in VS Code's text editor. To come back from Text edit in the same mode and at the same place, press Ctrl+Shift+V (Cmd+Shift+V on macOS) or click Back to Preview / Back to Edit in the status bar. The old values split and wysiwyg still work (split = preview, wysiwyg = edit)."
+          "description": "Mode used when a Markdown file is opened with FileStudio: preview or edit. The toolbar can switch the mode of each open view, also to Text edit (the Markdown source). Its More menu can show the file in VS Code's own text editor. To come back from there in the same mode and at the same place, press Ctrl+Shift+V (Cmd+Shift+V on macOS) or click Back to Preview / Back to Edit in the status bar. The old values split and wysiwyg still work (split = preview, wysiwyg = edit)."
         },
         "fileStudio.markdown.doubleClickToTextEdit": {
           "type": "boolean",
           "default": false,
           "scope": "resource",
-          "description": "Double-click in the Markdown Preview to open Text edit (VS Code's text editor) at that line. Links, checkboxes, buttons and diagrams keep their own click."
+          "description": "Double-click in the Markdown Preview to open Text edit at that line. Links, checkboxes, buttons and diagrams keep their own click."
         },
         "fileStudio.xlsx.backupOnSave": {
           "type": "boolean",
@@ -321,6 +321,14 @@
     "test:webview": "npm run build && node test/build-tests.js && cd test/webview && node --test --test-concurrency=1 --test-reporter=spec \"*.webview.test.js\""
   },
   "dependencies": {
+    "@codemirror/autocomplete": "6.20.4",
+    "@codemirror/commands": "6.11.1",
+    "@codemirror/lang-markdown": "6.5.2",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/search": "6.7.2",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.43.15",
+    "@lezer/highlight": "1.2.5",
     "@milkdown/crepe": "7.22.3",
     "@milkdown/kit": "7.22.3",
     "dompurify": "^3.4.16",

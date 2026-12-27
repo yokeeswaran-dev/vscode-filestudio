@@ -7,6 +7,31 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+#### Markdown (`.md`)
+
+- **Text edit is now part of the FileStudio tab**: Preview, Edit and Text edit are three modes of one panel. Before, Text edit
+  closed the tab and opened VS Code's text editor. You see the Markdown source with colours, line numbers and wrapped lines.
+- The line at the top and the caret stay at the same place when you switch between the three modes.
+- Undo and redo go on over all three modes, and only the characters you change are written: line ends, tabs and spaces of
+  the rest of the file stay as they are.
+- In Text edit, Enter goes on with a list, Tab and Shift+Tab move a list item in or out, and **Ctrl+B**, **Ctrl+I** and **Ctrl+K**
+  set bold, italic and a link. Alt+click adds one more caret. Esc and then Tab leaves the text.
+- Text edit has **find and replace** (Ctrl+F, Ctrl+H) with match case and whole word, the table of contents, zoom and
+  Full width.
+- In a file that is not UTF-8, a character its encoding cannot hold (for example `→`) is underlined and stays out of the
+  file; everything else you type is written, and a save tells you what is missing.
+- The **More** menu (`…`) has **Open in VS Code text editor**. Ctrl+Shift+V brings you back from there, as before.
+
+### Changed
+
+#### Markdown (`.md`)
+
+- When editing is switched off in the settings, or the file has more than 2 million characters, the Text edit button still
+  opens VS Code's own text editor.
+- The setting **Double Click To Text Edit** opens the new Text edit at the line you click.
+
 ## [0.2.3] - 2026-12-26
 
 ### Changed

@@ -592,7 +592,16 @@ const dblclick = async (view, selector, at = {}) => {
   await view.page.mouse.click(box.x + Math.min(20, box.w / 2), box.y + box.h * (at.y ?? 0.5), { count: 2 });
   await view.settle();
 };
-const textRequests = async (view) => (await view.posted('setMode')).filter((m) => m.mode === 'text').map((m) => m.line);
+/** The lines at which Text edit was opened: the caret is there. Goes back to the Preview. */
+const textLine = async (view) => {
+  await view.page.waitForFunction(() => document.querySelector('.md-text:not([hidden]) .cm-activeLineGutter') && document.activeElement.matches('.cm-content'), { timeout: 20000, polling: 50 });
+  const line = await view.eval(() => Number(document.querySelector('.cm-activeLineGutter').textContent) - 1);
+  await view.page.click('.md-mode-btn[data-mode="preview"]');
+  await view.page.waitForSelector('.md-view:not([hidden])');
+  await view.settle();
+  return line;
+};
+const textRequests = async (view) => (await view.posted('setMode')).filter((m) => m.mode === 'text');
 
 H.suite('markdown preview: double-click (M3)', ({ test }) => {
   test('off (the default): a double-click only selects a word', async (h) => {
@@ -613,11 +622,11 @@ H.suite('markdown preview: double-click (M3)', ({ test }) => {
       await dblclick(view, '.md-article .md-copy-button');
       await dblclick(view, '.md-toolbar .md-status');
       assert.deepEqual(await textRequests(view), []);
-      await dblclick(view, '.md-article h1', { y: 0.9 });
-      await dblclick(view, '.md-article > p');
-      await dblclick(view, '.md-article pre', { y: 0.95 });
-      const lines = await textRequests(view);
-      assert.equal(lines.length, 3);
+      const lines = [];
+      for (const [selector, at] of [['h1', { y: 0.9 }], ['> p'], ['pre', { y: 0.95 }]]) {
+        await dblclick(view, `.md-article ${selector}`, at);
+        lines.push(await textLine(view));
+      }
       assert.equal(lines[0], 0);
       assert.ok(lines[1] === 2 || lines[1] === 3, String(lines[1]));
       const last = CLICK_DOC.split('\n').indexOf('code 4');

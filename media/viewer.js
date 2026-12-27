@@ -11743,6 +11743,8 @@ function showMarkdown(msg) {
     const own = mdx.reloaded && startLine !== null ? null : mdReadSavedScroll();
     const saved = own ?? (startLine === null ? null : { line: startLine, offset: 0, top: 0 });
     mdx.startLine = !own && mode === 'wysiwyg' ? startLine : null;
+    if (mode === 'text') mdx.place = { top: saved?.line ? { line: saved.line, ch: 0 } : null, caret: null };
+    mdx.rendered = msg.mode === 'preview' || html ? mdState.source : null;
     const raws = mdParseBlocks(html);
     // Large documents: the first blocks now (through the restored position), the rest progressively (MD_FIRST_PAINT_CHARS).
     const eager = large ? mdEagerBlockCount(raws, saved) : raws.length;
@@ -11763,6 +11765,7 @@ function showMarkdown(msg) {
     mdZoomInit();
     listen(window, 'keydown', mdPreviewOnKeyDown, true);
     listen(window, 'keydown', mdJumpOnKeyDown, true);
+    listen(window, 'keydown', mdtOnKeyDown, true);
     listen(window, 'resize', mdShowStatus);
 
     mdHoldOnResize(view, article, mdState.scroll);
@@ -11819,17 +11822,24 @@ function updateMarkdown(msg) {
     const sameSource = !mdState.pending && msg.source === mdState.source;
     mdAcceptMessage(msg);
     if (mdFrameOnUpdate(msg)) return; // WYSIWYG / frame (P6)
+    const { source } = mdState;
     if (html === mdState.html) {
       // Same output (the change did not affect the rendering): only the document version moved on. A pending
       // update for this html stamps the latest version itself when it lands.
       if (!mdState.pending) {
         mdState.article.dataset.version = String(mdState.version);
         mdTasksAfterRender(mdState.article);
+        mdx.rendered = source;
+        mdPreviewFromText();
       }
       return;
     }
     mdState.html = html;
     mdPatchArticle(html, sameSource)
+      .then(() => {
+        mdx.rendered = source;
+        mdPreviewFromText();
+      })
       .then(mdPreviewToStartLine)
       .then(mdTocCurrentSoon)
       .catch((err) => mdFail(err, 'Could not update the Markdown preview.', true));
@@ -11868,10 +11878,12 @@ function mdApplyPreview(preview) {
   const newFont = fontSize !== old.fontSize || fontFamily !== old.fontFamily || fullWidth !== old.fullWidth;
   const place = view && article && !view.hidden && (newFont || lineHeight !== old.lineHeight) ? mdTakePlace(view, article) : null;
   const putEditor = newFont ? mdwTakePlace() : null;
+  const putText = newFont ? mdtKeep() : null;
   view?.style.setProperty('--md-line-height', typeof lineHeight === 'number' ? String(lineHeight) : '');
   mdApplyFont();
   if (view && article) mdPutPlace(view, article, place);
   putEditor?.();
+  putText?.();
 }
 
 /** `previewSettings` (a font setting in Edit, Full width in another panel). @param {Extract<HostMessage, { type: 'previewSettings' }>} msg */
@@ -15268,7 +15280,7 @@ function mdOnScrollToFragment(msg) {
  * @param {number | undefined} line
  */
 function mdGoToLink(article, id, fragment, line) {
-  if (mdState.mode === 'wysiwyg') {
+  if (mdState.mode !== 'preview') {
     const name = id.replace(/^user-content-/i, '');
     const entry = mdState.toc.find((t) => t.slug === name) ?? mdState.toc.find((t) => t.slug.toLowerCase() === name.toLowerCase());
     const to = entry?.line ?? line ?? mdAnchorLine(name);
@@ -15276,7 +15288,10 @@ function mdGoToLink(article, id, fragment, line) {
       mdNoTarget(id);
       return;
     }
-    if (mdw.ready) mdwScrollToLine(to);
+    if (mdState.mode === 'text') {
+      if (mdt.ready) mdtGoToLine(to);
+      else mdx.place = { top: { line: to, ch: 0 }, caret: null };
+    } else if (mdw.ready) mdwScrollToLine(to);
     else [mdx.startLine, mdx.shift] = [to, null];
     return;
   }
@@ -15513,14 +15528,14 @@ function mdFail(err, message, canReopenAsText) {
 }
 
 // ----- MARKDOWN: FRAME & TOOLBAR -----
-// (v0.2.0, P6; contract §9.1) The preview sits in `div.md-app`: a toolbar (TOC toggle, the radiogroup Preview | Edit, the
-// button "Text edit", a status text and "Edit anyway") over `div.md-body` = [`nav.md-toc` | `.md-view` | `.md-wysiwyg`]. `.md-view`
+// (v0.2.0, P6; contract §9.1) The preview sits in `div.md-app`: a toolbar (TOC toggle, the radiogroup Preview | Edit | Text edit,
+// a status text and "Edit anyway") over `div.md-body` = [`nav.md-toc` | `.md-view` | `.md-wysiwyg` | `.md-text`]. `.md-view`
 // stays the scroller of the preview. The mode is per panel: the host's `defaultMode` is only the start; the toolbar
-// choice is kept in the webview state (`markdownMode`) and reported to the host with `setMode` (the host sends blocks, not html, for Edit;
-// "Text edit" is no mode: it asks the host to reopen this tab in VS Code's text editor). A mode that cannot be used (kill switch,
+// choice is kept in the webview state (`markdownMode`) and reported to the host with `setMode` (the host sends blocks for Edit and
+// only the source for Text edit, not html). "Open in VS Code text editor" (More) and a Text edit that is off reopen this tab there. A mode that cannot be used (kill switch,
 // read-only file, too large, wrong encoding) stays focusable with `aria-disabled` and says why.
 
-/** @typedef {'preview' | 'wysiwyg'} MdMode  ('wysiwyg' is the id of the mode users see as "Edit") */
+/** @typedef {'preview' | 'wysiwyg' | 'text'} MdMode  ('wysiwyg' is the id of the mode users see as "Edit") */
 /**
  * @typedef {object} MdFrame
  * @property {HTMLElement} app
@@ -15529,11 +15544,12 @@ function mdFail(err, message, canReopenAsText) {
  * @property {HTMLButtonElement} tocBtn
  * @property {Record<MdMode, HTMLButtonElement>} radios
  * @property {HTMLElement} status  polite live region of the toolbar
- * @property {HTMLElement} viewTools  Back, find and zoom (hidden in Edit)
+ * @property {HTMLElement} viewTools  Back, find and zoom (hidden in Edit; Back only in the Preview)
  * @property {HTMLButtonElement} insertBtn  (0.2.3) "Insert" (Edit only)
  * @property {HTMLElement} widthBtn  (0.2.3) "Full width"
  * @property {HTMLButtonElement} anyway  "Edit anyway" (hidden unless the host offers it)
  * @property {HTMLElement} wysiwyg  `.md-wysiwyg`: the editor's holder (hidden unless the mode is WYSIWYG)
+ * @property {HTMLElement} text  (0.2.4) `.md-text`: the holder of Text edit
  */
 /**
  * @typedef {object} MdAvailability  whether the WYSIWYG editor may be shown, and may be typed in
@@ -15542,9 +15558,9 @@ function mdFail(err, message, canReopenAsText) {
  */
 
 const MD_STATE_MODE_KEY = 'markdownMode';
-const MD_MODES = /** @type {MdMode[]} */ (['preview', 'wysiwyg']);
-const MD_MODE_LABELS = { preview: 'Preview', wysiwyg: 'Edit' };
-const MD_TEXT_EDIT_TITLE = `Text edit: show this file in VS Code's text editor in this tab. To come back: ${/Mac/.test(navigator.platform) ? 'Cmd' : 'Ctrl'}+Shift+V, or Back to Preview / Edit in the status bar.`;
+const MD_MODES = /** @type {MdMode[]} */ (['preview', 'wysiwyg', 'text']);
+const MD_MODE_LABELS = { preview: 'Preview', wysiwyg: 'Edit', text: 'Text edit' };
+const MD_VSCODE_TITLE = `Show this file in VS Code's own text editor in this tab. To come back: ${/Mac/.test(navigator.platform) ? 'Cmd' : 'Ctrl'}+Shift+V, or the Back button in the status bar.`;
 /** A message in the status line (an edit that was refused, a mode that is off) stays this long, then the base text returns. */
 const MD_STATUS_MS = 6000;
 const MD_FRAME_ICONS = {
@@ -15560,7 +15576,7 @@ const MD_FRAME_ICONS = {
 const mdx = {
   /** @type {EditState | null} */
   editState: null,
-  /** @type {{ wysiwyg: boolean, reason?: string, weight?: number } | null} */
+  /** @type {{ wysiwyg: boolean, reason?: string, weight?: number, text?: boolean } | null} */
   limits: null,
   eol: /** @type {'\n' | '\r\n'} */ ('\n'),
   /** @type {MdSourceBlock[] | null} */
@@ -15581,6 +15597,19 @@ const mdx = {
    * (at 100 % zoom). @typedef {{ line: number, start: number, end: number }} MdShift
    */
   shift: /** @type {MdShift | null} */ (null),
+  /** (0.2.4) From or to Text edit: the place the new mode takes when it is ready. @type {MdSourcePlace | null} */
+  place: /** @type {MdSourcePlace | null} */ (null),
+  /** (0.2.4) The place last put into a mode and the scroll place that gave. @type {{ mode: MdMode, source: string, scroll: number, top: MdSpot | null } | null} */
+  placed: /** @type {any} */ (null),
+  /** (0.2.4) Text edit -> Preview: the timer until the old text says that it waits; `waiting`: it says so. */
+  waitTimer: 0,
+  waiting: false,
+  /** (0.2.4) Find was asked for before the Preview was on screen. */
+  findSoon: false,
+  /** (0.2.4) The caret of the last editor, while the Preview is shown. @type {MdSpot | null} */
+  caret: /** @type {MdSpot | null} */ (null),
+  /** (0.2.4) The source the html of the Preview was made from (Edit and Text edit get none). @type {string | null} */
+  rendered: /** @type {string | null} */ (null),
   /** (0.2.2) This page was loaded again after the Edit mode editor did not load. */
   reloaded: false,
   /** (0.2.2) The host was asked to load the page again. */
@@ -15606,11 +15635,18 @@ function mdAcceptEditing(msg) {
 function mdStartMode(/** @type {string | undefined} */ hostMode) {
   const stored = /** @type {unknown} */ (getStateKey(MD_STATE_MODE_KEY));
   const wanted = MD_MODES.find((m) => m === stored) ?? MD_MODES.find((m) => m === hostMode) ?? 'preview';
-  return wanted === 'wysiwyg' && mdWysiwygAvailability().state === 'disabled' ? /** @type {MdMode} */ ('preview') : wanted;
+  return wanted !== 'preview' && mdAvailability(wanted).state === 'disabled' ? /** @type {MdMode} */ ('preview') : wanted;
 }
 
-/** (0.2.2) The source line at the top of the panel, for Text edit (the Preview stays on screen while Edit loads). */
+/** Whether a mode can be shown now. @param {MdMode} mode @returns {MdAvailability} */
+function mdAvailability(mode) {
+  return mode === 'wysiwyg' ? mdWysiwygAvailability() : mode === 'text' ? mdTextAvailability() : { state: 'ok', reason: '' };
+}
+
+/** (0.2.2) The source line at the top of the panel, for VS Code's text editor (the last mode stays on screen while another loads). */
 function mdTopLine() {
+  if (mdState.mode === 'text' && mdt.ready) return mdtLineAtTop();
+  if (mdx.place) return mdx.place.top?.line ?? 0;
   return Math.floor(mdState.mode === 'wysiwyg' && mdw.ready ? mdwLineAtTop() : mdLineAtTop());
 }
 
@@ -15640,14 +15676,16 @@ function mdBuildFrame(view) {
   const group = h('div', { class: 'md-modes fv-group fv-seg', role: 'radiogroup', 'aria-label': 'Markdown view' });
   for (const mode of MD_MODES) {
     const button = /** @type {HTMLButtonElement} */ (
-      h('button', { class: 'md-mode-btn fv-seg-btn', type: 'button', role: 'radio', 'aria-checked': 'false', tabindex: '-1', dataset: { mode, label: MD_MODE_LABELS[mode] }, onclick: () => mdChooseMode(mode) }, MD_MODE_LABELS[mode])
+      h('button', { class: 'md-mode-btn fv-seg-btn', type: 'button', role: 'radio', 'aria-checked': 'false', tabindex: '-1', dataset: { mode, label: MD_MODE_LABELS[mode] }, onclick: (/** @type {MouseEvent} */ e) => mdChooseMode(mode, { focus: e.detail > 0 }) }, MD_MODE_LABELS[mode])
     );
     radios[mode] = button;
     group.append(button);
   }
   group.addEventListener('keydown', mdOnModeKeyDown);
-  // "Text edit" is an action, not a mode: a plain button with its own look, no radio state and no data-mode.
-  const textBtn = h('button', { class: 'md-text-btn fv-btn fv-btn-secondary fv-overflow', type: 'button', title: MD_TEXT_EDIT_TITLE, onclick: () => post({ type: 'setMode', mode: 'text', line: mdTopLine() }) }, 'Text edit');
+  // The editor is there at the click. (After a broken load it must wait for mdwDropFileCache; mdtReady reports a failure.)
+  for (const type of ['pointerenter', 'focus']) radios.text.addEventListener(type, () => mdx.reloaded || mdTextAvailability().state === 'disabled' || void mdtLoad().catch(() => {}));
+  // Never in the bar itself (viewer.css): an entry of More at every width.
+  const vscodeBtn = h('button', { class: 'md-vscode-btn', type: 'button', title: MD_VSCODE_TITLE, onclick: () => post({ type: 'setMode', mode: 'vscode', line: mdTopLine() }) }, 'Open in VS Code text editor');
   const tocBtn = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'fv-icon-btn md-toc-btn', type: 'button', title: 'Table of contents', 'aria-label': 'Table of contents', 'aria-pressed': 'false', 'aria-controls': 'md-toc', onclick: () => mdTocToggle() }, icon(MD_FRAME_ICONS.toc))
   );
@@ -15661,18 +15699,19 @@ function mdBuildFrame(view) {
     h('button', { class: 'md-insert-btn fv-btn fv-btn-secondary fv-overflow', type: 'button', hidden: true, title: 'Insert a heading, list, table or code here. Or type / in an empty line.', onclick: mdwInsert }, icon(MD_FRAME_ICONS.insert), 'Insert')
   );
   /** @type {HTMLElement} */
-  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, textBtn, status, anyway, viewTools, insertBtn, widthBtn, buildMoreButton(() => toolbar));
+  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, status, anyway, viewTools, insertBtn, widthBtn, vscodeBtn, buildMoreButton(() => toolbar));
   const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true }, ...mdTocParts());
   const wysiwyg = h('div', { class: 'md-wysiwyg', hidden: true });
-  const body = h('div', { class: 'md-body' }, toc, view, wysiwyg, mdBuildFind());
+  const text = h('div', { class: 'md-text', hidden: true });
+  const body = h('div', { class: 'md-body' }, toc, view, wysiwyg, text, mdBuildFind());
   // In a narrow panel the contents lie over the page: a click on the page closes them.
   body.addEventListener('pointerdown', ({ target }) => target instanceof Node && !toc.contains(target) && mdTocFloats() && mdTocShow(false));
   const app = h('div', { class: 'md-app', dataset: { mode: mdState.mode } }, toolbar, body);
-  mdFrame = { app, body, toc, tocBtn, radios: /** @type {Record<MdMode, HTMLButtonElement>} */ (radios), status, viewTools, insertBtn, widthBtn, anyway, wysiwyg };
+  mdFrame = { app, body, toc, tocBtn, radios: /** @type {Record<MdMode, HTMLButtonElement>} */ (radios), status, viewTools, insertBtn, widthBtn, anyway, wysiwyg, text };
   return app;
 }
 
-/** (0.2.3) The reading column or the whole panel, in Preview and Edit; the host keeps the choice for every Markdown file. */
+/** (0.2.3) The reading column or the whole panel, in every mode; the host keeps the choice for every Markdown file. */
 function mdToggleWidth() {
   const on = !mdx.preview.fullWidth;
   mdApplyPreview({ ...mdx.preview, fullWidth: on });
@@ -15687,10 +15726,11 @@ function mdFrameStart(/** @type {MdMessage} */ msg) {
   // The host starts in its default mode: tell it the mode this panel is really in.
   if (mdState.mode !== msg.mode) post({ type: 'setMode', mode: mdState.mode });
   if (mdState.mode === 'wysiwyg') mdwEnter();
-  // (0.2.2) Back from Text edit, but Edit is off now: say why the panel shows the Preview.
-  else if (msg.returnMode === 'wysiwyg') {
-    const availability = mdWysiwygAvailability();
-    if (availability.state === 'disabled') mdFlash(`Edit is not available: ${availability.reason}`);
+  else if (mdState.mode === 'text') void mdtStart();
+  // (0.2.2) Back from VS Code's text editor, but the mode is off now: say why the panel shows the Preview.
+  else if (msg.returnMode === 'wysiwyg' || msg.returnMode === 'text') {
+    const availability = mdAvailability(msg.returnMode);
+    if (availability.state === 'disabled') mdFlash(`${MD_MODE_LABELS[msg.returnMode]} is not available: ${availability.reason}`);
   }
 }
 
@@ -15704,6 +15744,11 @@ function mdFrameRefresh() {
     const checked = mode === mdState.mode;
     button.setAttribute('aria-checked', String(checked));
     button.tabIndex = checked ? 0 : -1;
+    if (mode === 'text') {
+      const { state, reason } = mdTextAvailability();
+      button.title = state === 'disabled' ? `${reason} Text edit opens VS Code's own text editor.` : 'Text edit: change the Markdown source';
+      continue; // never off: it always leads to a text editor
+    }
     const off = mode === 'wysiwyg' && availability.state === 'disabled';
     if (off) button.setAttribute('aria-disabled', 'true');
     else button.removeAttribute('aria-disabled');
@@ -15713,10 +15758,11 @@ function mdFrameRefresh() {
   if (!MD_MODES.some((mode) => mode === mdState.mode)) frame.radios.preview.tabIndex = 0;
   frame.app.dataset.mode = mdState.mode;
   frame.viewTools.hidden = mdState.mode === 'wysiwyg';
+  mdJumpsShow();
   frame.insertBtn.hidden = mdState.mode !== 'wysiwyg';
   frame.insertBtn.disabled = !mdw.ready || availability.state !== 'ok';
   const es = mdx.editState;
-  const offer = es && es.code === 'fidelity' && es.canEditAnyway && mdState.mode === 'wysiwyg' ? es.canEditAnyway : null;
+  const offer = es && es.code === 'fidelity' && es.canEditAnyway && mdState.mode !== 'preview' ? es.canEditAnyway : null;
   frame.anyway.hidden = !offer;
   frame.anyway.title = offer ? offer.details.join('\n') : '';
   mdShowStatus();
@@ -15732,11 +15778,15 @@ function mdShowStatus() {
     if (availability.state === 'readonly') text = mdReadonlyText(availability.reason);
     else if (mdw.failure) text = mdw.failure;
     else if (!mdw.ready) text = mdw.progress || 'Loading Edit mode…';
+  } else if (!text && mdx.waiting) text = 'Loading Preview…';
+  else if (!text && mdState.mode === 'text') {
+    const { state, reason } = mdTextAvailability();
+    text = mdt.problem || (state === 'ok' ? '' : mdReadonlyText(reason));
   }
   if (frame.status.textContent !== text) frame.status.textContent = text;
   // A message that has no room in the toolbar (a narrow panel) is shown at the bottom, over the page.
   frame.status.classList.remove('md-status-over');
-  frame.status.classList.toggle('md-status-over', mdx.flash !== '' && !mdx.flashQuiet && frame.status.scrollWidth > frame.status.clientWidth);
+  frame.status.classList.toggle('md-status-over', ((mdx.flash !== '' && !mdx.flashQuiet) || (mdx.flash === '' && mdx.waiting)) && frame.status.scrollWidth > frame.status.clientWidth);
 }
 
 /** The title the host gave for a read-only WYSIWYG (the reason is long; the details are in the button's tooltip). */
@@ -15765,18 +15815,22 @@ function mdFlash(text, quiet = false) {
   } else mdShowStatus();
 }
 
-/** Toolbar choice (click, Enter, Space or arrow key on a radio). @param {MdMode} mode */
-function mdChooseMode(mode) {
-  if (mode === 'wysiwyg') {
-    const availability = mdWysiwygAvailability();
-    if (availability.state === 'disabled') {
-      mdFlash(availability.reason);
-      return;
-    }
+/**
+ * Toolbar choice (click, Enter, Space or arrow key on a radio).
+ * @param {MdMode} mode
+ * @param {{ arrow?: boolean, focus?: boolean, line?: number }} [how] `arrow`: an arrow key, which must not swap the tab. For Text edit:
+ *   `focus` (a click) puts the focus into the text, `line` the caret at a source line
+ */
+function mdChooseMode(mode, how = {}) {
+  const { state, reason } = mdAvailability(mode);
+  if (state === 'disabled') {
+    // The host shows VS Code's own text editor.
+    if (mode === 'text' && !how.arrow) post({ type: 'setMode', mode, line: how.line ?? mdTopLine() });
+    else mdFlash(reason);
+    return;
   }
   if (mode === mdState.mode) return;
-  setStateKey(MD_STATE_MODE_KEY, mode);
-  void mdSwitchMode(mode);
+  void mdSwitchMode(mode, how);
 }
 
 /** (0.2.3) The button of an empty document: Edit, with the caret in the text. */
@@ -15789,24 +15843,24 @@ let mdSwitching = Promise.resolve();
 
 /**
  * Switches the panel to `mode`: pending WYSIWYG typing is sent first; the host answers `setMode` with a rendering that
- * fits the mode (html for Preview, blocks for WYSIWYG).
+ * fits the mode (html for Preview, blocks for WYSIWYG, only the source for Text edit).
  * @param {MdMode} mode
+ * @param {{ focus?: boolean, line?: number }} [how] see mdChooseMode
  */
-function mdSwitchMode(mode) {
+function mdSwitchMode(mode, how = {}) {
   mdSwitching = mdSwitching.then(async () => {
     const previous = mdState.mode;
-    if (previous === mode || !mdFrame) return;
+    const frame = mdFrame;
+    if (previous === mode || !frame) return;
+    if (mode === 'text' || previous === 'text') return mdSwitchText(frame, previous, mode, how);
+    if (previous === 'wysiwyg' && mdw.ready) mdx.caret = mdwPlace().caret;
     // (0.2.2) The new mode starts at the source line at the top of the old one (until Edit is ready, Preview is shown).
     const line = Math.floor(previous === 'wysiwyg' && mdw.ready ? mdwLineAtTop() : mdLineAtTop());
     mdx.startLine = mode === 'wysiwyg' ? line : null;
     mdx.previewLine = mode === 'wysiwyg' ? null : line;
     mdx.shift = previous === 'wysiwyg' && mdw.ready ? mdwLineShift(line) : mdLineShift(line);
     if (previous === 'wysiwyg') await mdwLeave();
-    mdFindClose();
-    mdState.mode = mode;
-    if (mdState.view) mdState.view.dataset.mode = mode;
-    post({ type: 'setMode', mode });
-    mdFrameRefresh();
+    mdModeIs(mode);
     if (mode === 'wysiwyg') mdwEnter();
     else {
       mdwShow(false);
@@ -15815,6 +15869,56 @@ function mdSwitchMode(mode) {
     }
   });
   return mdSwitching.catch((err) => logError('Could not switch the Markdown mode', err));
+}
+
+/** The panel is in `mode` from now on. @param {MdMode} mode */
+function mdModeIs(mode) {
+  mdFindClose();
+  mdWaiting(false);
+  setStateKey(MD_STATE_MODE_KEY, mode);
+  mdState.mode = mode;
+  if (mdState.view) mdState.view.dataset.mode = mode;
+  post({ type: 'setMode', mode });
+  mdFrameRefresh();
+}
+
+/**
+ * (0.2.4) A switch to or from Text edit. The old mode stays on screen until the new one has something to show, and the reading place and
+ * the caret go along as places in the source.
+ * @param {MdFrame} frame
+ * @param {MdMode} previous
+ * @param {MdMode} mode
+ * @param {{ focus?: boolean, line?: number }} how
+ */
+async function mdSwitchText(frame, previous, mode, how) {
+  if (mode === 'text' && !(await mdtReady())) return;
+  if (previous === 'text' && !(await mdtLeave(mode))) return;
+  if (previous === 'wysiwyg') await mdwFlush(); // the place is one of the file
+  if (mdFrame !== frame || mdState.mode !== previous) return;
+  if (previous === 'text') mdtClose();
+  else if (previous === 'wysiwyg') mdwGiveSource();
+  const place = mdPlaceOf(previous === 'wysiwyg' && !mdw.ready ? 'preview' : previous);
+  if (previous === 'wysiwyg') await mdwLeave();
+  mdx.place = place;
+  [mdx.startLine, mdx.previewLine, mdx.shift, mdx.blocks] = [null, null, null, null];
+  mdModeIs(mode);
+  if (mode === 'text') mdtEnter(how.line === undefined ? place : { ...place, caret: { line: how.line, ch: 0 }, seen: true }, how.focus === true);
+  else if (mode === 'wysiwyg') await mdwEnter();
+  else {
+    mdPreviewFromText();
+    if (mdx.place) mdx.waitTimer = window.setTimeout(() => mdWaiting(true), 300);
+  }
+}
+
+/** The text of Text edit stays on screen until the Preview is there; after a moment (true) it must not look like an editor. @param {boolean} on */
+function mdWaiting(on) {
+  window.clearTimeout(mdx.waitTimer);
+  mdx.waiting = on;
+  mdx.findSoon = false;
+  mdFrame?.text.classList.toggle('md-text-old', on);
+  if (on) mdFrame?.text.setAttribute('aria-busy', 'true');
+  else mdFrame?.text.removeAttribute('aria-busy');
+  mdShowStatus();
 }
 
 /** (0.2.2) After Edit -> Preview: the preview scrolls to the line Edit showed, once it has a rendering (Edit sends none). */
@@ -15831,7 +15935,11 @@ function mdPreviewToStartLine() {
  */
 function mdFallbackToPreview(reason) {
   log('info', `Markdown: back to Preview (${reason})`);
-  if (mdState.mode === 'wysiwyg') {
+  if (mdState.mode !== 'preview') {
+    if (mdState.mode === 'text') {
+      if (mdt.ready) mdx.place = mdtPlace();
+      mdtClose();
+    }
     mdState.mode = 'preview';
     if (mdState.view) mdState.view.dataset.mode = 'preview';
     mdwShow(false);
@@ -15876,7 +15984,7 @@ function mdOnModeKeyDown(e) {
   // Roving tabindex: the focused radio is the one Tab returns to; an unusable one is focused but not chosen.
   for (const mode of MD_MODES) mdFrame.radios[mode].tabIndex = mode === next ? 0 : -1;
   button.focus();
-  mdChooseMode(next);
+  mdChooseMode(next, { arrow: true });
 }
 
 /**
@@ -15893,6 +16001,7 @@ function mdOnEditState(msg) {
   if (mdState.article) mdTasksAfterRender(mdState.article);
   mdFrameRefresh();
   mdwOnEditStateChange();
+  mdtOnEditStateChange();
 }
 
 /**
@@ -15905,6 +16014,10 @@ function mdFrameOnUpdate(msg) {
   mdFrameRefresh();
   mdTocRebuild();
   const fromWysiwygHost = Array.isArray(msg.blocks);
+  if (mdState.mode === 'text') {
+    mdtOnUpdate();
+    return true;
+  }
   if (mdState.mode === 'wysiwyg') {
     if (fromWysiwygHost) {
       mdwOnUpdate(msg);
@@ -15914,23 +16027,31 @@ function mdFrameOnUpdate(msg) {
     mdFallbackToPreview(mdWysiwygAvailability().reason);
     return false;
   }
-  if (fromWysiwygHost) return true; // a WYSIWYG update that crossed our switch back to Preview: the host will send the html
+  if (fromWysiwygHost || msg.mode === 'text') return true; // an update that crossed our switch back to Preview: the host will send the html
   mdPosOnUpdate();
   return false;
 }
 
-/** `.md-view` and `.md-wysiwyg` swap: only one of them is shown. @param {boolean} on */
+/** Edit or the Preview on screen. @param {boolean} on */
 function mdwShow(on) {
-  const frame = mdFrame;
-  if (!frame) return;
-  frame.wysiwyg.hidden = !on;
-  if (mdState.view) mdState.view.hidden = on;
+  mdShowPane(on ? 'wysiwyg' : 'preview');
+}
+
+/** `.md-view`, `.md-wysiwyg` and `.md-text`: only one of them is shown. @param {MdMode} mode */
+function mdShowPane(mode) {
+  if (!mdFrame) return;
+  mdFrame.wysiwyg.hidden = mode !== 'wysiwyg';
+  mdFrame.text.hidden = mode !== 'text';
+  if (mdState.view) mdState.view.hidden = mode !== 'preview';
 }
 
 /** Disposal of the frame (new init, error page). */
 function mdFrameDispose() {
   window.clearTimeout(mdx.flashTimer);
   mdx.flash = '';
+  mdWaiting(false);
+  mdtDispose();
+  [mdx.place, mdx.placed, mdx.caret, mdx.rendered] = [null, null, null, null];
   mdFrame = null;
   mdJumps.back = [];
   mdJumps.forward = [];
@@ -15948,7 +16069,11 @@ function mdFrameDispose() {
 function mdBuildViewTools() {
   const button = (/** @type {string} */ title, /** @type {string} */ label, /** @type {Node | string} */ content, /** @type {string} */ cls, /** @type {() => void} */ run) =>
     /** @type {HTMLButtonElement} */ (h('button', { class: `fv-icon-btn ${cls}`, type: 'button', title, 'aria-label': label, onclick: run }, content));
-  mdFind.btn = button('Find (Ctrl+F)', 'Find', icon(PDF_ICONS.search), 'md-find-btn fv-overflow', () => (mdFind.bar?.hidden === false ? mdFindClose() : mdFindOpen()));
+  mdFind.btn = button('Find (Ctrl+F)', 'Find', icon(PDF_ICONS.search), 'md-find-btn fv-overflow', () => {
+    if (mdState.mode === 'text') mdtFindShow(!mdt.find?.open);
+    else if (mdFind.bar?.hidden === false) mdFindClose();
+    else mdFindOpen();
+  });
   mdFind.btn.setAttribute('aria-expanded', 'false');
   const altLeft = /Mac/.test(navigator.platform) ? 'Option+Left' : 'Alt+Left';
   mdJumps.btn = button(`Back to where you were (${altLeft})`, 'Back', icon(MD_FRAME_ICONS.back), 'md-back-btn', () => mdJumpBack(-1));
@@ -16033,7 +16158,7 @@ function mdJumpsShow() {
   const { btn } = mdJumps;
   if (!btn) return;
   if (!mdJumps.back.length && document.activeElement === btn) mdState.view?.focus({ preventScroll: true });
-  btn.hidden = !mdJumps.back.length;
+  btn.hidden = !mdJumps.back.length || mdState.mode !== 'preview';
 }
 
 /** The source changed: the places below the change move with their lines. @param {string} before @param {string} after */
@@ -16175,6 +16300,7 @@ function mdZoomShow() {
     mdState.article.style.zoom = mdZoom.value === 1 ? '' : String(mdZoom.value);
     mdState.article.style.setProperty('--md-zoom', String(mdZoom.value)); // for lengths that do not grow with the page
   }
+  mdFrame?.text.style.setProperty('--md-zoom', String(mdZoom.value));
   if (!mdZoom.label) return;
   const percent = `${Math.round(mdZoom.value * 100)}%`;
   mdZoom.label.textContent = percent;
@@ -16188,9 +16314,12 @@ function mdZoomSet(value) {
   const next = clamp(value, MD_ZOOM_STEPS[0], MD_ZOOM_STEPS[MD_ZOOM_STEPS.length - 1]);
   if (!view || !article || next === mdZoom.value) return;
   const place = mdTakePlace(view, article);
+  const putText = mdtKeep();
   mdZoom.value = next;
   mdZoomShow();
   mdPutPlace(view, article, place);
+  putText?.();
+  if (mdState.mode === 'text') mdFlash(`Zoom ${Math.round(next * 100)}%`, true);
   if (mdState.status) mdState.status.textContent = `Zoom ${Math.round(next * 100)}%`;
   setStateKey(MD_STATE_ZOOM_KEY, next);
 }
@@ -16296,6 +16425,10 @@ function mdBuildFind() {
 function mdFindOpen() {
   const { bar, input } = mdFind;
   if (!bar || !input || !mdState.article) return;
+  if (mdState.mode === 'preview' && mdx.place) {
+    mdx.findSoon = true;
+    return;
+  }
   if (bar.hidden) {
     bar.hidden = false;
     mdState.view?.classList.add('md-find-open');
@@ -16555,7 +16688,7 @@ const MD_DOUBLE_CLICK_SKIP = 'a, area, button, input, select, textarea, label, s
 function mdOnDoubleClick(event) {
   const target = event.target instanceof Element ? event.target : null;
   if (!mdx.preview.doubleClickToTextEdit || !target || !mdState.article?.contains(target) || target.closest(MD_DOUBLE_CLICK_SKIP)) return;
-  post({ type: 'setMode', mode: 'text', line: mdLineAtPoint(target, event.clientY) });
+  mdChooseMode('text', { focus: true, line: mdLineAtPoint(target, event.clientY) });
 }
 
 /** The source line at height `y` of the block `target` is in. @param {Element} target @param {number} y */
@@ -16987,6 +17120,7 @@ function mdTocGo(entry, row) {
     mdwCaretToLine(entry.line, null); // Insert and typing go on where the user reads
     return;
   }
+  if (mdState.mode === 'text') return mdtGoToLine(entry.line);
   const article = mdState.article;
   if (!article) return;
   mdJump(() => mdScrollToFragment(article, encodeURIComponent(entry.slug), mdState.toc, mdState.scroll));
@@ -17055,7 +17189,7 @@ function mdTocFollow(row) {
 function mdTocMarkCurrent() {
   const frame = mdFrame;
   if (!frame || frame.toc.hidden || !mdState.toc.length) return;
-  const line = mdState.mode === 'wysiwyg' ? mdwLineAtTop() : mdLineAtTop(MD_TOC_TOP_SLACK);
+  const line = mdState.mode === 'wysiwyg' ? mdwLineAtTop() : mdState.mode === 'text' ? mdtLineAtTop(MD_TOC_TOP_SLACK) : mdLineAtTop(MD_TOC_TOP_SLACK);
   let current = mdState.toc[0];
   for (const entry of mdState.toc) {
     if (entry.line <= line) current = entry;
@@ -18598,11 +18732,13 @@ async function mdwEnter() {
     mdFrameRefresh();
     // (0.2.2) The way back from Text edit: the editor starts at the text editor's line (once).
     const startLine = mdx.startLine;
-    const { shift } = mdx;
-    [mdx.startLine, mdx.shift] = [null, null];
-    if (startLine !== null) {
+    const { shift, place } = mdx;
+    [mdx.startLine, mdx.shift, mdx.place] = [null, null, null];
+    if (place) mdPutPlaceOf('wysiwyg', place);
+    else if (startLine !== null) {
       mdwScrollToLine(startLine, shift);
       mdwCaretToLine(startLine, shift);
+      mdwCaretBack();
     }
     if (mdw.focusText) mdw.editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx).focus());
     mdw.focusText = false;
@@ -18880,6 +19016,7 @@ function mdwSendPending() {
  */
 function mdwOnEditResult(msg) {
   if (currentKind() !== 'markdown') return;
+  mdtOnEditResult(msg);
   const inflight = mdw.inflight;
   if (!inflight || inflight.editId !== msg.editId) return;
   if (msg.accepted) {
@@ -19057,6 +19194,14 @@ function mdwApplyReadonly() {
   mdShowStatus();
 }
 
+/** After a flush: the page's copy of the source is what the editor has (the update of its last edit may not be here yet). */
+function mdwGiveSource() {
+  const { model } = mdw;
+  if (!model || !mdw.ready || mdw.awaitVersion || mdw.version < mdState.version) return;
+  mdState.source = model.source;
+  mdState.version = mdw.version;
+}
+
 /** The toolbar leaves WYSIWYG: pending typing is sent first. */
 async function mdwLeave() {
   mdw.session++;
@@ -19174,6 +19319,11 @@ function mdwOnClick(e) {
 function mdwOnFlushRequest(id) {
   if (currentKind() !== 'markdown') return;
   const answer = () => post({ type: 'flushed', id });
+  if (mdState.mode === 'text') {
+    void mdtFlush().then((sent) => (sent ? answer() : post({ type: 'flushed', id, ok: false })), answer);
+    mdt.first = true; // the file is clean after this save
+    return;
+  }
   if (mdState.mode !== 'wysiwyg' || !mdw.ready) {
     answer();
     return;
@@ -19429,6 +19579,1552 @@ function mdwLineAtTop() {
     index += item.nodes.length;
   }
   return 0;
+}
+
+// ----- MARKDOWN: TEXT EDIT -----
+// (0.2.4) "Text edit": the Markdown source in this panel, in CodeMirror (lazy chunk md-text-editor). The TextDocument of the host is
+// the truth and VS Code's history the only undo. The page keeps `base` (the text of version `version`), `sent` (the change on its
+// way, at most one) and `pending` (typed after it); the editor shows base + sent + pending. A change from outside is moved over
+// `pending` and `pending` over it, so typing is never thrown away: a refused change stays in the editor, with the reason in the
+// status line. Positions in messages are UTF-16 offsets of the document, where a line end has eol.length characters (1 in the editor).
+
+/** @typedef {typeof import('./md-text-editor.js')} MdtModule */
+/** @typedef {import('@codemirror/state').ChangeSet} MdtChanges */
+/** @typedef {import('@codemirror/state').Text} MdtText */
+/** @typedef {import('@codemirror/view').EditorView} MdtView */
+/** @typedef {{ line: number, ch: number }} MdSpot  a place in the source: 0-based line, character in it */
+/**
+ * @typedef {{ top: MdSpot | null, caret: MdSpot | null, seen?: boolean }} MdSourcePlace  `top`: the text at the top of the view (null: the
+ * very top); `seen`: the caret was in view (else it is used only if it is in view in the new mode)
+ */
+
+const MDT_FLUSH_MS = 400;
+/** Typing without a pause is sent at the latest after this time. */
+const MDT_FLUSH_MAX_MS = 2000;
+const MDT_ANSWER_MS = 15_000;
+/** What is left after an answer (a change moved onto a newer text, the end of a composition) goes out soon. */
+const MDT_RETRY_MS = 50;
+/** The most edits in one message (EDIT_LIMITS.mdEdits of the host): more are joined with the text between them. */
+const MDT_MAX_EDITS = 256;
+/** MD_TEXT_MAX_CHARS of the host. */
+const MDT_MAX_CHARS = 2_000_000;
+const MDT_LOAD_FAILED = 'Text edit could not be loaded. "More" has VS Code\'s own text editor.';
+const MDT_CANNOT_SHOW = 'Text edit cannot open this file without changing it. "More" has VS Code\'s own text editor.';
+
+const mdt = {
+  /** @type {MdtModule | null} */
+  cm: null,
+  /** @type {Promise<MdtModule> | null} */
+  loading: null,
+  /** @type {MdtView | null} */
+  view: null,
+  /** The editor shows the document and is the mode on screen. */
+  ready: false,
+  readonly: true,
+  /** The text of document version `version`, as CodeMirror has it (line ends count as 1). @type {MdtText} */
+  base: /** @type {any} */ (null),
+  version: 0,
+  eol: '\n',
+  /** `late`: not answered in time. @type {{ editId: number, changes: MdtChanges, timer: number, late?: boolean, retry?: boolean } | null} */
+  sent: null,
+  /** @type {MdtChanges} */
+  pending: /** @type {any} */ (null),
+  /** An update of the host waits for the answer to `sent`, or for the end of an IME composition. */
+  updateWaits: false,
+  /** A change was refused as stale: nothing is sent before the host's update of this version is here. */
+  awaitVersion: 0,
+  /** Stale answers in a row: after some of them only new typing tries again. */
+  refused: 0,
+  /** The last change was refused for good: a flush ends. */
+  blocked: false,
+  /** Why the last change is not in the file ('' = it is). */
+  problem: '',
+  /** Characters the encoding of the file cannot hold, as the host said: they wait in `pending`, everything else is sent. @type {Set<string>} */
+  lost: new Set(),
+  /** Try the waiting characters once more (the file may have another encoding now). */
+  retry: false,
+  /** Escape was the last key: Tab leaves the text. */
+  tabLeaves: false,
+  /** The mode the user chose while `problem` was there: choosing it again drops the typing. */
+  giveUp: '',
+  /** The next change is the first one of a clean file: it is sent at once, so the tab shows its unsaved mark. */
+  first: true,
+  timer: 0,
+  /** When the oldest change in `pending` was made. */
+  since: 0,
+  /** @type {(() => void)[]} */
+  waiters: [],
+  /** The next update is our undo / redo: the caret goes to the change. */
+  follow: false,
+  /** Compartments: read-only state, the unit of an indent. @type {any} */
+  parts: null,
+  /** @type {ReturnType<typeof mdtBuildFind> | null} */
+  find: null,
+};
+
+// ----- Text edit: load, enter, leave -----
+
+/** Loads the editor (one lazy load per page). @returns {Promise<MdtModule>} */
+function mdtLoad() {
+  mdt.loading ??= import('./md-text-editor.js').then(
+    (cm) => {
+      if (typeof cm.EditorView !== 'function') throw new Error('A program file is empty.');
+      return cm;
+    },
+    (err) => {
+      mdt.loading = null; // allow a retry
+      throw err;
+    },
+  );
+  return mdt.loading;
+}
+
+/** Loads the editor for a switch; false: it did not load (the page is loaded again, or a message says so). */
+async function mdtReady() {
+  if (mdt.cm) return true;
+  const loading = 'Loading Text edit…';
+  const slow = window.setTimeout(() => mdFlash(loading, true), 300);
+  try {
+    if (mdx.reloaded) await mdwDropFileCache();
+    mdt.cm = await mdtLoad();
+    return true;
+  } catch (err) {
+    if (mdx.reloading) return false;
+    // As in mdwEnter: a page keeps a broken module, only a new page can load it again.
+    if (!mdx.reloaded) {
+      mdx.reloading = true;
+      log('warn', `Could not load the editor of Text edit, loading the page again: ${mdErrorMessage(err)}`);
+      post({ type: 'reloadPage', mode: 'text', line: mdx.startLine ?? mdTopLine() });
+      return false;
+    }
+    mdx.reloaded = false; // choosing Text edit again loads the page again
+    logError('Could not load the editor of Text edit', err);
+    if (mdState.mode === 'text') mdFallbackToPreview(MDT_LOAD_FAILED);
+    else mdFlash(MDT_LOAD_FAILED);
+    return false;
+  } finally {
+    window.clearTimeout(slow);
+    if (mdx.flash === loading) mdFlash('');
+  }
+}
+
+/** The page starts in Text edit (a reload, the way back from VS Code's text editor). */
+async function mdtStart() {
+  const frame = mdFrame;
+  if (!(await mdtReady()) || mdFrame !== frame || mdState.mode !== 'text') return;
+  mdtEnter(mdx.place ?? { top: null, caret: null }, false);
+}
+
+/**
+ * Shows the editor with the latest source at `place`.
+ * @param {MdSourcePlace} place
+ * @param {boolean} focus
+ */
+function mdtEnter(place, focus) {
+  const cm = mdt.cm;
+  const frame = mdFrame;
+  if (!cm || !frame) return;
+  if (!mdt.view) mdtCreate(cm, frame);
+  const view = /** @type {MdtView} */ (mdt.view);
+  mdtTakeSource();
+  if (view.state.doc.sliceString(0, view.state.doc.length, mdt.eol) !== mdState.source) {
+    mdFallbackToPreview(MDT_CANNOT_SHOW);
+    return;
+  }
+  mdt.ready = true;
+  mdx.place = null;
+  mdt.first = true;
+  mdt.blocked = false;
+  mdt.problem = '';
+  mdt.lost = new Set();
+  mdt.giveUp = '';
+  mdShowPane('text');
+  mdtApplyReadonly();
+  mdPutPlaceOf('text', place);
+  if (focus) view.focus();
+  mdFrameRefresh();
+  mdTocCurrentSoon();
+}
+
+/** @param {MdtModule} cm @param {MdFrame} frame */
+function mdtCreate(cm, frame) {
+  const { Decoration, EditorState, EditorView, Compartment, Prec, keymap, tags: t } = cm;
+  const lost = Decoration.mark({ class: 'mdt-lost', attributes: { title: 'Not in the file: its encoding cannot hold this character.' } });
+  /** The effect gives the characters that wait. @type {import('@codemirror/state').StateEffectType<{ from: number, to: number }[]>} */
+  const setLost = cm.StateEffect.define();
+  const parts = { readOnly: new Compartment(), indent: new Compartment(), setLost };
+  const doc = cm.Text.of(mdState.source.split(/\r\n?|\n/));
+  mdt.base = doc;
+  mdt.version = mdState.version;
+  mdt.eol = mdx.eol;
+  mdt.pending = cm.ChangeSet.empty(doc.length);
+  mdt.parts = parts;
+  /** Class of the parts of Markdown (viewer.css, TEXT EDIT). */
+  const look = cm.tagHighlighter([
+    ...[t.heading1, t.heading2, t.heading3, t.heading4, t.heading5, t.heading6].map((tag, i) => ({ tag, class: `mdt-h mdt-h${i + 1}` })),
+    { tag: t.strong, class: 'mdt-strong' },
+    { tag: t.emphasis, class: 'mdt-em' },
+    { tag: t.strikethrough, class: 'mdt-strike' },
+    { tag: t.link, class: 'mdt-link' },
+    { tag: [t.url, t.string], class: 'mdt-url' },
+    { tag: t.labelName, class: 'mdt-link' },
+    { tag: t.monospace, class: 'mdt-code' },
+    { tag: t.quote, class: 'mdt-quote' },
+    { tag: t.atom, class: 'mdt-task' },
+    { tag: [t.processingInstruction, t.contentSeparator], class: 'mdt-mark' },
+    { tag: [t.comment, t.meta], class: 'mdt-meta' },
+    { tag: [t.escape, t.character], class: 'mdt-escape' },
+  ]);
+  const markdown = cm.markdownLanguage.parser;
+  const language = new cm.Language(cm.markdownLanguage.data, 'configure' in markdown ? /** @type {any} */ (markdown).configure(mdtFrontMatter(t.meta)) : markdown, [], 'markdown');
+  const view = new EditorView({
+    state: EditorState.create({
+      doc,
+      extensions: [
+        parts.readOnly.of(EditorState.readOnly.of(true)),
+        parts.indent.of(cm.indentUnit.of('    ')),
+        EditorState.allowMultipleSelections.of(true),
+        EditorState.tabSize.of(4),
+        cm.lineNumbers(),
+        cm.highlightActiveLine(),
+        cm.highlightActiveLineGutter(),
+        cm.drawSelection(),
+        cm.dropCursor(),
+        cm.rectangularSelection({ eventFilter: (e) => e.altKey && e.shiftKey && e.button === 0 }),
+        EditorView.clickAddsSelectionRange.of((e) => e.altKey), // as in VS Code
+        EditorView.lineWrapping,
+        language.extension,
+        cm.syntaxHighlighting(look),
+        cm.StateField.define({
+          create: () => Decoration.none,
+          update: (marks, tr) => tr.effects.reduce((now, e) => (e.is(setLost) ? Decoration.set(e.value.map(({ from, to }) => lost.range(from, to))) : now), marks.map(tr.changes)),
+          provide: (field) => EditorView.decorations.from(field),
+        }),
+        EditorView.scrollMargins.of(() => ({ top: mdt.find?.room ?? 0 })),
+        cm.closeBrackets(),
+        Prec.highest(EditorState.languageData.of(() => [{ closeBrackets: { brackets: ['(', '[', '{', '`'] } }])),
+        cm.search({ top: true, createPanel: () => ({ dom: mdt.find?.el ?? h('div'), top: true }), scrollToMatch: (range) => EditorView.scrollIntoView(range, { y: 'center' }) }),
+        Prec.high(
+          keymap.of([
+            { key: 'Mod-b', run: (v) => mdtWrap(v, '**') },
+            { key: 'Mod-i', run: (v) => mdtWrap(v, '*') },
+            { key: 'Mod-k', run: mdtLink },
+            { key: 'Tab', run: (v) => mdtTab(v, 1), shift: (v) => mdtTab(v, -1) },
+            { key: 'Enter', run: cm.insertNewlineContinueMarkupCommand({ nonTightLists: false }) },
+            { key: 'Backspace', run: cm.deleteMarkupBackward },
+          ]),
+        ),
+        keymap.of([...cm.closeBracketsKeymap, ...cm.searchKeymap.filter((k) => k.key === 'Mod-d' || k.key === 'Mod-Shift-l'), { key: 'Enter', run: cm.insertNewlineKeepIndent }, ...cm.defaultKeymap.filter((k) => k.key !== 'Alt-ArrowLeft' && k.key !== 'Alt-ArrowRight')]), // Go Back / Go Forward of VS Code
+        // Half of a surrogate pair cannot be saved.
+        EditorView.clipboardInputFilter.of((text) => /** @type {any} */ (text).toWellFormed()),
+        EditorState.transactionFilter.of((tr) => {
+          if (!tr.docChanged || tr.annotation(cm.Transaction.remote)) return tr;
+          const chars = (/** @type {MdtText} */ text) => text.length + (text.lines - 1) * (mdt.eol.length - 1);
+          if (chars(tr.newDoc) <= MDT_MAX_CHARS || tr.newDoc.length <= tr.startState.doc.length) return tr;
+          mdFlash('This text is too long for Text edit. "More" has VS Code\'s own text editor.');
+          return [];
+        }),
+        EditorView.updateListener.of(mdtOnViewUpdate),
+        EditorView.contentAttributes.of({ 'aria-label': `${mdState.fileName || 'Markdown'} source`, 'aria-description': 'Press Escape, then Tab to leave the text.' }),
+      ],
+    }),
+    parent: frame.text,
+  });
+  mdt.view = view;
+  mdt.find = mdtBuildFind(cm, view);
+  mdtFollowIndent();
+  const testHooks = /** @type {any} */ (globalThis).__fsTestHooks; // see mdwCreate
+  if (testHooks && typeof testHooks === 'object') testHooks.mdt = { cm, view, state: mdt, diff: mdtDiff };
+  // A key the editor used is not VS Code's too (Ctrl+B would also close the side bar).
+  listen(frame.text, 'keydown', (/** @type {KeyboardEvent} */ e) => {
+    if (e.defaultPrevented) e.stopPropagation();
+    if (e.key === 'Escape' && !e.defaultPrevented) {
+      mdtTabLeaves(true);
+      mdFlash('Tab now leaves the text.', true);
+    }
+  });
+  // (CodeMirror's own time for Tab after Escape is 2 seconds: too short for a slow reader.)
+  listen(frame.text, 'keydown', (/** @type {KeyboardEvent} */ e) => {
+    if (!['Tab', 'Shift', 'Escape'].includes(e.key)) mdtTabLeaves(false);
+  }, true);
+  listen(frame.text, 'pointerdown', () => mdtTabLeaves(false), true);
+  listen(frame.text, 'beforeinput', mdtOnBeforeInput, true);
+  listen(frame.text, 'compositionend', () => window.setTimeout(() => {
+    mdt.blocked = false; // an edit during the composition may have been refused
+    mdtSettle();
+  }), true);
+  listen(frame.text, 'focusout', () => {
+    mdtTabLeaves(false);
+    void mdtFlush();
+  });
+  listen(view.scrollDOM, 'scroll', mdTocCurrentSoon, { passive: true });
+  const save = debounce(mdtSavePlace, MD_SCROLL_SAVE_MS);
+  listen(view.scrollDOM, 'scroll', () => save(), { passive: true });
+  listen(view.scrollDOM, 'wheel', mdtOnWheel, { passive: false });
+  listen(document, 'visibilitychange', () => {
+    if (document.visibilityState === 'hidden') void mdtFlush();
+  });
+  listen(window, 'pagehide', () => {
+    void mdtFlush();
+    if (mdt.ready) mdtSavePlace();
+  });
+}
+
+/** Until the next other key Tab leaves the text (true). @param {boolean} on */
+function mdtTabLeaves(on) {
+  if (mdt.tabLeaves === on) return;
+  mdt.tabLeaves = on;
+  mdt.view?.setTabFocusMode(on);
+}
+
+/** `--- … ---` at the start of the file is data, not a line and a heading. @param {any} style */
+function mdtFrontMatter(style) {
+  return {
+    defineNodes: [{ name: 'FrontMatter', block: true, style }],
+    parseBlock: [
+      {
+        name: 'FrontMatter',
+        before: 'HorizontalRule',
+        /** @param {any} cx @param {any} line */
+        parse(cx, line) {
+          if (cx.lineStart !== 0 || !/^---\s*$/.test(line.text)) return false;
+          const from = cx.lineStart;
+          while (cx.nextLine()) {
+            if (!/^(?:---|\.\.\.)\s*$/.test(line.text)) continue;
+            cx.addElement(cx.elt('FrontMatter', from, cx.lineStart + line.text.length));
+            cx.nextLine();
+            return true;
+          }
+          return true; // never closed: the parser has read it as text
+        },
+      },
+    ],
+  };
+}
+
+/** Tab indents with what the file uses. */
+function mdtFollowIndent() {
+  const { cm, view } = mdt;
+  if (!cm || !view) return;
+  const unit = /^\t/m.test(view.state.sliceDoc(0, 100_000)) ? '\t' : '    ';
+  if (view.state.facet(cm.indentUnit) !== unit) view.dispatch({ effects: mdt.parts.indent.reconfigure(cm.indentUnit.of(unit)) });
+}
+
+/**
+ * Leaves Text edit for `mode`: the typing is sent first. False: it is not in the file, the panel stays (choosing the same mode
+ * again drops it). Nothing can be typed between the end of the flush and the switch: only microtasks run there.
+ * @param {MdMode} mode
+ */
+async function mdtLeave(mode) {
+  if (!mdt.view || !mdt.ready) return true;
+  if (!(await mdtFlush()) && mdt.giveUp !== mode) {
+    mdt.giveUp = mode;
+    mdFlash(`${mdt.problem || 'Your last change is not in the file.'} Copy it, or choose ${MD_MODE_LABELS[mode]} again to drop it.`);
+    return false;
+  }
+  return true;
+}
+
+/** After mdtLeave: the page's copy of the source is the one the editor had. */
+function mdtClose() {
+  const { view, cm } = mdt;
+  if (!view || !cm) return;
+  mdt.ready = false;
+  if (mdt.version >= mdState.version) {
+    mdState.source = mdt.base.sliceString(0, mdt.base.length, mdt.eol);
+    mdState.version = mdt.version;
+  }
+  if (mdt.sent) {
+    window.clearTimeout(mdt.sent.timer);
+    mdt.pending = mdt.sent.changes.compose(mdt.pending);
+    mdt.sent = null;
+  }
+  if (!mdt.pending.empty) {
+    // The user dropped it.
+    view.dispatch({ changes: mdt.pending.invert(mdt.base), annotations: cm.Transaction.remote.of(true) });
+    mdt.pending = cm.ChangeSet.empty(mdt.base.length);
+  }
+  mdt.problem = '';
+  mdt.lost = new Set();
+  mdtFindShow(false);
+  mdtApplyReadonly();
+}
+
+function mdtDispose() {
+  if (mdt.view && !mdt.pending.empty) mdtSend(); // the page shows something else now: the host still takes the edit
+  window.clearTimeout(mdt.timer);
+  mdt.timer = 0;
+  if (mdt.sent) window.clearTimeout(mdt.sent.timer);
+  mdt.sent = null;
+  mdt.ready = false;
+  mdt.updateWaits = false;
+  mdt.awaitVersion = 0;
+  mdt.problem = '';
+  mdt.lost = new Set();
+  mdt.tabLeaves = false;
+  mdt.follow = false;
+  for (const resolve of mdt.waiters.splice(0)) resolve();
+  mdt.view?.destroy();
+  mdt.view = null;
+  mdt.find?.size.disconnect();
+  mdt.find = null;
+}
+
+/**
+ * Whether Text edit can be shown in the panel: 'disabled' = the button opens VS Code's text editor (kill switch, a very large file).
+ * @returns {MdAvailability}
+ */
+function mdTextAvailability() {
+  if (mdx.limits?.text === false) return { state: 'disabled', reason: 'This file is too large for Text edit in this panel.' };
+  const es = mdx.editState;
+  if (!es) return { state: 'disabled', reason: 'Editing is not available in this version.' };
+  if (!es.editable) return { state: es.code === 'readOnly' ? 'readonly' : 'disabled', reason: es.reason || 'Editing is not available for this file.' };
+  if (es.kinds?.includes('mdText')) return { state: 'ok', reason: '' };
+  return { state: 'readonly', reason: es.reason || 'This file cannot be changed here.' };
+}
+
+function mdtApplyReadonly() {
+  const { cm, view } = mdt;
+  if (!cm || !view) return;
+  const readonly = !mdt.ready || mdTextAvailability().state !== 'ok';
+  if (readonly !== view.state.readOnly) view.dispatch({ effects: mdt.parts.readOnly.reconfigure(cm.EditorState.readOnly.of(readonly)) });
+  mdt.readonly = readonly;
+  view.contentDOM.setAttribute('aria-readonly', String(readonly));
+  mdShowStatus();
+}
+
+/** The edit state changed: see mdwOnEditStateChange. */
+function mdtOnEditStateChange() {
+  if (mdState.mode !== 'text' || !mdt.ready) return;
+  const { state, reason } = mdTextAvailability();
+  mdtApplyReadonly();
+  if (state === 'ok') void mdtFlush(); // what was refused before
+  else if (state === 'disabled') {
+    void mdtFlush().then((sent) => {
+      if (sent && mdState.mode === 'text' && mdTextAvailability().state === 'disabled') mdFallbackToPreview(reason);
+    });
+  }
+}
+
+// ----- Text edit: typing -> edits -----
+
+/** @param {import('@codemirror/view').ViewUpdate} update */
+function mdtOnViewUpdate(update) {
+  const { cm } = mdt;
+  if (!cm || !update.docChanged) {
+    if (update.selectionSet) mdtFindCount(false);
+    return;
+  }
+  let own = false;
+  for (const tr of update.transactions) {
+    if (!tr.docChanged || tr.annotation(cm.Transaction.remote)) continue;
+    if (mdt.pending.empty) mdt.since = performance.now();
+    mdt.pending = mdt.pending.compose(tr.changes);
+    own = true;
+  }
+  mdtFindSoon();
+  if (!own) return;
+  mdt.giveUp = '';
+  mdt.follow = false;
+  window.clearTimeout(mdt.timer);
+  // Not from inside the update of the editor: the answer of a test host could come back at once.
+  const wait = mdt.first && !update.view.composing ? 0 : Math.max(0, Math.min(MDT_FLUSH_MS, mdt.since + MDT_FLUSH_MAX_MS - performance.now()));
+  mdt.timer = window.setTimeout(() => {
+    mdt.timer = 0;
+    if (mdt.view?.composing) return; // compositionend goes on
+    void mdtFlush();
+  }, wait);
+}
+
+/**
+ * Sends the typing and waits for the answers. True: everything is in the document. False: the host refused it (or did not answer).
+ * @returns {Promise<boolean>}
+ */
+async function mdtFlush() {
+  window.clearTimeout(mdt.timer);
+  mdt.timer = 0;
+  mdt.refused = 0;
+  mdt.retry = true;
+  mdt.blocked = mdt.sent?.late === true; // no answer so far: do not wait for one again
+  for (let round = 0; round < 50; round++) {
+    while ((mdt.sent || mdt.awaitVersion) && !mdt.blocked) await new Promise((resolve) => mdt.waiters.push(() => resolve(undefined)));
+    if (!mdt.view) return true;
+    if (mdt.pending.empty && !mdt.sent) {
+      mdtSolved(); // what was refused may be deleted again
+      return true;
+    }
+    if (mdt.blocked || !mdtSend()) return false;
+  }
+  return false;
+}
+
+/** Everything typed is in the file. */
+function mdtSolved() {
+  if (!mdt.problem) return;
+  if (mdx.flash === mdt.problem) mdFlash('');
+  mdt.problem = '';
+  mdt.lost = new Set();
+  mdtMarkLost();
+  mdShowStatus();
+}
+
+/**
+ * The typing that is not sent, in two changes after each other: `good` without the characters of `lost`, `rest` puts them in (null: there
+ * are none). `at`: where they are in the editor.
+ */
+function mdtSplit() {
+  const { pending, lost } = mdt;
+  /** @type {{ from: number, to: number }[]} */
+  const at = [];
+  if (lost.size) {
+    pending.iterChanges((_fromA, _toA, from, _toB, inserted) => {
+      for (const ch of inserted.toString()) {
+        if (lost.has(ch)) at.push({ from, to: from + ch.length });
+        from += ch.length;
+      }
+    });
+  }
+  if (!at.length) return { good: pending, rest: null, at };
+  const without = /** @type {MdtModule} */ (mdt.cm).ChangeSet.of(at, pending.newLength);
+  return { good: pending.compose(without), rest: without.invert(pending.apply(mdt.base)), at };
+}
+
+/** Marks the characters that wait. */
+function mdtMarkLost() {
+  const { view } = mdt;
+  if (!view || view.composing) return;
+  view.dispatch({ effects: mdt.parts.setLost.of(mdtSplit().at) });
+}
+
+/** @returns {boolean} an edit was sent, or there was nothing to send */
+function mdtSend() {
+  const { cm, view } = mdt;
+  if (!cm || !view || mdt.sent || mdt.awaitVersion) return false;
+  const { good, rest } = mdtSplit();
+  const retry = rest !== null && good.empty; // only what the file could not hold is left
+  if (retry && !mdt.retry) {
+    mdt.blocked = true;
+    return false;
+  }
+  const pending = retry ? mdt.pending : good;
+  if (retry) mdt.retry = false;
+  window.clearTimeout(mdt.timer);
+  mdt.timer = 0;
+  const edits = mdtEdits(mdt.base, pending, mdt.eol);
+  mdt.pending = (!retry && rest) || cm.ChangeSet.empty(pending.newLength);
+  if (!edits.length) {
+    mdt.base = pending.apply(mdt.base); // the same text typed again
+    return true;
+  }
+  const editId = ++mdw.nextEditId; // one count for both editors: the host knows edits by their number
+  const timer = window.setTimeout(() => {
+    if (mdt.sent?.editId !== editId) return;
+    // The edit stays on its way: a busy host (a slow save) can still make it, and a second one would double the text.
+    logError(`Text edit: edit ${editId} was not answered by the host`);
+    mdt.sent.late = mdt.blocked = true;
+    mdt.problem = 'Your last change is not in the file yet: VS Code does not answer.';
+    mdShowStatus();
+    for (const resolve of mdt.waiters.splice(0)) resolve();
+  }, MDT_ANSWER_MS);
+  mdt.sent = { editId, changes: pending, timer, retry };
+  mdt.first = false;
+  post({ type: 'edit', editId, baseVersion: mdt.version, intent: { kind: 'mdText', edits, raw: true } });
+  return true;
+}
+
+/**
+ * The changes as edits of the document, at most MDT_MAX_EDITS (more are joined with the text between them).
+ * @param {MdtText} base
+ * @param {MdtChanges} changes
+ * @param {string} eol
+ * @returns {MdTextEdit[]}
+ */
+function mdtEdits(base, changes, eol) {
+  /** @type {{ from: number, to: number, text: string }[]} */
+  let parts = [];
+  changes.iterChanges((from, to, _fromB, _toB, inserted) => {
+    const text = inserted.toString();
+    if (base.sliceString(from, to) !== text) parts.push({ from, to, text });
+  });
+  if (parts.length > MDT_MAX_EDITS) {
+    const size = Math.ceil(parts.length / MDT_MAX_EDITS);
+    const joined = [];
+    for (let i = 0; i < parts.length; i += size) {
+      const group = parts.slice(i, i + size);
+      joined.push({
+        from: group[0].from,
+        to: group[group.length - 1].to,
+        text: group.map((p, n) => (n ? base.sliceString(group[n - 1].to, p.from) : '') + p.text).join(''),
+      });
+    }
+    parts = joined;
+  }
+  const offset = (/** @type {number} */ pos) => pos + (base.lineAt(pos).number - 1) * (eol.length - 1);
+  return parts.map(({ from, to, text }) => ({ start: offset(from), end: offset(to), oldText: base.sliceString(from, to, eol), text: eol === '\n' ? text : text.replace(/\n/g, eol) }));
+}
+
+/** The host's answer to an `edit`, when it is one of Text edit. @param {EditResultMessage} msg */
+function mdtOnEditResult(msg) {
+  const { sent } = mdt;
+  if (!sent || sent.editId !== msg.editId) return;
+  mdt.blocked = false;
+  if (!msg.accepted) {
+    log('info', `Text edit: edit refused (${msg.code}): ${msg.reason}`);
+    if (msg.code === 'stale' || msg.code === 'invalid') {
+      // The document changed on the way: its update is here already or comes next; then the change is moved onto it.
+      mdt.awaitVersion = msg.version;
+      if (++mdt.refused <= 5) return mdtRefused('');
+    }
+    if (msg.lost?.length) {
+      const known = mdt.lost.size;
+      for (const ch of msg.lost) mdt.lost.add(ch);
+      mdt.retry = false; // it was tried just now
+      return mdtRefused(msg.reason, mdt.lost.size > known);
+    }
+    return mdtRefused(`Not in the file: ${msg.reason}`);
+  }
+  window.clearTimeout(sent.timer);
+  mdt.base = sent.changes.apply(mdt.base);
+  mdt.version = msg.version;
+  mdt.sent = null;
+  mdt.refused = 0;
+  if (sent.retry) mdt.lost = new Set(); // the file has another encoding now
+  const { good, rest } = mdtSplit();
+  if (rest) mdt.blocked = good.empty && !mdt.retry;
+  else mdtSolved();
+  mdtSettle();
+}
+
+/**
+ * The change on its way goes back to what is not sent.
+ * @param {string} problem '' = it is sent again
+ * @param {boolean} [split] the problem is some characters: the rest is sent without them
+ */
+function mdtRefused(problem, split = false) {
+  const { sent } = mdt;
+  if (!sent) return;
+  window.clearTimeout(sent.timer);
+  mdt.pending = sent.changes.compose(mdt.pending);
+  mdt.sent = null;
+  if (problem) {
+    mdt.awaitVersion = 0;
+    mdt.blocked = !split || mdtSplit().good.empty;
+    const news = mdt.lost.size > 0 && mdt.problem !== problem;
+    mdt.problem = problem;
+    if (news) mdFlash(problem); // also seen in a panel without room for the status line
+    else mdShowStatus();
+    if (mdt.lost.size) mdtMarkLost();
+  } else window.setTimeout(() => mdt.awaitVersion && mdtSettle(true), MDT_ANSWER_MS);
+  mdtSettle();
+}
+
+/** After an answer, an update or a composition: takes an update that waited, then lets the waiting senders go on. @param {boolean} [late] the update never came */
+function mdtSettle(late = false) {
+  if (mdt.sent) return;
+  if (mdt.updateWaits && mdt.view && !mdt.view.composing) mdtTakeSource();
+  if (late || mdt.version >= mdt.awaitVersion) mdt.awaitVersion = 0;
+  if (mdt.awaitVersion) return;
+  for (const resolve of mdt.waiters.splice(0)) resolve();
+  // (a flush that waited goes on by itself; its first step ends this timer)
+  if (!mdt.pending.empty && !mdt.blocked && !mdt.timer) mdt.timer = window.setTimeout(() => void mdtFlush(), MDT_RETRY_MS);
+}
+
+/** `markdownUpdate` of a panel in Text edit: mdState.source is the document now. */
+function mdtOnUpdate() {
+  if (!mdt.view || !mdt.ready) return;
+  mdt.updateWaits = true;
+  mdtSettle();
+  if (mdTextAvailability().state === 'disabled') mdtOnEditStateChange();
+  else mdtApplyReadonly();
+}
+
+/** Puts the document of the host into the editor: only what changed, under the typing that is not sent yet. */
+function mdtTakeSource() {
+  const { cm, view } = mdt;
+  mdt.updateWaits = false;
+  if (!cm || !view || mdState.version < mdt.version) return; // older than our last edit
+  const before = mdt.base.toString();
+  const after = mdState.source.replace(/\r\n?/g, '\n');
+  mdt.version = mdState.version;
+  mdt.eol = mdx.eol;
+  if (before === after) return;
+  const remote = cm.ChangeSet.of(mdtDiff(before, after), before.length);
+  const here = remote.map(mdt.pending, true);
+  mdt.pending = mdt.pending.map(remote);
+  mdt.base = remote.apply(mdt.base);
+  mdt.first = true;
+  let end = -1;
+  here.iterChangedRanges((_fromA, _toA, _fromB, toB) => (end = toB));
+  const follow = mdt.follow && end >= 0;
+  mdt.follow = false;
+  const keep = mdt.ready && !follow ? mdtKeep() : null;
+  view.dispatch({
+    changes: here,
+    annotations: [cm.Transaction.remote.of(true), cm.Transaction.addToHistory.of(false)],
+    ...(follow ? { selection: { anchor: end }, scrollIntoView: true } : {}),
+  });
+  keep?.();
+  if (mdt.ready) mdtFollowIndent();
+}
+
+/**
+ * What changed from `a` to `b`, in parts that are as small as a simple look can find: what the user types between them must not land
+ * in a replaced part. Lines that are in both texts only once keep their place; the lines between them are compared character by character.
+ * @param {string} a
+ * @param {string} b
+ * @returns {{ from: number, to: number, insert: string }[]}
+ */
+function mdtDiff(a, b) {
+  const one = (/** @type {string} */ x, /** @type {string} */ y, /** @type {number} */ at) => {
+    const max = Math.min(x.length, y.length);
+    let start = 0;
+    while (start < max && x.charCodeAt(start) === y.charCodeAt(start)) start++;
+    if (start && x.charCodeAt(start - 1) >= 0xd800 && x.charCodeAt(start - 1) <= 0xdbff) start--; // not inside an emoji
+    let same = 0;
+    while (same < max - start && x.charCodeAt(x.length - 1 - same) === y.charCodeAt(y.length - 1 - same)) same++;
+    if (same && mdwIsLow(x.charCodeAt(x.length - same))) same--;
+    return { from: at + start, to: at + x.length - same, insert: y.slice(start, y.length - same) };
+  };
+  if (a === b) return [];
+  const all = one(a, b, 0);
+  if (all.from === all.to || !all.insert || !(all.insert + a.slice(all.from, all.to)).includes('\n')) return [all];
+  // Whole lines from the first to the last change, each with its line end (the last line of the file gets one for this).
+  const from = all.from ? a.lastIndexOf('\n', all.from - 1) + 1 : 0;
+  const end = a.indexOf('\n', all.to);
+  const cut = (/** @type {string} */ text, /** @type {number} */ to) => text.slice(from, to).split('\n').map((line) => `${line}\n`);
+  const old = cut(a, end < 0 ? a.length : end);
+  const now = cut(b, end < 0 ? b.length : end + b.length - a.length);
+  const starts = [from];
+  for (const line of old) starts.push(starts[starts.length - 1] + line.length);
+  /** @type {{ from: number, to: number, insert: string }[]} */
+  const parts = [];
+  const add = (/** @type {number} */ i, /** @type {number} */ i2, /** @type {number} */ j, /** @type {number} */ j2) => {
+    if (i2 - i === j2 - j && i2 - i > 1) {
+      for (let k = 0; k < i2 - i; k++) add(i + k, i + k + 1, j + k, j + k + 1);
+      return;
+    }
+    let [at, x, y] = [starts[i], old.slice(i, i2).join(''), now.slice(j, j2).join('')];
+    if (starts[i2] > a.length) {
+      // The added line end: the change is one character earlier.
+      if (!x || !y) [at, x, y] = [at - 1, x && `\n${x}`, y && `\n${y}`];
+      [x, y] = [x.slice(0, -1), y.slice(0, -1)];
+    }
+    if (x !== y) parts.push(one(x, y, at));
+  };
+  const compare = (/** @type {number} */ i, /** @type {number} */ i2, /** @type {number} */ j, /** @type {number} */ j2) => {
+    while (i < i2 && j < j2 && old[i] === now[j]) [i, j] = [i + 1, j + 1];
+    while (i < i2 && j < j2 && old[i2 - 1] === now[j2 - 1]) [i2, j2] = [i2 - 1, j2 - 1];
+    if (i === i2 && j === j2) return;
+    const kept = i < i2 && j < j2 ? mdtKeptLines(old, i, i2, now, j, j2) : [];
+    if (!kept.length) return add(i, i2, j, j2);
+    for (const [k, l] of kept) {
+      compare(i, k, j, l);
+      [i, j] = [k + 1, l + 1];
+    }
+    compare(i, i2, j, j2);
+  };
+  compare(0, old.length, 0, now.length);
+  return parts;
+}
+
+/**
+ * The lines that are once in old[i..i2) and once in now[j..j2), as many as have the same order in both: pairs of their numbers.
+ * @param {string[]} old
+ * @param {number} i
+ * @param {number} i2
+ * @param {string[]} now
+ * @param {number} j
+ * @param {number} j2
+ * @returns {[number, number][]}
+ */
+function mdtKeptLines(old, i, i2, now, j, j2) {
+  const once = (/** @type {string[]} */ lines, /** @type {number} */ from, /** @type {number} */ to) => {
+    /** @type {Map<string, number>} */
+    const at = new Map();
+    for (let n = from; n < to; n++) at.set(lines[n], at.has(lines[n]) ? -1 : n);
+    return at;
+  };
+  const there = once(now, j, j2);
+  /** The last pair of the best row of each length, linked to the pair before it. @type {{ k: number, l: number, prev: any }[]} */
+  const rows = [];
+  for (const [line, k] of once(old, i, i2)) {
+    const l = there.get(line) ?? -1;
+    if (k < 0 || l < 0) continue;
+    let lo = 0;
+    let hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (rows[mid].l < l) lo = mid + 1;
+      else hi = mid;
+    }
+    rows[lo] = { k, l, prev: rows[lo - 1] ?? null };
+  }
+  /** @type {[number, number][]} */
+  const kept = [];
+  for (let row = rows.at(-1); row; row = row.prev) kept.push([row.k, row.l]);
+  return kept.reverse();
+}
+
+// ----- Text edit: keys -----
+
+/** Undo, redo and save are VS Code's: the typing goes first. @param {'undo' | 'redo' | 'save'} id */
+async function mdtCommand(id) {
+  if (!(await mdtFlush())) {
+    mdFlash(mdt.problem || 'Your last change is not in the file.');
+    // (Characters the file cannot hold are no step of its history: they stay where they are.)
+    const { good, rest } = mdtSplit();
+    if (id !== 'save' && !(rest && good.empty && !mdt.sent)) return;
+  }
+  mdt.follow = id !== 'save';
+  if (id === 'save') mdt.first = true;
+  post({ type: 'command', id });
+}
+
+/** The browser's own Undo / Redo (menus). @param {InputEvent} e */
+function mdtOnBeforeInput(e) {
+  if ((e.inputType !== 'historyUndo' && e.inputType !== 'historyRedo') || e.target instanceof HTMLInputElement) return;
+  e.preventDefault();
+  e.stopPropagation();
+  void mdtCommand(e.inputType === 'historyUndo' ? 'undo' : 'redo');
+}
+
+/**
+ * Keys of the whole panel in Text edit: find, replace and zoom as in the Preview, undo / redo / save in the text. On `window`
+ * (capture phase), before CodeMirror and VS Code. The editing keys are in mdtCreate.
+ * @param {KeyboardEvent} e
+ */
+function mdtOnKeyDown(e) {
+  if (mdState.mode !== 'text' || !mdt.ready || e.isComposing || !(e.target instanceof Node)) return;
+  const ctrl = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
+  const inText = !!mdt.view?.contentDOM.contains(e.target);
+  const inFind = !!mdt.find?.el.contains(e.target);
+  const open = mdt.find?.open === true;
+  /** @type {(() => void) | null} */
+  let action = null;
+  if (ctrl && !e.altKey) {
+    if (key === '+' || key === '=' || e.code === 'NumpadAdd') action = () => mdZoomStep(1);
+    else if (key === '-' || key === '_' || e.code === 'NumpadSubtract') action = () => mdZoomStep(-1);
+    else if (key === '0' || e.code === 'Numpad0') action = () => mdZoomSet(1);
+    else if (key === 'f' && !e.shiftKey) action = () => mdtFindShow(true);
+    else if (key === 'h' && !e.shiftKey) action = () => mdtFindShow(true, true);
+    else if (key === 'g' && open) action = () => mdtFindStep(e.shiftKey ? -1 : 1);
+    else if (inText && key === 'z') action = () => void mdtCommand(e.shiftKey ? 'redo' : 'undo');
+    else if (inText && key === 'y' && !e.shiftKey) action = () => void mdtCommand('redo');
+    else if ((inText || inFind) && key === 's' && !e.shiftKey) action = () => void mdtCommand('save');
+  } else if (e.altKey) return;
+  else if (key === 'f3') action = () => (open ? mdtFindStep(e.shiftKey ? -1 : 1) : mdtFindShow(true));
+  else if (key === 'escape' && open && (inText || inFind || e.target === document.body)) action = () => mdtFindShow(false);
+  if (!action) return;
+  e.preventDefault();
+  e.stopPropagation();
+  action();
+}
+
+/** Ctrl+wheel zooms, as in the Preview. @param {WheelEvent} e */
+function mdtOnWheel(e) {
+  if (!e.ctrlKey) return;
+  e.preventDefault();
+  if (e.deltaY === 0) return;
+  if (!mdZoom.wheel) {
+    mdZoom.wheel = mdZoom.value;
+    requestAnimationFrame(() => {
+      const next = mdZoom.wheel;
+      mdZoom.wheel = 0;
+      if (next) mdZoomSet(next);
+    });
+  }
+  mdZoom.wheel *= Math.exp(-clamp(e.deltaY * (e.deltaMode === WheelEvent.DOM_DELTA_PIXEL ? 1 : 33), -100, 100) * 0.001);
+}
+
+/**
+ * Ctrl+B / Ctrl+I: puts `mark` around the selection (or the word at the caret), or takes it away.
+ * @param {MdtView} view
+ * @param {string} mark
+ */
+function mdtWrap(view, mark) {
+  const { cm } = mdt;
+  const { state } = view;
+  if (!cm || state.readOnly) return false;
+  const n = mark.length;
+  const { doc } = state;
+  /** How many `*` are before (-1) or after (1) a place. @param {number} pos @param {1 | -1} dir */
+  const stars = (pos, dir) => {
+    let count = 0;
+    while (count < 3 && doc.sliceString(dir < 0 ? pos - count - 1 : pos + count, dir < 0 ? pos - count : pos + count + 1) === '*') count++;
+    return count;
+  };
+  /** Three stars are bold and italic, two bold, one italic. @param {number} count */
+  const has = (count) => (n === 2 ? count >= 2 : count % 2 === 1);
+  view.dispatch(
+    state.update(
+      state.changeByRange((range) => {
+        let { from, to } = range;
+        if (range.empty) {
+          const word = state.wordAt(from);
+          if (word) ({ from, to } = word);
+        } else {
+          const text = doc.sliceString(from, to);
+          from += text.length - text.trimStart().length;
+          to = Math.max(from, to - (text.length - text.trimEnd().length));
+        }
+        const text = doc.sliceString(from, to);
+        const moved = (/** @type {MdtChanges} */ changes) => ({ changes, range: cm.EditorSelection.range(changes.mapPos(range.anchor, range.anchor <= range.head ? 1 : -1), changes.mapPos(range.head, range.empty || range.head > range.anchor ? -1 : 1)) });
+        if (has(stars(from, -1)) && has(stars(to, 1))) return moved(state.changes([{ from: from - n, to: from }, { from: to, to: to + n }]));
+        if (text.length > 2 * n && has(stars(from, 1)) && has(stars(to, -1))) return moved(state.changes([{ from, to: from + n }, { from: to - n, to }]));
+        const changes = state.changes([{ from, insert: mark }, { from: to, insert: mark }]);
+        if (from === to) return { changes, range: cm.EditorSelection.cursor(from + n) };
+        const move = (/** @type {number} */ pos) => pos + n - (pos < from ? n : 0);
+        return { changes, range: cm.EditorSelection.range(move(clamp(range.anchor, from, to)), move(clamp(range.head, from, to))) };
+      }),
+      { scrollIntoView: true, userEvent: 'input' },
+    ),
+  );
+  return true;
+}
+
+/** Ctrl+K: `[selected text](|)`, or `[|](address)` when an address is selected. @param {MdtView} view */
+function mdtLink(view) {
+  const { cm } = mdt;
+  const { state } = view;
+  if (!cm || state.readOnly) return false;
+  view.dispatch(
+    state.update(
+      state.changeByRange((range) => {
+        const { from, to } = (range.empty && state.wordAt(range.from)) || range;
+        const address = /^(?:https?:\/\/|mailto:)\S+$/.test(state.sliceDoc(from, to));
+        return {
+          changes: address ? [{ from, insert: '[](' }, { from: to, insert: ')' }] : [{ from, insert: '[' }, { from: to, insert: ']()' }],
+          range: cm.EditorSelection.cursor(address || from === to ? from + 1 : to + 3),
+        };
+      }),
+      { scrollIntoView: true, userEvent: 'input' },
+    ),
+  );
+  return true;
+}
+
+/** `  - item`, `  12. item`: the space before, the mark with the space after it. */
+const MDT_ITEM_RE = /^([ \t]*)((?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$))/;
+
+/**
+ * Tab / Shift+Tab. In a list the item goes one level in (under the item before it) or out, with everything below it. Else Tab indents
+ * the selected lines, or puts spaces at the caret.
+ * @param {MdtView} view
+ * @param {1 | -1} dir
+ */
+function mdtTab(view, dir) {
+  const { cm } = mdt;
+  const { state } = view;
+  if (!cm || state.readOnly) return false;
+  const { doc } = state;
+  const tree = cm.ensureSyntaxTree(state, state.selection.ranges[state.selection.ranges.length - 1].to, 100) ?? cm.syntaxTree(state);
+  /** In code and front matter a list mark is only a character. @param {number} pos */
+  const inCode = (pos) => {
+    for (let node = /** @type {import('@lezer/common').SyntaxNode | null} */ (tree.resolveInner(pos, 1)); node; node = node.parent) if (/^(?:FrontMatter|FencedCode|CodeBlock)$/.test(node.name)) return true;
+    return false;
+  };
+  const tab = state.facet(cm.indentUnit) === '\t';
+  const width = (/** @type {string} */ space) => cm.countColumn(space, 4);
+  const lead = (/** @type {number} */ n) => /** @type {RegExpExecArray} */ (/^[ \t]*/.exec(doc.line(n).text))[0];
+  /** New space at the start of a line. @type {Map<number, [string, string]>} */
+  const moves = new Map();
+  let lists = 0;
+  for (const range of state.selection.ranges) {
+    const last = doc.lineAt(range.to).number;
+    for (let n = doc.lineAt(range.from).number; n <= last; n++) {
+      const item = MDT_ITEM_RE.exec(doc.line(n).text);
+      if (!item || inCode(doc.line(n).from + item[1].length)) continue;
+      lists++;
+      if (moves.has(n)) continue;
+      const indent = width(item[1]);
+      /** @type {string | null} */
+      let target = null;
+      for (let up = n - 1; up > 0; up--) {
+        const other = MDT_ITEM_RE.exec(doc.line(up).text);
+        const space = other ? other[1] : lead(up);
+        if (!doc.line(up).text.trim() || width(space) > indent || (dir < 0 && width(space) >= indent)) continue;
+        if (!other) {
+          if (width(space) < indent && dir > 0) break;
+          if (!space) break; // the list starts below this text
+          continue;
+        }
+        const done = moves.get(up);
+        if (dir > 0) target = width(space) === indent ? (done ? done[1] : tab ? `${space}\t` : space + ' '.repeat(Math.min(other[2].length, 4))) : null;
+        else target = done ? done[1] : space;
+        break;
+      }
+      if (dir < 0) target ??= '';
+      if (target === null || target === item[1]) continue;
+      for (let down = n; down <= doc.lines; down++) {
+        const text = doc.line(down).text;
+        if (down > n && text.trim() && width(lead(down)) <= indent) break;
+        if (text.startsWith(item[1]) && text.trim()) moves.set(down, [item[1], target]);
+      }
+    }
+  }
+  if (!lists) {
+    if (dir < 0) return cm.indentLess(view) || true;
+    if (state.selection.ranges.some((r) => doc.lineAt(r.from).number !== doc.lineAt(r.to).number)) return cm.indentMore(view);
+    view.dispatch(
+      state.update(
+        state.changeByRange((range) => {
+          const line = doc.lineAt(range.from);
+          const insert = tab ? '\t' : ' '.repeat(4 - (width(doc.sliceString(line.from, range.from)) % 4));
+          return { changes: { from: range.from, to: range.to, insert }, range: cm.EditorSelection.cursor(range.from + insert.length) };
+        }),
+        { scrollIntoView: true, userEvent: 'input' },
+      ),
+    );
+    return true;
+  }
+  const changes = [...moves].map(([n, [from, to]]) => {
+    const at = doc.line(n).from;
+    return to.startsWith(from) ? { from: at + from.length, insert: to.slice(from.length) } : from.startsWith(to) ? { from: at + to.length, to: at + from.length } : { from: at, to: at + from.length, insert: to };
+  });
+  if (changes.length) view.dispatch({ changes, scrollIntoView: true, userEvent: dir > 0 ? 'input.indent' : 'delete.dedent' });
+  else if (dir > 0) mdFlash('The first item of a list cannot go further in.', true);
+  return true;
+}
+
+// ----- Text edit: find and replace -----
+// The marks and the search are CodeMirror's; the bar is ours: the keys of the Preview's find bar, the look of the one with Replace.
+
+/** @param {MdtModule} cm @param {MdtView} view */
+function mdtBuildFind(cm, view) {
+  const button = (/** @type {string} */ title, /** @type {string} */ label, /** @type {string} */ svg, /** @type {() => void} */ run) =>
+    /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-icon-btn', type: 'button', title, 'aria-label': label, onclick: run }, icon(svg)));
+  const field = (/** @type {string} */ label, /** @type {string} */ hint) =>
+    /** @type {HTMLInputElement} */ (h('input', { class: 'fv-find-input fv-field', type: 'text', placeholder: hint, 'aria-label': label, autocomplete: 'off', spellcheck: 'false' }));
+  const option = (/** @type {string} */ text, /** @type {string} */ label, /** @type {string} */ key) => {
+    const b = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-icon-btn mdt-option', type: 'button', title: `${label} (Alt+${key})`, 'aria-label': label, 'aria-pressed': 'false' }, text));
+    b.addEventListener('click', (e) => {
+      b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'));
+      mdtFindQuery(true);
+      if (e.detail > 0) input.focus({ preventScroll: true });
+    });
+    return b;
+  };
+  const input = field('Find in the text', 'Find');
+  const replace = field('Replace with', 'Replace');
+  const matchCase = option('Aa', 'Match case', 'C');
+  const word = option('ab', 'Whole word', 'W');
+  word.classList.add('mdt-word');
+  const count = h('span', { class: 'fv-find-count', role: 'status', 'aria-live': 'polite' });
+  const toggle = button('Replace (Ctrl+H)', 'Replace', ICONS.chevronRight, () => mdtFindReplaceRow(row.hidden === true));
+  toggle.classList.add('fv-find-toggle');
+  toggle.setAttribute('aria-expanded', 'false');
+  const text = (/** @type {string} */ label, /** @type {string} */ title, /** @type {() => void} */ run) =>
+    /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-find-btn fv-btn fv-btn-secondary', type: 'button', title, onclick: run }, label));
+  const one = text('Replace', 'Replace this match, then go to the next one (Enter)', () => mdtReplace(false));
+  const all = text('Replace all', 'Replace every match: one undo step (Ctrl+Alt+Enter)', () => mdtReplace(true));
+  const row = h('div', { class: 'fv-find-row fv-find-replace', hidden: true }, replace, one, all);
+  const el = h(
+    'div',
+    { class: 'mdt-find fv-find fv-float', role: 'search', 'aria-label': 'Find and replace' },
+    h('div', { class: 'fv-find-row' }, toggle, input, matchCase, word, count, h('span', { class: 'mdt-find-nav' }, button('Previous match (Shift+Enter)', 'Previous match', ICONS.chevronUp, () => mdtFindStep(-1)), button('Next match (Enter)', 'Next match', ICONS.chevronDown, () => mdtFindStep(1)), button('Close (Escape)', 'Close', ICONS.close, () => mdtFindShow(false)))),
+    row,
+  );
+  const typed = debounce(() => mdtFindQuery(true), MD_FIND_DEBOUNCE_MS);
+  input.addEventListener('input', () => typed());
+  el.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zya]$/i.test(e.key)) return e.stopPropagation(); // as in the Preview's find bar
+    const inField = e.target === input || e.target === replace;
+    /** @type {(() => void) | null} */
+    let action = null;
+    if (e.isComposing) return;
+    if (e.key === 'Enter' && e.altKey && (e.ctrlKey || e.metaKey)) action = () => mdtReplace(true);
+    else if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyC') action = () => matchCase.click();
+    else if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyW') action = () => word.click();
+    else if (!inField || e.altKey || e.ctrlKey || e.metaKey) return;
+    else if (e.key === 'Enter') action = () => (e.target === replace ? mdtReplace(false) : mdtFindStep(e.shiftKey ? -1 : 1));
+    else if (e.key === 'ArrowDown') action = () => mdtFindStep(1);
+    else if (e.key === 'ArrowUp') action = () => mdtFindStep(-1);
+    if (!action) return;
+    e.preventDefault();
+    e.stopPropagation();
+    typed.flush();
+    action();
+  });
+  const again = debounce(() => mdtFindCount(true), MD_FIND_DEBOUNCE_MS);
+  /** @type {[number, number][]} */
+  const matches = [];
+  const size = new ResizeObserver(() => mdtFindRoom()); // its rows wrap in a narrow panel
+  size.observe(el);
+  return { el, input, replace, row, toggle, matchCase, word, count, one, all, typed, again, size, room: 0, cm, view, open: false, matches, query: new cm.SearchQuery({ search: '' }) };
+}
+
+/**
+ * The bar lies over the text. While it is open there is room for it above the first line, so it covers no match there; the text on
+ * screen stays where it is.
+ */
+function mdtFindRoom() {
+  const { find, view } = mdt;
+  if (!find || !view || (find.open && !find.el.offsetHeight)) return; // (not on screen)
+  const room = find.open ? find.el.offsetTop + find.el.offsetHeight : 0;
+  const more = room - find.room;
+  if (!more) return;
+  const { scrollTop } = view.scrollDOM;
+  find.room = room;
+  view.dom.style.setProperty('--mdt-find-room', `${room}px`);
+  view.requestMeasure();
+  view.coordsAtPos(0); // now, not in the next frame
+  view.scrollDOM.scrollTop = scrollTop + more;
+}
+
+/** @param {boolean} on @param {boolean} [withReplace] */
+function mdtFindShow(on, withReplace = false) {
+  const { find, cm, view } = mdt;
+  if (!find || !cm || !view) return;
+  mdFind.btn?.setAttribute('aria-expanded', String(on));
+  if (!on) {
+    if (!find.open) return;
+    const focused = find.el.contains(document.activeElement) || document.activeElement === document.body;
+    find.open = false;
+    find.again.cancel();
+    find.typed.cancel();
+    cm.closeSearchPanel(view);
+    mdtFindRoom();
+    find.matches = [];
+    if (focused && mdt.ready) view.focus();
+    return;
+  }
+  const { main } = view.state.selection;
+  const selected = main.empty ? '' : view.state.sliceDoc(main.from, main.to);
+  if (selected && selected.length <= 200 && !selected.includes('\n') && !find.el.contains(document.activeElement)) find.input.value = selected;
+  if (!find.open) {
+    find.open = true;
+    cm.openSearchPanel(view);
+  }
+  if (withReplace) mdtFindReplaceRow(true);
+  mdtFindRoom();
+  mdtFindQuery(false);
+  const field = withReplace && find.input.value && !view.state.readOnly ? find.replace : find.input;
+  field.focus({ preventScroll: true });
+  field.select();
+}
+
+/** @param {boolean} on */
+function mdtFindReplaceRow(on) {
+  const { find } = mdt;
+  if (!find) return;
+  find.row.hidden = !on;
+  find.toggle.setAttribute('aria-expanded', String(on));
+  find.toggle.replaceChildren(icon(on ? ICONS.chevronDown : ICONS.chevronRight));
+  mdtFindRoom();
+  if (on && document.activeElement === find.toggle) find.replace.focus({ preventScroll: true });
+}
+
+/** Gives the fields to the search. @param {boolean} go to the first match from the caret on */
+function mdtFindQuery(go) {
+  const { find } = mdt;
+  if (!find?.open) return;
+  find.query = new find.cm.SearchQuery({
+    search: find.input.value,
+    replace: find.replace.value,
+    literal: true,
+    caseSensitive: find.matchCase.getAttribute('aria-pressed') === 'true',
+    wholeWord: find.word.getAttribute('aria-pressed') === 'true',
+  });
+  find.view.dispatch({ effects: find.cm.setSearchQuery.of(find.query) });
+  mdtFindCount(true);
+  if (!go || !find.matches.length) return;
+  const { from } = find.view.state.selection.main;
+  const [start, end] = find.matches.find((m) => m[0] >= from) ?? find.matches[0];
+  find.view.dispatch({ selection: { anchor: start, head: end }, effects: find.cm.EditorView.scrollIntoView(start, { y: 'center' }) });
+}
+
+function mdtFindSoon() {
+  if (mdt.find?.open) mdt.find.again();
+}
+
+/** The count: "3 of 12". @param {boolean} search look for the matches again */
+function mdtFindCount(search) {
+  const { find } = mdt;
+  if (!find?.open) return;
+  const { state } = find.view;
+  if (search) {
+    find.matches = [];
+    if (find.input.value) {
+      const cursor = find.query.getCursor(state);
+      for (let next = cursor.next(); !next.done && find.matches.length < MD_FIND_MAX; next = cursor.next()) find.matches.push([next.value.from, next.value.to]);
+    }
+  }
+  const total = find.matches.length;
+  const { main } = state.selection;
+  const current = find.matches.findIndex(([from, to]) => from === main.from && to === main.to);
+  const none = !total && !!find.input.value;
+  const all = `${total}${total === MD_FIND_MAX ? '+' : ''}`;
+  const words = total ? (current < 0 ? `${all} found` : `${current + 1} of ${all}`) : none ? 'No results' : '';
+  if (find.count.textContent !== words) find.count.textContent = words;
+  find.input.classList.toggle('fv-invalid', none);
+  const off = !total || state.readOnly;
+  find.replace.disabled = state.readOnly;
+  // A button that is switched off would drop the focus.
+  if (off && (document.activeElement === find.one || document.activeElement === find.all)) (state.readOnly ? find.input : find.replace).focus({ preventScroll: true });
+  find.one.disabled = find.all.disabled = off;
+}
+
+/** @param {1 | -1} dir */
+function mdtFindStep(dir) {
+  const { find } = mdt;
+  if (!find) return;
+  find.typed.flush();
+  find.again.flush();
+  if (!find.matches.length) return;
+  const { from } = find.view.state.selection.main;
+  (dir > 0 ? find.cm.findNext : find.cm.findPrevious)(find.view);
+  const now = find.view.state.selection.main.from;
+  if (find.matches.length > 1 && (dir > 0 ? now < from : now > from)) mdFlash(dir > 0 ? 'Find went on from the top.' : 'Find went on from the bottom.', true);
+  mdtFindCount(false);
+}
+
+/** @param {boolean} all */
+function mdtReplace(all) {
+  const { find } = mdt;
+  if (!find || find.view.state.readOnly) return;
+  find.again.flush();
+  mdtFindQuery(false); // the text of the replace field
+  const total = find.matches.length;
+  if (!total) return;
+  (all ? find.cm.replaceAll : find.cm.replaceNext)(find.view);
+  mdtFindCount(true);
+  if (all) mdFlash(total === MD_FIND_MAX ? `Replaced every match (${MD_FIND_MAX.toLocaleString('en-US')} or more).` : `Replaced ${total} ${total === 1 ? 'match' : 'matches'}.`, true);
+}
+
+// ----- places: the same text at the top and the same caret in every mode -----
+
+/** The text at the top of Text edit, and its caret. @returns {MdSourcePlace} */
+function mdtPlace() {
+  const { view } = mdt;
+  const caret = view?.state.selection.main.head ?? 0;
+  if (!view) return { top: null, caret: null };
+  const box = view.scrollDOM.getBoundingClientRect();
+  const spot = (/** @type {number} */ pos) => {
+    const line = view.state.doc.lineAt(pos);
+    return { line: line.number - 1, ch: pos - line.from };
+  };
+  const at = view.scrollDOM.scrollTop <= 0 ? null : view.posAtCoords({ x: view.contentDOM.getBoundingClientRect().left + 8, y: box.top + 2 }, false);
+  const rect = view.coordsAtPos(caret);
+  return { top: at === null ? null : spot(at), caret: spot(caret), seen: !!rect && rect.bottom > box.top && rect.top < box.bottom };
+}
+
+/** The position of a place in the editor. @param {MdSpot} spot */
+function mdtPos({ line, ch }) {
+  const { doc } = /** @type {MdtView} */ (mdt.view).state;
+  const at = doc.line(clamp(line + 1, 1, doc.lines));
+  return at.from + clamp(ch, 0, at.length);
+}
+
+/** Shows a place: its text at the top; the caret stays where it was if it was in view or is in view here, else it goes to the top. @param {MdSourcePlace} place */
+function mdtPut({ top, caret, seen }) {
+  const { cm, view } = mdt;
+  if (!cm || !view) return;
+  const at = top ? mdtPos(top) : 0;
+  const anchor = caret ? mdtPos(caret) : at;
+  view.dispatch({ selection: { anchor }, effects: cm.EditorView.scrollIntoView(at, { y: 'start', yMargin: 0 }) });
+  view.coordsAtPos(at); // now, not in the next frame
+  if (!top) view.scrollDOM.scrollTop = 0;
+  const box = view.scrollDOM.getBoundingClientRect();
+  const rect = view.coordsAtPos(anchor);
+  if (rect && rect.top >= box.top - 2 && rect.bottom <= box.bottom) return;
+  view.dispatch(seen ? { effects: cm.EditorView.scrollIntoView(anchor, { y: 'nearest' }) } : { selection: { anchor: at } });
+  view.coordsAtPos(anchor);
+}
+
+/** The source line at the top of Text edit, `slack` px below the very top. @param {number} [slack] */
+function mdtLineAtTop(slack = 0) {
+  const { view } = mdt;
+  if (!view) return 0;
+  const y = view.scrollDOM.getBoundingClientRect().top + 2 + slack - view.documentTop;
+  return view.state.doc.lineAt(view.lineBlockAtHeight(y).from).number - 1;
+}
+
+/** An entry of the contents: its line at the top, with the caret. @param {number} line */
+function mdtGoToLine(line) {
+  const { cm, view } = mdt;
+  if (!cm || !view) return;
+  const at = mdtPos({ line, ch: 0 });
+  view.dispatch({ selection: { anchor: at }, effects: cm.EditorView.scrollIntoView(at, { y: 'start', yMargin: 8 }) });
+  view.coordsAtPos(at);
+  mdTocCurrentSoon();
+}
+
+/** The zoom, the width or the text above changes: the returned function puts the line at the top back. Null: not on screen, or at the very top. */
+function mdtKeep() {
+  const { cm, view } = mdt;
+  if (!cm || !view || !mdt.ready || view.scrollDOM.scrollTop <= 0) return null;
+  const top = () => view.scrollDOM.getBoundingClientRect().top;
+  const block = view.lineBlockAtHeight(top() + 1 - view.documentTop);
+  const part = block.height ? (top() - view.documentTop - block.top) / block.height : 0;
+  const line = view.state.doc.lineAt(block.from);
+  const { lines } = view.state.doc;
+  const text = line.text;
+  return () => {
+    const { doc } = view.state;
+    // The lines above may be more or fewer now: the same text nearest to its old place.
+    let number = clamp(line.number, 1, doc.lines);
+    if (doc.line(number).text !== text) {
+      const moved = clamp(line.number + doc.lines - lines, 1, doc.lines);
+      if (doc.line(moved).text === text) number = moved;
+    }
+    const at = doc.line(number).from;
+    view.requestMeasure();
+    view.dispatch({ effects: cm.EditorView.scrollIntoView(at, { y: 'start', yMargin: 0 }) });
+    view.coordsAtPos(at);
+    view.scrollDOM.scrollTop += part * view.lineBlockAt(at).height + (mdt.find?.room ?? 0);
+  };
+}
+
+/** For a reload of the page: the same key as the Preview. */
+function mdtSavePlace() {
+  if (!mdt.ready || !mdt.view) return;
+  const { top } = mdtPlace();
+  setStateKey(MD_STATE_SCROLL_KEY, { line: top ? top.line : null, offset: 0, top: 0 });
+}
+
+/**
+ * The place of the mode on screen. As long as nobody scrolled there, the text at the top is the one that was put there: switching to and
+ * fro does not move it, whatever the heights of the lines are.
+ * @param {MdMode} mode
+ * @returns {MdSourcePlace}
+ */
+function mdPlaceOf(mode) {
+  if (mdx.place) return mdx.place; // the mode is still loading
+  const place = mode === 'text' ? mdtPlace() : mode === 'wysiwyg' ? mdwPlace() : mdPreviewPlace();
+  const { placed } = mdx;
+  if (placed && placed.mode === mode && placed.source === mdState.source && Math.abs((mdScroller(mode)?.scrollTop ?? 0) - placed.scroll) < 1) place.top = placed.top;
+  return place;
+}
+
+/** @param {MdMode} mode */
+function mdScroller(mode) {
+  return mode === 'text' ? mdt.view?.scrollDOM : mode === 'wysiwyg' ? mdFrame?.wysiwyg : mdState.view;
+}
+
+/** Shows `place` in a mode that is on screen now. @param {MdMode} mode @param {MdSourcePlace} place */
+function mdPutPlaceOf(mode, place) {
+  if (mode === 'text') mdtPut(place);
+  else if (mode === 'wysiwyg') mdwPut(place);
+  else mdPreviewToSpot(place.top);
+  mdx.placed = { mode, source: mdState.source, scroll: mdScroller(mode)?.scrollTop ?? 0, top: place.top };
+}
+
+/** The place the Preview shows; it has no caret of its own, so the one of the last editor goes along. @returns {MdSourcePlace} */
+function mdPreviewPlace() {
+  const { view } = mdState;
+  if (!view || view.hidden || view.scrollTop <= 0) return { top: null, caret: mdx.caret };
+  const at = mdLineAtTop();
+  const line = Math.floor(at);
+  return { top: { line, ch: Math.floor((at - line) * mdSourceLine(line).length) }, caret: mdx.caret };
+}
+
+/** Text edit -> Preview: once its html is the one of the text, the Preview takes the place of the editor. */
+function mdPreviewFromText() {
+  const { place } = mdx;
+  if (!place || mdState.mode !== 'preview' || !mdState.article || mdx.rendered !== mdState.source) return;
+  mdx.place = null;
+  mdx.caret = place.caret;
+  const { findSoon } = mdx;
+  mdWaiting(false);
+  mdwShow(false);
+  mdPutPlaceOf('preview', place);
+  mdTocCurrentSoon();
+  if (findSoon) mdFindOpen();
+}
+
+/** The text of a source line. @param {number} line */
+function mdSourceLine(line) {
+  const from = mdwOffsetOfLine(mdState.source, line);
+  return /^[^\r\n]*/.exec(mdState.source.slice(from, from + 20_000))?.[0] ?? '';
+}
+
+/** The Preview shows a place at the top: the way back of mdLineAtTop. @param {MdSpot | null} top */
+function mdPreviewToSpot(top) {
+  const { view, article } = mdState;
+  if (!view || !article) return;
+  if (!top) {
+    mdKeepScroll(view, mdState.scroll, null, 0, 0);
+    return;
+  }
+  let at = mdPosAt(top.line);
+  if (mdState.deferred && at === mdPosList().at(-1)) {
+    mdFinishDeferredBlocks();
+    at = mdPosAt(top.line);
+  }
+  if (!at) return mdKeepScroll(view, mdState.scroll, null, 0, 0);
+  /** @type {Element} */
+  let block = at.el;
+  while (block.parentElement && block.parentElement !== article) block = block.parentElement;
+  mdLayOutBlock(article, block);
+  const line = top.line + top.ch / (mdSourceLine(top.line).length || 1);
+  const rect = at.el.getBoundingClientRect();
+  const code = mdCodeLines(at.el, mdFirstCodeLine(at));
+  let down = 0;
+  if (code && top.line >= code.first) down = code.top(top.line) - rect.top;
+  else {
+    const next = mdPosList()[mdPosList().indexOf(at) + 1];
+    const end = next ? next.el.getBoundingClientRect().top : rect.bottom;
+    down = next ? ((line - at.line) / (next.line - at.line)) * (end - rect.top) : 0;
+  }
+  mdKeepScroll(view, mdState.scroll, at.el, -Math.max(0, down), null);
+}
+
+/**
+ * The characters of a piece of Markdown that a reader sees: marks and addresses are blanked out, so their characters are not taken for
+ * text. The length stays. @param {string} text @param {boolean} verbatim code or a protected block: everything is seen
+ */
+function mdSeenText(text, verbatim) {
+  const blank = (/** @type {string} */ s) => ' '.repeat(s.length);
+  if (verbatim) return text.replace(/^ {0,3}(?:`{3,}|~{3,})[^\r\n]*/, blank);
+  return text
+    .replace(/^[ \t>]*(?:#{1,6}(?=[ \t])|(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t])?|[ \t>]+)*/gm, blank)
+    .replace(/^[ \t|:-]+$/gm, blank)
+    .replace(/\]\((?:[^()\r\n]|\([^()\r\n]*\))*\)/g, blank)
+    .replace(/<\/?[a-z][^<>]*>/gi, blank);
+}
+
+/**
+ * Pairs the characters on screen (`shown`, without spaces) with those of the source: for each one its offset in `source`. A character that is
+ * not found near (an entity, an emoji name) takes the offset of the one before.
+ * @param {string} source see mdSeenText
+ * @param {string[]} shown
+ */
+function mdPairText(source, shown) {
+  let at = 0;
+  return shown.map((c) => {
+    const found = source.indexOf(c, at);
+    if (found < 0 || found > at + 200) return Math.max(0, at - 1);
+    at = found + 1;
+    return found;
+  });
+}
+
+/**
+ * The characters of the block of Edit that holds a position or a source offset, paired with the source.
+ * @param {{ pos: number } | { offset: number }} where
+ */
+function mdwPairs(where) {
+  const { model, mw, editor } = mdw;
+  if (!model || !mw || !editor) return null;
+  const view = editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
+  const { doc } = view.state;
+  let index = 0;
+  let from = 0;
+  let found = null;
+  for (const item of model.items) {
+    let to = from;
+    const first = index;
+    for (; index < first + item.nodes.length && index < doc.childCount; index++) to += doc.child(index).nodeSize;
+    if (item.nodes.length && ('pos' in where ? from <= where.pos : item.start <= where.offset)) found = { item, from, to };
+    from = to;
+  }
+  if (!found) return null;
+  /** @type {string[]} */
+  const chars = [];
+  /** @type {number[]} */
+  const at = [];
+  doc.nodesBetween(found.from, found.to, (/** @type {any} */ node, /** @type {number} */ pos) => {
+    if (!node.isText) return;
+    for (let i = 0; i < node.text.length; i++) {
+      if (/\s/.test(node.text[i])) continue;
+      chars.push(node.text[i]);
+      at.push(pos + i);
+    }
+  });
+  const { item } = found;
+  const text = mdSeenText(model.source.slice(item.start, item.end), item.raw || item.kind === 'code_block' || item.kind === 'fence');
+  return { view, item, from: found.from, at, offsets: mdPairText(text, chars).map((o) => o + item.start) };
+}
+
+/** The source place of a position in Edit. @param {number} pos @returns {MdSpot | null} */
+function mdwSpotOf(pos) {
+  const pairs = mdwPairs({ pos });
+  const source = mdw.model?.source ?? '';
+  if (!pairs) return null;
+  const { at, offsets, item, view } = pairs;
+  let offset = item.start;
+  const next = at.findIndex((p) => p >= pos);
+  const before = (next < 0 ? at.length : next) - 1;
+  if (before >= 0 && view.state.doc.resolve(at[before]).parent === view.state.doc.resolve(pos).parent) {
+    offset = offsets[before] + 1;
+    for (let spaces = pos - at[before] - 1; spaces > 0 && /[ \t]/.test(source[offset] ?? ''); spaces--) offset++;
+  } else if (next >= 0) offset = offsets[next];
+  const line = mdwLineOfOffset(source, offset);
+  return { line, ch: offset - mdwOffsetOfLine(source, line) };
+}
+
+/** The position in Edit of a source place. @param {MdSpot} spot @returns {number | null} */
+function mdwPosOf({ line, ch }) {
+  const source = mdw.model?.source ?? '';
+  const start = mdwOffsetOfLine(source, line);
+  const offset = start + ch;
+  const pairs = mdwPairs({ offset });
+  if (!pairs) return null;
+  const { at, offsets, from } = pairs;
+  if (!at.length) return from + 1;
+  const next = offsets.findIndex((o) => o >= offset);
+  // At the end of a word the place belongs to the character before it.
+  const before = (next < 0 ? at.length : next) - 1;
+  if (before >= 0 && offsets[before] >= start && (next < 0 || offsets[next] !== offset)) return at[before] + 1 + Math.min(1, /^[ \t]+\S/.test(source.slice(offsets[before] + 1, offset + 1)) ? 1 : 0);
+  return next < 0 ? at[at.length - 1] + 1 : at[next];
+}
+
+/** The place Edit shows. @returns {MdSourcePlace} */
+function mdwPlace() {
+  const { mw, editor } = mdw;
+  const scroller = mdFrame?.wysiwyg;
+  if (!mw || !editor || !scroller) return { top: null, caret: mdx.caret };
+  const view = editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
+  const { head } = view.state.selection;
+  const caret = mdwSpotOf(head);
+  const seen = mdwInView(view, head);
+  if (scroller.scrollTop <= 0) return { top: null, caret, seen };
+  const box = scroller.getBoundingClientRect();
+  const block = mdwBlockDom().find(({ dom }) => dom && dom.getBoundingClientRect().bottom > box.top + 1);
+  if (!block?.dom) return { top: null, caret, seen };
+  const rect = block.dom.getBoundingClientRect();
+  const hit = rect.top >= box.top ? null : view.posAtCoords({ left: rect.left + Math.min(60, rect.width / 2), top: box.top + 4 });
+  return { top: mdwSpotOf(hit ? hit.pos : block.pos), caret, seen };
+}
+
+/** Edit shows a place of Text edit: its text at the top, the caret in the same word. @param {MdSourcePlace} place */
+function mdwPut({ top, caret, seen }) {
+  const { mw, editor } = mdw;
+  const scroller = mdFrame?.wysiwyg;
+  if (!mw || !editor || !scroller) return;
+  const view = editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
+  const { TextSelection } = mw.proseState;
+  const topPos = top ? mdwPosOf(top) : null;
+  const box = () => scroller.getBoundingClientRect();
+  const align = () => {
+    if (topPos === null) scroller.scrollTop = 0;
+    else scroller.scrollTop += view.coordsAtPos(Math.min(topPos, view.state.doc.content.size)).top - box().top - 2;
+  };
+  mdwKeepAligned(scroller, align);
+  const pos = caret ? mdwPosOf(caret) : null;
+  const inView = pos !== null && mdwInView(view, pos);
+  const at = pos !== null && (seen || inView) ? pos : (topPos ?? 1);
+  const { tr } = view.state;
+  tr.setSelection(TextSelection.near(tr.doc.resolve(clamp(at, 0, tr.doc.content.size)))).setMeta('addToHistory', false);
+  view.dispatch(seen && !inView ? tr.scrollIntoView() : tr);
+}
+
+/** @param {any} view @param {number} pos */
+function mdwInView(view, pos) {
+  const box = mdFrame?.wysiwyg.getBoundingClientRect();
+  const rect = view.coordsAtPos(clamp(pos, 0, view.state.doc.content.size));
+  return !!box && rect.bottom > box.top && rect.top < box.bottom;
+}
+
+/** Preview -> Edit: the caret goes back to where it was in the last editor, if that text is in view. */
+function mdwCaretBack() {
+  const { mw, editor } = mdw;
+  if (!mdx.caret || !mw || !editor) return;
+  const pos = mdwPosOf(mdx.caret);
+  const view = editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
+  if (pos === null || !mdwInView(view, pos)) return;
+  view.dispatch(view.state.tr.setSelection(mw.proseState.TextSelection.near(view.state.doc.resolve(pos))).setMeta('addToHistory', false));
 }
 
 // ===== DOCX =====

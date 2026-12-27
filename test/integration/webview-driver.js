@@ -125,22 +125,26 @@ async function connection() {
   return link;
 }
 
-/** The grid of the one open FileStudio editor. Coordinates are those of the webview. */
-async function gridDriver() {
+/**
+ * The one open FileStudio editor. Coordinates are those of the webview.
+ * @param {() => boolean} [shows] runs in the page: is it the right one? Default: it shows a grid.
+ * @param {number} [step] the mouse looks for the page in steps of this width: large when it is not in the first column.
+ */
+async function gridDriver(shows = () => !!document.querySelector('.fv-scroller .fv-ch') && document.visibilityState !== undefined, step = 1) {
   const cdp = await connection();
   const ctx = await waitFor(
     async () => {
       for (const c of [...cdp.contexts.values()].reverse()) {
         if (c.sessionId === cdp.page) continue;
         try {
-          if (await cdp.evaluate(c, () => !!document.querySelector('.fv-scroller .fv-ch') && document.visibilityState !== undefined)) return c;
+          if (await cdp.evaluate(c, shows)) return c;
         } catch {
           // the frame went away
         }
       }
       return undefined;
     },
-    { timeout: 30_000, message: 'the grid in the webview' },
+    { timeout: 30_000, message: 'the view in the webview' },
   );
   await cdp.evaluate(ctx, installPageHelpers);
   const frame = async () => {
@@ -229,7 +233,7 @@ async function gridDriver() {
   let x = 200;
   await waitFor(
     async () => {
-      await mouse('mouseMoved', (x += 1), 200);
+      await mouse('mouseMoved', (x = (x + step) % 2000), 200);
       return cdp.evaluate(ctx, () => window.__t.mouse);
     },
     { message: 'the webview to see the mouse' },

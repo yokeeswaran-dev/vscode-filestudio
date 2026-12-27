@@ -85,11 +85,11 @@ export type ViewKind = 'sheet' | 'csv' | 'markdown' | 'docx' | 'pdf' | 'pptx';
 export type DelimitedFormat = 'csv' | 'tsv' | 'psv' | 'ssv';
 /**
  * The mode a Markdown panel shows. 'wysiwyg' is the id of the mode users see as "Edit" (the id is kept so the protocol and
- * saved webview state stay valid). "Text edit" is not a mode: it is a request ('text', see MarkdownModeRequest).
+ * saved webview state stay valid). 'text' (0.2.4) is "Text edit": the Markdown source in this panel.
  */
-export type MarkdownMode = 'preview' | 'wysiwyg';
-/** What `setMode` may ask for: a mode, or 'text' = switch this tab to VS Code's plain text editor (0.2.1). */
-export type MarkdownModeRequest = MarkdownMode | 'text';
+export type MarkdownMode = 'preview' | 'wysiwyg' | 'text';
+/** What `setMode` may ask for: a mode, or 'vscode' = switch this tab to VS Code's plain text editor. */
+export type MarkdownModeRequest = MarkdownMode | 'vscode';
 
 // ----- editing (v0.2.0) -----
 // Declared once by track F (contract §2.7, D-062); later phases add handlers only. The host is the authority: every
@@ -128,6 +128,14 @@ export interface RowsStale {
   sheetId: SheetId;
   start: number;
   end: number;
+}
+
+/** See `limits` of the Markdown init. */
+export interface MdLimits {
+  wysiwyg: boolean;
+  reason?: string;
+  weight?: number;
+  text?: boolean;
 }
 
 /** (0.2.2) Settings of the Markdown Preview the webview applies itself (breaks, linkify, typographer change the html). */
@@ -196,8 +204,8 @@ export type HostMessage =
       blocks?: MdBlock[];
       /** (v0.2.0, P6) Line break of the document. */
       eol?: '\n' | '\r\n';
-      /** (v0.2.0, P6) Whether WYSIWYG can be used for this document (and why not). `weight` (0.2.1): how costly the editor finds it. */
-      limits?: { wysiwyg: boolean; reason?: string; weight?: number };
+      /** (v0.2.0, P6) Whether WYSIWYG can be used for this document (and why not). `weight` (0.2.1): how costly the editor finds it. `text` false (0.2.4): too large for Text edit too. */
+      limits?: MdLimits;
       /** (v0.2.0, P6) Webview URI base for relative resources in WYSIWYG mode. */
       resourceBase?: string;
       /** (0.2.2) The settings the Preview follows; also in markdownUpdate. */
@@ -291,6 +299,8 @@ export type HostMessage =
    */
   | {
       type: 'markdownUpdate';
+      /** (0.2.4) Set in Text edit, where html is ''. */
+      mode?: 'text';
       html: string;
       toc: TocEntry[];
       source: string;
@@ -349,7 +359,17 @@ export type HostMessage =
       replaced?: number;
     }
   /** Answer to one `edit`: not applied; the webview rolls back its overlay and shows `reason` in the status line. */
-  | { type: 'editResult'; editId: number; accepted: false; code: EditRejectCode; reason: string; version: number; where?: string[] }
+  | {
+      type: 'editResult';
+      editId: number;
+      accepted: false;
+      code: EditRejectCode;
+      reason: string;
+      version: number;
+      where?: string[];
+      /** (0.2.4, additive) md Text edit: the characters the encoding of the file cannot hold. The page sends the rest without them. */
+      lost?: string[];
+    }
   /**
    * Content changed by another panel, undo/redo or recalc. `sheets` replaces those sheets' meta (by id) without
    * dropping the row cache.
@@ -437,16 +457,17 @@ export type WebviewMessage =
   /** (0.2.1 B5) The user typed into the xlsx cell editor: the tab is marked unsaved, so closing it asks first. Never changes the file. */
   | { type: 'draftTyped' }
   /**
-   * P6: switch the Markdown mode of this panel; 'text' (0.2.1, "Text edit") reopens this tab in VS Code's text editor.
-   * `line` (0.2.2, 'text' only): the source line at the top of the panel; the text editor shows it at the top.
+   * P6: switch the Markdown mode of this panel; 'vscode' reopens this tab in VS Code's text editor (also 'text' when this panel
+   * cannot show Text edit). `line` (these two only): the source line at the top of the panel; the text editor shows it at the top.
    */
   | { type: 'setMode'; mode: MarkdownModeRequest; line?: number }
   /** (0.2.3) Markdown: the "Full width" button. The choice is kept for every Markdown file. */
   | { type: 'setFullWidth'; on: boolean }
-  /** (0.2.2) The Edit mode editor did not load: load the page again and open Edit at `line`. A page cannot load a broken module twice. */
-  | { type: 'reloadPage'; line?: number }
+  /** (0.2.2) The editor of Edit (or of Text edit: `mode`) did not load: load the page again and open it at `line`. A page cannot load a broken module twice. */
+  | { type: 'reloadPage'; line?: number; mode?: 'text' }
   /** P6 WYSIWYG: answer to `flushRequest`, sent after the flush's edit message. */
-  | { type: 'flushed'; id: number }
+  /** `ok` false (0.2.4): some typing is still only in the page (its edit was refused, or is not answered yet). */
+  | { type: 'flushed'; id: number; ok?: false }
   /** (0.2.1 D5) Save a Mermaid diagram as an image: `data` is the SVG text, or the PNG bytes as base64. The host asks where. */
   | { type: 'saveDiagram'; format: 'svg' | 'png'; name: string; data: string }
   /** (0.2.2 M6) Show a Mermaid diagram in its own tab: its number in the document (1 = the first) and its source. */
@@ -524,17 +545,23 @@ function tabGroupFor(viewColumn: vscode.ViewColumn | undefined): vscode.TabGroup
 /**
  * Replaces the FileStudio editor of a CSV/TSV/PSV/SSV/Markdown file with VS Code's text editor (in the same editor
  * group, in place: closing a dirty tab could revert it). The TextDocument is shared, so unsaved changes carry over.
- * Binary formats (xlsx/docx/pdf/pptx) are refused.
+ * Binary formats (xlsx/docx/pdf/pptx) are refused. Typing a Markdown panel has not sent yet is asked for first: the swap
+ * destroys the page. When it does not come, the tab stays open and a message says so (false).
  */
-export async function reopenAsText(uri: vscode.Uri, viewColumn?: vscode.ViewColumn): Promise<void> {
+export async function reopenAsText(uri: vscode.Uri, viewColumn?: vscode.ViewColumn): Promise<boolean> {
   const kind = viewKindForUri(uri);
   if (kind === 'sheet' || kind === 'docx' || kind === 'pdf' || kind === 'pptx') {
     void vscode.window.showInformationMessage(
       `"${fileNameOf(uri)}" is a binary file. Reopen as Text is available for CSV, TSV, PSV, SSV and Markdown files.`,
     );
-    return;
+    return false;
   }
   const column = tabGroupFor(viewColumn).viewColumn;
+  for (const [session, flush] of mdFlushers) {
+    if (session.panel.viewColumn !== column || !isSameFile(session.uri, uri) || (await flush())) continue;
+    void vscode.window.showWarningMessage(MD_TEXT_EDIT_NOT_FLUSHED);
+    return false;
+  }
   const ours = tabGroupFor(column).tabs.find((tab) => isTextViewerTab(tab, uri));
   if (ours) {
     // Closing a dirty FileStudio tab asks Save / Don't Save, and "Don't Save" reverts the shared TextDocument.
@@ -543,10 +570,11 @@ export async function reopenAsText(uri: vscode.Uri, viewColumn?: vscode.ViewColu
     const active = vscode.window.tabGroups.activeTabGroup.activeTab;
     if (active && isTextViewerTab(active, uri)) {
       await vscode.commands.executeCommand('workbench.action.reopenTextEditor');
-      return;
+      return true;
     }
   }
   await vscode.commands.executeCommand('vscode.openWith', uri, 'default', column);
+  return true;
 }
 
 /**
@@ -1012,7 +1040,7 @@ function editIntentOf(value: unknown, kind: ViewKind | undefined, budget: EditTe
     case 'tabColor':
       return { kind: 'tabColor', sheetId: editSheetId(value.sheetId, kind), argb: value.argb === null ? null : editArgb(value.argb) };
     case 'mdText':
-      return { kind: 'mdText', edits: editMdTextEdits(value.edits, budget) };
+      return { kind: 'mdText', edits: editMdTextEdits(value.edits, budget), ...(value.raw === true ? { raw: true } : {}) };
     default:
       return badEdit(); // unknown kind
   }
@@ -1182,21 +1210,21 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
       return kind === 'sheet' ? { type: 'draftTyped' } : undefined;
     case 'setMode': {
       if (raw.mode === 'preview' || raw.mode === 'wysiwyg') return { type: 'setMode', mode: raw.mode };
-      if (raw.mode !== 'text') return undefined;
+      if (raw.mode !== 'text' && raw.mode !== 'vscode') return undefined;
       const line = raw.line;
       const valid = typeof line === 'number' && Number.isInteger(line) && line >= 0 && line < MD_MAX_LINE;
-      return valid ? { type: 'setMode', mode: 'text', line } : { type: 'setMode', mode: 'text' };
+      return valid ? { type: 'setMode', mode: raw.mode, line } : { type: 'setMode', mode: raw.mode };
     }
     case 'setFullWidth':
       return kind === 'markdown' && typeof raw.on === 'boolean' ? { type: 'setFullWidth', on: raw.on } : undefined;
     case 'reloadPage': {
       if (kind !== 'markdown') return undefined;
       const line = toInt(raw.line, 0, MD_MAX_LINE - 1);
-      return line === undefined ? { type: 'reloadPage' } : { type: 'reloadPage', line };
+      return { type: 'reloadPage', ...(line === undefined ? {} : { line }), ...(raw.mode === 'text' ? { mode: 'text' } : {}) };
     }
     case 'flushed': {
       const id = toIndex(raw.id, Number.MAX_SAFE_INTEGER);
-      return id === undefined ? undefined : { type: 'flushed', id };
+      return id === undefined ? undefined : { type: 'flushed', id, ...(raw.ok === false ? { ok: false } : {}) };
     }
     case 'saveDiagram':
       return kind === 'markdown' &&
@@ -1456,9 +1484,9 @@ class ViewerSession implements vscode.Disposable {
   }
 
   /** Answers an edit with a rejection (the status line shows `reason`; never the error view, contract §0 rule 6). */
-  rejectEdit(editId: number, code: EditRejectCode, reason: string, where?: string[]): void {
+  rejectEdit(editId: number, code: EditRejectCode, reason: string, where?: string[], lost?: string[]): void {
     const version = this.editHandlers.version?.() ?? 0;
-    this.post({ type: 'editResult', editId, accepted: false, code, reason, version, ...(where ? { where } : {}) });
+    this.post({ type: 'editResult', editId, accepted: false, code, reason, version, ...(where ? { where } : {}), ...(lost?.length ? { lost } : {}) });
   }
 
   private receive(raw: unknown): Promise<void> {
@@ -2145,23 +2173,30 @@ interface TextCodecApi {
 
 /**
  * Text an edit inserts that the document's file encoding cannot hold (for example a CJK character in a windows1252 file):
- * VS Code would save it as '?'. Returns the user message, or undefined when every character survives a round trip
+ * VS Code would save it as '?'. Returns the user message and these characters, or undefined when every character survives a round trip
  * (always for UTF encodings and for plain ASCII). When the codec API is missing the open-time check already blocked editing.
  */
-async function unencodableText(document: vscode.TextDocument, edits: readonly { text: string }[]): Promise<string | undefined> {
+async function unencodableText(document: vscode.TextDocument, edits: readonly { text: string }[]): Promise<{ reason: string; lost: string[]; encoding: string } | undefined> {
   const encoding = (document as unknown as { encoding?: unknown }).encoding;
   if (typeof encoding !== 'string' || /^utf/i.test(encoding)) return undefined;
   const inserted = edits.map((e) => e.text).join('');
   if (/^[\x00-\x7f]*$/.test(inserted)) return undefined;
   const codec = vscode.workspace as unknown as Partial<TextCodecApi>;
   if (typeof codec.encode !== 'function' || typeof codec.decode !== 'function') return undefined;
+  let lost: string[] = [];
   try {
-    const back = await codec.decode(await codec.encode(inserted, { encoding }), { encoding });
-    if (back === inserted) return undefined;
+    const encode = codec.encode.bind(codec);
+    const decode = codec.decode.bind(codec);
+    const saved = async (text: string): Promise<string> => decode(await encode(text, { encoding }), { encoding });
+    if ((await saved(inserted)) === inserted) return undefined;
+    const chars = [...new Set(inserted.replace(/[\x00-\x7f]/g, ''))];
+    const back = (await saved(chars.join('\n'))).split('\n');
+    if (back.length === chars.length) lost = chars.filter((ch, i) => back[i] !== ch);
   } catch (err) {
     getLog().info(`[csv] Could not check the encoding of an edit: ${errorMessageOf(err)}`);
   }
-  return `This file is saved as ${encoding}, which cannot hold every character of this edit (they would be saved as "?"). Remove those characters, or save the file as UTF-8 first ("Save with Encoding").`;
+  const reason = `This file is saved as ${encoding}, which cannot hold every character of this edit (they would be saved as "?"). Remove those characters, or save the file as UTF-8 first ("Save with Encoding").`;
+  return { reason, lost, encoding };
 }
 
 function fidelityChanges(details: string[]): TextFidelity {
@@ -6184,7 +6219,7 @@ class CsvDocState {
       return reject('internal', EDIT_TEXT.internal);
     }
     const unholdable = await unencodableText(document, edits);
-    if (unholdable !== undefined) return reject('blocked', unholdable);
+    if (unholdable !== undefined) return reject('blocked', unholdable.reason);
     // Guard: the records we are about to change must read the same from the index as in the grid the user sees.
     const rows = model.csv.rows;
     const mismatch =
@@ -6805,10 +6840,10 @@ function mdReturnRefresh(): void {
     return;
   }
   mdReturnItem ??= vscode.window.createStatusBarItem('fileStudio.markdownReturn', vscode.StatusBarAlignment.Right, 100);
-  const label = entry.mode === 'wysiwyg' ? 'Edit' : 'Preview';
+  const label = { preview: 'Preview', wysiwyg: 'Edit', text: 'Text edit' }[entry.mode];
   const words = `FileStudio: show this file in ${label} again (${mdReturnKey()})`;
   mdReturnItem.name = 'FileStudio: Back to Preview / Edit';
-  mdReturnItem.text = `$(${entry.mode === 'wysiwyg' ? 'edit' : 'eye'}) Back to ${label}`;
+  mdReturnItem.text = `$(${entry.mode === 'preview' ? 'eye' : 'edit'}) Back to ${label}`;
   mdReturnItem.tooltip = words;
   // The accessible name starts with the visible words (WCAG 2.5.3, voice control "click Back to Preview").
   mdReturnItem.accessibilityInformation = { label: `Back to ${label}: ${words}` };
@@ -6921,6 +6956,13 @@ async function mdRevealLine(uri: vscode.Uri, line: number, column: vscode.ViewCo
 /** WYSIWYG is off above this many characters or top-level blocks (contract §9.3). */
 const MD_WYSIWYG_MAX_CHARS = 200_000;
 const MD_WYSIWYG_MAX_BLOCKS = 3_000;
+/** (0.2.4) Text edit in the panel is off above this many characters: the whole text replaced by another one still fits in one edit (EDIT_LIMITS.mdChars). */
+const MD_TEXT_MAX_CHARS = 2_000_000;
+/** (0.2.4) A change from outside reaches Text edit after this pause (nothing is rendered for it). */
+const MD_TEXT_UPDATE_MS = 20;
+/** (0.2.4) Text edit: above this many characters the headings are read again only after this pause in the typing. */
+const MD_HEADINGS_LARGE_CHARS = 300_000;
+const MD_HEADINGS_PAUSE_MS = 2_000;
 const MD_TOO_LARGE = 'This file is too large for Edit mode. Use Text edit to change the Markdown source.';
 /** (0.2.1, B2) Above the weight limit (tables and lists count more than paragraphs, see markdownWeight) WYSIWYG is off too. */
 const MD_TOO_HEAVY = `This file is too heavy for Edit mode (limit ${MD_WEIGHT_LIMIT.toLocaleString('en-US')} weight points: a paragraph is 1, a table row about 1.5). Use Text edit to change the Markdown source.`;
@@ -6932,7 +6974,7 @@ const SHEET_FLUSH_TIMEOUT_MS = 2_000;
 /** After a change that leaves the document clean (a reload from disk), the fidelity check runs again after this pause. */
 const MD_FIDELITY_RECHECK_MS = 300;
 const MD_NOT_SAVED_YET = 'FileStudio: Your last typing was not saved yet.';
-const MD_TEXT_EDIT_NOT_FLUSHED = 'FileStudio: Your last typing is not saved yet. Try Text edit again.';
+const MD_TEXT_EDIT_NOT_FLUSHED = "FileStudio: Your last typing is not in the file yet, so the tab stays open. Try VS Code's text editor again.";
 
 /** Result of checkTextFidelity as the Markdown view keeps it (contract §8.6, D-072). */
 interface MdFidelity {
@@ -7056,9 +7098,9 @@ async function markdownEditState(document: vscode.TextDocument): Promise<EditSta
 }
 
 /** Whether WYSIWYG can be used for `source` (size limits only; `blockCount` when known). */
-function mdLimitsOf(source: string, blockCount?: number, weight?: number): { wysiwyg: boolean; reason?: string; weight?: number } {
+function mdLimitsOf(source: string, blockCount?: number, weight?: number): MdLimits {
   if (source.length > MD_WYSIWYG_MAX_CHARS || (blockCount !== undefined && blockCount > MD_WYSIWYG_MAX_BLOCKS)) {
-    return { wysiwyg: false, reason: MD_TOO_LARGE };
+    return { wysiwyg: false, reason: MD_TOO_LARGE, ...(source.length > MD_TEXT_MAX_CHARS ? { text: false } : {}) };
   }
   if (weight !== undefined && weight > MD_WEIGHT_LIMIT) return { wysiwyg: false, reason: MD_TOO_HEAVY, weight };
   return weight === undefined ? { wysiwyg: true } : { wysiwyg: true, weight };
@@ -7066,6 +7108,14 @@ function mdLimitsOf(source: string, blockCount?: number, weight?: number): { wys
 
 /** (0.2.2) The mode of each Markdown panel, for the test API. */
 const mdViewModes = new WeakMap<ViewerSession, () => MarkdownMode>();
+
+/** (0.2.4) Sends the typing a Markdown panel still holds; false when it did not arrive in time. Used before its tab is swapped (reopenAsText). */
+const mdFlushers = new Map<ViewerSession, () => Promise<boolean>>();
+
+/** (0.2.4) Whether Text edit can be shown in the panel: not with the kill switch. A read-only file is shown, not editable. */
+function mdTextShown(state: EditState): boolean {
+  return state.editable || state.code === 'readOnly';
+}
 
 /** Whether the edit state allows showing the WYSIWYG editor (read-only while the save check is open: "Edit anyway"). */
 function mdWysiwygShown(state: EditState): boolean {
@@ -7161,6 +7211,14 @@ function openDiagramTab(extensionUri: vscode.Uri, documentUri: vscode.Uri, msg: 
 class MarkdownView {
   private readonly session: ViewerSession;
   private readonly rerender: Debounced;
+  /** (0.2.4) The same for Text edit, which draws nothing: only the text and the headings are sent. */
+  private readonly sendText: Debounced;
+  /** (0.2.4) Text edit in a large file: finding the headings takes a while on this thread, so it waits for a longer pause. */
+  private readonly headings: Debounced;
+  /** (0.2.4) The characters of the last flush that the encoding of the file cannot hold, for the user ('' = none). */
+  private lost = '';
+  /** (0.2.4) `setMode` was received and is not done yet: the page may already hold typing of the new mode. */
+  private switching = false;
   /**
    * Our own change that is on its way (a task toggle or a WYSIWYG edit): the text the document will have. The change
    * event that brings exactly this text is ours (compared by text, not by "+1": two panels, undo and typing between
@@ -7193,10 +7251,10 @@ class MarkdownView {
   private link: Extract<HostMessage, { type: 'scrollToFragment' }> | undefined;
   private readonly docState: MdDocState;
   /** The size limits of the last rendering (an edit is refused when WYSIWYG is not allowed for the document any more). */
-  private limits: { wysiwyg: boolean; reason?: string; weight?: number } = { wysiwyg: true };
+  private limits: MdLimits = { wysiwyg: true };
   /** WYSIWYG: flush requests the webview has not answered yet. */
   private flushId = 0;
-  private readonly flushes = new Map<number, () => void>();
+  private readonly flushes = new Map<number, (ok: boolean) => void>();
   /** WYSIWYG: `edit` jobs queued or running (a `flushed` waits for them). */
   private readonly editJobs = new Set<Promise<void>>();
 
@@ -7221,6 +7279,12 @@ class MarkdownView {
     }
     this.rerender = debounce(() => this.pushUpdate(), TEXT_DEBOUNCE_MS);
     this.session.onDispose(this.rerender);
+    this.sendText = debounce(() => this.pushUpdate(), MD_TEXT_UPDATE_MS);
+    this.session.onDispose(this.sendText);
+    this.headings = debounce(() => this.pushUpdate(), MD_HEADINGS_PAUSE_MS);
+    this.session.onDispose(this.headings);
+    mdFlushers.set(this.session, async () => !this.mayHoldTyping() || (await this.requestFlush()));
+    this.session.onDispose({ dispose: () => mdFlushers.delete(this.session) });
     this.session.onDispose(onTextDocumentChanged(document, () => this.onDocumentChanged()));
     this.session.onDispose(vscode.workspace.onDidChangeConfiguration((e) => this.onPreviewSettings(e)));
     mdWidthFollowers.add(this.sendPreviewSettings);
@@ -7250,6 +7314,8 @@ class MarkdownView {
     };
     // Edit mode: Save All / auto save ask the editor to flush.
     this.session.onDispose(vscode.workspace.onWillSaveTextDocument((e) => this.onWillSave(e)));
+    // "Save with Encoding" may have given the file an encoding that holds what is still only in the page.
+    this.session.onDispose(vscode.workspace.onDidSaveTextDocument((saved) => void (saved === document && this.lost && this.mayHoldTyping() && this.requestFlush())));
     this.session.onDispose(onTextDocumentChanged(document, () => this.onCleanChange()));
     this.session.onDispose({ dispose: () => this.endFlushes() });
     startMdFidelityCheck(document, this.docState);
@@ -7271,9 +7337,9 @@ class MarkdownView {
       case 'openDiagram':
         return openDiagramTab(this.extensionUri, this.document.uri, msg, this.session.panel.viewColumn);
       case 'reloadPage':
-        getLog().warn(`[markdown] ${this.session.fileName}: the Edit mode editor did not load; loading the page again`);
-        this.mode = 'wysiwyg';
-        this.back = { mode: 'wysiwyg', line: msg.line, back: false, column: this.session.panel.viewColumn };
+        this.mode = msg.mode ?? 'wysiwyg';
+        getLog().warn(`[markdown] ${this.session.fileName}: the editor of ${this.mode === 'text' ? 'Text edit' : 'Edit mode'} did not load; loading the page again`);
+        this.back = { mode: this.mode, line: msg.line, back: false, column: this.session.panel.viewColumn };
         this.reloaded = true;
         return this.session.reload(getHtml(this.session.webview, this.extensionUri, 'markdown', this.session.fileName));
       default:
@@ -7301,7 +7367,7 @@ class MarkdownView {
       // The block count is needed in WYSIWYG and when the file has more lines than the block limit (every block has at
       // least one line of its own, so a file with fewer lines is always under the limit: Preview opens without
       // parsing the document for blocks nobody asked for).
-      const countBlocks = this.mode === 'wysiwyg' || this.document.lineCount > MD_WYSIWYG_MAX_BLOCKS;
+      const countBlocks = this.mode === 'wysiwyg' || (this.mode === 'preview' && this.document.lineCount > MD_WYSIWYG_MAX_BLOCKS);
       if (limits.wysiwyg && countBlocks) {
         blocks = markdownBlocks(source, { contextCheck: this.mode === 'wysiwyg' });
         limits = mdLimitsOf(source, blocks.filter((block) => block.kind !== 'gap').length, markdownWeight(source, blocks));
@@ -7312,6 +7378,7 @@ class MarkdownView {
         this.mode = 'preview';
         blocks = undefined;
       }
+      if (this.mode === 'text' && !(limits.text !== false && mdTextShown(this.editState))) this.mode = 'preview';
       this.limits = limits;
       const eol: '\n' | '\r\n' = this.document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
       const base: Pick<MdPayload, 'source' | 'version' | 'eol' | 'limits' | 'resourceBase' | 'preview'> = {
@@ -7325,6 +7392,10 @@ class MarkdownView {
       if (this.mode === 'wysiwyg') {
         this.rendered = undefined;
         return { ...base, html: '', toc: markdownHeadings(source), blocks: blocks ?? [] };
+      }
+      if (this.mode === 'text') {
+        this.rendered = undefined;
+        return { ...base, mode: 'text', html: '', toc: markdownHeadings(source) };
       }
       const result = renderMarkdown(source, {
         ...mdRenderSettings(this.document.uri),
@@ -7369,7 +7440,7 @@ class MarkdownView {
   /** (0.2.2) A preview setting changed. Edit mode uses only the font: the switch to Preview renders with the other ones. */
   private onPreviewSettings(e: vscode.ConfigurationChangeEvent): void {
     const changed = (settings: string[]): boolean => settings.some((setting) => e.affectsConfiguration(setting, this.document));
-    if (this.mode === 'wysiwyg') {
+    if (this.mode !== 'preview') {
       if (changed(MD_FONT_SETTINGS)) this.sendPreviewSettings();
       return;
     }
@@ -7410,6 +7481,7 @@ class MarkdownView {
 
   /** Sends the current rendering: a cheap markdownUpdate when content is shown, otherwise a full init. */
   private pushUpdate(): void {
+    this.headings.cancel();
     if (!this.session.isReady) return; // 'ready' will render the current text
     if (this.session.shown !== 'content') {
       this.sendInit();
@@ -7438,7 +7510,8 @@ class MarkdownView {
       // A WYSIWYG edit: applyMdEdit answers the edit first, then sends the update.
       return;
     }
-    this.rerender.schedule();
+    if (this.mode === 'text') this.sendText.schedule();
+    else this.rerender.schedule();
   }
 
   /** A change that leaves the document clean was not typed in an editor (reload from disk, Revert): check the save again. */
@@ -7449,30 +7522,43 @@ class MarkdownView {
   // ----- toolbar mode, Text edit -----
 
   private async onSetMode(msg: MessageOf<'setMode'>): Promise<void> {
-    if (msg.mode === 'text') {
-      // "Text edit": the SAME tab becomes VS Code's text editor (like Reopen as Text). Typing the Edit mode has not sent
-      // yet is flushed first; the TextDocument is shared, so nothing is lost. The user comes back with "Open with FileStudio"
-      // (0.2.2: Ctrl+Shift+V or the status bar item, in the mode and at the line they left).
-      // Closing the tab destroys the webview: if its typing did not arrive, the tab must stay open.
-      if (this.mode === 'wysiwyg' && this.session.isReady && this.session.shown === 'content' && !(await this.requestFlush())) {
-        void vscode.window.showWarningMessage(MD_TEXT_EDIT_NOT_FLUSHED);
-        return;
-      }
-      const uri = this.session.uri;
-      const column = this.session.panel.viewColumn;
-      const entry: MdReturn = { mode: this.mode, line: msg.line, back: false, column };
-      mdReturn.set(uri.toString(), entry);
-      await reopenAsText(uri, column);
-      if (msg.line !== undefined) entry.revealed = await mdRevealLine(uri, msg.line, column);
-      mdReturnRefresh();
-      return;
+    if (msg.mode === 'vscode') return this.openInVsCode(msg.line);
+    let off = false;
+    this.switching = true;
+    try {
+      // The settings and the read-only state are read again now: a mode that is off must not be shown.
+      await this.refreshEditState(false);
+      // Text edit without a place in the panel (kill switch, a very large file) is VS Code's own text editor.
+      off = msg.mode === 'text' && !(mdLimitsOf(this.document.getText()).text !== false && mdTextShown(this.editState));
+      if (!off) this.mode = msg.mode;
+    } finally {
+      this.switching = false;
     }
-    // The settings and the read-only state are read again now: a mode that is off must not be shown.
-    await this.refreshEditState(false);
-    this.mode = msg.mode;
+    if (off) return this.openInVsCode(msg.line);
     // Always answered with the current rendering (the mode may fall back to Preview: the update says why).
     this.rerender.cancel();
     this.pushUpdate();
+  }
+
+  /**
+   * The SAME tab becomes VS Code's text editor (like Reopen as Text, which asks for the last typing first); the TextDocument is
+   * shared, so nothing is lost. The user comes back with "Open with FileStudio" (0.2.2: Ctrl+Shift+V or the status bar item, in
+   * the mode and at the line they left).
+   */
+  private async openInVsCode(line: number | undefined): Promise<void> {
+    const uri = this.session.uri;
+    const column = this.session.panel.viewColumn;
+    const entry: MdReturn = { mode: this.mode, line, back: false, column };
+    const key = uri.toString();
+    const before = mdReturn.get(key);
+    mdReturn.set(key, entry);
+    if (!(await reopenAsText(uri, column))) {
+      if (before) mdReturn.set(key, before);
+      else mdReturn.delete(key);
+      return;
+    }
+    if (line !== undefined) entry.revealed = await mdRevealLine(uri, line, column);
+    mdReturnRefresh();
   }
 
   // ----- WYSIWYG edits -----
@@ -7489,9 +7575,9 @@ class MarkdownView {
   }
 
   /** Answers a rejected edit; the webview rolls back and (for the reasons that need it) reloads from the source. */
-  private rejectMdEdit(msg: MessageOf<'edit'>, code: EditRejectCode, reason: string, refresh: boolean): void {
+  private rejectMdEdit(msg: MessageOf<'edit'>, code: EditRejectCode, reason: string, refresh: boolean, lost?: string[]): void {
     getLog().info(`[markdown] Edit ${msg.editId} of ${this.session.fileName} refused (${code}): ${reason}`);
-    this.session.rejectEdit(msg.editId, code, reason);
+    this.session.rejectEdit(msg.editId, code, reason, undefined, lost);
     if (refresh) {
       this.rerender.cancel();
       this.pushUpdate();
@@ -7508,7 +7594,7 @@ class MarkdownView {
       this.rejectMdEdit(msg, 'invalid', EDIT_TEXT.invalid, false);
       return;
     }
-    const edits = msg.intent.edits;
+    const { edits, raw } = msg.intent;
     const state = this.docState;
     // A re-check after a reload from disk is running: the edit is judged against its verdict (D-072).
     while (state.recheck) await state.recheck.done;
@@ -7517,13 +7603,22 @@ class MarkdownView {
       this.rejectMdEdit(msg, gate.code, gate.reason, gate.code === 'fidelity' || gate.code === 'blocked');
       return;
     }
+    const lost = raw ? await unencodableText(document, edits) : undefined;
+    if (lost !== undefined) {
+      this.lost = lost.lost.slice(0, 5).join(' ') + (lost.lost.length > 5 ? ' …' : '');
+      const reason = this.lost
+        ? `Not in the file: ${this.lost} (underlined), because it is saved as ${lost.encoding}. The rest of your typing is in the file. Remove what is underlined, or save the file as UTF-8 ("Save with Encoding").`
+        : lost.reason;
+      this.rejectMdEdit(msg, 'blocked', reason, false, lost.lost);
+      return;
+    }
     // No await from here to the applyEdit call (contract §3.2 step 4): the version check must hold when the edit is made.
     if (msg.baseVersion !== document.version) {
       this.rejectMdEdit(msg, 'stale', EDIT_TEXT.stale, true);
       return;
     }
     const text = document.getText();
-    if (text.length > MD_WYSIWYG_MAX_CHARS || !this.limits.wysiwyg) {
+    if (!raw && (text.length > MD_WYSIWYG_MAX_CHARS || !this.limits.wysiwyg)) {
       this.rejectMdEdit(msg, 'blocked', text.length > MD_WYSIWYG_MAX_CHARS ? MD_TOO_LARGE : (this.limits.reason ?? MD_TOO_LARGE), true);
       return;
     }
@@ -7544,7 +7639,8 @@ class MarkdownView {
       this.rejectMdEdit(msg, 'invalid', EDIT_TEXT.invalid, true);
       return;
     }
-    const verdict = verifyMdEdit(text, fixed, newText);
+    // (Text the user typed may change anything; the check is for what the Edit mode editor writes.)
+    const verdict = raw ? { ok: true as const } : verifyMdEdit(text, fixed, newText);
     if (!verdict.ok) {
       getLog().warn(
         `[markdown] Edit ${msg.editId} of ${this.session.fileName} would change other parts of the file (` +
@@ -7572,20 +7668,29 @@ class MarkdownView {
     }
     if (document.getText() !== newText) {
       getLog().warn(`[markdown] Edit ${msg.editId} of ${this.session.fileName}: the document text is not the expected result`);
+      if (raw) this.pushUpdate(); // before the answer: Text edit counts on "accepted" = exactly this text
     }
     this.session.post({ type: 'editResult', editId: msg.editId, accepted: true, version: document.version });
+    if (raw && this.mode === 'text') {
+      // Text edit has the text already: only the headings wait for a pause.
+      (newText.length > MD_HEADINGS_LARGE_CHARS ? this.headings : this.rerender).schedule();
+      return this.saveAfterEdit(msg);
+    }
     // The rendering of a large document takes a while on this thread: first let what is waiting (keystrokes, other
     // extensions) have its turn, so the check of the edit and the rendering are two short pauses, not one long one. The
     // rendering is made from the document as it is then (a change in between is shown by it, nothing is lost).
     await new Promise<void>((resolve) => setImmediate(resolve));
     this.rerender.cancel();
     this.pushUpdate();
-    if (msg.then === 'save') {
-      try {
-        await document.save();
-      } catch (err) {
-        logError(`[markdown] Could not save ${this.session.fileName} after the edit`, err);
-      }
+    await this.saveAfterEdit(msg);
+  }
+
+  private async saveAfterEdit(msg: MessageOf<'edit'>): Promise<void> {
+    if (msg.then !== 'save') return;
+    try {
+      await this.document.save();
+    } catch (err) {
+      logError(`[markdown] Could not save ${this.session.fileName} after the edit`, err);
     }
   }
 
@@ -7601,7 +7706,7 @@ class MarkdownView {
     const answer = await ask(
       'fidelity',
       before.canEditAnyway.title,
-      { modal: true, detail: `${before.canEditAnyway.details.join('\n')}\n\nDo you want to edit this file in Edit mode anyway?` },
+      { modal: true, detail: `${before.canEditAnyway.details.join('\n')}\n\nDo you want to edit this file in FileStudio anyway?` },
       'Edit anyway',
     );
     if (answer !== 'Edit anyway' || state.fidelity !== before) return; // not accepted, or the verdict changed meanwhile
@@ -7641,20 +7746,31 @@ class MarkdownView {
     }
   }
 
-  /** Save All / auto save: the WYSIWYG editor sends its pending typing first (contract §9.3). */
+  /** Can the page hold typing it has not sent yet? */
+  private mayHoldTyping(): boolean {
+    return (this.mode !== 'preview' || this.switching) && this.session.isReady && this.session.shown === 'content';
+  }
+
+  /** Save All / auto save: the editor of Edit or Text edit sends its pending typing first (contract §9.3). */
   private onWillSave(e: vscode.TextDocumentWillSaveEvent): void {
-    if (e.document !== this.document || this.mode !== 'wysiwyg' || !this.session.isReady || this.session.shown !== 'content') return;
-    e.waitUntil(this.flush());
+    if (e.document !== this.document || !this.mayHoldTyping()) return;
+    e.waitUntil(this.flush(e.reason === vscode.TextDocumentSaveReason.Manual));
   }
 
   /** Save: waits for the webview's pending typing (see requestFlush); resolves with nothing to add. */
-  private async flush(): Promise<vscode.TextEdit[]> {
-    if (!(await this.requestFlush())) vscode.window.setStatusBarMessage(MD_NOT_SAVED_YET, 6000);
+  private async flush(manual: boolean): Promise<vscode.TextEdit[]> {
+    if (await this.requestFlush()) return [];
+    if (this.lost && manual) {
+      void vscode.window.showWarningMessage(
+        `FileStudio: "${this.session.fileName}" is saved without ${this.lost}, because its encoding cannot hold it. It is underlined in Text edit. To keep it, save the file as UTF-8 ("Save with Encoding").`,
+      );
+    } else vscode.window.setStatusBarMessage(MD_NOT_SAVED_YET, 6000);
     return [];
   }
 
-  /** Asks the webview to send its pending typing; true after its `flushed`, false after the time limit. */
+  /** Asks the webview to send its pending typing; true after its `flushed`, false when it says that some is left and after the time limit. */
   private requestFlush(): Promise<boolean> {
+    this.lost = ''; // the page tries what it still has once more
     const id = ++this.flushId;
     return new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => {
@@ -7662,9 +7778,9 @@ class MarkdownView {
         getLog().warn(`[markdown] ${this.session.fileName}: the editor did not answer the flush request in time`);
         resolve(false);
       }, MD_FLUSH_TIMEOUT_MS);
-      this.flushes.set(id, () => {
+      this.flushes.set(id, (ok) => {
         clearTimeout(timer);
-        resolve(true);
+        resolve(ok);
       });
       this.session.post({ type: 'flushRequest', id });
     });
@@ -7675,11 +7791,11 @@ class MarkdownView {
     const done = this.flushes.get(msg.id);
     if (!done) return;
     this.flushes.delete(msg.id);
-    return Promise.allSettled([...this.editJobs]).then(done);
+    return Promise.allSettled([...this.editJobs]).then(() => done(msg.ok !== false));
   }
 
   private endFlushes(): void {
-    for (const done of [...this.flushes.values()]) done();
+    for (const done of [...this.flushes.values()]) done(true);
     this.flushes.clear();
   }
 
@@ -7762,13 +7878,15 @@ class MarkdownView {
 
 /** The fields of a Markdown init / markdownUpdate that come from the document text (see MarkdownView.render). */
 interface MdPayload {
+  /** (0.2.4) Only of Text edit: a page that has gone back to the Preview must not take the '' for its html. */
+  mode?: 'text';
   html: string;
   toc: TocEntry[];
   source: string;
   version: number;
   blocks?: MdBlock[];
   eol: '\n' | '\r\n';
-  limits: { wysiwyg: boolean; reason?: string; weight?: number };
+  limits: MdLimits;
   resourceBase?: string;
   preview?: MdPreviewSettings;
 }

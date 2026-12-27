@@ -2534,7 +2534,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app {
   overflow-wrap: break-word;
   outline: none;
 }
-:is(.md-view, .md-wysiwyg) {
+:is(.md-view, .md-wysiwyg, .md-text) {
   /* highlight.js token colors (Dark+/Light+-like hues that VS Code defines for every theme kind). */
   --md-hl-comment: var(--fs-muted);
   --md-hl-keyword: color-mix(in srgb, var(--vscode-debugTokenExpression-boolean, var(--fs-ink)) 85%, var(--fs-pole)); /* 4.5:1 on the card */
@@ -2552,7 +2552,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app {
 
   color-scheme: light; /* native controls and scroll bars */
 }
-:is(body.vscode-dark, body.vscode-high-contrast:not(.vscode-high-contrast-light)) :is(.md-view, .md-wysiwyg) {
+:is(body.vscode-dark, body.vscode-high-contrast:not(.vscode-high-contrast-light)) :is(.md-view, .md-wysiwyg, .md-text) {
   color-scheme: dark;
 }
 
@@ -3892,10 +3892,13 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   overflow-wrap: anywhere;
   pointer-events: none;
 }
-/* Back, find and zoom (Preview only), then Full width, which has the same place in both modes. In a narrow panel find and zoom are
-   in the "More" menu. Where the page has no more room than the column, Full width changes nothing. */
+/* Back (Preview), find and zoom, then Full width, which has the same place in every mode, then More: it always has "Open in VS Code
+   text editor", and in a narrow panel find and zoom. Where the page has no more room than the column, Full width changes nothing. */
 .md-toolbar > .fv-more {
-  margin-left: auto;
+  display: inline-flex;
+}
+.md-toolbar > .md-vscode-btn {
+  display: none;
 }
 .md-view-tools {
   flex: none;
@@ -4613,6 +4616,236 @@ body.vscode-reduce-motion .md-wysiwyg .milkdown-table-block :is(.handle, .add-bu
 }
 body.vscode-reduce-motion .md-wysiwyg * {
   scroll-behavior: auto !important;
+}
+
+/* ----- MARKDOWN: TEXT EDIT (0.2.4) ----- */
+/* CodeMirror with the look of the page: the text has the column of the other modes, the line numbers hang beside it. Selectors begin with
+   .md-text .cm-editor: the styles CodeMirror puts into the page have up to five classes. */
+.md-text {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  background: var(--fs-page);
+}
+/* The Preview is being made: this is the old text, it takes no typing. */
+.md-text-old {
+  opacity: 0.55;
+  transition: opacity var(--fs-motion);
+}
+.md-text .cm-editor {
+  --mdt-gutter: 56px;
+  --mdt-column: max(820px, var(--md-column));
+  height: 100%;
+  background: none;
+  color: var(--vscode-editor-foreground, var(--fs-ink));
+  font-size: calc(var(--vscode-editor-font-size, 14px) * var(--md-zoom, 1));
+  outline: none;
+}
+.md-text .cm-editor .cm-scroller {
+  box-sizing: border-box;
+  /* The text starts where the text of the page starts, if there is room for the numbers beside it. */
+  padding-inline: max(0px, (100% - var(--mdt-column)) / 2 + var(--md-page-pad) - var(--mdt-gutter)) max(0px, (100% - var(--mdt-column)) / 2);
+  overflow-x: hidden;
+  font-family: var(--vscode-editor-font-family, monospace);
+  line-height: 1.6;
+}
+.md-app.md-full-width .md-text .cm-editor .cm-scroller {
+  padding-inline: 0;
+}
+.md-text .cm-editor .cm-content {
+  min-width: 0;
+  /* The last line can be read in the middle, as in VS Code; an open find bar has its room above the first line. */
+  padding: calc(20px + var(--mdt-find-room, 0px)) 0 40vh;
+  caret-color: var(--vscode-editorCursor-foreground, var(--fs-ink));
+}
+.md-text .cm-editor .cm-line {
+  padding: 0 var(--md-page-pad) 0 8px;
+}
+.md-text .cm-editor .cm-gutters {
+  min-width: var(--mdt-gutter);
+  justify-content: flex-end;
+  border: 0;
+  background: var(--fs-page);
+  color: var(--fs-muted);
+  font-variant-numeric: tabular-nums;
+}
+.md-text .cm-editor .cm-lineNumbers .cm-gutterElement {
+  min-width: 3ch;
+  padding: 0 12px 0 6px;
+  user-select: none;
+}
+.md-text .cm-editor .cm-activeLineGutter {
+  background: none;
+  color: var(--fs-ink);
+  font-weight: 600;
+}
+.md-text .cm-editor .cm-activeLine {
+  border-radius: var(--fs-r-small);
+  background: color-mix(in srgb, var(--fs-ink) 5%, transparent); /* the selection is drawn below it */
+}
+.md-text .cm-editor .cm-scroller > .cm-cursorLayer .cm-cursor {
+  border-left: 2px solid var(--vscode-editorCursor-foreground, var(--fs-accent-ink));
+}
+.md-text .cm-editor .cm-dropCursor {
+  border-left-color: var(--fs-accent);
+}
+.md-text .cm-editor .cm-scroller > .cm-selectionLayer .cm-selectionBackground {
+  border-radius: 2px;
+  background: var(--vscode-editor-inactiveSelectionBackground, color-mix(in srgb, var(--fs-accent) 20%, transparent));
+}
+.md-text .cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground {
+  background: var(--vscode-editor-selectionBackground, color-mix(in srgb, var(--fs-accent) 35%, transparent));
+}
+
+/* The parts of Markdown (mdtCreate) */
+.md-text .mdt-h {
+  color: var(--md-hl-keyword);
+  font-weight: 700;
+}
+.md-text .mdt-strong {
+  font-weight: 700;
+}
+.md-text .mdt-em {
+  font-style: italic;
+}
+.md-text .mdt-strike {
+  text-decoration: line-through;
+}
+.md-text .mdt-link {
+  color: var(--fs-accent-ink);
+}
+.md-text .mdt-url {
+  color: var(--fs-accent-ink);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+  text-underline-offset: 3px;
+}
+.md-text .mdt-code {
+  color: var(--md-hl-string);
+}
+.md-text .mdt-quote {
+  color: var(--md-hl-added);
+}
+.md-text .mdt-task {
+  color: var(--md-hl-number);
+}
+.md-text .mdt-escape {
+  color: var(--md-hl-number);
+}
+.md-text .mdt-meta {
+  color: var(--fs-muted);
+  font-style: italic;
+}
+.md-text .mdt-mark {
+  color: var(--fs-muted);
+  font-weight: 400;
+}
+
+/* Find and replace: over the text, as the find bar of the Preview */
+.md-text .cm-editor .cm-panels {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+}
+.md-text .mdt-find {
+  font-family: var(--fv-ui-font);
+  font-size: var(--fv-ui-size);
+  line-height: normal;
+}
+.md-text .mdt-find .fv-find-count {
+  color: var(--fs-muted);
+}
+.mdt-find-nav {
+  display: flex;
+  gap: 2px;
+}
+.mdt-option {
+  font-size: 13px;
+  font-weight: 600;
+}
+.mdt-word {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.md-text .cm-editor .cm-searchMatch {
+  border-radius: 2px;
+  background: var(--vscode-editor-findMatchHighlightBackground, rgb(234 92 0 / 33%));
+}
+.md-text .cm-editor .cm-searchMatch-selected {
+  background: var(--vscode-editor-findMatchBackground, #a8ac94);
+  color: var(--vscode-editor-findMatchForeground, var(--fs-pole));
+}
+body.vscode-dark .md-text .cm-editor .cm-searchMatch-selected {
+  background: var(--vscode-editor-findMatchBackground, #9e6a03);
+}
+/* The colours of Markdown are made for the page, not for this background. */
+.md-text .cm-editor .cm-searchMatch-selected * {
+  color: inherit;
+}
+/* Not in the file: its encoding cannot hold it. */
+.md-text .mdt-lost {
+  text-decoration: underline wavy var(--vscode-editorError-foreground, #e51400);
+  text-underline-offset: 3px;
+}
+@media (max-width: 480px) {
+  .md-text .cm-editor {
+    --mdt-gutter: 40px;
+  }
+  .md-text .cm-editor .cm-lineNumbers .cm-gutterElement {
+    min-width: 2ch;
+    padding: 0 8px 0 4px;
+  }
+  .md-text .mdt-find {
+    left: var(--fs-2);
+    right: var(--fs-2);
+    max-width: none;
+  }
+  .md-text .mdt-find .fv-find-input {
+    flex-basis: 60px;
+    min-width: 60px;
+  }
+}
+/* The three modes stay in one row with the contents button and More. */
+@media (max-width: 280px) {
+  .md-toolbar {
+    gap: 2px;
+    padding-inline: 2px;
+  }
+  .md-toolbar .md-mode-btn {
+    padding-inline: 4px;
+    font-size: 12px;
+  }
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-text .cm-editor .cm-activeLine {
+  outline: 1px solid var(--vscode-editor-lineHighlightBorder, var(--fs-line));
+  outline-offset: -1px;
+  border-radius: 0;
+  background: none;
+}
+/* The text keeps its colour on a selection: a full one would hide it. */
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-text .cm-editor > .cm-scroller > .cm-selectionLayer .cm-selectionBackground {
+  outline: 1px solid var(--fs-accent);
+  background: color-mix(in srgb, var(--fs-accent) 40%, transparent);
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-text .cm-editor .cm-searchMatch {
+  background: none;
+  text-decoration: underline 2px var(--fs-accent);
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-text .cm-editor .cm-searchMatch-selected {
+  background: var(--fs-ink);
+  color: var(--fs-page);
+}
+@media (prefers-reduced-motion: reduce) {
+  .md-text .cm-editor .cm-cursorLayer {
+    animation: none !important;
+  }
+}
+body.vscode-reduce-motion .md-text .cm-editor .cm-cursorLayer {
+  animation: none !important;
 }
 
 /* ===== DOCX ===== */

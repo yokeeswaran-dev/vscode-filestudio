@@ -1,6 +1,6 @@
-// Markdown round trip FileStudio <-> Text edit in the webview (0.2.2, SPEC-0.2.2-md-flow R2, R3, R7): Text edit sends the
-// source line at the top, the init of the way back (startLine) scrolls to that line in Preview and in Edit, the
-// Text edit tooltip says how to come back, and a remembered Edit mode that is off now says why.
+// Markdown round trip FileStudio <-> VS Code's text editor in the webview (0.2.2, SPEC-0.2.2-md-flow R2, R3, R7): "Open in VS Code text
+// editor" sends the source line at the top, the init of the way back (startLine) scrolls to that line in Preview and in Edit, its
+// tooltip says how to come back, and a remembered Edit mode that is off now says why.
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -14,23 +14,23 @@ const DOC = Array.from({ length: 150 }, (_, i) => (i % 10 === 0 ? `## Heading ${
 const waitEditor = (view) => view.page.waitForFunction(() => document.querySelector('.md-wysiwyg:not([hidden]) .milkdown .ProseMirror'), { timeout: 20000, polling: 50 });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Clicks Text edit and returns the `line` of the setMode text message. */
+/** Uses "Open in VS Code text editor" and returns the `line` of its setMode message. */
 async function textEditLine(view) {
   await view.clearPosted();
-  await view.page.click('.md-text-btn');
+  await view.eval(() => document.querySelector('.md-vscode-btn').click());
   await view.settle();
-  const sent = (await view.posted('setMode')).filter((m) => m.mode === 'text');
+  const sent = (await view.posted('setMode')).filter((m) => m.mode === 'vscode');
   assert.equal(sent.length, 1);
   return sent[0].line;
 }
 
 H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
-  test('R7: the Text edit tooltip says how to come back (Ctrl+Shift+V, Back to Preview / Edit)', async (h) =>
+  test('R7: the tooltip of "Open in VS Code text editor" says how to come back (Ctrl+Shift+V, the status bar)', async (h) =>
     h.use(mdHost('flow-title.md', DOC), {}, async (view) => {
-      const title = await view.eval(() => document.querySelector('.md-text-btn').title);
-      assert.match(title, /^Text edit: show this file in VS Code's text editor in this tab\. /);
+      const title = await view.eval(() => document.querySelector('.md-vscode-btn').title);
+      assert.match(title, /^Show this file in VS Code's own text editor in this tab\. /);
       assert.match(title, /Ctrl\+Shift\+V/);
-      assert.match(title, /Back to Preview \/ Edit in the status bar/);
+      assert.match(title, /the Back button in the status bar/);
     }));
 
   test('R3: Text edit at the top of the file sends line 0', async (h) =>

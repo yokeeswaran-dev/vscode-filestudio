@@ -776,7 +776,7 @@ H.suite('markdown preview: a missing image says which file (T5)', ({ test }) => 
       // The line at the top is right also beside a top-level image that is hidden.
       await view.eval(() => (document.querySelector('.md-view').scrollTop = 1e6));
       await view.settle();
-      await view.page.click('.md-text-btn');
+      await view.eval(() => document.querySelector('.md-vscode-btn').click());
       const line = (await view.posted('setMode')).pop().line;
       assert.ok(line > 30, `line ${line}`);
     });
