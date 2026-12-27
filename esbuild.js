@@ -205,6 +205,8 @@ async function main() {
     entryNames: '[name]',
     chunkNames: 'chunks/[name]-[hash]',
     assetNames: 'fonts/[name]-[hash]',
+    // The last rule: startScript (src/viewerProvider.ts) sees by it that the whole file arrived.
+    footer: { css: ':root{--fv-lib-css:1}' },
     loader: {
       '.woff': 'file',
       '.woff2': 'file',

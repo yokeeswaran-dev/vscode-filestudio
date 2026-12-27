@@ -467,6 +467,8 @@ export type WebviewMessage =
   | { type: 'setFullWidth'; on: boolean }
   /** (0.2.4) Markdown: the width (px) of the contents panel, kept for every Markdown file; null = the normal one. */
   | { type: 'setTocWidth'; width: number | null }
+  /** (0.2.4) A program file of the page did not load (startScript, or a later file of the PDF view): load the page again, once. */
+  | { type: 'startFailed' }
   /** (0.2.2) The editor of Edit (or of Text edit: `mode`) did not load: load the page again and open it at `line`. A page cannot load a broken module twice. */
   | { type: 'reloadPage'; line?: number; mode?: 'text' }
   /** P6 WYSIWYG: answer to `flushRequest`, sent after the flush's edit message. */
@@ -643,6 +645,32 @@ function webviewOptions(localResourceRoots: vscode.Uri[]): vscode.WebviewOptions
 }
 
 /**
+ * Runs before dist/viewer.js. A tab that closes while its files load leaves them cut short in VS Code's cache, and every
+ * new page of the same editor gets them again: then this clears the cache and asks the host for a new page. The two
+ * custom properties are the last rules of the style sheets; viewer.js takes the API only when all its files are whole.
+ */
+function startScript(): string {
+  return `(() => {
+  const api = acquireVsCodeApi();
+  const style = getComputedStyle(document.documentElement);
+  const styled = 'again' in document.body.dataset || ['--fv-lib-css', '--fv-main-css'].every((name) => style.getPropertyValue(name));
+  let started = false;
+  globalThis.acquireVsCodeApi = () => {
+    started = true;
+    return styled ? api : { postMessage() {}, getState() {}, setState() {} };
+  };
+  const again = async () => {
+    try {
+      for (const name of await caches.keys()) if (name.startsWith('vscode-resource-cache')) await caches.delete(name);
+    } catch {}
+    api.postMessage({ type: 'startFailed' });
+  };
+  if (!styled) return void again();
+  for (const type of ['load', 'error']) document.addEventListener(type, (event) => event.target.type === 'module' && !started && again(), true);
+})();`;
+}
+
+/**
  * The static page every viewer starts from. `#app` shows a loading message until media/viewer.js takes over; if the
  * script never runs, a hint appears after a few seconds (pure CSS) so the panel is never silently blank. The hint is
  * visibility-hidden until then, so screen readers do not announce the failure text on every open.
@@ -676,6 +704,7 @@ export function getHtml(webview: vscode.Webview, extensionUri: vscode.Uri, kind:
   </div>
 </div>
 <noscript><p class="fv-boot">FileStudio needs JavaScript to display ${name}.</p></noscript>
+<script nonce="${nonce}">${startScript()}</script>
 <script type="module" nonce="${nonce}" src="${asset('dist', 'viewer.js')}"></script>
 </body>
 </html>`;
@@ -1133,6 +1162,7 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
   if (!isRecord(raw) || typeof raw.type !== 'string') return undefined;
   switch (raw.type) {
     case 'ready':
+    case 'startFailed':
     case 'reopenAsText':
     case 'revealInExplorer':
       return { type: raw.type };
@@ -1380,6 +1410,8 @@ class ViewerSession implements vscode.Disposable {
   private disposed = false;
   private readyTimer: ReturnType<typeof setTimeout> | undefined;
   private waitingForVisibility = false;
+  /** (0.2.4) The page was loaded again after 'startFailed' (only once: a second failure would repeat for ever). */
+  private startedAgain = false;
   private readonly disposables: vscode.Disposable[] = [];
 
   constructor(
@@ -1537,6 +1569,15 @@ class ViewerSession implements vscode.Disposable {
       this.answerRead(raw, EDIT_TEXT.badRequest);
       const type = isRecord(raw) && typeof raw.type === 'string' ? `'${raw.type.slice(0, 64)}'` : 'malformed';
       getLog().debug(`[${this.kind}] Ignored ${type} message from the viewer of ${this.fileName}`);
+      return Promise.resolve();
+    }
+    if (msg.type === 'startFailed') {
+      if (this.startedAgain) return Promise.resolve();
+      this.startedAgain = true;
+      getLog().info(`[${this.kind}] ${this.fileName}: a program file of the viewer did not load; loading the page again`);
+      const html = this.panel.webview.html;
+      const nonce = createNonce(); // VS Code ignores the same HTML
+      this.reload(html.replace(/nonce(="|-)[\w+/=-]+/g, `nonce$1${nonce}`).replace('<body ', '<body data-again '));
       return Promise.resolve();
     }
     if (msg.type === 'ready') {

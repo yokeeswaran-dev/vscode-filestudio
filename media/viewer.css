@@ -6457,3 +6457,8 @@ body.vscode-reduce-motion .pptx-slide.pptx-loading::after {
   font-size: 12px;
   color: var(--vscode-descriptionForeground);
 }
+
+/* Must stay the last rule: startScript (src/viewerProvider.ts) sees by it that the whole file arrived. */
+:root {
+  --fv-main-css: 1;
+}
