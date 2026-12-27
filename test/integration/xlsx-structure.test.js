@@ -214,10 +214,11 @@ suite('xlsx structure edits (P4 S4)', () => {
     await h.openWith(ctx.name, undefined, vscode.ViewColumn.Two);
     await waitReady(ctx.uri, 2);
     await h.waitFor(() => (api.state(ctx.key).viewsReady ?? []).filter(Boolean).length === 2, { timeout: 30_000, message: 'both panels to say ready' });
-    let rec = api.record(ctx.key);
-    assert.equal((await post(ctx, { kind: 'insertRows', sheetId: 's1', at: 0, count: 1 }, 0)).result.accepted, true);
-    await h.sleep(300);
-    let lists = rec.stop();
+    const both = (lists) => lists.length === 2 && lists.every((list) => list.some((m) => m.type === 'invalidate'));
+    let lists = await h.messagesOf(api, ctx.key, async () => {
+      assert.equal((await post(ctx, { kind: 'insertRows', sheetId: 's1', at: 0, count: 1 }, 0)).result.accepted, true);
+      await h.sleep(300); // time for a second message that must not come
+    }, both, 'invalidate in both panels');
     assert.equal(lists.length, 2, 'two panels');
     const version = api.state(ctx.key).version;
     for (const [p, list] of lists.entries()) {
@@ -227,11 +228,9 @@ suite('xlsx structure edits (P4 S4)', () => {
       assert.equal(inv[0].meta.sheets.length, 2);
     }
     // Panel A moves "Two" to the front; panel B then addresses "Data" by its id.
-    rec = api.record(ctx.key);
-    assert.equal((await post(ctx, { kind: 'sheetMove', sheetId: 's2', index: 0 }, 0)).result.accepted, true);
-    await h.sleep(300);
-    lists = rec.stop();
-    assert.ok(lists[1].some((m) => m.type === 'invalidate'), 'panel B learns the new order');
+    lists = await h.messagesOf(api, ctx.key, async () => {
+      assert.equal((await post(ctx, { kind: 'sheetMove', sheetId: 's2', index: 0 }, 0)).result.accepted, true);
+    }, both, 'panel B to learn the new order');
     assert.deepEqual(names(ctx), ['Two', 'Data']);
     const rename = await post(ctx, { kind: 'sheetRename', sheetId: 's1', name: 'Renamed' }, 1);
     assert.equal(rename.result.accepted, true, rename.result.reason);

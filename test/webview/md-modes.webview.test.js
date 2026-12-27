@@ -10,7 +10,6 @@ const H = require('./harness');
 const { mdHost } = require('./md-host');
 
 const ROOT = path.join(__dirname, '..', '..');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const DOC = [
   '# Title',
@@ -231,7 +230,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
       assert.equal(await view.eval(() => document.activeElement.textContent), 'Three');
       // Enter scrolls the preview to the heading and moves the highlight
       await sendKey(view, 'Enter');
-      await sleep(200);
+      await view.after(200);
       assert.ok((await view.eval(() => document.querySelector('.md-view').scrollTop)) > 300);
       await view.page.waitForFunction(() => document.querySelector('.md-toc-row[aria-current="location"]')?.textContent === 'Three', { timeout: 4000 });
       // collapse One again: the saved state survives a rebuild (an update) and a reload
@@ -287,7 +286,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
       assert.deepEqual(info.raw, [['html_block', '<div class="raw">raw html block</div>']]);
       assert.equal(info.previewHidden, true);
       assert.equal(info.editable, 'true');
-      await sleep(900);
+      await view.after(900);
       assert.deepEqual(await view.posted('edit'), [], '0 edits after load');
       assert.equal(host.text, DOC);
       await view.page.click('.md-mode-btn[data-mode="preview"]');
@@ -339,7 +338,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
       assert.deepEqual(await where(), { mode: null, inEditor: true });
       await sendKey(view, 'Escape');
       assert.deepEqual(await where(), { mode: 'wysiwyg', inEditor: false });
-      await sleep(600);
+      await view.after(600);
       assert.deepEqual(await view.posted('edit'), [], 'no edit');
       assert.equal(host.text, DOC);
       // Tab from the mode button is the way back (roving tabindex: the chosen mode is the tab stop)
@@ -370,8 +369,11 @@ H.suite('markdown modes (P6)', ({ test }) => {
       await view.page.waitForFunction(() => [...document.querySelectorAll('.milkdown [data-show="true"]')].some((el) => el.getClientRects().length > 0), { timeout: 4000, polling: 50 });
       assert.equal(await menuShown(), true, 'the block menu is open');
       await sendKey(view, 'Escape');
-      await sleep(200);
-      assert.equal(await menuShown(), false, 'the menu is closed');
+      await view.page.waitForFunction(() => window.__posted.some((m) => m.type === 'edit'), { polling: 30 }); // the "/" goes to the host
+      await view.push(host.update());
+      await view.settle();
+      await view.after(200); // the answer and the update of the host opened it again
+      assert.equal(await menuShown(), false, 'the menu is closed and stays closed');
       assert.equal(await view.eval(() => Boolean(document.activeElement?.closest('.ProseMirror'))), true, 'the caret stays in the text');
       await sendKey(view, 'Escape');
       assert.equal(await view.eval(() => document.activeElement?.dataset?.mode ?? null), 'wysiwyg', 'the next Escape leaves the text');
@@ -534,7 +536,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
         return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
       });
       await view.page.mouse.click(link.x, link.y);
-      await sleep(200);
+      await view.after(200);
       assert.deepEqual(await view.posted('openLink'), []);
       await view.page.keyboard.down('Control');
       await view.page.mouse.click(link.x, link.y);
@@ -557,14 +559,14 @@ H.suite('markdown modes (P6)', ({ test }) => {
         const event = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
         document.querySelector('.md-wysiwyg .ProseMirror').dispatchEvent(event);
       });
-      await sleep(300);
+      await view.after(300);
       assert.equal(await view.eval(() => window.__pwned), undefined);
       await view.eval(() => {
         const dt = new DataTransfer();
         dt.items.add(new File(['x'], 'a.png', { type: 'image/png' }));
         document.querySelector('.md-wysiwyg .ProseMirror').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
       });
-      await sleep(100);
+      await view.after(100);
       assert.match(await status(view), /Pasting files is not supported here; add the image as a Markdown link\./);
     });
   });
@@ -581,7 +583,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
       });
       assert.match(img.src, /^http:\/\/127\.0\.0\.1:\d+\/res\/images\/sample\.png$/);
       assert.deepEqual([img.alt, img.title, img.loaded], ['alt text', 'A sample', true]);
-      await sleep(600);
+      await view.after(600);
       assert.deepEqual(await view.posted('edit'), []);
       assert.equal(host.text, text);
     });
@@ -592,7 +594,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
       await toWysiwyg(view);
       await caretIn(view, 'Last paragraph');
       await view.page.keyboard.type(' x');
-      await sleep(700);
+      await view.after(700);
       assert.deepEqual(await view.eval(() => window.__csp), []);
     }));
 
@@ -627,7 +629,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
         // (a raw <img> of kitchen-sink.md is a relative path the mock page cannot serve: the Preview of 0.1.2 shows it the same way)
         await h.use(host, { ignoreErrors: /HTTP 404: .*\.png/ }, async (view) => {
           await toWysiwyg(view);
-          await sleep(300);
+          await view.after(300);
           assert.equal(await view.eval(() => document.querySelector('.md-mode-btn[data-mode="wysiwyg"]').getAttribute('aria-checked')), 'true', `${path.basename(file)} stays in Edit mode (self-check passed)`);
           assert.deepEqual(await view.posted('edit'), [], `${path.basename(file)}: 0 edits`);
           assert.equal(host.text, text);

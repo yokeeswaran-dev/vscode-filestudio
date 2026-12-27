@@ -85,7 +85,7 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
       const v0 = await version(view);
       await view.page.keyboard.press('Space');
       await waitVersion(view, v0 + 1);
-      await H.sleep(100);
+      await view.after(100);
       assert.equal(await view.eval(() => document.activeElement.getAttribute('data-line')), String(line('one')));
       await view.page.keyboard.press('Tab');
       await view.page.keyboard.press('Space');
@@ -135,7 +135,7 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
       await view.page.click('#user-content-spoof');
       await view.page.click('#user-content-spoof2');
       await view.page.click('.md-article a[href="https://example.com"]');
-      await H.sleep(100);
+      await view.after(100);
       assert.deepEqual((await view.posted('openLink')).map((m) => m.href), ['https://real.example/', 'https://real.example/2', 'https://example.com']);
       assert.deepEqual(await view.eval(() => window.__vsClicks), []);
     }));
@@ -153,7 +153,7 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
       p.on('request', (req) => (req.url().startsWith('https://inj.example') ? req.respond({ status: 200, contentType: 'text/html', body: 'navigated' }) : req.continue()));
       await view.clearPosted();
       await p.click('#injimg');
-      await H.sleep(500);
+      await view.after(500);
       assert.equal(p.url(), start);
       assert.deepEqual((await view.posted('openLink')).map((m) => m.href), ['https://inj.example/']);
     }));
@@ -189,9 +189,9 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
     h.use(regressions(), {}, async (view) => {
       await view.eval(clipStub);
       await view.page.hover('.md-article .md-code-block');
-      await H.sleep(200);
+      await view.after(200);
       await view.page.click('.md-article .md-copy-button');
-      await H.sleep(250);
+      await view.after(250);
       const a11y = await view.eval(() => ({ name: document.querySelector('.md-article .md-copy-button').getAttribute('aria-label'), status: (document.querySelector('.md-view [role="status"]') || {}).textContent || '', clip: window.__clip }));
       assert.equal(a11y.name, 'Copied');
       assert.match(a11y.status, /copied/i);
@@ -201,7 +201,7 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
   test('H9-F13 the code-block copy button is opaque in Dark Modern (not transparent over the code)', (h) =>
     h.use(regressions(), { theme: 'dark' }, async (view) => {
       await view.page.hover('.md-article .md-code-block');
-      await H.sleep(300);
+      await view.after(300);
       const bg = await view.eval(() => getComputedStyle(document.querySelector('.md-article .md-copy-button')).backgroundColor);
       const m = /(?:rgba?|color)\((?:srgb )?([^)]+)\)/.exec(bg);
       const alpha = m ? (m[1].split(/[\s,/]+/).filter(Boolean).map(Number)[3] ?? 1) : 0;
@@ -218,10 +218,10 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
     h.use(regressions(), {}, async (view) => {
       await view.page.focus('.md-article sup a');
       await view.page.keyboard.press('Enter');
-      await H.sleep(200);
+      await view.after(200);
       const jumped = await view.eval(() => ({ active: document.activeElement.id || document.activeElement.tagName, top: document.querySelector('.md-view').scrollTop }));
       await view.page.keyboard.press('Tab');
-      await H.sleep(100);
+      await view.after(100);
       const after = await view.eval(() => ({ text: document.activeElement.textContent, top: document.querySelector('.md-view').scrollTop }));
       assert.match(jumped.active, /fn1/);
       assert.equal(after.text, 'inner');
@@ -236,7 +236,7 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
       for (const b of await view.page.$$('.md-copy-button')) {
         await b.evaluate((x) => x.scrollIntoView({ block: 'center' }));
         await b.click();
-        await H.sleep(150);
+        await view.after(150);
         out.push(await b.evaluate((x) => ({ shown: (x.closest('.md-code-block').querySelector('pre > code') || { innerText: '' }).innerText.replace(/\n$/, ''), clip: window.__clip.at(-1) })));
       }
       return out;
@@ -252,7 +252,7 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
       const btn = await view.page.$('.md-article button:not(.md-copy-button)');
       assert.ok(btn, 'the fake button is shown as a plain button');
       await btn.click();
-      await H.sleep(150);
+      await view.after(150);
       assert.deepEqual(await view.eval(() => window.__clip.slice()), [], 'the fake button copies nothing');
       const res = await clickAll(view);
       assert.ok(res.every((r) => r.clip === r.shown), JSON.stringify(res));
@@ -266,14 +266,14 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
       async (view) => {
         await view.eval(() => [...document.querySelectorAll('.md-article a')].find((a) => a.textContent === 'to install').focus());
         await view.page.keyboard.press('Enter');
-        await H.sleep(300);
+        await view.after(300);
         const flash = await view.eval(() => {
           const f = document.querySelector('.md-target-flash');
           const r = f && f.getBoundingClientRect();
           return { w: r ? Math.round(r.width) : 0, h: r ? Math.round(r.height) : 0 };
         });
         await view.page.keyboard.press('Tab');
-        await H.sleep(100);
+        await view.after(100);
         assert.ok(flash.w > 0 && flash.h > 0, `highlight ${JSON.stringify(flash)}`);
         assert.equal(await view.eval(() => document.activeElement.textContent.slice(0, 40)), 'link after install');
       },
@@ -286,9 +286,9 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
         v.scrollTop = Math.min(900, v.scrollHeight - v.clientHeight - 10);
         return v.scrollTop;
       });
-      await H.sleep(50);
+      await view.after(50);
       await view.reload();
-      await H.sleep(800);
+      await view.after(800);
       const restored = await view.eval(() => document.querySelector('.md-view').scrollTop);
       assert.ok(target > 100 && Math.abs(restored - target) < 40, JSON.stringify({ target, restored }));
     }));
@@ -303,7 +303,7 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
       await view.page.keyboard.press('ArrowDown');
       await view.page.keyboard.press('ArrowDown');
       await view.page.keyboard.press('PageDown');
-      await H.sleep(400);
+      await view.after(400);
       const after = await view.eval(() => document.querySelector('.md-view').scrollTop);
       assert.ok(after > before + 50, `scrollTop ${before} -> ${after}`);
     }));
@@ -367,7 +367,7 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
     return h.use(H.markdownHost('big-sections.md', `# Big document\n\n${sections}\n`), {}, async (view) => {
       await view.page.waitForFunction(() => document.querySelectorAll('.md-article h2').length >= 1500, { timeout: 30000, polling: 200 });
       await view.eval(() => (document.querySelector('.md-view').scrollTop = 60000));
-      await H.sleep(800);
+      await view.after(800);
       const topBlock = () =>
         view.eval(() => {
           const vt = document.querySelector('.md-view').getBoundingClientRect().top;
@@ -376,7 +376,7 @@ H.suite('markdown preview (0.1.x regressions)', ({ test }) => {
         });
       const before = await topBlock();
       await view.reload();
-      await H.sleep(2000);
+      await view.after(2000);
       const after = await topBlock();
       assert.ok(before.line !== null && after.line === before.line && Math.abs(after.offset - before.offset) <= 2, JSON.stringify({ before, after }));
     });

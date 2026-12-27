@@ -265,7 +265,6 @@ const pngSize = (b64) => {
   const b = Buffer.from(b64.slice(0, 64), 'base64');
   return { w: b.readUInt32BE(16), h: b.readUInt32BE(20) };
 };
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 H.suite('markdown diagram toolbar: fix round 1', ({ test }) => {
   test('buttons and stages written in the document copy and save nothing (no pastejacking)', async (h) => {
@@ -287,7 +286,7 @@ H.suite('markdown diagram toolbar: fix round 1', ({ test }) => {
         const b = document.querySelector('.md-article .mermaid [data-act="copy"]');
         if (b) b.click();
       });
-      await sleep(800);
+      await view.after(800);
       assert.deepEqual(await view.eval(() => ({ clip: window.__clip, copied: window.__copied })), { clip: [], copied: {} });
       assert.deepEqual(await view.posted('saveDiagram'), []);
       assert.deepEqual(host.edits, []);
@@ -299,7 +298,7 @@ H.suite('markdown diagram toolbar: fix round 1', ({ test }) => {
       await waitDiagram(view);
       await view.page.hover('.md-article .mermaid');
       await view.page.click('.md-article .md-diagram-btn[data-act="full"]');
-      await sleep(300);
+      await view.after(300);
       const live = await view.eval(() =>
         [...document.querySelectorAll('[role="status"], [aria-live]')].filter((e) => /full screen/i.test(e.textContent)).map((e) => ({ inert: !!e.closest('[inert]') })),
       );
@@ -403,7 +402,8 @@ H.suite('markdown diagram toolbar: fix round 1', ({ test }) => {
     const big = '```mermaid\nflowchart TB\n' + Array.from({ length: 24 }, (_, r) => Array.from({ length: 12 }, (_, c) => `  R${r}C${c}[Row ${r} column ${c}] --> R${r + 1}C${c}[Row ${r + 1} column ${c}]`).join('\n')).join('\n') + '\n```\n';
     await h.use(mdHost('big.md', big), {}, async (view) => {
       await waitDiagram(view);
-      const r = await view.eval(async () => {
+      const save = () => view.eval(async () => {
+        window.__posted.length = 0;
         let last = performance.now();
         let worst = 0;
         let on = true;
@@ -420,10 +420,14 @@ H.suite('markdown diagram toolbar: fix round 1', ({ test }) => {
         on = false;
         return { worst: Math.round(worst), total: Math.round(performance.now() - started) };
       });
-      const size = pngSize((await view.posted('saveDiagram'))[0].data);
-      console.log(`[measure] PNG ${size.w}x${size.h} (${((size.w * size.h) / 1e6).toFixed(1)} Mpx): longest block ${r.worst} ms, total ${r.total} ms`);
-      assert.ok(size.w * size.h > 4e6, `a large picture (${size.w}x${size.h})`);
-      assert.ok(r.worst < 250, `longest block ${r.worst} ms (total ${r.total} ms)`);
+      await H.inTime(async () => {
+        await view.page.waitForSelector('.md-article .md-diagram-btn[data-act="savePng"]:not([aria-disabled="true"])');
+        const r = await save();
+        const size = pngSize((await view.posted('saveDiagram'))[0].data);
+        console.log(`[measure] PNG ${size.w}x${size.h} (${((size.w * size.h) / 1e6).toFixed(1)} Mpx): longest block ${r.worst} ms, total ${r.total} ms`);
+        assert.ok(size.w * size.h > 4e6, `a large picture (${size.w}x${size.h})`);
+        return r.worst;
+      }, 250, 'longest block');
     });
   });
 
@@ -439,7 +443,7 @@ H.suite('markdown diagram toolbar: fix round 1', ({ test }) => {
       });
       assert.deepEqual(during, { busy: 'true', state: 'busy' });
       await view.page.waitForFunction(() => window.__posted.some((m) => m.type === 'saveDiagram'), { timeout: 30000, polling: 50 });
-      await sleep(1500);
+      await view.after(1500);
       assert.equal((await view.posted('saveDiagram')).length, 1);
       assert.equal(await view.eval(() => document.querySelector('.md-article .md-diagram-btn[data-act="savePng"]').getAttribute('aria-disabled')), 'false');
     });

@@ -48,7 +48,6 @@ ${Array.from({ length: 40 }, (_, i) => `After ${i}.`).join('\n\n')}
 const FILL = (n) => Array.from({ length: n }, (_, i) => `Fill ${i}.`).join('\n\n');
 /** Longer than the debounce of the find field. */
 const TYPED_MS = 200;
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 /** host.render with options of markdown.preview.* */
 const renderWith = (host, options) => () => require('./harness').renderer('markdown').renderMarkdown(host.text, options);
 
@@ -90,7 +89,7 @@ const findState = (view) =>
 const openFind = async (view, query) => {
   await press(view, 'Control+KeyF');
   if (query) await view.page.keyboard.type(query);
-  await wait(TYPED_MS);
+  await view.after(TYPED_MS);
   await view.settle();
 };
 
@@ -160,7 +159,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
       const set = async (text) => {
         await view.page.click('.md-find .pdf-find-input', { count: 3 });
         await view.page.keyboard.type(text);
-        await wait(TYPED_MS);
+        await view.after(TYPED_MS);
         await view.settle();
       };
       await set('soft break');
@@ -169,7 +168,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
       assert.deepEqual([(await findState(view)).count, (await findState(view)).all], ['No results', 0], 'not over two blocks');
       await press(view, 'Control+KeyA');
       await press(view, 'Backspace');
-      await wait(TYPED_MS);
+      await view.after(TYPED_MS);
       assert.deepEqual([(await findState(view)).count, (await findState(view)).all], ['', 0]);
     });
   });
@@ -292,7 +291,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
         host.text = next;
         host.version++;
         await view.push(host.update());
-        await wait(300);
+        await view.after(300);
         await view.settle();
         assert.equal((await findState(view)).count, count);
       };
@@ -319,7 +318,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
           input.value = q;
           input.dispatchEvent(new InputEvent('input', { bubbles: true }));
         }, query);
-        await wait(250);
+        await view.after(250);
         assert.equal((await findState(view)).count, '1 of 1', JSON.stringify(query));
       }
     });
@@ -383,7 +382,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
       assert.deepEqual([s.count, s.shown], ['1 of 1', true]);
       await view.page.click('.md-find .pdf-find-input', { count: 3 });
       await view.page.keyboard.type('q');
-      await wait(TYPED_MS);
+      await view.after(TYPED_MS);
       await view.settle();
       assert.equal((await findState(view)).count, '1 of 1');
     });
@@ -664,7 +663,8 @@ H.suite('markdown preview: settings and linked headings (M7, M8)', ({ test }) =>
       const host = mdHost('place.md', doc, opts);
       await h.use(host, { height: 600 }, async (view) => {
         if (name === 'large') assert.equal(await view.eval(() => document.querySelector('.md-article').classList.contains('md-large')), true);
-        await wait(name === 'large' ? 3000 : 0);
+        await view.page.waitForFunction((n) => document.querySelectorAll('.md-article > p').length === n, {}, name === 'large' ? 1500 : 120); // built in idle steps
+        await view.settle();
         for (let n = 0; n < 4; n++) {
           // more than once: the blocks of a large file get their real height as they come near the view
           await view.eval((i) => {
@@ -680,7 +680,7 @@ H.suite('markdown preview: settings and linked headings (M7, M8)', ({ test }) =>
           host.render = renderWith(host, options);
           opts.preview = preview;
           await view.push(host.update());
-          await wait(name === 'large' ? 1200 : 100);
+          await view.after(name === 'large' ? 1200 : 100);
           await view.settle();
           assert.equal(await top(), `Para ${para}`, `${name}: ${label}`);
         };

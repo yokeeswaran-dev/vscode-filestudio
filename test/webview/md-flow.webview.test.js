@@ -12,7 +12,6 @@ const { mdHost } = require('./md-host');
 const DOC = Array.from({ length: 150 }, (_, i) => (i % 10 === 0 ? `## Heading ${i * 2}` : `Paragraph at line ${i * 2}.`)).join('\n\n') + '\n';
 
 const waitEditor = (view) => view.page.waitForFunction(() => document.querySelector('.md-wysiwyg:not([hidden]) .milkdown .ProseMirror'), { timeout: 20000, polling: 50 });
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Uses "Open in VS Code text editor" and returns the `line` of its setMode message. */
 async function textEditLine(view) {
@@ -40,7 +39,7 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
 
   test('R3 Preview: startLine 120 scrolls the block of line 120 to the top; Text edit then sends a line within 2 of 120', async (h) =>
     h.use(mdHost('flow-preview.md', DOC, { startLine: 120 }), { height: 500 }, async (view) => {
-      await sleep(300);
+      await view.after(300);
       const top = await view.eval(() => document.querySelector('.md-view').scrollTop);
       assert.ok(top > 0, 'scrolled');
       const line = await textEditLine(view);
@@ -50,19 +49,19 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
   test('R3 Edit: startLine 120 scrolls the editor block of line 120 to the top; Text edit then sends a line within 2 of 120', async (h) =>
     h.use(mdHost('flow-edit.md', DOC, { mode: 'wysiwyg', startLine: 120, returnMode: 'wysiwyg' }), { height: 500 }, async (view) => {
       await waitEditor(view);
-      await sleep(500);
+      await view.after(500);
       const line = await textEditLine(view);
       assert.ok(Math.abs(line - 120) <= 2, `line ${line}`);
     }));
 
   test('R3: the user scrolls after the start; Text edit sends the new top line', async (h) =>
     h.use(mdHost('flow-scroll.md', DOC, { startLine: 120 }), { height: 500 }, async (view) => {
-      await sleep(300);
+      await view.after(300);
       await view.eval(() => {
         const el = [...document.querySelectorAll('.md-view [data-source-line]')].find((e) => e.getAttribute('data-source-line') === '200');
         el.scrollIntoView({ block: 'start' });
       });
-      await sleep(100);
+      await view.after(100);
       const line = await textEditLine(view);
       assert.ok(Math.abs(line - 200) <= 2, `line ${line}`);
     }));
@@ -70,10 +69,10 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
   // Fix round: a mode switch keeps the line at the top (0.2.1 started Edit at the top), and the caret follows the line.
   test('Preview at line 120 -> Edit: the editor starts at line 120; Text edit then sends a line within 2 of 120', async (h) =>
     h.use(mdHost('flow-p2e.md', DOC, { startLine: 120 }), { height: 500 }, async (view) => {
-      await sleep(300);
+      await view.after(300);
       await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
       await waitEditor(view);
-      await sleep(500);
+      await view.after(500);
       const line = await textEditLine(view);
       assert.ok(Math.abs(line - 120) <= 2, `line ${line}`);
     }));
@@ -81,10 +80,10 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
   test('Edit at line 120 -> Preview: the preview starts at line 120; Text edit then sends a line within 2 of 120', async (h) =>
     h.use(mdHost('flow-e2p.md', DOC, { mode: 'wysiwyg', startLine: 120, returnMode: 'wysiwyg' }), { height: 500 }, async (view) => {
       await waitEditor(view);
-      await sleep(500);
+      await view.after(500);
       await view.page.click('.md-mode-btn[data-mode="preview"]');
       await view.settle();
-      await sleep(300);
+      await view.after(300);
       assert.ok((await view.eval(() => document.querySelector('.md-view').scrollTop)) > 0, 'preview scrolled');
       const line = await textEditLine(view);
       assert.ok(Math.abs(line - 120) <= 2, `line ${line}`);
@@ -93,10 +92,10 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
   test('Back to Edit at line 120: the caret is in the block of line 120, so focus and ArrowDown do not jump to the top', async (h) =>
     h.use(mdHost('flow-caret.md', DOC, { mode: 'wysiwyg', startLine: 120, returnMode: 'wysiwyg' }), { height: 500 }, async (view) => {
       await waitEditor(view);
-      await sleep(500);
+      await view.after(500);
       await view.eval(() => document.querySelector('.ProseMirror').focus());
       await view.page.keyboard.press('ArrowDown');
-      await sleep(300);
+      await view.after(300);
       const state = await view.eval(() => {
         const sel = window.getSelection();
         const node = sel && sel.anchorNode ? (sel.anchorNode.nodeType === 3 ? sel.anchorNode.parentElement : sel.anchorNode) : null;
@@ -115,17 +114,19 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
     test(`Back to Edit, busy page, ${name}: keys right after the focus work at the caret, not at the top`, async (h) =>
       h.use(mdHost('flow-busy.md', doc, { mode: 'wysiwyg', startLine: line, returnMode: 'wysiwyg' }), { height: 500 }, async (view) => {
         await waitEditor(view);
-        await sleep(500);
+        await view.after(500);
+        const focused = new Promise((resolve) => view.page.once('console', resolve));
         await view.eval(() => {
           setTimeout(() => {
             document.querySelector('.ProseMirror').focus();
+            console.log('focused'); // comes out while the page is still busy
             for (const end = performance.now() + 300; performance.now() < end; );
           }, 20);
         });
-        await sleep(100);
+        await focused;
         await view.page.keyboard.press('ArrowDown');
         await view.page.keyboard.press('X');
-        await sleep(300);
+        await view.settle();
         const state = await view.eval(() => ({
           top: document.querySelector('.md-wysiwyg').scrollTop,
           text: [...document.querySelectorAll('.ProseMirror p, .ProseMirror h2')].map((e) => e.textContent).filter((t) => t.includes('X')).join('|'),
@@ -138,7 +139,7 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
   test('Edit: focus again after the caret was in another field: the caret is at once back in its block, and in view', async (h) =>
     h.use(mdHost('flow-again.md', DOC, { mode: 'wysiwyg', startLine: 120, returnMode: 'wysiwyg' }), { height: 500 }, async (view) => {
       await waitEditor(view);
-      await sleep(500);
+      await view.after(500);
       const at = await view.eval(async () => {
         const pm = document.querySelector('.ProseMirror');
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -166,9 +167,9 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
   test('Back to Edit at line 120 -> focus(): the view stays at line 120; Text edit then sends a line within 2 of 120', async (h) =>
     h.use(mdHost('flow-focus.md', DOC, { mode: 'wysiwyg', startLine: 120, returnMode: 'wysiwyg' }), { height: 500 }, async (view) => {
       await waitEditor(view);
-      await sleep(500);
+      await view.after(500);
       await view.eval(() => document.querySelector('.ProseMirror').focus());
-      await sleep(300);
+      await view.after(300);
       const line = await textEditLine(view);
       assert.ok(Math.abs(line - 120) <= 2, `line ${line}`);
     }));
@@ -176,10 +177,10 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
   test('Back to Edit at line 120 -> Tab into the editor: the view stays at line 120; Text edit then sends a line within 2 of 120', async (h) =>
     h.use(mdHost('flow-tab.md', DOC, { mode: 'wysiwyg', startLine: 120, returnMode: 'wysiwyg' }), { height: 500 }, async (view) => {
       await waitEditor(view);
-      await sleep(500);
+      await view.after(500);
       for (let i = 0; i < 30 && !(await view.eval(() => !!document.activeElement?.closest('.ProseMirror'))); i++) await view.page.keyboard.press('Tab');
       assert.ok(await view.eval(() => !!document.activeElement?.closest('.ProseMirror')), 'Tab reached the editor');
-      await sleep(300);
+      await view.after(300);
       const line = await textEditLine(view);
       assert.ok(Math.abs(line - 120) <= 2, `line ${line}`);
     }));
@@ -205,20 +206,20 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
     };
     return h.use(host, { height: 500 }, async (view) => {
       await waitEditor(view);
-      await sleep(400);
+      await view.after(400);
       await view.page.click('.ProseMirror p:nth-of-type(3)');
       await view.page.keyboard.press('End');
       await view.page.keyboard.press('Enter');
-      await sleep(700);
+      await view.after(700);
       assert.equal(host.edits.length, 1);
       await view.page.keyboard.type('ab');
-      for (let i = 0; i < 40 && !last; i++) await sleep(50);
-      await sleep(200);
+      await H.becomes(() => !!last, true, 'the second edit');
+      await view.after(200);
       assert.match(await editorText(view), /Paragraph 2\.\|ab\|Paragraph 3\./);
       await view.page.keyboard.type('cd');
       host.receive = answer;
       await view.push(last);
-      await sleep(900);
+      await view.after(900);
       assert.ok(host.text.includes('Paragraph 2.\n\nabcd\n\nParagraph 3.'), JSON.stringify(host.text));
 
       // What does not come from this editor still gets there: a change from outside, undo, redo, revert, a refused edit.
@@ -226,7 +227,7 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
         host.text = text;
         host.version++;
         await view.push(host.update());
-        await sleep(300);
+        await view.after(300);
       };
       const typed = host.text;
       await outside(typed.replace('Paragraph 5.', 'Outside.'));
@@ -241,7 +242,7 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
       host.text = PARAGRAPHS.replace('Paragraph 0.', 'Newer.');
       await view.page.click('.ProseMirror p:nth-of-type(3)');
       await view.page.keyboard.type('zz');
-      await sleep(900);
+      await view.after(900);
       assert.equal(host.refused.length, 1);
       assert.match(await editorText(view), /^Newer\.\|/);
       assert.doesNotMatch(host.text, /zz/);
@@ -265,7 +266,7 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
   const mode = async (view, name) => {
     await view.page.click(`.md-mode-btn[data-mode="${name}"]`);
     if (name === 'wysiwyg') await waitEditor(view);
-    await sleep(700);
+    await view.after(700);
   };
   const near = (a, b, what) => assert.ok(a !== null && Math.abs(a - b) <= 1, `${what}: ${a} instead of ${b}`);
   test('Preview <-> Edit inside a long table and a long code block: the row and the line at the top stay, also after three switches', async (h) =>
@@ -276,13 +277,13 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
         v.scrollTop += r.top - v.getBoundingClientRect().top + (n ? r.height * n : 0);
       }, sel, i, n);
       await scrollTo('.md-article tbody tr', 50);
-      await sleep(300);
+      await view.after(300);
       for (const m of ['wysiwyg', 'preview', 'wysiwyg', 'preview']) {
         await mode(view, m);
         near((await reading(view)).row, 50, `row in ${m}`);
       }
       await scrollTo('.md-article pre code', 0, 0.4);
-      await sleep(300);
+      await view.after(300);
       for (const m of ['wysiwyg', 'preview', 'wysiwyg', 'preview']) {
         await mode(view, m);
         near((await reading(view)).code, 40, `code line in ${m}`);
@@ -295,14 +296,14 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
         const startLine = lineOf(text);
         await h.use(mdHost('flow-back.md', LONG, { mode: m, startLine, returnMode: m }), { height: 500 }, async (view) => {
           if (m === 'wysiwyg') await waitEditor(view);
-          await sleep(700);
+          await view.after(700);
           near((await reading(view))[key], want, `${m} ${key}`);
           near(await textEditLine(view), startLine, `${m} ${key}: Text edit`);
           if (m === 'preview') return;
           await view.eval(() => document.querySelector('.ProseMirror').focus());
-          await sleep(100); // the line goes back to the top in the next frame
+          await view.after(100); // the line goes back to the top in the next frame
           await view.page.keyboard.type('X');
-          await sleep(300);
+          await view.after(300);
           near((await reading(view))[key], want, `${m} ${key} after typing`);
           const typed = await view.eval(() => [...document.querySelectorAll('.ProseMirror tr')].map((r) => r.textContent).concat(document.querySelector('.ProseMirror pre').textContent.split('\n')).filter((t) => t.includes('X')));
           assert.deepEqual(typed, [key === 'row' ? 'Xrow 5050' : 'Xconst line40 = 40;']);
@@ -346,7 +347,7 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
   test('Edit does not load one time: the page asks for a reload, then Edit opens at the same line, without a message', async (h) => {
     const host = mdHost('flow-chunk.md', DOC, { startLine: 120 });
     return h.use(host, { height: 500 }, async (view) => {
-      await sleep(300);
+      await view.after(300);
       const broken = await breakChunks(view.page, 1);
       await view.page.click('.md-modes [data-mode="wysiwyg"]');
       await reloadAsked(view);
@@ -356,7 +357,7 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
       assert.ok(Math.abs(asked.line - 120) <= 2, `line ${asked.line}`);
       await view.reload();
       await waitEditor(view);
-      await sleep(500);
+      await view.after(500);
       assert.deepEqual(await view.posted('reloadPage'), []);
       const line = await textEditLine(view);
       assert.ok(Math.abs(line - 120) <= 2, `line ${line}`);

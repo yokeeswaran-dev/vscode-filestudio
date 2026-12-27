@@ -57,7 +57,7 @@ const NAMES = ['Main', 'Wide', 'List', 'Quote', 'Details', 'Rtl'];
 
 const settle = async (view) => {
   await view.settle();
-  await new Promise((r) => setTimeout(r, 60));
+  await view.after(60);
 };
 /** The page code of all measures: the table whose first header cell starts with `name`, px from the top of the view. */
 const measure = (view, name) =>
@@ -96,7 +96,7 @@ const follow = async (view, text) => {
     a.focus({ preventScroll: true });
     a.click();
   }, text);
-  await new Promise((r) => setTimeout(r, 300));
+  await view.after(300);
   await view.settle();
 };
 /** Where the first element with this text starts, and the bottom of the header over it (px from the top of the view). */
@@ -112,13 +112,13 @@ const press = async (view, ...keys) => {
   for (const k of keys) await view.page.keyboard.down(k);
   await view.page.keyboard.press(main);
   for (const k of keys.reverse()) await view.page.keyboard.up(k);
-  await new Promise((r) => setTimeout(r, 120));
+  await view.after(120);
   await view.settle();
 };
 const find = async (view, text) => {
   await press(view, 'Control', 'f');
   await view.page.keyboard.type(text);
-  await new Promise((r) => setTimeout(r, 400));
+  await view.after(400);
   await view.settle();
 };
 /** The current match: its text's place in the view, and the bottom of the header of its table when it is in the body. */
@@ -141,7 +141,7 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
         for (const zoom of [1, 1.5]) {
           if (zoom > 1) {
             for (let i = 0; i < 3; i++) await press(view, 'Control', '=');
-            await new Promise((r) => setTimeout(r, 1100)); // the zoom holds its place for a second
+            await view.after(1100); // the zoom holds its place for a second
           }
           for (const name of NAMES) {
             const what = `${name} at ${zoom}`;
@@ -351,7 +351,7 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
             const seen = new Set(await shown());
             for (let i = 0; i < 7; i++) {
               await press(view, ...key.split('+'));
-              await new Promise((r) => setTimeout(r, 500)); // a page scrolls smoothly
+              await view.after(500); // a page scrolls smoothly
               for (const r of await shown()) seen.add(r);
             }
             const all = [...seen].sort((a, b) => a - b);
@@ -394,7 +394,7 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
       host.version++;
       await view.push(host.update());
       await settle(view);
-      await new Promise((r) => setTimeout(r, 300));
+      await view.after(300);
       assert.deepEqual((await rooms(1)).tools, [one.view, one.view]);
     });
   });
@@ -413,7 +413,7 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
     await h.use(mdHost('t.md', `![p](slow.svg)\n\n${table(200, 'Main')}\n\n${tail}`), { width: 900, height: 600, before }, async (view) => {
       await view.page.mouse.move(400, 300);
       await view.page.mouse.wheel({ deltaY: 2000 });
-      await new Promise((r) => setTimeout(r, 1300)); // the page held its place after the load
+      await view.after(1300); // the page held its place after the load
       const was = await cell(view, 'tbody tr:nth-child(60) td');
       load();
       await view.page.waitForFunction(() => document.querySelector('.md-article img').getBoundingClientRect().height > 300);
@@ -437,9 +437,9 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
       const was = await top();
       const other = await h.browser.newPage();
       await other.bringToFront();
-      await new Promise((r) => setTimeout(r, 300));
+      await view.page.waitForFunction(() => document.hidden, { polling: 100 }); // it draws no frame now
       await view.page.bringToFront();
-      await new Promise((r) => setTimeout(r, 400));
+      await view.after(400);
       await other.close();
       assert.equal(await top(), was);
     });
@@ -452,7 +452,7 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
       await h.use(host, { width: 600, height: 400 }, async (view) => {
         await tableAt(view, 'Main', -900);
         await view.page.mouse.move(590, 5);
-        await new Promise((r) => setTimeout(r, 1300));
+        await view.after(1300);
         const cdp = await view.page.createCDPSession();
         const frames = [];
         cdp.on('Page.screencastFrame', ({ data, sessionId }) => {
@@ -460,12 +460,12 @@ H.suite('markdown: the header of a table stays in view', ({ test }) => {
           cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {});
         });
         await cdp.send('Page.startScreencast', { format: 'png' });
-        await new Promise((r) => setTimeout(r, 400));
+        await view.after(400);
         for (let i = 0; i < 3; i++) {
           host.text = doc.replace('Main r297 c1', `edit ${i}`);
           host.version++;
           await view.push(host.update());
-          await new Promise((r) => setTimeout(r, 500));
+          await view.after(500);
         }
         await cdp.send('Page.stopScreencast');
         assert.equal(await view.eval(() => document.querySelector('.md-article table').rows[298].cells[1].textContent), 'edit 2');

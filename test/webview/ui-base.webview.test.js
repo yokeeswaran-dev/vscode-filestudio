@@ -117,7 +117,7 @@ H.suite('shared look: tokens and classes of all formats', ({ test }) => {
         await setColours(view, vars);
         await view.page.click('.fv-toolbar button:has(.fv-tb-format)');
         await view.page.waitForSelector('.fv-menu-item[aria-checked="true"]:focus'); // the fill of the button comes in 140 ms
-        await H.sleep(200);
+        await view.after(200);
         await check(view, '.fv-tb-format');
         await check(view, '.fv-menu-item[aria-checked="true"] .fv-menu-label');
       });

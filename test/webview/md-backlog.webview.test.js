@@ -5,7 +5,6 @@ const assert = require('node:assert/strict');
 const H = require('./harness');
 const { mdHost } = require('./md-host');
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const hooks = { before: async (pg) => pg.evaluateOnNewDocument(() => { window.__fsTestHooks = {}; }), ignoreErrors: /HTTP 404: .*\.png/ };
 const PRELUDE = `const t = window.__fsTestHooks.mdw; const v = t.editor.action((ctx) => ctx.get(t.mw.core.editorViewCtx)); const sch = v.state.schema;
 const find = (txt) => { let r = null; v.state.doc.forEach((n, off) => { if (!r && n.textContent.includes(txt)) r = { node: n, pos: off }; }); if (!r) throw new Error('not found ' + txt); return r; };`;
@@ -34,7 +33,7 @@ H.suite('markdown Edit mode backlog 0.2.1 (B3, B7)', ({ test }) => {
       await view.eval(`(() => { ${PRELUDE} const p = find('Last paragraph'); v.dispatch(v.state.tr.insertText('X', p.pos + 1 + 'Last paragraph.'.length)); })()`);
       await view.push(host.update());
       await view.page.waitForFunction(() => document.querySelector('.md-wysiwyg .ProseMirror').textContent.includes('Last paragraph.X'), { timeout: 6000, polling: 50 });
-      await sleep(900);
+      await view.after(900);
       await view.settle();
       assert.deepEqual(host.refused, [], 'nothing refused');
       assert.equal(host.text, DOC.replace('Last paragraph.', 'Last paragraph.X'), 'undone, and the typing kept');
@@ -54,7 +53,7 @@ H.suite('markdown Edit mode backlog 0.2.1 (B3, B7)', ({ test }) => {
       host.version++;
       await view.eval(`(() => { ${PRELUDE} const p = find('First paragraph'); v.dispatch(v.state.tr.insertText('Q', p.pos + 1 + 'First paragraph.'.length + 2)); })()`);
       await view.push(host.update());
-      await sleep(1200);
+      await view.after(1200);
       await view.settle();
       assert.equal(host.text, DOC, 'the file is the undone text');
       assert.deepEqual(host.refused, []);
@@ -82,15 +81,15 @@ H.suite('markdown Edit mode backlog 0.2.1 (B3, B7)', ({ test }) => {
       host.hold = true;
       await view.push(host.update());
       await view.page.waitForFunction(() => window.__posted.some((m) => m.type === 'edit'), { timeout: 4000, polling: 30 });
-      await sleep(300);
+      await view.after(300);
       assert.equal(host.edits.length, 1, 'the moved typing was accepted');
       // typing before the host update arrives
       await view.eval(`(() => { ${PRELUDE} const p = find('Second paragraph'); v.dispatch(v.state.tr.insertText(' Y', p.pos + 1 + 'Second paragraph.'.length)); })()`);
-      await sleep(1200);
+      await view.after(1200);
       host.hold = false;
       assert.equal(held.length, 1);
       await view.push(held[0]);
-      await sleep(1500);
+      await view.after(1500);
       await view.settle();
       assert.deepEqual(host.refused, []);
       assert.equal(host.text, '# Title!\n\nFirst paragraph.X\n\nSecond paragraph. Y\n\nLast paragraph.\n');
@@ -123,7 +122,7 @@ H.suite('markdown Edit mode backlog 0.2.1 (B3, B7)', ({ test }) => {
         await toWysiwyg(view);
         const res = await view.eval(`(() => { ${PRELUDE} ${body}; const r = t.computeEdits(); return r.next.source; })()`);
         assert.equal(res, expected);
-        await sleep(900);
+        await view.after(900);
         await view.settle();
         assert.deepEqual(host.refused, []);
         assert.equal(host.text, expected, 'the host has the same text');

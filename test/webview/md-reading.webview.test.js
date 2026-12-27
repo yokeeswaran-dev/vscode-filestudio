@@ -95,7 +95,8 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
       const opts = { preview: {} };
       const host = mdHost('place.md', doc, opts);
       await h.use(host, { height: 600 }, async (view) => {
-        if (para === 900) await H.sleep(3000); // the rest of a large file is built in idle steps
+        await view.page.waitForFunction((n) => document.querySelectorAll('.md-article > p').length === n, {}, para === 900 ? 1500 : 150); // the rest of a large file is built in idle steps
+        await view.settle();
         const top = () =>
           view.eval(() => {
             const v = document.querySelector('.md-view').getBoundingClientRect().top;
@@ -111,7 +112,7 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
         for (const preview of [{ fontSize: 24 }, { fontSize: 24, fontFamily: 'Courier New' }, {}]) {
           opts.preview = preview;
           await view.push(host.update());
-          await H.sleep(para === 900 ? 1200 : 100);
+          await view.after(para === 900 ? 1200 : 100);
           await view.settle();
           assert.equal(await top(), `Para ${para}`, JSON.stringify(preview));
         }
@@ -252,14 +253,14 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
         for (const preview of [{ fontSize: 24 }, { fontSize: 24, fontFamily: 'Courier New' }, {}]) {
           opts.preview = preview;
           await view.push(push(host, preview));
-          await H.sleep(300);
+          await view.after(300);
           await view.settle();
           assert.deepEqual(await state(), { top: 'Para 90', caret: true, size: `${preview.fontSize ?? 16}px` }, JSON.stringify(preview));
         }
         // Typing whose update brings a new font (the message did not come before it).
         opts.preview = { fontSize: 24 };
         await view.page.keyboard.type('XY');
-        await H.sleep(1500);
+        await view.after(1500);
         await view.settle();
         assert.deepEqual(await state(), { top: 'Para 90', caret: true, size: '24px' }, 'after typing');
         assert.equal(host.text.replace('XY', ''), doc);
@@ -287,7 +288,9 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
         await h.use(host, { height: 600 }, async (view) => {
           if (mode === 'Edit') await toEdit(view);
           const root = mode === 'Edit' ? '.md-wysiwyg' : '.md-view';
-          if (name.includes('large')) await H.sleep(2000);
+          // The rest of a large file is built (Preview) or drawn (Edit) in idle steps.
+          if (name.includes('large')) await view.page.waitForFunction((edit) => (edit ? !document.querySelector('.md-wysiwyg-lite') : document.querySelectorAll('.md-article > p').length >= 1200), { timeout: 60000 }, mode === 'Edit');
+          await view.settle();
           await view.eval((root) => (document.querySelector(root).style.overflowAnchor = 'none'), root);
           const top = () => view.eval((root) => {
             const v = document.querySelector(root);
@@ -308,14 +311,14 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
             for (const fontSize of [18, 24, undefined]) {
               opts.preview = fontSize ? { fontSize } : {};
               await view.push(mode === 'Edit' ? { type: 'previewSettings', preview: opts.preview } : host.update());
-              await H.sleep(300);
+              await view.after(300);
               await view.settle();
               assert.equal(await top(), `Row ${at} ${fontSize ?? 16}px`);
             }
           }
           assert.equal(host.text, doc);
         });
-      });
+      }, { timeout: 180000 });
     }
   }
 

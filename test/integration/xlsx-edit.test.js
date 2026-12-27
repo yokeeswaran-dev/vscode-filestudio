@@ -198,7 +198,7 @@ suite('xlsx cell editing (P2)', () => {
     const ctx = await openCopy();
     await vscode.commands.executeCommand('workbench.action.splitEditor');
     await h.waitFor(() => h.allTabs().filter((t) => t.input?.uri?.toString() === ctx.key).length >= 2, { message: 'two tabs of the file' });
-    await h.sleep(800);
+    await h.waitFor(() => { const ready = api.state(ctx.key).viewsReady; return ready.length === 2 && ready.every(Boolean); }, { timeout: 30_000, message: 'both panels to say ready' });
     const { result } = await post(ctx, setCell(0, 0, 'from the first panel'));
     assert.equal(result.accepted, true);
     assert.equal(api.state(ctx.key).version, result.version, 'one host version per document');

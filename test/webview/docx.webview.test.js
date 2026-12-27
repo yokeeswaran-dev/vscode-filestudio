@@ -195,7 +195,7 @@ H.suite('docx view (0.1.x regressions)', ({ test }) => {
           a.scrollIntoView({ block: 'center' });
           a.click();
         }, text);
-        await H.sleep(100);
+        await view.after(100);
       }
       assert.deepEqual((await view.posted('openLink')).map((m) => m.href), ['C:\\Windows\\win.ini', 'C:/Windows/win.ini']);
     }));
@@ -204,7 +204,7 @@ H.suite('docx view (0.1.x regressions)', ({ test }) => {
     h.use(doc(), { height: 600 }, async (view) => {
       await view.eval(() => [...document.querySelectorAll('.docx-page a')].find((a) => a.textContent === 'Chapter 2 (TOC entry)').focus());
       await view.page.keyboard.press('Enter');
-      await H.sleep(300);
+      await view.after(300);
       const flash = await view.eval(() => {
         const f = document.querySelector('.md-target-flash');
         const r = f && f.getBoundingClientRect();
@@ -212,7 +212,7 @@ H.suite('docx view (0.1.x regressions)', ({ test }) => {
       });
       assert.deepEqual(flash, { el: 'h1', visible: true });
       await view.page.keyboard.press('Tab');
-      await H.sleep(100);
+      await view.after(100);
       assert.equal(await view.eval(() => document.activeElement.textContent.slice(0, 40)), 'link after target');
     }));
 
@@ -231,13 +231,13 @@ H.suite('docx view (0.1.x regressions)', ({ test }) => {
   test('H7-F12 a markdownUpdate posted to a docx view is ignored; an init of an unknown kind shows an error', (h) =>
     h.use(doc(), { ignoreErrors: /unknown kind 'gslides'/ }, async (view) => {
       await view.push({ type: 'markdownUpdate', html: '<h1>MD!</h1>', toc: [], source: '# MD!', version: 99 });
-      await H.sleep(150);
+      await view.after(150);
       const state = await view.eval(() => ({ docx: !!document.querySelector('.docx-view'), md: !!document.querySelector('.md-view'), kind: document.body.dataset.kind }));
       assert.deepEqual(state, { docx: true, md: false, kind: 'docx' });
       const logged = await view.posted('log');
       assert.ok(logged.some((m) => /Ignored a 'markdownUpdate' message/.test(m.message)), JSON.stringify(logged));
       await view.push({ type: 'init', kind: 'gslides', fileName: 'x.gslides' });
-      await H.sleep(150);
+      await view.after(150);
       const unknown = await view.eval(() => ({ error: (document.querySelector('.fv-error-message') || {}).textContent || '', kind: document.body.dataset.kind, stale: !!document.querySelector('.docx-view') }));
       assert.match(unknown.error, /gslides/);
       assert.equal(unknown.kind, 'docx');

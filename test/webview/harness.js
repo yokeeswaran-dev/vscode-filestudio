@@ -15,11 +15,14 @@
 // with a fix reverted), FS_WEBVIEW_REQUIRE_BROWSER=1|0 (fail | skip without a browser; default: fail only on CI),
 // FS_WEBVIEW_HEADFUL=1 (show the browser), FS_WEBVIEW_SLOWMO=<ms>.
 'use strict';
+const assert = require('node:assert/strict');
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { SLOWED, inTime: inTimeOf } = require('../in-time');
+const { isDeepStrictEqual } = require('util');
 
 const ROOT = path.join(__dirname, '..', '..');
 const DIST = path.resolve(process.env.FS_DIST || path.join(ROOT, 'dist'));
@@ -345,6 +348,20 @@ function suite(name, body) {
   });
 }
 
+/** Reads until `read()` gives `want` (deep equal); fails with the difference when it does not come in `timeout` ms. */
+async function becomes(read, want, message, timeout = 15000) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    const got = await read();
+    if (isDeepStrictEqual(got, want)) return;
+    if (Date.now() > end) assert.deepEqual(got, want, message);
+    await sleep(30);
+  }
+}
+
+/** A time limit for work in the page: longer only when the run slows its pages on purpose (SLOWED). */
+const inTime = (measure, limit, what) => inTimeOf(measure, limit * SLOWED, what);
+
 /** A page showing one view. */
 class View {
   constructor(page, host, url, errors, opts) {
@@ -384,6 +401,25 @@ class View {
       await raf();
       await raf();
     }, ms);
+  }
+
+  /**
+   * Waits `ms` on the clock of the PAGE, then for two frames. Timers of a page run in the order of their time, so what the
+   * view does after a shorter delay (typing is sent, a message, a search) is done, however slow the machine is. A sleep in
+   * Node gives no such promise.
+   */
+  after(ms) {
+    return this.page.evaluate(async (ms) => {
+      await new Promise((r) => setTimeout(r, ms));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    }, ms);
+  }
+
+  /** Waits for `n` drawn frames (for work the view spreads over frames: on a slow machine they take longer). */
+  frames(n) {
+    return this.page.evaluate(async (n) => {
+      while (n-- > 0) await new Promise((r) => requestAnimationFrame(r));
+    }, n);
   }
 
   /** Every webview -> host message since the page loaded (or since `clearPosted`). */
@@ -775,7 +811,7 @@ function grid(view) {
     },
     /** UI state after the debounced updates (ARIA announcement 150 ms, stats). */
     async ui() {
-      await sleep(200);
+      await view.after(200);
       await view.settle();
       await ready();
       return p.evaluate(() => ({
@@ -790,7 +826,7 @@ function grid(view) {
     },
     /** Status-bar stats text once the host answered. */
     async stats() {
-      await sleep(250);
+      await view.after(250);
       await p.waitForFunction(() => !document.querySelector('.fv-status-stats').classList.contains('fv-pending'), { timeout: 8000, polling: 50 }).catch(() => {});
       return p.$$eval('.fv-status-stats .fv-stat', (els) => els.map((e) => e.textContent.replace(/\s+/g, ' ').trim()).join(' '));
     },
@@ -818,5 +854,5 @@ function grid(view) {
 
 module.exports = {
   ROOT, DIST, SAMPLES, BROWSER, SKIP, REQUIRE_BROWSER, sleep, colName,
-  renderer, buildCsp, startHarness, suite, sheetHost, csvHost, markdownHost, docxHost, pdfHost, pptxHost, sample, grid,
+  renderer, buildCsp, startHarness, suite, becomes, SLOWED, inTime, sheetHost, csvHost, markdownHost, docxHost, pdfHost, pptxHost, sample, grid,
 };

@@ -72,7 +72,7 @@ suite('Markdown Edit mode host (real VS Code)', () => {
           await t.post(uri.toString(), { type: 'setMode', mode });
         }
         await vscode.commands.executeCommand('workbench.action.files.save');
-        await h.sleep(500);
+        await h.sleep(500); // time for a change that must not come
         assert.ok(h.readBytes(uri).equals(bytes), `${name}: bytes changed`);
         assert.equal(document.isDirty, false, `${name}: dirty`);
       } finally {
@@ -272,7 +272,7 @@ suite('Markdown Edit mode host (real VS Code)', () => {
     const { uri, document, t } = await openCopy('zz-ro.md', Buffer.from(DOC));
     try {
       await config.update('readonlyInclude', { '**/zz-ro.md': true }, vscode.ConfigurationTarget.Workspace);
-      await h.sleep(500);
+      await h.waitFor(() => t.state(uri.toString()).editState?.code === 'readOnly', { message: 'the read-only state' });
       const refused = resultOf(await t.post(uri.toString(), edit(document, 'world', 'there')));
       assert.deepEqual([refused.accepted, refused.code], [false, 'readOnly']);
     } finally {
@@ -287,7 +287,7 @@ suite('Markdown Edit mode host (real VS Code)', () => {
     const { uri, document, t } = await openCopy('zz-kill.md', Buffer.from(DOC));
     try {
       await config.update('markdown.editing', false, vscode.ConfigurationTarget.Workspace);
-      await h.sleep(500);
+      await h.waitFor(() => t.state(uri.toString()).editState?.code === 'disabled', { message: 'the disabled state' });
       const refused = resultOf(await t.post(uri.toString(), edit(document, 'world', 'there')));
       assert.deepEqual([refused.accepted, refused.code], [false, 'disabled']);
       await t.post(uri.toString(), { type: 'setMode', mode: 'text' });

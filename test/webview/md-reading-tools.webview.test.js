@@ -8,7 +8,6 @@ const F = require('./fixtures');
 
 const THEMES = ['light', 'dark', 'hc', 'hcl'];
 const fill = (n, name = 'Fill') => Array.from({ length: n }, (_, i) => `${name} ${i}.`).join('\n\n');
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const missing = (name) => `This file has no heading or anchor "${name}".`;
 
 async function press(view, combo) {
@@ -153,7 +152,7 @@ H.suite('markdown preview: a link goes there or says why (T1)', ({ test }) => {
     const big = `[end](#the-end)\n\n${Array.from({ length: 3000 }, (_, i) => `Paragraph ${i} ${'lorem ipsum '.repeat(12)}`).join('\n\n')}\n\n## The end\n\nlast\n`;
     await h.use(mdHost('big.md', big), {}, async (view) => {
       await follow(view, 'end');
-      await wait(1200);
+      await view.after(1200);
       assert.ok((await place(view, '#user-content-the-end')).shown);
       assert.equal(await status(view), '');
     });
@@ -248,7 +247,7 @@ H.suite('markdown contents panel follows the reading place (T2)', ({ test }) => 
       let s = await tocState(view);
       assert.deepEqual([s.marked, s.selected, s.inside], [['Section 70'], ['Section 70'], true]);
       assert.deepEqual(s.tab, tab, 'the row for Tab is the same');
-      await wait(200);
+      await view.after(200);
       assert.equal(await top(view), doc);
       await toHeading(view, 'Child 70');
       const after = await tocState(view);
@@ -327,7 +326,7 @@ H.suite('markdown contents panel follows the reading place (T2)', ({ test }) => 
         const w = document.querySelector('.md-wysiwyg');
         w.scrollTop = w.scrollHeight * 0.7;
       });
-      await wait(400);
+      await view.after(400);
       const s = await tocState(view);
       assert.ok(s.inside && s.top > 0, JSON.stringify(s));
       assert.equal(s.marked.length, 1);
@@ -428,19 +427,19 @@ H.suite('markdown preview: Back after a jump (T3)', ({ test }) => {
     await h.use(host, { height: 500 }, async (view) => {
       const rowTop = () => view.eval(() => [...document.querySelectorAll('.md-article tr')].find((r) => r.textContent.includes('row 40')).getBoundingClientRect().top - document.querySelector('.md-view').getBoundingClientRect().top);
       await view.eval(() => [...document.querySelectorAll('.md-article tr')].find((r) => r.textContent.includes('row 40')).scrollIntoView());
-      await wait(200);
+      await view.after(200);
       const was = await rowTop();
       await follow(view, 'go');
       const change = async (next) => {
         host.text = next;
         host.version++;
         await view.push(host.update());
-        await wait(400);
+        await view.after(400);
       };
       await change(`${fill(40, 'New')}\n\n${host.text}`);
       await change(host.text.replace('| row 3 |', '| row 3! |'));
       await press(view, 'Alt+ArrowLeft');
-      await wait(300);
+      await view.after(300);
       near(await rowTop(), was, 'row 40');
     });
   });
@@ -479,7 +478,7 @@ H.suite('markdown preview: Back after a jump (T3)', ({ test }) => {
       near(await top(view), at - 100, 'contents entry');
       await press(view, 'Control+KeyF');
       await view.page.keyboard.type('C 50');
-      await wait(300);
+      await view.after(300);
       assert.equal(await backBtn(view), false, 'find');
     });
   });
@@ -587,9 +586,9 @@ H.suite('markdown preview: Back after a jump (T3)', ({ test }) => {
         return { text: el.textContent, y: el.getBoundingClientRect().top - v.top };
       });
       await view.push({ type: 'scrollToFragment', fragment: 'the-end' });
-      await wait(1200);
+      await view.after(1200);
       await press(view, 'Alt+ArrowLeft');
-      await wait(300);
+      await view.after(300);
       const y = await view.eval((text) => [...document.querySelectorAll('.md-article > p')].find((e) => e.textContent === text).getBoundingClientRect().top - document.querySelector('.md-view').getBoundingClientRect().top, at.text);
       near(y, at.y, 'the same paragraph');
     });
@@ -742,7 +741,7 @@ H.suite('markdown preview: a missing image says which file (T5)', ({ test }) => 
       assert.equal(await view.eval(() => document.querySelector('.fv-menu')), null, 'no image menu');
       await press(view, 'Control+KeyF');
       await view.page.keyboard.type('Image not found');
-      await wait(300);
+      await view.after(300);
       assert.equal(await view.eval(() => document.querySelector('.md-find .pdf-find-status').textContent), 'No results');
     });
   });
@@ -754,7 +753,7 @@ H.suite('markdown preview: a missing image says which file (T5)', ({ test }) => 
         host.version++;
         await view.push(host.update());
         await view.settle();
-        await wait(300);
+        await view.after(300);
       };
       const order = () => view.eval(() => [...document.querySelectorAll('.md-article > *')].map((e) => e.textContent.trim().slice(0, 12)));
       await view.eval(() => [...document.querySelectorAll('.md-article p')].find((e) => e.textContent === 'Fill 20.').scrollIntoView());
@@ -999,7 +998,7 @@ H.suite('markdown preview: review fixes', ({ test }) => {
 <img hidden alt="secret" src="images/nope.png">
 `);
     await h.use(host, { ignoreErrors: IGNORE }, async (view) => {
-      await wait(1500);
+      await view.after(1500);
       const list = Object.fromEntries((await boxes(view)).map(([alt, text]) => [alt, text.split(' \u2013 ')[1]]));
       assert.deepEqual(list, {
         pic: NOT_FOUND + 'images/missing-dark.png',
@@ -1032,14 +1031,14 @@ H.suite('markdown preview: review fixes', ({ test }) => {
     await h.use(mdHost('anchors.md', doc), { height: 600 }, async (view) => {
       await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
       await view.page.waitForFunction(() => !document.querySelector('.md-wysiwyg').hidden && document.querySelector('.md-wysiwyg .ProseMirror'), { timeout: 30000, polling: 100 });
-      await wait(500);
+      await view.after(500);
       const y = () => view.eval(() => document.querySelector('.md-wysiwyg').scrollTop);
       const start = await y();
       await view.push({ type: 'scrollToFragment', fragment: 'only' });
       await view.settle();
       assert.deepEqual([await y(), await status(view)], [start, missing('only')]);
       await view.push({ type: 'scrollToFragment', fragment: 'x' });
-      await wait(300);
+      await view.after(300);
       assert.ok((await y()) > 1000, `${await y()}`);
     });
   });

@@ -22,6 +22,8 @@ const ready = (t, uri) =>
       return false;
     }
   }, { timeout: 30_000, message: `the view of ${uri.path}` });
+/** The messages to the view of `uri` that `change` causes, up to the first of the type `type`. */
+const sentBy = async (t, uri, type, change) => (await h.messagesOf(t, uri, change, ([list]) => list.some((m) => m.type === type), `a ${type} message`))[0];
 const tabsOf = (uri) => h.allTabs().filter((tab) => tab.input && tab.input.uri && tab.input.uri.toString() === uri.toString());
 
 suite('Markdown Preview: links and settings (0.2.2, real VS Code)', () => {
@@ -54,10 +56,11 @@ suite('Markdown Preview: links and settings (0.2.2, real VS Code)', () => {
     assert.equal(t.state(to.toString()).markdownMode, 'preview');
     // The view is open now: it gets the jump itself.
     await h.openWith(from);
-    const record = t.record(to.toString());
-    await t.post(from.toString(), { type: 'openLink', href: 'zz-mdp-to.md#part-two' });
-    await h.waitFor(() => vscode.window.tabGroups.activeTabGroup.activeTab === tabsOf(to)[0], { message: 'the open tab' });
-    const jumps = record.stop()[0].filter((m) => m.type === 'scrollToFragment');
+    const sent = await sentBy(t, to, 'scrollToFragment', async () => {
+      await t.post(from.toString(), { type: 'openLink', href: 'zz-mdp-to.md#part-two' });
+      await h.waitFor(() => vscode.window.tabGroups.activeTabGroup.activeTab === tabsOf(to)[0], { message: 'the open tab' });
+    });
+    const jumps = sent.filter((m) => m.type === 'scrollToFragment');
     assert.deepEqual(jumps, [{ type: 'scrollToFragment', fragment: 'part-two' }]);
     assert.equal(tabsOf(to).length, 1);
   });
@@ -71,11 +74,8 @@ suite('Markdown Preview: links and settings (0.2.2, real VS Code)', () => {
   });
 
   test('M7: markdown.preview.breaks changes the open Preview at once', async () => {
-    const record = t.record(from.toString());
-    await vscode.workspace.getConfiguration('markdown.preview').update('breaks', true, vscode.ConfigurationTarget.Global);
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    const update = record.stop()[0].find((m) => m.type === 'markdownUpdate');
-    assert.ok(update, 'the Preview was rendered again');
+    const sent = await sentBy(t, from, 'markdownUpdate', () => vscode.workspace.getConfiguration('markdown.preview').update('breaks', true, vscode.ConfigurationTarget.Global));
+    const update = sent.find((m) => m.type === 'markdownUpdate');
     assert.match(update.html, /one<br>/);
   });
 
@@ -83,10 +83,8 @@ suite('Markdown Preview: links and settings (0.2.2, real VS Code)', () => {
     const config = () => vscode.workspace.getConfiguration('markdown.preview');
     assert.equal(typeof config().get('fontSize'), 'number', 'VS Code has a default size');
     const after = async (key, value) => {
-      const record = t.record(from.toString());
-      await config().update(key, value, vscode.ConfigurationTarget.Global);
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-      const { fontSize, fontFamily } = record.stop()[0].findLast((m) => m.type === 'markdownUpdate').preview;
+      const sent = await sentBy(t, from, 'markdownUpdate', () => config().update(key, value, vscode.ConfigurationTarget.Global));
+      const { fontSize, fontFamily } = sent.findLast((m) => m.type === 'markdownUpdate').preview;
       return { fontSize, fontFamily };
     };
     assert.deepEqual(await after('fontSize', 20), { fontSize: 20, fontFamily: undefined });
@@ -97,10 +95,11 @@ suite('Markdown Preview: links and settings (0.2.2, real VS Code)', () => {
 
   test('L2: a changed font size reaches Edit mode without a new rendering', async () => {
     await t.post(from.toString(), { type: 'setMode', mode: 'wysiwyg' });
-    const record = t.record(from.toString());
-    await vscode.workspace.getConfiguration('markdown.preview').update('fontSize', 24, vscode.ConfigurationTarget.Global);
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    const sent = record.stop()[0].filter((m) => m.type === 'previewSettings' || m.type === 'markdownUpdate');
+    const all = await sentBy(t, from, 'previewSettings', async () => {
+      await vscode.workspace.getConfiguration('markdown.preview').update('fontSize', 24, vscode.ConfigurationTarget.Global);
+      await new Promise((resolve) => setTimeout(resolve, 1000)); // time for a rendering that must not come
+    });
+    const sent = all.filter((m) => m.type === 'previewSettings' || m.type === 'markdownUpdate');
     assert.deepEqual(sent.map((m) => [m.type, m.preview.fontSize]), [['previewSettings', 24]]);
   });
 
@@ -109,10 +108,8 @@ suite('Markdown Preview: links and settings (0.2.2, real VS Code)', () => {
     await ready(t, to);
     try {
       for (const on of [true, false]) {
-        const record = t.record(to.toString());
-        await t.post(from.toString(), { type: 'setFullWidth', on });
-        await new Promise((resolve) => setTimeout(resolve, 500));
-        assert.deepEqual(record.stop()[0].filter((m) => m.type === 'previewSettings').map((m) => m.preview.fullWidth ?? false), [on]);
+        const sent = await sentBy(t, to, 'previewSettings', () => t.post(from.toString(), { type: 'setFullWidth', on }));
+        assert.deepEqual(sent.filter((m) => m.type === 'previewSettings').map((m) => m.preview.fullWidth ?? false), [on]);
       }
     } finally {
       await t.post(from.toString(), { type: 'setFullWidth', on: false });

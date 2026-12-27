@@ -4,6 +4,7 @@
 'use strict';
 const { test, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
+const { inTime, timeOf } = require('../in-time');
 const fs = require('node:fs');
 
 const { vscode, T, host, extensionUri, token, tick, writeTmp, lastOf, callsOf, waitFor } = require('./load-host');
@@ -444,9 +445,7 @@ test('Save All without an answer: the save goes on after 1 second and the status
 test('Preview mode: a save does not wait for any flush', async () => {
   const opened = await openMd('previewsave.md', DOC);
   opened.panel.posted.length = 0;
-  const t0 = Date.now();
-  await T.fireWillSave(opened.document);
-  assert.ok(Date.now() - t0 < 200);
+  await inTime(() => timeOf(() => T.fireWillSave(opened.document)), 200, 'a save in Preview');
   assert.equal(lastOf(opened.panel, 'flushRequest'), undefined);
 });
 

@@ -11,7 +11,6 @@ const path = require('node:path');
 const H = require('./harness');
 const { mdHost } = require('./md-host');
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const KS = fs.readFileSync(path.join(__dirname, '..', 'samples', 'kitchen-sink.md'), 'utf8').replace(/\r\n/g, '\n');
 const M = H.renderer('markdown');
 
@@ -70,7 +69,7 @@ H.suite('markdown Edit mode edit cases (P6)', ({ test }) => {
         if (eol === '\r\n') assert.ok(!result.edits.some((e) => /(^|[^\r])\n/.test(e.text)), 'no bare LF in a CRLF document');
         if (source.charCodeAt(0) === 0xfeff) assert.equal(applied.charCodeAt(0), 0xfeff, 'BOM kept');
         // (4) sent: the mock host accepts it (it runs the same checks) and has exactly this text
-        await sleep(900);
+        await view.after(900);
         await view.settle();
         assert.deepEqual(host.refused, [], 'not refused');
         assert.equal(host.text, result.edits.length ? result.nextSource : source);
@@ -103,7 +102,7 @@ H.suite('markdown Edit mode edit cases (P6)', ({ test }) => {
           await view.page.mouse.click(pt.x, pt.y);
           clicks++;
         }
-        await sleep(700);
+        await view.after(700);
         await view.settle();
         const edits = await view.eval(() => window.__fsTestHooks.mdw.computeEdits().edits);
         assert.deepEqual(edits, [], 'the editor has nothing to send');

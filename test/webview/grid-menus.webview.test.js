@@ -8,7 +8,6 @@
 const assert = require('node:assert/strict');
 const H = require('./harness');
 
-const sleep = H.sleep;
 const ALL_KINDS = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll'];
 const TEXT = 'name,qty,note\napple,3,red\nbanana,12,yellow\ncherry,7,red\ndate,5,brown\n';
 
@@ -298,7 +297,7 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       assert.equal(await view.eval(() => document.querySelector('.fv-find').getAttribute('role')), 'search');
 
       await p.keyboard.type('red');
-      await sleep(400);
+      await view.after(400);
       await view.settle();
       st = await findState(view);
       assert.equal(st.count, '2 found');
@@ -347,13 +346,13 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await p.keyboard.press('f');
       await p.keyboard.up('Control');
       await p.keyboard.type('RED');
-      await sleep(400);
+      await view.after(400);
       await view.settle();
       assert.equal((await findState(view)).count, '2 found', 'case does not matter by default');
       await p.keyboard.down('Alt');
       await p.keyboard.press('c');
       await p.keyboard.up('Alt');
-      await sleep(100);
+      await view.after(100);
       await view.settle();
       assert.equal((await findState(view)).count, 'No results');
       assert.equal(await view.eval(() => document.querySelector('[aria-label="Match case"]').getAttribute('aria-pressed')), 'true');
@@ -363,7 +362,7 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await p.keyboard.down('Alt');
       await p.keyboard.press('w');
       await p.keyboard.up('Alt');
-      await sleep(100);
+      await view.after(100);
       await view.settle();
       assert.equal((await findState(view)).count, '2 found', 'whole cell: red = red');
       assert.equal(host.finds.at(-1).query.wholeCell, true);
@@ -374,7 +373,7 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await p.keyboard.press('a');
       await p.keyboard.up('Control');
       await p.keyboard.type('(');
-      await sleep(400);
+      await view.after(400);
       await view.settle();
       assert.equal((await findState(view)).count, 'Invalid');
       assert.match(await view.eval(() => document.querySelector('.fv-find-count').title), /not a valid regular expression/);
@@ -396,7 +395,7 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       assert.deepEqual([st.hidden, st.replaceShown, st.focus], [false, true, 'find']);
       await p.keyboard.type('red');
       await p.keyboard.press('Enter'); // C2
-      await sleep(300);
+      await view.after(300);
       await view.settle();
       assert.equal(await g.nameBox(), 'C2');
       await p.keyboard.press('Tab'); // case button ... go to the Replace box through its label
@@ -427,7 +426,7 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await p.keyboard.press('f');
       await p.keyboard.up('Control');
       await p.keyboard.type('red');
-      await sleep(300);
+      await view.after(300);
       await p.keyboard.down('Control');
       await p.keyboard.press('h');
       await p.keyboard.up('Control');
@@ -449,7 +448,7 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await p.keyboard.press('h');
       await p.keyboard.up('Control');
       await p.keyboard.type('red');
-      await sleep(400);
+      await view.after(400);
       await view.settle();
       assert.equal((await findState(view)).count, '2 found');
       await view.eval(() => document.querySelector('input[aria-label="Find"]').focus());
@@ -459,7 +458,7 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await p.keyboard.press('Enter');
       await p.keyboard.up('Alt');
       await p.keyboard.up('Control');
-      await sleep(400);
+      await view.after(400);
       await view.settle();
       assert.equal(host.edits.length, 0, 'nothing to replace: no edit is sent');
       assert.equal(await status(view), 'Nothing to replace.');
@@ -504,10 +503,10 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await view.eval(() => window.__findTimers.pop()());
       await setFind(view, 'redzzz'); // its search timer is still waiting
       release(); // the answer for 'red' (2 found) arrives now
-      await sleep(300);
+      await view.after(300);
       await view.settle();
       await clickReplaceAll(view);
-      await sleep(400);
+      await view.after(400);
       await view.settle();
       assert.equal(host.edits.length, 0, 'no Replace All for "redzzz" decided on the count of "red"');
       assert.equal(await status(view), 'Nothing to replace.');
@@ -527,12 +526,12 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await setFind(view, 'red');
       await clickReplaceAll(view); // the count is stale: Replace all waits for the answer
       await setFind(view, ''); // the user clears the box before the answer
-      await sleep(400);
+      await view.after(400);
       release();
-      await sleep(300);
+      await view.after(300);
       await view.settle();
       await setFind(view, 'yellow'); // a new search, no click
-      await sleep(400);
+      await view.after(400);
       await view.settle();
       assert.equal((await findState(view)).count, '1 found');
       assert.equal(host.edits.length, 0, 'no Replace All without a click');
@@ -550,7 +549,7 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await p.keyboard.press('h');
       await p.keyboard.up('Control');
       await p.keyboard.type('red');
-      await sleep(400);
+      await view.after(400);
       await view.settle();
       await view.eval(() => [...document.querySelectorAll('.fv-find-btn')].find((b) => b.getAttribute('aria-label') === 'Replace all').click());
       await view.settle();
@@ -690,7 +689,7 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await p.keyboard.up('Control');
       await view.settle();
       await p.keyboard.type('red');
-      await sleep(400);
+      await view.after(400);
       await view.settle();
       // Option+C on a Mac types another character: the key code decides
       await view.eval(() => {
@@ -699,7 +698,7 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       });
       assert.equal(await view.eval(() => document.querySelector('[aria-label="Match case"]').getAttribute('aria-pressed')), 'true', 'Alt+C by key code');
       await view.eval(() => document.querySelector('[aria-label="Match case"]').click()); // off again
-      await sleep(300);
+      await view.after(300);
       await view.settle();
       // Enter on Replace all: the button's own click (one replaceAll), not "next match"
       const before = host.finds.length;
@@ -778,7 +777,7 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await p.keyboard.up('Control');
       await view.settle();
       await p.keyboard.type('red');
-      await sleep(400);
+      await view.after(400);
       await view.settle();
       assert.equal((await findState(view)).hidden, false);
       // F6 from the Find box goes on to the grid, and from the formula bar to the find bar

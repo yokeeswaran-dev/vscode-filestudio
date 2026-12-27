@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const vscode = require('vscode');
 const h = require('./helpers');
+const { connection } = require('./webview-driver');
 
 const CSV = 'fileStudio.csv';
 const CHECKING = 'Checking the file…';
@@ -238,19 +239,19 @@ suite('CSV editing (P3)', () => {
     const uri = make('zz-delim.csv', 'a,b|c\n1,2|3\n');
     await open('zz-delim.csv');
     const before = stateOf(uri).version;
-    // The quick pick is driven with its own commands; a key sent before it is open would go to the editor, so retry.
-    let moved = false;
-    for (let attempt = 0; attempt < 4 && !moved; attempt++) {
-      const picked = vscode.commands.executeCommand('fileStudio.changeDelimiter');
-      await h.sleep(800 + attempt * 400);
-      // items: Detect automatically, Comma, Semicolon, Tab, Pipe, Spaces
-      for (let i = 0; i < 4; i++) await vscode.commands.executeCommand('workbench.action.quickOpenSelectNext');
-      await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
-      await picked;
-      moved = await h.waitFor(() => stateOf(uri).version === before + 1, { timeout: 2500, message: 'the version to move' }).then(() => true, () => false);
-      if (!moved) await vscode.commands.executeCommand('workbench.action.closeQuickOpen');
+    const cdp = await connection();
+    /** The entry of VS Code's list that the keyboard is on; '' = the list is not open yet. */
+    const entry = () => cdp.evaluate({ sessionId: cdp.page }, () => document.querySelector('.quick-input-widget .monaco-list-row.focused')?.textContent ?? '');
+    const picked = vscode.commands.executeCommand('fileStudio.changeDelimiter');
+    for (let at = '', i = 0; !at.includes('Pipe'); i++) {
+      const was = at;
+      at = await h.waitFor(async () => ((at = await entry()) === was ? '' : at), { message: `the entry after "${was}"` });
+      assert.ok(i < 6, 'the list has a Pipe entry');
+      if (!at.includes('Pipe')) await vscode.commands.executeCommand('workbench.action.quickOpenSelectNext');
     }
-    assert.ok(moved, 'the version moved after Change Delimiter');
+    await vscode.commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
+    await picked;
+    await h.waitFor(() => stateOf(uri).version === before + 1, { message: 'the version to move after Change Delimiter' });
     const stale = await edit(uri, setCells([1, 0, 'x']), { baseVersion: before });
     assert.equal(stale.code, 'stale');
     const ok = await edit(uri, setCells([1, 1, 'x']));

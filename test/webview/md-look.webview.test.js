@@ -300,7 +300,7 @@ Text ${i} c.${' and some more'.repeat(20)}
         }
         assert.deepEqual(moved, []);
       });
-    });
+    }, { timeout: 180000 });
 
     test(`${width} px: a wide table in Edit scrolls in its own box, the page does not; a selected column keeps the place and all its buttons`, async (h) => {
       const row = (cell) => `| ${Array.from({ length: 7 }, (_, i) => cell(i)).join(' | ')} |\n`;
@@ -319,7 +319,7 @@ Text ${i} c.${' and some more'.repeat(20)}
         await view.page.hover('.ProseMirror tr:nth-child(3) td:last-child');
         const handle = '.cell-handle[data-role="col-drag-handle"]';
         await view.page.waitForSelector(`${handle}[data-show="true"]`);
-        await H.sleep(300);
+        await view.after(300);
         await view.page.click(handle);
         await view.settle();
         assert.deepEqual(await state(), { ...first, left: first.more });
