@@ -11,7 +11,7 @@ const findPdf = () => H.pdfHost('find.pdf', () => F.pdf([page(1), page(2), page(
 /** Waits until pdf.js shows a rendered page (or an error view). */
 async function waitPdf(view, timeout = 20000) {
   await view.page.waitForFunction(() => document.querySelector('.fv-error') || (document.querySelector('.pdfViewer .page canvas') && document.querySelector('.pdfViewer .page[data-loaded="true"]')), { timeout, polling: 100 });
-  await H.sleep(300);
+  await view.after(300);
 }
 const ui = (view) =>
   view.eval(() => ({
@@ -24,7 +24,7 @@ const key = async (view, k, mods = []) => {
   for (const m of mods) await view.page.keyboard.down(m);
   await view.page.keyboard.press(k);
   for (const m of [...mods].reverse()) await view.page.keyboard.up(m);
-  await H.sleep(350);
+  await view.after(350);
 };
 
 H.suite('pdf view (0.1.2 regressions)', ({ test }) => {
@@ -43,13 +43,13 @@ H.suite('pdf view (0.1.2 regressions)', ({ test }) => {
       await view.page.focus('.pdf-container');
       await key(view, 'Equal', ['Control']);
       await key(view, 'Equal', ['Control']);
-      await H.sleep(500);
+      await view.after(500);
       const a = (await ui(view)).zoom;
       assert.notEqual(a, '100%');
-      await H.sleep(700);
+      await view.after(700);
       await view.reload();
       await waitPdf(view);
-      await H.sleep(800);
+      await view.after(800);
       assert.equal((await ui(view)).zoom, a);
     }));
 
@@ -67,12 +67,12 @@ H.suite('pdf view (0.1.2 regressions)', ({ test }) => {
         const c = document.querySelector('.pdf-container');
         c.scrollTop = document.querySelector('.pdfViewer .page[data-page-number="4"]').offsetTop + 601;
       });
-      await H.sleep(1200);
+      await view.after(1200);
       const a = await where();
       assert.equal(a.topPage, '4');
       await view.reload();
       await waitPdf(view);
-      await H.sleep(1500);
+      await view.after(1500);
       const b = await where();
       assert.equal(b.topPage, '4', JSON.stringify({ a, b }));
       assert.ok(Math.abs(b.offset - a.offset) <= 30, JSON.stringify({ a, b }));
@@ -84,7 +84,7 @@ H.suite('pdf view (0.1.2 regressions)', ({ test }) => {
       await view.page.focus('.pdf-container');
       await key(view, 'KeyF', ['Control']);
       await view.page.keyboard.type('needle');
-      await H.sleep(1000);
+      await view.after(1000);
       const a = (await ui(view)).find;
       assert.match(a, /^1 of 8/);
       await key(view, 'F3');
@@ -98,7 +98,7 @@ H.suite('pdf view (0.1.2 regressions)', ({ test }) => {
       assert.match((await ui(view)).find, /^3 of 8/, 'Ctrl+G');
       await key(view, 'Escape');
       await key(view, 'KeyF', ['Control']);
-      await H.sleep(500);
+      await view.after(500);
       const s = await ui(view);
       assert.ok(!s.find || s.hl > 0, `status "${s.find}" with ${s.hl} highlights`);
     }));
@@ -109,11 +109,11 @@ H.suite('pdf view (0.1.2 regressions)', ({ test }) => {
       await view.page.focus('.pdf-container');
       for (let i = 0; i < 3; i++) await key(view, 'Equal', ['Control']);
       await view.eval(() => (document.querySelector('.pdf-container').scrollTop = 0));
-      await H.sleep(600);
+      await view.after(600);
       const m = () => view.eval(() => ({ top: Math.round(document.querySelector('.pdf-container').scrollTop), view: document.querySelector('.pdf-container').clientHeight }));
       const a = await m();
       await key(view, 'PageDown');
-      await H.sleep(300);
+      await view.after(300);
       const b = await m();
       assert.ok(b.top > a.top, JSON.stringify({ a, b }));
       assert.ok(b.top - (a.top + a.view) <= 20, `content never shown: ${JSON.stringify({ a, b })}`);
@@ -155,7 +155,7 @@ H.suite('pdf view (0.1.2 regressions)', ({ test }) => {
     h.use(H.pdfHost('landscape.pdf', () => F.pdf([page(1), page(2), page(3, { w: 1100, h: 612 }), page(4)])), {}, async (view) => {
       await waitPdf(view);
       await view.page.click('.pdf-toolbar button[aria-label="Fit width"]');
-      await H.sleep(800);
+      await view.after(800);
       const s = await view.eval(() => {
         const c = document.querySelector('.pdf-container');
         return { sw: c.scrollWidth, cw: c.clientWidth, left: c.scrollLeft };
@@ -174,7 +174,7 @@ H.suite('pdf view (0.1.2 regressions)', ({ test }) => {
     const before = async (pg) => pg.on('console', (m) => /^warn/.test(m.type()) && warnings.push(m.text()));
     return h.use(H.pdfHost('damaged-xref.pdf', damaged), { before }, async (view) => {
       await waitPdf(view);
-      await H.sleep(500);
+      await view.after(500);
       const s = await ui(view);
       assert.equal(s.error, null);
       assert.match(await view.eval(() => document.querySelector('.textLayer')?.textContent ?? ''), /Repaired xref/);

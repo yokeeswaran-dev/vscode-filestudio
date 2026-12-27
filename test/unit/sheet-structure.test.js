@@ -9,6 +9,7 @@
 // Run with `npm test` (it bundles the renderers into test/.out/ first).
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { inTime, workOf } = require('../in-time');
 const fs = require('node:fs');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
@@ -815,6 +816,7 @@ test('structure fuzz bites: a broken inverse is caught (mutation check)', async 
 const SCALE_PROBE = `
 const ExcelJS = require(${JSON.stringify(require.resolve('exceljs'))});
 const S = require(${JSON.stringify(path.join(__dirname, '..', '.out', 'sheet.js'))});
+const { workClock } = require(${JSON.stringify(require.resolve('../in-time'))});
 const COLS = 50; // the SPEC size (the cold edit was slower at 50 columns than at 4)
 const ROWS = 100000;
 const wb = new ExcelJS.Workbook();
@@ -835,11 +837,11 @@ const time = (intent) => {
   let plan;
   for (let k = 0; k < 5; k++) {
     if (plan) S.invertEdit(model, plan);
-    const t0 = performance.now();
+    const clock = workClock();
     plan = S.planEditForTest(model, intent);
     if (!plan.kind) throw new Error(JSON.stringify(plan).slice(0, 300));
     S.applyEdit(model, plan);
-    ms = Math.min(ms, performance.now() - t0);
+    ms = Math.min(ms, clock());
   }
   return { ms, plan };
 };
@@ -848,13 +850,13 @@ const size = (plan) => Buffer.byteLength(JSON.stringify(plan.before, (k, v) => (
 // gc first: the garbage of building 100,000 rows is not the edit's. No forced gc between the two: it drops the code V8
 // compiled in prepareStructureEdits (the next edit took 110-140 ms again, probe/coldgc.js in the p17-s2 folder).
 global.gc();
-let t0 = performance.now();
+let clock = workClock();
 S.prepareStructureEdits(model);
-const out = { cols: COLS, index: performance.now() - t0 };
-t0 = performance.now();
+const out = { cols: COLS, index: clock() };
+clock = workClock();
 const cold = S.planEditForTest(model, ins('insertRows', 0));
 S.applyEdit(model, cold);
-out.cold = { ms: performance.now() - t0, undo: size(cold) };
+out.cold = { ms: clock(), undo: size(cold) };
 S.invertEdit(model, cold);
 for (const [k, intent] of [['insert', ins('insertRows', 500, 3)], ['delete', ins('deleteRows', 500, 3)], ['deleteCol', ins('deleteCols', 0)],
   ['sort', { kind: 'sort', sheetId: 's1', range: { r0: 0, c0: 0, r1: ROWS, c1: COLS - 1 }, key: 0, desc: false, header: false }]]) {
@@ -873,8 +875,9 @@ test('scale: 100,000 rows + 10,000 formulas: the first (cold) and later insert /
     const text = require('node:child_process').execFileSync(process.execPath, ['--max-old-space-size=8192', '--expose-gc', '-e', SCALE_PROBE], { encoding: 'utf8', env: process.env, maxBuffer: 1 << 20 });
     const next = JSON.parse(text.trim().split('\n').pop());
     if (res) for (const k of ['cold', 'insert', 'delete', 'deleteCol', 'sort']) res[k].ms = Math.min(res[k].ms, next[k].ms);
+    if (res) res.index = Math.min(res.index, next.index);
     else res = next;
-    if (['cold', 'insert', 'delete', 'deleteCol', 'sort'].every((k) => res[k].ms < 100)) break;
+    if (res.index < 1000 && ['cold', 'insert', 'delete', 'deleteCol', 'sort'].every((k) => res[k].ms < 100)) break;
   }
   if (process.env.FS_SCALE_VERBOSE || res.cols === 50) {
     console.log(`scale ${res.cols} cols: prepareStructureEdits ${res.index.toFixed(1)} ms`);
@@ -1190,7 +1193,7 @@ test('replaceAll: a very small number Excel shows in an unproven way blocks only
   assert.deepEqual(b.where, ['Data!A4']);
 });
 
-test('replaceAll: more than 500,000 cells block quickly (planning is synchronous); 200,000 cells plan in time', () => {
+test('replaceAll: more than 500,000 cells block quickly (planning is synchronous); 200,000 cells plan in time', async () => {
   const build = (rows, cols) => {
     const wb = new ExcelJS.Workbook();
     const ws = wb.addWorksheet('Big');
@@ -1204,25 +1207,17 @@ test('replaceAll: more than 500,000 cells block quickly (planning is synchronous
     return model;
   };
   let model = build(12_000, 50);
-  let t0 = performance.now();
-  const plan = P(model, { kind: 'replaceAll', query: query({ text: '+D', lookIn: 'formulas' }), replace: '+E' });
-  let ms = performance.now() - t0;
+  let plan;
+  await inTime(() => workOf(() => (plan = P(model, { kind: 'replaceAll', query: query({ text: '+D', lookIn: 'formulas' }), replace: '+E' }))), 1000, 'the over-the-limit block');
   assert.equal(plan.blocked?.[0]?.code, 'limit', JSON.stringify(plan).slice(0, 300));
   assert.match(plan.blocked[0].message, /more than 500,000 cells/);
   assert.deepEqual(plan.blocked[0].where, ['Big']);
   model = build(50_000, 4);
   for (const [text, replace, lookIn] of [['+D', '+E', 'formulas'], ['99', '98', 'values'], ['zzz', 'y', 'values']]) {
-    let best = Infinity;
-    for (let k = 0; k < 3; k++) {
-      t0 = performance.now();
-      const p = P(model, { kind: 'replaceAll', query: query({ text, lookIn, scope: 's1' }), replace });
-      best = Math.min(best, performance.now() - t0);
-      assert.ok(p.kind || p.noop, JSON.stringify(p).slice(0, 300));
-    }
-    if (process.env.FS_SCALE_VERBOSE) console.log(`replaceAll ${text} (${lookIn}) on 205,000 cells: ${best.toFixed(1)} ms; over the limit: ${ms.toFixed(1)} ms`);
-    assert.ok(best < 1000, `replaceAll ${text} took ${best.toFixed(1)} ms`);
+    let p;
+    await inTime(() => workOf(() => (p = P(model, { kind: 'replaceAll', query: query({ text, lookIn, scope: 's1' }), replace }))), 1000, `replaceAll ${text}`);
+    assert.ok(p.kind || p.noop, JSON.stringify(p).slice(0, 300));
   }
-  assert.ok(ms < 1000, `the over-the-limit block took ${ms.toFixed(1)} ms`);
 });
 
 test('sort: Excel compares only the first 255 characters of a text; texts equal there keep their order', async () => {

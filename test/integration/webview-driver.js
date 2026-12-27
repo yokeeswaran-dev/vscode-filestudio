@@ -125,24 +125,34 @@ async function connection() {
   return link;
 }
 
-/** The grid of the one open FileStudio editor. Coordinates are those of the webview. */
-async function gridDriver() {
+/**
+ * Waits until the page of a Markdown view shows its text and has nothing left to do. A change to another editor asks the
+ * page for typing it still holds and is refused when no answer comes in a second (a user clicks in a page that is ready).
+ */
+async function markdownIdle() {
   const cdp = await connection();
-  const ctx = await waitFor(
+  const idle = async () => {
+    if (!document.querySelector('.md-article, .md-wysiwyg, .md-text')) return false;
+    await new Promise((r) => requestAnimationFrame(() => requestIdleCallback(r)));
+    return true;
+  };
+  await waitFor(
     async () => {
-      for (const c of [...cdp.contexts.values()].reverse()) {
-        if (c.sessionId === cdp.page) continue;
-        try {
-          if (await cdp.evaluate(c, () => !!document.querySelector('.fv-scroller .fv-ch') && document.visibilityState !== undefined)) return c;
-        } catch {
-          // the frame went away
-        }
-      }
-      return undefined;
+      const views = [...cdp.contexts.values()].filter((c) => c.sessionId !== cdp.page);
+      const late = () => new Promise((resolve) => setTimeout(resolve, 5000, false)); // no answer: the frame went away
+      return (await Promise.all(views.map((c) => Promise.race([cdp.evaluate(c, idle).catch(() => false), late()])))).includes(true);
     },
-    { timeout: 30_000, message: 'the grid in the webview' },
+    { timeout: 30_000, message: 'the Markdown page to be idle' },
   );
-  await cdp.evaluate(ctx, installPageHelpers);
+}
+
+/**
+ * The one open FileStudio editor. Coordinates are those of the webview.
+ * @param {() => boolean} [shows] runs in the page: is it the right one? Default: it shows a grid.
+ * @param {number} [step] the mouse looks for the page in steps of this width: large when it is not in the first column.
+ */
+async function gridDriver(shows = () => !!document.querySelector('.fv-scroller .fv-ch') && document.visibilityState !== undefined, step = 1) {
+  const cdp = await connection();
   const frame = async () => {
     const { result } = await cdp.send(
       'Runtime.evaluate',
@@ -160,6 +170,30 @@ async function gridDriver() {
     const f = await frame();
     await cdp.send('Input.dispatchMouseEvent', { type, x: f.x + x, y: f.y + y, modifiers: mods, ...extra }, cdp.page);
   };
+  /** Runs in the page: did it see the mouse since the last question? */
+  const sawMouse = () => {
+    if (window.__sawMouse === undefined) window.addEventListener('mousemove', () => (window.__sawMouse = true), true);
+    const saw = window.__sawMouse === true;
+    window.__sawMouse = false;
+    return saw;
+  };
+  // The view that sees the mouse is the one on the screen. On a slow machine the page of the editor closed before still
+  // answers for a while, and a new frame gets input only after VS Code has drawn it.
+  let x = 200;
+  const ctx = await waitFor(
+    async () => {
+      const views = [...cdp.contexts.values()].filter((c) => c.sessionId !== cdp.page);
+      const late = () => new Promise((resolve) => setTimeout(resolve, 2000, false)); // no answer: the frame went away
+      const look = async (c) => (await cdp.evaluate(c, shows)) && cdp.evaluate(c, sawMouse);
+      const ask = () => Promise.all(views.map((c) => Promise.race([look(c).catch(() => false), late()])));
+      await ask();
+      await mouse('mouseMoved', (x = (x + step) % 2000), 200).catch(() => {}); // no webview is shown yet
+      const saw = await ask();
+      return views[saw.indexOf(true)];
+    },
+    { timeout: 40_000, message: 'a view that sees the mouse' },
+  );
+  await cdp.evaluate(ctx, installPageHelpers);
   const need = async (what, ...args) => waitFor(() => cdp.evaluate(ctx, (w, a) => window.__t[w](...a), [what, args]), { message: `${what} ${JSON.stringify(args)}` });
   const t = {
     eval: (fn, ...args) => cdp.evaluate(ctx, fn, args),
@@ -224,17 +258,7 @@ async function gridDriver() {
       require('node:fs').writeFileSync(file, Buffer.from(data, 'base64'));
     },
   };
-  // A new frame gets input only after VS Code has drawn it: wait until it sees the mouse.
-  await cdp.evaluate(ctx, () => window.addEventListener('mousemove', () => (window.__t.mouse = true), { capture: true, once: true }));
-  let x = 200;
-  await waitFor(
-    async () => {
-      await mouse('mouseMoved', (x += 1), 200);
-      return cdp.evaluate(ctx, () => window.__t.mouse);
-    },
-    { message: 'the webview to see the mouse' },
-  );
   return t;
 }
 
-module.exports = { connection, gridDriver };
+module.exports = { connection, gridDriver, markdownIdle };

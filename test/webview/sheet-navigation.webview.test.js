@@ -39,17 +39,17 @@ H.suite('sheet: selection and navigation (0.1.x regressions)', ({ test }) => {
       const down = [];
       for (let i = 0; i < 7; i++) {
         await g.press('ArrowDown', ['Control']);
-        await H.sleep(100);
+        await view.after(100);
         down.push((await g.ui()).name);
       }
       assert.equal(down.join(' '), 'A10 A15 A20 A600 A1000 A1500 A1048576');
       await g.goto('K40');
       await g.press('ArrowRight', ['Control']);
-      await H.sleep(100);
+      await view.after(100);
       assert.equal((await g.ui()).name, 'XFD40');
       await g.goto('A1500');
       await g.press('ArrowUp', ['Control']);
-      await H.sleep(100);
+      await view.after(100);
       assert.equal((await g.ui()).name, 'A1000');
     }));
 
@@ -73,7 +73,7 @@ H.suite('sheet: selection and navigation (0.1.x regressions)', ({ test }) => {
       await g.press('ArrowDown', ['Shift'], 3);
       await g.press('ArrowRight', ['Shift'], 2);
       assert.equal((await g.ui()).name, 'D10:F13');
-      await H.sleep(700); // the state save is debounced
+      await view.after(700); // the state save is debounced
       await view.reload();
       await g.press('ArrowDown', ['Shift']);
       assert.equal((await g.ui()).name, 'D10:F14');
@@ -114,7 +114,7 @@ H.suite('sheet: selection and navigation (0.1.x regressions)', ({ test }) => {
       await view.clearPosted();
       await g.clickCell(2, 6, ['Control']); // G3
       await g.clickCell(4, 6, ['Control']); // G5
-      await H.sleep(200);
+      await view.after(200);
       const links = (await view.posted('openLink')).map((m) => m.href);
       assert.deepEqual(links, ['other.xlsx#Sheet1!A1', 'other.xlsx#Sheet1!A1']);
     }));
@@ -144,9 +144,9 @@ H.suite('sheet: selection and navigation (0.1.x regressions)', ({ test }) => {
     h.use(nav(), {}, async (view) => {
       const g = H.grid(view);
       await view.page.click('.fv-hidden-btn');
-      await H.sleep(100);
+      await view.after(100);
       await view.page.keyboard.press('Tab');
-      await H.sleep(100);
+      await view.after(100);
       assert.equal(await view.eval(() => !!document.querySelector('.fv-menu')), false, 'menu closed');
       assert.match(await g.focus(), /Hidden sheets/);
     }));
@@ -179,7 +179,7 @@ H.suite('sheet: selection and navigation (0.1.x regressions)', ({ test }) => {
       await p.mouse.move(xy.x, xy.y);
       await p.mouse.down();
       await p.mouse.move(xy.x, band - 10, { steps: 5 });
-      await H.sleep(250);
+      await view.after(250);
       const mid = await view.eval(() => ({ st: Math.round(document.querySelector('.fv-scroller').scrollTop), name: document.querySelector('.fv-namebox').value }));
       await p.mouse.up();
       const top = Number(/^[A-Z]+(\d+)/.exec(mid.name)?.[1] ?? 0);
@@ -277,7 +277,7 @@ H.suite('sheet: selection and navigation (0.1.x regressions)', ({ test }) => {
     h.use(nav(), {}, async (view) => {
       const g = H.grid(view);
       await view.page.click('.fv-hidden-btn');
-      await H.sleep(100);
+      await view.after(100);
       await view.page.focus('.fv-scroller');
       await g.press('Escape');
       assert.equal(await view.eval(() => !!document.querySelector('.fv-menu')), false);
@@ -287,11 +287,11 @@ H.suite('sheet: selection and navigation (0.1.x regressions)', ({ test }) => {
     h.use(nav(), {}, async (view) => {
       const g = H.grid(view);
       await view.page.click('.fv-hidden-btn');
-      await H.sleep(100);
+      await view.after(100);
       await view.page.click('.fv-menu-item');
       await view.settle();
       assert.equal((await g.ui()).tab, 'Secret');
-      await H.sleep(700);
+      await view.after(700);
       await view.reload();
       assert.equal((await g.ui()).tab, 'Secret');
     }));
@@ -324,9 +324,9 @@ H.suite('sheet: selection and navigation (0.1.x regressions)', ({ test }) => {
       await g.press('Backspace', ['Shift']);
       assert.equal(await g.nameBox(), 'L40');
       await view.eval(() => (document.querySelector('.fv-scroller').scrollTop = 8000));
-      await H.sleep(150);
+      await view.after(150);
       await g.press('Backspace', ['Control']);
-      await H.sleep(150);
+      await view.after(150);
       const top = await view.eval(() => document.querySelector('.fv-scroller').scrollTop);
       assert.ok(top > 100 && top < 1200, `scrollTop ${top}: row 40 back in view`);
       assert.ok(await view.eval(() => !!window.__g.hdr('row', '40')), 'row 40 shown');
@@ -336,12 +336,12 @@ H.suite('sheet: selection and navigation (0.1.x regressions)', ({ test }) => {
   test('D2-VS1 a change right before the webview unloads survives the reload (state save flushed)', (h) =>
     h.use(nav(), {}, async (view) => {
       const g = H.grid(view);
-      await H.sleep(600);
+      await view.after(600);
       await g.clickTab('Other Sheet');
       await view.page.focus('.fv-scroller');
       await view.page.keyboard.press('ArrowDown');
       await view.page.keyboard.press('ArrowDown');
-      await H.sleep(50);
+      await view.after(50);
       await view.reload();
       const u = await g.ui();
       assert.equal(u.tab, 'Other Sheet');
@@ -356,10 +356,10 @@ H.suite('sheet: selection and navigation (0.1.x regressions)', ({ test }) => {
       await g.goto('C7');
       await view.page.keyboard.press('ArrowDown');
       await view.push({ type: 'invalidate', meta: { ...meta, sheets: [] } });
-      await H.sleep(300);
+      await view.after(300);
       assert.match(await view.eval(() => document.querySelector('.fv-empty')?.textContent || ''), /no worksheets/);
       await view.push({ type: 'invalidate', meta });
-      await H.sleep(300);
+      await view.after(300);
       await view.settle();
       const back = await g.ui();
       assert.equal(back.name, 'C8');
@@ -367,9 +367,9 @@ H.suite('sheet: selection and navigation (0.1.x regressions)', ({ test }) => {
       await g.press('ArrowDown');
       assert.equal((await g.ui()).name, 'C9');
       await view.push({ type: 'init', kind: 'sheet', fileName: 'nav.xlsx', meta: { ...meta, sheets: [] }, readOnly: true, banner: 'Not shown: Charts.' });
-      await H.sleep(300);
+      await view.after(300);
       await view.push({ type: 'invalidate', meta });
-      await H.sleep(300);
+      await view.after(300);
       await view.settle();
       const b = await view.eval(() => ({ grid: !!document.querySelector('#app .fv-scroller'), tabs: document.querySelectorAll('#app .fv-tab').length, banner: document.querySelector('.fv-banner-text')?.textContent || '' }));
       assert.deepEqual(b, { grid: true, tabs: 3, banner: 'Not shown: Charts.' });
@@ -408,7 +408,7 @@ H.suite('sheet: selection and navigation (0.1.x regressions)', ({ test }) => {
       const rowH = (await host.model()).getMeta().sheets[0].defaultRowHeight;
       const scrollTo = async (row) => {
         await view.eval((y) => { document.querySelector('.fv-scroller').scrollTop = y; }, Math.round(row * rowH));
-        await H.sleep(250);
+        await view.after(250);
       };
       await scrollTo(300);
       await scrollTo(330);

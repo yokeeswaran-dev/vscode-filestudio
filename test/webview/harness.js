@@ -13,13 +13,16 @@
 //
 // Environment (all optional): FS_CHROME (browser executable), FS_DIST (another built dist/ folder, for example a build
 // with a fix reverted), FS_WEBVIEW_REQUIRE_BROWSER=1|0 (fail | skip without a browser; default: fail only on CI),
-// FS_WEBVIEW_HEADFUL=1 (show the browser), FS_WEBVIEW_SLOWMO=<ms>.
+// FS_WEBVIEW_HEADFUL=1 (show the browser), FS_WEBVIEW_SLOWMO=<ms>, FS_TEST_FONTS=wide (the wide letters of a Linux machine).
 'use strict';
+const assert = require('node:assert/strict');
 const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { SLOWED, inTime: inTimeOf } = require('../in-time');
+const { isDeepStrictEqual } = require('util');
 
 const ROOT = path.join(__dirname, '..', '..');
 const DIST = path.resolve(process.env.FS_DIST || path.join(ROOT, 'dist'));
@@ -101,10 +104,12 @@ function buildCsp(cspSource, nonce, kind) {
 /** Extra files served at /res/<name> (PDF bytes, markdown images): name -> Buffer. */
 const resources = new Map();
 
-function page(kind, fileName, theme, origin) {
+function page(kind, fileName, theme, origin, letters) {
   const nonce = crypto.randomBytes(16).toString('base64');
   const csp = buildCsp(origin, nonce, kind).replace(/"/g, '&quot;');
-  const vars = Object.entries(THEMES[theme] || THEMES.light).map(([k, v]) => `${k}: ${v};`).join(' ').replace(/"/g, '&quot;');
+  // The letters of a Linux machine without the fonts of Windows (DejaVu Sans is as wide as Verdana): opts.fonts, or for all tests FS_TEST_FONTS=wide.
+  const fonts = (letters || process.env.FS_TEST_FONTS) === 'wide' ? { '--vscode-font-family': "Verdana, 'DejaVu Sans'", '--vscode-editor-font-family': "'Courier New', 'DejaVu Sans Mono'" } : {};
+  const vars = Object.entries({ ...(THEMES[theme] || THEMES.light), ...fonts }).map(([k, v]) => `${k}: ${v};`).join(' ').replace(/"/g, '&quot;');
   const cls = THEME_CLASS[theme] || THEME_CLASS.light;
   const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   // The stub runs before viewer.js (inline + nonce, like VS Code's own preload). Replies are delivered in order.
@@ -185,7 +190,7 @@ function startServer() {
       if (p === '/view') {
         let html;
         try {
-          html = page(url.searchParams.get('kind'), url.searchParams.get('file'), url.searchParams.get('theme') || 'light', `http://${req.headers.host}`);
+          html = page(url.searchParams.get('kind'), url.searchParams.get('file'), url.searchParams.get('theme') || 'light', `http://${req.headers.host}`, url.searchParams.get('fonts'));
         } catch (err) {
           res.writeHead(500, { 'Content-Type': 'text/plain' });
           res.end(String(err && err.stack));
@@ -246,11 +251,11 @@ async function startHarness() {
 
   /**
    * @param {MockHost} host
-   * @param {{ theme?: string, width?: number, height?: number, allowErrors?: boolean, ignoreErrors?: RegExp, before?: (page: any) => Promise<void> }} [opts]
+   * @param {{ theme?: string, fonts?: 'wide', width?: number, height?: number, allowErrors?: boolean, ignoreErrors?: RegExp, before?: (page: any) => Promise<void> }} [opts]
    *   allowErrors: page errors do not fail the test; ignoreErrors: only the errors matching it are expected
    */
   async function open(host, opts = {}) {
-    const { theme = 'light', width = 1280, height = 800 } = opts;
+    const { theme = 'light', fonts = '', width = 1280, height = 800 } = opts;
     const pg = await browser.newPage();
     await pg.setViewport({ width, height, deviceScaleFactor: 1 });
     // A CI machine with animations turned off in the OS would make every page "reduce motion"; the tests set the body class themselves.
@@ -286,7 +291,7 @@ async function startHarness() {
     });
     if ('origin' in host) host.origin = base;
     if (opts.before) await opts.before(pg);
-    const url = `${base}/view?kind=${host.kind}&file=${encodeURIComponent(host.fileName)}&theme=${theme}`;
+    const url = `${base}/view?kind=${host.kind}&file=${encodeURIComponent(host.fileName)}&theme=${theme}&fonts=${fonts}`;
     const view = new View(pg, host, url, errors, opts);
     await view.load();
     return view;
@@ -345,6 +350,20 @@ function suite(name, body) {
   });
 }
 
+/** Reads until `read()` gives `want` (deep equal); fails with the difference when it does not come in `timeout` ms. */
+async function becomes(read, want, message, timeout = 15000) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    const got = await read();
+    if (isDeepStrictEqual(got, want)) return;
+    if (Date.now() > end) assert.deepEqual(got, want, message);
+    await sleep(30);
+  }
+}
+
+/** A time limit for work in the page: longer only when the run slows its pages on purpose (SLOWED). */
+const inTime = (measure, limit, what) => inTimeOf(measure, limit * SLOWED, what);
+
 /** A page showing one view. */
 class View {
   constructor(page, host, url, errors, opts) {
@@ -384,6 +403,25 @@ class View {
       await raf();
       await raf();
     }, ms);
+  }
+
+  /**
+   * Waits `ms` on the clock of the PAGE, then for two frames. Timers of a page run in the order of their time, so what the
+   * view does after a shorter delay (typing is sent, a message, a search) is done, however slow the machine is. A sleep in
+   * Node gives no such promise.
+   */
+  after(ms) {
+    return this.page.evaluate(async (ms) => {
+      await new Promise((r) => setTimeout(r, ms));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    }, ms);
+  }
+
+  /** Waits for `n` drawn frames (for work the view spreads over frames: on a slow machine they take longer). */
+  frames(n) {
+    return this.page.evaluate(async (n) => {
+      while (n-- > 0) await new Promise((r) => requestAnimationFrame(r));
+    }, n);
   }
 
   /** Every webview -> host message since the page loaded (or since `clearPosted`). */
@@ -775,7 +813,7 @@ function grid(view) {
     },
     /** UI state after the debounced updates (ARIA announcement 150 ms, stats). */
     async ui() {
-      await sleep(200);
+      await view.after(200);
       await view.settle();
       await ready();
       return p.evaluate(() => ({
@@ -790,7 +828,7 @@ function grid(view) {
     },
     /** Status-bar stats text once the host answered. */
     async stats() {
-      await sleep(250);
+      await view.after(250);
       await p.waitForFunction(() => !document.querySelector('.fv-status-stats').classList.contains('fv-pending'), { timeout: 8000, polling: 50 }).catch(() => {});
       return p.$$eval('.fv-status-stats .fv-stat', (els) => els.map((e) => e.textContent.replace(/\s+/g, ' ').trim()).join(' '));
     },
@@ -818,5 +856,5 @@ function grid(view) {
 
 module.exports = {
   ROOT, DIST, SAMPLES, BROWSER, SKIP, REQUIRE_BROWSER, sleep, colName,
-  renderer, buildCsp, startHarness, suite, sheetHost, csvHost, markdownHost, docxHost, pdfHost, pptxHost, sample, grid,
+  renderer, buildCsp, startHarness, suite, becomes, SLOWED, inTime, sheetHost, csvHost, markdownHost, docxHost, pdfHost, pptxHost, sample, grid,
 };

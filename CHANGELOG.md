@@ -7,6 +7,87 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-27
+
+### Added
+
+#### Markdown (`.md`)
+
+- **Edit: you see what you move.** Point at the handle beside a block: a frame shows exactly what will move. A heading moves
+  with its whole section, a list item with its sub-items.
+- **Edit: a clear line shows where it will land.** Where it cannot go (inside itself, in a table, in a code block, above the
+  front matter), there is no line, the pointer says "not allowed", and nothing changes. When a move would change the meaning
+  of the file, the page says why it is refused. Escape stops the move.
+- Edit: the page scrolls when you hold a part near its top or bottom edge. After the drop the part lights up for a moment,
+  and one undo brings it back.
+- Edit: **Find** (Ctrl+F) works here too, with the same bar and keys as in the Preview. When you close it, the match is
+  selected in the text.
+- Edit: **Alt+Up** and **Alt+Down** move the block, the section or the list item of the cursor.
+- Edit: a click on the handle of a heading selects its whole section, so you can copy, cut or delete it.
+- **Text edit is now part of the FileStudio tab**: Preview, Edit and Text edit are three modes of one panel. Before, Text edit
+  closed the tab and opened VS Code's text editor. You see the Markdown source with colours, line numbers and wrapped lines.
+- The line at the top and the caret stay at the same place when you switch between the three modes.
+- Undo and redo go on over all three modes, and only the characters you change are written: line ends, tabs and spaces of
+  the rest of the file stay as they are.
+- In Text edit, Enter goes on with a list, Tab and Shift+Tab move a list item in or out, and **Ctrl+B**, **Ctrl+I** and **Ctrl+K**
+  set bold, italic and a link. Alt+click adds one more caret. Esc and then Tab leaves the text.
+- Text edit has **find and replace** (Ctrl+F, Ctrl+H), the table of contents and Full width.
+- In a file that is not UTF-8, a character its encoding cannot hold (for example `→`) is underlined and stays out of the
+  file; everything else you type is written, and a save tells you what is missing. Edit leaves such a character out and says so.
+- The **More** menu (`…`) has **Open in VS Code text editor**. Ctrl+Shift+V brings you back from there, as before.
+- Drag the border of the contents panel to change its width. The arrow keys work too, and a double-click brings the normal
+  width back. The width is kept for every Markdown file.
+- A **Reset** button beside the zoom tools while the zoom is not 100%.
+- The zoom also works in Edit and Text edit, with the same value, buttons and keys as in the Preview.
+- Find: buttons for match case (Alt+C) and whole word (Alt+W). Marks beside the scroll bar show where all matches are; click
+  one to go there. The text you selected is put into the field, and a small sign shows when the search starts again at the
+  top or the bottom.
+- **Back to top** shows after two screens. It is beside the text, or in the toolbar when there is no room.
+- The toolbar shows the number of words and the reading time, or the number of words in the selected text. In a narrow
+  panel they are at the end of the contents.
+
+### Changed
+
+#### Markdown (`.md`)
+
+- Edit: a moved part keeps its own text in the file. Before, it could get other list marks or line breaks. Two lists that
+  come together stay two lists: one of them gets another list mark.
+- Edit: text with a space at the end of a line, or with a line break written as two spaces, is now normal text that you can
+  edit. Before, it was shown as Markdown source. The spaces stay in the file.
+- Edit: Ctrl+click on a link to a heading also puts the cursor there.
+- When editing is switched off in the settings, or the file has more than 2 million characters, the Text edit button still
+  opens VS Code's own text editor.
+- The setting **Double Click To Text Edit** opens the new Text edit at the line you click.
+- The contents panel has its own quiet look: a light grey background, a thin bar and bold text mark the place you read, also in
+  themes with a strong list colour.
+- The contents panel marks the entry you chose, also near the end of a file. It shows your reading place again when the
+  pointer leaves it. When the part you read is collapsed, its parent has the mark.
+- Find: the arrow keys Down and Up go to the next and the previous match.
+- Zoom keeps your place better: the mouse wheel keeps the point under the pointer, the keys and buttons keep the line at the top.
+- When you copy a link to a heading, "Copied" shows beside the heading or in the contents.
+
+### Fixed
+
+#### Markdown (`.md`)
+
+- Edit: in a file that is not UTF-8, a character its encoding cannot hold was saved as `?` without a message.
+- After a click on Preview or Edit, the keys work in the page at once: you can scroll or type. Before, an arrow key changed the mode.
+- After a zoom, the link button of a heading could stay over other text. It is now always beside its heading.
+- Edit: the "/" menu that you close with Escape stays closed. Before, it could open again a moment later.
+- Edit: when you click **Insert** right after the file opens and then press Escape, no empty line stays in the text.
+- A change that you undo or save very quickly no longer locks a normal file with the question "Edit anyway", also in `.csv` files.
+- Edit: the handle beside a block does not cover text any more, also in a narrow panel. It stays beside its block when you
+  zoom or scroll.
+- The toolbar stays in one row in a narrow panel also with the wider letters of other system fonts, for example on Linux.
+- Edit: undo and redo put the cursor back where you typed.
+- Edit: Enter right after a click works where you clicked. Before, a fast key could work at the old place of the cursor.
+- Edit: a heading between two lists can be deleted. Before, the change was refused.
+- Edit: Enter, Backspace and moving a list item keep the line breaks and the spaces at line ends of the other lines.
+
+#### Spreadsheets (`.xlsx`)
+
+- Redo works again after you save, undo all your changes and wait a moment. Before, it did nothing.
+
 ## [0.2.3] - 2026-12-26
 
 ### Changed
@@ -680,7 +761,8 @@ First public release. This version is **view-only**.
 - Links to other slides and to web pages.
 - Banner that lists content the viewer does not show (video, audio, embedded objects and more).
 
-[Unreleased]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/yokeeswaran-dev/vscode-filestudio/compare/v0.2.0...v0.2.1

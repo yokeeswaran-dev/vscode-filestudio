@@ -1802,8 +1802,9 @@ export function applyMdTextEdits(text: string, edits: MdTextEdit[]): string {
  * and every block of `oldText` that no edit touches (an edit touches a block when it overlaps it or meets one of
  * its ends) must still be a block of the same kind with the same text at its shifted offset. `bad` lists the old
  * blocks that changed (line = their 0-based first line in `oldText`; line -1 = the edits themselves are wrong).
+ * `blocks`: places in `newText` that must each be exactly one block (a moved block must not become a part of another one).
  */
-export function verifyMdEdit(oldText: string, edits: MdTextEdit[], newText: string): { ok: boolean; bad: { line: number; kind: string }[] } {
+export function verifyMdEdit(oldText: string, edits: MdTextEdit[], newText: string, blocks: [number, number][] = []): { ok: boolean; bad: { line: number; kind: string }[] } {
   let before: MdBlock[];
   let after: MdBlock[];
   try {
@@ -1817,6 +1818,7 @@ export function verifyMdEdit(oldText: string, edits: MdTextEdit[], newText: stri
   if ((oldText.charCodeAt(0) === 0xfeff) !== (newText.charCodeAt(0) === 0xfeff)) bad.push({ line: 0, kind: 'bom' });
   const sorted = [...edits].sort((x, y) => x.start - y.start);
   const byStart = new Map(after.map((b) => [b.start, b]));
+  for (const [start, end] of blocks) if (byStart.get(start)?.end !== end) bad.push({ line: -1, kind: 'moved block' });
   let k = 0;
   let delta = 0;
   for (const b of before) {

@@ -5,6 +5,7 @@
 // Run with `npm test` (it bundles the renderers into test/.out/ first).
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { inTime, workOf } = require('../in-time');
 const fs = require('node:fs');
 const path = require('node:path');
 const JSZip = require('jszip');
@@ -387,22 +388,18 @@ test('fxTokenize never throws and stays lossless on junk', () => {
 
 // ===== length cap (fix round 1: @borgar/fx is quadratic on apostrophe runs) =====
 
-test('fxTokenize: a formula over 8192 characters is one UNKNOWN token, fast (no hang on a crafted file)', () => {
+test('fxTokenize: a formula over 8192 characters is one UNKNOWN token, fast (no hang on a crafted file)', async () => {
   const evil = '=' + "'".repeat(65_536);
-  const t0 = Date.now();
-  const tokens = S.fxTokenize(evil);
-  const ms = Date.now() - t0;
+  let tokens;
+  await inTime(() => workOf(() => (tokens = S.fxTokenize(evil))), 500, 'a very long formula');
   assert.deepEqual(tokens, [{ type: 'UNKNOWN', start: 0, end: evil.length }]);
-  assert.ok(ms < 500, `took ${ms} ms`);
   assert.equal(S.fxJoin(evil, tokens), evil);
   // Excel's own limit (8192 characters, including the '=') is still tokenized.
   const longRefs = '=' + Array.from({ length: 1000 }, () => 'A1').join('+');
   assert.ok(longRefs.length <= 8192);
   assert.equal(S.fxTokenize(longRefs).filter((t) => t.type === 'REF').length, 1000);
   assert.ok(S.fxTokenize('=' + 'A1+'.repeat(2700) + '1').length > 1);
-  const t1 = Date.now();
-  S.fxTokenize('=' + "'".repeat(8191));
-  assert.ok(Date.now() - t1 < 2000, 'a formula at the cap is still fast');
+  await inTime(() => workOf(() => S.fxTokenize('=' + "'".repeat(8191))), 2000, 'a formula at the cap is still fast');
 });
 
 // ===== fix round 2 =====
@@ -418,11 +415,10 @@ test('fxTokenize: many quote-heavy formulas share one time budget (no freeze acr
   assert.equal(S.fxTokenize("'My Data'!A1+B2").filter((x) => x.type === 'REF').length, 2);
 });
 
-test('fxTokenize: a long run of apostrophes is one UNKNOWN token at once', () => {
+test('fxTokenize: a long run of apostrophes is one UNKNOWN token at once', async () => {
   const evil = '=' + "'".repeat(7000);
-  const t0 = Date.now();
-  const tokens = S.fxTokenize(evil);
-  assert.ok(Date.now() - t0 < 30, 'run rejected before fx runs');
+  let tokens;
+  await inTime(() => workOf(() => (tokens = S.fxTokenize(evil))), 30, 'run rejected before fx runs');
   assert.deepEqual(tokens, [{ type: 'UNKNOWN', start: 0, end: evil.length }]);
   const dots = '=' + '1.'.repeat(3500);
   assert.deepEqual(S.fxTokenize(dots), [{ type: 'UNKNOWN', start: 0, end: dots.length }]);

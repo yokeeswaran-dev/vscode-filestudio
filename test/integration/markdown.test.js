@@ -72,7 +72,7 @@ suite('Markdown Edit mode host (real VS Code)', () => {
           await t.post(uri.toString(), { type: 'setMode', mode });
         }
         await vscode.commands.executeCommand('workbench.action.files.save');
-        await h.sleep(500);
+        await h.sleep(500); // time for a change that must not come
         assert.ok(h.readBytes(uri).equals(bytes), `${name}: bytes changed`);
         assert.equal(document.isDirty, false, `${name}: dirty`);
       } finally {
@@ -149,11 +149,11 @@ suite('Markdown Edit mode host (real VS Code)', () => {
   const tabsOf = (uri) =>
     vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((tab) => tab.input && tab.input.uri && tab.input.uri.toString() === uri.toString());
 
-  test('Text edit switches the SAME tab to the plain text editor (no split view); Open with FileStudio brings FileStudio back', async () => {
+  test('"Open in VS Code text editor" switches the SAME tab to the plain text editor (no split view); Open with FileStudio brings FileStudio back', async () => {
     const { uri, t } = await openCopy('zz-textedit.md', Buffer.from(DOC));
     try {
       assert.equal(tabsOf(uri).length, 1);
-      await t.post(uri.toString(), { type: 'setMode', mode: 'text' });
+      await t.post(uri.toString(), { type: 'setMode', mode: 'vscode' });
       await h.waitFor(() => tabsOf(uri).length === 1 && tabsOf(uri)[0].input instanceof vscode.TabInputText, { message: 'one plain text tab' });
       assert.equal(vscode.window.tabGroups.all.length, 1, 'no second editor group (no split view)');
       assert.equal(vscode.window.visibleTextEditors.filter((e) => e.document.uri.toString() === uri.toString()).length, 1);
@@ -167,15 +167,15 @@ suite('Markdown Edit mode host (real VS Code)', () => {
   });
 
   // Closing a dirty custom tab asks Save / Don't Save; tests answer "Don't Save", which reverted the shared document.
-  for (const mode of ['preview', 'wysiwyg']) {
-    test(`Text edit with unsaved changes (from ${mode}) keeps the changes and the dirty state in ONE text tab`, async () => {
+  for (const mode of ['preview', 'wysiwyg', 'text']) {
+    test(`VS Code's text editor with unsaved changes (from ${mode}) keeps the changes and the dirty state in ONE text tab`, async () => {
       const { uri, document, t } = await openCopy(`zz-textedit-dirty-${mode}.md`, Buffer.from(DOC));
       try {
         await t.post(uri.toString(), { type: 'setMode', mode });
         assert.equal(resultOf(await t.post(uri.toString(), edit(document, 'world', 'there'))).accepted, true);
         const wanted = DOC.replace('world', 'there');
         assert.equal(document.isDirty, true);
-        await t.post(uri.toString(), { type: 'setMode', mode: 'text' });
+        await t.post(uri.toString(), { type: 'setMode', mode: 'vscode' });
         await h.waitFor(() => tabsOf(uri).length === 1 && tabsOf(uri)[0].input instanceof vscode.TabInputText, { message: 'one plain text tab' });
         await h.sleep(1000);
         assert.equal(document.getText(), wanted, 'the unsaved change is kept');
@@ -272,7 +272,7 @@ suite('Markdown Edit mode host (real VS Code)', () => {
     const { uri, document, t } = await openCopy('zz-ro.md', Buffer.from(DOC));
     try {
       await config.update('readonlyInclude', { '**/zz-ro.md': true }, vscode.ConfigurationTarget.Workspace);
-      await h.sleep(500);
+      await h.waitFor(() => t.state(uri.toString()).editState?.code === 'readOnly', { message: 'the read-only state' });
       const refused = resultOf(await t.post(uri.toString(), edit(document, 'world', 'there')));
       assert.deepEqual([refused.accepted, refused.code], [false, 'readOnly']);
     } finally {
@@ -287,7 +287,7 @@ suite('Markdown Edit mode host (real VS Code)', () => {
     const { uri, document, t } = await openCopy('zz-kill.md', Buffer.from(DOC));
     try {
       await config.update('markdown.editing', false, vscode.ConfigurationTarget.Workspace);
-      await h.sleep(500);
+      await h.waitFor(() => t.state(uri.toString()).editState?.code === 'disabled', { message: 'the disabled state' });
       const refused = resultOf(await t.post(uri.toString(), edit(document, 'world', 'there')));
       assert.deepEqual([refused.accepted, refused.code], [false, 'disabled']);
       await t.post(uri.toString(), { type: 'setMode', mode: 'text' });

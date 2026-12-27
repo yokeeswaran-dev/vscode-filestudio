@@ -346,7 +346,9 @@ export type EditIntent =
   | { kind: 'sheetHide'; sheetId: SheetId; hidden: boolean }
   | { kind: 'tabColor'; sheetId: SheetId; argb: string | null }
   // ---- markdown (P6) ----
-  | { kind: 'mdText'; edits: MdTextEdit[] };
+  /** `raw`: typed as Markdown text (Text edit), not made by the Edit mode editor. */
+  /** `blocks` (after a move): the places of the blocks around it in the new text; the host checks that Markdown sees the same blocks. */
+  | { kind: 'mdText'; edits: MdTextEdit[]; raw?: true; blocks?: [number, number][] };
 
 export type EditKind = EditIntent['kind'];
 

@@ -49,10 +49,8 @@ if (process.platform === 'win32') suite('Markdown Preview: Alt+Left (0.2.2, real
     await send('keyUp', key, 1);
     await send('keyUp', 'Alt', 0);
   };
-  const altLeft = async (repeats) => {
-    await altKey('ArrowLeft', repeats);
-    await new Promise((resolve) => setTimeout(resolve, 700));
-  };
+  const altLeft = (repeats) => altKey('ArrowLeft', repeats);
+  const nothingMore = () => new Promise((resolve) => setTimeout(resolve, 700)); // time for a second step that must not come
   const active = () => vscode.window.tabGroups.activeTabGroup.activeTab.input.uri.path.split('/').pop();
 
   test('with a place it moves the Preview and VS Code does nothing; without one VS Code goes back', async () => {
@@ -71,7 +69,8 @@ if (process.platform === 'win32') suite('Markdown Preview: Alt+Left (0.2.2, real
     const moved = () => page.evaluate(() => [...document.querySelectorAll('.webview-overlay-content, .webview-overlay-content *')].map((e) => e.scrollTop).filter(Boolean));
     assert.deepEqual(await moved(), []);
     await altLeft();
-    assert.equal(await top(), 0, 'the Preview went back');
+    await h.waitFor(async () => (await top()) === 0, { message: 'the Preview to go back' });
+    await nothingMore();
     assert.equal(active(), 'zz-back.md', 'the editor stays');
     // The Alt key alone must not open the menu bar: the keyboard is still in the Preview.
     const focus = await page.evaluate(() => `${document.activeElement.tagName}.${document.activeElement.className}`);
@@ -79,6 +78,8 @@ if (process.platform === 'win32') suite('Markdown Preview: Alt+Left (0.2.2, real
     await altKey('ArrowRight');
     await h.waitFor(async () => Math.abs((await top()) - far) <= 2, { message: 'Forward' });
     await altLeft(5); // a held key is one step and does not leave the file
+    await h.waitFor(async () => (await top()) === 0, { message: 'the Preview to go back again' });
+    await nothingMore();
     assert.deepEqual([await top(), active()], [0, 'zz-back.md']);
     await altLeft(); // the list is empty now
     await h.waitFor(() => active() === 'zz-back-first.txt', { message: "VS Code's own Go Back" });

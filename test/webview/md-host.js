@@ -1,6 +1,7 @@
 // A mock Markdown host with the editing messages of v0.2.0 (P6) for the webview tests: it answers like MarkdownView in
 // src/viewerProvider.ts (init / markdownUpdate with blocks, limits and edit state, setMode, edit with the real
-// applyMdTextEdits + verifyMdEdit, command undo / redo with a small undo stack, flushed, editAnyway).
+// applyMdTextEdits + verifyMdEdit, command undo / redo with a small undo stack, flushed, editAnyway). (0.2.4) Text edit: only the source
+// goes to the page, and a raw edit is answered without an update.
 'use strict';
 const H = require('./harness');
 
@@ -25,14 +26,18 @@ function mdHost(fileName, text, opts = {}) {
     undoStack: [],
     redoStack: [],
     modes: [],
+    lines: [],
     inits: 0,
   });
   const wysiwygOn = () => host.mode === 'wysiwyg' && host.editState.editable && host.limits.wysiwyg && (host.editState.kinds?.includes('mdText') || host.editState.code === 'fidelity');
+  const textOn = () => host.limits.text !== false && (host.editState.editable || host.editState.code === 'readOnly');
   host.payload = () => {
     if (host.mode === 'wysiwyg' && !wysiwygOn()) host.mode = 'preview';
-    const res = host.mode === 'wysiwyg' ? { html: '', toc: M.markdownHeadings(host.text) } : host.render();
+    if (host.mode === 'text' && !textOn()) host.mode = 'preview';
+    const res = host.mode !== 'preview' ? { html: '', toc: M.markdownHeadings(host.text) } : host.render();
     return {
-      html: host.mode === 'wysiwyg' ? '' : res.html,
+      ...(host.mode === 'text' ? { mode: 'text' } : {}),
+      html: res.html,
       toc: res.toc,
       source: host.text,
       version: host.version,
@@ -56,18 +61,21 @@ function mdHost(fileName, text, opts = {}) {
         return [{ type: 'init', kind: 'markdown', fileName, mode: host.mode, ...host.payload(), ...back, ...host.reload }];
       }
       case 'reloadPage': // the real host loads the page again; the test does it with view.reload()
-        host.reload = { startLine: msg.line, returnMode: 'wysiwyg', reloaded: true };
+        host.reload = { startLine: msg.line, returnMode: msg.mode ?? 'wysiwyg', reloaded: true };
+        host.mode = msg.mode ?? 'wysiwyg';
         return [];
       case 'setMode':
         host.modes.push(msg.mode);
-        if (msg.mode === 'text') return []; // the real host reopens the tab as a text editor: no rendering follows
+        host.lines.push(msg.line);
+        // The real host reopens the tab as a text editor: no rendering follows.
+        if (msg.mode === 'vscode' || (msg.mode === 'text' && !textOn())) return [];
         host.mode = msg.mode;
         return [host.update()];
       case 'editAnyway':
         host.anyway++;
         return [];
       case 'flushed':
-        host.flushed.push(msg.id);
+        host.flushed.push(msg.ok === false ? `${msg.id} not ok` : msg.id);
         return [];
       case 'command': {
         host.commands.push(msg.id);
@@ -100,13 +108,15 @@ function mdHost(fileName, text, opts = {}) {
         } catch {
           return reject('invalid', 'FileStudio could not read this change. Nothing was changed.');
         }
-        if (!M.verifyMdEdit(host.text, fixed, next).ok) return reject('blocked', 'This change would also change other parts of the file; it was not applied.');
+        const { raw, blocks } = msg.intent;
+        if (!raw && !M.verifyMdEdit(host.text, fixed, next, blocks).ok) return reject('blocked', blocks ? 'It cannot go there: in the file it would become a part of the text beside it. Nothing was moved.' : 'This change would also change other parts of the file; it was not applied.');
         host.undoStack.push(host.text);
         host.redoStack.length = 0;
         host.edits.push(fixed);
         host.text = next;
         host.version++;
-        return [{ type: 'editResult', editId: msg.editId, accepted: true, version: host.version }, host.update()];
+        const result = { type: 'editResult', editId: msg.editId, accepted: true, version: host.version };
+        return msg.intent.raw && host.mode === 'text' ? [result] : [result, host.update()];
       }
       default:
         return base(msg);

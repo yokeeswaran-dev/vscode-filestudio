@@ -8,7 +8,7 @@ The list was made from the esbuild metafile of the production build (`node esbui
 DOMPurify is offered under MPL-2.0 OR Apache-2.0: FileStudio uses it under the Apache License 2.0. 
 pako is licensed under MIT AND Zlib: both texts are included.
 
-## Packages (278)
+## Packages (291)
 
 | Package | Version | Licence | Used in | Repository |
 | --- | --- | --- | --- | --- |
@@ -18,6 +18,13 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [@chevrotain/gast](#chevrotain-gast-13-2-0) | 13.2.0 | Apache-2.0 | webview (also inside @mermaid-js/parser) | https://github.com/Chevrotain/chevrotain |
 | [@chevrotain/regexp-to-ast](#chevrotain-regexp-to-ast-13-2-0) | 13.2.0 | Apache-2.0 | webview (also inside @mermaid-js/parser) | https://github.com/Chevrotain/chevrotain |
 | [@chevrotain/utils](#chevrotain-utils-13-2-0) | 13.2.0 | Apache-2.0 | webview (also inside @mermaid-js/parser) | https://github.com/Chevrotain/chevrotain |
+| [@codemirror/autocomplete](#codemirror-autocomplete-6-20-4) | 6.20.4 | MIT | webview | https://code.haverbeke.berlin/codemirror/autocomplete |
+| [@codemirror/commands](#codemirror-commands-6-11-1) | 6.11.1 | MIT | webview | https://code.haverbeke.berlin/codemirror/commands |
+| [@codemirror/lang-markdown](#codemirror-lang-markdown-6-5-2) | 6.5.2 | MIT | webview | https://code.haverbeke.berlin/codemirror/lang-markdown |
+| [@codemirror/language](#codemirror-language-6-13-1) | 6.13.1 | MIT | webview | https://code.haverbeke.berlin/codemirror/language |
+| [@codemirror/search](#codemirror-search-6-7-2) | 6.7.2 | MIT | webview | https://code.haverbeke.berlin/codemirror/search |
+| [@codemirror/state](#codemirror-state-6-7-6) | 6.7.6 | MIT | webview | https://code.haverbeke.berlin/codemirror/state |
+| [@codemirror/view](#codemirror-view-6-43-15) | 6.43.15 | MIT | webview | https://code.haverbeke.berlin/codemirror/view |
 | [@fast-csv/format](#fast-csv-format-4-3-5) | 4.3.5 | MIT | extension host | https://github.com/C2FO/fast-csv/tree/HEAD/packages/format |
 | [@fast-csv/parse](#fast-csv-parse-4-3-6) | 4.3.6 | MIT | extension host | https://github.com/C2FO/fast-csv/tree/HEAD/packages/parse |
 | [@floating-ui/core](#floating-ui-core-1-8-0) | 1.8.0 | MIT | webview | https://github.com/floating-ui/floating-ui/tree/HEAD/packages/core |
@@ -26,6 +33,10 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [@fluent/bundle](#fluent-bundle-embedded) | — | Apache-2.0 | webview (inside pdfjs-dist) | https://github.com/projectfluent/fluent.js |
 | [@fluent/dom](#fluent-dom-embedded) | — | Apache-2.0 | webview (inside pdfjs-dist) | https://github.com/projectfluent/fluent.js |
 | [@iconify/utils](#iconify-utils-3-1-7) | 3.1.7 | MIT | webview | https://github.com/iconify/iconify/tree/HEAD/packages/utils |
+| [@lezer/common](#lezer-common-1-5-4) | 1.5.4 | MIT | webview | https://code.haverbeke.berlin/lezer/common |
+| [@lezer/highlight](#lezer-highlight-1-2-5) | 1.2.5 | MIT | webview | https://code.haverbeke.berlin/lezer/highlight |
+| [@lezer/markdown](#lezer-markdown-1-8-1) | 1.8.1 | MIT | webview | https://code.haverbeke.berlin/lezer/markdown |
+| [@marijn/find-cluster-break](#marijn-find-cluster-break-1-0-4) | 1.0.4 | MIT | webview | https://code.haverbeke.berlin/marijn/find-cluster-break |
 | [@mermaid-js/parser](#mermaid-js-parser-2-0-1) | 2.0.1 | MIT | webview | https://github.com/mermaid-js/mermaid/tree/HEAD/packages/parser |
 | [@milkdown/components](#milkdown-components-7-22-3) | 7.22.3 | MIT | webview | https://github.com/Milkdown/milkdown/tree/HEAD/packages/components |
 | [@milkdown/core](#milkdown-core-7-22-3) | 7.22.3 | MIT | webview | https://github.com/Milkdown/milkdown/tree/HEAD/packages/core |
@@ -81,6 +92,7 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [cose-base](#cose-base-2-2-0) | 2.2.0 | MIT | webview | https://github.com/iVis-at-Bilkent/cose-base |
 | [crc-32](#crc-32-1-2-2) | 1.2.2 | Apache-2.0 | extension host | https://github.com/SheetJS/js-crc32 |
 | [crc32-stream](#crc32-stream-4-0-3) | 4.0.3 | MIT | extension host | https://github.com/archiverjs/node-crc32-stream |
+| [crelt](#crelt-1-0-7) | 1.0.7 | MIT | webview | https://code.haverbeke.berlin/marijn/crelt |
 | [cytoscape](#cytoscape-3-34-3) | 3.34.3 | MIT | webview | https://github.com/cytoscape/cytoscape.js |
 | [cytoscape-cose-bilkent](#cytoscape-cose-bilkent-4-1-0) | 4.1.0 | MIT | webview | https://github.com/cytoscape/cytoscape.js-cose-bilkent |
 | [cytoscape-fcose](#cytoscape-fcose-2-2-0) | 2.2.0 | MIT | webview | https://github.com/iVis-at-Bilkent/cytoscape.js-fcose |
@@ -258,6 +270,7 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [ssf](#ssf-0-11-2) | 0.11.2 | Apache-2.0 | extension host | https://github.com/SheetJS/ssf |
 | [string_decoder](#string-decoder-1-1-1) | 1.1.1 | MIT | extension host (also inside pptxtojson) | https://github.com/nodejs/string_decoder |
 | [string_decoder](#string-decoder-1-3-0) | 1.3.0 | MIT | extension host | https://github.com/nodejs/string_decoder |
+| [style-mod](#style-mod-4-1-4) | 4.1.4 | MIT | webview | https://code.haverbeke.berlin/marijn/style-mod |
 | [stylis](#stylis-4-4-0) | 4.4.0 | MIT | webview | https://github.com/thysultan/stylis.js |
 | [tar-stream](#tar-stream-2-2-0) | 2.2.0 | MIT | extension host | https://github.com/mafintosh/tar-stream |
 | [tinycolor2](#tinycolor2-1-6-0) | 1.6.0 | MIT | extension host (inside pptxtojson) | https://github.com/bgrins/TinyColor |
@@ -607,6 +620,54 @@ SOFTWARE.
    limitations under the License.
 ````
 
+<a id="codemirror-autocomplete-6-20-4"></a>
+<a id="codemirror-commands-6-11-1"></a>
+<a id="codemirror-lang-markdown-6-5-2"></a>
+<a id="codemirror-language-6-13-1"></a>
+<a id="codemirror-search-6-7-2"></a>
+<a id="codemirror-state-6-7-6"></a>
+<a id="codemirror-view-6-43-15"></a>
+### @codemirror/autocomplete 6.20.4 and 6 more
+
+- **@codemirror/autocomplete** 6.20.4 — MIT — https://code.haverbeke.berlin/codemirror/autocomplete  
+  Copyright (C) 2018-2021 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+- **@codemirror/commands** 6.11.1 — MIT — https://code.haverbeke.berlin/codemirror/commands  
+  Copyright (C) 2018-2021 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+- **@codemirror/lang-markdown** 6.5.2 — MIT — https://code.haverbeke.berlin/codemirror/lang-markdown  
+  Copyright (C) 2018-2021 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+- **@codemirror/language** 6.13.1 — MIT — https://code.haverbeke.berlin/codemirror/language  
+  Copyright (C) 2018-2021 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+- **@codemirror/search** 6.7.2 — MIT — https://code.haverbeke.berlin/codemirror/search  
+  Copyright (C) 2018-2021 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+- **@codemirror/state** 6.7.6 — MIT — https://code.haverbeke.berlin/codemirror/state  
+  Copyright (C) 2018-2021 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+- **@codemirror/view** 6.43.15 — MIT — https://code.haverbeke.berlin/codemirror/view  
+  Copyright (C) 2018-2021 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+
+````text
+MIT License
+
+Copyright (C) 2018-2021 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+````
+
 <a id="fast-csv-format-4-3-5"></a>
 <a id="fast-csv-parse-4-3-6"></a>
 <a id="fast-csv-4-3-6"></a>
@@ -706,6 +767,99 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+````
+
+<a id="lezer-common-1-5-4"></a>
+<a id="lezer-highlight-1-2-5"></a>
+### @lezer/common 1.5.4 and 1 more
+
+- **@lezer/common** 1.5.4 — MIT — https://code.haverbeke.berlin/lezer/common  
+  Copyright (C) 2018 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+- **@lezer/highlight** 1.2.5 — MIT — https://code.haverbeke.berlin/lezer/highlight  
+  Copyright (C) 2018 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+
+````text
+MIT License
+
+Copyright (C) 2018 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+````
+
+<a id="lezer-markdown-1-8-1"></a>
+### @lezer/markdown 1.8.1
+
+- **@lezer/markdown** 1.8.1 — MIT — https://code.haverbeke.berlin/lezer/markdown  
+  Copyright (C) 2020 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+
+````text
+MIT License
+
+Copyright (C) 2020 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+````
+
+<a id="marijn-find-cluster-break-1-0-4"></a>
+### @marijn/find-cluster-break 1.0.4
+
+- **@marijn/find-cluster-break** 1.0.4 — MIT — https://code.haverbeke.berlin/marijn/find-cluster-break  
+  Copyright (C) 2024 by Marijn Haverbeke <marijn@haverbeke.berlin>
+
+````text
+MIT License
+
+Copyright (C) 2024 by Marijn Haverbeke <marijn@haverbeke.berlin>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 ````
 
 <a id="mermaid-js-parser-2-0-1"></a>
@@ -1708,6 +1862,34 @@ SOFTWARE.
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+````
+
+<a id="crelt-1-0-7"></a>
+### crelt 1.0.7
+
+- **crelt** 1.0.7 — MIT — https://code.haverbeke.berlin/marijn/crelt  
+  Copyright (C) 2020 by Marijn Haverbeke <marijn@haverbeke.berlin>
+
+````text
+Copyright (C) 2020 by Marijn Haverbeke <marijn@haverbeke.berlin>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 ````
 
 <a id="cytoscape-3-34-3"></a>
@@ -6745,6 +6927,34 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+````
+
+<a id="style-mod-4-1-4"></a>
+### style-mod 4.1.4
+
+- **style-mod** 4.1.4 — MIT — https://code.haverbeke.berlin/marijn/style-mod  
+  Copyright (C) 2018 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+
+````text
+Copyright (C) 2018 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 ````
 
 <a id="stylis-4-4-0"></a>

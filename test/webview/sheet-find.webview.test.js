@@ -94,7 +94,7 @@ H.suite('xlsx Find bar against the real host (0.2.2 S4 part B)', ({ test }) => {
         await ctrlKey(p, 'f');
         await view.settle();
         await p.keyboard.type('hello');
-        await H.sleep(300);
+        await view.after(300);
         await view.settle();
         assert.equal(await count(view), '2 found');
         await p.keyboard.press('Enter');
@@ -107,11 +107,11 @@ H.suite('xlsx Find bar against the real host (0.2.2 S4 part B)', ({ test }) => {
           box.select();
         });
         await p.keyboard.type('B2');
-        await H.sleep(300);
+        await view.after(300);
         await view.settle();
         assert.equal(await count(view), 'No results');
         await view.eval(() => document.querySelector('.fv-find button[aria-label="Search formulas"]').click());
-        await H.sleep(300);
+        await view.after(300);
         await view.settle();
         assert.equal(await count(view), '1 found');
         assert.equal(host.finds[host.finds.length - 1].query.lookIn, 'formulas');
@@ -124,7 +124,7 @@ H.suite('xlsx Find bar against the real host (0.2.2 S4 part B)', ({ test }) => {
         });
         await p.keyboard.type('hello');
         await view.eval(() => document.querySelector('.fv-find button[aria-label="Search all sheets"]').click());
-        await H.sleep(300);
+        await view.after(300);
         await view.settle();
         assert.equal(await count(view), '1 of 3', 'A2 (active) is the first of 3');
         await g.goto('A3');
@@ -144,17 +144,16 @@ H.suite('xlsx Find bar against the real host (0.2.2 S4 part B)', ({ test }) => {
           box.select();
         });
         await p.keyboard.type('red');
-        await H.sleep(300);
+        await view.after(300);
         await view.settle();
         assert.equal(await count(view), '2 found');
         await view.eval(() => document.querySelector('.fv-find input[aria-label="Replace with"]').focus());
         await p.keyboard.type('green');
         await view.eval(() => document.querySelector('.fv-find button[aria-label="Replace all"]').click());
-        for (let i = 0; i < 100 && (await count(view)) !== 'No results'; i++) await H.sleep(50);
+        await H.becomes(() => count(view), 'No results', 'the host finds no "red" any more');
         const edits = (await view.posted('edit')).map((m) => m.intent);
         assert.deepEqual(edits[edits.length - 1], { kind: 'replaceAll', query: { scope: 's1', text: 'red', matchCase: false, regex: false, wholeCell: false, lookIn: 'values' }, replace: 'green' });
         assert.equal(host.doc.versions.version, 1, 'the host applied it');
-        assert.equal(await count(view), 'No results', 'the host finds no "red" any more');
       }),
     ));
 
@@ -168,15 +167,12 @@ H.suite('xlsx Find bar against the real host (0.2.2 S4 part B)', ({ test }) => {
             const g = H.grid(view);
             const p = view.page;
             host.page = p;
-            const until = async (text) => {
-              for (let i = 0; i < 100 && (await count(view)) !== text; i++) await H.sleep(100);
-              assert.equal(await count(view), text);
-            };
+            const until = (text) => H.becomes(() => count(view), text);
             await g.goto('A1');
             await ctrlKey(p, 'f');
             await view.settle();
             await p.keyboard.type('needle');
-            await H.sleep(165);
+            await view.after(165);
             await p.keyboard.press('Enter');
             await until('1 of 400');
             assert.equal(await g.nameBox(), 'C50');
@@ -215,18 +211,18 @@ H.suite('xlsx Find bar against the real host (0.2.2 S4 part B)', ({ test }) => {
           await view.settle();
           await view.eval(() => document.querySelector('.fv-find input[aria-label="Find"]').focus());
           await p.keyboard.type('a*c');
-          await H.sleep(300);
+          await view.after(300);
           await view.settle();
           assert.equal(await count(view), '1 of 3', 'the row hidden by the filter is not counted');
           await view.eval(() => document.querySelector('.fv-find input[aria-label="Replace with"]').focus());
           await p.keyboard.type('x');
           await p.keyboard.press('Enter');
-          await H.sleep(300);
+          await view.after(300);
           await view.settle();
           assert.deepEqual((await view.posted('edit')).map((m) => m.intent.cells), [[[1, 0, 'xxd']]], 'each a...c, as in Excel');
           assert.equal(await g.nameBox(), 'A3');
           await view.eval(() => document.querySelector('.fv-find button[aria-label="Replace all"]').click());
-          await H.sleep(300);
+          await view.after(300);
           await view.settle();
           assert.equal(await view.eval(() => document.querySelector('.fv-status-msg').textContent), 'Replaced in 2 cells.');
         }),

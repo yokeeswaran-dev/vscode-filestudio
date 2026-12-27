@@ -7,7 +7,7 @@
 const assert = require('node:assert/strict');
 const vscode = require('vscode');
 const h = require('./helpers');
-const { connection } = require('./webview-driver');
+const { connection, markdownIdle } = require('./webview-driver');
 
 /** 300 source lines: a paragraph on every even line, a heading every 20 lines. */
 const DOC = Array.from({ length: 150 }, (_, i) => (i % 10 === 0 ? `## Heading ${i * 2}` : `Paragraph at line ${i * 2}.`)).join('\n\n') + '\n';
@@ -57,9 +57,10 @@ const tabsOf = (uri) => h.allTabs().filter((tab) => tab.input && tab.input.uri &
 const isCustom = (tab) => tab.input instanceof vscode.TabInputCustom;
 const isText = (tab) => tab.input instanceof vscode.TabInputText;
 
-/** Text edit as the toolbar button sends it; waits for the text editor of the file. */
+/** "Open in VS Code text editor" as More sends it; waits for the text editor of the file. */
 async function textEdit(t, uri, line) {
-  await t.post(uri.toString(), { type: 'setMode', mode: 'text', ...(line === undefined ? {} : { line }) });
+  await markdownIdle();
+  await t.post(uri.toString(), { type: 'setMode', mode: 'vscode', ...(line === undefined ? {} : { line }) });
   await h.waitFor(() => tabsOf(uri).length === 1 && isText(tabsOf(uri)[0]) && vscode.window.activeTextEditor?.document.uri.toString() === uri.toString(), {
     message: 'one text tab, its editor active',
   });

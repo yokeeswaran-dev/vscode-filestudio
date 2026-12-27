@@ -294,6 +294,7 @@ function createFileSystemWatcher(pattern, ignoreCreate = false, ignoreChange = f
 
 const onDidChangeTextDocument = new EventEmitter();
 const onWillSaveTextDocument = new EventEmitter();
+const onDidSaveTextDocument = new EventEmitter();
 class FakeTextDocument {
   constructor(uri, text) {
     this.uri = uri;
@@ -327,6 +328,7 @@ class FakeTextDocument {
     await Promise.all(waits);
     fs.writeFileSync(this.uri.fsPath, this.text);
     this.isDirty = false;
+    onDidSaveTextDocument.fire(this);
     return true;
   }
   /** vscode.TextDocument.getText(range?): the whole text, or the text between two positions. */
@@ -575,6 +577,7 @@ const workspace = {
   onDidChangeConfiguration: onDidChangeConfiguration.event,
   onDidChangeTextDocument: onDidChangeTextDocument.event,
   onWillSaveTextDocument: onWillSaveTextDocument.event,
+  onDidSaveTextDocument: onDidSaveTextDocument.event,
   onDidCloseTextDocument: onDidCloseTextDocument.event,
   /** VS Code's text codec (utf8 only here). */
   async encode(text) {
@@ -706,6 +709,7 @@ module.exports = {
   CancellationError,
   FileSystemError,
   FileType,
+  TextDocumentSaveReason: { Manual: 1, AfterDelay: 2, FocusOut: 3 },
   ProgressLocation,
   ViewColumn,
   TextEditorRevealType,

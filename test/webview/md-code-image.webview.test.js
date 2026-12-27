@@ -5,7 +5,6 @@ const zlib = require('node:zlib');
 const H = require('./harness');
 const { mdHost } = require('./md-host');
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const LONG = 'x = "' + 'long words of a line that does not fit '.repeat(12) + '"';
 const CODE = Array.from({ length: 200 }, (_, i) => (i % 5 === 3 ? `${i} ${LONG}` : `const line${i} = ${i};`)).join('\n');
 const DOC = `# Code\n\nBefore.\n\n\`\`\`js\n${CODE}\n\`\`\`\n\nBetween.\n\n\`\`\`js\nshort\n\`\`\`\n\n${'Text after.\n\n'.repeat(40)}`;
@@ -188,7 +187,7 @@ H.suite('markdown code blocks: the buttons stay in reach, long lines wrap', ({ t
         for (const pressed of ['true', 'false']) {
           await view.eval(() => document.querySelector('.md-wrap-button').click());
           await view.settle();
-          await sleep(150);
+          await view.after(150);
           assert.equal((await measure(view)).pressed, pressed);
           assert.equal(await lineAtTop(view), line);
         }
@@ -300,7 +299,7 @@ H.suite('markdown code blocks: the buttons stay in reach, long lines wrap', ({ t
         await pushText(view, host, 'A x', 'A y'); // the code itself
         assert.deepEqual(await at(), [name, 'A']);
         await view.page.keyboard.press('Enter');
-        await sleep(100);
+        await view.after(100);
         assert.deepEqual(await view.eval(() => window.__clip), name === 'Copy code' ? ['A'] : []);
         assert.deepEqual(await wrapStates(view), [name !== 'Copy code', false]);
       });
