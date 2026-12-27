@@ -195,6 +195,23 @@ test('Edit did not load (reloadPage): a new page, nothing posted to the old one,
   assert.deepEqual([next.mode, next.startLine, next.reloaded], ['wysiwyg', undefined, undefined]);
 });
 
+test('A program file did not load (startFailed): a new page with a new nonce, once; "ready" then sends a normal init', async () => {
+  const opened = await openMd('flow-start.md');
+  const html = opened.panel.webview.html;
+  opened.panel.send({ type: 'startFailed' });
+  const next = opened.panel.webview.html;
+  assert.notEqual(next, html);
+  assert.match(next, /<body data-again data-kind="markdown">/);
+  const nonces = new Set([...next.matchAll(/nonce(?:="|-)([\w+/=-]+)/g)].map((m) => m[1]));
+  assert.equal(nonces.size, 1, 'the policy and every script have the same nonce');
+  assert.ok(!html.includes([...nonces][0]));
+  opened.panel.send({ type: 'startFailed' });
+  assert.equal(opened.panel.webview.html, next, 'only once');
+  opened.panel.posted.length = 0;
+  opened.panel.send({ type: 'ready' });
+  assert.equal((await waitFor(() => lastOf(opened.panel, 'init'), 3000, 'init')).mode, 'preview');
+});
+
 // ===== R5, R6: context key and status bar item =====
 
 test('R5/R6: after Text edit the context key is true and the status item says "Back to Edit" / "Back to Preview"', async () => {

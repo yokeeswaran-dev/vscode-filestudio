@@ -68,6 +68,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+#### All formats
+
+- Files open again after a tab was closed very quickly. VS Code can keep a FileStudio program file cut short, and then every
+  file of that type stayed at "Loading…" until VS Code was restarted. FileStudio now sees this and loads the page again.
+
 #### Markdown (`.md`)
 
 - Edit: in a file that is not UTF-8, a character its encoding cannot hold was saved as `?` without a message.

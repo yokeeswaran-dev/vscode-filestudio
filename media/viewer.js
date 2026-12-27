@@ -229,6 +229,15 @@ queueMicrotask(() => post({ type: 'ready' }));
 
 // ===== UTILITIES =====
 
+/** A tab that closes while its files load leaves them cut short in VS Code's cache, and every new page gets them again. */
+async function dropFileCache() {
+  try {
+    for (const name of await caches.keys()) if (name.startsWith('vscode-resource-cache')) await caches.delete(name);
+  } catch (err) {
+    logError('Could not clear the file cache', err);
+  }
+}
+
 /** Cleanup callbacks of the current view; run when it is replaced (new init, error view). */
 /** @type {(() => void)[]} */
 const viewDisposers = [];
@@ -13237,6 +13246,7 @@ function mdLoadMermaid() {
       (mod) => mod.default,
       (err) => {
         mdMermaid.loading = null; // allow a retry on the next render
+        void dropFileCache();
         throw err;
       },
     );
@@ -13286,6 +13296,8 @@ function mdRenderMermaidSource(source, theme, stillWanted) {
       result = { svg, id };
     } catch (err) {
       mdRemoveMermaidLeftovers(id);
+      // Not a mistake in the diagram's text: a program file of this kind of diagram may be broken.
+      if (err instanceof SyntaxError || err instanceof TypeError) void dropFileCache();
       result = { error: mdErrorMessage(err) };
     }
     mdCacheSet(key, result);
@@ -15770,7 +15782,7 @@ function mdBuildFrame(view) {
     group.append(button);
   }
   group.addEventListener('keydown', mdOnModeKeyDown);
-  // The editor is there at the click. (After a broken load it must wait for mdwDropFileCache; mdtReady reports a failure.)
+  // The editor is there at the click. (After a broken load it must wait for dropFileCache; mdtReady reports a failure.)
   for (const type of ['pointerenter', 'focus']) radios.text.addEventListener(type, () => mdx.reloaded || mdTextAvailability().state === 'disabled' || void mdtLoad().catch(() => {}));
   // Never in the bar itself (viewer.css): an entry of More at every width.
   const vscodeBtn = h('button', { class: 'md-vscode-btn', type: 'button', title: MD_VSCODE_TITLE, onclick: () => post({ type: 'setMode', mode: 'vscode', line: mdTopLine() }) }, 'Open in VS Code text editor');
@@ -20258,15 +20270,6 @@ const mdw = {
   draw: null,
 };
 
-/** A tab that closes while its files load leaves them cut short in VS Code's cache, and every new page gets them again. */
-async function mdwDropFileCache() {
-  try {
-    for (const name of await caches.keys()) if (name.startsWith('vscode-resource-cache')) await caches.delete(name);
-  } catch (err) {
-    logError('Could not clear the file cache', err);
-  }
-}
-
 /**
  * Starts the editor for the current mode (called when the mode becomes WYSIWYG and when the view is shown in it).
  * Loads the lazy chunk, creates the editor once, builds the document from the host's blocks and runs the self-check.
@@ -20283,7 +20286,7 @@ async function mdwEnter() {
   /** @type {MdwModules} */
   let mw;
   try {
-    if (mdx.reloaded) await mdwDropFileCache();
+    if (mdx.reloaded) await dropFileCache();
     mw = await mdwLoad();
   } catch (err) {
     if (session !== mdw.session || mdx.reloading) return;
@@ -21414,7 +21417,7 @@ async function mdtReady() {
   const loading = 'Loading Text edit…';
   const slow = window.setTimeout(() => mdFlash(loading, true), 300);
   try {
-    if (mdx.reloaded) await mdwDropFileCache();
+    if (mdx.reloaded) await dropFileCache();
     mdt.cm = await mdtLoad();
     return true;
   } catch (err) {
@@ -23305,8 +23308,10 @@ function pdfLoadLibraries() {
       return { lib, viewerLib };
     })();
     // A failed load (e.g. the worker file could not be read) is tried again by the next init.
-    pdfLibraries.catch(() => {
+    pdfLibraries.catch(async () => {
       pdfLibraries = null;
+      await dropFileCache();
+      post({ type: 'startFailed' });
     });
   }
   return pdfLibraries;
@@ -23322,6 +23327,7 @@ async function pdfWorkerUrl() {
   const response = await fetch(url);
   if (!response.ok) throw new Error(`The PDF worker failed to load (HTTP ${response.status}) from ${url.href}`);
   const blob = new Blob([await response.arrayBuffer()], { type: 'text/javascript' });
+  if (!(await blob.slice(-100).text()).includes('WorkerMessageHandler')) throw new Error('The PDF worker was cut short'); // its last export
   return URL.createObjectURL(blob);
 }
 
@@ -26853,6 +26859,7 @@ function pptxLoadEcharts() {
   if (!pptxEchartsPromise) {
     pptxEchartsPromise = import('echarts').catch((err) => {
       pptxEchartsPromise = null; // try again with the next slide
+      void dropFileCache();
       throw err;
     });
   }
