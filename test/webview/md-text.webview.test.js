@@ -256,9 +256,31 @@ H.suite('markdown Text edit (0.2.4)', ({ test }) => {
       await waitFile(host, (t) => t.startsWith('new line') && t.includes('## Section 40mine') && t.includes('SIXTY'));
       await view.settle();
       assert.equal(await text(view), host.text);
-      assert.ok(Math.abs((await top()) - before) <= 2, 'the line of the caret stays where it is');
+      assert.ok(Math.abs((await top()) - before) <= 1, 'the line of the caret stays where it is');
       // Our own typing sent on an old version is moved, not refused for good.
       assert.equal(await status(view), '');
+    });
+  });
+
+  // Text above the view comes in: an empty line at the top looks like every other empty line.
+  test('15: a change from outside above the view does not move it, whatever line is at the top', async (h) => {
+    const host = mdHost('t15g.md', LONG);
+    return h.use(host, HOOKS, async (view) => {
+      await to(view, 'text');
+      const top = () => view.eval(() => { const v = window.__fsTestHooks.mdt.view; const line = v.state.doc.lineAt(v.lineBlockAtHeight(v.scrollDOM.getBoundingClientRect().top + 3 - v.documentTop).from); return [line.text, v.state.doc.lines - line.number]; });
+      const empty = [];
+      for (let i = 0; i < 7; i++) {
+        await view.eval((i) => { const v = window.__fsTestHooks.mdt.view; v.scrollDOM.scrollTop = v.lineBlockAt(v.state.doc.line(101 + i).from).top + 1; }, i);
+        await view.settle();
+        const before = await top();
+        empty.push(before[0] === '');
+        await outside(view, host, (t) => `new line\n\n${t}`);
+        await waitFile(host, (t) => t.startsWith('new line'));
+        await view.settle();
+        assert.equal(await text(view), host.text);
+        assert.deepEqual(await top(), before);
+      }
+      assert.ok(empty.includes(true), 'an empty line was at the top');
     });
   });
 

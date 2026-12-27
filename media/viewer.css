@@ -3863,11 +3863,18 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   white-space: nowrap;
   color: var(--fs-muted);
 }
+/* One row, also with the wide letters of some system fonts: mdToolbarWatch (viewer.js) names in data-fit what has no room. */
+.md-toolbar {
+  flex-wrap: nowrap;
+}
+.md-toolbar[data-fit~='words'] .md-words,
+.md-toolbar[data-fit~='zoom'] .md-zoom,
+.md-toolbar[data-fit~='top'] .md-top-btn,
+.md-toolbar[data-fit~='back'] .md-back-btn {
+  display: none;
+}
 @media (min-width: 481px) {
-  /* One row also with the wide letters of some system fonts: "Edit anyway" gives way. */
-  .md-toolbar {
-    flex-wrap: nowrap;
-  }
+  /* "Edit anyway" gives way first. */
   .md-toolbar > .md-anyway {
     display: block;
     flex: 0 1 auto;
@@ -3883,6 +3890,10 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   min-height: 0;
 }
 @media (max-width: 480px) {
+  /* "Edit anyway" has a row of its own. */
+  .md-toolbar:has(> .md-anyway:not([hidden])) {
+    flex-wrap: wrap;
+  }
   /* Hidden to the eye, still in the accessibility tree: the status is a live region (progress, read-only, failures). */
   .md-status {
     position: absolute;
@@ -5174,6 +5185,21 @@ body.vscode-dark .md-text .cm-editor .cm-searchMatch-selected {
     padding-inline: 4px;
     font-size: 12px;
   }
+}
+.md-toolbar[data-fit~='small'] {
+  gap: 2px;
+  padding-inline: 2px;
+}
+.md-toolbar[data-fit~='small'] .md-mode-btn {
+  padding-inline: 4px;
+  font-size: 12px;
+}
+.md-toolbar[data-fit~='tiny'] .md-mode-btn {
+  padding-inline: 1px;
+  font-size: 11px;
+}
+.md-toolbar[data-fit~='wrap'] {
+  flex-wrap: wrap;
 }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-text .cm-editor .cm-activeLine {
   outline: 1px solid var(--vscode-editor-lineHighlightBorder, var(--fs-line));

@@ -399,8 +399,8 @@ H.suite('markdown reader: zoom (0.2.4, 5 to 7)', ({ test }) => {
     });
   });
 
-  test('every width from 220 to 1000 px: one row, nothing cut, and "More" has the zoom when the bar has no room for it', async (h) => {
-    await h.use(mdHost('book.md', BOOK), {}, async (view) => {
+  for (const fonts of ['', 'wide']) test(`every width from 220 to 1000 px${fonts && ', wide letters'}: one row, nothing cut, and "More" has the zoom when the bar has no room for it`, async (h) => {
+    await h.use(mdHost('book.md', BOOK), { fonts }, async (view) => {
       await press(view, 'Control+Equal');
       await view.page.click('.md-toc-btn');
       await view.eval(() => document.querySelectorAll('.md-toc-row')[9].click()); // the Back button is in the bar too

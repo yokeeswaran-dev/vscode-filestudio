@@ -78,6 +78,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A change that you undo or save very quickly no longer locks a normal file with the question "Edit anyway", also in `.csv` files.
 - Edit: the handle beside a block does not cover text any more, also in a narrow panel. It stays beside its block when you
   zoom or scroll.
+- The toolbar stays in one row in a narrow panel also with the wider letters of other system fonts, for example on Linux.
 - Edit: undo and redo put the cursor back where you typed.
 - Edit: Enter right after a click works where you clicked. Before, a fast key could work at the old place of the cursor.
 - Edit: a heading between two lists can be deleted. Before, the change was refused.

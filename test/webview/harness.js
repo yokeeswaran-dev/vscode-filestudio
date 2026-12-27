@@ -13,7 +13,7 @@
 //
 // Environment (all optional): FS_CHROME (browser executable), FS_DIST (another built dist/ folder, for example a build
 // with a fix reverted), FS_WEBVIEW_REQUIRE_BROWSER=1|0 (fail | skip without a browser; default: fail only on CI),
-// FS_WEBVIEW_HEADFUL=1 (show the browser), FS_WEBVIEW_SLOWMO=<ms>.
+// FS_WEBVIEW_HEADFUL=1 (show the browser), FS_WEBVIEW_SLOWMO=<ms>, FS_TEST_FONTS=wide (the wide letters of a Linux machine).
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('fs');
@@ -104,10 +104,12 @@ function buildCsp(cspSource, nonce, kind) {
 /** Extra files served at /res/<name> (PDF bytes, markdown images): name -> Buffer. */
 const resources = new Map();
 
-function page(kind, fileName, theme, origin) {
+function page(kind, fileName, theme, origin, letters) {
   const nonce = crypto.randomBytes(16).toString('base64');
   const csp = buildCsp(origin, nonce, kind).replace(/"/g, '&quot;');
-  const vars = Object.entries(THEMES[theme] || THEMES.light).map(([k, v]) => `${k}: ${v};`).join(' ').replace(/"/g, '&quot;');
+  // The letters of a Linux machine without the fonts of Windows (DejaVu Sans is as wide as Verdana): opts.fonts, or for all tests FS_TEST_FONTS=wide.
+  const fonts = (letters || process.env.FS_TEST_FONTS) === 'wide' ? { '--vscode-font-family': "Verdana, 'DejaVu Sans'", '--vscode-editor-font-family': "'Courier New', 'DejaVu Sans Mono'" } : {};
+  const vars = Object.entries({ ...(THEMES[theme] || THEMES.light), ...fonts }).map(([k, v]) => `${k}: ${v};`).join(' ').replace(/"/g, '&quot;');
   const cls = THEME_CLASS[theme] || THEME_CLASS.light;
   const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
   // The stub runs before viewer.js (inline + nonce, like VS Code's own preload). Replies are delivered in order.
@@ -188,7 +190,7 @@ function startServer() {
       if (p === '/view') {
         let html;
         try {
-          html = page(url.searchParams.get('kind'), url.searchParams.get('file'), url.searchParams.get('theme') || 'light', `http://${req.headers.host}`);
+          html = page(url.searchParams.get('kind'), url.searchParams.get('file'), url.searchParams.get('theme') || 'light', `http://${req.headers.host}`, url.searchParams.get('fonts'));
         } catch (err) {
           res.writeHead(500, { 'Content-Type': 'text/plain' });
           res.end(String(err && err.stack));
@@ -249,11 +251,11 @@ async function startHarness() {
 
   /**
    * @param {MockHost} host
-   * @param {{ theme?: string, width?: number, height?: number, allowErrors?: boolean, ignoreErrors?: RegExp, before?: (page: any) => Promise<void> }} [opts]
+   * @param {{ theme?: string, fonts?: 'wide', width?: number, height?: number, allowErrors?: boolean, ignoreErrors?: RegExp, before?: (page: any) => Promise<void> }} [opts]
    *   allowErrors: page errors do not fail the test; ignoreErrors: only the errors matching it are expected
    */
   async function open(host, opts = {}) {
-    const { theme = 'light', width = 1280, height = 800 } = opts;
+    const { theme = 'light', fonts = '', width = 1280, height = 800 } = opts;
     const pg = await browser.newPage();
     await pg.setViewport({ width, height, deviceScaleFactor: 1 });
     // A CI machine with animations turned off in the OS would make every page "reduce motion"; the tests set the body class themselves.
@@ -289,7 +291,7 @@ async function startHarness() {
     });
     if ('origin' in host) host.origin = base;
     if (opts.before) await opts.before(pg);
-    const url = `${base}/view?kind=${host.kind}&file=${encodeURIComponent(host.fileName)}&theme=${theme}`;
+    const url = `${base}/view?kind=${host.kind}&file=${encodeURIComponent(host.fileName)}&theme=${theme}&fonts=${fonts}`;
     const view = new View(pg, host, url, errors, opts);
     await view.load();
     return view;

@@ -123,9 +123,9 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  for (const width of [226, 180]) {
-    test(`narrow panel (${width}px): no tool is cut off and nothing scrolls sideways; VS Code's text editor is in the More menu`, async (h) =>
-      h.use(mdHost('narrow.md', DOC), { width }, async (view) => {
+  for (const [width, fonts] of [[226, ''], [180, ''], [226, 'wide'], [180, 'wide']]) {
+    test(`narrow panel (${width}px${fonts && ', wide letters'}): no tool is cut off and nothing scrolls sideways; VS Code's text editor is in the More menu`, async (h) =>
+      h.use(mdHost('narrow.md', DOC), { width, fonts }, async (view) => {
         const r = await view.eval(() => {
           const bar = document.querySelector('.md-toolbar');
           const box = bar.getBoundingClientRect();

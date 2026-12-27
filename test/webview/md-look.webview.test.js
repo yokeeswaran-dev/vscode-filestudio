@@ -336,9 +336,9 @@ Text ${i} c.${' and some more'.repeat(20)}
     });
   }
 
-  test('a narrow panel: one row of tools in both modes; "More" has the others', async (h) => {
+  for (const fonts of ['', 'wide']) test(`a narrow panel${fonts && ', wide letters'}: one row of tools in both modes; "More" has the others`, async (h) => {
     const host = mdHost('narrow.md', DOC);
-    await h.use(host, { width: 420 }, async (view) => {
+    await h.use(host, { width: 420, fonts }, async (view) => {
       const bar = () => view.eval(() => document.querySelector('.md-toolbar').getBoundingClientRect().height);
       const menu = () => view.eval(() => [...document.querySelectorAll('.fv-menu .fv-menu-label')].map((e) => e.textContent));
       const rows = async (mode) => {

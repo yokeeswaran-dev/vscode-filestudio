@@ -15799,7 +15799,27 @@ function mdBuildFrame(view) {
   body.addEventListener('pointerdown', ({ target }) => target instanceof Node && !toc.contains(target) && !grip.contains(target) && mdTocFloats() && mdTocShow(false));
   const app = h('div', { class: 'md-app', dataset: { mode: mdState.mode } }, toolbar, body, say);
   mdFrame = { app, body, toc, tocBtn, say, radios: /** @type {Record<MdMode, HTMLButtonElement>} */ (radios), status, viewTools, insertBtn, widthBtn, anyway, wysiwyg, text };
+  mdToolbarWatch(toolbar, group);
   return app;
+}
+
+/** What gives way in the toolbar, in this order, while its tools do not fit in one row (viewer.css). */
+const MD_FIT_STEPS = ['words', 'zoom', 'top', 'small', 'back', 'tiny', 'wrap'];
+
+/**
+ * One row with every font: the widths in viewer.css are for the letters of Windows, other system fonts are wider.
+ * @param {HTMLElement} toolbar @param {HTMLElement} modes
+ */
+function mdToolbarWatch(toolbar, modes) {
+  const fit = () => {
+    let steps = 0;
+    do toolbar.dataset.fit = MD_FIT_STEPS.slice(0, steps).join(' ');
+    while (toolbar.scrollWidth > toolbar.clientWidth && steps++ < MD_FIT_STEPS.length);
+  };
+  const sizes = new ResizeObserver(fit);
+  sizes.observe(toolbar);
+  sizes.observe(modes); // another font
+  new MutationObserver(fit).observe(toolbar, { subtree: true, attributeFilter: ['hidden'] });
 }
 
 /** (0.2.3) The reading column or the whole panel, in every mode; the host keeps the choice for every Markdown file. */
@@ -21975,7 +21995,7 @@ function mdtTakeSource() {
     annotations: [cm.Transaction.remote.of(true), cm.Transaction.addToHistory.of(false)],
     ...(follow ? { selection: { anchor: end }, scrollIntoView: true } : {}),
   });
-  keep?.();
+  keep?.(here);
   if (mdt.ready) mdtFollowIndent();
 }
 
@@ -22542,29 +22562,20 @@ function mdtGoToLine(line) {
   mdTocCurrentSoon();
 }
 
-/** The zoom, the width or the text above changes: the returned function puts the line at the top back. Null: not on screen, or at the very top. */
+/** The zoom, the width or the text (then with its changes) changes: the returned function puts the line at the top back. Null: not on screen, or at the very top. */
 function mdtKeep() {
   const { cm, view } = mdt;
   if (!cm || !view || !mdt.ready || view.scrollDOM.scrollTop <= 0) return null;
   const top = () => view.scrollDOM.getBoundingClientRect().top;
   const block = view.lineBlockAtHeight(top() + 1 - view.documentTop);
   const part = block.height ? (top() - view.documentTop - block.top) / block.height : 0;
-  const line = view.state.doc.lineAt(block.from);
-  const { lines } = view.state.doc;
-  const text = line.text;
-  return () => {
-    const { doc } = view.state;
-    // The lines above may be more or fewer now: the same text nearest to its old place.
-    let number = clamp(line.number, 1, doc.lines);
-    if (doc.line(number).text !== text) {
-      const moved = clamp(line.number + doc.lines - lines, 1, doc.lines);
-      if (doc.line(moved).text === text) number = moved;
-    }
-    const at = doc.line(number).from;
+  return (/** @type {import('@codemirror/state').ChangeSet | undefined} */ changes = undefined) => {
+    const at = view.state.doc.lineAt(changes ? changes.mapPos(block.from, 1) : block.from).from;
     view.requestMeasure();
     view.dispatch({ effects: cm.EditorView.scrollIntoView(at, { y: 'start', yMargin: 0 }) });
     view.coordsAtPos(at);
-    view.scrollDOM.scrollTop += part * view.lineBlockAt(at).height + (mdt.find?.room ?? 0);
+    const now = view.lineBlockAt(at);
+    view.scrollDOM.scrollTop += part * now.height - (top() - view.documentTop - now.top); // scrollIntoView rounds, and leaves room for the find bar
   };
 }
 
