@@ -351,7 +351,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
     });
   });
 
-  test('Edit mode keeps Ctrl+F: the bar does not open there, and a switch to Edit closes it; the button works too', async (h) => {
+  test('a switch to Edit closes the bar; Ctrl+F and the button open it there (0.2.4)', async (h) => {
     await h.use(mdHost('find.md', '# A\n\nneedle\n'), {}, async (view) => {
       await view.page.click('.md-find-btn');
       await view.settle();
@@ -367,9 +367,9 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
         document.querySelector('.md-wysiwyg .ProseMirror').dispatchEvent(e);
         return e.defaultPrevented;
       });
-      assert.equal(prevented, false);
-      assert.equal((await findState(view)).open, false);
-      assert.equal(await view.eval(() => document.querySelector('.md-find-btn').getClientRects().length), 0);
+      assert.equal(prevented, true);
+      assert.equal((await findState(view)).open, true);
+      assert.equal(await view.eval(() => document.querySelector('.md-find-btn').getClientRects().length), 1);
     });
   });
 

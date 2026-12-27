@@ -11,6 +11,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 #### Markdown (`.md`)
 
+- **Edit: you see what you move.** Point at the handle beside a block: a frame shows exactly what will move. A heading moves
+  with its whole section, a list item with its sub-items.
+- **Edit: a clear line shows where it will land.** Where it cannot go (inside itself, in a table, in a code block, above the
+  front matter), there is no line, the pointer says "not allowed", and nothing changes. Escape stops the move.
+- Edit: the page scrolls when you hold a part near its top or bottom edge. After the drop the part lights up for a moment,
+  and one undo brings it back.
+- Edit: **Find** (Ctrl+F) works here too, with the same bar and keys as in the Preview. When you close it, the match is
+  selected in the text.
+- Edit: **Alt+Up** and **Alt+Down** move the block, the section or the list item of the cursor.
+- Edit: a click on the handle of a heading selects its whole section, so you can copy, cut or delete it.
 - **Text edit is now part of the FileStudio tab**: Preview, Edit and Text edit are three modes of one panel. Before, Text edit
   closed the tab and opened VS Code's text editor. You see the Markdown source with colours, line numbers and wrapped lines.
 - The line at the top and the caret stay at the same place when you switch between the three modes.
@@ -38,6 +48,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 #### Markdown (`.md`)
 
+- Edit: a moved part keeps its own text in the file. Before, it could get other list marks or line breaks. Two lists that
+  come together stay two lists: one of them gets another list mark.
+- Edit: a move that would put a part inside another one in the file is refused, and the page says why.
+- Edit: text with a space at the end of a line, or with a line break written as two spaces, is now normal text that you can
+  edit. Before, it was shown as Markdown source. The spaces stay in the file.
+- Edit: Ctrl+click on a link to a heading also puts the cursor there.
 - When editing is switched off in the settings, or the file has more than 2 million characters, the Text edit button still
   opens VS Code's own text editor.
 - The setting **Double Click To Text Edit** opens the new Text edit at the line you click.
@@ -56,6 +72,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - After a zoom, the link button of a heading could stay over other text. It is now always beside its heading.
 - Edit mode: the "/" menu that you close with Escape stays closed. Before, it could open again a moment later.
 - A change that you undo or save very quickly no longer locks a normal file with the question "Edit anyway".
+- Edit: the handle beside a block does not cover text any more, also in a narrow panel. It stays beside its block when you
+  zoom or scroll.
+- Edit: undo and redo put the cursor back where you typed.
+- Edit: Enter right after a click works where you clicked. Before, a fast key could work at the old place of the cursor.
+- Edit: a heading between two lists can be deleted. Before, the change was refused.
+- Edit: Enter, Backspace and moving a list item keep the line breaks and the spaces at line ends of the other lines.
 
 #### Spreadsheets (`.xlsx`)
 

@@ -3927,6 +3927,15 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   gap: 7px;
   padding-inline: 10px 12px;
 }
+/* Find and the zoom are here too now: only the icon, until they go to the "More" menu. */
+@media (min-width: 601px) and (max-width: 720px) {
+  .md-insert-btn {
+    padding-inline: 7px;
+  }
+  .md-insert-btn > span:not(.fv-icon) {
+    display: none;
+  }
+}
 @media (max-width: 260px) {
   .md-view-tools {
     display: none; /* no room for Back either */
@@ -4591,6 +4600,107 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   height: 28px;
   color: var(--fs-muted);
 }
+.md-wysiwyg .milkdown .milkdown-block-handle .operation-item svg {
+  width: 16px;
+  height: 16px;
+}
+.md-wysiwyg .milkdown .milkdown-block-handle .operation-item:hover {
+  color: var(--fs-ink);
+}
+.md-wysiwyg .milkdown .milkdown-block-handle .operation-item:last-child {
+  cursor: grab;
+  touch-action: none;
+}
+/* The free space beside the text is small: only the grip (Insert is in the toolbar, and "/" in the text). The front matter does not move. */
+.md-wysiwyg .milkdown .md-move-one:not(.md-move-off) .operation-item:first-child,
+.md-wysiwyg .milkdown .md-move-off .operation-item:last-child {
+  display: none;
+}
+.md-wysiwyg .milkdown .md-move-thin .operation-item {
+  width: 14px;
+}
+/* What moves: a frame around it while the pointer is on the handle, dimmed while it is held, a short glow at its new place. */
+.md-wysiwyg .milkdown .md-move-box {
+  position: absolute;
+  z-index: 5;
+  box-sizing: border-box;
+  border: 1.5px solid var(--fs-accent);
+  border-radius: var(--fs-r-control);
+  background: color-mix(in srgb, var(--fs-accent) 7%, transparent);
+  pointer-events: none;
+}
+.md-wysiwyg .milkdown .md-move-drag {
+  border-style: dashed;
+  background: color-mix(in srgb, var(--fs-page) 55%, transparent);
+}
+.md-wysiwyg .milkdown .md-move-done {
+  animation: md-move-done 1.1s ease-out forwards;
+}
+@keyframes md-move-done {
+  30% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+/* Where it lands */
+.md-wysiwyg .milkdown .md-move-line {
+  position: absolute;
+  z-index: 6;
+  border-radius: 2px;
+  background: var(--fs-accent);
+  pointer-events: none;
+}
+.md-wysiwyg .milkdown .md-move-line::before {
+  position: absolute;
+  top: 50%;
+  left: -5px;
+  box-sizing: border-box;
+  width: 9px;
+  height: 9px;
+  border: 2px solid var(--fs-accent);
+  border-radius: 50%;
+  background: var(--fs-page);
+  content: "";
+  transform: translateY(-50%);
+}
+.md-wysiwyg .milkdown :is(.md-move-box, .md-move-line)[hidden] {
+  display: none;
+}
+.md-move-label {
+  position: fixed;
+  z-index: 60;
+  top: 0;
+  right: auto;
+  left: 0;
+  overflow: hidden;
+  max-width: min(280px, 60vw);
+  padding: 4px 10px;
+  font: 12px / 1.5 var(--fv-ui-font);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+body.md-moving,
+body.md-moving * {
+  cursor: grabbing !important;
+  user-select: none;
+}
+body.md-moving .milkdown .milkdown-block-handle {
+  opacity: 0;
+}
+/* The line of a table for a new row looks like the place for the drop. */
+body.md-moving .milkdown .milkdown-table-block .handle {
+  visibility: hidden;
+}
+body.md-move-no,
+body.md-move-no * {
+  cursor: not-allowed !important;
+}
+body.md-move-no .md-move-label {
+  text-decoration: line-through;
+}
 /* The "/" menu: one list with the names of its parts. Its tabs had the same names again. */
 .md-wysiwyg .milkdown .milkdown-slash-menu .tab-group {
   display: none;
@@ -4840,6 +4950,10 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-wysiwyg .milkdow
 /* ----- MARKDOWN: EDIT MOTION ----- */
 /* The parts of Crepe: no motion with Reduce Motion, in the OS setting or VS Code's. */
 @media (prefers-reduced-motion: reduce) {
+  .md-wysiwyg .milkdown .md-move-done {
+    animation: none;
+  }
+
   .md-wysiwyg .crepe-drop-cursor,
   .md-wysiwyg .milkdown-table-block :is(.handle, .add-button) {
     transition: none !important;
@@ -4852,6 +4966,9 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-wysiwyg .milkdow
   .md-wysiwyg .prosemirror-virtual-cursor-animation {
     animation: none !important;
   }
+}
+body.vscode-reduce-motion .md-wysiwyg .milkdown .md-move-done {
+  animation: none;
 }
 body.vscode-reduce-motion .md-wysiwyg .prosemirror-virtual-cursor-animation {
   animation: none !important;

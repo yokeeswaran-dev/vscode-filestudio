@@ -222,6 +222,23 @@ test('an edit changes only the typed word: one applyEdit, the answer carries the
   assert.equal(update.html, '');
 });
 
+test('a move is refused with its reason when a block would become a part of another one; wrong places are invalid', async () => {
+  const opened = await openMd('move.md', '  foo\n\n- list\n');
+  await setMode(opened, 'wysiwyg');
+  T.calls.length = 0;
+  const send = async (blocks, editId) => {
+    const oldText = opened.document.getText();
+    opened.panel.send({ type: 'edit', editId, baseVersion: opened.document.version, intent: { kind: 'mdText', edits: [{ start: 0, end: oldText.length, oldText, text: '- list\n\n  foo\n' }], blocks } });
+    return waitFor(() => opened.panel.posted.find((m) => m.type === 'editResult' && m.editId === editId), 3000, 'editResult');
+  };
+  const refused = await send([[0, 6], [8, 13]], 901);
+  assert.deepEqual([refused.accepted, refused.code], [false, 'blocked']);
+  assert.match(refused.reason, /^It cannot go there/);
+  assert.equal((await send([[0, 'x']], 902)).code, 'invalid');
+  assert.deepEqual(callsOf('applyEdit'), []);
+  assert.equal(opened.document.getText(), '  foo\n\n- list\n');
+});
+
 test('several edits in one message are one WorkspaceEdit (one undo step)', async () => {
   const opened = await openMd('multi.md', DOC);
   await setMode(opened, 'wysiwyg');

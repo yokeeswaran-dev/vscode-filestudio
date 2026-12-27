@@ -903,7 +903,7 @@ H.suite('markdown reader: Text edit has the same tools (0.2.4)', ({ test }) => {
       const names = (s) => view.eval((s) => [...document.querySelectorAll(`${s} [aria-pressed]`)].map((b) => [b.getAttribute('aria-label'), b.title, b.querySelector('svg').innerHTML]), s);
       assert.deepEqual(await names('.mdt-find'), await names('.md-find'));
       await toEdit(view);
-      assert.equal(await box(view, '.md-find-btn'), null);
+      assert.ok(await box(view, '.md-find-btn'));
       assert.ok(await box(view, '.md-zoom'));
       await view.page.click('.md-mode-btn[data-mode="preview"]');
       await until(view, () => !document.querySelector('.md-view').hidden);

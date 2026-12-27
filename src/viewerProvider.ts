@@ -940,6 +940,15 @@ function editMdTextEdits(value: unknown, budget: EditTextBudget): MdTextEdit[] {
   return edits;
 }
 
+/** The places of blocks after a move. */
+function editMdBlocks(value: unknown): [number, number][] {
+  if (!Array.isArray(value) || value.length > 100_000) badEdit();
+  return value.map((item: unknown): [number, number] => {
+    if (!Array.isArray(item) || item.length !== 2) badEdit();
+    return [editIndex(item[0], MAX_INDEX), editIndex(item[1], MAX_INDEX)];
+  });
+}
+
 /** Intent kinds each view can send (a message for another document kind is `invalid`). Views not listed: none. */
 const SHEET_INTENTS: ReadonlySet<string> = new Set([
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
@@ -1044,7 +1053,7 @@ function editIntentOf(value: unknown, kind: ViewKind | undefined, budget: EditTe
     case 'tabColor':
       return { kind: 'tabColor', sheetId: editSheetId(value.sheetId, kind), argb: value.argb === null ? null : editArgb(value.argb) };
     case 'mdText':
-      return { kind: 'mdText', edits: editMdTextEdits(value.edits, budget), ...(value.raw === true ? { raw: true } : {}) };
+      return { kind: 'mdText', edits: editMdTextEdits(value.edits, budget), ...(value.raw === true ? { raw: true } : {}), ...(value.blocks === undefined ? {} : { blocks: editMdBlocks(value.blocks) }) };
     default:
       return badEdit(); // unknown kind
   }
@@ -6984,6 +6993,7 @@ const MD_TOO_LARGE = 'This file is too large for Edit mode. Use Text edit to cha
 /** (0.2.1, B2) Above the weight limit (tables and lists count more than paragraphs, see markdownWeight) WYSIWYG is off too. */
 const MD_TOO_HEAVY = `This file is too heavy for Edit mode (limit ${MD_WEIGHT_LIMIT.toLocaleString('en-US')} weight points: a paragraph is 1, a table row about 1.5). Use Text edit to change the Markdown source.`;
 const MD_OTHER_PARTS = 'This change would also change other parts of the file; it was not applied.';
+const MD_MOVE_REFUSED = 'It cannot go there: in the file it would become a part of the text beside it. Nothing was moved.';
 /** `onWillSaveTextDocument` waits this long for the webview's last typing; then the save goes on without it. */
 const MD_FLUSH_TIMEOUT_MS = 1_000;
 /** (0.2.1 B5) How long Save waits for a cell editor to commit its draft. */
@@ -7661,14 +7671,14 @@ class MarkdownView {
       return;
     }
     // (Text the user typed may change anything; the check is for what the Edit mode editor writes.)
-    const verdict = raw ? { ok: true as const } : verifyMdEdit(text, fixed, newText);
+    const verdict = raw ? { ok: true as const } : verifyMdEdit(text, fixed, newText, msg.intent.blocks);
     if (!verdict.ok) {
       getLog().warn(
         `[markdown] Edit ${msg.editId} of ${this.session.fileName} would change other parts of the file (` +
           verdict.bad.slice(0, 5).map((b) => `${b.kind} at line ${b.line + 1}`).join(', ') +
           '): refused',
       );
-      this.rejectMdEdit(msg, 'blocked', MD_OTHER_PARTS, true);
+      this.rejectMdEdit(msg, 'blocked', msg.intent.blocks ? MD_MOVE_REFUSED : MD_OTHER_PARTS, true);
       return;
     }
     const workspaceEdit = new vscode.WorkspaceEdit();

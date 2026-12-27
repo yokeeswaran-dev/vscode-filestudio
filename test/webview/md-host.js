@@ -108,7 +108,8 @@ function mdHost(fileName, text, opts = {}) {
         } catch {
           return reject('invalid', 'FileStudio could not read this change. Nothing was changed.');
         }
-        if (!msg.intent.raw && !M.verifyMdEdit(host.text, fixed, next).ok) return reject('blocked', 'This change would also change other parts of the file; it was not applied.');
+        const { raw, blocks } = msg.intent;
+        if (!raw && !M.verifyMdEdit(host.text, fixed, next, blocks).ok) return reject('blocked', blocks ? 'It cannot go there: in the file it would become a part of the text beside it. Nothing was moved.' : 'This change would also change other parts of the file; it was not applied.');
         host.undoStack.push(host.text);
         host.redoStack.length = 0;
         host.edits.push(fixed);
