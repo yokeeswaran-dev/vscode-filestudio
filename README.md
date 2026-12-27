@@ -5,6 +5,28 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 
 ⚡ Fast · 🔒 Offline and private · 🎨 Follows your VS Code theme · ⌨️ Keyboard and screen-reader friendly
 
+![An Excel workbook in FileStudio, with the toolbar, the formula bar, sheet tabs and the status bar](assets/screenshots/spreadsheet.png)
+
+**Markdown in three modes, in one tab:** read it, edit the formatted page, or edit the source.
+
+![Markdown Preview with the table of contents](assets/screenshots/markdown.png)
+
+<p align="center">
+  <img src="assets/screenshots/markdown-edit.png" width="49%" alt="Markdown Edit: a section is moved, a frame shows what moves and a line shows where it will land">
+  <img src="assets/screenshots/markdown-text.png" width="49%" alt="Markdown Text edit: the source with colours and line numbers, in a dark theme">
+</p>
+
+**PDF, PowerPoint and Word**, without Microsoft Office. Light or dark, as your VS Code theme.
+
+<p align="center">
+  <img src="assets/screenshots/pdf.png" width="49%" alt="PDF viewer with the outline, in a dark theme">
+  <img src="assets/screenshots/pptx.png" width="49%" alt="PowerPoint viewer with thumbnails, charts and speaker notes, in a dark theme">
+</p>
+<p align="center">
+  <img src="assets/screenshots/docx.png" width="49%" alt="Word document with a table, quotes and code">
+  <img src="assets/screenshots/spreadsheet-dark.png" width="49%" alt="The same Excel workbook in a dark theme">
+</p>
+
 ---
 
 ## 📂 Supported files
@@ -18,31 +40,19 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 | 📽️ | **PowerPoint presentations** | `.pptx` `.pptm` `.ppsx` `.ppsm` `.potx` `.potm` | view |
 | 📝 | **Markdown** | `.md` `.markdown` | view and edit |
 
-## 🆕 What's new in 0.2.3
+## 🆕 What's new in 0.2.4
 
-**A new, modern look for all formats.** Calm toolbars, larger buttons, and the same menus and Find bar everywhere. In a narrow
-panel the tools stay on one line, and the rest is in a **More** menu (`…`).
+**The Markdown release.**
+- **Text edit in the same tab:** Preview, Edit and Text edit are now three modes of one tab. Your reading place, the cursor and
+  undo go along when you switch.
+- **Move parts of a page in Edit:** drag the handle beside a block. A frame shows what moves (a heading takes its whole section
+  along), and a line shows where it will land. **Alt+Up** and **Alt+Down** do the same.
+- **Find in all three modes**, with match case, whole word and marks beside the scroll bar. Text edit also has **Replace**.
+- **Zoom in all three modes**, with a **Reset** button. The text you read stays in its place.
+- **Table of contents:** a calmer look, and you can drag its border to change the width.
+- **Back to top** button, number of words and reading time.
 
-**Excel (`.xlsx`)**
-- **Colours:** a palette of 40 colours, and the other colours of the sheets you opened under **In this file**.
-- **Number formats:** the menu shows your own value in each format. New: Thousands, Whole number, Euro, Pound, Rupee and
-  ISO date.
-- **Borders:** **Outside borders** and **Thick outside borders** around the selected cells.
-- **Sort and filter** button in the toolbar, and a search box in long filter lists.
-- **White page:** shows the sheet on white in a dark theme. **All sheets:** a list of the sheets when there are many.
-- **Copy** and **Paste** in the right-click menu.
-
-**Markdown (`.md`)**
-- An easy-to-read text column, or the whole panel with **Full width**. **Edit** has the same look as the **Preview**.
-- **Search the headings** in the table of contents, and **copy a link** to a heading.
-- **Insert** button in Edit, and **Start writing** in an empty file. Code blocks keep their colours in Edit.
-
-**Word, PDF and PowerPoint**
-- Word text is larger and easier to read. PDF and PowerPoint have clearer toolbars, outline, thumbnails and notes.
-
-Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
-
-![FileStudio showing an Excel workbook](assets/screenshots/spreadsheet.png)
+The [changelog](CHANGELOG.md) has all changes.
 
 ## ✨ Features
 
@@ -103,54 +113,62 @@ Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
   menu (`…`).
 
 ### 📝 Markdown preview and editor
-- GitHub-style preview with **math (KaTeX)**, **Mermaid diagrams**, code highlighting and clickable task lists.
-- Each diagram has a small toolbar on hover or focus: **zoom**, **pan**, **fit to screen**, **copy**, **save as SVG or
-  PNG**, **open in a new tab** and **full screen**. It does not move the text. The Preview looks the same as the **Edit** mode.
-- The text is in a centred column that is easy to read. The **Full width** button in the toolbar gives it the whole panel
-  (a narrow panel is always used in full, so the button is not there). FileStudio remembers your choice.
-- Drag the **bottom edge of a diagram** to change its height, or Tab to the edge and press the up and down arrow keys. The
-  height is not saved in the file. A diagram in its own tab does not follow later edits: click the button again to update it.
-- Right-click an **image** (or Tab to it and press Enter) to **copy it as a picture**, **open** the image file, or show it in
-  **full screen** with zoom (+, -, Ctrl+wheel), pan (drag or arrow keys) and fit (0). Esc closes it.
-- Point at a **code block** to see its buttons: **Copy**, and **Wrap long lines** when a line does not fit. They stay in reach
-  while you read a long block. Wrapping changes only the view, never the file or the copied text.
-- Toolbar: **Preview**, **Edit** (edit the formatted document directly) and **Text edit** (edit the Markdown source).
-  The reading place, the caret and undo go along when you switch. **More** (`…`) > **Open in VS Code text editor** shows the file in
-  VS Code's own editor in this tab. To come back in the same mode and at the same place, press **Ctrl+Shift+V**
-  (**Cmd+Shift+V** on macOS) or click **Back to Preview** / **Back to Edit** / **Back to Text edit** in the status bar.
-- In the Preview and in Text edit: **find** with Ctrl+F (Enter / Shift+Enter: next / previous match; in Text edit Ctrl+H
-  replaces), and **zoom** with Ctrl+= / Ctrl+- /
-  Ctrl+0, Ctrl+wheel or the buttons in the toolbar. Ctrl+wheel over a diagram zooms the diagram.
-  In a narrow panel these buttons are in the **More** menu (`…`).
-- A link to another Markdown file opens in the FileStudio Preview, at the linked heading. To open it in the text editor,
-  set VS Code's `markdown.preview.openMarkdownLinks` to `inEditor`.
+
+The toolbar has three modes: **Preview**, **Edit** and **Text edit**. The reading place, the cursor and undo go along when you switch.
+
+**In all modes**
+- **Table of contents:** click a heading to jump to it. The panel follows the place you read. With 10 or more headings you can
+  search them, and collapse or expand all parts. Drag the border of the panel to change its width.
+- **Find** (Ctrl+F) with **match case** and **whole word**. Marks beside the scroll bar show where the matches are: click one to go
+  there.
+- **Zoom** with the buttons, the keys or Ctrl+wheel. The **Reset** button goes back to 100%.
+- The text is in a centred column that is easy to read. **Full width** gives it the whole panel (a narrow panel is always
+  used in full, so the button is not there). FileStudio remembers your choice.
+- The toolbar shows the **number of words** and the **reading time**, or the words in the selected text. **Back to top** shows after two
+  screens.
+- In a narrow panel, the tools that do not fit are in the **More** menu (`…`).
+
+**Preview**
+- GitHub-style page with **math (KaTeX)**, **Mermaid diagrams**, code highlighting, notes, footnotes and task lists you can click.
+
+![Markdown Preview with a Mermaid diagram, a formula and a code block, in a dark theme](assets/screenshots/markdown-dark.png)
+
+- **Diagrams** have a small toolbar when you point at them: zoom, pan, fit, copy, save as SVG or PNG, open in a new tab and full
+  screen. Drag the bottom edge to change the height (or Tab to the edge and press the up and down arrow keys). The height is
+  not saved in the file. A diagram in its own tab does not follow later edits: click the button again to update it.
+- **Images:** right-click one (or Tab to it and press Enter) to copy it as a picture, open the file, or show it in full screen with
+  zoom and pan. An image that cannot be loaded shows its file path.
+- **Code blocks** have a **Copy** button, and **Wrap long lines** when a line does not fit. Wrapping changes only the view.
+- **Links:** point at a link to see the address it opens, or at a footnote number to see its text. A link to another Markdown
+  file opens in the FileStudio Preview, at the linked heading. To open it in the text editor, set VS Code's
+  `markdown.preview.openMarkdownLinks` to `inEditor`. A link to a heading that does not exist says so.
+- **Link to a heading:** point at a heading and click the link button to copy a link such as `guide.md#install`. Or press Ctrl+C on
+  an entry of the table of contents.
+- After a jump, the **Back** button or **Alt+Left** goes back to where you were.
+- The **header row of a long table** stays at the top while you scroll through the table.
 - The Preview follows VS Code's settings `markdown.preview.breaks`, `linkify`, `typographer`, `lineHeight`, `fontSize` and
-  `fontFamily`. The Edit mode uses the same font size and family.
-- Edit writes back only the parts you change. Line endings, spaces and everything you did not touch stay as
-  they were.
-- Edit mode shows a clear text caret in the theme's cursor colour. The Preview scales with the panel: wide tables and
-  code scroll inside their block, and images get smaller.
-- In Edit mode, the **Insert** button in the toolbar, or **/** on an empty line, adds a table, a list, a code block and more.
-  Press **Esc** to close the menu without a change. An empty file has a **Start writing** button in the Preview.
-- In Edit mode, **Tab** stays in the editor. Press **Esc** (or **Shift+Tab**) to move focus out of it.
-- A **table of contents** panel: click a heading to jump to it. The panel follows the place you read and marks its heading.
-  With 10 or more headings you can search them, and collapse or expand all parts.
-- Point at a **heading** in the Preview and click the link button to copy a link to it, for example `guide.md#install`. Or
-  press Ctrl+C on an entry of the table of contents.
-- After a jump (a link, a footnote or a contents entry), the **Back** button or **Alt+Left** (**Option+Left** on macOS) goes
-  back to where you were. **Alt+Right** goes forward again. With no place to go back to, the keys work as usual in VS Code.
-- Point at a link to see the **address** it opens, or at a footnote number to see its text. A link to a heading that does not
-  exist says so in the toolbar, or at the bottom of a narrow panel.
-- An image that cannot be loaded shows a box with its **file path** as written in the document.
-- The **header row of a long table** stays at the top of the Preview while you scroll through the table.
+  `fontFamily`. Edit uses the same font size and family.
+
+**Edit**
+- Edit the formatted page directly. It looks the same as the Preview.
+- The **Insert** button, or **/** on an empty line, adds a heading, a list, a table, a code block and more. An empty file has a
+  **Start writing** button in the Preview.
+- **Move a part:** drag the handle beside a block. A frame shows what moves: a heading moves with its whole section, a list item
+  with its sub-items. A line shows where it will land. Where it cannot go, there is no line and nothing changes.
+- A click on the handle of a heading selects its whole section, so you can copy, cut or delete it.
+- Only the parts you change are written back. Line endings, spaces and everything you did not touch stay as they were.
+- **Tab** stays in the editor. Press **Esc** (or **Shift+Tab**) to move the focus out of it.
+
+**Text edit**
+- The Markdown source with colours, line numbers and wrapped lines.
+- Enter goes on with a list, Tab and Shift+Tab move a list item in or out. **Esc** and then **Tab** leaves the text.
+- **Find and Replace** (Ctrl+F, Ctrl+H), and more than one cursor (Alt+click).
+- **More** (`…`) > **Open in VS Code text editor** shows the file in VS Code's own editor in this tab. To come back in the same mode
+  and at the same place, press **Ctrl+Shift+V** (**Cmd+Shift+V** on macOS) or click **Back to Preview** / **Back to Edit** /
+  **Back to Text edit** in the status bar.
 
 ### 🔀 Works with Git
 - **Open Changes** shows the old and the new version of a workbook, document, PDF or presentation side by side.
-
-<p align="center">
-  <img src="assets/screenshots/pdf.png" width="49%" alt="PDF viewer in VS Code">
-  <img src="assets/screenshots/pptx.png" width="49%" alt="PowerPoint viewer in VS Code">
-</p>
 
 ## 🚀 Getting started
 
@@ -159,8 +177,54 @@ Very large `.xlsx` files (more than 25 MB unpacked) still open **read-only**.
 3. Markdown opens as text by default: right-click it → **Open with FileStudio**. The **Reopen as Text** button in
    the editor title bar shows the raw text of a CSV or Markdown file.
 
-Requires VS Code 1.123 or later. If you used the earlier **File Viewer** extension (`Yokeeswaran.file-viewer`),
+Requires VS Code 1.123 or later.
+
+If you used the earlier **File Viewer** extension (`Yokeeswaran.file-viewer`),
 uninstall it, so that it does not open the files instead of FileStudio.
+
+## ⌨️ Keyboard keys
+
+On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
+
+**Excel and CSV**
+
+| Key | What it does |
+| --- | --- |
+| Type, or F2 | Edit the cell (F2 keeps its text) |
+| Enter / Tab / Esc | Finish and go down / finish and go right / cancel |
+| Delete | Clear the cells |
+| Ctrl+C, Ctrl+V | Copy, paste |
+| Ctrl+B, Ctrl+I, Ctrl+U | Bold, italic, underline (`.xlsx`) |
+| Ctrl+F, Ctrl+H, F3 | Find, replace, next match |
+| Alt+Down | Column filter (`.xlsx`) |
+| Ctrl+G | Go to a cell |
+| Ctrl+Page Up / Page Down | Previous / next sheet |
+| Shift+F10 | Menu of the cell |
+
+**Markdown**
+
+| Key | Mode | What it does |
+| --- | --- | --- |
+| Ctrl+F | all | Find. Enter or Down: next match, Shift+Enter or Up: previous match |
+| Alt+C, Alt+W | all | In the find field: match case, whole word |
+| Ctrl+= / Ctrl+- / Ctrl+0 | all | Zoom in / zoom out / 100% |
+| Alt+Left, Alt+Right | Preview | Back and forward after a jump |
+| Alt+Up, Alt+Down | Edit | Move the block, the section or the list item |
+| / | Edit | Insert menu, on an empty line |
+| Ctrl+H | Text edit | Replace |
+| Ctrl+B, Ctrl+I | Edit, Text edit | Bold, italic |
+| Ctrl+K | Text edit | Link |
+| Alt+Up, Alt+Down | Text edit | Move the line |
+| Ctrl+Shift+V | VS Code text editor | Back to FileStudio |
+
+**PDF and PowerPoint**
+
+| Key | What it does |
+| --- | --- |
+| Ctrl+F, F3 | PDF: find, next match |
+| Ctrl+= / Ctrl+- / Ctrl+0 | Zoom in / zoom out / normal size |
+| Page Up / Page Down | PDF: one screen up / down. PowerPoint: previous / next slide |
+| Home / End | Start / end |
 
 ## ✏️ Editing
 
@@ -171,7 +235,7 @@ uninstall it, so that it does not open the files instead of FileStudio.
 | **FileStudio > Editing: Enabled** (`fileStudio.editing.enabled`) | on | Turn off to make every FileStudio view read-only. |
 | **FileStudio > Xlsx: Editing** (`fileStudio.xlsx.editing`) | on | Editing of `.xlsx` workbooks. |
 | **FileStudio > Csv: Editing** (`fileStudio.csv.editing`) | on | Editing of `.csv`, `.tsv`, `.psv` and `.ssv` files in the grid. |
-| **FileStudio > Markdown: Editing** (`fileStudio.markdown.editing`) | on | Edit mode and task checkboxes in Markdown. |
+| **FileStudio > Markdown: Editing** (`fileStudio.markdown.editing`) | on | Edit, Text edit and task checkboxes in Markdown. When it is off, the **Text edit** button opens VS Code's own text editor. |
 | **FileStudio > Markdown: Default Mode** (`fileStudio.markdown.defaultMode`) | Preview | The mode a Markdown file opens in: `preview` or `edit`. Old values still work: `wysiwyg` = edit, `split` = preview. FileStudio shows an **Update setting** button once; the setting changes only when you click it. |
 | **FileStudio > Markdown: Double Click To Text Edit** (`fileStudio.markdown.doubleClickToTextEdit`) | off | Double-click in the Preview to open **Text edit** at that line. |
 | **FileStudio > Xlsx: Backup On Save** (`fileStudio.xlsx.backupOnSave`) | on | Copy the file to `<name>.xlsx.bak` before the first save. An existing `.bak` is never replaced. |
@@ -293,13 +357,12 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   text is not kept.
 - Very large Markdown files are slow to open in Edit mode (a Loading message with a percentage is shown while the
   editor is built). Edit mode is turned off above 200,000 characters, 3,000 blocks, or a weight of 10,000 points (a
-  paragraph counts 1, a table row about 1.5, a list line 1): use Text edit for those. Above about 1,500 points the editor
-  uses the browser's own text caret and shows no drop line when you drag a block, to keep typing fast.
+  paragraph counts 1, a table row about 1.5, a list line 1): use Text edit for those.
 - In Markdown Edit mode, a file whose line breaks are only carriage returns (old Mac-style files) cannot be edited:
   the change is refused ("could not read this change") and nothing is written. Use Text edit.
-- In Markdown Edit mode, raw HTML, front matter and some special blocks are shown as protected blocks. You edit
-  them as plain Markdown text. A paragraph with a space at the end of a line is shown in the same way.
-- Find and zoom in Markdown work in the Preview, not in Edit mode.
+- In Markdown Edit mode, raw HTML, front matter, notes such as `> [!TIP]` and some special blocks are shown as Markdown source. You edit
+  them as plain text. A table with extra spaces in its columns is shown in the same way.
+- Text edit in the FileStudio tab works up to 2 million characters. A bigger file opens in VS Code's own text editor.
 - In Markdown Edit mode, a code block of more than about 40 lines has one colour, so typing stays fast. The Preview shows
   all colours.
 - In the Markdown Preview, the header row does not stay in view in an HTML table with a caption or joined cells, or when
@@ -318,7 +381,7 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
 
 ## 🗺️ Roadmap
 
-**0.1.x** viewer fixes · **0.2.0** to **0.2.2** editing · **0.2.3** a new look · **1.0.0** stable
+**0.1.x** viewer fixes · **0.2.0** to **0.2.2** editing · **0.2.3** a new look · **0.2.4** Markdown · **1.0.0** stable
 
 - **0.2.0:** edit cells in spreadsheets (`.xlsx`) and edit Markdown.
 - **0.2.1:** edit CSV, TSV, PSV and SSV files in the grid (cells, rows, columns, sort, Find and Replace); faster big
@@ -326,6 +389,7 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
 - **0.2.2:** rows, columns, sorting, cell formatting, sheets, and Find and Replace in `.xlsx`; an easy way back from
   Text edit, and Find, zoom and reading tools in the Markdown Preview.
 - **0.2.3:** a new look for all formats, and small new tools in `.xlsx` and Markdown.
+- **0.2.4:** Text edit in the same tab, moving blocks and sections, and Find and zoom in all Markdown modes.
 - **Under consideration (planned, no date):** calculate formulas in `.xlsx` after an edit; show more conditional
   colours; drop-down lists for data validation.
 - **Later (planned, no date):** fill PDF forms and add notes to PDF pages; change text and table cells in Word files and add

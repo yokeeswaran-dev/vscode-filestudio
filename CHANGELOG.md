@@ -14,7 +14,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Edit: you see what you move.** Point at the handle beside a block: a frame shows exactly what will move. A heading moves
   with its whole section, a list item with its sub-items.
 - **Edit: a clear line shows where it will land.** Where it cannot go (inside itself, in a table, in a code block, above the
-  front matter), there is no line, the pointer says "not allowed", and nothing changes. Escape stops the move.
+  front matter), there is no line, the pointer says "not allowed", and nothing changes. When a move would change the meaning
+  of the file, the page says why it is refused. Escape stops the move.
 - Edit: the page scrolls when you hold a part near its top or bottom edge. After the drop the part lights up for a moment,
   and one undo brings it back.
 - Edit: **Find** (Ctrl+F) works here too, with the same bar and keys as in the Preview. When you close it, the match is
@@ -28,15 +29,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   the rest of the file stay as they are.
 - In Text edit, Enter goes on with a list, Tab and Shift+Tab move a list item in or out, and **Ctrl+B**, **Ctrl+I** and **Ctrl+K**
   set bold, italic and a link. Alt+click adds one more caret. Esc and then Tab leaves the text.
-- Text edit has **find and replace** (Ctrl+F, Ctrl+H) with match case and whole word, the table of contents, zoom and
-  Full width.
+- Text edit has **find and replace** (Ctrl+F, Ctrl+H), the table of contents and Full width.
 - In a file that is not UTF-8, a character its encoding cannot hold (for example `→`) is underlined and stays out of the
   file; everything else you type is written, and a save tells you what is missing.
 - The **More** menu (`…`) has **Open in VS Code text editor**. Ctrl+Shift+V brings you back from there, as before.
 - Drag the border of the contents panel to change its width. The arrow keys work too, and a double-click brings the normal
   width back. The width is kept for every Markdown file.
 - A **Reset** button beside the zoom tools while the zoom is not 100%.
-- Edit and Text edit have the zoom of the Preview: the same value, buttons and keys.
+- The zoom also works in Edit and Text edit, with the same value, buttons and keys as in the Preview.
 - Find: buttons for match case (Alt+C) and whole word (Alt+W). Marks beside the scroll bar show where all matches are; click
   one to go there. The text you selected is put into the field, and a small sign shows when the search starts again at the
   top or the bottom.
@@ -50,7 +50,6 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 - Edit: a moved part keeps its own text in the file. Before, it could get other list marks or line breaks. Two lists that
   come together stay two lists: one of them gets another list mark.
-- Edit: a move that would put a part inside another one in the file is refused, and the page says why.
 - Edit: text with a space at the end of a line, or with a line break written as two spaces, is now normal text that you can
   edit. Before, it was shown as Markdown source. The spaces stay in the file.
 - Edit: Ctrl+click on a link to a heading also puts the cursor there.
@@ -60,7 +59,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - The contents panel has its own quiet look: a light grey background, a thin bar and bold text mark the place you read, also in
   themes with a strong list colour.
 - The contents panel marks the entry you chose, also near the end of a file. It shows your reading place again when the
-  pointer leaves it.
+  pointer leaves it. When the part you read is collapsed, its parent has the mark.
 - Find: the arrow keys Down and Up go to the next and the previous match.
 - Zoom keeps your place better: the mouse wheel keeps the point under the pointer, the keys and buttons keep the line at the top.
 - When you copy a link to a heading, "Copied" shows beside the heading or in the contents.
@@ -70,8 +69,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 #### Markdown (`.md`)
 
 - After a zoom, the link button of a heading could stay over other text. It is now always beside its heading.
-- Edit mode: the "/" menu that you close with Escape stays closed. Before, it could open again a moment later.
-- A change that you undo or save very quickly no longer locks a normal file with the question "Edit anyway".
+- Edit: the "/" menu that you close with Escape stays closed. Before, it could open again a moment later.
+- Edit: when you click **Insert** right after the file opens and then press Escape, no empty line stays in the text.
+- A change that you undo or save very quickly no longer locks a normal file with the question "Edit anyway", also in `.csv` files.
 - Edit: the handle beside a block does not cover text any more, also in a narrow panel. It stays beside its block when you
   zoom or scroll.
 - Edit: undo and redo put the cursor back where you typed.
