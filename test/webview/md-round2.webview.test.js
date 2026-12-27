@@ -122,7 +122,7 @@ H.suite('markdown round 2: links to headings, tables, empty document (0.2.3)', (
       await view.page.waitForSelector('.md-head-link.is-copied');
       assert.match(await view.eval(() => document.querySelector('.md-status').textContent), /^Link copied: my%20notes\.md#two-words$/);
       await view.page.hover('.md-article p');
-      assert.equal(await hidden(), true);
+      await view.page.waitForFunction(() => document.querySelector('.md-head-link').hidden, { timeout: 10000 }); // after "Copied"
       assert.equal(await view.eval(() => document.querySelector('.md-article').innerHTML), text);
       await view.page.click('.md-toc-btn');
       await view.page.keyboard.down('Control');

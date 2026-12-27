@@ -358,7 +358,7 @@ Text ${i} c.${' and some more'.repeat(20)}
       await waitEditor(view);
       await rows('wysiwyg');
       await view.page.click('.fv-more');
-      assert.deepEqual(await menu(), ['Insert', 'Open in VS Code text editor']);
+      assert.deepEqual(await menu(), ['Insert', 'Zoom out', 'Reset zoom (100%)', 'Zoom in', 'Open in VS Code text editor']);
       await view.page.keyboard.press('End');
       await view.page.keyboard.press('Enter');
       await view.settle();

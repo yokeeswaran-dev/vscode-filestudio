@@ -149,6 +149,8 @@ export interface MdPreviewSettings {
   doubleClickToTextEdit?: boolean;
   /** (0.2.3) The "Full width" button of the toolbar is on: no reading column. */
   fullWidth?: boolean;
+  /** (0.2.4) The width (px) of the contents panel, when the user changed it. */
+  tocWidth?: number;
 }
 
 /** Every modal question the host asks (`ask()`); integration tests answer them through the test API. */
@@ -463,6 +465,8 @@ export type WebviewMessage =
   | { type: 'setMode'; mode: MarkdownModeRequest; line?: number }
   /** (0.2.3) Markdown: the "Full width" button. The choice is kept for every Markdown file. */
   | { type: 'setFullWidth'; on: boolean }
+  /** (0.2.4) Markdown: the width (px) of the contents panel, kept for every Markdown file; null = the normal one. */
+  | { type: 'setTocWidth'; width: number | null }
   /** (0.2.2) The editor of Edit (or of Text edit: `mode`) did not load: load the page again and open it at `line`. A page cannot load a broken module twice. */
   | { type: 'reloadPage'; line?: number; mode?: 'text' }
   /** P6 WYSIWYG: answer to `flushRequest`, sent after the flush's edit message. */
@@ -1217,6 +1221,10 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
     }
     case 'setFullWidth':
       return kind === 'markdown' && typeof raw.on === 'boolean' ? { type: 'setFullWidth', on: raw.on } : undefined;
+    case 'setTocWidth': {
+      const width = raw.width === null ? null : toInt(raw.width, MD_TOC_WIDTH_MIN, MD_TOC_WIDTH_MAX);
+      return kind === 'markdown' && width !== undefined ? { type: 'setTocWidth', width } : undefined;
+    }
     case 'reloadPage': {
       if (kind !== 'markdown') return undefined;
       const line = toInt(raw.line, 0, MD_MAX_LINE - 1);
@@ -6723,6 +6731,10 @@ const MD_PREVIEW_SETTINGS = [
 /** (0.2.3) Where VS Code keeps the choice of the "Full width" button (globalState), and the open views that follow it. */
 let mdMemory: vscode.Memento | undefined;
 const MD_FULL_WIDTH_KEY = 'markdown.fullWidth';
+/** (0.2.4) The width of the contents panel, kept and followed in the same way. */
+const MD_TOC_WIDTH_KEY = 'markdown.tocWidth';
+const MD_TOC_WIDTH_MIN = 100;
+const MD_TOC_WIDTH_MAX = 1000;
 const mdWidthFollowers = new Set<() => void>();
 
 /** The options of one Preview rendering, from VS Code's own Markdown preview settings. */
@@ -6749,6 +6761,7 @@ function mdPreviewSettings(document: vscode.TextDocument): MdPreviewSettings {
   const family = mdUserSetting(document, 'fontFamily');
   const fontFamily = typeof family === 'string' ? family.trim() : '';
   const lineHeight = vscode.workspace.getConfiguration('markdown.preview', uri).get<unknown>('lineHeight');
+  const tocWidth = mdMemory?.get<unknown>(MD_TOC_WIDTH_KEY);
   return {
     // 0.6 is the smallest line height of VS Code's own preview too.
     ...(typeof lineHeight === 'number' && Number.isFinite(lineHeight) && lineHeight !== MD_DEFAULT_LINE_HEIGHT ? { lineHeight: Math.max(0.6, lineHeight) } : {}),
@@ -6756,6 +6769,7 @@ function mdPreviewSettings(document: vscode.TextDocument): MdPreviewSettings {
     ...(fontFamily && fontFamily.length <= 500 ? { fontFamily } : {}),
     ...(vscode.workspace.getConfiguration('fileStudio', uri).get<boolean>('markdown.doubleClickToTextEdit') === true ? { doubleClickToTextEdit: true } : {}),
     ...(mdMemory?.get<unknown>(MD_FULL_WIDTH_KEY) === true ? { fullWidth: true } : {}),
+    ...(typeof tocWidth === 'number' && Number.isFinite(tocWidth) ? { tocWidth } : {}),
   };
 }
 
@@ -7330,6 +7344,10 @@ class MarkdownView {
         return this.toggleTask(msg);
       case 'setFullWidth':
         void mdMemory?.update(MD_FULL_WIDTH_KEY, msg.on);
+        for (const follow of mdWidthFollowers) if (follow !== this.sendPreviewSettings) follow();
+        return;
+      case 'setTocWidth':
+        void mdMemory?.update(MD_TOC_WIDTH_KEY, msg.width ?? undefined);
         for (const follow of mdWidthFollowers) if (follow !== this.sendPreviewSettings) follow();
         return;
       case 'saveDiagram':

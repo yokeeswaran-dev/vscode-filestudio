@@ -23,6 +23,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - In a file that is not UTF-8, a character its encoding cannot hold (for example `→`) is underlined and stays out of the
   file; everything else you type is written, and a save tells you what is missing.
 - The **More** menu (`…`) has **Open in VS Code text editor**. Ctrl+Shift+V brings you back from there, as before.
+- Drag the border of the contents panel to change its width. The arrow keys work too, and a double-click brings the normal
+  width back. The width is kept for every Markdown file.
+- A **Reset** button beside the zoom tools while the zoom is not 100%.
+- Edit and Text edit have the zoom of the Preview: the same value, buttons and keys.
+- Find: buttons for match case (Alt+C) and whole word (Alt+W). Marks beside the scroll bar show where all matches are; click
+  one to go there. The text you selected is put into the field, and a small sign shows when the search starts again at the
+  top or the bottom.
+- **Back to top** shows after two screens. It is beside the text, or in the toolbar when there is no room.
+- The toolbar shows the number of words and the reading time, or the number of words in the selected text. In a narrow
+  panel they are at the end of the contents.
 
 ### Changed
 
@@ -31,6 +41,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - When editing is switched off in the settings, or the file has more than 2 million characters, the Text edit button still
   opens VS Code's own text editor.
 - The setting **Double Click To Text Edit** opens the new Text edit at the line you click.
+- The contents panel has its own quiet look: a light grey background, a thin bar and bold text mark the place you read, also in
+  themes with a strong list colour.
+- The contents panel marks the entry you chose, also near the end of a file. It shows your reading place again when the
+  pointer leaves it.
+- Find: the arrow keys Down and Up go to the next and the previous match.
+- Zoom keeps your place better: the mouse wheel keeps the point under the pointer, the keys and buttons keep the line at the top.
+- When you copy a link to a heading, "Copied" shows beside the heading or in the contents.
+
+### Fixed
+
+#### Markdown (`.md`)
+
+- After a zoom, the link button of a heading could stay over other text. It is now always beside its heading.
 
 ## [0.2.3] - 2026-12-26
 

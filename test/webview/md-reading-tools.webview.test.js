@@ -336,10 +336,7 @@ H.suite('markdown contents panel follows the reading place (T2)', ({ test }) => 
 
   for (const theme of THEMES) {
     test(`${theme}: the marked entry is easy to see and to read`, async (h) => {
-      // The value of VS Code's own themes (themes.json has not this one).
-      const bg = { light: '#e4e6f1', dark: '#37373d', hcl: 'rgba(15, 74, 133, 0.1)' }[theme];
       await h.use(mdHost('book.md', TOC_DOC), { theme }, async (view) => {
-        if (bg) await view.eval((bg) => document.documentElement.style.setProperty('--vscode-list-inactiveSelectionBackground', bg), bg);
         await openToc(view);
         const s = await view.eval((source) => {
           const f = new Function(`return (${source})`)();
@@ -347,7 +344,7 @@ H.suite('markdown contents panel follows the reading place (T2)', ({ test }) => 
           return { ratio: f(c.color, c.backgroundColor), bg: c.backgroundColor, line: c.textDecorationLine };
         }, contrastOf.toString());
         assert.ok(s.ratio >= 4.5, JSON.stringify(s));
-        if (bg) assert.notEqual(s.bg, 'rgba(0, 0, 0, 0)');
+        assert.notEqual(s.bg, 'rgba(0, 0, 0, 0)');
         if (theme.startsWith('hc')) assert.equal(s.line, 'underline');
       });
     });

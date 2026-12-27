@@ -528,20 +528,22 @@ H.suite('markdown preview: zoom (M2)', ({ test }) => {
     });
   });
 
-  test('zoom belongs to the Preview: in Edit mode the keys do nothing and the buttons are hidden', async (h) => {
+  test('Edit mode has the zoom of the Preview: the keys and the buttons (0.2.4)', async (h) => {
     await h.use(mdHost('zoom.md', '# A\n\ntext\n'), {}, async (view) => {
       await press(view, 'Control+Equal');
       await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
       await view.page.waitForSelector('.md-wysiwyg .ProseMirror', { timeout: 30000 });
       await view.settle();
-      assert.equal(await view.eval(() => document.querySelector('.md-zoom').getClientRects().length), 0);
+      assert.equal(await view.eval(() => document.querySelector('.md-zoom').getClientRects().length), 1);
+      assert.equal(await zoomLabel(view), '110%');
       const prevented = await view.eval(() => {
         const e = new KeyboardEvent('keydown', { key: '=', code: 'Equal', ctrlKey: true, bubbles: true, cancelable: true });
         document.querySelector('.md-wysiwyg .ProseMirror').dispatchEvent(e);
         return e.defaultPrevented;
       });
-      assert.equal(prevented, false);
-      assert.equal(await view.eval(() => document.querySelector('.md-wysiwyg').currentCSSZoom), 1);
+      assert.equal(prevented, true);
+      assert.equal(await zoomLabel(view), '125%');
+      assert.equal(await view.eval(() => document.querySelector('.md-wysiwyg').currentCSSZoom), 1, 'only the page is zoomed');
     });
   });
 
