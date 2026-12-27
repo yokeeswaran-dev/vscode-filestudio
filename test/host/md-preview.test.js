@@ -204,6 +204,23 @@ test('Full width: the choice is kept in globalState for every Markdown file, and
   assert.equal(a.document.getText(), DOC);
 });
 
+test('0.2.4: the width of the contents is kept for every Markdown file; open views follow; a double-click forgets it', async () => {
+  const kept = new Map();
+  new host.TextViewerProvider(extensionUri, 'markdown', { get: (key) => kept.get(key), update: async (key, value) => void (value === undefined ? kept.delete(key) : kept.set(key, value)) });
+  const a = await openMd('toc-a.md');
+  const b = await openMd('toc-b.md');
+  assert.equal(a.init.preview?.tocWidth, undefined);
+  a.panel.posted.length = b.panel.posted.length = 0;
+  a.panel.send({ type: 'setTocWidth', width: 340 });
+  assert.equal((await waitFor(() => lastOf(b.panel, 'previewSettings'), 1000, 'the other view')).preview.tocWidth, 340);
+  assert.equal(lastOf(a.panel, 'previewSettings'), undefined, 'the view of the separator has it already');
+  assert.equal((await openMd('toc-c.md')).init.preview.tocWidth, 340);
+  b.panel.send({ type: 'setTocWidth', width: null });
+  await waitFor(() => !kept.size, 1000, 'forgotten');
+  assert.equal((await openMd('toc-d.md')).init.preview?.tocWidth, undefined);
+  assert.equal(a.document.getText(), DOC);
+});
+
 // ===== M8 =====
 // (Panels of earlier tests stay open: each test links to a file of its own.)
 

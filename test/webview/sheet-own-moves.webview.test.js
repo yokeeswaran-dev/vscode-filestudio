@@ -7,7 +7,6 @@ const assert = require('node:assert/strict');
 const ExcelJS = require('exceljs');
 const H = require('./harness');
 
-const sleep = H.sleep;
 const KINDS = [
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
   'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor',
@@ -144,7 +143,7 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
     host.hold();
     for (let i = 0; i < 5; i++) await click(view, 'Insert row');
     host.release();
-    await sleep(100);
+    await view.after(100);
     await view.settle();
     assert.equal(host.rowCount(), 13);
     assert.equal(await status(view), 'Inserted 1 row.');
@@ -174,7 +173,7 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
     await p.keyboard.type('new');
     await p.keyboard.press('Enter');
     host.release();
-    await sleep(100);
+    await view.after(100);
     await view.settle();
     assert.deepEqual([host.text('s1', 4, 0), host.text('s1', 5, 0)], ['r3c1', 'new']);
     // The clicked row is deleted by the edit on its way: nothing is written, and the message is not replaced.
@@ -187,7 +186,7 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
     await p.keyboard.type('lost');
     await p.keyboard.press('Enter');
     host.release();
-    await sleep(100);
+    await view.after(100);
     await view.settle();
     assert.equal(host.text('s1', 2, 0), before[1]);
     assert.match(await status(view), /was not applied/);
@@ -213,7 +212,7 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
     await view.settle();
     await p.keyboard.type('ond');
     await p.keyboard.press('Enter');
-    await sleep(100);
+    await view.after(100);
     await view.settle();
     assert.deepEqual(host.names(), ['Data', 'Second', 'Three']);
   }));
@@ -284,10 +283,10 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
     const text = await status(view);
     assert.match(text, /^Row 3 is used by formulas\..* Where: Data!E1, Data!E2, Data!E3, \+2 more\.$/);
     assert.match(await view.eval(() => document.querySelector('.fv-status-msg').title), /Data!E5\.$/);
-    await sleep(4400);
+    await view.after(4400);
     assert.equal(await status(view), text, 'still there after 4 s');
     await p.keyboard.press('ArrowDown');
-    await sleep(100);
+    await view.after(100);
     assert.equal(await status(view), '', 'gone with the next action');
     // Narrow panel, just shown: an action does not take it away before 4 s; Escape does.
     await p.setViewport({ width: 307, height: 600 });
@@ -302,7 +301,7 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
     });
     assert.deepEqual(fit, { cut: false, in: true, text });
     await p.keyboard.press('ArrowDown');
-    await sleep(100);
+    await view.after(100);
     assert.equal(await status(view), text);
     await p.keyboard.press('Escape');
     assert.equal(await status(view), '');
@@ -319,7 +318,7 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
     for (const [label, what] of [['Clear formats', 'formats'], ['Clear all', 'all']]) {
       await p.mouse.click(xy.x, xy.y, { button: 'right' });
       await view.eval((l) => [...document.querySelectorAll('.fv-menu-item')].find((x) => x.textContent.startsWith(l)).click(), label);
-      await sleep(100);
+      await view.after(100);
       assert.deepEqual(host.edits.at(-1), { kind: 'clear', sheetId: 's1', ranges: [{ r0: 1, c0: 1, r1: 1, c1: 1 }], what });
     }
   }));
@@ -384,7 +383,7 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
       if (tab) await view.eval((n) => [...document.querySelectorAll('.fv-tab')].find((t) => t.textContent === n).click(), tab);
       if (xy) await p.mouse.click(xy.x, xy.y);
       host.release();
-      await sleep(100);
+      await view.after(100);
       await view.settle();
       assert.equal(await g.activeTab(), tab ?? 'Data');
       await p.keyboard.type('77');
@@ -416,7 +415,7 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
       await p.mouse.down();
       const { version } = host;
       host.release();
-      await sleep(100);
+      await view.after(100);
       await view.settle();
       assert.equal(host.version, version + 1, 'the answer came while the button was down');
       await p.mouse.up();
@@ -446,7 +445,7 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
     await p.keyboard.type('Title');
     await g.clickTab('Two');
     host.release();
-    await sleep(100);
+    await view.after(100);
     await view.settle();
     assert.equal(await g.activeTab(), 'Two');
     assert.match(await status(view), /typed for the new sheet was not kept/);
@@ -459,7 +458,7 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
     await addSheet(view);
     await p.keyboard.type('Title');
     host.release();
-    await sleep(100);
+    await view.after(100);
     await view.settle();
     assert.match(await status(view), /No more sheets\./);
     await p.keyboard.type('x');
@@ -488,7 +487,7 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
     await p.keyboard.press('KeyS');
     await p.keyboard.up('Control');
     host.release();
-    await sleep(100);
+    await view.after(100);
     await view.settle();
     assert.equal(host.text(added(host), 0, 0), 'Title');
     assert.equal((await view.posted('edit')).at(-1).then, 'save');

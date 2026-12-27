@@ -8,6 +8,7 @@ test/**
 node_modules/**
 assets/screenshots/**
 media/viewer.js
+media/md-text-editor.js
 esbuild.js
 tsconfig.json
 .editorconfig

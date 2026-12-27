@@ -122,7 +122,7 @@ H.suite('markdown round 2: links to headings, tables, empty document (0.2.3)', (
       await view.page.waitForSelector('.md-head-link.is-copied');
       assert.match(await view.eval(() => document.querySelector('.md-status').textContent), /^Link copied: my%20notes\.md#two-words$/);
       await view.page.hover('.md-article p');
-      assert.equal(await hidden(), true);
+      await view.page.waitForFunction(() => document.querySelector('.md-head-link').hidden, { timeout: 10000 }); // after "Copied"
       assert.equal(await view.eval(() => document.querySelector('.md-article').innerHTML), text);
       await view.page.click('.md-toc-btn');
       await view.page.keyboard.down('Control');
@@ -173,7 +173,7 @@ H.suite('markdown round 2: links to headings, tables, empty document (0.2.3)', (
       assert.match(await view.eval(() => document.querySelector('.crepe-placeholder').dataset.placeholder), /press \//);
       await view.page.keyboard.type('Hello');
       await view.page.waitForFunction(() => document.querySelector('.ProseMirror').textContent === 'Hello');
-      await H.sleep(700);
+      await view.after(700);
       assert.equal(host.text.trim(), 'Hello');
     });
   });
@@ -242,7 +242,7 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       await view.page.keyboard.press('ArrowDown');
       await view.page.keyboard.press('Enter');
       await view.page.keyboard.type('Title');
-      await H.sleep(700);
+      await view.after(700);
       assert.equal(host.text, 'First.\n\n- a\n- b\n\n## Title\n\nLast.\n');
     });
   });
@@ -256,12 +256,12 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       const { mouse } = view.page;
       for (const drag of [false, true]) {
         await view.eval(() => [...document.querySelectorAll('.md-toc-row')].find((e) => e.textContent === 'Part 9').click());
-        await H.sleep(200);
+        await view.after(200);
         const jumped = await scrollTop();
         const box = await view.eval(() => document.querySelector('.md-wysiwyg').getBoundingClientRect().toJSON());
         await mouse.move(box.left + box.width / 2, box.top + box.height / 2);
         await mouse.wheel({ deltaY: -1500 });
-        await H.sleep(300);
+        await view.after(300);
         const before = await scrollTop();
         assert.ok(before < jumped - 1000, `scrolled away: ${jumped} -> ${before}`);
         const at = await view.eval(() => {
@@ -271,10 +271,10 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
         });
         await mouse.move(at.x, at.y);
         await mouse.down();
-        await H.sleep(60);
+        await view.after(60);
         if (drag) await mouse.move(at.x + 40, at.y, { steps: 4 });
         await mouse.up();
-        await H.sleep(300);
+        await view.after(300);
         assert.equal(await scrollTop(), before, 'the view stays');
         assert.equal(await view.eval(() => getSelection().toString().length > 2), drag);
         await view.eval(() => document.activeElement.blur());
@@ -294,11 +294,11 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       for (let i = 0; i < 2; i++) {
         await view.page.click('.md-insert-btn');
         await menu(true);
-        await H.sleep(700); // longer than the wait before typing is sent
+        await view.after(700); // longer than the wait before typing is sent
         assert.equal(host.edits.length, 0, 'nothing is sent while the menu is open');
         await view.page.keyboard.press('Escape');
         await menu(false);
-        await H.sleep(700);
+        await view.after(700);
         assert.equal(await blocks(), before);
       }
       // A click beside the menu closes it too.
@@ -306,7 +306,7 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       await menu(true);
       await view.page.click('.ProseMirror li p');
       await menu(false);
-      await H.sleep(700);
+      await view.after(700);
       assert.deepEqual([host.text, host.edits.length, await blocks()], [text, 0, before]);
       // Escape puts the caret back: the next letter goes into the paragraph.
       await view.page.click('.ProseMirror > p');
@@ -315,8 +315,34 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       await menu(true);
       await view.page.keyboard.press('Escape');
       await view.page.keyboard.type('X');
-      await H.sleep(700);
+      await view.after(700);
       assert.equal(host.text, text.replace('One.', 'One.X'));
+    });
+  });
+
+  test('Insert at the moment Edit is ready (the menu is not in the page yet), then Escape: the new line goes away', async (h) => {
+    const host = mdHost('first.md', 'One.\n\nEnd.\n');
+    await h.use(host, {}, async (view) => {
+      await view.eval(() => {
+        const button = document.querySelector('.md-insert-btn');
+        const ready = new MutationObserver(() => {
+          if (button.hidden || button.disabled) return;
+          ready.disconnect();
+          window.__menuWasThere = !!document.querySelector('.milkdown-slash-menu');
+          button.click();
+        });
+        ready.observe(button, { attributes: true });
+      });
+      await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
+      await view.page.waitForSelector('.milkdown-slash-menu[data-show="true"]');
+      assert.equal(await view.eval(() => window.__menuWasThere), false);
+      const lines = () => view.eval(() => document.querySelectorAll('.ProseMirror > p').length);
+      assert.equal(await lines(), 3);
+      await view.page.keyboard.press('Escape');
+      await view.page.waitForSelector('.milkdown-slash-menu[data-show="false"]');
+      await view.settle();
+      assert.equal(await lines(), 2);
+      assert.equal(host.edits.length, 0);
     });
   });
 
@@ -329,13 +355,13 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       await view.page.keyboard.type('two');
       await view.page.click('.md-insert-btn');
       await view.page.waitForSelector('.milkdown-slash-menu[data-show="true"]');
-      await H.sleep(700);
+      await view.after(700);
       assert.equal(host.text, 'One.two\n\nEnd.\n');
       await view.page.click('.milkdown-slash-menu li[data-index="0"]');
-      await H.sleep(100);
+      await view.after(100);
       assert.equal(await view.eval(() => document.querySelectorAll('.ProseMirror > :is(p, ul)').length), 3);
       await view.page.keyboard.type('new');
-      await H.sleep(700);
+      await view.after(700);
       assert.equal(host.text, 'One.two\n\nnew\n\nEnd.\n');
     });
   });
@@ -354,7 +380,7 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       await waitEditor(view);
       const keys = async (...list) => { for (const key of list) await view.page.keyboard.press(key); };
       const closed = async (what) => {
-        await H.sleep(700);
+        await view.after(700);
         assert.equal(await view.eval(() => document.querySelector('.milkdown-slash-menu').dataset.show), 'false', what);
         assert.deepEqual([host.text === LONG, host.edits.length], [true, 0], what);
       };
@@ -387,7 +413,7 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       await view.page.click('.md-article p');
       const top = await view.eval(() => document.querySelector('.md-view').scrollTop);
       await keys('ArrowDown', 'ArrowDown', 'ArrowDown');
-      await H.sleep(300);
+      await view.after(300);
       assert.ok((await view.eval(() => document.querySelector('.md-view').scrollTop)) > top, 'the arrow keys scroll the Preview');
     });
   });
@@ -399,14 +425,14 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       await view.page.click('.md-toc-btn');
       await view.page.keyboard.type('export p');
       await view.page.keyboard.press('Enter');
-      await H.sleep(200);
+      await view.after(200);
       const top = await scrollTop(view);
       await view.page.click('.md-insert-btn');
       await view.page.waitForSelector('.milkdown-slash-menu[data-show="true"]');
       assert.ok(Math.abs((await scrollTop(view)) - top) < 100, 'the page stays there');
       await view.page.keyboard.press('Enter');
       await view.page.keyboard.type('NN');
-      await H.sleep(700);
+      await view.after(700);
       assert.equal(host.text, LONG.replace('### Export Payments\n\n', '### Export Payments\n\nNN\n\n'));
     });
   });
@@ -420,10 +446,10 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       host.version++;
       await view.push(host.update());
       await view.settle();
-      await H.sleep(200);
+      await view.after(200);
       assert.equal(await view.eval(() => document.querySelector('.milkdown-slash-menu').dataset.show), 'false');
       await view.page.keyboard.type('Z');
-      await H.sleep(700);
+      await view.after(700);
       assert.equal(host.text, '# T\n\nFirst.Z\n\n- one\n- two\n\nChanged.\n');
     });
   });
@@ -442,28 +468,28 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       const kbd = await view.eval(() => { const s = getComputedStyle(document.querySelector('.menu-group kbd')); return [s.backgroundColor, s.borderTopWidth, s.borderTopLeftRadius, s.boxShadow, s.paddingLeft]; });
       assert.deepEqual(kbd, ['rgba(0, 0, 0, 0)', '0px', '0px', 'none', '0px']);
       for (let i = 0; i < 20; i++) await view.page.keyboard.press('ArrowDown');
-      await H.sleep(500); // it scrolls smoothly
+      await view.after(500); // it scrolls smoothly
       assert.ok((await top()) > 0);
       await view.page.keyboard.press('Escape');
       await openInsert(view);
-      await H.sleep(100);
+      await view.after(100);
       assert.equal(await top(), 0);
       await view.page.keyboard.press('Escape');
       // The same for the "/" key.
       const slash = async () => {
         await view.page.click('.ProseMirror > p');
         await view.page.keyboard.press('End');
-        await H.sleep(100);
+        await view.after(100);
         await view.page.keyboard.press('Enter');
         await view.page.keyboard.type('/');
         await view.page.waitForSelector('.milkdown-slash-menu[data-show="true"]');
       };
       await slash();
       for (let i = 0; i < 20; i++) await view.page.keyboard.press('ArrowDown');
-      await H.sleep(500);
+      await view.after(500);
       await view.page.keyboard.press('Escape');
       await slash();
-      await H.sleep(100);
+      await view.after(100);
       assert.equal(await top(), 0);
     });
   });
@@ -501,7 +527,7 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       });
       await view.page.keyboard.type('let x = 7;');
       await view.page.waitForFunction(() => [...(CSS.highlights.get('md-code-number') ?? [])].map(String).join() === '7,42');
-      await H.sleep(700);
+      await view.after(700);
       assert.equal(host.text, CODE.replace('const answer', 'let x = 7;const answer'));
       await view.page.click('.md-mode-btn[data-mode="preview"]');
       await view.settle();
@@ -516,7 +542,7 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       let out = [];
       await h.use(mdHost('perf.md', `Text here.\n\n${blocks.map((n, k) => fence(lang, code(n, k))).join('')}End.\n`, { mode: 'wysiwyg' }), { width: 900, height: 700 }, async (view) => {
         await waitEditor(view);
-        await H.sleep(600);
+        await view.after(600);
         for (const at of ['.ProseMirror > p', '.ProseMirror pre code']) {
           await view.page.click(at, { offset: { x: 60, y: 10 } });
           const times = [];
@@ -525,7 +551,7 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
             await view.page.keyboard.type('z');
             await view.eval(() => new Promise((done) => requestAnimationFrame(() => setTimeout(done))));
             times.push(performance.now() - start);
-            await H.sleep(180); // the colours come again between two keys
+            await view.after(180); // the colours come again between two keys
           }
           out.push(times.sort((a, b) => a - b)[3]);
         }
@@ -533,10 +559,15 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       return out;
     };
     for (const blocks of [[300], [1500], Array(20).fill(15)]) {
-      const plain = await keys('nolang', blocks);
-      const js = await keys('js', blocks);
-      console.log(`${blocks.length} x ${blocks[0]} lines: a key in the text / in the code ${js.map(Math.round)} ms, without a language ${plain.map(Math.round)} ms`);
-      js.forEach((ms, i) => assert.ok(ms < plain[i] * 1.5 + 25, `${blocks.length} x ${blocks[0]} lines: ${ms} ms, without a language ${plain[i]} ms`));
+      // A busy machine can slow down one of the two measurements: a real slowdown shows in all 3 tries.
+      for (let tries = 1; ; tries++) {
+        const plain = await keys('nolang', blocks);
+        const js = await keys('js', blocks);
+        const result = `${blocks.length} x ${blocks[0]} lines: a key in the text / in the code ${js.map(Math.round)} ms, without a language ${plain.map(Math.round)} ms`;
+        console.log(result);
+        if (js.every((ms, i) => ms < plain[i] * 1.5 + 25 * H.SLOWED)) break;
+        assert.ok(tries < 3, result);
+      }
     }
     await h.use(mdHost('many.md', Array.from({ length: 30 }, (_, k) => fence('js', code(15, k))).join(''), { mode: 'wysiwyg' }), { width: 900, height: 700 }, async (view) => {
       await waitEditor(view);

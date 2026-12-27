@@ -16,7 +16,7 @@ const changed = (host, fn) => {
 };
 const resize = async (view, width) => {
   await view.page.setViewport({ width, height: 800, deviceScaleFactor: 1 });
-  await H.sleep(300);
+  await view.after(300);
 };
 /** The side panels of both formats, with their button, the file beside them and an entry of them. */
 const SIDES = [
@@ -109,7 +109,7 @@ H.suite('Word, PDF and PowerPoint: look', ({ test }) => {
             await view.page.keyboard.press('Equal');
             await view.page.keyboard.up('Control');
           }
-          await H.sleep(100);
+          await view.after(100);
           seen.push(await zoom());
         }
         assert.ok(seen.every((z, i) => z > (seen[i - 1] ?? 0)), JSON.stringify(seen));
@@ -132,24 +132,24 @@ H.suite('Word, PDF and PowerPoint: look', ({ test }) => {
     for (const side of SIDES) {
       await h.use(side.host(), { width: 900 }, async (view) => {
         await openSide(view, side);
-        await H.sleep(700); // saved
+        await view.after(700); // saved
         await resize(view, 420);
         assert.equal(await sideOpen(view, side), false, `${side.panel} after a resize`);
         await openSide(view, side);
         await view.page.click(side.entry);
-        await H.sleep(700);
+        await view.after(700);
         assert.equal(await sideOpen(view, side), false, 'closed after a choice');
         await resize(view, 900);
         assert.equal(await sideOpen(view, side), true, 'the choice in the narrow panel is not saved');
         await resize(view, 420);
         await view.reload();
         await view.page.waitForSelector(`${side.button}:not(:disabled)`);
-        await H.sleep(700);
+        await view.after(700);
         assert.equal(await sideOpen(view, side), false, 'opened in a narrow panel');
         await resize(view, 900);
         assert.equal(await sideOpen(view, side), true);
         await view.page.click(side.button);
-        await H.sleep(700);
+        await view.after(700);
         await resize(view, 420);
         await resize(view, 900);
         assert.equal(await sideOpen(view, side), false, 'closed by the user in a wide panel');
@@ -217,7 +217,7 @@ H.suite('Word, PDF and PowerPoint: look', ({ test }) => {
     h.use(pdf(), {}, async (view) => {
       const gap = async () => {
         await ready(view);
-        await H.sleep(900);
+        await view.after(900);
         return view.eval(() => Math.round(document.querySelector('.pdfViewer .page').getBoundingClientRect().top - document.querySelector('.pdf-container').getBoundingClientRect().top));
       };
       assert.equal(await gap(), 16);

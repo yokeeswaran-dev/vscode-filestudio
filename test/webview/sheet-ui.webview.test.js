@@ -73,7 +73,7 @@ H.suite('sheet: tabs, zoom, status bar, focus, accessibility (0.1.x regressions)
       const g = H.grid(view);
       const btns = await view.page.$$('.fv-tab-scroll');
       await btns[1].click();
-      await H.sleep(300);
+      await view.after(300);
       await g.press('ArrowDown');
       const u = await g.ui();
       assert.equal(u.name, 'A2');
@@ -85,14 +85,14 @@ H.suite('sheet: tabs, zoom, status bar, focus, accessibility (0.1.x regressions)
       const g = H.grid(view);
       await g.goto('B2');
       await view.eval(() => (document.querySelector('.fv-tabs').scrollLeft = 0));
-      await H.sleep(300);
+      await view.after(300);
       const prev = await view.page.$eval('.fv-tab-scroll', (e) => {
         const r = e.getBoundingClientRect();
         return { disabled: e.disabled, x: r.left + r.width / 2, y: r.top + r.height / 2 };
       });
       assert.ok(prev.disabled, 'the previous arrow is disabled at the start');
       await view.page.mouse.click(prev.x, prev.y);
-      await H.sleep(100);
+      await view.after(100);
       await g.press('ArrowDown');
       await g.press('ArrowDown');
       assert.match(await g.focus(), /^fv-scroller/);
@@ -109,7 +109,7 @@ H.suite('sheet: tabs, zoom, status bar, focus, accessibility (0.1.x regressions)
         await view.page.keyboard.down('Control');
         await view.page.mouse.wheel({ deltaY: -100 });
         await view.page.keyboard.up('Control');
-        await H.sleep(200);
+        await view.after(200);
         zooms.push(await view.page.$eval('.fv-zoom-label', (e) => e.textContent));
       }
       assert.deepEqual(zooms, ['115%', '130%']);
@@ -168,7 +168,7 @@ H.suite('sheet: tabs, zoom, status bar, focus, accessibility (0.1.x regressions)
         if (parts.length > 1) await p.keyboard.down('Shift');
         await p.keyboard.press(parts[parts.length - 1]);
         if (parts.length > 1) await p.keyboard.up('Shift');
-        await H.sleep(60);
+        await view.after(60);
         walk.push(await g.focus());
       }
       assert.match(walk[0], /^fv-tab/, walk.join(' > '));
@@ -181,11 +181,11 @@ H.suite('sheet: tabs, zoom, status bar, focus, accessibility (0.1.x regressions)
       await p.keyboard.down('Control');
       await p.keyboard.press('g');
       await p.keyboard.up('Control');
-      await H.sleep(60);
+      await view.after(60);
       assert.match(await g.focus(), /^fv-namebox/, 'Ctrl+G');
       await p.focus('.fv-scroller');
       await p.keyboard.press('Tab');
-      await H.sleep(60);
+      await view.after(60);
       assert.match(await g.focus(), /^fv-scroller/, 'Tab in the grid');
     }));
 
@@ -194,7 +194,7 @@ H.suite('sheet: tabs, zoom, status bar, focus, accessibility (0.1.x regressions)
       const g = H.grid(view);
       const before = (await g.ui()).name;
       await view.page.click('.fv-banner-close');
-      await H.sleep(100);
+      await view.after(100);
       assert.match(await g.focus(), /^fv-scroller/);
       await g.press('ArrowDown', [], 2);
       assert.notEqual((await g.ui()).name, before);
@@ -205,7 +205,7 @@ H.suite('sheet: tabs, zoom, status bar, focus, accessibility (0.1.x regressions)
       const g = H.grid(view);
       await view.page.focus('.fv-scroller');
       await g.press('ArrowDown');
-      await H.sleep(220);
+      await view.after(220);
       const aria = await view.eval(() => {
         const grid = document.querySelector('[role=grid]');
         const cell = grid && document.getElementById(grid.getAttribute('aria-activedescendant') || '');
@@ -227,18 +227,18 @@ H.suite('sheet: tabs, zoom, status bar, focus, accessibility (0.1.x regressions)
         });
       await g.goto('E9');
       await g.press('ArrowDown'); // E10 (note)
-      await H.sleep(600);
+      await view.after(600);
       const note = await desc();
       assert.match(note.desc, /A cell note/);
       assert.ok(note.tip.length > 0, 'tooltip shown');
       await g.goto('E7');
       await g.press('ArrowDown'); // E8 (link)
-      await H.sleep(600);
+      await view.after(600);
       const link = await desc();
       assert.match(link.desc, /https:\/\/example\.com/);
       await view.clearPosted();
       await g.press('Enter', ['Control']);
-      await H.sleep(200);
+      await view.after(200);
       assert.deepEqual((await view.posted('openLink')).map((m) => m.href), ['https://example.com/']);
     }));
 
@@ -278,10 +278,10 @@ H.suite('sheet: tabs, zoom, status bar, focus, accessibility (0.1.x regressions)
       await p.keyboard.press('F6');
       assert.equal(await framed(), 'frame', 'keyboard focus');
       await p.click('.fv-namebox');
-      await H.sleep(50);
+      await view.after(50);
       assert.equal(await framed(), 'none', 'focus in the name box');
       await p.mouse.click(r.x + 200, r.y + 100);
-      await H.sleep(80);
+      await view.after(80);
       assert.equal(await framed(), 'none', 'after a mouse click');
     }));
 });

@@ -10,6 +10,16 @@ const { connection } = require('./webview-driver');
 const TABLE = `| Name | Value |\n| --- | --- |\n${Array.from({ length: 150 }, (_, i) => `| row ${i} | ${i} |`).join('\n')}\n`;
 const FILES = { 'zz-head-small.md': `# Start\n\n${TABLE}\n${'text\n\n'.repeat(60)}`, 'zz-head-large.md': `# Start\n\n${TABLE}\n${`${'Words of a paragraph. '.repeat(30)}\n\n`.repeat(700)}` };
 
+/** Waits until the scrolling has ended: the same place in 15 frames, one after another. */
+const scrollEnd = (cdp, ctx) =>
+  cdp.evaluate(ctx, async () => {
+    const view = document.querySelector('.md-view');
+    for (let last = NaN, same = 0; same < 15; last = view.scrollTop) {
+      await new Promise((r) => requestAnimationFrame(r));
+      same = view.scrollTop === last ? same + 1 : 0;
+    }
+  });
+
 suite('Markdown Preview: table headers (0.2.2, real VS Code)', () => {
   for (const [name, text] of Object.entries(FILES)) {
     test(`${name}: the header stays while the wheel scrolls through the table`, async () => {
@@ -42,7 +52,7 @@ suite('Markdown Preview: table headers (0.2.2, real VS Code)', () => {
         await cdp.send('Input.dispatchMouseEvent', { type: 'mouseWheel', ...frame, deltaX: 0, deltaY: 240 }, cdp.page);
         return (await at()).table < -1000;
       }, { message: 'the wheel to scroll into the table' });
-      await new Promise((r) => setTimeout(r, 600));
+      await scrollEnd(cdp, ctx);
       const end = await at();
       assert.ok(Math.abs(end.head) <= 1, `the header is at the top: ${JSON.stringify(end)}`);
       assert.equal(end.violations, 0);
@@ -66,7 +76,6 @@ suite('Markdown Preview: table headers (0.2.2, real VS Code)', () => {
       for (const c of cdp.contexts.values()) if (await cdp.evaluate(c, () => document.querySelector('.md-article h1')?.textContent.includes('Keys') && !!document.querySelector('.md-head-moves')).catch(() => false)) ctx = c;
       return !!ctx;
     }, { timeout: 30_000, message: 'the table in the Preview' });
-    const nap = (ms) => new Promise((r) => setTimeout(r, ms));
     const key = async (k, vk, shift = false) => {
       const e = { key: k, code: k === ' ' ? 'Space' : k, windowsVirtualKeyCode: vk, modifiers: shift ? 8 : 0 };
       await cdp.send('Input.dispatchKeyEvent', { type: k === ' ' ? 'keyDown' : 'rawKeyDown', ...e, ...(k === ' ' ? { text: ' ' } : {}) }, cdp.page);
@@ -95,7 +104,7 @@ suite('Markdown Preview: table headers (0.2.2, real VS Code)', () => {
       const seen = new Set((await shown()).rows);
       for (let i = 0; i < 5; i++) {
         await key(k, vk);
-        await nap(700); // a page scrolls smoothly
+        await scrollEnd(cdp, ctx); // a page scrolls smoothly
         for (const r of (await shown()).rows) seen.add(r);
       }
       const all = [...seen].sort((a, b) => a - b);
@@ -105,9 +114,8 @@ suite('Markdown Preview: table headers (0.2.2, real VS Code)', () => {
     await click(await shown(), 2);
     for (let i = 0; i < 24; i++) {
       await key('ArrowUp', 38, true);
-      await nap(60);
     }
-    await nap(400);
+    await scrollEnd(cdp, ctx);
     const end = await cdp.evaluate(ctx, () => {
       const { focusNode, focusOffset, anchorNode } = getSelection();
       const range = document.createRange();

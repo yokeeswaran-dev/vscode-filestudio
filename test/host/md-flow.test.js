@@ -42,10 +42,10 @@ async function setMode(opened, mode) {
   await waitFor(() => lastOf(opened.panel, 'markdownUpdate'), 3000, 'markdownUpdate');
 }
 
-/** Text edit from the panel (as the toolbar button sends it); answers the flush of Edit mode. */
+/** "Open in VS Code text editor" from the panel (as More sends it); answers the flush of Edit mode. */
 async function textEdit(opened, line) {
   opened.panel.posted.length = 0;
-  opened.panel.send({ type: 'setMode', mode: 'text', ...(line === undefined ? {} : { line }) });
+  opened.panel.send({ type: 'setMode', mode: 'vscode', ...(line === undefined ? {} : { line }) });
   const done = () => opened.tab.input instanceof vscode.TabInputText;
   await waitFor(() => {
     const flush = lastOf(opened.panel, 'flushRequest');
@@ -71,14 +71,16 @@ async function wayBack(opened, arg) {
 
 // ===== R3: the protocol =====
 
-test('R3: setMode text keeps an integer line 0 <= line < 10,000,000; a bad line is dropped (the message stays)', () => {
+test('R3: setMode text / vscode keeps an integer line 0 <= line < 10,000,000; a bad line is dropped (the message stays)', () => {
   const parse = host.parseWebviewMessage;
   assert.deepEqual(parse({ type: 'setMode', mode: 'text', line: 120 }), { type: 'setMode', mode: 'text', line: 120 });
-  assert.deepEqual(parse({ type: 'setMode', mode: 'text', line: 0 }), { type: 'setMode', mode: 'text', line: 0 });
+  assert.deepEqual(parse({ type: 'setMode', mode: 'vscode', line: 0 }), { type: 'setMode', mode: 'vscode', line: 0 });
   for (const line of [-1, 1.5, '12', 10_000_000, NaN, null]) {
     assert.deepEqual(parse({ type: 'setMode', mode: 'text', line }), { type: 'setMode', mode: 'text' }, String(line));
   }
   assert.deepEqual(parse({ type: 'setMode', mode: 'preview', line: 3 }), { type: 'setMode', mode: 'preview' });
+  assert.deepEqual(parse({ type: 'reloadPage', mode: 'text', line: 4 }, 'markdown'), { type: 'reloadPage', line: 4, mode: 'text' });
+  assert.deepEqual(parse({ type: 'reloadPage', mode: 'x' }, 'markdown'), { type: 'reloadPage' });
 });
 
 // ===== R3: FileStudio -> text =====
@@ -191,6 +193,23 @@ test('Edit did not load (reloadPage): a new page, nothing posted to the old one,
   opened.panel.send({ type: 'ready' });
   const next = await waitFor(() => lastOf(opened.panel, 'init'), 3000, 'the next init');
   assert.deepEqual([next.mode, next.startLine, next.reloaded], ['wysiwyg', undefined, undefined]);
+});
+
+test('A program file did not load (startFailed): a new page with a new nonce, once; "ready" then sends a normal init', async () => {
+  const opened = await openMd('flow-start.md');
+  const html = opened.panel.webview.html;
+  opened.panel.send({ type: 'startFailed' });
+  const next = opened.panel.webview.html;
+  assert.notEqual(next, html);
+  assert.match(next, /<body data-again data-kind="markdown">/);
+  const nonces = new Set([...next.matchAll(/nonce(?:="|-)([\w+/=-]+)/g)].map((m) => m[1]));
+  assert.equal(nonces.size, 1, 'the policy and every script have the same nonce');
+  assert.ok(!html.includes([...nonces][0]));
+  opened.panel.send({ type: 'startFailed' });
+  assert.equal(opened.panel.webview.html, next, 'only once');
+  opened.panel.posted.length = 0;
+  opened.panel.send({ type: 'ready' });
+  assert.equal((await waitFor(() => lastOf(opened.panel, 'init'), 3000, 'init')).mode, 'preview');
 });
 
 // ===== R5, R6: context key and status bar item =====

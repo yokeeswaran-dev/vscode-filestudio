@@ -81,8 +81,11 @@ test('new non-edit messages: valid shapes accepted, bad shapes dropped', () => {
     { type: 'command', id: 'save' },
     { type: 'setMode', mode: 'wysiwyg' },
     { type: 'setMode', mode: 'text' },
+    { type: 'setMode', mode: 'vscode' },
+    { type: 'edit', editId: 3, baseVersion: 1, intent: { kind: 'mdText', edits: [{ start: 0, end: 1, oldText: 'a', text: 'b' }], raw: true } },
     { type: 'setMode', mode: 'preview' },
     { type: 'flushed', id: 9 },
+    { type: 'flushed', id: 9, ok: false },
     { type: 'setWhitePage', on: true },
     { type: 'setWhitePage', on: false },
   ];
@@ -116,6 +119,14 @@ test('0.2.2: reloadPage is accepted for Markdown only; a bad line is left out', 
   assert.deepEqual(parse({ type: 'reloadPage', line: 120 }, 'markdown'), { type: 'reloadPage', line: 120 });
   assert.deepEqual(parse({ type: 'reloadPage', line: 'x' }, 'markdown'), { type: 'reloadPage' });
   assert.equal(parse({ type: 'reloadPage' }, 'sheet'), undefined);
+});
+
+test('0.2.4: setTocWidth is accepted for Markdown only, with a width in px or null', () => {
+  for (const width of [180, 480, null]) assert.deepEqual(parse({ type: 'setTocWidth', width, more: 1 }, 'markdown'), { type: 'setTocWidth', width });
+  assert.equal(parse({ type: 'setTocWidth', width: 1e9 }, 'markdown').width, 1000);
+  assert.equal(parse({ type: 'setTocWidth', width: -5 }, 'markdown').width, 100);
+  for (const width of [undefined, '300', NaN, {}]) assert.equal(parse({ type: 'setTocWidth', width }, 'markdown'), undefined);
+  assert.equal(parse({ type: 'setTocWidth', width: 300 }, 'sheet'), undefined);
 });
 
 test('0.2.3: setFullWidth is accepted for Markdown only, with on = true or false', () => {

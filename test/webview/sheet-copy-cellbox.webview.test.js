@@ -49,7 +49,7 @@ H.suite('sheet: copy, cell text box, headers, hidden sheets (0.1.x regressions)'
       const p = view.page;
       await g.goto('C6');
       await g.clickCell(5, 2, [], { count: 2 });
-      await H.sleep(100);
+      await view.after(100);
       const posted = (await view.posted()).length;
       const b = await g.cellBox();
       assert.ok(b, 'cell text box open');
@@ -66,21 +66,21 @@ H.suite('sheet: copy, cell text box, headers, hidden sheets (0.1.x regressions)'
       assert.equal((await g.cellBox()).value, 'Line one\nLine two\nLine three');
       assert.equal((await view.posted()).length, posted, 'nothing sent to the host');
       await p.keyboard.press('Escape');
-      await H.sleep(80);
+      await view.after(80);
       assert.equal(await g.cellBox(), null);
       assert.equal(await g.nameBox(), 'C6');
       assert.match(await g.focus(), /^fv-scroller/);
       // A hyperlink cell: the box opens, no navigation.
       await view.clearPosted();
       await g.clickCell(7, 4, [], { count: 2 });
-      await H.sleep(100);
+      await view.after(100);
       assert.equal((await g.cellBox())?.value, 'Example site');
       assert.deepEqual(await view.posted('openLink'), []);
       await p.keyboard.press('Escape');
       // Right-to-left sheet: the box sits over the cell and its text is not mirrored.
       await g.clickTab('RTL');
       await g.clickCell(1, 1, [], { count: 2 });
-      await H.sleep(100);
+      await view.after(100);
       const rtl = await view.eval(() => {
         const el = document.querySelector('.fv-cellbox');
         const r = el.getBoundingClientRect();
@@ -241,7 +241,7 @@ H.suite('sheet: copy, cell text box, headers, hidden sheets (0.1.x regressions)'
       assert.deepEqual(btn, ['Hidden sheets (2)', 'false']);
       await p.focus('.fv-hidden-btn');
       await p.keyboard.press('ArrowUp');
-      await H.sleep(100);
+      await view.after(100);
       const items = await p.$$eval('.fv-menu-item', (els) => els.map((e) => [e.querySelector('.fv-menu-label').textContent, e.querySelector('.fv-menu-hint')?.textContent ?? '']));
       assert.deepEqual(items, [['Hid', ''], ['VeryHid', 'very hidden']]);
       assert.equal(await view.eval(() => document.activeElement.querySelector('.fv-menu-label')?.textContent), 'VeryHid');
@@ -250,7 +250,7 @@ H.suite('sheet: copy, cell text box, headers, hidden sheets (0.1.x regressions)'
       assert.ok((await g.tabs()).includes('VeryHid[h]*'));
       assert.match(await p.$eval('.fv-status-dims', (e) => e.textContent), /very hidden sheet$/);
       await p.click('.fv-hidden-btn');
-      await H.sleep(100);
+      await view.after(100);
       await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].find((e) => e.textContent.startsWith('Hide the shown')).click());
       await view.settle();
       assert.deepEqual(await g.tabs(), ['Copy', 'RTL*']);

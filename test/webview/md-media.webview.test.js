@@ -4,7 +4,6 @@ const assert = require('node:assert/strict');
 const H = require('./harness');
 const { mdHost } = require('./md-host');
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DATA = 'data:image/png;base64,' + require('node:fs').readFileSync(require('node:path').join(H.SAMPLES, 'images', 'sample.png')).toString('base64');
 const IMAGE_DOC = `# Images
 
@@ -233,7 +232,7 @@ H.suite('markdown diagram height (M5)', ({ test }) => {
       const { height } = await box(view);
       assert.ok(Math.abs(height - first - 90) <= 1);
       await view.eval(() => document.documentElement.style.setProperty('--vscode-editor-background', '#102030'));
-      await sleep(1500);
+      await view.after(1500);
       await view.settle();
       assert.equal((await box(view)).height, height);
       assert.equal(await second(), natural);
@@ -447,7 +446,7 @@ H.suite('markdown media: fixes after the review', ({ test }) => {
       await view.page.mouse.move(at.x + 30, at.y + 5, { steps: 3 });
       assert.equal(await transform(), still, 'the drag ended');
       // The click after a drag is ignored once, not the next key press.
-      await sleep(20);
+      await view.after(20);
       await view.eval((s) => document.querySelector(`${s} a`).focus(), boxSel);
       await view.page.keyboard.press('Enter');
       assert.equal((await hrefs(view)).length, 3);
@@ -576,7 +575,7 @@ H.suite('markdown media: fixes after the review', ({ test }) => {
       await view.page.keyboard.down('Enter'); // a repeat: no key up between
       assert.ok(await menu(view), 'still open');
       await view.page.keyboard.up('Enter');
-      await sleep(200);
+      await view.after(200);
       assert.deepEqual(await view.eval(() => window.__clip), []);
       await view.page.mouse.move(400, 400);
       await view.page.mouse.wheel({ deltaY: 300 });

@@ -1,4 +1,4 @@
-// Markdown modes (v0.2.0, P6): toolbar (radiogroup Preview | Edit, keys, the Text edit button, disabled Edit), TOC tree, the Edit mode
+// Markdown modes (v0.2.0, P6): toolbar (radiogroup Preview | Edit | Text edit, keys, disabled Edit), TOC tree, the Edit mode
 // editor (0 edits after load, typing -> one edit, keys -> commands, flush, protected blocks, read-only, fallbacks).
 // A mock host answers like MarkdownView in src/viewerProvider.ts, with the real renderers (markdownBlocks,
 // applyMdTextEdits, verifyMdEdit, renderMarkdown).
@@ -10,7 +10,6 @@ const H = require('./harness');
 const { mdHost } = require('./md-host');
 
 const ROOT = path.join(__dirname, '..', '..');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const DOC = [
   '# Title',
@@ -70,21 +69,17 @@ async function caretIn(view, text, selector = 'p') {
 
 H.suite('markdown modes (P6)', ({ test }) => {
   // ----- toolbar -----
-  test('toolbar: a radiogroup Preview | Edit, Preview checked, one tab stop; a Text edit button; no Split or WYSIWYG text; the TOC button is a toggle', async (h) =>
+  test('toolbar: a radiogroup Preview | Edit | Text edit, Preview checked, one tab stop; no Split or WYSIWYG text; the TOC button is a toggle', async (h) =>
     h.use(mdHost('modes.md', DOC), {}, async (view) => {
       const group = await view.eval(() => {
         const g = document.querySelector('.md-modes');
         return { role: g.getAttribute('role'), label: g.getAttribute('aria-label'), n: g.querySelectorAll('[role=radio]').length };
       });
-      assert.deepEqual(group, { role: 'radiogroup', label: 'Markdown view', n: 2 });
+      assert.deepEqual(group, { role: 'radiogroup', label: 'Markdown view', n: 3 });
       const labels = await view.eval(() => [...document.querySelectorAll('.md-toolbar button')].map((b) => b.textContent));
-      assert.deepEqual(labels.slice(0, 3), ['', 'Preview', 'Edit']);
-      assert.ok(labels.includes('Text edit'));
+      assert.deepEqual(labels.slice(0, 4), ['', 'Preview', 'Edit', 'Text edit']);
       assert.ok(!labels.some((l) => /split|wysiwyg/i.test(l)), `labels: ${labels}`);
-      const textBtn = await view.eval(() => { const b = document.querySelector('.md-text-btn'); return { role: b.getAttribute('role'), checked: b.getAttribute('aria-checked'), mode: b.dataset.mode, title: b.title }; });
-      assert.deepEqual([textBtn.role, textBtn.checked, textBtn.mode], [null, null, undefined]);
-      assert.match(textBtn.title, /text editor in this tab\. To come back: Ctrl\+Shift\+V/); // 0.2.2 R7
-      assert.deepEqual((await radios(view)).map((r) => [r.mode, r.checked, r.tab]), [['preview', 'true', 0], ['wysiwyg', 'false', -1]]);
+      assert.deepEqual((await radios(view)).map((r) => [r.mode, r.checked, r.tab]), [['preview', 'true', 0], ['wysiwyg', 'false', -1], ['text', 'false', -1]]);
       const toc = await view.eval(() => ({ pressed: document.querySelector('.md-toc-btn').getAttribute('aria-pressed'), hidden: document.querySelector('.md-toc').hidden, controls: document.querySelector('.md-toc-btn').getAttribute('aria-controls') }));
       assert.deepEqual(toc, { pressed: 'false', hidden: true, controls: 'md-toc' });
       assert.equal(await view.eval(() => getComputedStyle(document.querySelector('.md-view')).position), 'relative');
@@ -97,17 +92,17 @@ H.suite('markdown modes (P6)', ({ test }) => {
       await view.page.focus('.md-mode-btn[data-mode="preview"]');
       await sendKey(view, 'ArrowRight');
       await waitEditor(view);
-      assert.deepEqual((await radios(view)).map((r) => [r.mode, r.checked, r.tab]), [['preview', 'false', -1], ['wysiwyg', 'true', 0]]);
+      assert.deepEqual((await radios(view)).map((r) => [r.mode, r.checked, r.tab]), [['preview', 'false', -1], ['wysiwyg', 'true', 0], ['text', 'false', -1]]);
       assert.equal(await view.eval(() => document.activeElement.dataset.mode), 'wysiwyg');
       assert.deepEqual(host.modes.slice(-1), ['wysiwyg']);
       await sendKey(view, 'Home');
       await view.settle();
       assert.equal((await radios(view))[0].checked, 'true');
       assert.deepEqual(host.modes.slice(-1), ['preview']);
-      await sendKey(view, 'ArrowLeft'); // wraps to Edit
-      await waitEditor(view);
-      assert.equal((await radios(view))[1].checked, 'true');
-      assert.equal(await view.eval(() => document.querySelector('.md-app').dataset.mode), 'wysiwyg');
+      await sendKey(view, 'ArrowLeft'); // wraps to Text edit
+      await view.page.waitForSelector('.md-text:not([hidden]) .cm-content', { timeout: 20000 });
+      assert.equal((await radios(view))[2].checked, 'true');
+      assert.equal(await view.eval(() => document.querySelector('.md-app').dataset.mode), 'text');
     });
   });
 
@@ -128,29 +123,9 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
-  test('Text edit is a plain button with its own look, not a third segment of the Preview | Edit group', async (h) =>
-    h.use(mdHost('look.md', DOC), {}, async (view) => {
-      const r = await view.eval(() => {
-        const b = document.querySelector('.md-text-btn');
-        const g = document.querySelector('.md-modes[role=radiogroup]');
-        const s = getComputedStyle(b);
-        return {
-          inGroup: !!b.closest('.md-modes'),
-          segmentClass: b.classList.contains('md-mode-btn'),
-          gap: Math.round(b.getBoundingClientRect().left - g.getBoundingClientRect().right),
-          radius: parseFloat(s.borderTopLeftRadius),
-          border: s.borderTopStyle,
-          role: b.getAttribute('role'),
-        };
-      });
-      assert.deepEqual([r.inGroup, r.segmentClass, r.role], [false, false, null]);
-      assert.ok(r.gap >= 4, `space between the group and Text edit: ${r.gap}px`);
-      assert.ok(r.radius >= 2 && r.border === 'solid', JSON.stringify(r));
-    }));
-
-  for (const width of [226, 180]) {
-    test(`narrow panel (${width}px): no tool is cut off and nothing scrolls sideways; Text edit is in the More menu`, async (h) =>
-      h.use(mdHost('narrow.md', DOC), { width }, async (view) => {
+  for (const [width, fonts] of [[226, ''], [180, ''], [226, 'wide'], [180, 'wide']]) {
+    test(`narrow panel (${width}px${fonts && ', wide letters'}): no tool is cut off and nothing scrolls sideways; VS Code's text editor is in the More menu`, async (h) =>
+      h.use(mdHost('narrow.md', DOC), { width, fonts }, async (view) => {
         const r = await view.eval(() => {
           const bar = document.querySelector('.md-toolbar');
           const box = bar.getBoundingClientRect();
@@ -167,7 +142,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
         assert.ok(r.barScroll <= 0 && r.pageScroll <= 0, JSON.stringify(r));
         assert.deepEqual(r.buttons.filter((b) => !b.off && (!b.inside || !b.hit)), [], 'buttons cut off or covered');
         await view.page.click('.fv-more');
-        assert.ok(await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].some((b) => b.textContent === 'Text edit')));
+        assert.ok(await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].some((b) => b.textContent === 'Open in VS Code text editor')));
       }));
   }
 
@@ -191,41 +166,26 @@ H.suite('markdown modes (P6)', ({ test }) => {
   }
 
   for (const theme of ['light', 'hc', 'hcl']) {
-    test(`${theme}: Text edit has the height of the Preview | Edit group; in high contrast it shows a hover outline`, async (h) =>
+    test(`${theme}: the three modes have one height; in high contrast Text edit shows a hover outline`, async (h) =>
       h.use(mdHost('btn.md', DOC), { theme }, async (view) => {
-        const r = await view.eval(() => ({
-          text: Math.round(document.querySelector('.md-text-btn').getBoundingClientRect().height),
-          group: Math.round(document.querySelector('.md-modes').getBoundingClientRect().height),
-        }));
-        assert.equal(r.text, r.group, JSON.stringify(r));
+        const heights = await view.eval(() => [...document.querySelectorAll('.md-mode-btn')].map((b) => b.getBoundingClientRect().height));
+        assert.equal(new Set(heights).size, 1, String(heights));
         if (theme === 'light') return;
-        await view.page.hover('.md-text-btn');
-        assert.equal(await view.eval(() => getComputedStyle(document.querySelector('.md-text-btn')).outlineStyle), 'dashed');
+        await view.page.hover('.md-mode-btn[data-mode="text"]');
+        assert.equal(await view.eval(() => getComputedStyle(document.querySelector('.md-mode-btn[data-mode="text"]')).outlineStyle), 'dashed');
       }));
   }
 
-  test('too large for Edit: the button is off with the host\'s reason; Text edit still works and is sent to the host', async (h) => {
+  test('too large for Edit: the button is off with the host\'s reason; Text edit still works', async (h) => {
     const reason = 'This file is too large for Edit mode. Use Text edit to change the Markdown source.';
     const host = mdHost('big.md', DOC, { limits: { wysiwyg: false, reason } });
     return h.use(host, {}, async (view) => {
       assert.equal((await radios(view))[1].disabled, 'true');
       await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
       assert.equal(await status(view), reason);
-      await view.page.click('.md-text-btn');
-      await view.settle();
+      await view.page.click('.md-mode-btn[data-mode="text"]');
+      await view.page.waitForSelector('.md-text:not([hidden]) .cm-content', { timeout: 20000 });
       assert.deepEqual(host.modes, ['text']);
-      assert.equal((await radios(view))[0].checked, 'true', 'the panel itself stays in Preview (the host reopens the tab)');
-    });
-  });
-
-  test('Text edit sends one setMode text message, opens no editor beside, and can be used with the keyboard', async (h) => {
-    const host = mdHost('textedit.md', DOC);
-    return h.use(host, {}, async (view) => {
-      await view.page.focus('.md-text-btn');
-      await view.page.keyboard.press('Enter');
-      await view.settle();
-      assert.deepEqual(host.modes, ['text']);
-      assert.deepEqual((await view.posted('setMode')).map((m) => m.mode), ['text']);
     });
   });
 
@@ -270,7 +230,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
       assert.equal(await view.eval(() => document.activeElement.textContent), 'Three');
       // Enter scrolls the preview to the heading and moves the highlight
       await sendKey(view, 'Enter');
-      await sleep(200);
+      await view.after(200);
       assert.ok((await view.eval(() => document.querySelector('.md-view').scrollTop)) > 300);
       await view.page.waitForFunction(() => document.querySelector('.md-toc-row[aria-current="location"]')?.textContent === 'Three', { timeout: 4000 });
       // collapse One again: the saved state survives a rebuild (an update) and a reload
@@ -326,7 +286,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
       assert.deepEqual(info.raw, [['html_block', '<div class="raw">raw html block</div>']]);
       assert.equal(info.previewHidden, true);
       assert.equal(info.editable, 'true');
-      await sleep(900);
+      await view.after(900);
       assert.deepEqual(await view.posted('edit'), [], '0 edits after load');
       assert.equal(host.text, DOC);
       await view.page.click('.md-mode-btn[data-mode="preview"]');
@@ -378,7 +338,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
       assert.deepEqual(await where(), { mode: null, inEditor: true });
       await sendKey(view, 'Escape');
       assert.deepEqual(await where(), { mode: 'wysiwyg', inEditor: false });
-      await sleep(600);
+      await view.after(600);
       assert.deepEqual(await view.posted('edit'), [], 'no edit');
       assert.equal(host.text, DOC);
       // Tab from the mode button is the way back (roving tabindex: the chosen mode is the tab stop)
@@ -409,8 +369,11 @@ H.suite('markdown modes (P6)', ({ test }) => {
       await view.page.waitForFunction(() => [...document.querySelectorAll('.milkdown [data-show="true"]')].some((el) => el.getClientRects().length > 0), { timeout: 4000, polling: 50 });
       assert.equal(await menuShown(), true, 'the block menu is open');
       await sendKey(view, 'Escape');
-      await sleep(200);
-      assert.equal(await menuShown(), false, 'the menu is closed');
+      await view.page.waitForFunction(() => window.__posted.some((m) => m.type === 'edit'), { polling: 30 }); // the "/" goes to the host
+      await view.push(host.update());
+      await view.settle();
+      await view.after(200); // the answer and the update of the host opened it again
+      assert.equal(await menuShown(), false, 'the menu is closed and stays closed');
       assert.equal(await view.eval(() => Boolean(document.activeElement?.closest('.ProseMirror'))), true, 'the caret stays in the text');
       await sendKey(view, 'Escape');
       assert.equal(await view.eval(() => document.activeElement?.dataset?.mode ?? null), 'wysiwyg', 'the next Escape leaves the text');
@@ -486,6 +449,77 @@ H.suite('markdown modes (P6)', ({ test }) => {
       assert.match(await status(view), /The file changed while you were editing/);
       assert.equal(host.text, DOC);
       assert.ok(!(await view.eval(() => document.querySelector('.md-wysiwyg .ProseMirror').textContent)).includes('Q'), 'the typed text is gone: the editor shows the file');
+    });
+  });
+
+  test('Edit mode: a character the encoding of the file cannot hold stays out with a message; the rest of the typing is in the file', async (h) => {
+    const host = mdHost('latin.md', 'start\n\nold → text\n');
+    const receive = host.receive;
+    host.receive = async (msg) => {
+      const lost = msg.type === 'edit' ? [...new Set(msg.intent.edits.flatMap((e) => [...e.text]).filter((c) => c > '\u00ff'))] : [];
+      if (!lost.length) return receive(msg);
+      host.refused.push(lost.join(''));
+      return [{ type: 'editResult', editId: msg.editId, accepted: false, code: 'blocked', reason: `Not in the file: ${lost.join(' ')}`, version: host.version, lost }];
+    };
+    const waitText = async (want) => {
+      for (const end = Date.now() + 20000; host.text !== want && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(host.text, want);
+    };
+    return h.use(host, {}, async (view) => {
+      await toWysiwyg(view);
+      await caretIn(view, 'start');
+      await view.page.keyboard.type(' a😀Жé');
+      await waitText('start aé\n\nold → text\n');
+      await view.page.keyboard.type('b');
+      await waitText('start aéb\n\nold → text\n');
+      assert.equal(await view.eval(() => document.querySelector('.md-wysiwyg .ProseMirror p').textContent), 'start aéb');
+      assert.match(await status(view), /Not in the file: 😀 Ж/);
+      // The same character is in the file already: nothing of the old text is taken out, the file is shown again.
+      await view.page.keyboard.type('→');
+      await view.page.waitForFunction(() => document.querySelector('.md-status').textContent.endsWith('→'), { timeout: 20000, polling: 50 });
+      assert.equal(await view.eval(() => document.querySelector('.md-wysiwyg .ProseMirror p').textContent), 'start aéb');
+      assert.equal(host.text, 'start aéb\n\nold → text\n');
+    });
+  });
+
+  test('a mode chosen with the mouse gives its page the keys; one chosen with the keyboard leaves them on the buttons', async (h) => {
+    const host = mdHost('focus.md', `${DOC}\n${'More text.\n\n'.repeat(80)}`);
+    return h.use(host, {}, async (view) => {
+      const click = (mode) => view.page.click(`.md-mode-btn[data-mode="${mode}"]`);
+      const focusIn = (selector) => view.page.waitForFunction((s) => document.activeElement?.closest(s), { timeout: 20000, polling: 50 }, selector);
+      const mode = () => view.eval(() => document.querySelector('.md-app').dataset.mode);
+      const scrolls = async (key) => {
+        const before = await view.eval(() => document.querySelector('.md-view').scrollTop);
+        await view.page.keyboard.press(key);
+        await view.page.waitForFunction((y) => document.querySelector('.md-view').scrollTop > y, { timeout: 20000, polling: 50 }, before);
+        assert.equal(await mode(), 'preview');
+      };
+      await click('preview'); // chosen already
+      await focusIn('.md-view');
+      await scrolls('ArrowDown');
+      await click('wysiwyg');
+      await focusIn('.md-wysiwyg .ProseMirror');
+      await view.page.keyboard.type('QQ');
+      for (const end = Date.now() + 20000; !host.text.includes('QQ') && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+      assert.match(host.text, /QQ/);
+      await click('preview');
+      await focusIn('.md-view');
+      await scrolls('PageDown');
+      await click('text');
+      await focusIn('.md-text .cm-content');
+      await click('preview');
+      await focusIn('.md-view');
+      await scrolls('ArrowDown');
+      // The keyboard: the buttons keep the focus.
+      await view.page.focus('.md-mode-btn[data-mode="preview"]');
+      await view.page.keyboard.press('ArrowRight');
+      await waitEditor(view);
+      await view.settle();
+      assert.equal(await view.eval(() => document.activeElement.dataset.mode), 'wysiwyg');
+      await view.page.keyboard.press('ArrowLeft');
+      await view.page.waitForFunction(() => document.querySelector('.md-view:not([hidden])'), { timeout: 20000, polling: 50 });
+      await view.settle();
+      assert.equal(await view.eval(() => document.activeElement.dataset.mode), 'preview');
     });
   });
 
@@ -573,7 +607,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
         return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
       });
       await view.page.mouse.click(link.x, link.y);
-      await sleep(200);
+      await view.after(200);
       assert.deepEqual(await view.posted('openLink'), []);
       await view.page.keyboard.down('Control');
       await view.page.mouse.click(link.x, link.y);
@@ -596,14 +630,14 @@ H.suite('markdown modes (P6)', ({ test }) => {
         const event = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
         document.querySelector('.md-wysiwyg .ProseMirror').dispatchEvent(event);
       });
-      await sleep(300);
+      await view.after(300);
       assert.equal(await view.eval(() => window.__pwned), undefined);
       await view.eval(() => {
         const dt = new DataTransfer();
         dt.items.add(new File(['x'], 'a.png', { type: 'image/png' }));
         document.querySelector('.md-wysiwyg .ProseMirror').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
       });
-      await sleep(100);
+      await view.after(100);
       assert.match(await status(view), /Pasting files is not supported here; add the image as a Markdown link\./);
     });
   });
@@ -620,7 +654,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
       });
       assert.match(img.src, /^http:\/\/127\.0\.0\.1:\d+\/res\/images\/sample\.png$/);
       assert.deepEqual([img.alt, img.title, img.loaded], ['alt text', 'A sample', true]);
-      await sleep(600);
+      await view.after(600);
       assert.deepEqual(await view.posted('edit'), []);
       assert.equal(host.text, text);
     });
@@ -631,7 +665,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
       await toWysiwyg(view);
       await caretIn(view, 'Last paragraph');
       await view.page.keyboard.type(' x');
-      await sleep(700);
+      await view.after(700);
       assert.deepEqual(await view.eval(() => window.__csp), []);
     }));
 
@@ -666,7 +700,7 @@ H.suite('markdown modes (P6)', ({ test }) => {
         // (a raw <img> of kitchen-sink.md is a relative path the mock page cannot serve: the Preview of 0.1.2 shows it the same way)
         await h.use(host, { ignoreErrors: /HTTP 404: .*\.png/ }, async (view) => {
           await toWysiwyg(view);
-          await sleep(300);
+          await view.after(300);
           assert.equal(await view.eval(() => document.querySelector('.md-mode-btn[data-mode="wysiwyg"]').getAttribute('aria-checked')), 'true', `${path.basename(file)} stays in Edit mode (self-check passed)`);
           assert.deepEqual(await view.posted('edit'), [], `${path.basename(file)}: 0 edits`);
           assert.equal(host.text, text);

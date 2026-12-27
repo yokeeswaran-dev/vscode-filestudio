@@ -19,15 +19,21 @@ jobs:
         part: [unit, webview 1/3, webview 2/3, webview 3/3, integration]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      # npm asks the registry again after a network problem (default: 2 more tries).
+      npm_config_fetch_retries: '5'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
           cache: npm
 
-      - run: npm ci
+      # Everything that needs the network has more than one try: one short problem must not fail a run.
+      - name: npm ci
+        shell: bash
+        run: for i in 10 30 60; do npm ci && exit 0; sleep $i; done; npm ci
       - run: npm run build
 
       - name: Type checks and unit tests
@@ -51,35 +57,45 @@ jobs:
 
       # Integration tests in a real VS Code (@vscode/test-electron, latest stable). The download is cached in
       # .vscode-test, one cache per VS Code version, so a new stable release replaces the cache instead of adding to it.
+      # The run uses the version found here, so a cached VS Code needs no network. Not found: the last cached one.
       - name: Find the current stable VS Code version
         id: vscode
         if: matrix.part == 'integration'
         shell: bash
-        run: node -e "fetch('https://update.code.visualstudio.com/api/releases/stable').then((r) => r.json()).then((v) => console.log('version=' + v[0])).catch(() => console.log('version=unknown'))" >> "$GITHUB_OUTPUT"
+        run: |
+          for i in 5 15 30 0; do
+            version=$(curl -fsS --max-time 30 https://update.code.visualstudio.com/api/releases/stable | node -p "JSON.parse(require('fs').readFileSync(0, 'utf8'))[0]") && [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && break
+            version=
+            sleep $i
+          done
+          echo "version=${version:-stable}" | tee -a "$GITHUB_OUTPUT"
 
       - name: Cache VS Code for integration tests
         if: matrix.part == 'integration'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: .vscode-test
           key: vscode-test-${{ runner.os }}-${{ steps.vscode.outputs.version }}
+          restore-keys: ${{ steps.vscode.outputs.version == 'stable' && format('vscode-test-{0}-', runner.os) || '' }}
 
       # A failing run keeps its run folder (profile, logs, workspace copy) in FS_IT_TMPDIR; the next step uploads the logs.
       - name: Integration tests (Linux, virtual display)
         if: matrix.part == 'integration' && runner.os == 'Linux'
         env:
+          FS_VSCODE_VERSION: ${{ steps.vscode.outputs.version }}
           FS_IT_TMPDIR: ${{ runner.temp }}/filestudio-it
         run: xvfb-run -a npm run test:integration
 
       - name: Integration tests (Windows)
         if: matrix.part == 'integration' && runner.os == 'Windows'
         env:
+          FS_VSCODE_VERSION: ${{ steps.vscode.outputs.version }}
           FS_IT_TMPDIR: ${{ runner.temp }}/filestudio-it
         run: npm run test:integration
 
       - name: Upload integration test logs
         if: failure() && matrix.part == 'integration'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: integration-logs-${{ matrix.os }}
           path: ${{ runner.temp }}/filestudio-it/*/user-data/logs/
@@ -89,11 +105,11 @@ jobs:
       # dependencies are bundled into dist/, so the package does not need node_modules.
       - name: Package VSIX
         if: matrix.part == 'unit' && matrix.os == 'ubuntu-latest'
-        run: npx --yes @vscode/vsce@4.0.0 package --no-dependencies
+        run: for i in 10 30 60; do npm exec --yes --package=@vscode/vsce@4.0.0 -- vsce --version && break; sleep $i; done; npx --yes @vscode/vsce@4.0.0 package --no-dependencies
 
       - name: Upload VSIX
         if: matrix.part == 'unit' && matrix.os == 'ubuntu-latest'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: vsix
           path: '*.vsix'

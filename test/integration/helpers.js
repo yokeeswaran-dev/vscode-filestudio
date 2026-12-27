@@ -179,6 +179,28 @@ const revert = () => vscode.commands.executeCommand('workbench.action.files.reve
 const undo = () => vscode.commands.executeCommand('undo');
 const redo = () => vscode.commands.executeCommand('redo');
 
+/**
+ * Runs `change` and collects the messages the host sends to every open view of `uri` (one list per view) until `done(lists)`.
+ * `t` = the test API of the extension.
+ */
+async function messagesOf(t, uri, change, done, message) {
+  let record = t.record(uri.toString());
+  const all = [];
+  const collect = () => {
+    const lists = record.stop();
+    record = t.record(uri.toString()); // at once: no message is lost
+    lists.forEach((list, i) => (all[i] ??= []).push(...list));
+    return all;
+  };
+  try {
+    await change();
+    await waitFor(() => done(collect()), { message });
+  } finally {
+    record.stop();
+  }
+  return all;
+}
+
 // ----- FileStudio output-channel log -----
 // The "FileStudio" channel is a LogOutputChannel. VS Code writes it to a file in the test profile:
 // <user-data-dir>/logs/<session>/window1/exthost/Yokeeswaran.filestudio/FileStudio.log, one entry per
@@ -317,6 +339,7 @@ module.exports = {
   revert,
   undo,
   redo,
+  messagesOf,
   logFiles,
   logMark,
   logSince,

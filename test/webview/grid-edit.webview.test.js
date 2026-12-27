@@ -10,7 +10,6 @@ const ExcelJS = require('exceljs');
 const H = require('./harness');
 const F = require('./fixtures');
 
-const sleep = H.sleep;
 
 /** cells.xlsx plus a formula, a number with a format, and a second plain sheet. */
 async function editBook() {
@@ -246,7 +245,7 @@ H.suite('sheet: grid cell editor (P2 core)', ({ test }) => {
       await p.keyboard.type('a');
       await key('Enter');
       assert.equal(await g.nameBox(), 'H1:H3');
-      await sleep(300); // the ARIA announcement of the active cell is debounced
+      await view.after(300); // the ARIA announcement of the active cell is debounced
       assert.equal(await g.view.eval(() => document.querySelector('.fv-scroller').getAttribute('aria-activedescendant') && document.getElementById(document.querySelector('.fv-scroller').getAttribute('aria-activedescendant')).getAttribute('aria-label').split(',')[0]), 'H2');
     });
   });
@@ -829,13 +828,13 @@ H.suite('sheet: grid cell editor (P2 core)', ({ test }) => {
       // keep: scroll, resize, Ctrl+wheel zoom, theme change: the editor stays open with its text
       await open('E4', 'f');
       await view.eval(() => (document.querySelector('.fv-scroller').scrollTop = 40));
-      await sleep(120);
+      await view.after(120);
       assert.equal((await g.cellBox())?.value, 'f', 'scroll keeps the editor');
       await p.setViewport({ width: 1100, height: 700, deviceScaleFactor: 1 });
-      await sleep(250);
+      await view.after(250);
       assert.equal((await g.cellBox())?.value, 'f', 'resize keeps the editor');
       await view.eval(() => (document.querySelector('.fv-scroller').scrollTop = 0));
-      await sleep(100);
+      await view.after(100);
       const zoomBefore = await view.eval(() => document.querySelector('.fv-zoom-label').textContent);
       const rect = await view.eval(() => {
         const r = document.querySelector('.fv-cellbox').getBoundingClientRect();
@@ -845,7 +844,7 @@ H.suite('sheet: grid cell editor (P2 core)', ({ test }) => {
       await p.keyboard.down('Control');
       await p.mouse.wheel({ deltaY: -100 });
       await p.keyboard.up('Control');
-      await sleep(250);
+      await view.after(250);
       assert.notEqual(await view.eval(() => document.querySelector('.fv-zoom-label').textContent), zoomBefore, 'the wheel zoomed');
       assert.equal((await g.cellBox())?.value, 'f', 'zoom keeps the editor');
       await view.eval(() => {
@@ -853,7 +852,7 @@ H.suite('sheet: grid cell editor (P2 core)', ({ test }) => {
         document.body.classList.add('vscode-dark');
         document.body.setAttribute('data-vscode-theme-kind', 'vscode-dark');
       });
-      await sleep(250);
+      await view.after(250);
       assert.equal((await g.cellBox())?.value, 'f', 'a theme change keeps the editor');
       await p.keyboard.press('Escape');
       assert.equal(host.edits.length, 3);
@@ -1098,7 +1097,7 @@ H.suite('sheet: grid cell editor (P2 core)', ({ test }) => {
     return h.use(host, {}, async (view) => {
       const g = H.grid(view);
       await g.clickTab('Other');
-      await sleep(600); // the state save is debounced
+      await view.after(600); // the state save is debounced
       const key = await view.eval(() => {
         const raw = sessionStorage.getItem('fs-state:edit.xlsx');
         const s = raw && JSON.parse(raw);

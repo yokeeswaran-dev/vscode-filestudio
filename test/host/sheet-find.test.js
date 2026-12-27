@@ -6,6 +6,7 @@
 'use strict';
 const { test, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
+const { inTime } = require('../in-time');
 const ExcelJS = require('exceljs');
 
 const { T, host, extensionUri, token, writeTmp, lastOf, waitFor } = require('./load-host');
@@ -288,27 +289,16 @@ test('Replace All: blocked on a big (lazy) sheet; a regex never runs on a value 
 
 test('Replace All over 95,000 cells runs in slices: the extension host is never blocked for long', async () => {
   Object.assign(host.lazyTuning, { sheetBytes: 1e9 });
-  const o = await openBook(await gridBytes(19000, 5));
-  let last = performance.now();
-  let worst = 0;
-  const timer = setInterval(() => {
-    const now = performance.now();
-    worst = Math.max(worst, now - last);
-    last = now;
-  }, 1);
-  const started = performance.now();
-  let res;
-  try {
-    res = await sendEdit(o, { kind: 'replaceAll', query: q('v1888', { wholeCell: true }), replace: 'found' });
-  } finally {
-    clearInterval(timer);
-  }
-  const took = performance.now() - started;
-  assert.equal(res.accepted, true, res.reason);
-  assert.equal(o.events[0].label, 'Replace 1 cell');
-  assert.equal(textAt(await rowsOf(o, 1887, 1888), 1887, 0), 'found');
-  console.log(`replace all 95,000 cells: ${took.toFixed(0)} ms, longest block ${worst.toFixed(1)} ms`);
-  assert.ok(worst < 100, `longest block ${worst.toFixed(1)} ms`);
+  let o;
+  await inTime(async () => {
+    o = await openBook(await gridBytes(19000, 5));
+    const [res, took, worst] = await blockOf(() => sendEdit(o, { kind: 'replaceAll', query: q('v1888', { wholeCell: true }), replace: 'found' }));
+    assert.equal(res.accepted, true, res.reason);
+    assert.equal(o.events[0].label, 'Replace 1 cell');
+    assert.equal(textAt(await rowsOf(o, 1887, 1888), 1887, 0), 'found');
+    console.log(`replace all 95,000 cells: ${took.toFixed(0)} ms, longest block ${worst.toFixed(1)} ms`);
+    return worst;
+  }, 100, 'the longest block');
   // The plan gives the event loop back: a read sent after the Replace All is answered before it.
   Object.assign(host.xlsxFindTuning, { sliceMs: 0 });
   o.panel.posted.length = 0;

@@ -4,6 +4,7 @@
 // bug id from the 0.1.x bug hunts. Run with `npm test`.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { inTime, workOf } = require('../in-time');
 
 // ----- browser globals viewer.js uses at load time -----
 globalThis.acquireVsCodeApi = () => ({ postMessage() {}, getState: () => undefined, setState() {} });
@@ -75,11 +76,10 @@ test('the number format button: a colour or a condition in a format is not read 
   for (const [code, name] of cases) assert.equal(V.numberFormatName(code), name, code);
 });
 
-test('a very long number format code of a damaged file is named at once', () => {
+test('a very long number format code of a damaged file is named at once', async () => {
   for (const [part, name] of [['[', 'Number'], ['[$-', 'Currency']]) {
-    const start = performance.now();
-    assert.equal(V.numberFormatName(`0${part.repeat(300_000)}`), name);
-    assert.ok(performance.now() - start < 200, `${part}: ${Math.round(performance.now() - start)} ms`);
+    const code = `0${part.repeat(300_000)}`;
+    await inTime(() => workOf(() => assert.equal(V.numberFormatName(code), name)), 200, part);
   }
 });
 

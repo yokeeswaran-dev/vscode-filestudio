@@ -127,9 +127,9 @@ suite('xlsx save path (P1)', () => {
     await clean(ctx, 'clean after save');
     await h.undo();
     await api.pushPackageOps(ctx.key, [A1('B edit')], 'Test edit B');
-    await h.sleep(500);
-    assert.equal(api.state(ctx.key).dirty, true, 'FileStudio has unsaved work');
-    assert.equal(h.isDirty(ctx.uri), true, 'the tab says so too (no silent loss on close)');
+    await h.waitFor(() => api.state(ctx.key).dirty && h.isDirty(ctx.uri), { message: 'unsaved work in FileStudio and on the tab (no silent loss on close)' });
+    await h.sleep(500); // it stays so
+    assert.deepEqual([api.state(ctx.key).dirty, h.isDirty(ctx.uri)], [true, true]);
     await h.save();
     await clean(ctx, 'clean after saving B');
     const sst = await (await JSZip.loadAsync(fs.readFileSync(ctx.uri.fsPath))).file('xl/sharedStrings.xml').async('string');
@@ -339,8 +339,10 @@ suite('xlsx save path (P1)', () => {
     await edit(ctx);
     const other = fs.readFileSync(h.fileUri('xlsx-save/formulas.xlsx').fsPath);
     api.answer('externalChange', 'Keep My Edits');
+    const mark = h.logMark();
     fs.writeFileSync(ctx.uri.fsPath, other);
-    await h.sleep(2500); // the watcher is debounced; the warning then answers "Keep My Edits"
+    await h.waitFor(() => h.logSince(mark).some((e) => e.text.includes('externalChange')), { timeout: 20_000, message: 'the external-change prompt' });
+    await h.sleep(500); // time for a change that must not come
     assert.equal(h.isDirty(ctx.uri), true);
     assert.deepEqual(fs.readFileSync(ctx.uri.fsPath), other, 'nothing was written yet');
     api.answer('diskChangedOnSave', 'Overwrite');
@@ -355,8 +357,10 @@ suite('xlsx save path (P1)', () => {
     await api.pushPackageOps(ctx.key, [{ kind: 'cells', sheet: 1, cells: [[0, 1, { value: { t: 's', v: 'two' } }]] }], 'e2');
     await h.waitFor(() => h.isDirty(ctx.uri), { message: 'dirty' });
     api.answer('externalChange', 'Keep My Edits');
+    const mark = h.logMark();
     fs.writeFileSync(ctx.uri.fsPath, fs.readFileSync(h.fileUri('xlsx-save/formulas.xlsx').fsPath));
-    await h.sleep(2500);
+    await h.waitFor(() => h.logSince(mark).some((e) => e.text.includes('externalChange')), { timeout: 20_000, message: 'the external-change prompt' });
+    await h.sleep(500); // the answer reaches the document
     const before = api.state(ctx.key).stateId;
     await h.undo();
     await h.waitFor(() => api.state(ctx.key).stateId !== before, { timeout: 5000, message: 'the undo to reach the real edits' });
@@ -398,6 +402,7 @@ suite('xlsx save path (P1)', () => {
       const after = api.state(ctx.key);
       assert.equal(after.generation, state.generation, 'no reload happened');
       assert.equal(after.stateId, state.stateId, 'the edit is still applied');
+      await h.waitFor(() => h.isDirty(ctx.uri), { message: 'the mark of the tab to come back' });
       assert.equal(h.isDirty(ctx.uri), true, 'the tab is still dirty (VS Code cleared its mark; the no-op edit of D-067 sets it again)');
       // Undo and redo of that no-op step keep the tab dirty: VS Code cannot reach its "clean" point while the document has an edit.
       await h.undo();

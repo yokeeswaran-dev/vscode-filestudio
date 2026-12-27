@@ -202,7 +202,7 @@ H.suite('sheet: rendering (0.1.x regressions)', ({ test }) => {
       assert.deepEqual(rtl, { descends: true, rtlTabRight: true, formulaBarLtr: true }, 'RTL sheet');
       await view.eval(() => document.querySelector('.fv-tab-active').focus());
       await view.page.keyboard.press('ArrowLeft'); // mirrored bar: the next tab is on the left
-      await H.sleep(100);
+      await view.after(100);
       await view.settle();
       assert.equal(await grid.activeTab(), 'LTR');
       const ltr = await probe();

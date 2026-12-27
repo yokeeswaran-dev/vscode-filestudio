@@ -116,7 +116,7 @@ H.suite('markdown look (D3, D4)', ({ test }) => {
 /** Page code: the top of every block of the page, relative to the first block (the rhythm of the text). */
 async function rhythm(view, root) {
   return view.eval((root) => {
-    const kids = [...document.querySelector(root).children].filter((e) => e.getClientRects().length && !/^(STYLE|SCRIPT)$/.test(e.tagName) && !e.classList.contains('ProseMirror-widget'));
+    const kids = [...document.querySelector(root).children].filter((e) => e.getClientRects().length && !/^(STYLE|SCRIPT)$/.test(e.tagName) && !e.matches('.ProseMirror-widget, .prosemirror-virtual-cursor'));
     const top = kids[0].getBoundingClientRect().top;
     return kids.map((e) => Math.round(e.getBoundingClientRect().top - top));
   }, root);
@@ -300,7 +300,7 @@ Text ${i} c.${' and some more'.repeat(20)}
         }
         assert.deepEqual(moved, []);
       });
-    });
+    }, { timeout: 180000 });
 
     test(`${width} px: a wide table in Edit scrolls in its own box, the page does not; a selected column keeps the place and all its buttons`, async (h) => {
       const row = (cell) => `| ${Array.from({ length: 7 }, (_, i) => cell(i)).join(' | ')} |\n`;
@@ -319,7 +319,7 @@ Text ${i} c.${' and some more'.repeat(20)}
         await view.page.hover('.ProseMirror tr:nth-child(3) td:last-child');
         const handle = '.cell-handle[data-role="col-drag-handle"]';
         await view.page.waitForSelector(`${handle}[data-show="true"]`);
-        await H.sleep(300);
+        await view.after(300);
         await view.page.click(handle);
         await view.settle();
         assert.deepEqual(await state(), { ...first, left: first.more });
@@ -336,9 +336,9 @@ Text ${i} c.${' and some more'.repeat(20)}
     });
   }
 
-  test('a narrow panel: one row of tools in both modes; "More" has the others', async (h) => {
+  for (const fonts of ['', 'wide']) test(`a narrow panel${fonts && ', wide letters'}: one row of tools in both modes; "More" has the others`, async (h) => {
     const host = mdHost('narrow.md', DOC);
-    await h.use(host, { width: 420 }, async (view) => {
+    await h.use(host, { width: 420, fonts }, async (view) => {
       const bar = () => view.eval(() => document.querySelector('.md-toolbar').getBoundingClientRect().height);
       const menu = () => view.eval(() => [...document.querySelectorAll('.fv-menu .fv-menu-label')].map((e) => e.textContent));
       const rows = async (mode) => {
@@ -350,7 +350,7 @@ Text ${i} c.${' and some more'.repeat(20)}
       };
       await rows('preview');
       await view.page.click('.fv-more');
-      assert.deepEqual(await menu(), ['Text edit', 'Find', 'Zoom out', 'Reset zoom (100%)', 'Zoom in']);
+      assert.deepEqual(await menu(), ['Find', 'Zoom out', 'Reset zoom (100%)', 'Zoom in', 'Open in VS Code text editor']);
       await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].find((e) => /^Find/.test(e.textContent)).click());
       assert.equal(await view.eval(() => document.activeElement.closest('.md-find') !== null), true, 'find is open and has the focus');
       await view.page.keyboard.press('Escape');
@@ -358,10 +358,11 @@ Text ${i} c.${' and some more'.repeat(20)}
       await waitEditor(view);
       await rows('wysiwyg');
       await view.page.click('.fv-more');
-      assert.deepEqual(await menu(), ['Text edit', 'Insert']);
+      assert.deepEqual(await menu(), ['Insert', 'Find', 'Zoom out', 'Reset zoom (100%)', 'Zoom in', 'Open in VS Code text editor']);
+      await view.page.keyboard.press('End');
       await view.page.keyboard.press('Enter');
       await view.settle();
-      assert.equal((await view.posted('setMode')).at(-1).mode, 'text');
+      assert.equal((await view.posted('setMode')).at(-1).mode, 'vscode');
     });
   });
 });

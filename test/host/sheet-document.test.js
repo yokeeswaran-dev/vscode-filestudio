@@ -1029,6 +1029,21 @@ test('B5 r1: markDraftTyped still tells VS Code the document changed (content-ch
   assert.equal(any, 1, 'editing is off: nothing is marked');
 });
 
+test('Save, then Undo back to the start: the mark after the save keeps the tab unsaved and adds no step, so Redo stays', async () => {
+  const { doc, events } = await open();
+  let marks = 0;
+  doc.onDidChange((e) => (marks += e.undo ? 0 : 1));
+  await doc.queue.run(() => doc.commit({ label: 'e', after: { ops: [A1('x')], expect: [] } }));
+  await doc.save(token);
+  await events[0].undo();
+  assert.equal(doc.hasUnsavedChanges, true);
+  marks = 0;
+  await waitFor(() => marks > 0, 5000, 'the mark after the save');
+  assert.equal(events.length, 1, 'a new step would clear the Redo of VS Code');
+  await events[0].redo();
+  assert.equal(doc.hasUnsavedChanges, false);
+});
+
 test('B5 r1: Save with an open draft asks the editor to commit it first, waits for that edit, then saves it', async () => {
   const { uri, doc, provider } = await open('flush.xlsx');
   const panel = T.createPanel();

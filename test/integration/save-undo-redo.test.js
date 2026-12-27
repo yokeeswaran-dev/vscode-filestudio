@@ -4,6 +4,7 @@
 'use strict';
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const fsp = require('node:fs/promises');
 const path = require('node:path');
 const vscode = require('vscode');
 const JSZip = require('jszip');
@@ -40,11 +41,41 @@ async function fileHas(uri, text) {
   const sheet = await zip.file('xl/worksheets/sheet1.xml').async('string');
   return sst.includes(`>${text}<`) || sheet.includes(`>${text}<`);
 }
+/** Stops the save of `ctx` just before its new file replaces the old one: { running(): is it there?, finish() }. */
+function holdSave(ctx) {
+  const { rename } = fsp;
+  let held = false;
+  let release;
+  const wait = new Promise((resolve) => (release = resolve));
+  fsp.rename = async (from, to) => {
+    if (path.basename(to) === path.basename(ctx.uri.fsPath)) {
+      held = true;
+      await wait;
+    }
+    return rename(from, to);
+  };
+  return { running: () => held, finish: () => ((fsp.rename = rename), release()) };
+}
+/** Saves and calls `during` (Undo / Redo) while the save runs: its content is fixed, the file is not written yet. */
+async function whileSaving(ctx, during) {
+  const hold = holdSave(ctx);
+  try {
+    const saving = h.save();
+    await h.waitFor(hold.running, { timeout: 60000, message: 'the save to write the file' });
+    const pressed = during();
+    await sleep(150);
+    hold.finish();
+    await saving;
+    await pressed;
+  } finally {
+    hold.finish();
+  }
+}
 /** The document has unsaved changes, so the tab must be dirty and closing must prompt (the editor stays open). */
 async function assertDirtyAndPrompts(ctx, what) {
   const st = api.state(ctx.key);
   assert.equal(st.dirty, true, `${what}: document dirty`);
-  assert.equal(h.isDirty(ctx.uri), true, `${what}: tab dirty`);
+  await h.waitFor(() => h.isDirty(ctx.uri), { message: `${what}: the tab to be dirty` });
   // VS Code asks before closing exactly when the tab is dirty (a modal prompt cannot be answered from a test)
 }
 
@@ -64,11 +95,7 @@ suite('save-undo-redo', () => {
     await edit(ctx, 1, 0, 'two');
     await h.undo();
     await h.waitFor(() => api.state(ctx.key).version >= 3, { message: 'undo done' });
-    const saving = h.save();
-    await sleep(150);
-    const redoing = h.redo();
-    await saving;
-    await redoing;
+    await whileSaving(ctx, h.redo);
     await sleep(2500);
     assert.equal(await fileHas(ctx.uri, 'two'), false, 'the save did not include the redo');
     await assertDirtyAndPrompts(ctx, 'redo during save');
@@ -78,13 +105,20 @@ suite('save-undo-redo', () => {
     const ctx = await openMedium();
     await edit(ctx, 0, 0, 'one');
     await edit(ctx, 1, 0, 'two');
-    const saving = h.save();
-    await sleep(150);
-    const undoing = h.undo();
-    await saving;
-    await undoing;
+    await whileSaving(ctx, h.undo);
     await sleep(2500);
     await assertDirtyAndPrompts(ctx, 'undo during save');
+  });
+
+  test('Save, Undo back to the start, then a pause: Redo still works', async () => {
+    const ctx = await openMedium();
+    await edit(ctx, 0, 0, 'one');
+    await h.save();
+    await h.undo();
+    await sleep(2500); // the marks after a save come up to 2 s later
+    await assertDirtyAndPrompts(ctx, 'undo after the save');
+    await h.redo();
+    await h.waitFor(() => !api.state(ctx.key).dirty, { message: 'the redo' });
   });
 
   test('autoSave afterDelay: redo while the auto save runs keeps the tab dirty', async () => {

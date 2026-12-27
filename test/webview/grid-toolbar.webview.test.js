@@ -10,7 +10,6 @@ const assert = require('node:assert/strict');
 const ExcelJS = require('exceljs');
 const H = require('./harness');
 
-const sleep = H.sleep;
 const TODAY_KINDS = ['setCells', 'clear'];
 const P4_KINDS = [
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize',
@@ -655,13 +654,13 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       const opts = await view.eval(() => [...document.querySelectorAll('.fv-find button.fv-find-opt')].filter((b) => !b.hidden).map((b) => `${b.getAttribute('aria-label')}=${b.getAttribute('aria-pressed')}`));
       assert.deepEqual(opts, ['Match case=false', 'Match the whole cell=false', 'Use regular expression=false', 'Search formulas=false', 'Search all sheets=false']);
       await p.keyboard.type('b2');
-      await sleep(300);
+      await view.after(300);
       await view.settle();
       const q = host.finds[host.finds.length - 1].query;
       assert.deepEqual(q, { scope: 's1', text: 'b2', matchCase: false, regex: false, wholeCell: false, lookIn: 'values' });
       assert.equal(await view.eval(() => document.querySelector('.fv-find-count').textContent), 'No results');
       await view.eval(() => document.querySelector('.fv-find button[aria-label="Search formulas"]').click());
-      await sleep(100);
+      await view.after(100);
       await view.settle();
       assert.equal(host.finds[host.finds.length - 1].query.lookIn, 'formulas');
       assert.equal(await view.eval(() => document.querySelector('.fv-find-count').textContent), '1 found');
@@ -676,7 +675,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await p.keyboard.down('Alt');
       await p.keyboard.press('KeyB');
       await p.keyboard.up('Alt');
-      await sleep(100);
+      await view.after(100);
       await view.settle();
       assert.equal(await view.eval(() => document.querySelector('.fv-find button[aria-label="Search all sheets"]').getAttribute('aria-pressed')), 'true', 'Alt+B toggles it');
       assert.equal(host.finds[host.finds.length - 1].query.scope, 'workbook');
@@ -811,7 +810,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       host.version++;
       await view.push({ type: 'invalidate', version: host.version, meta: await host.meta() });
       await view.settle();
-      await sleep(200);
+      await view.after(200);
       assert.deepEqual(intents(host), [], 'no rename was sent');
       assert.equal(await view.eval(() => !!document.querySelector('.fv-tab-rename')), false);
       assert.deepEqual((await g.tabs()).slice(0, 3), ['Data*', 'Second', 'Third']);
@@ -825,7 +824,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
     host.receive = async (msg) => {
       if (msg.type !== 'edit' || !host.plan.length) return recv(msg);
       const ok = host.plan.shift();
-      await sleep(500);
+      await H.sleep(500);
       host.edits.push(msg);
       if (ok) host.version++;
       return [ok ? { type: 'editResult', editId: msg.editId, accepted: true, version: host.version } : { type: 'editResult', editId: msg.editId, accepted: false, code: 'blocked', reason: 'Refused.', version: host.version }];
@@ -841,19 +840,19 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
         await p.mouse.down();
         await p.mouse.move(b.right + dx, b.cy, { steps: 3 });
         await p.mouse.up();
-        await sleep(50);
+        await view.after(50);
       };
       const w0 = await width();
       host.plan = [false, false];
       await drag(40);
       await drag(40);
-      await sleep(1400);
+      await view.after(1400);
       await view.settle();
       assert.ok(Math.abs((await width()) - w0) <= 1, `back to the width in the file (${await width()} vs ${w0})`);
       host.plan = [true, false];
       await drag(40);
       await drag(40);
-      await sleep(1400);
+      await view.after(1400);
       await view.settle();
       assert.ok(Math.abs((await width()) - (w0 + 40)) <= 2, `the accepted width stays (${await width()} vs ${w0 + 40})`);
       // rename twice, both refused
@@ -863,9 +862,9 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
         await p.keyboard.press('F2');
         await p.keyboard.type(name);
         await p.keyboard.press('Enter');
-        await sleep(50);
+        await view.after(50);
       }
-      await sleep(1400);
+      await view.after(1400);
       await view.settle();
       await p.keyboard.press('Escape'); // the box opened again with the refused name
       await view.settle();
@@ -879,7 +878,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
         await menuPick(view, 'Tab colour', '.fv-tab-menu');
         await menuPick(view, colour, '.fv-tab-menu');
       }
-      await sleep(1400);
+      await view.after(1400);
       await view.settle();
       assert.equal(await view.eval(() => [...document.querySelectorAll('.fv-tab')][1].style.getPropertyValue('--fv-tab-color')), '', 'no colour, as in the file');
     });
@@ -1079,14 +1078,14 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await g.clickCell(4, 2);
       await g.clickCell(4, 0, ['Shift']);
       await tbClick(view, 'Merge cells');
-      await sleep(400);
+      await view.after(400);
       const s = await view.eval(() => ({ name: document.querySelector('.fv-namebox').value, fx: document.querySelector('.fv-formula').textContent, aria: document.querySelector('[role=gridcell]').getAttribute('aria-label') }));
       assert.deepEqual(s, { name: 'A5', fx: 'date', aria: 'A5, date' });
       const texts = [];
       for (const label of ['Clear formats', 'Clear all', 'Clear contents']) {
         await g.press('F10', ['Shift']);
         await menuPick(view, label, '.fv-ctx');
-        await sleep(150);
+        await view.after(150);
         texts.push(await status(view));
       }
       assert.deepEqual(texts, ['Cleared the formats.', 'Cleared the contents and the formats.', 'Cleared.']);
@@ -1107,16 +1106,16 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
           sc.focus = () => { if (window.__counting) window.__focus++; };
         });
         await tbClick(view, label);
-        await sleep(300);
+        await view.after(300);
         return view.eval(() => window.__focus);
       };
       // Count only what follows the answer of the host.
       const receive = host.receive;
       host.receive = async (msg) => {
         if (msg.type === 'edit') {
-          await sleep(100);
+          await view.after(100);
           await view.eval(() => (window.__counting = true));
-          await sleep(50);
+          await view.after(50);
         }
         return receive(msg);
       };
@@ -1139,7 +1138,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       const shifts = [];
       for (let w = 560; w <= 596; w += 4) {
         await view.page.setViewport({ width: w, height: 500, deviceScaleFactor: 1 });
-        await sleep(40);
+        await view.after(40);
         await g.goto('A1');
         const a = await top();
         await g.goto('E2');
@@ -1179,10 +1178,10 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await p.keyboard.down('Alt');
       await p.keyboard.press('KeyB');
       await p.keyboard.up('Alt');
-      await sleep(300);
+      await view.after(300);
       await view.settle();
       await p.keyboard.press('Enter');
-      await sleep(200);
+      await view.after(200);
       await view.settle();
       assert.equal(await g.activeTab(), 'Data', 'the hidden sheet is not opened');
       assert.ok(!(await g.tabs()).some((t) => t.startsWith('Hid')), 'no tab for the hidden sheet');
@@ -1335,7 +1334,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await p.keyboard.down('Alt');
       await p.keyboard.press('KeyB');
       await p.keyboard.up('Alt');
-      await sleep(300);
+      await view.after(300);
       await view.settle();
       await p.keyboard.press('Enter');
       await view.settle();
@@ -1353,19 +1352,17 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
         desc: document.querySelector('#fv-grid-desc').textContent,
       }));
       await filterKeep(view, ['yellow']);
-      await sleep(4300);
+      await view.after(4300);
       assert.deepEqual(await marks(), { cols: ['C'], mark: true, text: 'Filtered: column C, 3 rows hidden', desc: 'Column C is filtered' });
       await g.goto('B3');
-      await sleep(250);
-      assert.equal((await marks()).desc, '');
+      await H.becomes(async () => (await marks()).desc, '');
       await g.clickTab('Second');
       assert.deepEqual((await marks()).cols.concat((await marks()).text), ['']);
       await g.clickTab('Data');
       assert.equal((await marks()).text, 'Filtered: column C, 3 rows hidden');
       await g.goto('C3');
       await filterKeep(view, ['red', 'yellow', 'brown']);
-      await sleep(250);
-      assert.deepEqual(await marks(), { cols: [], mark: true, text: '', desc: '' });
+      await H.becomes(marks, { cols: [], mark: true, text: '', desc: '' }); // the description follows a moment later
     }));
 
   test('S5b-9 filter list: the focus ring uses the theme colour; a value and its count do not mix on a right-to-left sheet', async (h) => {
@@ -1447,7 +1444,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await view.settle();
       assert.deepEqual(lastIntent(host), { kind: 'style', sheetId: 's1', ranges: [{ r0: 1, c0: 0, r1: 1, c1: 0 }], delta: { bold: false } });
       assert.ok(!(await view.eval(() => window.__fwd)).includes('Ctrl+b'));
-      await sleep(800); // a contextmenu event right after Shift+F10 is the browser's echo of the key
+      await view.after(800); // a contextmenu event right after Shift+F10 is the browser's echo of the key
       const t = await tabRect(view, 'Data');
       for (const [colour, text] of [['Red', 'Tab colour: Red.'], ['No colour', 'Tab colour removed.']]) {
         await p.mouse.click(t.x, t.y, { button: 'right' });
@@ -1874,7 +1871,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
     await h.use(H.csvHost('n.csv', 'a,b\n1,2\n30,4\n'), {}, async (view) => {
       await H.grid(view).goto('A2:A3');
       await view.eval(() => { navigator.clipboard.writeText = async (t) => void (window.__copied = t); });
-      for (let i = 0; i < 50 && !(await view.eval(() => document.querySelector('.fv-stat'))); i++) await sleep(20);
+      await view.page.waitForSelector('.fv-stat');
       await view.eval(() => [...document.querySelectorAll('.fv-stat')].find((e) => e.textContent.startsWith('Sum')).click());
       await view.settle();
       assert.equal(await view.eval(() => window.__copied), '31');
@@ -1892,7 +1889,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
         await p.mouse.click(at.x, at.y, { button: 'right' });
         assert.deepEqual((await menuLabels(view)).slice(0, 2), ['Copy', 'Paste']);
         await menuPick(view, 'Paste');
-        await sleep(50);
+        await view.after(50);
         await view.settle();
       };
       await g.ready();
@@ -1917,7 +1914,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await paste();
       await g.clickCell(8, 1);
       await view.eval(() => window.__answer());
-      await sleep(50);
+      await view.after(50);
       await view.settle();
       assert.equal(host.edits.length, sent);
       assert.match(await status(view), /^Press (Ctrl|Cmd)\+V to paste\.$/);
@@ -1938,8 +1935,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await ctrlKey(p, 'f');
       await p.keyboard.type('red');
       const marks = () => view.eval(() => [...document.querySelectorAll('.fv-found')].filter((e) => e.offsetParent).length);
-      for (let i = 0; i < 100 && (await marks()) !== 2; i++) await sleep(20);
-      assert.equal(await marks(), 2);
+      await H.becomes(marks, 2);
       await p.keyboard.press('Escape');
       await view.settle();
       assert.equal(await marks(), 0);
@@ -1978,7 +1974,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
     for (const [name, host, want] of [['empty', await file(false), true], ['note', await file(true), false], ['chart', await banner(await file(false), charts), false]]) {
       await h.use(host, {}, async (view) => {
         await H.grid(view).goto('A1');
-        await sleep(200);
+        await view.after(200);
         assert.deepEqual(await look(view), [want, want], name);
       });
     }
@@ -1989,7 +1985,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await h.use(toolHost(), { theme, width: 420, height: 640 }, async (view) => {
         const g = H.grid(view);
         await g.goto('B2:B5');
-        for (let i = 0; i < 50 && !(await view.eval(() => document.querySelector('.fv-stat'))); i++) await sleep(20);
+        await view.page.waitForSelector('.fv-stat');
         const seen = () =>
           view.eval(() => {
             const bar = document.querySelector('.fv-statusbar').getBoundingClientRect();
@@ -2014,7 +2010,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
         });
         assert.deepEqual(chip, ['2', true, 'Filtered: column C, 2 rows hidden', true], theme);
         await g.goto('B2:B5');
-        await sleep(400);
+        await view.after(400);
         assert.deepEqual((await seen()).cut, [], `${theme}: with a filter`);
       });
     }
@@ -2063,7 +2059,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       const at = await g.cellXY(5, 0);
       await p.mouse.click(at.x, at.y, { button: 'right' });
       await menuPick(view, 'Paste');
-      await sleep(50);
+      await view.after(50);
       await view.settle();
       assert.equal(await status(view), 'There is no text or table to paste.');
       assert.equal(host.edits.length, 0);
@@ -2086,7 +2082,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       assert.equal(await toBar(), 'White page');
       assert.deepEqual(await tool(), ['Sort and filter', 'Sort and filter', false]);
       await g.goto('B2:B5');
-      for (let i = 0; i < 50 && !(await view.eval(() => document.querySelector('.fv-stat'))); i++) await sleep(20);
+      await view.page.waitForSelector('.fv-stat');
       assert.match(await toBar(), /^Count/);
       await g.goto('C3');
       await filterKeep(view, ['red']);
@@ -2116,16 +2112,16 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       const at = () => view.eval(() => document.activeElement.querySelector('.fv-menu-label')?.textContent);
       await p.keyboard.type('Mar');
       assert.equal(await at(), 'March');
-      await sleep(800);
+      await view.after(800);
       await p.keyboard.type('m');
       assert.equal(await at(), 'May');
       await p.keyboard.type('m');
       assert.equal(await at(), 'March', 'the same letter again goes to the next one');
-      await sleep(800);
+      await view.after(800);
       await p.keyboard.type('archive 2025');
       assert.equal(await at(), 'Archive 2025');
       assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-menu-dot')].map((e) => e.style.backgroundColor)), ['', '', 'rgb(0, 176, 80)', '', '', '']);
-      await sleep(800);
+      await view.after(800);
       await p.keyboard.press('Space');
       await view.settle();
       assert.equal(await view.eval(() => document.querySelector('.fv-tab[aria-selected="true"]').textContent), 'Archive 2025');

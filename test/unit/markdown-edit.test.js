@@ -314,6 +314,16 @@ test('verifyMdEdit: rejects an edit that lets a list swallow the next untouched 
   assert.equal(check(two, [replace(two, 'Para', '- new')]).ok, false);
 });
 
+test('verifyMdEdit: a moved block must be a block of its own in the new text', () => {
+  const src = 'b\n\n```js\ncode\n';
+  const next = '```js\ncode\n\nb\n';
+  const all = [edit(src, 0, src.length, next)];
+  assert.equal(verifyMdEdit(src, all, next).ok, true, 'the old check cannot see it');
+  assert.deepEqual(verifyMdEdit(src, all, next, [[0, 10], [12, 13]]).bad.map((b) => b.kind), ['moved block', 'moved block']);
+  const closed = '```js\ncode\n```\n\nb\n';
+  assert.equal(verifyMdEdit(src, [edit(src, 0, src.length, closed)], closed, [[0, 14], [16, 17]]).ok, true);
+});
+
 test('verifyMdEdit: rejects edits that do not produce newText or are invalid', () => {
   const src = 'abc\n\ndef\n';
   assert.deepEqual(verifyMdEdit(src, [edit(src, 0, 3, 'x')], 'y\n\ndef\n'), { ok: false, bad: [{ line: -1, kind: 'edits' }] });

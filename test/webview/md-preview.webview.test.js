@@ -48,7 +48,6 @@ ${Array.from({ length: 40 }, (_, i) => `After ${i}.`).join('\n\n')}
 const FILL = (n) => Array.from({ length: n }, (_, i) => `Fill ${i}.`).join('\n\n');
 /** Longer than the debounce of the find field. */
 const TYPED_MS = 200;
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 /** host.render with options of markdown.preview.* */
 const renderWith = (host, options) => () => require('./harness').renderer('markdown').renderMarkdown(host.text, options);
 
@@ -90,7 +89,7 @@ const findState = (view) =>
 const openFind = async (view, query) => {
   await press(view, 'Control+KeyF');
   if (query) await view.page.keyboard.type(query);
-  await wait(TYPED_MS);
+  await view.after(TYPED_MS);
   await view.settle();
 };
 
@@ -160,7 +159,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
       const set = async (text) => {
         await view.page.click('.md-find .pdf-find-input', { count: 3 });
         await view.page.keyboard.type(text);
-        await wait(TYPED_MS);
+        await view.after(TYPED_MS);
         await view.settle();
       };
       await set('soft break');
@@ -169,7 +168,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
       assert.deepEqual([(await findState(view)).count, (await findState(view)).all], ['No results', 0], 'not over two blocks');
       await press(view, 'Control+KeyA');
       await press(view, 'Backspace');
-      await wait(TYPED_MS);
+      await view.after(TYPED_MS);
       assert.deepEqual([(await findState(view)).count, (await findState(view)).all], ['', 0]);
     });
   });
@@ -292,7 +291,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
         host.text = next;
         host.version++;
         await view.push(host.update());
-        await wait(300);
+        await view.after(300);
         await view.settle();
         assert.equal((await findState(view)).count, count);
       };
@@ -319,7 +318,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
           input.value = q;
           input.dispatchEvent(new InputEvent('input', { bubbles: true }));
         }, query);
-        await wait(250);
+        await view.after(250);
         assert.equal((await findState(view)).count, '1 of 1', JSON.stringify(query));
       }
     });
@@ -352,7 +351,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
     });
   });
 
-  test('Edit mode keeps Ctrl+F: the bar does not open there, and a switch to Edit closes it; the button works too', async (h) => {
+  test('a switch to Edit closes the bar; Ctrl+F and the button open it there (0.2.4)', async (h) => {
     await h.use(mdHost('find.md', '# A\n\nneedle\n'), {}, async (view) => {
       await view.page.click('.md-find-btn');
       await view.settle();
@@ -368,9 +367,9 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
         document.querySelector('.md-wysiwyg .ProseMirror').dispatchEvent(e);
         return e.defaultPrevented;
       });
-      assert.equal(prevented, false);
-      assert.equal((await findState(view)).open, false);
-      assert.equal(await view.eval(() => document.querySelector('.md-find-btn').getClientRects().length), 0);
+      assert.equal(prevented, true);
+      assert.equal((await findState(view)).open, true);
+      assert.equal(await view.eval(() => document.querySelector('.md-find-btn').getClientRects().length), 1);
     });
   });
 
@@ -383,7 +382,7 @@ H.suite('markdown preview: find (M1)', ({ test }) => {
       assert.deepEqual([s.count, s.shown], ['1 of 1', true]);
       await view.page.click('.md-find .pdf-find-input', { count: 3 });
       await view.page.keyboard.type('q');
-      await wait(TYPED_MS);
+      await view.after(TYPED_MS);
       await view.settle();
       assert.equal((await findState(view)).count, '1 of 1');
     });
@@ -528,20 +527,22 @@ H.suite('markdown preview: zoom (M2)', ({ test }) => {
     });
   });
 
-  test('zoom belongs to the Preview: in Edit mode the keys do nothing and the buttons are hidden', async (h) => {
+  test('Edit mode has the zoom of the Preview: the keys and the buttons (0.2.4)', async (h) => {
     await h.use(mdHost('zoom.md', '# A\n\ntext\n'), {}, async (view) => {
       await press(view, 'Control+Equal');
       await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
       await view.page.waitForSelector('.md-wysiwyg .ProseMirror', { timeout: 30000 });
       await view.settle();
-      assert.equal(await view.eval(() => document.querySelector('.md-zoom').getClientRects().length), 0);
+      assert.equal(await view.eval(() => document.querySelector('.md-zoom').getClientRects().length), 1);
+      assert.equal(await zoomLabel(view), '110%');
       const prevented = await view.eval(() => {
         const e = new KeyboardEvent('keydown', { key: '=', code: 'Equal', ctrlKey: true, bubbles: true, cancelable: true });
         document.querySelector('.md-wysiwyg .ProseMirror').dispatchEvent(e);
         return e.defaultPrevented;
       });
-      assert.equal(prevented, false);
-      assert.equal(await view.eval(() => document.querySelector('.md-wysiwyg').currentCSSZoom), 1);
+      assert.equal(prevented, true);
+      assert.equal(await zoomLabel(view), '125%');
+      assert.equal(await view.eval(() => document.querySelector('.md-wysiwyg').currentCSSZoom), 1, 'only the page is zoomed');
     });
   });
 
@@ -592,7 +593,16 @@ const dblclick = async (view, selector, at = {}) => {
   await view.page.mouse.click(box.x + Math.min(20, box.w / 2), box.y + box.h * (at.y ?? 0.5), { count: 2 });
   await view.settle();
 };
-const textRequests = async (view) => (await view.posted('setMode')).filter((m) => m.mode === 'text').map((m) => m.line);
+/** The lines at which Text edit was opened: the caret is there. Goes back to the Preview. */
+const textLine = async (view) => {
+  await view.page.waitForFunction(() => document.querySelector('.md-text:not([hidden]) .cm-activeLineGutter') && document.activeElement.matches('.cm-content'), { timeout: 20000, polling: 50 });
+  const line = await view.eval(() => Number(document.querySelector('.cm-activeLineGutter').textContent) - 1);
+  await view.page.click('.md-mode-btn[data-mode="preview"]');
+  await view.page.waitForSelector('.md-view:not([hidden])');
+  await view.settle();
+  return line;
+};
+const textRequests = async (view) => (await view.posted('setMode')).filter((m) => m.mode === 'text');
 
 H.suite('markdown preview: double-click (M3)', ({ test }) => {
   test('off (the default): a double-click only selects a word', async (h) => {
@@ -613,11 +623,11 @@ H.suite('markdown preview: double-click (M3)', ({ test }) => {
       await dblclick(view, '.md-article .md-copy-button');
       await dblclick(view, '.md-toolbar .md-status');
       assert.deepEqual(await textRequests(view), []);
-      await dblclick(view, '.md-article h1', { y: 0.9 });
-      await dblclick(view, '.md-article > p');
-      await dblclick(view, '.md-article pre', { y: 0.95 });
-      const lines = await textRequests(view);
-      assert.equal(lines.length, 3);
+      const lines = [];
+      for (const [selector, at] of [['h1', { y: 0.9 }], ['> p'], ['pre', { y: 0.95 }]]) {
+        await dblclick(view, `.md-article ${selector}`, at);
+        lines.push(await textLine(view));
+      }
       assert.equal(lines[0], 0);
       assert.ok(lines[1] === 2 || lines[1] === 3, String(lines[1]));
       const last = CLICK_DOC.split('\n').indexOf('code 4');
@@ -653,7 +663,8 @@ H.suite('markdown preview: settings and linked headings (M7, M8)', ({ test }) =>
       const host = mdHost('place.md', doc, opts);
       await h.use(host, { height: 600 }, async (view) => {
         if (name === 'large') assert.equal(await view.eval(() => document.querySelector('.md-article').classList.contains('md-large')), true);
-        await wait(name === 'large' ? 3000 : 0);
+        await view.page.waitForFunction((n) => document.querySelectorAll('.md-article > p').length === n, {}, name === 'large' ? 1500 : 120); // built in idle steps
+        await view.settle();
         for (let n = 0; n < 4; n++) {
           // more than once: the blocks of a large file get their real height as they come near the view
           await view.eval((i) => {
@@ -669,7 +680,7 @@ H.suite('markdown preview: settings and linked headings (M7, M8)', ({ test }) =>
           host.render = renderWith(host, options);
           opts.preview = preview;
           await view.push(host.update());
-          await wait(name === 'large' ? 1200 : 100);
+          await view.after(name === 'large' ? 1200 : 100);
           await view.settle();
           assert.equal(await top(), `Para ${para}`, `${name}: ${label}`);
         };
@@ -698,7 +709,7 @@ H.suite('markdown preview: settings and linked headings (M7, M8)', ({ test }) =>
       await view.settle();
       const top = await view.eval(() => {
         const w = document.querySelector('.md-wysiwyg').getBoundingClientRect();
-        return [...document.querySelectorAll('.md-wysiwyg .ProseMirror > *')].find((e) => e.getBoundingClientRect().bottom > w.top + 2).textContent;
+        return [...document.querySelectorAll('.md-wysiwyg .ProseMirror > :not(.prosemirror-virtual-cursor)')].find((e) => e.getBoundingClientRect().bottom > w.top + 2).textContent;
       });
       assert.equal(top, 'Part 50');
     });
