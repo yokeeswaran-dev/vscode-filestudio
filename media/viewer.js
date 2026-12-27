@@ -19857,7 +19857,8 @@ function mdwApplyReadonly() {
   mdw.readonly = readonly;
   try {
     const view = mdw.editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
-    view.setProps({ editable: () => !readonly });
+    // Only a change: after each saved edit it opened the "/" menu again that Escape had closed.
+    if (view.editable === readonly) view.setProps({ editable: () => !readonly });
   } catch (err) {
     logError('Could not change the read-only state of the editor', err);
   }

@@ -54,6 +54,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 #### Markdown (`.md`)
 
 - After a zoom, the link button of a heading could stay over other text. It is now always beside its heading.
+- Edit mode: the "/" menu that you close with Escape stays closed. Before, it could open again a moment later.
+- A change that you undo or save very quickly no longer locks a normal file with the question "Edit anyway".
+
+#### Spreadsheets (`.xlsx`)
+
+- Redo works again after you save, undo all your changes and wait a moment. Before, it did nothing.
 
 ## [0.2.3] - 2026-12-26
 

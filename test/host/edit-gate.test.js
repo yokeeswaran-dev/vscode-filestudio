@@ -167,6 +167,20 @@ test('checkTextFidelity: files VS Code writes back unchanged are ok', async () =
   assert.deepEqual(await host.checkTextFidelity(untitled), { ok: true });
 });
 
+test('checkTextFidelity: an Undo or a save while the file is read: text and bytes of the same moment are compared', async () => {
+  const undone = fidelityDoc('undo.md', bytesOf('one\n'), { dirty: true, text: 'two\n' });
+  const undo = host.checkTextFidelity(undone);
+  undone.text = 'one\n';
+  undone.version++;
+  undone.isDirty = false;
+  assert.deepEqual(await undo, { ok: true });
+  const saved = fidelityDoc('save.md', bytesOf('one\n'), { dirty: true, text: 'two\n' });
+  const save = host.checkTextFidelity(saved);
+  fs.writeFileSync(saved.uri.fsPath, 'two\n');
+  saved.isDirty = false;
+  assert.deepEqual(await save, { ok: true });
+});
+
 test('checkTextFidelity: mixed line breaks and CR-only are counted (Edit anyway); a double BOM is not a change', async () => {
   assert.deepEqual(
     await host.checkTextFidelity(fidelityDoc('mixed.csv', bytesOf('a\r\n"x\ny"\r\nc\r\n'), { eol: 'CRLF' })),

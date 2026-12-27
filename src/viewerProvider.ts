@@ -2344,6 +2344,7 @@ export async function checkTextFidelity(document: vscode.TextDocument): Promise<
   const uri = document.uri;
   if (uri.scheme === 'untitled') return { ok: true };
   const text = document.getText();
+  const { version, isDirty } = document;
   let details: string[];
   try {
     details = saveSettingChanges(document, text);
@@ -2362,8 +2363,10 @@ export async function checkTextFidelity(document: vscode.TextDocument): Promise<
     const stat = await vscode.workspace.fs.stat(uri);
     if (stat.size > FIDELITY_MAX_BYTES) throw new Error('the file is larger than 50 MB');
     disk = await vscode.workspace.fs.readFile(uri);
-    if (!document.isDirty) {
-      const encoded = await codec.encode(text, { encoding });
+    const encoded = isDirty ? undefined : await codec.encode(text, { encoding });
+    // Typing, Undo or a save came meanwhile: the text and the bytes are not of the same moment.
+    if (document.version !== version || document.isDirty !== isDirty) return await checkTextFidelity(document);
+    if (encoded) {
       // VS Code strips every leading BOM from the text but writes them all back on save (checked in 1.142): a file with
       // several BOMs is the same bytes when only the extra BOMs differ.
       const boms = countLeadingBoms(disk, encoding);
@@ -2403,7 +2406,7 @@ export async function checkTextFidelity(document: vscode.TextDocument): Promise<
     if (count > 0) explained.push(`VS Code will change ${plural(count, 'line break')} (${from} → ${target}).`);
   }
   // A clean document whose bytes differ for no reason found above: still not the same bytes.
-  if (!document.isDirty && explained.length === 0) {
+  if (!isDirty && explained.length === 0) {
     explained.push(`VS Code will save some characters differently (encoding ${encoding}).`);
   }
   const all = [...explained, ...details];
@@ -3463,12 +3466,12 @@ export class SheetDocument implements vscode.CustomDocument {
    */
   /**
    * Keeps VS Code's tab dirty without adding an undo step: a no-op edit on top of real edits would swallow every Ctrl+Z
-   * (its undo only fires another no-op). With real edits in the journal only the content-change event is sent (as commit()
-   * does); with nothing to undo the no-op edit is used.
+   * (its undo only fires another no-op), and after an Undo it would take the Redo away. With real edits in the journal, also
+   * undone ones, only the content-change event is sent (as commit() does); without any the no-op edit is used.
    */
   private fireDirtyMark(): void {
     if (this.disposed) return;
-    if (this.pos === 0) this.fireNoopEdit();
+    if (this.journal.length === 0) this.fireNoopEdit();
     else this._onDidChange.fire({ document: this } as unknown as vscode.CustomDocumentEditEvent<SheetDocument>);
   }
 
