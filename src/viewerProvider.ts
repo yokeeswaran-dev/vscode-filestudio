@@ -7634,7 +7634,15 @@ class MarkdownView {
       this.rejectMdEdit(msg, gate.code, gate.reason, gate.code === 'fidelity' || gate.code === 'blocked');
       return;
     }
-    const lost = raw ? await unencodableText(document, edits) : undefined;
+    const lost = await unencodableText(document, edits);
+    if (lost !== undefined && !raw) {
+      // Edit takes these characters out of its text and sends the rest again (mdwDropLost in viewer.js).
+      const reason = lost.lost.length
+        ? `Not in the file: ${lost.lost.slice(0, 5).join(' ')}${lost.lost.length > 5 ? ' …' : ''}, because it is saved as ${lost.encoding}, which cannot hold it. To use it, save the file as UTF-8 ("Save with Encoding").`
+        : lost.reason;
+      this.rejectMdEdit(msg, 'blocked', reason, false, lost.lost);
+      return;
+    }
     if (lost !== undefined) {
       this.lost = lost.lost.slice(0, 5).join(' ') + (lost.lost.length > 5 ? ' …' : '');
       const reason = this.lost

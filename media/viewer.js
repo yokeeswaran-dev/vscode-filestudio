@@ -15694,6 +15694,8 @@ const mdx = {
   findSoon: false,
   /** (0.2.4) The caret of the last editor, while the Preview is shown. @type {MdSpot | null} */
   caret: /** @type {MdSpot | null} */ (null),
+  /** (0.2.4) The mode was chosen with the mouse: its page gets the focus when it is there (mdFocusPage). */
+  focusPage: false,
   /** (0.2.4) The source the html of the Preview was made from (Edit and Text edit get none). @type {string | null} */
   rendered: /** @type {string | null} */ (null),
   /** (0.2.2) This page was loaded again after the Edit mode editor did not load. */
@@ -15907,8 +15909,8 @@ function mdFlash(text, quiet = false) {
 /**
  * Toolbar choice (click, Enter, Space or arrow key on a radio).
  * @param {MdMode} mode
- * @param {{ arrow?: boolean, focus?: boolean, line?: number }} [how] `arrow`: an arrow key, which must not swap the tab. For Text edit:
- *   `focus` (a click) puts the focus into the text, `line` the caret at a source line
+ * @param {{ arrow?: boolean, focus?: boolean, line?: number }} [how] `arrow`: an arrow key, which must not swap the tab. For Text edit,
+ *   `line` puts the caret at a source line. `focus` (a click): the page gets the focus
  */
 function mdChooseMode(mode, how = {}) {
   const { state, reason } = mdAvailability(mode);
@@ -15918,14 +15920,25 @@ function mdChooseMode(mode, how = {}) {
     else mdFlash(reason);
     return;
   }
-  if (mode === mdState.mode) return;
-  void mdSwitchMode(mode, how);
+  if (mode !== mdState.mode) return void mdSwitchMode(mode, how);
+  mdx.focusPage = how.focus === true;
+  mdFocusPage();
+}
+
+/** (0.2.4) After a click on a mode button the keys go to the page: on the button an arrow key chooses the next mode. Not when the focus has moved on. */
+function mdFocusPage() {
+  const page = mdState.mode === 'preview' ? mdState.view : mdState.mode === 'text' ? mdt.view : mdw.ready ? mdwView() : null;
+  if (!mdx.focusPage || !page) return;
+  mdx.focusPage = false;
+  const at = document.activeElement;
+  if (at && at !== document.body && !at.closest('.md-modes, .md-view, .md-text')) return;
+  if (page instanceof HTMLElement) page.focus({ preventScroll: true });
+  else page.focus();
 }
 
 /** (0.2.3) The button of an empty document: Edit, with the caret in the text. */
 function mdStartWriting() {
-  mdw.focusText = true;
-  mdChooseMode('wysiwyg');
+  mdChooseMode('wysiwyg', { focus: true });
 }
 
 let mdSwitching = Promise.resolve();
@@ -15941,6 +15954,7 @@ function mdSwitchMode(mode, how = {}) {
     const previous = mdState.mode;
     const frame = mdFrame;
     if (previous === mode || !frame) return;
+    mdx.focusPage = how.focus === true;
     if (mode === 'text' || previous === 'text') return mdSwitchText(frame, previous, mode, how);
     if (previous === 'wysiwyg' && mdw.ready) mdx.caret = mdwPlace().caret;
     // (0.2.2) The new mode starts at the source line at the top of the old one (until Edit is ready, Preview is shown).
@@ -15955,6 +15969,7 @@ function mdSwitchMode(mode, how = {}) {
       mdwShow(false);
       mdPreviewToStartLine();
       mdTocCurrentSoon();
+      mdFocusPage();
     }
   });
   return mdSwitching.catch((err) => logError('Could not switch the Markdown mode', err));
@@ -16032,6 +16047,7 @@ function mdFallbackToPreview(reason) {
     mdState.mode = 'preview';
     if (mdState.view) mdState.view.dataset.mode = 'preview';
     mdwShow(false);
+    mdFocusPage();
     post({ type: 'setMode', mode: 'preview' });
   }
   mdFrameRefresh();
@@ -20180,7 +20196,7 @@ const mdw = {
   /** The document version the model was made from / last accepted edit. */
   version: 0,
   nextEditId: 0,
-  /** `next` is null for typing moved onto a newer source (B3): the host's update then reloads the editor. @type {{ editId: number, next: MdwModel | null, timer: number } | null} */
+  /** `next` is null for typing moved onto a newer source (B3): the host's update then reloads the editor. `moved`: there is a move in it. @type {{ editId: number, next: MdwModel | null, timer: number, moved?: boolean } | null} */
   inflight: null,
   /** @type {(() => void)[]} */
   waiters: [],
@@ -20202,8 +20218,6 @@ const mdw = {
   progress: '',
   /** Time of the last mouse press in the editor: the focus it gives must not scroll. */
   pressed: -Infinity,
-  /** (0.2.3) The text gets the focus when the editor is ready (mdStartWriting). */
-  focusText: false,
   /** (0.2.3) The empty line that Insert added while its menu is open, and the caret before it (mdwInsert). @type {{ line: any, caret: any } | null} */
   insert: null,
   /** (0.2.4) Where the caret was before the changes that are not sent yet. @type {number | null} */
@@ -20310,8 +20324,7 @@ async function mdwEnter() {
       mdwCaretToLine(startLine, shift);
       mdwCaretBack();
     }
-    if (mdw.focusText) mdw.editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx).focus());
-    mdw.focusText = false;
+    mdFocusPage();
     mdTocCurrentSoon();
     mdwPaintSoon();
   } catch (err) {
@@ -20588,7 +20601,7 @@ function mdwSendPending() {
     logError(`Edit mode edit ${editId} was not answered by the host`);
     mdwEditDone(false, 'The host did not answer; the editor was reloaded from the file.');
   }, MD_WYSIWYG_ANSWER_MS);
-  mdw.inflight = { editId, next: result.next, timer };
+  mdw.inflight = { editId, next: result.next, timer, moved: mdw.moved };
   if (result.joined) mdw.joined = true;
   mdw.met = mdw.moved && result.joined;
   mdw.moved = false;
@@ -20616,8 +20629,38 @@ function mdwOnEditResult(msg) {
     mdwEditDone(true);
   } else {
     log('info', `Edit mode edit refused (${msg.code}): ${msg.reason}`);
-    mdwEditDone(false, msg.reason);
+    if (!mdwDropLost(msg.lost ?? [])) return mdwEditDone(false, msg.reason);
+    mdw.refused++;
+    mdFlash(msg.reason);
+    mdwEditDone(true); // the rest is sent again
   }
+}
+
+/**
+ * (0.2.4) The host refused an edit because of characters the encoding of the file cannot hold: they go out of the text, all else stays.
+ * @param {string[]} lost
+ * @returns {boolean} false: not possible, the editor has to show the file again
+ */
+function mdwDropLost(lost) {
+  const { inflight, model } = mdw;
+  const view = mdwView();
+  // (a character that is in the file already must not be taken out there)
+  if (!lost.length || !inflight?.next || !model || !view || lost.some((ch) => model.source.includes(ch))) return false;
+  const { tr, doc } = view.state;
+  if (!mdw.composing) {
+    doc.descendants((/** @type {any} */ node, /** @type {number} */ pos) => {
+      if (!node.isText) return;
+      for (const ch of node.text) {
+        if (lost.includes(ch)) tr.delete(tr.mapping.map(pos), tr.mapping.map(pos + ch.length));
+        pos += ch.length;
+      }
+    });
+    if (!tr.docChanged) return false;
+  } // else compositionend sends all of it once more
+  mdw.caret = mdw.steps.pop()?.before ?? null;
+  mdw.moved ||= inflight.moved === true;
+  if (tr.docChanged) view.dispatch(tr);
+  return true;
 }
 
 /**
@@ -22597,6 +22640,7 @@ function mdPreviewFromText() {
   mdwShow(false);
   mdPutPlaceOf('preview', place);
   mdTocCurrentSoon();
+  mdFocusPage();
   if (findSoon) mdFindOpen();
 }
 

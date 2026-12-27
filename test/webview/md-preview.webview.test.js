@@ -709,7 +709,7 @@ H.suite('markdown preview: settings and linked headings (M7, M8)', ({ test }) =>
       await view.settle();
       const top = await view.eval(() => {
         const w = document.querySelector('.md-wysiwyg').getBoundingClientRect();
-        return [...document.querySelectorAll('.md-wysiwyg .ProseMirror > *')].find((e) => e.getBoundingClientRect().bottom > w.top + 2).textContent;
+        return [...document.querySelectorAll('.md-wysiwyg .ProseMirror > :not(.prosemirror-virtual-cursor)')].find((e) => e.getBoundingClientRect().bottom > w.top + 2).textContent;
       });
       assert.equal(top, 'Part 50');
     });

@@ -366,7 +366,7 @@ H.suite('markdown: space around code and tables (L3)', ({ test }) => {
     await h.use(host, {}, async (view) => {
       const gaps = (root) =>
         view.eval((root) => {
-          const kids = [...document.querySelector(root).children].filter((e) => e.getClientRects().length && !e.classList.contains('ProseMirror-widget')).map((e) => e.getBoundingClientRect());
+          const kids = [...document.querySelector(root).children].filter((e) => e.getClientRects().length && !e.matches('.ProseMirror-widget, .prosemirror-virtual-cursor')).map((e) => e.getBoundingClientRect());
           return kids.slice(1).map((r, i) => Math.round((r.top - kids[i].bottom) * 10) / 10);
         }, root);
       assert.deepEqual(await gaps('.md-article'), Array(6).fill(20), 'Preview');

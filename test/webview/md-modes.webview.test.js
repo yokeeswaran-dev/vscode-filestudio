@@ -452,6 +452,77 @@ H.suite('markdown modes (P6)', ({ test }) => {
     });
   });
 
+  test('Edit mode: a character the encoding of the file cannot hold stays out with a message; the rest of the typing is in the file', async (h) => {
+    const host = mdHost('latin.md', 'start\n\nold → text\n');
+    const receive = host.receive;
+    host.receive = async (msg) => {
+      const lost = msg.type === 'edit' ? [...new Set(msg.intent.edits.flatMap((e) => [...e.text]).filter((c) => c > '\u00ff'))] : [];
+      if (!lost.length) return receive(msg);
+      host.refused.push(lost.join(''));
+      return [{ type: 'editResult', editId: msg.editId, accepted: false, code: 'blocked', reason: `Not in the file: ${lost.join(' ')}`, version: host.version, lost }];
+    };
+    const waitText = async (want) => {
+      for (const end = Date.now() + 20000; host.text !== want && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(host.text, want);
+    };
+    return h.use(host, {}, async (view) => {
+      await toWysiwyg(view);
+      await caretIn(view, 'start');
+      await view.page.keyboard.type(' a😀Жé');
+      await waitText('start aé\n\nold → text\n');
+      await view.page.keyboard.type('b');
+      await waitText('start aéb\n\nold → text\n');
+      assert.equal(await view.eval(() => document.querySelector('.md-wysiwyg .ProseMirror p').textContent), 'start aéb');
+      assert.match(await status(view), /Not in the file: 😀 Ж/);
+      // The same character is in the file already: nothing of the old text is taken out, the file is shown again.
+      await view.page.keyboard.type('→');
+      await view.page.waitForFunction(() => document.querySelector('.md-status').textContent.endsWith('→'), { timeout: 20000, polling: 50 });
+      assert.equal(await view.eval(() => document.querySelector('.md-wysiwyg .ProseMirror p').textContent), 'start aéb');
+      assert.equal(host.text, 'start aéb\n\nold → text\n');
+    });
+  });
+
+  test('a mode chosen with the mouse gives its page the keys; one chosen with the keyboard leaves them on the buttons', async (h) => {
+    const host = mdHost('focus.md', `${DOC}\n${'More text.\n\n'.repeat(80)}`);
+    return h.use(host, {}, async (view) => {
+      const click = (mode) => view.page.click(`.md-mode-btn[data-mode="${mode}"]`);
+      const focusIn = (selector) => view.page.waitForFunction((s) => document.activeElement?.closest(s), { timeout: 20000, polling: 50 }, selector);
+      const mode = () => view.eval(() => document.querySelector('.md-app').dataset.mode);
+      const scrolls = async (key) => {
+        const before = await view.eval(() => document.querySelector('.md-view').scrollTop);
+        await view.page.keyboard.press(key);
+        await view.page.waitForFunction((y) => document.querySelector('.md-view').scrollTop > y, { timeout: 20000, polling: 50 }, before);
+        assert.equal(await mode(), 'preview');
+      };
+      await click('preview'); // chosen already
+      await focusIn('.md-view');
+      await scrolls('ArrowDown');
+      await click('wysiwyg');
+      await focusIn('.md-wysiwyg .ProseMirror');
+      await view.page.keyboard.type('QQ');
+      for (const end = Date.now() + 20000; !host.text.includes('QQ') && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+      assert.match(host.text, /QQ/);
+      await click('preview');
+      await focusIn('.md-view');
+      await scrolls('PageDown');
+      await click('text');
+      await focusIn('.md-text .cm-content');
+      await click('preview');
+      await focusIn('.md-view');
+      await scrolls('ArrowDown');
+      // The keyboard: the buttons keep the focus.
+      await view.page.focus('.md-mode-btn[data-mode="preview"]');
+      await view.page.keyboard.press('ArrowRight');
+      await waitEditor(view);
+      await view.settle();
+      assert.equal(await view.eval(() => document.activeElement.dataset.mode), 'wysiwyg');
+      await view.page.keyboard.press('ArrowLeft');
+      await view.page.waitForFunction(() => document.querySelector('.md-view:not([hidden])'), { timeout: 20000, polling: 50 });
+      await view.settle();
+      assert.equal(await view.eval(() => document.activeElement.dataset.mode), 'preview');
+    });
+  });
+
   test('Edit mode: a change of the file by someone else (another panel, undo) reloads the editor', async (h) => {
     const host = mdHost('external.md', DOC);
     return h.use(host, {}, async (view) => {

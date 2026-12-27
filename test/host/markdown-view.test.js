@@ -581,6 +581,17 @@ test('Text edit: a character the file encoding cannot hold is named, the save wa
   opened.panel.send({ type: 'flushed', id: flushes()[1].id });
 });
 
+test('Edit mode: a character the file encoding cannot hold is refused and named; the file stays as it is', async () => {
+  const text = '# Z\u00fcrich\n\nhello\n';
+  const opened = await openMd('edit15w.md', text, { disk: Buffer.from(text, 'latin1'), encoding: 'windows1252' });
+  await setMode(opened, 'wysiwyg');
+  const refused = await sendEdit(opened, 'hello', 'hello \u00e9 \u2192');
+  assert.deepEqual([refused.accepted, refused.code, refused.lost], [false, 'blocked', ['\u2192']]);
+  assert.match(refused.reason, /^Not in the file: \u2192, because it is saved as windows1252/);
+  assert.equal(opened.document.getText(), text);
+  assert.equal((await sendEdit(opened, 'hello', 'hello \u00e9')).accepted, true);
+});
+
 test('Text edit on an old version is refused as stale, and the new text is sent', async () => {
   const opened = await openMd('text15b.md', DOC);
   await setMode(opened, 'text');

@@ -116,7 +116,7 @@ H.suite('markdown look (D3, D4)', ({ test }) => {
 /** Page code: the top of every block of the page, relative to the first block (the rhythm of the text). */
 async function rhythm(view, root) {
   return view.eval((root) => {
-    const kids = [...document.querySelector(root).children].filter((e) => e.getClientRects().length && !/^(STYLE|SCRIPT)$/.test(e.tagName) && !e.classList.contains('ProseMirror-widget'));
+    const kids = [...document.querySelector(root).children].filter((e) => e.getClientRects().length && !/^(STYLE|SCRIPT)$/.test(e.tagName) && !e.matches('.ProseMirror-widget, .prosemirror-virtual-cursor'));
     const top = kids[0].getBoundingClientRect().top;
     return kids.map((e) => Math.round(e.getBoundingClientRect().top - top));
   }, root);

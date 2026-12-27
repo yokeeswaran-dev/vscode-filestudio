@@ -84,6 +84,24 @@ suite('Markdown Text edit (0.2.4, real VS Code)', () => {
     assert.equal((await v.lines())[2], 'hello \u2192 \u00e9\ud83d\ude00!');
   });
 
+  test('windows1252: Edit leaves a character it cannot hold out of the text and says so, the rest is saved', async () => {
+    const latin = (text) => Buffer.from(text, 'latin1');
+    const uri = h.writeBytes('zz-edit-1252.md', latin('# Z\u00fcrich\n\nhello\n'));
+    files.push(uri);
+    await vscode.workspace.openTextDocument(uri, { encoding: 'windows1252' });
+    const { document, v } = await open('zz-edit-1252.md', latin('# Z\u00fcrich\n\nhello\n'));
+    assert.equal(document.encoding, 'windows1252');
+    await v.mode('wysiwyg');
+    await v.clickAt(await v.eval(() => { const r = document.querySelector('.ProseMirror p').getBoundingClientRect(); return { cx: r.left + 10, cy: r.top + r.height / 2 }; }));
+    await h.waitFor(() => v.eval(() => !!document.activeElement?.closest('.ProseMirror')), { message: 'the focus in the text' });
+    await v.press('End');
+    await v.type('a\u2192\u0416\u00e9b');
+    await v.press('Control+s');
+    await fileIs(uri, latin('# Z\u00fcrich\n\nhelloa\u00e9b\n'));
+    assert.equal(document.getText(), '# Z\u00fcrich\n\nhelloa\u00e9b\n');
+    assert.equal(await v.eval(() => document.querySelector('.ProseMirror p').textContent), 'helloa\u00e9b');
+  });
+
   test('mixed line ends: the text is read-only until "Edit anyway", and the file is not touched', async () => {
     const source = '# T\r\n\nhello\r\nworld\n';
     const { uri, document, v } = await open('zz-text-mixed.md', source);

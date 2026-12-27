@@ -31,7 +31,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   set bold, italic and a link. Alt+click adds one more caret. Esc and then Tab leaves the text.
 - Text edit has **find and replace** (Ctrl+F, Ctrl+H), the table of contents and Full width.
 - In a file that is not UTF-8, a character its encoding cannot hold (for example `→`) is underlined and stays out of the
-  file; everything else you type is written, and a save tells you what is missing.
+  file; everything else you type is written, and a save tells you what is missing. Edit leaves such a character out and says so.
 - The **More** menu (`…`) has **Open in VS Code text editor**. Ctrl+Shift+V brings you back from there, as before.
 - Drag the border of the contents panel to change its width. The arrow keys work too, and a double-click brings the normal
   width back. The width is kept for every Markdown file.
@@ -68,6 +68,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 #### Markdown (`.md`)
 
+- Edit: in a file that is not UTF-8, a character its encoding cannot hold was saved as `?` without a message.
+- After a click on Preview or Edit, the keys work in the page at once: you can scroll or type. Before, an arrow key changed the mode.
 - After a zoom, the link button of a heading could stay over other text. It is now always beside its heading.
 - Edit: the "/" menu that you close with Escape stays closed. Before, it could open again a moment later.
 - Edit: when you click **Insert** right after the file opens and then press Escape, no empty line stays in the text.
