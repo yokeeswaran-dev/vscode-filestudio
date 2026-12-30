@@ -507,6 +507,18 @@ function wBook(o = {}) {
 
 const ins = (kind, sheet, at, count) => ({ kind, sheet, at, count });
 
+test('insertRows / deleteRows: a reference in a colour scale, data bar or icon threshold moves, a number stays', async () => {
+  const cfvo = '<cfvo type="num" val="$D$5"/><cfvo type="percent" val="5"/><cfvo type="formula" val="SUM($C$5:$C$10)"/>';
+  const base = await wBook({
+    dTail: `<conditionalFormatting sqref="C5:C10"><cfRule type="iconSet" priority="1"><iconSet iconSet="3Arrows">${cfvo}</iconSet></cfRule></conditionalFormatting>${MARGINS}`,
+  });
+  for (const [kind, d5, sum] of [['insertRows', '$D$7', 'SUM($C$7:$C$12)'], ['deleteRows', '$D$3', 'SUM($C$3:$C$8)']]) {
+    const { bytes } = await save(base, [ins(kind, 1, 2, 2)]);
+    const d = await part(bytes, 'xl/worksheets/sheet1.xml');
+    assert.deepEqual([...d.matchAll(/<cfvo [^>]*val="([^"]*)"/g)].map((m) => m[1]), [d5, '5', sum], kind);
+  }
+});
+
 test('insertRows: cells, rows, formulas on every sheet, shared groups, names, merges, CF, DV, hyperlinks, pane, selection, dimension, ignoredErrors move; untouched parts and rows stay byte-identical', async () => {
   const base = await wBook();
   const { bytes } = await save(base, [ins('insertRows', 1, 2, 2)]);

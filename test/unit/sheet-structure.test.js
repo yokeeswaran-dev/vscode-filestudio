@@ -991,16 +991,18 @@ test('sort: text keys with punctuation or non-ASCII letters are blocked (Excel c
   assert.deepEqual([0, 1, 2].map((r) => cell(model, 0, r, 0).v), [1, 3, 'é']);
 });
 
-test('sort: "" is the first text (not a blank), like Excel, in both directions; a formula with no known result blocks', async () => {
-  // An empty shared string loads as "" (ExcelJS drops a formula's cached "" result, so a formula cannot show it here).
+test('sort: "" is the first text (not a blank), like Excel, in both directions, also as a formula result; a formula with no known result blocks', async () => {
   const { model } = await builtModel((wb) => {
     const ws = wb.addWorksheet('Data');
     ['c', 'EMPTY', 'a', 1, 'b'].forEach((v, k) => { ws.getCell(`A${k + 1}`).value = v; });
-    ws.getCell('A8').value = { formula: '""', result: '' };
+    ws.getCell('A8').value = { formula: 'NOSUCH()' };
+    ['z', { formula: '""', result: '' }, 2].forEach((v, k) => { ws.getCell(`A${k + 11}`).value = v; });
   }, async (zip) => {
     const f = 'xl/sharedStrings.xml';
     zip.file(f, (await zip.file(f).async('string')).replace('<t>EMPTY</t>', '<t></t>'));
   });
+  doP4(model, { kind: 'sort', sheetId: 's1', range: rg(10, 0, 12, 0), key: 0, desc: false, header: false });
+  assert.deepEqual([10, 11, 12].map((r) => cell(model, 0, r, 0)?.v ?? ''), [2, '', 'z']);
   const col = () => [0, 1, 2, 3, 4, 5].map((r) => cell(model, 0, r, 0)?.v);
   doP4(model, { kind: 'sort', sheetId: 's1', range: rg(0, 0, 5, 0), key: 0, desc: false, header: false });
   assert.deepEqual(col(), [1, '', 'a', 'b', 'c', undefined], 'Excel: 1 | ="" | a | b | c | (blank)');

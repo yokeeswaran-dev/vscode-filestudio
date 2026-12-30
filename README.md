@@ -69,8 +69,8 @@ The [changelog](CHANGELOG.md) has all changes.
 - **Rows, columns and sorting:** insert and delete rows and columns (right-click, or the toolbar). To sort all rows by a
   column, right-click it or use **Sort and filter** in the toolbar (row 1 is the header and stays on top). Formulas, names,
   conditional formats, data validation, merged cells, links and notes move with the cells, as in Excel.
-- **Conditional formats:** colours, colour scales, data bars and icon sets are shown and follow your edits. Some kinds of
-  rules are not shown yet (see **Known limitations**).
+- **Conditional formats:** colours, colour scales, data bars and icon sets are shown and follow your edits, also rules with
+  your own formula (`=$B2>$D$1`). Some kinds of rules are not shown yet (see **Known limitations**).
 - **Drop-down lists:** click the arrow beside a cell with a list, or press Alt+Down, and choose a value.
 - **Formatting toolbar:** bold, italic, underline, font and fill colour (40 colours, and those of the sheets you opened), borders
   (also **Outside borders**), alignment, wrap text, number formats, merge and unmerge. Right-click for **Clear formats** and
@@ -309,7 +309,6 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   rows at a time"). Paste into each place separately.
 - Formulas in `.xlsx` are calculated after an edit, with these limits. A cell that was not calculated is marked (a small
   grey triangle in its top left corner, and a tooltip), and Excel calculates it when it opens the file:
-  - A column with formulas cannot be the sort key after an edit.
   - `SUBTOTAL` and `AGGREGATE` do not follow the column filter of FileStudio (it is only in your view).
   - Array formulas over several cells, spilled results, data tables, references to tables (`Table1[Price]`) and the formulas
     that use them keep their old result. Formulas with other workbooks keep it too.
@@ -330,14 +329,18 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
     memory.
 - In `.xlsx`, a **conditional format** that FileStudio cannot show exactly is **not drawn**. It stays in the file. A rule
   with a lower priority that sets the same part of the cell is then not drawn either. Not drawn:
-  - Rules that use a formula, "above average" rules and date rules (for example "yesterday").
-  - Rules that compare with a formula. Constants and references to one cell of the same sheet work (`$D$1`, `B2`).
-  - Rules that only Excel 2010 and later know: references to another sheet, text rules that compare with a cell, the icon
-    sets with stars, triangles and boxes, and custom icon sets.
+  - Date rules (for example "yesterday"), and rules whose formula uses `NOW`, `TODAY`, `RAND`, `OFFSET`, `INDIRECT`,
+    `SUBTOTAL`, `AGGREGATE` or a function that FileStudio does not know.
+  - Rules whose formula takes too long. FileStudio stops it after about half a second, so that the sheet does not wait.
+  - Rules that Excel saves in its newer format (2010 and later): most rules that name another sheet, text rules that
+    compare with a cell, the icon sets with stars, triangles and boxes, and custom icon sets.
+  - Colour scales, data bars and icon sets with a percentile that comes from a formula or a cell, and "above average" rules
+    with a standard deviation when a value is exactly on the limit.
   - Duplicate and unique rules on texts that Excel can read as a number, a date or a pattern (for example `1-2` or `a*`),
     and "greater than" or "less than" rules on texts with special characters.
   - On a big sheet that is read row by row: colour scales, data bars, icon sets, and top, bottom, duplicate and unique
-    rules, because they need all the values of the sheet.
+    rules, because they need all the values of the sheet; also "above average" rules, and formulas that read more than
+    2,000 rows.
   - Rules that depend on a formula with a mark (its result is not known, or can be old).
   - Empty cells more than 100 columns to the right of the data. Other empty cells are painted as in Excel, also below the
     data.
@@ -364,8 +367,8 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
     that have a note.
   - Protected sheets, and the sheet tabs of a workbook with a protected structure, are not changed.
   - Sort: only text of plain letters, digits and spaces is sorted (other text needs Excel's collation); a formula
-    without a saved result cannot be a sort key. After an edit, an insert, a delete or a sort, no formula column can be a
-    sort key (its results can be out of date), also after you save and open the file again, until Excel saves it. Merged
+    without a known result, or with a mark (FileStudio could not calculate it), cannot be a sort key. When the file asks
+    for a new calculation (as after a save in FileStudio), sort by a formula column after your first edit. Merged
     cells in the range are refused, and so are rows with a different format of the whole row, or with different borders, that
     would change places (Excel leaves borders in place). Hidden rows stay in place.
   - Inserting or deleting several rows at once where the filter of the file hides some of them.
@@ -437,8 +440,7 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
 - **0.2.4:** Text edit in the same tab, moving blocks and sections, and Find and zoom in all Markdown modes.
 - **Later (planned, no date):** fill PDF forms and add notes to PDF pages; change text and table cells in Word files and add
   comments; change slide text and speaker notes in PowerPoint files, hide slides and change their order.
-- **Under consideration (planned, no date):** show the conditional formats that use a formula; sort by a column with formulas after
-  an edit.
+
 - **After that (planned, no date):** rotate, delete and reorder PDF pages; track changes in Word files; delete and copy slides.
 - **Not planned:** layout and design editing (fonts, images, page setup). Use Word, PowerPoint or a PDF editor for that.
 - **Safety first:** FileStudio changes only the parts of a file that you edit, checks the new file before it saves,

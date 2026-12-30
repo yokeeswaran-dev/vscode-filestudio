@@ -22,17 +22,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   **circular reference**.
 - A calculation that takes longer than 10 seconds stops, so that undo and save do not wait. The formulas are then marked,
   and the status bar says so until you open the file again.
-- A column with formulas still cannot be the sort key after an edit, as in 0.2.2.
-- **Conditional formats** are shown: rules for cell values, texts, blanks, errors, duplicate and unique values, and
-  top or bottom values, and also colour scales, data bars and icon sets. The cells are painted again after each edit.
-  Empty cells below and beside the data are painted too, when a rule matches them.
-  Rules that compare with a formula, "above average" rules and date rules are not shown yet. If FileStudio is not sure of
-  the result of a rule, it does not draw it. See **Known limitations** in the README.
+- **Sort by a column with formulas** also after an edit: the new results give the order, as in Excel. If FileStudio could
+  not calculate a formula of that column, the sort is refused with the reason. Undo and redo bring back the exact order and
+  the results.
+- **Conditional formats** are shown: rules for cell values, texts, blanks, errors, duplicate and unique values, top or
+  bottom values, and values above or below the average, **rules with your own formula** (for example `=$B2>$D$1`), and also
+  colour scales, data bars and icon sets. The cells are painted again after each edit, also when the rule reads other
+  rows, other sheets or the result of a formula. Empty cells below and beside the data are painted too, when a rule
+  matches them. Date rules (for example "yesterday") are not shown yet. If FileStudio is not sure of the result of a rule,
+  it does not draw it. See **Known limitations** in the README.
 - **Drop-down lists:** a cell with a list (data validation) has an arrow button. Click it, or press Alt+Down, and choose
   a value. The list follows the cells it is read from, also after Replace All. The list only helps
   you type: other values are not refused.
 
 ### Fixed
+
+#### Spreadsheets (`.xlsx`)
+
+- Insert or delete rows or columns: a cell reference used as a limit of a colour scale, data bar or icon set (for example
+  `$D$5`) now moves with its cell. Before, Excel used the wrong cell for the colours after a save.
 
 #### Markdown (`.md`)
 

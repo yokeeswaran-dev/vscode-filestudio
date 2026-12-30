@@ -68,7 +68,7 @@ function host(opts = {}) {
         h.version++;
         const id = plan.sheetId;
         const [start, end] = change.rows;
-        const stale = m.conditionalRowsAfter(id, change.rows).filter(([a, b]) => a < start || b > end).map(([a, b]) => ({ sheetId: id, start: a, end: b, keep: true }));
+        const stale = m.conditionalRowsAfter(id, change.rows).filter(({ sheetId, rows: [a, b] }) => sheetId !== id || a < start || b > end).map(({ sheetId, rows: [a, b] }) => ({ sheetId, start: a, end: b, keep: true }));
         const sheets = m.listsAfterEdit(id, change.rows);
         return [{ type: 'editResult', editId: msg.editId, accepted: true, version: h.version, patches: [{ sheetId: id, start, end, ...m.getRows(0, start, end) }], stale, ...(sheets.length ? { sheets } : {}) }];
       }

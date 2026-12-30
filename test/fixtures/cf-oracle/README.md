@@ -8,6 +8,9 @@ set (from row 2, name in row 1) with one or a few rules on it. Cells BA1:BA8 hol
 - `bars-2007.xlsx`: data bars without the Excel 2010 extension (removed from the XML; Excel then draws 10 % - 90 %).
 - `ranges.xlsx` + `ranges.json`: rules whose own ranges overlap, and rules on empty cells outside the used range (raw XML; Excel
   only opened it). `ranges.json` = the fills of A1:I22 of each sheet, row by row.
+- `formulas.xlsx` + `formulas.json` (2026-12-30): rules with a formula, and operands, colour scales, icon sets and averages that
+  use one. `formulas.json` = per sheet `[rule, column (from 0), looks]`; one look per row from row 1: `R` `G` `B` = #FF0000
+  #00FF00 #0000FF, `-` = no fill, a colour for a scale, or the icon number on sheet `icon`. `_xlfn.IFS` is an error in this Excel.
 
 `fill` = `DisplayFormat.Interior.Color` of each cell ('' = no fill), `look` = font colour, bold, italic, strikethrough,
 underline, `icons` = the icon number of each cell (from Excel's filter by icon; 0 = none). Excel's object model does not

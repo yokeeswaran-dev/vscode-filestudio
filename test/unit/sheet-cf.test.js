@@ -37,8 +37,6 @@ const NOT_DRAWN = {
   'gt a': [2, 7, 9, 14, 26, 27], 'gt a b': [2, 7, 9, 14, 26, 27], 'gt 10': [2, 7, 9, 14, 26, 27], 'gt z': [26, 27], 'gt ab': [2, 7, 9, 14, 26, 27], 'gt coop': [7, 9, 26, 27], 'lt é': [2, 7, 14],
   // a text rule with a reference is only in the Excel 2010 extension of the file
   'contains =$BA$7': 'all', 'notContains =$BA$7': 'all', 'begins =$BA$7': 'all', 'ends =$BA$7': 'all',
-  // a formula rule: round 2
-  'expr first': 'all',
 };
 
 for (const file of ['rules', 'more']) {
@@ -88,7 +86,6 @@ test('priorities: fonts, borders, number formats and stop-if-true merge as in Ex
   const show = painted(await load('rules.xlsx'), 'prio');
   const cols = oracle('rules.json').filter((c) => c.sheet === 'prio');
   cols.forEach((col, c) => {
-    if (col.name === 'expr first') return;
     col.look.forEach(([color, ...flags], r) => {
       const f = show(c, r).style.font ?? {};
       // an empty cell under no rule: Excel reports its own font (bold was only set on cells with a value)
@@ -105,9 +102,37 @@ test('priorities: fonts, borders, number formats and stop-if-true merge as in Ex
   const b = at('borders');
   assert.equal(show(b, 6).style.border.bottom.color, '#FF0000');
   assert.equal(show(b, 3).style.border.bottom.color, '#00FF00');
-  // a formula rule that is not evaluated: the lower rule sets the fill too, so it is not drawn either
-  const e = at('expr first');
-  for (let r = 0; r < 17; r++) assert.equal(show(e, r).cell?.cf, undefined);
+});
+
+test('formulas.xlsx: rules with a formula are painted as in Excel (results, functions, arrays, names, other sheets, thresholds, averages)', async () => {
+  // Not drawn on purpose: cells hidden by a filter count (SUBTOTAL), references made while it runs, functions that are not known,
+  // a percentile that is a formula, ROW() as a threshold, and cells on the very edge of a standard deviation.
+  const notDrawn = new Set(['row', 'SUBTOTAL(9,$A$2:$A2)>100', 'OFFSET($A2,1,0)>10', 'INDIRECT("A"&ROW())>10', 'CELL("row",$A2)=5', 'percent formula', 'percentile cell', 'icon percentile', 'q stdDev="1"', 'q stdDev="1" equalAverage="1"', '1 stdDev="1"', '1 stdDev="2"', '1 aboveAverage="0" stdDev="1"', '1 stdDev="1" equalAverage="1"']);
+  const model = await load('formulas.xlsx');
+  const want = JSON.parse(fs.readFileSync(path.join(DIR, 'formulas.json'), 'utf8'));
+  const colors = { '-': '', R: '#FF0000', G: '#00FF00', B: '#0000FF' };
+  const { sheets } = model.getMeta();
+  const wrong = [];
+  const missing = new Set();
+  let same = 0;
+  for (const [name, cols] of Object.entries(want)) {
+    const { rows } = model.getRows(sheets.findIndex((s) => s.name === name), 0, 30);
+    const { styles } = model.getMeta();
+    for (const [rule, c, line] of cols) {
+      if (rule.startsWith('_xlfn.IFS')) continue; // the Excel that made the file does not have IFS
+      line.split(' ').forEach((x, r) => {
+        const cell = rows.find((row) => row.r === r)?.cells.find((y) => y.c === c);
+        const got = name === 'icon' ? String(cell?.cf?.icon ? cell.cf.icon.index + 1 : 0) : styles[cell?.cf?.s ?? 0].fill ?? '';
+        const expected = name === 'icon' ? x : colors[x] ?? x;
+        if (got === expected || near(got, expected)) same++;
+        else if (got === '' || got === '0') missing.add(rule);
+        else wrong.push([name, rule, r, got, expected]);
+      });
+    }
+  }
+  assert.deepEqual(wrong, []);
+  assert.deepEqual([...missing].filter((x) => !notDrawn.has(x)), []);
+  assert.ok(same > 8500, String(same));
 });
 
 /** [x0, x1, colour, axis] of the bars of a column, rounded to 1 %. */
@@ -185,16 +210,61 @@ test('relative references count from the top-left cell of the whole sqref', asyn
   assert.deepEqual(fillsOf(m), { B1: RED, D4: RED });
 });
 
-test('a formula, a name or another sheet as the operand is not drawn, and hides only lower rules that set the same', async () => {
-  for (const f of ['A1+1', 'Name', 'S!$A$1', 'SUM(A1:A2)', 'A1:A2']) {
+test('an operand that is not certain is not drawn, and hides only lower rules that set the same', async () => {
+  for (const f of ['TODAY()', 'NOW()-1', 'RAND()', 'OFFSET(A1,0,1)', 'INDIRECT("A1")', 'NoSuch(1)', 'SUBTOTAL(9,A1:A2)', 'T[x]', '[1]S!$A$1', 'XLOOKUP(1,A1:A2,A1:A2)', 'A1+']) {
     const m = await modelOf({ A1: 9 }, cf('A1', is('lessThan', f, 1, 0), is('greaterThan', '5', 2, 1), is('greaterThan', '5', 3, 2)));
     const cell = m.getRows(0, 0, 1).rows[0].cells[0];
     const style = m.getMeta().styles[cell.cf.s];
     assert.equal(style.fill, undefined, f);
     assert.equal(style.font.color, '#FFFFFF', f);
   }
-  const stop = await modelOf({ A1: 9 }, cf('A1', is('lessThan', 'A1+1', 1, 0, ' stopIfTrue="1"'), is('greaterThan', '5', 2, 2)));
+  const stop = await modelOf({ A1: 9 }, cf('A1', is('lessThan', 'A1+TODAY()', 1, 0, ' stopIfTrue="1"'), is('greaterThan', '5', 2, 2)));
   assert.deepEqual(fillsOf(stop), {});
+  const known = await modelOf({ A1: 9, A2: 3 }, cf('A1:A2', is('lessThan', 'S!$A$1+A2-2'), is('greaterThan', 'SUM(A$1:A1)-1', 2, 1)));
+  assert.deepEqual(fillsOf(known), { A1: RED, A2: RED });
+});
+
+const when = (f, priority = 1, dxf = 0, more = '') => rule(`type="expression" dxfId="${dxf}" priority="${priority}"${more}`, `<formula>${f}</formula>`);
+
+test('formula rules: a cell without a known value, or a slow formula, is not drawn; the others are', async () => {
+  const m = await modelOf({ A1: 1, A2: { formula: 'NoSuch()' }, A3: 3, B1: 1, B2: 1, B3: 1 }, cf('B1:B3', when('$A1&gt;0'), when('SUM($A$1:$A$3)&gt;0', 2, 1), when('IFERROR($A1,1)=1', 3, 2)));
+  assert.deepEqual([fillsOf(m).B1, fillsOf(m).B2, fillsOf(m).B3], [RED, undefined, RED]);
+
+  const cells = {};
+  for (let r = 1; r <= 3000; r++) cells[`A${r}`] = r % 50;
+  const slow = await modelOf(cells, cf('A1:A3000', when('SUMPRODUCT(($A$1:$A$3000=$A1)*($A$1:$A$3000&gt;=ROW($A$1:$A$3000)))&gt;=0'), when('$A1=7', 2, 1, '')));
+  const start = performance.now();
+  const both = fillsOf(slow, 0, 256);
+  const ms = performance.now() - start;
+  assert.ok(ms < 3000, `${ms} ms`);
+  assert.equal(Object.values(both).includes(GREEN), false, 'the slow rule is the higher one: the lower fill is not certain');
+  // a whole column: the formula runs for the rows asked for, not for a million
+  const column = await modelOf({ A1: 7, A2: 8 }, cf('A:A', when('$A1=7')));
+  assert.deepEqual([column.getMeta().sheets[0].cfRows, fillsOf(column, 0, 256)], [1048576, { A1: RED }]);
+});
+
+test('formula rules: the cells that change with an edit are named, also over ranges, names and other sheets', async () => {
+  const zip = await JSZip.loadAsync(await book({ A1: 1, B1: 5, D20: 1 }, cf('A1:A9', when('$B2&gt;4')) + cf('C1:C5', when('COUNTIF($B$1:$B$30,$B1)&gt;1', 2)) + cf('E3:E6', when('SUM(B$1:B3)&gt;9', 3)) + cf('F1:F2', when('$A1=Goal', 4))));
+  const wbPart = 'xl/workbook.xml';
+  zip.file('xl/worksheets/sheet2.xml', '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="3"><c r="A3"><v>1</v></c></row></sheetData></worksheet>');
+  zip.file(wbPart, (await zip.file(wbPart).async('string')).replace('</sheets>', '<sheet name="Two" sheetId="2" r:id="rId77"/></sheets><definedNames><definedName name="Goal">Two!$A$3</definedName></definedNames>'));
+  const rels = 'xl/_rels/workbook.xml.rels';
+  zip.file(rels, (await zip.file(rels).async('string')).replace('</Relationships>', '<Relationship Id="rId77" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>'));
+  const types = '[Content_Types].xml';
+  zip.file(types, (await zip.file(types).async('string')).replace('</Types>', '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>'));
+  const m = S.workbookToModel(await S.loadWorkbook(await zip.generateAsync({ type: 'nodebuffer' })));
+  const [one, two] = [m.sheetIdAt(0), m.sheetIdAt(1)];
+  assert.equal(fillsOf(m).F1, RED);
+  const after = (id, r) => m.conditionalRowsAfter(id, [r, r + 1]).map((x) => [x.sheetId === one ? 1 : 2, ...x.rows]);
+  assert.deepEqual(after(one, 4), [[1, 0, 6]], 'B5: A4 by a relative row, C1:C5 by the fixed range, E3:E6 by the growing one, F by A5 = none');
+  assert.deepEqual(after(one, 40), [[1, 2, 6]], 'below every fixed range: only the growing one is not certain');
+  assert.deepEqual(after(two, 2), [[1, 0, 2]]);
+  assert.deepEqual(after(two, 3), []);
+  const plan = S.planEdit(m, { kind: 'setCells', sheetId: two, cells: [[2, 0, '8']] });
+  S.applyEdit(m, plan);
+  assert.equal(fillsOf(m).F1, undefined);
+  S.invertEdit(m, plan);
+  assert.equal(fillsOf(m).F1, RED);
 });
 
 test('a rule of the Excel 2010 extension (another sheet) hides the lower rules on its cells', async () => {
@@ -229,7 +299,7 @@ test('after an edit: statistics and operands are read again, and the model names
   const id = m.sheetIdAt(0);
   edit(m, [[0, 0, '9']]);
   assert.deepEqual(fillsOf(m), { A1: RED, B9: RED, B12: RED });
-  assert.deepEqual(m.conditionalRowsAfter(id, [0, 1]), [[0, 5], [7, 9]]);
+  assert.deepEqual(m.conditionalRowsAfter(id, [0, 1]), [[0, 5], [7, 9]].map((rows) => ({ sheetId: id, rows })));
   edit(m, [[0, 2, '3']]);
   assert.deepEqual(fillsOf(m), { A1: RED, B8: RED, B9: RED, B12: RED });
   assert.deepEqual(m.conditionalRowsAfter(id, [11, 12]), [], 'no rule reads row 12 for another row');
@@ -284,7 +354,7 @@ test('rows outside the used range: only rules that an empty cell can match; they
   assert.equal(fillsOf(m, 25, 40).B30, GREEN);
   edit(m, [[0, 2, '-1']]);
   assert.deepEqual(fillsOf(m, 0, 40), {});
-  assert.deepEqual(m.conditionalRowsAfter(m.sheetIdAt(0), [0, 1]), [[0, 30]]);
+  assert.deepEqual(m.conditionalRowsAfter(m.sheetIdAt(0), [0, 1]), [{ sheetId: m.sheetIdAt(0), rows: [0, 30] }]);
   edit(m, [[34, 0, '7']]);
   assert.deepEqual([meta().rowCount, meta().cfRows, fillsOf(m, 0, 40)], [35, 30, { A35: RED }]);
 });

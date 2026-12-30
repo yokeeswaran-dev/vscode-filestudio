@@ -13,15 +13,17 @@ const PART = 'xl/worksheets/sheet1.xml';
 const RULES =
   '<conditionalFormatting sqref="A1:A4"><cfRule type="cellIs" dxfId="0" priority="1" operator="equal"><formula>$C$1</formula></cfRule></conditionalFormatting>' +
   '<conditionalFormatting sqref="B1:B4"><cfRule type="dataBar" priority="2"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar></cfRule></conditionalFormatting>' +
+  '<conditionalFormatting sqref="E1:E4"><cfRule type="expression" dxfId="0" priority="3"><formula>$B1&gt;$D$1/3</formula></cfRule></conditionalFormatting>' +
   '<dataValidations count="1"><dataValidation type="list" allowBlank="1" sqref="C1"><formula1>"open,closed"</formula1></dataValidation></dataValidations>';
 
-/** A: a status, B: numbers with bars, C1: a list whose value picks the painted rows, D1: a formula. */
+/** A: a status, B: numbers with bars, C1: a list whose value picks the painted rows, D1: a formula, E: a rule that uses its result. */
 async function bookBytes() {
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet('Data');
   ['open', 'closed', 'open', 'closed'].forEach((v, i) => (ws.getRow(i + 1).values = [v, (i + 1) * 10]));
   ws.getCell('C1').value = 'open';
   ws.getCell('D1').value = { formula: 'SUM(B1:B4)', result: 100 };
+  for (let r = 1; r <= 4; r++) ws.getCell(`E${r}`).value = 'e';
   const zip = await JSZip.loadAsync(await wb.xlsx.writeBuffer());
   zip.file(PART, (await zip.file(PART).async('string')).replace('<pageMargins', `${RULES}<pageMargins`));
   const styles = await zip.file('xl/styles.xml').async('string');
@@ -55,14 +57,18 @@ suite('xlsx conditional formats and lists (0.2.5)', () => {
     await vscode.commands.executeCommand('notifications.clearAll');
     const t = await gridDriver();
     await t.need('cell', 'A', 1);
-    /** The rows of column A that are yellow now. */
-    const yellow = () =>
-      t.eval(() => {
+    /** The rows of a column that are yellow now. */
+    const yellow = (col) =>
+      t.eval((col) => {
         const cells = [...document.querySelectorAll('.fv-c')].filter((e) => e.offsetParent && getComputedStyle(e).backgroundColor === 'rgb(255, 255, 0)');
-        return [1, 2, 3, 4].filter((r) => cells.some((e) => Math.abs(e.getBoundingClientRect().bottom - window.__t.cell('A', r).b) < 3)).join();
-      });
-    const becomes = (rows) => h.waitFor(async () => (await yellow()) === rows, { message: `yellow rows ${rows}` }).catch(async (e) => assert.equal(await yellow(), rows, e.message));
+        return [1, 2, 3, 4].filter((r) => cells.some((e) => {
+          const [b, want] = [e.getBoundingClientRect(), window.__t.cell(col, r)];
+          return Math.abs(b.bottom - want.b) < 3 && Math.abs(b.right - want.r) < 3;
+        })).join();
+      }, col);
+    const becomes = (rows, col = 'A') => h.waitFor(async () => (await yellow(col)) === rows, { message: `yellow rows ${rows}` }).catch(async (e) => assert.equal(await yellow(col), rows, e.message));
     await becomes('1,3');
+    await becomes('4', 'E');
     assert.equal(await t.eval(() => [...document.querySelectorAll('.fv-databar')].filter((e) => e.offsetParent).length), 4);
 
     await t.cell('C', 1);
@@ -78,10 +84,18 @@ suite('xlsx conditional formats and lists (0.2.5)', () => {
     await t.click('.fv-list [role=option]', 'closed');
     await becomes('2,4');
 
+    await t.cell('B', 1);
+    await t.type('200');
+    await t.press('Enter');
+    await becomes('1', 'E'); // D1 is calculated again: 290
+    await t.press('Control+z');
+    await becomes('4', 'E');
+
     await t.press('Control+s');
     await h.waitFor(() => state().dirty === false && !h.isDirty(uri), { message: 'the save' });
     const xml = await (await JSZip.loadAsync(fs.readFileSync(uri.fsPath))).file(PART).async('string');
     assert.match(xml, /<formula>\$C\$1<\/formula>/);
+    assert.match(xml, /<formula>\$B1&gt;\$D\$1\/3<\/formula>/);
     assert.match(xml, /<formula1>"open,closed"<\/formula1>/);
     assert.match(xml, /<f>SUM\(B1:B4\)<\/f>/);
     assert.deepEqual(await t.eval(() => window.__csp), []);

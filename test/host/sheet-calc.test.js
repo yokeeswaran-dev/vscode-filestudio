@@ -224,12 +224,42 @@ test('a calculation that fails: the edit stays, the formulas are marked, the nex
   await o.doc.save(token);
 });
 
-test('sorting by a column with formulas stays refused after an edit (round 2 lifts it)', async () => {
-  const o = await openBook(await rawXlsx({ S: { A1: 3, A2: 1, B1: ['A1*2', 6], B2: ['A2*2', 2] } }));
+const sortBy = (o, key, desc = false) => edit(o, { kind: 'sort', sheetId: 's1', range: { r0: 0, c0: 0, r1: 3, c1: 2 }, key, desc, header: false });
+const picture = (o) => [0, 1, 2, 3].map((r) => ['A', 'B', 'C'].map((c) => shown(o, `${c}${r + 1}`)).join());
+
+test('sort by a column with formulas after an edit: the new results give the order; undo, redo, save and a second sort', async () => {
+  const o = await openBook(await rawXlsx({ S: { A1: 3, A2: 1, A3: 2, A4: 4, B1: ['A1*2', 6], B2: ['A2*2', 2], B3: ['A3*2', 4], B4: ['A4*2', 8], C1: 'c', C2: 'a', C3: 'b', C4: 'd', E9: ['B1+100', 106] }, Two: { A1: ['SUM(S!B1:B2)', 8] } }));
+  await set(o, { A2: '9' });
+  const before = picture(o);
+  const res = await sortBy(o, 1);
+  assert.equal(res.accepted, true, JSON.stringify(res));
+  const after = ['2,4,b', '3,6,c', '4,8,d', '9,18,a'];
+  assert.deepEqual(picture(o), after);
+  assert.deepEqual([shown(o, 'E9'), shown(o, 'A1', 1)], [104, 10]);
+  await o.events[1].undo();
+  assert.deepEqual([picture(o), shown(o, 'E9'), shown(o, 'A1', 1)], [before, 106, 24]);
+  assert.equal((await sortBy(o, 1, true)).accepted, true, 'also right after an undo');
+  assert.deepEqual(picture(o), [...after].reverse());
+  await o.events[2].undo();
+  await o.events[0].undo();
+  assert.deepEqual(picture(o), ['3,6,c', '1,2,a', '2,4,b', '4,8,d']);
+  await o.events[0].redo();
+  await o.events[2].redo();
+  assert.deepEqual(picture(o), [...after].reverse());
+  const again = await saved(o);
+  assert.deepEqual(picture(again), [...after].reverse());
+  assert.match(await part(o.uri.fsPath, 'xl/worksheets/sheet1.xml'), /<c r="B1"><f>A1\*2<\/f><v>18<\/v><\/c>/);
+});
+
+test('sort by a column with a formula that has a mark stays refused, with the reason; an unmarked key works', async () => {
+  const o = await openBook(await rawXlsx({ S: { A1: 3, A2: 1, B1: ['CUBEVALUE("x",A1)', 6], B2: ['A2*2', 2], C1: 5, C2: 4 } }));
   await set(o, { A1: '5' });
-  const res = await edit(o, { kind: 'sort', sheetId: 's1', range: { r0: 0, c0: 0, r1: 1, c1: 1 }, key: 1, desc: false, header: false });
-  assert.equal(res.accepted, false);
-  assert.equal(res.code, 'blocked');
+  const before = picture(o);
+  const res = await sortBy(o, 1);
+  assert.deepEqual([res.accepted, res.code], [false, 'blocked']);
+  assert.match(JSON.stringify(res), /could not calculate these formulas, so it cannot sort by them/);
+  assert.deepEqual(picture(o), before);
+  assert.equal((await sortBy(o, 0)).accepted, true);
   await tick();
 });
 

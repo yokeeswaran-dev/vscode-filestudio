@@ -105,6 +105,27 @@ suite('xlsx recalculation (0.2.5)', () => {
     await shows(ctx, after, ['A', 'B', 'C'], [1, 2, 3]);
   });
 
+  test('sort by a column with formulas after an edit: the new results give the order; undo, redo; Save', async () => {
+    const ctx = await open('sort', {
+      Data: { A1: 'item', B1: 'qty', C1: 'total', A2: 'pear', B2: 1, C2: ['B2*3', 3], A3: 'fig', B3: 2, C3: ['B3*3', 6], A4: 'plum', B4: 3, C4: ['B4*3', 9] },
+    });
+    const at = (...rows) => [['item', 'qty', 'total'], ...rows];
+    await type(ctx, 'B', 2, '5');
+    const before = at(['pear', '5', '15'], ['fig', '2', '6'], ['plum', '3', '9']);
+    const after = at(['fig', '2', '6'], ['plum', '3', '9'], ['pear', '5', '15']);
+    await shows(ctx, before, ['A', 'B', 'C'], [1, 2, 3, 4]);
+    await ctx.t.cell('C', 2);
+    await ctx.t.press('Shift+F10');
+    await act(ctx, () => ctx.t.menu('Sort A to Z'));
+    await shows(ctx, after, ['A', 'B', 'C'], [1, 2, 3, 4]);
+    await act(ctx, () => ctx.t.press('Control+z'));
+    await shows(ctx, before, ['A', 'B', 'C'], [1, 2, 3, 4]);
+    await act(ctx, () => ctx.t.press('Control+y'));
+    await shows(ctx, after, ['A', 'B', 'C'], [1, 2, 3, 4]);
+    await save(ctx);
+    assert.match(await part(ctx, 'xl/worksheets/sheet1.xml'), /<c r="C2"><f>B2\*3<\/f><v>6<\/v><\/c>/);
+  });
+
   test('a circular reference is named in the status bar; a formula FileStudio cannot calculate is marked', async () => {
     const ctx = await open('marks', { S: { A1: 1, B1: ['A1+1', 2], C1: ['CUBEVALUE("x",A1)', 7] } });
     await type(ctx, 'A', 1, '=B1');

@@ -35,8 +35,8 @@ async function cfBytes(more = '') {
 }
 
 let counter = 0;
-async function openBook(panels = 1, more = '') {
-  const uri = writeTmp(`cf${++counter}-book.xlsx`, await cfBytes(more));
+async function openBook(panels = 1, more = '', bytes = undefined) {
+  const uri = writeTmp(`cf${++counter}-book.xlsx`, bytes ?? (await cfBytes(more)));
   const provider = new host.SheetEditorProvider(extensionUri);
   const doc = provider.openCustomDocument(uri, {}, token);
   const events = [];
@@ -160,6 +160,69 @@ test('painting and saving leave the rules and lists in the file as they were', a
   assert.match(xml, /<formula>\$D\$1<\/formula>/);
   assert.match(xml, /<cfvo type="min"\s*\/><cfvo type="max"\s*\/>/);
   assert.match(xml, /<formula1>\$G\$1:\$G\$2<\/formula1>/);
+});
+
+// ----- rules with a formula -----
+
+const formula = (ref, f, priority = 9) => rule(ref, `type="expression" dxfId="0" priority="${priority}"`, `<formula>${f}</formula>`);
+
+test('a rule with a formula: other rows are stale with keep after an edit, a calculated result paints, undo and redo follow', async () => {
+  const o = await openBook(2, formula('H1:H300', '$A1=$E$1') + formula('I1:I300', '$E$2=ROW()', 10));
+  assert.deepEqual([await painted(o, 0, 300, 7), await painted(o, 0, 300, 8)], [[], []]);
+  let res = await sendEdit(o, [[0, 4, '290']]);
+  assert.ok(kept(res, 289), JSON.stringify(res.stale));
+  assert.deepEqual(await painted(o, 256, 300, 7), [289]);
+  // E2 is a formula: its result comes from the calculation of the edit
+  res = await sendEdit(o, [[1, 4, '=E1+5']]);
+  assert.ok(kept(res, 294), JSON.stringify(res.stale));
+  assert.deepEqual(await painted(o, 256, 300, 8), [294]);
+  res = await sendEdit(o, [[0, 4, '270']]);
+  assert.ok(kept(res, 269) && kept(res, 274), JSON.stringify(res.stale));
+  assert.deepEqual([await painted(o, 256, 300, 7), await painted(o, 256, 300, 8)], [[269], [274]]);
+  await o.events[2].undo();
+  assert.deepEqual([await painted(o, 256, 300, 7), await painted(o, 256, 300, 8)], [[289], [294]]);
+  await o.events[2].redo();
+  assert.deepEqual([await painted(o, 256, 300, 7), await painted(o, 256, 300, 8)], [[269], [274]]);
+});
+
+test('a rule that reads another sheet: an edit there makes the rows of this sheet stale, in both panels', async () => {
+  const wb = await JSZip.loadAsync(await cfBytes(formula('H1:H300', '$A1=Two!$A$1')));
+  const put = async (name, from, to) => wb.file(name, (await wb.file(name).async('string')).replace(from, to));
+  wb.file('xl/worksheets/sheet2.xml', '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>280</v></c></row></sheetData></worksheet>');
+  await put('xl/workbook.xml', '</sheets>', '<sheet name="Two" sheetId="2" r:id="rId77"/></sheets>');
+  await put('xl/_rels/workbook.xml.rels', '</Relationships>', '<Relationship Id="rId77" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>');
+  await put('[Content_Types].xml', '</Types>', '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>');
+  const o = await openBook(2, '', await wb.generateAsync({ type: 'nodebuffer' }));
+  assert.deepEqual(await painted(o, 256, 300, 7), [279]);
+  const res = await sendIntent(o, { kind: 'setCells', sheetId: o.doc.model.sheetIdAt(1), cells: [[0, 0, '260']] });
+  assert.equal(res.accepted, true, JSON.stringify(res));
+  assert.ok(kept(res, 259), JSON.stringify(res.stale));
+  assert.ok(kept(await waitFor(() => o.panels[1].posted.find((m) => m.type === 'patch'), 5000, 'patch'), 259));
+  assert.deepEqual(await painted(o, 256, 300, 7), [259]);
+});
+
+test('big sheet: a formula that reads the row above or a fixed cell far away is drawn; one that reads more than 2,000 rows is not', async () => {
+  Object.assign(host.lazyTuning, { sheetBytes: 500, chunkRows: 40, keepRows: 80 });
+  const rules = formula('H2:H300', 'AND($A1&gt;=290,$A2&lt;=$D$1)') + formula('I1:I300', 'COUNTIF($A$1:$A$1048576,$A1)=1', 10);
+  const last20 = Array.from({ length: 20 }, (_, i) => 280 + i);
+  for (const rows of [300, 2500]) {
+    const zip = await JSZip.loadAsync(await cfBytes(rules));
+    const more = Array.from({ length: rows - 300 }, (_, i) => `<row r="${i + 301}"><c r="A${i + 301}"><v>${i + 301}</v></c></row>`).join('');
+    zip.file(PART, (await zip.file(PART).async('string')).replace('</sheetData>', `${more}</sheetData>`));
+    const o = await openBook(1, '', await zip.generateAsync({ type: 'nodebuffer' }));
+    assert.deepEqual(await painted(o, 280, 300, 7), [290, 291, 292, 293, 294, 295, 296, 297]);
+    assert.deepEqual(await painted(o, 280, 300, 8), rows === 300 ? last20 : []);
+  }
+});
+
+test('structure edits: a formula rule follows an inserted row, and undo brings the picture back', async () => {
+  const o = await openBook(1, formula('H1:H300', '$A1=$D$1'));
+  assert.deepEqual(await painted(o, 256, 300, 7), [297]);
+  const res = await sendIntent(o, { kind: 'insertRows', sheetId: 's1', at: 100, count: 2 });
+  assert.equal(res.accepted, true, JSON.stringify(res));
+  assert.deepEqual(await painted(o, 256, 302, 7), [299]);
+  await o.events[0].undo();
+  assert.deepEqual(await painted(o, 256, 300, 7), [297]);
 });
 
 // ----- edits that came later (0.2.3, 0.2.4) -----

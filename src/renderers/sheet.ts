@@ -182,6 +182,9 @@ export interface CfRule {
   percent?: boolean;
   bottom?: boolean;
   aboveAverage?: boolean;
+  /** (v0.2.5) Above average rules: also cells equal to the average; the number of standard deviations from it. */
+  equalAverage?: boolean;
+  stdDev?: number;
   stopIfTrue?: boolean;
   /** Differential style applied when the rule matches (colors resolved). Set to undefined / false = the rule removes it. */
   style?: CellStyle;
@@ -757,6 +760,8 @@ interface XCfRule {
   percent?: boolean;
   bottom?: boolean;
   aboveAverage?: boolean;
+  equalAverage?: boolean;
+  stdDev?: number;
   stopIfTrue?: boolean;
   timePeriod?: string;
   style?: XStyle;
@@ -5148,7 +5153,7 @@ function patchCfParser(): void {
       return { ...original.call(this, node), ...more(node.attributes) };
     };
   };
-  create(CfRuleXform, (a) => ({ fvExt: false, ...(a.dxfId !== undefined ? { fvDxf: int(a.dxfId, -1) } : {}), ...(on(a.stopIfTrue) ? { stopIfTrue: true } : {}) }));
+  create(CfRuleXform, (a) => ({ fvExt: false, equalAverage: on(a.equalAverage), stdDev: int(a.stdDev, 0), ...(a.dxfId !== undefined ? { fvDxf: int(a.dxfId, -1) } : {}), ...(on(a.stopIfTrue) ? { stopIfTrue: true } : {}) }));
   create(DatabarXform, (a) => ({ showValue: a.showValue === undefined || on(a.showValue), minLength: int(a.minLength, 10), maxLength: int(a.maxLength, 90) }));
   create(CfRuleExtXform, (a) => ({ fvExt: true, ...(on(a.stopIfTrue) ? { stopIfTrue: true } : {}) }));
   create(DatabarExtXform, (a) => ({
@@ -5471,7 +5476,7 @@ export class WorkbookModel implements GridSource {
     const ctx = index === undefined ? undefined : this.sheets[index];
     if (!ctx || index === undefined) return undefined;
     ctx.lists.clear();
-    ctx.cf = undefined;
+    ctx.cf = this.cfFormulas = undefined;
     const meta = this.safeSheetMeta(ctx);
     this.meta.sheets[index] = meta;
     return meta;
@@ -5541,6 +5546,7 @@ export class WorkbookModel implements GridSource {
 
   /** The cached lists of data validations read from cells: dropped after any edit (the next read looks again). */
   dropListCaches(): void {
+    this.cfFormulas = undefined;
     for (const ctx of this.sheets) {
       ctx.lists.clear();
       ctx.cf = undefined;
@@ -6349,7 +6355,7 @@ export class WorkbookModel implements GridSource {
       case VT.Hyperlink:
         return typeof m.text === 'string' ? { t: 's', v: m.text } : typeof m.text === 'number' ? { t: 'n', v: m.text } : undefined;
       case VT.Formula:
-        return this.resultValue(m.result);
+        return emptyTextResults.has(m) ? { t: 's', v: '' } : this.resultValue(m.result);
       default:
         return undefined;
     }
@@ -6397,11 +6403,19 @@ export class WorkbookModel implements GridSource {
     return out;
   }
 
+  /** (v0.2.5) The mark of a formula result by ids (undefined = the result is known). */
+  calcMarkById(id: SheetId, rowId: number, colId: number): CalcState | undefined {
+    const results = this.ctxOf(id)?.view.results;
+    return results?.size ? results.get(cellKey(rowId, colId))?.calc : undefined;
+  }
+
   /**
-   * (0.2.2) Formula results shown now can be out of date: a value or formula was edited (nothing here calculates), rows or columns
-   * moved (COUNTIF(A:A,A2) and ROW() keep their text, not their result), or the file asks for a full calculation.
+   * (0.2.2) Formula results shown now can be out of date: the last calculation failed, or the file asks for a full calculation and
+   * none ran. Without a calculation: also after an edit of a value or formula, or when rows or columns moved.
    */
   resultsOutdated(): boolean {
+    if (this.formulasStale) return true;
+    if (this.calc) return this.calc.outdated;
     if (this.workbookFacts()?.recalc) return true;
     for (const { view } of this.sheets) {
       if (viewMoved(view)) return true;
@@ -7256,7 +7270,7 @@ export class WorkbookModel implements GridSource {
       out.percent = !!rule.percent;
       out.bottom = !!rule.bottom;
     }
-    if (type === 'aboveAverage') out.aboveAverage = rule.aboveAverage !== false;
+    if (type === 'aboveAverage') Object.assign(out, { aboveAverage: rule.aboveAverage !== false }, rule.equalAverage ? { equalAverage: true } : {}, rule.stdDev ? { stdDev: rule.stdDev } : {});
     if (rule.stopIfTrue) out.stopIfTrue = true;
     if (rule.fvExt) out.ext = true;
     const style = this.cfStyle(rule);
@@ -7772,32 +7786,52 @@ export class WorkbookModel implements GridSource {
 
   /** Adds `cf` to the cells of rows [lo, end) (and cells for the empty ones that are painted, also outside the used range). */
   private paintConditional(ctx: SheetContext, lo: number, end: number, rows: RowData[], used: Set<number>): void {
+    for (;;) {
+      this.cfFormulas?.start();
+      try {
+        this.paintRules(ctx, lo, end, rows, used).forEach((put) => put());
+        break;
+      } catch (err) {
+        if (err !== CF_TOO_SLOW) throw err;
+        this.cfFormulas?.dropSlow(); // the rows again, without the rules whose formulas took the time
+      }
+    }
+    rows.sort((a, b) => a.r - b.r);
+  }
+
+  /** What the rules draw on rows [lo, end), as changes of `rows`: nothing is changed when a formula stops the work. */
+  private paintRules(ctx: SheetContext, lo: number, end: number, rows: RowData[], used: Set<number>): (() => void)[] {
+    const out: (() => void)[] = [];
     const meta = this.meta.sheets[ctx.index];
     const last = Math.min(Math.floor(end) || 0, Math.max(meta?.rowCount ?? 0, meta?.cfRows ?? 0));
     const rules = (meta?.conditionalFormats ?? []).filter((rule) => rule.ranges.some((g) => g.r0 < last && g.r1 >= lo));
-    if (!rules.length) return;
-    const onBlanks = new Set(rules.filter(cfOnBlanks));
+    if (!rules.length) return out;
+    const cache = (ctx.cf ??= newCfCache());
+    const painters = rules.map((rule): CfPainter => {
+      let p = cache.painters.get(rule);
+      if (!p) cache.painters.set(rule, (p = { rule, parts: cfParts(rule), onBlanks: cfOnBlanks(rule), formula: cfIsFormula(rule) && !rule.ext && !!rule.formulae?.length ? this.cfOperandOf(ctx.index, rule, rule.formulae[0]) : undefined, at: -1, match: undefined }));
+      return p;
+    });
     const byRow = new Map(rows.map((row) => [row.r, row]));
-    let added = false;
     for (let r = lo; r < last; r++) {
-      const here = rules.map((rule) => ({ rule, spans: rule.ranges.filter((g) => g.r0 <= r && g.r1 >= r) })).filter((x) => x.spans.length);
+      const here = painters.map((painter) => ({ painter, spans: painter.rule.ranges.filter((g) => g.r0 <= r && g.r1 >= r) })).filter((x) => x.spans.length);
       if (!here.length) continue;
       const rowId = ctx.view.contentMap.get(r);
       const row = byRow.get(r) ?? { r, cells: [] };
       const cells = new Map(row.cells.map((cell) => [cell.c, cell]));
       const c0 = Math.min(...here.flatMap((x) => x.spans.map((g) => g.c0)));
-      const blanks = here.some((x) => onBlanks.has(x.rule)); // else no rule here can match an empty cell
+      const blanks = here.some((x) => x.painter.onBlanks); // else no rule here can match an empty cell
       const c1 = Math.min(meta.colCount - 1 + (blanks ? CF_BLANK_COLS : 0), Math.max(...here.flatMap((x) => x.spans.map((g) => g.c1))));
       const found: CellData[] = [];
       const paint = (c: number, v: CfScalar | undefined, colId: number): void => {
-        const mine = here.filter((x) => x.spans.some((g) => g.c0 <= c && g.c1 >= c)).map((x) => x.rule);
+        const mine = here.filter((x) => x.spans.some((g) => g.c0 <= c && g.c1 >= c));
         if (!mine.length) return;
         const data = cells.get(c);
         const base = data ? data.s ?? 0 : this.baseStyleIndex(ctx, undefined, rowId, colId);
-        const cf = this.cellPaint(ctx, mine, v, r, c, base);
+        const cf = this.cellPaint(ctx, mine.map((x) => x.painter), v, r, c, base);
         if (!cf) return;
         if (cf.s) used.add(cf.s);
-        if (data) data.cf = cf;
+        if (data) out.push(() => void (data.cf = cf));
         else found.push({ c, t: 'z', ...(base ? { s: base } : {}), cf });
         if (base) used.add(base);
       };
@@ -7813,13 +7847,12 @@ export class WorkbookModel implements GridSource {
       });
       paintBlanks(c1 + 1);
       if (!found.length) continue;
-      row.cells = [...row.cells, ...found].sort((a, b) => a.c - b.c);
-      if (!byRow.has(r)) {
-        rows.push(row);
-        added = true;
-      }
+      out.push(() => {
+        row.cells = [...row.cells, ...found].sort((a, b) => a.c - b.c);
+        if (!byRow.has(r)) rows.push(row);
+      });
     }
-    if (added) rows.sort((a, b) => a.r - b.r);
+    return out;
   }
 
   /** The value a rule sees; undefined = not known here (a formula without a current value, or marked). */
@@ -7864,28 +7897,48 @@ export class WorkbookModel implements GridSource {
     return this.cfScalar(ctx, rowId, colId, colId < NEW_COL_BASE ? row?._cells[colId] : undefined, ctx.view.over.get(cellKey(rowId, colId)));
   }
 
+  /** The calculation of rule formulas; dropped after any edit with the values it has read. */
+  private cfFormulas: CfFormulas | undefined;
+  /** The formulas of the rules, read once; `names`: the sheet and defined names they were read with. */
+  private cfOperands: { rules: WeakMap<CfRule, Map<string, CfOperand>>; names: readonly [string, unknown] } | undefined;
+
+  private get cfCalc(): CfFormulas {
+    return (this.cfFormulas ??= new CfFormulas(this, (sheet, r, c) => this.cfCellAt(this.sheets[sheet], r, c)));
+  }
+
+  /** `index`: the sheet of the rule. */
+  private cfOperandOf(index: number, rule: CfRule, text: string): CfOperand {
+    const names = [this.sheetNames().join('\0'), this.names] as const;
+    if (!this.cfOperands || this.cfOperands.names.some((x, i) => x !== names[i])) this.cfOperands = { rules: new WeakMap(), names };
+    let list = this.cfOperands.rules.get(rule);
+    if (!list) this.cfOperands.rules.set(rule, (list = new Map()));
+    let known = list.get(text);
+    if (!known) list.set(text, (known = this.cfCalc.operand(text, index, rule)));
+    return known;
+  }
+
   /**
-   * The value of a rule operand for the cell at (r, c): a constant or a plain reference of the same sheet, written for the
-   * top-left cell of the rule (`top`). Every other formula is undefined = the rule is not drawn. This is the one place to
-   * connect a formula evaluator.
+   * The value of a rule formula for the cell at (r, c); the formula is written for the top-left cell of the rule. undefined =
+   * not certain: it cannot be calculated here, changes with the time, takes too long, or reads a cell without a known value.
    */
-  private cfOperand(ctx: SheetContext, text: string, top: { r: number; c: number }, r: number, c: number): CfScalar | undefined {
+  private cfOperand(ctx: SheetContext, rule: CfRule, text: string, r: number, c: number): CfScalar | undefined {
     const { operands } = (ctx.cf ??= newCfCache());
-    let known = operands.get(text);
-    if (!known) operands.set(text, (known = { constant: cfConstant(text), ref: cfReference(text) }));
-    if (known.constant !== undefined) return known.constant;
-    const { ref } = known;
-    return ref && this.cfCellAt(ctx, ref.absRow ? ref.r : ref.r - top.r + r, ref.absCol ? ref.c : ref.c - top.c + c);
+    let mine = operands.get(rule);
+    if (!mine) operands.set(rule, (mine = new Map()));
+    let known = mine.get(text);
+    if (!known) mine.set(text, (known = this.cfOperandOf(ctx.index, rule, text)));
+    return known.constant !== undefined ? known.constant : this.cfCalc.value(known, ctx.index, r, c);
   }
 
   /** What the rules (highest priority first) draw on one cell with the value `v`. */
-  private cellPaint(ctx: SheetContext, rules: readonly CfRule[], v: CfScalar | undefined, r: number, c: number, base: number): CfPaint | undefined {
+  private cellPaint(ctx: SheetContext, rules: readonly CfPainter[], v: CfScalar | undefined, r: number, c: number, base: number): CfPaint | undefined {
     const blocked = new Set<string>(); // parts of the cell that a rule without a certain answer may set
+    const set = new Set<string>(); // parts a higher rule sets: a rule that only sets these adds nothing
     const styles: CellStyle[] = [];
     const out: CfPaint = {};
-    for (const rule of rules) {
-      const parts = cfParts(rule);
-      const match = this.cfMatch(ctx, rule, v, r, c);
+    for (const p of rules) {
+      const { rule, parts } = p;
+      const match = p.formula ? this.cfFormulaMatch(ctx, p, p.formula, r, c) : this.cfMatch(ctx, rule, v, r, c);
       if (match === false) continue;
       if (match === undefined || parts.some((p) => blocked.has(p))) {
         // Not certain (or hidden by such a rule): no lower rule may set these parts either.
@@ -7893,8 +7946,10 @@ export class WorkbookModel implements GridSource {
         if (rule.stopIfTrue) break;
         continue;
       }
-      if (match === true) styles.push(rule.style ?? {});
-      else if ('fill' in match) styles.push(match);
+      if (match === true) {
+        if (!parts.every((x) => set.has(x))) styles.push(rule.style ?? {});
+        for (const x of parts) set.add(x);
+      } else if ('fill' in match) styles.push(match);
       else Object.assign(out, { ...match, ...out }); // the first bar, the first icon
       if (match === true && rule.stopIfTrue) break;
     }
@@ -7944,16 +7999,28 @@ export class WorkbookModel implements GridSource {
     return index;
   }
 
+  /** cfMatch of a rule whose formula alone decides; the last answer counts for all cells that give the formula the same place. */
+  private cfFormulaMatch(ctx: SheetContext, p: CfPainter, op: CfOperand, r: number, c: number): boolean | undefined {
+    if (op.constant !== undefined) return cfTrue(op.constant);
+    const at = cfPlace(op, r, c);
+    if (at < 0 || at !== p.at) {
+      p.match = cfTrue(this.cfCalc.value(op, ctx.index, r, c));
+      p.at = at;
+    }
+    return p.match;
+  }
+
   /** Does the rule apply to the cell? true = with its style; an object = what a scale / bar / icon rule draws; undefined = not certain. */
   private cfMatch(ctx: SheetContext, rule: CfRule, v: CfScalar | undefined, r: number, c: number): boolean | CfPaint | { fill: string } | undefined {
-    if (rule.ext || v === undefined) return undefined;
-    const top = { r: Math.min(...rule.ranges.map((g) => g.r0)), c: Math.min(...rule.ranges.map((g) => g.c0)) };
+    if (rule.ext) return undefined;
     const f = rule.formulae ?? [];
+    if (rule.type === 'expression') return false; // without a formula (else see cfFormulaMatch)
+    if (v === undefined) return undefined;
     switch (rule.type) {
       case 'cellIs': {
         if (!f.length) return false;
         const [a, b] = f.slice(0, 2).map((text) => {
-          const x = this.cfOperand(ctx, text, top, r, c);
+          const x = this.cfOperand(ctx, rule, text, r, c);
           return x === null ? 0 : x; // an empty cell in a formula is 0
         });
         return cfCellIs(rule.operator ?? 'equal', v, a, b);
@@ -7968,15 +8035,13 @@ export class WorkbookModel implements GridSource {
       case 'notContainsErrors': {
         if (!f.length) return false; // Excel evaluates the formula only
         const m = CF_TEXT_FORMULAS[rule.type].exec(f[0]);
-        const own = m?.groups && cfReference(m.groups.cell);
-        // Written for this very cell (else it is a formula of the user's own)
-        if (!m?.groups || !own || own.absRow || own.absCol || own.r !== top.r || own.c !== top.c) return undefined;
+        if (!m?.groups) return undefined;
         const isError = typeof v === 'object' && v !== null;
         if (rule.type === 'containsErrors') return isError;
         if (rule.type === 'notContainsErrors') return !isError;
         if (rule.type === 'containsBlanks') return isError ? false : v === null || (typeof v === 'string' && /^ *$/.test(v));
         if (rule.type === 'notContainsBlanks') return isError || !(v === null || (typeof v === 'string' && /^ *$/.test(v)));
-        const x = this.cfOperand(ctx, m.groups.x, top, r, c);
+        const x = this.cfOperand(ctx, rule, m.groups.x, r, c);
         if (rule.type === 'containsText' || rule.type === 'notContainsText') {
           const found = isError ? false : cfContains((ctx.cf ??= newCfCache()), v, x);
           return found === undefined ? undefined : rule.type === 'containsText' ? found : !found;
@@ -7989,6 +8054,7 @@ export class WorkbookModel implements GridSource {
         return t === undefined ? undefined : cfSameText(rule.type === 'beginsWith' ? t.slice(0, x.length) : t.slice(-x.length), x);
       }
       case 'top10':
+      case 'aboveAverage':
       case 'duplicateValues':
       case 'uniqueValues':
       case 'colorScale':
@@ -7996,7 +8062,7 @@ export class WorkbookModel implements GridSource {
       case 'iconSet':
         break;
       default:
-        return undefined; // formula, above average, date rules and unknown ones
+        return undefined; // date rules and unknown ones
     }
     if (rule.type === 'duplicateValues' || rule.type === 'uniqueValues') {
       if (v === null) return false;
@@ -8006,6 +8072,7 @@ export class WorkbookModel implements GridSource {
     if (typeof v !== 'number') return false;
     const st = this.cfStats(ctx, rule);
     if (!st) return undefined;
+    if (rule.type === 'aboveAverage') return cfAverage(rule, v, st);
     if (rule.type === 'top10') {
       const { rank = 10, percent, bottom } = rule;
       if (rank < 1) return undefined;
@@ -8013,7 +8080,7 @@ export class WorkbookModel implements GridSource {
       return bottom ? v <= st.nums[n - 1] : v >= st.nums[st.nums.length - n];
     }
     const cfvo = (rule.colorScale ?? rule.dataBar ?? rule.iconSet)?.cfvo ?? [];
-    const at = cfvo.map((o) => this.cfThreshold(ctx, o, st));
+    const at = cfvo.map((o) => this.cfThreshold(ctx, rule, o, st));
     if (at.some((x) => x === undefined)) return undefined;
     if (rule.colorScale) {
       const fill = cfScaleColor(v, at as number[], rule.colorScale.colors);
@@ -8033,7 +8100,7 @@ export class WorkbookModel implements GridSource {
   }
 
   /** The number a threshold stands for. */
-  private cfThreshold(ctx: SheetContext, o: CfValueObject, st: CfStats): number | undefined {
+  private cfThreshold(ctx: SheetContext, rule: CfRule, o: CfValueObject, st: CfStats): number | undefined {
     const { nums } = st;
     const min = nums[0];
     const max = nums[nums.length - 1];
@@ -8044,9 +8111,11 @@ export class WorkbookModel implements GridSource {
     let x: CfScalar | undefined = o.value;
     if (typeof x === 'string') {
       // The references of thresholds are not moved with the cells (structural edits): not certain after one.
-      const ref = cfReference(x);
-      x = ref && (!ref.absRow || !ref.absCol || ctx.view.objects.conditionalFormats) ? undefined : this.cfOperand(ctx, x, { r: 0, c: 0 }, 0, 0);
+      const { refs, moves } = this.cfOperandOf(ctx.index, rule, x);
+      const old = moves || (refs.length && ctx.view.objects.conditionalFormats) || refs.some((ref) => ref.sheet !== null && ref.sheet >= 0 && viewMoved(this.sheets[ref.sheet].view));
+      x = old ? undefined : this.cfOperand(ctx, rule, x, 0, 0);
       if (x === null) x = 0;
+      if (o.type === 'percentile') return undefined; // Excel does not use the result as a percentile
     }
     if (typeof x !== 'number') return undefined;
     if (o.type === 'percent') return min + (x / 100) * (max - min);
@@ -8086,38 +8155,53 @@ export class WorkbookModel implements GridSource {
     return st;
   }
 
-  /** Rows (inclusive) that the operands of the rules on rows [start, end) read: a big sheet loads them first. */
-  conditionalRows(index: number, start: number, end: number): { r0: number; r1: number }[] {
-    const out: { r0: number; r1: number }[] = [];
-    if (!this.isLazyIndex(index)) return out;
-    for (const { rule, ref, top } of this.cfReferences(index)) {
-      if (!rule.ranges.some((g) => g.r0 < end && g.r1 >= start)) continue;
-      const shift = ref.absRow ? 0 : ref.r - top;
-      const r0 = Math.max(0, ref.absRow ? ref.r : start + shift);
-      const r1 = Math.min(MAX_ROWS - 1, ref.absRow ? ref.r : end - 1 + shift);
-      if (r0 <= r1) out.push({ r0, r1 });
+  /** Loads rows [start, end) of a big sheet, with the rows (of any big sheet) that the rules on them read. */
+  async ensureShownRows(index: number, start: number, end: number): Promise<void> {
+    const more = this.conditionalRows(index, start, end);
+    await this.ensureRows(index, [{ r0: start, r1: end - 1 }, ...more.filter((x) => x.sheet === index)]);
+    for (const sheet of new Set(more.map((x) => x.sheet))) if (sheet !== index) await this.ensureRows(sheet, more.filter((x) => x.sheet === sheet));
+  }
+
+  /** Rows (inclusive) of big sheets that the formulas of the rules on rows [start, end) read. A formula that reads too many of them is not drawn. */
+  conditionalRows(index: number, start: number, end: number): { sheet: number; r0: number; r1: number }[] {
+    const out: { sheet: number; r0: number; r1: number }[] = [];
+    if (!this.sheets.some((ctx) => isLazyWorksheet(ctx.ws))) return out;
+    let left = CF_LAZY_ROWS;
+    for (const { rule, sheet, ref } of this.cfReferences(index)) {
+      if (!this.isLazyIndex(sheet) || !rule.ranges.some((g) => g.r0 < end && g.r1 >= start)) continue;
+      const rows = [ref.$r0 ? ref.r0 : ref.r0 + start, ref.$r0 ? ref.r0 : ref.r0 + end - 1, ref.$r1 ? ref.r1 : ref.r1 + start, ref.$r1 ? ref.r1 : ref.r1 + end - 1];
+      const r0 = Math.max(0, Math.min(...rows));
+      const r1 = Math.min(this.meta.sheets[sheet].rowCount - 1, Math.max(...rows));
+      if (r0 > r1 || r1 - r0 >= left || out.some((x) => x.sheet === sheet && x.r0 <= r0 && x.r1 >= r1)) continue;
+      left -= r1 - r0 + 1;
+      out.push({ sheet, r0, r1 });
     }
     return out;
   }
 
-  /** After an edit of rows [start, end): the rows whose conditional formats read them, as [start, end) ranges. */
-  conditionalRowsAfter(id: SheetId, rows: readonly [number, number]): [number, number][] {
-    const index = this.sheetIndexOf(id);
+  /** After an edit of rows [start, end) of a sheet: the rows (of any sheet) whose conditional formats read them, as [start, end) ranges. */
+  conditionalRowsAfter(id: SheetId, rows: readonly [number, number]): { sheetId: SheetId; rows: [number, number] }[] {
+    const from = this.sheetIndexOf(id);
+    return this.sheets.flatMap((ctx, index) => this.cfRowsAfter(index, from, rows).map((x) => ({ sheetId: ctx.id, rows: x })));
+  }
+
+  private cfRowsAfter(index: number, from: number, rows: readonly [number, number]): [number, number][] {
     const out: [number, number][] = [];
     const add = (r0: number, r1: number): void => {
       if (r0 <= r1) out.push([r0, r1 + 1]);
     };
-    for (const rule of this.meta.sheets[index]?.conditionalFormats ?? []) {
+    for (const rule of index === from ? this.meta.sheets[index].conditionalFormats : []) {
       if (!CF_RANGE_TYPES.has(rule.type)) continue;
       if (rule.ranges.some((g) => g.r0 < rows[1] && g.r1 >= rows[0])) for (const g of rule.ranges) add(g.r0, g.r1);
     }
-    for (const { rule, ref, top } of this.cfReferences(index)) {
+    for (const { rule, sheet, ref } of this.cfReferences(index)) {
+      if (sheet !== from) continue;
       for (const g of rule.ranges) {
-        if (!ref.absRow) add(Math.max(g.r0, rows[0] - ref.r + top), Math.min(g.r1, rows[1] - 1 - ref.r + top));
-        else if (ref.r >= rows[0] && ref.r < rows[1]) add(g.r0, g.r1);
+        if (!ref.$r0 && !ref.$r1) add(Math.max(g.r0, rows[0] - Math.max(ref.r0, ref.r1)), Math.min(g.r1, rows[1] - 1 - Math.min(ref.r0, ref.r1)));
+        else if (!ref.$r0 || !ref.$r1 || (Math.min(ref.r0, ref.r1) < rows[1] && Math.max(ref.r0, ref.r1) >= rows[0])) add(g.r0, g.r1);
       }
     }
-    const end = Math.max(this.meta.sheets[index]?.rowCount ?? 0, this.meta.sheets[index]?.cfRows ?? 0);
+    const end = Math.max(this.meta.sheets[index].rowCount, this.meta.sheets[index].cfRows ?? 0);
     out.sort((a, b) => a[0] - b[0]);
     const merged: [number, number][] = [];
     for (const [a, b] of out) {
@@ -8129,14 +8213,214 @@ export class WorkbookModel implements GridSource {
     return merged;
   }
 
-  /** The plain references the rules of a sheet read. */
-  private cfReferences(index: number): { rule: CfRule; ref: CfReference; top: number }[] {
+  /** The references the formulas of the rules of a sheet read (relative rows: from the row of the painted cell). */
+  private cfReferences(index: number): { rule: CfRule; sheet: number; ref: CalcRefNode }[] {
     return (this.meta.sheets[index]?.conditionalFormats ?? []).flatMap((rule) => {
+      if (rule.ext) return [];
       const cfvo = (rule.colorScale ?? rule.dataBar ?? rule.iconSet)?.cfvo ?? [];
-      const text = rule.type in CF_TEXT_FORMULAS ? [CF_TEXT_FORMULAS[rule.type].exec(rule.formulae?.[0] ?? '')?.groups?.x ?? ''] : rule.type === 'cellIs' ? rule.formulae ?? [] : cfvo.map((o) => String(o.value ?? ''));
-      const top = Math.min(...rule.ranges.map((g) => g.r0));
-      return text.map((t) => cfReference(t)).flatMap((ref) => (ref ? [{ rule, ref, top }] : []));
+      const texts = [...(rule.formulae ?? []), ...cfvo.map((o) => o.value)].filter((x): x is string => typeof x === 'string' && cfConstant(x) === undefined);
+      return texts.flatMap((text) => this.cfOperandOf(index, rule, text).refs).flatMap((ref) => {
+        const first = ref.sheet ?? index;
+        const last = ref.sheet2 ?? first;
+        const out: { rule: CfRule; sheet: number; ref: CalcRefNode }[] = [];
+        for (let sheet = Math.min(first, last); sheet >= 0 && sheet <= Math.max(first, last); sheet++) out.push({ rule, sheet, ref });
+        return out;
+      });
     });
+  }
+}
+
+// ----- conditional format formulas (v0.2.5) -----
+// The formulas of rules go through the evaluator of the RECALC section, as array formulas (recorded from Excel:
+// test/fixtures/cf-oracle/formulas.json). They read the values the grid shows, and run while rows are painted: limits stop slow ones.
+
+/** One formula of a rule. */
+interface CfOperand {
+  constant: ReturnType<typeof cfConstant>;
+  /** The formula, or undefined: never calculated here. */
+  node: FormulaNode | undefined;
+  /** All references, also those of the names it uses. */
+  refs: CalcRefNode[];
+  /** The whole formula, when it only compares two cells or constants. */
+  compare?: Extract<CalcNode, { k: 'bin' }>;
+  /** The value can be another one in the next row / column. */
+  byRow: boolean;
+  byCol: boolean;
+  /** One of the two: not for a threshold. */
+  moves: boolean;
+  /** How often it took too long: after the second time it is not calculated any more. */
+  slow: number;
+}
+
+/** A rule while rows are painted. */
+interface CfPainter {
+  rule: CfRule;
+  parts: readonly string[];
+  /** It can match an empty cell. */
+  onBlanks: boolean;
+  /** The formula, when it alone decides, and its last answer with the place it is for (cfPlace). */
+  formula: CfOperand | undefined;
+  at: number;
+  match: boolean | undefined;
+}
+
+/** Cells with the same number give the formula the same result; -1 = each cell its own. */
+const cfPlace = (op: CfOperand, r: number, c: number): number => (op.byRow ? (op.byCol ? -1 : r) : op.byCol ? c : 0);
+
+/** Work of the formulas for one block of rows: cell reads, and time (a calculation without many reads, or a busy PC). */
+const CF_MAX_READS = 2_500_000;
+const CF_MAX_MS = 400;
+/** Cells of a list of values inside a rule formula. */
+const CF_MAX_ARRAY = 200_000;
+/** Rows of big sheets that are loaded for the formulas of one block of rows. */
+const CF_LAZY_ROWS = 2000;
+const CF_TOO_SLOW = Symbol('cf-too-slow');
+/** Thrown when a formula reads a cell without a known value. */
+const CF_NOT_KNOWN = Symbol('cf-not-known');
+
+class CfFormulas {
+  private readonly evaluator: FormulaEvaluator;
+  private readonly source: CalcSource;
+  /** Cells read so far, by sheet and column: running totals read the same ones again and again. */
+  private readonly columns = new Map<number, Map<number, CalcScalar>>();
+  private readonly results = new Map<CfOperand, Map<number, CfScalar | undefined>>();
+  /** Time of each formula in this block of rows (ms), and the ones left out until the next edit. */
+  private readonly spent = new Map<CfOperand, number>();
+  private readonly dropped = new Set<CfOperand>();
+  private reads = 0;
+  private until = 0;
+
+  constructor(m: WorkbookModel, private readonly cellAt: (sheet: number, r: number, c: number) => CfScalar | undefined) {
+    const names = new ModelCalc(m, new Uint8Array());
+    this.source = {
+      date1904: m.usesDate1904,
+      formulaCells: () => [],
+      value: () => undefined,
+      extent: (sheet) => names.extent(sheet),
+      sheetIndex: (name) => names.sheetIndex(name),
+      name: (name, sheet) => names.name(name, sheet),
+    };
+    this.evaluator = new FormulaEvaluator(this.source, new CalcCompiler((name) => names.sheetIndex(name)), () => 0, CF_MAX_ARRAY, true);
+    this.start();
+  }
+
+  /** A new block of rows. */
+  start(): void {
+    this.spent.clear();
+    this.reads = 0;
+    this.until = performance.now() + CF_MAX_MS;
+  }
+
+  /** After CF_TOO_SLOW: leaves out the formulas that took the time. */
+  dropSlow(): void {
+    const total = [...this.spent.values()].reduce((n, x) => n + x, 0);
+    for (const [op, ms] of this.spent) {
+      if (ms < total / 50) continue;
+      this.dropped.add(op);
+      op.slow++;
+    }
+  }
+
+  operand(text: string, sheet: number, rule: CfRule): CfOperand {
+    const out: CfOperand = { constant: cfConstant(text), node: undefined, refs: [], byRow: false, byCol: false, moves: false, slow: 0 };
+    if (out.constant !== undefined) return out;
+    const r = Math.min(...rule.ranges.map((g) => g.r0));
+    const c = Math.min(...rule.ranges.map((g) => g.c0));
+    text = text.replace(/^\s*=/, '');
+    const code = this.evaluator.compiler.compile(text, r, c);
+    let { flags } = code;
+    const seen = new Set<string>();
+    let place = text;
+    const collect = (x: CalcCode): void => {
+      out.refs.push(...x.refs);
+      for (const n of x.names) {
+        const id = `${n.sheet ?? sheet}!${n.name.toLowerCase()}`;
+        const inner = n.sheet === -1 || seen.has(id) ? undefined : this.source.name(n.name, n.sheet ?? sheet);
+        seen.add(id);
+        if (inner === undefined) continue;
+        const next = this.evaluator.compiler.compile(inner, 0, 0);
+        flags |= next.flags;
+        place += inner;
+        collect(next);
+      }
+    };
+    collect(code);
+    const ownRow = /\bROW\s*\(\s*\)/i.test(place);
+    const ownCol = /\bCOLUMN\s*\(\s*\)/i.test(place);
+    // Without its file prefix a new function is a name that Excel does not know.
+    const bare = [...text.matchAll(/(?<![\w.])([A-Z][A-Z0-9.]*)\s*\(/gi)].some(([, name]) => FILE_FUNCTION_PREFIX.has(name.toUpperCase()));
+    out.byRow = ownRow || out.refs.some((ref) => !ref.$r0 || !ref.$r1);
+    out.byCol = ownCol || out.refs.some((ref) => !ref.$c0 || !ref.$c1);
+    out.moves = out.byRow || out.byCol;
+    // Not drawn: NOW, TODAY, RAND, OFFSET, INDIRECT, SUBTOTAL (hidden rows are not known here), and what the evaluator does not know.
+    const not = CalcFlag.TimeVolatile | CalcFlag.DynamicRef | CalcFlag.Unsupported | CalcFlag.Opaque | CalcFlag.Subtotal;
+    if (code.ast && !bare && !(flags & not)) out.node = { sheet: 0, r, c, text, key: 0, flags: CalcFlag.ArrayCSE, refs: [], code };
+    const { ast } = code;
+    const one = (x: CalcNode): boolean => x.k === 'val' || (x.k === 'ref' && x.sheet2 === null && x.sheet !== -1 && x.r0 === x.r1 && x.c0 === x.c1 && x.$r0 === x.$r1 && x.$c0 === x.$c1);
+    if (out.node && ast?.k === 'bin' && /^[<>=]/.test(ast.op) && one(ast.a) && one(ast.b)) out.compare = ast;
+    return out;
+  }
+
+  value(op: CfOperand, sheet: number, r: number, c: number): CfScalar | undefined {
+    if (op.compare) return this.compare(op.compare, sheet, r, c);
+    if (!op.node || op.slow > 1 || this.dropped.has(op)) return undefined;
+    const key = cfPlace(op, r, c);
+    let known = this.results.get(op);
+    if (!known) this.results.set(op, (known = new Map()));
+    if (key >= 0 && known.has(key)) return known.get(key);
+    const start = performance.now();
+    let end = start;
+    let out: CfScalar | undefined;
+    try {
+      const res = this.evaluator.evaluate({ ...op.node, sheet, r, c }, this.read);
+      if (!res.unsupported && !res.opaque) out = res.value instanceof CalcError ? { e: res.value.code } : res.value;
+    } catch (err) {
+      if (err !== CF_NOT_KNOWN) throw err;
+    } finally {
+      end = performance.now();
+      this.spent.set(op, (this.spent.get(op) ?? 0) + end - start);
+    }
+    if (end > this.until) throw CF_TOO_SLOW;
+    if (key >= 0) known.set(key, out);
+    return out;
+  }
+
+  /** A comparison of two cells or constants, as the evaluator does it, without the way through its tree. */
+  private compare({ op, a, b }: Extract<CalcNode, { k: 'bin' }>, sheet: number, r: number, c: number): CfScalar | undefined {
+    const value = (x: CalcNode): CalcScalar | undefined => {
+      if (x.k !== 'ref') return (x as { v: CalcScalar }).v;
+      return this.cell(x.sheet ?? sheet, x.$r0 ? x.r0 : (x.r0 + r + MAX_ROWS) % MAX_ROWS, x.$c0 ? x.c0 : (x.c0 + c + MAX_COLS) % MAX_COLS);
+    };
+    const x = value(a);
+    const y = value(b);
+    if (x === undefined || y === undefined) return undefined;
+    try {
+      return this.evaluator.operate(op, x, y, false) as boolean;
+    } catch (err) {
+      if (err instanceof CalcError) return { e: err.code };
+      if (err === CALC_UNSUPPORTED) return undefined;
+      throw err;
+    }
+  }
+
+  private readonly read: CalcRead = (sheet, r, c) => {
+    if (++this.reads > CF_MAX_READS || (this.reads % 4096 === 0 && performance.now() > this.until)) throw CF_TOO_SLOW;
+    const v = this.cell(sheet, r, c);
+    if (v === undefined) throw CF_NOT_KNOWN;
+    return v;
+  };
+
+  /** The value of a cell; undefined = not known. */
+  private cell(sheet: number, r: number, c: number): CalcScalar | undefined {
+    const at = sheet * MAX_COLS + c;
+    let column = this.columns.get(at);
+    if (!column) this.columns.set(at, (column = new Map()));
+    const v = column.get(r);
+    if (v !== undefined) return v;
+    const x = this.cellAt(sheet, r, c);
+    const read = typeof x === 'object' && x !== null ? CALC_ERRORS.get(x.e.trim().toUpperCase()) : x;
+    if (read !== undefined) column.set(r, read);
+    return read;
   }
 }
 
@@ -8156,6 +8440,7 @@ interface CfReference {
 interface CfStats {
   /** The numbers, ascending. */
   nums: number[];
+  errors: boolean;
   /** Duplicate rules: how often each value is there (keys of cfKey), the values by a looser key, and the empty cells. */
   counts: Map<string, number>;
   loose: Map<string, Set<string>>;
@@ -8168,18 +8453,19 @@ interface CfCache {
   stats: Map<CfRule, CfStats | undefined>;
   styles: Map<string, number>;
   patterns: Map<string, { re: RegExp; maxCell: number } | undefined>;
-  operands: Map<string, { constant: ReturnType<typeof cfConstant>; ref: CfReference | undefined }>;
+  operands: Map<CfRule, Map<string, CfOperand>>;
+  painters: Map<CfRule, CfPainter>;
 }
-const newCfCache = (): CfCache => ({ stats: new Map(), styles: new Map(), patterns: new Map(), operands: new Map() });
+const newCfCache = (): CfCache => ({ stats: new Map(), styles: new Map(), patterns: new Map(), operands: new Map(), painters: new Map() });
 
 /** Rules that can match an empty cell. */
-const CF_BLANK_TYPES: ReadonlySet<string> = new Set(['cellIs', 'notContainsText', 'containsBlanks', 'notContainsErrors']);
+const CF_BLANK_TYPES: ReadonlySet<string> = new Set(['cellIs', 'notContainsText', 'containsBlanks', 'notContainsErrors', 'expression']);
 const cfOnBlanks = (rule: CfRule): boolean =>
-  CF_BLANK_TYPES.has(rule.type) && !(rule.type === 'cellIs' && cfCellIs(rule.operator ?? 'equal', null, ...((rule.formulae ?? []).map(cfConstant) as [CfScalar?, CfScalar?])) === false);
+  (CF_BLANK_TYPES.has(rule.type) || cfIsFormula(rule)) && !(rule.type === 'cellIs' && cfCellIs(rule.operator ?? 'equal', null, ...((rule.formulae ?? []).map(cfConstant) as [CfScalar?, CfScalar?])) === false);
 /** Empty columns after the used range that rules paint: a rule on whole rows would give 16,384 cells a row. */
 const CF_BLANK_COLS = 100;
 /** Rules whose result depends on all cells of their range. */
-const CF_RANGE_TYPES: ReadonlySet<string> = new Set(['top10', 'duplicateValues', 'uniqueValues', 'colorScale', 'dataBar', 'iconSet']);
+const CF_RANGE_TYPES: ReadonlySet<string> = new Set(['top10', 'aboveAverage', 'duplicateValues', 'uniqueValues', 'colorScale', 'dataBar', 'iconSet']);
 /** The icon sets of Excel 2007 (the newer ones are only in the extension part of the file). */
 const CF_ICON_SETS: ReadonlySet<string> = new Set([
   '3Arrows', '3ArrowsGray', '3Flags', '3TrafficLights1', '3TrafficLights2', '3Signs', '3Symbols', '3Symbols2',
@@ -8196,6 +8482,20 @@ const CF_TEXT_FORMULAS: Record<string, RegExp> = {
   containsErrors: /^ISERROR\((?<cell>[A-Z]+\d+)\)$/i,
   notContainsErrors: /^NOT\(ISERROR\((?<cell>[A-Z]+\d+)\)\)$/i,
 };
+
+/** Does the formula alone decide? True for formula rules, and for text rules whose formula is not the one of Excel for this very cell. */
+function cfIsFormula(rule: CfRule): boolean {
+  if (rule.type === 'expression') return true;
+  const cell = CF_TEXT_FORMULAS[rule.type]?.exec(rule.formulae?.[0] ?? '')?.groups?.cell;
+  if (cell === undefined) return rule.type in CF_TEXT_FORMULAS && !!rule.formulae?.length;
+  const own = cfReference(cell);
+  return !own || own.absRow || own.absCol || own.r !== Math.min(...rule.ranges.map((g) => g.r0)) || own.c !== Math.min(...rule.ranges.map((g) => g.c0));
+}
+
+/** Does the result of a formula rule mean "apply"? undefined = not certain. */
+function cfTrue(v: CfScalar | undefined): boolean | undefined {
+  return v === undefined ? undefined : typeof v === 'number' ? v !== 0 : v === true || (typeof v === 'string' && /^true$/i.test(v));
+}
 
 /** A constant of a formula: a number, a text in quotes, TRUE / FALSE. */
 function cfConstant(text: string): number | string | boolean | undefined {
@@ -8312,6 +8612,7 @@ function cfText(v: CfScalar): string | undefined {
 function cfContains(cache: CfCache, v: CfScalar, x: CfScalar | undefined): boolean | undefined {
   const what = x === undefined || x === null ? undefined : cfText(x);
   const text = cfText(v);
+  if (what === '' && text) return true;
   if (!what || what.length > 255 || text === undefined) return undefined;
   if (!cache.patterns.has(what)) {
     const found = xlsxFindPattern({ text: what, scope: 'workbook', lookIn: 'values', matchCase: false, wholeCell: false, regex: false });
@@ -8338,8 +8639,21 @@ function cfKey(v: Exclude<CfScalar, null>): string | undefined {
   return CF_NUMBER_LIKE_RE.test(v) ? undefined : `s${cfFold(v)}`;
 }
 
+/** Above / below average (recorded from Excel); undefined = on the edge of a standard deviation, where the last digit decides. */
+function cfAverage(rule: CfRule, v: number, { nums, errors }: CfStats): boolean | undefined {
+  const mean = nums.reduce((n, x) => n + x, 0) / nums.length;
+  const side = rule.aboveAverage === false ? -1 : 1;
+  if (!rule.stdDev) {
+    const d = cfDifference(v, mean);
+    return d === 0 ? !!rule.equalAverage : d * side > 0;
+  }
+  if (errors) return false;
+  const d = v - mean - side * rule.stdDev * Math.sqrt(nums.reduce((n, x) => n + (x - mean) ** 2, 0) / nums.length);
+  return Math.abs(d) <= 1e-12 * Math.max(Math.abs(v), Math.abs(mean)) ? undefined : d * side > 0;
+}
+
 function newCfStats(values: readonly Exclude<CfScalar, null>[], blanks: number, type: string): CfStats {
-  const st: CfStats = { nums: [], counts: new Map(), loose: new Map(), numberLike: 0, blanks };
+  const st: CfStats = { nums: [], errors: values.some((v) => typeof v === 'object'), counts: new Map(), loose: new Map(), numberLike: 0, blanks };
   if (type !== 'duplicateValues' && type !== 'uniqueValues') {
     st.nums = values.filter((v): v is number => typeof v === 'number').sort((a, b) => a - b);
     return st;
@@ -11193,14 +11507,18 @@ function planSort(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sort' }>): P
   const odd: number[] = []; // text keys Excel may order differently (see below)
   const outdated = m.resultsOutdated();
   for (let k = 0; k < n; k++) {
+    if (m.calcMarkById(sheetId, keyRows[k], keyCol)) {
+      blocks.add('unsupported', 'FileStudio could not calculate these formulas, so it cannot sort by them. Sort this range in Excel.', [index, 0, visible[k], i.key], `${q}!${indexToCol(i.key)}${visible[k] + 1}`);
+      continue;
+    }
     if (!Number.isNaN(num[k])) continue;
     const v = m.valueById(sheetId, keyRows[k], keyCol);
     if (outdated && v && m.cellState(sheetId, visible[k], i.key)?.formula !== undefined) {
-      blocks.add('unsupported', 'The results of these formulas can be out of date after an edit, an insert, a delete or a sort. Sort this range in Excel.', [index, 0, visible[k], i.key], `${q}!${indexToCol(i.key)}${visible[k] + 1}`);
+      blocks.add('unsupported', 'The results of these formulas can be out of date: they were not calculated here, or the file asks for a new calculation. Sort this range in Excel.', [index, 0, visible[k], i.key], `${q}!${indexToCol(i.key)}${visible[k] + 1}`);
     }
     if (!v) {
       rank[k] = 4;
-      // A formula with no known result ("" is not kept by the loader, a new formula is not calculated): Excel sorts it by its result.
+      // A formula with no known result (the file has none): Excel sorts it by its result.
       if (m.cellState(sheetId, visible[k], i.key)?.formula !== undefined) blocks.add('unsupported', 'FileStudio does not know the result of this formula, so it cannot sort by it like Excel. Sort this range in Excel.', [index, 0, visible[k], i.key], `${q}!${indexToCol(i.key)}${visible[k] + 1}`);
     } else if (v.t === 'n') {
       rank[k] = 0;
@@ -13062,7 +13380,7 @@ interface CalcVector {
   exact?: Map<number | string | boolean, number>;
   sorted?: Map<string, CalcSortedVector>;
   /** For the criteria of COUNTIF ...: rows by value, rows of texts with digits, rows of texts Excel may compare in a wider way. */
-  rows?: { at: Map<string, number[]>; digits: number[]; loose: number[] };
+  rows?: { at: Map<string, number[]>; digits: number[]; loose: number[]; upTo: number };
   /** Sorted, for RANK, LARGE and SMALL. */
   numbers?: Float64Array;
   /** The result of COUNTIF for one criterion. */
@@ -13106,7 +13424,7 @@ export class FormulaEvaluator {
   private vectors = new Map<string, CalcVector>();
   readonly formatter: NumberFormatter;
 
-  constructor(readonly src: CalcSource, readonly compiler: CalcCompiler, private readonly nodeFlags: (key: number) => number) {
+  constructor(readonly src: CalcSource, readonly compiler: CalcCompiler, private readonly nodeFlags: (key: number) => number, private readonly maxArray = CALC_MAX_ARRAY, private readonly growing = false) {
     this.formatter = new NumberFormatter(src.date1904);
   }
 
@@ -13217,7 +13535,7 @@ export class FormulaEvaluator {
     if (v instanceof CalcArray) return v;
     if (!(v instanceof CalcRef)) return new CalcArray(1, 1, [v]);
     const g = this.grid(v);
-    if (g.rows * g.cols > CALC_MAX_ARRAY) throw CALC_UNSUPPORTED;
+    if (g.rows * g.cols > this.maxArray) throw CALC_UNSUPPORTED;
     const data = new Array<CalcScalar>(g.rows * g.cols).fill(null);
     const a = g.area as StaticRef;
     this.each([a], (x, _s, r, c) => (data[(r - a.top) * g.cols + c - a.left] = x));
@@ -13376,7 +13694,7 @@ export class FormulaEvaluator {
     return this.lift([x, y], ([p, q]) => this.operate(op, p, q, last));
   }
 
-  private operate(op: string, a: CalcScalar, b: CalcScalar, last: boolean): CalcScalar {
+  operate(op: string, a: CalcScalar, b: CalcScalar, last: boolean): CalcScalar {
     switch (op) {
       case '&':
         return this.text(a) + this.text(b);
@@ -13429,7 +13747,7 @@ export class FormulaEvaluator {
       cols = Math.max(cols, a.cols);
     }
     if (!arrays) return run(args as CalcScalar[]);
-    if (rows * cols > CALC_MAX_ARRAY) throw CALC_UNSUPPORTED;
+    if (rows * cols > this.maxArray) throw CALC_UNSUPPORTED;
     const data: CalcScalar[] = [];
     for (let i = 0; i < rows; i++) {
       for (let j = 0; j < cols; j++) {
@@ -13605,17 +13923,19 @@ export class FormulaEvaluator {
 
   /**
    * Rows of a one-column range that can equal a criterion (number or text), in order; undefined = look at every row. Without
-   * it, one COUNTIF per row over the whole column takes rows x rows steps.
+   * it, one COUNTIF per row over the whole column takes rows x rows steps. `growing` (conditional formats: every value is known,
+   * so none is marked): ranges with the same first cell share one index, for COUNTIF(A$1:A1,A1) down a column.
    */
   candidates(g: CalcGrid, key: number | string): readonly number[] | undefined {
     if (!g.area || g.cols !== 1) return undefined;
-    const vec = this.vector(`${g.area.sheet},${g.area.top},${g.area.left},${g.usedRows},if`);
+    const vec = this.vector(`${g.area.sheet},${g.area.top},${g.area.left},${this.growing ? '' : g.usedRows},if`);
     if (vec.uses < 3) return undefined;
-    if (!vec.rows) {
-      const rows = { at: new Map<string, number[]>(), digits: [] as number[], loose: [] as number[] };
+    if (!vec.rows || vec.rows.upTo < g.usedRows) {
+      const rows = vec.rows ?? { at: new Map<string, number[]>(), digits: [], loose: [], upTo: 0 };
+      vec.rows = undefined; // a value that is not known stops the reading
       this.markVector(vec, () => {
         const { top } = g.area as StaticRef;
-        this.each([g.area as StaticRef], (v, _s, r) => {
+        this.each([{ ...(g.area as StaticRef), top: top + rows.upTo }], (v, _s, r) => {
           if (typeof v !== 'number' && typeof v !== 'string') return;
           const i = r - top;
           const id = typeof v === 'number' ? `n${v.toPrecision(15)}` : `s${v.toLowerCase()}`;
@@ -13627,12 +13947,14 @@ export class FormulaEvaluator {
           if (calcLooseText(v) !== v.toLowerCase()) rows.loose.push(i);
         });
       });
+      rows.upTo = g.usedRows;
       vec.rows = rows;
     }
     this.useVector(vec);
     const same = vec.rows.at.get(typeof key === 'number' ? `n${key.toPrecision(15)}` : `s${key.toLowerCase()}`) ?? [];
     const more = typeof key === 'number' ? vec.rows.digits : vec.rows.loose;
-    return more.length ? [...new Set([...same, ...more])].sort((a, b) => a - b) : same;
+    const list = more.length ? [...new Set([...same, ...more])].sort((a, b) => a - b) : same;
+    return vec.rows.upTo > g.usedRows ? list.filter((i) => i < g.usedRows) : list;
   }
 
   /** COUNTIF: one count for each criterion of a range, however many rows ask for it. */
@@ -16585,8 +16907,15 @@ export class ModelCalc implements CalcSource {
 
   // the edits
 
+  /** The results shown can be out of date: a calculation of everything is due. */
+  get outdated(): boolean {
+    return this.doubt || (!this.base && !this.off && !!this.m.workbookFacts()?.recalc);
+  }
+
   /** An edit was applied (or taken back: `undone`). Cell edits change the graph; other edits build it again. */
   edited(e: Edit, undone: boolean): void {
+    const back = undone || !!e.results; // undo and redo bring the results back too
+    if (!back && this.doubt && e.before) e.before.doubt = true;
     if (CALC_KINDS.has(e.kind)) {
       const keys = this.changedKeys(e);
       if (keys.length > CALC_MAX_UPDATE) this.engine.invalidate();
@@ -16599,13 +16928,14 @@ export class ModelCalc implements CalcSource {
         this.engine.update(keys, added.filter((cell) => cell !== undefined));
       }
     } else if (e.kind === 'resize') {
-      if (e.after.ops.some((op) => op.kind === 'rowProps')) this.doubt = true; // SUBTOTAL leaves out hidden rows
+      if (!back && e.after.ops.some((op) => op.kind === 'rowProps')) this.doubt = true; // SUBTOTAL leaves out hidden rows
     } else if (!CALC_NEUTRAL_KINDS.has(e.kind)) {
       this.engine.invalidate();
       this.list = this.names = undefined;
-      this.doubt = true;
+      if (!back) this.doubt = true;
     }
     if (undone && e.before?.doubt) this.doubt = true;
+    else if (!undone && e.results) this.doubt = false;
   }
 
   /** Reads the cells of the file (once). Never rejects: a file that cannot be read is not calculated (`off`). */
@@ -16631,12 +16961,13 @@ export class ModelCalc implements CalcSource {
     const changed = CALC_KINDS.has(e.kind) ? this.changedKeys(e) : [];
     if (!changed.length && (CALC_KINDS.has(e.kind) || CALC_NEUTRAL_KINDS.has(e.kind))) return {};
     if (e.kind === 'resize' && !this.doubt) return {}; // columns only
+    const first = !this.base;
     await this.prepare();
+    if (first && this.base?.doubt && e.before) e.before.doubt = true;
     if (!this.base && !this.off) return {}; // the workbook has no formula
     if (this.off) return this.markAll(e);
     const full = this.doubt;
     this.doubt = true;
-    if (full && e.before) e.before.doubt = true;
     try {
       const { results } = await this.engine.recalc(changed, { limitMs: CALC_LIMIT_MS, ...o, full });
       this.store(e, results, new Set(changed), o.textBudget ?? Infinity);
@@ -22291,11 +22622,11 @@ function shiftRuleElement(xml: string, P: string, kind: 'cf' | 'dv', refOp: RefO
   };
   let out = mapFormulaElements(xml, P, kind === 'cf' ? ['formula'] : ['formula1', 'formula2'], shift);
   if (kind === 'cf') {
-    // Data bars, colour scales, icon sets: a threshold of type "formula" holds a formula in its val attribute.
+    // Data bars, colour scales, icon sets: a threshold of any type can hold a reference or a formula in its val attribute.
     out = out.replace(new RegExp(`<${regexEscape(P)}cfvo\\b[^>]*>`, 'g'), (tag: string) => {
       const a = parseXmlAttrs(tag);
       const val = xmlAttrText(a, 'val');
-      if (xmlAttrText(a, 'type') !== 'formula' || val === undefined) return tag;
+      if (val === undefined || !Number.isNaN(Number(val))) return tag;
       const next = shift(val);
       return next === val ? tag : withStartTag(tag, (m) => setXmlAttr(m, 'val', xmlEscapeAttr(next)));
     });
@@ -25040,7 +25371,8 @@ async function readReplayBook(zip: ZipPackage, pkg: XlsxPackage, cache: Readonly
           });
           for (const m of el.matchAll(new RegExp(`<${regexEscape(P)}cfvo\\b[^>]*>`, 'g'))) {
             const a = parseXmlAttrs(m[0]);
-            if (xmlAttrText(a, 'type') === 'formula') formulas.push(xmlAttrText(a, 'val') ?? '');
+            const val = xmlAttrText(a, 'val');
+            if (val !== undefined && Number.isNaN(Number(val))) formulas.push(val);
           }
           const rule = { sqref: xmlAttrText(parseXmlAttrs(el.slice(0, startTagEnd(el) + 1)), 'sqref') ?? '', formulas };
           (local === 'conditionalFormatting' ? sheet.cf : sheet.dv).push(rule);

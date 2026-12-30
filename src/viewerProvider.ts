@@ -4547,10 +4547,10 @@ function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: Rows
   for (const [sheetId, rows, whole] of changed) {
     const [start, end] = rows;
     try {
-      const paint = model.conditionalRowsAfter(sheetId, rows).filter(([a, b]) => !whole || a < start || b > end);
+      const paint = model.conditionalRowsAfter(sheetId, rows).filter((x) => x.sheetId !== sheetId || !whole || x.rows[0] < start || x.rows[1] > end);
       // A big sheet: the patch was painted without the operand rows that are not loaded.
-      if (out.patches && model.conditionalRows(model.sheetIndexOf(sheetId), start, end).length) paint.push([start, end]);
-      if (paint.length) out.stale = [...(out.stale ?? []), ...paint.map(([a, b]): RowsStale => ({ sheetId, start: a, end: b, keep: true }))];
+      if (out.patches && model.conditionalRows(model.sheetIndexOf(sheetId), start, end).length) paint.push({ sheetId, rows: [start, end] });
+      if (paint.length) out.stale = [...(out.stale ?? []), ...paint.map((x): RowsStale => ({ sheetId: x.sheetId, start: x.rows[0], end: x.rows[1], keep: true }))];
       const lists = model.listsAfterEdit(sheetId, rows);
       if (lists.length) out.sheets = [...(out.sheets ?? []).filter((x) => !lists.some((y) => y.id === x.id)), ...lists];
     } catch (err) {
@@ -5303,7 +5303,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         // A big sheet loads the rows asked for first (a window of 60 rows takes about 50 ms).
         if (model && index >= 0 && Number.isFinite(msg.start) && Number.isFinite(msg.end)) {
           try {
-            await model.ensureRows(index, [{ r0: msg.start, r1: msg.end - 1 }, ...model.conditionalRows(index, msg.start, msg.end)]);
+            await model.ensureShownRows(index, msg.start, msg.end);
           } catch (err) {
             logError(`[sheet] Could not load rows ${msg.start + 1}-${msg.end} of ${document.fileName}`, err);
             session.postError(`Could not read rows ${msg.start + 1}-${msg.end}`, err);
