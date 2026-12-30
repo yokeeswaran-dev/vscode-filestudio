@@ -521,6 +521,7 @@ async function snapshot(bytes) {
     for (const row of rows) {
       for (const cell of row.cells) {
         const { s, ...rest } = cell;
+        if (rest.cf?.s) rest.cf = { ...rest.cf, s: styles.get(rest.cf.s) };
         cellsOut.set(`${sheet.name}!${row.r},${cell.c}`, JSON.stringify({ ...rest, style: styles.get(s ?? 0) ?? {} }));
       }
     }

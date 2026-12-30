@@ -128,6 +128,8 @@ export interface RowsStale {
   sheetId: SheetId;
   start: number;
   end: number;
+  /** (0.2.5) Only the conditional formats of these rows may have changed: the webview keeps showing them until the new ones arrive. */
+  keep?: true;
 }
 
 /** See `limits` of the Markdown init. */
@@ -4471,8 +4473,12 @@ function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: Rows
     out.stale = [{ sheetId: id, start: change.rows[0], end: change.rows[1] }];
   } else if (change.rows && change.rows[1] > change.rows[0]) {
     try {
-      const { rows, styles } = model.getRows(index, change.rows[0], change.rows[1]);
-      out.patches = [{ sheetId: id, start: change.rows[0], end: change.rows[1], rows, styles }];
+      // A format of whole columns reaches the end of the sheet, and conditional formats can paint each empty row there.
+      const sheet = model.sheetMeta(id);
+      const end = sheet?.cfRows ? Math.min(change.rows[1], Math.max(change.rows[0], sheet.rowCount) + STALE_ROWS_OVER) : change.rows[1];
+      const { rows, styles } = model.getRows(index, change.rows[0], end);
+      out.patches = [{ sheetId: id, start: change.rows[0], end, rows, styles }];
+      if (end < change.rows[1]) out.stale = [{ sheetId: id, start: end, end: change.rows[1] }];
     } catch (err) {
       if (!(err instanceof LazyRowError)) logError('[sheet] Could not read the rows an edit changed', err);
       out.stale = [{ sheetId: id, start: change.rows[0], end: change.rows[1] }];
@@ -4484,6 +4490,19 @@ function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: Rows
       if (meta) out.sheets = [meta];
     } catch (err) {
       logError('[sheet] Could not read the sheet an edit changed', err);
+    }
+  }
+  if (change.rows) {
+    const [start, end] = change.rows;
+    try {
+      const paint = model.conditionalRowsAfter(id, change.rows).filter(([a, b]) => a < start || b > end);
+      // A big sheet: the patch was painted without the operand rows that are not loaded.
+      if (out.patches && model.conditionalRows(index, start, end).length) paint.push([start, end]);
+      if (paint.length) out.stale = [...(out.stale ?? []), ...paint.map(([a, b]): RowsStale => ({ sheetId: id, start: a, end: b, keep: true }))];
+      const lists = model.listsAfterEdit(id, change.rows);
+      if (lists.length) out.sheets = [...(out.sheets ?? []).filter((x) => !lists.some((y) => y.id === x.id)), ...lists];
+    } catch (err) {
+      logError('[sheet] Could not read the conditional formats and lists an edit changed', err);
     }
   }
   return out;
@@ -5213,7 +5232,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         // A big sheet loads the rows asked for first (a window of 60 rows takes about 50 ms).
         if (model && index >= 0 && Number.isFinite(msg.start) && Number.isFinite(msg.end)) {
           try {
-            await model.ensureRows(index, [{ r0: msg.start, r1: msg.end - 1 }]);
+            await model.ensureRows(index, [{ r0: msg.start, r1: msg.end - 1 }, ...model.conditionalRows(index, msg.start, msg.end)]);
           } catch (err) {
             logError(`[sheet] Could not load rows ${msg.start + 1}-${msg.end} of ${document.fileName}`, err);
             session.postError(`Could not read rows ${msg.start + 1}-${msg.end}`, err);
@@ -5391,13 +5410,19 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       this.broadcastInvalidate(document, model, version, { session, editId: msg.editId });
       return true;
     }
-    session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...rowsPatchOf(model, change) });
-    this.broadcastChange(document, change, version, session);
+    const rows = rowsPatchOf(model, change);
+    session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...rows });
+    this.broadcastChange(document, change, version, session, rows);
     return true;
   }
 
   /** (S4) `invalidate {meta, version}` to every panel of the document (structural edits, their undo / redo); `own`: the panel that made the edit. */
   private broadcastInvalidate(document: SheetDocument, model: WorkbookModel, version: number, own?: { session: ViewerSession; editId: number }): void {
+    try {
+      model.listsAfterEdit(null); // Replace All changes cells of any sheet, without their rows
+    } catch (err) {
+      logError('[sheet] Could not read the lists an edit changed', err);
+    }
     let meta: WorkbookMeta;
     try {
       meta = model.getMeta();
@@ -5414,13 +5439,13 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   }
 
   /** A `patch` to every panel of the document except `except` (the sender, who got an editResult). */
-  private broadcastChange(document: SheetDocument, change: RowsChange, version: number, except: ViewerSession | undefined): void {
+  private broadcastChange(document: SheetDocument, change: RowsChange, version: number, except: ViewerSession | undefined, known?: ReturnType<typeof rowsPatchOf>): void {
     const model = document.model;
     if (!model) return;
     if ((change as SheetChange).invalidate) return this.broadcastInvalidate(document, model, version);
     let rows: ReturnType<typeof rowsPatchOf>;
     try {
-      rows = rowsPatchOf(model, change);
+      rows = known ?? rowsPatchOf(model, change);
     } catch (err) {
       logError(`[sheet] Could not read the changed rows of ${document.fileName}`, err);
       rows = {};

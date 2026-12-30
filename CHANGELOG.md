@@ -7,6 +7,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## [Unreleased]
 
+### Added
+
+#### Spreadsheets (`.xlsx`)
+
+- **Conditional formats** are shown: rules for cell values, texts, blanks, errors, duplicate and unique values, and
+  top or bottom values, and also colour scales, data bars and icon sets. The cells are painted again after each edit.
+  Empty cells below and beside the data are painted too, when a rule matches them.
+  Rules that compare with a formula, "above average" rules and date rules are not shown yet. If FileStudio is not sure of
+  the result of a rule, it does not draw it. See **Known limitations** in the README.
+- **Drop-down lists:** a cell with a list (data validation) has an arrow button. Click it, or press Alt+Down, and choose
+  a value. The list follows the cells it is read from, also after Replace All. The list only helps
+  you type: other values are not refused.
+
 ## [0.2.4] - 2026-12-27
 
 ### Added

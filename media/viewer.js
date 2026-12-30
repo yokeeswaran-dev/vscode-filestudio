@@ -1296,7 +1296,7 @@ function wireGridEvents() {
     const box = G?.cellBox;
     if (G && box && !box.el.contains(/** @type {Node} */ (e.target)) && !(box.mode !== 'view' && G.dom.formula.contains(/** @type {Node} */ (e.target)))) closeCellBox(box.mode === 'view' ? 'close' : 'blur');
     const menu = G?.dom.menu;
-    if (menu && !menu.contains(/** @type {Node} */ (e.target)) && e.target !== G?.dom.hiddenBtn && !G?.dom.hiddenBtn.contains(/** @type {Node} */ (e.target)) && !isMenuOwner(e.target)) closeMenu();
+    if (menu && !menu.contains(/** @type {Node} */ (e.target)) && e.target !== G?.dom.hiddenBtn && !G?.dom.hiddenBtn.contains(/** @type {Node} */ (e.target)) && !isMenuOwner(e.target) && !onListButton(e)) closeMenu();
   });
   listen(root, 'keydown', onGridAppKeyDown);
   // Clicking the bars (their buttons, labels, empty space) keeps the keyboard focus where it is, so arrow keys go on
@@ -1474,6 +1474,8 @@ const rowCache = {
   blocks: new Map(),
   /** @type {Map<number, { reqId: number, sent: number }>} */
   inflight: new Map(),
+  /** Cached blocks to ask for again (their conditional formats may have changed). @type {Set<number>} */
+  refresh: new Set(),
   /** Blocks wanted by the current frame, most important first. @type {number[]} */
   wanted: [],
   /** @type {Map<number, { resolve: (msg: RowsMessage) => void, reject: (err: Error) => void }>} */
@@ -1507,6 +1509,7 @@ function blockKey(sheet, block) {
 
 function resetRowCache() {
   rowCache.blocks.clear();
+  rowCache.refresh.clear();
   rowCache.inflight.clear();
   rowCache.wanted = [];
   for (const pending of rowCache.direct.values()) pending.reject(new Error('The data changed while it was being read.'));
@@ -1514,6 +1517,9 @@ function resetRowCache() {
   for (const pending of rowCache.probes.values()) pending.reject(new Error('The data changed while it was being read.'));
   rowCache.probes.clear();
 }
+
+/** Rows the host can have something for: the used range and the empty rows that conditional formats paint. @param {SheetMeta} sm */
+const hostRows = (sm) => Math.max(sm.rowCount, sm.cfRows ?? 0);
 
 /**
  * Row data: RowData, null = loaded and empty, undefined = not loaded yet.
@@ -1524,7 +1530,7 @@ function resetRowCache() {
 function getRow(sheet, r) {
   const g = /** @type {GridState} */ (G);
   const sm = g.meta.sheets[sheet];
-  if (!sm || r < 0 || r >= sm.rowCount) return null;
+  if (!sm || r < 0 || r >= hostRows(sm)) return null;
   const block = rowCache.blocks.get(blockKey(sheet, Math.floor(r / BLOCK_ROWS)));
   if (!block) return undefined;
   return block[r % BLOCK_ROWS] || null;
@@ -1550,13 +1556,13 @@ function pumpRequests() {
   for (const [key, inf] of rowCache.inflight) if (now - inf.sent > REQUEST_TIMEOUT_MS) rowCache.inflight.delete(key);
   for (const key of rowCache.wanted) {
     if (rowCache.inflight.size >= MAX_INFLIGHT) break;
-    if (rowCache.blocks.has(key) || rowCache.inflight.has(key)) continue;
+    if ((rowCache.blocks.has(key) && !rowCache.refresh.has(key)) || rowCache.inflight.has(key)) continue;
     const sheet = Math.floor(key / 1_048_576);
     const block = key % 1_048_576;
     const sm = G.meta.sheets[sheet];
     if (!sm) continue;
     const start = block * BLOCK_ROWS;
-    const end = Math.min(start + BLOCK_ROWS, sm.rowCount);
+    const end = Math.min(start + BLOCK_ROWS, hostRows(sm));
     if (start >= end) continue;
     const reqId = ++rowCache.reqSeq;
     rowCache.inflight.set(key, { reqId, sent: now });
@@ -1633,6 +1639,7 @@ function onRows(msg) {
     if (i >= 0 && i < BLOCK_ROWS) block[i] = row;
   }
   rowCache.blocks.set(key, block);
+  rowCache.refresh.delete(key);
   evictBlocks();
   if (foundCell) sayFound();
   G.dataVersion++;
@@ -2420,7 +2427,7 @@ function render() {
   // Data: request the blocks of everything on screen first, then merge masters, the active row, prefetch.
   /** @type {number[]} */
   const keys = [];
-  const rowCount = view.meta.rowCount;
+  const rowCount = hostRows(view.meta);
   const want = (/** @type {number} */ r) => {
     if (r < 0 || r >= rowCount) return;
     const key = blockKey(view.index, Math.floor(r / BLOCK_ROWS));
@@ -2483,7 +2490,7 @@ function renderPane(p, view, ra, rb, ca, cb, region) {
     renderPaneGrid(p, view, L, ra, rb, ca, cb);
   }
   const regionKey = `${Math.round(region.x0)},${Math.round(region.y0)},${Math.round(region.x1)},${Math.round(region.y1)}`;
-  const selSig = `${win},${g.selVersion},${regionKey}`;
+  const selSig = `${win},${g.selVersion},${regionKey},${listButtonLeft(p, view, region) ?? ''}`;
   if (p.sigSel !== selSig) {
     p.sigSel = selSig;
     renderPaneSelection(p, view, L, region);
@@ -2559,7 +2566,7 @@ function renderCell(p, view, L, r, cell, cells, rowS) {
   const c = cell.c;
   if (c >= L.nCols || colWidth(L, c) === 0) return;
   if (view.mergeIndex.size && mergeAt(view, r, c) >= 0) return;
-  const s = cell.s || 0;
+  const s = paintStyle(view, r, cell);
   if (isEmptyCell(cell) && !cell.note && !styleInfo(s).visual) {
     // An explicitly unstyled cell inside a painted row/column band hides the band.
     if (!(rowS && styleInfo(rowS).visual) && !(L.colStyle[c] && styleInfo(L.colStyle[c]).visual)) return;
@@ -2572,7 +2579,7 @@ function renderCell(p, view, L, r, cell, cells, rowS) {
  * @param {CellData} cell @param {CellData[]} cells @param {number} past
  */
 function overflowsPast(view, L, r, cell, cells, past) {
-  const S = styleInfo(cell.s || 0);
+  const S = styleInfo(paintStyle(view, r, cell));
   if (cell.t !== 's' || S.wrap || S.shrink || S.rot || S.h === 'fill' || (view.mergeIndex.size && mergeAt(view, r, cell.c) >= 0)) return false;
   const align = cellAlign(S, cell);
   const w = colWidth(L, cell.c);
@@ -2603,7 +2610,7 @@ function renderMerge(p, view, L, mi, m) {
   if (row === undefined) return;
   const cells = row ? row.cells : NO_CELLS;
   const cell = findCell(cells, m.c0);
-  const s = cell ? cell.s || 0 : rowStyleIndex(view.meta, m.r0) || L.colStyle[m.c0] || 0;
+  const s = cell ? paintStyle(view, m.r0, cell) : rowStyleIndex(view.meta, m.r0) || L.colStyle[m.c0] || 0;
   paintCell(p, view, L, 'm' + mi, m, m.r0, m.c0, cell, s, cells);
 }
 
@@ -2640,7 +2647,10 @@ function paintCell(p, view, L, key, m, r, c, cell, s, rowCells) {
   // Text. Numbers, dates, booleans and errors are values: never wrapped and never cut — they lose decimals
   // (General) or show ### like Excel.
   const over = getCellOverlay(view.index, r, c);
-  const raw = over !== undefined ? over : (cell ? displayText(cell) : '');
+  const cf = over === undefined && cell ? cell.cf : undefined;
+  if (cell && cf) cell = { ...cell, s, ...(cf.text ? { w: cf.text.w, fill: cf.text.fill } : {}) };
+  const iconW = cf && cf.icon ? Math.round(S.fontPx * 1.2) + 2 : 0;
+  const raw = cf && ((cf.bar && !cf.bar.showValue) || (cf.icon && !cf.icon.showValue)) ? '' : over !== undefined ? over : (cell ? displayText(cell) : '');
   const value = over !== undefined ? false : !!cell && (cell.t === 'n' || cell.t === 'd' || cell.t === 'b' || cell.t === 'e');
   const wrap = S.wrap && !value;
   let text = !wrap && raw.includes('\n') ? oneLine(raw) : raw;
@@ -2648,7 +2658,7 @@ function paintCell(p, view, L, key, m, r, c, cell, s, rowCells) {
   let rich = over === undefined && cell && cell.rt && cell.rt.length ? cell.rt : null;
   // Fitted values always fit their cell (no clipping check needed below).
   const fitted = !!text && value && !S.rot && !S.shrink && !rich;
-  if (fitted && cell) text = fitNumber(cell, text, S, w);
+  if (fitted && cell) text = fitNumber(cell, text, S, w - iconW);
   // Repeat-to-fill formats (accounting `_("$"* #,##0.00_)`, `@*-`) span the whole cell whatever its alignment (fillHtml);
   // a value that did not fit (### / rounded) is shown as such. Not with wrapping, rotation, shrinking or rich text.
   const fillFmt = cell && cell.fill && text === raw && !wrap && !S.rot && !S.shrink && !rich && S.h !== 'fill' ? cell.fill : null;
@@ -2657,7 +2667,7 @@ function paintCell(p, view, L, key, m, r, c, cell, s, rowCells) {
   // are the exception — Excel mirrors their position with the sheet.
   const hText = cellAlign(S, cell);
   const hEff = L.rtl && S.rot !== 'vertical' && S.rot !== 90 && S.rot !== -90 ? mirrorAlign(hText) : hText;
-  const indentL = hEff === 'left' || hEff === 'distributed' ? S.indent : 0;
+  const indentL = hEff === 'left' || hEff === 'distributed' ? S.indent + iconW : fillFmt ? iconW : 0;
   const indentR = hEff === 'right' || hEff === 'distributed' ? S.indent : 0;
   // Fill alignment repeats the content across the cell (as many whole copies as fit) and never overflows.
   if (S.h === 'fill' && text && !wrap && !S.rot) {
@@ -2726,7 +2736,7 @@ function paintCell(p, view, L, key, m, r, c, cell, s, rowCells) {
       return S.strikeIn ? `<span class="fv-strike">${t}</span>` : t;
     };
     if (fillFmt) {
-      html = fillHtml(text, fillFmt, S, w - 4 - S.indent);
+      html = fillHtml(text, fillFmt, S, w - 4 - S.indent - iconW);
     } else if (ov) {
       html = overflowHtml(ov, w, hh, hEff, S, overflowLayers(ov, w, S, fmtColor, body, glyphs), extL - (left ? left.w : 0), extT - (top ? top.w : 0));
     } else if (S.rot) {
@@ -2740,6 +2750,10 @@ function paintCell(p, view, L, key, m, r, c, cell, s, rowCells) {
       if (clip) html = `<div class="fv-tx fv-clip" style="align-self:${hEff === 'right' ? 'flex-end' : 'center'}">${glyphs(inner)}</div>`;
       else if (rich || S.va || S.strikeIn || L.rtl) html = `<div class="fv-tx">${glyphs(inner)}</div>`;
     }
+  }
+  if (cf && (cf.bar || cf.icon)) {
+    html = cfMarkup(cf, S, w, hh, iconW, extL - (left ? left.w : 0), extT - (top ? top.w : 0), L.rtl) + (html ?? escapeHtml(text));
+    cls += cf.bar && !S.hasFill ? ' fv-cf fv-cf-bar' : ' fv-cf';
   }
   if (B.segs) html = (html ?? escapeHtml(text)) + B.segs;
   setCss(el, css);
@@ -2981,7 +2995,7 @@ function edgeAt(view, L, r, c, side, rowCells) {
     cells = row ? row.cells : NO_CELLS;
   }
   const cell = findCell(cells, c);
-  const s = cell ? cell.s || 0 : rowStyleIndex(view.meta, r) || L.colStyle[c] || 0;
+  const s = cell ? paintStyle(view, r, cell) : rowStyleIndex(view.meta, r) || L.colStyle[c] || 0;
   return s ? styleInfo(s)[side] : null;
 }
 
@@ -3051,7 +3065,7 @@ function centerAcross(view, L, r, c, w, S, rowCells) {
     if (!cw) continue;
     if (!overflowTarget(view, L, r, cc, rowCells)) break;
     const cell = findCell(rowCells, cc);
-    const s = cell ? cell.s || 0 : rowStyleIndex(view.meta, r) || L.colStyle[cc] || 0;
+    const s = cell ? paintStyle(view, r, cell) : rowStyleIndex(view.meta, r) || L.colStyle[cc] || 0;
     if (!s || styleInfo(s).h !== 'centerContinuous') break;
     if (styleInfo(s).hasFill) fills.push([w + right, w + right + cw]);
     right += cw;
@@ -3069,7 +3083,7 @@ function overflowTarget(view, L, r, c, rowCells) {
 /** Cell paints a fill of its own (or of its row/column). @param {SheetView} view @param {Layout} L @param {number} r @param {number} c @param {CellData[]} rowCells */
 function filledAt(view, L, r, c, rowCells) {
   const cell = findCell(rowCells, c);
-  const s = cell ? cell.s || 0 : rowStyleIndex(view.meta, r) || L.colStyle[c] || 0;
+  const s = cell ? paintStyle(view, r, cell) : rowStyleIndex(view.meta, r) || L.colStyle[c] || 0;
   return s !== 0 && styleInfo(s).hasFill;
 }
 
@@ -3485,6 +3499,8 @@ function renderPaneSelection(p, view, L, region) {
   if (act) {
     const single = last === 0 && sel.ranges[0] && sameRect(rangeRect(L, sel.ranges[0]), act);
     drawSelRect(p, rc, 'a', act, region, single ? 'fv-sel-border' : 'fv-sel-active', true);
+    const x0 = single ? listButtonLeft(p, view, region) : undefined;
+    if (x0 !== undefined) drawSelRect(p, rc, 'dv', { x0, y0: Math.max(act.y0, act.y1 - 22), x1: x0 + LIST_BUTTON_W, y1: act.y1 }, region, 'fv-list-btn', false);
   }
   if (G?.copied?.view === view) {
     // Dashes in the cell colour over a solid line: they show on the selection border too.
@@ -3993,6 +4009,84 @@ function styleInfoRaw(st, z) {
     strikeIn: strikeInside(f),
     va: f.vertAlign,
   };
+}
+
+// ----- RENDER: conditional formats -----
+// The host evaluates the rules (CellData.cf); here only their result is drawn: the style, the data bar, the icon.
+
+/**
+ * Style index a cell is drawn with. While a typed value waits for the host, only the cell's own style is certain.
+ * @param {SheetView} view @param {number} r @param {CellData} cell
+ */
+function paintStyle(view, r, cell) {
+  return (cell.cf && cell.cf.s !== undefined && getCellOverlay(view.index, r, cell.c) === undefined ? cell.cf.s : cell.s) || 0;
+}
+
+/**
+ * Bar, axis and icon of a cell, below its text. `x` / `y`: where the cell starts inside its box (borders).
+ * @param {CfPaint} cf @param {StyleInfo} S @param {number} w @param {number} hh @param {number} iconW
+ * @param {number} x @param {number} y @param {boolean} rtl
+ */
+function cfMarkup(cf, S, w, hh, iconW, x, y, rtl) {
+  let out = '';
+  const { bar, icon } = cf;
+  if (bar) {
+    const room = Math.max(0, w - 3); // one pixel of the cell stays free on each side, and the gridline
+    const at = (/** @type {number} */ part) => Math.round((x + 1 + part * room) * 10) / 10;
+    const box = `top:${y + 1}px;height:${Math.max(0, hh - 3)}px;`;
+    const width = Math.round((bar.x1 - bar.x0) * room * 10) / 10;
+    const paint = bar.gradient ? `background-image:linear-gradient(${bar.back ? 'to left' : 'to right'},${bar.color},${bar.color}1A);` : `background-color:${bar.color};`;
+    if (width > 0) out += `<i class="fv-databar" style="left:${at(bar.x0)}px;width:${width}px;${box}${paint}${bar.border ? `border-color:${cellFontColor(bar.border, S.hasFill) || 'var(--fv-cell-fg)'};` : ''}"></i>`;
+    if (bar.axis !== undefined) out += `<i class="fv-databar-axis" style="left:${at(bar.axis)}px;${box}border-color:${cellFontColor(bar.axisColor, S.hasFill) || 'var(--fv-cell-fg)'};"></i>`;
+  }
+  if (icon) {
+    const size = iconW - 2;
+    const free = Math.max(0, w - 3 - size);
+    // Without the value the icon takes the alignment of the cell; with it, it stays at the left edge.
+    const left = icon.showValue ? 0 : S.h === 'center' ? free / 2 : S.h === 'right' ? free : 0;
+    const top = S.vcls === ' fv-vt' ? 0 : S.vcls === ' fv-vm' ? (hh - 1 - size) / 2 : hh - 1 - size;
+    out += `<svg class="fv-cf-icon" aria-hidden="true" viewBox="0 0 16 16" style="left:${x + 1 + left}px;top:${y + top}px;width:${size}px;height:${size}px;${rtl ? 'transform:scaleX(-1);' : ''}">${cfIconShape(icon.set, icon.index)}</svg>`;
+  }
+  return out;
+}
+
+const CF_R = '#D65532';
+const CF_Y = '#EAC282';
+const CF_G = '#68A490';
+const CF_GREY = '#808080';
+const CF_BLACK = '#404040';
+/** The colours of a set, lowest value first. @type {Record<string, string[]>} */
+const CF_ICON_COLORS = {
+  '4Arrows': [CF_R, CF_Y, CF_Y, CF_G],
+  '5Arrows': [CF_R, CF_Y, CF_Y, CF_Y, CF_G],
+  '4RedToBlack': [CF_BLACK, '#B1B1B1', '#F6B9A5', CF_R],
+  '4TrafficLights': [CF_BLACK, CF_R, CF_Y, CF_G],
+};
+/** Angle of each arrow, lowest value first (0 = up). @type {Record<number, number[]>} */
+const CF_ARROWS = { 3: [180, 90, 0], 4: [180, 135, 45, 0], 5: [180, 135, 90, 45, 0] };
+
+/** SVG shapes of one icon of an Excel icon set (own drawings). @param {string} set @param {number} i index in the set, 0 = lowest */
+function cfIconShape(set, i) {
+  const n = Number(set[0]);
+  const color = set.endsWith('ArrowsGray') ? CF_GREY : (CF_ICON_COLORS[set] ?? [CF_R, CF_Y, CF_G])[i] ?? CF_GREY;
+  const disc = `<circle cx="8" cy="8" r="6.5" fill="${color}"/>`;
+  const mark = (/** @type {string} */ d, /** @type {string} */ stroke) => `<path class="fv-cf-mark" d="${d}" stroke="${stroke}"/>`;
+  const signs = ['M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5', 'M8 3.5V9.5M8 11.6V12.6', 'M4 8.5 7 11.5 12 4.5'];
+  if (set.includes('Arrows')) return `<path d="M8 1 14.5 8H10.5V15H5.5V8H1.5Z" fill="${color}" transform="rotate(${CF_ARROWS[n][i]} 8 8)"/>`;
+  if (set === '3Flags') return `<path d="M4 1.5H13.5L11 4.75 13.5 8H4Z" fill="${color}"/><path d="M3 1H4.4V15H3Z" fill="${CF_GREY}"/>`;
+  if (set === '3TrafficLights2') return `<rect x="1" y="1" width="14" height="14" rx="2" fill="${CF_BLACK}"/><circle cx="8" cy="8" r="5.2" fill="${color}"/>`;
+  if (set === '3Signs') return [`<path d="M8 1 15 8 8 15 1 8Z" fill="${color}"/>`, `<path d="M8 1.5 15 14.5H1Z" fill="${color}"/>`, disc][i];
+  if (set === '3Symbols') return disc + mark(['M5.5 5.5 10.5 10.5M10.5 5.5 5.5 10.5', 'M8 4V8.8M8 10.8V11.8', 'M4.8 8.3 7.2 10.7 11.2 5.3'][i], '#FFFFFF');
+  if (set === '3Symbols2') return mark(signs[i], color);
+  if (set.endsWith('Rating')) {
+    const full = n === 4 ? i + 1 : i;
+    return [0, 1, 2, 3].map((k) => `<rect x="${1 + k * 3.7}" y="${10.5 - k * 3}" width="2.9" height="${4 + k * 3}" fill="${k < full ? '#4A7EBB' : '#C8C8C8'}"/>`).join('');
+  }
+  if (set === '5Quarters') {
+    const end = ['', 'M8 8V1.5A6.5 6.5 0 0 1 14.5 8Z', 'M8 1.5A6.5 6.5 0 0 1 8 14.5Z', 'M8 8V1.5A6.5 6.5 0 1 1 1.5 8Z', ''][i];
+    return `<circle cx="8" cy="8" r="6.5" fill="${i === 4 ? CF_BLACK : '#FFFFFF'}"/>${end ? `<path d="${end}" fill="${CF_BLACK}"/>` : ''}`;
+  }
+  return disc; // traffic lights, red to black
 }
 
 // ----- RENDER: number-format colours -----
@@ -4674,11 +4768,18 @@ function onGridMouseDown(e) {
   const vy = e.clientY - rect.top;
   if (vx >= sc.clientWidth || vy >= sc.clientHeight || vx < 0 || vy < 0) return; // scrollbars
   hoverReset();
+  const listOpen = !!G.dom.menu?.classList.contains('fv-list');
   closeMenu();
   G.keyNav = false;
   drawnPoint = movePending();
   if (resizeMouseDown(e, vx, vy)) return; // (0.2.2) a row / column edge (RESIZE)
   const view = activeView();
+  if (e.button === 0 && onListButton(e)) {
+    e.preventDefault();
+    sc.focus({ preventScroll: true });
+    if (!listOpen) openValueList(view);
+    return;
+  }
   const hit = hitTest(vx, vy);
   if (e.button === 2) {
     // Right click keeps a selection that contains the cell (context menu acts on it), else selects the cell.
@@ -4993,6 +5094,8 @@ const announceActive = debounce(() => {
   const desc = [];
   if (cell?.note) desc.push(`Note: ${cell.note}`);
   if (cell?.link) desc.push(`Link: ${linkTarget(cell.link)}, ${IS_MAC ? 'Cmd' : 'Ctrl'}+Enter to follow`);
+  if (cell?.cf?.icon) desc.push(`Icon ${cell.cf.icon.index + 1} of ${cell.cf.icon.set[0]}`);
+  if (listAt(view, a.r, a.c)) desc.push('Alt+Down opens the list of values');
   if (columnFilter(view, a.c)) desc.push(`Column ${colName(a.c)} is filtered`);
   d.ariaDesc.textContent = desc.join('. ');
   d.ariaRow.setAttribute('aria-rowindex', String(a.r + 1));
@@ -5040,6 +5143,12 @@ function onGridKeyDown(e) {
     }
   } else if (editStartKey(e)) {
     sayReadOnly();
+  }
+  // (0.2.5) Alt+Down on a cell with a list of values opens the list (Excel); elsewhere the column filter
+  if (e.key === 'ArrowDown' && e.altKey && !ctrl && !shift && openValueList(view)) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
   }
   // (0.2.2) Alt+Down: the column filter (Excel's AutoFilter key)
   if (e.key === 'ArrowDown' && e.altKey && !ctrl && !shift && openFilter(view, view.sel.active.c)) {
@@ -6256,6 +6365,7 @@ function onGridDblClick(e) {
   const vx = scrollerX(rect, e.clientX);
   const vy = e.clientY - rect.top;
   if (vx >= sc.clientWidth || vy >= sc.clientHeight || vx < 0 || vy < 0) return; // scrollbars
+  if (onListButton(e)) return; // the button lies over the cell beside it
   const hit = hitTest(vx, vy);
   if (hit.area !== 'cell') return;
   const view = activeView();
@@ -7287,8 +7397,9 @@ function onPatch(msg) {
 /**
  * Rows the host changed but did not send (a big edit): their blocks leave the row cache (and their requests in flight are
  * forgotten), so the next frame asks the host for the ones that are shown. A block drawn before its rows arrive shows the
- * "Loading rows" placeholder, never the old values.
- * @param {{ sheetId: SheetId, start: number, end: number }[]} ranges
+ * "Loading rows" placeholder, never the old values. `keep`: only their conditional formats may have changed, so the rows
+ * stay on the screen until the new ones arrive.
+ * @param {{ sheetId: SheetId, start: number, end: number, keep?: true }[]} ranges
  */
 function applyStale(ranges) {
   const g = G;
@@ -7300,8 +7411,9 @@ function applyStale(ranges) {
     const last = Math.floor((range.end - 1) / BLOCK_ROWS);
     for (let b = first; b <= last; b++) {
       const key = blockKey(sheet, b);
-      rowCache.blocks.delete(key);
       rowCache.inflight.delete(key);
+      if (!range.keep) rowCache.blocks.delete(key);
+      else if (rowCache.blocks.has(key)) rowCache.refresh.add(key);
     }
   }
   g.dataVersion++;
@@ -7471,6 +7583,135 @@ function editStartKey(e) {
   if ([...e.key].length !== 1) return null;
   if (e.key === ' ' && e.shiftKey) return null; // Shift+Space selects the row
   return e.key;
+}
+
+// ----- EDITING: lists of values -----
+// (0.2.5) List validations (SheetMeta.validations): a button beside the selected cell and Alt+Down open the list; choosing an
+// item enters it like typed text. Only a help for typing: other values are not refused.
+
+const LIST_BUTTON_W = 17;
+
+/** The list of a cell that can be edited, or undefined. @param {SheetView} view @param {number} r @param {number} c */
+function listAt(view, r, c) {
+  if (!isCellEditable()) return undefined;
+  const list = view.meta.validations?.find((v) => v.ranges.some((g) => r >= g.r0 && r <= g.r1 && c >= g.c0 && c <= g.c1));
+  return list?.values.length ? list : undefined;
+}
+
+/**
+ * Where the list button of the active cell starts in this pane: at the right of the cell, as in Excel, or inside the cell
+ * where there is no room beside it in the visible part of the pane. undefined = no button here.
+ * @param {Pane} p @param {SheetView} view @param {{ x0: number, y0: number, x1: number, y1: number }} region
+ */
+function listButtonLeft(p, view, region) {
+  const { r, c } = view.sel.active;
+  const cell = rangeRect(/** @type {Layout} */ (view.L), cellArea(view, r, c));
+  const scrolls = p.name === 'main' || p.name === 'top';
+  // The region is wider than what is visible (REGION_SNAP)
+  const right = Math.min(region.x1, (scrolls ? view.scrollLeft : 0) + /** @type {GridState} */ (G).viewW);
+  if (!cell || cell.x1 <= region.x0 || cell.x0 >= right || (!scrolls && cell.x1 > region.x1) || cell.y1 <= region.y0 || cell.y0 >= region.y1 || !listAt(view, r, c)) return undefined;
+  return cell.x1 + 1 + LIST_BUTTON_W > right ? Math.min(cell.x1, right) - LIST_BUTTON_W : cell.x1 + 1;
+}
+
+/** @param {MouseEvent} e @returns {boolean} the press is on the list button */
+function onListButton(e) {
+  return [...(G?.dom.scroller.querySelectorAll('.fv-list-btn') ?? [])].some((el) => {
+    const r = el.getBoundingClientRect();
+    return e.clientX >= r.left && e.clientX < r.right && e.clientY >= r.top && e.clientY < r.bottom;
+  });
+}
+
+/** Opens the list of the active cell. @param {SheetView} view @returns {boolean} false when the cell has none */
+function openValueList(view) {
+  const g = G;
+  const L = view.L;
+  const { r, c } = view.sel.active;
+  const list = listAt(view, r, c);
+  const cell = cellAt(view, r, c);
+  if (!g || !L || !list || cell === undefined) return false;
+  closeMenu();
+  scrollCellIntoView(view, r, c);
+  const shown = getCellOverlay(view.index, r, c) ?? displayText(cell);
+  const current = list.values.indexOf(shown);
+  const items = list.values.map((text, i) => h('div', { class: 'fv-menu-item', role: 'option', id: `fv-list-${i}`, 'aria-selected': String(i === current) }, h('span', { class: 'fv-menu-label' }, text)));
+  const cut = list.values.length >= 1000 ? h('div', { class: 'fv-list-note', id: 'fv-list-note' }, 'Only the first 1,000 items are listed.') : null;
+  const menu = h(
+    'div',
+    { class: 'fv-menu fv-list', role: 'listbox', tabindex: '-1', 'aria-label': `Values for ${colName(c)}${r + 1}`, 'aria-describedby': cut ? 'fv-list-note' : null, dir: L.rtl ? 'rtl' : 'ltr' },
+    cut,
+    ...items,
+  );
+  let at = -1;
+  const go = (/** @type {number} */ i, scroll = true) => {
+    items[at]?.classList.remove('fv-list-at');
+    at = clamp(i, 0, items.length - 1);
+    items[at].classList.add('fv-list-at');
+    if (scroll) items[at].scrollIntoView({ block: 'nearest' });
+    menu.setAttribute('aria-activedescendant', items[at].id);
+  };
+  const close = () => {
+    closeMenu();
+    g.dom.scroller.focus({ preventScroll: true });
+  };
+  const choose = (/** @type {number} */ i) => {
+    close();
+    // In a cell with the format Text everything typed stays text: no apostrophe there
+    const text = G?.styles[cell?.s ?? 0]?.numFmt === '@' ? list.values[i] : (list.inputs ?? list.values)[i];
+    if (i !== current) submitCellText(view.index, r, c, text, editStartText(view, r, c, cell));
+  };
+  let typed = '';
+  let typedAt = 0;
+  menu.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey) return;
+    if (e.timeStamp - typedAt >= 1000) typed = '';
+    if (e.key === 'Escape' || e.key === 'Tab' || (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown'))) close();
+    else if (e.key === 'Enter' || (e.key === ' ' && !typed)) choose(at);
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') go(at + (e.key === 'ArrowDown' ? 1 : -1));
+    else if (e.key === 'PageDown' || e.key === 'PageUp') go(at + (e.key === 'PageDown' ? 8 : -8));
+    else if (e.key === 'Home' || e.key === 'End') go(e.key === 'Home' ? 0 : items.length - 1);
+    else if ([...e.key].length === 1) {
+      // The first item that starts with what was typed in the last second
+      typed += e.key;
+      typedAt = e.timeStamp;
+      const found = list.values.findIndex((x) => x.toLowerCase().startsWith(typed.toLowerCase()));
+      if (found >= 0) go(found);
+    } else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  const itemOf = (/** @type {MouseEvent} */ e) => items.findIndex((el) => el.contains(/** @type {Node} */ (e.target)));
+  menu.addEventListener('mousemove', (e) => {
+    const i = itemOf(e);
+    if (i >= 0 && i !== at) go(i, false);
+  });
+  menu.addEventListener('click', (e) => {
+    const i = itemOf(e);
+    if (i >= 0) choose(i);
+  });
+  menu.addEventListener('focusout', (e) => {
+    const to = /** @type {Node | null} */ (e.relatedTarget);
+    if (G?.dom.menu === menu && !(to && menu.contains(to))) closeMenu();
+  });
+  g.dom.menu = menu;
+  root.appendChild(menu);
+  // Under the cell, or above it where there is more room (screen coordinates: mirrored on a right-to-left sheet).
+  const area = cellArea(view, r, c);
+  const rect = g.dom.scroller.getBoundingClientRect();
+  const sx = c >= L.fc ? g.dom.scroller.scrollLeft : 0;
+  const sy = r >= L.fr ? virtualScrollTop() : 0;
+  const x0 = clientXOf(rect, L.hdrW + L.colLeft[area.c0] - sx);
+  const x1 = clientXOf(rect, L.hdrW + L.colLeft[Math.min(area.c1 + 1, L.nCols)] - sx);
+  const y0 = rect.top + L.hdrH + L.rowTop[area.r0] - sy;
+  const y1 = rect.top + L.hdrH + L.rowTop[Math.min(area.r1 + 1, L.nRows)] - sy;
+  menu.style.minWidth = `${Math.min(340, Math.max(80, Math.abs(x1 - x0)))}px`;
+  const below = window.innerHeight - y1 - 6;
+  const up = below < Math.min(menu.offsetHeight, 160) && y0 > below;
+  menu.style.maxHeight = `${Math.min(240, Math.max(60, up ? y0 - 6 : below))}px`;
+  menu.style.left = `${clamp(L.rtl ? x0 - menu.offsetWidth : x0, 4, Math.max(4, window.innerWidth - menu.offsetWidth - 4))}px`;
+  menu.style.top = `${up ? y0 - menu.offsetHeight - 1 : y1 + 1}px`;
+  menu.focus({ preventScroll: true });
+  go(Math.max(0, current));
+  return true;
 }
 
 // ----- EDITING: formula bar -----

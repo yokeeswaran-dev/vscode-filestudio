@@ -1137,6 +1137,63 @@ body.vscode-reduce-motion {
   visibility: hidden;
 }
 
+/* Conditional formats: data bar and icon lie under the text of their cell (own stacking context), over its fill. */
+.fv-c.fv-cf {
+  isolation: isolate;
+}
+
+.fv-databar,
+.fv-databar-axis,
+.fv-cf-icon {
+  position: absolute;
+  z-index: -1;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+
+.fv-databar {
+  border: 1px solid transparent;
+  background-origin: border-box;
+}
+
+.fv-databar-axis {
+  width: 0;
+  border-left: 1px dashed;
+}
+
+.fv-cf-icon {
+  stroke: rgba(0, 0, 0, 0.45);
+  stroke-width: 0.6;
+  stroke-linejoin: round;
+}
+
+.fv-cf-mark {
+  fill: none;
+  stroke-width: 2.4;
+  stroke-linecap: round;
+}
+
+/* Light text of a dark theme stays readable on a bright bar. */
+body.vscode-dark #app:not(.fv-white-page) .fv-cf-bar,
+body.vscode-high-contrast:not(.vscode-high-contrast-light) .fv-cf-bar {
+  text-shadow: 0 0 2px var(--fv-cell-bg), 0 0 2px var(--fv-cell-bg), 0 0 3px var(--fv-cell-bg);
+}
+
+body.vscode-high-contrast .fv-databar,
+body.vscode-high-contrast-light .fv-databar {
+  outline: 1px solid var(--vscode-contrastBorder, currentColor);
+  outline-offset: -1px;
+}
+
+body.vscode-dark #app:not(.fv-white-page) .fv-cf-icon,
+body.vscode-high-contrast .fv-cf-icon {
+  stroke: rgba(255, 255, 255, 0.6);
+}
+
+body.vscode-high-contrast-light .fv-cf-icon {
+  stroke: #000000;
+}
+
 /* Text overflowing into empty neighbours: the cell lets its overflow box out and sits above its row. */
 .fv-c.fv-ovc {
   overflow: visible;
@@ -2335,6 +2392,72 @@ body.vscode-high-contrast-light .fv-tab-drop {
 }
 
 .fv-tip-hint {
+  color: var(--fs-muted);
+  font-size: 12px;
+}
+
+/* Lists of values (list validations): the button beside the selected cell, and the list (a menu whose focus stays on the listbox). */
+.fv-list-btn {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--fs-line);
+  border-radius: var(--fs-r-small);
+  background: var(--fs-float);
+  color: var(--fs-ink);
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.fv-list-btn:hover {
+  background: var(--fs-float-mid);
+}
+
+.fv-list-btn::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  margin: -4px 0 0 -3px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+
+.fv-list {
+  outline: none;
+}
+
+.fv-list .fv-menu-label {
+  white-space: pre;
+}
+
+.fv-list .fv-menu-item[aria-selected='true'] {
+  font-weight: 600;
+}
+
+.fv-list .fv-menu-item[aria-selected='true']:not(.fv-list-at) {
+  color: var(--fs-accent-ink);
+}
+
+.fv-list .fv-menu-item.fv-list-at {
+  background: color-mix(in srgb, var(--fs-ink) 9%, var(--fs-float));
+}
+
+.fv-list:focus-visible .fv-list-at,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .fv-list .fv-list-at {
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
+}
+
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .fv-list .fv-menu-item[aria-selected='true'] {
+  text-decoration: underline;
+}
+
+.fv-list-note {
+  flex: none;
+  padding: 6px 10px;
   color: var(--fs-muted);
   font-size: 12px;
 }

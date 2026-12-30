@@ -160,10 +160,13 @@ export interface RowInfo {
 
 export interface CfValueObject {
   type: 'min' | 'max' | 'num' | 'percent' | 'percentile' | 'formula' | 'autoMin' | 'autoMax';
+  /** A number, or the text of a formula ('$D$1'). */
   value?: number | string;
+  /** (v0.2.5) false: a value equal to the threshold is below it (icon sets, gte="0"). */
+  gte?: false;
 }
 
-/** Conditional-format rule, normalized from ExcelJS. Evaluated in the webview (phase 3). */
+/** Conditional-format rule, normalized from ExcelJS. Evaluated by WorkbookModel (conditional format paint). */
 export interface CfRule {
   ranges: Range[];
   priority: number;
@@ -180,10 +183,21 @@ export interface CfRule {
   bottom?: boolean;
   aboveAverage?: boolean;
   stopIfTrue?: boolean;
-  /** Differential style applied when the rule matches (colors resolved). */
+  /** Differential style applied when the rule matches (colors resolved). Set to undefined / false = the rule removes it. */
   style?: CellStyle;
+  /** (v0.2.5) The rule is only in the Excel 2010 extension of the file: ExcelJS reads a part of it, it is not drawn. */
+  ext?: boolean;
   colorScale?: { cfvo: CfValueObject[]; colors: string[] };
-  dataBar?: { cfvo: CfValueObject[]; color: string; gradient?: boolean; showValue?: boolean };
+  dataBar?: {
+    cfvo: CfValueObject[];
+    color: string;
+    gradient?: boolean;
+    showValue?: boolean;
+    /** (v0.2.5) Shortest and longest bar, 0..1 of the cell. */
+    length?: [number, number];
+    /** (v0.2.5) The Excel 2010 part of the bar; absent = a bar of Excel 2007 (no axis, no negative colour). */
+    x14?: { axis: string; rtl: boolean; negative: string; axisColor: string; border?: string; negativeBorder?: string };
+  };
   iconSet?: { name: string; cfvo: CfValueObject[]; reverse?: boolean; showValue?: boolean };
 }
 
@@ -204,6 +218,8 @@ export interface ListValidation {
   ranges: Range[];
   /** Display texts of the items (a literal "a,b,c" list or the cells of the source range, capped). */
   values: string[];
+  /** (v0.2.5) The text to type for each item, when one differs from its display text ("'007" for the text 007). */
+  inputs?: string[];
 }
 
 export interface SheetMeta {
@@ -228,6 +244,8 @@ export interface SheetMeta {
   zoom: number;
   rightToLeft?: boolean;
   conditionalFormats: CfRule[];
+  /** (v0.2.5) Rows that conditional formats can paint though they are empty (absent: none). Can be more than rowCount. */
+  cfRows?: number;
   images: ImageAnchor[];
   autoFilter?: Range;
   /** List data validations, one entry per distinct list (absent when the sheet has none). */
@@ -311,13 +329,15 @@ export interface CsvModel {
 /** (v0.2.0) Stable sheet id: xlsx = 's' + the <sheet sheetId="n"> attribute of workbook.xml (= ExcelJS ws.id); csv = 'csv'. */
 export type SheetId = string;
 
-/** (v0.2.0, P5) Result of the conditional formats of one cell. `s` replaces CellData.s for painting (cell style + dxf merged). */
+/** (v0.2.0, P5) Result of the conditional formats of one cell. `s` replaces CellData.s for painting (cell style + dxf / colour-scale fill merged). */
 export interface CfPaint {
   s?: number;
-  /** Colour-scale fill, '#rrggbb'. */
-  fill?: string;
-  bar?: { pct: number; color: string; negative?: boolean; gradient: boolean; showValue: boolean };
+  /** (v0.2.5) Data bar from x0 to x1 (0..1 of the cell width, x0 = left); `back`: it starts at its right end. */
+  bar?: { x0: number; x1: number; back?: boolean; color: string; gradient: boolean; border?: string; axis?: number; axisColor?: string; showValue: boolean };
+  /** Icon `index` (0-based, in the order of the set). */
   icon?: { set: string; index: number; showValue: boolean };
+  /** (v0.2.5) The text shown instead of CellData.w / .fill: a rule sets another number format. */
+  text?: { w: string; fill?: FillLayout };
 }
 
 // ----- edit intents -----
@@ -704,6 +724,7 @@ interface XDataValidation {
 interface XCfvo {
   type?: string;
   value?: unknown;
+  gte?: false;
 }
 
 interface XCfRule {
@@ -712,6 +733,20 @@ interface XCfRule {
   priority?: number;
   formulae?: unknown[];
   text?: string;
+  /** Set by patchCfParser: the dxf index, "only in the extension", the Excel 2010 part of a data bar. */
+  fvDxf?: number;
+  fvExt?: boolean;
+  fvX14?: XCfRule;
+  minLength?: number;
+  maxLength?: number;
+  axisPosition?: string;
+  direction?: string;
+  negativeBarColorSameAsPositive?: boolean;
+  border?: boolean;
+  borderColor?: XColor;
+  negativeBorderColor?: XColor;
+  negativeFillColor?: XColor;
+  axisColor?: XColor;
   rank?: number;
   percent?: boolean;
   bottom?: boolean;
@@ -3974,6 +4009,8 @@ interface RawStyles {
   autoFgFills: Set<number>;
   /** Custom <indexedColors> palette. */
   indexedColors?: string[];
+  /** (v0.2.5) What ExcelJS loses of each <dxfs> entry (see dxfFacts). */
+  dxfs: DxfFacts[];
 }
 
 /**
@@ -4083,6 +4120,7 @@ export async function loadWorkbook(data: Uint8Array, options?: LoadOptions): Pro
   patchCommentParser();
   patchCellParser();
   patchDisplayFixes();
+  patchCfParser();
   const rawParts = readRawParts(buffer, options?.folder);
   const workbook = new ExcelJS.Workbook();
   (workbook as unknown as { _definedNames: LoadedNames })._definedNames = new LoadedNames();
@@ -4174,6 +4212,8 @@ interface CapturedLoad {
 /** Array formulas (<f t="array">) parsed so far by any load (see patchCellParser). */
 let arrayFormulasParsed = 0;
 let cellParserPatched = false;
+/** (v0.2.5) Formula cells whose cached result is the empty text (ExcelJS reads it as "no result"). */
+const emptyTextResults = new WeakSet<object>();
 
 /**
  * ExcelJS drops the `cm` attribute of <c> (the cell-metadata record that marks an Excel 365 dynamic-array formula,
@@ -4200,6 +4240,7 @@ function patchCellParser(): void {
     if (name === 'c' && model && (this.t === 'str' || this.t === 'inlineStr')) {
       if (typeof model.value === 'string') model.value = decodeXstring(model.value);
       if (typeof model.result === 'string') model.result = decodeXstring(model.result);
+      else if (this.t === 'str' && model.type === VT.Formula && model.result === undefined) emptyTextResults.add(model);
     }
     return handled;
   };
@@ -4851,6 +4892,7 @@ function parseRawStyles(rawXml: string): RawStyles {
       index++;
     }
   }
+  const dxfs = dxfFacts(xml);
   let indexedColors: string[] | undefined;
   const indexed = xmlSection(xml, 'indexedColors');
   if (indexed !== undefined) {
@@ -4859,7 +4901,7 @@ function parseRawStyles(rawXml: string): RawStyles {
       indexedColors.push(normalizeHex(parseXmlAttributes(m[1]).rgb ?? '') ?? '#000000');
     }
   }
-  return { numFmts, xfNumFmtIds, xfQuotePrefix, fonts, autoFgFills, indexedColors };
+  return { numFmts, xfNumFmtIds, xfQuotePrefix, fonts, autoFgFills, indexedColors, dxfs };
 }
 
 function buildExtras(raw: RawStyles | undefined, stylesXform: unknown): WorkbookExtras {
@@ -5060,6 +5102,123 @@ function patchDisplayFixes(): void {
   }
 }
 
+// ----- conditional format rules (v0.2.5) -----
+
+interface XCfParser {
+  model?: Record<string, unknown>;
+  parseOpen(node: { name: string; attributes: Record<string, string | undefined> }): unknown;
+  createNewModel(node: { attributes: Record<string, string | undefined> }): Record<string, unknown>;
+  onParserClose(name: string, parser: { model?: unknown }): void;
+}
+type XCfParserClass = { prototype: XCfParser };
+const CfRuleXform = require('exceljs/lib/xlsx/xform/sheet/cf/cf-rule-xform') as XCfParserClass;
+const DatabarXform = require('exceljs/lib/xlsx/xform/sheet/cf/databar-xform') as XCfParserClass;
+const CfvoXform = require('exceljs/lib/xlsx/xform/sheet/cf/cfvo-xform') as XCfParserClass;
+const CfRuleExtXform = require('exceljs/lib/xlsx/xform/sheet/cf-ext/cf-rule-ext-xform') as XCfParserClass;
+const DatabarExtXform = require('exceljs/lib/xlsx/xform/sheet/cf-ext/databar-ext-xform') as XCfParserClass;
+const CfvoExtXform = require('exceljs/lib/xlsx/xform/sheet/cf-ext/cfvo-ext-xform') as XCfParserClass;
+let cfParserPatched = false;
+
+/** Text of a threshold: a number, or the formula as written ('$D$1'; parseFloat would read '5+1' as 5). */
+function cfvoValue(text: string | undefined): number | string | undefined {
+  if (text === undefined || text.trim() === '') return undefined;
+  const n = Number(text);
+  return Number.isFinite(n) ? n : text;
+}
+
+/**
+ * ExcelJS loses parts of conditional-format rules: stopIfTrue, gte="0", formula thresholds, the lengths and "show value" of a
+ * data bar, and the thresholds and defaults of its Excel 2010 part. Wraps its parsers to keep them.
+ */
+function patchCfParser(): void {
+  if (cfParserPatched) return;
+  cfParserPatched = true;
+  const on = (v: string | undefined): boolean => v !== undefined && !ON_OFF_FALSE_RE.test(v);
+  const int = (v: string | undefined, or: number): number => (v !== undefined && /^\d+$/.test(v) ? Number(v) : or);
+  const create = (xform: { prototype: XCfParser }, more: (a: Record<string, string | undefined>) => Record<string, unknown>): void => {
+    const p = xform.prototype;
+    const original = p.createNewModel;
+    p.createNewModel = function createKeeping(node) {
+      return { ...original.call(this, node), ...more(node.attributes) };
+    };
+  };
+  create(CfRuleXform, (a) => ({ fvExt: false, ...(a.dxfId !== undefined ? { fvDxf: int(a.dxfId, -1) } : {}), ...(on(a.stopIfTrue) ? { stopIfTrue: true } : {}) }));
+  create(DatabarXform, (a) => ({ showValue: a.showValue === undefined || on(a.showValue), minLength: int(a.minLength, 10), maxLength: int(a.maxLength, 90) }));
+  create(CfRuleExtXform, (a) => ({ fvExt: true, ...(on(a.stopIfTrue) ? { stopIfTrue: true } : {}) }));
+  create(DatabarExtXform, (a) => ({
+    showValue: a.showValue === undefined || on(a.showValue),
+    minLength: int(a.minLength, 10),
+    maxLength: int(a.maxLength, 90),
+    border: on(a.border),
+    negativeBarColorSameAsPositive: on(a.negativeBarColorSameAsPositive),
+    axisPosition: a.axisPosition ?? 'automatic',
+    direction: a.direction ?? 'context',
+  }));
+  const ext = CfRuleExtXform.prototype;
+  const extClose = ext.onParserClose;
+  ext.onParserClose = function closeKeepingBar(name, parser) {
+    extClose.call(this, name, parser);
+    // the rule is merged into the one of the sheet part, where only missing fields are taken
+    if (name === 'x14:dataBar' && this.model) this.model.fvX14 = parser.model;
+  };
+  const cfvo = CfvoXform.prototype;
+  const cfvoOpen = cfvo.parseOpen;
+  cfvo.parseOpen = function openKeepingValue(node) {
+    const out = cfvoOpen.call(this, node);
+    const { val, gte } = node.attributes;
+    if (this.model) Object.assign(this.model, { value: cfvoValue(val) }, gte !== undefined && !on(gte) ? { gte: false } : {});
+    return out;
+  };
+  const cfvoExt = CfvoExtXform.prototype;
+  const cfvoExtClose = cfvoExt.onParserClose;
+  cfvoExt.onParserClose = function closeKeepingValue(name, parser) {
+    cfvoExtClose.call(this, name, parser);
+    if (name === 'xm:f' && this.model) this.model.value = cfvoValue(typeof parser.model === 'string' ? parser.model : undefined);
+  };
+}
+
+/** What a <dxf> says and ExcelJS drops: "off" font flags, automatic colours, the exact format code, "no fill". */
+interface DxfFacts {
+  font?: FontStyle;
+  /** null = the rule removes the fill; 'keep' = its fill has no visible part. */
+  fill?: string | null;
+  numFmt?: string;
+}
+
+/** Recorded from Excel (test/fixtures/cf-oracle): patternType="none" removes the fill, a solid fill shows bgColor only, automatic = white. */
+function dxfFacts(xml: string): DxfFacts[] {
+  const out: DxfFacts[] = [];
+  const auto = (attrs: string): boolean => /\bauto\s*=\s*["'](?:1|true)["']/.test(attrs);
+  for (const { inner } of xmlElements(xmlSection(xml, 'dxfs') ?? '', 'dxf')) {
+    const facts: DxfFacts = {};
+    out.push(facts);
+    if (!inner) continue;
+    const font = xmlSection(inner, 'font');
+    if (font) {
+      const f: FontStyle = {};
+      const val = (tag: string): string | undefined => {
+        for (const el of xmlElements(font, tag)) return parseXmlAttributes(el.attrs).val ?? '1';
+        return undefined;
+      };
+      if (ON_OFF_FALSE_RE.test(val('b') ?? '')) f.bold = false;
+      if (ON_OFF_FALSE_RE.test(val('i') ?? '')) f.italic = false;
+      if (ON_OFF_FALSE_RE.test(val('strike') ?? '')) f.strike = false;
+      if (val('u') === 'none') f.underline = undefined;
+      for (const el of xmlElements(font, 'color')) if (auto(el.attrs)) f.color = '#000000';
+      if (Object.keys(f).length) facts.font = f;
+    }
+    for (const el of xmlElements(inner, 'patternFill')) {
+      const type = parseXmlAttributes(el.attrs).patternType ?? 'solid';
+      const [bg] = xmlElements(el.inner ?? '', 'bgColor');
+      if (type === 'none') facts.fill = null;
+      else if (type === 'solid' && !bg) facts.fill = 'keep';
+      else if (type === 'solid' && auto(bg.attrs)) facts.fill = '#FFFFFF';
+    }
+    for (const el of xmlElements(inner, 'numFmt')) facts.numFmt = parseXmlAttributes(el.attrs).formatCode;
+  }
+  return out;
+}
+
 /** Whether cells with this cellXfs index keep their number: the xf's custom format is not a date for FileStudio. */
 function styleKeepsNumber(styles: XStylesForReconcile | undefined, styleId: number): boolean {
   if (!styles || typeof styles !== 'object') return false;
@@ -5132,7 +5291,11 @@ interface SheetContext {
   /** (v0.2.2) Used range of the loaded cells and rows only (no merges, pictures, filter): the base of a moved view's extent. */
   cellExtent?: { rowCount: number; colCount: number };
   /** Resolved list values per validation formula. */
-  lists: Map<string, string[] | undefined>;
+  lists: Map<string, ListItems | undefined>;
+  /** (v0.2.5) The cells the lists of this sheet were read from (listsAfterEdit). */
+  listSources?: { target: SheetId; r0: number; r1: number }[];
+  /** (v0.2.5) What conditional formats computed from the cells; dropped after any edit. */
+  cf?: CfCache;
   /** Masters of the sheet's dynamic-array formulas (row * MAX_COLS + col), shown without braces. */
   dynamicArrays: Set<number>;
   /** Legacy array formulas spanning several cells, by first row: their other cells show the formula too. */
@@ -5172,6 +5335,8 @@ export class WorkbookModel implements GridSource {
   private readonly arrayFormulas: ReadonlyMap<number, ArrayFormulaInfo[]> | undefined;
   /** Threaded comments found while loading, per worksheet id (see readThreadedComments). */
   private readonly threadedNotes: ReadonlyMap<number, ReadonlyMap<number, string>> | undefined;
+  /** (v0.2.5) Parts of the <dxfs> entries ExcelJS drops. */
+  private readonly dxfs: readonly DxfFacts[] | undefined;
   private sheets: SheetContext[] = [];
   private meta: Omit<WorkbookMeta, 'styles'> = { sheets: [], activeSheet: 0, defaultFont: { name: 'Calibri', size: 11 }, date1904: false };
   /** (v0.2.0, P2) Sheet position by id. */
@@ -5207,6 +5372,7 @@ export class WorkbookModel implements GridSource {
     this.externalBooks = extras?.externalBooks ?? [];
     this.arrayFormulas = extras?.arrayFormulas;
     this.threadedNotes = extras?.threadedNotes;
+    this.dxfs = extras?.raw?.dxfs;
     this.converter = new StyleConverter(this.palette, this.defaultFont, extras);
     this.styleTable = new StyleTable((style) => this.converter.cellStyle(style));
     this.refresh();
@@ -5295,6 +5461,7 @@ export class WorkbookModel implements GridSource {
     const ctx = index === undefined ? undefined : this.sheets[index];
     if (!ctx || index === undefined) return undefined;
     ctx.lists.clear();
+    ctx.cf = undefined;
     const meta = this.safeSheetMeta(ctx);
     this.meta.sheets[index] = meta;
     return meta;
@@ -5364,7 +5531,10 @@ export class WorkbookModel implements GridSource {
 
   /** The cached lists of data validations read from cells: dropped after any edit (the next read looks again). */
   dropListCaches(): void {
-    for (const ctx of this.sheets) ctx.lists.clear();
+    for (const ctx of this.sheets) {
+      ctx.lists.clear();
+      ctx.cf = undefined;
+    }
   }
 
   /** What planEdit needs to know about the cell at logical (r, c) of a sheet. */
@@ -6415,6 +6585,7 @@ export class WorkbookModel implements GridSource {
         rows.push({ r, cells });
       }
     }
+    if (c0 === undefined) this.paintConditional(ctx, lo, end, rows, used);
     return { rows, styles: this.styleTable.entries(used) };
   }
 
@@ -6450,6 +6621,7 @@ export class WorkbookModel implements GridSource {
       });
       if (cells.length) rows.push({ r, cells });
     }
+    if (c0 === undefined) this.paintConditional(ctx, lo, end, rows, used);
     return { rows, styles: this.styleTable.entries(used) };
   }
 
@@ -6813,6 +6985,9 @@ export class WorkbookModel implements GridSource {
     if (ctx.view.props.state) meta.state = ctx.view.props.state;
     if (view?.rightToLeft) meta.rightToLeft = true;
     if (autoFilter) meta.autoFilter = autoFilter;
+    let cfRows = 0;
+    for (const rule of meta.conditionalFormats) if (cfOnBlanks(rule)) for (const g of rule.ranges) cfRows = Math.max(cfRows, g.r1 + 1);
+    if (cfRows) meta.cfRows = cfRows;
     let validations: ListValidation[] = [];
     try {
       validations = this.sheetValidations(ctx);
@@ -7055,10 +7230,9 @@ export class WorkbookModel implements GridSource {
     }
     if (type === 'aboveAverage') out.aboveAverage = rule.aboveAverage !== false;
     if (rule.stopIfTrue) out.stopIfTrue = true;
-    if (rule.style) {
-      const style = this.converter.dxfStyle(rule.style);
-      if (style) out.style = style;
-    }
+    if (rule.fvExt) out.ext = true;
+    const style = this.cfStyle(rule);
+    if (style) out.style = style;
     const cfvo = (rule.cfvo ?? []).map(normalizeCfvo);
     const colors = Array.isArray(rule.color) ? rule.color : rule.color ? [rule.color] : [];
     if (type === 'colorScale') {
@@ -7069,9 +7243,38 @@ export class WorkbookModel implements GridSource {
         color: this.converter.color(colors[0]) ?? '#638EC6',
         gradient: rule.gradient !== false,
         showValue: rule.showValue !== false,
+        ...this.barDetails(rule),
       };
     } else if (type === 'iconSet') {
       out.iconSet = { name: rule.iconSet || '3TrafficLights', cfvo, reverse: !!rule.reverse, showValue: rule.showValue !== false };
+    }
+    return out;
+  }
+
+  /** The dxf of a rule with what ExcelJS drops of it (dxfFacts). Keys with undefined / false remove what the cell has. */
+  private cfStyle(rule: XCfRule): CellStyle | undefined {
+    const style: CellStyle = { ...(rule.style ? this.converter.dxfStyle(rule.style) : undefined) };
+    const facts = rule.fvDxf === undefined ? undefined : this.dxfs?.[rule.fvDxf];
+    if (facts?.font) style.font = { ...style.font, ...facts.font };
+    if (facts?.fill === 'keep') delete style.fill;
+    else if (facts?.fill !== undefined) style.fill = facts.fill ?? undefined;
+    if (facts?.numFmt !== undefined) style.numFmt = facts.numFmt;
+    return Object.keys(style).length ? style : undefined;
+  }
+
+  private barDetails(rule: XCfRule): Partial<NonNullable<CfRule['dataBar']>> {
+    const x = rule.fvX14;
+    const { minLength = 10, maxLength = 90 } = x ?? rule;
+    const out: Partial<NonNullable<CfRule['dataBar']>> = { length: [minLength / 100, maxLength / 100] };
+    if (!x) return out;
+    const color = (c: XColor | undefined, or: string): string => this.converter.color(c) ?? or;
+    const own = color(Array.isArray(rule.color) ? rule.color[0] : rule.color, '#638EC6');
+    out.cfvo = (x.cfvo ?? []).map(normalizeCfvo);
+    out.showValue = x.showValue !== false && rule.showValue !== false;
+    out.x14 = { axis: x.axisPosition ?? 'automatic', rtl: x.direction === 'rightToLeft', negative: x.negativeBarColorSameAsPositive ? own : color(x.negativeFillColor, own), axisColor: color(x.axisColor, '#000000') };
+    if (x.border) {
+      out.x14.border = color(x.borderColor, own);
+      out.x14.negativeBorder = color(x.negativeBorderColor, out.x14.border);
     }
     return out;
   }
@@ -7367,6 +7570,7 @@ export class WorkbookModel implements GridSource {
       return f === undefined || f === null ? undefined : String(f);
     };
     const add = (formula: string, ranges: Range[]): void => {
+      if (relativeOver(formula, ranges)) return;
       const list = byFormula.get(formula);
       if (list) list.push(...ranges);
       else byFormula.set(formula, ranges);
@@ -7402,16 +7606,17 @@ export class WorkbookModel implements GridSource {
       cells.forEach((list, formula) => add(formula, mergeCellsIntoRanges(list)));
     }
     const out: ListValidation[] = [];
+    ctx.listSources = undefined;
     const byValues = new Map<string, ListValidation>();
     byFormula.forEach((ranges, formula) => {
-      const values = this.listValues(ctx, formula);
-      if (!values) return;
-      const key = JSON.stringify(values);
+      const items = this.listValues(ctx, formula);
+      if (!items) return;
+      const key = JSON.stringify(items);
       const same = byValues.get(key);
       if (same) {
         same.ranges.push(...ranges);
       } else {
-        const entry = { ranges, values };
+        const entry = { ranges, ...items };
         byValues.set(key, entry);
         out.push(entry);
       }
@@ -7423,17 +7628,17 @@ export class WorkbookModel implements GridSource {
    * Values of a list validation: a literal ("a,b,c"), a range (Sheet2!$A$1:$A$5,
    * same-sheet $A$1:$A$5) or a defined name. Other formulas (INDIRECT...) -> undefined.
    */
-  private listValues(ctx: SheetContext, formula: string): string[] | undefined {
+  private listValues(ctx: SheetContext, formula: string): ListItems | undefined {
     if (ctx.lists.has(formula)) {
       return ctx.lists.get(formula);
     }
-    let result: string[] | undefined;
+    let result: ListItems | undefined;
     try {
       let f = formula.trim();
       if (f.startsWith('=')) f = f.slice(1).trim();
       if (f.startsWith('"')) {
         const literal = firstStringLiteral(f);
-        result = literal === undefined ? undefined : literal.split(',').map((item) => item.trim());
+        result = literal === undefined ? undefined : listItems(literal.split(',').map((item) => ({ w: item.trim() })), this.date1904);
       } else {
         result = this.rangeValues(ctx, f) ?? this.rangeValues(ctx, (this.names ? this.names.find((n) => n.local === undefined && n.name.toLowerCase() === f.toLowerCase())?.text : this.definedNameRange(f)) ?? '');
       }
@@ -7449,7 +7654,7 @@ export class WorkbookModel implements GridSource {
   }
 
   /** Display texts of a (sheet-qualified) range, row-major, empty cells skipped. */
-  private rangeValues(ctx: SheetContext, text: string): string[] | undefined {
+  private rangeValues(ctx: SheetContext, text: string): ListItems | undefined {
     if (!text) {
       return undefined;
     }
@@ -7465,7 +7670,8 @@ export class WorkbookModel implements GridSource {
     if (!target) {
       return undefined;
     }
-    const values: string[] = [];
+    const values: ListSourceItem[] = [];
+    (ctx.listSources ??= []).push({ target: target.id, r0: range.r0, r1: range.r1 });
     if (isLazyWorksheet(target.ws)) {
       // A big sheet loads its rows by window: a source list of few rows is loaded first (prepareLazyLists), a long one gives no list.
       const st = lazyRangeState(target.ws, range.r0, range.r1);
@@ -7483,13 +7689,13 @@ export class WorkbookModel implements GridSource {
       for (let r = range.r0; r < limit && values.length < LIST_VALUES_CAP; r++) {
         const rowId = tv.contentMap.get(r);
         this.visitRowCells(target, rowId, range.c0, range.c1, (c, cell, colId, o) => {
-          const data = o ? this.overrideCellData(target, cell, rowId, colId, c, o) : cell ? this.safeCellData(cell, rowId, colId, target) : undefined;
+          const data = o ? (isStyleOnly(o) ? this.styleOnlyCellData(target, cell, rowId, colId, c, o) : this.overrideCellData(target, cell, rowId, colId, c, o)) : cell ? this.safeCellData(cell, rowId, colId, target) : undefined;
           const display = data && data.t !== 'z' ? data.w ?? String(data.v ?? '') : '';
-          if (display !== '') values.push(display);
+          if (display !== '') values.push({ w: display, v: data?.t === 'e' ? undefined : data?.v });
           return values.length < LIST_VALUES_CAP;
         });
       }
-      return values;
+      return listItems(values, this.date1904);
     }
     const xrows = target.ws._rows;
     const lastRow = Math.min(range.r1, xrows.length - 1);
@@ -7501,11 +7707,725 @@ export class WorkbookModel implements GridSource {
         const cell = cells[c];
         const data = cell ? this.safeCellData(cell, r, c, target) : undefined;
         const display = data && data.t !== 'z' ? data.w ?? String(data.v ?? '') : '';
-        if (display !== '') values.push(display);
+        if (display !== '') values.push({ w: display, v: data?.t === 'e' ? undefined : data?.v });
       }
     }
-    return values;
+    return listItems(values, this.date1904);
   }
+
+  /**
+   * (v0.2.5) After an edit of rows [start, end) of a sheet (null = anywhere): the meta of every sheet whose dropdown lists
+   * read those rows and now have other items.
+   */
+  listsAfterEdit(id: SheetId | null, rows: readonly [number, number] = [0, MAX_ROWS]): SheetMeta[] {
+    const out: SheetMeta[] = [];
+    this.sheets.forEach((ctx, index) => {
+      if (!ctx.listSources?.some((x) => (id === null || x.target === id) && x.r0 < rows[1] && x.r1 >= rows[0])) return;
+      const { validations: before, ...rest } = this.meta.sheets[index];
+      const now = this.sheetValidations(ctx);
+      if (JSON.stringify(now) === JSON.stringify(before ?? [])) return;
+      out.push((this.meta.sheets[index] = { ...rest, ...(now.length ? { validations: now } : {}) }));
+    });
+    return out;
+  }
+
+  // ----- conditional format paint (v0.2.5) -----
+  // What the rules of a sheet draw on the requested rows, as Excel does (recorded in test/fixtures/cf-oracle). A rule whose
+  // answer is not certain is not drawn, and neither is a lower rule that would set the same parts of the cell.
+
+  /** Adds `cf` to the cells of rows [lo, end) (and cells for the empty ones that are painted, also outside the used range). */
+  private paintConditional(ctx: SheetContext, lo: number, end: number, rows: RowData[], used: Set<number>): void {
+    const meta = this.meta.sheets[ctx.index];
+    const last = Math.min(Math.floor(end) || 0, Math.max(meta?.rowCount ?? 0, meta?.cfRows ?? 0));
+    const rules = (meta?.conditionalFormats ?? []).filter((rule) => rule.ranges.some((g) => g.r0 < last && g.r1 >= lo));
+    if (!rules.length) return;
+    const onBlanks = new Set(rules.filter(cfOnBlanks));
+    const byRow = new Map(rows.map((row) => [row.r, row]));
+    let added = false;
+    for (let r = lo; r < last; r++) {
+      const here = rules.map((rule) => ({ rule, spans: rule.ranges.filter((g) => g.r0 <= r && g.r1 >= r) })).filter((x) => x.spans.length);
+      if (!here.length) continue;
+      const rowId = ctx.view.contentMap.get(r);
+      const row = byRow.get(r) ?? { r, cells: [] };
+      const cells = new Map(row.cells.map((cell) => [cell.c, cell]));
+      const c0 = Math.min(...here.flatMap((x) => x.spans.map((g) => g.c0)));
+      const blanks = here.some((x) => onBlanks.has(x.rule)); // else no rule here can match an empty cell
+      const c1 = Math.min(meta.colCount - 1 + (blanks ? CF_BLANK_COLS : 0), Math.max(...here.flatMap((x) => x.spans.map((g) => g.c1))));
+      const found: CellData[] = [];
+      const paint = (c: number, v: CfScalar | undefined, colId: number): void => {
+        const mine = here.filter((x) => x.spans.some((g) => g.c0 <= c && g.c1 >= c)).map((x) => x.rule);
+        if (!mine.length) return;
+        const data = cells.get(c);
+        const base = data ? data.s ?? 0 : this.baseStyleIndex(ctx, undefined, rowId, colId);
+        const cf = this.cellPaint(ctx, mine, v, r, c, base);
+        if (!cf) return;
+        if (cf.s) used.add(cf.s);
+        if (data) data.cf = cf;
+        else found.push({ c, t: 'z', ...(base ? { s: base } : {}), cf });
+        if (base) used.add(base);
+      };
+      let next = c0;
+      const paintBlanks = (to: number): void => {
+        for (; blanks && next < to; next++) paint(next, null, ctx.view.colMap.get(next));
+      };
+      this.visitRowCells(ctx, rowId, c0, c1, (c, cell, colId, o) => {
+        paintBlanks(c);
+        next = c + 1;
+        paint(c, this.cfScalar(cell, o), colId);
+        return true;
+      });
+      paintBlanks(c1 + 1);
+      if (!found.length) continue;
+      row.cells = [...row.cells, ...found].sort((a, b) => a.c - b.c);
+      if (!byRow.has(r)) {
+        rows.push(row);
+        added = true;
+      }
+    }
+    if (added) rows.sort((a, b) => a.r - b.r);
+  }
+
+  /** The value a rule sees; undefined = not known here (a formula without a current value). */
+  private cfScalar(cell: XCell | undefined, o: CellOverride | undefined): CfScalar | undefined {
+    if (o && !isStyleOnly(o)) {
+      if (o.calc) return undefined;
+      if (o.v === undefined || o.v === null || o.t === 'z') return o.f === undefined ? null : undefined;
+      return o.t === 'e' ? { e: String(o.v) } : o.v;
+    }
+    if (!cell) return null;
+    const m = cell._value.model;
+    let value: FileValue | undefined;
+    switch (cell._value.type) {
+      case VT.Null:
+      case VT.Merge:
+        return null;
+      case VT.Formula:
+        value = emptyTextResults.has(m) ? { t: 's', v: '' } : this.resultValue(m.result);
+        break;
+      case VT.RichText:
+        return richTextPlain(m.value);
+      case VT.Hyperlink:
+        value = this.resultValue(m.text);
+        break;
+      default:
+        value = this.resultValue(m.value);
+    }
+    return value && (value.t === 'e' ? { e: value.v } : value.v);
+  }
+
+  /** The value at a position now; undefined = outside the sheet, not loaded, or not known. */
+  private cfCellAt(ctx: SheetContext, r: number, c: number): CfScalar | undefined {
+    if (r < 0 || c < 0 || r >= MAX_ROWS || c >= MAX_COLS) return undefined;
+    const rowId = ctx.view.contentMap.get(r);
+    const colId = ctx.view.colMap.get(c);
+    if (lazyRangeState(ctx.ws, rowId, rowId)?.missing) return undefined;
+    const row = rowId < NEW_ROW_BASE ? ctx.ws._rows[rowId] : undefined;
+    return this.cfScalar(colId < NEW_COL_BASE ? row?._cells[colId] : undefined, ctx.view.over.get(cellKey(rowId, colId)));
+  }
+
+  /**
+   * The value of a rule operand for the cell at (r, c): a constant or a plain reference of the same sheet, written for the
+   * top-left cell of the rule (`top`). Every other formula is undefined = the rule is not drawn. This is the one place to
+   * connect a formula evaluator.
+   */
+  private cfOperand(ctx: SheetContext, text: string, top: { r: number; c: number }, r: number, c: number): CfScalar | undefined {
+    const { operands } = (ctx.cf ??= newCfCache());
+    let known = operands.get(text);
+    if (!known) operands.set(text, (known = { constant: cfConstant(text), ref: cfReference(text) }));
+    if (known.constant !== undefined) return known.constant;
+    const { ref } = known;
+    return ref && this.cfCellAt(ctx, ref.absRow ? ref.r : ref.r - top.r + r, ref.absCol ? ref.c : ref.c - top.c + c);
+  }
+
+  /** What the rules (highest priority first) draw on one cell with the value `v`. */
+  private cellPaint(ctx: SheetContext, rules: readonly CfRule[], v: CfScalar | undefined, r: number, c: number, base: number): CfPaint | undefined {
+    const blocked = new Set<string>(); // parts of the cell that a rule without a certain answer may set
+    const styles: CellStyle[] = [];
+    const out: CfPaint = {};
+    for (const rule of rules) {
+      const parts = cfParts(rule);
+      const match = this.cfMatch(ctx, rule, v, r, c);
+      if (match === false) continue;
+      if (match === undefined || parts.some((p) => blocked.has(p))) {
+        // Not certain (or hidden by such a rule): no lower rule may set these parts either.
+        for (const p of parts) blocked.add(p);
+        if (rule.stopIfTrue) break;
+        continue;
+      }
+      if (match === true) styles.push(rule.style ?? {});
+      else if ('fill' in match) styles.push(match);
+      else Object.assign(out, { ...match, ...out }); // the first bar, the first icon
+      if (match === true && rule.stopIfTrue) break;
+    }
+    if (styles.length) {
+      const s = this.cfStyleIndex(ctx, base, styles);
+      if (s !== base) out.s = s;
+      const fmt = this.styleTable.styles[s].numFmt;
+      if (fmt !== this.styleTable.styles[base].numFmt && v !== null && v !== undefined && typeof v !== 'object') {
+        const shown = this.valueCell(c, v, fmt ?? 'General', undefined);
+        out.text = { w: shown.w ?? String(v), ...(shown.fill ? { fill: shown.fill } : {}) };
+      }
+    }
+    return Object.keys(out).length ? out : undefined;
+  }
+
+  /** Style index of a cell style with the styles of the rules on it: the first rule that sets a part wins. */
+  private cfStyleIndex(ctx: SheetContext, base: number, styles: readonly CellStyle[]): number {
+    const cache = (ctx.cf ??= newCfCache());
+    const key = `${base}:${JSON.stringify(styles.map((x) => [x, x.font && Object.keys(x.font), 'fill' in x]))}`;
+    let index = cache.styles.get(key);
+    if (index === undefined) {
+      const out: CellStyle = { ...this.styleTable.styles[base] };
+      for (const style of [...styles].reverse()) {
+        if (style.font) {
+          // Excel's black is the automatic colour here, as in cellStyle
+          const font = Object.entries({ ...out.font, ...style.font }).filter(([k, x]) => x && !(k === 'color' && x === '#000000'));
+          if (font.length) out.font = Object.fromEntries(font) as FontStyle;
+          else delete out.font;
+        }
+        if ('fill' in style || style.pattern || style.gradient) {
+          delete out.fill;
+          delete out.pattern;
+          delete out.gradient;
+          if (style.fill) out.fill = style.fill;
+          if (style.pattern) out.pattern = style.pattern;
+          if (style.gradient) out.gradient = style.gradient;
+        }
+        if (style.border) out.border = { ...out.border, ...style.border };
+        if (style.numFmt) {
+          if (style.numFmt === 'General') delete out.numFmt;
+          else out.numFmt = style.numFmt;
+        }
+      }
+      index = this.styleTable.add(out);
+      cache.styles.set(key, index);
+    }
+    return index;
+  }
+
+  /** Does the rule apply to the cell? true = with its style; an object = what a scale / bar / icon rule draws; undefined = not certain. */
+  private cfMatch(ctx: SheetContext, rule: CfRule, v: CfScalar | undefined, r: number, c: number): boolean | CfPaint | { fill: string } | undefined {
+    if (rule.ext || v === undefined) return undefined;
+    const top = { r: Math.min(...rule.ranges.map((g) => g.r0)), c: Math.min(...rule.ranges.map((g) => g.c0)) };
+    const f = rule.formulae ?? [];
+    switch (rule.type) {
+      case 'cellIs': {
+        if (!f.length) return false;
+        const [a, b] = f.slice(0, 2).map((text) => {
+          const x = this.cfOperand(ctx, text, top, r, c);
+          return x === null ? 0 : x; // an empty cell in a formula is 0
+        });
+        return cfCellIs(rule.operator ?? 'equal', v, a, b);
+      }
+      case 'containsText':
+      case 'notContainsText':
+      case 'beginsWith':
+      case 'endsWith':
+      case 'containsBlanks':
+      case 'notContainsBlanks':
+      case 'containsErrors':
+      case 'notContainsErrors': {
+        if (!f.length) return false; // Excel evaluates the formula only
+        const m = CF_TEXT_FORMULAS[rule.type].exec(f[0]);
+        const own = m?.groups && cfReference(m.groups.cell);
+        // Written for this very cell (else it is a formula of the user's own)
+        if (!m?.groups || !own || own.absRow || own.absCol || own.r !== top.r || own.c !== top.c) return undefined;
+        const isError = typeof v === 'object' && v !== null;
+        if (rule.type === 'containsErrors') return isError;
+        if (rule.type === 'notContainsErrors') return !isError;
+        if (rule.type === 'containsBlanks') return isError ? false : v === null || (typeof v === 'string' && /^ *$/.test(v));
+        if (rule.type === 'notContainsBlanks') return isError || !(v === null || (typeof v === 'string' && /^ *$/.test(v)));
+        const x = this.cfOperand(ctx, m.groups.x, top, r, c);
+        if (rule.type === 'containsText' || rule.type === 'notContainsText') {
+          const found = isError ? false : cfContains((ctx.cf ??= newCfCache()), v, x);
+          return found === undefined ? undefined : rule.type === 'containsText' ? found : !found;
+        }
+        if (typeof x !== 'string' || !x) return undefined;
+        const { n } = m.groups;
+        if (/^\d+$/.test(n) ? Number(n) !== x.length : n !== `LEN(${m.groups.x})`) return undefined;
+        if (isError) return false;
+        const t = cfText(v);
+        return t === undefined ? undefined : cfSameText(rule.type === 'beginsWith' ? t.slice(0, x.length) : t.slice(-x.length), x);
+      }
+      case 'top10':
+      case 'duplicateValues':
+      case 'uniqueValues':
+      case 'colorScale':
+      case 'dataBar':
+      case 'iconSet':
+        break;
+      default:
+        return undefined; // formula, above average, date rules and unknown ones
+    }
+    if (rule.type === 'duplicateValues' || rule.type === 'uniqueValues') {
+      if (v === null) return false;
+      const count = cfCountOf(this.cfStats(ctx, rule), v);
+      return count === undefined ? undefined : rule.type === 'duplicateValues' ? count > 1 : count === 1;
+    }
+    if (typeof v !== 'number') return false;
+    const st = this.cfStats(ctx, rule);
+    if (!st) return undefined;
+    if (rule.type === 'top10') {
+      const { rank = 10, percent, bottom } = rule;
+      if (rank < 1) return undefined;
+      const n = Math.min(st.nums.length, percent ? Math.max(1, Math.floor((st.nums.length * rank) / 100)) : rank);
+      return bottom ? v <= st.nums[n - 1] : v >= st.nums[st.nums.length - n];
+    }
+    const cfvo = (rule.colorScale ?? rule.dataBar ?? rule.iconSet)?.cfvo ?? [];
+    const at = cfvo.map((o) => this.cfThreshold(ctx, o, st));
+    if (at.some((x) => x === undefined)) return undefined;
+    if (rule.colorScale) {
+      const fill = cfScaleColor(v, at as number[], rule.colorScale.colors);
+      return fill ? { fill } : undefined;
+    }
+    if (rule.dataBar) {
+      const bar = at.length === 2 ? cfBar(rule.dataBar, v, Math.min(...(at as number[])), Math.max(...(at as number[]))) : undefined;
+      return bar && { bar };
+    }
+    const set = rule.iconSet?.name === '3TrafficLights' ? '3TrafficLights1' : rule.iconSet?.name ?? '';
+    if (!CF_ICON_SETS.has(set) || Number(set[0]) !== at.length) return undefined;
+    let index = 0;
+    at.forEach((x, i) => {
+      if (i && (cfvo[i].gte === false ? v > (x as number) : v >= (x as number))) index = i;
+    });
+    return { icon: { set, index: rule.iconSet?.reverse ? at.length - 1 - index : index, showValue: rule.iconSet?.showValue !== false } };
+  }
+
+  /** The number a threshold stands for. */
+  private cfThreshold(ctx: SheetContext, o: CfValueObject, st: CfStats): number | undefined {
+    const { nums } = st;
+    const min = nums[0];
+    const max = nums[nums.length - 1];
+    if (o.type === 'min') return min;
+    if (o.type === 'max') return max;
+    if (o.type === 'autoMin') return Math.min(0, min);
+    if (o.type === 'autoMax') return Math.max(0, max);
+    let x: CfScalar | undefined = o.value;
+    if (typeof x === 'string') {
+      // The references of thresholds are not moved with the cells (structural edits): not certain after one.
+      const ref = cfReference(x);
+      x = ref && (!ref.absRow || !ref.absCol || ctx.view.objects.conditionalFormats) ? undefined : this.cfOperand(ctx, x, { r: 0, c: 0 }, 0, 0);
+      if (x === null) x = 0;
+    }
+    if (typeof x !== 'number') return undefined;
+    if (o.type === 'percent') return min + (x / 100) * (max - min);
+    if (o.type !== 'percentile') return x;
+    if (x < 0 || x > 100) return undefined;
+    const k = (x / 100) * (nums.length - 1);
+    const i = Math.floor(k);
+    return i + 1 < nums.length ? nums[i] + (k - i) * (nums[i + 1] - nums[i]) : nums[i];
+  }
+
+  /** What a rule needs of all its cells; undefined = not known (a big sheet, or a formula without a value). */
+  private cfStats(ctx: SheetContext, rule: CfRule): CfStats | undefined {
+    const cache = (ctx.cf ??= newCfCache());
+    if (cache.stats.has(rule)) return cache.stats.get(rule);
+    let st: CfStats | undefined;
+    if (!isLazyWorksheet(ctx.ws)) {
+      const values: Exclude<CfScalar, null>[] = [];
+      let known = true;
+      const end = this.meta.sheets[ctx.index].rowCount;
+      let area = 0;
+      // Ranges of one rule can overlap: Excel counts the shared cells once for each range.
+      for (const g of rule.ranges) {
+        area += (g.r1 - g.r0 + 1) * (g.c1 - g.c0 + 1);
+        for (let r = g.r0; r <= g.r1 && r < end && known; r++) {
+          this.visitRowCells(ctx, ctx.view.contentMap.get(r), g.c0, g.c1, (_c, cell, _id, o) => {
+            const v = this.cfScalar(cell, o);
+            if (v === undefined) known = false;
+            else if (v !== null) values.push(v);
+            return known;
+          });
+        }
+      }
+      if (known) st = newCfStats(values, area - values.length, rule.type);
+    }
+    cache.stats.set(rule, st);
+    return st;
+  }
+
+  /** Rows (inclusive) that the operands of the rules on rows [start, end) read: a big sheet loads them first. */
+  conditionalRows(index: number, start: number, end: number): { r0: number; r1: number }[] {
+    const out: { r0: number; r1: number }[] = [];
+    if (!this.isLazyIndex(index)) return out;
+    for (const { rule, ref, top } of this.cfReferences(index)) {
+      if (!rule.ranges.some((g) => g.r0 < end && g.r1 >= start)) continue;
+      const shift = ref.absRow ? 0 : ref.r - top;
+      const r0 = Math.max(0, ref.absRow ? ref.r : start + shift);
+      const r1 = Math.min(MAX_ROWS - 1, ref.absRow ? ref.r : end - 1 + shift);
+      if (r0 <= r1) out.push({ r0, r1 });
+    }
+    return out;
+  }
+
+  /** After an edit of rows [start, end): the rows whose conditional formats read them, as [start, end) ranges. */
+  conditionalRowsAfter(id: SheetId, rows: readonly [number, number]): [number, number][] {
+    const index = this.sheetIndexOf(id);
+    const out: [number, number][] = [];
+    const add = (r0: number, r1: number): void => {
+      if (r0 <= r1) out.push([r0, r1 + 1]);
+    };
+    for (const rule of this.meta.sheets[index]?.conditionalFormats ?? []) {
+      if (!CF_RANGE_TYPES.has(rule.type)) continue;
+      if (rule.ranges.some((g) => g.r0 < rows[1] && g.r1 >= rows[0])) for (const g of rule.ranges) add(g.r0, g.r1);
+    }
+    for (const { rule, ref, top } of this.cfReferences(index)) {
+      for (const g of rule.ranges) {
+        if (!ref.absRow) add(Math.max(g.r0, rows[0] - ref.r + top), Math.min(g.r1, rows[1] - 1 - ref.r + top));
+        else if (ref.r >= rows[0] && ref.r < rows[1]) add(g.r0, g.r1);
+      }
+    }
+    const end = Math.max(this.meta.sheets[index]?.rowCount ?? 0, this.meta.sheets[index]?.cfRows ?? 0);
+    out.sort((a, b) => a[0] - b[0]);
+    const merged: [number, number][] = [];
+    for (const [a, b] of out) {
+      const prev = merged[merged.length - 1];
+      if (a >= end) break;
+      if (prev && a <= prev[1]) prev[1] = Math.max(prev[1], Math.min(b, end));
+      else merged.push([a, Math.min(b, end)]);
+    }
+    return merged;
+  }
+
+  /** The plain references the rules of a sheet read. */
+  private cfReferences(index: number): { rule: CfRule; ref: CfReference; top: number }[] {
+    return (this.meta.sheets[index]?.conditionalFormats ?? []).flatMap((rule) => {
+      const cfvo = (rule.colorScale ?? rule.dataBar ?? rule.iconSet)?.cfvo ?? [];
+      const text = rule.type in CF_TEXT_FORMULAS ? [CF_TEXT_FORMULAS[rule.type].exec(rule.formulae?.[0] ?? '')?.groups?.x ?? ''] : rule.type === 'cellIs' ? rule.formulae ?? [] : cfvo.map((o) => String(o.value ?? ''));
+      const top = Math.min(...rule.ranges.map((g) => g.r0));
+      return text.map((t) => cfReference(t)).flatMap((ref) => (ref ? [{ rule, ref, top }] : []));
+    });
+  }
+}
+
+// ----- conditional format values (v0.2.5) -----
+
+/** A cell value as a rule sees it: null = empty, { e } = an error value. */
+type CfScalar = number | string | boolean | null | { e: string };
+
+interface CfReference {
+  r: number;
+  c: number;
+  absRow: boolean;
+  absCol: boolean;
+}
+
+/** What a rule over all its cells needs. */
+interface CfStats {
+  /** The numbers, ascending. */
+  nums: number[];
+  /** Duplicate rules: how often each value is there (keys of cfKey), the values by a looser key, and the empty cells. */
+  counts: Map<string, number>;
+  loose: Map<string, Set<string>>;
+  /** Texts that Excel may read as a date, a percent or an amount. */
+  numberLike: number;
+  blanks: number;
+}
+
+interface CfCache {
+  stats: Map<CfRule, CfStats | undefined>;
+  styles: Map<string, number>;
+  patterns: Map<string, { re: RegExp; maxCell: number } | undefined>;
+  operands: Map<string, { constant: ReturnType<typeof cfConstant>; ref: CfReference | undefined }>;
+}
+const newCfCache = (): CfCache => ({ stats: new Map(), styles: new Map(), patterns: new Map(), operands: new Map() });
+
+/** Rules that can match an empty cell. */
+const CF_BLANK_TYPES: ReadonlySet<string> = new Set(['cellIs', 'notContainsText', 'containsBlanks', 'notContainsErrors']);
+const cfOnBlanks = (rule: CfRule): boolean =>
+  CF_BLANK_TYPES.has(rule.type) && !(rule.type === 'cellIs' && cfCellIs(rule.operator ?? 'equal', null, ...((rule.formulae ?? []).map(cfConstant) as [CfScalar?, CfScalar?])) === false);
+/** Empty columns after the used range that rules paint: a rule on whole rows would give 16,384 cells a row. */
+const CF_BLANK_COLS = 100;
+/** Rules whose result depends on all cells of their range. */
+const CF_RANGE_TYPES: ReadonlySet<string> = new Set(['top10', 'duplicateValues', 'uniqueValues', 'colorScale', 'dataBar', 'iconSet']);
+/** The icon sets of Excel 2007 (the newer ones are only in the extension part of the file). */
+const CF_ICON_SETS: ReadonlySet<string> = new Set([
+  '3Arrows', '3ArrowsGray', '3Flags', '3TrafficLights1', '3TrafficLights2', '3Signs', '3Symbols', '3Symbols2',
+  '4Arrows', '4ArrowsGray', '4RedToBlack', '4Rating', '4TrafficLights', '5Arrows', '5ArrowsGray', '5Rating', '5Quarters',
+]);
+/** The formulas Excel writes for its text rules: `cell` = the cell itself, `x` = the text, `n` = its length. */
+const CF_TEXT_FORMULAS: Record<string, RegExp> = {
+  containsText: /^NOT\(ISERROR\(SEARCH\((?<x>.+),(?<cell>[A-Z]+\d+)\)\)\)$/i,
+  notContainsText: /^ISERROR\(SEARCH\((?<x>.+),(?<cell>[A-Z]+\d+)\)\)$/i,
+  beginsWith: /^LEFT\((?<cell>[A-Z]+\d+),(?<n>\d+|LEN\((?<y>.+)\))\)=(?<x>.+)$/i,
+  endsWith: /^RIGHT\((?<cell>[A-Z]+\d+),(?<n>\d+|LEN\((?<y>.+)\))\)=(?<x>.+)$/i,
+  containsBlanks: /^LEN\(TRIM\((?<cell>[A-Z]+\d+)\)\)=0$/i,
+  notContainsBlanks: /^LEN\(TRIM\((?<cell>[A-Z]+\d+)\)\)>0$/i,
+  containsErrors: /^ISERROR\((?<cell>[A-Z]+\d+)\)$/i,
+  notContainsErrors: /^NOT\(ISERROR\((?<cell>[A-Z]+\d+)\)\)$/i,
+};
+
+/** A constant of a formula: a number, a text in quotes, TRUE / FALSE. */
+function cfConstant(text: string): number | string | boolean | undefined {
+  const t = text.trim();
+  const num = /^([+-]*)((?:\d+\.?\d*|\.\d+)(?:E[+-]?\d+)?)(%?)$/i.exec(t);
+  if (num) {
+    const n = Number(num[2] + (num[3] && !/e/i.test(num[2]) ? 'e-2' : '')) / (num[3] && /e/i.test(num[2]) ? 100 : 1);
+    return Number.isFinite(n) ? ((num[1].split('-').length - 1) % 2 && n ? -n : n) : undefined;
+  }
+  if (/^"(?:[^"]|"")*"$/.test(t)) return t.slice(1, -1).replace(/""/g, '"');
+  return /^true$/i.test(t) ? true : /^false$/i.test(t) ? false : undefined;
+}
+
+/** 'A1', '$A1', 'A$1', '$A$1' (same sheet). */
+function cfReference(text: string): CfReference | undefined {
+  const cell = decodeCell(text);
+  return cell && { ...cell, absRow: /[$]\d+\s*$/.test(text), absCol: /^\s*[$]/.test(text) };
+}
+
+/** The parts of a cell a rule sets. */
+function cfParts(rule: CfRule): string[] {
+  if (rule.type === 'dataBar') return ['bar'];
+  if (rule.type === 'iconSet') return ['icon'];
+  if (rule.type === 'colorScale') return ['fill'];
+  if (rule.ext) return CF_ALL_PARTS;
+  const { style = {} } = rule;
+  const out = Object.keys(style.font ?? {}).map((k) => `font.${k}`);
+  if ('fill' in style || style.pattern || style.gradient) out.push('fill');
+  for (const side of Object.keys(style.border ?? {})) out.push(`border.${side}`);
+  if (style.numFmt) out.push('numFmt');
+  return out;
+}
+const CF_ALL_PARTS = ['fill', 'numFmt', ...['bold', 'italic', 'underline', 'strike', 'color'].map((k) => `font.${k}`), ...['top', 'right', 'bottom', 'left'].map((k) => `border.${k}`)];
+
+/** Excel compares numbers by 15 significant digits. */
+const cf15 = (n: number): number => Number(n.toPrecision(15));
+/** toPrecision is slow, so it is used only where 15 digits can make two numbers equal. */
+const cfDifference = (a: number, b: number): number => (Math.abs(a - b) > 2e-14 * Math.max(Math.abs(a), Math.abs(b)) ? a - b : cf15(a) - cf15(b));
+
+/** Case folded as Excel does (ß = ss). */
+const cfFold = (s: string): string => s.toLowerCase().replace(/ß/g, 'ss');
+/** The same text under a looser rule: two texts that differ here are never equal for Excel. */
+const cfLoose = (s: string): string =>
+  cfFold(s.normalize('NFKD'))
+    .replace(/[\u0300-\u036f\u00ad\u200b-\u200f\u2060\ufeff]/g, '')
+    .replace(/æ/g, 'ae')
+    .replace(/œ/g, 'oe')
+    .replace(/þ/g, 'th')
+    .replace(/[\u30a1-\u30f6]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0x60));
+/** Latin text without ligatures: here an accent always makes another text. */
+const cfPlain = (s: string): boolean => /^[\u0020-\u007e\u00a0-\u00ac\u00ae-\u024f]*$/.test(s) && !/[æœþÆŒÞ]/.test(s);
+
+function cfSameText(a: string, b: string): boolean | undefined {
+  if (cfFold(a) === cfFold(b)) return true;
+  return cfLoose(a) !== cfLoose(b) || (cfPlain(a) && cfPlain(b)) ? false : undefined;
+}
+
+let cfCollator: Intl.Collator | undefined;
+
+/** Order of two values: numbers < texts < TRUE / FALSE; an empty cell is 0, "" or FALSE. undefined = not certain. */
+function cfCompare(v: Exclude<CfScalar, { e: string }>, x: number | string | boolean): number | undefined {
+  const a = v ?? (typeof x === 'number' ? 0 : typeof x === 'string' ? '' : false);
+  const rank = (y: unknown): number => (typeof y === 'number' ? 0 : typeof y === 'string' ? 1 : 2);
+  if (rank(a) !== rank(x)) return rank(a) - rank(x);
+  if (typeof a !== 'string' || typeof x !== 'string') return cfDifference(Number(a), Number(x));
+  const same = cfSameText(a, x);
+  if (same !== false) return same && 0;
+  if (!a || !x) return a ? 1 : -1;
+  // Excel sorts '-' and "'" after the rest of the word, and other scripts by the tables of Windows.
+  if (!cfPlain(a) || !cfPlain(x) || /[-']/.test(a + x)) return undefined;
+  cfCollator ??= new Intl.Collator('en', { sensitivity: 'accent' });
+  return cfCollator.compare(a, x) || undefined;
+}
+
+function cfCellIs(op: string, v: CfScalar, a?: CfScalar, b?: CfScalar): boolean | undefined {
+  const isError = (x: unknown): boolean => typeof x === 'object' && x !== null;
+  const two = op === 'between' || op === 'notBetween';
+  if (isError(v) || isError(a) || (two && isError(b))) return false;
+  if (a === undefined || a === null || typeof a === 'object' || typeof v === 'object' && v !== null) return undefined;
+  if (two) {
+    if (b === undefined || b === null || typeof b === 'object') return undefined;
+    const order = cfCompare(a, b);
+    if (order === undefined) return undefined;
+    const lo = cfCompare(v, order > 0 ? b : a);
+    const hi = cfCompare(v, order > 0 ? a : b);
+    if (lo === undefined || hi === undefined) return undefined;
+    return (lo >= 0 && hi <= 0) === (op === 'between');
+  }
+  if ((op === 'equal' || op === 'notEqual') && typeof v === 'string' && typeof a === 'string') {
+    const same = cfSameText(v, a);
+    return same === undefined ? undefined : same === (op === 'equal');
+  }
+  const d = cfCompare(v, a);
+  if (d === undefined) return undefined;
+  switch (op) {
+    case 'equal': return d === 0;
+    case 'notEqual': return d !== 0;
+    case 'greaterThan': return d > 0;
+    case 'lessThan': return d < 0;
+    case 'greaterThanOrEqual': return d >= 0;
+    case 'lessThanOrEqual': return d <= 0;
+    default: return undefined;
+  }
+}
+
+/** A value as text, as SEARCH and LEFT read it. */
+function cfText(v: CfScalar): string | undefined {
+  if (v === null) return '';
+  if (typeof v === 'number') return excelNumberText(v);
+  return typeof v === 'boolean' ? (v ? 'TRUE' : 'FALSE') : typeof v === 'string' ? v : undefined;
+}
+
+/** SEARCH(x, v): * ? ~ are wildcards. */
+function cfContains(cache: CfCache, v: CfScalar, x: CfScalar | undefined): boolean | undefined {
+  const what = x === undefined || x === null ? undefined : cfText(x);
+  const text = cfText(v);
+  if (!what || what.length > 255 || text === undefined) return undefined;
+  if (!cache.patterns.has(what)) {
+    const found = xlsxFindPattern({ text: what, scope: 'workbook', lookIn: 'values', matchCase: false, wholeCell: false, regex: false });
+    cache.patterns.set(what, 're' in found ? { re: new RegExp(found.re.source, 'i'), maxCell: found.maxCell } : undefined);
+  }
+  const found = cache.patterns.get(what);
+  if (!found || text.length > found.maxCell) return undefined;
+  if (found.re.test(text)) return true;
+  if (cfPlain(what) && cfPlain(text) && !/ß/.test(what + text)) return false;
+  return /[*?~]/.test(what) || cfLoose(text).includes(cfLoose(what)) ? undefined : false;
+}
+
+const CF_NUMBER_TEXT_RE = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?\s*$/i;
+/** A text Excel may read as a number, date, time, percent or amount in some language: digits with signs, currency or a month. */
+const CF_NUMBER_LIKE_RE = /^(?=.*\d)[\d\s.,:/()+\-%\p{Sc}'’]*(?:(?:e|am?|pm?|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|january|february|march|april|june|july|august|september|october|november|december)[\d\s.,:/()+\-%\p{Sc}'’]*)*$/iu;
+
+/** Key of a value for COUNTIF; undefined = Excel may read the text as a date or an amount. */
+function cfKey(v: Exclude<CfScalar, null>): string | undefined {
+  if (typeof v === 'number') return `n${cf15(v)}`;
+  if (typeof v === 'boolean') return `b${v}`;
+  if (typeof v === 'object') return `e${v.e}`;
+  if (v === '') return '';
+  if (CF_NUMBER_TEXT_RE.test(v)) return `n${cf15(Number(v))}`;
+  return CF_NUMBER_LIKE_RE.test(v) ? undefined : `s${cfFold(v)}`;
+}
+
+function newCfStats(values: readonly Exclude<CfScalar, null>[], blanks: number, type: string): CfStats {
+  const st: CfStats = { nums: [], counts: new Map(), loose: new Map(), numberLike: 0, blanks };
+  if (type !== 'duplicateValues' && type !== 'uniqueValues') {
+    st.nums = values.filter((v): v is number => typeof v === 'number').sort((a, b) => a - b);
+    return st;
+  }
+  for (const v of values) {
+    const key = cfKey(v);
+    if (key === undefined) st.numberLike++;
+    const name = key ?? `?${cfFold(v as string)}`;
+    st.counts.set(name, (st.counts.get(name) ?? 0) + 1);
+    if (typeof v !== 'string' || cfPlain(v)) continue;
+    const loose = cfLoose(v);
+    let same = st.loose.get(loose);
+    if (!same) st.loose.set(loose, (same = new Set()));
+    same.add(name);
+  }
+  return st;
+}
+
+/** COUNTIF(range, v) for a value of the range. undefined = not certain. */
+function cfCountOf(st: CfStats | undefined, v: Exclude<CfScalar, null>): number | undefined {
+  if (!st) return undefined;
+  if (typeof v === 'string' && (/[*?~]/.test(v) || /^[<>=]/.test(v) || v.length > 255)) return undefined;
+  const key = cfKey(v);
+  const own = st.counts.get(key ?? `?${cfFold(v as string)}`) ?? 0;
+  if (key === '') return own + st.blanks;
+  if (key === undefined) return own > 1 ? own : undefined;
+  if (key[0] === 'n') return st.numberLike && own < 2 ? undefined : own;
+  if (key === 'strue' || key === 'sfalse') return st.counts.get(`b${key.slice(1)}`) ?? 0;
+  if (typeof v !== 'string' || own > 1) return own;
+  // Another text that Excel may take for the same one (other scripts, combining marks)
+  const loose = cfLoose(v);
+  const near = st.loose.get(loose);
+  return near && [...near].some((k) => k !== key) || (!cfPlain(v) && st.counts.has(`s${loose}`) && key !== `s${loose}`) ? undefined : own;
+}
+
+/** The colour of a scale: thresholds in ascending order. Each part is within 1 of 255 of Excel's (its rounding is not the same for all steps). */
+function cfScaleColor(v: number, at: readonly number[], colors: readonly string[]): string | undefined {
+  const n = at.length;
+  if (n < 2 || n > 3 || colors.length !== n || !colors.every((x) => /^#[0-9a-f]{6}$/i.test(x))) return undefined;
+  const p = [...at].sort((a, b) => a - b);
+  if (v >= p[n - 1]) return colors[n - 1];
+  if (v <= p[0]) return colors[0];
+  const i = n === 3 && v >= p[1] ? 1 : 0;
+  const t = (v - p[i]) / (p[i + 1] - p[i]);
+  const part = (color: string, k: number): number => parseInt(color.slice(1 + 2 * k, 3 + 2 * k), 16);
+  return `#${[0, 1, 2]
+    .map((k) => {
+      const a = part(colors[i], k);
+      return (a + Math.trunc((part(colors[i + 1], k) - a) * t)).toString(16).padStart(2, '0');
+    })
+    .join('')
+    .toUpperCase()}`;
+}
+
+/** The bar of a value between lo and hi. undefined = a layout that was not recorded from Excel. */
+function cfBar(d: NonNullable<CfRule['dataBar']>, value: number, lo: number, hi: number): CfPaint['bar'] | undefined {
+  const [a, b] = d.length ?? [0.1, 0.9];
+  const { x14 } = d;
+  const v = Math.max(lo, Math.min(hi, value));
+  const part = lo === hi ? (value < lo ? 0 : value > lo ? 1 : 0.5) : (v - lo) / (hi - lo);
+  let from = 0;
+  let to: number;
+  let axis: number | undefined;
+  if (!x14 || x14.axis === 'none' || (x14.axis === 'automatic' && lo >= 0 && hi > 0)) {
+    if (!x14 && lo === hi && value !== lo) return undefined;
+    to = lo === hi ? part : a + part * (b - a);
+  } else if (a !== 0 || b !== 1) {
+    return undefined;
+  } else if (x14.axis === 'middle') {
+    if (lo > 0 || hi < 0) return undefined;
+    axis = from = 0.5;
+    to = 0.5 + (lo === hi ? 0 : v / Math.max(-lo, hi) / 2);
+  } else if (x14.axis !== 'automatic') {
+    return undefined;
+  } else if (hi <= 0 && lo < 0) {
+    if (lo === hi && value !== lo) return undefined;
+    from = 1;
+    to = lo === hi ? 0.5 : part;
+  } else {
+    axis = from = lo === hi ? 0.5 : -lo / (hi - lo);
+    to = lo === hi ? 0.5 : part;
+  }
+  const negative = !!x14 && value < 0;
+  const mirror = (x: number): number => (x14?.rtl ? 1 - x : x);
+  from = mirror(from);
+  to = mirror(to);
+  const border = negative ? x14?.negativeBorder : x14?.border;
+  return {
+    x0: Math.min(from, to),
+    x1: Math.max(from, to),
+    ...(to < from ? { back: true } : {}),
+    color: negative ? (x14 as NonNullable<typeof x14>).negative : d.color,
+    gradient: d.gradient !== false,
+    ...(border ? { border } : {}),
+    ...(axis === undefined ? {} : { axis: mirror(axis), axisColor: x14?.axisColor }),
+    showValue: d.showValue !== false,
+  };
+}
+
+/** Items of a dropdown list: ListValidation without its cells. */
+type ListItems = Pick<ListValidation, 'values' | 'inputs'>;
+/** One item: its display text, and the value of its source cell (absent: an item of a "a,b,c" list). */
+interface ListSourceItem {
+  w: string;
+  v?: CellData['v'];
+}
+
+/** The items with the text to type for each, so that choosing one gives the value of its source cell. */
+function listItems(items: readonly ListSourceItem[], date1904: boolean): ListItems {
+  const values = items.map((i) => i.w);
+  const inputs = items.map(({ w, v }) => {
+    const typed = parseCellInput(w, { date1904 });
+    if (v === undefined) return typed.kind === 'formula' ? `'${w}` : w; // an item of the list itself is typed as it is
+    if (typeof v === 'string') return typed.kind === 'text' && typed.text === v ? w : typed.kind === 'error' ? w : `'${v}`;
+    if (typeof v === 'number') return typed.kind === 'number' && typed.value === v ? w : String(v);
+    return w;
+  });
+  return inputs.some((x, i) => x !== values[i]) ? { values, inputs } : { values };
+}
+
+/** A list source with relative references is another one for every cell of the validation (Excel moves it along). */
+function relativeOver(formula: string, ranges: readonly Range[]): boolean {
+  const m = /^=?\s*(?:.*!)?(\$?)[A-Z]{1,3}(\$?)\d+(?::(\$?)[A-Z]{1,3}(\$?)\d+)?\s*$/i.exec(formula);
+  if (!m) return false;
+  const top = { r: Math.min(...ranges.map((g) => g.r0)), c: Math.min(...ranges.map((g) => g.c0)) };
+  const relCol = !m[1] || m[3] === '';
+  const relRow = !m[2] || m[4] === '';
+  return (relRow && ranges.some((g) => g.r1 > top.r)) || (relCol && ranges.some((g) => g.c1 > top.c));
 }
 
 /** ExcelJS workbook -> model (meta computed eagerly, rows converted lazily per window). */
@@ -7641,6 +8561,7 @@ function normalizeCfvo(cfvo: XCfvo | undefined): CfValueObject {
   } else if (typeof value === 'string' && value) {
     out.value = value;
   }
+  if (cfvo?.gte === false) out.gte = false;
   return out;
 }
 

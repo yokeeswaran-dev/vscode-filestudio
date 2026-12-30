@@ -67,6 +67,9 @@ The [changelog](CHANGELOG.md) has all changes.
 - **Rows, columns and sorting:** insert and delete rows and columns (right-click, or the toolbar). To sort all rows by a
   column, right-click it or use **Sort and filter** in the toolbar (row 1 is the header and stays on top). Formulas, names,
   conditional formats, data validation, merged cells, links and notes move with the cells, as in Excel.
+- **Conditional formats:** colours, colour scales, data bars and icon sets are shown and follow your edits. Some kinds of
+  rules are not shown yet (see **Known limitations**).
+- **Drop-down lists:** click the arrow beside a cell with a list, or press Alt+Down, and choose a value.
 - **Formatting toolbar:** bold, italic, underline, font and fill colour (40 colours, and those of the sheets you opened), borders
   (also **Outside borders**), alignment, wrap text, number formats, merge and unmerge. Right-click for **Clear formats** and
   **Clear all**. In a narrow panel, the tools that do not fit are in the **More tools** menu (`…`).
@@ -301,6 +304,25 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - On a big sheet that is read row by row, one paste into cells more than 10,000 rows apart is refused ("Change fewer
   rows at a time"). Paste into each place separately.
 - FileStudio does not calculate formulas (see the FAQ).
+- In `.xlsx`, a **conditional format** that FileStudio cannot show exactly is **not drawn**. It stays in the file. A rule
+  with a lower priority that sets the same part of the cell is then not drawn either. Not drawn:
+  - Rules that use a formula, "above average" rules and date rules (for example "yesterday").
+  - Rules that compare with a formula. Constants and references to one cell of the same sheet work (`$D$1`, `B2`).
+  - Rules that only Excel 2010 and later know: references to another sheet, text rules that compare with a cell, the icon
+    sets with stars, triangles and boxes, and custom icon sets.
+  - Duplicate and unique rules on texts that Excel can read as a number, a date or a pattern (for example `1-2` or `a*`),
+    and "greater than" or "less than" rules on texts with special characters.
+  - On a big sheet that is read row by row: colour scales, data bars, icon sets, and top, bottom, duplicate and unique
+    rules, because they need all the values of the sheet.
+  - Rules that depend on a formula you typed or changed, until Excel saves the file. Other formula cells are painted by
+    their saved result, the one you see.
+  - Empty cells more than 100 columns to the right of the data. Other empty cells are painted as in Excel, also below the
+    data.
+- The colours of a colour scale can differ from Excel by 1 of 255 steps. Copied cells do not take the look of a
+  conditional format with them.
+- In `.xlsx`, a **drop-down list** only helps you type: a value that is not in the list is accepted. A list shows at most
+  1,000 values, and the arrow is there also when the file turns it off. There is no list
+  if its source is a formula such as `INDIRECT`, or if it changes from cell to cell.
 - In `.xlsx`, a change that FileStudio cannot make exactly as Excel does is **refused** with a message, and nothing
   changes. This keeps your file correct. The main cases:
   - Insert or delete rows or columns that would break a formula (`#REF!`), push data off the end of the sheet, cut an
@@ -390,8 +412,7 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
   Text edit, and Find, zoom and reading tools in the Markdown Preview.
 - **0.2.3:** a new look for all formats, and small new tools in `.xlsx` and Markdown.
 - **0.2.4:** Text edit in the same tab, moving blocks and sections, and Find and zoom in all Markdown modes.
-- **Under consideration (planned, no date):** calculate formulas in `.xlsx` after an edit; show more conditional
-  colours; drop-down lists for data validation.
+- **Under consideration (planned, no date):** calculate formulas in `.xlsx` after an edit.
 - **Later (planned, no date):** fill PDF forms and add notes to PDF pages; change text and table cells in Word files and add
   comments; change slide text and speaker notes in PowerPoint files, hide slides and change their order.
 - **After that (planned, no date):** rotate, delete and reorder PDF pages; track changes in Word files; delete and copy slides.
