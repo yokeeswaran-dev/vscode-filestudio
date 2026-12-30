@@ -427,6 +427,7 @@ export type BorderSide = { style: 'thin' | 'medium' | 'thick' | 'dashed' | 'dott
 //   GRID SOURCE        interface implemented by both grid models
 //   WORKBOOK MODEL     WorkbookModel / workbookToModel (meta, rows, stats)
 //   SELECTION STATS    range-union walker + accumulator (xlsx and csv)
+//   RECALC             (v0.2.5) xlsx formula calculation: parser, evaluator, functions, dependency graph, engine
 //   CSV                parseCsv / serializeCsv / detectSsvDelimiter / CsvGridModel
 //   LOSSY FEATURES     detectLossyFeatures
 
@@ -438,6 +439,11 @@ import Papa from 'papaparse';
 // Excel formula tokenizer, xlsx flavour (file syntax: [n] external workbook indexes, _xlfn. prefixes). See ADDRESSES
 // `fx adapter`.
 import { parseA1Ref as fxParseA1Ref, tokenize as fxTokenizeRaw, tokenTypes as FX_TOKEN } from '@borgar/fx/xlsx';
+// Excel functions for RECALC. Only these: many others of this package give results Excel does not give.
+import {
+  CUMIPMT as FML_CUMIPMT, CUMPRINC as FML_CUMPRINC, DDB as FML_DDB, EFFECT as FML_EFFECT, FV as FML_FV, IPMT as FML_IPMT, ISPMT as FML_ISPMT,
+  NOMINAL as FML_NOMINAL, PDURATION as FML_PDURATION, PMT as FML_PMT, PPMT as FML_PPMT, PV as FML_PV, RRI as FML_RRI,
+} from '@formulajs/formulajs';
 import type { MdTextEdit } from './markdown';
 
 /** The part of ssf (SheetJS number formatter, untyped CommonJS) used here. */
@@ -5353,6 +5359,10 @@ export class WorkbookModel implements GridSource {
   extraCellBlock: ((sheet: SheetId, r: number, c: number) => string | undefined) | undefined;
   /** (v0.2.2, P4 S2b) Package facts for structural edits, set by the host; undefined = not checked (they are refused). */
   structureFacts: StructureFacts | undefined;
+  /** (v0.2.5) The recalculation, set by the host (it needs the bytes of the file); undefined = nothing is calculated. */
+  calc: ModelCalc | undefined;
+  /** (v0.2.5) A value changed and nothing could be calculated: every formula cell is marked. */
+  formulasStale = false;
   /** (v0.2.2, S2b) Every sheet context of the session by id (deleted and undone ones too: undo / redo bring the same one back). */
   private allSheets = new Map<SheetId, SheetContext>();
   /** (v0.2.2, S2b) Defined names after edits; undefined = as loaded. */
@@ -5610,6 +5620,7 @@ export class WorkbookModel implements GridSource {
           break;
       }
     }
+    if (formula !== undefined) value = calcResultValue(view.results.get(key)) ?? value;
     return {
       rowId,
       colId,
@@ -6209,6 +6220,14 @@ export class WorkbookModel implements GridSource {
     return prev;
   }
 
+  /** (v0.2.5) Sets (or removes) the recalculated result of a cell. */
+  setResult(id: SheetId, key: number, res: CalcCellResult | undefined): void {
+    const view = this.allSheets.get(id)?.view;
+    if (!view) throw new Error('setResult: unknown sheet');
+    if (res) view.results.set(key, res);
+    else view.results.delete(key);
+  }
+
   /** Defined names now (file syntax), or undefined when they could not be read (callers fail closed). */
   definedNamesNow(): DefinedName[] | undefined {
     if (this.names) return this.names;
@@ -6300,6 +6319,8 @@ export class WorkbookModel implements GridSource {
     if (!ctx) return undefined;
     // overRows first: a Map.get with a small row id is much faster than one with a big cell key (sort: 100,000 rows).
     const o = ctx.view.overRows.get(rowId)?.has(colId) ? ctx.view.over.get(cellKey(rowId, colId)) : undefined;
+    const res = ctx.view.results.size ? calcResultValue(ctx.view.results.get(cellKey(rowId, colId))) : undefined;
+    if (res) return res;
     if (o && !isStyleOnly(o)) {
       if (o.t === 'e') return typeof o.v === 'string' ? { t: 'e', v: o.v } : undefined;
       if (o.t === 'z' || o.v === undefined || o.v === null) return undefined;
@@ -6510,6 +6531,7 @@ export class WorkbookModel implements GridSource {
         contentMap: v.contentMap.clone(),
         colMap: v.colMap.clone(),
         over: new Map(v.over),
+        results: new Map(v.results),
         overRows: new Map([...v.overRows].map(([k, set]) => [k, new Set(set)])),
         rowProps: new Map(v.rowProps),
         colProps: new Map(v.colProps),
@@ -6701,10 +6723,13 @@ export class WorkbookModel implements GridSource {
     const fmt = this.styleTable.styles[s].numFmt ?? 'General';
     let out: CellData;
     if (o.f !== undefined) {
-      out = o.v === undefined || o.v === null ? { c, t: 's', v: '', w: '' } : this.overrideValueCell(c, o, fmt);
+      const res = ctx.view.results.get(cellKey(rowId, colId));
+      const shown = res?.t !== undefined ? res : o;
+      out = shown.v === undefined || shown.v === null ? { c, t: 's', v: '', w: '' } : this.overrideValueCell(c, shown, fmt);
       // Overrides keep the FILE syntax (_xlfn. prefixes); the grid shows the formula without them, as for loaded cells.
       out.f = displayFormula(o.f);
-      if (o.calc) out.calc = o.calc;
+      const calc = res ? res.calc ?? this.staleMark() : o.calc ?? this.staleMark();
+      if (calc) out.calc = calc;
       const link = this.normalizeLink(hyperlinkFormulaTarget(out.f));
       if (link) out.link = link;
     } else if (o.t === 'z' || o.v === undefined || o.v === null) {
@@ -6739,9 +6764,21 @@ export class WorkbookModel implements GridSource {
     return !!this.lineStyle(ctx, 'row', rowId) || !!this.lineStyle(ctx, 'col', colId);
   }
 
-  private overrideValueCell(c: number, o: CellOverride, fmt: string): CellData {
+  /** (v0.2.5) The mark of a formula cell without one of its own (see formulasStale). */
+  private staleMark(): CellData['calc'] {
+    return this.formulasStale ? 'stale' : undefined;
+  }
+
+  private overrideValueCell(c: number, o: CellOverride | CalcCellResult, fmt: string): CellData {
     if (o.t === 'e') return { c, t: 'e', v: String(o.v), w: String(o.v) };
     return this.valueCell(c, o.v, fmt, undefined);
+  }
+
+  /** Stats contribution of a cell of a sheet with edits: its new result, its override, or the loaded cell. */
+  private statOf(ctx: SheetContext, rowId: number, colId: number, cell: XCell | undefined, o: CellOverride | undefined): StatValue {
+    const res = ctx.view.results.size ? ctx.view.results.get(cellKey(rowId, colId)) : undefined;
+    if (res?.t !== undefined) return res.t === 'e' ? 'error' : typeof res.v === 'number' ? res.v : null;
+    return o && !isStyleOnly(o) ? this.overrideStat(o) : cell ? this.statValue(cell) : undefined;
   }
 
   /** Stats contribution of an overridden cell (same meaning as statValue). */
@@ -6809,9 +6846,10 @@ export class WorkbookModel implements GridSource {
     const view = ctx.view;
     forEachRangeRow(ranges, viewRowLimit(view), MAX_COLS, (r, c0, c1) => {
       let go = true;
-      this.visitRowCells(ctx, view.contentMap.get(r), c0, c1, (_c, cell, _colId, o) => {
+      const rowId = view.contentMap.get(r);
+      this.visitRowCells(ctx, rowId, c0, c1, (_c, cell, colId, o) => {
         if (!acc.tick()) return (go = false);
-        acc.add(o && !isStyleOnly(o) ? this.overrideStat(o) : cell ? this.statValue(cell) : undefined);
+        acc.add(this.statOf(ctx, rowId, colId, cell, o));
         return true;
       });
       return go;
@@ -6880,19 +6918,9 @@ export class WorkbookModel implements GridSource {
         let found: string | undefined;
         this.visitRowCells(ctx, rowId, c0, c1, (_c, cell, colId, o) => {
           if (++work > STATS_CELL_CAP) return false;
-          if (o && !isStyleOnly(o)) {
-            if (this.overrideStat(o) !== undefined && typeof this.overrideStat(o) === 'number') {
-              found = this.styleTable.styles[o.s ?? this.baseStyleIndex(ctx, cell, rowId, colId)].numFmt ?? 'General';
-              return false;
-            }
-          } else if (o && cell && typeof this.statValue(cell) === 'number') {
-            found = this.styleTable.styles[o.s ?? this.baseStyleIndex(ctx, cell, rowId, colId)].numFmt ?? 'General';
-            return false;
-          } else if (cell && typeof this.statValue(cell) === 'number') {
-            found = this.statNumFmt(cell);
-            return false;
-          }
-          return true;
+          if (typeof this.statOf(ctx, rowId, colId, cell, o) !== 'number') return true;
+          found = o || !cell ? this.styleTable.styles[o?.s ?? this.baseStyleIndex(ctx, cell, rowId, colId)].numFmt ?? 'General' : this.statNumFmt(cell);
+          return false;
         });
         if (found !== undefined) return found;
         if (work > STATS_CELL_CAP) return undefined;
@@ -7304,11 +7332,15 @@ export class WorkbookModel implements GridSource {
         break;
       case VT.Formula: {
         const result = m.result;
-        out = result === undefined || result === null ? { c, t: 's', v: '', w: '' } : this.valueCell(c, result, fmt, font);
+        const res = ctx.view.results.get(cellKey(r, c));
+        if (res?.t !== undefined) out = this.overrideValueCell(c, res, fmt);
+        else out = result === undefined || result === null ? { c, t: 's', v: '', w: '' } : this.valueCell(c, result, fmt, font);
         const f = this.formulaText(xv, r, c, ctx);
         if (f) {
           out.f = f;
           if (m.shareType === 'array' && !ctx.dynamicArrays.has(r * MAX_COLS + c)) out.array = true;
+          const calc = res ? res.calc ?? this.staleMark() : this.staleMark();
+          if (calc) out.calc = calc;
           const link = this.normalizeLink(hyperlinkFormulaTarget(f));
           if (link) out.link = link;
         }
@@ -7329,6 +7361,11 @@ export class WorkbookModel implements GridSource {
           out = this.valueCell(c, m.value, fmt, font);
         }
         break;
+    }
+    if (out.f === undefined && ctx.view.results.size) {
+      // The other cells of an array formula or data table, and a formula on a link cell (loaded as the link only).
+      const mark = ctx.view.results.get(cellKey(r, c))?.calc;
+      if (mark) out.calc = mark;
     }
     if (s) out.s = s;
     const note = ctx.threadedNotes?.get(r * MAX_COLS + c) ?? noteText(cell);
@@ -7771,7 +7808,7 @@ export class WorkbookModel implements GridSource {
       this.visitRowCells(ctx, rowId, c0, c1, (c, cell, colId, o) => {
         paintBlanks(c);
         next = c + 1;
-        paint(c, this.cfScalar(cell, o), colId);
+        paint(c, this.cfScalar(ctx, rowId, colId, cell, o), colId);
         return true;
       });
       paintBlanks(c1 + 1);
@@ -7785,8 +7822,12 @@ export class WorkbookModel implements GridSource {
     if (added) rows.sort((a, b) => a.r - b.r);
   }
 
-  /** The value a rule sees; undefined = not known here (a formula without a current value). */
-  private cfScalar(cell: XCell | undefined, o: CellOverride | undefined): CfScalar | undefined {
+  /** The value a rule sees; undefined = not known here (a formula without a current value, or marked). */
+  private cfScalar(ctx: SheetContext, rowId: number, colId: number, cell: XCell | undefined, o: CellOverride | undefined): CfScalar | undefined {
+    const res = ctx.view.results.size ? ctx.view.results.get(cellKey(rowId, colId)) : undefined;
+    if (res?.calc) return undefined;
+    if (this.formulasStale && (o && !isStyleOnly(o) ? o.f !== undefined : cell?._value.type === VT.Formula)) return undefined;
+    if (res?.t !== undefined) return res.t === 'e' ? { e: String(res.v) } : (res.v as CfScalar);
     if (o && !isStyleOnly(o)) {
       if (o.calc) return undefined;
       if (o.v === undefined || o.v === null || o.t === 'z') return o.f === undefined ? null : undefined;
@@ -7820,7 +7861,7 @@ export class WorkbookModel implements GridSource {
     const colId = ctx.view.colMap.get(c);
     if (lazyRangeState(ctx.ws, rowId, rowId)?.missing) return undefined;
     const row = rowId < NEW_ROW_BASE ? ctx.ws._rows[rowId] : undefined;
-    return this.cfScalar(colId < NEW_COL_BASE ? row?._cells[colId] : undefined, ctx.view.over.get(cellKey(rowId, colId)));
+    return this.cfScalar(ctx, rowId, colId, colId < NEW_COL_BASE ? row?._cells[colId] : undefined, ctx.view.over.get(cellKey(rowId, colId)));
   }
 
   /**
@@ -8030,8 +8071,9 @@ export class WorkbookModel implements GridSource {
       for (const g of rule.ranges) {
         area += (g.r1 - g.r0 + 1) * (g.c1 - g.c0 + 1);
         for (let r = g.r0; r <= g.r1 && r < end && known; r++) {
-          this.visitRowCells(ctx, ctx.view.contentMap.get(r), g.c0, g.c1, (_c, cell, _id, o) => {
-            const v = this.cfScalar(cell, o);
+          const rowId = ctx.view.contentMap.get(r);
+          this.visitRowCells(ctx, rowId, g.c0, g.c1, (_c, cell, colId, o) => {
+            const v = this.cfScalar(ctx, rowId, colId, cell, o);
             if (v === undefined) known = false;
             else if (v !== null) values.push(v);
             return known;
@@ -8753,6 +8795,13 @@ export interface CellOverride {
   calc?: 'stale' | 'unsupported' | 'circular';
 }
 
+/** (v0.2.5) What the recalculation found for a formula cell: its value (absent = the cell keeps the one it had) and its mark. */
+export interface CalcCellResult {
+  t?: 'n' | 's' | 'b' | 'e';
+  v?: string | number | boolean;
+  calc?: 'stale' | 'unsupported' | 'circular';
+}
+
 /** One sheet of a WorkbookModel: ids of what is where, and the cells the user changed. */
 export interface SheetView {
   id: SheetId;
@@ -8765,6 +8814,8 @@ export interface SheetView {
   colMap: IndexMap;
   /** Cells changed by edits, by cellKey(rowId, colId). Entries are replaced, never changed in place. */
   over: Map<number, CellOverride>;
+  /** (v0.2.5) Recalculated formula cells, by cellKey; wins over the loaded result and over the one in `over`. Entries are replaced, never changed. */
+  results: Map<number, CalcCellResult>;
   /** rowId -> column ids with an override (derived from `over`; setOverride keeps it in step). */
   overRows: Map<number, Set<number>>;
   /** Largest row id ever in `over`: how far reads must look beyond the loaded rows. */
@@ -8831,6 +8882,7 @@ function newSheetView(id: SheetId, ws: XWorksheet): SheetView {
     contentMap: new IndexMap(MAX_ROWS),
     colMap: new IndexMap(MAX_COLS),
     over: new Map(),
+    results: new Map(),
     overRows: new Map(),
     maxOverRowId: -1,
     rowProps: new Map(),
@@ -8840,6 +8892,11 @@ function newSheetView(id: SheetId, ws: XWorksheet): SheetView {
     nextRowId: NEW_ROW_BASE,
     nextColId: NEW_COL_BASE,
   };
+}
+
+/** The value of a recalculated cell, or undefined when it kept the one it had. */
+function calcResultValue(res: CalcCellResult | undefined): FileValue | undefined {
+  return res?.t === undefined ? undefined : ({ t: res.t, v: res.v } as FileValue);
 }
 
 /** Has a loaded sheet a cell, row or column format with a border (rowBorders)? The loaded sheet never changes. */
@@ -8852,7 +8909,7 @@ function isStyleOnly(o: CellOverride): boolean {
 
 /** Nothing moved, nothing replaced: the loaded loops are exact (identity fast path of getRows / getStats). */
 function viewIsPlain(view: SheetView): boolean {
-  return view.over.size === 0 && view.rowMap.identity && view.contentMap.identity && view.colMap.identity;
+  return view.over.size === 0 && view.results.size === 0 && view.rowMap.identity && view.contentMap.identity && view.colMap.identity;
 }
 
 /** (v0.2.2) Rows or columns moved (structural edits): positions are no longer the loaded ones. */
@@ -9041,6 +9098,8 @@ export interface Edit {
   after: { ops: PackageOp[]; newIds?: { rows?: [number, number]; cols?: [number, number]; sheet?: number } };
   /** Display-only restore data, filled by the first applyEdit; never written to the file. */
   before?: UndoData;
+  /** (v0.2.5) The results its recalculation changed: the undo step holds them too. Display-only; a save writes the results shown (ModelCalc.fileResults). */
+  results?: [sheet: SheetId, key: number, prev: CalcCellResult | undefined, next: CalcCellResult][];
   /**
    * (v0.2.2, additive) The host asks the user before it commits the edit (contract §5.5 prompts): 'mergeClears' = a merge
    * removes values outside the upper-left cell.
@@ -9071,6 +9130,10 @@ export interface UndoData {
   overs?: [sheet: SheetId, key: number, prev: CellOverride | undefined][];
   /** (v0.2.2, S2b) The defined names before the edit (prev undefined = as loaded). */
   names?: { prev: DefinedName[] | undefined };
+  /** (v0.2.5) Results of formula cells whose content the edit replaced. */
+  results?: [sheet: SheetId, key: number, prev: CalcCellResult][];
+  /** (v0.2.5) The stored results could be out of date before the edit (its recalculation took every formula). */
+  doubt?: boolean;
 }
 
 /** (v0.2.2) Tab order (sheet ids) and the sheet properties an edit replaced. */
@@ -9116,6 +9179,8 @@ export interface RowsChange {
   rows?: [start: number, end: number];
   structural: boolean;
   meta: boolean;
+  /** (v0.2.5) Other rows with new formula results, on any sheet. */
+  more?: { sheetId: SheetId; rows: [start: number, end: number] }[];
 }
 
 /** What planEdit answers: an Edit, or why there is none. */
@@ -9576,10 +9641,44 @@ function changeOf(m: WorkbookModel, e: Edit): RowsChange {
  */
 export function applyEdit(m: WorkbookModel, e: Edit): RowsChange {
   try {
-    return applyEditNow(m, e);
+    const change = applyEditNow(m, e);
+    m.calc?.edited(e, false);
+    if (!e.results) return change;
+    for (const [id, key, , next] of e.results) m.setResult(id, key, next); // redo
+    return { ...change, more: resultRows(m, e) };
   } finally {
     bumpEditSerial(m);
   }
+}
+
+/** The rows of the results of an edit, joined, with their cells where they are now. */
+function resultRows(m: WorkbookModel, e: Edit): NonNullable<RowsChange['more']> {
+  const bySheet = new Map<SheetId, Set<number>>();
+  for (const [id, key] of e.results ?? []) {
+    let rows = bySheet.get(id);
+    if (!rows) bySheet.set(id, (rows = new Set()));
+    rows.add(Math.floor(key / CELL_KEY_COLS));
+  }
+  const out: NonNullable<RowsChange['more']> = [];
+  for (const [sheetId, ids] of bySheet) {
+    const map = m.viewOf(sheetId)?.contentMap;
+    if (!map) continue;
+    let last: [number, number] | undefined;
+    for (const r of Int32Array.from(ids, (id) => map.positionOf(id)).sort()) {
+      if (r < 0) continue;
+      if (last && r === last[1]) last[1]++;
+      else out.push({ sheetId, rows: (last = [r, r + 1]) });
+    }
+  }
+  return out;
+}
+
+/** New content replaces a formula cell: its recalculated result goes too (kept for undo when `record`). */
+function dropResult(view: SheetView, key: number, record: NonNullable<UndoData['results']> | undefined): void {
+  const prev = view.results.get(key);
+  if (!prev) return;
+  record?.push([view.id, key, prev]);
+  view.results.delete(key);
 }
 
 /** (v0.2.2) Counts applyEdit / invertEdit calls per model: a P4 Edit planned before another edit was applied is stale. */
@@ -9602,18 +9701,25 @@ function applyEditNow(m: WorkbookModel, e: Edit): RowsChange {
   }
   const record = e.before === undefined;
   const before: [number, CellOverride | undefined][] = [];
+  const results: NonNullable<UndoData['results']> = [];
   for (const [rowId, colId, o] of writes) {
     if (record) before.push([cellKey(rowId, colId), view.over.get(cellKey(rowId, colId))]);
+    dropResult(view, cellKey(rowId, colId), record ? results : undefined);
     setOverride(view, rowId, colId, o);
   }
-  if (record) e.before = { cells: before };
+  if (record) e.before = results.length ? { cells: before, results } : { cells: before };
   return changeOf(m, e);
 }
 
 /** Takes an applied edit back: the overlay entries it replaced come back exactly (e.before). */
 export function invertEdit(m: WorkbookModel, e: Edit): RowsChange {
   try {
-    return invertEditNow(m, e);
+    const { results } = e;
+    for (let k = (results?.length ?? 0) - 1; results && k >= 0; k--) m.setResult(results[k][0], results[k][1], results[k][2]);
+    const change = invertEditNow(m, e);
+    for (const [id, key, prev] of e.before?.results ?? []) m.setResult(id, key, prev);
+    m.calc?.edited(e, true);
+    return results ? { ...change, more: resultRows(m, e) } : change;
   } finally {
     bumpEditSerial(m);
   }
@@ -11086,7 +11192,7 @@ function planSort(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sort' }>): P
     if (!Number.isNaN(num[k])) continue;
     const v = m.valueById(sheetId, keyRows[k], keyCol);
     if (outdated && v && m.cellState(sheetId, visible[k], i.key)?.formula !== undefined) {
-      blocks.add('unsupported', 'FileStudio does not calculate formulas, so the results of these formulas can be out of date after an edit, an insert, a delete or a sort. Sort this range in Excel.', [index, 0, visible[k], i.key], `${q}!${indexToCol(i.key)}${visible[k] + 1}`);
+      blocks.add('unsupported', 'The results of these formulas can be out of date after an edit, an insert, a delete or a sort. Sort this range in Excel.', [index, 0, visible[k], i.key], `${q}!${indexToCol(i.key)}${visible[k] + 1}`);
     }
     if (!v) {
       rank[k] = 4;
@@ -11884,7 +11990,7 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
         const view = m.viewOf(id);
         if (!view) throw new Error('applyEdit: unknown sheet');
         const done = new Map<number, number>(); // r * MAX_COLS + c -> style index this op gave it
-        const writes: [number, number, CellOverride][] = [];
+        const writes: [number, number, CellOverride, boolean][] = [];
         // The lines are read before the writes below: as they were before this operation.
         const bordered = new Map<CellEdges, Map<number, number>>();
         const borderOf = (base: number, edges: CellEdges): number => {
@@ -11907,12 +12013,13 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
           }
           const o = patch.styleFrom !== undefined || patch.edges || (patch.style?.length && patch.value === undefined && patch.formula === undefined) ? overrideOfFormatPatch(m, st, patch, from, borderOf) : overrideOfPatch(m, st, patch);
           done.set(r * MAX_COLS + c, o.s ?? st.style);
-          writes.push([st.rowId, st.colId, o]);
+          writes.push([st.rowId, st.colId, o, patch.value !== undefined || patch.formula !== undefined]);
         }
-        for (const [rowId, colId, o] of writes) {
+        for (const [rowId, colId, o, content] of writes) {
           // Replace All changes several sheets: its overlay entries are kept with their sheet.
           if (record && e.kind === 'replaceAll') (s2b.overs ??= []).push([id, cellKey(rowId, colId), view.over.get(cellKey(rowId, colId))]);
           else if (record) cellsBefore.push([cellKey(rowId, colId), view.over.get(cellKey(rowId, colId))]);
+          if (content) dropResult(view, cellKey(rowId, colId), record ? (s2b.results ??= []) : undefined);
           setOverride(view, rowId, colId, o);
         }
         touched.add(id);
@@ -11995,6 +12102,7 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
     if (s2b.formulaShift) before.formulaShift = s2b.formulaShift;
     if (s2b.overs?.length) before.overs = s2b.overs;
     if (s2b.names) before.names = s2b.names;
+    if (s2b.results?.length) before.results = s2b.results;
     e.before = before;
   } else if (e.before) {
     // Redo: the maps hold other piece objects now; undo must put those back.
@@ -12219,6 +12327,4486 @@ function forEachRangeRow(ranges: readonly Range[] | undefined, rowLimit: number,
         }
       }
     }
+  }
+}
+
+// ===== RECALC =====
+// (v0.2.5) Calculates xlsx formulas after an edit, in the extension host. The section reads the workbook only through the
+// CalcSource interface and changes nothing itself: DependencyGraph finds the formulas an edit touches, FormulaEvaluator
+// calculates one formula, CalcEngine runs them in the right order in short time slices and returns the results.
+// A wrong value is worse than no value: what is not known to give Excel's result throws CALC_UNSUPPORTED (the cell gets no
+// result). The rules (15-digit comparison, text order, implicit intersection, ...) were recorded from real Excel; the
+// values are frozen in test/unit/helpers/recalc-excel.json. Known difference: text made from numbers and dates (TEXT,
+// FIXED) and text read as a number follow en-US, not the Windows region.
+
+// ----- calc types -----
+
+export type CalcErrorCode = '#NULL!' | '#DIV/0!' | '#VALUE!' | '#REF!' | '#NAME?' | '#NUM!' | '#N/A' | '#SPILL!' | '#CALC!';
+
+/** An Excel error value (one object per code, so `===` compares). Also thrown inside functions: the result is then the error. */
+export class CalcError {
+  private static readonly all = new Map<string, CalcError>();
+  private constructor(readonly code: CalcErrorCode) {}
+  static of(code: CalcErrorCode): CalcError {
+    let e = CalcError.all.get(code);
+    if (!e) CalcError.all.set(code, (e = new CalcError(code)));
+    return e;
+  }
+}
+const ERR = {
+  NULL: CalcError.of('#NULL!'), DIV0: CalcError.of('#DIV/0!'), VALUE: CalcError.of('#VALUE!'), REF: CalcError.of('#REF!'),
+  NAME: CalcError.of('#NAME?'), NUM: CalcError.of('#NUM!'), NA: CalcError.of('#N/A'),
+};
+/** Excel's error values as text -> value. */
+const CALC_ERRORS: ReadonlyMap<string, CalcError> = new Map([...Object.values(ERR), CalcError.of('#SPILL!'), CalcError.of('#CALC!')].map((e) => [e.code, e]));
+
+/** One cell's value; null = empty. */
+export type CalcScalar = number | string | boolean | null | CalcError;
+
+/** Thrown: FileStudio cannot calculate this formula exactly. */
+export const CALC_UNSUPPORTED = Symbol('calc-unsupported');
+/** Read result: the cell has no usable value now (not calculated yet, or its result is not known). */
+export const CALC_PENDING = Symbol('calc-pending');
+/** Reads a cell (0-based positions). */
+export type CalcRead = (sheet: number, r: number, c: number) => CalcScalar | typeof CALC_PENDING;
+
+export const CalcFlag = {
+  /** NOW, TODAY, RAND, RANDBETWEEN: calculated only when the formula or one of its precedents changes (D-020). */
+  TimeVolatile: 1,
+  /** OFFSET, INDIRECT, A1:INDEX(...): the cells it reads are known only when it runs, so it runs at every recalculation. */
+  DynamicRef: 2,
+  /** Uses a function FileStudio does not calculate. */
+  Unsupported: 4,
+  /** Never calculated here: keeps the old value (multi-cell arrays, spills, data tables, table and external references). */
+  Opaque: 8,
+  /** Calculated in array mode (a one-cell array formula: Ctrl+Shift+Enter). */
+  ArrayCSE: 16,
+  /** A one-cell dynamic array formula (cm="1"): array mode; Opaque when the result would need more cells. */
+  DynamicArray: 32,
+  /** Contains SUBTOTAL or AGGREGATE: other SUBTOTALs skip such cells. */
+  Subtotal: 64,
+} as const;
+
+export interface StaticRef {
+  sheet: number;
+  top: number;
+  left: number;
+  bottom: number;
+  right: number;
+}
+
+/** A formula cell as the source gives it: text in FILE syntax without '='; `flags`: Opaque / ArrayCSE / DynamicArray. */
+export interface FormulaCell {
+  sheet: number;
+  r: number;
+  c: number;
+  text: string;
+  flags?: number;
+}
+
+export interface FormulaNode extends FormulaCell {
+  key: number;
+  flags: number;
+  /** Cells and ranges the formula names (names resolved), not clipped. */
+  refs: StaticRef[];
+  code: CalcCode;
+}
+
+/** What the recalculation needs from a workbook. Sheets are numbered 0.. in tab order. */
+export interface CalcSource {
+  formulaCells(): Iterable<FormulaCell>;
+  /** Current value; undefined = a formula whose result is not known (no <v>, or marked stale / unsupported / circular). */
+  value(sheet: number, r: number, c: number): CalcScalar | undefined;
+  /** One past the last used row and column of the sheet (cells beyond are empty). */
+  extent(sheet: number): { rows: number; cols: number };
+  sheetIndex(name: string): number | undefined;
+  /** Text of a defined name as seen from `sheet` (a sheet name wins over a workbook name), without '='. 'Table1[' = the cells of a table. */
+  name(name: string, sheet: number): string | undefined;
+  /** Is the row hidden, and by the filter? (SUBTOTAL, AGGREGATE) */
+  hiddenRow?(sheet: number, r: number): 'hidden' | 'filtered' | undefined;
+  date1904: boolean;
+}
+
+const CALC_ROW = MAX_COLS;
+const CALC_SHEET = 2 ** 34;
+/** Key of a cell in the recalculation: current position, sheet * 2**34 + r * 16384 + c. */
+export function calcKey(sheet: number, r: number, c: number): number {
+  return sheet * CALC_SHEET + r * CALC_ROW + c;
+}
+export function calcKeyCell(key: number): { sheet: number; r: number; c: number } {
+  const sheet = Math.floor(key / CALC_SHEET);
+  const rest = key - sheet * CALC_SHEET;
+  const r = Math.floor(rest / CALC_ROW);
+  return { sheet, r, c: rest - r * CALC_ROW };
+}
+
+/** A block of values, row by row. */
+class CalcArray {
+  constructor(readonly rows: number, readonly cols: number, readonly data: CalcScalar[]) {}
+  at(i: number, j: number): CalcScalar {
+    return this.data[i * this.cols + j];
+  }
+}
+/** A reference value: one area, or several (union, 3D). */
+class CalcRef {
+  constructor(readonly areas: StaticRef[], readonly is3D = false) {}
+}
+type CalcValue = CalcScalar | CalcArray | CalcRef;
+
+/** Largest array a formula may build (cells). */
+const CALC_MAX_ARRAY = 3_000_000;
+
+// ----- formula parser -----
+// fx tokens -> a small syntax tree. References are stored relative to the formula's cell, so the thousands of formulas of
+// a filled column share one tree (CalcCompiler caches by the relative text).
+
+/** A corner: `n` is a position when `abs`, else an offset from the formula's cell. */
+interface CalcRefNode {
+  k: 'ref';
+  sheet: number | null; // null = the formula's own sheet, -1 = no such sheet
+  sheet2: number | null;
+  kind: FxArea['kind'];
+  r0: number;
+  c0: number;
+  r1: number;
+  c1: number;
+  $r0: boolean;
+  $c0: boolean;
+  $r1: boolean;
+  $c1: boolean;
+}
+type CalcNode =
+  | CalcRefNode
+  | { k: 'val'; v: CalcScalar }
+  | { k: 'arr'; a: CalcArray }
+  | { k: 'name'; name: string; sheet: number | null }
+  | { k: 'un'; op: string; x: CalcNode }
+  | { k: 'bin'; op: string; a: CalcNode; b: CalcNode }
+  | { k: 'paren'; x: CalcNode }
+  | { k: 'union'; list: CalcNode[] }
+  | { k: 'call'; name: string; args: (CalcNode | null)[] };
+
+export interface CalcCode {
+  /** null = FileStudio cannot read the formula (Opaque). */
+  ast: CalcNode | null;
+  refs: CalcRefNode[];
+  names: { name: string; sheet: number | null }[];
+  flags: number;
+}
+
+const CALC_BINARY: Readonly<Record<string, number>> = { '=': 1, '<': 1, '>': 1, '<=': 1, '>=': 1, '<>': 1, '&': 2, '+': 3, '-': 3, '*': 4, '/': 4, '^': 5 };
+const CALC_TIME_VOLATILE: ReadonlySet<string> = new Set(['NOW', 'TODAY', 'RAND', 'RANDBETWEEN']);
+
+/** A number as Excel reads it: digits after the 15th become zeros. */
+function calcLiteral(text: string): number {
+  const m = /^(\d*)\.?(\d*)(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!m) return NaN;
+  const digits = (m[1] + m[2]).replace(/^0+/, '');
+  if (digits.length <= 15) return Number(text);
+  return Number(`${digits.slice(0, 15)}e${digits.length - 15 - m[2].length + Number(m[3] ?? 0)}`);
+}
+
+/** Function name without the file prefixes (_xlfn., _xlfn._xlws.), upper case. */
+function calcFunctionName(text: string): string {
+  return text.toUpperCase().replace(/^(?:_XLFN\.|_XLWS\.)+/, '');
+}
+
+class CalcParser {
+  private i = 0;
+  private readonly toks: { type: string; text: string; ref?: FxRef; prefix?: FxPrefix | null }[];
+  readonly refs: CalcRefNode[] = [];
+  readonly names: { name: string; sheet: number | null }[] = [];
+  flags = 0;
+
+  constructor(formula: string, tokens: readonly FxToken[], private readonly base: { r: number; c: number }, private readonly sheetIndex: (name: string) => number | undefined) {
+    this.toks = tokens.map((t) => ({ type: t.type === 'newline' ? 'whitespace' : t.type, text: formula.slice(t.start, t.end), ref: t.ref, prefix: t.prefix }));
+  }
+
+  /** The whole formula; throws CALC_UNSUPPORTED when it cannot be read. */
+  parse(): CalcNode {
+    const n = this.expr(0);
+    this.space();
+    if (this.i < this.toks.length) throw CALC_UNSUPPORTED;
+    return n;
+  }
+
+  /** A formula parse() cannot read: what it names, so it is marked when that changes. Not all known: DynamicRef (marked at every edit). */
+  scan(): void {
+    this.flags = CalcFlag.Opaque;
+    this.refs.length = this.names.length = 0;
+    for (this.i = 0; this.i < this.toks.length; ) {
+      const { type, text, prefix, ref } = this.toks[this.i];
+      const book = (ref?.prefix ?? prefix)?.book; // another workbook: an edit here does not change it
+      if (type === 'STRUCT' && !book && text.search(/[^[]/) === 0) this.names.push({ name: text.slice(text.lastIndexOf('!', text.indexOf('[')) + 1, text.indexOf('[') + 1), sheet: null });
+      else if ((type === 'REF' && ref?.spill) || type === 'STRUCT' || type === 'UNKNOWN' || text === ':' || /^(?:OFFSET|INDIRECT|ANCHORARRAY)$/.test(calcFunctionName(text))) this.flags |= CalcFlag.DynamicRef;
+      if ((type === 'REF' || type === 'NAME') && !ref?.spill && !book) this.primary();
+      else this.i++;
+    }
+  }
+
+  private space(): boolean {
+    const from = this.i;
+    while (this.toks[this.i]?.type === 'whitespace') this.i++;
+    return this.i > from;
+  }
+  private op(): string | undefined {
+    const t = this.toks[this.i];
+    return t?.type === 'operator' ? t.text : undefined;
+  }
+  private take(op: string): boolean {
+    this.space();
+    if (this.op() !== op) return false;
+    this.i++;
+    return true;
+  }
+
+  private expr(min: number): CalcNode {
+    this.space();
+    const op = this.op();
+    let left: CalcNode;
+    if (op === '-' || op === '+') {
+      this.i++;
+      left = { k: 'un', op, x: this.expr(6) }; // binds tighter than '^': -2^2 = 4
+    } else left = this.reference();
+    for (;;) {
+      this.space();
+      const o = this.op();
+      if (o === '%') {
+        this.i++;
+        left = { k: 'un', op: '%', x: left };
+        continue;
+      }
+      const p = o === undefined ? undefined : CALC_BINARY[o];
+      if (p === undefined || p <= min) return left;
+      this.i++;
+      left = { k: 'bin', op: o as string, a: left, b: this.expr(p) };
+    }
+  }
+
+  /** Reference operators: ':' first, then the space (intersection). The union ',' is read inside parentheses. */
+  private reference(): CalcNode {
+    let left = this.rangeOp();
+    for (;;) {
+      const from = this.i;
+      const t = this.space() ? this.toks[this.i] : undefined;
+      if (t && (t.type === 'REF' || t.type === 'NAME' || t.type === 'func' || t.text === '(')) left = { k: 'bin', op: ' ', a: left, b: this.rangeOp() };
+      else {
+        this.i = from;
+        return left;
+      }
+    }
+  }
+  private rangeOp(): CalcNode {
+    let left = this.primary();
+    while (this.op() === ':') {
+      this.i++;
+      this.flags |= CalcFlag.DynamicRef;
+      left = { k: 'bin', op: ':', a: left, b: this.primary() };
+    }
+    return left;
+  }
+
+  private sheetOf(name: string | null | undefined): number | null {
+    return name == null ? null : (this.sheetIndex(name) ?? -1);
+  }
+
+  private primary(): CalcNode {
+    this.space();
+    const t = this.toks[this.i++];
+    if (!t) throw CALC_UNSUPPORTED;
+    switch (t.type) {
+      case 'number': {
+        const v = calcLiteral(t.text);
+        if (!Number.isFinite(v)) throw CALC_UNSUPPORTED;
+        return { k: 'val', v };
+      }
+      case 'string':
+        return { k: 'val', v: t.text.slice(1, -1).replace(/""/g, '"') };
+      case 'bool':
+        return { k: 'val', v: t.text.toUpperCase() === 'TRUE' };
+      case 'error': {
+        const e = CALC_ERRORS.get(t.text.toUpperCase());
+        if (!e) throw CALC_UNSUPPORTED;
+        return { k: 'val', v: e };
+      }
+      case 'ERR':
+        return { k: 'val', v: ERR.REF };
+      case 'REF': {
+        const ref = t.ref as FxRef;
+        const p = ref.prefix;
+        if (ref.spill || p?.book) throw CALC_UNSUPPORTED;
+        const rel = (v: number, abs: boolean, from: number): number => (abs ? v : v - from);
+        const node: CalcRefNode = {
+          k: 'ref', sheet: this.sheetOf(p?.sheet1), sheet2: this.sheetOf(p?.sheet2), kind: ref.kind,
+          r0: rel(ref.r0, ref.$r0 || ref.kind === 'cols', this.base.r), r1: rel(ref.r1, ref.$r1 || ref.kind === 'cols', this.base.r),
+          c0: rel(ref.c0, ref.$c0 || ref.kind === 'rows', this.base.c), c1: rel(ref.c1, ref.$c1 || ref.kind === 'rows', this.base.c),
+          $r0: ref.$r0 || ref.kind === 'cols', $r1: ref.$r1 || ref.kind === 'cols', $c0: ref.$c0 || ref.kind === 'rows', $c1: ref.$c1 || ref.kind === 'rows',
+        };
+        this.refs.push(node);
+        return node;
+      }
+      case 'NAME': {
+        if (t.prefix?.book) throw CALC_UNSUPPORTED;
+        const node = { k: 'name' as const, name: t.text.slice(t.text.lastIndexOf('!') + 1), sheet: this.sheetOf(t.prefix?.sheet1) };
+        this.names.push(node);
+        return node;
+      }
+      case 'func':
+        return this.call(calcFunctionName(t.text));
+      case 'operator':
+        if (t.text === '(') {
+          const list = [this.expr(0)];
+          while (this.take(',')) list.push(this.expr(0));
+          if (!this.take(')')) throw CALC_UNSUPPORTED;
+          return list.length > 1 ? { k: 'union', list } : { k: 'paren', x: list[0] };
+        }
+        if (t.text === '{') return { k: 'arr', a: this.arrayConstant() };
+        throw CALC_UNSUPPORTED;
+      default: // a table reference, or text fx cannot read
+        throw CALC_UNSUPPORTED;
+    }
+  }
+
+  private call(name: string): CalcNode {
+    if (!this.take('(')) throw CALC_UNSUPPORTED;
+    if (name === 'ANCHORARRAY') throw CALC_UNSUPPORTED; // A1#: the size of a spill is not known here
+    if (CALC_TIME_VOLATILE.has(name)) this.flags |= CalcFlag.TimeVolatile;
+    if (name === 'OFFSET' || name === 'INDIRECT') this.flags |= CalcFlag.DynamicRef;
+    if (name === 'SUBTOTAL' || name === 'AGGREGATE') this.flags |= CalcFlag.Subtotal;
+    if (!CALC_LAZY.has(name) && !CALC_TABLE.has(name)) this.flags |= CalcFlag.Unsupported;
+    const args: (CalcNode | null)[] = [];
+    if (this.take(')')) return { k: 'call', name, args };
+    for (;;) {
+      this.space();
+      const o = this.op();
+      args.push(o === ',' || o === ')' ? null : this.expr(0));
+      if (this.take(',')) continue;
+      if (!this.take(')')) throw CALC_UNSUPPORTED;
+      // The sum range of SUMIF takes the size of the first range: other cells than the text says.
+      if ((name === 'SUMIF' || name === 'AVERAGEIF') && args.length > 2 && !this.sameSize(args[0], args[2])) this.flags |= CalcFlag.DynamicRef;
+      return { k: 'call', name, args };
+    }
+  }
+
+  private sameSize(a: CalcNode | null, b: CalcNode | null): boolean {
+    if (a?.k !== 'ref' || b?.k !== 'ref') return false;
+    const fixed = [a, b].every((n) => n.$r0 === n.$r1 && n.$c0 === n.$c1);
+    return fixed && a.r1 - a.r0 === b.r1 - b.r0 && a.c1 - a.c0 === b.c1 - b.c0;
+  }
+
+  private arrayConstant(): CalcArray {
+    const data: CalcScalar[] = [];
+    let cols = 0;
+    let rows = 1;
+    let inRow = 0;
+    for (;;) {
+      const neg = this.take('-');
+      if (!neg) this.take('+');
+      const n = this.primary();
+      if (n.k !== 'val' || (neg && typeof n.v !== 'number')) throw CALC_UNSUPPORTED;
+      data.push(neg ? -(n.v as number) : n.v);
+      inRow++;
+      if (this.take(',')) continue;
+      if (rows === 1) cols = inRow;
+      if (inRow !== cols) throw CALC_UNSUPPORTED;
+      if (this.take('}')) return new CalcArray(rows, cols, data);
+      if (!this.take(';')) throw CALC_UNSUPPORTED;
+      rows++;
+      inRow = 0;
+    }
+  }
+}
+
+/** Formula text -> CalcCode, cached by the text with relative references. */
+class CalcCompiler {
+  private readonly cache = new Map<string, CalcCode>();
+  constructor(private readonly sheetIndex: (name: string) => number | undefined) {}
+
+  compile(text: string, r: number, c: number): CalcCode {
+    const tokens = fxTokenize(text);
+    let key = '';
+    for (const t of tokens) {
+      const f = t.ref;
+      if (!f) key += text.slice(t.start, t.end);
+      else key += `${text.slice(t.start, f.bodyStart)}\u0001${f.kind}${f.$r0 ? f.r0 : `r${f.r0 - r}`},${f.$c0 ? f.c0 : `r${f.c0 - c}`},${f.$r1 ? f.r1 : `r${f.r1 - r}`},${f.$c1 ? f.c1 : `r${f.c1 - c}`}${f.spill ? '#' : ''}\u0001`;
+    }
+    let code = this.cache.get(key);
+    if (code) return code;
+    const parser = new CalcParser(text, tokens, { r, c }, this.sheetIndex);
+    try {
+      const ast = parser.parse();
+      code = { ast, refs: parser.refs, names: parser.names, flags: parser.flags };
+    } catch (e) {
+      if (e !== CALC_UNSUPPORTED && !(e instanceof RangeError)) throw e; // RangeError: nested too deep for the stack
+      parser.scan();
+      code = { ast: null, refs: parser.refs, names: parser.names, flags: parser.flags };
+    }
+    if (this.cache.size > 20_000) this.cache.clear();
+    this.cache.set(key, code);
+    return code;
+  }
+}
+
+/** Areas of a reference seen from cell (r, c) of `sheet`; undefined = #REF!. Offsets wrap at the sheet's edge (defined names). */
+function calcAreas(n: CalcRefNode, sheet: number, r: number, c: number): StaticRef[] | undefined {
+  if (n.sheet === -1 || n.sheet2 === -1) return undefined;
+  const row = (v: number, abs: boolean): number => (abs ? v : (v + r + MAX_ROWS) % MAX_ROWS);
+  const col = (v: number, abs: boolean): number => (abs ? v : (v + c + MAX_COLS) % MAX_COLS);
+  const r0 = row(n.r0, n.$r0);
+  const r1 = row(n.r1, n.$r1);
+  const c0 = col(n.c0, n.$c0);
+  const c1 = col(n.c1, n.$c1);
+  const top = Math.min(r0, r1);
+  const bottom = Math.max(r0, r1);
+  const left = Math.min(c0, c1);
+  const right = Math.max(c0, c1);
+  const s = n.sheet ?? sheet;
+  if (n.sheet2 === null) return [{ sheet: s, top, left, bottom, right }];
+  const out: StaticRef[] = [];
+  for (let k = Math.min(s, n.sheet2); k <= Math.max(s, n.sheet2); k++) out.push({ sheet: k, top, left, bottom, right });
+  return out;
+}
+
+// ----- calc values -----
+
+const calcFloat = new Float64Array(1);
+const calcBits = new Uint32Array(calcFloat.buffer);
+/** Binary exponent of a number. */
+function calcExponent(x: number): number {
+  calcFloat[0] = x;
+  return ((calcBits[1] >>> 20) & 0x7ff) - 1023;
+}
+/** Excel shows 0 for a last addition / subtraction that leaves only rounding noise (0.1+0.2-0.3): fewer than 4 of 53 bits. */
+function calcSnap(sum: number, a: number, b: number): number {
+  return sum !== 0 && calcExponent(sum) < Math.max(calcExponent(a), calcExponent(b)) - 49 ? 0 : sum;
+}
+
+/** A finite number, or #NUM! (no negative zero). */
+function calcFinite(x: number): number {
+  if (!Number.isFinite(x)) throw ERR.NUM;
+  return x === 0 ? 0 : x;
+}
+
+/** A number as text (&, LEN, ...): 15 significant digits; decimals up to 20 characters, then scientific. */
+function calcNumberText(x: number): string {
+  if (Number.isInteger(x) && Math.abs(x) < 1e15) return String(x === 0 ? 0 : x);
+  const [m, e] = Math.abs(x).toExponential(14).split('e');
+  const exp = Number(e);
+  const digits = m.replace('.', '').replace(/0+$/, '');
+  const sign = x < 0 ? '-' : '';
+  const length = exp < 0 ? 1 - exp + digits.length : Math.max(exp + 1, digits.length + 1);
+  if (length <= 20) {
+    if (exp < 0) return `${sign}0.${'0'.repeat(-exp - 1)}${digits}`;
+    if (digits.length <= exp + 1) return sign + digits.padEnd(exp + 1, '0');
+    return `${sign}${digits.slice(0, exp + 1)}.${digits.slice(exp + 1)}`;
+  }
+  return `${sign}${digits[0]}${digits.length > 1 ? `.${digits.slice(1)}` : ''}E${exp < 0 ? '-' : '+'}${String(Math.abs(exp)).padStart(2, '0')}`;
+}
+
+const CALC_MONTHS = 'jan feb mar apr may jun jul aug sep oct nov dec'.split(' ');
+const CALC_MONTH_NAMES = 'january february march april may june july august september october november december'.split(' ');
+const CALC_MONTH_WORD = '(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)';
+const CALC_ISO_DATE = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/;
+const CALC_DMY_DATE = new RegExp(`^(\\d{1,2})[- ]${CALC_MONTH_WORD}[- ](\\d{4}|\\d{2})$`, 'i');
+const CALC_MY_DATE = new RegExp(`^${CALC_MONTH_WORD}[- ](\\d{4})$`, 'i');
+const CALC_TIME = /^(\d{1,2}):(\d{1,2})(?::(\d{1,2}(?:\.\d+)?))?(?:\s?([ap]m))?$/i;
+
+/** 'h:mm', 'h:mm:ss', with AM/PM -> part of a day. */
+function calcTimeText(t: string): number | undefined {
+  const m = CALC_TIME.exec(t);
+  if (!m) return undefined;
+  let h = Number(m[1]);
+  const sec = Number(m[3] ?? 0);
+  if (Number(m[2]) > 59 || sec >= 60) throw CALC_UNSUPPORTED;
+  if (m[4]) {
+    if (h < 1 || h > 12) return undefined;
+    h = (h % 12) + (m[4].toLowerCase() === 'pm' ? 12 : 0);
+  }
+  return (h * 3600 + Number(m[2]) * 60 + sec) / 86_400;
+}
+
+/** Date and time parts of a text; null = not a date. Day/month order (3/4/2020) depends on the Windows region: not read. */
+function calcDateText(text: string, date1904: boolean): { day: number; time: number; hasDate: boolean } | null {
+  const t = text.trim();
+  const only = calcTimeText(t);
+  if (only !== undefined) return { day: 0, time: only, hasDate: false };
+  const split = /^(.*\S)\s+(\d{1,2}:.*)$/.exec(t);
+  const datePart = split ? split[1] : t;
+  const iso = CALC_ISO_DATE.exec(datePart);
+  const dmy = iso ? null : CALC_DMY_DATE.exec(datePart);
+  const my = iso || dmy ? null : CALC_MY_DATE.exec(datePart);
+  if (!iso && !dmy && !my) return null;
+  const month = (w: string): number => CALC_MONTHS.indexOf(w.slice(0, 3).toLowerCase()) + 1;
+  const year = (y: string): number => (y.length === 2 ? Number(y) + (Number(y) < 30 ? 2000 : 1900) : Number(y));
+  const day = iso
+    ? excelDateSerial(Number(iso[1]), Number(iso[2]), Number(iso[3]), date1904)
+    : dmy
+      ? excelDateSerial(year(dmy[3]), month(dmy[2]), Number(dmy[1]), date1904)
+      : excelDateSerial(Number(my?.[2]), month(my?.[1] ?? ''), 1, date1904);
+  const time = split ? calcTimeText(split[2]) : 0;
+  return day === undefined || time === undefined ? null : { day, time, hasDate: true };
+}
+
+/**
+ * The dates a text of 2 or 3 numbers ("10-20", "3/4/2020") can be in any Windows region, with every order of its parts;
+ * undefined = a text of another form. Part numbers and phone numbers ("044-1234") give none: they are text everywhere.
+ */
+function calcRegionDates(t: string, date1904: boolean): number[] | undefined {
+  const m = /^(\d+)\s*[-/]\s*(\d+)(?:\s*[-/]\s*(\d+))?$/.exec(t);
+  if (!m) return undefined;
+  const p = m.slice(1).filter((x) => x !== undefined).map(Number);
+  const now = new Date().getFullYear();
+  const years = (y: number): number[] => (y < 100 ? [1900 + y, 2000 + y] : [y]);
+  const out: number[] = [];
+  const add = (ys: number[], mo: number, d: number): void => {
+    for (const y of ys) {
+      const day = excelDateSerial(y, mo, d, date1904);
+      if (day !== undefined) out.push(day);
+    }
+  };
+  if (p.length === 2) {
+    for (const [a, b] of [p, [p[1], p[0]]]) {
+      add([now - 1, now, now + 1], a, b);
+      add(years(b), a, 1);
+    }
+  } else for (const [y, a, b] of [[p[2], p[0], p[1]], [p[2], p[1], p[0]], [p[0], p[1], p[2]], [p[0], p[2], p[1]]]) add(years(y), a, b);
+  return out;
+}
+
+/** The number a text stands for ("12%", "1,234.5", "2020-03-04"); undefined = not a number (#VALUE!). */
+function calcTextNumber(text: string, date1904: boolean): number | undefined {
+  const t = text.trim();
+  if (!/\d/.test(t)) return undefined;
+  const plain = /^([+-]?)(\d+\.?\d*(?:e[+-]?\d+)?|\.\d+(?:e[+-]?\d+)?)$/i.exec(t);
+  if (plain) {
+    const v = calcLiteral(plain[2]) * (plain[1] === '-' ? -1 : 1);
+    if (!Number.isFinite(v)) throw CALC_UNSUPPORTED;
+    return v;
+  }
+  if (!t.includes('$')) {
+    const n = parseNumberText(t);
+    if (n) return n.value;
+  }
+  const d = calcDateText(t, date1904);
+  if (d) return d.day + d.time;
+  // Text Excel may read by the rules of the Windows region: no guess. Other text is not a number.
+  if (calcRegionDates(t, date1904)?.length === 0) return undefined;
+  const words = t.toLowerCase().match(/\p{L}+/gu) ?? [];
+  // Codes ("A1", "5A", "12-A"): these letters mean something only after a number (1E5, 5 PM).
+  if (/^\d+[aep]$/i.test(t) || /(?:^|[^\d\s\p{L}])\s*(?:e|a|p|am|pm)(?!\p{L})/iu.test(t)) return undefined;
+  if (words.every((w) => /^(?:e|a|p|am|pm)$/.test(w) || (w.length > 2 && CALC_MONTH_NAMES.some((m) => m.startsWith(w)))) && (/[/:,$\p{Sc}()%-]/u.test(t) || words.length)) {
+    if (!CALC_ISO_DATE.test(t)) throw CALC_UNSUPPORTED;
+  }
+  return undefined;
+}
+
+/** Excel's order of the printable ASCII characters (recorded); ' and - count only when all else is equal. */
+const CALC_CHAR_ORDER = ' !"#$%&()*,./:;?@[\\]^_`{|}~+<=>0123456789abcdefghijklmnopqrstuvwxyz';
+const CALC_CHAR_RANK: ReadonlyMap<string, number> = new Map([...CALC_CHAR_ORDER].map((ch, i) => [ch, i]));
+
+function calcTextEqual(a: string, b: string): boolean {
+  if (a === b) return true;
+  return a.length === b.length && a.toLowerCase() === b.toLowerCase();
+}
+
+/** Text for which Excel's "equal" can be wider than the same letters: combined and compatibility letters, ß = ss, characters without width. */
+function calcLooseText(s: string): string {
+  const low = s.toLowerCase();
+  if (/^[\x00-\x7f]*$/.test(low)) return low;
+  return low.normalize('NFKC').toLowerCase().replace(/\p{Cf}/gu, '').replace(/ß/g, 'ss').replace(/æ/g, 'ae').replace(/œ/g, 'oe').replace(/þ/g, 'th').replace(/ς/g, 'σ');
+}
+/** Equal text by the rules of Excel; not supported where only Excel knows ("Straße" = "STRASSE"). */
+function calcSameText(a: string, b: string): boolean {
+  if (calcTextEqual(a, b)) return true;
+  if (calcLooseText(a) === calcLooseText(b)) throw CALC_UNSUPPORTED;
+  return false;
+}
+/** a = b: needs no order, so it works for the letters of every language. */
+function calcSame(a: CalcScalar, b: CalcScalar): boolean {
+  return typeof a === 'string' && typeof b === 'string' ? calcSameText(a, b) : calcCompare(a, b) === 0;
+}
+
+/** -1 / 0 / 1 as Excel sorts text (case does not count). Text outside ASCII is compared only for equality. */
+function calcTextCompare(a: string, b: string): number {
+  if (calcTextEqual(a, b)) return 0;
+  const x = a.toLowerCase().replace(/['-]/g, '');
+  const y = b.toLowerCase().replace(/['-]/g, '');
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    if (x[i] === y[i]) continue;
+    const p = CALC_CHAR_RANK.get(x[i]);
+    const q = CALC_CHAR_RANK.get(y[i]);
+    if (p === undefined || q === undefined) throw CALC_UNSUPPORTED;
+    return p < q ? -1 : 1;
+  }
+  if (x.length !== y.length) return x.length < y.length ? -1 : 1;
+  if (x.length === a.length) return -1; // only b has ' or -
+  if (y.length === b.length) return 1;
+  throw CALC_UNSUPPORTED;
+}
+
+/** Numbers compare by their 15-digit value, as in Excel. */
+function calcNumberCompare(a: number, b: number): number {
+  if (a === b) return 0;
+  if (Math.abs(a - b) < Math.max(Math.abs(a), Math.abs(b)) * 1e-14 && a.toPrecision(15) === b.toPrecision(15)) return 0;
+  return a < b ? -1 : 1;
+}
+
+const calcRankOf = (v: number | string | boolean): number => (typeof v === 'number' ? 0 : typeof v === 'string' ? 1 : 2);
+/** Order of two values: number < text < FALSE < TRUE; an empty cell counts as 0, "" or FALSE. */
+function calcCompare(a: CalcScalar, b: CalcScalar): number {
+  if (a instanceof CalcError) throw a;
+  if (b instanceof CalcError) throw b;
+  const blank = (other: CalcScalar): number | string | boolean => (typeof other === 'string' ? '' : typeof other === 'boolean' ? false : 0);
+  const x = a ?? blank(b);
+  const y = b ?? blank(a);
+  if (typeof x === 'number' && typeof y === 'number') return calcNumberCompare(x, y);
+  if (typeof x === 'string' && typeof y === 'string') return calcTextCompare(x, y);
+  const d = typeof x === 'boolean' && typeof y === 'boolean' ? Number(x) - Number(y) : calcRankOf(x) - calcRankOf(y);
+  return Math.sign(d);
+}
+
+/** Rounds the 15-digit decimal value of x at `places` decimals: half away from zero, towards zero ('down') or away ('up'). */
+function calcRound(x: number, places: number, mode: 'half' | 'down' | 'up'): number {
+  if (x === 0) return 0;
+  const [m, e] = Math.abs(x).toExponential(14).split('e');
+  const keep = Number(e) + 1 + places; // digits left of the cut
+  if (keep >= 15) return x;
+  const digits = m.replace('.', '');
+  const rest = keep < 0 ? '0' : digits.slice(keep);
+  let n = keep > 0 ? Number(digits.slice(0, keep)) : 0;
+  if (mode === 'up' ? keep < 0 || /[1-9]/.test(rest) : mode === 'half' && rest[0] >= '5') n++;
+  const out = Number(`${n}e${-places}`);
+  return n === 0 ? 0 : x < 0 ? -out : out;
+}
+/** Largest whole number not above x, on its 15-digit value: INT((0.1+0.7)*10) = 8. */
+const calcFloor = (x: number): number => calcRound(x, 0, x < 0 ? 'up' : 'down');
+
+/** Excel's wildcards: '*', '?' and '~' before a wildcard. */
+type CalcWild = (string | { star: boolean })[];
+function calcWildcards(pattern: string): CalcWild {
+  const out: CalcWild = [];
+  const p = pattern.toLowerCase();
+  for (let i = 0; i < p.length; i++) {
+    if (p[i] === '~' && i + 1 < p.length && '*?~'.includes(p[i + 1])) out.push(p[++i]);
+    else if (p[i] === '*' || p[i] === '?') out.push({ star: p[i] === '*' });
+    else out.push(p[i]);
+  }
+  return out;
+}
+/** Does `s` (lower case) from `from` match the whole pattern? `open`: text may follow. */
+function calcWildMatch(p: CalcWild, s: string, from = 0, open = false): boolean {
+  let i = from;
+  let j = 0;
+  let star = -1;
+  let mark = 0;
+  for (;;) {
+    if (j === p.length && (open || i === s.length)) return true;
+    const t = p[j];
+    if (typeof t === 'object' && t.star) {
+      star = j++;
+      mark = i;
+    } else if (i < s.length && j < p.length && (typeof t === 'object' || t === s[i])) {
+      i++;
+      j++;
+    } else if (star >= 0 && mark < s.length) {
+      j = star + 1;
+      i = ++mark;
+    } else return false;
+  }
+}
+
+// ----- calc dates -----
+
+const CALC_LAST_SERIAL = DATE_LIMIT_SERIAL - 1;
+interface CalcYmd {
+  y: number;
+  m: number;
+  d: number;
+}
+
+/** Whole days (either date system) -> year, month, day. Day 0 is 0 January 1900 and day 60 is 29 February 1900, as in Excel. */
+function calcYmd(serial: number, date1904: boolean): CalcYmd {
+  const n = Math.floor(serial) + (date1904 ? DATE1904_OFFSET : 0);
+  if (n < 0 || n > CALC_LAST_SERIAL || (date1904 && serial < 0)) throw ERR.NUM;
+  if (n === 0) return { y: 1900, m: 1, d: 0 };
+  if (n === 60) return { y: 1900, m: 2, d: 29 };
+  const date = new Date((n - 25569 + (n < 60 ? 1 : 0)) * MS_PER_DAY);
+  return { y: date.getUTCFullYear(), m: date.getUTCMonth() + 1, d: date.getUTCDate() };
+}
+const calcMonthDays = (y: number, m: number): number => (y === 1900 && m === 2 ? 29 : new Date(Date.UTC(y < 100 ? y + 400 : y, m, 0)).getUTCDate());
+/** Serial of a date; months and days may run over (DATE(2020, 14, -3)). */
+function calcSerial(y: number, m: number, d: number, date1904: boolean): number {
+  const year = y + Math.floor((m - 1) / 12);
+  const first = year < 1900 || year > 9999 ? undefined : excelDateSerial(year, ((((m - 1) % 12) + 12) % 12) + 1, 1, false);
+  if (first === undefined) throw ERR.NUM;
+  const serial = first + d - 1 - (date1904 ? DATE1904_OFFSET : 0);
+  if (serial < 0 || serial > CALC_LAST_SERIAL - (date1904 ? DATE1904_OFFSET : 0)) throw ERR.NUM;
+  return serial;
+}
+
+// ----- calc evaluator -----
+// Modes: 0 = a normal formula (a range in a place for one value gives the cell of the formula's own row or column: implicit
+// intersection), 1 = inside an argument that takes arrays (SUMPRODUCT), 2 = array formula. Recorded from Excel: in mode 1
+// IF, IFERROR, CHOOSE, VLOOKUP, INDEX ... still read their single values as in mode 0 (`plain` below).
+type CalcMode = 0 | 1 | 2;
+
+/** Values of one lookup vector in one recalculation round, by type (built when a vector is searched again). */
+interface CalcVector {
+  uses: number;
+  tainted?: boolean;
+  stale?: boolean;
+  exact?: Map<number | string | boolean, number>;
+  sorted?: Map<string, CalcSortedVector>;
+  /** For the criteria of COUNTIF ...: rows by value, rows of texts with digits, rows of texts Excel may compare in a wider way. */
+  rows?: { at: Map<string, number[]>; digits: number[]; loose: number[] };
+  /** Sorted, for RANK. */
+  numbers?: Float64Array;
+}
+interface CalcSortedVector {
+  vals: (number | string | boolean)[];
+  pos: number[];
+  ordered: boolean;
+}
+
+/** Rows x columns of a reference or an array, read cell by cell. */
+interface CalcGrid {
+  rows: number;
+  cols: number;
+  at(i: number, j: number): CalcScalar;
+  /** Part that can hold values (the rest is empty). */
+  usedRows: number;
+  usedCols: number;
+  area?: StaticRef;
+}
+
+/** Thrown when a formula needs cells that are not calculated yet. */
+class CalcNeed {
+  constructor(readonly keys: number[]) {}
+}
+
+export class FormulaEvaluator {
+  private sheet = 0;
+  private r = 0;
+  private c = 0;
+  private read: CalcRead = () => null;
+  private depth = 0;
+  /** What the formula has read so far: a value made with an unsupported function; a cell without a known value. */
+  tainted = false;
+  stale = false;
+  private clock = new Date();
+  private random = new Map<number, number[]>();
+  private draws = 0;
+  private locals: Map<string, CalcValue> | null = null;
+  private vectors = new Map<string, CalcVector>();
+  readonly formatter: NumberFormatter;
+
+  constructor(readonly src: CalcSource, readonly compiler: CalcCompiler, private readonly nodeFlags: (key: number) => number) {
+    this.formatter = new NumberFormatter(src.date1904);
+  }
+
+  /** A new recalculation: one time and one set of random numbers for all its formulas. */
+  begin(now: Date): void {
+    this.clock = now;
+    this.random.clear();
+    this.forget();
+  }
+  get time(): Date {
+    return this.clock;
+  }
+  /** The next random number of this formula: the same one when the formula runs again in this recalculation. */
+  draw(): number {
+    const key = calcKey(this.sheet, this.r, this.c);
+    const list = this.random.get(key) ?? [];
+    this.random.set(key, list);
+    return (list[this.draws++] ??= Math.random());
+  }
+
+  /** Values may have changed: forget the lookup vectors. */
+  forget(): void {
+    this.vectors.clear();
+  }
+
+  /**
+   * Calculates a formula. `unsupported`: FileStudio cannot calculate it (the value is then #NAME?); `opaque`: the result
+   * needs more than one cell. Throws CalcNeed when a cell it reads is pending.
+   */
+  evaluate(node: FormulaNode, read: CalcRead): { value: CalcScalar; unsupported: boolean; opaque: boolean } {
+    this.sheet = node.sheet;
+    this.r = node.r;
+    this.c = node.c;
+    this.read = read;
+    this.depth = 0;
+    this.draws = 0;
+    this.tainted = false;
+    this.stale = false;
+    this.locals = null;
+    const ast = node.code.ast;
+    if (!ast) return { value: ERR.NAME, unsupported: true, opaque: true };
+    const mode: CalcMode = node.flags & (CalcFlag.ArrayCSE | CalcFlag.DynamicArray) ? 2 : 0;
+    try {
+      let v: CalcValue;
+      if (ast.k === 'bin' && (ast.op === '+' || ast.op === '-')) {
+        v = this.binary(ast.op, this.eval(ast.a, mode), this.eval(ast.b, mode), mode, true);
+      } else v = this.eval(ast, mode);
+      if (v instanceof CalcRef) v = this.scalar(v, mode);
+      if (v instanceof CalcArray) {
+        if (node.flags & CalcFlag.DynamicArray && v.data.length !== 1) return { value: ERR.NAME, unsupported: true, opaque: true };
+        v = v.at(0, 0);
+      }
+      return { value: v ?? 0, unsupported: false, opaque: false };
+    } catch (e) {
+      if (e instanceof CalcError) return { value: e, unsupported: false, opaque: false };
+      if (e === CALC_UNSUPPORTED || e instanceof RangeError) return { value: ERR.NAME, unsupported: true, opaque: false };
+      throw e;
+    }
+  }
+
+  // ----- reading -----
+
+  cell(sheet: number, r: number, c: number): CalcScalar {
+    const v = this.read(sheet, r, c);
+    if (v === CALC_PENDING) throw new CalcNeed([calcKey(sheet, r, c)]);
+    return v;
+  }
+
+  /** Every used cell of the areas, row by row. Collects all pending cells before it asks for them. */
+  each(areas: readonly StaticRef[], visit: (v: CalcScalar, sheet: number, r: number, c: number) => void): void {
+    const need: number[] = [];
+    for (const a of areas) {
+      const e = this.src.extent(a.sheet);
+      const bottom = Math.min(a.bottom, e.rows - 1);
+      const right = Math.min(a.right, e.cols - 1);
+      for (let r = a.top; r <= bottom; r++) {
+        for (let c = a.left; c <= right; c++) {
+          const v = this.read(a.sheet, r, c);
+          if (v === CALC_PENDING) need.push(calcKey(a.sheet, r, c));
+          else if (!need.length) visit(v, a.sheet, r, c);
+        }
+      }
+    }
+    if (need.length) throw new CalcNeed(need);
+  }
+
+  /** The only cell of a one-cell reference, else undefined. */
+  private single(v: CalcRef): StaticRef | undefined {
+    const a = v.areas[0];
+    return v.areas.length === 1 && a.top === a.bottom && a.left === a.right ? a : undefined;
+  }
+
+  grid(v: CalcValue): CalcGrid {
+    if (v instanceof CalcRef) {
+      if (v.areas.length !== 1) throw CALC_UNSUPPORTED;
+      const a = v.areas[0];
+      const e = this.src.extent(a.sheet);
+      const rows = a.bottom - a.top + 1;
+      const cols = a.right - a.left + 1;
+      const clip = (n: number, used: number): number => Math.max(0, Math.min(n, used));
+      return { rows, cols, usedRows: clip(rows, e.rows - a.top), usedCols: clip(cols, e.cols - a.left), at: (i, j) => this.cell(a.sheet, a.top + i, a.left + j), area: a };
+    }
+    if (v instanceof CalcArray) return { rows: v.rows, cols: v.cols, usedRows: v.rows, usedCols: v.cols, at: (i, j) => v.at(i, j) };
+    return { rows: 1, cols: 1, usedRows: 1, usedCols: 1, at: () => v };
+  }
+
+  array(v: CalcValue): CalcArray {
+    if (v instanceof CalcArray) return v;
+    if (!(v instanceof CalcRef)) return new CalcArray(1, 1, [v]);
+    const g = this.grid(v);
+    if (g.rows * g.cols > CALC_MAX_ARRAY) throw CALC_UNSUPPORTED;
+    const data = new Array<CalcScalar>(g.rows * g.cols).fill(null);
+    const a = g.area as StaticRef;
+    this.each([a], (x, _s, r, c) => (data[(r - a.top) * g.cols + c - a.left] = x));
+    return new CalcArray(g.rows, g.cols, data);
+  }
+
+  /** One value: implicit intersection in mode 0; an array when the value has several cells. */
+  scalar(v: CalcValue, mode: 0): CalcScalar;
+  scalar(v: CalcValue, mode: CalcMode): CalcScalar | CalcArray;
+  scalar(v: CalcValue, mode: CalcMode): CalcScalar | CalcArray {
+    if (v instanceof CalcRef) {
+      const one = this.single(v);
+      if (one) return this.cell(one.sheet, one.top, one.left);
+      if (mode) return this.array(v);
+      if (v.areas.length !== 1) return ERR.VALUE;
+      const a = v.areas[0];
+      if (a.left === a.right && this.r >= a.top && this.r <= a.bottom) return this.cell(a.sheet, this.r, a.left);
+      if (a.top === a.bottom && this.c >= a.left && this.c <= a.right) return this.cell(a.sheet, a.top, this.c);
+      return ERR.VALUE;
+    }
+    if (v instanceof CalcArray) return v.data.length === 1 ? v.data[0] : v;
+    return v;
+  }
+
+  // ----- coercion -----
+
+  num(v: CalcScalar): number {
+    if (typeof v === 'number') return v;
+    if (v === null) return 0;
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    if (v instanceof CalcError) throw v;
+    const n = calcTextNumber(v, this.src.date1904);
+    if (n === undefined) throw ERR.VALUE;
+    return n;
+  }
+  /** The Analysis ToolPak functions take no TRUE / FALSE. */
+  toolPak(v: CalcScalar): number {
+    if (typeof v === 'boolean') throw ERR.VALUE;
+    return this.num(v);
+  }
+  text(v: CalcScalar): string {
+    if (typeof v === 'string') return v;
+    if (v === null) return '';
+    if (typeof v === 'number') return calcNumberText(v);
+    if (typeof v === 'boolean') return v ? 'TRUE' : 'FALSE';
+    throw v;
+  }
+  bool(v: CalcScalar): boolean {
+    if (typeof v === 'boolean') return v;
+    if (typeof v === 'number') return v !== 0;
+    if (v === null) return false;
+    if (v instanceof CalcError) throw v;
+    if (/^true$/i.test(v)) return true;
+    if (/^false$/i.test(v)) return false;
+    throw ERR.VALUE;
+  }
+
+  /** Numbers of an aggregate argument: from cells and arrays numbers only; a value typed in the formula is converted. */
+  numbers(v: CalcValue, out: number[] = []): number[] {
+    const add = (x: CalcScalar): void => {
+      if (typeof x === 'number') out.push(x);
+      else if (x instanceof CalcError) throw x;
+    };
+    if (v instanceof CalcRef) this.each(v.areas, add);
+    else if (v instanceof CalcArray) v.data.forEach(add);
+    else out.push(this.num(v));
+    return out;
+  }
+  /** The same for AVERAGEA, MAXA ...: text in cells counts as 0, TRUE as 1. */
+  numbersA(v: CalcValue, out: number[] = []): number[] {
+    const add = (x: CalcScalar): void => {
+      if (x instanceof CalcError) throw x;
+      if (x !== null) out.push(typeof x === 'number' ? x : x === true ? 1 : 0);
+    };
+    if (v instanceof CalcRef) this.each(v.areas, add);
+    else if (v instanceof CalcArray) throw CALC_UNSUPPORTED;
+    else out.push(this.num(v));
+    return out;
+  }
+
+  // ----- syntax tree -----
+
+  eval(n: CalcNode, mode: CalcMode): CalcValue {
+    switch (n.k) {
+      case 'val':
+        return n.v;
+      case 'arr':
+        return n.a;
+      case 'paren':
+        return this.eval(n.x, mode);
+      case 'ref': {
+        const areas = calcAreas(n, this.sheet, this.r, this.c);
+        return areas ? new CalcRef(areas, n.sheet2 !== null) : ERR.REF;
+      }
+      case 'union': {
+        const areas: StaticRef[] = [];
+        for (const x of n.list) {
+          const v = this.eval(x, mode);
+          if (v instanceof CalcError) return v;
+          if (!(v instanceof CalcRef)) return ERR.VALUE;
+          areas.push(...v.areas);
+        }
+        return new CalcRef(areas);
+      }
+      case 'name':
+        return this.name(n.name, n.sheet);
+      case 'un': {
+        const v = this.scalar(this.eval(n.x, mode), mode);
+        if (n.op === '+') return v;
+        return this.map1(v, (x) => calcFinite(n.op === '%' ? this.num(x) / 100 : -this.num(x)));
+      }
+      case 'bin': {
+        if (n.op === ':' || n.op === ' ') return this.refOperator(n.op, this.eval(n.a, mode), this.eval(n.b, mode));
+        return this.binary(n.op, this.eval(n.a, mode), this.eval(n.b, mode), mode, false);
+      }
+      case 'call':
+        return this.call(n.name, n.args, mode);
+    }
+  }
+
+  private name(name: string, sheet: number | null): CalcValue {
+    const local = sheet === null ? this.locals?.get(name.toLowerCase()) : undefined;
+    if (local !== undefined) return local;
+    if (sheet === -1) return ERR.REF;
+    const text = this.src.name(name, sheet ?? this.sheet);
+    if (text === undefined) return ERR.NAME;
+    const code = this.compiler.compile(text, 0, 0); // a name's relative references are stored as seen from A1
+    if (!code.ast || this.depth > 20) throw CALC_UNSUPPORTED;
+    const locals = this.locals;
+    this.locals = null;
+    this.depth++;
+    try {
+      return this.eval(code.ast, 2); // names always calculate as arrays
+    } finally {
+      this.depth--;
+      this.locals = locals;
+    }
+  }
+
+  private refOperator(op: string, a: CalcValue, b: CalcValue): CalcValue {
+    if (a instanceof CalcError) return a;
+    if (b instanceof CalcError) return b;
+    if (!(a instanceof CalcRef) || !(b instanceof CalcRef)) return ERR.VALUE;
+    if (a.areas.length !== 1 || b.areas.length !== 1) throw CALC_UNSUPPORTED;
+    const x = a.areas[0];
+    const y = b.areas[0];
+    if (x.sheet !== y.sheet) return ERR.VALUE;
+    if (op === ':') return new CalcRef([{ sheet: x.sheet, top: Math.min(x.top, y.top), left: Math.min(x.left, y.left), bottom: Math.max(x.bottom, y.bottom), right: Math.max(x.right, y.right) }]);
+    const cut = { sheet: x.sheet, top: Math.max(x.top, y.top), left: Math.max(x.left, y.left), bottom: Math.min(x.bottom, y.bottom), right: Math.min(x.right, y.right) };
+    return cut.top > cut.bottom || cut.left > cut.right ? ERR.NULL : new CalcRef([cut]);
+  }
+
+  private binary(op: string, a: CalcValue, b: CalcValue, mode: CalcMode, last: boolean): CalcValue {
+    const x = this.scalar(a, mode);
+    const y = this.scalar(b, mode);
+    return this.lift([x, y], ([p, q]) => this.operate(op, p, q, last));
+  }
+
+  private operate(op: string, a: CalcScalar, b: CalcScalar, last: boolean): CalcScalar {
+    switch (op) {
+      case '&':
+        return this.text(a) + this.text(b);
+      case '=':
+        return calcSame(a, b);
+      case '<>':
+        return !calcSame(a, b);
+      case '<':
+        return calcCompare(a, b) < 0;
+      case '>':
+        return calcCompare(a, b) > 0;
+      case '<=':
+        return calcCompare(a, b) <= 0;
+      case '>=':
+        return calcCompare(a, b) >= 0;
+    }
+    const x = this.num(a);
+    const y = this.num(b);
+    if (op === '*') return calcFinite(x * y);
+    if (op === '/') {
+      if (y === 0) throw ERR.DIV0;
+      return calcFinite(x / y);
+    }
+    if (op === '^') return calcPower(x, y);
+    const z = op === '+' ? x + y : x - y;
+    return calcFinite(last ? calcSnap(z, x, y) : z);
+  }
+
+  /** Runs `f` for one value, or for every element of an array. */
+  map1(v: CalcScalar | CalcArray, f: (x: CalcScalar) => CalcScalar): CalcScalar | CalcArray {
+    return this.lift([v], ([x]) => f(x));
+  }
+  /** Runs `f` once, or for every element when an argument is an array (single rows / columns repeat; missing = #N/A). */
+  lift(args: (CalcScalar | CalcArray)[], f: (args: CalcScalar[]) => CalcScalar): CalcScalar | CalcArray {
+    const run = (list: CalcScalar[]): CalcScalar => {
+      try {
+        return f(list);
+      } catch (e) {
+        if (e instanceof CalcError) return e;
+        throw e;
+      }
+    };
+    let rows = 1;
+    let cols = 1;
+    let arrays = false;
+    for (const a of args) {
+      if (!(a instanceof CalcArray)) continue;
+      arrays = true;
+      rows = Math.max(rows, a.rows);
+      cols = Math.max(cols, a.cols);
+    }
+    if (!arrays) return run(args as CalcScalar[]);
+    if (rows * cols > CALC_MAX_ARRAY) throw CALC_UNSUPPORTED;
+    const data: CalcScalar[] = [];
+    for (let i = 0; i < rows; i++) {
+      for (let j = 0; j < cols; j++) {
+        let missing = false;
+        const list = args.map((a) => {
+          if (!(a instanceof CalcArray)) return a;
+          const p = a.rows === 1 ? 0 : i;
+          const q = a.cols === 1 ? 0 : j;
+          if (p < a.rows && q < a.cols) return a.at(p, q);
+          missing = true;
+          return null;
+        });
+        data.push(missing ? ERR.NA : run(list));
+      }
+    }
+    return new CalcArray(rows, cols, data);
+  }
+
+  // ----- calls -----
+
+  private call(name: string, args: readonly (CalcNode | null)[], mode: CalcMode): CalcValue {
+    try {
+      return this.callFunction(name, args, mode);
+    } catch (e) {
+      if (e instanceof CalcError) return e;
+      throw e;
+    }
+  }
+  private callFunction(name: string, args: readonly (CalcNode | null)[], mode: CalcMode): CalcValue {
+    const lazy = CALC_LAZY.get(name);
+    if (lazy) return lazy(this, args, mode);
+    const def = CALC_TABLE.get(name);
+    if (!def || args.length < def.min || args.length > def.max) throw CALC_UNSUPPORTED;
+    const plainMode: CalcMode = def.plain && mode === 1 ? 0 : mode;
+    const values: CalcValue[] = [];
+    const lifted: number[] = [];
+    const kindAt = (i: number): string => def.kinds[i < def.kinds.length ? i : def.kinds.length - def.repeat + ((i - def.kinds.length) % def.repeat)];
+    for (let i = 0; i < args.length; i++) {
+      const kind = kindAt(i);
+      const node = args[i];
+      if (node === null && 'op'.includes(kind)) {
+        values.push(null);
+        continue;
+      }
+      let v: CalcValue = node === null ? null : this.eval(node, kind === 'R' ? (Math.max(mode, 1) as CalcMode) : kind === 'N' || kind === 'A' ? mode : plainMode);
+      if (!'rRNA'.includes(kind)) {
+        // The Analysis ToolPak functions (kind i) take one cell or an array, never a range.
+        if ('ij'.includes(kind) && v instanceof CalcRef && !this.single(v)) v = ERR.VALUE;
+        v = this.scalar(v, plainMode);
+        if (v instanceof CalcArray) {
+          if (def.plain) throw CALC_UNSUPPORTED; // Excel versions differ here
+          lifted.push(i);
+        }
+      }
+      values.push(v);
+    }
+    if (!lifted.length) {
+      // Single values first: SUM(<range with #N/A>, 1/0) is #DIV/0!.
+      const isList = (i: number): boolean => 'NA'.includes(kindAt(i)) && (values[i] instanceof CalcRef || values[i] instanceof CalcArray);
+      const ready: CalcArg[] = values.map((v, i) => (isList(i) ? v : this.convert(kindAt(i), v)));
+      return def.run(ready.map((v, i) => (isList(i) ? this.convert(kindAt(i), v) : v)), this, mode);
+    }
+    // Aggregate arguments are read once, not for every element.
+    const ready = values.map((v, i) => ('NA'.includes(kindAt(i)) ? this.convert(kindAt(i), v) : v));
+    const kinds = values.map((_, i) => ('NA'.includes(kindAt(i)) ? 'x' : kindAt(i)));
+    return this.lift(lifted.map((i) => values[i] as CalcArray), (one) => {
+      const list = ready.slice();
+      lifted.forEach((i, k) => (list[i] = one[k]));
+      const v = def.run(list.map((x, i) => this.convert(kinds[i], x as CalcValue)), this, mode);
+      if (v instanceof CalcArray || v instanceof CalcRef) throw CALC_UNSUPPORTED;
+      return v;
+    });
+  }
+
+  private convert(kind: string, v: CalcValue): CalcArg {
+    switch (kind) {
+      case 'n':
+        return this.num(v as CalcScalar);
+      case 'o':
+      case 'p':
+        return v === null ? undefined : kind === 'o' ? this.num(v as CalcScalar) : this.bool(v as CalcScalar);
+      case 'i':
+        return this.toolPak(v as CalcScalar);
+      case 's':
+        return this.text(v as CalcScalar);
+      case 'b':
+        return this.bool(v as CalcScalar);
+      case 'v':
+        if (v instanceof CalcError) throw v;
+        return v;
+      case 'N':
+        return this.numbers(v);
+      case 'A':
+        return this.numbersA(v);
+      default: // e, r, R, x
+        return v;
+    }
+  }
+
+  // ----- helpers for the functions -----
+
+  get date1904(): boolean {
+    return this.src.date1904;
+  }
+  get row(): number {
+    return this.r;
+  }
+  get col(): number {
+    return this.c;
+  }
+
+  setLocal(name: string, v: CalcValue): Map<string, CalcValue> | null {
+    const before = this.locals;
+    this.locals = new Map(before ?? []).set(name.toLowerCase(), v);
+    return before;
+  }
+  restoreLocals(before: Map<string, CalcValue> | null): void {
+    this.locals = before;
+  }
+
+  /** INDIRECT: the reference a text names. */
+  indirect(text: string): CalcValue {
+    const t = text.trim();
+    const code = t ? this.compiler.compile(t, 0, 0) : undefined;
+    if (code?.ast?.k === 'name') {
+      const target = this.src.name(code.ast.name, code.ast.sheet ?? this.sheet);
+      const inner = target === undefined ? undefined : this.compiler.compile(target, 0, 0);
+      if (inner?.ast?.k !== 'ref') return ERR.REF;
+      const areas = calcAreas(inner.ast, this.sheet, this.r, this.c);
+      return areas ? new CalcRef(areas) : ERR.REF;
+    }
+    if (code && !code.ast && /[[\]]/.test(t)) throw CALC_UNSUPPORTED; // another workbook or a table
+    if (code?.ast?.k !== 'ref' || code.ast.sheet2 !== null) return ERR.REF;
+    // The text is absolute: relative parts were compiled as seen from A1.
+    const areas = calcAreas(code.ast, this.sheet, 0, 0);
+    return areas ? new CalcRef(areas) : ERR.REF;
+  }
+
+  hidden(sheet: number, r: number): 'hidden' | 'filtered' | undefined {
+    return this.src.hiddenRow?.(sheet, r);
+  }
+  flagsAt(sheet: number, r: number, c: number): number {
+    return this.nodeFlags(calcKey(sheet, r, c));
+  }
+
+  /** Reads a whole vector and notes the state of its cells for the later formulas that use it. */
+  private markVector(vec: CalcVector, build: () => void): void {
+    const { tainted, stale } = this;
+    this.tainted = this.stale = false;
+    build();
+    vec.tainted ||= this.tainted;
+    vec.stale ||= this.stale;
+    this.tainted = tainted;
+    this.stale = stale;
+  }
+  private useVector(vec: CalcVector): void {
+    this.tainted ||= !!vec.tainted;
+    this.stale ||= !!vec.stale;
+  }
+
+  private vector(id: string): CalcVector {
+    let vec = this.vectors.get(id);
+    if (!vec) this.vectors.set(id, (vec = { uses: 0 }));
+    vec.uses++;
+    return vec;
+  }
+
+  /**
+   * Rows of a one-column range that can equal a criterion (number or text), in order; undefined = look at every row. Without
+   * it, one COUNTIF per row over the whole column takes rows x rows steps.
+   */
+  candidates(g: CalcGrid, key: number | string): readonly number[] | undefined {
+    if (!g.area || g.cols !== 1) return undefined;
+    const vec = this.vector(`${g.area.sheet},${g.area.top},${g.area.left},${g.usedRows},if`);
+    if (vec.uses < 3) return undefined;
+    if (!vec.rows) {
+      const rows = { at: new Map<string, number[]>(), digits: [] as number[], loose: [] as number[] };
+      this.markVector(vec, () => {
+        const { top } = g.area as StaticRef;
+        this.each([g.area as StaticRef], (v, _s, r) => {
+          if (typeof v !== 'number' && typeof v !== 'string') return;
+          const i = r - top;
+          const id = typeof v === 'number' ? `n${v.toPrecision(15)}` : `s${v.toLowerCase()}`;
+          const list = rows.at.get(id);
+          if (list) list.push(i);
+          else rows.at.set(id, [i]);
+          if (typeof v !== 'string') return;
+          if (/\d/.test(v)) rows.digits.push(i); // it can stand for a number
+          if (calcLooseText(v) !== v.toLowerCase()) rows.loose.push(i);
+        });
+      });
+      vec.rows = rows;
+    }
+    this.useVector(vec);
+    const same = vec.rows.at.get(typeof key === 'number' ? `n${key.toPrecision(15)}` : `s${key.toLowerCase()}`) ?? [];
+    const more = typeof key === 'number' ? vec.rows.digits : vec.rows.loose;
+    return more.length ? [...new Set([...same, ...more])].sort((a, b) => a - b) : same;
+  }
+
+  /** The numbers of one area in order, for RANK. */
+  sortedNumbers(ref: CalcRef): Float64Array {
+    const a = ref.areas[0];
+    const vec = this.vector(`${a.sheet},${a.top},${a.left},${a.bottom},${a.right},rank`);
+    if (!vec.numbers) this.markVector(vec, () => void (vec.numbers = Float64Array.from(this.numbers(ref)).sort()));
+    this.useVector(vec);
+    return vec.numbers as Float64Array;
+  }
+
+  /** Position of `key` in one row or column (0-based), or -1. `kind`: 0 exact, 1 last value <= key, -1 smallest value >= key. */
+  find(key: CalcScalar, g: CalcGrid, vertical: boolean, kind: 0 | 1 | -1, line = 0): number {
+    if (key instanceof CalcError) throw key;
+    const n = vertical ? g.usedRows : g.usedCols;
+    const at = (i: number): CalcScalar => (vertical ? g.at(i, line) : g.at(line, i));
+    if (key === null) return -1;
+    const norm = (v: number | string | boolean): number | string | boolean => (typeof v === 'string' ? v.toLowerCase() : v);
+    const id = g.area ? `${g.area.sheet},${g.area.top},${g.area.left},${n},${vertical ? 'v' : 'h'}${line}` : '';
+    let vec = id ? this.vectors.get(id) : undefined;
+    if (!vec) {
+      vec = { uses: 0 };
+      if (id) this.vectors.set(id, vec);
+    }
+    vec.uses++;
+    if (kind === 0) {
+      if (typeof key === 'string' && /[*?~]/.test(key)) {
+        const w = calcWildcards(key);
+        for (let i = 0; i < n; i++) {
+          const v = at(i);
+          if (typeof v === 'string' && calcWildMatch(w, v.toLowerCase())) return i;
+        }
+        return -1;
+      }
+      const k = norm(key);
+      if (vec.uses < 3) {
+        for (let i = 0; i < n; i++) {
+          const v = at(i);
+          if (typeof v === typeof key && v !== null && !(v instanceof CalcError) && norm(v) === k) return i;
+        }
+        return -1;
+      }
+      if (!vec.exact) {
+        const map = new Map<number | string | boolean, number>();
+        this.markVector(vec, () => {
+          for (let i = 0; i < n; i++) {
+            const v = at(i);
+            if (v === null || v instanceof CalcError) continue;
+            const x = norm(v);
+            if (!map.has(x)) map.set(x, i);
+          }
+        });
+        vec.exact = map;
+      }
+      this.useVector(vec);
+      return vec.exact.get(k) ?? -1;
+    }
+    // Excel searches in halves. In a sorted vector that is the last value <= key; in an unsorted one only the ends are sure.
+    const sortKey = `${typeof key}${kind}`;
+    let s = vec.sorted?.get(sortKey);
+    if (!s) {
+      const fresh: CalcSortedVector = { vals: [], pos: [], ordered: true };
+      s = fresh;
+      this.markVector(vec, () => {
+        for (let i = 0; i < n; i++) {
+          const v = at(i);
+          if (typeof v !== typeof key || v === null || v instanceof CalcError) continue;
+          if (fresh.ordered && fresh.vals.length && calcCompare(fresh.vals[fresh.vals.length - 1], v) * kind > 0) fresh.ordered = false;
+          fresh.vals.push(v);
+          fresh.pos.push(i);
+        }
+      });
+      (vec.sorted ??= new Map()).set(sortKey, fresh);
+    }
+    this.useVector(vec);
+    const { vals, pos } = s;
+    if (!vals.length) return -1;
+    if (!s.ordered) {
+      if (kind < 0) throw CALC_UNSUPPORTED;
+      let above = 0;
+      for (const v of vals) if (calcCompare(v, key) > 0) above++;
+      // On its way Excel can stop at any value equal to the key.
+      if (vals.some((v, i) => i < vals.length - 1 && calcCompare(v, key) === 0)) throw CALC_UNSUPPORTED;
+      if (above === 0) return pos[pos.length - 1];
+      if (above === vals.length) return -1;
+      throw CALC_UNSUPPORTED;
+    }
+    let lo = 0;
+    let hi = vals.length; // first index whose value is past the key
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (calcCompare(vals[mid], key) * kind <= 0) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo === 0) return -1;
+    if (kind < 0) while (lo > 1 && calcCompare(vals[lo - 2], vals[lo - 1]) === 0) lo--; // descending: the first of equal values
+    return pos[lo - 1];
+  }
+}
+
+function calcPower(x: number, y: number): number {
+  if (x === 0 && y === 0) throw ERR.NUM;
+  if (x === 0 && y < 0) throw ERR.DIV0;
+  if (x < 0 && !Number.isInteger(y)) {
+    const root = Math.round(1 / y);
+    if (Math.abs(1 / y - root) > 1e-12 * Math.abs(root) || root % 2 === 0) throw ERR.NUM;
+    return calcFinite(-Math.pow(-x, y)); // an odd root: (-8)^(1/3) = -2
+  }
+  return calcFinite(Math.pow(x, y));
+}
+
+// ----- calc criteria (COUNTIF, SUMIFS, ...) -----
+
+type CalcTest = (v: CalcScalar) => boolean;
+function calcCriterion(crit: CalcScalar, ev: FormulaEvaluator): CalcTest {
+  if (crit === null) crit = 0;
+  if (crit instanceof CalcError) return (v) => v === crit;
+  if (typeof crit === 'boolean') return (v) => v === crit;
+  const m = typeof crit === 'string' ? /^(<=|>=|<>|=|<|>)?([\s\S]*)$/.exec(crit) : null;
+  const op = m?.[1] ?? '';
+  const body = m ? m[2] : '';
+  const textNumber = (t: string): number | undefined => (/\d/.test(t) ? calcTextNumber(t, ev.date1904) : undefined);
+  /** The numbers a cell can stand for, in any Windows region; undefined = not known. */
+  const numbersOf = (v: CalcScalar): (number | undefined)[] | undefined => {
+    if (typeof v !== 'string') return typeof v === 'number' ? [v] : [];
+    const dates = CALC_ISO_DATE.test(v.trim()) ? undefined : calcRegionDates(v.trim(), ev.date1904);
+    if (dates) return dates;
+    try {
+      return [textNumber(v)];
+    } catch (e) {
+      if (e !== CALC_UNSUPPORTED) throw e;
+      return undefined;
+    }
+  };
+  const same = (list: (number | undefined)[], x: number): boolean => list.some((y) => y !== undefined && calcNumberCompare(x, y) === 0);
+  if (typeof crit === 'string' && (op === '' || op === '=' || op === '<>')) {
+    const can = numbersOf(body);
+    if (!can || (can.length && calcRegionDates(body.trim(), ev.date1904) && !CALC_ISO_DATE.test(body.trim()))) {
+      // "10-20", "MAR5": a date in some regions. The same text is equal in all of them; a cell that can be the same date is not known here.
+      return (v) => {
+        const equal = typeof v === 'string' && calcTextEqual(v, body);
+        if (equal && op !== '<>') return true;
+        const x = numbersOf(v);
+        if (equal || !x || x.some((y) => y !== undefined && (!can || same(can, y)))) throw CALC_UNSUPPORTED;
+        return op === '<>';
+      };
+    }
+  }
+  const n = typeof crit === 'number' ? crit : textNumber(body);
+  if (n !== undefined) {
+    switch (op) {
+      case '<>':
+        return (v) => !(typeof v === 'number' && calcNumberCompare(v, n) === 0);
+      case '<':
+        return (v) => typeof v === 'number' && calcNumberCompare(v, n) < 0;
+      case '>':
+        return (v) => typeof v === 'number' && calcNumberCompare(v, n) > 0;
+      case '<=':
+        return (v) => typeof v === 'number' && calcNumberCompare(v, n) <= 0;
+      case '>=':
+        return (v) => typeof v === 'number' && calcNumberCompare(v, n) >= 0;
+      default:
+        // A text cell that shows the same number counts too.
+        return (v) => {
+          if (typeof v === 'string') {
+            const can = numbersOf(v);
+            if (can && !same(can, n)) return false;
+            const x = textNumber(v);
+            return x !== undefined && calcNumberCompare(x, n) === 0;
+          }
+          return typeof v === 'number' && calcNumberCompare(v, n) === 0;
+        };
+    }
+  }
+  if (body === '') {
+    if (op === '') return (v) => v === null || v === '';
+    if (op === '=') return (v) => v === null;
+    if (op === '<>') return (v) => v !== null;
+    return () => false;
+  }
+  if (/^(true|false)$/i.test(body)) {
+    const b = /^true$/i.test(body);
+    if (op === '' || op === '=') return (v) => v === b;
+    if (op === '<>') return (v) => v !== b;
+    return (v) => typeof v === 'boolean' && calcOrderTest(op, Number(v) - Number(b));
+  }
+  const err = CALC_ERRORS.get(body.toUpperCase());
+  if (err) {
+    if (op === '' || op === '=') return (v) => v === err;
+    if (op === '<>') return (v) => v !== err;
+    throw CALC_UNSUPPORTED;
+  }
+  if (op === '' || op === '=' || op === '<>') {
+    const equal = op !== '<>';
+    if (/[*?~]/.test(body)) {
+      if (body.includes('~~')) throw CALC_UNSUPPORTED; // Excel does not find "~x" with "~~x"
+      const w = calcWildcards(body);
+      return (v) => (typeof v === 'string' && calcWildMatch(w, v.toLowerCase())) === equal;
+    }
+    return (v) => (typeof v === 'string' && calcSameText(v, body)) === equal;
+  }
+  return (v) => typeof v === 'string' && calcOrderTest(op, calcTextCompare(v, body));
+}
+function calcOrderTest(op: string, d: number): boolean {
+  return op === '<' ? d < 0 : op === '>' ? d > 0 : op === '<=' ? d <= 0 : d >= 0;
+}
+
+/** The value a criterion looks for when it only asks for equal cells and its text is no number in any region; else undefined. */
+function calcCriterionKey(crit: CalcScalar): number | string | undefined {
+  if (typeof crit === 'number') return crit;
+  if (typeof crit !== 'string' || crit === '' || /^[<>=#]|[*?~]|^\d+$|^(?:true|false)$/i.test(crit)) return undefined;
+  if (calcLooseText(crit) !== crit.toLowerCase()) return undefined;
+  if (!/\d/.test(crit)) return crit;
+  try {
+    return calcTextNumber(crit, false) === undefined ? crit : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Calls `hit` for every position where all criteria match. `pairs`: range, criterion, ...; returns the empty cells past the used part that match too. */
+function calcMatches(ev: FormulaEvaluator, pairs: readonly CalcArg[], extra: CalcGrid | null, hit: (i: number, j: number) => void): number {
+  const grids: CalcGrid[] = [];
+  const tests: CalcTest[] = [];
+  for (let k = 0; k < pairs.length; k += 2) {
+    if (!(pairs[k] instanceof CalcRef)) throw pairs[k] instanceof CalcArray ? CALC_UNSUPPORTED : ERR.VALUE;
+    grids.push(ev.grid(pairs[k] as CalcRef));
+    tests.push(calcCriterion(pairs[k + 1] as CalcScalar, ev));
+  }
+  const { rows, cols } = grids[0];
+  if (grids.some((g) => g.rows !== rows || g.cols !== cols)) throw ERR.VALUE;
+  const all = extra ? [...grids, extra] : grids;
+  const usedRows = Math.min(rows, Math.max(...all.map((g) => g.usedRows)));
+  const usedCols = Math.min(cols, Math.max(...all.map((g) => g.usedCols)));
+  const key = calcCriterionKey(pairs[1] as CalcScalar);
+  const list = key === undefined ? undefined : ev.candidates(grids[0], key);
+  for (let n = 0; n < (list ? list.length : usedRows); n++) {
+    const i = list ? list[n] : n;
+    for (let j = 0; j < usedCols; j++) {
+      let ok = true;
+      for (let k = 0; ok && k < grids.length; k++) ok = tests[k](grids[k].at(i, j));
+      if (ok) hit(i, j);
+    }
+  }
+  return tests.every((t) => t(null)) ? rows * cols - usedRows * usedCols : 0;
+}
+
+/** Values of `target` (a range of any size: its upper left cell counts) where the criteria match; errors among them are thrown. */
+function calcMatchedNumbers(ev: FormulaEvaluator, target: CalcArg, pairs: readonly CalcArg[], sameSize: boolean): number[] {
+  if (!(target instanceof CalcRef) || !(pairs[0] instanceof CalcRef)) throw CALC_UNSUPPORTED;
+  let t = ev.grid(target);
+  const first = ev.grid(pairs[0]);
+  if (t.rows !== first.rows || t.cols !== first.cols) {
+    if (sameSize) throw ERR.VALUE;
+    const a = t.area as StaticRef;
+    const bottom = a.top + first.rows - 1;
+    const right = a.left + first.cols - 1;
+    if (bottom >= MAX_ROWS || right >= MAX_COLS) throw CALC_UNSUPPORTED;
+    // The bigger range is not in the formula's text, so its cells may be calculated later than this one: `cell` asks for them.
+    t = ev.grid(new CalcRef([{ ...a, bottom, right }]));
+  }
+  const out: number[] = [];
+  calcMatches(ev, pairs, t, (i, j) => {
+    const v = t.at(i, j);
+    if (typeof v === 'number') out.push(v);
+    else if (v instanceof CalcError) throw v;
+  });
+  return out;
+}
+
+// ----- calc functions -----
+// Argument kinds: n number, i number (Analysis ToolPak rules: no TRUE/FALSE, no range; j: checked by the function), s text, b TRUE/FALSE, v any value,
+// e any value or error, N numbers of an aggregate, A the same with text = 0 and TRUE = 1, r value as it is, R the same in
+// array mode. '?' starts the optional ones; '+' repeats the last kind, '++' the last two. An omitted optional argument is
+// undefined; an empty one (ROUND(1.5,)) counts as an empty cell, and as omitted for the kinds o (number) and p (TRUE/FALSE). Every function here was compared with Excel's own values.
+type CalcArg = any; // the kinds above say what each argument is
+type CalcRun = (a: CalcArg[], ev: FormulaEvaluator, mode: CalcMode) => CalcValue;
+interface CalcFunction {
+  kinds: string;
+  min: number;
+  max: number;
+  repeat: number;
+  /** Reads its single values as in a normal formula even inside SUMPRODUCT; arrays there differ between Excel versions. */
+  plain: boolean;
+  run: CalcRun;
+}
+const CALC_TABLE = new Map<string, CalcFunction>();
+function calcDefine(names: string, spec: string, run: CalcRun, plain = false): void {
+  const repeat = spec.endsWith('++') ? 2 : spec.endsWith('+') ? 1 : 0;
+  const body = spec.replace(/\++$/, '');
+  const required = body.indexOf('?');
+  const kinds = body.replace('?', '');
+  const def = { kinds, min: required < 0 ? kinds.length : required, max: repeat ? 255 : kinds.length, repeat, plain, run };
+  for (const name of names.split(' ')) CALC_TABLE.set(name, def);
+}
+
+/** Result of a formulajs function: its Error objects become error values; NaN or an unknown result = not supported. */
+function calcLib(f: (...args: never[]) => unknown): CalcRun {
+  const fn = f as unknown as (...args: unknown[]) => unknown;
+  return (a) => {
+    const v = fn(...a);
+    if (v instanceof Error) throw CALC_ERRORS.get(v.message) ?? CALC_UNSUPPORTED;
+    if (typeof v === 'number') {
+      if (Number.isNaN(v)) throw CALC_UNSUPPORTED;
+      return calcFinite(v);
+    }
+    if (typeof v !== 'string' && typeof v !== 'boolean') throw CALC_UNSUPPORTED;
+    return v;
+  };
+}
+
+/** An error given as a single value counts before the errors inside ranges. */
+function calcSingleErrors(a: readonly CalcValue[]): void {
+  for (const v of a) if (v instanceof CalcError) throw v;
+}
+
+// math
+const calcMath = (names: string, f: (x: number) => number, kind = 'n'): void => calcDefine(names, kind, ([x]) => calcFinite(f(x)));
+const calcAbove = (x: number, ok: boolean, e: CalcError = ERR.NUM): number => {
+  if (!ok) throw e;
+  return x;
+};
+calcMath('ABS', Math.abs);
+calcMath('SIGN', Math.sign);
+calcMath('SQRT', Math.sqrt);
+calcMath('EXP', Math.exp);
+calcMath('LN', Math.log);
+calcMath('LOG10', Math.log10);
+/** Excel reduces angles with a 66-bit pi and takes none from 2**27: SIN(PI()) is 1.22514845490862E-16. [sine, cosine] */
+const calcAngle = (x: number): [number, number] => {
+  const off = Math.round(calcAbove(x, Math.abs(x) < 2 ** 27) / (Math.PI / 2)) * 2.508278806335e-20;
+  const [s, c] = [Math.sin(x), Math.cos(x)];
+  return [s - c * off, c + s * off];
+};
+const calcTan = (x: number): number => {
+  const [s, c] = calcAngle(x);
+  return s / c;
+};
+calcMath('SIN', (x) => calcAngle(x)[0]);
+calcMath('COS', (x) => calcAngle(x)[1]);
+calcMath('TAN', calcTan);
+calcMath('ASIN', Math.asin);
+calcMath('ACOS', Math.acos);
+calcMath('ATAN', Math.atan);
+calcMath('SINH', Math.sinh);
+calcMath('COSH', Math.cosh);
+calcMath('TANH', Math.tanh);
+calcMath('ASINH', (x) => Math.sign(x) * Math.log(Math.abs(x) + Math.sqrt(x * x + 1)));
+calcMath('ACOSH', Math.acosh);
+calcMath('ATANH', Math.atanh);
+calcMath('DEGREES', (x) => (x * 180) / Math.PI);
+calcMath('RADIANS', (x) => (x * Math.PI) / 180);
+calcMath('SEC', (x) => 1 / calcAngle(x)[1]);
+calcMath('SECH', (x) => 1 / Math.cosh(x));
+calcMath('CSC', (x) => 1 / calcAngle(calcAbove(x, x !== 0, ERR.DIV0))[0]);
+calcMath('CSCH', (x) => 1 / Math.sinh(calcAbove(x, x !== 0, ERR.DIV0)));
+calcMath('COT', (x) => 1 / calcTan(calcAbove(x, x !== 0, ERR.DIV0)));
+calcMath('COTH', (x) => 1 / Math.tanh(calcAbove(x, x !== 0, ERR.DIV0)));
+calcMath('ACOT', (x) => (x === 0 ? Math.PI / 2 : Math.atan(1 / x) + (x < 0 ? Math.PI : 0)));
+calcMath('ACOTH', (x) => Math.atanh(1 / calcAbove(x, Math.abs(x) > 1)));
+calcMath('SQRTPI', (x) => Math.sqrt(x * Math.PI), 'i');
+calcMath('INT', calcFloor);
+calcMath('EVEN', (x) => 2 * calcRound(x / 2, 0, 'up'));
+calcMath('ODD', (x) => (x === 0 ? 1 : (2 * calcRound((Math.abs(x) + 1) / 2, 0, 'up') - 1) * Math.sign(x)));
+calcDefine('PI', '', () => Math.PI);
+calcDefine('LOG', 'n?n', ([x, base]) => {
+  if (x <= 0 || base <= 0) throw ERR.NUM;
+  if (base === 1) throw ERR.DIV0;
+  return calcFinite(base === undefined || base === 10 ? Math.log10(x) : base === null ? NaN : base === 2 ? Math.log2(x) : Math.log(x) / Math.log(base));
+});
+calcDefine('ATAN2', 'nn', ([x, y]) => (x === 0 && y === 0 ? ERR.DIV0 : Math.atan2(y, x)));
+calcDefine('POWER', 'nn', ([x, y]) => calcPower(x, y));
+/** The number of decimals: whole, inside what a number can hold. */
+const calcPlaces = (n: number): number => {
+  if (Math.abs(n) >= CALC_INT) throw CALC_UNSUPPORTED;
+  return Math.max(-400, Math.min(400, Math.trunc(n)));
+};
+calcDefine('ROUND', 'nn', ([x, n]) => calcFinite(calcRound(x, calcPlaces(n), 'half')));
+calcDefine('ROUNDUP', 'nn', ([x, n]) => calcFinite(calcRound(x, calcPlaces(n), 'up')));
+calcDefine('ROUNDDOWN', 'nn', ([x, n]) => calcFinite(calcRound(x, calcPlaces(n), 'down')));
+calcDefine('TRUNC', 'n?n', ([x, n]) => calcFinite(calcRound(x, calcPlaces(n ?? 0), 'down')));
+const calcMultiple = (x: number, step: number, up: boolean): number => {
+  const q = x / step;
+  return calcFinite((up ? -calcFloor(-q) : calcFloor(q)) * step);
+};
+calcDefine('CEILING', 'nn', ([x, s]) => (x === 0 || s === 0 ? 0 : x > 0 && s < 0 ? ERR.NUM : calcMultiple(x, s, true)));
+calcDefine('FLOOR', 'nn', ([x, s]) => (x === 0 ? 0 : s === 0 ? ERR.DIV0 : x > 0 && s < 0 ? ERR.NUM : calcMultiple(x, s, false)));
+calcDefine('CEILING.PRECISE ISO.CEILING', 'n?n', ([x, s]) => (s === 0 ? 0 : calcMultiple(x, Math.abs(s ?? 1), true)));
+calcDefine('FLOOR.PRECISE', 'n?n', ([x, s]) => (s === 0 ? 0 : calcMultiple(x, Math.abs(s ?? 1), false)));
+calcDefine('CEILING.MATH', 'n?nn', ([x, s, away]) => (s === 0 ? 0 : calcMultiple(x, Math.abs(s ?? 1), !(x < 0 && away))));
+calcDefine('FLOOR.MATH', 'n?nn', ([x, s, zero]) => (s === 0 ? 0 : calcMultiple(x, Math.abs(s ?? 1), !!(x < 0 && zero))));
+calcDefine('MROUND', 'ii', ([x, m]) => {
+  if (x === 0 || m === 0) return 0;
+  if (x * m < 0) throw ERR.NUM;
+  const q = x / m;
+  if (Math.abs(q - Math.floor(q) - 0.5) < 1e-9 && !Number.isInteger(m) && !Number.isInteger(m * 1024)) throw CALC_UNSUPPORTED; // a half that binary cannot hold
+  return calcFinite(Math.floor(q + 0.5) * m);
+});
+calcDefine('MOD', 'nn', ([x, d]) => {
+  if (d === 0) throw ERR.DIV0;
+  if (Math.abs(x / d) >= 1_125_900_000_000) throw ERR.NUM;
+  const r = x % d;
+  return calcFinite(r !== 0 && r < 0 !== d < 0 ? r + d : r);
+});
+calcDefine('QUOTIENT', 'ii', ([x, d]) => (d === 0 ? ERR.DIV0 : calcFinite(Math.trunc(x / d))));
+const calcFactorial = (n: number): number => {
+  let out = 1;
+  for (let i = 2; i <= n; i++) out *= i;
+  return out;
+};
+calcMath('FACT', (x) => calcFactorial(Math.trunc(calcAbove(x, x >= 0 && x < 171))));
+calcMath('FACTDOUBLE', (x) => {
+  let out = 1;
+  for (let i = Math.trunc(calcAbove(x, x >= -1 && x < 301)); i > 1; i -= 2) out *= i;
+  return out;
+}, 'i');
+const calcChoose = (n: number, k: number): number => {
+  let out = 1;
+  const m = Math.min(k, n - k);
+  for (let i = 1; i <= m; i++) out = out > 1e280 ? out * ((n - m + i) / i) : (out * (n - m + i)) / i;
+  return out < 2 ** 53 ? Math.round(out) : out;
+};
+/** Largest 32-bit number: from here many functions give an error. */
+const CALC_INT = 2 ** 31 - 1;
+const calcCounts = (n: number, k: number): [number, number] => {
+  if (n < 0 || k < 0 || n >= CALC_INT || k >= CALC_INT) throw ERR.NUM;
+  const p = [Math.trunc(n), Math.trunc(k)] as [number, number];
+  if (Math.min(p[1], p[0] - p[1]) > 1e6) throw CALC_UNSUPPORTED;
+  return p;
+};
+calcDefine('COMBIN', 'nn', ([x, y]) => {
+  const [n, k] = calcCounts(x, y);
+  return k > n ? ERR.NUM : calcFinite(calcChoose(n, k));
+});
+calcDefine('COMBINA', 'nn', ([x, y]) => {
+  const [n, k] = calcCounts(x, y);
+  return k === 0 ? 1 : n === 0 ? ERR.NUM : calcFinite(calcChoose(n + k - 1, k));
+});
+calcDefine('PERMUT', 'nn', ([x, y]) => {
+  const [n, k] = calcCounts(x, y);
+  if (k > n) throw ERR.NUM;
+  let out = 1;
+  for (let i = n - k + 1; i <= n && out < Infinity; i++) out *= i;
+  return calcFinite(out);
+});
+calcDefine('PERMUTATIONA', 'nn', ([x, y]) => {
+  const [n, k] = calcCounts(x, Math.trunc(y));
+  return calcFinite(Math.pow(n, k));
+});
+/** Whole, not negative numbers of a ToolPak list (GCD, LCM, MULTINOMIAL). */
+function calcWholeList(a: CalcArg[], ev: FormulaEvaluator): number[] {
+  const out: number[] = [];
+  const add = (v: CalcScalar): void => {
+    const n = ev.toolPak(v);
+    if (n < 0 || n >= 2 ** 53) throw ERR.NUM;
+    out.push(Math.trunc(n));
+  };
+  for (const v of a) {
+    if (v instanceof CalcRef) {
+      const cells = ev.array(v).data; // an empty cell counts as 0
+      if (cells.length === 1 && cells[0] === null) throw CALC_UNSUPPORTED;
+      cells.forEach(add);
+    } else if (v instanceof CalcArray) v.data.forEach(add);
+    else add(v);
+  }
+  return out;
+}
+const calcGcd = (a: number, b: number): number => {
+  while (b) [a, b] = [b, a % b];
+  return a;
+};
+calcDefine('GCD', 'r+', (a, ev) => calcWholeList(a, ev).reduce(calcGcd, 0));
+calcDefine('LCM', 'r+', (a, ev) => {
+  const list = calcWholeList(a, ev);
+  if (list.includes(0)) return 0;
+  const out = list.reduce((x, y) => (x / calcGcd(x, y)) * y, 1);
+  return out < 2 ** 53 ? out : ERR.NUM;
+});
+calcDefine('MULTINOMIAL', 'r+', (a, ev) => {
+  const list = calcWholeList(a, ev);
+  let out = 1;
+  let n = 0;
+  for (const k of list) out *= calcChoose((n += k), k);
+  if (n > 170) throw ERR.NUM;
+  if (n > 20) throw CALC_UNSUPPORTED; // Excel calculates it from factorials with a visible rounding error
+  return calcFinite(out);
+});
+calcDefine('RAND', '', (_, ev) => ev.draw());
+calcDefine('RANDBETWEEN', 'ii', ([lo, hi], ev) => {
+  const a = Math.ceil(lo);
+  const b = Math.floor(hi);
+  return a > b ? ERR.NUM : a + Math.floor(ev.draw() * (b - a + 1));
+});
+
+// sums
+/** Adds numbers as Excel does: in order, and the last step of a result that is only rounding noise gives 0. */
+function calcSum(list: readonly number[]): number {
+  let s = 0;
+  let before = 0;
+  for (const x of list) s = (before = s) + x;
+  return calcFinite(list.length > 1 ? calcSnap(s, before, list[list.length - 1]) : s);
+}
+const calcJoin = (a: CalcArg[]): number[] => (a.length === 1 ? a[0] : ([] as number[]).concat(...a));
+calcDefine('SUM', 'N+', (a) => calcSum(calcJoin(a)));
+calcDefine('SUMSQ', 'N+', (a) => calcFinite(calcJoin(a).reduce((s, x) => s + x * x, 0)));
+calcDefine('PRODUCT', 'N+', (a) => {
+  const list = calcJoin(a);
+  return calcFinite(list.length ? list.reduce((s, x) => s * x, 1) : 0);
+});
+calcDefine('SUMPRODUCT', 'R+', (a: CalcValue[], ev) => {
+  calcSingleErrors(a);
+  const grids = a.map((v) => ev.grid(v));
+  const { rows, cols } = grids[0];
+  if (a.length > 1 && rows * cols === 1 && grids.some((g) => g.at(0, 0) === null)) throw CALC_UNSUPPORTED;
+  if (grids.some((g) => g.rows !== rows || g.cols !== cols)) throw ERR.VALUE;
+  const usedRows = Math.min(...grids.map((g) => g.usedRows)); // an empty factor makes the product 0
+  const usedCols = Math.min(...grids.map((g) => g.usedCols));
+  let sum = 0;
+  let error = null as CalcError | null;
+  for (let i = 0; i < usedRows; i++) {
+    for (let j = 0; j < usedCols; j++) {
+      let p = 1;
+      for (const g of grids) {
+        const v = g.at(i, j);
+        if (v instanceof CalcError) error ??= v;
+        p *= typeof v === 'number' ? v : 0;
+      }
+      sum += p;
+    }
+  }
+  if (!error && (grids.length > 1 ? grids.some((g) => g.area && (g.usedRows > usedRows || g.usedCols > usedCols)) : false)) {
+    for (const v of a) if (v instanceof CalcRef) ev.each(v.areas, (x) => x instanceof CalcError && (error ??= x));
+  }
+  return error ?? calcFinite(sum);
+});
+/** Number pairs of two lists of the same size (cells with text, TRUE or nothing in either list are left out). */
+function calcPairs(x: CalcValue, y: CalcValue, ev: FormulaEvaluator): [number[], number[]] {
+  calcSingleErrors([x, y]);
+  const a = ev.array(x);
+  const b = ev.array(y);
+  if (a.data.length !== b.data.length) throw ERR.NA;
+  const xs: number[] = [];
+  const ys: number[] = [];
+  a.data.forEach((v, i) => {
+    const w = b.data[i];
+    if (v instanceof CalcError) throw v;
+    if (w instanceof CalcError) throw w;
+    if (typeof v !== 'number' || typeof w !== 'number') return;
+    xs.push(v);
+    ys.push(w);
+  });
+  return [xs, ys];
+}
+for (const [name, f] of Object.entries({ SUMX2MY2: (x: number, y: number) => x * x - y * y, SUMX2PY2: (x: number, y: number) => x * x + y * y, SUMXMY2: (x: number, y: number) => (x - y) ** 2 })) {
+  calcDefine(name, 'RR', ([x, y], ev) => {
+    const [xs, ys] = calcPairs(x, y, ev);
+    if (!xs.length) throw ERR.DIV0;
+    return calcFinite(xs.reduce((s, v, i) => s + f(v, ys[i]), 0));
+  });
+}
+calcDefine('MMULT', 'RR', ([x, y], ev) => {
+  const a = ev.array(x);
+  const b = ev.array(y);
+  if (a.cols !== b.rows || [...a.data, ...b.data].some((v) => typeof v !== 'number')) throw ERR.VALUE;
+  if (a.rows * a.cols * b.cols > 5e7) throw CALC_UNSUPPORTED;
+  const out: number[] = [];
+  for (let i = 0; i < a.rows; i++) {
+    for (let j = 0; j < b.cols; j++) {
+      let s = 0;
+      for (let k = 0; k < a.cols; k++) s += (a.at(i, k) as number) * (b.at(k, j) as number);
+      out.push(calcFinite(s));
+    }
+  }
+  return new CalcArray(a.rows, b.cols, out);
+});
+calcDefine('MDETERM', 'R', ([x], ev) => {
+  const a = ev.array(x);
+  if (a.rows !== a.cols || a.data.some((v) => typeof v !== 'number')) throw ERR.VALUE;
+  if (a.rows > 100) throw CALC_UNSUPPORTED;
+  const m = Array.from({ length: a.rows }, (_, i) => a.data.slice(i * a.cols, (i + 1) * a.cols) as number[]);
+  let det = 1;
+  for (let i = 0; i < m.length; i++) {
+    let p = i;
+    for (let k = i + 1; k < m.length; k++) if (Math.abs(m[k][i]) > Math.abs(m[p][i])) p = k;
+    if (m[p][i] === 0) return 0;
+    if (p !== i) {
+      [m[p], m[i]] = [m[i], m[p]];
+      det = -det;
+    }
+    det *= m[i][i];
+    for (let k = i + 1; k < m.length; k++) {
+      const f = m[k][i] / m[i][i];
+      for (let j = i; j < m.length; j++) m[k][j] -= f * m[i][j];
+    }
+  }
+  return calcFinite(det);
+});
+calcDefine('TRANSPOSE', 'R', ([x], ev, mode) => {
+  const a = ev.array(x);
+  if (!mode && a.data.length > 1) throw ERR.VALUE;
+  return new CalcArray(a.cols, a.rows, a.data.map((_, k) => a.at(k % a.rows, Math.floor(k / a.rows))));
+});
+
+// information
+const calcIs = (names: string, f: (v: CalcScalar) => boolean): void => calcDefine(names, 'e', ([v]) => f(v));
+calcIs('ISBLANK', (v) => v === null);
+calcIs('ISERROR', (v) => v instanceof CalcError);
+calcIs('ISERR', (v) => v instanceof CalcError && v !== ERR.NA);
+calcIs('ISNA', (v) => v === ERR.NA);
+calcIs('ISNUMBER', (v) => typeof v === 'number');
+calcIs('ISTEXT', (v) => typeof v === 'string');
+calcIs('ISNONTEXT', (v) => typeof v !== 'string');
+calcIs('ISLOGICAL', (v) => typeof v === 'boolean');
+calcDefine('ISEVEN', 'i', ([x]) => Math.trunc(x) % 2 === 0);
+calcDefine('ISODD', 'i', ([x]) => Math.trunc(x) % 2 !== 0);
+calcDefine('ISREF', 'r', ([v]) => v instanceof CalcRef);
+calcDefine('NA', '', () => ERR.NA);
+calcDefine('ERROR.TYPE', 'e', ([v]) => {
+  const i = ['#NULL!', '#DIV/0!', '#VALUE!', '#REF!', '#NAME?', '#NUM!', '#N/A'].indexOf(v instanceof CalcError ? v.code : '');
+  return i < 0 ? ERR.NA : i + 1;
+});
+calcDefine('TYPE', 'r', ([v], ev, mode) => {
+  const x = v instanceof CalcArray ? v : ev.scalar(v, mode);
+  return x instanceof CalcArray ? 64 : typeof x === 'string' ? 2 : typeof x === 'boolean' ? 4 : x instanceof CalcError ? 16 : 1;
+});
+/** N and T take the first cell of a range. */
+const calcFirst = (f: (v: CalcScalar) => CalcScalar): CalcRun => ([v], ev) =>
+  v instanceof CalcRef ? f(ev.cell(v.areas[0].sheet, v.areas[0].top, v.areas[0].left)) : ev.map1(v, f);
+calcDefine('N', 'r', calcFirst((v) => (v instanceof CalcError || typeof v === 'number' ? v : v === true ? 1 : 0)));
+calcDefine('T', 'r', calcFirst((v) => (v instanceof CalcError || typeof v === 'string' ? v : '')));
+
+// logical
+calcDefine('TRUE', '', () => true);
+calcDefine('FALSE', '', () => false);
+calcDefine('NOT', 'e', ([v], ev) => !ev.bool(v));
+/** TRUE/FALSE and numbers of the arguments (text and empty cells are left out); no value at all = #VALUE!. */
+function calcLogicals(a: CalcArg[], ev: FormulaEvaluator): boolean[] {
+  const out: boolean[] = [];
+  const add = (v: CalcScalar): void => {
+    if (v instanceof CalcError) throw v;
+    if (typeof v === 'boolean') out.push(v);
+    else if (typeof v === 'number') out.push(v !== 0);
+  };
+  calcSingleErrors(a);
+  for (const v of a) {
+    if (v instanceof CalcRef) ev.each(v.areas, add);
+    else if (v instanceof CalcArray) v.data.forEach(add);
+    else if (typeof v === 'string' && /^(true|false)$/i.test(v)) out.push(/^true$/i.test(v));
+    else if (v === null) out.push(false);
+    else add(v);
+  }
+  if (!out.length) throw ERR.VALUE;
+  return out;
+}
+calcDefine('AND', 'r+', (a, ev) => calcLogicals(a, ev).every(Boolean));
+calcDefine('OR', 'r+', (a, ev) => calcLogicals(a, ev).some(Boolean));
+calcDefine('XOR', 'r+', (a, ev) => calcLogicals(a, ev).filter(Boolean).length % 2 === 1);
+
+type CalcLazy = (ev: FormulaEvaluator, args: readonly (CalcNode | null)[], mode: CalcMode) => CalcValue;
+/** Functions that calculate only the arguments they need. */
+const CALC_LAZY = new Map<string, CalcLazy>();
+const calcInner = (mode: CalcMode): CalcMode => (mode === 1 ? 0 : mode);
+/** The value of a result argument: an omitted one is 0. */
+const calcResult = (ev: FormulaEvaluator, n: CalcNode | null, mode: CalcMode): CalcValue => (n === null ? 0 : ev.eval(n, mode));
+const calcCount = (args: readonly unknown[], min: number, max: number): void => {
+  if (args.length < min || args.length > max) throw CALC_UNSUPPORTED;
+};
+/** Element by element: `pick` says which of the values each element takes. */
+function calcPick(ev: FormulaEvaluator, test: CalcArray, values: CalcValue[], pick: (t: CalcScalar) => number): CalcValue {
+  const list = values.map((v) => ev.scalar(v, 2));
+  return ev.lift([test, ...list], (a) => a[pick(a[0]) + 1]);
+}
+CALC_LAZY.set('IF', (ev, args, mode) => {
+  calcCount(args, 2, 3);
+  const m = calcInner(mode);
+  const test = ev.scalar(calcResult(ev, args[0], m), m);
+  if (test instanceof CalcArray) {
+    return calcPick(ev, test, [calcResult(ev, args[1], m), args.length > 2 ? calcResult(ev, args[2], m) : false], (t) => (ev.bool(t) ? 0 : 1));
+  }
+  if (ev.bool(test)) return calcResult(ev, args[1], m);
+  return args.length > 2 ? calcResult(ev, args[2], m) : false;
+});
+const calcCatch = (caught: (v: CalcScalar) => boolean): CalcLazy => (ev, args, mode) => {
+  calcCount(args, 2, 2);
+  const m = calcInner(mode);
+  const v = ev.scalar(calcResult(ev, args[0], m), m);
+  if (v instanceof CalcArray) return calcPick(ev, v, [v, calcResult(ev, args[1], m)], (t) => (caught(t) ? 1 : 0));
+  return caught(v) ? calcResult(ev, args[1], m) : v;
+};
+CALC_LAZY.set('IFERROR', calcCatch((v) => v instanceof CalcError));
+CALC_LAZY.set('IFNA', calcCatch((v) => v === ERR.NA));
+CALC_LAZY.set('CHOOSE', (ev, args, mode) => {
+  calcCount(args, 2, 255);
+  const m = calcInner(mode);
+  const index = ev.scalar(calcResult(ev, args[0], m), m);
+  const pick = (v: CalcScalar): number => {
+    const i = Math.trunc(ev.num(v));
+    if (i < 1 || i >= args.length) throw ERR.VALUE;
+    return i - 1;
+  };
+  if (index instanceof CalcArray) return calcPick(ev, index, args.slice(1).map((n) => calcResult(ev, n, m)), pick);
+  return calcResult(ev, args[pick(index) + 1], m);
+});
+CALC_LAZY.set('IFS', (ev, args, mode) => {
+  if (args.length < 2 || args.length % 2) throw CALC_UNSUPPORTED;
+  const m = calcInner(mode);
+  for (let i = 0; i < args.length; i += 2) {
+    const t = ev.scalar(calcResult(ev, args[i], m), m);
+    if (t instanceof CalcArray) throw CALC_UNSUPPORTED;
+    if (ev.bool(t)) return calcResult(ev, args[i + 1], m);
+  }
+  return ERR.NA;
+});
+CALC_LAZY.set('SWITCH', (ev, args, mode) => {
+  calcCount(args, 3, 254);
+  const m = calcInner(mode);
+  const one = (n: CalcNode | null): CalcScalar => {
+    const v = ev.scalar(calcResult(ev, n, m), m);
+    if (v instanceof CalcArray) throw CALC_UNSUPPORTED;
+    if (v instanceof CalcError) throw v;
+    return v;
+  };
+  const key = one(args[0]);
+  let i = 1;
+  for (; i + 1 < args.length; i += 2) {
+    const v = one(args[i]);
+    if (typeof v !== typeof key && (v === null || key === null)) throw CALC_UNSUPPORTED; // an empty cell against a value
+    if (typeof v === typeof key && calcSame(key, v)) return calcResult(ev, args[i + 1], m);
+  }
+  return i < args.length ? calcResult(ev, args[i], m) : ERR.NA;
+});
+CALC_LAZY.set('LET', (ev, args, mode) => {
+  if (args.length < 3 || args.length % 2 === 0) throw CALC_UNSUPPORTED;
+  let first: Map<string, CalcValue> | null | undefined;
+  try {
+    for (let i = 0; i + 1 < args.length; i += 2) {
+      const n = args[i];
+      if (n?.k !== 'name' || n.sheet !== null) throw CALC_UNSUPPORTED;
+      const before = ev.setLocal(n.name, calcResult(ev, args[i + 1], mode));
+      if (first === undefined) first = before;
+    }
+    return calcResult(ev, args[args.length - 1], mode);
+  } finally {
+    if (first !== undefined) ev.restoreLocals(first);
+  }
+});
+/** The '@' operator in a file. */
+CALC_LAZY.set('SINGLE', (ev, args) => {
+  calcCount(args, 1, 1);
+  const v = ev.scalar(calcResult(ev, args[0], 0), 0);
+  return v instanceof CalcArray ? v.data[0] : v;
+});
+
+// criteria
+calcDefine('COUNTIF', 're', (a, ev) => {
+  let n = 0;
+  const rest = calcMatches(ev, a, null, () => n++);
+  return n + rest;
+});
+calcDefine('COUNTIFS', 're++', (a, ev) => {
+  if (a.length % 2) throw CALC_UNSUPPORTED;
+  let n = 0;
+  const rest = calcMatches(ev, a, null, () => n++);
+  return n + rest;
+});
+calcDefine('SUMIF', 're?r', ([range, crit, sum], ev) => calcSum(calcMatchedNumbers(ev, sum ?? range, [range, crit], false)));
+calcDefine('AVERAGEIF', 're?r', ([range, crit, sum], ev) => calcAverage(calcMatchedNumbers(ev, sum ?? range, [range, crit], false)));
+const calcIfs = (f: (list: number[]) => number): CalcRun => (a, ev) => {
+  if (a.length < 3 || a.length % 2 === 0) throw CALC_UNSUPPORTED;
+  return f(calcMatchedNumbers(ev, a[0], a.slice(1), true));
+};
+calcDefine('SUMIFS', 'rre++', calcIfs(calcSum));
+calcDefine('AVERAGEIFS', 'rre++', calcIfs((l) => calcAverage(l)));
+calcDefine('MAXIFS', 'rre++', calcIfs((l) => l.reduce((m, x) => Math.max(m, x), l.length ? -Infinity : 0)));
+calcDefine('MINIFS', 'rre++', calcIfs((l) => l.reduce((m, x) => Math.min(m, x), l.length ? Infinity : 0)));
+calcDefine('COUNTBLANK', 'r', ([v], ev) => {
+  if (!(v instanceof CalcRef)) throw ERR.VALUE;
+  let filled = 0;
+  ev.each(v.areas, (x) => x !== null && x !== '' && filled++);
+  return v.areas.reduce((n, a) => n + (a.bottom - a.top + 1) * (a.right - a.left + 1), 0) - filled;
+});
+
+// statistics
+function calcAverage(list: readonly number[]): number {
+  if (!list.length) throw ERR.DIV0;
+  return calcSum(list) / list.length;
+}
+const calcMean = (l: readonly number[]): number => l.reduce((s, x) => s + x, 0) / l.length;
+const calcSquares = (l: readonly number[]): number => {
+  const m = calcMean(l);
+  return l.reduce((s, x) => s + (x - m) ** 2, 0);
+};
+/** An aggregate over numbers; fewer than `least` numbers give `error`. */
+const calcStat = (names: string, f: (l: number[]) => number, least = 1, error: CalcError = ERR.DIV0, kind = 'N+'): void =>
+  calcDefine(names, kind, (a) => {
+    const list = calcJoin(a);
+    if (list.length < least) throw error;
+    return calcFinite(f(list));
+  });
+calcStat('AVERAGE', calcAverage);
+calcStat('AVERAGEA', calcAverage, 1, ERR.DIV0, 'A+');
+const calcMax = (l: number[]): number => l.reduce((m, x) => (x > m ? x : m), l.length ? -Infinity : 0);
+const calcMin = (l: number[]): number => l.reduce((m, x) => (x < m ? x : m), l.length ? Infinity : 0);
+calcStat('MAX', calcMax, 0);
+calcStat('MIN', calcMin, 0);
+calcStat('MAXA', calcMax, 0, ERR.NUM, 'A+');
+calcStat('MINA', calcMin, 0, ERR.NUM, 'A+');
+calcStat('VAR VAR.S', (l) => calcSquares(l) / (l.length - 1), 2);
+calcStat('VARP VAR.P', (l) => calcSquares(l) / l.length);
+calcStat('STDEV STDEV.S', (l) => Math.sqrt(calcSquares(l) / (l.length - 1)), 2);
+calcStat('STDEVP STDEV.P', (l) => Math.sqrt(calcSquares(l) / l.length));
+calcStat('VARA', (l) => calcSquares(l) / (l.length - 1), 2, ERR.DIV0, 'A+');
+calcStat('VARPA', (l) => calcSquares(l) / l.length, 1, ERR.DIV0, 'A+');
+calcStat('STDEVA', (l) => Math.sqrt(calcSquares(l) / (l.length - 1)), 2, ERR.DIV0, 'A+');
+calcStat('STDEVPA', (l) => Math.sqrt(calcSquares(l) / l.length), 1, ERR.DIV0, 'A+');
+calcStat('DEVSQ', calcSquares, 1, ERR.NUM);
+calcStat('AVEDEV', (l) => {
+  const m = calcMean(l);
+  return l.reduce((s, x) => s + Math.abs(x - m), 0) / l.length;
+}, 1, ERR.NUM);
+calcStat('GEOMEAN', (l) => Math.exp(l.reduce((s, x) => s + Math.log(calcAbove(x, x > 0)), 0) / l.length), 1, ERR.NUM);
+calcStat('HARMEAN', (l) => l.length / l.reduce((s, x) => s + 1 / calcAbove(x, x > 0), 0), 1, ERR.NA);
+/** Sum of ((x - mean) / deviation) ** power. */
+const calcMoment = (l: number[], power: number, sample: boolean): number => {
+  const m = calcMean(l);
+  const sd = Math.sqrt(calcSquares(l) / (l.length - (sample ? 1 : 0)));
+  if (sd === 0) throw ERR.DIV0;
+  return l.reduce((s, x) => s + ((x - m) / sd) ** power, 0);
+};
+calcStat('SKEW', (l) => (calcMoment(l, 3, true) * l.length) / ((l.length - 1) * (l.length - 2)), 3);
+calcStat('SKEW.P', (l) => calcMoment(l, 3, false) / l.length, 3);
+calcStat('KURT', (l) => {
+  const n = l.length;
+  return (calcMoment(l, 4, true) * n * (n + 1)) / ((n - 1) * (n - 2) * (n - 3)) - (3 * (n - 1) ** 2) / ((n - 2) * (n - 3));
+}, 4);
+calcDefine('COUNT', 'r+', (a, ev) => {
+  let n = 0;
+  const add = (v: CalcScalar): void => void (typeof v === 'number' && n++);
+  for (const v of a) {
+    if (v instanceof CalcRef) ev.each(v.areas, add);
+    else if (v instanceof CalcArray) v.data.forEach(add);
+    else if (typeof v === 'string' ? calcTextNumber(v, ev.date1904) !== undefined : !(v instanceof CalcError)) n++;
+  }
+  return n;
+});
+calcDefine('COUNTA', 'r+', (a, ev) => {
+  let n = 0;
+  for (const v of a) {
+    if (v instanceof CalcRef) ev.each(v.areas, (x) => x !== null && n++);
+    else n += v instanceof CalcArray ? v.data.length : 1;
+  }
+  return n;
+});
+const calcSorted = (l: number[]): number[] => Array.from(Float64Array.from(l).sort());
+/** The value at a (broken) position of a sorted list, counted from 1 (Excel's rounding of the fraction needs that). */
+const calcBetween = (s: number[], pos: number): number => {
+  const i = Math.floor(pos);
+  return i < s.length ? s[i - 1] + (pos - i) * (s[i] - s[i - 1]) : s[s.length - 1];
+};
+calcStat('MEDIAN', (l) => {
+  const s = calcSorted(l);
+  const h = s.length >> 1;
+  return s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2;
+}, 1, ERR.NUM);
+calcDefine('MODE MODE.SNGL', 'R+', (a: CalcValue[], ev) => {
+  const count = new Map<number, number>();
+  for (const v of a) {
+    // One value alone must be a number (Excel gives #VALUE! or #N/A for the others: not calculated).
+    const one = v instanceof CalcRef ? ev.scalar(v, 2) : v;
+    if (!(one instanceof CalcArray) && typeof one !== 'number') throw CALC_UNSUPPORTED;
+    for (const x of ev.numbers(v)) count.set(x, (count.get(x) ?? 0) + 1);
+  }
+  let best: number | undefined;
+  let most = 1;
+  for (const [x, n] of count) if (n > most) [best, most] = [x, n];
+  return best ?? ERR.NA;
+});
+const calcNth = (name: string, whole: 'up' | 'down', f: (s: number[], k: number) => number): void =>
+  calcDefine(name, 'Nn', ([l, k]) => {
+    const i = calcRound(k, 0, whole);
+    if (k < 1 || i > l.length) throw ERR.NUM;
+    return f(calcSorted(l), i);
+  });
+calcNth('LARGE', 'up', (s, k) => s[s.length - k]);
+calcNth('SMALL', 'down', (s, k) => s[k - 1]);
+const calcRankBy = (average: boolean): CalcRun => ([x, ref, up], ev) => {
+  if (!(ref instanceof CalcRef)) throw CALC_UNSUPPORTED;
+  let before = 0;
+  let same = 0;
+  if (ref.areas.length === 1) {
+    const all = ev.sortedNumbers(ref);
+    const below = (past: boolean): number => {
+      let lo = 0;
+      let hi = all.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (past ? all[mid] <= x : all[mid] < x) lo = mid + 1;
+        else hi = mid;
+      }
+      return lo;
+    };
+    const [from, to] = [below(false), below(true)];
+    same = to - from;
+    before = up ? from : all.length - to;
+  } else {
+    for (const v of ev.numbers(ref)) {
+      if (v === x) same++;
+      else if (up ? v < x : v > x) before++;
+    }
+  }
+  if (!same) throw ERR.NA;
+  return before + 1 + (average ? (same - 1) / 2 : 0);
+};
+calcDefine('RANK RANK.EQ', 'nr?n', calcRankBy(false));
+calcDefine('RANK.AVG', 'nr?n', calcRankBy(true));
+/** Quarter as a share of 1. */
+const calcQuarter = (q: number): number => Math.trunc(calcAbove(q, q >= 0 && q < 5)) / 4;
+const calcPercentile = (l: number[], k: number, exclusive: boolean): number => {
+  if (!l.length || k < 0 || k > 1) throw ERR.NUM;
+  const pos = exclusive ? k * (l.length + 1) : k * (l.length - 1) + 1;
+  if (pos < 1 || pos > l.length) throw ERR.NUM;
+  return calcFinite(calcBetween(calcSorted(l), pos));
+};
+calcDefine('PERCENTILE PERCENTILE.INC', 'Nn', ([l, k]) => calcPercentile(l, k, false));
+calcDefine('PERCENTILE.EXC', 'Nn', ([l, k]) => calcPercentile(l, k, true));
+calcDefine('QUARTILE QUARTILE.INC', 'Nn', ([l, q]) => calcPercentile(l, calcQuarter(q), false));
+calcDefine('QUARTILE.EXC', 'Nn', ([l, q]) => calcPercentile(l, calcQuarter(q), true));
+const calcPercentRank = (exclusive: boolean): CalcRun => ([list, x, digits], ev) => {
+  calcListOnly(list);
+  const s = calcSorted(ev.numbers(list));
+  const places = Math.trunc(digits ?? 3);
+  if (!s.length) throw ERR.NA;
+  if (x < s[0] || x > s[s.length - 1]) throw ERR.NA;
+  if (places < 1) throw ERR.NUM;
+  if (places > 15) throw CALC_UNSUPPORTED;
+  let i = 0;
+  while (i + 1 < s.length && s[i + 1] <= x) i++;
+  while (i > 0 && s[i - 1] === s[i] && s[i] === x) i--;
+  const pos = s[i] === x ? i : i + (x - s[i]) / (s[i + 1] - s[i]);
+  if (!exclusive && s.length === 1) return 1;
+  return calcRound(exclusive ? (pos + 1) / (s.length + 1) : pos / (s.length - 1), places, 'down');
+};
+calcDefine('PERCENTRANK PERCENTRANK.INC', 'rn?n', calcPercentRank(false));
+calcDefine('PERCENTRANK.EXC', 'rn?n', calcPercentRank(true));
+calcDefine('TRIMMEAN', 'Nn', ([l, share]) => {
+  if (!l.length || share < 0 || share >= 1) throw ERR.NUM;
+  const cut = Math.floor((l.length * share) / 2 + 1e-12);
+  return calcMean(calcSorted(l).slice(cut, l.length - cut));
+});
+/** Sums of two paired lists around their means. */
+interface CalcPairSums {
+  n: number;
+  mx: number;
+  my: number;
+  xx: number;
+  yy: number;
+  xy: number;
+}
+const calcPaired = (names: string, f: (p: CalcPairSums) => number, least: number, swap = false): void =>
+  calcDefine(names, 'RR', ([a, b], ev) => {
+    const [xs, ys] = swap ? calcPairs(b, a, ev) : calcPairs(a, b, ev);
+    if (!xs.length && ev.array(a).data.length === 1) throw CALC_UNSUPPORTED;
+    if (xs.length < least) throw ERR.DIV0;
+    return calcFinite(f(calcPairSums(xs, ys)));
+  });
+function calcPairSums(xs: number[], ys: number[]): CalcPairSums {
+  const mx = calcMean(xs);
+  const my = calcMean(ys);
+  return { n: xs.length, mx, my, xx: calcSquares(xs), yy: calcSquares(ys), xy: xs.reduce((s, x, i) => s + (x - mx) * (ys[i] - my), 0) };
+}
+const calcOver = (a: number, b: number): number => a / calcAbove(b, b !== 0, ERR.DIV0);
+calcPaired('CORREL PEARSON', (p) => calcOver(p.xy, Math.sqrt(p.xx * p.yy)), 1);
+calcPaired('RSQ', (p) => calcOver(p.xy ** 2, p.xx * p.yy), 1);
+calcPaired('COVAR COVARIANCE.P', (p) => p.xy / p.n, 1);
+calcPaired('COVARIANCE.S', (p) => p.xy / (p.n - 1), 2);
+calcPaired('SLOPE', (p) => calcOver(p.xy, p.xx), 1, true);
+calcPaired('INTERCEPT', (p) => p.my - calcOver(p.xy, p.xx) * p.mx, 1, true);
+calcPaired('STEYX', (p) => Math.sqrt(Math.max(0, p.yy - calcOver(p.xy ** 2, p.xx)) / (p.n - 2)), 3, true);
+calcDefine('FORECAST FORECAST.LINEAR', 'nRR', ([x, ys, xs], ev) => {
+  const [a, b] = calcPairs(xs, ys, ev);
+  if (!a.length) throw ev.array(xs).data.length === 1 ? CALC_UNSUPPORTED : ERR.DIV0;
+  const p = calcPairSums(a, b);
+  return calcFinite(p.my + calcOver(p.xy, p.xx) * (x - p.mx));
+});
+calcDefine('STANDARDIZE', 'nnn', ([x, m, sd]) => (sd <= 0 ? ERR.NUM : calcFinite((x - m) / sd)));
+calcMath('FISHER', (x) => Math.log((1 + calcAbove(x, Math.abs(x) < 1)) / (1 - x)) / 2);
+calcMath('FISHERINV', (x) => (x > 300 ? 1 : (Math.exp(2 * x) - 1) / (Math.exp(2 * x) + 1)));
+/** Excel reads single values here by rules of their own: not calculated. */
+const calcListOnly = (v: CalcValue): void => {
+  if (!(v instanceof CalcRef || v instanceof CalcArray || v instanceof CalcError)) throw CALC_UNSUPPORTED;
+};
+calcDefine('FREQUENCY', 'RR', ([data, bins], ev) => {
+  calcListOnly(data);
+  calcListOnly(bins);
+  const limits = ev.numbers(bins);
+  if (!limits.length) throw CALC_UNSUPPORTED;
+  const order = limits.map((_, i) => i).sort((a, b) => limits[a] - limits[b]);
+  const out = new Array<number>(limits.length + 1).fill(0);
+  for (const x of ev.numbers(data)) {
+    const k = order.find((i) => x <= limits[i]);
+    out[k ?? limits.length]++;
+  }
+  return new CalcArray(out.length, 1, out);
+});
+
+// SUBTOTAL, AGGREGATE
+const CALC_SUBTOTALS = ['AVERAGE', 'COUNT', 'COUNTA', 'MAX', 'MIN', 'PRODUCT', 'STDEV.S', 'STDEV.P', 'SUM', 'VAR.S', 'VAR.P', 'MEDIAN', 'MODE.SNGL', 'LARGE', 'SMALL', 'PERCENTILE.INC', 'QUARTILE.INC', 'PERCENTILE.EXC', 'QUARTILE.EXC'];
+/** The cells an aggregate reads, as one column. */
+function calcVisible(ev: FormulaEvaluator, refs: CalcValue[], o: { hidden: boolean; errors: boolean; nested: boolean }): CalcArray {
+  const out: CalcScalar[] = [];
+  for (const ref of refs) {
+    if (!(ref instanceof CalcRef) || ref.is3D) throw ERR.VALUE;
+    ev.each(ref.areas, (v, sheet, r, c) => {
+      const hide = ev.hidden(sheet, r);
+      if (v === null || hide === 'filtered' || (hide && o.hidden)) return;
+      if (o.nested && ev.flagsAt(sheet, r, c) & CalcFlag.Subtotal) return;
+      if (o.errors && v instanceof CalcError) return;
+      out.push(v);
+    });
+  }
+  return new CalcArray(out.length, 1, out);
+}
+calcDefine('SUBTOTAL', 'nr+', ([code, ...refs], ev, mode) => {
+  const k = Math.trunc(code);
+  const fn = k > 100 ? k - 100 : k;
+  if (fn < 1 || fn > 11) throw ERR.VALUE;
+  const data = calcVisible(ev, refs, { hidden: k > 100, errors: false, nested: true });
+  const def = CALC_TABLE.get(CALC_SUBTOTALS[fn - 1]) as CalcFunction;
+  return def.run([def.kinds === 'N' ? ev.numbers(data) : data], ev, mode);
+}, true);
+calcDefine('AGGREGATE', 'nnr+', ([code, option, ...rest], ev, mode) => {
+  const fn = Math.trunc(code);
+  const opt = Math.trunc(option);
+  if (fn < 1 || fn > 19 || opt < 0 || opt > 7) throw ERR.VALUE;
+  const def = CALC_TABLE.get(CALC_SUBTOTALS[fn - 1]) as CalcFunction;
+  const o = { hidden: opt % 2 === 1, errors: [2, 3, 6, 7].includes(opt), nested: opt < 4 };
+  if (fn > 13) {
+    if (rest.length !== 2 || !(rest[0] instanceof CalcRef)) throw CALC_UNSUPPORTED; // over an array: only in array mode, not recorded
+    const k = ev.scalar(rest[1], 0);
+    if (k instanceof CalcArray) throw CALC_UNSUPPORTED;
+    return def.run([ev.numbers(calcVisible(ev, [rest[0]], o)), ev.num(k)], ev, mode);
+  }
+  const data = calcVisible(ev, rest, o);
+  return def.run([def.kinds === 'N' ? ev.numbers(data) : data], ev, mode);
+}, true);
+
+// distributions: the incomplete gamma and beta functions to 15 digits (formulajs has 8 correct digits here)
+const CALC_LANCZOS = [0.99999999999980993, 676.5203681218851, -1259.1392167224028, 771.32342877765313, -176.61502916214059, 12.507343278686905, -0.13857109526572012, 9.9843695780195716e-6, 1.5056327351493116e-7];
+function calcGammaLn(x: number): number {
+  if (x < 0.5) return Math.log(Math.PI / Math.abs(Math.sin(Math.PI * x))) - calcGammaLn(1 - x);
+  if (Number.isInteger(x) && x < 171) return Math.log(calcFactorial(x - 1));
+  const y = x - 1;
+  let s = CALC_LANCZOS[0];
+  for (let i = 1; i < 9; i++) s += CALC_LANCZOS[i] / (y + i);
+  const t = y + 7.5;
+  return 0.5 * Math.log(2 * Math.PI) + (y + 0.5) * Math.log(t) - t + Math.log(s);
+}
+/** Regularized incomplete gamma: [lower P, upper Q]. */
+function calcGammaPQ(a: number, x: number): [number, number] {
+  if (x <= 0) return [0, 1];
+  const front = Math.exp(a * Math.log(x) - x - calcGammaLn(a));
+  if (x < a + 1) {
+    let term = 1 / a;
+    let sum = term;
+    for (let n = 1; n < 100_000 && Math.abs(term) > Math.abs(sum) * 1e-17; n++) sum += term *= x / (a + n);
+    return [sum * front, 1 - sum * front];
+  }
+  let b = x + 1 - a;
+  let c = 1e300;
+  let d = 1 / b;
+  let h = d;
+  for (let i = 1; i < 100_000; i++) {
+    const an = -i * (i - a);
+    b += 2;
+    d = 1 / (an * d + b || 1e-300);
+    c = b + an / c || 1e-300;
+    h *= d * c;
+    if (Math.abs(d * c - 1) < 1e-16) break;
+  }
+  return [1 - front * h, front * h];
+}
+/** Regularized incomplete beta: [I, 1 - I]. */
+function calcBetaI(x: number, a: number, b: number): [number, number] {
+  if (x <= 0) return [0, 1];
+  if (x >= 1) return [1, 0];
+  if (x > (a + 1) / (a + b + 2)) return calcBetaI(1 - x, b, a).reverse() as [number, number];
+  const front = Math.exp(calcGammaLn(a + b) - calcGammaLn(a) - calcGammaLn(b) + a * Math.log(x) + b * Math.log1p(-x)) / a;
+  let c = 1;
+  let d = 1 / (1 - ((a + b) * x) / (a + 1) || 1e-300);
+  let h = d;
+  for (let m = 1; m < 100_000; m++) {
+    for (const k of [(m * (b - m) * x) / ((a + 2 * m - 1) * (a + 2 * m)), (-(a + m) * (a + b + m) * x) / ((a + 2 * m) * (a + 2 * m + 1))]) {
+      d = 1 / (1 + k * d || 1e-300);
+      c = 1 + k / c || 1e-300;
+      h *= d * c;
+    }
+    if (Math.abs(d * c - 1) < 1e-16) break;
+  }
+  return [front * h, 1 - front * h];
+}
+/** The x where the rising function f reaches p (bisection down to neighbouring numbers). */
+function calcInverse(f: (x: number) => number, p: number, lo: number, hi: number): number {
+  while (hi < 1e300 && f(hi) < p) {
+    lo = hi;
+    hi *= 2;
+  }
+  while (lo < 0 && lo > -1e300 && f(lo) > p) {
+    hi = lo;
+    lo *= 2;
+  }
+  for (let i = 0; i < 1100; i++) {
+    const mid = (lo + hi) / 2;
+    if (mid <= lo || mid >= hi) break;
+    if (f(mid) < p) lo = mid;
+    else hi = mid;
+  }
+  return Math.abs(f(lo) - p) <= Math.abs(f(hi) - p) ? lo : hi;
+}
+const calcErfc = (x: number): number => (x < 0 ? 1 + calcGammaPQ(0.5, x * x)[0] : calcGammaPQ(0.5, x * x)[1]);
+const calcErf = (x: number): number => Math.sign(x) * calcGammaPQ(0.5, x * x)[0];
+const calcNormal = (z: number): number => calcErfc(-z / Math.SQRT2) / 2;
+const calcNormalInv = (p: number): number => {
+  if (p <= 0 || p >= 1) throw ERR.NUM;
+  return p === 0.5 ? 0 : p < 0.5 ? calcInverse(calcNormal, p, -1, 0) : -calcInverse(calcNormal, 1 - p, -1, 0);
+};
+const calcDensity = (z: number): number => Math.exp((-z * z) / 2) / Math.sqrt(2 * Math.PI);
+calcMath('ERF.PRECISE', calcErf, 'i');
+calcMath('ERFC ERFC.PRECISE', calcErfc, 'i');
+calcDefine('ERF', 'i?i', ([a, b]) => (b === undefined ? calcErf(a) : calcErf(b) - calcErf(a)));
+calcMath('PHI', calcDensity);
+calcMath('GAUSS', (z) => {
+  if (z !== 0 && Math.abs(z) < 0.01) throw CALC_UNSUPPORTED; // Excel loses digits here
+  return calcNormal(z) - 0.5;
+});
+calcMath('GAMMALN GAMMALN.PRECISE', (x) => calcGammaLn(calcAbove(x, x > 0)));
+calcMath('GAMMA', (x) => {
+  if (x === 0 || (x < 0 && Number.isInteger(x))) throw ERR.NUM;
+  if (Number.isInteger(x) && x < 171) return calcFactorial(x - 1);
+  return (x < 0 && Math.floor(x) % 2 !== 0 ? -1 : 1) * Math.exp(calcGammaLn(x));
+});
+calcDefine('NORM.DIST NORMDIST', 'nnnb', ([x, m, sd, sum]) => (sd <= 0 ? ERR.NUM : sum ? calcNormal((x - m) / sd) : calcDensity((x - m) / sd) / sd));
+calcDefine('NORM.S.DIST', 'nb', ([z, sum]) => (sum ? calcNormal(z) : calcDensity(z)));
+calcMath('NORMSDIST', calcNormal);
+calcDefine('NORM.INV NORMINV', 'nnn', ([p, m, sd]) => (sd <= 0 ? ERR.NUM : m + sd * calcNormalInv(p)));
+calcMath('NORM.S.INV NORMSINV', calcNormalInv);
+calcDefine('LOGNORM.DIST', 'nnnb', ([x, m, sd, sum]) => (x <= 0 || sd <= 0 ? ERR.NUM : sum ? calcNormal((Math.log(x) - m) / sd) : calcDensity((Math.log(x) - m) / sd) / (sd * x)));
+calcDefine('LOGNORMDIST', 'nnn', ([x, m, sd]) => (x <= 0 || sd <= 0 ? ERR.NUM : calcNormal((Math.log(x) - m) / sd)));
+calcDefine('LOGNORM.INV LOGINV', 'nnn', ([p, m, sd]) => (sd <= 0 ? ERR.NUM : calcFinite(Math.exp(m + sd * calcNormalInv(p)))));
+calcDefine('CONFIDENCE.NORM CONFIDENCE', 'nnn', ([a, sd, n]) => (sd <= 0 || n < 1 || a >= 1 ? ERR.NUM : (-calcNormalInv(a / 2) * sd) / Math.sqrt(Math.trunc(n))));
+/** Degrees of freedom: a whole number from 1. */
+const calcDf = (x: number): number => {
+  if (x > 1000 && x <= 1e10) throw CALC_UNSUPPORTED; // Excel itself is not exact there
+  return Math.trunc(calcAbove(x, x >= 1 && x <= 1e10));
+};
+/** P(|T| > t) for t >= 0. */
+const calcT2 = (t: number, df: number): number => calcBetaI(df / (df + t * t), df / 2, 0.5)[0];
+const calcTLeft = (t: number, df: number): number => (t < 0 ? calcT2(-t, df) / 2 : 1 - calcT2(t, df) / 2);
+const calcT2Inv = (p: number, df: number): number => (p === 1 ? 0 : calcInverse((t) => -calcT2(t, df), -p, 0, 1));
+calcDefine('T.DIST', 'nnb', ([t, n, sum]) => {
+  const df = calcDf(n);
+  if (sum) return calcTLeft(t, df);
+  return Math.exp(calcGammaLn((df + 1) / 2) - calcGammaLn(df / 2) - ((df + 1) / 2) * Math.log1p((t * t) / df)) / Math.sqrt(df * Math.PI);
+});
+calcDefine('T.DIST.2T', 'nn', ([t, n]) => (t < 0 ? ERR.NUM : calcT2(t, calcDf(n))));
+calcDefine('T.DIST.RT', 'nn', ([t, n]) => calcTLeft(-t, calcDf(n)));
+calcDefine('TDIST', 'nnn', ([t, n, tails]) => {
+  const k = Math.trunc(tails);
+  if (t < 0 || (k !== 1 && k !== 2)) throw ERR.NUM;
+  return (calcT2(t, calcDf(n)) * k) / 2;
+});
+calcDefine('T.INV', 'nn', ([p, n]) => {
+  const df = calcDf(n);
+  if (p <= 0 || p >= 1) throw ERR.NUM;
+  return p === 0.5 ? 0 : p < 0.5 ? -calcT2Inv(2 * p, df) : calcT2Inv(2 * (1 - p), df);
+});
+calcDefine('T.INV.2T', 'nn', ([p, n]) => (p <= 0 || p > 1 ? ERR.NUM : calcT2Inv(p, calcDf(n))));
+calcDefine('TINV', 'nn', ([p, n]) => {
+  if (p > 1) throw CALC_UNSUPPORTED;
+  return p <= 0 ? ERR.NUM : calcT2Inv(p, calcDf(n));
+});
+calcDefine('CONFIDENCE.T', 'nnn', ([a, sd, n]) => {
+  if (a <= 0 || a >= 1 || sd <= 0 || n < 1) throw ERR.NUM;
+  if (Math.trunc(n) === 1) throw ERR.DIV0;
+  return (calcT2Inv(a, Math.trunc(n) - 1) * sd) / Math.sqrt(Math.trunc(n));
+});
+calcDefine('CHISQ.DIST', 'nnb', ([x, n, sum]) => {
+  const k = calcDf(n) / 2;
+  if (x < 0) throw ERR.NUM;
+  if (sum) return calcGammaPQ(k, x / 2)[0];
+  return calcFinite(Math.exp((k - 1) * Math.log(x / 2) - x / 2 - calcGammaLn(k)) / 2);
+});
+calcDefine('CHISQ.DIST.RT CHIDIST', 'nn', ([x, n]) => (x < 0 ? ERR.NUM : calcGammaPQ(calcDf(n) / 2, x / 2)[1]));
+calcDefine('CHISQ.INV', 'nn', ([p, n]) => (p < 0 || p >= 1 ? ERR.NUM : 2 * calcInverse((x) => calcGammaPQ(calcDf(n) / 2, x)[0], p, 0, 1)));
+calcDefine('CHISQ.INV.RT CHIINV', 'nn', ([p, n]) => (p <= 0 || p > 1 ? ERR.NUM : 2 * calcInverse((x) => -calcGammaPQ(calcDf(n) / 2, x)[1], -p, 0, 1)));
+/** F distribution: [left, right]. */
+const calcF = (x: number, a: number, b: number): [number, number] => calcBetaI((a * x) / (a * x + b), a / 2, b / 2);
+calcDefine('F.DIST', 'nnnb', ([x, n1, n2, sum]) => {
+  const a = calcDf(n1);
+  const b = calcDf(n2);
+  if (x < 0) throw ERR.NUM;
+  if (sum) return calcF(x, a, b)[0];
+  const ln = calcGammaLn((a + b) / 2) - calcGammaLn(a / 2) - calcGammaLn(b / 2) + (a / 2) * Math.log(a / b) + (a / 2 - 1) * Math.log(x) - ((a + b) / 2) * Math.log1p((a * x) / b);
+  return calcFinite(Math.exp(ln));
+});
+calcDefine('F.DIST.RT FDIST', 'nnn', ([x, a, b]) => (x < 0 ? ERR.NUM : calcF(x, calcDf(a), calcDf(b))[1]));
+calcDefine('F.INV', 'nnn', ([p, a, b]) => (p < 0 || p >= 1 ? ERR.NUM : calcInverse((x) => calcF(x, calcDf(a), calcDf(b))[0], p, 0, 1)));
+calcDefine('F.INV.RT FINV', 'nnn', ([p, a, b]) => (p <= 0 || p > 1 ? ERR.NUM : calcInverse((x) => -calcF(x, calcDf(a), calcDf(b))[1], -p, 0, 1)));
+calcDefine('GAMMA.DIST GAMMADIST', 'nnnb', ([x, a, b, sum]) => {
+  if (x < 0 || a <= 0 || b <= 0) throw ERR.NUM;
+  if (sum) return calcGammaPQ(a, x / b)[0];
+  return calcFinite(Math.exp((a - 1) * Math.log(x / b) - x / b - calcGammaLn(a)) / b);
+});
+calcDefine('GAMMA.INV GAMMAINV', 'nnn', ([p, a, b]) => (p < 0 || p >= 1 || a <= 0 || b <= 0 ? ERR.NUM : b * calcInverse((x) => calcGammaPQ(a, x)[0], p, 0, 1)));
+const calcBetaArgs = (x: number, a: number, b: number, lo: number, hi: number): number => {
+  if (a <= 0 || b <= 0 || x < lo || x > hi || lo >= hi) throw ERR.NUM;
+  return (x - lo) / (hi - lo);
+};
+calcDefine('BETA.DIST', 'nnnb?nn', ([x, a, b, sum, lo, hi]) => {
+  const z = calcBetaArgs(x, a, b, lo ?? 0, hi ?? 1);
+  if (sum) return calcBetaI(z, a, b)[0];
+  return calcFinite(Math.exp(calcGammaLn(a + b) - calcGammaLn(a) - calcGammaLn(b) + (a - 1) * Math.log(z) + (b - 1) * Math.log1p(-z)) / ((hi ?? 1) - (lo ?? 0)));
+});
+calcDefine('BETADIST', 'nnn?nn', ([x, a, b, lo, hi]) => calcBetaI(calcBetaArgs(x, a, b, lo ?? 0, hi ?? 1), a, b)[0]);
+calcDefine('BETA.INV BETAINV', 'nnn?nn', ([p, a, b, lo, hi]) => {
+  if (p <= 0 || p >= 1 || a <= 0 || b <= 0 || (lo ?? 0) >= (hi ?? 1)) throw ERR.NUM;
+  return (lo ?? 0) + ((hi ?? 1) - (lo ?? 0)) * calcInverse((x) => calcBetaI(x, a, b)[0], p, 0, 1);
+});
+/** P(X <= k) or P(X = k) of n tries. */
+const calcBinomial = (k: number, n: number, p: number, sum: boolean): number => {
+  if (sum) return k >= n ? 1 : calcBetaI(1 - p, n - k, k + 1)[0];
+  if (p === 0 || p === 1) return Number(k === (p ? n : 0));
+  return Math.exp(calcGammaLn(n + 1) - calcGammaLn(k + 1) - calcGammaLn(n - k + 1) + k * Math.log(p) + (n - k) * Math.log1p(-p));
+};
+calcDefine('BINOM.DIST BINOMDIST', 'nnnb', ([x, tries, p, sum]) => {
+  const k = Math.trunc(x);
+  const n = Math.trunc(tries);
+  return x < 0 || k > n || p < 0 || p > 1 ? ERR.NUM : calcBinomial(k, n, p, sum);
+});
+calcDefine('BINOM.INV CRITBINOM', 'nnn', ([tries, p, alpha]) => {
+  const n = Math.trunc(tries);
+  if (n < 0 || p <= 0 || p >= 1 || alpha <= 0 || alpha >= 1) throw ERR.NUM;
+  let lo = 0;
+  let hi = n;
+  const sure = (p1: number): number => {
+    if (Math.abs(p1 - alpha) < 1e-12) throw CALC_UNSUPPORTED; // a tie that rounding decides
+    return p1;
+  };
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sure(calcBinomial(mid, n, p, true)) >= alpha) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+});
+calcDefine('POISSON.DIST POISSON', 'nnb', ([x, mean, sum]) => {
+  const k = Math.trunc(x);
+  if (x < 0) throw ERR.NUM;
+  if (mean <= 0) throw CALC_UNSUPPORTED;
+  return sum ? calcGammaPQ(k + 1, mean)[1] : Math.exp(k * Math.log(mean) - mean - calcGammaLn(k + 1));
+});
+calcDefine('EXPON.DIST EXPONDIST', 'nnb', ([x, l, sum]) => (x < 0 || l <= 0 ? ERR.NUM : sum ? -Math.expm1(-l * x) : l * Math.exp(-l * x)));
+calcDefine('WEIBULL.DIST WEIBULL', 'nnnb', ([x, a, b, sum]) => {
+  if (x < 0 || a <= 0 || b <= 0) throw ERR.NUM;
+  if (!Number.isFinite((x / b) ** a)) throw ERR.NUM;
+  return calcFinite(sum ? -Math.expm1(-((x / b) ** a)) : (a / b) * (x / b) ** (a - 1) * Math.exp(-((x / b) ** a)));
+});
+
+// text
+calcDefine('CONCATENATE', 's+', (a) => calcText(a.join('')));
+/** Excel's limit for the text of a cell. */
+function calcText(t: string): string {
+  if (t.length > MAX_CELL_TEXT) throw ERR.VALUE;
+  return t;
+}
+/** Text of every cell of the arguments, in order. */
+function calcTexts(a: CalcValue[], ev: FormulaEvaluator, visit: (t: string) => void): void {
+  for (const v of a) {
+    if (v instanceof CalcRef) {
+      const part = v.areas.length === 1 ? ev.array(v.areas[0].bottom - v.areas[0].top > 100_000 ? calcClip(v, ev) : v) : undefined;
+      if (!part) throw CALC_UNSUPPORTED;
+      part.data.forEach((x) => visit(ev.text(x)));
+    } else if (v instanceof CalcArray) v.data.forEach((x) => visit(ev.text(x)));
+    else visit(ev.text(v));
+  }
+}
+function calcClip(v: CalcRef, ev: FormulaEvaluator): CalcRef {
+  const a = v.areas[0];
+  return new CalcRef([{ ...a, bottom: Math.max(a.top, Math.min(a.bottom, ev.src.extent(a.sheet).rows - 1)) }]);
+}
+calcDefine('CONCAT', 'r+', (a, ev) => {
+  let out = '';
+  calcTexts(a, ev, (t) => (out = calcText(out + t)));
+  return out;
+});
+calcDefine('TEXTJOIN', 'sbr+', ([sep, skip, ...a], ev) => {
+  const parts: string[] = [];
+  if (!skip) for (const v of a) if (v instanceof CalcRef && v.areas[0].bottom - v.areas[0].top > 100_000) throw CALC_UNSUPPORTED;
+  calcTexts(a, ev, (t) => (t !== '' || !skip) && parts.push(t));
+  return calcText(parts.join(sep));
+});
+const calcLength = (n: number | undefined): number => Math.trunc(calcAbove(n ?? 1, (n ?? 1) >= 0, ERR.VALUE));
+calcDefine('LEFT', 's?n', ([t, n]) => t.slice(0, calcLength(n)));
+calcDefine('RIGHT', 's?n', ([t, n]) => (calcLength(n) ? t.slice(-calcLength(n)) : ''));
+calcDefine('MID', 'snn', ([t, from, n]) => {
+  const p = calcLength(from);
+  if (p < 1 || p > CALC_INT || calcLength(n) > CALC_INT) throw ERR.VALUE;
+  return t.slice(p - 1, p - 1 + calcLength(n));
+});
+calcDefine('LEN', 's', ([t]) => t.length);
+calcDefine('LOWER', 's', ([t]) => t.toLowerCase());
+/** One character stays one character ('ß' has no upper case in Excel). */
+const calcUpper = (t: string): string => {
+  const up = t.toUpperCase();
+  return up.length === t.length ? up : [...t].map((ch) => (ch.toUpperCase().length === ch.length ? ch.toUpperCase() : ch)).join('');
+};
+calcDefine('UPPER', 's', ([t]) => calcUpper(t));
+calcDefine('PROPER', 's', ([t]) => t.toLowerCase().replace(/(^|[^\p{L}])(\p{L})/gu, (_: string, before: string, ch: string) => before + calcUpper(ch)));
+calcDefine('TRIM', 's', ([t]) => t.replace(/ +/g, ' ').replace(/^ | $/g, ''));
+calcDefine('CLEAN', 's', ([t]) => {
+  if (/[\u0080-\u009f\ufffe\uffff]/.test(t)) throw CALC_UNSUPPORTED;
+  return t.replace(/[\u0000-\u001f]/g, '');
+});
+calcDefine('EXACT', 'ss', ([a, b]) => a === b);
+calcDefine('REPT', 'sn', ([t, n]) => {
+  const k = calcLength(n);
+  if (k > CALC_INT || t.length * k > MAX_CELL_TEXT) throw ERR.VALUE;
+  return t === '' ? '' : t.repeat(k);
+});
+calcDefine('SUBSTITUTE', 'sss?n', ([t, from, to, nth]) => {
+  const k = nth === undefined ? 0 : Math.trunc(calcAbove(nth, nth >= 1 && nth <= CALC_INT, ERR.VALUE));
+  if (from === '') return t;
+  if (!k) return calcText(t.split(from).join(to));
+  let at = -from.length;
+  for (let i = 0; i < k; i++) {
+    at = t.indexOf(from, at + from.length);
+    if (at < 0) return t;
+  }
+  return calcText(t.slice(0, at) + to + t.slice(at + from.length));
+});
+calcDefine('REPLACE', 'snns', ([t, from, n, to]) => {
+  const p = calcLength(from);
+  if (p < 1 || p > MAX_CELL_TEXT || calcLength(n) > MAX_CELL_TEXT) throw ERR.VALUE;
+  return calcText(t.slice(0, p - 1) + to + t.slice(p - 1 + calcLength(n)));
+});
+const calcStart = (n: number | undefined, t: string): number => {
+  const p = Math.trunc(n ?? 1);
+  if (p < 1 || p > t.length + 1) throw ERR.VALUE;
+  return p - 1;
+};
+calcDefine('FIND', 'ss?n', ([what, t, from]) => {
+  const i = t.indexOf(what, calcStart(from, t));
+  return i < 0 ? ERR.VALUE : i + 1;
+});
+calcDefine('SEARCH', 'ss?n', ([what, t, from]) => {
+  const w = calcWildcards(what);
+  const low = t.toLowerCase();
+  if (low.length !== t.length) throw CALC_UNSUPPORTED;
+  const star = w.findIndex((x) => typeof x === 'object' && x.star);
+  const head = star < 0 ? w : w.slice(0, star);
+  for (let i = calcStart(from, t); i < low.length; i++) {
+    if (!calcWildMatch(head, low, i, true)) continue;
+    // What follows the first '*' is not found after a later place either.
+    return star < 0 || calcWildMatch(w.slice(star), low, i + head.length, true) ? i + 1 : ERR.VALUE;
+  }
+  return ERR.VALUE;
+});
+const calc1252 = new TextDecoder('windows-1252');
+const CALC_CODES: ReadonlyMap<string, number> = new Map(Array.from({ length: 256 }, (_, i): [string, number] => [calc1252.decode(Uint8Array.of(i)), i]));
+calcDefine('CHAR', 'n', ([n]) => {
+  const k = Math.trunc(n);
+  return k < 1 || k > 255 ? ERR.VALUE : calc1252.decode(Uint8Array.of(k));
+});
+calcDefine('CODE', 's', ([t]) => {
+  if (t === '') throw ERR.VALUE;
+  const k = CALC_CODES.get(t[0]);
+  if (k === undefined) throw CALC_UNSUPPORTED;
+  return k;
+});
+calcDefine('UNICHAR', 'n', ([n]) => {
+  const k = Math.trunc(n);
+  return k < 1 || k > 0x10ffff || (k >= 0xd800 && k < 0xe000) ? ERR.VALUE : String.fromCodePoint(k);
+});
+calcDefine('UNICODE', 's', ([t]) => t.codePointAt(0) ?? ERR.VALUE);
+calcDefine('VALUE', 'v', ([v], ev) => (typeof v === 'boolean' ? ERR.VALUE : ev.num(v)));
+calcDefine('NUMBERVALUE', 's?ss', ([t, dec, group]) => {
+  const d = (dec ?? '.')[0];
+  const g = (group ?? ',')[0];
+  if (!d || !g || d === g) throw ERR.VALUE;
+  let s = t.replace(/\s/g, '');
+  if (s === '') return 0;
+  const at = s.indexOf(d);
+  s = at < 0 ? s.split(g).join('') : s.slice(0, at).split(g).join('') + '.' + s.slice(at + 1);
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(%*)$/.exec(s);
+  if (!m) throw /\d/.test(s) ? CALC_UNSUPPORTED : ERR.VALUE; // Excel also reads dates and times here
+  return calcFinite(Number(m[1]) / 100 ** m[2].length);
+});
+/** Formats Excel refuses, or whose text depends on a language, are not calculated: only the usual codes are. */
+function calcFormatKnown(fmt: string): boolean {
+  if (/\[\$[^\]]*-(?!0?409\])/i.test(fmt)) return false;
+  const rest = fmt.replace(/"[^"]*"|\\.|\[[^\]]*\]|[_*][^]|AM\/PM|A\/P|General/gi, '');
+  const digits = rest.replace(/(\/\s*)[1-9]\d*/g, '$1').replace(/([0#?])E[+-]/gi, '$1');
+  if (/(?:^|[^s])s\.0/i.test(rest)) return false; // "s.00" (one s): the formatter writes the decimals twice
+  if (!/^(?:[ymdhs0#?.,%/:;()+\- $!&'~{}=<>^@]|\p{Sc}|[^\p{ASCII}])*$/iu.test(digits) || digits.split(';').length > 4) return false;
+  return digits.split(';').every((p) => !(/[ymdhs]/i.test(p) ? /[#?@]/.test(p) || /(^|[^.0])0/.test(p) : /@/.test(p) && /[0#?]/.test(p)));
+}
+calcDefine('TEXT', 'vs', ([v, fmt], ev) => {
+  if (typeof v === 'boolean') return ev.text(v);
+  if (!calcFormatKnown(fmt) || (fmt === '' && typeof v === 'number' && v < 0)) throw CALC_UNSUPPORTED;
+  if (fmt === '') return typeof v === 'string' ? v : '';
+  const x = typeof v === 'string' ? calcTextNumber(v, ev.date1904) : ev.num(v);
+  const out = x === undefined ? ev.formatter.text(fmt, v) : ev.formatter.number(fmt, x);
+  if (out === DATE_OVERFLOW_TEXT) throw ERR.VALUE;
+  return calcText(out);
+});
+calcDefine('FIXED', 'n?nb', ([x, n, plain], ev) => {
+  const places = Math.trunc(n ?? 2);
+  if (places > 127) throw ERR.VALUE;
+  const v = calcRound(x, calcPlaces(places), 'half');
+  return ev.formatter.number(`${plain ? '0' : '#,##0'}${places > 0 ? `.${'0'.repeat(places)}` : ''}`, v);
+});
+calcDefine('HYPERLINK', 'v?v', ([url, name]) => (name === undefined ? url : name));
+
+// dates
+/** A date argument: whole days, inside Excel's calendar. */
+function calcDay(x: number, ev: FormulaEvaluator): number {
+  const n = Math.floor(x);
+  calcYmd(n, ev.date1904);
+  return n;
+}
+calcDefine('DATE', 'nnn', ([y, m, d], ev) => {
+  const year = Math.trunc(y);
+  if (y < 0 && y > -1) throw CALC_UNSUPPORTED;
+  if (year < 0 || year > 9999 || m >= 32767) throw ERR.NUM;
+  if (m < -32767) throw CALC_UNSUPPORTED;
+  const day = Math.abs(Math.floor(d)) > 32768 ? 32767 : Math.min(32767, Math.floor(d)); // Excel's limit for days
+  if (ev.date1904 && year < 1904) throw CALC_UNSUPPORTED;
+  return calcSerial(year < 1900 ? year + 1900 : year, Math.floor(m), day, ev.date1904);
+});
+calcDefine('TIME', 'nnn', ([h, m, s]) => {
+  const p = [h, m, s].map(Math.floor);
+  if (p.some((x) => Math.abs(x) > 32767)) throw ERR.NUM;
+  const sec = p[0] * 3600 + p[1] * 60 + p[2];
+  return sec < 0 ? ERR.NUM : (sec % 86_400) / 86_400;
+});
+const calcDatePart = (time: boolean): CalcRun => ([t], ev) => {
+  const d = calcDateText(t, ev.date1904);
+  if (!d) {
+    // calcTextNumber says whether this can be a date of another region (not calculated) or is no date at all.
+    calcTextNumber(t, ev.date1904);
+    throw ERR.VALUE;
+  }
+  if (!time && !d.hasDate) throw CALC_UNSUPPORTED;
+  return time ? d.time % 1 : d.day;
+};
+calcDefine('DATEVALUE', 's', calcDatePart(false));
+calcDefine('TIMEVALUE', 's', calcDatePart(true));
+calcDefine('TODAY', '', (_, ev) => Math.floor(calcNow(ev)));
+calcDefine('NOW', '', (_, ev) => calcNow(ev));
+/** The local time as a serial. */
+function calcNow(ev: FormulaEvaluator): number {
+  const d = ev.time;
+  const ms = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds());
+  return ms / MS_PER_DAY + 25569 - (ev.date1904 ? DATE1904_OFFSET : 0);
+}
+/** The day of a date and time, after rounding to a whole second (the other date functions cut the time off). */
+const calcRoundDay = (x: number, ev: FormulaEvaluator): number => calcDay(Math.round((x - Math.floor(x)) * 86_400) === 86_400 ? Math.ceil(x) : x, ev);
+calcDefine('YEAR', 'n', ([x], ev) => calcYmd(calcRoundDay(x, ev), ev.date1904).y);
+calcDefine('MONTH', 'n', ([x], ev) => calcYmd(calcRoundDay(x, ev), ev.date1904).m);
+calcDefine('DAY', 'n', ([x], ev) => calcYmd(calcRoundDay(x, ev), ev.date1904).d);
+/** Seconds of the day, rounded to a whole second. */
+const calcSeconds = (x: number, ev: FormulaEvaluator): number => {
+  calcDay(x, ev);
+  return Math.round((x - Math.floor(x)) * 86_400) % 86_400;
+};
+calcDefine('HOUR', 'n', ([x], ev) => Math.floor(calcSeconds(x, ev) / 3600));
+calcDefine('MINUTE', 'n', ([x], ev) => Math.floor((calcSeconds(x, ev) % 3600) / 60));
+calcDefine('SECOND', 'n', ([x], ev) => calcSeconds(x, ev) % 60);
+/** Day of the week, 0 = Monday. */
+const calcWeekday = (n: number, ev: FormulaEvaluator): number => (n + (ev.date1904 ? DATE1904_OFFSET : 0) + 5) % 7;
+calcDefine('WEEKDAY', 'n?n', ([x, type], ev) => {
+  const w = calcWeekday(calcRoundDay(x, ev), ev);
+  const t = Math.trunc(type ?? 1);
+  if (t === 3) return w;
+  const first = t === 1 ? 6 : t === 2 ? 0 : t >= 11 && t <= 17 ? t - 11 : -1;
+  return first < 0 ? ERR.NUM : ((w - first + 7) % 7) + 1;
+});
+const calcIsoWeek = (n: number, ev: FormulaEvaluator): number => {
+  const thursday = n - calcWeekday(n, ev) + 3;
+  if (thursday < 1) throw CALC_UNSUPPORTED;
+  return Math.floor((thursday - calcSerial(calcYmd(thursday, ev.date1904).y, 1, 1, ev.date1904)) / 7) + 1;
+};
+calcDefine('ISOWEEKNUM', 'n', ([x], ev) => calcIsoWeek(calcDay(x, ev), ev));
+calcDefine('WEEKNUM', 'i?i', ([x, type], ev) => {
+  const n = calcDay(x, ev);
+  const t = Math.trunc(type ?? 1);
+  if (t === 21) return calcIsoWeek(n, ev);
+  const first = t === 1 ? 6 : t === 2 ? 0 : t >= 11 && t <= 17 ? t - 11 : -1;
+  if (first < 0) throw ERR.NUM;
+  if (n < 1) throw CALC_UNSUPPORTED;
+  const jan1 = calcSerial(calcYmd(n, ev.date1904).y, 1, 1, ev.date1904);
+  return Math.floor((n - jan1 + ((calcWeekday(jan1, ev) - first + 7) % 7)) / 7) + 1;
+});
+/** The date `months` later; `end`: the last day of that month. */
+function calcAddMonths(x: number, more: CalcScalar, end: boolean, ev: FormulaEvaluator): number {
+  const { y, m, d } = calcYmd(calcDay(x, ev), ev.date1904); // a wrong date counts before a wrong number of months
+  const months = ev.toolPak(more);
+  const k = m + Math.trunc(calcAbove(months, Math.abs(months) < 200_000));
+  const first = calcSerial(y, k, 1, ev.date1904);
+  const to = calcYmd(first, ev.date1904);
+  const days = to.y === 1900 && to.m === 2 ? 28 : calcMonthDays(to.y, to.m); // these two know that 1900 had no 29 February
+  return calcSerial(to.y, to.m, end ? days : Math.min(d, days), ev.date1904);
+}
+calcDefine('EDATE', 'ij', ([x, m], ev) => calcAddMonths(x, m, false, ev));
+calcDefine('EOMONTH', 'ij', ([x, m], ev) => calcAddMonths(x, m, true, ev));
+calcDefine('DAYS', 'ne', ([end, start], ev) => {
+  const last = calcDay(end, ev); // a wrong end date counts before a wrong start
+  return last - calcDay(ev.num(start), ev);
+});
+calcDefine('DATEDIF', 'nns', ([start, end, unit], ev) => {
+  const a = calcDay(start, ev);
+  const b = calcDay(end, ev);
+  if (a > b) throw ERR.NUM;
+  const p = calcYmd(a, ev.date1904);
+  const q = calcYmd(b, ev.date1904);
+  const months = (q.y - p.y) * 12 + q.m - p.m - (q.d < p.d ? 1 : 0);
+  switch (unit.toLowerCase()) {
+    case 'd':
+      return b - a;
+    case 'm':
+      return months;
+    case 'y':
+      return Math.floor(months / 12);
+    case 'ym':
+      return months % 12;
+    // Excel's own results are wrong for some dates in the next two units: those are not calculated.
+    case 'yd': {
+      const n = b - calcSerial(q.y, p.m, p.d, ev.date1904);
+      if (n < 0 || (p.m === 2 && p.d === 29) || calcMonthDays(p.y, 2) !== calcMonthDays(q.y, 2)) throw CALC_UNSUPPORTED;
+      return n;
+    }
+    case 'md':
+      if (q.d < p.d) throw CALC_UNSUPPORTED;
+      return q.d - p.d;
+    default:
+      return ERR.NUM;
+  }
+});
+/** Days between two dates in a year of 12 x 30 days; `europe` or the US rule for the last day of February. */
+function calcDays360(p: CalcYmd, q: CalcYmd, europe: boolean, february: boolean): number {
+  let d1 = p.d;
+  let d2 = q.d;
+  const lastFeb = (x: CalcYmd): boolean => x.m === 2 && x.d === calcMonthDays(x.y, 2);
+  if (europe) {
+    d1 = Math.min(d1, 30);
+    d2 = Math.min(d2, 30);
+  } else {
+    if (february && lastFeb(p)) {
+      if (lastFeb(q)) d2 = 30;
+      d1 = 30;
+    }
+    if (d2 === 31 && d1 >= 30) d2 = 30;
+    if (d1 === 31) d1 = 30;
+  }
+  return (q.y - p.y) * 360 + (q.m - p.m) * 30 + d2 - d1;
+}
+calcDefine('DAYS360', 'nn?b', ([a, b, europe], ev) => {
+  const p = calcYmd(calcRoundDay(a, ev), ev.date1904);
+  const q = calcYmd(calcRoundDay(b, ev), ev.date1904);
+  // The US rule for the end of February is not the published one in every case: not calculated.
+  if (!europe && [p, q].some((x) => x.m === 2 && x.d === calcMonthDays(x.y, 2))) throw CALC_UNSUPPORTED;
+  return calcDays360(p, q, !!europe, false);
+});
+calcDefine('YEARFRAC', 'ij?i', ([a, b, basis], ev) => {
+  const k = Math.trunc(basis ?? 0);
+  const from = calcDay(a, ev);
+  const to = calcDay(ev.toolPak(b), ev);
+  const lo = Math.min(from, to);
+  const hi = Math.max(from, to);
+  if (k < 0 || k > 4) throw ERR.NUM;
+  if (lo === hi) return 0;
+  if (!ev.date1904 && lo < 61 && hi >= 59) throw CALC_UNSUPPORTED; // Excel's own count around its 29 February 1900
+  const p = calcYmd(lo, ev.date1904);
+  const q = calcYmd(hi, ev.date1904);
+  if (k === 0 || k === 4) return calcDays360(p, q, k === 4, true) / 360;
+  if (k > 1) return (hi - lo) / (k === 2 ? 360 : 365);
+  const leap = (y: number): boolean => y !== 1900 && calcMonthDays(y, 2) === 29;
+  if (q.y === p.y || (q.y === p.y + 1 && (q.m < p.m || (q.m === p.m && q.d <= p.d)))) {
+    const feb29 = (y: number): boolean => leap(y) && calcSerial(y, 2, 29, ev.date1904) >= lo && calcSerial(y, 2, 29, ev.date1904) <= hi;
+    return (hi - lo) / ((p.y === q.y ? leap(p.y) : feb29(p.y) || feb29(q.y)) ? 366 : 365);
+  }
+  const years = q.y - p.y + 1;
+  return (hi - lo) / ((calcSerial(q.y, 12, 31, ev.date1904) - calcSerial(p.y, 1, 1, ev.date1904) + 1) / years);
+});
+/** Days off by weekday (0 = Monday) of a weekend code or a '0000011' text. */
+function calcWeekend(v: CalcScalar | undefined, ev: FormulaEvaluator): boolean[] {
+  if (typeof v === 'string') {
+    if (!/^[01]{7}$/.test(v)) throw ERR.VALUE;
+    return [...v].map((ch) => ch === '1');
+  }
+  const k = v === undefined || v === null ? 1 : Math.trunc(ev.num(v));
+  if (k >= 1 && k <= 7) return Array.from({ length: 7 }, (_, d) => d === (k + 4) % 7 || d === (k + 5) % 7);
+  if (k >= 11 && k <= 17) return Array.from({ length: 7 }, (_, d) => d === (k - 5) % 7);
+  throw ERR.NUM;
+}
+function calcHolidays(v: CalcValue | undefined, ev: FormulaEvaluator): Set<number> {
+  const out = new Set<number>();
+  if (v === undefined || v === null) return out;
+  const add = (x: CalcScalar): void => {
+    if (typeof x === 'boolean') throw ERR.VALUE;
+    out.add(calcDay(ev.num(x), ev));
+  };
+  if (v instanceof CalcRef) ev.each(v.areas, (x) => x !== null && add(x));
+  else if (v instanceof CalcArray) v.data.forEach(add);
+  else add(v);
+  return out;
+}
+function calcNetworkdays(from: number, to: CalcScalar, code: CalcScalar | undefined, off: CalcValue | undefined, ev: FormulaEvaluator): number {
+  const a = calcDay(from, ev);
+  const b = calcDay(ev.toolPak(to), ev);
+  const weekend = calcWeekend(code, ev);
+  const holidays = calcHolidays(off, ev);
+  const lo = Math.min(a, b);
+  const hi = Math.max(a, b);
+  const weeks = Math.floor((hi - lo + 1) / 7);
+  let n = weeks * weekend.filter((x) => !x).length;
+  for (let d = lo + weeks * 7; d <= hi; d++) if (!weekend[calcWeekday(d, ev)]) n++;
+  for (const h of holidays) if (h >= lo && h <= hi && !weekend[calcWeekday(h, ev)]) n--;
+  return a <= b ? n : -n;
+}
+function calcWorkday(from: number, more: CalcScalar, code: CalcScalar | undefined, off: CalcValue | undefined, ev: FormulaEvaluator): number {
+  const start = calcDay(from, ev);
+  const days = Math.floor(ev.toolPak(more)); // -2.5 days = -3
+  if (days === 0) return start;
+  const weekend = calcWeekend(code, ev);
+  const holidays = calcHolidays(off, ev);
+  if (weekend.every(Boolean)) throw ERR.VALUE;
+  const step = days < 0 ? -1 : 1;
+  let d = start;
+  for (let left = Math.abs(days); left > 0; ) {
+    d += step;
+    if (d < 0 || d > CALC_LAST_SERIAL) throw ERR.NUM;
+    if (!weekend[calcWeekday(d, ev)] && !holidays.has(d)) left--;
+  }
+  return d;
+}
+calcDefine('NETWORKDAYS', 'ij?r', ([a, b, off], ev) => calcNetworkdays(a, b, 1, off, ev));
+calcDefine('NETWORKDAYS.INTL', 'ij?vr', ([a, b, weekend, off], ev) => calcNetworkdays(a, b, weekend, off, ev));
+calcDefine('WORKDAY', 'ij?r', ([a, n, off], ev) => calcWorkday(a, n, 1, off, ev));
+calcDefine('WORKDAY.INTL', 'ij?vr', ([a, n, weekend, off], ev) => calcWorkday(a, n, weekend, off, ev));
+
+// lookup and reference
+const calcWhole = (v: CalcScalar, ev: FormulaEvaluator): number => Math.trunc(ev.num(v));
+/** A row, a column, a cell or all of a table; row / column 0 = all of them. */
+function calcIndex(v: CalcValue, i: number, j: number): CalcValue {
+  const area = v instanceof CalcRef ? v.areas[0] : undefined;
+  const rows = area ? area.bottom - area.top + 1 : v instanceof CalcArray ? v.rows : 1;
+  const cols = area ? area.right - area.left + 1 : v instanceof CalcArray ? v.cols : 1;
+  if (i < 0 || j < 0) throw ERR.VALUE;
+  if (i > rows || j > cols) throw ERR.REF;
+  if (area) {
+    return new CalcRef([{ sheet: area.sheet, top: i ? area.top + i - 1 : area.top, bottom: i ? area.top + i - 1 : area.bottom, left: j ? area.left + j - 1 : area.left, right: j ? area.left + j - 1 : area.right }]);
+  }
+  if (!(v instanceof CalcArray)) return v;
+  if (i && j) return v.at(i - 1, j - 1);
+  const rowList = i ? [i - 1] : Array.from({ length: rows }, (_, k) => k);
+  const colList = j ? [j - 1] : Array.from({ length: cols }, (_, k) => k);
+  return new CalcArray(rowList.length, colList.length, rowList.flatMap((p) => colList.map((q) => v.at(p, q))));
+}
+calcDefine('INDEX', 'Rn?nn', ([v, row, col, areaNo], ev) => {
+  let from: CalcValue = v;
+  calcListOnly(v);
+  if (v instanceof CalcError) throw v;
+  if (v instanceof CalcRef) {
+    const k = Math.trunc(areaNo ?? 1);
+    if (k < 1) throw ERR.VALUE;
+    if (k > v.areas.length) throw ERR.REF;
+    from = new CalcRef([v.areas[k - 1]]);
+  }
+  const g = ev.grid(from);
+  let i = Math.trunc(row);
+  let j = Math.trunc(col ?? 0);
+  if (col === undefined) {
+    if (g.rows === 1) [i, j] = [1, i]; // INDEX(row, n): the n-th column
+    else if (g.cols > 1) throw ERR.REF;
+    if (g.rows === 1 && j === 0) i = 0;
+  }
+  return calcIndex(from, i, j);
+}, true);
+/** VLOOKUP and HLOOKUP. */
+const calcTable = (vertical: boolean): CalcRun => ([key, table, n, near], ev) => {
+  if (table instanceof CalcError) throw table;
+  calcListOnly(table);
+  const g = ev.grid(table);
+  const at = ev.find(key, g, vertical, (near ?? true) ? 1 : 0);
+  if (at < 0) throw ERR.NA; // counts before a wrong column number
+  const line = calcWhole(n, ev);
+  if (line < 1) throw ERR.VALUE;
+  if (line > (vertical ? g.cols : g.rows)) throw ERR.REF;
+  return vertical ? g.at(at, line - 1) : g.at(line - 1, at);
+};
+calcDefine('VLOOKUP', 'vrv?b', calcTable(true), true);
+calcDefine('HLOOKUP', 'vrv?b', calcTable(false), true);
+calcDefine('MATCH', 'vr?n', ([key, list, type], ev) => {
+  if (list instanceof CalcError) throw list;
+  calcListOnly(list);
+  const g = ev.grid(list);
+  if (g.rows > 1 && g.cols > 1) throw ERR.NA;
+  const at = ev.find(key, g, g.cols === 1, type === undefined || type > 0 ? 1 : type < 0 ? -1 : 0);
+  return at < 0 ? ERR.NA : at + 1;
+});
+calcDefine('LOOKUP', 'vR?R', ([key, list, result], ev) => {
+  if (list instanceof CalcError) throw list;
+  const g = ev.grid(list);
+  const vertical = result === undefined ? g.rows >= g.cols : g.cols === 1;
+  if (result !== undefined && g.rows > 1 && g.cols > 1) throw CALC_UNSUPPORTED;
+  const at = ev.find(key, g, vertical, 1);
+  if (at < 0) throw ERR.NA;
+  if (result === undefined) return vertical ? g.at(at, g.cols - 1) : g.at(g.rows - 1, at);
+  const h = ev.grid(result);
+  if (h.rows > 1 && h.cols > 1) throw CALC_UNSUPPORTED;
+  if (at >= h.rows * h.cols) throw CALC_UNSUPPORTED;
+  return h.cols === 1 ? h.at(at, 0) : h.at(0, at);
+});
+/** XLOOKUP / XMATCH: position of the key; search from the first (1) or the last (-1) value. */
+function calcXfind(key: CalcScalar, list: CalcValue, match: number, search: number, ev: FormulaEvaluator): { at: number; g: CalcGrid; vertical: boolean } {
+  if (list instanceof CalcError) throw list;
+  const g = ev.grid(list);
+  if (g.rows > 1 && g.cols > 1) throw ERR.VALUE;
+  if (![0, 1, -1, 2].includes(match) || ![1, -1].includes(search) || key === null) throw CALC_UNSUPPORTED;
+  const vertical = g.cols === 1;
+  if (match === 0 && search === 1 && !(typeof key === 'string' && /[*?~]/.test(key))) return { at: ev.find(key, g, vertical, 0), g, vertical };
+  if (key instanceof CalcError) throw key;
+  const n = vertical ? g.usedRows : g.usedCols;
+  const wild = match === 2 && typeof key === 'string' ? calcWildcards(key) : null;
+  let near = -1;
+  let best: CalcScalar = null;
+  for (let k = 0; k < n; k++) {
+    const i = search === 1 ? k : n - 1 - k;
+    const v = vertical ? g.at(i, 0) : g.at(0, i);
+    if (typeof v !== typeof key || v === null || v instanceof CalcError) continue;
+    if (wild ? calcWildMatch(wild, (v as string).toLowerCase()) : typeof v === 'string' ? calcTextEqual(v, key as string) : v === key) return { at: i, g, vertical };
+    if ((match === 1 || match === -1) && calcCompare(v, key) * match > 0 && (near < 0 || calcCompare(v, best) * match < 0)) [near, best] = [i, v];
+  }
+  return { at: near, g, vertical };
+}
+calcDefine('XMATCH', 'vr?nn', ([key, list, match, search], ev) => {
+  const { at } = calcXfind(key, list, Math.trunc(match ?? 0), Math.trunc(search ?? 1), ev);
+  return at < 0 ? ERR.NA : at + 1;
+}, true);
+CALC_LAZY.set('XLOOKUP', (ev, args, mode) => {
+  calcCount(args, 3, 6);
+  const m = calcInner(mode);
+  const one = (n: CalcNode | null | undefined, missing: number): number => {
+    if (n === undefined || n === null) return missing;
+    const v = ev.scalar(ev.eval(n, m), m);
+    if (v instanceof CalcArray) throw CALC_UNSUPPORTED;
+    return calcWhole(v, ev);
+  };
+  const key = ev.scalar(calcResult(ev, args[0], m), m);
+  if (key instanceof CalcArray) throw CALC_UNSUPPORTED;
+  const result = calcResult(ev, args[2], m);
+  if (result instanceof CalcError) throw result;
+  const { at, vertical, g } = calcXfind(key, calcResult(ev, args[1], m), one(args[4], 0), one(args[5], 1), ev);
+  const h = ev.grid(result);
+  if (vertical ? h.rows !== g.rows : h.cols !== g.cols) throw ERR.VALUE;
+  if (at < 0) return args[3] === undefined || args[3] === null ? ERR.NA : calcResult(ev, args[3], m);
+  return vertical ? calcIndex(result, at + 1, h.cols === 1 ? 1 : 0) : calcIndex(result, h.rows === 1 ? 1 : 0, at + 1);
+});
+calcDefine('OFFSET', 'rnn?oo', ([ref, dr, dc, height, width]) => {
+  if (ref instanceof CalcError) throw ref;
+  if (!(ref instanceof CalcRef) || ref.areas.length !== 1) throw ERR.VALUE;
+  const a = ref.areas[0];
+  const size = (n: number | undefined, own: number): number => (n === undefined ? own : Math.trunc(n));
+  const h = size(height, a.bottom - a.top + 1);
+  const w = size(width, a.right - a.left + 1);
+  const top = a.top + Math.trunc(dr) + (h < 0 ? h + 1 : 0);
+  const left = a.left + Math.trunc(dc) + (w < 0 ? w + 1 : 0);
+  const bottom = top + Math.abs(h) - 1;
+  const right = left + Math.abs(w) - 1;
+  if (!h || !w || top < 0 || left < 0 || bottom >= MAX_ROWS || right >= MAX_COLS) throw ERR.REF;
+  return new CalcRef([{ sheet: a.sheet, top, left, bottom, right }]);
+}, true);
+calcDefine('INDIRECT', 's?b', ([t, a1], ev) => {
+  if (a1 === false) throw CALC_UNSUPPORTED; // R1C1 text
+  return ev.indirect(t);
+}, true);
+const calcPosition = (row: boolean): CalcRun => ([v], ev, mode) => {
+  if (v === undefined) return (row ? ev.row : ev.col) + 1;
+  if (v instanceof CalcError) throw v;
+  if (!(v instanceof CalcRef) || v.areas.length !== 1) throw CALC_UNSUPPORTED;
+  const a = v.areas[0];
+  const first = (row ? a.top : a.left) + 1;
+  const n = row ? a.bottom - a.top + 1 : a.right - a.left + 1;
+  if (!mode || n === 1) return first;
+  const list = Array.from({ length: n }, (_, i) => first + i);
+  return row ? new CalcArray(n, 1, list) : new CalcArray(1, n, list);
+};
+calcDefine('ROW', '?r', calcPosition(true));
+calcDefine('COLUMN', '?r', calcPosition(false));
+const calcSize = (rows: boolean): CalcRun => ([v], ev) => {
+  if (v instanceof CalcError) throw v;
+  const g = ev.grid(v);
+  return rows ? g.rows : g.cols;
+};
+calcDefine('ROWS', 'R', calcSize(true));
+calcDefine('COLUMNS', 'R', calcSize(false));
+calcDefine('AREAS', 'r', ([v]) => (v instanceof CalcRef ? v.areas.length : ERR.VALUE));
+calcDefine('ADDRESS', 'nn?ops', ([row, col, abs, a1, sheet]) => {
+  const r = Math.trunc(row);
+  const c = Math.trunc(col);
+  const k = Math.trunc(abs ?? 1);
+  if (r < 1 || c < 1 || r > MAX_ROWS || c > MAX_COLS || k < 1 || k > 4) throw ERR.VALUE;
+  const $r = k <= 2;
+  const $c = k === 1 || k === 3;
+  const body = a1 === false ? `R${$r ? r : `[${r}]`}C${$c ? c : `[${c}]`}` : `${$c ? '$' : ''}${indexToCol(c - 1)}${$r ? '$' : ''}${r}`;
+  return sheet === undefined ? body : `${quoteSheetForRef(sheet)}!${body}`;
+});
+
+// financial (formulajs)
+const calcMoney = (name: string, spec: string, f: (...args: never[]) => unknown, check: (a: number[]) => boolean = () => true): void => {
+  const run = calcLib(f);
+  const typeAt = /^[IP]PMT$/.test(name) ? 5 : 4;
+  calcDefine(name, spec, (a, ev, mode) => {
+    if (!check(a)) throw ERR.NUM;
+    // The growth over all periods must be a normal number: the package gives 0 or a wrong value then.
+    if (/P?MT$|^[FP]V$|^CUM/.test(name) && (a[0] <= -1 || !Number.isFinite((1 + a[0]) ** Math.abs(a[/^[IP]PMT$/.test(name) ? 2 : 1])))) throw CALC_UNSUPPORTED;
+    // Every type but 0 counts as 1 (payment at the start of the period).
+    return run(/^(PMT|PV|FV|IPMT|PPMT)$/.test(name) ? a.map((x, i) => (i === typeAt ? Number(x !== 0) : x)) : a, ev, mode);
+  });
+};
+calcMoney('PMT', 'nnn?nn', FML_PMT, ([, n]) => n !== 0);
+calcMoney('PV', 'nnn?nn', FML_PV);
+calcMoney('FV', 'nnn?nn', FML_FV);
+calcDefine('NPER', 'nnn?nn', ([rate, pmt, pv, fv = 0, type = 0]) => {
+  if (rate === 0) return pmt === 0 ? ERR.NUM : -(pv + fv) / pmt;
+  const p = pmt * (1 + (type ? rate : 0));
+  return calcFinite(Math.log((p - fv * rate) / (p + pv * rate)) / Math.log(1 + rate));
+});
+const calcPeriod = ([, per, n]: number[]): boolean => {
+  if (!Number.isInteger(per) || !Number.isInteger(n)) throw CALC_UNSUPPORTED;
+  return per >= 1 && per <= n;
+};
+calcMoney('IPMT', 'nnnn?nn', FML_IPMT, calcPeriod);
+calcMoney('PPMT', 'nnnn?nn', FML_PPMT, calcPeriod);
+calcMoney('ISPMT', 'nnnn', FML_ISPMT);
+calcMoney('CUMIPMT', 'iiiiii', FML_CUMIPMT, ([rate, n, pv, from, to]) => rate > 0 && n > 0 && pv > 0 && from >= 1 && to >= from && to <= n);
+calcMoney('CUMPRINC', 'iiiiii', FML_CUMPRINC, ([rate, n, pv, from, to]) => rate > 0 && n > 0 && pv > 0 && from >= 1 && to >= from && to <= n);
+calcMoney('SLN', 'nnn', (cost: number, salvage: number, life: number) => (life === 0 ? new Error('#DIV/0!') : (cost - salvage) / life));
+calcMoney('SYD', 'nnnn', (cost: number, salvage: number, life: number, per: number) => ((cost - salvage) * (life - per + 1) * 2) / (life * (life + 1)), ([, , life, per]) => life > 0 && per > 0 && per <= life);
+calcMoney('DDB', 'nnnn?n', FML_DDB, ([cost, salvage, life, per]) => {
+  if (per > 0 && per < 1) throw CALC_UNSUPPORTED;
+  return cost >= 0 && salvage >= 0 && life > 0 && per >= 1 && per <= life;
+});
+calcDefine('DB', 'nnnn?n', ([cost, salvage, life, per, month = 12]) => {
+  const n = Math.trunc(per);
+  const last = Math.trunc(life);
+  if (per > 0 && per < 1) throw CALC_UNSUPPORTED;
+  if (cost < 0 || salvage < 0 || last < 1 || n < 1 || month < 1 || month > 12 || n > last + (month < 12 ? 1 : 0)) throw ERR.NUM;
+  if (cost === 0) return 0;
+  const rate = calcRound(1 - (salvage / cost) ** (1 / last), 3, 'half');
+  let total = (cost * rate * Math.trunc(month)) / 12;
+  if (n === 1) return total;
+  for (let i = 2; i < Math.min(n, last + 1); i++) total += (cost - total) * rate;
+  return n === last + 1 ? ((cost - total) * rate * (12 - Math.trunc(month))) / 12 : (cost - total) * rate;
+});
+calcMoney('EFFECT', 'ii', FML_EFFECT, ([rate, n]) => {
+  if (n > 366) throw CALC_UNSUPPORTED; // Excel's own rounding shows there
+  return rate > 0 && n >= 1;
+});
+calcMoney('NOMINAL', 'ii', FML_NOMINAL, ([rate, n]) => rate > 0 && n >= 1);
+calcMoney('RRI', 'nnn', FML_RRI, ([n, pv, fv]) => n > 0 && pv !== 0 && fv / pv >= 0);
+calcMoney('PDURATION', 'nnn', FML_PDURATION, ([rate, pv, fv]) => rate > 0 && pv > 0 && fv > 0);
+/** 1.02 in sixteenths = 1 + 2/16, and back. */
+const calcDollar = (name: string, f: (part: number, scale: number, over: number) => number): void =>
+  calcDefine(name, 'ii', ([x, d]) => {
+    const over = Math.trunc(d);
+    if (d < 0) throw ERR.NUM;
+    if (over < 1) throw ERR.DIV0;
+    return calcFinite(Math.trunc(x) + f(x % 1, 10 ** Math.ceil(Math.log10(over)), over));
+  });
+calcDollar('DOLLARDE', (part, scale, over) => (part * scale) / over);
+calcDollar('DOLLARFR', (part, scale, over) => (part * over) / scale);
+/** Present value of a row of payments, the first one after one period. */
+const calcNpv = (rate: number, l: readonly number[]): number => l.reduce((s, v, i) => s + v / (1 + rate) ** (i + 1), 0);
+calcDefine('NPV', 'nN+', ([rate, ...lists]) => (rate === -1 ? ERR.DIV0 : calcFinite(calcNpv(rate, calcJoin(lists)))));
+/** The rate where f is 0: Newton steps from Excel's guess, then checked. Not found = not calculated. */
+function calcRate(f: (rate: number) => number, guess: number): number {
+  let x = guess;
+  for (let i = 0; i < 100; i++) {
+    const y = f(x);
+    const h = Math.max(1e-7, Math.abs(x) * 1e-7);
+    const slope = (f(x + h) - f(x - h)) / (2 * h);
+    const next = x - y / slope;
+    if (!Number.isFinite(next) || next <= -1) break;
+    if (Math.abs(next - x) < 1e-14 * Math.max(1, Math.abs(next))) return next;
+    x = next;
+  }
+  throw CALC_UNSUPPORTED;
+}
+const calcBothSigns = (l: readonly number[]): void => {
+  if (!l.some((v) => v > 0) || !l.some((v) => v < 0)) throw ERR.NUM;
+};
+/** Payments whose sign changes once have exactly one rate; with more changes Excel's answer depends on its steps. */
+const calcOneChange = (l: readonly number[]): void => {
+  const signs = l.filter((v) => v !== 0).map(Math.sign);
+  if (signs.filter((s, i) => i > 0 && s !== signs[i - 1]).length !== 1) throw CALC_UNSUPPORTED;
+};
+calcDefine('IRR', 'R?n', ([v, guess], ev) => {
+  calcListOnly(v);
+  const l = ev.numbers(v);
+  calcBothSigns(l);
+  calcOneChange(l);
+  return calcRate((x) => calcNpv(x, l), guess ?? 0.1);
+});
+calcDefine('RATE', 'nnn?nnn', ([n, pmt, pv, fv = 0, type = 0, guess = 0.1]) => {
+  if (n <= 0) throw CALC_UNSUPPORTED;
+  calcBothSigns([pv, pmt, fv]);
+  calcOneChange([pv, pmt, fv]);
+  return calcRate((x) => (Math.abs(x) < 1e-12 ? pv + pmt * n + fv : pv * (1 + x) ** n + (pmt * (1 + (type ? x : 0)) * ((1 + x) ** n - 1)) / x + fv), guess);
+});
+calcDefine('MIRR', 'Rnn', ([v, finance, reinvest], ev) => {
+  calcListOnly(v);
+  const l = ev.numbers(v);
+  if (!l.some((x) => x > 0) || !l.some((x) => x < 0)) throw ERR.DIV0;
+  const n = l.length;
+  const plus = calcNpv(reinvest, l.map((x) => Math.max(x, 0)));
+  const minus = calcNpv(finance, l.map((x) => Math.min(x, 0)));
+  return calcFinite(((-plus * (1 + reinvest) ** n) / (minus * (1 + finance))) ** (1 / (n - 1)) - 1);
+});
+/** Payments with dates: [amounts, days after the first]. */
+function calcDated(values: CalcValue, dates: CalcValue, ev: FormulaEvaluator): [number[], number[]] {
+  const l = ev.array(values).data;
+  const d = ev.array(dates).data;
+  if (l.length !== d.length || l.length < 2 || [...l, ...d].some((x) => typeof x !== 'number')) throw CALC_UNSUPPORTED;
+  const days = (d as number[]).map((x) => calcDay(x, ev));
+  if (days.some((x) => x < days[0])) throw ERR.NUM;
+  return [l as number[], days.map((x) => x - days[0])];
+}
+const calcXnpv = (rate: number, l: readonly number[], t: readonly number[]): number => l.reduce((s, v, i) => s + v / (1 + rate) ** (t[i] / 365), 0);
+calcDefine('XNPV', 'nRR', ([rate, values, dates], ev) => {
+  const [l, t] = calcDated(values, dates, ev);
+  return rate <= 0 ? ERR.NUM : calcFinite(calcXnpv(rate, l, t));
+});
+calcDefine('XIRR', 'RR?n', ([values, dates, guess], ev) => {
+  const [l, t] = calcDated(values, dates, ev);
+  calcBothSigns(l);
+  calcOneChange(l.map((v, i) => [v, t[i]]).sort((a, b) => a[1] - b[1]).map((x) => x[0]));
+  return calcRate((x) => calcXnpv(x, l, t), guess ?? 0.1);
+});
+calcDefine('FVSCHEDULE', 'iR', ([x, rates], ev) => {
+  calcListOnly(rates);
+  const list = ev.array(rates).data;
+  calcSingleErrors(list);
+  if (list.some((r) => r !== null && typeof r !== 'number')) throw ERR.VALUE;
+  return calcFinite((list as (number | null)[]).reduce((s: number, r) => s * (1 + (r ?? 0)), x));
+});
+
+// engineering
+/** Text of digits in a base (at most 10 digits; the first bit is the sign) -> number. */
+function calcFromBase(v: CalcScalar, base: number, ev: FormulaEvaluator): number {
+  if (typeof v === 'boolean') throw ERR.VALUE;
+  const t = ev.text(v).toUpperCase();
+  const digits = '0123456789ABCDEF'.slice(0, base);
+  if (t.length > 10 || [...t].some((ch) => !digits.includes(ch))) throw ERR.NUM;
+  const n = t === '' ? 0 : parseInt(t, base);
+  return n >= base ** 10 / 2 ? n - base ** 10 : n;
+}
+function calcToBase(x: number, base: number, places: number | undefined): string {
+  const n = Math.trunc(x);
+  const half = base ** 10 / 2;
+  if (n < -half || n >= half) throw ERR.NUM;
+  const p = Math.trunc(places ?? 10);
+  if (p < 1 || p > 10) throw ERR.NUM;
+  if (n < 0) return (n + base ** 10).toString(base).toUpperCase();
+  const t = n.toString(base).toUpperCase();
+  if (places === undefined) return t;
+  if (p < t.length) throw ERR.NUM;
+  return t.padStart(p, '0');
+}
+const CALC_BASES: [string, number][] = [['BIN', 2], ['OCT', 8], ['DEC', 10], ['HEX', 16]];
+for (const [from, a] of CALC_BASES) {
+  for (const [to, b] of CALC_BASES) {
+    if (a === b) continue;
+    if (b === 10) calcDefine(`${from}2${to}`, 'v', ([v], ev) => calcFromBase(v, a, ev));
+    else if (a === 10) calcDefine(`${from}2${to}`, 'i?i', ([v, p]) => calcToBase(v, b, p));
+    else calcDefine(`${from}2${to}`, 'v?i', ([v, p], ev) => calcToBase(calcFromBase(v, a, ev), b, p));
+  }
+}
+calcDefine('BASE', 'nn?n', ([x, base, min]) => {
+  const n = Math.trunc(x);
+  const b = Math.trunc(base);
+  if (n < 0 || n >= 2 ** 53 || b < 2 || b > 36 || (min !== undefined && (min < 0 || min > 255))) throw ERR.NUM;
+  return n.toString(b).toUpperCase().padStart(Math.trunc(min ?? 0), '0');
+});
+calcDefine('DECIMAL', 'sn', ([t, base]) => {
+  const b = Math.trunc(base);
+  if (b < 2 || b > 36) throw ERR.NUM;
+  let out = 0;
+  for (const ch of t.toLowerCase()) {
+    const d = '0123456789abcdefghijklmnopqrstuvwxyz'.indexOf(ch);
+    if (d < 0 || d >= b) throw ERR.NUM;
+    out = out * b + d;
+  }
+  return out < 2 ** 53 ? out : ERR.NUM;
+});
+const calcBitArg = (x: number): bigint => {
+  if (x < 0 || !Number.isInteger(x) || x >= 2 ** 48) throw ERR.NUM;
+  return BigInt(x);
+};
+calcDefine('BITAND', 'nn', ([a, b]) => Number(calcBitArg(a) & calcBitArg(b)));
+calcDefine('BITOR', 'nn', ([a, b]) => Number(calcBitArg(a) | calcBitArg(b)));
+calcDefine('BITXOR', 'nn', ([a, b]) => Number(calcBitArg(a) ^ calcBitArg(b)));
+const calcShift = (x: number, by: number): number => {
+  const n = calcBitArg(x);
+  const k = Math.trunc(by);
+  if (Math.abs(k) > 53) throw ERR.NUM;
+  const out = k >= 0 ? n << BigInt(k) : n >> BigInt(-k);
+  if (out >= 2n ** 48n) throw ERR.NUM;
+  return Number(out);
+};
+calcDefine('BITLSHIFT', 'nn', ([x, k]) => calcShift(x, k));
+calcDefine('BITRSHIFT', 'nn', ([x, k]) => calcShift(x, -k));
+calcDefine('DELTA', 'i?i', ([a, b]) => (a === (b ?? 0) ? 1 : 0));
+calcDefine('GESTEP', 'i?i', ([a, b]) => (a >= (b ?? 0) ? 1 : 0));
+calcDefine('ROMAN', 'n', ([x]) => {
+  let n = Math.trunc(x);
+  if (n < 0 || n > 3999) throw ERR.VALUE;
+  let out = '';
+  for (const [v, t] of [[1000, 'M'], [900, 'CM'], [500, 'D'], [400, 'CD'], [100, 'C'], [90, 'XC'], [50, 'L'], [40, 'XL'], [10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']] as [number, string][]) {
+    for (; n >= v; n -= v) out += t;
+  }
+  return out;
+});
+
+/** Every function FileStudio calculates. */
+export const CALC_FUNCTIONS: ReadonlySet<string> = new Set([...CALC_TABLE.keys(), ...CALC_LAZY.keys()].filter((n) => n !== 'SINGLE'));
+
+// ----- calc graph -----
+
+/** Fixed rectangles of one sheet, packed in a tree (sorted by column band, then row; 16 per box): which ones touch a rectangle? */
+class CalcRangeTree {
+  private readonly levels: Int32Array[] = []; // per level: top, left, bottom, right of every box; level 0 = the rectangles
+  private readonly live: Int32Array[] = []; // rectangles not yet taken in the current search, per box
+  private readonly order: Int32Array;
+
+  constructor(refs: readonly StaticRef[], ids: readonly number[]) {
+    const list = ids.slice().sort((a, b) => refs[a].left - refs[b].left || refs[a].top - refs[b].top);
+    const band = Math.max(16, Math.ceil(Math.sqrt(list.length / 16)) * 16);
+    for (let i = 0; i < list.length; i += band) {
+      const part = list.slice(i, i + band).sort((a, b) => refs[a].top - refs[b].top);
+      for (let k = 0; k < part.length; k++) list[i + k] = part[k];
+    }
+    this.order = Int32Array.from(list);
+    let level = new Int32Array(list.length * 4);
+    list.forEach((id, i) => level.set([refs[id].top, refs[id].left, refs[id].bottom, refs[id].right], i * 4));
+    let live = new Int32Array(list.length).fill(1);
+    for (;;) {
+      this.levels.push(level);
+      this.live.push(live);
+      const n = live.length;
+      if (n <= 1) break;
+      const up = Math.ceil(n / 16);
+      const next = new Int32Array(up * 4);
+      const count = new Int32Array(up);
+      for (let i = 0; i < up; i++) {
+        const box = [Infinity, Infinity, -1, -1];
+        for (let k = i * 16; k < Math.min(n, i * 16 + 16); k++) {
+          box[0] = Math.min(box[0], level[k * 4]);
+          box[1] = Math.min(box[1], level[k * 4 + 1]);
+          box[2] = Math.max(box[2], level[k * 4 + 2]);
+          box[3] = Math.max(box[3], level[k * 4 + 3]);
+          count[i] += live[k];
+        }
+        next.set(box, i * 4);
+      }
+      level = next;
+      live = count;
+    }
+  }
+
+  /** A copy of the counters: every rectangle can be found again. */
+  fresh(): Int32Array[] {
+    return this.live.map((l) => l.slice());
+  }
+
+  /** Visits the rectangles that touch the area. With `live` each one is found once only (over all searches with it). */
+  search(top: number, left: number, bottom: number, right: number, visit: (id: number) => void, live?: Int32Array[]): void {
+    const walk = (level: number, i: number): number => {
+      if (live && !live[level][i]) return 0;
+      const b = this.levels[level];
+      if (b[i * 4] > bottom || b[i * 4 + 2] < top || b[i * 4 + 1] > right || b[i * 4 + 3] < left) return 0;
+      let taken = 0;
+      if (level === 0) {
+        visit(this.order[i]);
+        taken = 1;
+      } else {
+        const n = this.levels[level - 1].length / 4;
+        for (let k = i * 16; k < Math.min(n, i * 16 + 16); k++) taken += walk(level - 1, k);
+      }
+      if (live) live[level][i] -= taken;
+      return taken;
+    };
+    if (this.order.length) walk(this.levels.length - 1, 0);
+  }
+}
+
+/** The formulas to calculate after a change: `order` = precedents first; `cyclic` = formulas of circular references. */
+export interface CalcPlan {
+  order: FormulaNode[];
+  cyclic: FormulaNode[];
+}
+
+/** Work between two yields of a sliced job (graph build, plan). */
+const CALC_STEP = 256;
+function calcRun<T>(job: Generator<void, T>): T {
+  for (;;) {
+    const s = job.next();
+    if (s.done) return s.value;
+  }
+}
+
+const calcRangeId = (g: StaticRef): string => `${g.sheet},${g.top},${g.left},${g.bottom},${g.right}`;
+
+/** Which formula reads which cells. Positions are current ones: rebuild it after rows, columns or sheets move. */
+export class DependencyGraph {
+  readonly nodes = new Map<number, FormulaNode>();
+  readonly compiler: CalcCompiler;
+  /** Formulas that run at every recalculation (CalcFlag.DynamicRef). */
+  readonly dynamic = new Set<FormulaNode>();
+  private cells = new Map<number, FormulaNode[]>(); // one-cell references: cell -> formulas
+  private ranges = new Map<string, number>(); // other references: text -> index in rangeRefs
+  private rangeRefs: StaticRef[] = [];
+  private rangeUsers: FormulaNode[][] = [];
+  private trees = new Map<number, CalcRangeTree>();
+  /** References added after the trees were packed. */
+  private loose: number[] = [];
+
+  constructor(private readonly src: CalcSource) {
+    this.compiler = new CalcCompiler((name) => src.sheetIndex(name));
+  }
+
+  build(): void {
+    calcRun(this.buildSteps());
+  }
+  *buildSteps(): Generator<void, void> {
+    let n = 0;
+    for (const cell of this.src.formulaCells()) {
+      this.add(cell);
+      if (++n % CALC_STEP === 0) yield;
+    }
+    this.pack();
+  }
+
+  private pack(): void {
+    const bySheet = new Map<number, number[]>();
+    this.rangeRefs.forEach((ref, i) => {
+      if (!this.rangeUsers[i].length) {
+        this.ranges.delete(calcRangeId(ref));
+        return;
+      }
+      const list = bySheet.get(ref.sheet);
+      if (list) list.push(i);
+      else bySheet.set(ref.sheet, [i]);
+    });
+    this.trees = new Map([...bySheet].map(([sheet, ids]) => [sheet, new CalcRangeTree(this.rangeRefs, ids)]));
+    this.loose = [];
+  }
+
+  private add(cell: FormulaCell): FormulaNode {
+    const code = this.compiler.compile(cell.text, cell.r, cell.c);
+    const node: FormulaNode = { ...cell, key: calcKey(cell.sheet, cell.r, cell.c), flags: (cell.flags ?? 0) | code.flags, refs: [], code };
+    this.collect(node, code, cell.sheet, new Set());
+    this.nodes.set(node.key, node);
+    if (node.flags & CalcFlag.DynamicRef) this.dynamic.add(node);
+    for (const ref of node.refs) {
+      if (ref.top === ref.bottom && ref.left === ref.right) {
+        const key = calcKey(ref.sheet, ref.top, ref.left);
+        const list = this.cells.get(key);
+        if (!list) this.cells.set(key, [node]);
+        else if (list[list.length - 1] !== node) list.push(node);
+        continue;
+      }
+      const id = calcRangeId(ref);
+      let i = this.ranges.get(id);
+      if (i === undefined) {
+        i = this.rangeRefs.push(ref) - 1;
+        this.ranges.set(id, i);
+        this.rangeUsers.push([]);
+        this.loose.push(i);
+      }
+      const users = this.rangeUsers[i];
+      if (users[users.length - 1] !== node) users.push(node);
+    }
+    return node;
+  }
+
+  /** The references of a formula and of the names it uses. */
+  private collect(node: FormulaNode, code: CalcCode, sheet: number, seen: Set<string>): void {
+    for (const ref of code.refs) node.refs.push(...(calcAreas(ref, sheet, node.r, node.c) ?? []));
+    for (const n of code.names) {
+      const scope = n.sheet ?? sheet;
+      const id = `${scope}!${n.name.toLowerCase()}`;
+      const text = scope < 0 || seen.has(id) ? undefined : this.src.name(n.name, scope);
+      if (text === undefined) continue;
+      seen.add(id);
+      const inner = this.compiler.compile(text, 0, 0);
+      node.flags |= inner.flags & (CalcFlag.TimeVolatile | CalcFlag.DynamicRef | CalcFlag.Opaque | CalcFlag.Unsupported);
+      this.collect(node, inner, sheet, seen);
+    }
+  }
+
+  private remove(key: number): void {
+    const node = this.nodes.get(key);
+    if (!node) return;
+    this.nodes.delete(key);
+    this.dynamic.delete(node);
+    const drop = (list: FormulaNode[] | undefined): void => {
+      const i = list ? list.indexOf(node) : -1;
+      if (i >= 0) list?.splice(i, 1);
+    };
+    for (const ref of node.refs) {
+      if (ref.top === ref.bottom && ref.left === ref.right) drop(this.cells.get(calcKey(ref.sheet, ref.top, ref.left)));
+      else drop(this.rangeUsers[this.ranges.get(calcRangeId(ref)) ?? -1]);
+    }
+  }
+
+  /** Formula cells changed by an edit: `removed` = keys whose formula is gone or replaced, `added` = new formulas. */
+  update(removed: Iterable<number>, added: Iterable<FormulaCell>): void {
+    for (const key of removed) this.remove(key);
+    for (const cell of added) {
+      this.remove(calcKey(cell.sheet, cell.r, cell.c));
+      this.add(cell);
+    }
+    if (this.loose.length > 1000) this.pack();
+  }
+
+  /** The formulas that read this cell directly. */
+  dependents(sheet: number, r: number, c: number): Set<FormulaNode> {
+    const out = new Set(this.cells.get(calcKey(sheet, r, c)));
+    const visit = (i: number): void => this.rangeUsers[i].forEach((n) => out.add(n));
+    this.trees.get(sheet)?.search(r, c, r, c, visit);
+    for (const i of this.loose) {
+      const g = this.rangeRefs[i];
+      if (g.sheet === sheet && r >= g.top && r <= g.bottom && c >= g.left && c <= g.right) visit(i);
+    }
+    return out;
+  }
+
+  /** Changed cells -> every formula that needs a new result, in the order to calculate them. */
+  plan(changed: Iterable<number>): CalcPlan {
+    return calcRun(this.planSteps(changed));
+  }
+  *planSteps(changed: Iterable<number>): Generator<void, CalcPlan> {
+    const dirty: FormulaNode[] = [];
+    const index = new Map<FormulaNode, number>();
+    const mark = (node: FormulaNode): void => {
+      if (index.has(node)) return;
+      index.set(node, dirty.length);
+      dirty.push(node);
+    };
+    const live = new Map([...this.trees].map(([sheet, tree]) => [sheet, tree.fresh()]));
+    const loose = new Set(this.loose);
+    let steps = 0;
+    let wave = Float64Array.from(changed);
+    while (wave.length) {
+      const from = dirty.length;
+      wave.sort();
+      for (const key of wave) {
+        const own = this.nodes.get(key);
+        if (own) mark(own);
+        this.cells.get(key)?.forEach(mark);
+        if (++steps % CALC_STEP === 0) yield;
+      }
+      for (const g of calcBlocks(wave)) {
+        const visit = (i: number): void => this.rangeUsers[i].forEach(mark);
+        this.trees.get(g.sheet)?.search(g.top, g.left, g.bottom, g.right, visit, live.get(g.sheet));
+        for (const i of loose) {
+          const x = this.rangeRefs[i];
+          if (x.sheet !== g.sheet || x.top > g.bottom || x.bottom < g.top || x.left > g.right || x.right < g.left) continue;
+          loose.delete(i);
+          visit(i);
+        }
+        if (++steps % CALC_STEP === 0) yield;
+      }
+      wave = Float64Array.from(dirty.slice(from), (n) => n.key);
+    }
+    return yield* this.orderSteps(dirty, index);
+  }
+
+  /** Depth-first order over the dirty formulas; ranges find their dirty cells per column, and skip the finished ones. */
+  private *orderSteps(dirty: FormulaNode[], index: Map<FormulaNode, number>): Generator<void, CalcPlan> {
+    // Per sheet and column: rows of the dirty cells (rising), their numbers, and the next one not finished.
+    interface Column {
+      rows: Int32Array;
+      ids: Int32Array;
+      next: Int32Array;
+    }
+    const columns = new Map<number, Map<number, Column>>();
+    const place = new Int32Array(dirty.length);
+    const columnOf: Column[] = [];
+    const byKey = Float64Array.from(dirty, (n) => n.key).sort();
+    const lists = new Map<number, Map<number, number[]>>();
+    for (const key of byKey) {
+      const node = this.nodes.get(key) as FormulaNode;
+      let cols = lists.get(node.sheet);
+      if (!cols) lists.set(node.sheet, (cols = new Map()));
+      const list = cols.get(node.c);
+      const id = index.get(node) as number;
+      if (list) list.push(id);
+      else cols.set(node.c, [id]);
+    }
+    for (const [sheet, cols] of lists) {
+      const out = new Map<number, Column>();
+      columns.set(sheet, out);
+      for (const [c, ids] of [...cols].sort((a, b) => a[0] - b[0])) {
+        const col = { rows: Int32Array.from(ids, (i) => dirty[i].r), ids: Int32Array.from(ids), next: Int32Array.from({ length: ids.length + 1 }, (_, i) => i) };
+        out.set(c, col);
+        ids.forEach((id, i) => {
+          place[id] = i;
+          columnOf[id] = col;
+        });
+      }
+    }
+    yield;
+    const find = (col: Column, i: number): number => {
+      let root = i;
+      while (col.next[root] !== root) root = col.next[root];
+      while (col.next[i] !== root) [col.next[i], i] = [root, col.next[i]];
+      return root;
+    };
+    const finish = (id: number): void => {
+      columnOf[id].next[place[id]] = place[id] + 1;
+    };
+    const WHITE = 0;
+    const OPEN = 1;
+    const DONE = 2;
+    const state = new Uint8Array(dirty.length);
+    const cyclic = new Uint8Array(dirty.length);
+    const depth = new Int32Array(dirty.length);
+    const order: FormulaNode[] = [];
+    const stack: number[] = [];
+    const at: number[] = []; // reference to look at next, per open formula
+    /** An open formula met again: everything above it on the stack is a circle. */
+    const circle = (id: number): void => {
+      for (let i = depth[id]; i < stack.length; i++) {
+        if (cyclic[stack[i]]) continue;
+        cyclic[stack[i]] = 1;
+        finish(stack[i]);
+      }
+    };
+    let steps = 0;
+    const search = (col: Column, top: number, bottom: number): number => {
+      let lo = 0;
+      let hi = col.rows.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (col.rows[mid] < top) lo = mid + 1;
+        else hi = mid;
+      }
+      for (let i = find(col, lo); i < col.rows.length && col.rows[i] <= bottom; i = find(col, i + 1)) {
+        const id = col.ids[i];
+        if (state[id] === WHITE) return id;
+        circle(id);
+      }
+      return -1;
+    };
+    const pending = (ref: StaticRef): number => {
+      const cols = columns.get(ref.sheet);
+      if (!cols) return -1;
+      if (ref.right - ref.left < cols.size) {
+        for (let c = ref.left; c <= ref.right; c++) {
+          const col = cols.get(c);
+          const id = col ? search(col, ref.top, ref.bottom) : -1;
+          if (id >= 0) return id;
+        }
+        return -1;
+      }
+      for (const [c, col] of cols) {
+        if (c < ref.left || c > ref.right) continue;
+        const id = search(col, ref.top, ref.bottom);
+        if (id >= 0) return id;
+      }
+      return -1;
+    };
+    const open = (id: number): void => {
+      state[id] = OPEN;
+      depth[id] = stack.length;
+      stack.push(id);
+      at.push(0);
+    };
+    for (let start = 0; start < dirty.length; start++) {
+      if (state[start] !== WHITE) continue;
+      open(start);
+      while (stack.length) {
+        const top = stack.length - 1;
+        const id = stack[top];
+        const refs = dirty[id].refs;
+        let next = -1;
+        while (at[top] < refs.length && (next = pending(refs[at[top]])) < 0) at[top]++;
+        if (++steps % CALC_STEP === 0) yield;
+        if (next >= 0) {
+          open(next);
+          continue;
+        }
+        stack.pop();
+        at.pop();
+        state[id] = DONE;
+        if (!cyclic[id]) {
+          finish(id);
+          order.push(dirty[id]);
+        }
+      }
+    }
+    return { order, cyclic: dirty.filter((_, i) => cyclic[i]) };
+  }
+}
+
+/** Sorted cell keys -> rectangles (runs of neighbouring cells, joined over rows). */
+function calcBlocks(keys: Float64Array): StaticRef[] {
+  const out: StaticRef[] = [];
+  const open = new Map<string, StaticRef>();
+  for (let i = 0; i < keys.length; ) {
+    const { sheet, r, c } = calcKeyCell(keys[i]);
+    let n = 1;
+    while (i + n < keys.length && keys[i + n] === keys[i] + n && c + n < CALC_ROW) n++;
+    i += n;
+    const id = `${sheet},${c},${n}`;
+    const above = open.get(id);
+    if (above && above.bottom === r - 1) above.bottom = r;
+    else {
+      const g = { sheet, top: r, left: c, bottom: r, right: c + n - 1 };
+      open.set(id, g);
+      out.push(g);
+    }
+  }
+  return out;
+}
+
+// ----- calc engine -----
+
+export type CalcState = 'stale' | 'unsupported' | 'circular';
+/** New result of one formula cell. */
+export interface CalcResult {
+  key: number;
+  /** The new value; undefined for 'stale' and 'circular': the cell keeps the value it shows. */
+  value: CalcScalar | undefined;
+  /** Absent = the value is Excel's. 'unsupported': shown (#NAME? or a value made with one), never saved as a result. */
+  calc?: CalcState;
+}
+export interface RecalcOutcome {
+  results: CalcResult[];
+  /** Cells of circular references. */
+  circular: number[];
+}
+
+/** The calculation took longer than its limit. */
+export class CalcTooLong extends Error {}
+
+/**
+ * Recalculates a workbook after edits. The caller applies the edit to its model first, tells the engine about changed
+ * formulas (`update`), then calls `recalc` with the keys of all changed cells and stores the results.
+ */
+export class CalcEngine {
+  private graph: DependencyGraph | null = null;
+  private evaluator: FormulaEvaluator | null = null;
+  /** Date and time for TODAY and NOW (tests replace it). */
+  now: () => Date = () => new Date();
+
+  constructor(private readonly src: CalcSource) {}
+
+  /** Rows, columns, sheets or names changed, or the file was read again: the graph is built again at the next recalc. */
+  invalidate(): void {
+    this.graph = null;
+    this.evaluator = null;
+  }
+
+  /** Formula cells changed by an edit (nothing to do while there is no graph: it will be built from the new state). */
+  update(removed: Iterable<number>, added: Iterable<FormulaCell>): void {
+    this.graph?.update(removed, added);
+  }
+
+  /**
+   * `changed`: keys of the edited cells. Works in slices of `sliceMs`; the host can answer other messages between them.
+   * After `limitMs` of work it throws CalcTooLong. `full`: the stored results can be out of date, so every formula is calculated. A formula the edit does not touch then keeps
+   * its value when the new one differs only by rounding, and is 'stale' (not 'unsupported') when FileStudio cannot calculate it.
+   */
+  async recalc(changed: Iterable<number>, o: { sliceMs?: number; limitMs?: number; full?: boolean; onProgress?(done: number, total: number): void } = {}): Promise<RecalcOutcome> {
+    const slice = o.sliceMs ?? 10;
+    const job = this.steps(changed, !!o.full);
+    let spent = 0;
+    for (;;) {
+      const start = performance.now();
+      const end = start + slice;
+      let progress: [number, number] | undefined;
+      do {
+        const s = job.next();
+        if (s.done) return s.value;
+        progress = s.value ?? progress;
+      } while (performance.now() < end);
+      spent += performance.now() - start;
+      if (spent > (o.limitMs ?? Infinity)) throw new CalcTooLong();
+      if (progress) o.onProgress?.(progress[0], progress[1]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+
+  private *steps(changed: Iterable<number>, full: boolean): Generator<[number, number] | void, RecalcOutcome> {
+    let graph = this.graph;
+    if (!graph) {
+      graph = new DependencyGraph(this.src);
+      yield* graph.buildSteps();
+      this.graph = graph;
+      const nodes = graph.nodes;
+      this.evaluator = new FormulaEvaluator(this.src, graph.compiler, (key) => nodes.get(key)?.flags ?? 0);
+    }
+    const g = graph;
+    const evaluator = this.evaluator as FormulaEvaluator;
+    const src = this.src;
+    const results = new Map<number, CalcResult>();
+    const circular = new Set<number>();
+    // Cells of this run by sheet and column, then row: the new value, or CALC_PENDING. A column that is not here is unchanged.
+    const cells = new Map<number, Map<number, CalcScalar | typeof CALC_PENDING>>();
+    const columnKey = (sheet: number, c: number): number => sheet * CALC_ROW + c;
+    const put = (n: FormulaNode, v: CalcScalar | typeof CALC_PENDING): void => {
+      const k = columnKey(n.sheet, n.c);
+      const col = cells.get(k);
+      if (col) col.set(n.r, v);
+      else cells.set(k, new Map([[n.r, v]]));
+    };
+    let lastKey = -1;
+    let lastCol: Map<number, CalcScalar | typeof CALC_PENDING> | undefined;
+    const read: CalcRead = (sheet, r, c) => {
+      const k = columnKey(sheet, c);
+      if (k !== lastKey) {
+        lastKey = k;
+        lastCol = cells.get(k);
+      }
+      const v = lastCol?.get(r);
+      if (v !== undefined) {
+        if (v === CALC_PENDING) return v;
+        const calc = results.get(calcKey(sheet, r, c))?.calc;
+        if (calc === 'unsupported') evaluator.tainted = true;
+        else if (calc) evaluator.stale = true;
+        return v;
+      }
+      const old = src.value(sheet, r, c);
+      if (old !== undefined) return old;
+      if (g.nodes.has(calcKey(sheet, r, c))) return CALC_PENDING; // a formula whose result is not known: calculated now
+      evaluator.stale = true;
+      return null;
+    };
+    const store = (n: FormulaNode, value: CalcScalar | undefined, calc?: CalcState): void => {
+      results.set(n.key, calc ? { key: n.key, value, calc } : { key: n.key, value });
+      put(n, value ?? null);
+      lastKey = -1;
+    };
+    const loop = (nodes: readonly FormulaNode[]): void => {
+      for (const n of nodes) {
+        circular.add(n.key);
+        store(n, undefined, 'circular');
+      }
+    };
+    let touched: ReadonlySet<FormulaNode> | undefined; // only when `full`: the formulas the edit reaches
+    /** Calculates a formula and, before it, every formula it turns out to need. */
+    const run = function* (first: FormulaNode): Generator<void, void> {
+      const stack = [first];
+      let turns = 0;
+      const open = new Map<FormulaNode, number>(); // formulas that wait for others -> place in the stack
+      while (stack.length) {
+        if (++turns % 64 === 0) yield;
+        const n = stack[stack.length - 1];
+        const close = (): void => {
+          stack.pop();
+          open.delete(n);
+        };
+        if (cells.get(columnKey(n.sheet, n.c))?.get(n.r) !== CALC_PENDING && results.has(n.key)) {
+          close();
+          continue;
+        }
+        if (n.flags & CalcFlag.Opaque) {
+          store(n, undefined, 'stale');
+          close();
+          continue;
+        }
+        try {
+          const v = evaluator.evaluate(n, read);
+          const unsupported = v.unsupported || evaluator.tainted;
+          if (evaluator.stale || v.opaque || (unsupported && touched && !touched.has(n))) store(n, undefined, 'stale');
+          else store(n, v.value, unsupported ? 'unsupported' : undefined);
+          close();
+        } catch (e) {
+          if (!(e instanceof CalcNeed)) throw e;
+          const need = e.keys.map((k) => g.nodes.get(k) as FormulaNode);
+          open.set(n, stack.length - 1);
+          const again = need.find((k) => open.has(k));
+          if (again) {
+            // A circular reference that only shows while it runs (OFFSET, INDIRECT).
+            const ring = stack.splice(open.get(again) as number).filter((k) => open.delete(k));
+            loop(ring);
+            continue;
+          }
+          for (const k of need.reverse()) {
+            put(k, CALC_PENDING);
+            stack.push(k);
+          }
+          lastKey = -1;
+        }
+      }
+    };
+
+    evaluator.begin(this.now());
+    let seeds: number[] = [...changed];
+    if (full) {
+      const plan = yield* g.planSteps(seeds);
+      touched = new Set([...plan.order, ...plan.cyclic]);
+      seeds = [...g.nodes.keys()];
+    }
+    const planned = new Set<number>();
+    for (let round = 0; ; round++) {
+      const plan = yield* g.planSteps(seeds);
+      const inPlan = new Set(plan.order);
+      plan.cyclic.forEach((n) => inPlan.add(n));
+      for (const n of inPlan) planned.add(n.key);
+      // OFFSET / INDIRECT formulas run every time; their dependents only when the result is a new one.
+      const extra = [...g.dynamic].filter((n) => !inPlan.has(n) && results.get(n.key)?.calc !== 'circular');
+      const before = new Map(extra.map((n) => [n, this.known(results, n)]));
+      evaluator.forget();
+      const list = [...plan.cyclic, ...plan.order, ...extra];
+      for (const n of list) {
+        put(n, CALC_PENDING);
+        results.delete(n.key);
+        circular.delete(n.key);
+      }
+      lastKey = -1;
+      for (let i = 0; i < list.length; i++) {
+        yield* run(list[i]);
+        yield [i + 1, list.length];
+      }
+      // Only a formula that reads its own cell while it runs is a circle: =ROW(A1) or =OFFSET(A1,1,0) in A1 is none.
+      for (const n of plan.cyclic) if (circular.size && results.get(n.key)?.calc === 'stale') loop([n]);
+      seeds = [];
+      for (const n of extra) {
+        const now = results.get(n.key) as CalcResult;
+        const old = before.get(n) as CalcResult;
+        if (now.value === old.value && now.calc === old.calc) continue;
+        if (now.calc && now.calc === old.calc) continue;
+        seeds.push(n.key);
+      }
+      if (!seeds.length) break;
+      if (round >= 100) {
+        // Never settles: treat the formulas that still change as a circle.
+        loop(seeds.map((k) => g.nodes.get(k) as FormulaNode));
+        break;
+      }
+    }
+    const out: CalcResult[] = [];
+    for (const res of results.values()) {
+      const { sheet, r, c } = calcKeyCell(res.key);
+      const old = src.value(sheet, r, c);
+      if (!res.calc && old === res.value) continue;
+      // Not reached by the edit: only a real change is stored, not another last digit of the same result.
+      const noise = touched && !res.calc && typeof old === 'number' && typeof res.value === 'number' && !(Number.isInteger(old) && Number.isInteger(res.value)) && Math.abs(old - res.value) <= Math.abs(old) * 1e-14;
+      if (noise && !touched?.has(g.nodes.get(res.key) as FormulaNode)) continue;
+      if (res.calc && !planned.has(res.key) && old === undefined) continue; // was marked before, still is
+      out.push(res);
+    }
+    return { results: out, circular: [...circular] };
+  }
+
+  /** The result a formula has now: from this run, or from the workbook ('stale' = not known). */
+  private known(results: Map<number, CalcResult>, n: FormulaNode): CalcResult {
+    const res = results.get(n.key);
+    if (res) return res;
+    const value = this.src.value(n.sheet, n.r, n.c);
+    return value === undefined ? { key: n.key, value, calc: 'stale' } : { key: n.key, value };
+  }
+}
+
+// ----- calc source: the workbook model -----
+// The engine reads the workbook as it is now: the cells of the file (read once from its XML, at the first edit), the edits
+// (SheetView.over) and the results so far (SheetView.results). The XML and not the ExcelJS cells: ExcelJS rounds dates to
+// milliseconds, drops the formula of a link cell and does not tell data tables; big sheets have only some rows in memory.
+
+/** The values and formulas of one worksheet of the file, by row and column id (= the positions in the file). */
+interface CalcBaseSheet {
+  /** CALC_PENDING = not known (a formula without a stored result, a value FileStudio cannot read); no entry = empty. */
+  values: (CalcScalar | typeof CALC_PENDING)[][];
+  /** By cellKey; `flags` = CalcFlag. A copy of a shared formula: `from` = its first cell (text = the text there). */
+  formulas: Map<number, { text: string; flags: number; from?: { r: number; c: number } }>;
+  /** Formulas that fill several cells: arrays, spills, data tables. */
+  areas: { r: number; c: number; range: Range; flags: number }[];
+  /** Hidden rows: by their own flag, or by a height of 0. */
+  hidden: Map<number, 'flag' | 'height'>;
+  /** The autoFilter has a condition: its hidden rows are filtered out. */
+  filtered: boolean;
+  filteredTables: Set<string>;
+}
+
+interface CalcBase {
+  /** By sheetId attribute. */
+  sheets: Map<number, CalcBaseSheet>;
+  /** The stored results can be out of date (<calcPr fullCalcOnLoad>, or not calculated when it was saved). */
+  doubt: boolean;
+  /** Precision as displayed: Excel calculates with the rounded numbers. */
+  asDisplayed: boolean;
+}
+
+/** More formulas than this are not calculated: the graph would take too much memory. */
+const CALC_MAX_FORMULAS = 300_000;
+/** More changed cells than this: building the graph again is quicker than changing it. */
+const CALC_MAX_UPDATE = 2000;
+/** Work of one recalculation: undo, save and the next edit wait for it. A workbook that needs more is not calculated any more. */
+const CALC_LIMIT_MS = 10_000;
+/** The cell as Excel writes it (no prefix, inline text or attributes that need a closer look). */
+const CALC_CELL_RE = /^<c r="[A-Z]+\d+"(?: s="\d+")?(?: t="(n|s|str|b|e)")?(?:\/>|>(?:<f>([^<]*)<\/f>)?(?:<v>([^<]*)<\/v>)?<\/c>)$/;
+
+function calcFileValue(v: FileValue | undefined): CalcScalar | typeof CALC_PENDING {
+  if (!v) return CALC_PENDING;
+  if (v.t === 'n') return Number.isFinite(v.v) ? v.v : CALC_PENDING;
+  return v.t === 'e' ? CALC_ERRORS.get(v.v.trim().toUpperCase()) ?? CALC_PENDING : v.v;
+}
+
+/** Reads the cells of every worksheet of the file, in slices. */
+async function readCalcBase(bytes: Uint8Array): Promise<CalcBase> {
+  const zip = parseZip(bytes);
+  const pkg = await openXlsxPackage(zip);
+  const calcPr = [...xmlElements(pkg.wbXml, 'calcPr')][0];
+  const pr = calcPr ? parseXmlAttributes(calcPr.attrs) : {};
+  const on = (v: string | undefined, absent = false): boolean => (v === undefined ? absent : v === '1' || v === 'true');
+  const base: CalcBase = {
+    sheets: new Map(),
+    doubt: on(pr.fullCalcOnLoad) || !on(pr.calcCompleted, true) || (pr.calcMode === 'manual' && !on(pr.calcOnSave, true)),
+    asDisplayed: !on(pr.fullPrecision, true),
+  };
+  const sst = sharedStringReader(pkg.sstPath ? await readPartText(zip, pkg.sstPath) : undefined, 'sharedStrings');
+  await sst.prepare();
+  const strings: string[] = [];
+  const text = (i: number): string => (strings[i] ??= sst(i));
+  let formulas = 0;
+  for (const ref of pkg.sheets) {
+    const entry = ref.part && WORKSHEET_REL_RE.test(ref.type) ? zip.get(ref.part) : undefined;
+    if (!entry) continue;
+    const where = `the sheet "${sheetLabel(ref)}"`;
+    const buf = await readEntry(zip, entry);
+    const L = await sheetLayout(buf, where);
+    const sheet: CalcBaseSheet = { values: [], formulas: new Map(), areas: [], hidden: new Map(), filtered: false, filteredTables: new Set() };
+    const masters = new Map<string, { r: number; c: number; text: string }>();
+    const copies: { key: number; si: string }[] = [];
+    await forEachSheetRow(buf, L, {}, (row, rowText) => {
+      if (/\s(?:hidden|ht)\s*=/.test(row.tag)) {
+        const attrs = parseXmlAttrs(row.tag);
+        if (on(xmlAttrText(attrs, 'hidden'))) sheet.hidden.set(row.r, 'flag');
+        else if (Number(xmlAttrText(attrs, 'ht') ?? 1) === 0) sheet.hidden.set(row.r, 'height');
+      }
+      if (row.selfClosing) return;
+      const values: CalcBaseSheet['values'][number] = [];
+      sheet.values[row.r] = values;
+      const body = rowText.slice(row.tag.length, rowText.lastIndexOf(`</${L.P}row>`));
+      for (const span of parseRowCells(body, L.P, row.r, where)) {
+        const xml = body.slice(span.start, span.end);
+        const key = cellKey(row.r, span.c);
+        const m = CALC_CELL_RE.exec(xml);
+        if (m) {
+          const [, t, f, v] = m;
+          if (f) sheet.formulas.set(key, { text: xmlUnescape(f), flags: 0 });
+          if (v === undefined) {
+            if (f) values[span.c] = CALC_PENDING;
+          } else if (t === undefined || t === 'n') values[span.c] = calcFileValue({ t: 'n', v: v.trim() === '' ? NaN : Number(v) });
+          else values[span.c] = calcFileValue(t === 'b' ? { t, v: v.trim() === '1' || v.trim() === 'true' } : t === 'e' ? { t, v: xmlUnescape(v) } : { t: 's', v: t === 's' ? text(Number(v)) : decodeXstring(xmlUnescape(v)) });
+          continue;
+        }
+        const at = cellWhere(ref.name, row.r, span.c);
+        const f = cellFormulaOf(xml, L.P, at);
+        try {
+          const saved = readSavedCell(xml, L.P, at, text);
+          if (f || saved.value) values[span.c] = calcFileValue(saved.value);
+        } catch (err) {
+          if (!(err instanceof SaveVerifyError)) throw err;
+          values[span.c] = CALC_PENDING; // a cell type FileStudio does not know (t="d")
+        }
+        if (!f) continue;
+        const type = xmlAttrText(f.attrs, 't');
+        const range = decodeRange(xmlAttrText(f.attrs, 'ref') ?? '');
+        const own = { text: f.text, flags: 0 };
+        sheet.formulas.set(key, own);
+        if (type === 'shared') {
+          const si = xmlAttrText(f.attrs, 'si') ?? '';
+          if (range) masters.set(si, { r: row.r, c: span.c, text: f.text });
+          else copies.push({ key, si });
+        } else if (type === 'array' || type === 'dataTable') {
+          const one = range && range.r0 === range.r1 && range.c0 === range.c1;
+          if (type === 'dataTable') own.flags = CalcFlag.Opaque | CalcFlag.DynamicRef;
+          else own.flags = !one ? CalcFlag.Opaque : /^<[^>]*\scm\s*=/.test(xml) ? CalcFlag.DynamicArray : CalcFlag.ArrayCSE;
+          if (range && !one) sheet.areas.push({ r: row.r, c: span.c, range, flags: own.flags });
+        }
+      }
+    });
+    for (const { key, si } of copies) {
+      const from = masters.get(si);
+      sheet.formulas.set(key, from ? { text: from.text, flags: 0, from } : { text: '', flags: CalcFlag.Opaque | CalcFlag.DynamicRef });
+    }
+    formulas += sheet.formulas.size + sheet.areas.reduce((n, a) => n + (a.range.r1 - a.range.r0 + 1) * (a.range.c1 - a.range.c0 + 1), 0);
+    if (formulas > CALC_MAX_FORMULAS) throw new PatchError(`it has more than ${CALC_MAX_FORMULAS.toLocaleString('en-US')} formulas`);
+    const tail = buf.toString('utf8', L.sdClose);
+    // A formula on a link cell is loaded as the link only: the grid cannot show its result.
+    for (const { attrs } of xmlElements(tail, 'hyperlink')) {
+      const g = decodeRange(parseXmlAttributes(attrs).ref ?? '');
+      if (!g) continue;
+      const one = g.r0 === g.r1 && g.c0 === g.c1 ? [cellKey(g.r0, g.c0)] : sheet.formulas.keys();
+      for (const key of one) {
+        const f = sheet.formulas.get(key);
+        const r = Math.floor(key / CELL_KEY_COLS);
+        const c = key - r * CELL_KEY_COLS;
+        if (f && r >= g.r0 && r <= g.r1 && c >= g.c0 && c <= g.c1) f.flags |= CalcFlag.Opaque;
+      }
+    }
+    sheet.filtered = /<(?:[\w.-]+:)?filterColumn\b/.test(tail);
+    const relsText = await readPartText(zip, relsPartOf(entry.name));
+    for (const rel of relsText ? parseRels(relsText) : []) {
+      if (rel.external || !/\/table$/.test(rel.type)) continue;
+      const table = await readPartText(zip, resolvePartTarget(entry.name, rel.target));
+      if (table && /<(?:[\w.-]+:)?filterColumn\b/.test(table)) sheet.filteredTables.add(parseXmlAttributes([...xmlElements(table, 'table')][0]?.attrs ?? '').displayName ?? '');
+    }
+    base.sheets.set(ref.sheetId, sheet);
+  }
+  return base;
+}
+
+/** (0.2.5) Which formulas of a workbook are marked: every one (`all`), or cells as [sheetId attribute, row, column, mark]. */
+export interface CalcMarks {
+  all: boolean;
+  cells: [sheet: number, r: number, c: number, calc: CalcState][];
+}
+
+/** Edits that change only values: the formulas that use them are calculated. After other edits (not the neutral ones) every formula is. */
+const CALC_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['setCells', 'clear', 'replaceAll', 'merge']);
+const CALC_NEUTRAL_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['style', 'unmerge', 'tabColor', 'sheetHide']);
+
+interface CalcSheet {
+  id: SheetId;
+  view: SheetView;
+  base: CalcBaseSheet | undefined;
+}
+
+/**
+ * The recalculation of one open workbook: applyEdit / invertEdit tell it what changed (`edited`), the host then waits for
+ * `recalculate`, which stores the new results in the model and in the edit (undo takes both back).
+ */
+export class ModelCalc implements CalcSource {
+  readonly engine: CalcEngine = new CalcEngine(this);
+  readonly date1904: boolean;
+  /** Why this workbook is not calculated (undefined = it is, or its cells are not read yet). */
+  off: string | undefined;
+  /** `off` because a calculation passed CALC_LIMIT_MS. */
+  tooSlow = false;
+  /** The stored results can be out of date: the next recalculation takes every formula. */
+  private doubt = false;
+  private base: CalcBase | undefined;
+  private reading: Promise<void> | undefined;
+  private list: CalcSheet[] | undefined;
+  private names: Map<string, string> | undefined;
+
+  constructor(private readonly m: WorkbookModel, private readonly bytes: Uint8Array) {
+    this.date1904 = m.usesDate1904;
+  }
+
+  // CalcSource
+
+  *formulaCells(): Iterable<FormulaCell> {
+    const { sheets } = this;
+    for (let i = 0; i < sheets.length; i++) {
+      const { view, base } = sheets[i];
+      const seen = new Set<number>();
+      for (const keys of [base?.formulas.keys() ?? [], this.areaKeys(base), view.over.keys()]) {
+        for (const key of keys) {
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const rowId = Math.floor(key / CELL_KEY_COLS);
+          const cell = this.formulaAt(i, rowId, key - rowId * CELL_KEY_COLS);
+          if (cell) yield cell;
+        }
+      }
+    }
+  }
+
+  value(sheet: number, r: number, c: number): CalcScalar | undefined {
+    const { view, base } = this.sheets[sheet];
+    const rowId = view.contentMap.identity ? r : view.contentMap.get(r);
+    const colId = view.colMap.identity ? c : view.colMap.get(c);
+    if (view.results.size || view.over.size) {
+      const key = cellKey(rowId, colId);
+      const res = view.results.get(key);
+      if (res?.calc) return undefined;
+      const o = view.over.get(key);
+      const own = res ?? o;
+      if (own?.t !== undefined && own.t !== 'z') return own.t === 'e' ? CALC_ERRORS.get(String(own.v)) : (own.v as CalcScalar);
+      if (o && !isStyleOnly(o)) return o.f !== undefined ? undefined : null;
+    }
+    const v = base?.values[rowId]?.[colId];
+    return v === undefined ? null : v === CALC_PENDING ? undefined : (v as CalcScalar);
+  }
+
+  extent(sheet: number): { rows: number; cols: number } {
+    const meta = this.m.sheetMeta(this.sheets[sheet].id);
+    return { rows: meta?.rowCount ?? 0, cols: meta?.colCount ?? 0 };
+  }
+
+  sheetIndex(name: string): number | undefined {
+    const i = this.m.sheetNames().findIndex((n) => n.toLowerCase() === name.toLowerCase());
+    return i < 0 ? undefined : i;
+  }
+
+  name(name: string, sheet: number): string | undefined {
+    if (!this.names) {
+      this.names = new Map();
+      for (const { id } of this.sheets) {
+        const quoted = quoteSheetForRef(this.m.sheetNames()[this.m.sheetIndexOf(id)]);
+        for (const { name: table, range: g } of this.m.tablesOf(id)) this.names.set(`${table.toLowerCase()}[`, `${quoted}!$${indexToCol(g.c0)}$${g.r0 + 1}:$${indexToCol(g.c1)}$${g.r1 + 1}`);
+      }
+      for (const n of this.m.definedNamesNow() ?? []) this.names.set(`${n.local === undefined ? '' : `${this.m.sheetIdOfLocal(n.local)}!`}${n.name.toLowerCase()}`, n.text);
+    }
+    const key = name.toLowerCase();
+    // A table that is not found gives a text FileStudio cannot read: the formula is marked at every edit.
+    return this.names.get(`${this.sheets[sheet]?.id}!${key}`) ?? this.names.get(key) ?? (key.endsWith('[') ? key : undefined);
+  }
+
+  hiddenRow(sheet: number, r: number): 'hidden' | 'filtered' | undefined {
+    const { id, view, base } = this.sheets[sheet];
+    const rowId = view.rowMap.get(r);
+    const own = base?.hidden.get(rowId);
+    const size = view.rowProps.get(rowId)?.size;
+    if (size !== 0 && !(own === 'flag' || (own === 'height' && size === undefined))) return undefined;
+    const inside = (g: Range | null): boolean => !!g && r > g.r0 && r <= g.r1;
+    if (base?.filtered && inside(this.m.objectsOf(id).autoFilter)) return 'filtered';
+    return base?.filteredTables.size && this.m.tablesOf(id).some((t) => base.filteredTables.has(t.name) && inside(t.range)) ? 'filtered' : 'hidden';
+  }
+
+  // the edits
+
+  /** An edit was applied (or taken back: `undone`). Cell edits change the graph; other edits build it again. */
+  edited(e: Edit, undone: boolean): void {
+    if (CALC_KINDS.has(e.kind)) {
+      const keys = this.changedKeys(e);
+      if (keys.length > CALC_MAX_UPDATE) this.engine.invalidate();
+      else if (keys.length && this.base) {
+        const added = keys.map((key) => {
+          const { sheet, r, c } = calcKeyCell(key);
+          const { view } = this.sheets[sheet];
+          return this.formulaAt(sheet, view.contentMap.get(r), view.colMap.get(c));
+        });
+        this.engine.update(keys, added.filter((cell) => cell !== undefined));
+      }
+    } else if (e.kind === 'resize') {
+      if (e.after.ops.some((op) => op.kind === 'rowProps')) this.doubt = true; // SUBTOTAL leaves out hidden rows
+    } else if (!CALC_NEUTRAL_KINDS.has(e.kind)) {
+      this.engine.invalidate();
+      this.list = this.names = undefined;
+      this.doubt = true;
+    }
+    if (undone && e.before?.doubt) this.doubt = true;
+  }
+
+  /** Reads the cells of the file (once). Never rejects: a file that cannot be read is not calculated (`off`). */
+  prepare(): Promise<void> {
+    if (!this.reading && !this.hasFormulas()) return Promise.resolve();
+    return (this.reading ??= readCalcBase(this.bytes).then(
+      (base) => {
+        this.base = base;
+        this.list = undefined;
+        this.doubt ||= base.doubt;
+        if (base.asDisplayed) this.off = 'the workbook calculates with the precision as displayed';
+        else if (!this.m.definedNamesNow()) this.off = 'its defined names cannot be read';
+      },
+      (err: unknown) => void (this.off = err instanceof Error ? err.message : String(err)),
+    ));
+  }
+
+  /**
+   * Calculates what an applied edit changed, stores the results and answers which other rows changed. `textBudget`: characters
+   * the text results may add. Throws when the calculation failed: the edit stays, and every formula is marked.
+   */
+  async recalculate(e: Edit, o: { sliceMs?: number; limitMs?: number; textBudget?: number; onProgress?(done: number, total: number): void } = {}): Promise<Pick<RowsChange, 'more'>> {
+    const changed = CALC_KINDS.has(e.kind) ? this.changedKeys(e) : [];
+    if (!changed.length && (CALC_KINDS.has(e.kind) || CALC_NEUTRAL_KINDS.has(e.kind))) return {};
+    if (e.kind === 'resize' && !this.doubt) return {}; // columns only
+    await this.prepare();
+    if (!this.base && !this.off) return {}; // the workbook has no formula
+    if (this.off) return this.markAll();
+    const full = this.doubt;
+    this.doubt = true;
+    if (full && e.before) e.before.doubt = true;
+    try {
+      const { results } = await this.engine.recalc(changed, { limitMs: CALC_LIMIT_MS, ...o, full });
+      this.store(e, results, new Set(changed), o.textBudget ?? Infinity);
+    } catch (err) {
+      this.engine.invalidate();
+      if (!(err instanceof CalcTooLong)) throw err;
+      this.off = `a calculation takes longer than ${CALC_LIMIT_MS / 1000} seconds`;
+      this.tooSlow = true;
+      return this.markAll();
+    }
+    this.doubt = false;
+    this.m.dropListCaches();
+    if (!this.m.formulasStale) return { more: resultRows(this.m, e) };
+    this.m.formulasStale = false; // an earlier calculation failed
+    return { more: this.allRows() };
+  }
+
+  /** Nothing could be calculated: every formula cell shows that its result can be old. */
+  markAll(): Pick<RowsChange, 'more'> {
+    if (this.m.formulasStale) return {};
+    this.m.formulasStale = true;
+    this.m.dropListCaches();
+    return { more: this.allRows() };
+  }
+
+  /** The first cell of a circular reference ("Sheet1!B8"), or undefined. */
+  circular(): string | undefined {
+    for (const id of this.m.sheetOrder()) {
+      const view = this.m.viewOf(id) as SheetView;
+      let first: [number, number] | undefined;
+      for (const [key, res] of view.results) {
+        const at = res.calc === 'circular' ? this.positionOf(view, key) : undefined;
+        if (at && (!first || at[0] < first[0] || (at[0] === first[0] && at[1] < first[1]))) first = at;
+      }
+      if (first) return `${quoteSheetForRef(this.m.sheetNames()[this.m.sheetIndexOf(id)])}!${indexToCol(first[1])}${first[0] + 1}`;
+    }
+    return undefined;
+  }
+
+  /**
+   * The results a save writes, one operation per sheet, at the positions now (after the operations of all applied edits).
+   * A formula FileStudio cannot calculate gets no stored result; one that was not calculated keeps the result it has.
+   */
+  fileResults(): { op: Extract<PackageOp, { kind: 'cells' }>; expect: CellExpectation[] }[] {
+    const out: ReturnType<ModelCalc['fileResults']> = [];
+    for (const id of this.m.sheetOrder()) {
+      const view = this.m.viewOf(id) as SheetView;
+      const cells: [number, number, CellPatch][] = [];
+      for (const [key, res] of view.results) {
+        const at = res.calc === 'unsupported' || res.t !== undefined ? this.positionOf(view, key) : undefined;
+        if (at) cells.push([at[0], at[1], { cached: res.calc === 'unsupported' ? null : (calcResultValue(res) as FileValue) }]);
+      }
+      if (!cells.length) continue;
+      const sheet = sheetNumber(id);
+      out.push({ op: { kind: 'cells', sheet, cells: sortedCells(cells) }, expect: cells.map(([r, c, p]) => ({ sheet, r, c, value: p.cached, cachedOnly: true })) });
+    }
+    return out;
+  }
+
+  /** Bytes the results add to the file (an upper estimate, as opsGrowthBytes). */
+  resultBytes(): number {
+    let n = 0;
+    for (const id of this.m.sheetOrder()) for (const res of this.m.viewOf(id)?.results.values() ?? []) n += 32 + (res.t === 's' ? xmlTextBytes(String(res.v)) : 0);
+    return n;
+  }
+
+  private get sheets(): CalcSheet[] {
+    return (this.list ??= this.m.sheetOrder().map((id) => {
+      const view = this.m.viewOf(id) as SheetView;
+      return { id, view, base: this.base?.sheets.get(view.ws.id ?? -1) };
+    }));
+  }
+
+  private positionOf(view: SheetView, key: number): [r: number, c: number] | undefined {
+    const rowId = Math.floor(key / CELL_KEY_COLS);
+    const r = view.contentMap.positionOf(rowId);
+    const c = view.colMap.positionOf(key - rowId * CELL_KEY_COLS);
+    return r < 0 || c < 0 ? undefined : [r, c];
+  }
+
+  /** The cells of the areas of a sheet. */
+  private *areaKeys(base: CalcBaseSheet | undefined): Iterable<number> {
+    for (const { range: g } of base?.areas ?? []) for (let r = g.r0; r <= g.r1; r++) for (let c = g.c0; c <= g.c1; c++) yield cellKey(r, c);
+  }
+
+  /** The formula of a cell now (by ids), or undefined. */
+  private formulaAt(sheet: number, rowId: number, colId: number): FormulaCell | undefined {
+    const { view, base } = this.sheets[sheet];
+    const key = cellKey(rowId, colId);
+    const at = this.positionOf(view, key);
+    if (!at) return undefined;
+    const cell = { sheet, r: at[0], c: at[1] };
+    const o = view.over.get(key);
+    if (o && !isStyleOnly(o)) return o.f === undefined ? undefined : { ...cell, text: o.f };
+    const f = base?.formulas.get(key);
+    if (f) {
+      if (view.formulas && !(f.flags & CalcFlag.DynamicRef)) {
+        // After structural edits: the rewritten text. A formula the model does not have (a link cell) is not known any more.
+        const text = view.formulas.get(key);
+        return text === undefined ? { ...cell, text: '', flags: CalcFlag.Opaque | CalcFlag.DynamicRef } : { ...cell, text, flags: f.flags };
+      }
+      return { ...cell, text: f.from ? translateFormula(f.text, rowId - f.from.r, colId - f.from.c) : f.text, flags: f.flags };
+    }
+    // Another cell of an array formula or data table: it reads the first cell, and is never calculated itself.
+    const area = base?.areas.find(({ range: g }) => rowId >= g.r0 && rowId <= g.r1 && colId >= g.c0 && colId <= g.c1);
+    const master = area && this.positionOf(view, cellKey(area.r, area.c));
+    return area && { ...cell, text: master ? `$${indexToCol(master[1])}$${master[0] + 1}` : '', flags: area.flags };
+  }
+
+  /** The cells whose content an edit changed (its last operation of a cell edit; every one of Clear All), at their positions. */
+  private changedKeys(e: Edit): number[] {
+    const ops = isP4Edit(e) ? e.after.ops : e.after.ops.slice(-1);
+    const out: number[] = [];
+    for (const op of ops) {
+      const sheet = op.kind === 'cells' ? this.m.sheetIndexOf(`s${op.sheet}`) : -1;
+      if (op.kind !== 'cells' || sheet < 0) continue;
+      for (const [r, c, p] of op.cells) if (p.value !== undefined || p.formula !== undefined) out.push(calcKey(sheet, r, c));
+    }
+    return out;
+  }
+
+  private store(e: Edit, results: readonly CalcResult[], changed: ReadonlySet<number>, textBudget: number): void {
+    const done: NonNullable<Edit['results']> = [];
+    let text = 0;
+    for (const { key: at, value, calc: found } of results) {
+      const { sheet, r, c } = calcKeyCell(at);
+      const { id, view } = this.sheets[sheet];
+      const key = cellKey(view.contentMap.get(r), view.colMap.get(c));
+      const prev = view.results.get(key);
+      // Not sure of the result: a value the cell has for this formula is kept (marked). Only a formula without one shows #NAME?.
+      const calc = found === 'unsupported' && !changed.has(at) && this.hasValue(sheet, key) ? 'stale' : found;
+      if (calc === 'stale' && prev?.calc === 'unsupported') continue; // its value in the file is from before an edit: not brought back
+      let next: CalcCellResult | undefined;
+      if (value !== undefined && calc !== 'stale' && calc !== 'circular') {
+        const v = value ?? 0; // a formula that gives an empty cell shows 0
+        next = v instanceof CalcError ? { t: 'e', v: v.code } : { t: typeof v === 'number' ? 'n' : typeof v === 'string' ? 's' : 'b', v };
+        if (calc) next.calc = calc;
+        if (typeof v === 'number' && v !== 0 && Math.abs(v) < MIN_NORMAL) next = undefined; // numberText refuses it
+        if (typeof v === 'string') {
+          if (text + v.length > textBudget || v.length > XLSX_MAX_TEXT_CHARS || LONE_SURROGATE_RE.test(v)) next = undefined; // the file cannot hold it
+          else text += v.length;
+        }
+      }
+      next ??= { ...(prev?.t === undefined || prev.calc === 'unsupported' ? {} : { t: prev.t, v: prev.v }), calc: calc === 'circular' ? 'circular' : 'stale' };
+      done.push([id, key, prev, next]);
+    }
+    for (const [id, key, , next] of done) this.m.setResult(id, key, next);
+    e.results = done;
+  }
+
+  /** Has a formula cell a result, new or old (from the file, or calculated before)? */
+  private hasValue(sheet: number, key: number): boolean {
+    const { view, base } = this.sheets[sheet];
+    const res = view.results.get(key);
+    if (res?.calc === 'unsupported') return false;
+    if (res?.t !== undefined) return true;
+    const o = view.over.get(key);
+    if (o && !isStyleOnly(o)) return o.t !== undefined && o.t !== 'z';
+    const rowId = Math.floor(key / CELL_KEY_COLS);
+    const v = base?.values[rowId]?.[key - rowId * CELL_KEY_COLS];
+    return v !== undefined && v !== CALC_PENDING;
+  }
+
+  /** The marks, for a hot-exit backup: the file it makes has the values, but not that they can be old. */
+  marks(): CalcMarks | undefined {
+    const cells: CalcMarks['cells'] = [];
+    for (const id of this.m.sheetOrder()) {
+      const view = this.m.viewOf(id) as SheetView;
+      for (const [key, { calc }] of view.results) {
+        const at = calc && this.positionOf(view, key);
+        if (at) cells.push([sheetNumber(id), at[0], at[1], calc]);
+      }
+    }
+    return cells.length || this.m.formulasStale ? { all: this.m.formulasStale, cells } : undefined;
+  }
+
+  /** Puts the marks of a backup back into the workbook made from it (before any edit). */
+  restoreMarks({ all, cells }: CalcMarks): void {
+    this.m.formulasStale = all;
+    for (const [sheet, r, c, calc] of cells) {
+      if (this.m.viewOf(`s${sheet}`)) this.m.setResult(`s${sheet}`, cellKey(r, c), calc === 'unsupported' ? { t: 'e', v: '#NAME?', calc } : { calc });
+    }
+  }
+
+  private allRows(): NonNullable<RowsChange['more']> {
+    return this.sheets.map(({ id }, i) => ({ sheetId: id, rows: [0, Math.max(1, this.extent(i).rows)] }));
+  }
+
+  /** Can there be a formula in the workbook? (Without one nothing is read or calculated.) A link cell of the model does not show its formula. */
+  private hasFormulas(): boolean {
+    return this.m.sheetOrder().some((id) => {
+      const view = this.m.viewOf(id) as SheetView;
+      for (const o of view.over.values()) if (o.f !== undefined) return true;
+      return lazySheetHasFormula(view.ws) ?? view.ws._rows.some((row) => row?._cells.some((cell) => cell?._value.type === VT.Formula || cell?._value.type === VT.Hyperlink));
+    });
   }
 }
 
@@ -18928,6 +23516,8 @@ export interface CellExpectation {
   styleIndex?: number;
   /** (v0.2.2) The format the grid shows for the cell (Clear Formats, merge); compared after the reload (V4). */
   look?: CellStyle;
+  /** (v0.2.5) Only the stored result was written (`value`): the cell must have a formula (verifyKeptContent compares its bytes). */
+  cachedOnly?: boolean;
 }
 
 /** One journal entry, for currentExpectations. */
@@ -19005,6 +23595,19 @@ export function currentExpectations(steps: readonly ExpectationStep[], formulaAt
     const formula = rewritten.has(e) ? formulaAt(e.sheet, e.r, e.c) : undefined;
     return formula === undefined ? e : { ...e, formula };
   });
+}
+
+/** (v0.2.5) The expectations of the edits, with the results of ModelCalc.fileResults: a formula an edit wrote gets its stored value. */
+export function withResultExpectations(expect: readonly CellExpectation[], calc: readonly { expect: readonly CellExpectation[] }[]): CellExpectation[] {
+  const keyOf = (e: CellExpectation): string => `${e.sheet}:${e.r}:${e.c}`;
+  const results = new Map(calc.flatMap((x) => x.expect.map((e) => [keyOf(e), e])));
+  const out = expect.map((e) => {
+    const res = results.get(keyOf(e));
+    if (!res) return e;
+    results.delete(keyOf(e));
+    return { ...e, value: res.value, ...(e.formula === undefined ? { cachedOnly: true } : {}) };
+  });
+  return [...out, ...results.values()];
 }
 
 /** A check of the new bytes failed (§4.2 step 4): nothing is written, the edits are kept. */
@@ -19977,13 +24580,20 @@ function sameFileValue(a: FileValue | null | undefined, b: FileValue | null | un
 async function verifyKeptContent(baseZip: ZipPackage, basePkg: XlsxPackage, zip: ZipPackage, ops: readonly PackageOp[], cache: ReadonlyMap<string, Buffer>, onYield?: SaveYieldHook): Promise<void> {
   const bySheet = new Map<number, Map<number, Set<number>>>();
   const written = new Set<string>();
+  /** (v0.2.5) Cells that got a stored result: only their formula must be the same. */
+  const cached = new Set<string>();
+  const formulaXmlOf = (xml: string | undefined): string | undefined => (xml === undefined ? undefined : /<(?:[\w.-]+:)?f(?=[\s>/])(?:[^>]*\/>|[\s\S]*?<\/(?:[\w.-]+:)?f>)/.exec(xml)?.[0]);
   for (const op of ops) {
     if (op.kind !== 'cells') continue;
     let rows = bySheet.get(op.sheet);
     if (!rows) bySheet.set(op.sheet, (rows = new Map()));
     for (const [r, c, p] of op.cells) {
-      if (p.value !== undefined || p.formula !== undefined || p.cached !== undefined) written.add(`${op.sheet}:${r}:${c}`);
-      else if (rows.get(r)?.add(c) === undefined) rows.set(r, new Set([c]));
+      if (p.value !== undefined || p.formula !== undefined) {
+        written.add(`${op.sheet}:${r}:${c}`);
+        continue;
+      }
+      if (p.cached !== undefined) cached.add(`${op.sheet}:${r}:${c}`);
+      if (rows.get(r)?.add(c) === undefined) rows.set(r, new Set([c]));
     }
   }
   const read = async (pkgZip: ZipPackage, name: string, rows: ReadonlyMap<number, ReadonlySet<number>>, where: string, from?: ReadonlyMap<string, Buffer>): Promise<Map<number, string>> => {
@@ -20022,7 +24632,13 @@ async function verifyKeptContent(baseZip: ZipPackage, basePkg: XlsxPackage, zip:
       const after = await read(zip, old.part, rows, where, cache);
       for (const [r, cols] of rows) {
         for (const c of cols) {
-          if (written.has(`${id}:${r}:${c}`) || before.get(r * MAX_COLS + c) === after.get(r * MAX_COLS + c)) continue;
+          const old = before.get(r * MAX_COLS + c);
+          const now = after.get(r * MAX_COLS + c);
+          if (written.has(`${id}:${r}:${c}`) || old === now) continue;
+          if (cached.has(`${id}:${r}:${c}`)) {
+            if (formulaXmlOf(old) !== undefined && formulaXmlOf(old) === formulaXmlOf(now)) continue;
+            throw new SaveVerifyError('V3', `${where}: the formula of ${indexToCol(c)}${r + 1} changed, but only its result was calculated`);
+          }
           throw new SaveVerifyError('V3', `${where}: the content of ${indexToCol(c)}${r + 1} changed, but only its format was edited`);
         }
       }
@@ -20221,7 +24837,7 @@ async function verifyReadBack(zip: ZipPackage, expect: readonly CellExpectation[
       if (e.value === undefined && e.formula === undefined) continue;
       // A shared-formula clone has no formula text of its own: only a cached-value patch can leave it in place (its <f>
       // bytes are kept); the expanded formula is compared by V4.
-      const formulaOk = got.sharedClone ? e.formula !== undefined : (got.formula ?? undefined) === e.formula;
+      const formulaOk = e.cachedOnly ? got.formula !== undefined : got.sharedClone ? e.formula !== undefined : (got.formula ?? undefined) === e.formula;
       if (!formulaOk) {
         throw new SaveVerifyError('V3', `${where} has the formula ${JSON.stringify(got.formula ?? null)}, expected ${JSON.stringify(e.formula ?? null)}`);
       }
@@ -20812,11 +25428,11 @@ async function verifyDeep(bytes: Uint8Array, expect: readonly CellExpectation[])
     const formula = e.formula === undefined ? undefined : displayFormula(e.formula);
     // The grid shows an array formula on every cell of its range; the file and the edit model have it on the first one.
     const arrayMember = formula === undefined && model.objectsOf(model.sheetOrder()[index]).arrays.some(({ range: g }) => e.r >= g.r0 && e.r <= g.r1 && e.c >= g.c0 && e.c <= g.c1 && !(e.r === g.r0 && e.c === g.c0));
-    if (!arrayMember && (cell?.f || undefined) !== (formula || undefined)) {
+    if (e.cachedOnly ? !cell?.f : !arrayMember && (cell?.f || undefined) !== (formula || undefined)) {
       throw new SaveVerifyError('V4', `${where} shows the formula ${JSON.stringify(cell?.f ?? null)} after reload, expected ${JSON.stringify(formula ?? null)}`);
     }
     if (e.value === undefined) continue;
-    const empty = !cell || cell.t === 'z' || (formula !== undefined && cell.t === 's' && cell.v === '');
+    const empty = !cell || cell.t === 'z' || ((formula !== undefined || !!e.cachedOnly) && cell.t === 's' && cell.v === '');
     let same: boolean;
     if (e.value === null) {
       same = empty;

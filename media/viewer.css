@@ -2140,7 +2140,7 @@ body.vscode-high-contrast-light .fv-tab-drop {
 
 /* A narrow panel: the results and the filter button need the room more than the mode and the size. */
 @media (max-width: 480px) {
-  .fv-statusbar:has(.fv-stat, .fv-status-filter:not([hidden])) :is(.fv-status-mode:not(.fv-status-ro), .fv-status-dims, .fv-status-delim) {
+  .fv-statusbar:has(.fv-stat, .fv-status-calc:not(:empty), .fv-status-filter:not([hidden])) :is(.fv-status-mode:not(.fv-status-ro), .fv-status-dims, .fv-status-delim) {
     display: none;
   }
 }
@@ -2150,7 +2150,7 @@ body.vscode-high-contrast-light .fv-tab-drop {
   .fv-status-dims,
   .fv-status-delim,
   .fv-status-mode:not(.fv-status-ro):has(~ .fv-status-msg:not(:empty)),
-  .fv-status-msg:not(:empty) ~ .fv-status-stats,
+  :is(.fv-status-calc, .fv-status-msg):not(:empty) ~ .fv-status-stats,
   .fv-statusbar:has(.fv-stat, .fv-status-filter:not([hidden])) .fv-page-btn,
   .fv-filter-word,
   .fv-fx {
@@ -2229,7 +2229,12 @@ body.vscode-high-contrast-light .fv-tab-drop {
   text-overflow: ellipsis;
 }
 
+.fv-status-calc {
+  flex: 0 10 auto;
+}
+
 .fv-status-msg:empty,
+.fv-status-calc:empty,
 .fv-status-dims:empty {
   display: none;
 }

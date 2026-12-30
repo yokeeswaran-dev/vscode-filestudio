@@ -176,7 +176,8 @@ function dispatch(msg) {
       mdOnPreviewSettings(msg);
       break;
     case 'recalcState':
-      /* P5 */ break;
+      if (acceptsViewMessage(msg.type, ['sheet'])) onRecalcState(msg);
+      break;
     case 'findResult':
       if (acceptsViewMessage(msg.type, ['sheet', 'csv'])) onFindResult(msg); // P3 (csv); P4 reuses it
       break;
@@ -849,6 +850,7 @@ const NO_CELLS = [];
  * @property {HTMLElement} statusStats
  * @property {HTMLElement} statusInfo
  * @property {HTMLElement} statusFilter  (0.2.2) which columns of the sheet are filtered
+ * @property {HTMLElement} statusCalc  (0.2.5) a running calculation, or a circular reference
  * @property {HTMLButtonElement} zoomLabel
  * @property {HTMLButtonElement} zoomOut
  * @property {HTMLButtonElement} pageBtn    white page in a dark theme (STATUS BAR)
@@ -1115,6 +1117,7 @@ function buildGridDom(msg) {
     statusStats: status.stats,
     statusInfo: status.info,
     statusFilter: status.filter,
+    statusCalc: status.calc,
     statusMode: status.mode,
     zoomLabel: status.zoomLabel,
     zoomOut: status.zoomOut,
@@ -4964,7 +4967,7 @@ function onGridHover(e) {
   hoverReset();
   G.hover.key = key;
   const cell = cellAt(view, m.r, m.c);
-  if (!cell || (!cell.note && !cell.link)) return;
+  if (!cell || (!cell.note && !cell.link && !cell.calc)) return;
   G.hover.timer = setTimeout(() => showCellTooltip(view, m.r, m.c, cell), TOOLTIP_DELAY_MS);
 }
 
@@ -4983,6 +4986,7 @@ function showCellTooltip(view, r, c, cell) {
   const tip = G.dom.tooltip;
   /** @type {HTMLElement[]} */
   const parts = [];
+  if (cell.calc) parts.push(h('div', { class: 'fv-tip-note' }, CALC_TEXT[cell.calc]));
   if (cell.note) parts.push(h('div', { class: 'fv-tip-note' }, cell.note));
   if (cell.link) {
     const mod = IS_MAC ? 'Cmd' : 'Ctrl';
@@ -5092,6 +5096,7 @@ const announceActive = debounce(() => {
   const label = selectionLabel(view);
   /** @type {string[]} */
   const desc = [];
+  if (cell?.calc) desc.push(CALC_TEXT[cell.calc]);
   if (cell?.note) desc.push(`Note: ${cell.note}`);
   if (cell?.link) desc.push(`Link: ${linkTarget(cell.link)}, ${IS_MAC ? 'Cmd' : 'Ctrl'}+Enter to follow`);
   if (cell?.cf?.icon) desc.push(`Icon ${cell.cf.icon.index + 1} of ${cell.cf.icon.set[0]}`);
@@ -5105,7 +5110,7 @@ const announceActive = debounce(() => {
   d.ariaCell.dataset.loaded = String(cell !== undefined);
   d.ariaCell.id = d.ariaCell.id === 'fv-grid-cell-0' ? 'fv-grid-cell-1' : 'fv-grid-cell-0';
   d.scroller.setAttribute('aria-activedescendant', d.ariaCell.id);
-  if (G.keyNav && cell && (cell.note || cell.link) && document.activeElement === d.scroller) showCellTooltip(view, a.r, a.c, cell);
+  if (G.keyNav && cell && (cell.note || cell.link || cell.calc) && document.activeElement === d.scroller) showCellTooltip(view, a.r, a.c, cell);
 }, 150);
 
 // ----- KEYBOARD -----
@@ -11403,6 +11408,7 @@ function buildStatusBar(msg) {
   const closeWide = () => msgEl.classList.contains('fv-status-wide') && !String(getSelection()) && setStatusMessage('', 'info');
   const msgEl = h('span', { class: 'fv-status-item fv-status-msg', role: 'status', 'aria-live': 'polite', onclick: closeWide });
   const filter = h('button', { class: 'fv-status-filter', type: 'button', hidden: true, title: 'Clear the filter: show all rows', onclick: () => clearAllFilters() });
+  const calc = h('span', { class: 'fv-status-item fv-status-calc', role: 'status' });
   const stats = h('span', { class: 'fv-status-item fv-status-stats', 'aria-live': 'polite' });
   const zoomLabel = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-zoom-label', type: 'button', title: 'Reset zoom to the sheet setting', onclick: () => resetZoom() }, '100%'));
   const zoomOut = /** @type {HTMLButtonElement} */ (
@@ -11419,8 +11425,33 @@ function buildStatusBar(msg) {
     h('button', { class: 'fv-page-btn fv-icon-btn', type: 'button', title: 'White page: show the sheet on white, as in Excel', 'aria-label': 'White page', 'aria-pressed': 'false', hidden: true, onclick: () => togglePage() }, icon(TOOL_ICONS.page))
   );
   const delimiter = msg.kind === 'csv' && msg.delimited ? buildDelimiterStatus(msg.delimited) : null;
-  const bar = h('div', { class: 'fv-statusbar' }, mode, info, ...(delimiter ? [delimiter] : []), filter, msgEl, h('span', { class: 'fv-status-spacer' }), stats, pageBtn, zoom);
-  return { bar, mode, msg: msgEl, stats, info, filter, zoomLabel, zoomOut, pageBtn };
+  const bar = h('div', { class: 'fv-statusbar' }, mode, info, ...(delimiter ? [delimiter] : []), filter, calc, msgEl, h('span', { class: 'fv-status-spacer' }), stats, pageBtn, zoom);
+  return { bar, mode, msg: msgEl, stats, info, filter, calc, zoomLabel, zoomOut, pageBtn };
+}
+
+// ----- recalculation (0.2.5) -----
+
+/** Why a formula cell does not show a new result (CellData.calc). */
+const CALC_TEXT = {
+  stale: 'Not calculated by FileStudio: this value can be out of date. Excel calculates it when it opens the file.',
+  unsupported: 'FileStudio cannot calculate this formula, or one that it reads. Excel calculates it when it opens the file.',
+  circular: 'Circular reference: the formula reads its own cell, directly or through other cells. The old value is kept.',
+};
+
+/** The status bar while the host calculates, and the circular reference it found. @param {RecalcStateMessage} msg */
+function onRecalcState(msg) {
+  if (!G) return;
+  const el = G.dom.statusCalc;
+  if (msg.busy) {
+    if (!el.querySelector('span')) el.replaceChildren(h('span', {}, 'Calculating…'), h('span', { 'aria-hidden': 'true' }));
+    // Only the number changes, and a screen reader does not read each one.
+    /** @type {HTMLElement} */ (el.lastElementChild).textContent = ` ${Math.floor((100 * (msg.done ?? 0)) / Math.max(1, msg.total ?? 1))} %`;
+    el.title = '';
+    return;
+  }
+  el.textContent = msg.circular ? `Circular reference: ${msg.circular}` : '';
+  el.title = msg.circular ? 'Formulas that read their own cell cannot be calculated. They keep their old values.' : '';
+  if (msg.failed) setStatusMessage('FileStudio could not calculate the formulas. Your change is kept; the values can be out of date.', 'warn');
 }
 
 /** Names of the delimiters parseDelimited uses (' ' = runs of spaces). */

@@ -55,7 +55,7 @@ test('sort by a formula column: refused after an edit of a value, available agai
   run(model, { kind: 'style', sheetId: 's1', ranges: cell(1, 0), delta: { bold: true } });
   assert.ok(plan(model, sort(1, true)).after);
   const edit = run(model, set(1, 0, '999'));
-  const where = blocked(model, sort(1, true), /does not calculate formulas/)[0].where;
+  const where = blocked(model, sort(1, true), /can be out of date/)[0].where;
   assert.ok(where.length > 0);
   assert.ok(plan(model, sort(0, true)).after, 'a key column without formulas can be sorted');
   S.invertEdit(model, edit);
@@ -80,7 +80,7 @@ test('sort by a formula column: refused after a structural edit (no value or for
     const model = await open(counts);
     assert.ok(plan(model, sort(1, false, 4)).after, 'the loaded results');
     const done = run(model, edit);
-    blocked(model, sort(1, false, 4), /does not calculate formulas/);
+    blocked(model, sort(1, false, 4), /can be out of date/);
     assert.equal(plan(model, sort(0, false, 4)).blocked, undefined, 'a key column without formulas can be sorted');
     S.invertEdit(model, done);
     assert.ok(plan(model, sort(1, false, 4)).after, `${edit.kind}: available again after undo`);
@@ -89,7 +89,7 @@ test('sort by a formula column: refused after a structural edit (no value or for
 
 test('sort by a formula column: refused when the file itself says that its results must be calculated again', async () => {
   const model = await open(await bytesOf(doubles, 'xl/workbook.xml', (x) => x.replace(/<calcPr[^>]*>/, '<calcPr fullCalcOnLoad="1"/>')));
-  blocked(model, sort(1, true), /does not calculate formulas/);
+  blocked(model, sort(1, true), /can be out of date/);
   assert.ok(plan(model, sort(0, true)).after);
 });
 

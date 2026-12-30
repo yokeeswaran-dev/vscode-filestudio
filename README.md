@@ -64,6 +64,8 @@ The [changelog](CHANGELOG.md) has all changes.
 - **Edit cells:** type to start, F2 or double-click to edit in the cell, or edit in the formula bar. Enter, Tab and
   Esc work as in Excel, Delete clears, and you can paste a block from Excel or a text table.
 - Numbers, dates, percentages, `TRUE` / `FALSE` and formulas (`=SUM(A1:A3)`) are understood.
+- **Formulas calculate:** after an edit, every formula that uses the changed cells shows its new result, on all
+  sheets. About 340 of Excel's functions work. Undo and save include the results.
 - **Rows, columns and sorting:** insert and delete rows and columns (right-click, or the toolbar). To sort all rows by a
   column, right-click it or use **Sort and filter** in the toolbar (row 1 is the header and stays on top). Formulas, names,
   conditional formats, data validation, merged cells, links and notes move with the cells, as in Excel.
@@ -285,9 +287,11 @@ No. FileStudio changes only what you edited. If you insert, delete or sort rows 
 formulas, names and rules that use them are updated too, as in Excel. The new file is checked before it is written,
 and it is never left half-written. The first save keeps a copy of the original as `<name>.xlsx.bak`.
 
-**Why are my formulas not calculated?**
-FileStudio does not calculate formulas. A formula you type shows no result, and formulas that use an edited cell can
-show their old result. Excel calculates the whole workbook the next time you open the file.
+**Why is a formula not calculated?**
+Point at the cell: a tooltip gives the reason. FileStudio calculates a formula when a cell that it uses changes. It does not
+guess: a formula that it cannot calculate, and the formulas that use it, keep the last result. A formula that never had a
+result (for example a new one with a function it does not know) shows `#NAME?`. Both are marked, and Excel calculates the whole workbook the next time you open the file.
+See **Known limitations** for the list.
 
 **How do I turn editing off?**
 Turn off **FileStudio > Editing: Enabled** in the settings, or the setting for one format (see **Editing** above).
@@ -303,7 +307,25 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   not edit. The 25 MB limit is the same as in 0.2.0.
 - On a big sheet that is read row by row, one paste into cells more than 10,000 rows apart is refused ("Change fewer
   rows at a time"). Paste into each place separately.
-- FileStudio does not calculate formulas (see the FAQ).
+- Formulas in `.xlsx` are calculated after an edit, with these limits. A cell that was not calculated is marked (tooltip),
+  and Excel calculates it when it opens the file:
+  - A column with formulas cannot be the sort key after an edit.
+  - `SUBTOTAL` and `AGGREGATE` do not follow the column filter of FileStudio (it is only in your view).
+  - Array formulas over several cells, spilled results, data tables, references to tables (`Table1[Price]`) and the formulas
+    that use them keep their old result. Formulas with other workbooks keep it too.
+  - `NOW`, `TODAY`, `RAND` and `RANDBETWEEN` get a new result only when their formula, or a cell it uses, changes, or when
+    the whole workbook is calculated.
+  - A circular reference is named in the status bar, and its cells keep their old values. FileStudio does not repeat the
+    calculation as Excel can.
+  - Text that a formula makes from numbers and dates (`TEXT`, `FIXED`) follows the English (US) rules, not the language and region of
+    your computer.
+  - Nothing is calculated in a workbook with more than 300,000 formulas, or one that uses Excel's "precision as displayed".
+    When one calculation takes longer than 10 seconds, FileStudio stops it, tells you, and marks the formulas until you
+    open the file again.
+  - `IFS`, `SWITCH`, `CONCAT`, `TEXTJOIN`, `MAXIFS`, `MINIFS`, `XLOOKUP`, `XMATCH` and `LET` follow Microsoft's documentation, but
+    were not compared with real Excel.
+  - The marks are not saved in the file: after you save, close and open it again, an old result has no mark until the next edit.
+  - A calculation of 300,000 formulas takes about 3 seconds and about 600 MB of memory.
 - In `.xlsx`, a **conditional format** that FileStudio cannot show exactly is **not drawn**. It stays in the file. A rule
   with a lower priority that sets the same part of the cell is then not drawn either. Not drawn:
   - Rules that use a formula, "above average" rules and date rules (for example "yesterday").
@@ -314,8 +336,7 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
     and "greater than" or "less than" rules on texts with special characters.
   - On a big sheet that is read row by row: colour scales, data bars, icon sets, and top, bottom, duplicate and unique
     rules, because they need all the values of the sheet.
-  - Rules that depend on a formula you typed or changed, until Excel saves the file. Other formula cells are painted by
-    their saved result, the one you see.
+  - Rules that depend on a formula with a mark (its result is not known, or can be old).
   - Empty cells more than 100 columns to the right of the data. Other empty cells are painted as in Excel, also below the
     data.
 - The colours of a colour scale can differ from Excel by 1 of 255 steps. Copied cells do not take the look of a
@@ -412,9 +433,10 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
   Text edit, and Find, zoom and reading tools in the Markdown Preview.
 - **0.2.3:** a new look for all formats, and small new tools in `.xlsx` and Markdown.
 - **0.2.4:** Text edit in the same tab, moving blocks and sections, and Find and zoom in all Markdown modes.
-- **Under consideration (planned, no date):** calculate formulas in `.xlsx` after an edit.
 - **Later (planned, no date):** fill PDF forms and add notes to PDF pages; change text and table cells in Word files and add
   comments; change slide text and speaker notes in PowerPoint files, hide slides and change their order.
+- **Under consideration (planned, no date):** show the conditional formats that use a formula; sort by a column with formulas after
+  an edit.
 - **After that (planned, no date):** rotate, delete and reorder PDF pages; track changes in Word files; delete and copy slides.
 - **Not planned:** layout and design editing (fonts, images, page setup). Use Word, PowerPoint or a PDF editor for that.
 - **Safety first:** FileStudio changes only the parts of a file that you edit, checks the new file before it saves,

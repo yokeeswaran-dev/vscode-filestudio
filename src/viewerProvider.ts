@@ -8,7 +8,7 @@
 //
 // All of them share getHtml() (strict CSP + nonce) and the message protocol below.
 
-import type { CellExpectation, CellStyle, PackageOp, Range, RowData, SaveReport, SelectionStats, WorkbookMeta } from './renderers/sheet';
+import type { CalcMarks, CellExpectation, CellStyle, PackageOp, Range, RowData, SaveReport, SelectionStats, WorkbookMeta } from './renderers/sheet';
 import type { TaskMarker, TocEntry } from './renderers/markdown';
 import type { PptxDeckMeta, PptxSlide } from './renderers/pptx';
 import type { BorderSide, Edit, EditIntent, EditKind, FindQuery, RowsChange, SheetId, SheetMeta, StyleDelta } from './renderers/sheet';
@@ -71,7 +71,7 @@ import {
   type WorkbookModel,
 } from './renderers/sheet';
 // (v0.2.2 S4) xlsx structure edits: the host offers the P4 kinds, reads the structure facts and warms the planner.
-import { currentExpectations, prepareStructureEdits, scanStructureFacts } from './renderers/sheet';
+import { currentExpectations, ModelCalc, prepareStructureEdits, scanStructureFacts, withResultExpectations, XLSX_EDIT_LIMITS, XLSX_LAZY_EDIT_BYTES } from './renderers/sheet';
 import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_WEIGHT_LIMIT, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
 import { renderDocx, type DocxResult } from './renderers/docx';
 import { checkPdf, PDF_HEADER_SEARCH_BYTES } from './renderers/pdf';
@@ -382,8 +382,11 @@ export type HostMessage =
   | { type: 'editState'; state: EditState }
   /** (0.2.2) Markdown: a font setting changed in Edit mode, or (0.2.3) Full width in another panel. Not a markdownUpdate: that one could cross an edit on its way. */
   | { type: 'previewSettings'; preview: MdPreviewSettings }
-  /** P5: recalculation progress. */
-  | { type: 'recalcState'; busy: boolean; done?: number; total?: number; circular?: string }
+  /**
+   * (0.2.5) Recalculation: `busy` (sent when it takes longer than RECALC_NOTICE_MS) with the formulas done so far; at the end
+   * the first cell of a circular reference, or `failed` (the edit stays, the formulas are marked).
+   */
+  | { type: 'recalcState'; busy: boolean; done?: number; total?: number; circular?: string; failed?: boolean }
   /** P3/P4: answer to `find`. */
   | {
       type: 'findResult';
@@ -3177,6 +3180,8 @@ interface BackupSidecar {
   lossyAccepted: boolean;
   sourceStamp: DiskStamp | null;
   divergedFromDisk: boolean;
+  /** (0.2.5) The formulas that were marked as not calculated. */
+  marks?: CalcMarks;
 }
 
 /**
@@ -3638,10 +3643,12 @@ export class SheetDocument implements vscode.CustomDocument {
 
   private snapshot(): { base: Uint8Array; ops: PackageOp[]; expect: CellExpectation[]; generation: number; stateId: number } {
     const applied = this.journal.slice(0, this.pos);
+    // The recalculated results come last, at the positions now. A poisoned display is not trusted: the file keeps its old results.
+    const calc = (!this.poisoned && this._model?.calc?.fileResults()) || [];
     return {
       base: this.base,
-      ops: applied.flatMap((e) => e.after.ops),
-      expect: currentExpectations(applied.map((e) => e.after), (sheet, r, c) => this._model?.cellState(`s${sheet}`, r, c)?.formula),
+      ops: [...applied.flatMap((e) => e.after.ops), ...calc.map((x) => x.op)],
+      expect: withResultExpectations(currentExpectations(applied.map((e) => e.after), (sheet, r, c) => this._model?.cellState(`s${sheet}`, r, c)?.formula), calc),
       generation: this.generation,
       stateId: this.stateId,
     };
@@ -4002,7 +4009,7 @@ export class SheetDocument implements vscode.CustomDocument {
         }
       }
     };
-    const snap = await this.queue.run(() => ({ ...this.snapshot(), lossyAccepted: this.lossyAccepted, diskStamp: this.diskStamp, diverged: this.divergedFromDisk }));
+    const snap = await this.queue.run(() => ({ ...this.snapshot(), marks: this._model?.calc?.marks(), lossyAccepted: this.lossyAccepted, diskStamp: this.diskStamp, diverged: this.divergedFromDisk }));
     await this.refuseUnsafeEdits(snap.ops);
     // The build refuses these texts, and a restore that fails keeps the edits only as JSON: refuse now, as 0.2.0 did.
     const textProblem = opsTextProblem(snap.ops);
@@ -4012,6 +4019,7 @@ export class SheetDocument implements vscode.CustomDocument {
       lossyAccepted: snap.lossyAccepted,
       sourceStamp: snap.diskStamp ?? null,
       divergedFromDisk: snap.diverged,
+      ...(snap.marks ? { marks: snap.marks } : {}),
       ops: snap.ops,
       expect: snap.expect,
     };
@@ -4030,7 +4038,7 @@ export class SheetDocument implements vscode.CustomDocument {
         // The 0.2.0 form: a built and checked workbook + sidecar, dropped after writing (it must not stay in memory).
         const bytes = (await this.buildAndVerify(snap, token, true)).bytes;
         if (token.isCancellationRequested) throw new vscode.CancellationError();
-        const sidecar: BackupSidecar = { v: 1, lossyAccepted: manifest.lossyAccepted, sourceStamp: manifest.sourceStamp, divergedFromDisk: manifest.divergedFromDisk };
+        const sidecar: BackupSidecar = { v: 1, lossyAccepted: manifest.lossyAccepted, sourceStamp: manifest.sourceStamp, divergedFromDisk: manifest.divergedFromDisk, marks: manifest.marks };
         await vscode.workspace.fs.writeFile(destination, bytes);
         await vscode.workspace.fs.writeFile(sidecarUri, new TextEncoder().encode(JSON.stringify(sidecar)));
       }
@@ -4040,6 +4048,10 @@ export class SheetDocument implements vscode.CustomDocument {
       throw err;
     }
     return { id: destination.toString(), delete: remove };
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed;
   }
 
   dispose(): void {
@@ -4127,8 +4139,17 @@ export class SheetDocument implements vscode.CustomDocument {
 
   /** The byte rule for a planned edit (B1): undefined = allowed, else the reason. */
   editBytesTooLarge(plan: Edit): string | undefined {
-    return editGrowsBytesTooLarge(this.baseCostBytes, this.appliedGrowthBytes(), plan, this.hasLazySheet);
+    return editGrowsBytesTooLarge(this.baseCostBytes, this.appliedGrowthBytes() + (this._model?.calc?.resultBytes() ?? 0), plan, this.hasLazySheet);
   }
+
+  /** (0.2.5) Characters the text results of a recalculation may add before the file passes the byte rule (3 bytes per character). */
+  resultTextBudget(): number {
+    const limit = this.hasLazySheet ? XLSX_LAZY_EDIT_BYTES : XLSX_EDIT_LIMITS.bytes;
+    return Math.max(0, limit - this.baseCostBytes - this.appliedGrowthBytes() - (this._model?.calc?.resultBytes() ?? 0)) / 3;
+  }
+
+  /** (0.2.5) The circular reference the panels show now. */
+  circularShown: string | undefined;
 
   /** Starts the patch check at the first edit, save or backup (when editing is on). */
   lazyScan(): Promise<void> | undefined {
@@ -4165,6 +4186,8 @@ export class SheetDocument implements vscode.CustomDocument {
         this.stampUnknown = loaded.sidecar === undefined || loaded.sidecar.sourceStamp === null; // no stamp to compare: ask until one save succeeds
         this.lossyAccepted = loaded.sidecar?.lossyAccepted === true && loaded.lossy.length > 0;
         this.lossyAcceptedList = this.lossyAccepted ? [...loaded.lossy] : [];
+        if (loaded.sidecar?.marks) loaded.model.calc?.restoreMarks(loaded.sidecar.marks);
+        this.circularShown = loaded.model.calc?.circular();
       }
       this._loadError = undefined;
       getLog().info(`[sheet] Loaded ${this.uri.toString(true)}${loaded.lossy.length ? ` (not displayed: ${loaded.lossy.join(', ')})` : ''}`);
@@ -4201,7 +4224,7 @@ export class SheetDocument implements vscode.CustomDocument {
       bytes = (await buildAndVerifyXlsx(bytes, m.ops, m.expect, { deep: false })).bytes;
     }
     const loaded = await this.readLoaded([bytes]);
-    return { ...loaded, sidecar: { v: 2, lossyAccepted: m.lossyAccepted, sourceStamp: m.sourceStamp, divergedFromDisk: m.divergedFromDisk } };
+    return { ...loaded, sidecar: { v: 2, lossyAccepted: m.lossyAccepted, sourceStamp: m.sourceStamp, divergedFromDisk: m.divergedFromDisk, marks: m.marks } };
   }
 
   /** Reads and parses the first readable source. Changes nothing in the document; throws when nothing can be installed. */
@@ -4223,6 +4246,7 @@ export class SheetDocument implements vscode.CustomDocument {
     // Only worth a log line when the workbook itself loaded (otherwise the load error says it all).
     if (lossyError !== undefined) logError(`[sheet] Could not inspect ${this.fileName} for unsupported features`, lossyError);
     const model = workbookToModel(workbook);
+    model.calc = new ModelCalc(model, data);
     // A list validation that reads its values from a big sheet needs those rows loaded first.
     await model.prepareLazyLists().catch((err: unknown) => logError(`[sheet] Could not load the rows of the list validations of ${this.fileName}`, err));
     let sidecar: BackupSidecar | undefined;
@@ -4261,6 +4285,11 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
+/** The marks of a backup (undefined: a backup from before 0.2.5, or none). */
+function calcMarksOf(m: Partial<CalcMarks> | undefined): CalcMarks | undefined {
+  return m && Array.isArray(m.cells) ? { all: m.all === true, cells: m.cells } : undefined;
+}
+
 /** The manifest of a 0.2.1 hot-exit backup; throws when it is not one. */
 function parseBackupManifest(raw: Uint8Array): BackupManifest {
   const m = JSON.parse(new TextDecoder().decode(raw)) as Partial<BackupManifest>;
@@ -4269,7 +4298,7 @@ function parseBackupManifest(raw: Uint8Array): BackupManifest {
   }
   const s = m.sourceStamp;
   const sourceStamp = s && typeof s.size === 'number' && typeof s.mtime === 'number' ? { size: s.size, mtime: s.mtime } : null;
-  return { v: 2, lossyAccepted: m.lossyAccepted, divergedFromDisk: m.divergedFromDisk, sourceStamp, ops: m.ops, expect: m.expect };
+  return { v: 2, lossyAccepted: m.lossyAccepted, divergedFromDisk: m.divergedFromDisk, sourceStamp, marks: calcMarksOf(m.marks), ops: m.ops, expect: m.expect };
 }
 
 async function readSidecar(backup: vscode.Uri): Promise<BackupSidecar | undefined> {
@@ -4278,7 +4307,7 @@ async function readSidecar(backup: vscode.Uri): Promise<BackupSidecar | undefine
     if (raw.v !== 1 || typeof raw.lossyAccepted !== 'boolean') return undefined;
     const s = raw.sourceStamp;
     const stamp = s && typeof s.size === 'number' && typeof s.mtime === 'number' ? { size: s.size, mtime: s.mtime } : null;
-    return { v: 1, lossyAccepted: raw.lossyAccepted, sourceStamp: stamp, divergedFromDisk: raw.divergedFromDisk === true };
+    return { v: 1, lossyAccepted: raw.lossyAccepted, sourceStamp: stamp, divergedFromDisk: raw.divergedFromDisk === true, marks: calcMarksOf(raw.marks) };
   } catch {
     return undefined;
   }
@@ -4454,7 +4483,7 @@ async function ensureStatsRows(model: WorkbookModel, index: number, ranges: Rang
  */
 export const sheetEditHooks: { afterApply?: (plan: Edit) => void; kinds?: readonly EditKind[]; prepareDelayMs?: number } = {};
 
-/** A change of more rows than this on a lazy sheet is sent as a stale range, not as rows (rowsPatchOf). */
+/** A change of more rows than this on a lazy sheet, or this many rows with new results, is sent as a stale range, not as rows (rowsPatchOf). */
 const STALE_ROWS_OVER = 400;
 
 /**
@@ -4484,6 +4513,24 @@ function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: Rows
       out.stale = [{ sheetId: id, start: change.rows[0], end: change.rows[1] }];
     }
   }
+  const results = resultSpans(change);
+  for (const { sheetId, rows, count } of results) {
+    if (count > STALE_ROWS_OVER) {
+      (out.stale ??= []).push({ sheetId, start: rows[0][0], end: rows[rows.length - 1][1] });
+      continue;
+    }
+    for (const span of rows) {
+      const start = span[0];
+      const at = model.sheetIndexOf(sheetId);
+      try {
+        const { rows: list, styles } = model.getRows(at, start, span[1]);
+        (out.patches ??= []).push({ sheetId, start, end: span[1], rows: list, styles });
+      } catch (err) {
+        if (!(err instanceof LazyRowError)) logError('[sheet] Could not read the rows with new results', err);
+        (out.stale ??= []).push({ sheetId, start, end: span[1] });
+      }
+    }
+  }
   if (change.meta) {
     try {
       const meta = model.refreshSheet(id);
@@ -4492,20 +4539,35 @@ function rowsPatchOf(model: WorkbookModel, change: RowsChange): { patches?: Rows
       logError('[sheet] Could not read the sheet an edit changed', err);
     }
   }
-  if (change.rows) {
-    const [start, end] = change.rows;
+  // What the changed rows and the rows with new results (as one range for each sheet) can change elsewhere.
+  const changed: [SheetId, readonly [number, number], boolean][] = results.map(({ sheetId, rows }) => [sheetId, [Math.min(...rows.map((x) => x[0])), Math.max(...rows.map((x) => x[1]))], rows.length === 1]);
+  if (change.rows) changed.unshift([id, change.rows, true]);
+  for (const [sheetId, rows, whole] of changed) {
+    const [start, end] = rows;
     try {
-      const paint = model.conditionalRowsAfter(id, change.rows).filter(([a, b]) => a < start || b > end);
+      const paint = model.conditionalRowsAfter(sheetId, rows).filter(([a, b]) => !whole || a < start || b > end);
       // A big sheet: the patch was painted without the operand rows that are not loaded.
-      if (out.patches && model.conditionalRows(index, start, end).length) paint.push([start, end]);
-      if (paint.length) out.stale = [...(out.stale ?? []), ...paint.map(([a, b]): RowsStale => ({ sheetId: id, start: a, end: b, keep: true }))];
-      const lists = model.listsAfterEdit(id, change.rows);
+      if (out.patches && model.conditionalRows(model.sheetIndexOf(sheetId), start, end).length) paint.push([start, end]);
+      if (paint.length) out.stale = [...(out.stale ?? []), ...paint.map(([a, b]): RowsStale => ({ sheetId, start: a, end: b, keep: true }))];
+      const lists = model.listsAfterEdit(sheetId, rows);
       if (lists.length) out.sheets = [...(out.sheets ?? []).filter((x) => !lists.some((y) => y.id === x.id)), ...lists];
     } catch (err) {
       logError('[sheet] Could not read the conditional formats and lists an edit changed', err);
     }
   }
   return out;
+}
+
+/** (0.2.5) The other rows with new formula results, by sheet, without the rows the edit itself changed. */
+function resultSpans(change: RowsChange): { sheetId: SheetId; rows: [number, number][]; count: number }[] {
+  const bySheet = new Map<SheetId, [number, number][]>();
+  for (const { sheetId, rows } of change.more ?? []) {
+    if (sheetId === change.sheetId && change.rows && rows[0] >= change.rows[0] && rows[1] <= change.rows[1]) continue;
+    const list = bySheet.get(sheetId);
+    if (list) list.push(rows);
+    else bySheet.set(sheetId, [rows]);
+  }
+  return [...bySheet].map(([sheetId, rows]) => ({ sheetId, rows, count: rows.reduce((n, [a, b]) => n + b - a, 0) }));
 }
 
 /**
@@ -4557,6 +4619,9 @@ function sheetChangeOf(kind: EditKind, change: RowsChange): SheetChange {
 function needsStructureFacts(intent: EditIntent): boolean {
   return intent.kind !== 'setCells' && !(intent.kind === 'clear' && intent.what === 'contents');
 }
+
+/** (0.2.5) A calculation shorter than this says nothing; a longer one tells its progress this often. */
+const RECALC_NOTICE_MS = 150;
 
 const EDIT_CANCELLED_TEXT = 'Cancelled. Nothing was changed.';
 
@@ -5082,7 +5147,10 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   ): SheetDocument {
     const document = SheetDocument.open(uri, openContext, this.storageUri?.fsPath);
     document.onReloaded = () => this.refreshPanels(document);
-    document.onContentChange = (change, version) => this.broadcastChange(document, change, version, undefined);
+    document.onContentChange = (change, version) => {
+      this.broadcastChange(document, change, version, undefined);
+      this.postRecalcEnd(document);
+    };
     const forward = document.onDidChange((e) => this._onDidChangeCustomDocument.fire(e));
     const watcher = watchForDiskChanges(uri, async () => {
       if (await document.reloadIfChangedOnDisk()) this.refreshPanels(document);
@@ -5127,6 +5195,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         // (0.2.1 B8) The patch check is the cost of a cold first edit (80-150 ms near the size limit): the user is typing now,
         // so it runs in the background. A workbook that is only opened or read still never starts it (R2-4).
         void document.lazyScan();
+        void document.model?.calc?.prepare(); // reads the cells the recalculation needs (once)
       },
     };
     session.onDispose(handle);
@@ -5339,7 +5408,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       const tooLarge = editGrowsTooLarge(model, plan) ?? document.editBytesTooLarge(plan); // cells grown past the open-time rule; unpacked bytes (B1)
       if (tooLarge) return reject('blocked', tooLarge);
       if (plan.confirm) return await this.confirmAndCommit(document, session, msg, model, plan, reject);
-      return this.commitSheetEdit(document, session, msg, model, plan, reject);
+      return await this.commitSheetEdit(document, session, msg, model, plan, reject);
     } catch (err) {
       logError(`[sheet] Edit ${msg.editId} of ${document.fileName} failed`, err);
       return reject('internal', EDIT_TEXT.internal);
@@ -5367,14 +5436,15 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     return this.commitSheetEdit(document, session, msg, model, plan, reject);
   }
 
-  private commitSheetEdit(
+  /** Applies and records a planned edit without a pause, then calculates (still in the document's queue), then answers. */
+  private async commitSheetEdit(
     document: SheetDocument,
     session: ViewerSession,
     msg: MessageOf<'edit'>,
     model: WorkbookModel,
     plan: Edit,
     reject: (code: EditRejectCode, reason: string, where?: string[], refresh?: boolean) => false,
-  ): boolean {
+  ): Promise<boolean> {
     let change: SheetChange;
     try {
       change = sheetChangeOf(plan.kind, applyEdit(model, plan)); // validates before its first change: a throw leaves the display as it was
@@ -5403,17 +5473,63 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       return reject('blocked', errorMessageOf(err));
     }
     const { version } = document.versions;
+    const failed = await this.recalculate(document, model, plan, change);
     if (change.invalidate) {
       // (S4) Cells or sheets moved: the sender too drops its rows and reads the new meta (contract §5.1).
       // Its own invalidate names the edit, so what the user typed meanwhile is kept.
       session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...replacedCells(plan) });
       this.broadcastInvalidate(document, model, version, { session, editId: msg.editId });
+    } else {
+      const rows = rowsPatchOf(model, change);
+      session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...rows });
+      this.broadcastChange(document, change, version, session, rows);
+    }
+    this.postRecalcEnd(document, failed);
+    return true;
+  }
+
+  /** Documents whose panels were told that a calculation runs. */
+  private readonly calculating = new WeakSet<SheetDocument>();
+
+  /**
+   * (0.2.5) Calculates the formulas an applied and recorded edit changed; the results are part of its undo step. A failure
+   * never loses the edit: the formulas are marked and the next edit calculates everything. Returns true when it failed.
+   */
+  private async recalculate(document: SheetDocument, model: WorkbookModel, plan: Edit, change: SheetChange): Promise<boolean> {
+    if (!model.calc) return false;
+    let next = performance.now() + RECALC_NOTICE_MS;
+    const onProgress = (done: number, total: number): void => {
+      if (document.isDisposed) throw new vscode.CancellationError(); // closed: nobody needs the results
+      if (performance.now() < next) return;
+      next = performance.now() + RECALC_NOTICE_MS;
+      this.calculating.add(document);
+      this.postToPanels(document, { type: 'recalcState', busy: true, done, total });
+    };
+    try {
+      const wasOff = model.calc.off;
+      Object.assign(change, await model.calc.recalculate(plan, { textBudget: document.resultTextBudget(), onProgress }));
+      if (model.calc.off !== wasOff) getLog().info(`[sheet] ${document.fileName} is not calculated: ${model.calc.off}`);
+      return model.calc.tooSlow && model.calc.off !== wasOff;
+    } catch (err) {
+      if (!document.isDisposed) logError(`[sheet] Could not calculate the formulas of ${document.fileName}; they are marked as not calculated`, err);
+      Object.assign(change, model.calc.markAll());
       return true;
     }
-    const rows = rowsPatchOf(model, change);
-    session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...rows });
-    this.broadcastChange(document, change, version, session, rows);
-    return true;
+  }
+
+  /** The end of a calculation, or of an undo / redo: sent when the panels saw it run, it failed, or the circular reference is another one. */
+  private postRecalcEnd(document: SheetDocument, failed = false): void {
+    const circular = document.model?.calc?.circular();
+    if (!this.calculating.delete(document) && !failed && circular === document.circularShown) return;
+    document.circularShown = circular;
+    this.postToPanels(document, { type: 'recalcState', busy: false, ...(circular ? { circular } : {}), ...(failed ? { failed } : {}) });
+  }
+
+  private postToPanels(document: SheetDocument, msg: HostMessage): void {
+    for (const panel of document.panels) {
+      const session = this.sessions.get(panel);
+      if (session?.isReady && session.shown === 'content') session.post(msg);
+    }
   }
 
   /** (S4) `invalidate {meta, version}` to every panel of the document (structural edits, their undo / redo); `own`: the panel that made the edit. */
@@ -5537,6 +5653,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         editState,
         ...(this.memory?.get<unknown>(WHITE_PAGE_KEY) === true ? { whitePage: true } : {}),
       });
+      if (document.circularShown) session.post({ type: 'recalcState', busy: false, circular: document.circularShown });
     } catch (err) {
       session.postError(`Could not open "${document.fileName}"`, err);
     }
@@ -5544,6 +5661,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
 
   /** After a revert or a change on disk: every panel of the document shows the reloaded workbook. */
   private refreshPanels(document: SheetDocument): void {
+    this.postRecalcEnd(document); // a circular reference of the edits that are gone
     for (const panel of document.panels) {
       const session = this.sessions.get(panel);
       if (session) void this.refreshAfterReload(document, session);
@@ -5629,7 +5747,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       if ('blocked' in plan) return reject('blocked', plan.blocked.map((b) => b.message).join(' '), plan.blocked.flatMap((b) => b.where));
       const tooLarge = editGrowsTooLarge(model, plan) ?? document.editBytesTooLarge(plan);
       if (tooLarge) return reject('blocked', tooLarge);
-      return this.commitSheetEdit(document, session, msg, model, plan, reject);
+      return await this.commitSheetEdit(document, session, msg, model, plan, reject);
     } catch (err) {
       logError(`[sheet] Replace All ${msg.editId} of ${document.fileName} failed`, err);
       return reject('internal', EDIT_TEXT.internal);

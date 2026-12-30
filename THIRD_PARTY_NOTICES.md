@@ -8,7 +8,7 @@ The list was made from the esbuild metafile of the production build (`node esbui
 DOMPurify is offered under MPL-2.0 OR Apache-2.0: FileStudio uses it under the Apache License 2.0. 
 pako is licensed under MIT AND Zlib: both texts are included.
 
-## Packages (291)
+## Packages (293)
 
 | Package | Version | Licence | Used in | Repository |
 | --- | --- | --- | --- | --- |
@@ -32,6 +32,7 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [@floating-ui/utils](#floating-ui-utils-0-2-12) | 0.2.12 | MIT | webview | https://github.com/floating-ui/floating-ui/tree/HEAD/packages/utils |
 | [@fluent/bundle](#fluent-bundle-embedded) | — | Apache-2.0 | webview (inside pdfjs-dist) | https://github.com/projectfluent/fluent.js |
 | [@fluent/dom](#fluent-dom-embedded) | — | Apache-2.0 | webview (inside pdfjs-dist) | https://github.com/projectfluent/fluent.js |
+| [@formulajs/formulajs](#formulajs-formulajs-4-6-1) | 4.6.1 | MIT | extension host | https://github.com/formulajs/formulajs |
 | [@iconify/utils](#iconify-utils-3-1-7) | 3.1.7 | MIT | webview | https://github.com/iconify/iconify/tree/HEAD/packages/utils |
 | [@lezer/common](#lezer-common-1-5-4) | 1.5.4 | MIT | webview | https://code.haverbeke.berlin/lezer/common |
 | [@lezer/highlight](#lezer-highlight-1-2-5) | 1.2.5 | MIT | webview | https://code.haverbeke.berlin/lezer/highlight |
@@ -146,6 +147,7 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [is-plain-obj](#is-plain-obj-4-1-0) | 4.1.0 | MIT | webview | https://github.com/sindresorhus/is-plain-obj |
 | [isarray](#isarray-1-0-0) | 1.0.0 | MIT | extension host (also inside pptxtojson) | https://github.com/juliangruber/isarray |
 | [js-yaml](#js-yaml-4-3-0) | 4.3.0 | MIT | webview (inside mermaid) | https://github.com/nodeca/js-yaml |
+| [jstat](#jstat-1-9-6) | 1.9.6 | MIT | extension host (used by @formulajs/formulajs) | https://github.com/jstat/jstat |
 | [jszip](#jszip-3-10-1) | 3.10.1 | (MIT OR GPL-3.0-or-later) | extension host (inside pptxtojson) | https://github.com/Stuk/jszip |
 | [jszip](#jszip-3-10-2) | 3.10.2 | (MIT OR GPL-3.0-or-later) | extension host | https://github.com/Stuk/jszip |
 | [katex](#katex-0-16-47) | 0.16.47 | MIT | webview | https://github.com/KaTeX/KaTeX |
@@ -737,6 +739,67 @@ FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+````
+
+<a id="formulajs-formulajs-4-6-1"></a>
+### @formulajs/formulajs 4.6.1
+
+- **@formulajs/formulajs** 4.6.1 — MIT — https://github.com/formulajs/formulajs  
+  Copyright (c) 2014 Sutoiku, Inc.
+
+````text
+Copyright (c) 2014 Sutoiku, Inc.
+
+The MIT License (MIT)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the
+Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Other libraries included:
+
+BESSELI, BESSELJ, BESSELK, BESSELY functions:
+
+Copyright (c) 2013 SheetJS
+
+The MIT License (MIT)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+jStat - JavaScript Statistical Library:
+
+Copyright (c) 2013 jStat
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 ````
 
 <a id="iconify-utils-3-1-7"></a>
@@ -3377,6 +3440,34 @@ SOFTWARE.
 (The MIT License)
 
 Copyright (C) 2011-2015 by Vitaly Puzrin
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+````
+
+<a id="jstat-1-9-6"></a>
+### jstat 1.9.6
+
+- **jstat** 1.9.6 — MIT — https://github.com/jstat/jstat  
+  Copyright (c) 2013 jStat
+
+````text
+Copyright (c) 2013 jStat
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

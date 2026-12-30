@@ -39,6 +39,7 @@ const problemMatcherPlugin = {
  *  - `unzipper` (with binary/buffers/chainsaw/bluebird): only ExcelJS's streaming WorkbookReader uses it; FileStudio
  *    loads workbooks with workbook.xlsx.load (JSZip). `buffers` has no licence at all.
  *  - `elkjs` (EPL-2.0): only Mermaid's optional "elk" layout uses it; such diagrams show Mermaid's error box instead.
+ *  - `bessel` (Apache-2.0): only the BESSEL functions of @formulajs/formulajs use it, and FileStudio does not call them.
  */
 const EXCLUDED_MODULES = {
   unzipper:
@@ -48,6 +49,9 @@ const EXCLUDED_MODULES = {
     'export default class ELK {\n' +
     "  constructor() { throw new Error('The ELK layout is not available in FileStudio; use the default Mermaid layout.'); }\n" +
     '}',
+  bessel:
+    "const unavailable = () => { throw new Error('FileStudio does not include the Bessel functions.'); };\n" +
+    'module.exports = { besseli: unavailable, besselj: unavailable, besselk: unavailable, bessely: unavailable };',
 };
 
 /**
@@ -76,7 +80,7 @@ const excludeModulesPlugin = {
         result.errors.push({ text: `mermaid: expected 1 ELK layout registration to remove, found ${elkUnregistered}. Update excludeModulesPlugin in esbuild.js.` });
       }
     });
-    build.onResolve({ filter: /^(unzipper|elkjs)(\/.*)?$/ }, (args) => ({
+    build.onResolve({ filter: /^(unzipper|elkjs|bessel)(\/.*)?$/ }, (args) => ({
       path: args.path.split('/')[0],
       namespace: 'excluded-module',
     }));

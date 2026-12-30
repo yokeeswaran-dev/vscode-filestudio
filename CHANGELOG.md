@@ -11,6 +11,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 #### Spreadsheets (`.xlsx`)
 
+- **Formulas calculate after an edit.** Type, paste, clear or replace values, merge, sort, insert or delete rows and
+  columns, or change the sheets: every formula that uses the changed cells shows its new result, on all sheets. About 340
+  of Excel's functions work; most were compared with real Excel (the README names the others). Undo and redo include the
+  results, and a save writes them into the file.
+- FileStudio does not guess. A formula that it cannot calculate keeps its last result (a new one shows `#NAME?`), and a
+  **tooltip** on the cell gives the reason (screen readers read it too). Excel calculates these cells when it opens the file.
+- The status bar shows **Calculating…** with a percentage when a calculation takes longer, and names the cell of a
+  **circular reference**.
+- A calculation that takes longer than 10 seconds stops, so that undo and save do not wait. The formulas are then marked.
+- A column with formulas still cannot be the sort key after an edit, as in 0.2.2.
 - **Conditional formats** are shown: rules for cell values, texts, blanks, errors, duplicate and unique values, and
   top or bottom values, and also colour scales, data bars and icon sets. The cells are painted again after each edit.
   Empty cells below and beside the data are painted too, when a rule matches them.
