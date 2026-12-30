@@ -6,7 +6,7 @@
  * `init` message carries the data:
  *   sheet / csv  → virtual spreadsheet grid  (GRID, SHEET TABS, FORMULA BAR, STATUS BAR)
  *   markdown     → GitHub-like preview        (MARKDOWN)
- *   docx         → page-like document view    (DOCX)
+ *   docx         → page-like document view and its editor (DOCX)
  *   pdf          → pdf.js page viewer, editor (PDF)
  *   pptx         → presentation view          (PPTX)
  *
@@ -165,14 +165,26 @@ function dispatch(msg) {
     // ----- (v0.2.0) editing messages: declared by track F; the owning phase adds its call in its case -----
     case 'editResult':
       mdwOnEditResult(msg); // P6 (ignored unless the view is Markdown)
-      if (currentKind() !== 'markdown' && acceptsViewMessage(msg.type, ['sheet', 'csv'])) onEditResult(msg);
+      if (currentKind() === 'docx') dxOnEditResult(msg); // 0.2.5
+      else if (currentKind() !== 'markdown' && acceptsViewMessage(msg.type, ['sheet', 'csv'])) onEditResult(msg);
       break;
     case 'patch':
       if (acceptsViewMessage(msg.type, ['sheet', 'csv'])) onPatch(msg);
       break;
     case 'editState':
       mdOnEditState(msg); // P6 (ignored unless the view is Markdown)
-      if (currentKind() !== 'markdown' && acceptsViewMessage(msg.type, ['sheet', 'csv'])) onEditState(msg);
+      if (currentKind() === 'docx') dxOnEditState(msg.state); // 0.2.5
+      else if (currentKind() !== 'markdown' && acceptsViewMessage(msg.type, ['sheet', 'csv'])) onEditState(msg);
+      break;
+    // ----- (0.2.5) editing of Word files -----
+    case 'editModel':
+      if (acceptsViewMessage(msg.type, ['docx'])) dxOnModel(msg);
+      break;
+    case 'engineChange':
+      if (acceptsViewMessage(msg.type, ['docx'])) dxOnChange(msg);
+      break;
+    case 'engineReadResult':
+      if (acceptsViewMessage(msg.type, ['docx'])) dxOnRead(msg);
       break;
     case 'previewSettings':
       mdOnPreviewSettings(msg);
@@ -191,6 +203,7 @@ function dispatch(msg) {
       break;
     case 'flushRequest':
       if (currentKind() === 'sheet') sheetOnFlushRequest(msg.id); // 0.2.1 B5
+      else if (currentKind() === 'docx') dxOnFlushRequest(msg.id); // 0.2.5
       else mdwOnFlushRequest(msg.id); // P6
       break;
   }
@@ -10156,11 +10169,12 @@ function hideRevealedSheets() {
 }
 
 function closeMenu() {
-  if (!G || !G.dom.menu) return;
+  const at = menuPlace();
+  if (!at || !at.menu) return;
   // Cleared first: removing the focused menu fires its focusout handler, which must find the menu closed.
-  const menu = G.dom.menu;
-  G.dom.menu = null;
-  G.dom.hiddenBtn.setAttribute('aria-expanded', 'false');
+  const menu = at.menu;
+  at.menu = null;
+  G?.dom.hiddenBtn.setAttribute('aria-expanded', 'false');
   onToolMenuClosed();
   menu.remove();
 }
@@ -11182,6 +11196,14 @@ function toolDoneText(it) {
 const toolMenuClosed = { owner: null };
 
 /**
+ * (0.2.5) A document editor (Word) shows the same menus: its open menu, where the focus goes back to, and its status line.
+ * @type {{ menu: HTMLElement | null, scroller: { focus(o?: FocusOptions): void }, say(text: string): void } | null}
+ */
+let docMenus = null;
+
+const menuPlace = () => G?.dom ?? docMenus;
+
+/**
  * Shows a menu: below `anchor` (a toolbar button) or at a point (`x`, `y`, or `above` a line); the current choice, else the first enabled item, takes the focus.
  * Arrows / Home / End move, typing goes to the next item that starts with it, the arrow of a `sub` item opens its menu, Escape / Tab close it and give the focus to `back` (default: the anchor, else the grid).
  * Picking an item closes the menu, gives the focus to the grid (unless the item moves it itself) and runs it.
@@ -11189,8 +11211,8 @@ const toolMenuClosed = { owner: null };
  * @param {{ label: string, cls: string, anchor?: HTMLElement, x?: number, y?: number, above?: number, back?: HTMLElement | null, title?: string }} o
  */
 function showMenu(items, o) {
-  const g = G;
-  if (!g) return;
+  const place = menuPlace();
+  if (!place) return;
   closeMenu();
   let grid = h('div', { class: 'fv-swatch-grid', role: 'none' });
   const els = items.flatMap((it) => {
@@ -11214,7 +11236,7 @@ function showMenu(items, o) {
         onclick: () => {
           if (it.disabled) return;
           closeMenu();
-          G?.dom.scroller.focus({ preventScroll: true });
+          place.scroller.focus({ preventScroll: true });
           it.run();
         },
       },
@@ -11249,14 +11271,14 @@ function showMenu(items, o) {
   const back = o.back !== undefined ? o.back : o.anchor ?? null;
   menu.addEventListener('focusin', (e) => {
     const t = /** @type {HTMLElement} */ (e.target);
-    if (t.classList?.contains('fv-menu-disabled') && t.title) setStatusMessage(t.title, 'info');
+    if (t.classList?.contains('fv-menu-disabled') && t.title) docMenus ? docMenus.say(t.title) : setStatusMessage(t.title, 'info');
   });
   menu.addEventListener('keydown', (e) => {
     const list = /** @type {HTMLElement[]} */ ([...menu.querySelectorAll('.fv-menu-item')]);
     const pos = list.indexOf(/** @type {HTMLElement} */ (document.activeElement));
     if (e.key === 'Escape' || e.key === 'Tab') {
       closeMenu();
-      (back && back.isConnected ? back : G?.dom.scroller)?.focus({ preventScroll: true });
+      (back && back.isConnected ? back : place.scroller).focus({ preventScroll: true });
     } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       // The colours are a grid under the "none" item (list[0]): up / down go one row, left / right one colour.
       const down = e.key === 'ArrowDown';
@@ -11284,9 +11306,9 @@ function showMenu(items, o) {
   });
   menu.addEventListener('focusout', (e) => {
     const to = /** @type {Node | null} */ (e.relatedTarget);
-    if (G?.dom.menu === menu && !(to && menu.contains(to))) closeMenu();
+    if (place.menu === menu && !(to && menu.contains(to))) closeMenu();
   });
-  g.dom.menu = menu;
+  place.menu = menu;
   root.appendChild(menu);
   const mw = menu.offsetWidth;
   const mh = menu.offsetHeight;
@@ -23168,9 +23190,9 @@ function mdwCaretBack() {
 }
 
 // ===== DOCX =====
-// Read-only .docx preview: mammoth HTML (sanitized) on a centered, page-like sheet; conversion warnings collapsed
+// The .docx preview: mammoth HTML (sanitized) on a centered, page-like sheet; conversion warnings collapsed
 // above it; links routed like the markdown preview (`#bookmark` in-page, everything else -> openLink); form fields
-// (check boxes) show their state but are disabled.
+// (check boxes) show their state but are disabled. The editor (0.2.5) is in the part EDIT below.
 
 /**
  * Word stores hyperlinks to local files as `file:///C:\dir\Other.docx` (or relative paths). DOMPurify's default URI
@@ -23205,7 +23227,7 @@ const docxState = {
 
 /**
  * `init` for kind 'docx'.
- * @param {{ type?: string, kind?: string, fileName?: string, html: string, warnings?: string[] }} msg
+ * @param {{ type?: string, kind?: string, fileName?: string, html: string, warnings?: string[], editState?: EditState }} msg
  */
 function showDocx(msg) {
   try {
@@ -23243,7 +23265,8 @@ function showDocx(msg) {
       docxState.page = null;
     });
     docxSetDirections(page);
-    root.replaceChildren(view);
+    const onMode = !!document.activeElement?.closest('.docx-modes'); // the new page has its own buttons
+    root.replaceChildren(msg.editState ? dxBuildFrame(view, msg) : view);
     docxWatchTables(page);
     mdHoldOnResize(view, page, docxState.scroll);
 
@@ -23251,7 +23274,9 @@ function showDocx(msg) {
     // images (data: URIs) decode late: hold the offset until the user scrolls
     if (saved !== undefined) mdKeepScroll(view, docxState.scroll, null, 0, saved);
     keepScrollerFocus(view);
-    view.focus({ preventScroll: true });
+    if (onMode) dx.frame?.radios.preview.focus();
+    else view.focus({ preventScroll: true });
+    dxStart();
   } catch (err) {
     mdFail(err, 'Could not display the Word document.', false);
   }
@@ -23407,6 +23432,2510 @@ function docxBuildWarnings(warnings) {
       ),
     ),
   );
+}
+
+// ----- DOCX: EDIT (0.2.5) -----
+// Preview | Edit, as in Markdown. The engine (EDIT ENGINE of docx.ts) lives in the host; the page has its HTML, one element per
+// paragraph (data-b = id), and sends one op for each user action. A place in the text is { p, o }: paragraph and offset, where a
+// character, a line break, a picture and a locked piece (data-len) count 1.
+//
+// - Typing inside one paragraph changes the page at once and is sent after a pause (one undo step). Everything else is one op; what
+//   the user does until its answer waits in a queue, so no key is lost and none works on an old page.
+// - The browser never changes the text itself: `beforeinput` is cancelled. Only an input method (Tamil, Japanese, emoji panel) needs the real
+//   page: when it is done, the paragraph is put back and the difference is typed like any other text.
+// - The HTML of the engine goes through the sanitizer; nothing the page holds is ever read back as HTML.
+
+/** @typedef {import('../src/renderers/docx').DocxPos} DocxPos */
+/** @typedef {import('../src/renderers/docx').DocxOp} DocxOp */
+/** @typedef {import('../src/renderers/docx').DocxFormat} DocxFormat */
+/** @typedef {import('../src/renderers/docx').DocxParaFormat} DocxParaFormat */
+/** @typedef {import('../src/renderers/docx').DocxModel} DocxModel */
+/** @typedef {import('../src/renderers/docx').DocxExtras} DocxExtras */
+/** @typedef {import('../src/renderers/docx').DocxPart} DocxPart */
+/** @typedef {import('../src/renderers/docx').DocxChange} DocxChange */
+/** @typedef {import('../src/renderers/docx').DocxState} DocxLook */
+/** @typedef {{ from: DocxPos, to: DocxPos, back?: boolean }} DxSel  `back`: the caret is at `from` */
+/** @typedef {{ p: number, from: number, to: number, text: string, was: string }} DxTyped  typed text that is not sent: it replaces from..to of the paragraph the host has (`was`: its text) */
+/**
+ * @typedef {object} DxTool  a button of the format bar
+ * @property {string} name
+ * @property {string} [keys]
+ * @property {string} [glyph]  SVG; none = the button shows `text`
+ * @property {string} [cls]
+ * @property {(look: DocxLook) => string} [text]
+ * @property {(look: DocxLook) => boolean} [on]  a toggle: its state
+ * @property {(look: DocxLook) => string} [ink]  the colour that the icon shows
+ * @property {() => boolean} [shown]
+ * @property {number} [fold]  a panel too narrow: the lowest number goes into the More menu first (none = stays)
+ * @property {boolean} [menu]
+ * @property {(btn: HTMLElement) => void} run
+ */
+
+const DOCX_STATE_MODE_KEY = 'docxMode';
+/** Typed text is sent after this pause: one undo step for each burst. */
+const DX_FLUSH_MS = 500;
+/** … and at the end of a word when it is this long, so that a long text is not one undo step. */
+const DX_FLUSH_CHARS = 80;
+const DX_LONG_PASTE = 2000;
+const DX_NOT_XML_RE = /[\x00-\x08\x0e-\x1f\x7f\ufffc\ufffe\uffff]/g;
+const DX_PICTURE_BYTES = 30 * 1024 * 1024;
+const DX_PT_PER_CM = 72 / 2.54;
+const DX_FONTS = ['Aptos', 'Arial', 'Calibri', 'Cambria', 'Consolas', 'Courier New', 'Georgia', 'Nirmala UI', 'Segoe UI', 'Tahoma', 'Times New Roman', 'Verdana'];
+const DX_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48, 72];
+/** The highlight colours of Word: these 15 and no others. @type {[string, string, string][]} */
+const DX_HIGHLIGHTS = [
+  ['yellow', 'Yellow', '#FFFF00'], ['green', 'Bright green', '#00FF00'], ['cyan', 'Turquoise', '#00FFFF'], ['magenta', 'Pink', '#FF00FF'],
+  ['blue', 'Blue', '#0000FF'], ['red', 'Red', '#FF0000'], ['darkBlue', 'Dark blue', '#000080'], ['darkCyan', 'Teal', '#008080'],
+  ['darkGreen', 'Green', '#008000'], ['darkMagenta', 'Violet', '#800080'], ['darkRed', 'Dark red', '#800000'], ['darkYellow', 'Dark yellow', '#808000'],
+  ['darkGray', 'Gray 50%', '#808080'], ['lightGray', 'Gray 25%', '#C0C0C0'], ['black', 'Black', '#000000'],
+];
+const DX_ALIGN = /** @type {const} */ ([['left', 'Align left'], ['center', 'Center'], ['right', 'Align right'], ['justify', 'Justify']]);
+
+const DX_ICONS = (() => {
+  const svg = (/** @type {string} */ d, more = '') => `<svg viewBox="0 0 16 16" width="16" height="16"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.5"/>${more}</svg>`;
+  const num = (/** @type {number} */ y, /** @type {string} */ t) => `<text x="1.2" y="${y}" font-size="5.6" font-weight="700" fill="currentColor" stroke="none" font-family="sans-serif">${t}</text>`;
+  return {
+    strike: svg('M2.5 8h11M11.2 5a3 2.3 0 0 0-3.200-2.250c-1.900 0-3.100.9-3.100 2.200 0 .8.4 1.400 1.100 1.800M4.700 10.800c.2 1.500 1.500 2.450 3.400 2.450s3.200-.95 3.200-2.350c0-.4-.1-.8-.3-1.100'),
+    highlight: svg('M9.800 2.300l3.900 3.900-5.400 5.400H5.600L4.300 10.300V7.700zM4.300 11.500l-1.500 1.700', '<rect class="fv-tb-ink fv-tb-ink-bg" x="6.5" y="13" width="8" height="2.5" rx="1"/>'),
+    justify: svg('M2.500 3.500h11M2.500 6.500h11M2.500 9.500h11M2.500 12.500h11'),
+    bullets: svg('M6.500 4h7M6.500 8h7M6.500 12h7', '<g fill="currentColor"><circle cx="3" cy="4" r="1.2"/><circle cx="3" cy="8" r="1.2"/><circle cx="3" cy="12" r="1.2"/></g>'),
+    numbers: svg('M6.500 4h7M6.500 8h7M6.500 12h7', num(6, '1') + num(10.2, '2') + num(14.4, '3')),
+    indent: svg('M2.500 3h11M8 6.300h5.500M8 9.700h5.500M2.500 13h11M2.500 6l2.500 2-2.500 2'),
+    outdent: svg('M2.500 3h11M8 6.300h5.500M8 9.700h5.500M2.500 13h11M5 6 2.500 8 5 10'),
+    spacing: svg('M8 3.500h5.500M8 8h5.500M8 12.500h5.500M4 2.800v10.400M2 4.600l2-1.900 2 1.900M2 11.400l2 1.900 2-1.900'),
+    clear: svg('M3.500 3h8M7.500 3 6 11M9.500 9.500l4 4M13.500 9.500l-4 4'),
+    table: svg('M2.750 3.750a1 1 0 0 1 1-1h8.500a1 1 0 0 1 1 1v8.500a1 1 0 0 1-1 1h-8.500a1 1 0 0 1-1-1zM2.750 6.250h10.500M6.500 6.250v7M10 6.250v7M2.750 9.750h10.500'),
+    picture: svg('M3.750 2.750h8.500a1 1 0 0 1 1 1v8.500a1 1 0 0 1-1 1h-8.500a1 1 0 0 1-1-1v-8.500a1 1 0 0 1 1-1zM2.750 11 6 7.750l5 5M9 10.500l1.500-1.500 2.750 2.750M10.500 6h.01'),
+    link: svg('M6.800 9.200a2.600 2.600 0 0 0 3.700 0l2.200-2.200A2.600 2.600 0 0 0 9 3.300l-.8.8M9.200 6.800a2.600 2.600 0 0 0-3.700 0L3.300 9A2.600 2.600 0 0 0 7 12.700l.8-.8'),
+    pageBreak: svg('M3.500 5.500v-3h9v3M3.500 10.500v3h9v-3M1.500 8h2M5.500 8h2M9 8h2M13 8h1.500'),
+    line: svg('M2 8h12'),
+    header: svg('M3.500 2.500h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM2.500 6h11'),
+    footer: svg('M3.500 2.500h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM2.500 10h11'),
+    find: svg('M10.200 10.200 13.500 13.500M11.500 7a4.500 4.500 0 1 1-9 0 4.500 4.500 0 0 1 9 0z'),
+    comment: svg('M3.500 2.750h9a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H8l-3 2.500v-2.500H3.500a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1zM5.500 5.500h5M5.500 8h3'),
+    changes: svg('M10.300 2.700l3 3-6.500 6.500-3.500.5.500-3.500zM9 13.500h5'),
+    size: svg('M2.500 6v-3.500H6M13.500 10v3.500H10M2.500 2.500l4 4M13.500 13.500l-4-4'),
+  };
+})();
+
+const dx = {
+  /** @type {{ app: HTMLElement, body: HTMLElement, radios: Record<'preview' | 'edit', HTMLButtonElement>, status: HTMLElement, words: HTMLElement, findBtn: HTMLButtonElement, tools: HTMLElement, side: HTMLElement } | null} */
+  frame: null,
+  mode: /** @type {'preview' | 'edit'} */ ('preview'),
+  /** @type {EditState | null} */
+  editState: null,
+  /** The host was asked for the model. */
+  opening: false,
+  /** The scroller of the editor, its page and the parts (body, headers, footers) on it. @type {{ view: HTMLElement, page: HTMLElement, parts: HTMLElement[] } | null} */
+  ed: null,
+  /** @type {DocxModel | null} */
+  model: null,
+  version: 0,
+  nextId: 0,
+  /** Edits without an answer. `old`: sent before the last model, their answers do not count. @type {{ editId: number, step: boolean, old?: boolean }[]} */
+  inflight: [],
+  /** Accepted changes the page does not show yet. @type {{ change: DocxChange, caret: boolean, foreign?: boolean }[]} */
+  held: [],
+  /** An edit was refused (or another panel was first): the host sends the model. Until then the actions of the user wait. */
+  lost: false,
+  /** `lost`, but the model comes only when the host refuses an edit that is under way. */
+  unsure: false,
+  /** Typed text on the page that the document does not have yet, oldest first. @type {(DxTyped & { editId: number })[]} */
+  mine: [],
+  /** Counts the changes of another place that the page took over: places of before do not count any more. */
+  moves: 0,
+  /** @type {((ok: boolean) => void)[]} */
+  after: [],
+  /** @type {DxTyped | null} */
+  typed: null,
+  typedTimer: 0,
+  /** An undo or redo was asked for: its change is awaited. @type {(() => void) | null} */
+  undone: null,
+  /** @type {(() => unknown)[]} */
+  queue: [],
+  running: false,
+  /** `gone`: the page was shown again under it. @type {{ gone?: boolean, sel: DxSel, text: string, data: string, goOn: () => boolean, finish: (() => void) | null, busy: boolean, before: Node | null, old: Node[], next: Node | null, parent: Node } | null} */
+  ime: null,
+  /** The queue waits for the input method or for the model. @type {(() => void) | null} */
+  imeWait: null,
+  /** Where the caret is, also while a menu or the find bar has the focus. @type {DxSel | null} */
+  sel: null,
+  /** Format chosen with nothing selected, for the text typed at `at`. @type {{ set: DocxFormat, at: DocxPos } | null} */
+  next: null,
+  /** @type {DocxLook | null} */
+  look: null,
+  /** @type {{ at: DocxPos, box: HTMLElement } | null} */
+  picture: null,
+  /** The picture that was copied or cut last. `mark`: its name in the clipboard; `no`: its number in the engine. @type {{ mark: string, no: number | null } | null} */
+  clip: null,
+  /** Pictures of the file by part name. `base`: from the file on disk, so an undo does not change them. @type {Map<string, { url: string, base: boolean }>} */
+  images: new Map(),
+  /** @type {Map<number, (result: any) => void>} */
+  reads: new Map(),
+  flash: 0,
+  /** @type {{ el: HTMLElement, close(): void } | null} */
+  dialog: null,
+  /** @type {{ el: HTMLElement, input: HTMLInputElement, replace: HTMLInputElement, row: HTMLElement, toggle: HTMLElement, count: HTMLElement, one: HTMLButtonElement, all: HTMLButtonElement, matchCase: HTMLElement, word: HTMLElement, open: boolean, matches: { p: number, from: number, to: number }[], more: boolean, now: number, seq: number } | null} */
+  find: null,
+  /** The place on screen, taken along to the other mode. @type {{ text: string, nth: number, top: number, part: number } | null} */
+  spot: null,
+  hintShown: false,
+};
+
+// ----- frame and mode -----
+
+/** The Preview and, once the user edits, the editor, under one bar. @param {HTMLElement} view @param {{ editState?: EditState }} msg */
+function dxBuildFrame(view, msg) {
+  dx.editState = msg.editState ?? null;
+  dx.mode = 'preview';
+  /** @type {Record<string, HTMLButtonElement>} */
+  const radios = {};
+  const modes = h('div', { class: 'docx-modes fv-group fv-seg', role: 'radiogroup', 'aria-label': 'Word view' });
+  for (const [mode, label] of /** @type {['preview' | 'edit', string][]} */ ([['preview', 'Preview'], ['edit', 'Edit']])) {
+    radios[mode] = /** @type {HTMLButtonElement} */ (
+      h('button', { class: 'docx-mode-btn fv-seg-btn', type: 'button', role: 'radio', dataset: { mode, label }, onclick: () => dxChoose(mode, true) }, label)
+    );
+    modes.append(radios[mode]);
+  }
+  modes.addEventListener('keydown', (e) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    const mode = e.key === 'Home' ? 'preview' : e.key === 'End' ? 'edit' : document.activeElement === radios.preview ? 'edit' : 'preview';
+    radios[mode].focus();
+    dxChoose(mode, false);
+  });
+  const status = h('span', { class: 'docx-status md-status', role: 'status', 'aria-live': 'polite' });
+  const words = h('button', { class: 'docx-words fv-icon-btn', type: 'button', hidden: true, title: 'Number of words. Click for more', onclick: () => dxShowCount() });
+  const findBtn = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'docx-find-btn fv-icon-btn', type: 'button', hidden: true, title: 'Find and replace (Ctrl+F)', 'aria-label': 'Find and replace', 'aria-expanded': 'false', onclick: () => dxFindShow(!dx.find?.open) }, icon(DX_ICONS.find))
+  );
+  const bar = h('div', { class: 'docx-bar fv-bar' }, modes, status, words, findBtn);
+  const tools = dxBuildTools();
+  const side = h('aside', { class: 'docx-side fv-side', 'aria-label': 'Comments', hidden: true });
+  const body = h('div', { class: 'docx-body' }, view, side);
+  const app = h('div', { class: 'docx-app', dataset: { mode: 'preview' } }, bar, tools, body);
+  dx.frame = { app, body, radios: /** @type {any} */ (radios), status, words, findBtn, tools, side };
+  docMenus = { menu: null, scroller: { focus: () => dxFocus() }, say: dxSay };
+  listen(window, 'pointerdown', (/** @type {PointerEvent} */ e) => {
+    if (docMenus?.menu && !docMenus.menu.contains(/** @type {Node} */ (e.target)) && !isMenuOwner(e.target)) closeMenu();
+  }, true);
+  listen(document, 'selectionchange', dxOnSelection);
+  listen(app, 'keydown', dxOnAppKey);
+  onDispose(dxDispose);
+  dxRefreshModes();
+  return app;
+}
+
+/** After the first init: the mode of an earlier view of this panel. */
+function dxStart() {
+  if (!dx.frame) return;
+  if (dx.spot) dxPutSpot(docxState.view, dx.spot);
+  if (getStateKey(DOCX_STATE_MODE_KEY) === 'edit' && dx.editState?.editable) dxChoose('edit', false);
+}
+
+function dxDispose() {
+  dxCloseEditor();
+  closeMenu();
+  docMenus = null;
+  dx.frame = null;
+  window.clearTimeout(dx.flash);
+}
+
+/** The buttons show the mode and why Edit is off. */
+function dxRefreshModes() {
+  const { frame, mode } = dx;
+  if (!frame) return;
+  const off = dx.editState?.editable ? '' : dx.editState?.reason || 'This file cannot be edited here.';
+  const at = mode === 'edit' || dx.opening ? 'edit' : 'preview';
+  for (const m of /** @type {const} */ (['preview', 'edit'])) {
+    const btn = frame.radios[m];
+    btn.setAttribute('aria-checked', String(m === at));
+    btn.tabIndex = m === at ? 0 : -1;
+    btn.title = m === 'preview' ? 'Preview: read the document' : off ? `Edit is not available: ${off}` : 'Edit: change the text, pictures and tables of the document';
+  }
+  if (off) frame.radios.edit.setAttribute('aria-disabled', 'true');
+  else frame.radios.edit.removeAttribute('aria-disabled');
+  frame.app.dataset.mode = mode;
+  frame.tools.hidden = mode !== 'edit';
+  frame.findBtn.hidden = mode !== 'edit';
+  if (mode !== 'edit') frame.words.hidden = true;
+}
+
+/** @param {'preview' | 'edit'} mode @param {boolean} focus the page gets the focus (a click) */
+function dxChoose(mode, focus) {
+  const { frame } = dx;
+  if (!frame) return;
+  if (mode === 'edit') {
+    if (!dx.editState?.editable) return dxSay(dx.editState?.reason || 'This file cannot be edited here.');
+    if (dx.mode === 'edit') return focus ? dxFocus() : undefined;
+    if (dx.opening) return;
+    dx.opening = true;
+    dx.spot = dxTakeSpot(docxState.view);
+    dxSay('Opening the editor…', 0);
+    dxRefreshModes();
+    post({ type: 'startEdit' });
+    return;
+  }
+  if (dx.mode !== 'edit') return;
+  dxDo(async () => {
+    await dxSettled();
+    if (dx.mode !== 'edit' || !dx.ed) return;
+    dx.spot = dxTakeSpot(dx.ed.view);
+    dxToPreview();
+    post({ type: 'stopEdit' }); // the host sends a new Preview when the document has changed
+    if (focus) docxState.view?.focus({ preventScroll: true });
+  });
+}
+
+/** The Preview on screen, the editor away. */
+function dxToPreview() {
+  dxCloseEditor();
+  setStateKey(DOCX_STATE_MODE_KEY, 'preview');
+  dx.mode = 'preview';
+  dxRefreshModes();
+  if (!docxState.view) return;
+  docxState.view.hidden = false;
+  if (dx.spot) dxPutSpot(docxState.view, dx.spot);
+}
+
+/** Everything of the editor ends (Preview, another init, error page). */
+function dxCloseEditor() {
+  window.clearTimeout(dx.typedTimer);
+  dxLookSoon.cancel();
+  dxCountSoon.cancel();
+  dxFindSoon.cancel();
+  dx.dialog?.close();
+  dxFindShow(false);
+  dxPictureOff();
+  dx.ed?.view.remove();
+  if (dx.frame) dx.frame.side.hidden = true;
+  for (const { url } of dx.images.values()) URL.revokeObjectURL(url);
+  dx.images.clear();
+  for (const done of dx.reads.values()) done(null);
+  dx.reads.clear();
+  Object.assign(dx, { ed: null, model: null, inflight: [], held: [], lost: false, unsure: false, typed: null, mine: [], clip: null, queue: [], ime: null, sel: null, next: null, look: null, find: null, opening: false });
+  dxImeOver();
+  for (const done of dx.after.splice(0)) done(false);
+}
+
+const DX_SPOT_BLOCKS = 'p, h1, h2, h3, h4, h5, h6, li, pre';
+
+/** The text at the top of the view: its words, which one of the same words, and how far from the top. @param {HTMLElement | null} view */
+function dxTakeSpot(view) {
+  if (!view || view.hidden) return null;
+  const top = view.getBoundingClientRect().top;
+  /** @type {Map<string, number>} */
+  const seen = new Map();
+  for (const el of view.querySelectorAll(DX_SPOT_BLOCKS)) {
+    const text = (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const r = el.getBoundingClientRect();
+    if (text && r.height && r.bottom > top + 8) return { text, nth: seen.get(text) ?? 0, top: r.top - top, part: view.scrollTop / Math.max(1, view.scrollHeight) };
+    seen.set(text, (seen.get(text) ?? 0) + 1);
+  }
+  return null;
+}
+
+/** @param {HTMLElement | null} view @param {NonNullable<ReturnType<typeof dxTakeSpot>>} spot */
+function dxPutSpot(view, spot) {
+  if (!view) return;
+  if (!spot.part) return void (view.scrollTop = 0);
+  const same = [...view.querySelectorAll(DX_SPOT_BLOCKS)].filter((el) => (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 80) === spot.text);
+  const el = same[Math.min(spot.nth, same.length - 1)];
+  view.scrollTop = el ? view.scrollTop + el.getBoundingClientRect().top - view.getBoundingClientRect().top - spot.top : spot.part * view.scrollHeight;
+}
+
+/** A message in the bar for a few seconds; without room there it lies over the page. @param {string} text @param {number} [ms] 0 = until the next one */
+function dxSay(text, ms = 6000) {
+  const el = dx.frame?.status;
+  if (!el) return;
+  window.clearTimeout(dx.flash);
+  if (el.textContent === text) el.textContent = ''; // the same message is read again
+  el.textContent = text;
+  el.classList.remove('md-status-over');
+  el.classList.toggle('md-status-over', text !== '' && el.scrollWidth > el.clientWidth);
+  if (ms && text) dx.flash = window.setTimeout(() => dxSay(''), ms);
+}
+
+// ----- messages -----
+
+/** `editState`: editing was turned on or off (setting, read-only file). @param {EditState} state */
+function dxOnEditState(state) {
+  if (!dx.frame || !state || typeof state !== 'object') return;
+  dx.editState = state;
+  dxRefreshModes();
+  dxReadOnly();
+  if (dx.mode === 'edit' && !state.editable) dxSay(state.reason || 'This file cannot be edited now.');
+}
+
+const dxCanEdit = () => dx.mode === 'edit' && !!dx.ed && !!dx.editState?.editable;
+
+function dxReadOnly() {
+  const on = !!dx.editState?.editable;
+  for (const part of dx.ed?.parts ?? []) {
+    part.contentEditable = String(on);
+    part.setAttribute('aria-readonly', String(!on));
+  }
+  dx.frame?.tools.classList.toggle('docx-tools-off', !on);
+  if (!on) dxPictureOff();
+}
+
+/** `editModel`: the editor starts, or its text is shown again after a refused edit. @param {Extract<HostMessage, { type: 'editModel' }>} msg */
+function dxOnModel(msg) {
+  if (!dx.frame) return;
+  if ('error' in msg && msg.error) {
+    const { reason } = msg.error;
+    dx.opening = false;
+    if (dx.mode === 'edit') dxToPreview();
+    else setStateKey(DOCX_STATE_MODE_KEY, 'preview');
+    dxRefreshModes();
+    dxSay(reason, 12000);
+    return;
+  }
+  if (dx.mode !== 'edit' && !dx.opening) return; // the user went back to the Preview
+  const first = dx.mode !== 'edit';
+  const model = /** @type {DocxModel} */ (msg.model);
+  dx.version = msg.version;
+  for (const edit of dx.inflight) edit.old = true;
+  if (!first) dx.dialog?.close(); // (it keeps places of the old text)
+  // The caret, as a place in the text without the letters that the document did not take.
+  const sel = dx.ime?.sel ?? dx.sel;
+  const was = first || !sel ? null : { from: dxPlace(sel.from), to: dxPlace(sel.to) };
+  if (dx.ime) dx.ime.gone = true;
+  Object.assign(dx, { held: [], lost: false, unsure: false, typed: null, mine: [], ime: null, model, opening: false });
+  if (!first) dx.moves++;
+  dxImeOver();
+  if (first) {
+    dx.mode = 'edit';
+    setStateKey(DOCX_STATE_MODE_KEY, 'edit');
+    dxOpenEditor();
+    dxSay('');
+  }
+  const { view } = /** @type {NonNullable<typeof dx.ed>} */ (dx.ed);
+  const { scrollTop } = view;
+  const focused = view.contains(document.activeElement);
+  dxShowParts(model.parts);
+  dxShowExtras(model);
+  if (first) {
+    if (docxState.view) docxState.view.hidden = true;
+    dxRefreshModes();
+    if (dx.spot) dxPutSpot(view, dx.spot);
+    const at = document.activeElement;
+    if (!at || at === document.body || at === dx.frame.radios.edit || docxState.view?.contains(at)) dxFocus();
+    if (model.hints.length) dxHint(model.hints);
+  } else {
+    view.scrollTop = scrollTop;
+    if (sel) {
+      const [from, to] = [dxMoved(was?.from), dxMoved(was?.to)];
+      if (!from || !to) dxNoCaret();
+      else if (focused) dxSelect({ ...sel, from, to });
+      else dx.sel = { ...sel, from, to };
+    }
+  }
+  dxCountSoon();
+  dxLookSoon();
+  for (const done of dx.after.splice(0)) done(false);
+}
+
+/** `editResult`: the answer to one edit. @param {EditResultMessage} msg */
+function dxOnEditResult(msg) {
+  const at = dx.inflight.findIndex((edit) => edit.editId === msg.editId);
+  if (at < 0) return;
+  const [edit] = dx.inflight.splice(at, 1);
+  if (edit.old) return dxSettle();
+  if (msg.accepted) {
+    dx.version = Math.max(dx.version, msg.version);
+    dx.mine = dx.mine.filter((typed) => typed.editId !== msg.editId);
+    if (msg.change) dx.held.push({ change: /** @type {DocxChange} */ (msg.change), caret: edit.step });
+    if (dx.unsure && !dx.inflight.some((other) => !other.old)) {
+      dx.unsure = false;
+      post({ type: 'startEdit' });
+    }
+    dxSettle();
+    return;
+  }
+  dx.unsure = false;
+  log('info', `Word edit refused (${msg.code}): ${msg.reason}`);
+  dx.lost = true; // an editModel follows
+  dxLoseTyped();
+  dxSay(msg.reason, 9000);
+}
+
+/** `engineChange`: an undo or redo, or an edit of another panel. @param {Extract<HostMessage, { type: 'engineChange' }>} msg */
+function dxOnChange(msg) {
+  if (dx.mode !== 'edit') return;
+  dx.version = msg.version;
+  const own = msg.origin !== 'edit';
+  const sent = dx.inflight.some((edit) => !edit.old);
+  if (own) for (const [path, image] of dx.images) if (!image.base) dxForgetImage(path); // a name can come back with another picture
+  if ((dx.typed || sent) && !dx.lost) {
+    // Typed on a text that is not the one of the document any more: show the document.
+    dxLoseTyped();
+    dx.lost = true;
+    dxSay('The document was changed in another place at the same time. Your last letters were not kept.');
+    // What was sent is refused now, and an editModel follows. A second one would drop what is typed after the first.
+    if (sent) dx.unsure = true;
+    else post({ type: 'startEdit' });
+    return;
+  }
+  dx.held.push({ change: /** @type {DocxChange} */ (msg.change), caret: own, foreign: !own });
+  dxSettle();
+  if (own) dx.undone?.();
+}
+
+/** The typed text will not be sent: it is on the page until the model comes. */
+function dxLoseTyped() {
+  window.clearTimeout(dx.typedTimer);
+  if (dx.typed) dx.mine.push({ ...dx.typed, editId: 0 });
+  dx.typed = null;
+}
+
+/** A place on the page as a place in the text that the document had before the letters in `mine`. @param {DocxPos} pos */
+function dxPlace({ p, o }) {
+  const mine = dx.mine.filter((typed) => typed.p === p);
+  for (const { from, to, text } of [...mine].reverse()) if (o > from || (o === from && !text)) o = o >= from + text.length ? o - text.length + to - from : from;
+  const { ime } = dx;
+  const el = dxPara(p);
+  return { p, o, text: mine[0]?.was ?? (ime?.sel.from.p === p ? ime.text : el ? dxText(el) : null) };
+}
+
+/**
+ * Where this place is now, after its paragraph was changed in another place: the text before it or the text after it is still the same.
+ * null: that is not sure. @param {{ p: number, o: number, text: string | null } | undefined} place @returns {DocxPos | null}
+ */
+function dxMoved(place) {
+  const el = place && dxPara(place.p);
+  if (!el || place.text === null) return null;
+  const { p, o, text } = place;
+  const now = dxText(el);
+  if (now.startsWith(text.slice(0, o))) return { p, o };
+  return now.endsWith(text.slice(o)) ? { p, o: now.length - (text.length - o) } : null;
+}
+
+/** The text around the caret was changed in another place: the next letters must not go to a wrong place. */
+function dxNoCaret() {
+  dx.sel = null;
+  dx.next = null;
+  const s = document.getSelection();
+  if (s?.anchorNode && dx.ed?.page.contains(s.anchorNode)) s.removeAllRanges();
+  // (a part that keeps the focus would get the next key at its start)
+  if (dx.ed?.page.contains(document.activeElement)) dx.ed.view.focus({ preventScroll: true });
+  dxSay('The text at your cursor was changed in another place. Click where you want to go on.', 9000);
+}
+
+/** @param {Extract<HostMessage, { type: 'engineReadResult' }>} msg */
+function dxOnRead(msg) {
+  const done = dx.reads.get(msg.reqId);
+  dx.reads.delete(msg.reqId);
+  if ('error' in msg && msg.error) log('info', `Word editor: ${msg.error}`);
+  done?.('result' in msg ? msg.result : null);
+}
+
+/** The host saves: the typed text goes first. @param {number} id */
+function dxOnFlushRequest(id) {
+  dxSend();
+  post({ type: 'flushed', id });
+}
+
+/** A question to the engine; null when it has no answer. @param {{ kind: string, [key: string]: unknown }} query @returns {Promise<any>} */
+function dxRead(query) {
+  return new Promise((resolve) => {
+    const reqId = ++dx.nextId;
+    dx.reads.set(reqId, resolve);
+    post({ type: 'engineRead', reqId, query });
+  });
+}
+
+// ----- edits: sending, answers -----
+
+/** Runs the actions of the user one after the other: an action that waits for the host holds back the next ones. @param {() => unknown} action */
+function dxDo(action) {
+  dx.queue.push(action);
+  if (!dx.running) void dxRun();
+}
+
+/** An input method is done, or the document is shown again: the actions go on. */
+function dxImeOver() {
+  dx.imeWait?.();
+  dx.imeWait = null;
+}
+
+async function dxRun() {
+  dx.running = true;
+  try {
+    while (dx.queue.length) {
+      if (dx.ime || dx.lost) {
+        await new Promise((resolve) => (dx.imeWait = () => resolve(null)));
+        continue;
+      }
+      const wait = /** @type {() => unknown} */ (dx.queue.shift())();
+      if (wait instanceof Promise) await wait; // (no pause for typing: it must be on screen at once)
+    }
+  } catch (err) {
+    logError('An action in the Word editor failed', err);
+  } finally {
+    dx.running = false;
+    if (dx.queue.length) void dxRun();
+  }
+}
+
+/** @param {DocxOp} op @param {boolean} step the answer places the caret */
+function dxPost(op, step) {
+  const editId = ++dx.nextId;
+  dx.inflight.push({ editId, step });
+  post({ type: 'edit', editId, baseVersion: dx.version, intent: /** @type {any} */ ({ kind: 'docxEdit', op }) });
+  return editId;
+}
+
+/** Sends the typed text (one undo step). */
+function dxSend() {
+  window.clearTimeout(dx.typedTimer);
+  const { typed } = dx;
+  if (!typed) return;
+  dx.typed = null;
+  const { p, from, to, text } = typed;
+  dx.mine.push({ ...typed, editId: dxPost({ kind: 'text', from: { p, o: from }, to: { p, o: to }, text }, false) });
+}
+
+/** Resolves when the page shows what the document has. @returns {Promise<boolean>} false: an edit was refused */
+function dxSettled() {
+  dxSend();
+  return new Promise((resolve) => {
+    dx.after.push(resolve);
+    dxSettle();
+  });
+}
+
+/** One action = one op = one undo step. @param {DocxOp} op @returns {Promise<boolean>} */
+function dxStep(op) {
+  if (!dxCanEdit()) return Promise.resolve(false);
+  dxSend();
+  dxPost(op, !['format', 'para', 'list', 'pictureSet'].includes(op.kind)); // these keep the selection
+  return dxSettled();
+}
+
+/** Shows the accepted changes once nothing is under way: the page is ahead of the host while the user types. */
+function dxSettle() {
+  if (dx.inflight.some((edit) => !edit.old) || dx.typed || dx.ime || dx.lost || !dx.ed) return;
+  const held = dx.held.splice(0);
+  if (held.length) dxApply(held);
+  for (const done of dx.after.splice(0)) done(true);
+}
+
+/** @param {typeof dx.held} held */
+function dxApply(held) {
+  if (held.some((x) => x.foreign)) dx.dialog?.close(); // (it keeps places of the old text)
+  let sel = dxSelection();
+  const was = sel && { from: dxPlace(sel.from), to: dxPlace(sel.to) };
+  const focused = !!dx.ed?.page.contains(document.activeElement) || document.activeElement === document.body;
+  /** @type {DocxPos | undefined} */
+  let caret;
+  let moved = false;
+  for (const { change, caret: own } of held) {
+    if (own && change.caret) caret = change.caret;
+    if (dxShowChange(change)) moved = true;
+  }
+  if (held.some((x) => x.foreign)) {
+    dx.moves++;
+    if (sel && was && !caret) {
+      const [from, to] = [dxMoved(was.from), dxMoved(was.to)];
+      sel = from && to ? { ...sel, from, to } : null;
+      if (!sel) dxNoCaret();
+    }
+  }
+  const to = caret ? { from: caret, to: caret } : sel;
+  if (to && (moved || caret) && dxPara(to.from.p) && dxPara(to.to.p)) {
+    if (focused || held.some((x) => x.caret)) {
+      if (!dx.find?.el.contains(document.activeElement) && !dx.dialog) dxSelect(to);
+      else dx.sel = to;
+      if (caret) dxReveal();
+    } else dx.sel = to;
+  }
+  if (!moved) return;
+  dxPictureOff();
+  dxCountSoon();
+  dxLookSoon();
+  if (dx.find?.open) dxFindSoon(false);
+}
+
+// ----- the page of the editor -----
+
+function dxOpenEditor() {
+  const page = h('div', { class: 'docx-page docx-edit-page' });
+  const view = h('div', { class: 'docx-view docx-edit', tabindex: '-1' }, h('div', { class: 'docx-stack' }, page));
+  dx.ed = { view, page, parts: [] };
+  dx.frame?.body.insertBefore(view, dx.frame.side);
+  view.addEventListener('scroll', debounce(() => setStateKey(DOCX_STATE_SCROLL_KEY, Math.round(view.scrollTop)), MD_SCROLL_SAVE_MS), { passive: true });
+  page.addEventListener('beforeinput', dxOnBeforeInput);
+  page.addEventListener('input', dxOnInput);
+  page.addEventListener('compositionstart', dxOnImeStart);
+  page.addEventListener('compositionend', dxOnImeEnd);
+  page.addEventListener('keydown', dxOnKey);
+  page.addEventListener('copy', dxOnCopy);
+  page.addEventListener('cut', dxOnCopy);
+  page.addEventListener('paste', dxOnPaste);
+  page.addEventListener('click', dxOnClick);
+  page.addEventListener('auxclick', dxOnClick);
+  page.addEventListener('dragstart', (e) => e.preventDefault()); // text is not moved with the mouse
+  page.addEventListener('dragover', dxOnDrag);
+  page.addEventListener('drop', dxOnDrag);
+  page.addEventListener('focusout', () => {
+    if (!dx.ime) dxSend();
+  });
+  let width = 0;
+  const size = new ResizeObserver(() => {
+    if (page.clientWidth === width) return;
+    width = page.clientWidth;
+    page.querySelectorAll('.docx-cell-wrap').forEach((cell) => cell.classList.remove('docx-cell-wrap'));
+    docxFitTables(page);
+    dxPicturePlace();
+  });
+  size.observe(page);
+  onDispose(() => size.disconnect());
+}
+
+/** @param {DocxPart} part */
+function dxPartName(part) {
+  if (part.kind === 'body') return 'Text of the document';
+  const which = part.pages === 'first' ? 'First page ' : part.pages === 'even' ? 'Even pages ' : '';
+  return which ? which + part.kind : part.kind === 'header' ? 'Header' : 'Footer';
+}
+
+/** Shows all of the document: the headers, the text, the footers. @param {DocxPart[]} parts */
+function dxShowParts(parts) {
+  const { ed } = dx;
+  if (!ed) return;
+  dxPictureOff();
+  const zones = parts.map((part) => {
+    const el = h('div', { class: 'docx-part', role: 'textbox', 'aria-multiline': 'true', 'aria-label': dxPartName(part), spellcheck: 'false', dataset: { part: part.part, kind: part.kind } });
+    el.append(...dxElements(part.blocks.map((b) => b.html).join('')));
+    return { part, el };
+  });
+  ed.parts = zones.map((z) => z.el);
+  const order = ['header', 'body', 'footer'];
+  zones.sort((a, b) => order.indexOf(a.part.kind) - order.indexOf(b.part.kind));
+  ed.page.replaceChildren(
+    ...zones.map(({ part, el }) => (part.kind === 'body' ? el : h('div', { class: `docx-zone docx-zone-${part.kind}` }, h('div', { class: 'docx-zone-name', 'aria-hidden': 'true' }, dxPartName(part)), el))),
+    h('div', { class: 'docx-notes' }),
+  );
+  dxReadOnly();
+  docxFitTables(ed.page);
+}
+
+/** The blocks of the engine as elements, ready for the page. @param {string} html */
+function dxElements(html) {
+  const box = document.createElement('div');
+  box.innerHTML = sanitize(html, DOCX_SANITIZE_OPTIONS);
+  for (const el of /** @type {NodeListOf<HTMLElement>} */ (box.querySelectorAll('[data-len], [data-locked]'))) el.contentEditable = 'false';
+  // The colours of the file, readable on the paper of the theme (viewer.css).
+  for (const el of /** @type {NodeListOf<HTMLElement>} */ (box.querySelectorAll('[style*="color"]'))) {
+    const { color } = el.style;
+    if (!color) continue;
+    el.style.removeProperty('color');
+    el.style.setProperty('--docx-ink', color);
+    el.classList.add('docx-ink');
+  }
+  for (const el of /** @type {NodeListOf<HTMLElement>} */ (box.querySelectorAll('mark[data-hl]'))) {
+    if (/^(blue|dark(Blue|Cyan|Green|Magenta|Red|Yellow|Gray)|black)$/.test(el.dataset.hl ?? '')) el.classList.add('docx-hl-dark');
+  }
+  for (const a of box.querySelectorAll('a[href]:not([title])')) a.setAttribute('title', `${a.getAttribute('href')}\nCtrl+click to open`);
+  for (const img of box.querySelectorAll('img')) dxImage(img);
+  return /** @type {HTMLElement[]} */ ([...box.children]);
+}
+
+/** @param {HTMLImageElement} img */
+function dxImage(img) {
+  img.draggable = false;
+  const [w, hh] = [Number(img.getAttribute('width')), Number(img.getAttribute('height'))];
+  if (w && hh) img.style.aspectRatio = `${w} / ${hh}`; // the size in the file, also when it is not the picture's own shape
+  const path = img.dataset.img;
+  if (!path) return void img.classList.add('docx-no-image');
+  const known = dx.images.get(path);
+  if (known) {
+    if (known.url) img.src = known.url;
+    return;
+  }
+  const image = { url: '', base: dx.version === 0 };
+  dx.images.set(path, image);
+  void dxRead({ kind: 'image', path }).then((got) => {
+    if (dx.images.get(path) !== image || !dx.ed) return;
+    const all = [...dx.ed.page.querySelectorAll('img')].filter((el) => el.dataset.img === path);
+    if (!got) return all.forEach((el) => el.classList.add('docx-no-image'));
+    image.url = URL.createObjectURL(new Blob([got.data], { type: got.type }));
+    for (const el of all) {
+      el.addEventListener('error', () => el.classList.add('docx-no-image'), { once: true });
+      el.src = image.url;
+    }
+  });
+}
+
+/** @param {string} path */
+function dxForgetImage(path) {
+  const image = dx.images.get(path);
+  if (image?.url) URL.revokeObjectURL(image.url);
+  dx.images.delete(path);
+}
+
+/** Changes the page. @param {DocxChange} change @returns {boolean} something was replaced */
+function dxShowChange(change) {
+  const { ed } = dx;
+  if (!ed) return false;
+  let any = false;
+  if (change.allParts) {
+    dxShowParts(change.allParts);
+    any = true;
+  }
+  for (const { part, splice, set } of change.parts) {
+    const zone = ed.parts.find((el) => el.dataset.part === part);
+    if (!zone) continue;
+    if (splice) {
+      const blocks = [...zone.children];
+      const after = blocks[splice.at + splice.remove] ?? null;
+      for (const el of blocks.slice(splice.at, splice.at + splice.remove)) el.remove();
+      for (const el of dxElements(splice.insert.map((b) => b.html).join(''))) zone.insertBefore(el, after);
+      any = true;
+    }
+    for (const { id, html } of set ?? []) {
+      const old = zone.querySelector(`[data-b="${id}"]`);
+      if (!old) continue; // a cell hidden by a merge
+      const [el] = dxElements(html);
+      if (!el) continue;
+      old.normalize();
+      if (old.isEqualNode(el)) continue; // typed text that is on the page already
+      old.replaceWith(el);
+      any = true;
+    }
+    if (any && zone.querySelector('table')) docxFitTables(ed.page);
+  }
+  if (change.extras) dxShowExtras(change.extras);
+  return any;
+}
+
+/** Notes, comments, tracked changes, styles. @param {DocxExtras} extras */
+function dxShowExtras(extras) {
+  const { ed, frame } = dx;
+  if (!ed || !frame) return;
+  dx.model = /** @type {DocxModel} */ ({ .../** @type {DocxModel} */ (dx.model), ...extras });
+  const { notes, comments } = extras;
+  ed.page.querySelector('.docx-notes')?.replaceChildren(
+    ...(notes.length
+      ? [h('div', { class: 'docx-zone-name' }, 'Notes (change them in Word)'), ...notes.map((n) => h('p', null, h('sup', null, n.n), ` ${n.text}`))]
+      : []),
+  );
+  frame.side.replaceChildren(
+    h('div', { class: 'docx-side-head' }, h('span', { class: 'fv-dialog-title' }, 'Comments'), h('button', { class: 'fv-icon-btn', type: 'button', title: 'Close', 'aria-label': 'Close the comments', onclick: () => dxShowComments(false) }, icon(ICONS.close))),
+    ...comments.map((c) => {
+      const date = c.date ? new Date(c.date) : null;
+      const when = date && !Number.isNaN(date.getTime()) ? date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+      return h(
+        'button',
+        { class: 'docx-comment', type: 'button', title: c.p === undefined ? 'The text of this comment is not in the document any more' : 'Go to the text', onclick: () => c.p !== undefined && dxGoTo(c.p) },
+        h('span', { class: 'docx-comment-who' }, h('strong', null, c.author || 'Unknown'), when ? h('span', null, when) : null),
+        h('span', null, c.text),
+      );
+    }),
+    h('p', { class: 'docx-side-note' }, 'Comments are shown here. To add, answer or delete one, use Word.'),
+  );
+  if (!comments.length) frame.side.hidden = true;
+  dxShowLook();
+}
+
+/** @param {boolean} on */
+function dxShowComments(on) {
+  if (!dx.frame) return;
+  dx.frame.side.hidden = !on;
+  dxShowLook();
+  if (on) /** @type {HTMLElement | null} */ (dx.frame.side.querySelector('.docx-comment'))?.focus();
+  else dxFocus();
+}
+
+/** @param {number} id */
+function dxGoTo(id) {
+  const p = dxPara(id);
+  if (!p) return;
+  if (sideFloats() && dx.frame) dx.frame.side.hidden = true;
+  p.scrollIntoView({ block: 'center' });
+  dxSelect({ from: { p: id, o: 0 }, to: { p: id, o: 0 } });
+}
+
+/** What the user must know about this document. @param {string[]} hints */
+function dxHint(hints) {
+  if (!dx.ed) return;
+  const box = h('div', { class: 'docx-hint', role: 'note' }, icon(ICONS.info), h('span', null, hints.join(' ')), h('button', { class: 'fv-icon-btn', type: 'button', title: 'Close', 'aria-label': 'Close this note', onclick: () => box.remove() }, icon(ICONS.close)));
+  dx.ed.page.before(box);
+}
+
+// ----- places in the text -----
+
+/** @param {number} id @returns {HTMLElement | null} */
+function dxPara(id) {
+  return dx.ed?.page.querySelector(`[data-n][data-b="${id}"]`) ?? null;
+}
+
+const dxIdOf = (/** @type {Element} */ el) => Number(/** @type {HTMLElement} */ (el).dataset.b);
+
+/** @typedef {{ node: Node, kind: 'text' | 'br' | 'obj', len: number }} DxLeaf */
+
+/** The pieces of a paragraph that count, in order. @param {Element} el @param {DxLeaf[]} [out] */
+function dxLeaves(el, out = []) {
+  for (const node of el.childNodes) {
+    if (node instanceof Text) out.push({ node, kind: 'text', len: node.length });
+    else if (!(node instanceof HTMLElement)) continue;
+    else if (node.dataset.len) out.push({ node, kind: 'obj', len: 1 });
+    else if (node.tagName === 'BR') {
+      if (!node.dataset.fill) out.push({ node, kind: 'br', len: 1 });
+    } else dxLeaves(node, out);
+  }
+  return out;
+}
+
+/** The text with one character for each place. @param {Element} p */
+const dxText = (p) => dxLeaves(p).map((l) => (l.kind === 'text' ? /** @type {Text} */ (l.node).data : l.kind === 'br' ? '\v' : '\ufffc')).join('');
+
+/** @param {Element} p */
+const dxLen = (p) => dxLeaves(p).reduce((n, l) => n + l.len, 0);
+
+/** The place of a DOM position. @param {Node | null} node @param {number} offset @returns {DocxPos | null} */
+function dxPosOf(node, offset) {
+  const el = node instanceof Element ? node : node?.parentElement;
+  if (!node || !el || !dx.ed?.page.contains(el)) return null;
+  const p = el.closest('[data-n]');
+  if (!p) {
+    // Between blocks (a table, a cell, the whole part): the next paragraph, else the last one before.
+    const next = el.childNodes[offset];
+    const inside = next instanceof Element ? (next.matches('[data-n]') ? next : next.querySelector('[data-n]')) : null;
+    if (inside) return { p: dxIdOf(inside), o: 0 };
+    const all = el.querySelectorAll('[data-n]');
+    const last = all[all.length - 1];
+    return last ? { p: dxIdOf(last), o: dxLen(last) } : null;
+  }
+  const at = document.createRange();
+  at.setStart(node, offset);
+  let o = 0;
+  for (const leaf of dxLeaves(p)) {
+    if (leaf.node === node) {
+      const inPair = leaf.kind === 'text' && /[\udc00-\udfff]/.test(/** @type {Text} */ (node).data[offset] ?? ''); // never into an emoji
+      return { p: dxIdOf(p), o: o + (leaf.kind === 'text' ? offset - (inPair && offset ? 1 : 0) : offset ? 1 : 0) };
+    }
+    if (leaf.node.contains(node)) return { p: dxIdOf(p), o: o + (offset ? 1 : 0) };
+    if (at.comparePoint(leaf.node, 0) >= 0) break; // the leaf is at or after the position
+    o += leaf.len;
+  }
+  return { p: dxIdOf(p), o };
+}
+
+/** The DOM position of a place. @param {DocxPos} pos @returns {[Node, number] | null} */
+function dxDomOf({ p: id, o }) {
+  const p = dxPara(id);
+  if (!p) return null;
+  const leaves = dxLeaves(p);
+  const beside = (/** @type {Node} */ node, /** @type {number} */ add) => /** @type {[Node, number]} */ ([/** @type {Node} */ (node.parentNode), [.../** @type {Node} */ (node.parentNode).childNodes].indexOf(/** @type {ChildNode} */ (node)) + add]);
+  let at = 0;
+  for (let i = 0; i < leaves.length; i++) {
+    const { node, kind, len } = leaves[i];
+    if (kind === 'text' ? o <= at + len && (o > at || i === 0) : o === at) return kind === 'text' ? [node, o - at] : beside(node, 0);
+    at += len;
+    if (o === at && kind !== 'text') {
+      const next = leaves[i + 1];
+      return next?.kind === 'text' ? [next.node, 0] : beside(node, 1);
+    }
+  }
+  // Past the end: a refused edit made the paragraph shorter.
+  const last = leaves[leaves.length - 1];
+  return at && last ? (last.kind === 'text' ? [last.node, last.len] : beside(last.node, 1)) : [p, 0];
+}
+
+/** The selection in the text (else the last one there). @returns {DxSel | null} */
+function dxSelection() {
+  const s = document.getSelection();
+  if (!s?.rangeCount || !dx.ed || !s.anchorNode || !dx.ed.parts.some((el) => el.contains(s.anchorNode) && el.contains(s.focusNode))) return dx.sel;
+  const r = s.getRangeAt(0);
+  const from = dxPosOf(r.startContainer, r.startOffset);
+  const to = r.collapsed ? from : dxPosOf(r.endContainer, r.endOffset);
+  if (!from || !to) return dx.sel;
+  return (dx.sel = { from, to, back: !r.collapsed && s.focusNode === r.startContainer && s.focusOffset === r.startOffset });
+}
+
+/** @param {DxSel} sel */
+function dxSelect(sel) {
+  const from = dxDomOf(sel.from);
+  const to = dxDomOf(sel.to);
+  if (!from || !to) return;
+  dx.sel = sel;
+  const [a, b] = sel.back ? [to, from] : [from, to];
+  /** @type {HTMLElement | null} */ (dxPara(sel.from.p)?.closest('.docx-part') ?? null)?.focus({ preventScroll: true });
+  document.getSelection()?.setBaseAndExtent(...a, ...b);
+  dxLookSoon(); // (selectionchange finds nothing new: dx.sel is set already)
+  dxCountSoon();
+}
+
+const dxSamePos = (/** @type {DocxPos} */ a, /** @type {DocxPos} */ b) => a.p === b.p && a.o === b.o;
+
+/** The focus goes back to the text, where the caret was. */
+function dxFocus() {
+  if (!dx.ed) return;
+  const { sel } = dx;
+  if (sel && dxPara(sel.from.p) && dxPara(sel.to.p)) return dxSelect(sel);
+  const top = dx.ed.view.getBoundingClientRect().top;
+  const body = dx.ed.parts[0];
+  const free = [...body.querySelectorAll('[data-n]:not([data-locked])')].filter((p) => !p.closest('[data-locked]'));
+  const p = free.find((el) => el.getBoundingClientRect().bottom > top) ?? free[0];
+  if (p) dxSelect({ from: { p: dxIdOf(p), o: 0 }, to: { p: dxIdOf(p), o: 0 } });
+}
+
+/** Scrolls until the caret is on screen. */
+function dxReveal() {
+  const s = document.getSelection();
+  if (!dx.ed || !s?.focusNode) return;
+  const r = document.createRange();
+  r.setStart(s.focusNode, s.focusOffset);
+  let box = r.getClientRects()[0];
+  if (!box) {
+    const el = s.focusNode instanceof Element ? (s.focusNode.childNodes[s.focusOffset] ?? s.focusNode) : s.focusNode.parentElement;
+    if (!(el instanceof Element)) return;
+    box = el.getBoundingClientRect();
+  }
+  const { view } = dx.ed;
+  const { top, bottom } = view.getBoundingClientRect();
+  if (box.bottom > bottom - 32) view.scrollTop += Math.min(box.bottom - bottom + 32, box.top - top - 8);
+  else if (box.top < top + 8) view.scrollTop -= top - box.top + 32;
+}
+
+/** The paragraphs of a selection. A last one of which nothing is selected (triple click) does not count. @param {DxSel} sel @returns {HTMLElement[]} */
+function dxParas({ from, to }) {
+  const zone = dxPara(from.p)?.closest('.docx-part');
+  if (!zone) return [];
+  const all = /** @type {HTMLElement[]} */ ([...zone.querySelectorAll('[data-n]')]);
+  const list = all.slice(all.findIndex((p) => dxIdOf(p) === from.p), all.findIndex((p) => dxIdOf(p) === to.p) + 1);
+  if (list.length > 1 && !to.o) list.pop();
+  return list;
+}
+
+/** The selection without the start of a paragraph after it (a triple click selects up to there). @param {DxSel} sel @returns {DxSel} */
+function dxTight(sel) {
+  if (sel.from.p === sel.to.p || sel.to.o) return sel;
+  const last = dxParas(sel).pop();
+  if (last?.closest('td, th') !== dxPara(sel.to.p)?.closest('td, th')) return sel; // (all of a text that ends with a table and an empty line)
+  return last ? { from: sel.from, to: { p: dxIdOf(last), o: dxLen(last) } } : sel;
+}
+
+function dxOnSelection() {
+  if (!dx.ed || dx.ime || !dx.ed.page.contains(document.activeElement)) return;
+  const old = dx.sel;
+  const sel = dxSelection();
+  if (!sel || (old && dxSamePos(old.from, sel.from) && dxSamePos(old.to, sel.to))) return;
+  if (dx.typed && (dx.typed.p !== sel.from.p || !dxSamePos(sel.from, sel.to))) dxSend(); // the caret went away: this undo step is done
+  if (dx.next && !dxSamePos(dx.next.at, sel.from)) dx.next = null;
+  if (dx.picture && !(dxSamePos(dx.picture.at, sel.from) && sel.to.o === sel.from.o + 1)) dxPictureOff();
+  dxLookSoon();
+  dxCountSoon();
+}
+
+// ----- typing -----
+
+const DX_LOCKED_TEXT = 'This part of the document is kept as it is: FileStudio cannot change it. Select the text before or after it.';
+
+/** @param {string} text */
+const dxClean = (text) => text.replace(/\r\n?|\u2029|\f/g, '\n').replace(/\u2028/g, '\v').replace(DX_NOT_XML_RE, '').replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '');
+
+/** Is there a locked piece in this part of a paragraph? @param {Element} p @param {number} from @param {number} to */
+function dxHasLock(p, from, to) {
+  let o = 0;
+  return dxLeaves(p).some((l) => {
+    const hit = l.kind === 'obj' && o >= from && o < to && /** @type {HTMLElement} */ (l.node).dataset.lock !== undefined;
+    o += l.len;
+    return hit;
+  });
+}
+
+/**
+ * Puts text in the place of the selection: the one way for typing, Enter, delete and paste.
+ * @param {string} text @param {DxSel | null} [at] @returns {void | Promise<unknown>}
+ */
+function dxReplace(text, at) {
+  let sel = at ?? dxSelection();
+  if (!sel || !dxCanEdit()) return;
+  if (text) sel = dxTight(sel);
+  const { from, to } = sel;
+  if (!text && dxSamePos(from, to)) return;
+  const p = dxPara(from.p);
+  const end = dxPara(to.p);
+  if (!p || !end) return;
+  if (p.closest('[data-locked]') || end.closest('[data-locked]') || (p === end && dxHasLock(p, from.o, to.o))) return dxSay(DX_LOCKED_TEXT);
+  if (p === end && !dx.next && text.length < DX_LONG_PASTE && !/[\n\v]/.test(text)) return dxType(p, from.o, to.o, text);
+  const format = text !== '\n' && dx.next?.set;
+  if (format) dx.next = null;
+  return dxStep({ kind: 'text', from, to, text, ...(format && text ? { format } : {}) }).then((ok) => {
+    if (dx.next && dx.sel && ok) dx.next.at = dx.sel.from; // Enter keeps the chosen format
+  });
+}
+
+/** Text inside one paragraph: on the page now, to the host after a pause. @param {HTMLElement} p @param {number} from @param {number} to @param {string} text */
+function dxType(p, from, to, text) {
+  const id = dxIdOf(p);
+  // The replaced letters, without what is the same at both ends (an input method sends the whole word).
+  const old = dx.typed;
+  const end = old ? old.from + old.text.length : 0;
+  if (old && old.p === id && from <= end && to >= old.from) {
+    const head = old.text.slice(0, Math.max(0, from - old.from));
+    const tail = old.text.slice(Math.min(old.text.length, to - old.from));
+    dx.typed = { p: id, from: Math.min(old.from, from), to: old.to + Math.max(0, to - end), text: head + text + tail, was: old.was };
+  } else {
+    dxSend();
+    dx.typed = { p: id, from, to, text, was: dxText(p) };
+    post({ type: 'draftTyped' });
+  }
+  dxPut(p, from, to, text);
+  const caret = { p: id, o: from + text.length };
+  dxSelect({ from: caret, to: caret });
+  dxReveal();
+  window.clearTimeout(dx.typedTimer);
+  const typed = /** @type {DxTyped | null} */ (dx.typed);
+  if (!typed) return; // (sent already: the focus came from another part)
+  if (typed.from === typed.to && !typed.text) dx.typed = null; // typed and deleted again
+  else if (typed.text.length >= DX_FLUSH_CHARS && /\s$/.test(text)) dxSend();
+  else dx.typedTimer = window.setTimeout(dxSend, DX_FLUSH_MS);
+}
+
+/** Changes the text of a paragraph on the page. @param {HTMLElement} p @param {number} from @param {number} to @param {string} text */
+function dxPut(p, from, to, text) {
+  if (to > from) {
+    const a = dxDomOf({ p: dxIdOf(p), o: from });
+    const b = dxDomOf({ p: dxIdOf(p), o: to });
+    if (!a || !b) return;
+    const range = document.createRange();
+    range.setStart(...a);
+    range.setEnd(...b);
+    range.deleteContents();
+    for (const el of p.querySelectorAll('a, strong, em, u, s, sup, sub, mark, span:not([data-len])')) if (!el.firstChild) el.remove();
+  }
+  if (text) {
+    // Before the text of a link starts and after it ends, new text is not part of the link.
+    let [node, offset] = dxDomOf({ p: dxIdOf(p), o: from }) ?? [p, 0];
+    const link = (node instanceof Element ? node : node.parentElement)?.closest('a');
+    if (node instanceof Text && !(link && (offset === node.length ? !dxFollows(link, node) : !offset && from === 0))) node.insertData(offset, text);
+    else {
+      const added = document.createTextNode(text);
+      if (link && node instanceof Text) offset ? link.after(added) : link.before(added);
+      else if (node instanceof Text) node.before(added);
+      else node.insertBefore(added, node.childNodes[offset] ?? null);
+    }
+  }
+  p.querySelector('br[data-fill]')?.remove();
+  const n = dxLen(p);
+  if (!n || dxText(p).endsWith('\v')) p.append(h('br', { 'data-fill': '1' }));
+  p.dataset.n = String(n);
+}
+
+/** Is there more text of the link after this node? @param {Element} link @param {Node} node */
+function dxFollows(link, node) {
+  const leaves = dxLeaves(link);
+  return leaves[leaves.length - 1]?.node !== node;
+}
+
+/** The letter before (after) a place, as Word deletes it: one sign of a letter with signs (Tamil), a whole emoji. @param {string} text @param {number} o @param {boolean} back */
+function dxLetter(text, o, back) {
+  const part = back ? text.slice(Math.max(0, o - 64), o) : text.slice(o, o + 64);
+  const letters = [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(part)];
+  const letter = letters[back ? letters.length - 1 : 0]?.segment ?? '';
+  if (!back || /[\p{Extended_Pictographic}\p{Regional_Indicator}\u20e3]/u.test(letter)) return letter.length;
+  return [...letter].pop()?.length ?? 0;
+}
+
+const DX_WORD_BEFORE_RE = /(?:[\p{L}\p{M}\p{N}_]+|[^\s\p{L}\p{M}\p{N}_\ufffc]+)?[^\S\v]*$/u;
+const DX_WORD_AFTER_RE = /^(?:[\p{L}\p{M}\p{N}_]+|[^\s\p{L}\p{M}\p{N}_\ufffc]+)?[^\S\v]*/u;
+
+/** Backspace, Delete, Ctrl+Backspace … @param {InputEvent} e @param {StaticRange} [r] what the browser would delete, when the page is still the same */
+function dxOnDelete(e, r) {
+  const sel = dxSelection();
+  if (!sel) return;
+  if (!dxSamePos(sel.from, sel.to)) {
+    // Up to the start of a paragraph in another cell (triple click): not that paragraph.
+    const other = !sel.to.o && dxPara(sel.from.p)?.parentElement !== dxPara(sel.to.p)?.parentElement;
+    return dxReplace('', other ? dxTight(sel) : sel);
+  }
+  const back = !/Forward/.test(e.inputType);
+  const { p: id, o } = sel.from;
+  const p = dxPara(id);
+  if (!p) return;
+  if (!r && /Word/.test(e.inputType)) {
+    const text = dxText(p);
+    const n = ((back ? DX_WORD_BEFORE_RE.exec(text.slice(0, o)) : DX_WORD_AFTER_RE.exec(text.slice(o)))?.[0] ?? '').length;
+    if (n) return dxReplace('', back ? { from: { p: id, o: o - n }, to: { p: id, o } } : { from: { p: id, o }, to: { p: id, o: o + n } });
+  }
+  if (r && /Word|Line/.test(e.inputType)) {
+    const a = dxPosOf(r.startContainer, r.startOffset);
+    const b = dxPosOf(r.endContainer, r.endOffset);
+    const [from, to] = [a?.p === id ? a.o : 0, b?.p === id ? b.o : dxLen(p)];
+    if (to > from) return dxReplace('', { from: { p: id, o: from }, to: { p: id, o: to } });
+  }
+  if (back ? o > 0 : o < dxLen(p)) {
+    const n = dxLetter(dxText(p), o, back);
+    return dxReplace('', back ? { from: { p: id, o: o - n }, to: { p: id, o } } : { from: { p: id, o }, to: { p: id, o: o + n } });
+  }
+  if (back && p.dataset.list) return dxStep({ kind: 'list', ps: [id], list: 'none' });
+  const beside = back ? p.previousElementSibling : p.nextElementSibling;
+  if (!(beside instanceof HTMLElement)) return;
+  if (beside.tagName === 'TABLE') return dxSay(back ? 'Before this text is a table. To delete it: click into it, then Table, Delete table.' : 'After this text is a table. To delete it: click into it, then Table, Delete table.');
+  if (beside.dataset.n === undefined) return;
+  const [first, second] = back ? [beside, p] : [p, beside];
+  return dxReplace('', { from: { p: dxIdOf(first), o: dxLen(first) }, to: { p: dxIdOf(second), o: 0 } });
+}
+
+/** @param {InputEvent} e */
+function dxOnBeforeInput(e) {
+  if (e.isComposing || e.inputType === 'insertCompositionText') return; // the input method writes on the page
+  e.preventDefault();
+  switch (e.inputType) {
+    case 'insertText':
+      return dxDo(() => dxReplace(dxClean(e.data ?? '')));
+    case 'insertReplacementText': {
+      const text = dxClean(e.data ?? e.dataTransfer?.getData('text/plain') ?? '');
+      const r = e.getTargetRanges()[0];
+      const from = r && dxPosOf(r.startContainer, r.startOffset);
+      const to = r && dxPosOf(r.endContainer, r.endOffset);
+      const { moves } = dx;
+      return dxDo(() => (moves === dx.moves ? dxReplace(text, from && to ? { from, to } : null) : undefined));
+    }
+    case 'insertParagraph':
+      return dxDo(() => dxReplace('\n'));
+    case 'insertLineBreak':
+      return dxDo(() => dxReplace('\v'));
+    case 'formatBold':
+      return dxToggle('bold');
+    case 'formatItalic':
+      return dxToggle('italic');
+    case 'formatUnderline':
+      return dxToggle('underline');
+    case 'historyUndo':
+      return dxCommand('undo');
+    case 'historyRedo':
+      return dxCommand('redo');
+    default:
+      if (/^delete(?!ByCut|ByDrag)/.test(e.inputType)) {
+        const range = dx.running || dx.lost ? undefined : e.getTargetRanges()[0]; // (behind another action the page will be a different one)
+        dxDo(() => dxOnDelete(e, range));
+      }
+  }
+}
+
+/** The page was changed without the editor (it should not happen): show the document again. @param {Event} e */
+function dxOnInput(e) {
+  if (dx.ime || /** @type {InputEvent} */ (e).isComposing || !dxCanEdit()) return;
+  dxShowAgain(/** @type {InputEvent} */ (e).inputType);
+}
+
+/** @param {string} what */
+function dxShowAgain(what) {
+  log('warn', `The browser changed the Word page itself (${what})`);
+  if (dx.lost) return; // the model comes already
+  dxLoseTyped();
+  dx.lost = true;
+  post({ type: 'startEdit' });
+}
+
+/** Undo, redo and save belong to VS Code: they run after the typed text. @param {'undo' | 'redo' | 'save'} id */
+function dxCommand(id) {
+  dxDo(async () => {
+    await dxSettled();
+    post({ type: 'command', id });
+    if (id === 'save') return;
+    // What is typed now belongs behind the undo. With nothing to undo no answer comes.
+    await new Promise((resolve) => {
+      dx.undone = () => resolve(null);
+      window.setTimeout(resolve, 600);
+    });
+    dx.undone = null;
+  });
+}
+
+// ----- input methods -----
+
+/** The blocks the input method will change are kept: it may join or replace elements. */
+function dxOnImeStart() {
+  // The next letter starts before the last one is taken from the page (Korean: at each syllable): one composition.
+  if (dx.ime?.finish) {
+    if (dx.ime.goOn()) return;
+    dx.ime.finish();
+  }
+  const sel = dxSelection();
+  const p = sel && dxPara(sel.from.p);
+  const end = sel && dxPara(sel.to.p);
+  const zone = p?.closest('.docx-part');
+  if (!sel || !p || !end || !zone) return;
+  const top = (/** @type {Element} */ el) => {
+    let at = el;
+    while (at.parentElement && at.parentElement !== zone) at = at.parentElement;
+    return at;
+  };
+  const [first, last] = p === end ? [p, p] : [top(p), top(end)];
+  const old = [];
+  for (let el = /** @type {Element | null} */ (first); el; el = el.nextElementSibling) {
+    old.push(el.cloneNode(true));
+    if (el === last) break;
+  }
+  dx.ime = { sel, text: dxText(p), data: '', goOn: () => false, finish: null, busy: dx.running, before: first.previousSibling, old, next: last.nextSibling, parent: /** @type {Node} */ (first.parentNode) };
+}
+
+/** @param {CompositionEvent} e */
+function dxOnImeEnd(e) {
+  const { ime } = dx;
+  if (!ime) return dxCanEdit() ? dxShowAgain('composition') : undefined; // (the page was shown again under it)
+  let text = (ime.data += dxClean(e.data));
+  /** @type {DxSel | null} */
+  let at = ime.sel;
+  // First in the queue behind what was asked for before: keys that come now wait for it.
+  const type = () => {
+    if (ime.gone) at = null; // at the caret of the page that is shown now
+    if (text || (at && !dxSamePos(at.from, at.to))) return dxReplace(text, at);
+  };
+  dxDo(type);
+  ime.goOn = () => {
+    if (dx.queue[dx.queue.length - 1] !== type || dxSelection()?.from.p !== ime.sel.from.p) return false; // something else came between
+    dx.queue.pop();
+    window.clearTimeout(timer);
+    ime.finish = null;
+    return true;
+  };
+  ime.finish = () => {
+    window.clearTimeout(timer);
+    if (dx.ime !== ime) return; // the whole document was shown again
+    dx.ime = null;
+    if (!dx.ed) return dxImeOver();
+    const { p: id } = ime.sel.from;
+    const p = dxPara(id);
+    if (p && id === ime.sel.to.p) {
+      // The input method may have changed letters beside the caret too: the difference counts.
+      const now = dxText(p).replace(ime.text.includes('\v') ? /$^/ : /\v/g, '');
+      let a = 0;
+      while (a < now.length && a < ime.text.length && a < ime.sel.from.o && now[a] === ime.text[a]) a++;
+      let b = 0;
+      while (b < now.length - a && b < ime.text.length - a && now[now.length - 1 - b] === ime.text[ime.text.length - 1 - b]) b++;
+      text = now.slice(a, now.length - b);
+      at = { from: { p: id, o: a }, to: { p: id, o: ime.text.length - b } };
+    }
+    // The page as it was.
+    for (let el = ime.next ? ime.next.previousSibling : ime.parent.lastChild; el && el !== ime.before; ) {
+      const gone = el;
+      el = el.previousSibling;
+      gone.remove();
+    }
+    for (const node of ime.old) ime.parent.insertBefore(node, ime.next);
+    const other = dx.lost || dx.held.some((x) => x.foreign);
+    dxSelect((other && at) || ime.sel);
+    if (ime.busy || other) at = null; // the page changes before it is typed: at the caret it has then
+    dxSettle();
+    dxImeOver();
+  };
+  // The browser finishes its own work on the page first.
+  const timer = window.setTimeout(ime.finish, 0);
+}
+
+// ----- keys, clipboard, links -----
+
+/** Keys that work in the text and in the tools. @param {KeyboardEvent} e */
+function dxOnAppKey(e) {
+  if (e.isComposing || dx.mode !== 'edit' || dx.dialog?.el.contains(/** @type {Node} */ (e.target))) return;
+  const ctrl = (e.ctrlKey || e.metaKey) && !e.altKey;
+  const key = e.key.toLowerCase();
+  const inField = e.target instanceof HTMLInputElement;
+  if (ctrl && !e.shiftKey && key === 'f') dxFindShow(true);
+  else if (ctrl && !e.shiftKey && key === 'h') dxFindShow(true, true);
+  else if (ctrl && !e.shiftKey && key === 's') dxCommand('save');
+  else if (inField) return;
+  else if (ctrl && key === 'z') dxCommand(e.shiftKey ? 'redo' : 'undo');
+  else if (ctrl && !e.shiftKey && key === 'y') dxCommand('redo');
+  else return;
+  e.preventDefault();
+  e.stopPropagation();
+}
+
+/** @param {KeyboardEvent} e */
+function dxOnKey(e) {
+  if (e.isComposing || e.key === 'Process') return;
+  const mod = e.ctrlKey || e.metaKey;
+  const ctrl = mod && !e.altKey;
+  const key = e.key.toLowerCase();
+  const digit = /^Digit(\d)$/.exec(e.code)?.[1];
+  /** @type {(() => void) | null} */
+  let run = null;
+  if (ctrl && !e.shiftKey && 'biu'.includes(key) && key.length === 1) run = () => dxToggle(key === 'b' ? 'bold' : key === 'i' ? 'italic' : 'underline');
+  else if (ctrl && e.shiftKey && key === 'x') run = () => dxToggle('strike');
+  else if (ctrl && !e.shiftKey && key === 'k') run = () => dxLinkDialog();
+  else if (ctrl && e.shiftKey && digit === '7') run = () => dxList('number');
+  else if (ctrl && e.shiftKey && digit === '8') run = () => dxList('bullet');
+  else if (mod && e.altKey && !e.shiftKey && digit && digit <= '6') run = () => dxSetPara({ style: digit === '0' ? 'normal' : `heading${digit}` });
+  else if (ctrl && !e.shiftKey && e.key === 'Enter') run = () => dxAt((at) => ({ kind: 'pageBreak', at }));
+  else if (ctrl && !e.shiftKey && e.key === ' ') run = () => dxClearFormat();
+  else if (e.key === 'Tab' && !mod && !e.altKey) run = dxTab(e.shiftKey);
+  else if (e.key === 'Escape' && !mod && !e.altKey) run = () => (dx.picture ? dxPictureOff() : dx.frame?.radios.edit.focus());
+  else if (e.key === 'F10' && e.altKey) run = () => /** @type {HTMLElement | null} */ (dx.frame?.tools.querySelector('button[tabindex="0"]'))?.focus();
+  else if (e.key === 'Enter' && dx.picture && !mod) run = () => dxPictureDialog();
+  if (!run) {
+    // In a locked block the browser does nothing for these keys.
+    const at = document.getSelection()?.anchorNode;
+    if (!mod && (e.key.length === 1 || /^(Enter|Backspace|Delete)$/.test(e.key)) && (at instanceof Element ? at : at?.parentElement)?.closest('[data-locked]') && dxCanEdit()) dxSay(DX_LOCKED_TEXT);
+    return;
+  }
+  e.preventDefault();
+  e.stopPropagation();
+  run();
+}
+
+/** Tab: the next cell, one list level in, else a tab character. Shift+Tab goes back; in plain text it leaves the text. @param {boolean} back @returns {(() => void) | null} */
+function dxTab(back) {
+  const sel = dxSelection();
+  const p = sel && dxPara(sel.from.p);
+  if (!sel || !p) return null;
+  const cell = p.closest('td, th');
+  if (cell) {
+    return () => {
+      const table = /** @type {Element} */ (cell.closest('table'));
+      const cells = [...table.querySelectorAll('td, th')].filter((c) => c.closest('table') === table);
+      const next = cells[cells.indexOf(cell) + (back ? -1 : 1)];
+      if (next) dxSelectCell(next);
+      else if (!back) dxDo(() => dxStep({ kind: 'tableEdit', cell: dxIdOf(cell.closest('tr')?.cells[0] ?? cell), what: 'rowAfter' }));
+    };
+  }
+  if (p.dataset.list) return () => dxSetPara({ indentBy: back ? -1 : 1 });
+  return back ? (parseFloat(p.style.marginInlineStart) > 0 ? () => dxSetPara({ indentBy: -1 }) : null) : () => dxDo(() => dxReplace('\t'));
+}
+
+/** @param {Element} cell */
+function dxSelectCell(cell) {
+  const all = [...cell.querySelectorAll('[data-n]')];
+  const [first, last] = [all[0], all[all.length - 1]];
+  if (!first) return;
+  dxSelect({ from: { p: dxIdOf(first), o: 0 }, to: { p: dxIdOf(last), o: dxLen(last) } });
+  dxReveal();
+}
+
+/** Copy and cut: the text, and HTML without the marks of the editor. @param {ClipboardEvent} e */
+function dxOnCopy(e) {
+  const s = document.getSelection();
+  if (!e.clipboardData || !s?.rangeCount || s.isCollapsed) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const sel = dxSelection();
+  const cut = e.type === 'cut';
+  const box = document.createElement('div');
+  box.append(s.getRangeAt(0).cloneContents());
+  box.querySelectorAll('br[data-fill]').forEach((el) => el.remove());
+  for (const el of box.querySelectorAll('*')) {
+    const ink = /** @type {HTMLElement} */ (el).style?.getPropertyValue('--docx-ink');
+    if (ink) /** @type {HTMLElement} */ (el).style.color = ink;
+    for (const { name } of [...el.attributes]) if (/^(data-|class|contenteditable|draggable|title)/.test(name) || (name === 'src' && el.getAttribute('src')?.startsWith('blob:'))) el.removeAttribute(name);
+  }
+  const picture = box.querySelector('img');
+  const alone = picture && sel && sel.from.p === sel.to.p && sel.to.o === sel.from.o + 1;
+  // A paste puts back text only: a picture between the text would be gone.
+  if (cut && picture && !alone) return dxSay('Text and pictures cannot be cut together. Cut only the text, or click a picture and cut it alone.', 9000);
+  if (alone) {
+    const clip = { mark: `${Date.now()}-${Math.random()}`, no: null };
+    dx.clip = clip;
+    picture.setAttribute('data-filestudio', clip.mark);
+    dxDo(async () => {
+      await dxSettled();
+      const now = dxSelection();
+      if (!now || now.from.p !== now.to.p || now.to.o !== now.from.o + 1) return;
+      clip.no = await dxRead({ kind: 'pictureCopy', at: now.from });
+      if (!cut) return;
+      if (clip.no === null) return dxSay('This picture cannot be cut: FileStudio could not paste it again.');
+      return dxReplace('', now);
+    });
+  }
+  e.clipboardData.setData('text/plain', s.toString());
+  e.clipboardData.setData('text/html', box.innerHTML);
+  if (cut && !alone) dxDo(() => dxReplace(''));
+}
+
+/** Paste: text only (it takes the format of the place), or a picture. @param {ClipboardEvent} e */
+function dxOnPaste(e) {
+  e.preventDefault();
+  e.stopPropagation();
+  const data = e.clipboardData;
+  if (!data) return;
+  const text = dxClean(data.getData('text/plain')).replace(/([^\n])\n$/, '$1');
+  const file = [...data.files].find((f) => f.type.startsWith('image/'));
+  const { clip } = dx;
+  if (text) dxDo(() => dxReplace(text));
+  else if (clip && data.getData('text/html').includes(clip.mark)) {
+    dxAt((at) => {
+      if (clip.no !== null) return { kind: 'picturePaste', at, clip: clip.no };
+      dxSay('This picture cannot be pasted here. Save it as a file and use Insert, Picture.');
+    });
+  } else if (file) void dxInsertPicture(file);
+  else dxSay('There is no text and no picture to paste.');
+}
+
+/** Pictures can be dropped on the text. @param {DragEvent} e */
+function dxOnDrag(e) {
+  e.preventDefault();
+  const file = [...(e.dataTransfer?.files ?? [])].find((f) => f.type.startsWith('image/'));
+  if (e.type !== 'drop' || !file) return;
+  e.stopPropagation();
+  const r = document.caretRangeFromPoint(e.clientX, e.clientY);
+  const at = r && dxPosOf(r.startContainer, r.startOffset);
+  if (at) dxSelect({ from: at, to: at });
+  void dxInsertPicture(file);
+}
+
+/** @param {MouseEvent} e */
+function dxOnClick(e) {
+  if (e.type === 'auxclick' && e.button !== 1) return;
+  const target = e.target instanceof Element ? e.target : null;
+  const link = target?.closest('a[href]');
+  if (link) {
+    e.preventDefault(); // the page never navigates
+    if (e.ctrlKey || e.metaKey || e.button === 1) {
+      const href = (link.getAttribute('href') ?? '').trim();
+      if (href.startsWith('#')) dxSay('A link to a place in this document works in the Preview.');
+      else if (href) post({ type: 'openLink', href });
+      return;
+    }
+  }
+  if (target instanceof HTMLImageElement && target.dataset.obj === 'image') return dxPictureOn(target);
+  const piece = target?.closest('[data-len]');
+  if (piece && dxCanEdit()) {
+    // A locked piece, a page break: select it, so that Delete and the Changes menu know it.
+    const at = dxPosOf(piece.parentNode, [.../** @type {Node} */ (piece.parentNode).childNodes].indexOf(/** @type {ChildNode} */ (piece)));
+    if (at) dxSelect({ from: at, to: { p: at.p, o: at.o + 1 } });
+  }
+}
+
+// ----- the format bar -----
+
+/** @returns {DxTool[][]} */
+function dxToolList() {
+  const mixed = '—';
+  return [
+    [{ name: 'Paragraph style', cls: 'docx-tool-style', menu: true, text: (l) => dxStyleName(dx.model?.styles.find((s) => s.key === l.style)) ?? (l.style === null ? mixed : 'Normal'), run: dxStyleMenu }],
+    [
+      { name: 'Font', cls: 'docx-tool-font', menu: true, fold: 4, text: (l) => l.font ?? mixed, run: dxFontMenu },
+      { name: 'Font size', cls: 'docx-tool-size', menu: true, fold: 5, text: (l) => (l.size === null ? mixed : String(l.size)), run: dxSizeMenu },
+    ],
+    [
+      { name: 'Bold', keys: 'Ctrl+B', glyph: TOOL_ICONS.bold, on: (l) => l.bold === true, run: () => dxToggle('bold') },
+      { name: 'Italic', keys: 'Ctrl+I', glyph: TOOL_ICONS.italic, on: (l) => l.italic === true, run: () => dxToggle('italic') },
+      { name: 'Underline', keys: 'Ctrl+U', glyph: TOOL_ICONS.underline, fold: 10, on: (l) => l.underline === true, run: () => dxToggle('underline') },
+      { name: 'Strikethrough', keys: 'Ctrl+Shift+X', glyph: DX_ICONS.strike, fold: 1, on: (l) => l.strike === true, run: () => dxToggle('strike') },
+      { name: 'Font colour', glyph: TOOL_ICONS.fontColor, menu: true, fold: 7, ink: (l) => (l.color ? `#${l.color}` : ''), run: dxColorMenu },
+      { name: 'Highlight', glyph: DX_ICONS.highlight, menu: true, fold: 6, ink: (l) => DX_HIGHLIGHTS.find(([key]) => key === l.highlight)?.[2] ?? '', run: dxHighlightMenu },
+      { name: 'Clear format', keys: 'Ctrl+Space', glyph: DX_ICONS.clear, fold: 1, run: () => dxClearFormat() },
+    ],
+    [
+      { name: 'Alignment', glyph: TOOL_ICONS.alignLeft, menu: true, fold: 3, run: dxAlignMenu },
+      { name: 'Bullets', keys: 'Ctrl+Shift+8', glyph: DX_ICONS.bullets, fold: 8, on: (l) => l.list === 'bullet', run: () => dxList('bullet') },
+      { name: 'Numbers', keys: 'Ctrl+Shift+7', glyph: DX_ICONS.numbers, fold: 8, on: (l) => l.list === 'number', run: () => dxList('number') },
+      { name: 'Less indent', keys: 'Shift+Tab', glyph: DX_ICONS.outdent, fold: 2, run: () => dxSetPara({ indentBy: -1 }) },
+      { name: 'More indent', glyph: DX_ICONS.indent, fold: 2, run: () => dxSetPara({ indentBy: 1 }) },
+      { name: 'Spacing', glyph: DX_ICONS.spacing, menu: true, fold: 2, run: dxSpacingMenu },
+    ],
+    [
+      { name: 'Insert', cls: 'docx-tool-text', menu: true, text: () => 'Insert', run: dxInsertMenu },
+      { name: 'Table', cls: 'docx-tool-text', menu: true, text: () => 'Table', shown: () => !!dxCell(), run: dxTableMenu },
+    ],
+    [
+      { name: 'Tracked changes', cls: 'docx-tool-text', menu: true, text: () => `Changes (${dx.model?.revisions ?? 0})`, shown: () => !!dx.model?.revisions, fold: 9, run: dxChangesMenu },
+      { name: 'Comments', cls: 'docx-tool-text', text: () => `Comments (${dx.model?.comments.length ?? 0})`, shown: () => !!dx.model?.comments.length, fold: 9, on: () => !dx.frame?.side.hidden, run: () => dxShowComments(!!dx.frame?.side.hidden) },
+    ],
+  ];
+}
+
+/** @type {{ tool: DxTool, btn: HTMLButtonElement }[]} */
+let dxToolButtons = [];
+/** Buttons without room: they are in the More menu. @type {Set<HTMLButtonElement>} */
+const dxFolded = new Set();
+
+/** The format bar (hidden in the Preview). It is one tab stop; the arrow keys move in it. */
+function dxBuildTools() {
+  dxToolButtons = [];
+  dxFolded.clear();
+  const names = ['Style', 'Font', 'Text', 'Paragraph', 'Insert', 'Review'];
+  const groups = dxToolList().map((tools, i) => {
+    const group = h('div', { class: 'docx-tool-group fv-group', role: 'group', 'aria-label': names[i] });
+    for (const tool of tools) {
+      const btn = /** @type {HTMLButtonElement} */ (
+        h(
+          'button',
+          {
+            class: `docx-tool fv-icon-btn${tool.menu ? ' fv-tb-drop' : ''}${tool.cls ? ` ${tool.cls}` : ''}`,
+            type: 'button',
+            tabindex: '-1',
+            title: tool.keys ? `${tool.name} (${tool.keys})` : tool.name,
+            'aria-label': tool.cls === 'docx-tool-text' ? null : tool.name, // (else the text on it is the name)
+            'aria-pressed': tool.on ? 'false' : null,
+            'aria-haspopup': tool.menu ? 'menu' : null,
+            'aria-expanded': tool.menu ? 'false' : null,
+          },
+          tool.glyph ? icon(tool.glyph) : h('span', { class: 'docx-tool-label' }, tool.cls === 'docx-tool-text' ? tool.name : null),
+          tool.menu ? icon(TOOL_ICONS.caret, 'fv-icon fv-tb-caret') : null,
+        )
+      );
+      btn.addEventListener('mousedown', (e) => e.preventDefault()); // the text keeps the focus and its selection
+      btn.addEventListener('click', () => {
+        if (tool.menu && docMenus?.menu && toolMenuClosed.owner === btn) return closeMenu();
+        if (dxCanEdit() || tool.name === 'Comments') tool.run(btn);
+      });
+      dxToolButtons.push({ tool, btn });
+      group.append(btn);
+    }
+    return group;
+  });
+  const more = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'docx-more fv-icon-btn', type: 'button', tabindex: '-1', title: 'More tools', 'aria-label': 'More tools', 'aria-haspopup': 'menu', 'aria-expanded': 'false' }, icon(TOOL_ICONS.more))
+  );
+  more.addEventListener('mousedown', (e) => e.preventDefault());
+  more.addEventListener('click', () => {
+    if (docMenus?.menu && toolMenuClosed.owner === more) return closeMenu();
+    if (!dxCanEdit()) return;
+    const look = dx.look;
+    showMenu(
+      dxToolButtons
+        .filter(({ btn }) => dxFolded.has(btn))
+        .map(({ tool, btn }) => ({ icon: tool.glyph, label: tool.glyph ? tool.name : tool.cls === 'docx-tool-text' ? `${btn.textContent}` : `${tool.name}: ${btn.textContent}`, hint: tool.keys, sub: tool.menu, toggle: tool.on && look ? tool.on(look) : undefined, run: () => tool.run(more) })),
+      { label: 'More tools', cls: 'fv-tb-menu', anchor: more },
+    );
+  });
+  const bar = h('div', { class: 'docx-tools fv-bar', role: 'toolbar', 'aria-label': 'Format', hidden: true }, groups, h('div', { class: 'fv-group', hidden: true }, more));
+  bar.addEventListener('focusin', (e) => {
+    for (const btn of bar.querySelectorAll('button')) btn.tabIndex = btn === e.target ? 0 : -1;
+  });
+  bar.addEventListener('keydown', (e) => {
+    const list = [...bar.querySelectorAll('button')].filter((b) => b.offsetParent);
+    const at = list.indexOf(/** @type {HTMLButtonElement} */ (document.activeElement));
+    const next = { ArrowRight: at + 1, ArrowLeft: at - 1 + list.length, Home: 0, End: list.length - 1 }[e.key];
+    if (e.key === 'Escape') dxFocus();
+    else if (e.key === 'ArrowDown' && list[at]?.hasAttribute('aria-haspopup')) list[at].click();
+    else if (next !== undefined && at >= 0) list[next % list.length].focus();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  const fit = new ResizeObserver(() => dxFitTools(bar));
+  fit.observe(bar);
+  onDispose(() => fit.disconnect());
+  return bar;
+}
+
+/** One row: what has no room goes into the More menu. @param {HTMLElement} bar */
+function dxFitTools(bar) {
+  if (!bar.clientWidth) return;
+  const more = /** @type {HTMLElement} */ (bar.lastElementChild);
+  const show = () => {
+    for (const { tool, btn } of dxToolButtons) setHidden(btn, dxFolded.has(btn) || tool.shown?.() === false);
+    for (const group of bar.querySelectorAll('.docx-tool-group')) setHidden(/** @type {HTMLElement} */ (group), [...group.children].every((b) => /** @type {HTMLElement} */ (b).hidden));
+    setHidden(more, ![...dxFolded].length);
+  };
+  // (scrollWidth does not count what lies in the padding)
+  const over = () => {
+    const last = [...bar.children].filter((g) => !(/** @type {HTMLElement} */ (g).hidden)).pop();
+    return !!last && last.getBoundingClientRect().right > bar.getBoundingClientRect().right - parseFloat(getComputedStyle(bar).paddingRight) + 0.5;
+  };
+  dxFolded.clear();
+  show();
+  for (let fold = 1; fold <= 10 && over(); fold++) {
+    for (const { tool, btn } of dxToolButtons) if (tool.fold === fold && tool.shown?.() !== false) dxFolded.add(btn);
+    show();
+  }
+  const list = [...bar.querySelectorAll('button')].filter((b) => !b.closest('[hidden]'));
+  if (!list.some((b) => b.tabIndex === 0)) list.forEach((b, i) => (b.tabIndex = i ? -1 : 0));
+}
+
+/** The buttons show the format at the caret. */
+function dxShowLook() {
+  const { frame, next } = dx;
+  if (!frame || dx.mode !== 'edit') return;
+  /** @type {DocxLook | null} */
+  const look = dx.look && next ? /** @type {DocxLook} */ ({ ...dx.look, ...next.set }) : dx.look;
+  let sizes = '';
+  for (const { tool, btn } of dxToolButtons) {
+    if (look) {
+      if (tool.on) btn.setAttribute('aria-pressed', String(tool.on(look)));
+      if (tool.ink) btn.style.setProperty('--fv-tb-ink', tool.ink(look));
+      const label = tool.text && btn.querySelector('.docx-tool-label');
+      if (label && tool.text) {
+        label.textContent = tool.text(look);
+        btn.title = tool.cls === 'docx-tool-text' ? tool.name : `${tool.name}: ${label.textContent}`;
+        if (tool.cls !== 'docx-tool-text') btn.setAttribute('aria-label', btn.title);
+      }
+      if (tool.name === 'Alignment') btn.firstElementChild?.replaceWith(icon(look.align === 'center' ? TOOL_ICONS.alignCenter : look.align === 'right' ? TOOL_ICONS.alignRight : look.align === 'justify' ? DX_ICONS.justify : TOOL_ICONS.alignLeft));
+    }
+    sizes += tool.shown?.() === false ? '0' : tool.cls === 'docx-tool-text' ? btn.textContent : '1';
+  }
+  if (frame.tools.dataset.offer !== sizes) {
+    frame.tools.dataset.offer = sizes;
+    dxFitTools(frame.tools);
+  }
+}
+
+/** Asks for the format at the caret once nothing is under way. */
+const dxLookSoon = debounce(() => {
+  const sel = dxSelection();
+  if (!sel || dx.mode !== 'edit' || dx.typed || dx.inflight.length || dx.ime) return; // (a settled edit asks again)
+  void dxRead({ kind: 'state', from: sel.from, to: sel.to }).then((look) => {
+    if (!look || !dx.sel || !dxSamePos(dx.sel.from, sel.from) || !dxSamePos(dx.sel.to, sel.to)) return;
+    dx.look = look;
+    dxShowLook();
+  });
+}, 60);
+
+/** The table cell with the caret. */
+function dxCell() {
+  return dx.sel && dxPara(dx.sel.from.p)?.closest('td, th');
+}
+
+// ----- format actions -----
+
+/** Runs an op on the selection. @param {(sel: DxSel) => DocxOp | null | undefined | void} make */
+function dxWith(make) {
+  dxDo(async () => {
+    await dxSettled(); // typed text first: the ids and places are those of the document
+    const sel = dxSelection();
+    const op = sel && make(dxTight(sel));
+    if (op) await dxStep(op);
+  });
+}
+
+/** An op at the caret. @param {(at: DocxPos) => DocxOp | void} make */
+const dxAt = (make) => dxWith((sel) => make(sel.to));
+
+/** (files name some styles of Word in small letters: "caption") @param {{ name: string } | undefined} style */
+const dxStyleName = (style) => style && style.name.charAt(0).toUpperCase() + style.name.slice(1);
+
+/** Text format: for the selection, or for the text typed next. @param {DocxFormat} set */
+function dxFormat(set) {
+  dxDo(async () => {
+    await dxSettled();
+    const sel = dxSelection();
+    if (!sel) return;
+    if (dxSamePos(sel.from, sel.to)) {
+      dx.next = { set: { ...dx.next?.set, ...set }, at: sel.from };
+      return dxShowLook();
+    }
+    await dxStep({ kind: 'format', ...dxEnds(dxTight(sel)), set });
+  });
+}
+
+const dxEnds = (/** @type {DxSel} */ { from, to }) => ({ from, to });
+
+/** @param {'bold' | 'italic' | 'underline' | 'strike'} what */
+function dxToggle(what) {
+  dxDo(async () => {
+    await dxSettled();
+    const sel = dxSelection();
+    if (!sel || !dxCanEdit()) return;
+    const look = await dxRead({ kind: 'state', ...dxEnds(dxTight(sel)) });
+    if (!look) return;
+    const now = dxSamePos(sel.from, sel.to) ? (dx.next?.set[what] ?? look[what]) : look[what];
+    if (!dxSamePos(sel.from, sel.to)) return dxStep({ kind: 'format', ...dxEnds(dxTight(sel)), set: { [what]: now !== true } });
+    dx.look = look;
+    dx.next = { set: { ...dx.next?.set, [what]: now !== true }, at: sel.from };
+    dxShowLook();
+  });
+}
+
+function dxClearFormat() {
+  dxWith((sel) => {
+    if (!dxSamePos(sel.from, sel.to)) return { kind: 'format', ...dxEnds(sel), clear: true };
+    dx.next = null;
+    dxSay('Select the text first, then choose Clear format.');
+  });
+}
+
+const DX_ONE_PART = 'The selection goes from the text to a header or footer. Select text inside one of them.';
+
+/** @param {DocxParaFormat} set */
+const dxSetPara = (set) =>
+  dxWith((sel) => {
+    const ps = dxParas(sel).map(dxIdOf);
+    return ps.length ? { kind: 'para', ps, set } : dxSay(DX_ONE_PART);
+  });
+
+/** @param {'bullet' | 'number'} list the same button again: no list */
+function dxList(list) {
+  dxWith((sel) => {
+    const ps = dxParas(sel);
+    if (!ps.length) return dxSay(DX_ONE_PART);
+    const off = ps.every((p) => p.dataset.list === list);
+    return { kind: 'list', ps: ps.map(dxIdOf), list: off ? 'none' : list };
+  });
+}
+
+/** @param {HTMLElement} btn @param {string} label @param {(UiMenuItem | null | string)[]} items */
+const dxMenu = (btn, label, items) => showMenu(items, { label, title: label, cls: 'fv-tb-menu', anchor: btn });
+
+/** @param {HTMLElement} btn */
+function dxStyleMenu(btn) {
+  dxMenu(btn, 'Paragraph style', (dx.model?.styles ?? []).map((s) => ({
+    label: dxStyleName(s) ?? '',
+    hint: s.key === 'normal' ? 'Ctrl+Alt+0' : /^heading[1-6]$/.test(s.key) ? `Ctrl+Alt+${s.key.slice(-1)}` : undefined,
+    checked: dx.look?.style === s.key,
+    run: () => dxSetPara({ style: s.key }),
+  })));
+}
+
+/** @param {HTMLElement} btn */
+function dxFontMenu(btn) {
+  const now = dx.look?.font ?? '';
+  const fonts = [...new Set([...(now ? [now] : []), ...DX_FONTS])].sort((a, b) => a.localeCompare(b));
+  dxMenu(btn, 'Font', [
+    ...fonts.map((font) => ({ label: font, checked: font === now, run: () => dxFormat({ font }) })),
+    null,
+    { label: 'Other font…', run: () => dxDialog('Font', [{ key: 'font', label: 'Name of the font', value: now }], 'Use this font', ({ font }) => (font ? (dxFormat({ font }), '') : 'Type the name of a font.'), 'Word shows the text in this font when the computer has it.') },
+  ]);
+}
+
+/** @param {HTMLElement} btn */
+function dxSizeMenu(btn) {
+  const now = dx.look?.size ?? 0;
+  const sizes = [...new Set([...(now ? [now] : []), ...DX_SIZES])].sort((a, b) => a - b);
+  dxMenu(btn, 'Font size', [
+    ...sizes.map((size) => ({ label: String(size), checked: size === now, run: () => dxFormat({ size }) })),
+    null,
+    {
+      label: 'Other size…',
+      run: () =>
+        dxDialog('Font size', [{ key: 'size', label: 'Size in points', value: String(now || 11), number: true }], 'Use this size', ({ size }) => {
+          const n = dxNumber(size);
+          if (!(n >= 1 && n <= 400)) return 'Type a number from 1 to 400.';
+          dxFormat({ size: Math.round(n * 2) / 2 });
+          return '';
+        }),
+    },
+  ]);
+}
+
+/** @param {HTMLElement} btn */
+function dxColorMenu(btn) {
+  const used = [...(dx.ed?.page.querySelectorAll('.docx-ink') ?? [])].slice(0, 200).map((el) => dxHex(/** @type {HTMLElement} */ (el).style.getPropertyValue('--docx-ink')));
+  dxMenu(btn, 'Font colour', colorItems('Automatic', dx.look?.color ? `#${dx.look.color}` : undefined, (argb) => dxFormat({ color: argb ? argb.slice(2) : null }), used));
+}
+
+/** 'rgb(1, 2, 3)' -> '#010203' @param {string} css */
+function dxHex(css) {
+  const rgb = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(css.trim());
+  return rgb ? `#${rgb.slice(1).map((n) => Number(n).toString(16).padStart(2, '0')).join('')}` : css.trim();
+}
+
+/** @param {HTMLElement} btn */
+function dxHighlightMenu(btn) {
+  dxMenu(btn, 'Highlight', [
+    { label: 'No highlight', swatch: '', run: () => dxFormat({ highlight: null }) },
+    ...DX_HIGHLIGHTS.map(([highlight, label, swatch]) => ({ label, title: label, swatch, checked: dx.look?.highlight === highlight, run: () => dxFormat({ highlight }) })),
+  ]);
+}
+
+/** @param {HTMLElement} btn */
+function dxAlignMenu(btn) {
+  const glyphs = [TOOL_ICONS.alignLeft, TOOL_ICONS.alignCenter, TOOL_ICONS.alignRight, DX_ICONS.justify];
+  dxMenu(btn, 'Alignment', DX_ALIGN.map(([align, label], i) => ({ icon: glyphs[i], label, checked: dx.look?.align === align, run: () => dxSetPara({ align }) })));
+}
+
+/** @param {HTMLElement} btn */
+function dxSpacingMenu(btn) {
+  const { look } = dx;
+  const near = (/** @type {number | null | undefined} */ a, /** @type {number} */ b) => typeof a === 'number' && Math.abs(a - b) < 0.02;
+  dxMenu(btn, 'Line spacing', [
+    ...[1, 1.15, 1.5, 2].map((line) => ({ label: line === 1 ? 'Single' : line === 2 ? 'Double' : String(line), checked: near(look?.line, line), run: () => dxSetPara({ line }) })),
+    null,
+    {
+      label: 'Spacing and indent…',
+      run: () => {
+        const cm = (/** @type {number | undefined} */ v) => String(Math.round(((v ?? 0) / DX_PT_PER_CM) * 100) / 100);
+        dxDialog(
+          'Spacing and indent',
+          [
+            { key: 'before', label: 'Space before (pt)', value: String(look?.before ?? 0), number: true },
+            { key: 'after', label: 'Space after (pt)', value: String(look?.after ?? 0), number: true },
+            { key: 'line', label: 'Line spacing (times)', value: String(Math.round((look?.line ?? 1) * 100) / 100), number: true },
+            { key: 'left', label: 'Indent left (cm)', value: cm(look?.indentLeft), number: true },
+            { key: 'right', label: 'Indent right (cm)', value: cm(look?.indentRight), number: true },
+            { key: 'first', label: 'First line (cm)', value: cm(look?.indentFirst), number: true },
+          ],
+          'Change',
+          (v, changed) => {
+            /** @type {DocxParaFormat} */
+            const set = {};
+            /** @type {[string, 'before' | 'after' | 'line' | 'indentLeft' | 'indentRight' | 'indentFirst', number, number, number][]} */
+            const fields = [['before', 'before', 0, 500, 1], ['after', 'after', 0, 500, 1], ['line', 'line', 0.5, 10, 1], ['left', 'indentLeft', 0, 50, DX_PT_PER_CM], ['right', 'indentRight', 0, 50, DX_PT_PER_CM], ['first', 'indentFirst', -20, 20, DX_PT_PER_CM]];
+            for (const [key, name, min, max, unit] of fields) {
+              if (!changed.has(key)) continue;
+              const n = dxNumber(v[key]);
+              if (!(n >= min && n <= max)) return `Type a number from ${min} to ${max}.`;
+              set[name] = Math.round(n * unit * 20) / 20;
+            }
+            if (Object.keys(set).length) dxSetPara(set);
+            return '';
+          },
+          'A minus in “First line” starts the first line further to the left.',
+        );
+      },
+    },
+  ]);
+}
+
+/** @param {string} text a decimal comma is fine */
+const dxNumber = (text) => (/^-?\d*[.,]?\d+$/.test(text.trim()) ? Number(text.trim().replace(',', '.')) : NaN);
+
+// ----- insert, table, changes -----
+
+/** @param {HTMLElement} btn */
+function dxInsertMenu(btn) {
+  const zone = (/** @type {'header' | 'footer'} */ which) => ({
+    icon: DX_ICONS[which],
+    label: which === 'header' ? 'Header' : 'Footer',
+    run: () => {
+      if (dx.model?.canAdd.includes(which)) return dxDo(() => dxStep({ kind: 'headerAdd', which }));
+      const p = dx.ed?.parts.find((el) => el.dataset.kind === which)?.querySelector('[data-n]');
+      if (p) dxGoTo(dxIdOf(p));
+    },
+  });
+  dxMenu(btn, 'Insert', [
+    { icon: DX_ICONS.table, label: 'Table…', run: dxTableDialog },
+    { icon: DX_ICONS.picture, label: 'Picture…', run: () => dxPickPicture((file) => void dxInsertPicture(file)) },
+    { icon: DX_ICONS.link, label: 'Link…', hint: 'Ctrl+K', run: () => dxLinkDialog() },
+    null,
+    { icon: DX_ICONS.pageBreak, label: 'Page break', hint: 'Ctrl+Enter', run: () => dxAt((at) => ({ kind: 'pageBreak', at })) },
+    { icon: DX_ICONS.line, label: 'Horizontal line', run: () => dxAt((at) => ({ kind: 'line', at })) },
+    null,
+    zone('header'),
+    zone('footer'),
+  ]);
+}
+
+/** Rows and columns: point at the size in a small grid, or type it. */
+function dxTableDialog() {
+  const note = h('div', { class: 'docx-grid-size', 'aria-hidden': 'true' }, '3 × 3');
+  const grid = h('div', { class: 'docx-grid', 'aria-hidden': 'true' }, Array.from({ length: 48 }, (_, i) => h('span', { dataset: { r: String(Math.floor(i / 8) + 1), c: String((i % 8) + 1) } })));
+  const dialog = dxDialog(
+    'Insert a table',
+    [
+      { key: 'rows', label: 'Rows', value: '3', number: true },
+      { key: 'cols', label: 'Columns', value: '3', number: true },
+    ],
+    'Insert',
+    ({ rows, cols }) => {
+      const [r, c] = [dxNumber(rows), dxNumber(cols)];
+      if (!Number.isInteger(r) || !Number.isInteger(c) || r < 1 || r > 500 || c < 1 || c > 63) return 'Type 1 to 500 rows and 1 to 63 columns.';
+      dxAt((at) => ({ kind: 'tableInsert', at, rows: r, cols: c }));
+      return '';
+    },
+    [grid, note],
+  );
+  const [rows, cols] = dialog.fields;
+  const paint = () => {
+    const [r, c] = [dxNumber(rows.value), dxNumber(cols.value)];
+    for (const el of /** @type {HTMLCollectionOf<HTMLElement>} */ (grid.children)) el.classList.toggle('docx-grid-on', Number(el.dataset.r) <= r && Number(el.dataset.c) <= c);
+    note.textContent = r && c ? `${r} × ${c}` : '';
+  };
+  const point = (/** @type {Event} */ e) => {
+    const at = e.target instanceof HTMLElement ? e.target.dataset : {};
+    if (!at.r || !at.c) return;
+    [rows.value, cols.value] = [at.r, at.c];
+    paint();
+    if (e.type === 'click') dialog.ok();
+  };
+  grid.addEventListener('pointerover', point);
+  grid.addEventListener('click', point);
+  for (const field of dialog.fields) field.addEventListener('input', paint);
+  paint();
+}
+
+/** @param {HTMLElement} btn */
+function dxTableMenu(btn) {
+  /** @param {string} glyph @param {string} label @param {Extract<DocxOp, { kind: 'tableEdit' }>['what']} what */
+  const item = (glyph, label, what) => ({
+    icon: glyph,
+    label,
+    run: () =>
+      dxWith(() => {
+        const cell = dxCell();
+        return cell && { kind: 'tableEdit', cell: dxIdOf(cell), what };
+      }),
+  });
+  dxMenu(btn, 'Table', [
+    item(TOOL_ICONS.rowAdd, 'Insert row above', 'rowBefore'),
+    item(TOOL_ICONS.rowAddBelow, 'Insert row below', 'rowAfter'),
+    item(TOOL_ICONS.colAdd, 'Insert column left', 'colBefore'),
+    item(TOOL_ICONS.colAddRight, 'Insert column right', 'colAfter'),
+    null,
+    item(TOOL_ICONS.rowDel, 'Delete row', 'rowDelete'),
+    item(TOOL_ICONS.colDel, 'Delete column', 'colDelete'),
+    item(TOOL_ICONS.trash, 'Delete table', 'tableDelete'),
+  ]);
+}
+
+/** @param {HTMLElement} btn */
+function dxChangesMenu(btn) {
+  const sel = dxSelection();
+  const chips = /** @type {HTMLElement[]} */ ([...(dx.ed?.page.querySelectorAll('[data-lock="revision"]') ?? [])]);
+  const posOf = (/** @type {HTMLElement} */ el) => dxPosOf(el, 0);
+  const here = sel && chips.map(posOf).find((at) => at && at.p === sel.from.p && at.o >= sel.from.o - 1 && at.o <= sel.to.o);
+  const one = (/** @type {'accept' | 'reject'} */ what) => ({ label: what === 'accept' ? 'Accept this change' : 'Reject this change', disabled: !here, title: here ? undefined : 'Click a change in the text first.', run: () => dxDo(() => here && dxStep({ kind: 'revision', what, at: here })) });
+  const all = (/** @type {'accept' | 'reject'} */ what) => ({ label: what === 'accept' ? 'Accept all changes' : 'Reject all changes', run: () => dxDo(() => dxStep({ kind: 'revision', what })) });
+  dxMenu(btn, 'Tracked changes', [
+    {
+      label: 'Next change',
+      disabled: !chips.length,
+      run: () => {
+        const now = document.getSelection()?.focusNode;
+        const el = chips.find((c) => now && c !== now && !c.contains(now) && now.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING) ?? chips[0];
+        const at = posOf(el);
+        el.scrollIntoView({ block: 'center' });
+        if (at) dxSelect({ from: at, to: { p: at.p, o: at.o + 1 } });
+      },
+    },
+    null,
+    one('accept'),
+    one('reject'),
+    null,
+    all('accept'),
+    all('reject'),
+  ]);
+}
+
+// ----- dialogs -----
+
+/**
+ * A small dialog over the text. `ok` gets the values and the names of the changed fields; '' closes it, a text says what is wrong.
+ * @param {string} title
+ * @param {{ key: string, label: string, value: string, number?: boolean, hint?: string }[]} fields
+ * @param {string} button
+ * @param {(values: Record<string, string>, changed: Set<string>) => string} ok
+ * @param {string | HTMLElement[]} [extra]  a note, or more parts
+ * @param {{ label: string, run: () => void }} [other]  a second button
+ */
+function dxDialog(title, fields, button, ok, extra, other) {
+  dx.dialog?.close();
+  closeMenu();
+  const inputs = fields.map((f) => /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'text', value: f.value, placeholder: f.hint, inputmode: f.number ? 'decimal' : null, spellcheck: 'false', autocomplete: 'off' })));
+  const note = h('div', { class: 'docx-dialog-note', role: 'status', 'aria-live': 'polite' });
+  const close = () => {
+    if (dx.dialog?.el !== el) return;
+    dx.dialog = null;
+    el.remove();
+    dxFocus();
+  };
+  const done = () => {
+    const wrong = ok(Object.fromEntries(fields.map((f, i) => [f.key, inputs[i].value.trim()])), new Set(fields.filter((f, i) => inputs[i].value !== f.value).map((f) => f.key)));
+    note.textContent = wrong;
+    note.classList.toggle('docx-dialog-bad', wrong !== '');
+    if (wrong) inputs[0]?.focus();
+    else close();
+  };
+  const el = h(
+    'div',
+    { class: 'docx-dialog fv-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1' },
+    h('div', { class: 'fv-dialog-title', 'aria-hidden': 'true' }, title),
+    typeof extra === 'object' ? extra : null,
+    h('div', { class: fields.length > 1 && fields.every((f) => f.number) ? 'docx-fields docx-fields-2' : 'docx-fields' }, fields.map((f, i) => h('label', null, h('span', null, f.label), inputs[i]))),
+    typeof extra === 'string' ? h('div', { class: 'docx-dialog-note' }, extra) : null,
+    note,
+    h(
+      'div',
+      { class: 'fv-filter-buttons' },
+      other ? h('button', { class: 'docx-dialog-other fv-btn fv-btn-secondary', type: 'button', onclick: () => (close(), other.run()) }, other.label) : null,
+      h('button', { class: 'fv-btn', type: 'button', onclick: done }, button),
+      h('button', { class: 'fv-btn fv-btn-secondary', type: 'button', onclick: close }, 'Cancel'),
+    ),
+  );
+  el.addEventListener('keydown', (e) => {
+    if (e.isComposing || trapTab(el, e)) return;
+    if (e.key === 'Escape') close();
+    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) done();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  // A click beside the dialog closes it.
+  const outside = (/** @type {PointerEvent} */ e) => {
+    if (dx.dialog?.el !== el) window.removeEventListener('pointerdown', outside, true);
+    else if (!el.contains(/** @type {Node} */ (e.target))) close();
+  };
+  window.addEventListener('pointerdown', outside, true);
+  dx.dialog = { el, close };
+  root.append(el);
+  (inputs[0] ?? el).focus();
+  inputs[0]?.select();
+  return { fields: inputs, ok: done };
+}
+
+/** Add, change or remove a link. */
+function dxLinkDialog() {
+  dxDo(async () => {
+    await dxSettled();
+    const got = dxSelection();
+    if (!got || !dxCanEdit()) return;
+    const sel = dxTight(got);
+    const p = dxPara(sel.from.p);
+    const look = await dxRead({ kind: 'state', ...dxEnds(sel) });
+    if (!p || !look) return;
+    const one = sel.from.p === sel.to.p;
+    const empty = dxSamePos(sel.from, sel.to);
+    const text = one ? dxText(p).slice(sel.from.o, sel.to.o) : '';
+    // A selection with pictures or in several paragraphs keeps its text.
+    const withText = one && !/[\ufffc\v]/.test(text) && !(empty && look.link);
+    dxDialog(
+      look.link ? 'Change the link' : 'Insert a link',
+      [
+        { key: 'url', label: 'Address', value: look.link ?? '', hint: 'https://' },
+        ...(withText ? [{ key: 'text', label: 'Text', value: text, hint: 'The words to click' }] : []),
+      ],
+      look.link ? 'Change' : 'Insert',
+      (v) => {
+        const url = /^(www\.|[\w-]+(\.[\w-]+)+(\/|$))/i.test(v.url) ? `https://${v.url}` : /^[^\s@/:]+@[^\s@/:]+\.\w+$/.test(v.url) ? `mailto:${v.url}` : v.url;
+        if (!/^(https?:\/\/[^/]|mailto:[^@]+@|tel:\+?\d|ftp:\/\/[^/]|#[^#])/i.test(url) || /\s/.test(url)) return 'Type an address, for example https://example.com, name@example.com or tel:+441234567.';
+        dxDo(() => dxStep({ kind: 'link', ...dxEnds(sel), url, ...(withText && (v.text !== text || empty) ? { text: v.text || url } : {}) }));
+        return '';
+      },
+      undefined,
+      look.link ? { label: 'Remove the link', run: () => dxDo(() => dxStep({ kind: 'link', ...dxEnds(sel), url: null })) } : undefined,
+    );
+  });
+}
+
+// ----- pictures -----
+
+/** @param {(file: File) => void} then */
+function dxPickPicture(then) {
+  const input = /** @type {HTMLInputElement} */ (h('input', { type: 'file', accept: 'image/png,image/jpeg,image/gif,image/bmp,image/webp', hidden: true, class: 'docx-file' }));
+  input.addEventListener('change', () => {
+    const file = input.files?.[0];
+    input.remove();
+    if (file) then(file);
+  });
+  input.addEventListener('cancel', () => input.remove());
+  root.append(input);
+  input.click();
+}
+
+/** The bytes for the file; a kind Word does not know, and a photo that is stored turned, are drawn again. @param {File} file @returns {Promise<Uint8Array | null>} */
+async function dxPictureBytes(file) {
+  try {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const jpeg = bytes[0] === 0xff && bytes[1] === 0xd8;
+    const png = bytes[0] === 0x89 && bytes[1] === 0x50;
+    const gif = bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46;
+    if (!(png || gif || (jpeg && dxExifTurn(bytes) <= 1))) {
+      const image = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      const canvas = document.createElement('canvas');
+      [canvas.width, canvas.height] = [image.width, image.height];
+      canvas.getContext('2d')?.drawImage(image, 0, 0);
+      image.close();
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, jpeg ? 'image/jpeg' : 'image/png', 0.92));
+      if (!(blob instanceof Blob)) return null;
+      return new Uint8Array(await blob.arrayBuffer());
+    }
+    return bytes;
+  } catch (err) {
+    log('info', `Could not read the picture: ${errorDetail(err)}`);
+    return null;
+  }
+}
+
+/** The EXIF orientation of a JPEG (1 = upright). @param {Uint8Array} b */
+function dxExifTurn(b) {
+  const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  for (let i = 2; i + 10 < b.length && b[i] === 0xff && b[i + 1] !== 0xda; i += 2 + view.getUint16(i + 2)) {
+    if (b[i + 1] !== 0xe1 || view.getUint32(i + 4) !== 0x45786966) continue;
+    const at = i + 10;
+    if (at + 8 > b.length) return 1;
+    const le = b[at] === 0x49;
+    const dir = at + view.getUint32(at + 4, le);
+    if (dir + 2 > b.length) return 1;
+    for (let n = view.getUint16(dir, le), e = dir + 2; n > 0 && e + 12 <= b.length; n--, e += 12) if (view.getUint16(e, le) === 0x0112) return view.getUint16(e + 8, le);
+    return 1;
+  }
+  return 1;
+}
+
+/** @param {File} file @param {DocxPos} [replace] the picture whose place it takes */
+async function dxInsertPicture(file, replace) {
+  if (!dxCanEdit()) return;
+  const data = file.size <= DX_PICTURE_BYTES ? await dxPictureBytes(file) : null;
+  if (!data || data.length > DX_PICTURE_BYTES) return dxSay(data || file.size > DX_PICTURE_BYTES ? 'This picture is too large (at most 30 MB).' : 'FileStudio cannot read this picture. Use a PNG, JPEG, GIF, BMP or WebP file.');
+  dxDo(async () => {
+    await dxSettled();
+    const sel = dxSelection();
+    if (replace) await dxStep({ kind: 'pictureSet', at: replace, data });
+    else if (sel) await dxStep({ kind: 'pictureInsert', at: sel.to, data });
+  });
+}
+
+/** A click on a picture: a frame with handles, and its tools. @param {HTMLImageElement} img */
+function dxPictureOn(img) {
+  const at = dxPosOf(img, 0);
+  if (!at || !dx.ed) return;
+  dxPictureOff();
+  dxSelect({ from: at, to: { p: at.p, o: at.o + 1 } });
+  if (!dxCanEdit() || img.closest('[data-locked]')) return;
+  const tool = (/** @type {string} */ label, /** @type {string} */ glyph, /** @type {() => void} */ run) =>
+    h('button', { class: 'fv-icon-btn', type: 'button', title: label, 'aria-label': label, onmousedown: (/** @type {Event} */ e) => e.preventDefault(), onclick: run }, icon(glyph));
+  const old = img.dataset.old === '1';
+  const box = h(
+    'div',
+    { class: 'docx-pic' },
+    old ? null : ['nw', 'ne', 'sw', 'se', 'e', 's'].map((side) => h('span', { class: `docx-pic-grip docx-pic-${side}`, dataset: { side }, onpointerdown: (/** @type {PointerEvent} */ e) => dxPictureDrag(e, img, side) })),
+    h(
+      'div',
+      { class: 'docx-pic-tools fv-group', role: 'toolbar', 'aria-label': 'Picture' },
+      old ? null : tool('Size and description (Enter)', DX_ICONS.size, () => dxPictureDialog()),
+      old ? null : tool('Replace the picture', DX_ICONS.picture, () => dxPickPicture((file) => void dxInsertPicture(file, at))),
+      tool('Delete the picture (Delete)', TOOL_ICONS.trash, () => dxDo(() => dxReplace('', { from: at, to: { p: at.p, o: at.o + 1 } }))),
+    ),
+  );
+  dx.ed.page.after(box);
+  dx.picture = { at, box };
+  dxPicturePlace();
+}
+
+function dxPictureOff() {
+  dx.picture?.box.remove();
+  dx.picture = null;
+}
+
+/** @returns {HTMLImageElement | null} */
+function dxPictureEl() {
+  const { picture } = dx;
+  if (!picture) return null;
+  let o = 0;
+  for (const leaf of dxLeaves(/** @type {Element} */ (dxPara(picture.at.p) ?? document.createElement('p')))) {
+    if (o === picture.at.o) return leaf.node instanceof HTMLImageElement ? leaf.node : null;
+    o += leaf.len;
+  }
+  return null;
+}
+
+/** The frame lies on the picture. @param {number} [width] @param {number} [height] while it is dragged */
+function dxPicturePlace(width, height) {
+  const img = dxPictureEl();
+  const { picture } = dx;
+  if (!img || !picture) return dxPictureOff();
+  const r = img.getBoundingClientRect();
+  const stack = /** @type {HTMLElement} */ (picture.box.offsetParent ?? picture.box.parentElement).getBoundingClientRect();
+  Object.assign(picture.box.style, { left: `${r.left - stack.left}px`, top: `${r.top - stack.top}px`, width: `${width ?? r.width}px`, height: `${height ?? r.height}px` });
+}
+
+/** @param {PointerEvent} e @param {HTMLImageElement} img @param {string} side */
+function dxPictureDrag(e, img, side) {
+  if (e.button !== 0 || !dx.picture) return;
+  e.preventDefault();
+  const { at, box } = dx.picture;
+  const grip = /** @type {HTMLElement} */ (e.currentTarget);
+  grip.setPointerCapture(e.pointerId);
+  const { width: w, height: hh } = img.getBoundingClientRect();
+  const max = /** @type {HTMLElement} */ (img.closest('[data-n]')).clientWidth;
+  let [nw, nh] = [w, hh];
+  const move = (/** @type {PointerEvent} */ m) => {
+    const dir = side.includes('w') ? -1 : 1;
+    const dx1 = (m.clientX - e.clientX) * dir;
+    const dy1 = (m.clientY - e.clientY) * (side.includes('n') ? -1 : 1);
+    if (side === 'e') nw = clamp(w + dx1, 8, max);
+    else if (side === 's') nh = clamp(hh + dy1, 8, 4000);
+    else {
+      const f = clamp(Math.max((w + dx1) / w, (hh + dy1) / hh), 8 / Math.min(w, hh), max / w);
+      [nw, nh] = [w * f, hh * f];
+    }
+    dxPicturePlace(nw, nh);
+  };
+  const end = (/** @type {PointerEvent} */ u) => {
+    grip.removeEventListener('pointermove', move);
+    grip.removeEventListener('pointerup', end);
+    grip.removeEventListener('pointercancel', end);
+    if (u.type === 'pointercancel' || (Math.abs(nw - w) < 1 && Math.abs(nh - hh) < 1)) return dx.picture?.box === box ? dxPicturePlace() : undefined;
+    dxDo(async () => {
+      if (await dxStep({ kind: 'pictureSet', at, width: Math.max(1, nw * 0.75), height: Math.max(1, nh * 0.75) })) dxPictureAgain(at);
+    });
+  };
+  grip.addEventListener('pointermove', move);
+  grip.addEventListener('pointerup', end);
+  grip.addEventListener('pointercancel', end);
+}
+
+/** The picture stays selected after a change. @param {DocxPos} at */
+function dxPictureAgain(at) {
+  dx.picture = { at, box: h('div') };
+  const img = dxPictureEl();
+  dx.picture = null;
+  if (img) dxPictureOn(img);
+}
+
+function dxPictureDialog() {
+  const img = dxPictureEl();
+  if (!img || !dx.picture || img.dataset.old === '1') return;
+  const { at } = dx.picture;
+  const w = Number(img.getAttribute('width')) || img.width;
+  const hh = Number(img.getAttribute('height')) || img.height;
+  const cm = (/** @type {number} */ px) => String(Math.round(((px * 0.75) / DX_PT_PER_CM) * 100) / 100);
+  const { fields } = dxDialog(
+    'Picture',
+    [
+      { key: 'alt', label: 'Description, for people who cannot see it', value: img.alt },
+      { key: 'width', label: 'Width (cm)', value: cm(w), number: true },
+      { key: 'height', label: 'Height (cm)', value: cm(hh), number: true },
+    ],
+    'Change',
+    (v, changed) => {
+      const [width, height] = [dxNumber(v.width) * DX_PT_PER_CM, dxNumber(v.height) * DX_PT_PER_CM];
+      const sized = changed.has('width') || changed.has('height');
+      if (sized && !(width >= 3 && width <= 1584 && height >= 3 && height <= 1584)) return 'Type a width and a height from 0.1 to 55 cm.';
+      if (changed.size) {
+        dxDo(async () => {
+          if (await dxStep({ kind: 'pictureSet', at, ...(changed.has('alt') ? { alt: v.alt } : {}), ...(sized ? { width, height } : {}) })) dxPictureAgain(at);
+        });
+      }
+      return '';
+    },
+  );
+  // The other side follows, so that the picture keeps its shape; a second change is taken as it is.
+  const [, width, height] = fields;
+  let own = false;
+  width.addEventListener('input', () => {
+    const n = dxNumber(width.value);
+    if (n > 0 && !own) height.value = String(Math.round(((n * hh) / w) * 100) / 100);
+  });
+  height.addEventListener('input', () => (own = true));
+}
+
+// ----- number of words -----
+
+const dxCountSoon = debounce(() => {
+  if (dx.mode !== 'edit' || dx.typed || dx.inflight.length || dx.ime) return;
+  const sel = dxSelection();
+  const some = sel && !dx.picture && !dxSamePos(sel.from, sel.to);
+  void dxRead({ kind: 'count', ...(some ? dxEnds(sel) : {}) }).then((count) => {
+    const el = dx.frame?.words;
+    if (!el || !count || dx.mode !== 'edit') return;
+    el.hidden = false;
+    el.textContent = `${count.words.toLocaleString('en-US')} ${count.words === 1 ? 'word' : 'words'}${some ? ' selected' : ''}`;
+  });
+}, 400);
+
+function dxShowCount() {
+  dxDo(async () => {
+    await dxSettled();
+    const n = await dxRead({ kind: 'count' });
+    if (!n) return;
+    const f = (/** @type {number} */ v, /** @type {string} */ what) => `${v.toLocaleString('en-US')} ${what}${v === 1 ? '' : 's'}`;
+    dxSay(`${f(n.words, 'word')}, ${f(n.chars, 'character')} (${n.charsNoSpaces.toLocaleString('en-US')} without spaces), ${f(n.paragraphs, 'paragraph')}. Headers, footers and notes are not counted.`, 12000);
+  });
+}
+
+// ----- find and replace -----
+// The bar has the look and the keys of the one in Markdown's Text edit; the matches come from the engine, the marks are CSS highlights.
+
+function dxBuildFind() {
+  const button = (/** @type {string} */ title, /** @type {string} */ label, /** @type {string} */ svg, /** @type {() => void} */ run) =>
+    h('button', { class: 'fv-icon-btn', type: 'button', title, 'aria-label': label, onclick: run }, icon(svg));
+  const field = (/** @type {string} */ label, /** @type {string} */ hint) =>
+    /** @type {HTMLInputElement} */ (h('input', { class: 'fv-find-input fv-field', type: 'text', placeholder: hint, 'aria-label': label, autocomplete: 'off', spellcheck: 'false' }));
+  const option = (/** @type {string} */ svg, /** @type {string} */ label, /** @type {string} */ key) => {
+    const b = h('button', { class: 'fv-icon-btn', type: 'button', title: `${label} (Alt+${key})`, 'aria-label': label, 'aria-pressed': 'false' }, icon(svg));
+    b.addEventListener('click', () => {
+      b.setAttribute('aria-pressed', String(b.getAttribute('aria-pressed') !== 'true'));
+      dxFindSoon(true);
+      input.focus({ preventScroll: true });
+    });
+    return b;
+  };
+  const input = field('Find in the document', 'Find');
+  const replace = field('Replace with', 'Replace');
+  const matchCase = option(MD_FRAME_ICONS.matchCase, 'Match case', 'C');
+  const word = option(MD_FRAME_ICONS.wholeWord, 'Whole word', 'W');
+  const count = h('span', { class: 'fv-find-count', role: 'status', 'aria-live': 'polite' });
+  const text = (/** @type {string} */ label, /** @type {string} */ title, /** @type {() => void} */ run) =>
+    /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-find-btn fv-btn fv-btn-secondary', type: 'button', title, onclick: run }, label));
+  const one = text('Replace', 'Replace this match, then go to the next one (Enter)', () => dxFindReplace(false));
+  const all = text('Replace all', 'Replace every match: one undo step (Ctrl+Alt+Enter)', () => dxFindReplace(true));
+  const row = h('div', { class: 'fv-find-row fv-find-replace', hidden: true }, replace, one, all);
+  const toggle = button('Replace (Ctrl+H)', 'Replace', ICONS.chevronRight, () => dxFindReplaceRow(row.hidden === true));
+  toggle.classList.add('fv-find-toggle');
+  const el = h(
+    'div',
+    { class: 'docx-find fv-find fv-float', role: 'search', 'aria-label': 'Find and replace', hidden: true },
+    h(
+      'div',
+      { class: 'fv-find-row' },
+      toggle,
+      input,
+      matchCase,
+      word,
+      count,
+      button('Previous match (Shift+Enter)', 'Previous match', ICONS.chevronUp, () => dxFindStep(-1)),
+      button('Next match (Enter)', 'Next match', ICONS.chevronDown, () => dxFindStep(1)),
+      button('Close (Escape)', 'Close', ICONS.close, () => dxFindShow(false)),
+    ),
+    row,
+  );
+  input.addEventListener('input', () => dxFindSoon(true));
+  el.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey && /^[zya]$/i.test(e.key) && e.target instanceof HTMLInputElement) return e.stopPropagation(); // the field's own keys
+    const inField = e.target === input || e.target === replace;
+    if (e.key === 'Escape') dxFindShow(false);
+    else if (e.key === 'Enter' && e.altKey && mod) dxFindReplace(true);
+    else if (e.altKey && !mod && e.code === 'KeyC') matchCase.click();
+    else if (e.altKey && !mod && e.code === 'KeyW') word.click();
+    else if (!inField || e.altKey || mod) return;
+    else if (e.key === 'Enter') e.target === replace ? dxFindReplace(false) : dxFindStep(e.shiftKey ? -1 : 1);
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') dxFindStep(e.key === 'ArrowDown' ? 1 : -1);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  dx.frame?.body.append(el);
+  return { el, input, replace, row, toggle, count, one, all, matchCase, word, open: false, matches: [], more: false, now: -1, seq: 0 };
+}
+
+/** @param {boolean} on @param {boolean} [withReplace] */
+function dxFindShow(on, withReplace = false) {
+  if (!on) {
+    if (!dx.find?.open) return;
+    const focused = dx.find.el.contains(document.activeElement);
+    dx.find.open = false;
+    dx.find.el.hidden = true;
+    dx.frame?.findBtn.setAttribute('aria-expanded', 'false');
+    dxFindPaint();
+    if (focused) dxFocus();
+    return;
+  }
+  if (dx.mode !== 'edit') return;
+  dxSend();
+  const find = (dx.find ??= /** @type {NonNullable<typeof dx.find>} */ (dxBuildFind()));
+  const sel = dxSelection();
+  const p = sel && dxPara(sel.from.p);
+  const text = sel && p && sel.from.p === sel.to.p ? dxText(p).slice(sel.from.o, sel.to.o) : '';
+  if (text && text.length <= 200 && !/[\ufffc\v]/.test(text) && !find.el.contains(document.activeElement)) find.input.value = text;
+  find.open = true;
+  find.el.hidden = false;
+  dx.frame?.findBtn.setAttribute('aria-expanded', 'true');
+  if (withReplace) dxFindReplaceRow(true);
+  const field = withReplace && find.input.value ? find.replace : find.input;
+  field.focus({ preventScroll: true });
+  field.select();
+  dxFindSoon(false);
+}
+
+/** @param {boolean} on */
+function dxFindReplaceRow(on) {
+  const { find } = dx;
+  if (!find) return;
+  find.row.hidden = !on;
+  find.toggle.setAttribute('aria-expanded', String(on));
+  find.toggle.replaceChildren(icon(on ? ICONS.chevronDown : ICONS.chevronRight));
+}
+
+/** `go`: to the first match from the caret on. */
+const dxFindSoon = debounce((/** @type {boolean} */ go) => void dxFindRun(go), 120);
+
+/** @param {boolean} go */
+async function dxFindRun(go) {
+  const { find } = dx;
+  if (!find?.open) return;
+  const seq = ++find.seq;
+  const text = find.input.value;
+  const on = (/** @type {HTMLElement} */ b) => b.getAttribute('aria-pressed') === 'true';
+  dxSend();
+  const got = text ? await dxRead({ kind: 'find', find: text, matchCase: on(find.matchCase), wholeWord: on(find.word) }) : null;
+  if (dx.find !== find || seq !== find.seq) return;
+  find.matches = got?.matches ?? [];
+  find.more = got?.more === true;
+  find.now = -1;
+  const { sel } = dx;
+  if (sel && find.matches.length) {
+    // The matches are in document order, headers and footers after the text.
+    const order = new Map([.../** @type {NodeListOf<HTMLElement>} */ (dx.ed?.page.querySelectorAll('[data-n]') ?? [])].map((p, i) => [dxIdOf(p), i]));
+    const here = order.get(sel.from.p) ?? 0;
+    const at = find.matches.findIndex((m) => (order.get(m.p) ?? 0) > here || (m.p === sel.from.p && m.from >= sel.from.o));
+    if (go) return dxFindGo(Math.max(0, at));
+    const now = find.matches[at];
+    if (now && now.p === sel.from.p && now.from === sel.from.o && now.to === sel.to.o) find.now = at;
+  }
+  dxFindPaint();
+}
+
+/** @param {1 | -1} step */
+function dxFindStep(step) {
+  const { find } = dx;
+  if (!find) return;
+  if (!find.matches.length || find.now < 0) return void dxFindRun(true);
+  dxFindGo((find.now + step + find.matches.length) % find.matches.length);
+}
+
+/** @param {number} at */
+function dxFindGo(at) {
+  const { find, ed } = dx;
+  const m = find?.matches[at];
+  if (!find || !m || !ed) return;
+  find.now = at;
+  // Not the selection of the page: that would take the focus from the field.
+  dx.sel = { from: { p: m.p, o: m.from }, to: { p: m.p, o: m.to } };
+  const box = dxRange(m)?.getBoundingClientRect();
+  const { top, bottom, height } = ed.view.getBoundingClientRect();
+  if (box && (box.top < top + 90 || box.bottom > bottom - 24)) ed.view.scrollTop += box.top - top - height * 0.35;
+  dxFindPaint();
+  dxLookSoon();
+}
+
+/** @param {{ p: number, from: number, to: number }} m */
+function dxRange(m) {
+  const a = dxDomOf({ p: m.p, o: m.from });
+  const b = dxDomOf({ p: m.p, o: m.to });
+  if (!a || !b) return null;
+  const r = document.createRange();
+  r.setStart(...a);
+  r.setEnd(...b);
+  return r;
+}
+
+/** Marks and the number of matches. */
+function dxFindPaint() {
+  const { find } = dx;
+  const registry = /** @type {Map<string, any>} */ (/** @type {unknown} */ (CSS.highlights));
+  registry.delete('docx-find');
+  registry.delete('docx-find-now');
+  if (!find?.open) return;
+  const { matches, now, more } = find;
+  const n = matches.length;
+  find.count.textContent = !find.input.value ? '' : !n ? 'No matches' : `${now < 0 ? '' : `${(now + 1).toLocaleString('en-US')} of `}${n.toLocaleString('en-US')}${more ? '+' : ''}`;
+  find.count.classList.toggle('fv-find-bad', !!find.input.value && !n);
+  find.one.disabled = find.all.disabled = !n || !dxCanEdit();
+  if (!n) return;
+  const marks = new Highlight();
+  matches.slice(0, 2000).forEach((m, i) => {
+    const r = i === now ? null : dxRange(m);
+    if (r) marks.add(r);
+  });
+  registry.set('docx-find', marks);
+  const r = now >= 0 && dxRange(matches[now]);
+  if (r) registry.set('docx-find-now', new Highlight(r));
+}
+
+/** @param {boolean} all */
+function dxFindReplace(all) {
+  const { find } = dx;
+  if (!find?.input.value || !dxCanEdit()) return;
+  dxDo(async () => {
+    await dxSettled();
+    await dxFindRun(false);
+    const { matches } = find;
+    const text = dxClean(find.replace.value);
+    if (all) {
+      const [matchCase, wholeWord] = [find.matchCase, find.word].map((b) => b.getAttribute('aria-pressed') === 'true');
+      if (matches.length && (await dxStep({ kind: 'replaceAll', find: find.input.value, replace: text, matchCase, wholeWord }))) {
+        dxSay(`Replaced ${matches.length.toLocaleString('en-US')}${find.more ? '+' : ''} ${matches.length === 1 ? 'match' : 'matches'}. Undo brings them back in one step.`);
+      }
+      return dxFindRun(false);
+    }
+    if (find.now < 0) return dxFindRun(true); // the first press shows the match
+    const m = matches[find.now];
+    const p = dxPara(m.p);
+    if (p && dxHasLock(p, m.from, m.to)) dxSay(DX_LOCKED_TEXT);
+    else if (!(await dxStep({ kind: 'text', from: { p: m.p, o: m.from }, to: { p: m.p, o: m.to }, text }))) return;
+    dx.sel = { from: { p: m.p, o: m.from + text.length }, to: { p: m.p, o: m.from + text.length } };
+    await dxFindRun(true);
+  });
 }
 
 // ===== PDF =====

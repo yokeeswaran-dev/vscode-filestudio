@@ -35,6 +35,25 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   a value. The list follows the cells it is read from, also after Replace All. The list only helps
   you type: other values are not refused.
 
+#### Word (`.docx`)
+
+- **Edit Word files.** The toolbar has two modes, **Preview** and **Edit**. Undo, redo and save work as in every VS Code tab.
+  Only what you edit changes in the file, the new file is checked before it is written, and the first save keeps a copy of
+  the original as `<name>.docx.bak`.
+- **Text:** type, delete, copy, cut and paste (as text). Input methods (for example Tamil or Japanese) and emoji work.
+- **Text format:** bold, italic, underline, strikethrough, font colour, highlight, size, font and **Clear format**.
+- **Paragraphs:** styles, alignment, indent and spacing. **Lists** with bullets or numbers, and levels.
+- **Find and Replace** with match case and whole word. **Replace all** is one undo step.
+- **Tables:** insert a table, add and delete rows and columns. **Pictures:** insert, replace, delete, change the size and the
+  description, copy, cut and paste in the same document.
+- **Links, page breaks, horizontal lines, headers and footers.** The toolbar shows the **number of words**.
+- **Comments** are shown in a panel. **Tracked changes** are shown, and you can accept or reject one or all of them.
+- Not possible yet: text in text boxes, content controls, footnotes and comments; merge or split table cells; crop or move a
+  picture freely. FileStudio keeps these parts as they are. Files with a password, a digital signature, macros or edit
+  protection stay view-only.
+- New settings **FileStudio > Docx: Editing** (`fileStudio.docx.editing`) and **FileStudio > Docx: Backup On Save**
+  (`fileStudio.docx.backupOnSave`), both on by default.
+
 #### PDF (`.pdf`)
 
 - **Edit:** a switch **Preview | Edit** at the top left, a bar with tools, and undo and redo for everything. FileStudio adds

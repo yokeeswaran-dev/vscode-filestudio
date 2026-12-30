@@ -188,20 +188,16 @@ body[data-kind='csv'] {
 }
 
 /* The place of the toolbar: its line does not jump in when the view comes. */
-body:is([data-kind='markdown'], [data-kind='pdf'], [data-kind='pptx']) .fv-boot {
+body:is([data-kind='markdown'], [data-kind='docx'], [data-kind='pdf'], [data-kind='pptx']) .fv-boot {
   padding-top: calc(var(--fs-bar) + var(--fs-5));
   background: linear-gradient(var(--fs-line), var(--fs-line)) 0 calc(var(--fs-bar) - 1px) / 100% 1px no-repeat;
 }
 
-body:is([data-kind='pdf'], [data-kind='pptx']) .fv-boot {
+body:is([data-kind='docx'], [data-kind='pdf'], [data-kind='pptx']) .fv-boot {
   background:
     linear-gradient(var(--fs-line), var(--fs-line)) 0 calc(var(--fs-bar) - 1px) / 100% 1px no-repeat,
     linear-gradient(var(--fs-page), var(--fs-page)) 0 0 / 100% var(--fs-bar) no-repeat,
     var(--fs-canvas);
-}
-
-body[data-kind='docx'] .fv-boot {
-  background: var(--fs-canvas);
 }
 
 .fv-boot-message {
@@ -5371,7 +5367,7 @@ body.vscode-reduce-motion .md-text .cm-editor .cm-cursorLayer {
 }
 
 /* ===== DOCX ===== */
-/* Read-only Word preview: a page on the soft canvas. The page has the theme's colours; sizes are in Word's points. */
+/* The Word preview: a page on the soft canvas. The editor is in the part EDIT below. The page has the theme's colours; sizes are in Word's points. */
 
 /* ----- DOCX: CANVAS & PAGE ----- */
 .docx-view {
@@ -5722,6 +5718,549 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .docx-page :is(pre, 
     padding: var(--fs-3) var(--fs-4) var(--fs-5);
     border: 0;
     box-shadow: none;
+  }
+}
+
+/* ----- DOCX: EDIT (0.2.5) ----- */
+/* Preview | Edit under one bar. The editor uses the page of the Preview; its paragraphs are flat (a list item is a <p>). */
+.docx-app {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--fs-canvas);
+}
+.docx-body {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+.docx-app .docx-view {
+  position: relative;
+  inset: auto;
+  flex: 1;
+  min-width: 0;
+}
+.docx-bar,
+.docx-tools {
+  flex-wrap: nowrap;
+}
+/* Without room for a status the rest still stands at the end. */
+.docx-modes {
+  margin-inline-end: auto;
+}
+.docx-words {
+  color: var(--fs-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* ----- the format bar ----- */
+.docx-app[data-mode='edit'] .docx-bar {
+  border-bottom-color: transparent;
+}
+.docx-tools {
+  min-height: calc(var(--fs-bar) - 6px);
+  padding-top: 0;
+}
+.docx-tools-off .docx-tool:not([title='Comments']) {
+  opacity: 0.4;
+}
+.docx-tool-label {
+  overflow: hidden;
+  line-height: 1.4;
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* A fixed width: the buttons beside it do not move with the caret. */
+.docx-tool-style .docx-tool-label {
+  width: 96px;
+}
+.docx-tool-font .docx-tool-label {
+  width: 104px;
+}
+.docx-tool-size .docx-tool-label {
+  width: 22px;
+}
+.docx-tool-text {
+  padding-inline: 8px;
+}
+.docx-tool-text.fv-tb-drop {
+  padding-inline: 8px 4px;
+}
+
+/* ----- the page ----- */
+.docx-edit .docx-stack {
+  position: relative;
+}
+.docx-edit .docx-part {
+  outline: none;
+  caret-color: var(--fs-ink);
+}
+.docx-edit .docx-part[data-kind='body'] {
+  min-height: 240px;
+}
+.docx-edit .docx-part > :first-child {
+  margin-top: 0;
+}
+/* An empty document says what to do. */
+.docx-edit .docx-part[data-kind='body'] > p[data-n='0']:only-child {
+  position: relative;
+}
+.docx-edit .docx-part[data-kind='body'] > p[data-n='0']:only-child::before {
+  content: 'Type your text here';
+  position: absolute;
+  color: var(--fs-muted);
+  pointer-events: none;
+}
+.docx-edit .docx-page p.doc-quote {
+  padding: 9pt 14pt;
+  border-radius: var(--fs-r-control);
+  background: color-mix(in srgb, var(--fs-ink) 6%, var(--fs-paper));
+}
+.docx-edit .docx-page p.doc-quote-intense {
+  background: color-mix(in srgb, var(--fs-accent) 9%, var(--fs-paper));
+}
+.docx-edit .docx-page p.doc-code {
+  margin-bottom: 0;
+  padding: 1pt 10pt;
+  background: color-mix(in srgb, var(--fs-ink) 6%, var(--fs-paper));
+  font-family: var(--fv-mono-font);
+  font-size: 0.88em;
+}
+
+/* Lists: the number or bullet of the engine stands before the text. */
+.docx-edit .docx-li {
+  --docx-step: 24pt;
+  position: relative;
+}
+.docx-edit .docx-page .docx-li {
+  margin-inline-start: calc(var(--docx-step) * (var(--docx-level, 0) + 1));
+}
+.docx-edit .docx-page p.docx-li {
+  margin-bottom: 3pt;
+}
+.docx-edit .docx-li::before {
+  content: attr(data-label);
+  position: absolute;
+  inset-inline-end: calc(100% + 6pt);
+  color: var(--fs-muted);
+  font-weight: 400;
+  text-indent: 0;
+  white-space: nowrap;
+}
+.docx-edit .docx-li[data-level='1'] {
+  --docx-level: 1;
+}
+.docx-edit .docx-li[data-level='2'] {
+  --docx-level: 2;
+}
+.docx-edit .docx-li[data-level='3'] {
+  --docx-level: 3;
+}
+.docx-edit .docx-li[data-level='4'] {
+  --docx-level: 4;
+}
+.docx-edit .docx-li[data-level='5'] {
+  --docx-level: 5;
+}
+.docx-edit .docx-li:is([data-level='6'], [data-level='7'], [data-level='8']) {
+  --docx-level: 6;
+}
+@media (max-width: 480px) {
+  .docx-edit .docx-li {
+    --docx-step: 16pt;
+  }
+}
+
+/* The colours of the file: a dark paper needs lighter ones, a light paper darker ones. A highlight keeps its colour and gets a text on it that can be read. */
+.docx-edit .docx-ink {
+  color: oklch(from var(--docx-ink) min(l, 0.66) c h);
+}
+body:is(.vscode-dark, .vscode-high-contrast:not(.vscode-high-contrast-light)) .docx-edit .docx-ink {
+  color: oklch(from var(--docx-ink) max(l, 0.72) c h);
+}
+.docx-edit .docx-page mark[data-hl] {
+  color: black;
+}
+.docx-edit .docx-page mark.docx-hl-dark {
+  color: white;
+}
+.docx-edit .docx-page mark .docx-ink {
+  color: var(--docx-ink) !important;
+}
+
+.docx-edit .docx-page table {
+  width: 100%;
+  table-layout: auto;
+}
+.docx-edit .docx-page :is(td, th) p {
+  margin-bottom: 3pt;
+}
+.docx-edit .docx-page td {
+  min-width: 24px;
+}
+.docx-edit .docx-page u {
+  text-underline-offset: 0.14em;
+}
+
+/* A selected picture has its frame; the tint would hide its colours. */
+.docx-edit .docx-page img::selection {
+  background: transparent;
+}
+
+/* Pieces that are kept as they are. */
+.docx-edit .docx-page .docx-lock {
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--fs-ink) 7%, var(--fs-paper));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--fs-ink) 16%, var(--fs-paper));
+  cursor: default;
+}
+.docx-edit .docx-page [data-locked='1'] {
+  cursor: not-allowed;
+}
+.docx-edit .docx-page [data-locked='1']:hover {
+  background: color-mix(in srgb, var(--fs-ink) 4%, var(--fs-paper));
+}
+.docx-edit .docx-page sup.docx-lock {
+  background: none;
+  box-shadow: none;
+  color: var(--fs-accent-ink);
+}
+.docx-edit .docx-page ins.docx-lock {
+  background: color-mix(in srgb, var(--vscode-gitDecoration-addedResourceForeground, #388a34) 16%, var(--fs-paper));
+  text-decoration: underline;
+}
+.docx-edit .docx-page del.docx-lock {
+  background: color-mix(in srgb, var(--vscode-gitDecoration-deletedResourceForeground, #ad0707) 14%, var(--fs-paper));
+  text-decoration: line-through;
+}
+.docx-edit .docx-hidden {
+  text-decoration: underline dotted;
+  opacity: 0.6;
+}
+.docx-edit .docx-break {
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+  gap: var(--fs-2);
+  color: var(--fs-muted);
+  font: 12px var(--fv-ui-font);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.docx-edit .docx-break::before,
+.docx-edit .docx-break::after {
+  content: '';
+  flex: 1;
+  border-top: 1px dashed var(--fs-muted);
+}
+.docx-edit .docx-page .docx-page-before {
+  padding-top: 10pt;
+  border-top: 1px dashed var(--fs-muted);
+}
+.docx-edit .docx-page .docx-section-end {
+  padding-bottom: 6pt;
+  border-bottom: 1px dotted var(--fs-muted);
+}
+.docx-edit .docx-rule {
+  display: inline-block;
+  width: 100%;
+  height: 1px;
+  vertical-align: middle;
+  background: var(--fs-muted);
+}
+.docx-edit .docx-page p.docx-hr {
+  min-height: 0;
+  margin-bottom: 12pt;
+  border-bottom: 1px solid var(--fs-muted);
+  font-size: 6pt;
+}
+/* Text with a comment: a mark in the margin; the comments are in the panel. */
+.docx-edit [data-comments] {
+  position: relative;
+}
+.docx-edit [data-comments]::after {
+  content: '';
+  position: absolute;
+  inset-block: 2px;
+  inset-inline-end: -14px;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--vscode-editorWarning-foreground, #bf8803);
+}
+
+/* Header and footer */
+.docx-edit .docx-zone {
+  margin-bottom: var(--fs-5);
+  padding-bottom: var(--fs-3);
+  border-bottom: 1px dashed var(--fs-edge);
+  color: var(--fs-muted);
+  font-size: 10.5pt;
+}
+.docx-edit .docx-zone-footer {
+  margin: var(--fs-5) 0 0;
+  padding: var(--fs-3) 0 0;
+  border: 0;
+  border-top: 1px dashed var(--fs-edge);
+}
+.docx-edit .docx-zone:focus-within {
+  border-color: var(--fs-accent);
+  color: var(--fs-ink);
+}
+.docx-edit .docx-zone-name {
+  margin-bottom: var(--fs-1);
+  color: var(--fs-muted);
+  font: 600 11px var(--fv-ui-font);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.docx-edit .docx-page .docx-zone p {
+  margin-bottom: 2pt;
+}
+.docx-edit .docx-notes:not(:empty) {
+  margin-top: var(--fs-5);
+  padding-top: var(--fs-3);
+  border-top: 1px solid var(--fs-edge);
+  color: var(--fs-muted);
+  font-size: 10pt;
+}
+.docx-edit .docx-page .docx-notes p {
+  margin-bottom: 2pt;
+}
+.docx-hint {
+  display: flex;
+  align-items: center;
+  gap: var(--fs-2);
+  margin-bottom: var(--fs-3);
+  padding: 6px 6px 6px 12px;
+  border: 1px solid var(--fs-edge);
+  border-radius: var(--fs-r-group);
+  background: var(--fs-paper);
+  font-size: var(--fv-ui-size);
+  line-height: 1.5;
+}
+.docx-hint > span:nth-child(2) {
+  flex: 1;
+}
+
+/* ----- pictures ----- */
+.docx-edit .docx-page img {
+  cursor: pointer;
+}
+.docx-edit .docx-page img.docx-no-image {
+  min-width: 80px;
+  min-height: 48px;
+  border: 1px dashed var(--fs-muted);
+  background: var(--fs-soft);
+  font-size: 12px;
+}
+.docx-pic {
+  position: absolute;
+  z-index: 2;
+  outline: 2px solid var(--fs-accent);
+  pointer-events: none;
+}
+.docx-pic > * {
+  pointer-events: auto;
+}
+.docx-pic-grip {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  box-sizing: border-box;
+  border: 2px solid var(--fs-accent);
+  border-radius: 3px;
+  background: var(--fs-page);
+  touch-action: none;
+}
+/* A larger place to take it with. */
+.docx-pic-grip::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
+.docx-pic-nw {
+  inset: -7px auto auto -7px;
+  cursor: nwse-resize;
+}
+.docx-pic-ne {
+  inset: -7px -7px auto auto;
+  cursor: nesw-resize;
+}
+.docx-pic-sw {
+  inset: auto auto -7px -7px;
+  cursor: nesw-resize;
+}
+.docx-pic-se {
+  inset: auto -7px -7px auto;
+  cursor: nwse-resize;
+}
+.docx-pic-e {
+  inset: calc(50% - 6px) -7px auto auto;
+  cursor: ew-resize;
+}
+.docx-pic-s {
+  inset: auto auto -7px calc(50% - 6px);
+  cursor: ns-resize;
+}
+.docx-pic-tools {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  border-color: var(--fs-line);
+  background: var(--fs-float);
+  box-shadow: var(--fs-shadow);
+  font-family: var(--fv-ui-font);
+  font-size: var(--fv-ui-size);
+}
+
+/* ----- find ----- */
+::highlight(docx-find) {
+  background-color: var(--vscode-editor-findMatchHighlightBackground, rgb(234 92 0 / 33%));
+}
+::highlight(docx-find-now) {
+  background-color: var(--vscode-editor-findMatchBackground, #9e6a03);
+  color: var(--vscode-editor-findMatchForeground, var(--fs-pole));
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) ::highlight(docx-find) {
+  text-decoration: underline 2px var(--fs-accent);
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) ::highlight(docx-find-now) {
+  background-color: var(--fs-accent);
+  color: var(--fs-page);
+}
+
+/* ----- comments ----- */
+.docx-side {
+  width: 280px;
+  padding: var(--fs-3);
+  border: 0;
+  border-inline-start: 1px solid var(--fs-line);
+}
+.docx-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--fs-2);
+}
+.docx-comment {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  margin-bottom: var(--fs-2);
+  padding: var(--fs-2) var(--fs-3);
+  box-sizing: border-box;
+  border: 1px solid var(--fs-line);
+  border-radius: var(--fs-r-group);
+  background: transparent;
+  color: var(--fs-ink);
+  font: inherit;
+  line-height: 1.5;
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.docx-comment:hover {
+  background: var(--fs-mid);
+}
+.docx-comment:focus-visible {
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
+}
+.docx-comment-who {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0 var(--fs-2);
+}
+.docx-comment-who span,
+.docx-side-note {
+  color: var(--fs-muted);
+  font-size: 12px;
+}
+.docx-side-note {
+  line-height: 1.5;
+}
+
+/* ----- dialogs ----- */
+.docx-dialog {
+  position: fixed;
+  z-index: 1002;
+  top: min(110px, 14vh);
+  left: 50%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--fs-3);
+  width: 360px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  transform: translateX(-50%);
+}
+.docx-fields {
+  display: grid;
+  gap: var(--fs-3);
+}
+.docx-fields-2 {
+  grid-template-columns: 1fr 1fr;
+}
+.docx-fields label {
+  display: grid;
+  align-content: end;
+  gap: var(--fs-1);
+}
+.docx-dialog-note {
+  color: var(--fs-muted);
+  line-height: 1.45;
+}
+.docx-dialog-note:empty {
+  display: none;
+}
+.docx-dialog-bad {
+  color: var(--vscode-errorForeground, #be1100);
+}
+.docx-dialog-other {
+  margin-inline-end: auto;
+}
+.docx-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 3px;
+  cursor: pointer;
+}
+.docx-grid span {
+  aspect-ratio: 1.6;
+  border: 1px solid var(--fs-line);
+  border-radius: 3px;
+}
+.docx-grid .docx-grid-on {
+  border-color: var(--fs-accent);
+  background: color-mix(in srgb, var(--fs-accent) 28%, var(--fs-float));
+}
+.docx-grid-size {
+  margin-top: calc(-1 * var(--fs-1));
+  color: var(--fs-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+@media (max-width: 480px) {
+  .docx-app .docx-view {
+    background: var(--fs-paper);
+  }
+  .docx-tool-style .docx-tool-label {
+    width: 76px;
+  }
+  .docx-find .fv-find-input {
+    flex-basis: 60px;
+    min-width: 60px;
+  }
+  .docx-side {
+    inset-inline: auto 0;
   }
 }
 

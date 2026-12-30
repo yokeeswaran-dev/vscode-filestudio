@@ -73,7 +73,7 @@ import {
 // (v0.2.2 S4) xlsx structure edits: the host offers the P4 kinds, reads the structure facts and warms the planner.
 import { currentExpectations, ModelCalc, prepareStructureEdits, scanStructureFacts, withResultExpectations, XLSX_EDIT_LIMITS, XLSX_LAZY_EDIT_BYTES } from './renderers/sheet';
 import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_WEIGHT_LIMIT, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
-import { renderDocx, type DocxResult } from './renderers/docx';
+import { openDocxEngine, renderDocx, type DocxResult } from './renderers/docx';
 import { checkPdf, PDF_HEADER_SEARCH_BYTES } from './renderers/pdf';
 import { openPptxEngine, renderPptx, type PptxDocument as PptxDeck } from './renderers/pptx';
 import {
@@ -8235,6 +8235,7 @@ function resourceBaseOf(uri: vscode.Uri, webview: vscode.Webview): string {
 
 /** The engines of the formats that can be edited. A format without one is view-only: no edit state is sent for it. */
 const ENGINES: Partial<Record<EngineFormat, EngineLoader>> = {
+  docx: openDocxEngine,
   pptx: openPptxEngine,
   // Loaded with the first edit: opening a file does not wait for it.
   pdf: async (base, context) => (await import('./renderers/pdf-edit')).openPdfEngine(base, context),
@@ -8996,8 +8997,10 @@ abstract class EngineEditorProvider<T extends FileOutcome> implements vscode.Cus
     }
   }
 
+  /** One after the other: VS Code drops an undo that comes while the one before still runs (Ctrl+Z held down). */
+  private commands: Promise<void> = Promise.resolve();
   private runCommand(document: EngineDocument<T>, id: 'undo' | 'redo' | 'save'): Promise<void> {
-    return runEditorCommand(document, VIEW_TYPES[document.format], document.format, id);
+    return (this.commands = this.commands.then(() => runEditorCommand(document, VIEW_TYPES[document.format], document.format, id)));
   }
 
   // ----- editing -----
@@ -9016,6 +9019,7 @@ abstract class EngineEditorProvider<T extends FileOutcome> implements vscode.Cus
         const gate = await checkEditable(document.format, document.uri, document.gateState);
         if (!gate.ok) return refuse(gate.code, gate.reason);
         await document.openEngine();
+        if (view.editing) document.bumpVersion(); // asked again: what the page sends before the new model came is stale
         await this.sendModel(document, view);
       } catch (err) {
         if (isEngineRefusal(err)) return refuse('blocked', err.message);

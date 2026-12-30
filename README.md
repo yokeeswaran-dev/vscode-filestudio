@@ -1,6 +1,6 @@
 # FileStudio – Excel, CSV, Word, PDF & PowerPoint Viewer for VS Code
 
-**Open `.xlsx`, `.csv`, `.docx`, `.pdf`, `.pptx` and `.md` files right inside VS Code, and edit Excel, CSV, PowerPoint and Markdown files.**
+**Open `.xlsx`, `.csv`, `.docx`, `.pdf`, `.pptx` and `.md` files right inside VS Code, and edit Excel, CSV, Word, PowerPoint and Markdown files.**
 No Microsoft Office, no LibreOffice, no browser: click the file and work with it next to your code.
 
 ⚡ Fast · 🔒 Offline and private · 🎨 Follows your VS Code theme · ⌨️ Keyboard and screen-reader friendly
@@ -35,7 +35,7 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 | --- | --- | --- | --- |
 | 📊 | **Excel spreadsheets** | `.xlsx` | view and edit |
 | 🧾 | **CSV and delimited text** | `.csv` `.tsv` `.psv` `.ssv` | view and edit |
-| 📄 | **Word documents** | `.docx` | view |
+| 📄 | **Word documents** | `.docx` | view and edit |
 | 📕 | **PDF documents** | `.pdf` | view, fill in and comment |
 | 📽️ | **PowerPoint presentations** | `.pptx` `.pptm` `.ppsx` `.ppsm` `.potx` `.potm` | view and edit (`.pptx` `.ppsx` `.potx`) |
 | 📝 | **Markdown** | `.md` `.markdown` | view and edit |
@@ -104,8 +104,18 @@ The [changelog](CHANGELOG.md) has all changes.
   save differently stay in the text editor (a file with mixed line endings asks first: **Edit anyway**). Columns of a
   file split on spaces cannot be inserted or deleted. Turn editing off with **FileStudio > Csv > Editing**.
 
-### 📄 Word / DOCX viewer
-- Clean reading view with headings, lists, **tables, images** and links.
+### 📄 Word / DOCX viewer and editor
+The toolbar has two modes: **Preview** (clean reading view with headings, lists, **tables, images** and links) and **Edit**.
+
+- **Text:** type, delete, copy, cut and paste (as text), also with an input method (for example Tamil or Japanese) and emoji.
+- **Text format:** bold, italic, underline, strikethrough, font colour, highlight, size, font, and **Clear format**.
+- **Paragraphs:** styles (Normal, Title, Quote, headings and the styles of the file), alignment, indent and spacing.
+- **Lists** with bullets or numbers. Tab and Shift+Tab change the level.
+- **Insert:** tables, pictures, links, a page break, a horizontal line, a header or a footer. In a table you can add and delete
+  rows and columns. Click a picture to change its size, its description or the picture itself, or to move it with cut and paste.
+- **Find and Replace** (Ctrl+F, Ctrl+H), with match case and whole word. **Number of words** in the toolbar.
+- **Comments** are shown in a panel. **Tracked changes** are shown, and you can accept or reject them.
+- **Only what you edit changes in the file.** Everything else stays as it was, and the first save keeps a copy as `<name>.docx.bak`.
 
 ### 📕 PDF viewer, forms and comments
 - **Zoom**, fit width or page, page navigation, **outline** (bookmarks) and **Find** (Ctrl+F, F3). In a narrow panel, zoom
@@ -239,6 +249,20 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | Alt+Up, Alt+Down | Text edit | Move the line |
 | Ctrl+Shift+V | VS Code text editor | Back to FileStudio |
 
+**Word**
+
+| Key | What it does |
+| --- | --- |
+| Ctrl+B, Ctrl+I, Ctrl+U, Ctrl+Shift+X | Bold, italic, underline, strikethrough |
+| Ctrl+Space | Clear the format of the selected text |
+| Ctrl+Alt+1 to 6, Ctrl+Alt+0 | Heading 1 to 6, normal text |
+| Ctrl+Shift+7, Ctrl+Shift+8 | List with numbers, list with bullets |
+| Tab, Shift+Tab | Next / previous table cell, or list level in / out |
+| Shift+Enter, Ctrl+Enter | New line in the paragraph, page break |
+| Ctrl+K | Link. Ctrl+click opens a link |
+| Ctrl+F, Ctrl+H | Find, replace |
+| Alt+F10, Esc | Go to the format bar, go to Preview / Edit |
+
 **PDF and PowerPoint**
 
 | Key | What it does |
@@ -282,6 +306,8 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | **FileStudio > Editing: Enabled** (`fileStudio.editing.enabled`) | on | Turn off to make every FileStudio view read-only. |
 | **FileStudio > Xlsx: Editing** (`fileStudio.xlsx.editing`) | on | Editing of `.xlsx` workbooks. |
 | **FileStudio > Csv: Editing** (`fileStudio.csv.editing`) | on | Editing of `.csv`, `.tsv`, `.psv` and `.ssv` files in the grid. |
+| **FileStudio > Docx: Editing** (`fileStudio.docx.editing`) | on | Editing of `.docx` documents. |
+| **FileStudio > Docx: Backup On Save** (`fileStudio.docx.backupOnSave`) | on | Copy the file to `<name>.docx.bak` before the first save. An existing `.bak` is never replaced. |
 | **FileStudio > Pptx: Editing** (`fileStudio.pptx.editing`) | on | Editing of `.pptx` presentations. |
 | **FileStudio > Pptx: Backup On Save** (`fileStudio.pptx.backupOnSave`) | on | Copy the file to `<name>.pptx.bak` before the first save. An existing `.bak` is never replaced. |
 | **FileStudio > Markdown: Editing** (`fileStudio.markdown.editing`) | on | Edit, Text edit and task checkboxes in Markdown. When it is off, the **Text edit** button opens VS Code's own text editor. |
@@ -309,6 +335,10 @@ A workbook with content FileStudio cannot update (for example charts, pivot tabl
 Some cells are never changed, and FileStudio says why: the header or totals row of a table, array formulas, some
 shared formulas, merged blocks that a paste does not fit, and cells on a protected sheet.
 
+A Word file can be viewed but not edited when it has a password, a digital signature, macros or edit protection, when it is a
+Strict Open XML or ZIP64 file, when its text is not stored as UTF-8, or when it is very large, damaged or empty (0 bytes).
+FileStudio gives the reason.
+
 A Markdown file that cannot be edited without risk opens read-only, with a short reason.
 
 ## ❓ FAQ
@@ -325,8 +355,8 @@ Not yet. Save them as `.docx`, `.xlsx` or `.pptx` first.
 **Can I edit the files?**
 Yes: cells, rows, columns, sorting, cell formatting and sheets in `.xlsx` workbooks (cells from 0.2.0, the rest
 from 0.2.2), delimited text files `.csv` `.tsv` `.psv` `.ssv` (from 0.2.1), and
-Markdown files (Edit, Text edit and task checkboxes). From 0.2.5 also PowerPoint files (`.pptx`), and in PDF files you can
-fill in forms, add comments, text and pictures, and change the pages. Word files are view-only in FileStudio.
+Markdown files (Edit, Text edit and task checkboxes). From 0.2.5 also Word files (`.docx`) and PowerPoint files (`.pptx`), and in
+PDF files you can fill in forms, add comments, text and pictures, and change the pages.
 
 **Can I change the text of a PDF?**
 No. A PDF keeps each letter at a fixed place, without paragraphs, so FileStudio does not change the printed text. You can
@@ -483,8 +513,14 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - New pictures in `.pptx` files are saved as PNG, JPEG or GIF. Table cells cannot be merged or split.
 - The text on a slide can break its lines a little differently than in PowerPoint, because the fonts are drawn by VS Code.
 - A presentation with a password, a digital signature or macros (`.pptm`, `.ppsm`, `.potm`) is view-only.
-- `.docx` shows the content, not the exact Word page layout. In a narrow panel, a table with many columns can break long
-  words.
+- `.docx` shows the content, not the exact Word page layout: there are no pages. In a narrow panel, a table with many columns can
+  break long words. The Preview does not show text colours, fonts, sizes and alignment; Edit shows them.
+- In `.docx` files, FileStudio keeps these parts but cannot change them: text boxes, shapes, charts, equations, content controls,
+  fields (for example page numbers), footnotes, comments and the table of contents (update it in Word). Table cells cannot be
+  merged or split, and pictures cannot be cropped or moved freely on the page.
+- In `.docx` files, a picture that you delete or replace is not shown any more, but its data can stay inside the file. Do not use
+  this to remove a secret picture. The colours, bold text and other formats of a table style are not shown.
+- In `.docx` files, paste gives text without format, and your own edits are not tracked, also when Track Changes is on in the file.
 - **PDF, Edit:**
   - The printed text and pictures of a PDF cannot be changed, only what lies on top: form fields, comments, text boxes,
     drawings and pictures. Marks need text that can be selected: a scanned page is one picture.
@@ -511,8 +547,7 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
   Text edit, and Find, zoom and reading tools in the Markdown Preview.
 - **0.2.3:** a new look for all formats, and small new tools in `.xlsx` and Markdown.
 - **0.2.4:** Text edit in the same tab, moving blocks and sections, and Find and zoom in all Markdown modes.
-- **Later (planned, no date):** change text and table cells in Word files and add
-  comments.
+- **Later (planned, no date):** add comments to Word files.
 
 - **After that (planned, no date):** track changes in Word files.
 - **Not planned:** layout and design editing (fonts, images, page setup). Use Word, PowerPoint or a PDF editor for that.
