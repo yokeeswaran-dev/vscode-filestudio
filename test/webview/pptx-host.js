@@ -112,10 +112,11 @@ async function pptxEditHost(fileName, bytes, opts = {}) {
     },
     /** The edits the page sent (without `was`, the text they were made on). */
     ops: () => host.got.filter((m) => m.type === 'edit').map(({ intent: { op: { was, ...op } } }) => op),
-    /** An edit of another panel: in the document's queue, told to this page. */
-    other: (op) => {
+    /** An edit of another panel: in the document's queue, told to this page. `first`: what the queue waits for before it. */
+    other: (op, first) => {
       const view = [...doc.views][0];
       return doc.queue.run(async () => {
+        await first?.();
         const step = await doc.engine.apply(doc.engine.parse(op));
         doc.commit(step);
         view.minBase = doc.version;

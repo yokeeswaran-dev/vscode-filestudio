@@ -40,6 +40,9 @@ const calm = async (v) => {
   await v.settle();
   await v.settle();
 };
+const until = async (check) => {
+  for (let i = 0; i < 300 && !check(); i++) await new Promise((r) => setTimeout(r, 20));
+};
 const go = async (v, n) => {
   await v.eval((n) => {
     const box = document.querySelector('.pptx-page-input');
@@ -507,6 +510,22 @@ H.suite('pptx editor: slides, tables, find (P4, P8, P10)', ({ test }) => {
       await calm(v);
       assert.deepEqual((await saved(host)).slides.map((s) => s.id), [1, 2, 3, 4, 5, 6, 7, 8].map(S));
       assert.equal(await v.eval(() => document.querySelector('.pptx-page-total').textContent), 'of 8');
+    }));
+
+  test('a slide that is deleted while its notes are on the way: no error, the next slide has its notes', (h) =>
+    edit(h, {}, async (v, host) => {
+      const reads = () => host.got.filter((m) => m.type === 'engineRead' && m.query.kind === 'notes' && m.query.slide === S(2)).length;
+      const gone = host.other({ kind: 'slideDelete', slides: [S(2)] }, () => until(reads)); // the question waits behind it
+      await v.eval(() => {
+        const box = document.querySelector('.pptx-page-input');
+        box.value = '2';
+        box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      });
+      await gone;
+      await calm(v);
+      assert.equal(reads(), 1);
+      assert.equal(await v.eval(() => document.querySelector('.pptx-page-total').textContent), 'of 7');
+      assert.equal(await v.eval(() => document.querySelector('.pptx-notes [contenteditable]')?.getAttribute('contenteditable')), 'true');
     }));
 
   test('several slides at once: Shift+click, delete; the last slide stays', (h) =>

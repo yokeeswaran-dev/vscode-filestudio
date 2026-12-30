@@ -35834,7 +35834,8 @@ async function pteNotesRead() {
     pte.notes = new PteText(lib, dom.notesBody, ptePlainDoc(lib, text), { slide });
     pte.notes.showEmpty();
   } catch (err) {
-    logError('Could not open the speaker notes for editing', err);
+    // (An undo or another panel can delete the slide before its notes come.)
+    if (slide === pteSlide()) logError('Could not open the speaker notes for editing', err);
   }
 }
 
