@@ -528,6 +528,32 @@ H.suite('markdown reader: zoom (0.2.4, 5 to 7)', ({ test }) => {
     });
   });
 
+  for (const from of ['text', 'preview']) test(`Edit, a short file: a zoom does not scroll to a caret that came along from before (back from ${from}), but follows the caret of a click`, async (h) => {
+    const host = mdHost('short.md', `| A | B |\n| --- | --- |\n${'| 1 | 2 |\n'.repeat(9)}`);
+    await h.use(host, { width: 900, height: 500 }, async (view) => {
+      if (from === 'text') await toText(view);
+      else await toEdit(view);
+      await press(view, 'Control+End');
+      await view.eval(() => (document.querySelector('.md-wysiwyg').scrollTop = 0));
+      if (from === 'preview') {
+        await view.page.click('.md-mode-btn[data-mode="preview"]');
+        await until(view, () => !document.querySelector('.md-view').hidden);
+      }
+      await toEdit(view);
+      const top = () => view.eval(() => document.querySelector('.md-wysiwyg').scrollTop);
+      assert.equal(await top(), 0);
+      for (const key of ['Equal', 'Equal', 'Equal', 'Equal', 'Equal', 'Minus', 'Digit0']) {
+        await press(view, `Control+${key}`);
+        assert.equal(await top(), 0, `after ${key}, zoom ${await zoomText(view)}`);
+      }
+      const cell = await view.eval(() => { const r = [...document.querySelectorAll('.ProseMirror td')].at(-1).getBoundingClientRect(); return { x: r.left + 20, y: r.top + r.height / 2 }; });
+      await view.page.mouse.click(cell.x, cell.y);
+      await view.settle();
+      for (let i = 0; i < 5; i++) await press(view, 'Control+Equal');
+      assert.ok((await top()) > 0, 'the caret of the click stays in view');
+    });
+  });
+
   test('Edit at 150%: a click puts the caret under the pointer, and the caret that is drawn is there', async (h) => {
     const host = mdHost('click.md', 'First line of the text.\n\nSecond line with a word to hit.\n');
     await h.use(host, { width: 900 }, async (view) => {

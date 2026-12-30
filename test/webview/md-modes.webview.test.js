@@ -718,3 +718,49 @@ H.suite('markdown modes (P6)', ({ test }) => {
     assert.ok(share <= 0.3, `protected share ${(share * 100).toFixed(1)} %`);
   }, { timeout: 240000 });
 });
+
+H.suite('markdown modes: the first Preview of a large document (0.2.5)', ({ test }) => {
+  for (const mode of ['text', 'wysiwyg']) test(`a start in ${mode}: the Preview shows the same line before the rest is built; then every block is there once, sanitized`, async (h) => {
+    const words = 'some filler text to make the block longer than a line or two in the preview. '.repeat(6);
+    const text = `# Big\n\n${Array.from({ length: 700 }, (_, i) => `## Section ${i}\n\nParagraph ${i} ${words}`).join('\n\n')}\n\n<img src="data:image/png;base64,AAAA" onerror="window.__pwn = 1">\n`;
+    const host = mdHost('big.md', text, { mode });
+    // The idle steps wait until the test lets them go.
+    const before = (pg) => pg.evaluateOnNewDocument(() => {
+      window.__fsTestHooks = {};
+      window.__idle = [];
+      const real = window.requestIdleCallback.bind(window);
+      window.requestIdleCallback = (fn, o) => (window.__idle ? window.__idle.push(() => real(fn, o)) : real(fn, o));
+    });
+    await h.use(host, { before, ignoreErrors: /Executing inline event handler|script-src-attr inline/ }, async (view) => {
+      const pane = mode === 'text' ? '.md-text' : '.md-wysiwyg';
+      await view.page.waitForFunction((pane) => !document.querySelector(pane).hidden && document.querySelectorAll('.md-toc-row').length > 700, { timeout: 60000, polling: 50 }, pane);
+      await view.page.click('.md-toc-btn');
+      await view.eval(() => [...document.querySelectorAll('.md-toc-row')].find((r) => r.textContent.trim() === 'Section 300').click());
+      await view.settle();
+      await view.page.click('.md-mode-btn[data-mode="preview"]');
+      await view.page.waitForFunction(() => !document.querySelector('.md-view').hidden && document.querySelector('.md-article h2'), { timeout: 60000, polling: 50 });
+      await view.settle();
+      const seen = () => view.eval(() => {
+        const heads = [...document.querySelectorAll('.md-article h2')];
+        const top = document.querySelector('.md-view').getBoundingClientRect().top;
+        const at = heads.find((e) => e.textContent.trim() === 'Section 300');
+        return { heads: heads.length, once: new Set(heads.map((e) => e.textContent)).size, off: at && Math.abs(at.getBoundingClientRect().top - top) };
+      });
+      const first = await seen();
+      assert.ok(first.heads > 300 && first.heads < 700, `the rest waits: ${JSON.stringify(first)}`);
+      assert.ok(first.off < 150, JSON.stringify(first));
+      await view.eval(() => {
+        const waiting = window.__idle;
+        window.__idle = null;
+        for (const go of waiting) go();
+      });
+      await view.page.waitForFunction(() => document.querySelectorAll('.md-article h2').length >= 700 && document.querySelector('.md-article img'), { timeout: 60000, polling: 50 });
+      await view.settle();
+      const all = await seen();
+      assert.deepEqual([all.heads, all.once], [700, 700]);
+      assert.ok(Math.abs(all.off - first.off) < 2, JSON.stringify({ first, all }));
+      assert.deepEqual(await view.eval(() => [document.querySelectorAll('.md-article [onerror], .md-empty').length, window.__pwn ?? 0]), [0, 0]);
+      assert.deepEqual(host.edits, []);
+    });
+  }, { timeout: 180000 });
+});

@@ -30,6 +30,18 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   a value. The list follows the cells it is read from, also after Replace All. The list only helps
   you type: other values are not refused.
 
+### Fixed
+
+#### Markdown (`.md`)
+
+- Edit: a zoom in a short file no longer scrolls the page down to a cursor that you did not place there yourself.
+- A very large file that starts in Edit or Text edit shows its first Preview sooner.
+- A diagram is drawn again when you open the file again after VS Code kept an empty FileStudio program file.
+
+#### PowerPoint (`.pptx`)
+
+- A chart is drawn again when you open the file again after VS Code kept an empty FileStudio program file.
+
 ## [0.2.4] - 2026-12-27
 
 ### Added

@@ -12117,8 +12117,9 @@ function updateMarkdown(msg) {
       }
       return;
     }
+    const first = !mdState.html && html.length > MD_LARGE_DOCUMENT_CHARS;
     mdState.html = html;
-    mdPatchArticle(html, sameSource)
+    (first ? mdFirstLargeArticle(html) : mdPatchArticle(html, sameSource))
       .then(() => {
         mdx.rendered = source;
         mdPreviewFromText();
@@ -12421,6 +12422,38 @@ function mdLineSync(block, raw) {
 }
 
 // ----- MARKDOWN: UPDATE (block patching) -----
+
+/**
+ * (0.2.5) The first rendering of a large document after a start in Edit or Text edit: built in parts, as on `init` (about 1 s less
+ * before the Preview of a 2 MB file shows).
+ * @param {string} html
+ */
+async function mdFirstLargeArticle(html) {
+  const { view, article } = mdState;
+  if (!view || !article) return;
+  mdState.generation++;
+  mdState.pending = null;
+  mdState.theme = mdMermaidTheme();
+  const raws = mdParseBlocks(html);
+  const line = mdx.place?.top?.line ?? mdx.previewLine;
+  const eager = mdEagerBlockCount(raws, line === null ? null : { line, offset: 0, top: 0 });
+  const blocks = mdMaterializeBlocks(raws.slice(0, eager), mdState.theme, null);
+  const deferred = raws.slice(eager).map((raw) => ({ sig: raw.sig, nodes: /** @type {Node[]} */ ([]) }));
+  article.classList.add('md-large');
+  article.dataset.version = String(mdState.version);
+  article.replaceChildren(...blocks.flatMap((block) => block.nodes));
+  mdBlocks = [...blocks, ...deferred];
+  mdWatchDiagrams([article], []);
+  mdTasksAfterRender(article);
+  if (deferred.length) mdStartDeferredBlocks(raws.slice(eager), deferred);
+  else {
+    const placeholder = mdEmptyPlaceholder(mdBlocks);
+    if (placeholder) {
+      mdBlocks.push(placeholder);
+      article.append(...placeholder.nodes);
+    }
+  }
+}
 
 /**
  * Applies a new render to the article on screen: identical blocks keep their DOM, the others are sanitized and
@@ -13514,14 +13547,16 @@ function mdMermaidKey(source, theme) {
 /** @returns {Promise<typeof import('mermaid').default>} */
 function mdLoadMermaid() {
   if (!mdMermaid.loading) {
-    mdMermaid.loading = import('mermaid').then(
-      (mod) => mod.default,
-      (err) => {
+    mdMermaid.loading = import('mermaid')
+      .then((mod) => {
+        if (!mod.default) throw new Error('A program file is empty.');
+        return mod.default;
+      })
+      .catch((err) => {
         mdMermaid.loading = null; // allow a retry on the next render
         void dropFileCache();
         throw err;
-      },
-    );
+      });
   }
   return mdMermaid.loading;
 }
@@ -20522,6 +20557,8 @@ const mdw = {
   progress: '',
   /** Time of the last mouse press in the editor: the focus it gives must not scroll. */
   pressed: -Infinity,
+  /** (0.2.5) The caret Edit started with, until the user clicks or types: a zoom does not follow it (mdwTakePlace). @type {any} */
+  given: null,
   /** (0.2.3) The empty line that Insert added while its menu is open, and the caret before it (mdwInsert). @type {{ line: any, caret: any } | null} */
   insert: null,
   /** (0.2.4) Where the caret was before the changes that are not sent yet. @type {number | null} */
@@ -20619,6 +20656,7 @@ async function mdwEnter() {
       mdwCaretToLine(startLine, shift);
       mdwCaretBack();
     }
+    mdw.given = mdwView().state.selection;
     mdFocusPage();
     mdTocCurrentSoon();
     mdwPaintSoon();
@@ -20846,6 +20884,7 @@ function mdwOnChange(/** @type {any} */ prev) {
   mdwMove.cancel?.(); // the part that is held may be gone
   mdwHandleHide();
   if (!mdw.ready || mdw.loading) return;
+  mdw.given = null;
   mdw.caret ??= prev.selection.from;
   if (mdw.flushSoon) {
     mdw.flushSoon = false;
@@ -21436,7 +21475,7 @@ function mdwCaretToStart() {
  * @param {any} view
  */
 function mdwKeepCaretOnFocus(holder, view) {
-  for (const type of ['mousedown', 'mouseup']) listen(holder, type, () => (mdw.pressed = performance.now()), true);
+  for (const type of ['mousedown', 'mouseup']) listen(holder, type, () => ([mdw.pressed, mdw.given] = [performance.now(), null]), true);
   listen(view.dom, 'focus', () => {
     if (performance.now() - mdw.pressed < 300) return; // a click (text, block button) sets its own caret
     // Only the browser's own caret (before the first block): a selection someone made in the text stays.
@@ -21521,7 +21560,7 @@ function mdwKeepAligned(scroller, align) {
 
 /**
  * (0.2.2) The reading place of the editor before its font changes. The returned function puts it back: the same row at the
- * top, and the caret in view if it was in view. Null when the editor is not on screen.
+ * top, and the caret in view if it was in view and the user has put it there. Null when the editor is not on screen.
  * @returns {(() => void) | null}
  */
 function mdwTakePlace() {
@@ -21548,7 +21587,7 @@ function mdwTakePlace() {
         const now = row.getBoundingClientRect();
         scroller.scrollTop += mdCharOff(char, box().top + 1) ?? now.top - box().top - mdGrownOffset(offset, rect.height, now.height);
       }
-      const out = seen ? caretOut() : 0;
+      const out = seen && !mdw.given?.eq(view.state.selection) ? caretOut() : 0;
       if (out) scroller.scrollTop += out + Math.sign(out) * 8;
     });
 }
@@ -27129,11 +27168,16 @@ function pptxSeriesName(series, i) {
 /** @returns {Promise<typeof import('echarts')>} */
 function pptxLoadEcharts() {
   if (!pptxEchartsPromise) {
-    pptxEchartsPromise = import('echarts').catch((err) => {
-      pptxEchartsPromise = null; // try again with the next slide
-      void dropFileCache();
-      throw err;
-    });
+    pptxEchartsPromise = import('echarts')
+      .then((mod) => {
+        if (typeof mod.init !== 'function') throw new Error('A program file is empty.');
+        return mod;
+      })
+      .catch((err) => {
+        pptxEchartsPromise = null; // try again with the next slide
+        void dropFileCache();
+        throw err;
+      });
   }
   return pptxEchartsPromise;
 }
