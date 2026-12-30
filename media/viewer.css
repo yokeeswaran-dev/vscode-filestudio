@@ -2640,7 +2640,7 @@ body.vscode-reduce-motion .fv-status-stats {
   --md-page-top: 40px;
   --md-gap: var(--md-size); /* between two blocks of text */
   --md-gap-card: calc(var(--md-size) * 1.25); /* around code, tables, quotes, notes */
-  --md-indent: max(calc(var(--md-size) * 2.25), 4.15ch); /* of a list: room for a number of three digits, also in wide letters */
+  --md-indent-list: calc(var(--md-size) * 2.25); /* room for a number of three digits */
   --md-box: max(14px, var(--md-size)); /* of a task */
   --md-line: color-mix(in srgb, var(--fs-ink) 18%, var(--fs-page)); /* edges of cards and tables */
   --md-heading: color-mix(in srgb, var(--fs-ink) 50%, var(--fs-pole));
@@ -2830,6 +2830,12 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-app .md-page::se
 }
 
 /* Lists. The marks have the link colour; in Edit they are elements of the editor (EDIT, below). */
+.md-app .md-page ul {
+  --md-indent: var(--md-indent-list);
+}
+.md-app .md-page ol {
+  --md-indent: max(var(--md-indent-list), 4.15ch); /* wide letters need more room for three digits */
+}
 .md-app .md-page :is(ul, ol) {
   padding: 0;
   padding-inline-start: var(--md-indent);
