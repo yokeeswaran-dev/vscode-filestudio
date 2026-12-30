@@ -161,6 +161,42 @@ test('text: Enter splits, after a heading comes normal text, Backspace joins', a
   assert.match(await s.xml(), /w:name="_Toc1".*w:bookmarkEnd w:id="0"/s);
 });
 
+test('text: marks at the edge of joined paragraphs stay: comment, bookmark, permission', async () => {
+  const ref = (id) => `<w:r><w:commentReference w:id="${id}"/></w:r>`;
+  const MARK_RE = /<w:(?:bookmark|commentRange|perm|commentReference)(?:Start|End)? w:id="\d+"/g;
+  // Every kind ends at the end of the first paragraph; a bookmark starts at the start of the last one.
+  const body = p('<w:commentRangeStart w:id="0"/><w:bookmarkStart w:id="1" w:name="_Toc1"/><w:permStart w:id="2" w:edGrp="everyone"/>' + t('Table') + `<w:permEnd w:id="2"/><w:bookmarkEnd w:id="1"/><w:commentRangeEnd w:id="0"/>${ref(0)}`)
+    + p('<w:bookmarkStart w:id="4" w:name="mid"/>' + t('Middle') + '<w:bookmarkEnd w:id="4"/>')
+    + p('<w:bookmarkStart w:id="3" w:name="next"/>' + t('Next text') + '<w:bookmarkEnd w:id="3"/>');
+  for (const [text, last, from, to] of [['', 1, 5, 0], ['', 2, 5, 4], ['', 2, 0, 9], ['x', 2, 3, 0], ['\n', 2, 5, 4], ['a\nb', 1, 2, 6], ['', 2, 0, 0]]) {
+    const s = session(await open({ bare: true, body }));
+    const before = (await s.xml()).match(MARK_RE).sort();
+    const list = paras(s.engine);
+    await s.do({ kind: 'text', from: { p: list[0].id, o: from }, to: { p: list[last].id, o: to }, text });
+    const xml = await s.xml();
+    assert.deepEqual(xml.match(MARK_RE).sort(), before, JSON.stringify([text, last, from, to]));
+    for (const id of ['0', '1', '2', '3', '4']) {
+      const at = [...xml.matchAll(new RegExp(`(Start|End) w:id="${id}"`, 'g'))].map((m) => m[1]);
+      assert.deepEqual(at, ['Start', 'End'], `the marks ${id} are in order`);
+    }
+  }
+});
+
+test('a build that lost a mark is refused; an accepted deletion keeps the comment in it', async () => {
+  const body = p('<w:commentRangeStart w:id="0"/>' + t('Table') + '<w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r>') + p(t('Next'));
+  const s = session(await open({ bare: true, body }));
+  await s.do({ kind: 'text', from: { p: paras(s.engine)[0].id, o: 0 }, to: { p: paras(s.engine)[0].id, o: 0 }, text: 'x' });
+  for (const cut of ['<w:commentRangeEnd w:id="0"/>', '<w:r><w:commentReference w:id="0"/></w:r>']) {
+    const snap = s.engine.snapshot();
+    snap.changed.set('word/document.xml', snap.changed.get('word/document.xml').replace(cut, ''));
+    await assert.rejects(async () => snap.verify((await snap.build(RUN)).bytes, RUN), /not complete|no reference/);
+  }
+  const d = session(await open({ bare: true, body: p('<w:commentRangeStart w:id="0"/>' + t('Text ') + '<w:del w:id="9" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>gone</w:delText></w:r><w:commentRangeEnd w:id="0"/><w:r><w:commentReference w:id="0"/></w:r></w:del>') }));
+  await d.do({ kind: 'revision', what: 'accept' });
+  const xml = await d.xml();
+  assert.ok(!xml.includes('gone') && xml.includes('<w:commentRangeEnd w:id="0"/>') && xml.includes('<w:commentReference w:id="0"/>'));
+});
+
 test('text: a section break stays with the end of its section, w14:paraId is not doubled', async () => {
   const s = session(await open());
   const e = at(s.engine, 'End of section one.');
@@ -723,6 +759,20 @@ function randomOp(engine, r) {
 /** Every mark that must never get lost: how often it is in the XML. */
 const KEEP = ['w:fldCharType="begin"', 'w:fldCharType="end"', '<w:sdt>', '<m:oMath>', '<w:footnoteReference', '<mc:AlternateContent>', '<w:commentReference', '<w:sectPr>'];
 
+/** Bookmarks, comments and permissions that start and end at the edges of paragraphs, also over several of them. */
+const MARKS = (() => {
+  const start = (id, kind) => (kind === 'bookmark' ? `<w:bookmarkStart w:id="${id}" w:name="b${id}"/>` : `<w:${kind}Start w:id="${id}"/>`);
+  const end = (id, kind) => `<w:${kind}End w:id="${id}"/>${kind === 'commentRange' ? `<w:r><w:commentReference w:id="7"/></w:r>` : ''}`; // (the fixture has the comment 7)
+  const [b, c, m] = ['bookmark', 'commentRange', 'perm'];
+  return p(start(50, b) + start(51, c) + t('One text') + end(51, c) + end(50, b))
+    + p(start(52, b) + start(53, m) + t('two ') + start(54, c) + t('words', '<w:b/>') + end(53, m))
+    + p(end(52, b) + t('three') + start(55, b) + end(55, b))
+    + p(end(54, c) + start(56, b))
+    + p(t('four one') + end(56, b) + start(57, c))
+    + p(t('five') + end(57, c));
+})();
+const marksOf = (xml) => [...xml.matchAll(/<w:(bookmark|commentRange|perm|commentReference)(Start|End|) [^>]*?w:id="(\d+)"/g)].map((m) => `${m[3]} ${m[1]} ${m[2]}`);
+
 async function fuzz(base, seed, count, out) {
   const r = rng(seed);
   const s = session(await open(base));
@@ -754,6 +804,11 @@ async function fuzz(base, seed, count, out) {
     const open = new Set();
     for (const m of xml.matchAll(/<w:bookmark(Start|End) [^>]*?w:id="(\d+)"/g)) assert.ok(m[1] === 'Start' ? open.size < open.add(m[2]).size : open.delete(m[2]), `bookmark ${m[2]} is a pair`);
     assert.equal(open.size, 0, 'every bookmark ends');
+    if (first.includes(MARKS)) {
+      const marks = marksOf(xml);
+      assert.deepEqual([...marks].sort(), marksOf(first).sort(), 'no mark is lost or doubled');
+      for (const m of marks) if (m.endsWith('Start')) assert.ok(marks.indexOf(m) < marks.indexOf(m.replace('Start', 'End')), `${m} is before its end`);
+    }
     await renderDocx(new Uint8Array(built.bytes));
     if (out) {
       fs.writeFileSync(path.join(out, `fuzz-${seed}.docx`), built.bytes);
@@ -774,9 +829,9 @@ async function fuzz(base, seed, count, out) {
 }
 
 test('fuzz: random edits, undo all, redo all', async () => {
-  const runs = Number(process.env.FS_DOCX_FUZZ ?? 12);
+  const runs = Number(process.env.FS_DOCX_FUZZ ?? 16);
   const seed = Number(process.env.FS_DOCX_SEED ?? 1);
-  const files = [await makeDocx(), SAMPLE, await makeDocx({ bare: true, body: p(t('One')) + li('no list', 9) + p(field('DATE', t('today'))) }), ...(process.env.FS_DOCX_FILES ?? '').split(';').filter(Boolean).map((f) => new Uint8Array(fs.readFileSync(f)))];
+  const files = [await makeDocx(), SAMPLE, await makeDocx({ bare: true, body: p(t('One')) + li('no list', 9) + p(field('DATE', t('today'))) }), await makeDocx({ body: MARKS }), ...(process.env.FS_DOCX_FILES ?? '').split(';').filter(Boolean).map((f) => new Uint8Array(fs.readFileSync(f)))];
   let done = 0;
   for (let i = 0; i < runs; i++) done += await fuzz(files[i % files.length], seed + i, 30, process.env.FS_DOCX_OUT);
   assert.ok(done > runs * 10, `${done} edits were made`);

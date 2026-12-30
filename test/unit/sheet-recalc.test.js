@@ -230,6 +230,17 @@ test('YEARFRAC over actual days: 1900 has 365 days in the average year (values o
   ]);
 });
 
+test('huge numbers in a formula do not stop the extension host', async () => {
+  const list = ['DB(1E9,1,1E12,1E12)', 'DDB(1E9,1,1E12,1E12)', 'CUMIPMT(1E-10,1E12,1,1,1E12,0)', 'CUMPRINC(1E-10,1E12,1,1,1E12,0)', 'MULTINOMIAL(1E12,1E12)', 'COMBINA(1E9,1E9)', 'COMBIN(2E9,1E6)'];
+  for (const f of list) {
+    const start = performance.now();
+    const [got] = await calc([f]);
+    assert.ok(performance.now() - start < 1000, `${f} took ${Math.round(performance.now() - start)} ms`);
+    assert.ok(typeof got !== 'number', `${f}: ${got}`);
+  }
+  await check([['MULTINOMIAL(100,71)', '#NUM!'], ['MULTINOMIAL(2,3,4)', 1260], ['DB(1000000,100000,6,1,7)', 186083 + 1 / 3], ['DDB(2400,300,3650,1)', 2400 * 2 / 3650]]);
+});
+
 test('the 1904 date system', async () => {
   await check([['DATE(1904,1,1)', 0], ['DATE(2020,3,1)', 42429], ['YEAR(0)', 1904], ['DAY(1)', 2], ['WEEKDAY(0)', 6], ['TEXT(42429,"yyyy-mm-dd")', '2020-03-01'], ['EDATE(42429,1)', 42460], ['DATEVALUE("2020-03-01")', 42429]], {}, { date1904: true });
 });

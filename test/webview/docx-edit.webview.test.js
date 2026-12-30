@@ -401,7 +401,7 @@ H.suite('Word editor', ({ test }) => {
       await calm(v);
       assert.equal(await v.page.$eval(`${EDITOR} > :first-child`, (el) => el.localName), 'h2');
       await tool(v, 'Alignment');
-      await item(v, 'Center');
+      await item(v, 'Centre');
       await calm(v);
       assert.match(await xml(host), /<w:jc w:val="center"\/>/);
       await caret(v, 'Second', { to: 'Third' });
@@ -575,6 +575,86 @@ H.suite('Word editor', ({ test }) => {
       await v.page.keyboard.up('Control');
       await H.becomes(async () => host.links, ['https://example.com/a?b=1&c=2']);
       assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('a link on a double-clicked word (with the space after it) keeps the text; the address alone changes only the address', async (h) => {
+    await edit(h, THREE, {}, async (v, host) => {
+      await caret(v, 'beta ', { all: true }); // what a double click selects on Windows
+      await press(v, 'Control+k');
+      await v.page.waitForSelector('.docx-dialog input');
+      assert.deepEqual(await v.page.$$eval('.docx-dialog input', (all) => all.map((i) => i.value)), ['', 'beta']);
+      await v.page.keyboard.type('https://example.com/b');
+      await v.page.keyboard.press('Enter');
+      await calm(v);
+      assert.equal(last(host).text, undefined, 'the text is not sent');
+      assert.equal((await lines(v))[0], 'Alpha beta gamma');
+      assert.equal(await v.page.$eval(`${EDITOR} a`, (a) => a.textContent), 'beta');
+      assert.match(await xml(host), /<w:t xml:space="preserve"> gamma<\/w:t>/);
+      // With another text in the field, only the word is replaced.
+      await caret(v, 'Second ', { all: true });
+      await press(v, 'Control+k');
+      await v.page.waitForSelector('.docx-dialog input');
+      await v.page.keyboard.type('https://example.com/c');
+      await v.page.keyboard.press('Tab');
+      await v.page.keyboard.type('Another');
+      await v.page.keyboard.press('Enter');
+      await calm(v);
+      assert.equal((await lines(v))[1], 'Another line');
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('Ctrl+E, Ctrl+R, Ctrl+J and Ctrl+L align the text; VS Code does not get the keys', async (h) => {
+    await edit(h, THREE, {}, async (v, host) => {
+      await caret(v, 'Alpha');
+      await v.page.evaluate(() => {
+        window.__leaked = [];
+        window.addEventListener('keydown', (e) => e.ctrlKey && e.key !== 'Control' && window.__leaked.push(e.key));
+      });
+      for (const [key, jc] of [['e', 'center'], ['r', 'right'], ['j', 'both']]) {
+        await press(v, `Control+${key}`);
+        await calm(v);
+        assert.match(await xml(host), new RegExp(`<w:jc w:val="${jc}"/>`));
+      }
+      await press(v, 'Control+l');
+      await calm(v);
+      assert.doesNotMatch(await xml(host), /<w:jc w:val="(center|right|both)"/);
+      assert.deepEqual(await v.page.evaluate(() => window.__leaked), []);
+    });
+  });
+
+  test('after Replace of the last match the focus is in the find field and Escape closes the bar', async (h) => {
+    await edit(h, THREE, {}, async (v) => {
+      for (const [find, name] of [['a', 'Replace all'], ['Third', 'Replace']]) {
+        await caret(v, 'Second');
+        await press(v, 'Control+h');
+        await v.page.focus('.docx-find input'); // (with a text to find, Ctrl+H goes to the Replace field)
+        await press(v, 'Control+a');
+        await v.page.keyboard.type(find);
+        await H.becomes(() => v.page.$eval('.docx-find .fv-find-count', (el) => /of \d/.test(el.textContent)), true);
+        const btn = await v.page.evaluateHandle((name) => [...document.querySelectorAll('.docx-find button')].find((b) => b.textContent === name), name);
+        await btn.click();
+        await H.becomes(() => v.page.$eval('.docx-find .fv-find-count', (el) => el.textContent), 'No matches');
+        assert.equal(await v.page.evaluate(() => document.querySelector('.docx-find').contains(document.activeElement)), true, name);
+        await v.page.keyboard.press('Escape');
+        await H.becomes(() => v.page.$eval('.docx-find', (el) => el.hidden), true);
+      }
+    });
+  });
+
+  test('Ctrl+F in the Preview opens Edit with the find bar; a file that cannot be edited says why', async (h) => {
+    await h.use(docxEditHost('letter.docx', THREE), { width: 1200, height: 800 }, async (v) => {
+      await v.page.click('.docx-page');
+      await press(v, 'Control+f');
+      await v.page.waitForSelector('.docx-find:not([hidden])');
+      await H.becomes(() => v.page.evaluate(() => document.activeElement?.closest('.docx-find') !== null), true);
+      assert.match(await status(v), /Find works in Edit/);
+    });
+    await h.use(docxEditHost('letter.docx', THREE, { editState: { editable: false, reason: 'The file is read-only.' } }), { width: 1200, height: 800 }, async (v) => {
+      await v.page.click('.docx-page');
+      await press(v, 'Control+f');
+      await H.becomes(() => status(v), 'Find works only in Edit. The file is read-only.');
     });
   });
 
@@ -810,6 +890,7 @@ H.suite('Word editor', ({ test }) => {
       await v.page.keyboard.type(' changed');
       await v.page.click('.docx-mode-btn[data-mode="preview"]');
       await v.page.waitForFunction(() => /Third changed/.test(document.querySelector('.docx-view:not(.docx-edit) .docx-page')?.textContent ?? ''));
+      assert.match(await status(v), /simple reading view/);
       await v.page.click('.docx-mode-btn[data-mode="edit"]');
       await v.page.waitForSelector(EDITOR);
       await calm(v);

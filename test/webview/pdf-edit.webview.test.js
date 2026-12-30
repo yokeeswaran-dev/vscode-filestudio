@@ -131,6 +131,35 @@ H.suite('pdf editing', ({ test }) => {
     });
   });
 
+  test('a click on Edit before the PDF is loaded starts Edit when it is there; Preview takes it back', async (h) => {
+    for (const back of [false, true]) {
+      const host = H.pdfEditHost('a.pdf', async () => F.rich());
+      await h.use(host, { ready: false, before: (page) => page.evaluateOnNewDocument((back) => {
+        // The first moment the switch is on the page: the PDF is not loaded yet.
+        new MutationObserver((_, o) => {
+          const edit = document.querySelector('.pdf-modes [data-label="Edit"]');
+          if (!edit || edit.parentElement.hidden) return;
+          o.disconnect();
+          edit.click();
+          window.__early = edit.getAttribute('aria-checked');
+          if (back) document.querySelector('.pdf-modes [data-label="Preview"]').click();
+        }).observe(document, { subtree: true, childList: true, attributes: true });
+      }, back) }, async (view) => {
+        await ready(view);
+        assert.equal(await view.eval(() => window.__early), 'true');
+        if (!back) await view.page.waitForSelector('.pe-tools');
+        await view.settle();
+        assert.equal((await view.posted('startEdit')).length, back ? 0 : 1);
+      });
+    }
+  });
+
+  test('F8 the buttons of the pages panel stand in one row', edited('pages.pdf', {}, async (view) => {
+    await tool(view, 'Pages');
+    const tops = await view.eval(() => [...document.querySelectorAll('.pe-pages-bar button')].map((b) => b.getBoundingClientRect().top));
+    assert.equal(new Set(tops).size, 1, String(tops));
+  }));
+
   test('a file that cannot be edited: the switch says why', edited('locked.pdf', {}, async (view) => {
     await view.page.click(EDIT);
     await view.page.waitForFunction(() => /signed/.test(document.querySelector('.pdf-say')?.textContent ?? ''));
@@ -313,6 +342,28 @@ H.suite('pdf editing', ({ test }) => {
     assert.deepEqual([saved.text, saved.bold, saved.size, saved.can.includes('text')], ['Other', true, 24, true]);
   }));
 
+  test('F3 Ctrl+B and Ctrl+I while the text is typed and on the selected box; VS Code does not get the keys', edited('text.pdf', {}, async (view, host) => {
+    await view.eval(() => {
+      window.__leaked = [];
+      window.addEventListener('keydown', (e) => e.ctrlKey && e.key !== 'Control' && window.__leaked.push(e.key));
+    });
+    await tool(view, 'Add text');
+    await click(view, 300, 380);
+    await view.page.keyboard.type('abc');
+    for (const key of ['b', 'i', 'u']) await press(view, `Control+${key}`);
+    await view.page.keyboard.type('d');
+    assert.equal(await view.eval(() => document.querySelector('.pe-options [data-opt="bold-true"]').getAttribute('aria-pressed')), 'true');
+    await view.page.keyboard.press('Escape');
+    await drawn(view);
+    let [box] = newOnes(host);
+    assert.deepEqual([box.text, box.bold, box.italic], ['abcd', true, true]);
+    await press(view, 'Control+b');
+    await drawn(view);
+    [box] = newOnes(host);
+    assert.deepEqual([box.text, box.bold, box.italic], ['abcd', false, true]);
+    assert.deepEqual(await view.eval(() => window.__leaked), []);
+  }));
+
   test('F3 the drawn text stands where it was typed', edited('text.pdf', {}, async (view) => {
     await tool(view, 'Add text');
     await click(view, 300, 380);
@@ -423,12 +474,12 @@ H.suite('pdf editing', ({ test }) => {
     await view.page.mouse.down();
     await view.page.mouse.move(r[0] + 160, r[1] + 100, { steps: 6 });
     await view.page.mouse.up();
-    await view.page.click('.pe-dialog-buttons .fv-btn:last-child');
+    await view.page.click('.pe-dialog-buttons .fv-btn:first-child');
     await drawn(view);
     assert.equal(newOnes(host)[0]?.type, 'ink');
     await tool(view, 'Add signature');
     await fill(view, '.pe-sign-name', 'Asha Rao');
-    await view.page.click('.pe-dialog-buttons .fv-btn:last-child');
+    await view.page.click('.pe-dialog-buttons .fv-btn:first-child');
     await view.page.waitForFunction(() => window.__posted.filter((m) => m.type === 'edit').length === 2);
     await drawn(view);
     assert.deepEqual(newOnes(host).map((a) => [a.type, a.text]), [['ink', 'Signature'], ['image', 'Signature']]);
@@ -496,7 +547,7 @@ H.suite('pdf editing', ({ test }) => {
     await press(view, 'Delete');
     await view.page.waitForSelector('.pe-dialog');
     assert.match(await view.eval(() => document.querySelector('.pe-dialog').textContent), /stays inside the saved file/);
-    await view.page.click('.pe-dialog-buttons .fv-btn:last-child');
+    await view.page.click('.pe-dialog-buttons .fv-btn:first-child');
     await drawn(view);
     assert.deepEqual(ids(), [start[1], start[0], start[4]]);
     assert.equal(await view.eval(() => document.querySelector('.pdf-toolbar').textContent.includes('of 3')), true);
@@ -504,7 +555,7 @@ H.suite('pdf editing', ({ test }) => {
     await giveFile(view, 'x.pdf', Buffer.from(host.extracted[0]), () => pageTool(view, 'Insert pages'));
     await view.page.waitForSelector('.pe-dialog');
     await fill(view, '.pe-dialog input', '2');
-    await view.page.click('.pe-dialog-buttons .fv-btn:last-child');
+    await view.page.click('.pe-dialog-buttons .fv-btn:first-child');
     await view.page.waitForFunction(() => document.querySelectorAll('.pe-thumb-item').length === 4);
     await drawn(view);
     assert.equal(ids().length, 4);

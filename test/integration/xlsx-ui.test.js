@@ -197,7 +197,7 @@ suite('xlsx UI against the real host (0.2.2 S5b)', () => {
     ['A4', pick('Borders', 'All borders'), (c) => ['top', 'bottom', 'left', 'right'].forEach((s) => thin(s)(c))],
     ['B4', pick('Borders', 'Bottom border'), thin('bottom')],
     ['C4', (t) => t.tool('Align left'), (c) => assert.equal(c.alignment?.horizontal, 'left')],
-    ['D4', (t) => t.tool('Center'), (c) => assert.equal(c.alignment?.horizontal, 'center')],
+    ['D4', (t) => t.tool('Centre'), (c) => assert.equal(c.alignment?.horizontal, 'center')],
     ['A5', (t) => t.tool('Align right'), (c) => assert.equal(c.alignment?.horizontal, 'right')],
     ['B5', (t) => t.tool('Align top'), (c) => assert.equal(c.alignment?.vertical, 'top')],
     ['C5', (t) => t.tool('Align middle'), (c) => assert.equal(c.alignment?.vertical, 'middle')],

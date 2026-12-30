@@ -588,6 +588,31 @@ H.suite('pptx editor: slides, tables, find (P4, P8, P10)', ({ test }) => {
       assert.equal(await v.eval(() => !!document.querySelector('.pptx-find')), false);
     }));
 
+  test('after Replace all the focus is in the find bar, Escape closes it, and the message does not cover it', (h) =>
+    edit(h, {}, async (v) => {
+      await press(v, 'Control+h');
+      await v.page.keyboard.type('Presentation');
+      await H.becomes(() => v.eval(() => /of [1-9]/.test(document.querySelector('.pdf-find-status').textContent)), true);
+      const btn = await v.page.evaluateHandle(() => [...document.querySelectorAll('.pptx-find button')].find((b) => b.textContent === 'Replace all'));
+      await btn.click();
+      await H.becomes(() => v.eval(() => document.querySelector('.pdf-find-status').textContent), 'No results');
+      const [flash, bar] = await v.eval(() => ['.pptx-flash', '.pptx-find'].map((s) => document.querySelector(s).getBoundingClientRect().toJSON()));
+      assert.ok(flash.height > 0 && flash.top >= bar.bottom, `message ${flash.top}, bar ${bar.bottom}`);
+      assert.equal(await v.eval(() => document.querySelector('.pptx-find').contains(document.activeElement)), true);
+      await v.page.keyboard.press('Escape');
+      assert.equal(await v.eval(() => !!document.querySelector('.pptx-find')), false);
+    }));
+
+  test('Ctrl+F in the Preview opens Edit with the find bar', (h) =>
+    edit(h, {}, async (v) => {
+      await v.page.click('.pptx-mode-btn[data-mode="preview"]');
+      await v.page.waitForFunction(() => !document.querySelector('.pptx-editing'));
+      await v.settle();
+      await press(v, 'Control+f');
+      await v.page.waitForSelector('.pptx-editing .pptx-find');
+      assert.equal(await v.eval(() => document.activeElement?.getAttribute('aria-label')), 'Find in presentation');
+    }));
+
   test('back to the Preview: the slides are the edited ones, the editor is gone; a refused edit shows the reason', (h) =>
     edit(h, {}, async (v) => {
       await open(v, '2');

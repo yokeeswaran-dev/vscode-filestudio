@@ -10524,7 +10524,7 @@ const TOOL_COLORS = /** @type {[string, string][]} */ ([
   ['Soft teal', 'FF8ACFC9'],
   ['Soft blue', 'FF9BC2E6'],
   ['Soft purple', 'FFBFA3D6'],
-  ['Gray', 'FF808080'],
+  ['Grey', 'FF808080'],
   ['Red', 'FFFF0000'],
   ['Orange', 'FFFFC000'],
   ['Yellow', 'FFFFFF00'],
@@ -10844,7 +10844,7 @@ const TOOL_ITEMS = [
   { label: 'Fill colour', kind: 'style', glyph: TOOL_ICONS.fill, menu: true, fold: 7, ink: (st) => st.fill, run: (v, b) => openColorMenu(v, b, 'fill') },
   { label: 'Borders', kind: 'style', glyph: TOOL_ICONS.borders, menu: true, fold: 6, run: (v, b) => openBorderMenu(v, b) },
   null,
-  ...(/** @type {['left' | 'center' | 'right', string, string][]} */ ([['left', 'Align left', TOOL_ICONS.alignLeft], ['center', 'Center', TOOL_ICONS.alignCenter], ['right', 'Align right', TOOL_ICONS.alignRight]])).map(
+  ...(/** @type {['left' | 'center' | 'right', string, string][]} */ ([['left', 'Align left', TOOL_ICONS.alignLeft], ['center', 'Centre', TOOL_ICONS.alignCenter], ['right', 'Align right', TOOL_ICONS.alignRight]])).map(
     ([value, label, glyph]) =>
       /** @type {ToolItem} */ ({ label, kind: 'style', glyph, fold: 4, pressed: (st) => st.align?.h === value, run: (v) => sendStyle(v, { hAlign: activeCellStyle(v).align?.h === value ? null : value }) }),
   ),
@@ -23487,9 +23487,9 @@ const DX_HIGHLIGHTS = [
   ['yellow', 'Yellow', '#FFFF00'], ['green', 'Bright green', '#00FF00'], ['cyan', 'Turquoise', '#00FFFF'], ['magenta', 'Pink', '#FF00FF'],
   ['blue', 'Blue', '#0000FF'], ['red', 'Red', '#FF0000'], ['darkBlue', 'Dark blue', '#000080'], ['darkCyan', 'Teal', '#008080'],
   ['darkGreen', 'Green', '#008000'], ['darkMagenta', 'Violet', '#800080'], ['darkRed', 'Dark red', '#800000'], ['darkYellow', 'Dark yellow', '#808000'],
-  ['darkGray', 'Gray 50%', '#808080'], ['lightGray', 'Gray 25%', '#C0C0C0'], ['black', 'Black', '#000000'],
+  ['darkGray', 'Grey 50%', '#808080'], ['lightGray', 'Grey 25%', '#C0C0C0'], ['black', 'Black', '#000000'],
 ];
-const DX_ALIGN = /** @type {const} */ ([['left', 'Align left'], ['center', 'Center'], ['right', 'Align right'], ['justify', 'Justify']]);
+const DX_ALIGN = /** @type {const} */ ([['left', 'Align left', 'l'], ['center', 'Centre', 'e'], ['right', 'Align right', 'r'], ['justify', 'Justify', 'j']]);
 
 const DX_ICONS = (() => {
   const svg = (/** @type {string} */ d, more = '') => `<svg viewBox="0 0 16 16" width="16" height="16"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.5"/>${more}</svg>`;
@@ -23526,6 +23526,8 @@ const dx = {
   editState: null,
   /** The host was asked for the model. */
   opening: false,
+  /** The find bar opens with the editor. @type {'find' | 'replace' | null} */
+  findAfter: null,
   /** The scroller of the editor, its page and the parts (body, headers, footers) on it. @type {{ view: HTMLElement, page: HTMLElement, parts: HTMLElement[] } | null} */
   ed: null,
   /** @type {DocxModel | null} */
@@ -23579,7 +23581,8 @@ const dx = {
   find: null,
   /** The place on screen, taken along to the other mode. @type {{ text: string, nth: number, top: number, part: number } | null} */
   spot: null,
-  hintShown: false,
+  /** Until when dxPreviewHint is shown; 0 = not shown yet. */
+  hintUntil: 0,
 };
 
 // ----- frame and mode -----
@@ -23621,6 +23624,7 @@ function dxBuildFrame(view, msg) {
   }, true);
   listen(document, 'selectionchange', dxOnSelection);
   listen(app, 'keydown', dxOnAppKey);
+  listen(document, 'keydown', dxOnPreviewKey);
   onDispose(dxDispose);
   dxRefreshModes();
   return app;
@@ -23630,6 +23634,7 @@ function dxBuildFrame(view, msg) {
 function dxStart() {
   if (!dx.frame) return;
   if (dx.spot) dxPutSpot(docxState.view, dx.spot);
+  dxPreviewHint();
   if (getStateKey(DOCX_STATE_MODE_KEY) === 'edit' && dx.editState?.editable) dxChoose('edit', false);
 }
 
@@ -23651,7 +23656,7 @@ function dxRefreshModes() {
     const btn = frame.radios[m];
     btn.setAttribute('aria-checked', String(m === at));
     btn.tabIndex = m === at ? 0 : -1;
-    btn.title = m === 'preview' ? 'Preview: read the document' : off ? `Edit is not available: ${off}` : 'Edit: change the text, pictures and tables of the document';
+    btn.title = m === 'preview' ? 'Preview: read the document (a simple view: colours, sizes, alignment and headers are shown in Edit)' : off ? `Edit is not available: ${off}` : 'Edit: change the text, pictures and tables of the document';
   }
   if (off) frame.radios.edit.setAttribute('aria-disabled', 'true');
   else frame.radios.edit.removeAttribute('aria-disabled');
@@ -23689,6 +23694,7 @@ function dxChoose(mode, focus) {
 
 /** The Preview on screen, the editor away. */
 function dxToPreview() {
+  const changed = dx.version > 0;
   dxCloseEditor();
   setStateKey(DOCX_STATE_MODE_KEY, 'preview');
   dx.mode = 'preview';
@@ -23696,6 +23702,16 @@ function dxToPreview() {
   if (!docxState.view) return;
   docxState.view.hidden = false;
   if (dx.spot) dxPutSpot(docxState.view, dx.spot);
+  if (changed && !dx.hintUntil) {
+    dx.hintUntil = Date.now() + 12000;
+    dxPreviewHint();
+  }
+}
+
+/** Says once why the Preview looks plainer than Edit, also when the host sends the changed document meanwhile. */
+function dxPreviewHint() {
+  const ms = dx.hintUntil - Date.now();
+  if (ms > 0) dxSay('The Preview is a simple reading view. Colours, sizes, alignment, headers and footers are shown in Edit.', ms);
 }
 
 /** Everything of the editor ends (Preview, another init, error page). */
@@ -23713,7 +23729,7 @@ function dxCloseEditor() {
   dx.images.clear();
   for (const done of dx.reads.values()) done(null);
   dx.reads.clear();
-  Object.assign(dx, { ed: null, model: null, inflight: [], held: [], lost: false, unsure: false, typed: null, mine: [], clip: null, queue: [], ime: null, sel: null, next: null, look: null, find: null, opening: false });
+  Object.assign(dx, { ed: null, model: null, inflight: [], held: [], lost: false, unsure: false, typed: null, mine: [], clip: null, queue: [], ime: null, sel: null, next: null, look: null, find: null, opening: false, findAfter: null });
   dxImeOver();
   for (const done of dx.after.splice(0)) done(false);
 }
@@ -23785,6 +23801,7 @@ function dxOnModel(msg) {
   if ('error' in msg && msg.error) {
     const { reason } = msg.error;
     dx.opening = false;
+    dx.findAfter = null;
     if (dx.mode === 'edit') dxToPreview();
     else setStateKey(DOCX_STATE_MODE_KEY, 'preview');
     dxRefreshModes();
@@ -23822,6 +23839,11 @@ function dxOnModel(msg) {
     const at = document.activeElement;
     if (!at || at === document.body || at === dx.frame.radios.edit || docxState.view?.contains(at)) dxFocus();
     if (model.hints.length) dxHint(model.hints);
+    if (dx.findAfter) {
+      dxFindShow(true, dx.findAfter === 'replace');
+      dxSay('Find works in Edit, so Edit was opened. The file has not changed.');
+    }
+    dx.findAfter = null;
   } else {
     view.scrollTop = scrollTop;
     if (sel) {
@@ -24418,6 +24440,14 @@ function dxTight(sel) {
   return last ? { from: sel.from, to: { p: dxIdOf(last), o: dxLen(last) } } : sel;
 }
 
+/** The selection without the spaces at its ends (a double click on Windows also takes the space after the word). @param {DxSel} sel @returns {DxSel} */
+function dxBare(sel) {
+  const p = sel.from.p === sel.to.p && dxPara(sel.from.p);
+  const text = p ? dxText(p).slice(sel.from.o, sel.to.o) : '';
+  if (!text.trim()) return sel;
+  return { from: { p: sel.from.p, o: sel.to.o - text.trimStart().length }, to: { p: sel.to.p, o: sel.from.o + text.trimEnd().length } };
+}
+
 function dxOnSelection() {
   if (!dx.ed || dx.ime || !dx.ed.page.contains(document.activeElement)) return;
   const old = dx.sel;
@@ -24749,6 +24779,16 @@ function dxOnAppKey(e) {
   e.stopPropagation();
 }
 
+/** Find is a tool of Edit: its keys open Edit from the Preview. @param {KeyboardEvent} e */
+function dxOnPreviewKey(e) {
+  if (dx.mode !== 'preview' || e.isComposing || !(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || !/^[fh]$/i.test(e.key)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (!dx.editState?.editable) return dxSay(`Find works only in Edit. ${dx.editState?.reason || 'This file cannot be edited here.'}`);
+  dx.findAfter = e.key.toLowerCase() === 'h' ? 'replace' : 'find';
+  dxChoose('edit', true);
+}
+
 /** @param {KeyboardEvent} e */
 function dxOnKey(e) {
   if (e.isComposing || e.key === 'Process') return;
@@ -24756,10 +24796,12 @@ function dxOnKey(e) {
   const ctrl = mod && !e.altKey;
   const key = e.key.toLowerCase();
   const digit = /^Digit(\d)$/.exec(e.code)?.[1];
+  const align = DX_ALIGN.find((a) => a[2] === key)?.[0];
   /** @type {(() => void) | null} */
   let run = null;
   if (ctrl && !e.shiftKey && 'biu'.includes(key) && key.length === 1) run = () => dxToggle(key === 'b' ? 'bold' : key === 'i' ? 'italic' : 'underline');
   else if (ctrl && e.shiftKey && key === 'x') run = () => dxToggle('strike');
+  else if (ctrl && !e.shiftKey && align) run = () => dxSetPara({ align });
   else if (ctrl && !e.shiftKey && key === 'k') run = () => dxLinkDialog();
   else if (ctrl && e.shiftKey && digit === '7') run = () => dxList('number');
   else if (ctrl && e.shiftKey && digit === '8') run = () => dxList('bullet');
@@ -25228,7 +25270,7 @@ function dxHighlightMenu(btn) {
 /** @param {HTMLElement} btn */
 function dxAlignMenu(btn) {
   const glyphs = [TOOL_ICONS.alignLeft, TOOL_ICONS.alignCenter, TOOL_ICONS.alignRight, DX_ICONS.justify];
-  dxMenu(btn, 'Alignment', DX_ALIGN.map(([align, label], i) => ({ icon: glyphs[i], label, checked: dx.look?.align === align, run: () => dxSetPara({ align }) })));
+  dxMenu(btn, 'Alignment', DX_ALIGN.map(([align, label, key], i) => ({ icon: glyphs[i], label, hint: `${IS_MAC ? 'Cmd' : 'Ctrl'}+${key.toUpperCase()}`, checked: dx.look?.align === align, run: () => dxSetPara({ align }) })));
 }
 
 /** @param {HTMLElement} btn */
@@ -25466,7 +25508,7 @@ function dxLinkDialog() {
     await dxSettled();
     const got = dxSelection();
     if (!got || !dxCanEdit()) return;
-    const sel = dxTight(got);
+    const sel = dxBare(dxTight(got));
     const p = dxPara(sel.from.p);
     const look = await dxRead({ kind: 'state', ...dxEnds(sel) });
     if (!p || !look) return;
@@ -25482,10 +25524,10 @@ function dxLinkDialog() {
         ...(withText ? [{ key: 'text', label: 'Text', value: text, hint: 'The words to click' }] : []),
       ],
       look.link ? 'Change' : 'Insert',
-      (v) => {
+      (v, changed) => {
         const url = /^(www\.|[\w-]+(\.[\w-]+)+(\/|$))/i.test(v.url) ? `https://${v.url}` : /^[^\s@/:]+@[^\s@/:]+\.\w+$/.test(v.url) ? `mailto:${v.url}` : v.url;
         if (!/^(https?:\/\/[^/]|mailto:[^@]+@|tel:\+?\d|ftp:\/\/[^/]|#[^#])/i.test(url) || /\s/.test(url)) return 'Type an address, for example https://example.com, name@example.com or tel:+441234567.';
-        dxDo(() => dxStep({ kind: 'link', ...dxEnds(sel), url, ...(withText && (v.text !== text || empty) ? { text: v.text || url } : {}) }));
+        dxDo(() => dxStep({ kind: 'link', ...dxEnds(sel), url, ...(withText && (changed.has('text') || empty) ? { text: v.text || url } : {}) }));
         return '';
       },
       undefined,
@@ -25900,7 +25942,10 @@ function dxFindPaint() {
   const n = matches.length;
   find.count.textContent = !find.input.value ? '' : !n ? 'No matches' : `${now < 0 ? '' : `${(now + 1).toLocaleString('en-US')} of `}${n.toLocaleString('en-US')}${more ? '+' : ''}`;
   find.count.classList.toggle('fv-find-bad', !!find.input.value && !n);
-  find.one.disabled = find.all.disabled = !n || !dxCanEdit();
+  const off = !n || !dxCanEdit();
+  // A button that is switched off would drop the focus: Escape must still close the bar.
+  if (off && [find.one, find.all].some((b) => b === document.activeElement)) find.input.focus({ preventScroll: true });
+  find.one.disabled = find.all.disabled = off;
   if (!n) return;
   const marks = new Highlight();
   matches.slice(0, 2000).forEach((m, i) => {
@@ -26058,6 +26103,7 @@ const PDF_ICONS = {
  * @property {(() => void) & { cancel(): void, flush(): void }} saveSoon
  * @property {EditState | undefined} editState undefined: the host cannot edit PDF files
  * @property {PdfEditor | null} edit set while the Edit side is on
+ * @property {boolean} editWanted Edit was chosen before the PDF was loaded
  * @property {boolean} editAsked waiting for the editModel
  * @property {ReturnType<typeof setTimeout> | undefined} sayTimer
  * @property {Set<any>} editTasks pdf.js documents of the edited states
@@ -26108,6 +26154,7 @@ function showPdf(msg) {
     saveSoon: debounce(() => pdfSaveView(view), PDF_SAVE_DELAY_MS),
     editState: msg.editState,
     edit: null,
+    editWanted: false,
     editAsked: false,
     sayTimer: undefined,
     editTasks: new Set(),
@@ -26427,6 +26474,7 @@ function pdfShowDocument(view, viewerLib, pdfDocument) {
   dom.pageInput.disabled = false;
   for (const btn of [dom.zoomOutBtn, dom.zoomLabel, dom.zoomInBtn, dom.fitWidthBtn, dom.fitPageBtn, dom.findBtn, dom.moreBtn]) btn.disabled = false;
   pdfUpdatePageControls(view, 1);
+  if (view.editWanted) peSwitch(view, true);
   peUpdateSwitch(view);
   // Not away from a tool the user is in (the "More" menu, the outline button).
   if (document.activeElement === document.body) pdfFocusQuietly(dom.container);
@@ -27339,9 +27387,9 @@ function peUpdateSwitch(view) {
   const { modes } = view.dom;
   const why = peWhyNot(view);
   modes.group.hidden = !view.editState;
-  modes.edit.setAttribute('aria-disabled', String(!!why || !view.pdfDocument));
+  modes.edit.setAttribute('aria-disabled', String(!!why));
   modes.edit.title = why || 'Fill in forms, add comments, change the pages';
-  for (const [btn, on] of /** @type {[HTMLButtonElement, boolean][]} */ ([[modes.preview, !view.edit], [modes.edit, !!view.edit]])) {
+  for (const [btn, on] of /** @type {[HTMLButtonElement, boolean][]} */ ([[modes.preview, !view.edit && !view.editWanted], [modes.edit, !!view.edit || view.editWanted]])) {
     btn.setAttribute('aria-checked', String(on));
     btn.tabIndex = on ? 0 : -1;
   }
@@ -27349,14 +27397,21 @@ function peUpdateSwitch(view) {
 
 /** @param {PdfView} view @param {boolean} on */
 function peSwitch(view, on) {
+  view.editWanted = false;
   if (!on) {
     if (view.edit) void peStop(view.edit);
+    else peUpdateSwitch(view);
     return;
   }
-  if (view.edit || view.editAsked || !view.pdfDocument) return;
+  if (view.edit || view.editAsked) return;
   const why = peWhyNot(view);
   if (why) {
     pdfSay(view, why);
+    return;
+  }
+  if (!view.pdfDocument) {
+    view.editWanted = true; // starts when the PDF is loaded
+    peUpdateSwitch(view);
     return;
   }
   view.editAsked = true;
@@ -28735,7 +28790,7 @@ function peSignature(pe) {
   const pad = h('div', { class: 'pe-pad', role: 'img', 'aria-label': 'Field to draw your signature with the mouse, a pen or a finger' });
   const name = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field pe-sign-name', type: 'text', maxlength: '80', autocomplete: 'off', placeholder: 'Or type your name', 'aria-label': 'Or type your name' }));
   const typed = h('div', { class: 'pe-sign-typed', 'aria-hidden': 'true' });
-  const add = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-btn', type: 'button', onclick: () => insert() }, 'Add to Page'));
+  const add = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-btn', type: 'button', onclick: () => insert() }, 'Add to page'));
   const style = () => ({ ...pe.styles.ink, color, width: 2.2, opacity: 1 });
   const show = () => {
     typed.textContent = name.value;
@@ -28808,11 +28863,11 @@ function peSignature(pe) {
       show();
     } }, 'Clear')),
   ], [
+    add,
     h('button', { class: 'fv-btn fv-btn-secondary', type: 'button', onclick: () => {
       peCloseFloat();
       peAskFile('image/*', (file) => void peAddPicture(pe, file, true));
-    } }, 'Use a Picture…'),
-    add,
+    } }, 'Use a picture…'),
   ]);
   show();
 }
@@ -28941,13 +28996,13 @@ function peKeepTab(el, e) {
   all[(at + (e.shiftKey ? -1 : 1) + all.length) % all.length]?.focus();
 }
 
-/** @param {PdfEditor} pe @param {string} title @param {(Node | null)[]} body @param {Node[]} buttons the last one is the answer of Enter */
+/** @param {PdfEditor} pe @param {string} title @param {(Node | null)[]} body @param {Node[]} buttons the first one is the answer of Enter */
 function peDialog(pe, title, body, buttons) {
   peCommit(pe);
   peCloseFloat();
   const back = /** @type {HTMLElement | null} */ (document.activeElement);
   const cancel = h('button', { class: 'fv-btn fv-btn-secondary', type: 'button', onclick: () => leave() }, 'Cancel');
-  const box = h('div', { class: 'pe-dialog fv-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1' }, h('h2', { class: 'fv-dialog-title' }, title), ...body, h('div', { class: 'pe-dialog-buttons' }, cancel, ...buttons));
+  const box = h('div', { class: 'pe-dialog fv-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1' }, h('h2', { class: 'fv-dialog-title' }, title), ...body, h('div', { class: 'pe-dialog-buttons' }, ...buttons, cancel));
   const el = h('div', { class: 'pe-modal' }, box);
   const leave = () => {
     peCloseFloat();
@@ -28960,7 +29015,7 @@ function peDialog(pe, title, body, buttons) {
     if (e.isComposing) return;
     if (e.key === 'Escape') leave();
     else if (e.key === 'Tab') peKeepTab(box, e);
-    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) /** @type {HTMLButtonElement} */ (buttons.at(-1)).click();
+    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) /** @type {HTMLButtonElement} */ (buttons[0]).click();
     else return;
     e.preventDefault();
     e.stopPropagation();
@@ -29117,10 +29172,11 @@ function peOptions(pe) {
   if (type === 'highlight' || type === 'ink') parts.push(select('opacity', 'Opacity', [0.25, 0.5, 0.75, 1].map((v) => [v, `${v * 100}%`])));
   if (type === 'ink') parts.push(select('width', 'Line width', PE_WIDTHS.map((v) => [v, `${v} pt`])));
   if (type === 'text') {
+    const mod = IS_MAC ? 'Cmd' : 'Ctrl';
     parts.push(
       select('font', 'Font', Object.entries(PE_FONT_NAMES)),
       select('size', 'Text size', PE_TEXT_SIZES.map((v) => [v, String(v)])),
-      h('span', { class: 'fv-group', role: 'group', 'aria-label': 'Style' }, toggle('bold', true, 'Bold', PE_ICONS.bold), toggle('italic', true, 'Italic', PE_ICONS.italic)),
+      h('span', { class: 'fv-group', role: 'group', 'aria-label': 'Style' }, toggle('bold', true, `Bold (${mod}+B)`, PE_ICONS.bold), toggle('italic', true, `Italic (${mod}+I)`, PE_ICONS.italic)),
       h('span', { class: 'fv-group', role: 'group', 'aria-label': 'Alignment' }, toggle('align', 'left', 'Align left', PE_ICONS.left), toggle('align', 'center', 'Centre', PE_ICONS.center), toggle('align', 'right', 'Align right', PE_ICONS.right)),
     );
   }
@@ -29293,6 +29349,16 @@ function peOnKeyDown(pe, e) {
     return take();
   }
   const inUi = target instanceof Element && !!target.closest('.fv-menu, .fv-dialog, .pe-pages');
+  if (ctrl && !e.altKey && !e.shiftKey && /^[biu]$/i.test(key)) {
+    // The text box that is typed in or selected. (Ctrl+U: a PDF text box has no underline, and VS Code must not take the key.)
+    const one = !typing && !inUi && pe.selected.size === 1 ? peFind(pe, [...pe.selected][0])?.annot : null;
+    const look = target instanceof Element && target.closest('.pe-typing') ? pe.draft?.look : one?.type === 'text' && one.can.includes('style') ? peLookOf(one) : null;
+    if (look) {
+      const style = key.toLowerCase() === 'b' ? 'bold' : key.toLowerCase() === 'i' ? 'italic' : null;
+      if (style) peSetStyle(pe, style, !look[style]);
+      return take();
+    }
+  }
   if (typing || inUi) {
     // Page keys belong to what has the focus here; the shortcuts with Ctrl stay those of the view.
     return !ctrl && !['Escape', 'F3'].includes(key);
@@ -30626,7 +30692,10 @@ function pptxOnKeyDown(event) {
     if (event.key === '+' || event.key === '=') pptxZoomBy(1);
     else if (event.key === '-' || event.key === '_') pptxZoomBy(-1);
     else if (event.key === '0') pptxSetZoom('fit');
-    else if ((event.key === 'a' || event.key === 'A') && !editable && !event.shiftKey) {
+    else if (/^[fh]$/i.test(event.key) && !event.shiftKey && !pte.on) {
+      event.stopPropagation();
+      pteStart(true);
+    } else if ((event.key === 'a' || event.key === 'A') && !editable && !event.shiftKey) {
       // Select all = the text of the current slide (or of the notes when they have the focus), not the toolbar.
       const scope = target && dom.notes.contains(target) ? dom.notesBody : dom.slideEl;
       if (!scope) return;
@@ -32934,6 +33003,7 @@ const pte = {
   on: false,
   /** startEdit is on its way. */
   starting: false,
+  findAfter: false,
   /** Something changed since the last init: the host sends a new one when the editor closes. */
   changed: false,
   version: 0,
@@ -33120,10 +33190,12 @@ function pteCommand(id) {
 
 // ----- editing: start and end -----
 
-function pteStart() {
+/** @param {boolean} [find] opens the find bar with the editor (Ctrl+F in the Preview) */
+function pteStart(find = false) {
+  pte.findAfter = find;
   if (pte.on || pte.starting) return;
   if (!pte.state?.editable) {
-    pteFlash(pte.state?.reason || 'This file cannot be edited.');
+    pteFlash(`${find ? 'Find works only in Edit. ' : ''}${pte.state?.reason || 'This file cannot be edited.'}`);
     return;
   }
   pte.starting = true;
@@ -33174,6 +33246,10 @@ function pteOnModel(msg) {
   if (!again) {
     dom.live.textContent = 'Edit mode. Tab selects the objects of the slide.';
     if (dom.app.contains(document.activeElement) && !dom.toolbar.contains(document.activeElement)) dom.stage.focus({ preventScroll: true });
+    if (pte.findAfter) {
+      pteFindOpen();
+      pteFlash('Find works in Edit, so Edit was opened. The file has not changed.', true);
+    }
   }
 }
 
@@ -35673,6 +35749,10 @@ function pteFlash(text, quiet) {
   flash.setAttribute('role', quiet ? 'status' : 'alert');
   flash.textContent = text;
   flash.hidden = false;
+  // Below the find bar: it must not cover the fields.
+  flash.style.top = '';
+  const bar = pte.find.bar?.getBoundingClientRect();
+  if (bar) flash.style.top = `${bar.bottom - (flash.offsetParent?.getBoundingClientRect().top ?? 0) + 8}px`;
   clearTimeout(pte.flashTimer);
   pte.flashTimer = window.setTimeout(() => (flash.hidden = true), Math.max(PTE_FLASH_MS, text.length * 70));
 }
@@ -35704,7 +35784,7 @@ function pteDialog(o) {
       h('h2', { class: 'fv-dialog-title' }, o.title),
       h('p', { class: 'pptx-dialog-text' }, o.label),
       field,
-      h('div', { class: 'pptx-dialog-buttons' }, h('button', { class: 'fv-btn fv-btn-secondary', type: 'button', onclick: () => end(null) }, 'Cancel'), h('button', { class: 'fv-btn', type: 'submit' }, 'OK')),
+      h('div', { class: 'pptx-dialog-buttons' }, h('button', { class: 'fv-btn', type: 'submit' }, 'OK'), h('button', { class: 'fv-btn fv-btn-secondary', type: 'button', onclick: () => end(null) }, 'Cancel')),
     );
     const cover = h('div', { class: 'pptx-cover', onpointerdown: (/** @type {Event} */ e) => e.target === cover && end(null) }, dialog);
     dialog.addEventListener('keydown', (e) => {
@@ -35792,6 +35872,8 @@ function pteBuildFind() {
   );
   f.update = () => {
     count.textContent = !f.query ? '' : !f.matches.length ? 'No results' : `${f.at + 1 || '?'} of ${f.matches.length}${f.more ? '+' : ''}`;
+    // A button that is switched off would drop the focus: Escape must still close the bar.
+    if (!f.matches.length && [one, all].some((b) => b === document.activeElement)) input.focus({ preventScroll: true });
     one.disabled = all.disabled = !f.matches.length;
   };
   bar.addEventListener('keydown', (e) => {

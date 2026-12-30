@@ -189,14 +189,14 @@ H.suite('markdown: font settings of the preview (L2)', ({ test }) => {
         const preview = await view.eval(() => {
           const li = document.querySelectorAll('.md-article li')[99];
           const probe = document.createElement('span');
-          probe.textContent = '100.';
+          probe.textContent = '100. '; // a mark ends with a space
           probe.style.cssText = 'position:absolute;white-space:pre';
           li.append(probe);
           const width = probe.getBoundingClientRect().width;
           probe.remove();
           return { width, indent: li.getBoundingClientRect().left - li.parentElement.getBoundingClientRect().left };
         });
-        if (!fontSize) assert.equal(preview.indent, 36);
+        if (!fontSize && process.env.FS_TEST_FONTS !== 'wide') assert.equal(preview.indent, 36);
         assert.ok(preview.indent >= preview.width, `${fontSize}: ${JSON.stringify(preview)}`);
         await toEdit(view);
         const edit = await view.eval(() => {

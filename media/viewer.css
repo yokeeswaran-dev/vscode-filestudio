@@ -2640,7 +2640,7 @@ body.vscode-reduce-motion .fv-status-stats {
   --md-page-top: 40px;
   --md-gap: var(--md-size); /* between two blocks of text */
   --md-gap-card: calc(var(--md-size) * 1.25); /* around code, tables, quotes, notes */
-  --md-indent: calc(var(--md-size) * 2.25); /* of a list: room for a number of three digits */
+  --md-indent: max(calc(var(--md-size) * 2.25), 4.15ch); /* of a list: room for a number of three digits, also in wide letters */
   --md-box: max(14px, var(--md-size)); /* of a task */
   --md-line: color-mix(in srgb, var(--fs-ink) 18%, var(--fs-page)); /* edges of cards and tables */
   --md-heading: color-mix(in srgb, var(--fs-ink) 50%, var(--fs-pole));
@@ -6971,7 +6971,7 @@ select.pe-input {
 
 /* ----- PDF: EDITING, PAGES PANEL ----- */
 .pe-pages {
-  width: 232px;
+  width: 256px;
 }
 .pe-pages-bar {
   position: sticky;

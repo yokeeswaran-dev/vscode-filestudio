@@ -241,7 +241,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       assert.ok(tb, 'the toolbar is shown');
       assert.equal(tb.role, 'toolbar');
       assert.equal(tb.label, 'Formatting');
-      for (const name of ['Bold', 'Italic', 'Underline', 'Font colour', 'Fill colour', 'Borders', 'Align left', 'Center', 'Align right', 'Align top', 'Align middle', 'Align bottom', 'Wrap text', 'Number format', 'Merge cells', 'Insert row', 'Delete row', 'Insert column', 'Delete column']) {
+      for (const name of ['Bold', 'Italic', 'Underline', 'Font colour', 'Fill colour', 'Borders', 'Align left', 'Centre', 'Align right', 'Align top', 'Align middle', 'Align bottom', 'Wrap text', 'Number format', 'Merge cells', 'Insert row', 'Delete row', 'Insert column', 'Delete column']) {
         assert.ok(tb.buttons.includes(name), `toolbar has ${name}`);
       }
       await g.goto('A2');
@@ -254,7 +254,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       assert.deepEqual(lastIntent(host).delta, { italic: true });
       await tbClick(view, 'Underline');
       assert.deepEqual(lastIntent(host).delta, { underline: 'single' });
-      await tbClick(view, 'Center');
+      await tbClick(view, 'Centre');
       assert.deepEqual(lastIntent(host).delta, { hAlign: 'center' });
       await tbClick(view, 'Align bottom');
       assert.deepEqual(lastIntent(host).delta, { vAlign: 'bottom' });
@@ -1609,7 +1609,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
         await view.page.setViewport({ width, height: 700 });
         await view.settle();
         const shown = (await toolbar(view)).buttons;
-        assert.ok(['Align left', 'Center', 'Align right', 'Number format', 'Borders'].every((l) => shown.includes(l)), `${width}: ${shown}`);
+        assert.ok(['Align left', 'Centre', 'Align right', 'Number format', 'Borders'].every((l) => shown.includes(l)), `${width}: ${shown}`);
       }
       assert.ok(!(await toolbar(view)).buttons.includes('Wrap text'));
     }));

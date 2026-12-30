@@ -2429,11 +2429,10 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     } else {
       if (a.ref.box !== b.ref.box) throw blocked('The selection starts and ends in different table cells or parts of the document. Select text inside one of them.');
       if (a.info.sect) throw blocked('The selection contains a section break. It holds the page settings, so FileStudio keeps it.');
-      const [l, g1] = this.cut(a.info.segs, from.o, a.info.len);
-      const [, g2, r] = this.cut(b.info.segs, 0, to.o);
-      // With an empty head, marks before the first character belong to `r` or `g2` (cut keeps them in the part that is not used).
-      const lead = this.cut(b.info.segs, 0, to.o)[0];
-      [left, gone, right] = [l, [...g1, ...g2], [...lead, ...r]];
+      // tail / lead: the marks at the end of the first and at the start of the last paragraph.
+      const [l, g1, tail] = this.cut(a.info.segs, from.o, a.info.len);
+      const [lead, g2, r] = this.cut(b.info.segs, 0, to.o);
+      [left, gone, right] = [l, [...g1, ...g2], r];
       const end = b.ref.box.k.indexOf(b.ref.el);
       removed = end - at + 1;
       const between: Seg[] = [];
@@ -2451,7 +2450,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         else if (MARKS.has(node.n)) between.push({ w: NO_WRAP, n: [node] });
         else throw blocked(LOCKED_BLOCK);
       }
-      marks = [...this.drop(g1), ...this.drop(between), ...this.drop(g2)];
+      // In the order of the file, so that no mark ends before it starts.
+      marks = [g1, tail, between, lead, g2].flatMap((segs) => this.drop(segs));
       gone.push(...between);
     }
 
@@ -3392,6 +3392,27 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   }
 }
 
+/** Pairs of marks (bookmark, comment, permission) that were complete in the file stay complete, in the right order; no comment loses its place. */
+function checkMarks(before: string, after: string, name: string): void {
+  const read = (xml: string): { pairs: Map<string, string>; refs: Set<string> } => {
+    const pairs = new Map<string, string>();
+    const refs = new Set<string>();
+    for (const [, kind, end, id] of xml.matchAll(/<w:(bookmark|commentRange|perm|commentReference)(Start|End|)(?=\s)[^>]*?\sw:id="([^"]*)"/g)) {
+      if (!end) refs.add(id);
+      else pairs.set(`${kind} ${id}`, (pairs.get(`${kind} ${id}`) ?? '') + end);
+    }
+    return { pairs, refs };
+  };
+  const a = read(before);
+  const b = read(after);
+  for (const [key, now] of b.pairs) {
+    const old = a.pairs.get(key);
+    if (now !== 'StartEnd' && now !== old && (old === undefined || old === 'StartEnd')) throw new Error(`the ${key} is not complete in ${name}`);
+  }
+  // A comment goes only together with both ends of its range.
+  for (const id of a.refs) if (!b.refs.has(id) && b.pairs.has(`commentRange ${id}`)) throw new Error(`the comment ${id} has no reference in ${name}`);
+}
+
 const withoutIds = (html: string): string => html.replace(/ data-b="\d+"/g, '').replace(/\0\d+\0/g, '\0');
 
 /** The parts at one moment, as text. */
@@ -3426,6 +3447,10 @@ class DocxSnapshot implements EngineSnapshot {
       const data = await readEntry(zip, entry, o.onYield);
       if (Buffer.compare(data, typeof want === 'string' ? Buffer.from(want, 'utf8') : want) !== 0) throw new Error(`the part ${name} differs in the saved file`);
       if (typeof want === 'string') checkXml(want, name);
+    }
+    for (const [name, text] of this.changed) {
+      const entry = this.zip.get(name);
+      if (entry) checkMarks((await readEntry(this.zip, entry, o.onYield)).toString('utf8'), text, name);
     }
     await this.verifyLinks(zip, names);
     if (o.purpose === 'backup') return;
@@ -3568,9 +3593,13 @@ function settle(node: XNode, accept: boolean): XNode[] {
   }
 }
 
-/** Bookmarks and comment marks inside content that goes away. */
+/** Bookmarks, permissions and comment marks inside content that goes away. */
 function marksIn(el: XEl): XNode[] {
-  return kids(el).flatMap((k) => (/^w:(bookmark|commentRange)(Start|End)$/.test(k.n) ? [k] : marksIn(k)));
+  return kids(el).flatMap((k) => {
+    if (/^w:(bookmark|commentRange|perm)(Start|End)$/.test(k.n)) return [k];
+    if (k.n === 'w:r' && kid(k, 'w:commentReference')) return [withKids(k, k.k.filter((x) => isEl(x) && (x.n === 'w:rPr' || x.n === 'w:commentReference')))];
+    return marksIn(k);
+  });
 }
 
 /** Accepts or rejects the changes in a list of blocks, with removed paragraph marks and table rows. */

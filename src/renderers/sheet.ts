@@ -14386,9 +14386,11 @@ calcMath('FACTDOUBLE', (x) => {
 const calcChoose = (n: number, k: number): number => {
   let out = 1;
   const m = Math.min(k, n - k);
-  for (let i = 1; i <= m; i++) out = out > 1e280 ? out * ((n - m + i) / i) : (out * (n - m + i)) / i;
+  for (let i = 1; i <= m && out < Infinity; i++) out = out > 1e280 ? out * ((n - m + i) / i) : (out * (n - m + i)) / i;
   return out < 2 ** 53 ? Math.round(out) : out;
 };
+/** DB, DDB, CUMIPMT and CUMPRINC take one step per period: a file must not make them run for minutes. */
+const CALC_PERIODS = 100_000;
 /** Largest 32-bit number: from here many functions give an error. */
 const CALC_INT = 2 ** 31 - 1;
 const calcCounts = (n: number, k: number): [number, number] => {
@@ -14447,10 +14449,10 @@ calcDefine('LCM', 'r+', (a, ev) => {
 });
 calcDefine('MULTINOMIAL', 'r+', (a, ev) => {
   const list = calcWholeList(a, ev);
+  if (list.reduce((x, y) => x + y, 0) > 170) throw ERR.NUM; // first: calcChoose takes one step per count
   let out = 1;
   let n = 0;
   for (const k of list) out *= calcChoose((n += k), k);
-  if (n > 170) throw ERR.NUM;
   if (n > 20) throw CALC_UNSUPPORTED; // Excel calculates it from factorials with a visible rounding error
   return calcFinite(out);
 });
@@ -15815,18 +15817,22 @@ const calcPeriod = ([, per, n]: number[]): boolean => {
 calcMoney('IPMT', 'nnnn?nn', FML_IPMT, calcPeriod);
 calcMoney('PPMT', 'nnnn?nn', FML_PPMT, calcPeriod);
 calcMoney('ISPMT', 'nnnn', FML_ISPMT);
-calcMoney('CUMIPMT', 'iiiiii', FML_CUMIPMT, ([rate, n, pv, from, to]) => rate > 0 && n > 0 && pv > 0 && from >= 1 && to >= from && to <= n);
-calcMoney('CUMPRINC', 'iiiiii', FML_CUMPRINC, ([rate, n, pv, from, to]) => rate > 0 && n > 0 && pv > 0 && from >= 1 && to >= from && to <= n);
+const calcCumulative = ([rate, n, pv, from, to]: number[]): boolean => {
+  if (to - from > CALC_PERIODS) throw CALC_UNSUPPORTED;
+  return rate > 0 && n > 0 && pv > 0 && from >= 1 && to >= from && to <= n;
+};
+calcMoney('CUMIPMT', 'iiiiii', FML_CUMIPMT, calcCumulative);
+calcMoney('CUMPRINC', 'iiiiii', FML_CUMPRINC, calcCumulative);
 calcMoney('SLN', 'nnn', (cost: number, salvage: number, life: number) => (life === 0 ? new Error('#DIV/0!') : (cost - salvage) / life));
 calcMoney('SYD', 'nnnn', (cost: number, salvage: number, life: number, per: number) => ((cost - salvage) * (life - per + 1) * 2) / (life * (life + 1)), ([, , life, per]) => life > 0 && per > 0 && per <= life);
 calcMoney('DDB', 'nnnn?n', FML_DDB, ([cost, salvage, life, per]) => {
-  if (per > 0 && per < 1) throw CALC_UNSUPPORTED;
+  if ((per > 0 && per < 1) || Math.min(life, per) > CALC_PERIODS) throw CALC_UNSUPPORTED;
   return cost >= 0 && salvage >= 0 && life > 0 && per >= 1 && per <= life;
 });
 calcDefine('DB', 'nnnn?n', ([cost, salvage, life, per, month = 12]) => {
   const n = Math.trunc(per);
   const last = Math.trunc(life);
-  if (per > 0 && per < 1) throw CALC_UNSUPPORTED;
+  if ((per > 0 && per < 1) || Math.min(life, per) > CALC_PERIODS) throw CALC_UNSUPPORTED;
   if (cost < 0 || salvage < 0 || last < 1 || n < 1 || month < 1 || month > 12 || n > last + (month < 12 ? 1 : 0)) throw ERR.NUM;
   if (cost === 0) return 0;
   const rate = calcRound(1 - (salvage / cost) ** (1 / last), 3, 'half');

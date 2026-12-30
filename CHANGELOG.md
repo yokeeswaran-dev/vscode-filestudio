@@ -46,6 +46,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Find and Replace** with match case and whole word. **Replace all** is one undo step.
 - **Tables:** insert a table, add and delete rows and columns. **Pictures:** insert, replace, delete, change the size and the
   description, copy, cut and paste in the same document.
+- **Alignment keys** as in Word: Ctrl+L, Ctrl+E, Ctrl+R and Ctrl+J.
+- **Ctrl+F in the Preview** opens Edit with the find bar.
+- The Preview is a simple reading view: colours, sizes, alignment, headers and footers are shown in Edit. FileStudio says so when
+  you go back to the Preview after a change.
 - **Links, page breaks, horizontal lines, headers and footers.** The toolbar shows the **number of words**.
 - **Comments** are shown in a panel. **Tracked changes** are shown, and you can accept or reject one or all of them.
 - Not possible yet: text in text boxes, content controls, footnotes and comments; merge or split table cells; crop or move a
@@ -62,7 +66,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Fill in forms:** text fields, check boxes, radio buttons, dropdowns and lists. Scripts in a form are not run; FileStudio
   tells you when a form has one, and which fields keep their old value because a script calculates them.
 - **Mark text:** highlight, underline and strike through, with the mouse or on a match of Find.
-- **Add** text boxes (font, size, colour, bold, italic, alignment), drawings, pictures, notes and a **signature** that you
+- **Add** text boxes (font, size, colour, alignment, bold with Ctrl+B, italic with Ctrl+I), drawings, pictures, notes and a **signature** that you
   draw, type or take from a picture. The signature is a picture, not a digital signature.
 - **Change, move, resize or delete** what you added, also after you closed the file, and most comments of other programs.
 - **Pages:** turn, move and delete pages, insert pages from another PDF, and save some pages as a new PDF. The content of a
@@ -86,7 +90,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   object is in line with others.
 - **Insert** text boxes, shapes, lines, arrows and pictures. Change the fill, the line and the order. **Replace a picture** and
   keep its place, or write its alternative text.
-- **Find and replace** in all slides, tables and notes. **Replace all** is one undo step.
+- **Find and replace** in all slides, tables and notes. **Replace all** is one undo step. Ctrl+F in the Preview opens Edit with
+  the find bar.
 - **Tables:** add and delete rows and columns.
 - Not possible yet: move an object inside a group, change SmartArt, charts, equations, fields, animations, layouts and
   masters, merge or split table cells, and paste an object on another slide. FileStudio keeps these parts as they are. Text
@@ -95,6 +100,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - New settings **FileStudio > Pptx: Editing** (`fileStudio.pptx.editing`) and **FileStudio > Pptx: Backup On Save**
   (`fileStudio.pptx.backupOnSave`), both on by default.
 
+### Changed
+
+#### Spreadsheets (`.xlsx`)
+
+- The toolbar and the colour menu use British words, as the other texts do: **Centre** and **Grey**.
+
 ### Fixed
 
 #### PowerPoint (`.pptx`)
@@ -102,6 +113,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Text in placeholders had the wrong size, colour or font in some presentations.
 - Space before and after a paragraph was about 80 times too big when the file gives it in percent.
 - Superscript and subscript have the smaller size of PowerPoint.
+- A chart is drawn again when you open the file again after VS Code kept an empty FileStudio program file.
 
 #### Spreadsheets (`.xlsx`)
 
@@ -113,10 +125,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Edit: a zoom in a short file no longer scrolls the page down to a cursor that you did not place there yourself.
 - A very large file that starts in Edit or Text edit shows its first Preview sooner.
 - A diagram is drawn again when you open the file again after VS Code kept an empty FileStudio program file.
-
-#### PowerPoint (`.pptx`)
-
-- A chart is drawn again when you open the file again after VS Code kept an empty FileStudio program file.
+- Numbered lists: a number of three digits is no longer cut off in a large file when the font has wide letters.
 
 ## [0.2.4] - 2026-12-27
 
