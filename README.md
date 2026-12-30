@@ -1,11 +1,20 @@
 # FileStudio – Excel, CSV, Word, PDF & PowerPoint Viewer for VS Code
 
-**Open `.xlsx`, `.csv`, `.docx`, `.pdf`, `.pptx` and `.md` files right inside VS Code, and edit Excel, CSV, Word, PowerPoint and Markdown files.**
+**Open and edit `.xlsx`, `.csv`, `.docx`, `.pptx` and `.md` files right inside VS Code. In `.pdf` files, fill in forms, add comments and change the pages.**
 No Microsoft Office, no LibreOffice, no browser: click the file and work with it next to your code.
 
 ⚡ Fast · 🔒 Offline and private · 🎨 Follows your VS Code theme · ⌨️ Keyboard and screen-reader friendly
 
-![An Excel workbook in FileStudio, with the toolbar, the formula bar, sheet tabs and the status bar](assets/screenshots/spreadsheet.png)
+![An Excel workbook in FileStudio: data bars, colours that follow the values, and an open drop-down list](assets/screenshots/spreadsheet.png)
+
+**Edit Word, PowerPoint and PDF files**, without Microsoft Office. Light or dark, as your VS Code theme.
+
+![A Word document in Edit, with the format bar, coloured and highlighted text, a list and a table](assets/screenshots/docx.png)
+
+<p align="center">
+  <img src="assets/screenshots/pptx.png" width="49%" alt="A PowerPoint slide in Edit: a selected shape with its handles, charts, thumbnails and speaker notes, in a dark theme">
+  <img src="assets/screenshots/pdf.png" width="49%" alt="A PDF in Edit: a filled form, highlighted text, a note, a text box and a signature, in a dark theme">
+</p>
 
 **Markdown in three modes, in one tab:** read it, edit the formatted page, or edit the source.
 
@@ -14,17 +23,6 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 <p align="center">
   <img src="assets/screenshots/markdown-edit.png" width="49%" alt="Markdown Edit: a section is moved, a frame shows what moves and a line shows where it will land">
   <img src="assets/screenshots/markdown-text.png" width="49%" alt="Markdown Text edit: the source with colours and line numbers, in a dark theme">
-</p>
-
-**PDF, PowerPoint and Word**, without Microsoft Office. Light or dark, as your VS Code theme.
-
-<p align="center">
-  <img src="assets/screenshots/pdf.png" width="49%" alt="PDF viewer with the outline, in a dark theme">
-  <img src="assets/screenshots/pptx.png" width="49%" alt="PowerPoint viewer with thumbnails, charts and speaker notes, in a dark theme">
-</p>
-<p align="center">
-  <img src="assets/screenshots/docx.png" width="49%" alt="Word document with a table, quotes and code">
-  <img src="assets/screenshots/spreadsheet-dark.png" width="49%" alt="The same Excel workbook in a dark theme">
 </p>
 
 ---
@@ -40,17 +38,16 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 | 📽️ | **PowerPoint presentations** | `.pptx` `.pptm` `.ppsx` `.ppsm` `.potx` `.potm` | view and edit (`.pptx` `.ppsx` `.potx`) |
 | 📝 | **Markdown** | `.md` `.markdown` | view and edit |
 
-## 🆕 What's new in 0.2.4
+## 🆕 What's new in 0.2.5
 
-**The Markdown release.**
-- **Text edit in the same tab:** Preview, Edit and Text edit are now three modes of one tab. Your reading place, the cursor and
-  undo go along when you switch.
-- **Move parts of a page in Edit:** drag the handle beside a block. A frame shows what moves (a heading takes its whole section
-  along), and a line shows where it will land. **Alt+Up** and **Alt+Down** do the same.
-- **Find in all three modes**, with match case, whole word and marks beside the scroll bar. Text edit also has **Replace**.
-- **Zoom in all three modes**, with a **Reset** button. The text you read stays in its place.
-- **Table of contents:** a calmer look, and you can drag its border to change the width.
-- **Back to top** button, number of words and reading time.
+**All formats can be edited now.**
+- **Word:** type on the page, change formats, lists, tables, pictures and links, find and replace.
+- **PowerPoint:** type on the slide, move and add objects and slides, write speaker notes.
+- **PDF:** fill in forms, highlight, add text, drawings, notes and your signature, turn, move and delete pages.
+- **Excel:** formulas calculate after an edit, conditional colours, data bars and icons are shown, and cells with a list have a
+  drop-down button.
+- **Safe:** only what you edit changes in the file. The new file is checked before it is written, and the first save keeps a copy
+  of the original (`.bak`; not for CSV and Markdown, which are text files).
 
 The [changelog](CHANGELOG.md) has all changes.
 
@@ -72,6 +69,9 @@ The [changelog](CHANGELOG.md) has all changes.
 - **Conditional formats:** colours, colour scales, data bars and icon sets are shown and follow your edits, also rules with
   your own formula (`=$B2>$D$1`). Some kinds of rules are not shown yet (see **Known limitations**).
 - **Drop-down lists:** click the arrow beside a cell with a list, or press Alt+Down, and choose a value.
+
+![The same workbook in a dark theme: the selected totals are formulas, and the status bar shows their sum](assets/screenshots/spreadsheet-dark.png)
+
 - **Formatting toolbar:** bold, italic, underline, font and fill colour (40 colours, and those of the sheets you opened), borders
   (also **Outside borders**), alignment, wrap text, number formats, merge and unmerge. Right-click for **Clear formats** and
   **Clear all**. In a narrow panel, the tools that do not fit are in the **More tools** menu (`…`).
@@ -113,7 +113,8 @@ The toolbar has two modes: **Preview** (clean reading view with headings, lists,
 - **Lists** with bullets or numbers. Tab and Shift+Tab change the level.
 - **Insert:** tables, pictures, links, a page break, a horizontal line, a header or a footer. In a table you can add and delete
   rows and columns. Click a picture to change its size, its description or the picture itself, or to move it with cut and paste.
-- **Find and Replace** (Ctrl+F, Ctrl+H), with match case and whole word. **Number of words** in the toolbar.
+- **Find and Replace** (Ctrl+F, Ctrl+H), with match case and whole word. It works in Edit: in the Preview, the keys open Edit first.
+- **Number of words** in the toolbar.
 - **Comments** are shown in a panel. **Tracked changes** are shown, and you can accept or reject them.
 - **Only what you edit changes in the file.** Everything else stays as it was, and the first save keeps a copy as `<name>.docx.bak`.
 
@@ -141,7 +142,7 @@ The toolbar has two modes: **Preview** and **Edit**.
 - **Insert** text boxes, shapes, lines and pictures. Change the fill, the line and the order. Replace a picture, or write its
   alternative text.
 - **Tables:** add and delete rows and columns.
-- **Find and replace** (Ctrl+F) in all slides and notes.
+- **Find and replace** (Ctrl+F) in all slides and notes. It works in Edit: in the Preview, the keys open Edit first.
 - **Only what you edit changes in the file.** Everything else stays as it was, and the first save keeps a copy as `<name>.pptx.bak`.
 
 ### 📝 Markdown preview and editor
@@ -249,18 +250,19 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | Alt+Up, Alt+Down | Text edit | Move the line |
 | Ctrl+Shift+V | VS Code text editor | Back to FileStudio |
 
-**Word**
+**Word, Edit**
 
 | Key | What it does |
 | --- | --- |
 | Ctrl+B, Ctrl+I, Ctrl+U, Ctrl+Shift+X | Bold, italic, underline, strikethrough |
 | Ctrl+Space | Clear the format of the selected text |
 | Ctrl+Alt+1 to 6, Ctrl+Alt+0 | Heading 1 to 6, normal text |
+| Ctrl+L, Ctrl+E, Ctrl+R, Ctrl+J | Align left, centre, right, justify |
 | Ctrl+Shift+7, Ctrl+Shift+8 | List with numbers, list with bullets |
 | Tab, Shift+Tab | Next / previous table cell, or list level in / out |
 | Shift+Enter, Ctrl+Enter | New line in the paragraph, page break |
 | Ctrl+K | Link. Ctrl+click opens a link |
-| Ctrl+F, Ctrl+H | Find, replace |
+| Ctrl+F, Ctrl+H | Find, replace (from the Preview: opens Edit) |
 | Alt+F10, Esc | Go to the format bar, go to Preview / Edit |
 
 **PDF and PowerPoint**
@@ -273,6 +275,7 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | Home / End | Start / end |
 | V, H, U, K, T, D, N, P, S | PDF, in Edit: select, highlight, underline, strike through, text, draw, note, picture, signature |
 | Arrows, Ctrl+Arrows | PDF, in Edit: move the selected comment, change its size (with Shift: bigger steps) |
+| Ctrl+B, Ctrl+I | PDF, in a text box: bold, italic |
 | Enter, Delete | PDF, in Edit: open the text of the selected comment, delete it |
 | Alt+Up, Alt+Down | PDF, in the Pages panel: move the selected pages |
 | Esc | PDF, in Edit: end the tool, then the selection |
@@ -294,7 +297,7 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | Ctrl+B, Ctrl+I, Ctrl+U | Bold, italic, underline |
 | Ctrl+L, Ctrl+E, Ctrl+R, Ctrl+J | Align left, centre, right, justify |
 | Ctrl+Shift+>, Ctrl+Shift+< | Bigger / smaller text |
-| Ctrl+F | Find and replace |
+| Ctrl+F | Find and replace (from the Preview: opens Edit) |
 | While you drag | Shift: straight or in proportion. Alt: no snap lines. Ctrl: a copy |
 
 ## ✏️ Editing
@@ -353,10 +356,8 @@ Yes, all three open in FileStudio, without Microsoft Office.
 Not yet. Save them as `.docx`, `.xlsx` or `.pptx` first.
 
 **Can I edit the files?**
-Yes: cells, rows, columns, sorting, cell formatting and sheets in `.xlsx` workbooks (cells from 0.2.0, the rest
-from 0.2.2), delimited text files `.csv` `.tsv` `.psv` `.ssv` (from 0.2.1), and
-Markdown files (Edit, Text edit and task checkboxes). From 0.2.5 also Word files (`.docx`) and PowerPoint files (`.pptx`), and in
-PDF files you can fill in forms, add comments, text and pictures, and change the pages.
+Yes: Excel (`.xlsx`), CSV (`.csv` `.tsv` `.psv` `.ssv`), Word (`.docx`), PowerPoint (`.pptx`) and Markdown files. In PDF files
+you can fill in forms, add comments, text and pictures, and change the pages.
 
 **Can I change the text of a PDF?**
 No. A PDF keeps each letter at a fixed place, without paragraphs, so FileStudio does not change the printed text. You can
@@ -514,7 +515,8 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - The text on a slide can break its lines a little differently than in PowerPoint, because the fonts are drawn by VS Code.
 - A presentation with a password, a digital signature or macros (`.pptm`, `.ppsm`, `.potm`) is view-only.
 - `.docx` shows the content, not the exact Word page layout: there are no pages. In a narrow panel, a table with many columns can
-  break long words. The Preview does not show text colours, fonts, sizes and alignment; Edit shows them.
+  break long words. The Preview is a simple reading view: it does not show text colours, fonts, sizes, alignment, headers and
+  footers. Edit shows them.
 - In `.docx` files, FileStudio keeps these parts but cannot change them: text boxes, shapes, charts, equations, content controls,
   fields (for example page numbers), footnotes, comments and the table of contents (update it in Word). Table cells cannot be
   merged or split, and pictures cannot be cropped or moved freely on the page.
@@ -538,7 +540,7 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
 
 ## 🗺️ Roadmap
 
-**0.1.x** viewer fixes · **0.2.0** to **0.2.2** editing · **0.2.3** a new look · **0.2.4** Markdown · **1.0.0** stable
+**0.1.x** viewer fixes · **0.2.0** to **0.2.2** editing · **0.2.3** a new look · **0.2.4** Markdown · **0.2.5** all formats can be edited · **1.0.0** stable
 
 - **0.2.0:** edit cells in spreadsheets (`.xlsx`) and edit Markdown.
 - **0.2.1:** edit CSV, TSV, PSV and SSV files in the grid (cells, rows, columns, sort, Find and Replace); faster big
@@ -547,10 +549,12 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
   Text edit, and Find, zoom and reading tools in the Markdown Preview.
 - **0.2.3:** a new look for all formats, and small new tools in `.xlsx` and Markdown.
 - **0.2.4:** Text edit in the same tab, moving blocks and sections, and Find and zoom in all Markdown modes.
+- **0.2.5:** edit Word and PowerPoint files, forms, comments and pages in PDF files, and formulas that calculate, conditional
+  formats and drop-down lists in `.xlsx`.
 - **Later (planned, no date):** add comments to Word files.
-
-- **After that (planned, no date):** track changes in Word files.
-- **Not planned:** layout and design editing (fonts, images, page setup). Use Word, PowerPoint or a PDF editor for that.
+- **After that (planned, no date):** track your own changes in Word files.
+- **Not planned:** page setup, slide masters and animations, and the printed text of a PDF. Use Word, PowerPoint or a PDF editor
+  for that.
 - **Safety first:** FileStudio changes only the parts of a file that you edit, checks the new file before it saves,
   and keeps a backup. Encrypted, digitally signed or damaged files stay view-only.
 
