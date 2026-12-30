@@ -88,6 +88,19 @@ export function checkPdf(head: Uint8Array): PdfCheck {
   return version === undefined ? {} : { version };
 }
 
+// ===== TEXT FOR EDITING =====
+
+/** Unicode text of the bytes 128-159 of Windows-1252; the other printable bytes are the same as in Latin-1. */
+export const CP1252 = '\u20ac\0\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\u0160\u2039\u0152\0\u017d\0\0\u2018\u2019\u201c\u201d\u2022\u2013\u2014\u02dc\u2122\u0161\u203a\u0153\0\u017e\u0178';
+
+/** Line height of a text box as a part of the font size: the same on the page and in the file. */
+export const PDF_TEXT_LINE = 1.2;
+
+/** The standard PDF fonts have all letters of this text. If not, a text op needs a picture of it (PdfTextPicture in pdf-edit.ts). */
+export function pdfPlainText(text: string): boolean {
+  return [...text].every((char) => /[\t\r\n\x20-\x7e\xa0-\xff]/.test(char) || (char !== '\0' && CP1252.includes(char)));
+}
+
 // ===== ENGINE CHECK =====
 
 /** Error name the webview gives a failure from missingPdfEngineFeatures (describePdfFailure words it for users). */

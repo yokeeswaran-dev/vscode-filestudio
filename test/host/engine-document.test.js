@@ -469,6 +469,22 @@ test('typed text that is not sent yet marks the tab; Save asks the editor for it
   assert.equal(file.doc.hasUnsavedChanges, false);
 });
 
+test('a letter typed after the editor sent its text, before the file is written, keeps the tab marked', async () => {
+  const file = await editing('docx');
+  file.panel.send({ type: 'draftTyped' });
+  await waitFor(() => file.marks.length === 1);
+  const from = file.panel.posted.length;
+  const saving = file.provider.saveCustomDocument(file.doc, token);
+  const { id } = await file.panel.next('flushRequest', from);
+  await edit(file, 'First part');
+  file.panel.send({ type: 'draftTyped' });
+  file.panel.send({ type: 'flushed', id });
+  await saving;
+  assert.equal(await hasText('docx', disk(file), 'First part'), true);
+  assert.equal(file.doc.draftPending, true);
+  await waitFor(() => file.marks.length >= 3); // the text, and the mark after the save
+});
+
 test('no dirty mark is sent while a revert runs (VS Code shows the tab clean as soon as it asks for one)', async () => {
   const file = await editing('docx');
   await edit(file, 'Saved');

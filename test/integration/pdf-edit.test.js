@@ -1,0 +1,153 @@
+// Editing a PDF in a real VS Code (0.2.5): real mouse and keys in the page, the real engine, VS Code's own undo, redo and
+// save; the saved file is read with pdf.js, which shares no code with the engine.
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { pathToFileURL } = require('node:url');
+const vscode = require('vscode');
+const h = require('./helpers');
+const { gridDriver } = require('./webview-driver');
+const F = require('../unit/helpers/pdf-files');
+
+/** What pdf.js finds on a page of the file. */
+async function seen(file, page = 1) {
+  const lib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  lib.GlobalWorkerOptions.workerSrc = pathToFileURL(require.resolve('pdfjs-dist/legacy/build/pdf.worker.mjs')).href;
+  const task = lib.getDocument({ data: new Uint8Array(fs.readFileSync(file)), verbosity: 0, stopAtErrors: true });
+  const doc = await task.promise;
+  try {
+    const all = await (await doc.getPage(page)).getAnnotations();
+    const text = (a) => (a.contentsObj?.str || a.textContent?.join('\n') || '');
+    return { pages: doc.numPages, fields: Object.fromEntries(all.filter((a) => a.fieldName).map((a) => [a.fieldName, a.fieldValue])), others: all.filter((a) => !a.fieldName).map((a) => [a.subtype, text(a)]) };
+  } finally {
+    await task.destroy();
+  }
+}
+
+suite('pdf editing', () => {
+  let api;
+  suiteSetup(async () => {
+    const ext = h.extension();
+    api = ext.isActive ? ext.exports : await ext.activate();
+    await h.closeAll();
+  });
+  teardown(() => h.closeAll());
+
+  async function open(name, bytes = F.rich()) {
+    const uri = h.fileUri(name);
+    fs.writeFileSync(uri.fsPath, bytes);
+    await h.openWith(uri);
+    await h.waitFor(() => api.state(uri.toString()).viewReady, { timeout: 60_000, message: 'the page to be ready' });
+    const t = await gridDriver(() => !!document.querySelector('.pdfViewer .page[data-loaded="true"]'));
+    await t.click('.pdf-modes button', 'Edit');
+    await t.need('box', '.pe-page');
+    const drawn = () => h.waitFor(() => t.eval(() => !document.querySelector('.pe-ghost, .pe-pending, .pe-curtain, .pe-layer[aria-busy]')), { message: 'the page to be drawn' });
+    return { uri, file: uri.fsPath, t, drawn, state: () => api.state(uri.toString()), bytes };
+  }
+  const fieldBox = (t, label) => t.eval((label) => {
+    const r = document.querySelector(`.pe-field [aria-label="${label}"]`).getBoundingClientRect();
+    return { cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
+  }, label);
+
+  test('type in a form field: dirty with the first letter; Ctrl+S from inside the field; reopen; undo and redo of VS Code', async () => {
+    const { uri, file, t, drawn, state, bytes } = await open('pdf-form.pdf');
+    await t.clickAt(await fieldBox(t, 'address'));
+    await t.press('A');
+    await h.waitFor(() => h.isDirty(uri), { message: 'the tab to be dirty' });
+    await t.type('sha Rao');
+    await t.press('Control+s');
+    await h.waitFor(() => !h.isDirty(uri), { message: 'the save' });
+    assert.equal((await seen(file)).fields.address, 'Asha Rao');
+    assert.equal(Buffer.compare(fs.readFileSync(file).subarray(0, bytes.length), bytes), 0, 'the old bytes are the start of the file');
+    assert.deepEqual(fs.readFileSync(`${file}.bak`), bytes);
+    await drawn();
+    await t.press('Escape');
+    await t.press('Control+z');
+    await h.waitFor(() => h.isDirty(uri), { message: 'the undo' });
+    await h.waitFor(() => t.eval(() => document.querySelector('.pe-field [aria-label="address"]').value === ''), { message: 'the old value on the page' });
+    await h.redo();
+    await h.waitFor(() => !state().dirty, { message: 'the redo' });
+    await h.undo();
+    await h.save();
+    await h.waitFor(() => !h.isDirty(uri), { message: 'the second save' });
+    assert.equal(Buffer.compare(fs.readFileSync(file), bytes), 0, 'undo and save gives the first bytes');
+    assert.deepEqual(await t.eval(() => window.__csp), []);
+  });
+
+  test('Auto Save a second after a letter: a text box and a note stay open, every letter gets into the file', async () => {
+    const config = vscode.workspace.getConfiguration('files');
+    await config.update('autoSaveDelay', 300, vscode.ConfigurationTarget.Global);
+    await config.update('autoSave', 'afterDelay', vscode.ConfigurationTarget.Global);
+    try {
+      const { uri, file, t } = await open('pdf-auto.pdf');
+      const at = (x, y) => t.eval((x, y) => {
+        const r = document.querySelector('.pe-page').getBoundingClientRect();
+        return { cx: r.left + x * r.width, cy: r.top + y * r.width };
+      }, x, y);
+      const saved = async (type) => (await seen(file)).others.filter(([t]) => t === type).map(([, text]) => text);
+      // Every part is typed right after the one before it is on the disk: the save came in the middle of the typing.
+      const typeIn = async (type, parts) => {
+        let text = '';
+        for (const part of parts) {
+          await t.type(part);
+          text += part;
+          await h.waitFor(async () => (await saved(type)).join() === text, { message: `"${text}" in the file` });
+        }
+        return text;
+      };
+      await t.click('.pe-tools button', 'Add text');
+      await t.clickAt(await at(0.55, 0.2));
+      await typeIn('FreeText', ['Dear Sir', ', the meeting', ' is put off', ' to Monday']);
+      assert.equal(await t.eval(() => document.querySelector('.pdf-app').dataset.tool), 'select');
+      await t.press('Escape');
+      await t.click('.pe-tools button', 'Add note');
+      await t.clickAt(await at(0.55, 0.4));
+      await typeIn('Text', ['Please', ' do', ' check']);
+      await t.press('Escape');
+      await h.waitFor(() => !h.isDirty(uri), { message: 'the last save' });
+      assert.deepEqual([await saved('FreeText'), await saved('Text')], [['Dear Sir, the meeting is put off to Monday'], ['Please do check']]);
+    } finally {
+      await config.update('autoSave', undefined, vscode.ConfigurationTarget.Global);
+      await config.update('autoSaveDelay', undefined, vscode.ConfigurationTarget.Global);
+    }
+  });
+
+  test('text box, drawing and a deleted page: save, close, open again', async () => {
+    const { uri, file, t, drawn } = await open('pdf-mix.pdf');
+    const at = (x, y) => t.eval((x, y) => {
+      const r = document.querySelector('.pe-page').getBoundingClientRect();
+      return { cx: r.left + x * r.width, cy: r.top + y * r.width };
+    }, x, y);
+    await t.click('.pe-tools button', 'Add text');
+    await t.clickAt(await at(0.55, 0.2));
+    await t.type('In VS Code');
+    await t.press('Escape');
+    await drawn();
+    await t.click('.pe-tools button', 'Draw');
+    await t.drag(await at(0.55, 0.3), await at(0.7, 0.35));
+    await drawn();
+    await t.press('Escape');
+    await t.click('.pe-tools button', 'Pages');
+    await t.need('box', '.pe-thumb canvas');
+    await t.click('.pe-thumb-item', 'Page 2');
+    await t.click('.pe-pages-bar button', 'Delete pages');
+    await t.click('.pe-dialog-buttons button', 'Delete');
+    await h.waitFor(() => t.eval(() => document.querySelectorAll('.pe-thumb-item').length === 4), { message: 'the page to be gone' });
+    await drawn();
+    await h.save();
+    await h.waitFor(() => !h.isDirty(uri), { message: 'the save' });
+    const { pages, others } = await seen(file);
+    assert.equal(pages, 4);
+    assert.ok(others.some(([type, text]) => type === 'FreeText' && text === 'In VS Code'), JSON.stringify(others));
+    assert.ok(others.some(([type]) => type === 'Ink'));
+    const saved = fs.readFileSync(file);
+    await h.closeAll();
+    await h.openWith(uri);
+    const again = await gridDriver(() => !!document.querySelector('.pdfViewer .page[data-loaded="true"]'));
+    await again.click('.pdf-modes button', 'Edit');
+    await again.need('box', '.pe-annot-text');
+    assert.equal(await again.eval(() => document.querySelector('.pe-annot-text').title), 'In VS Code');
+    assert.equal(h.isDirty(uri), false);
+    assert.equal(Buffer.compare(fs.readFileSync(file), saved), 0);
+  });
+});

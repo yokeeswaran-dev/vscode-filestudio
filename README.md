@@ -36,7 +36,7 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 | 📊 | **Excel spreadsheets** | `.xlsx` | view and edit |
 | 🧾 | **CSV and delimited text** | `.csv` `.tsv` `.psv` `.ssv` | view and edit |
 | 📄 | **Word documents** | `.docx` | view |
-| 📕 | **PDF documents** | `.pdf` | view |
+| 📕 | **PDF documents** | `.pdf` | view, fill in and comment |
 | 📽️ | **PowerPoint presentations** | `.pptx` `.pptm` `.ppsx` `.ppsm` `.potx` `.potm` | view |
 | 📝 | **Markdown** | `.md` `.markdown` | view and edit |
 
@@ -107,10 +107,15 @@ The [changelog](CHANGELOG.md) has all changes.
 ### 📄 Word / DOCX viewer
 - Clean reading view with headings, lists, **tables, images** and links.
 
-### 📕 PDF viewer
+### 📕 PDF viewer, forms and comments
 - **Zoom**, fit width or page, page navigation, **outline** (bookmarks) and **Find** (Ctrl+F, F3). In a narrow panel, zoom
   and fit are in the **More** menu (`…`).
 - Selectable, copyable text and clickable links.
+- **Edit** (the switch at the top left): fill in **forms** · **highlight**, underline or strike through text · add **text**,
+  drawings, pictures, notes and your **signature** · change, move or delete them later, also after you closed the file.
+- **Pages:** turn, move and delete pages, insert pages from another PDF, and save some pages as a new PDF.
+- Undo and redo for all of it. Your changes are added at the end of the file; the old content is not written again.
+- The printed text of a PDF cannot be changed (see **Known limitations**).
 
 ### 📽️ PowerPoint / PPTX viewer
 - **Slides** with text, shapes, pictures, **tables and charts**.
@@ -230,6 +235,11 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | Ctrl+= / Ctrl+- / Ctrl+0 | Zoom in / zoom out / normal size |
 | Page Up / Page Down | PDF: one screen up / down. PowerPoint: previous / next slide |
 | Home / End | Start / end |
+| V, H, U, K, T, D, N, P, S | PDF, in Edit: select, highlight, underline, strike through, text, draw, note, picture, signature |
+| Arrows, Ctrl+Arrows | PDF, in Edit: move the selected comment, change its size (with Shift: bigger steps) |
+| Enter, Delete | PDF, in Edit: open the text of the selected comment, delete it |
+| Alt+Up, Alt+Down | PDF, in the Pages panel: move the selected pages |
+| Esc | PDF, in Edit: end the tool, then the selection |
 
 ## ✏️ Editing
 
@@ -243,6 +253,8 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | **FileStudio > Markdown: Editing** (`fileStudio.markdown.editing`) | on | Edit, Text edit and task checkboxes in Markdown. When it is off, the **Text edit** button opens VS Code's own text editor. |
 | **FileStudio > Markdown: Default Mode** (`fileStudio.markdown.defaultMode`) | Preview | The mode a Markdown file opens in: `preview` or `edit`. Old values still work: `wysiwyg` = edit, `split` = preview. FileStudio shows an **Update setting** button once; the setting changes only when you click it. |
 | **FileStudio > Markdown: Double Click To Text Edit** (`fileStudio.markdown.doubleClickToTextEdit`) | off | Double-click in the Preview to open **Text edit** at that line. |
+| **FileStudio > Pdf: Editing** (`fileStudio.pdf.editing`) | on | The **Edit** side of the switch in PDF files. |
+| **FileStudio > Pdf: Backup On Save** (`fileStudio.pdf.backupOnSave`) | on | Copy the file to `<name>.pdf.bak` before the first save. An existing `.bak` is never replaced. |
 | **FileStudio > Xlsx: Backup On Save** (`fileStudio.xlsx.backupOnSave`) | on | Copy the file to `<name>.xlsx.bak` before the first save. An existing `.bak` is never replaced. |
 
 ### When a workbook is read-only
@@ -279,8 +291,15 @@ Not yet. Save them as `.docx`, `.xlsx` or `.pptx` first.
 **Can I edit the files?**
 Yes: cells, rows, columns, sorting, cell formatting and sheets in `.xlsx` workbooks (cells from 0.2.0, the rest
 from 0.2.2), delimited text files `.csv` `.tsv` `.psv` `.ssv` (from 0.2.1), and
-Markdown files (Edit, Text edit and task checkboxes). Word, PDF and PowerPoint
-files are view-only in FileStudio.
+Markdown files (Edit, Text edit and task checkboxes). In PDF files (from 0.2.5) you can fill in forms, add comments,
+text and pictures, and change the pages. Word and PowerPoint files are view-only in FileStudio.
+
+**Can I change the text of a PDF?**
+No. A PDF keeps each letter at a fixed place, without paragraphs, so FileStudio does not change the printed text. You can
+put your own text on the page, and strike through or highlight the old text.
+
+**Is the signature a digital signature?**
+No. It is a picture of your signature on the page. It does not prove who signed, and it does not protect the file.
 
 **Will saving change parts of my workbook that I did not edit?**
 No. FileStudio changes only what you edited. If you insert, delete or sort rows or columns, or rename a sheet, the
@@ -424,6 +443,18 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - Charts and pivot tables in `.xlsx`, and video and animations in `.pptx`, are not shown yet.
 - `.docx` shows the content, not the exact Word page layout. In a narrow panel, a table with many columns can break long
   words.
+- **PDF, Edit:**
+  - The printed text and pictures of a PDF cannot be changed, only what lies on top: form fields, comments, text boxes,
+    drawings and pictures. Marks need text that can be selected: a scanned page is one picture.
+  - Files that are signed, protected with a password or damaged are view-only. In forms made with Adobe LiveCycle (XFA) you
+    can add comments, but not fill in fields or change pages.
+  - Scripts in a form (they check or calculate fields) are not run. Fill in calculated fields yourself.
+  - A page that you delete is not shown any more, but its content stays inside the file. For a secret page, save the pages
+    you want to keep as a new PDF.
+  - "Save pages as a new PDF" does not copy bookmarks and page labels.
+  - Text in other scripts than Latin (for example Tamil) is kept as text for the next edit, but it lies on the page as a
+    picture: you cannot select or find it there.
+  - The signature is a picture, not a digital signature.
 
 See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) for more, or to report a bug.
 
@@ -438,13 +469,13 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
   Text edit, and Find, zoom and reading tools in the Markdown Preview.
 - **0.2.3:** a new look for all formats, and small new tools in `.xlsx` and Markdown.
 - **0.2.4:** Text edit in the same tab, moving blocks and sections, and Find and zoom in all Markdown modes.
-- **Later (planned, no date):** fill PDF forms and add notes to PDF pages; change text and table cells in Word files and add
+- **Later (planned, no date):** change text and table cells in Word files and add
   comments; change slide text and speaker notes in PowerPoint files, hide slides and change their order.
 
-- **After that (planned, no date):** rotate, delete and reorder PDF pages; track changes in Word files; delete and copy slides.
+- **After that (planned, no date):** track changes in Word files; delete and copy slides.
 - **Not planned:** layout and design editing (fonts, images, page setup). Use Word, PowerPoint or a PDF editor for that.
 - **Safety first:** FileStudio changes only the parts of a file that you edit, checks the new file before it saves,
-  and keeps a backup. Encrypted, digitally signed or damaged files, and PDF forms with scripts, stay view-only.
+  and keeps a backup. Encrypted, digitally signed or damaged files stay view-only.
 
 ## 🤝 Contributing & license
 

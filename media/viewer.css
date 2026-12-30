@@ -5727,7 +5727,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .docx-page :is(pre, 
 
 /* ===== PDF ===== */
 /*
- * Read-only PDF view: toolbar / [outline sidebar | pages], find bar floating over the pages. The pages are pdf.js's
+ * PDF view: toolbar / (editing) tools / [outline or pages panel | pages], find bar floating over the pages. The pages are pdf.js's
  * (white in every theme, like paper); everything around them uses the theme. pdf.js's own styles (text, annotation
  * layers) come from pdfjs-dist/web/pdf_viewer.css in dist/viewer.css.
  */
@@ -5992,7 +5992,553 @@ body.vscode-high-contrast-light #app.pdf-app {
   font-style: italic;
 }
 
+/* ----- PDF: MESSAGE ----- */
+.pdf-say {
+  top: auto;
+  right: auto;
+  bottom: var(--fs-4);
+  left: 50%;
+  z-index: 8;
+  width: max-content;
+  max-width: min(520px, calc(100% - 32px));
+  padding: var(--fs-2) var(--fs-3);
+  line-height: 1.45;
+  transform: translateX(-50%);
+  cursor: pointer;
+}
+
+/* ----- PDF: EDITING, BAR ----- */
+.pe-tools {
+  border-top: 0;
+}
+.pe-options {
+  display: flex;
+  flex: 1 1 300px;
+  align-items: center;
+  gap: var(--fs-1);
+  min-width: 0;
+  min-height: var(--fs-group);
+}
+/* One line: a bar that gets higher moves the pages. */
+.pe-hint {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fs-muted);
+  font-size: 12px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pe-dot {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--fs-ink) 35%, transparent);
+  border-radius: 50%;
+}
+.pe-options .fv-icon-btn > .pe-dot + .fv-icon {
+  margin-inline-start: 2px;
+  color: var(--fs-muted);
+}
+.pe-select {
+  flex: none;
+  padding: 0 4px 0 8px;
+  cursor: pointer;
+}
+.pe-select-size,
+.pe-select-opacity,
+.pe-select-width {
+  font-variant-numeric: tabular-nums;
+}
+.pe-colors {
+  display: grid;
+  grid-template-columns: repeat(4, 34px);
+  min-width: 0;
+}
+.pe-color {
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+}
+.pe-color .pe-dot {
+  width: 20px;
+  height: 20px;
+}
+.pe-color[aria-checked='true'] .pe-dot {
+  outline: 2px solid var(--fs-ring);
+  outline-offset: 2px;
+}
+
+/* ----- PDF: EDITING, OVERLAY ----- */
+/* Beside the pages in the same scroller. Only its parts take the pointer: the text of the page stays selectable. */
+/* The parts of the overlay stay below the panel with the pages when that floats. */
+.pdf-editing .pdf-container {
+  isolation: isolate;
+}
+/* (over the sign that pdf.js shows on a page while it is drawn, z-index 5) */
+.pe-layer {
+  position: absolute;
+  z-index: 6;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  color: #1f1f1f;
+}
+.pe-page {
+  position: absolute;
+  overflow: visible;
+  pointer-events: none;
+}
+.pe-annots,
+.pe-fields {
+  display: contents;
+}
+.pdf-app:is([data-tool='text'], [data-tool='ink'], [data-tool='note']) .pe-page {
+  pointer-events: auto;
+  cursor: crosshair;
+  touch-action: none;
+}
+.pdf-app[data-tool='text'] .pe-page {
+  cursor: text;
+}
+/* The links and the comment windows of the page wait until the Preview is back. */
+.pdf-editing .annotationLayer {
+  pointer-events: none;
+}
+.pdf-editing .annotationLayer :is(section, a) {
+  pointer-events: none !important;
+}
+.pdf-editing .annotationLayer .popupAnnotation {
+  display: none;
+}
+
+/* Comments: the page shows them, this is the part to click. */
+.pe-annot {
+  position: absolute;
+  box-sizing: border-box;
+  border-radius: 2px;
+  outline: none;
+}
+.pdf-app[data-tool='select'] .pe-annot:not(.pe-mark) {
+  pointer-events: auto;
+  cursor: pointer;
+}
+.pdf-app[data-tool='select'] .pe-moves {
+  cursor: move;
+  touch-action: none;
+}
+.pdf-app[data-tool='select'] .pe-annot:not(.pe-mark):hover {
+  outline: 1px solid rgb(0 95 184 / 55%);
+  outline-offset: 2px;
+}
+.pe-annot[aria-pressed='true'],
+.pdf-app[data-tool='select'] .pe-annot[aria-pressed='true']:hover {
+  outline: 2px solid #005fb8;
+  outline-offset: 2px;
+}
+.pe-annot:focus-visible {
+  outline: 2px dashed #005fb8;
+  outline-offset: 2px;
+}
+.pe-handle {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  box-sizing: border-box;
+  border: 2px solid #005fb8;
+  border-radius: 50%;
+  background: white;
+  translate: -50% -50%;
+}
+/* A larger place to grab. */
+.pe-handle::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
+.pe-handle-nw { left: -3px; top: -3px; cursor: nwse-resize; }
+.pe-handle-ne { left: calc(100% + 3px); top: -3px; cursor: nesw-resize; }
+.pe-handle-sw { left: -3px; top: calc(100% + 3px); cursor: nesw-resize; }
+.pe-handle-se { left: calc(100% + 3px); top: calc(100% + 3px); cursor: nwse-resize; }
+.pe-handle-w { left: -3px; top: 50%; cursor: ew-resize; }
+.pe-handle-e { left: calc(100% + 3px); top: 50%; cursor: ew-resize; }
+
+/* What was done, until the page is drawn with it. */
+.pe-ghost {
+  position: absolute;
+  pointer-events: none;
+}
+.pe-moved {
+  outline: 1px dashed #005fb8;
+  outline-offset: 2px;
+}
+.pe-ink {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.pe-ghost-highlight {
+  background: currentColor;
+  mix-blend-mode: multiply;
+}
+.pe-ghost-underline {
+  border-bottom: 1px solid currentColor;
+}
+.pe-ghost-strikeout::after {
+  content: '';
+  position: absolute;
+  inset: 58% 0 auto;
+  border-top: 1px solid currentColor;
+}
+.pe-pin .fv-icon svg {
+  width: calc(var(--pe-k) * 20px);
+  height: calc(var(--pe-k) * 20px);
+  fill: currentColor;
+  stroke: #1f1f1f;
+}
+
+/* A text box being typed: the same letters and lines as in the file. */
+.pe-typing {
+  position: absolute;
+  display: block;
+  box-sizing: content-box;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  background: rgb(255 255 255 / 92%);
+  field-sizing: content;
+  line-height: 1.2;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  text-rendering: geometricPrecision;
+  resize: none;
+  pointer-events: auto;
+  outline: 1px solid #005fb8;
+  outline-offset: 3px;
+}
+.pe-typing.pe-ghost {
+  outline: none;
+  pointer-events: none;
+}
+
+/* Form fields: the page shows the value, the input lies on it. While it has the focus (or the page is not drawn yet) it shows its own text. */
+.pe-field {
+  position: absolute;
+  box-sizing: border-box;
+  pointer-events: auto;
+  border-radius: 1px;
+  background: rgb(0 95 184 / 11%);
+}
+.pe-field:hover:not(.pe-locked) {
+  background: rgb(0 95 184 / 17%);
+}
+.pdf-app:not([data-tool='select']) .pe-field {
+  pointer-events: none;
+}
+.pe-locked {
+  background: rgb(110 110 110 / 9%);
+  cursor: not-allowed;
+}
+.pe-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0 calc(var(--pe-k) * 2px);
+  box-sizing: border-box;
+  border: 0;
+  border-radius: 1px;
+  background: transparent;
+  color: transparent;
+  color-scheme: light;
+  font-family: Arial, 'Liberation Sans', Helvetica, sans-serif;
+  font-size: calc(var(--pe-k) * var(--pe-size) * 1px);
+  line-height: normal;
+  resize: none;
+  outline: none;
+}
+textarea.pe-input {
+  padding-block: calc(var(--pe-k) * 2px);
+  line-height: 1.15;
+}
+select.pe-input {
+  appearance: none;
+  cursor: pointer;
+}
+.pe-input option {
+  color: #1f1f1f;
+}
+.pe-input:focus,
+.pe-pending .pe-input,
+.pe-kept .pe-input {
+  background: white;
+  color: #1f1f1f;
+}
+.pe-field.pe-kept {
+  outline: 2px solid #c42b1c;
+}
+.pe-blank .pe-input {
+  color: #1f1f1f;
+}
+/* A dropdown shows that it is one. */
+.pe-field-combo:not(.pe-locked)::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  right: calc(var(--pe-k) * 6px);
+  width: calc(var(--pe-k) * 4px);
+  height: calc(var(--pe-k) * 4px);
+  border: solid #444;
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-75%) rotate(45deg);
+  pointer-events: none;
+}
+/* A list shows its own entries: the page has only the ones that fit. */
+.pe-field-list .pe-input {
+  background: white;
+  color: #1f1f1f;
+}
+.pe-field:has(:focus) {
+  z-index: 1;
+  outline: 2px solid #005fb8;
+  outline-offset: 0;
+}
+.pe-field > :is([type='checkbox'], [type='radio']) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+  color-scheme: light;
+}
+.pe-pending > :is([type='checkbox'], [type='radio']) {
+  opacity: 1;
+}
+
+/* ----- PDF: EDITING, NOTE ----- */
+.pe-note {
+  position: absolute;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: var(--fs-2);
+  width: 264px;
+  padding: var(--fs-3);
+  pointer-events: auto;
+}
+.pe-note-head {
+  display: flex;
+  align-items: center;
+  gap: var(--fs-2);
+}
+.pe-note-about {
+  overflow: hidden;
+  margin-inline-start: auto;
+  color: var(--fs-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pe-note-text {
+  width: 100%;
+  height: 92px;
+  padding: 6px 10px;
+  line-height: 1.45;
+  resize: vertical;
+}
+.pe-note-reply {
+  max-height: 120px;
+  overflow: auto;
+  padding-inline-start: var(--fs-2);
+  border-inline-start: 2px solid var(--fs-line);
+  line-height: 1.4;
+  white-space: pre-wrap;
+}
+
+/* ----- PDF: EDITING, DIALOGS ----- */
+.pe-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  overflow: auto;
+  padding: var(--fs-4);
+  background: rgb(0 0 0 / 30%);
+}
+.pe-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fs-3);
+  width: 100%;
+  max-width: 472px;
+  margin: auto;
+}
+.pe-dialog-text {
+  margin: 0;
+  color: var(--fs-muted);
+  line-height: 1.5;
+}
+.pe-dialog-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--fs-2);
+}
+.pe-dialog-grid {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  align-items: center;
+  gap: var(--fs-2) var(--fs-3);
+}
+.pe-dialog-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--fs-2);
+}
+.pe-pad {
+  position: relative;
+  aspect-ratio: 440 / 150;
+  overflow: hidden;
+  border: 1px solid var(--fs-line);
+  border-radius: var(--fs-r-control);
+  background: linear-gradient(#c8c8c8, #c8c8c8) 50% 76% / 88% 1px no-repeat white;
+  cursor: crosshair;
+  touch-action: none;
+}
+.pe-pad .pe-ink {
+  position: absolute;
+}
+.pe-sign-typed {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  overflow: hidden;
+  font: 46px 'Segoe Script', 'Bradley Hand', 'Brush Script MT', 'Snell Roundhand', cursive;
+  white-space: nowrap;
+}
+.pe-sign-name {
+  flex: 1 1 160px;
+}
+
+/* ----- PDF: EDITING, PAGES PANEL ----- */
+.pe-pages {
+  width: 232px;
+}
+.pe-pages-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: var(--fs-2) var(--fs-2) 0;
+  background: var(--fs-page);
+}
+.pe-pages-count {
+  padding: var(--fs-1) var(--fs-3) var(--fs-2);
+  color: var(--fs-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.pe-thumbs {
+  padding: 0 var(--fs-2) var(--fs-4);
+}
+.pe-thumb-item {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--fs-1);
+  padding: var(--fs-2);
+  border-radius: var(--fs-r-control);
+  outline: none;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 200px;
+}
+.pe-thumb-item:hover {
+  background: var(--fs-soft);
+}
+.pe-thumb-item[aria-selected='true'] {
+  background: var(--fs-mid);
+}
+.pe-thumb-item[aria-selected='true']:not(:focus-visible) .pe-thumb {
+  outline: 2px solid var(--fs-accent);
+  outline-offset: 1px;
+}
+.pe-thumb-item:focus-visible {
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
+}
+.pe-thumb {
+  background: white;
+  border: 1px solid var(--fs-edge);
+  box-sizing: content-box;
+}
+.pe-thumb canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.pe-thumb-number {
+  color: var(--fs-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.pe-moving {
+  cursor: grabbing;
+}
+.pe-moving .pe-thumb-item[aria-selected='true'] {
+  opacity: 0.5;
+}
+:is(.pe-drop, .pe-drop-end)::before {
+  content: '';
+  position: absolute;
+  inset: -2px 6px auto;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--fs-accent);
+}
+.pe-drop-end::before {
+  inset: auto 6px -2px;
+}
+.pe-curtain {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  overflow: hidden;
+  background: var(--fs-canvas);
+  pointer-events: none;
+}
+.pe-curtain canvas {
+  position: absolute;
+  background: white;
+}
+
 /* ----- PDF: HIGH CONTRAST ----- */
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.pe-field, .pe-annot):not(:focus-visible, :has(:focus), [aria-pressed='true']) {
+  outline: 1px solid #005fb8;
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .pe-locked:not(:focus-visible) {
+  outline-style: dotted;
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .pe-thumb-item:hover {
+  outline: 1px dashed var(--fs-accent);
+  outline-offset: -1px;
+}
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .pdf-outline-row:hover {
   outline: 1px dashed var(--fs-accent);
   outline-offset: -1px;

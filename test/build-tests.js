@@ -14,7 +14,7 @@ const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
 const OUT = path.join(__dirname, '.out');
-const RENDERERS = ['sheet', 'markdown', 'docx', 'pdf', 'pptx', 'engine'];
+const RENDERERS = ['sheet', 'markdown', 'docx', 'pdf', 'pdf-edit', 'pptx', 'engine'];
 
 /** media/viewer.js functions the webview unit tests call. */
 const VIEWER_EXPORTS = [

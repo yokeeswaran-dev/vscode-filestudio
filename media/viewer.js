@@ -7,7 +7,7 @@
  *   sheet / csv  → virtual spreadsheet grid  (GRID, SHEET TABS, FORMULA BAR, STATUS BAR)
  *   markdown     → GitHub-like preview        (MARKDOWN)
  *   docx         → page-like document view    (DOCX)
- *   pdf          → pdf.js page viewer         (PDF)
+ *   pdf          → pdf.js page viewer, editor (PDF)
  *   pptx         → presentation view          (PPTX)
  *
  * Plain browser JS with JSDoc types. The message protocol and the grid model are the TypeScript
@@ -40,7 +40,7 @@ import '@milkdown/crepe/theme/common/table.css';
 import '@milkdown/crepe/theme/frame.css';
 // @ts-ignore -- side-effect CSS import: esbuild adds the pdf.js viewer styles (page, text and annotation layers) to dist/viewer.css.
 import 'pdfjs-dist/web/pdf_viewer.css';
-import { describePdfFailure, missingPdfEngineFeatures, PDF_ENGINE_UNSUPPORTED } from '../src/renderers/pdf';
+import { describePdfFailure, missingPdfEngineFeatures, PDF_ENGINE_UNSUPPORTED, PDF_TEXT_LINE, pdfPlainText } from '../src/renderers/pdf';
 import DOMPurify from 'dompurify';
 
 /** @typedef {import('../src/renderers/sheet').Range} Range */
@@ -115,6 +115,7 @@ const VIEW_KINDS = ['sheet', 'csv', 'markdown', 'docx', 'pdf', 'pptx'];
  * @param {HostMessage} msg
  */
 function dispatch(msg) {
+  if (peOnMessage(msg)) return; // the editor of a PDF
   switch (msg.type) {
     case 'init':
       if (!VIEW_KINDS.includes(msg.kind)) {
@@ -23408,7 +23409,7 @@ function docxBuildWarnings(warnings) {
 }
 
 // ===== PDF =====
-// Read-only PDF view. pdf.js (loaded lazily) draws the pages with its viewer component (PDFViewer: canvas, text layer
+// PDF view; its editor is in "PDF: EDITING". pdf.js (loaded lazily) draws the pages with its viewer component (PDFViewer: canvas, text layer
 // for selection / find, annotation layer for links) inside a VS Code-styled frame: toolbar (outline, page n / N,
 // zoom, fit width / page, find), outline sidebar, floating find bar, password prompt. Pages stay white in every theme;
 // the chrome follows the theme. Internal links and outline entries jump inside the view; every other link goes to the
@@ -23496,6 +23497,8 @@ const PDF_ICONS = {
  * @property {HTMLElement} container  PDFViewer container (absolutely positioned scroller)
  * @property {HTMLElement} viewer     PDFViewer viewer element (.pdfViewer)
  * @property {HTMLElement} overlay    loading message / password prompt over the pages
+ * @property {{ group: HTMLElement, preview: HTMLButtonElement, edit: HTMLButtonElement }} modes  Preview | Edit
+ * @property {HTMLElement} say  a message over the pages (pdfSay)
  */
 
 /**
@@ -23523,6 +23526,13 @@ const PDF_ICONS = {
  * @property {{ pageNumber: number, destArray: any[] } | null} restoreAgain restored position to set once more on
  *   'pagesloaded' (every page has page 1's size until then); dropped when the user moves first
  * @property {(() => void) & { cancel(): void, flush(): void }} saveSoon
+ * @property {EditState | undefined} editState undefined: the host cannot edit PDF files
+ * @property {PdfEditor | null} edit set while the Edit side is on
+ * @property {boolean} editAsked waiting for the editModel
+ * @property {ReturnType<typeof setTimeout> | undefined} sayTimer
+ * @property {Set<any>} editTasks pdf.js documents of the edited states
+ * @property {WeakMap<any, any>} settled page view -> its canvas, when the text and the links of the page are there too
+ * @property {any} editWorker their worker
  */
 
 const pdfState = {
@@ -23566,6 +23576,13 @@ function showPdf(msg) {
     findState: PDF_FIND_STATE.FOUND,
     restoreAgain: null,
     saveSoon: debounce(() => pdfSaveView(view), PDF_SAVE_DELAY_MS),
+    editState: msg.editState,
+    edit: null,
+    editAsked: false,
+    sayTimer: undefined,
+    editTasks: new Set(),
+    settled: new WeakMap(),
+    editWorker: null,
   };
   pdfState.view = view;
   onDispose(() => pdfDispose(view));
@@ -23594,6 +23611,8 @@ function pdfFocusQuietly(container) {
 
 /** @param {PdfView} view */
 function pdfDispose(view) {
+  if (view.edit) peClose(view.edit);
+  clearTimeout(view.sayTimer);
   view.disposed = true;
   view.saveSoon.flush();
   if (pdfState.view === view) pdfState.view = null;
@@ -23605,7 +23624,8 @@ function pdfDispose(view) {
     logError('PDF view cleanup failed', err);
   }
   // Destroys the document and its worker; a load still in progress rejects (ignored: the view is disposed).
-  view.loadingTask?.destroy().catch(() => {});
+  for (const task of [view.loadingTask, ...view.editTasks]) task?.destroy().catch(() => {});
+  view.editWorker?.destroy();
 }
 
 // ----- PDF: LOADING -----
@@ -23680,14 +23700,7 @@ async function pdfOpen(view, msg) {
     view.lib = lib;
     const task = lib.getDocument({
       ...source,
-      cMapUrl: new URL(PDF_ASSETS.cMaps, import.meta.url).href,
-      cMapPacked: true,
-      standardFontDataUrl: new URL(PDF_ASSETS.standardFonts, import.meta.url).href,
-      useWorkerFetch: false,
-      useWasm: false,
-      // pdf.js warnings (one "Failed to compile PostScript function to wasm" per Type 4 function, as wasm is off on
-      // purpose; font quirks) are noise in the console: real failures go through pdfFail and the 'pagerendered' log.
-      verbosity: lib.VerbosityLevel.ERRORS,
+      ...pdfOpenOptions(lib),
     });
     view.loadingTask = task;
     task.onPassword = (/** @type {(password: string) => void} */ update, /** @type {number} */ reason) => {
@@ -23812,7 +23825,7 @@ function pdfShowDocument(view, viewerLib, pdfDocument) {
     eventBus,
     linkService,
     findController,
-    // View-only: annotations (links, form fields) are drawn but forms are not editable; no annotation editing.
+    // pdf.js only shows: annotations (links, form fields) are drawn, its own form fields and editors stay off (see PDF: EDITING).
     annotationMode: lib.AnnotationMode.ENABLE,
     annotationEditorMode: lib.AnnotationEditorType.DISABLE,
     imageResourcesPath: new URL(PDF_ASSETS.images, import.meta.url).href,
@@ -23822,12 +23835,15 @@ function pdfShowDocument(view, viewerLib, pdfDocument) {
   Object.assign(view, { pdfDocument, viewer, eventBus, linkService, pagesCount: pdfDocument.numPages });
 
   eventBus.on('pagesinit', () => {
-    if (!view.disposed) pdfRestoreView(view);
+    if (view.disposed) return;
+    if (view.edit?.swap) view.edit.swap.init();
+    else pdfRestoreView(view);
   });
   // Until now every page had the size of the first one: a fit zoom is lowered if a page turned out wider. (Not the
   // whole preset again: pdf.js's 'auto' depends on the current page, which may now be a restored landscape page.)
   eventBus.on('pagesloaded', () => {
     if (view.disposed) return;
+    if (view.edit?.swap) return view.edit.swap.loaded();
     if (view.zoomPreset && PDF_FIT_PRESETS.includes(view.zoomPreset)) pdfKeepTop(view, () => pdfFitWidestPage(view));
     // The restored point was placed with page 1's size for every page: on a page of another size it landed on the
     // wrong spot (even the previous page). Every page has its real size now.
@@ -23852,6 +23868,8 @@ function pdfShowDocument(view, viewerLib, pdfDocument) {
   eventBus.on('updatefindmatchescount', (/** @type {{ matchesCount: { current: number, total: number } }} */ e) =>
     pdfUpdateFindStatus(view, null, e.matchesCount),
   );
+  // Text, links and comments of a page come after its picture: the editor must not close their document before.
+  eventBus.on('linkannotationsadded', (/** @type {{ source: any }} */ e) => view.settled.set(e.source, e.source.canvas));
   /** @type {Set<number>} */
   const failedPages = new Set();
   eventBus.on('pagerendered', (/** @type {{ pageNumber: number, error?: any }} */ e) => {
@@ -23879,6 +23897,7 @@ function pdfShowDocument(view, viewerLib, pdfDocument) {
   dom.pageInput.disabled = false;
   for (const btn of [dom.zoomOutBtn, dom.zoomLabel, dom.zoomInBtn, dom.fitWidthBtn, dom.fitPageBtn, dom.findBtn, dom.moreBtn]) btn.disabled = false;
   pdfUpdatePageControls(view, 1);
+  peUpdateSwitch(view);
   // Not away from a tool the user is in (the "More" menu, the outline button).
   if (document.activeElement === document.body) pdfFocusQuietly(dom.container);
   void pdfLoadOutline(view);
@@ -23966,6 +23985,8 @@ function pdfBuildDom(fileName) {
    */
   const button = (title, label, content, attrs) =>
     /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-icon-btn', type: 'button', title, 'aria-label': label, disabled: true, ...attrs }, content));
+  /** @param {string} label */
+  const mode = (label) => /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-seg-btn', type: 'button', role: 'radio', 'aria-checked': 'false', tabindex: '-1', dataset: { label } }, label));
   const viewer = h('div', { class: 'pdfViewer' });
   return {
     app: root,
@@ -23996,6 +24017,12 @@ function pdfBuildDom(fileName) {
     container: h('div', { class: 'pdf-container', tabindex: '0', role: 'document', 'aria-label': fileName }, viewer),
     viewer,
     overlay: h('div', { class: 'pdf-overlay' }),
+    modes: {
+      group: h('div', { class: 'pdf-modes fv-group fv-seg', role: 'radiogroup', 'aria-label': 'PDF view', hidden: true }),
+      preview: mode('Preview'),
+      edit: mode('Edit'),
+    },
+    say: h('div', { class: 'pdf-say fv-float', role: 'status', 'aria-live': 'polite', hidden: true }, h('span')),
   };
 }
 
@@ -24013,11 +24040,14 @@ function pdfBuildFrame(view) {
   );
   d.findBar.append(d.findInput, d.findCaseBtn, d.findStatus, d.findPrevBtn, d.findNextBtn, closeFind);
   d.sidebar.append(d.outline);
+  d.modes.group.append(d.modes.preview, d.modes.edit);
+  peUpdateSwitch(view);
 
   const toolbar = h(
     'div',
     { class: 'pdf-toolbar fv-bar', role: 'toolbar', 'aria-label': 'PDF toolbar' },
     d.outlineBtn,
+    d.modes.group,
     h('span', { class: 'pdf-group-pages fv-group', role: 'group', 'aria-label': 'Pages' }, d.prevBtn, d.nextBtn, d.pageInput, d.pageCount),
     h('span', { class: 'pdf-spacer' }),
     d.findBtn,
@@ -24025,7 +24055,7 @@ function pdfBuildFrame(view) {
     d.moreBtn,
   );
   d.moreBtn.disabled = true;
-  const main = h('div', { class: 'pdf-main' }, d.container, d.overlay, d.findBar);
+  const main = h('div', { class: 'pdf-main' }, d.container, d.overlay, d.findBar, d.say);
   return [toolbar, h('div', { class: 'pdf-body' }, d.sidebar, main)];
 }
 
@@ -24033,6 +24063,16 @@ function pdfBuildFrame(view) {
 function pdfWireFrame(view) {
   const d = view.dom;
   d.outlineBtn.addEventListener('click', () => pdfToggleOutline(view));
+  d.modes.preview.addEventListener('click', () => peSwitch(view, false));
+  d.modes.edit.addEventListener('click', () => peSwitch(view, true));
+  d.modes.group.addEventListener('keydown', (e) => {
+    if (!e.key.startsWith('Arrow')) return;
+    e.preventDefault();
+    const other = document.activeElement === d.modes.edit ? d.modes.preview : d.modes.edit;
+    other.focus();
+    other.click();
+  });
+  d.say.addEventListener('click', () => pdfSay(view, ''));
   d.outline.addEventListener('keydown', pdfOnOutlineKeyDown);
   wireSidePanel(d.sidebar, d.outlineBtn, d.container, (open) => pdfShowOutline(view, open), () => view.outlineOpen);
   d.prevBtn.addEventListener('click', () => view.viewer?.previousPage());
@@ -24148,7 +24188,7 @@ function pdfGoToTypedPage(view) {
  * @param {number} pageNumber clamped to the document
  */
 function pdfGoToPage(view, pageNumber) {
-  if (!view.viewer || view.pagesCount < 1) return;
+  if (!view.viewer || view.viewer.pagesCount < 1) return;
   view.viewer.currentPageNumber = clamp(Math.trunc(pageNumber), 1, view.pagesCount);
 }
 
@@ -24189,7 +24229,7 @@ function pdfKeepTop(view, zoom) {
   const atTop = container.scrollTop <= 2; // a restored position is rounded
   zoom();
   if (!atTop) return;
-  if (view.zoomPreset === 'page-fit') view.viewer.scrollPageIntoView({ pageNumber: 1 });
+  if (view.zoomPreset === 'page-fit' && view.viewer.pagesCount) view.viewer.scrollPageIntoView({ pageNumber: 1 });
   else container.scrollTop = 0;
   view.viewer.update();
 }
@@ -24264,6 +24304,7 @@ function pdfIsTextField(target) {
 function pdfOnKeyDown(view, e) {
   const ctrl = e.ctrlKey || e.metaKey;
   if (e.isComposing || view.disposed || (!ctrl && e.target instanceof Element && e.target.closest('.fv-menu'))) return;
+  if (view.edit && peOnKeyDown(view.edit, e)) return;
   const key = e.key;
   const d = view.dom;
   // Next / previous match work while the find bar is open with a query (else Ctrl+G stays VS Code's).
@@ -24558,6 +24599,7 @@ function pdfToggleOutline(view) {
 function pdfShowOutline(view, open) {
   const d = view.dom;
   if (open && d.outlineBtn.disabled) return;
+  if (open && view.edit && !view.edit.ui.panel.el.hidden) view.edit.ui.panel.toggle();
   if (!open && d.sidebar.contains(document.activeElement)) d.container.focus({ preventScroll: true });
   d.sidebar.hidden = !open;
   d.outlineBtn.setAttribute('aria-pressed', String(open));
@@ -24607,6 +24649,2532 @@ function pdfLinkHref(href, baseUrl) {
   while (common < from.length && common < to.length - 1 && from[common] === to[common]) common++;
   const relative = [...Array(from.length - common).fill('..'), ...to.slice(common)].join('/');
   return relative + url.hash;
+}
+
+// ----- PDF: EDITING -----
+// (0.2.5) The Edit side of the switch. The host's engine (src/renderers/pdf-edit.ts) owns the changes: this page sends one op per
+// action and shows the result. An overlay beside the pages (.pe-layer, one .pe-page for each page in view) holds what can be
+// clicked: form fields, comments, the text box being typed. Its places are parts of the page (%), its sizes use --pe-k (px per
+// point), so a zoom only moves the .pe-page boxes. The pages themselves always show the real file: after an edit the host gives
+// the bytes that come after the old ones, and the pages that changed are drawn again from them ("PDF: EDITED PAGES").
+
+/** @typedef {import('../src/renderers/pdf-edit').PdfEditModel} PdfEditModel */
+/** @typedef {import('../src/renderers/pdf-edit').PdfPageInfo} PdfPageInfo */
+/** @typedef {import('../src/renderers/pdf-edit').PdfPageContent} PdfPageContent */
+/** @typedef {import('../src/renderers/pdf-edit').PdfAnnotInfo} PdfAnnotInfo */
+/** @typedef {import('../src/renderers/pdf-edit').PdfFieldInfo} PdfFieldInfo */
+/** @typedef {import('../src/renderers/pdf-edit').PdfChange} PdfChange */
+/** @typedef {import('../src/renderers/pdf-edit').PdfOp} PdfOp */
+/** @typedef {import('../src/renderers/pdf-edit').PdfRect} PdfRect */
+/** @typedef {import('../src/renderers/pdf-edit').PdfColor} PdfColor */
+/** @typedef {import('../src/renderers/pdf-edit').PdfTextPicture} PdfTextPicture */
+/** @typedef {'select' | 'highlight' | 'underline' | 'strikeout' | 'text' | 'ink' | 'note'} PeTool */
+/** @typedef {{ color: PdfColor, opacity: number, width: number, size: number, font: 'sans' | 'serif' | 'mono', bold: boolean, italic: boolean, align: 'left' | 'center' | 'right' }} PeStyle */
+/** @typedef {[left: number, top: number, width: number, height: number]} PeBox  in points of the page as the reader sees it (turned, y goes down) */
+/** @typedef {{ el: Element, version: number }} PeGhost  shows an edit until the page is drawn with it; version Infinity = not answered yet */
+/** @typedef {{ commit(): void, flush?: () => Promise<void>, flushed?: boolean, style?: (key: keyof PeStyle, value: any) => void, look?: PeStyle, focus?: () => void }} PeDraft  something typed or moved that is not sent yet; `flush` sends it and lets the user go on typing */
+
+/**
+ * @typedef {object} PdfEditor
+ * @property {PdfView} view
+ * @property {boolean} closed
+ * @property {PdfPageInfo[]} pages
+ * @property {Map<string, PdfPageContent>} contents by page id
+ * @property {string | undefined} formLocked
+ * @property {string | undefined} pagesLocked
+ * @property {{ size: number, id: string }} file
+ * @property {Promise<Uint8Array> | null} base the bytes the changes stand on, read with the first edit
+ * @property {number} version
+ * @property {number} lastId
+ * @property {Map<number, { ghosts: PeGhost[], done?: (change: PdfChange | undefined, added: string[]) => void, refused?: () => void }>} sent
+ * @property {Map<number, (msg: any) => void>} reads
+ * @property {PeTool} tool
+ * @property {Record<string, PeStyle>} styles
+ * @property {Set<string>} selected ids of comments
+ * @property {PeDraft | null} draft
+ * @property {boolean} draftSaid the host knows that something typed is not sent yet
+ * @property {PeGhost[]} ghosts
+ * @property {HTMLElement} layer
+ * @property {Map<string, HTMLElement>} pageEls
+ * @property {number} stamp changes with every zoom or new layout: the .pe-page boxes have to be placed again
+ * @property {string[]} shown ids of the pages on screen, in their order
+ * @property {string} shownKey
+ * @property {Set<string>} stale pages that are not drawn with the last change yet
+ * @property {any} doc the pdf.js document the pages are drawn from (null: the one the view opened)
+ * @property {any[]} retired documents to close with the next change
+ * @property {Promise<void> | null} refreshing
+ * @property {{ init: () => void, loaded: () => void } | null} swap set while all pages are replaced
+ * @property {string | null} goTo page to show after the next change of the pages
+ * @property {boolean} scriptSaid
+ * @property {string[]} calculated names of the fields a script of the form calculates
+ * @property {boolean} calculatedSaid
+ * @property {{ bar: HTMLElement, options: HTMLElement, undo: HTMLButtonElement, redo: HTMLButtonElement, pagesBtn: HTMLButtonElement, tools: Record<string, HTMLButtonElement>, panel: PePanel }} ui
+ */
+
+const PE_STATE_KEY = 'pdfStyles';
+const PE_FONTS = { sans: "Arial, 'Liberation Sans', Helvetica, sans-serif", serif: "'Times New Roman', 'Liberation Serif', Times, serif", mono: "'Courier New', 'Liberation Mono', Courier, monospace" };
+const PE_FONT_NAMES = { sans: 'Sans', serif: 'Serif', mono: 'Mono' };
+const PE_TEXT_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 40, 48, 60, 72];
+const PE_WIDTHS = [0.5, 1, 2, 3, 4, 6, 8, 12, 20];
+/** @type {[name: string, hex: string][]} */
+const PE_COLORS = [
+  ['Black', '#000000'], ['Dark grey', '#4d4d4d'], ['Grey', '#999999'], ['White', '#ffffff'],
+  ['Dark red', '#a31515'], ['Red', '#e5261f'], ['Orange', '#f57c00'], ['Brown', '#795548'],
+  ['Dark green', '#1b6e2c'], ['Green', '#2e9e44'], ['Teal', '#00857a'], ['Light blue', '#29a3e0'],
+  ['Blue', '#1a5fd0'], ['Dark blue', '#15317e'], ['Purple', '#7b35b8'], ['Pink', '#d6337f'],
+];
+/** @type {[name: string, hex: string][]} */
+const PE_MARKERS = [['Yellow', '#ffe14d'], ['Green', '#9be564'], ['Blue', '#8fd3ff'], ['Pink', '#ffa8d5'], ['Orange', '#ffc073'], ['Purple', '#d3b4ff'], ['Red', '#ff9c94'], ['Grey', '#d0d0d0']];
+/** Largest file for a picture or an inserted PDF (the host takes 32 MB in one edit). */
+const PE_MAX_BYTES = 31 * 1024 * 1024;
+const PE_TYPE_NAMES = { highlight: 'Highlight', underline: 'Underline', strikeout: 'Strikethrough', squiggly: 'Wavy underline', text: 'Text box', ink: 'Drawing', image: 'Picture', note: 'Note', other: 'Comment' };
+
+const PE_ICONS = {
+  select: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4 2.5v10l2.7-2.4 1.6 3.6 1.8-.8-1.6-3.5h3.6z" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  highlight: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="m6 8.5 5-6 2.5 2.1-5 6H6zM6 10.6 4.6 12H2.5l2.4-2.5M2.5 14.5h11" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  underline: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4.5 2.5v5a3.5 3.5 0 0 0 7 0v-5M3.5 13.5h9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  strikeout: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M11.3 4.6C10.8 3.2 9.6 2.5 8 2.5c-2 0-3.3 1-3.3 2.6 0 1 .5 1.7 1.4 2.2M4.5 11.2c.5 1.5 1.8 2.3 3.6 2.3 2 0 3.4-1 3.4-2.7 0-.5-.1-.9-.3-1.3M2.5 8h11" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  text: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3 4.8V3h10v1.8M8 3v10M6.2 13h3.6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  ink: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="m3 10.6 7.7-7.7a1.2 1.2 0 0 1 1.7 0l.7.7a1.2 1.2 0 0 1 0 1.7L5.4 13H3zM9.2 4.4l2.4 2.4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  picture: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="2" y="3" width="12" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="5.7" cy="6.3" r="1" fill="currentColor"/><path d="m2.5 11.5 3.3-2.8 2.2 1.8 2.8-3 2.8 3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  signature: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2 10.5c2.5-1 4.8-4.3 4.8-6.5 0-1-.5-1.5-1.2-1.5-1.2 0-1.9 1.8-1.9 4 0 2.5.8 4 1.9 4 1.3 0 1.7-2.3 2.7-2.3.9 0 .5 2 1.5 2 .8 0 1.2-1 1.9-1 .5 0 .7.5 1.8.5M2 13.5h12" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>',
+  note: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3.5 2.5h9a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1H8l-3 2.7V11H3.5a1 1 0 0 1-1-1V3.5a1 1 0 0 1 1-1zM5.5 5.5h5M5.5 8h3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  pages: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="2" y="2" width="5" height="5.5" rx=".8" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="2" width="5" height="5.5" rx=".8" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="2" y="9.5" width="5" height="4.5" rx=".8" fill="none" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="9.5" width="5" height="4.5" rx=".8" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+  undo: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M5.5 3 2.8 5.7l2.7 2.7M3 5.7h6.3a3.5 3.5 0 0 1 0 7H6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  redo: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="m10.5 3 2.7 2.7-2.7 2.7M13 5.7H6.7a3.5 3.5 0 0 0 0 7H10" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  trash: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.8 4.5h10.4M6.2 4.3V2.7h3.6v1.6M4.2 4.7l.6 8.6h6.4l.6-8.6M6.7 7v4M9.3 7v4" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+  bold: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M5 3h3.7a2.4 2.4 0 0 1 0 4.9H5zM5 7.9h4.2a2.55 2.55 0 0 1 0 5.1H5z" fill="none" stroke="currentColor" stroke-width="2"/></svg>',
+  italic: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M7 3h4.5M4.5 13H9M9.5 3l-3 10" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  left: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h11M2.5 8h7M2.5 12h9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  center: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h11M4.5 8h7M3.5 12h9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  right: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 4h11M6.5 8h7M4.5 12h9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  turnLeft: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3 2.8v3.4h3.4M3.3 6A5.2 5.2 0 1 1 2.8 9.3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  turnRight: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M13 2.8v3.4H9.6M12.7 6a5.2 5.2 0 1 0 .5 3.3" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  insert: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M7 13.5H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h4.5L12 6v1.5M11.5 9.5v5M9 12h5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  extract: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M7 13.5H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h4.5L12 6v1.5M8.5 11.5H14M11.8 9.3l2.2 2.2-2.2 2.2" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+};
+
+/** @type {{ tool: PeTool, label: string, key: string, hint: string }[]} */
+const PE_TOOLS = [
+  { tool: 'select', label: 'Select', key: 'V', hint: 'Click a comment to change it, or a form field to fill it in.' },
+  { tool: 'highlight', label: 'Highlight text', key: 'H', hint: 'Select text on the page to highlight it.' },
+  { tool: 'underline', label: 'Underline text', key: 'U', hint: 'Select text on the page to underline it.' },
+  { tool: 'strikeout', label: 'Strike through text', key: 'K', hint: 'Select text on the page to strike it through.' },
+  { tool: 'text', label: 'Add text', key: 'T', hint: 'Click on the page and type. Enter puts it in the middle.' },
+  { tool: 'ink', label: 'Draw', key: 'D', hint: 'Draw on the page. Hold Shift for a straight line.' },
+  { tool: 'note', label: 'Add note', key: 'N', hint: 'Click on the page to put a note there. Enter puts it in the middle.' },
+];
+
+/** @param {string} hex @returns {PdfColor} */
+const peColor = (hex) => /** @type {PdfColor} */ ([1, 3, 5].map((i) => Math.round((parseInt(hex.slice(i, i + 2), 16) / 255) * 1e5) / 1e5));
+/** @param {PdfColor | undefined} color */
+const peHex = (color) => `#${(color ?? [0, 0, 0]).map((v) => Math.round(clamp(v, 0, 1) * 255).toString(16).padStart(2, '0')).join('')}`;
+/** @param {PdfPageInfo[]} pages */
+const peKey = (pages) => pages.map((p) => `${p.id}/${p.rotate}`).join(' ');
+
+/** @returns {Record<string, PeStyle>} */
+function peReadStyles() {
+  /** @type {PeStyle} */
+  const all = { color: [0, 0, 0], opacity: 1, width: 2, size: 14, font: 'sans', bold: false, italic: false, align: 'left' };
+  /** @type {Record<string, PeStyle>} */
+  const styles = {
+    highlight: { ...all, color: peColor(PE_MARKERS[0][1]) },
+    underline: { ...all, color: peColor('#2e9e44') },
+    strikeout: { ...all, color: peColor('#e5261f') },
+    text: { ...all },
+    ink: { ...all, color: peColor('#1a5fd0') },
+    note: { ...all, color: peColor(PE_MARKERS[0][1]) },
+  };
+  const saved = /** @type {any} */ (getStateKey(PE_STATE_KEY));
+  for (const [tool, style] of Object.entries(styles)) {
+    for (const [key, value] of Object.entries(saved?.[tool] ?? {})) {
+      const old = /** @type {any} */ (style)[key];
+      if (typeof old === typeof value && Array.isArray(old) === Array.isArray(value)) /** @type {any} */ (style)[key] = value;
+    }
+  }
+  return styles;
+}
+
+// ----- PDF: EDITING: THE SWITCH AND THE MESSAGES -----
+
+/** Why the file cannot be edited, or '' when it can. @param {PdfView} view */
+function peWhyNot(view) {
+  const state = view.editState;
+  if (!state || state.editable) return '';
+  return state.reason || 'This file cannot be edited.';
+}
+
+/** @param {PdfView} view */
+function peUpdateSwitch(view) {
+  const { modes } = view.dom;
+  const why = peWhyNot(view);
+  modes.group.hidden = !view.editState;
+  modes.edit.setAttribute('aria-disabled', String(!!why || !view.pdfDocument));
+  modes.edit.title = why || 'Fill in forms, add comments, change the pages';
+  for (const [btn, on] of /** @type {[HTMLButtonElement, boolean][]} */ ([[modes.preview, !view.edit], [modes.edit, !!view.edit]])) {
+    btn.setAttribute('aria-checked', String(on));
+    btn.tabIndex = on ? 0 : -1;
+  }
+}
+
+/** @param {PdfView} view @param {boolean} on */
+function peSwitch(view, on) {
+  if (!on) {
+    if (view.edit) void peStop(view.edit);
+    return;
+  }
+  if (view.edit || view.editAsked || !view.pdfDocument) return;
+  const why = peWhyNot(view);
+  if (why) {
+    pdfSay(view, why);
+    return;
+  }
+  view.editAsked = true;
+  post({ type: 'startEdit' });
+}
+
+/** The host's messages for the editor of a PDF. @param {any} msg @returns {boolean} false: not for this view */
+function peOnMessage(msg) {
+  const view = pdfState.view;
+  if (currentKind() !== 'pdf' || !view) return false;
+  const pe = view.edit;
+  switch (msg.type) {
+    case 'editState':
+      view.editState = msg.state;
+      peUpdateSwitch(view);
+      return true;
+    case 'editModel':
+      view.editAsked = false;
+      if (msg.error) {
+        if (pe) peClose(pe);
+        pdfSay(view, msg.error.reason);
+        peUpdateSwitch(view);
+      } else if (pe) peReplaceModel(pe, msg);
+      else peOpen(view, msg);
+      return true;
+    case 'editResult':
+      if (pe) peOnResult(pe, msg);
+      return true;
+    case 'engineChange': {
+      if (!pe) return true;
+      pe.version = msg.version;
+      peApply(pe, msg.change, msg.origin !== 'edit');
+      return true;
+    }
+    case 'engineReadResult':
+      pe?.reads.get(msg.reqId)?.(msg);
+      pe?.reads.delete(msg.reqId);
+      return true;
+    case 'flushRequest':
+      void Promise.resolve(pe && peFlush(pe)).then(() => post({ type: 'flushed', id: msg.id }));
+      return true;
+    default:
+      return false;
+  }
+}
+
+/**
+ * A short message over the pages. It stays until the next one, a click on it or a while later.
+ * @param {PdfView} view
+ * @param {string} text '' hides it
+ */
+function pdfSay(view, text) {
+  const { say } = view.dom;
+  clearTimeout(view.sayTimer);
+  say.hidden = !text;
+  /** @type {HTMLElement} */ (say.firstChild).textContent = text;
+  if (text) view.sayTimer = setTimeout(() => pdfSay(view, ''), 6000 + text.length * 60);
+}
+
+/**
+ * @param {PdfView} view
+ * @param {{ version: number, model: any }} msg
+ */
+function peOpen(view, msg) {
+  const model = /** @type {PdfEditModel} */ (msg.model);
+  const layer = h('div', { class: 'pe-layer' });
+  /** @type {PdfEditor} */
+  const pe = {
+    view, closed: false, pages: model.pages, contents: new Map(model.contents.map((c) => [c.id, c])), formLocked: model.formLocked, pagesLocked: model.pagesLocked, file: model.file, base: null,
+    version: msg.version, lastId: 0, sent: new Map(), reads: new Map(), tool: 'select', styles: peReadStyles(), selected: new Set(), draft: null, draftSaid: false, ghosts: [],
+    layer, pageEls: new Map(), stamp: 1, shown: model.pages.map((p) => p.id), shownKey: peKey(model.pages), stale: new Set(), doc: view.viewer.pdfDocument === view.pdfDocument ? null : view.viewer.pdfDocument, retired: [], refreshing: null, swap: null, goTo: null, scriptSaid: false, calculated: model.calculated ?? [], calculatedSaid: false,
+    ui: /** @type {any} */ (null),
+  };
+  view.edit = pe;
+  pe.ui = peBuildTools(pe);
+  view.dom.app.classList.add('pdf-editing');
+  root.querySelector('.pdf-toolbar')?.after(pe.ui.bar);
+  view.dom.sidebar.after(pe.ui.panel.el);
+  view.dom.container.append(layer);
+  peWire(pe);
+  peUpdateSwitch(view);
+  peSetTool(pe, 'select');
+  peLayout(pe);
+  if (view.pagesCount !== pe.pages.length) {
+    // The page shows another version of the file than the host has (it cannot tell which): draw all pages from the host's bytes.
+    pe.shownKey = '';
+    peRefresh(pe);
+  }
+  if (pe.formLocked) pdfSay(view, pe.formLocked);
+}
+
+/** Preview again: what is typed is sent and drawn first. @param {PdfEditor} pe */
+async function peStop(pe) {
+  peCommit(pe);
+  while (!pe.closed && (pe.sent.size || pe.refreshing)) {
+    if (pe.refreshing) await pe.refreshing;
+    else await new Promise((resolve) => setTimeout(resolve, 20)); // an answer of the host is on its way
+  }
+  if (pe.closed) return;
+  post({ type: 'stopEdit' }); // an init follows when the file changed
+  peClose(pe);
+  pe.view.dom.container.focus({ preventScroll: true });
+}
+
+/** Takes the editor off the page (also when the view goes away). @param {PdfEditor} pe */
+function peClose(pe) {
+  if (pe.closed) return;
+  pe.closed = true;
+  pe.draft = null;
+  const { view, ui } = pe;
+  view.edit = null;
+  for (const fn of peDisposers.splice(0)) fn();
+  peCloseFloat();
+  ui.panel.close();
+  for (const el of [pe.layer, ui.bar, ui.panel.el, ...root.querySelectorAll('.pe-curtain')]) el.remove();
+  view.dom.app.classList.remove('pdf-editing');
+  delete view.dom.app.dataset.tool;
+  for (const answer of pe.reads.values()) answer({ error: 'closed' });
+  peUpdateSwitch(view);
+}
+
+/** @type {(() => void)[]} */
+const peDisposers = [];
+/** addEventListener until the editor closes. @param {EventTarget} target @param {string} type @param {(event: any) => void} fn @param {AddEventListenerOptions | boolean} [options] */
+function peListen(target, type, fn, options) {
+  target.addEventListener(type, fn, options);
+  peDisposers.push(() => target.removeEventListener(type, fn, options));
+}
+
+// ----- PDF: EDITING: SENDING CHANGES -----
+
+/**
+ * Sends one action. `ghosts` show it until the page is drawn with it.
+ * @param {PdfEditor} pe
+ * @param {PdfOp} op
+ * @param {Element[]} [ghosts]
+ * @param {(change: PdfChange | undefined, added: string[]) => void} [done] after it was accepted; `added`: the ids of new comments
+ * @param {() => void} [refused]
+ */
+function peSend(pe, op, ghosts = [], done, refused) {
+  const editId = ++pe.lastId;
+  const list = ghosts.map((el) => ({ el, version: Infinity }));
+  pe.ghosts.push(...list);
+  pe.sent.set(editId, { ghosts: list, done, refused });
+  pdfSay(pe.view, '');
+  post({ type: 'edit', editId, baseVersion: pe.version, intent: /** @type {any} */ ({ kind: 'pdfEdit', op }) });
+}
+
+/** @param {PdfEditor} pe @param {any} msg editResult */
+function peOnResult(pe, msg) {
+  const sent = pe.sent.get(msg.editId);
+  if (!sent) return;
+  pe.sent.delete(msg.editId);
+  if (!msg.accepted) {
+    for (const ghost of sent.ghosts) ghost.version = 0;
+    peClearGhosts(pe, 0);
+    sent.refused?.();
+    pdfSay(pe.view, msg.reason);
+    return; // an editModel with the right state follows
+  }
+  pe.version = msg.version;
+  for (const ghost of sent.ghosts) ghost.version = msg.version;
+  const before = new Set([...pe.contents.values()].flatMap((c) => c.annots.map((a) => a.id)));
+  if (msg.change) peApply(pe, msg.change, false);
+  else peClearGhosts(pe, msg.version);
+  const added = /** @type {PdfChange | undefined} */ (msg.change)?.contents.flatMap((c) => c.annots.filter((a) => !before.has(a.id)).map((a) => a.id)) ?? [];
+  // Not while the user types somewhere: selecting takes the focus.
+  if (added.length && pe.tool === 'select' && !pe.draft && !peTypingIn()) peSelect(pe, added);
+  sent.done?.(msg.change, added);
+}
+
+/** Takes away the ghosts of the edits that the pages show now. @param {PdfEditor} pe @param {number} version */
+function peClearGhosts(pe, version) {
+  pe.ghosts = pe.ghosts.filter((ghost) => {
+    if (ghost.version > version) return true;
+    ghost.el.remove();
+    return false;
+  });
+}
+
+/** @param {PdfEditor} pe @param {Record<string, unknown>} query @returns {Promise<{ result: any, version: number }>} */
+function peRead(pe, query) {
+  const reqId = ++pe.lastId;
+  return new Promise((resolve, reject) => {
+    pe.reads.set(reqId, (msg) => (msg.error === undefined ? resolve(msg) : reject(new Error(msg.error))));
+    post({ type: 'engineRead', reqId, query });
+  });
+}
+
+/**
+ * A change the host made: an answer, an edit in another panel, undo or redo.
+ * @param {PdfEditor} pe
+ * @param {PdfChange} change
+ * @param {boolean} show scroll to it (undo, redo)
+ */
+function peApply(pe, change, show) {
+  if (change.pages) pe.pages = change.pages;
+  for (const content of change.contents) {
+    pe.contents.set(content.id, content);
+    pe.stale.add(content.id);
+  }
+  const ids = new Set(change.contents.flatMap((c) => c.annots.map((a) => a.id)));
+  const touched = new Set(change.contents.map((c) => c.id));
+  for (const id of pe.selected) if (!ids.has(id) && !peFind(pe, id)) pe.selected.delete(id);
+  for (const id of touched) {
+    const el = pe.pageEls.get(id);
+    if (el) peFill(pe, el, id);
+  }
+  if (show) {
+    const first = pe.pages.find((p) => touched.has(p.id));
+    if (change.pages) pe.goTo = first && !peInView(pe, first.id) ? first.id : null;
+    else if (first && ![...touched].some((id) => peInView(pe, id))) pdfGoToPage(pe.view, pe.shown.indexOf(first.id) + 1);
+  }
+  pe.ui.panel.update(touched);
+  peOptions(pe);
+  peRefresh(pe);
+}
+
+/** The host's whole state, after a refused edit or when the file was read again. @param {PdfEditor} pe @param {any} msg */
+function peReplaceModel(pe, msg) {
+  const model = /** @type {PdfEditModel} */ (msg.model);
+  const otherFile = model.file.id !== pe.file.id;
+  if (otherFile) pe.base = null;
+  const other = pe.contents;
+  Object.assign(pe, { version: msg.version, file: model.file, pages: model.pages, formLocked: model.formLocked, pagesLocked: model.pagesLocked, calculated: model.calculated ?? [], contents: new Map(model.contents.map((c) => [c.id, c])) });
+  if (otherFile) pe.shownKey = '';
+  for (const id of new Set([...other.keys(), ...pe.contents.keys()])) if (JSON.stringify(other.get(id)) !== JSON.stringify(pe.contents.get(id))) pe.stale.add(id);
+  for (const id of pe.selected) if (!peFind(pe, id)) pe.selected.delete(id);
+  for (const [id, el] of pe.pageEls) peFill(pe, el, id, true);
+  pe.ui.panel.update(pe.stale);
+  peOptions(pe);
+  peRefresh(pe);
+}
+
+/** Sends what is typed or moved and not sent yet. @param {PdfEditor} pe */
+function peCommit(pe) {
+  const { draft } = pe;
+  pe.draft = null;
+  pe.draftSaid = false;
+  draft?.commit();
+}
+
+/**
+ * A save asks for what is typed. The user did not end the typing (Auto Save comes a second after a letter), so a text box or a
+ * note stays open, with its focus: a closed one would leave the next letters to the tool keys. @param {PdfEditor} pe @returns {Promise<void> | void}
+ */
+function peFlush(pe) {
+  if (!pe.draft?.flush) return peCommit(pe);
+  pe.draftSaid = false;
+  pe.draft.flushed = true; // Ctrl+Z still belongs to the letters
+  return pe.draft.flush();
+}
+
+/** The focus is in a text the user still types. */
+const peTypingIn = () => pdfIsTextField(document.activeElement) && !document.activeElement?.closest('.pe-ghost');
+
+/**
+ * Keeps the host up to date with a text that stays open: one edit at a time, because the id of a new comment comes with the answer.
+ * @param {PdfEditor} pe
+ * @param {string | undefined} id the comment, when there is one already
+ * @param {() => string} shot what is on screen now, as a text to compare
+ * @param {(annot: PdfAnnotInfo | undefined) => any} op the edit for it, null = none. No `annot`: the comment is not in the file (yet, or not any more)
+ */
+function peLive(pe, id, shot, op) {
+  let last = shot();
+  let busy = false;
+  /** @type {(() => void)[]} */
+  let waiting = [];
+  const live = {
+    /** @returns {string | undefined} */
+    id: () => id,
+    /** @param {Element[]} ghosts @param {() => void} [nothing] when there was nothing to send */
+    send: (ghosts, nothing) => {
+      if (busy) {
+        waiting.push(() => live.send(ghosts, nothing));
+        return;
+      }
+      const now = shot();
+      const edit = now === last ? null : op(id === undefined ? undefined : peFind(pe, id)?.annot);
+      if (!edit) return nothing?.();
+      const before = last;
+      last = now;
+      busy = true;
+      const next = () => {
+        busy = false;
+        const all = waiting;
+        waiting = [];
+        for (const fn of all) fn();
+      };
+      peSend(pe, edit, ghosts, (_change, added) => {
+        if (edit.kind.startsWith('add')) id = added[0];
+        next();
+      }, () => {
+        last = before;
+        next();
+      });
+    },
+    /** Sends it; resolves when the host has all of it. @returns {Promise<void>} */
+    flush: () => {
+      live.send([]);
+      return new Promise((resolve) => {
+        const check = () => (busy ? void waiting.push(check) : resolve());
+        check();
+      });
+    },
+  };
+  return live;
+}
+
+/** Takes away a text box that was sent before: when the page shows its text. @param {PdfEditor} pe @param {Element} el */
+function peGhostGone(pe, el) {
+  if (pe.refreshing) pe.ghosts.push({ el, version: pe.version });
+  else el.remove();
+}
+
+/** The tab shows unsaved changes at once, also before the text is sent. @param {PdfEditor} pe */
+function peTyped(pe) {
+  if (pe.draftSaid) return;
+  pe.draftSaid = true;
+  post({ type: 'draftTyped' });
+}
+
+/** @param {PdfEditor} pe @param {string} id @returns {{ page: PdfPageInfo, annot: PdfAnnotInfo } | null} */
+function peFind(pe, id) {
+  for (const page of pe.pages) {
+    const annot = pe.contents.get(page.id)?.annots.find((a) => a.id === id);
+    if (annot) return { page, annot };
+  }
+  return null;
+}
+
+// ----- PDF: EDITED PAGES -----
+
+/**
+ * pdf.js with the options of this view.
+ * @param {PdfjsLib} lib
+ */
+const pdfOpenOptions = (lib) => ({
+  cMapUrl: new URL(PDF_ASSETS.cMaps, import.meta.url).href,
+  cMapPacked: true,
+  standardFontDataUrl: new URL(PDF_ASSETS.standardFonts, import.meta.url).href,
+  useWorkerFetch: false,
+  useWasm: false,
+  // pdf.js warnings (one "Failed to compile PostScript function to wasm" per Type 4 function, as wasm is off on
+  // purpose; font quirks) are noise in the console: real failures go through pdfFail and the 'pagerendered' log.
+  verbosity: lib.VerbosityLevel.ERRORS,
+});
+
+/** The bytes the host's changes stand on: those of this page when they are the same. @param {PdfEditor} pe @returns {Promise<Uint8Array>} */
+function peBase(pe) {
+  pe.base ??= (async () => {
+    const { size, id } = pe.file;
+    const own = await pe.view.pdfDocument.getData();
+    if (own.length >= size) {
+      const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', own.subarray(0, size)));
+      if ([...hash].map((b) => b.toString(16).padStart(2, '0')).join('') === id) return own.slice(0, size);
+    }
+    return (await peRead(pe, { kind: 'base' })).result.data;
+  })();
+  pe.base.catch(() => (pe.base = null));
+  return pe.base;
+}
+
+/** Opens base + tail without copying the base. @param {PdfEditor} pe @param {Uint8Array} base @param {Uint8Array} tail @param {boolean} all load every page (their sizes) */
+async function peOpenBytes(pe, base, tail, all) {
+  const lib = /** @type {PdfjsLib} */ (pe.view.lib);
+  const range = new lib.PDFDataRangeTransport(base.length + tail.length, null);
+  range.requestDataRange = (begin, end) => {
+    const chunk = new Uint8Array(end - begin);
+    if (begin < base.length) chunk.set(base.subarray(begin, Math.min(end, base.length)));
+    if (end > base.length) chunk.set(tail.subarray(Math.max(0, begin - base.length), end - base.length), Math.max(0, base.length - begin));
+    queueMicrotask(() => range.onDataRange(begin, chunk));
+  };
+  pe.view.editWorker ??= new lib.PDFWorker();
+  const task = lib.getDocument({ ...pdfOpenOptions(lib), range, worker: pe.view.editWorker, disableAutoFetch: !all, disableStream: true, rangeChunkSize: 262144, ...(pe.view.baseUrl ? { docBaseUrl: pe.view.baseUrl } : {}) });
+  pe.view.editTasks.add(task);
+  return task.promise;
+}
+
+/** @param {PdfView} view @param {any} doc */
+function peDestroyDoc(view, doc) {
+  const task = doc?.loadingTask;
+  if (!task || !view.editTasks.delete(task)) return;
+  task.destroy().catch(() => {});
+}
+
+/** Closes documents that are not on screen any more: with the next change, as pdf.js may still read a little from them. @param {PdfEditor} pe @param {any[]} docs */
+function peRetire(pe, docs) {
+  for (const doc of pe.retired) peDestroyDoc(pe.view, doc);
+  pe.retired = docs.filter(Boolean);
+}
+
+/** Draws the pages with the last changes: one run at a time, again when more came in. @param {PdfEditor} pe */
+function peRefresh(pe) {
+  if (pe.refreshing || pe.closed) return;
+  pe.layer.setAttribute('aria-busy', 'true');
+  const work = async () => {
+    await null; // several changes of one message are one run
+    while (!pe.closed && (pe.stale.size || pe.shownKey !== peKey(pe.pages))) {
+      const { result, version } = await peRead(pe, { kind: 'file' });
+      const { pages } = pe; // the state of the answer: the host sends every change before it
+      const touched = new Set(pe.stale);
+      pe.stale.clear();
+      const base = await peBase(pe);
+      const same = peKey(pages) === pe.shownKey;
+      const doc = await peOpenBytes(pe, base, result.tail, !same);
+      if (pe.closed) return peDestroyDoc(pe.view, doc);
+      if (same) await peSwapPages(pe, doc, touched);
+      else await peSwapDocument(pe, doc, pages);
+      peClearGhosts(pe, version);
+      for (const el of pe.layer.querySelectorAll('.pe-pending')) if (Number(/** @type {HTMLElement} */ (el).dataset.version) <= version) el.classList.remove('pe-pending');
+      pe.ui.panel.drawn(touched);
+    }
+  };
+  pe.refreshing = work()
+    .catch((err) => {
+      if (pe.closed) return;
+      pe.stale.clear();
+      pe.shownKey = peKey(pe.pages);
+      logError('The edited PDF could not be drawn', err);
+      pdfSay(pe.view, 'The page could not be drawn with your last change. The change itself is kept. Save, close and open the file to see it.');
+    })
+    .finally(() => {
+      pe.refreshing = null;
+      pe.layer.removeAttribute('aria-busy');
+      if (!pe.closed && pe.stale.size) peRefresh(pe);
+    });
+}
+
+/** Waits until the pages in view are drawn. @param {PdfEditor} pe @param {(id: number) => boolean} [only] */
+async function peDrawn(pe, only = () => true) {
+  const { viewer } = pe.view;
+  while (!pe.closed) {
+    const visible = /** @type {any[]} */ (viewer._getVisiblePages().views).filter((v) => only(v.id));
+    if (visible.every((v) => v.view.renderingState === 3)) return;
+    await new Promise((resolve) => setTimeout(resolve, 16));
+  }
+}
+
+/** Same pages, other comments: only the touched pages are drawn again; the old picture stays until then. @param {PdfEditor} pe @param {any} doc @param {Set<string>} touched */
+async function peSwapPages(pe, doc, touched) {
+  const { view } = pe;
+  const { viewer } = view;
+  const views = /** @type {any[]} */ (viewer._pages);
+  const live = views.filter((pv) => pv.renderingState !== 0);
+  const fresh = new Map(await Promise.all(live.map(async (pv) => /** @type {[any, any]} */ ([pv, await doc.getPage(pv.id)]))));
+  if (pe.closed) return peDestroyDoc(view, doc);
+  const old = pe.doc;
+  viewer.pdfDocument = pe.doc = doc;
+  for (const pv of views) {
+    const ready = pv.renderingState === 3 && view.settled.get(pv) === pv.canvas;
+    pv.pdfPage = fresh.get(pv) ?? null; // null: pdf.js asks for it when it draws the page
+    if (pv.renderingState !== 0 && (touched.has(pe.shown[pv.id - 1]) || !ready || !pv.pdfPage)) pv.reset({ keepTextLayer: ready && !!pv.pdfPage, keepCanvasWrapper: true });
+  }
+  viewer.update();
+  await peDrawn(pe, (n) => touched.has(pe.shown[n - 1]));
+  peRetire(pe, [old]);
+}
+
+/** Other pages (deleted, moved, turned, inserted): a new document, behind a copy of the old picture. @param {PdfEditor} pe @param {any} doc @param {PdfPageInfo[]} pages */
+async function peSwapDocument(pe, doc, pages) {
+  const { view } = pe;
+  const { viewer, linkService, dom } = view;
+  const { container } = dom;
+  const oldIds = pe.shown;
+  const at = viewer._getVisiblePages().first;
+  const curtain = peCurtain(pe);
+  pdfCloseFind(view);
+  // The page at the top stays there; when it is gone, the next one that is left.
+  const top = at ? at.id - 1 : 0;
+  let id = [...oldIds.slice(top), ...oldIds.slice(0, top).reverse()].find((page) => pages.some((p) => p.id === page)) ?? pages[0].id;
+  const oldDiv = viewer._pages[top]?.div;
+  let part = id === oldIds[top] && oldDiv ? (container.scrollTop - oldDiv.offsetTop) / Math.max(1, oldDiv.offsetHeight) : 0;
+  if (pe.goTo && pages.some((p) => p.id === pe.goTo)) [id, part] = [pe.goTo, 0];
+  pe.goTo = null;
+  const zoom = view.zoomPreset ?? String(viewer.currentScale);
+  const place = () => {
+    const div = viewer._pages[pages.findIndex((p) => p.id === id)]?.div;
+    if (div) container.scrollTop = part ? div.offsetTop + part * div.offsetHeight : div.offsetTop - 8;
+    pe.stamp++;
+  };
+  const old = pe.doc ?? view.pdfDocument;
+  const loaded = new Promise((resolve) => {
+    pe.swap = {
+      init: () => {
+        pdfApplyZoom(view, zoom);
+        place();
+      },
+      loaded: () => {
+        if (view.zoomPreset && PDF_FIT_PRESETS.includes(view.zoomPreset)) pdfFitWidestPage(view);
+        place();
+        viewer.update();
+        resolve(undefined);
+      },
+    };
+  });
+  for (const el of pe.pageEls.values()) el.remove();
+  pe.pageEls.clear();
+  Object.assign(pe, { shown: pages.map((p) => p.id), shownKey: peKey(pages), doc });
+  view.pagesCount = doc.numPages;
+  dom.pageCount.textContent = `of ${view.pagesCount}`;
+  viewer.setDocument(doc);
+  linkService.setDocument(doc, null);
+  const first = view.pdfDocument;
+  view.pdfDocument = doc;
+  try {
+    await Promise.all([viewer.pagesPromise, loaded]);
+    await peDrawn(pe);
+  } finally {
+    pe.swap = null;
+    curtain.remove();
+  }
+  if (first.loadingTask === view.loadingTask) {
+    view.editTasks.add(view.loadingTask);
+    view.loadingTask = null;
+  }
+  peRetire(pe, [...new Set([old, first])].filter((gone) => gone !== doc));
+  if (pe.closed) return;
+  peLayout(pe);
+  pdfUpdatePageControls(view, viewer.currentPageNumber);
+  void pdfLoadOutline(view);
+}
+
+/** A still picture of the pages in view, over them. @param {PdfEditor} pe */
+function peCurtain(pe) {
+  const { container } = pe.view.dom;
+  const c = container.getBoundingClientRect();
+  const curtain = h('div', { class: 'pe-curtain', 'aria-hidden': 'true', style: { width: `${container.clientWidth}px`, height: `${container.clientHeight}px` } });
+  for (const { view: pv } of pe.view.viewer._getVisiblePages().views) {
+    const source = /** @type {HTMLCanvasElement | null} */ (pv.div.querySelector('canvas'));
+    const r = pv.div.getBoundingClientRect();
+    const copy = /** @type {HTMLCanvasElement} */ (h('canvas', { style: { left: `${r.left - c.left + pv.div.clientLeft}px`, top: `${r.top - c.top + pv.div.clientTop}px`, width: `${pv.div.clientWidth}px`, height: `${pv.div.clientHeight}px` } }));
+    if (source) {
+      [copy.width, copy.height] = [source.width, source.height];
+      copy.getContext('2d')?.drawImage(source, 0, 0);
+    }
+    curtain.append(copy);
+  }
+  container.after(curtain);
+  return curtain;
+}
+
+// ----- PDF: EDITING: PLACES ON THE PAGE -----
+
+/** Size of a page as the reader sees it. @param {PdfPageInfo} page @returns {[width: number, height: number]} */
+function peSize({ box, rotate }) {
+  const [w, hh] = [box[2] - box[0], box[3] - box[1]];
+  return rotate % 180 ? [hh, w] : [w, hh];
+}
+/** PDF point -> point on the page as the reader sees it. @param {PdfPageInfo} page @param {number} x @param {number} y @returns {[number, number]} */
+function peToView({ box: [x1, y1, x2, y2], rotate }, x, y) {
+  if (rotate === 90) return [y - y1, x - x1];
+  if (rotate === 180) return [x2 - x, y - y1];
+  if (rotate === 270) return [y2 - y, x2 - x];
+  return [x - x1, y2 - y];
+}
+/** The way back. @param {PdfPageInfo} page @param {number} u @param {number} v @returns {[number, number]} */
+function peToPdf({ box: [x1, y1, x2, y2], rotate }, u, v) {
+  if (rotate === 90) return [v + x1, u + y1];
+  if (rotate === 180) return [x2 - u, v + y1];
+  if (rotate === 270) return [x2 - v, y2 - u];
+  return [u + x1, y2 - v];
+}
+/** @param {PdfPageInfo} page @param {PdfRect} rect @returns {PeBox} */
+function peBoxOf(page, rect) {
+  const [a, b] = [peToView(page, rect[0], rect[1]), peToView(page, rect[2], rect[3])];
+  return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])];
+}
+/** @param {PdfPageInfo} page @param {PeBox} box @returns {PdfRect} */
+function peRectOf(page, [left, top, width, height]) {
+  const [a, b] = [peToPdf(page, left, top), peToPdf(page, left + width, top + height)];
+  return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
+}
+/** @param {PdfPageInfo} page @param {PeBox} box */
+function peStyleBox(page, [left, top, width, height]) {
+  const [w, hh] = peSize(page);
+  return { left: `${(left / w) * 100}%`, top: `${(top / hh) * 100}%`, width: `${(width / w) * 100}%`, height: `${(height / hh) * 100}%` };
+}
+/** Where a pointer is on its page. @param {PdfPageInfo} page @param {Element} el its .pe-page @param {{ clientX: number, clientY: number }} e @returns {[number, number]} */
+function pePoint(page, el, e) {
+  const r = el.getBoundingClientRect();
+  const [w, hh] = peSize(page);
+  return [clamp(((e.clientX - r.left) / r.width) * w, 0, w), clamp(((e.clientY - r.top) / r.height) * hh, 0, hh)];
+}
+/** @param {PdfEditor} pe @param {string} id */
+const pePage = (pe, id) => /** @type {PdfPageInfo} */ (pe.pages.find((p) => p.id === id));
+/** @param {PdfEditor} pe @param {string} id */
+const peInView = (pe, id) => !!pe.view.viewer._getVisiblePages().ids.has(pe.shown.indexOf(id) + 1);
+
+/** The page in the middle of the view, and the middle of the part of it that is in view. @param {PdfEditor} pe @returns {{ page: PdfPageInfo, at: [number, number] }} */
+function peMiddle(pe) {
+  const { container } = pe.view.dom;
+  const c = container.getBoundingClientRect();
+  const index = clamp(pe.view.viewer.currentPageNumber - 1, 0, pe.shown.length - 1);
+  const page = pePage(pe, pe.shown[index]) ?? pe.pages[0];
+  const el = pePageEl(pe, page.id);
+  const r = el.getBoundingClientRect();
+  const mid = (/** @type {number} */ a, /** @type {number} */ b, /** @type {number} */ from, /** @type {number} */ to) => (Math.max(a, from) + Math.min(b, to)) / 2;
+  return { page, at: pePoint(page, el, { clientX: mid(r.left, r.right, c.left, c.right), clientY: mid(r.top, r.bottom, c.top, c.bottom) }) };
+}
+
+/** Places the overlay of the pages in view (and one more on each side, so that Tab finds the next field). @param {PdfEditor} pe */
+function peLayout(pe) {
+  if (pe.closed || pe.swap) return;
+  const ids = /** @type {number[]} */ ([...pe.view.viewer._getVisiblePages().ids]);
+  if (!ids.length) return;
+  const want = new Set(pe.shown.slice(Math.max(0, Math.min(...ids) - 2), Math.max(...ids) + 1));
+  for (const id of want) pePageEl(pe, id);
+  for (const [id, el] of pe.pageEls) {
+    if (want.has(id)) continue;
+    if (el.contains(document.activeElement) || el.querySelector('.pe-ghost, .pe-typing, .pe-pending, .pe-kept')) pePageEl(pe, id);
+    else {
+      el.remove();
+      pe.pageEls.delete(id);
+    }
+  }
+}
+
+/** The overlay of one page, at its place. @param {PdfEditor} pe @param {string} id */
+function pePageEl(pe, id) {
+  const index = pe.shown.indexOf(id);
+  let el = pe.pageEls.get(id);
+  if (!el) {
+    el = h('div', { class: 'pe-page', role: 'group', 'aria-label': `Page ${index + 1}: fields and comments`, dataset: { page: id } }, h('div', { class: 'pe-annots' }), h('div', { class: 'pe-fields' }));
+    pe.pageEls.set(id, el);
+    const next = [...pe.pageEls].filter(([other]) => pe.shown.indexOf(other) > index).sort((a, b) => pe.shown.indexOf(a[0]) - pe.shown.indexOf(b[0]))[0];
+    pe.layer.insertBefore(el, next?.[1] ?? null); // in the order of the pages, for Tab
+    peFill(pe, el, id);
+  }
+  const div = /** @type {HTMLElement | undefined} */ (pe.view.viewer._pages[index]?.div);
+  if (div && el.dataset.stamp !== String(pe.stamp)) {
+    const { container } = pe.view.dom;
+    const [c, r] = [container.getBoundingClientRect(), div.getBoundingClientRect()];
+    Object.assign(el.style, { left: `${r.left - c.left + div.clientLeft + container.scrollLeft}px`, top: `${r.top - c.top + div.clientTop + container.scrollTop}px`, width: `${div.clientWidth}px`, height: `${div.clientHeight}px` });
+    el.style.setProperty('--pe-k', String(div.clientWidth / peSize(pePage(pe, id) ?? pe.pages[0])[0]));
+    el.dataset.stamp = String(pe.stamp);
+  }
+  return el;
+}
+
+/** Fields and comments of a page. A field that is being typed in keeps its text, unless `reset`. @param {PdfEditor} pe @param {HTMLElement} el @param {string} id @param {boolean} [reset] */
+function peFill(pe, el, id, reset = false) {
+  const page = pePage(pe, id);
+  if (!page) return;
+  const content = pe.contents.get(id);
+  const [annots, fields] = /** @type {HTMLElement[]} */ ([el.children[0], el.children[1]]);
+  const focused = annots.contains(document.activeElement) ? /** @type {HTMLElement} */ (document.activeElement).dataset.id : undefined;
+  annots.replaceChildren(...(content?.annots ?? []).filter((a) => !a.hidden && !a.replyTo).map((a) => peAnnotEl(pe, page, a)));
+  if (focused) /** @type {HTMLElement | null} */ (annots.querySelector(`[data-id="${focused}"]`))?.focus({ preventScroll: true });
+  peFillFields(pe, page, fields, content?.fields ?? [], reset);
+}
+
+// ----- PDF: EDITING: FORM FIELDS -----
+
+/** @param {PdfEditor} pe @param {PdfPageInfo} page @param {HTMLElement} host @param {PdfFieldInfo[]} fields @param {boolean} reset */
+function peFillFields(pe, page, host, fields, reset) {
+  const old = new Map(/** @type {HTMLElement[]} */ ([...host.children]).map((el) => [el.dataset.box, el]));
+  const next = [];
+  for (const field of fields) {
+    if (field.type === 'button' || field.type === 'signature' || field.type === 'unknown') continue; // the page shows them; there is nothing to fill in
+    for (const box of field.boxes) {
+      if (box.page !== page.id) continue;
+      let el = old.get(box.id);
+      if (!el || el.dataset.locked !== String(pe.formLocked ?? field.locked ?? '')) el = peFieldEl(pe, field, box);
+      const [, , w, hh] = peBoxOf(page, box.rect);
+      Object.assign(el.style, peStyleBox(page, peBoxOf(page, box.rect)));
+      el.style.setProperty('--pe-size', String(peFieldSize(field, w, hh)));
+      el.classList.toggle('pe-blank', !!box.blank);
+      if (!el.classList.contains('pe-kept') && (reset || !el.contains(document.activeElement) || !pe.draft)) peShowField(el, field, box);
+      next.push(el);
+    }
+  }
+  if (next.length !== old.size || next.some((el) => el.parentElement !== host)) host.replaceChildren(...next);
+}
+
+/** Text size of a field as the engine draws it. @param {PdfFieldInfo} field @param {number} w @param {number} hh */
+function peFieldSize(field, w, hh) {
+  if (field.size) return field.size;
+  if (field.type === 'list' || field.multiline) return 12;
+  const fit = Math.min(72, hh / 1.35);
+  if (field.comb) return fit;
+  peMeasure ??= /** @type {CanvasRenderingContext2D} */ (document.createElement('canvas').getContext('2d'));
+  peMeasure.font = `100px ${PE_FONTS.sans}`;
+  const shown = field.type === 'combo' ? field.options?.find((o) => o.value === field.value)?.label ?? field.value : field.value;
+  const width = peMeasure.measureText(shown).width / 100;
+  return Math.max(4, width ? Math.min(fit, (w - 4) / width) : fit);
+}
+/** @type {CanvasRenderingContext2D | undefined} */
+let peMeasure;
+
+/** @param {PdfEditor} pe @param {PdfFieldInfo} field @param {PdfFieldInfo['boxes'][number]} box */
+function peFieldEl(pe, field, box) {
+  const locked = pe.formLocked ?? field.locked;
+  const label = `${field.label || field.name || 'Form field'}${field.required ? ' (required)' : ''}`;
+  const wrap = h('div', { class: `pe-field pe-field-${field.type}`, title: locked ?? (field.label || null), dataset: { box: box.id, locked: locked ?? '' } });
+  if (locked) {
+    wrap.classList.add('pe-locked');
+    wrap.append(h('span', { class: 'fv-sr-only' }, `${label}: ${field.value}. ${locked}`));
+    return wrap;
+  }
+  if (field.type === 'check' || field.type === 'radio') {
+    const isOn = () => peFieldNow(pe, field.id)?.value === box.state && !!box.state;
+    const input = /** @type {HTMLInputElement} */ (h('input', { type: field.type === 'check' ? 'checkbox' : 'radio', name: `pe-${field.id}`, value: box.state, 'aria-label': field.type === 'radio' ? `${label}: ${box.state}` : label }));
+    input.addEventListener('change', () => {
+      if (input.checked !== isOn()) peSetField(pe, field.id, box.id, input.checked, wrap);
+    });
+    if (field.type === 'radio' && !field.keepOne) {
+      // A chosen button can be taken back.
+      input.addEventListener('pointerdown', () => (input.dataset.was = String(input.checked)));
+      input.addEventListener('click', () => {
+        if (input.dataset.was === 'true' && isOn()) peSetField(pe, field.id, box.id, false, wrap);
+        input.dataset.was = '';
+      });
+    }
+    wrap.append(input);
+    return wrap;
+  }
+  /** @type {HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement} */
+  let input;
+  const attrs = { class: 'pe-input', 'aria-label': label, 'aria-required': field.required ? 'true' : null, spellcheck: 'false', autocomplete: 'off', style: { textAlign: field.align ?? 'left' } };
+  if (field.type === 'list' || (field.type === 'combo' && !field.custom)) {
+    input = /** @type {HTMLSelectElement} */ (h('select', { ...attrs, multiple: field.type === 'list', size: field.type === 'list' ? 2 : null }));
+    if (field.type === 'combo' && !field.options?.some((o) => o.value === '')) input.append(h('option', { value: '' }, ''));
+    for (const o of field.options ?? []) input.append(h('option', { value: o.value }, o.label));
+    if (field.type === 'list' && !field.multiple) {
+      // A list with one choice: the browser would add to the choice with Ctrl or Shift.
+      input.addEventListener('input', () => {
+        const all = [.../** @type {HTMLSelectElement} */ (input).selectedOptions];
+        if (all.length > 1) for (const o of all.slice(0, -1)) o.selected = false;
+      });
+    }
+  } else if (field.multiline) input = /** @type {HTMLTextAreaElement} */ (h('textarea', attrs));
+  else {
+    input = /** @type {HTMLInputElement} */ (h('input', { ...attrs, type: 'text', maxlength: field.maxLength ?? null }));
+    if (field.type === 'combo') {
+      const list = h('datalist', { id: `pe-list-${box.id}` }, (field.options ?? []).map((o) => h('option', { value: o.label })));
+      input.setAttribute('list', list.id);
+      wrap.append(list);
+    }
+  }
+  const read = () => {
+    if (field.type === 'list') return [.../** @type {HTMLSelectElement} */ (input).selectedOptions].map((o) => o.value);
+    if (field.type === 'combo' && field.custom) return field.options?.find((o) => o.label === input.value)?.value ?? input.value;
+    return input.value;
+  };
+  const commit = () => {
+    const now = peFieldNow(pe, field.id);
+    const value = read();
+    if (now && JSON.stringify(value) !== JSON.stringify(field.type === 'list' ? now.values ?? [] : now.value)) peSetField(pe, field.id, box.id, value, wrap);
+  };
+  const draft = { commit };
+  input.addEventListener('input', () => {
+    peKeep(wrap, false);
+    if (pe.draft !== draft) peCommit(pe);
+    pe.draft = draft;
+    peTyped(pe);
+    // Text that fills the box gets smaller while it is typed.
+    if (typeof read() === 'string') wrap.style.setProperty('--pe-size', String(peFieldSize({ ...field, value: String(read()) }, wrap.offsetWidth / peK(wrap), wrap.offsetHeight / peK(wrap))));
+    if (input instanceof HTMLSelectElement && field.type === 'combo') peCommit(pe);
+  });
+  input.addEventListener('blur', () => pe.draft === draft && peCommit(pe));
+  input.addEventListener('keydown', (/** @type {any} */ e) => {
+    if (e.isComposing) return;
+    if (e.key === 'Enter' && !field.multiline) peCommit(pe);
+    else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (pe.draft === draft) pe.draft = null; // the text of before comes back
+      peKeep(wrap, false);
+      const now = peFieldNow(pe, field.id);
+      if (now) peShowField(wrap, now, box);
+      pe.view.dom.container.focus({ preventScroll: true });
+    }
+  });
+  input.addEventListener('focus', () => {
+    if (!field.script || pe.scriptSaid) return;
+    pe.scriptSaid = true;
+    pdfSay(pe.view, 'This form checks or calculates fields with a script. FileStudio does not run scripts: fill in those fields yourself.');
+  });
+  wrap.prepend(input);
+  return wrap;
+}
+
+/** Pixels per point at an element of the overlay. @param {Element} el */
+const peK = (el) => Number(getComputedStyle(el).getPropertyValue('--pe-k')) || 1;
+
+/** @param {PdfEditor} pe @param {string} id */
+function peFieldNow(pe, id) {
+  for (const content of pe.contents.values()) {
+    const field = content.fields.find((f) => f.id === id);
+    if (field) return field;
+  }
+  return undefined;
+}
+
+/** A refused text stays in its field, marked as wrong, until the user corrects it or presses Escape. @param {HTMLElement} wrap @param {boolean} on */
+function peKeep(wrap, on) {
+  wrap.classList.toggle('pe-kept', on);
+  wrap.querySelector('.pe-input')?.setAttribute('aria-invalid', String(on));
+}
+
+/** @param {HTMLElement} wrap @param {PdfFieldInfo} field @param {PdfFieldInfo['boxes'][number]} box */
+function peShowField(wrap, field, box) {
+  const input = /** @type {any} */ (wrap.querySelector('input, textarea, select'));
+  if (!input) return;
+  if (field.type === 'check' || field.type === 'radio') input.checked = !!box.state && field.value === box.state;
+  else if (field.type === 'list') for (const o of input.options) o.selected = !!field.values?.includes(o.value);
+  else if (field.type === 'combo') input.value = field.custom ? field.options?.find((o) => o.value === field.value)?.label ?? field.value : field.value;
+  else input.value = field.value;
+}
+
+/** @param {PdfEditor} pe @param {string} id @param {string} box @param {string | boolean | string[]} value @param {HTMLElement} wrap */
+async function peSetField(pe, id, box, value, wrap) {
+  // Until the page is drawn with it, the overlay shows the value.
+  wrap.classList.add('pe-pending');
+  wrap.dataset.version = 'Infinity';
+  const field = /** @type {PdfFieldInfo} */ (peFieldNow(pe, id));
+  /** @type {any} */
+  const op = { kind: 'setField', id: typeof value === 'boolean' ? box : id, value };
+  const [w, hh] = [wrap.offsetWidth / peK(wrap), wrap.offsetHeight / peK(wrap)];
+  const lines = field.type === 'list' ? (field.options ?? []).map((o) => o.label).join('\n') : field.type === 'combo' ? field.options?.find((o) => o.value === value)?.label ?? String(value) : String(value);
+  if (typeof value !== 'boolean' && !pdfPlainText(lines)) {
+    const size = peFieldSize({ ...field, value: String(value) }, w, hh);
+    op.picture = peTextPicture(lines, { ...pe.styles.text, color: [0, 0, 0], font: 'sans', bold: false, italic: false, size, align: 'left' }, field.multiline ? w - 4 : 0, field.type === 'list' ? (i) => /** @type {string[]} */ (value).includes(field.options?.[i]?.value ?? '') : undefined);
+  }
+  peSend(pe, op, [], () => {
+    wrap.dataset.version = String(pe.version);
+    const others = pe.calculated.filter((name) => name !== field.name);
+    if (pe.calculatedSaid || !others.length) return;
+    pe.calculatedSaid = true;
+    const names = `${others.slice(0, 3).map((name) => `“${name}”`).join(', ')}${others.length > 3 ? ` and ${others.length - 3} more` : ''}`;
+    pdfSay(pe.view, `This form calculates ${names} with a script. FileStudio does not run scripts, so the old value stays: change it yourself.`);
+  }, () => {
+    wrap.classList.remove('pe-pending');
+    if (typeof value === 'string') peKeep(wrap, true);
+  });
+}
+
+// ----- PDF: EDITING: COMMENTS ON THE PAGE -----
+
+/** @param {PdfEditor} pe @param {PdfPageInfo} page @param {PdfAnnotInfo} annot */
+function peAnnotEl(pe, page, annot) {
+  const marks = ['highlight', 'underline', 'strikeout', 'squiggly'].includes(annot.type);
+  const name = `${PE_TYPE_NAMES[annot.type]}${annot.text ? `: ${annot.text.slice(0, 200)}` : ''}`;
+  const on = pe.selected.has(annot.id);
+  const el = h('div', {
+    class: `pe-annot pe-annot-${annot.type}${marks ? ' pe-mark' : ''}${annot.can.includes('move') ? ' pe-moves' : ''}`,
+    role: 'button', tabindex: '0', 'aria-label': name, 'aria-pressed': String(on), title: marks ? null : annot.text.slice(0, 500) || null,
+    dataset: { id: annot.id }, style: peStyleBox(page, peBoxOf(page, annot.rect)),
+  });
+  if (on && pe.selected.size === 1 && annot.can.includes('resize')) {
+    const turned = annot.type === 'text' && ((page.rotate - (annot.rotate ?? 0)) % 360 !== 0);
+    if (!turned) for (const side of annot.type === 'text' ? ['w', 'e'] : ['nw', 'ne', 'sw', 'se']) el.append(h('span', { class: `pe-handle pe-handle-${side}`, dataset: { side } }));
+  }
+  return el;
+}
+
+/** @param {PdfEditor} pe @param {Iterable<string>} ids */
+function peSelect(pe, ids) {
+  const next = new Set(ids);
+  const pages = [...next, ...pe.selected].map((id) => peFind(pe, id)?.page.id);
+  pe.selected = next;
+  for (const id of new Set(pages)) {
+    const el = id && pe.pageEls.get(id);
+    if (el) peFill(pe, el, id);
+  }
+  peOptions(pe);
+  if (next.size) {
+    const el = /** @type {HTMLElement | null} */ (pe.layer.querySelector(`[data-id="${[...next].at(-1)}"]`));
+    if (el && !pe.layer.querySelector('.pe-note :focus')) el.focus({ preventScroll: true });
+  }
+}
+
+/** The mark on text at a point (the text stays selectable: marks take no clicks themselves). @param {PdfEditor} pe @param {PointerEvent | MouseEvent} e */
+function peMarkAt(pe, e) {
+  for (const [id, el] of pe.pageEls) {
+    const r = el.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) continue;
+    const page = pePage(pe, id);
+    if (!page) continue;
+    const [x, y] = pePoint(page, el, e);
+    for (const annot of [...(pe.contents.get(id)?.annots ?? [])].reverse()) {
+      const quads = annot.quads ?? [];
+      for (let i = 0; i < quads.length; i += 8) {
+        const points = [0, 2, 4, 6].map((n) => peToView(page, quads[i + n], quads[i + n + 1]));
+        const [xs, ys] = [points.map((p) => p[0]), points.map((p) => p[1])];
+        if (x >= Math.min(...xs) - 1 && x <= Math.max(...xs) + 1 && y >= Math.min(...ys) - 1 && y <= Math.max(...ys) + 1) return annot.id;
+      }
+    }
+  }
+  return null;
+}
+
+/** A piece of the drawn page. @param {PdfEditor} pe @param {PdfPageInfo} page @param {PeBox} box */
+function peCrop(pe, page, box) {
+  const source = /** @type {HTMLCanvasElement | null} */ (pe.view.viewer._pages[pe.shown.indexOf(page.id)]?.div.querySelector('canvas'));
+  const [w] = peSize(page);
+  const k = source ? source.width / w : 1;
+  const copy = /** @type {HTMLCanvasElement} */ (h('canvas', { class: 'pe-ghost pe-moved', style: peStyleBox(page, box) }));
+  [copy.width, copy.height] = [Math.max(1, Math.round(box[2] * k)), Math.max(1, Math.round(box[3] * k))];
+  if (source) copy.getContext('2d')?.drawImage(source, box[0] * k, box[1] * k, box[2] * k, box[3] * k, 0, 0, copy.width, copy.height);
+  return copy;
+}
+
+/** Drags the selected comments, or a handle of one. @param {PdfEditor} pe @param {PointerEvent} e @param {HTMLElement} target .pe-annot */
+function peDrag(pe, e, target) {
+  const found = peFind(pe, target.dataset.id ?? '');
+  if (!found) return;
+  const { page } = found;
+  const pageEl = /** @type {HTMLElement} */ (target.closest('.pe-page'));
+  const side = e.target instanceof HTMLElement ? e.target.dataset.side : undefined;
+  const annots = side ? [found.annot] : [...pe.selected].flatMap((id) => peFind(pe, id) ?? []).filter((f) => f.page.id === page.id).map((f) => f.annot);
+  if (!side && !annots.every((a) => a.can.includes('move'))) return;
+  const [w, hh] = peSize(page);
+  const boxes = annots.map((a) => peBoxOf(page, a.rect));
+  const from = pePoint(page, pageEl, e);
+  /** @type {HTMLCanvasElement[]} */
+  let ghosts = [];
+  /** @type {[number, number]} */
+  let by = [0, 0];
+  let to = boxes[0];
+  // On the window, not on the comment: an answer to an earlier edit can make the comments of the page again in the middle of the drag.
+  const move = (/** @type {PointerEvent} */ ev) => {
+    if (ev.pointerId !== e.pointerId) return;
+    if (!ev.buttons || !pageEl.isConnected) return end(ev);
+    const r = pageEl.getBoundingClientRect();
+    const [x, y] = [((ev.clientX - r.left) / r.width) * w, ((ev.clientY - r.top) / r.height) * hh];
+    let [dx, dy] = [x - from[0], y - from[1]];
+    if (!ghosts.length) {
+      if (Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 4) return;
+      ghosts = boxes.map((box) => peCrop(pe, page, box));
+      pageEl.append(...ghosts);
+      pe.layer.classList.add('pe-dragging');
+      pe.layer.setPointerCapture(e.pointerId); // (not before: a double click belongs to the comment)
+    }
+    if (side) to = peResized(boxes[0], side, dx, dy, annots[0].type !== 'text' && !ev.shiftKey, [w, hh]);
+    else {
+      // The whole selection stays on the page.
+      const edge = (/** @type {number} */ d, /** @type {0 | 1} */ i, /** @type {number} */ size) => clamp(d, Math.min(0, -Math.min(...boxes.map((b) => b[i]))), Math.max(0, size - Math.max(...boxes.map((b) => b[i] + b[i + 2]))));
+      [dx, dy] = by = [edge(dx, 0, w), edge(dy, 1, hh)];
+    }
+    ghosts.forEach((ghost, i) => Object.assign(ghost.style, peStyleBox(page, side ? to : [boxes[i][0] + dx, boxes[i][1] + dy, boxes[i][2], boxes[i][3]])));
+  };
+  const end = (/** @type {PointerEvent} */ ev) => {
+    if (ev.pointerId !== e.pointerId) return;
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', end);
+    window.removeEventListener('pointercancel', end);
+    pe.layer.classList.remove('pe-dragging');
+    if (!ghosts.length) return;
+    if (ev.type === 'pointercancel' || pe.closed || !pageEl.isConnected) {
+      for (const ghost of ghosts) ghost.remove();
+      return;
+    }
+    if (side) peResize(pe, page, annots[0], to, ghosts);
+    else peMove(pe, page, annots, by, ghosts);
+  };
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
+}
+
+/** @param {PeBox} box @param {string} side @param {number} dx @param {number} dy @param {boolean} keep the shape @param {[number, number]} size of the page @returns {PeBox} */
+function peResized([left, top, width, height], side, dx, dy, keep, [w, hh]) {
+  const [west, north] = [side.includes('w'), side.includes('n')];
+  const wide = side.includes('w') || side.includes('e');
+  const high = side.includes('n') || side.includes('s');
+  let nw = wide ? clamp(width + (west ? -dx : dx), 8, west ? left + width : w - left) : width;
+  let nh = high ? clamp(height + (north ? -dy : dy), 8, north ? top + height : hh - top) : height;
+  if (keep) {
+    const scale = Math.min(Math.max(nw / width, nh / height), (west ? left + width : w - left) / width, (north ? top + height : hh - top) / height);
+    [nw, nh] = [width * scale, height * scale];
+  }
+  return [west ? left + width - nw : left, north ? top + height - nh : top, nw, nh];
+}
+
+/** @param {PdfEditor} pe @param {PdfPageInfo} page @param {PdfAnnotInfo[]} annots @param {[number, number]} by @param {Element[]} ghosts */
+function peMove(pe, page, annots, by, ghosts) {
+  const [a, b] = [peToPdf(page, 0, 0), peToPdf(page, by[0], by[1])];
+  peSend(pe, { kind: 'moveAnnots', ids: annots.map((x) => x.id), dx: b[0] - a[0], dy: b[1] - a[1] }, ghosts);
+}
+
+/** @param {PdfEditor} pe @param {PdfPageInfo} page @param {PdfAnnotInfo} annot @param {PeBox} box @param {Element[]} ghosts */
+function peResize(pe, page, annot, box, ghosts) {
+  const rect = peRectOf(page, box);
+  /** @type {any} */
+  const op = { kind: 'changeAnnot', id: annot.id, rect, date: Date.now() };
+  if (annot.type === 'text' && !pdfPlainText(annot.text)) op.picture = peTextPicture(annot.text, peLookOf(annot), box[2]);
+  peSend(pe, op, ghosts);
+}
+
+/** Arrow keys move, Ctrl+arrows change the size; the steps of one moment are one edit. @param {PdfEditor} pe @param {number} dx @param {number} dy @param {boolean} size */
+function peNudge(pe, dx, dy, size) {
+  const found = [...pe.selected].flatMap((id) => peFind(pe, id) ?? []);
+  const page = found[0]?.page;
+  if (!page || found.some((f) => f.page !== page || !f.annot.can.includes(size ? 'resize' : 'move')) || (size && found.length > 1)) return;
+  const pageEl = pePageEl(pe, page.id);
+  const boxes = found.map((f) => peBoxOf(page, f.annot.rect));
+  const [w, hh] = peSize(page);
+  const same = pe.draft && /** @type {any} */ (pe.draft).nudge === (size ? 'size' : 'move') ? /** @type {any} */ (pe.draft) : null;
+  if (!same) peCommit(pe);
+  const state = same ?? { nudge: size ? 'size' : 'move', x: 0, y: 0, ghosts: boxes.map((box) => peCrop(pe, page, box)), timer: 0 };
+  state.x = clamp(state.x + dx, -Math.min(...boxes.map((b) => (size ? b[2] - 8 : b[0]))), w - Math.max(...boxes.map((b) => b[0] + b[2])));
+  state.y = clamp(state.y + dy, -Math.min(...boxes.map((b) => (size ? b[3] - 8 : b[1]))), hh - Math.max(...boxes.map((b) => b[1] + b[3])));
+  const { annot } = found[0];
+  const sized = () => (annot.type === 'text' ? /** @type {PeBox} */ ([boxes[0][0], boxes[0][1], boxes[0][2] + state.x, boxes[0][3]]) : peResized(boxes[0], 'se', state.x, state.y, true, [w, hh]));
+  if (!same) pageEl.append(...state.ghosts);
+  state.ghosts.forEach((/** @type {HTMLElement} */ ghost, /** @type {number} */ i) => Object.assign(ghost.style, peStyleBox(page, size ? sized() : [boxes[i][0] + state.x, boxes[i][1] + state.y, boxes[i][2], boxes[i][3]])));
+  clearTimeout(state.timer);
+  state.commit = () => {
+    clearTimeout(state.timer);
+    if (!state.x && !state.y) for (const ghost of state.ghosts) ghost.remove();
+    else if (size) peResize(pe, page, annot, sized(), state.ghosts);
+    else peMove(pe, page, found.map((f) => f.annot), [state.x, state.y], state.ghosts);
+  };
+  pe.draft = state;
+  state.timer = setTimeout(() => pe.draft === state && peCommit(pe), 500);
+  peTyped(pe);
+}
+
+/** @param {PdfEditor} pe */
+function peDelete(pe) {
+  peCommit(pe);
+  const found = [...pe.selected].flatMap((id) => peFind(pe, id) ?? []);
+  const ids = found.filter((f) => f.annot.can.includes('delete')).map((f) => f.annot.id);
+  if (ids.length < found.length) pdfSay(pe.view, 'This comment is locked in the file. It stays.');
+  if (!ids.length) return;
+  peCloseFloat();
+  peSend(pe, { kind: 'deleteAnnots', ids });
+  peSelect(pe, []); // a second Del comes before the answer
+  pe.view.dom.container.focus({ preventScroll: true });
+}
+
+// ----- PDF: EDITING: MARKS ON TEXT -----
+
+/** The selected text as pieces of lines, by page. @param {PdfEditor} pe @returns {{ page: string, quads: number[] }[]} */
+function peSelectedText(pe) {
+  const { container } = pe.view.dom;
+  const selection = document.getSelection();
+  /** @type {globalThis.Range[]} */
+  const ranges = [];
+  if (selection && !selection.isCollapsed && selection.rangeCount && container.contains(selection.anchorNode)) ranges.push(selection.getRangeAt(0));
+  else {
+    // With the find bar: the match it stands on. So a mark needs no mouse.
+    for (const el of container.querySelectorAll('.textLayer .highlight.selected')) {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      ranges.push(range);
+    }
+  }
+  /** @type {Map<string, { quads: number[], last: DOMRect | null, turn: number }>} */
+  const pages = new Map();
+  for (const range of ranges) {
+    const top = range.commonAncestorContainer;
+    const walker = document.createTreeWalker(top.nodeType === 3 ? /** @type {Node} */ (top.parentNode) : top, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const text = /** @type {Text} */ (node);
+      const layer = text.parentElement?.closest('.textLayer');
+      const id = pe.shown[Number(/** @type {HTMLElement | null} */ (layer?.closest('.page'))?.dataset.pageNumber) - 1];
+      if (!layer || !id || !range.intersectsNode(text)) continue;
+      const part = document.createRange();
+      part.selectNodeContents(text);
+      if (text === range.startContainer) part.setStart(text, range.startOffset);
+      if (text === range.endContainer) part.setEnd(text, range.endOffset);
+      if (!part.toString().trim()) continue;
+      const page = pePage(pe, id);
+      const el = pePageEl(pe, id);
+      const turn = ((Math.round(parseFloat(/** @type {HTMLElement} */ (text.parentElement?.closest('span[style*="--rotate"]'))?.style.getPropertyValue('--rotate') || '0') / 90) % 4) + 4) % 4;
+      const entry = pages.get(id) ?? { quads: [], last: null, turn: 0 };
+      pages.set(id, entry);
+      for (const r of part.getClientRects()) {
+        if (r.width < 0.5 || r.height < 0.5) continue;
+        const { last } = entry;
+        const line = last && turn === 0 && entry.turn === 0 && Math.min(last.bottom, r.bottom) - Math.max(last.top, r.top) > 0.6 * Math.min(last.height, r.height) && r.left - last.right < r.height && r.left >= last.left;
+        const box = line ? new DOMRect(last.left, Math.min(last.top, r.top), Math.max(last.right, r.right) - last.left, Math.max(last.bottom, r.bottom) - Math.min(last.top, r.top)) : r;
+        if (line) entry.quads.length -= 8;
+        // Corners in the direction of the text: top left, top right, bottom left, bottom right.
+        const corners = [[box.left, box.top], [box.right, box.top], [box.right, box.bottom], [box.left, box.bottom]].map(([clientX, clientY]) => peToPdf(page, ...pePoint(page, el, { clientX, clientY })));
+        const at = (/** @type {number} */ i) => corners[(i + turn) % 4];
+        entry.quads.push(...at(0), ...at(1), ...at(3), ...at(2));
+        entry.last = box;
+        entry.turn = turn;
+      }
+    }
+  }
+  return [...pages].flatMap(([page, { quads }]) => (quads.length ? [{ page, quads }] : []));
+}
+
+/** @param {PdfEditor} pe @param {'highlight' | 'underline' | 'strikeout'} style @returns {boolean} false: no text is selected */
+function peMark(pe, style) {
+  const parts = peSelectedText(pe);
+  if (!parts.length) return false;
+  const { color, opacity } = pe.styles[style];
+  const ghosts = parts.flatMap(({ page: id, quads }) => {
+    const page = pePage(pe, id);
+    const out = [];
+    for (let i = 0; i < quads.length; i += 8) {
+      const [a, b] = [peToView(page, quads[i], quads[i + 1]), peToView(page, quads[i + 6], quads[i + 7])];
+      const ghost = h('div', { class: `pe-ghost pe-ghost-${style}`, style: { ...peStyleBox(page, [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.abs(a[0] - b[0]), Math.abs(a[1] - b[1])]), color: peHex(color), opacity: String(style === 'highlight' ? opacity : 1) } });
+      pePageEl(pe, id).append(ghost);
+      out.push(ghost);
+    }
+    return out;
+  });
+  const [first, ...more] = parts;
+  peSend(pe, { kind: 'addMarkup', style, page: first.page, quads: first.quads, ...(more.length ? { more } : {}), color, ...(style === 'highlight' && opacity < 1 ? { opacity } : {}), date: Date.now() }, ghosts);
+  document.getSelection()?.removeAllRanges();
+  return true;
+}
+
+// ----- PDF: EDITING: TEXT BOXES -----
+
+/** @param {PdfAnnotInfo} annot @returns {PeStyle} */
+const peLookOf = (annot) => ({ color: annot.color ?? [0, 0, 0], opacity: 1, width: 1, size: annot.size ?? 12, font: annot.font ?? 'sans', bold: !!annot.bold, italic: !!annot.italic, align: annot.align ?? 'left' });
+
+/** @param {PeStyle} style @param {number} size */
+const peFont = (style, size) => `${style.italic ? 'italic ' : ''}${style.bold ? 'bold ' : ''}${size}px ${PE_FONTS[style.font]}`;
+
+/**
+ * A new text box at a point, or an existing one, to type in.
+ * @param {PdfEditor} pe
+ * @param {PdfPageInfo} page
+ * @param {[number, number]} at top left corner
+ * @param {PdfAnnotInfo} [annot]
+ */
+function peType(pe, page, at, annot) {
+  peCommit(pe);
+  const look = annot ? peLookOf(annot) : { ...pe.styles.text };
+  const el = pePageEl(pe, page.id);
+  const [w] = peSize(page);
+  const box = annot ? peBoxOf(page, annot.rect) : null;
+  const left = clamp(at[0], 0, w - 20);
+  const area = /** @type {HTMLTextAreaElement} */ (h('textarea', { class: 'pe-typing', 'aria-label': annot ? 'Text of the text box' : 'New text box', spellcheck: 'false', rows: '1' }));
+  area.value = annot?.text ?? '';
+  const restyle = () => {
+    Object.assign(area.style, {
+      ...peStyleBox(page, [left, at[1], 0, 0]), height: '', width: box ? `calc(var(--pe-k) * ${box[2]}px)` : '', minWidth: `calc(var(--pe-k) * ${look.size}px)`, maxWidth: `calc(var(--pe-k) * ${box ? box[2] : w - left - 2}px)`,
+      fontSize: `calc(var(--pe-k) * ${look.size}px)`, fontFamily: PE_FONTS[look.font], fontWeight: look.bold ? '700' : '400', fontStyle: look.italic ? 'italic' : 'normal', textAlign: look.align, color: peHex(look.color),
+    });
+  };
+  restyle();
+  const live = peLive(pe, annot?.id, () => JSON.stringify([area.value.trim() ? area.value : '', look]), (now) => {
+    const text = area.value;
+    if (!text.trim()) return now ? { kind: 'deleteAnnots', ids: [now.id] } : null;
+    const width = box ? box[2] : Math.min(w - left, area.getBoundingClientRect().width / peK(area) + 1);
+    const { color, size, font, bold, italic, align } = look;
+    const rect = peRectOf(page, [left, at[1], width, size * PDF_TEXT_LINE]);
+    const picture = pdfPlainText(text) ? {} : { picture: peTextPicture(text, look, width) };
+    if (!now) return { kind: 'addText', page: page.id, rect, text, color, size, font, bold, italic, align, rotate: page.rotate, date: Date.now(), ...picture };
+    /** @type {any} */
+    const op = { kind: 'changeAnnot', id: now.id, text, date: Date.now(), ...picture };
+    if (!box) op.rect = rect; // a new box still grows with its text
+    const old = peLookOf(now);
+    for (const key of /** @type {const} */ (['color', 'size', 'font', 'bold', 'italic', 'align'])) if (JSON.stringify(old[key]) !== JSON.stringify(look[key])) op[key] = look[key];
+    return op;
+  });
+  /** @type {PeDraft} */
+  const draft = {
+    look,
+    flush: live.flush,
+    focus: () => area.focus({ preventScroll: true }),
+    style: (key, value) => {
+      /** @type {any} */ (look)[key] = value;
+      restyle();
+    },
+    commit: () => {
+      area.readOnly = true;
+      area.tabIndex = -1;
+      area.classList.add('pe-ghost');
+      live.send([area], () => peGhostGone(pe, area));
+    },
+  };
+  area.addEventListener('input', () => peTyped(pe));
+  area.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || e.isComposing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    peCommit(pe); // the text stays; the box is selected
+    const id = live.id();
+    if (id && area.value.trim() && peFind(pe, id)) peSelect(pe, [id]);
+    else pe.view.dom.container.focus({ preventScroll: true });
+  });
+  el.append(area);
+  pe.draft = draft;
+  if (annot) peSelect(pe, []);
+  area.focus({ preventScroll: true });
+  if (annot) area.select();
+  pe.tool = 'select'; // the new box is selected when it is ready
+  peShowTool(pe);
+}
+
+/** Lines as the engine breaks them: at spaces, a long word at any letter. @param {CanvasRenderingContext2D} ctx @param {string} text @param {number} width 0 = no limit */
+function peWrap(ctx, text, width) {
+  /** @type {string[]} */
+  const lines = [];
+  const letters = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  const fits = (/** @type {string} */ s) => !width || ctx.measureText(s.trimEnd()).width <= width + 0.01;
+  for (const raw of text.split(/\r\n|\r|\n/)) {
+    let line = '';
+    for (const word of raw.split(/(?<=\s)(?=\S)/)) {
+      if (fits(line + word)) {
+        line += word;
+        continue;
+      }
+      if (line) lines.push(line);
+      line = '';
+      for (const { segment } of fits(word) ? [{ segment: word }] : letters.segment(word)) {
+        if (line && !fits(line + segment)) {
+          lines.push(line);
+          line = '';
+        }
+        line += segment;
+      }
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+
+/**
+ * A picture of text for letters the standard PDF fonts do not have (Tamil, Chinese, emoji). The text itself is saved next to it.
+ * @param {string} text
+ * @param {PeStyle} style
+ * @param {number} width in points; 0 = as wide as the text
+ * @param {(line: number) => boolean} [marked] lines with a selected look (lists)
+ * @returns {PdfTextPicture}
+ */
+function peTextPicture(text, style, width, marked) {
+  const canvas = document.createElement('canvas');
+  const ctx = /** @type {CanvasRenderingContext2D} */ (canvas.getContext('2d'));
+  ctx.font = peFont(style, style.size);
+  const lines = peWrap(ctx, text, width);
+  const wide = Math.max(1, width || Math.max(...lines.map((line) => ctx.measureText(line).width)) + 1);
+  const high = Math.max(1, lines.length * style.size * PDF_TEXT_LINE);
+  const k = Math.min(4, 8000 / wide, 8000 / high, Math.sqrt(16e6 / (wide * high)));
+  [canvas.width, canvas.height] = [Math.ceil(wide * k), Math.ceil(high * k)];
+  ctx.setTransform(canvas.width / wide, 0, 0, canvas.height / high, 0, 0);
+  ctx.font = peFont(style, style.size);
+  lines.forEach((line, i) => {
+    if (marked?.(i)) {
+      ctx.fillStyle = '#99c1da';
+      ctx.fillRect(0, i * style.size * PDF_TEXT_LINE, wide, style.size * PDF_TEXT_LINE);
+    }
+    const free = wide - ctx.measureText(line.trimEnd()).width;
+    ctx.fillStyle = peHex(style.color);
+    ctx.fillText(line, style.align === 'center' ? free / 2 : style.align === 'right' ? free : 0, (i * PDF_TEXT_LINE + 0.9465) * style.size);
+  });
+  return { data: peCanvasBytes(canvas), width: wide, height: high };
+}
+
+/** @param {HTMLCanvasElement} canvas */
+const peCanvasBytes = (canvas) => /** @type {any} */ (Uint8Array).fromBase64(canvas.toDataURL('image/png').split(',')[1]);
+
+// ----- PDF: EDITING: DRAWING -----
+
+/** Points -> SVG path, with the same curves as in the file. @param {number[]} p */
+function pePath(p) {
+  let d = `M${p[0]} ${p[1]}`;
+  for (let i = 2; i < p.length - 2; i += 2) d += `Q${p[i]} ${p[i + 1]} ${(p[i] + p[i + 2]) / 2} ${(p[i + 1] + p[i + 3]) / 2}`;
+  return `${d}L${p[p.length - 2]} ${p[p.length - 1]}`;
+}
+
+/**
+ * Follows the pointer in `el` and draws the line there.
+ * @param {PointerEvent} e
+ * @param {HTMLElement} el
+ * @param {[number, number]} size what `el` stands for
+ * @param {PeStyle} style
+ * @param {(points: number[], svg: Element) => void} done
+ */
+function peStroke(e, el, [w, hh], style, done) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', `0 0 ${w} ${hh}`);
+  svg.setAttribute('class', 'pe-ghost pe-ink');
+  const line = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  for (const [key, value] of Object.entries({ fill: 'none', stroke: peHex(style.color), 'stroke-width': style.width, 'stroke-opacity': style.opacity, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' })) line.setAttribute(key, String(value));
+  svg.append(line);
+  el.append(svg);
+  /** @type {number[]} */
+  let points = [];
+  const add = (/** @type {PointerEvent} */ ev) => {
+    const r = el.getBoundingClientRect();
+    for (const p of ev.getCoalescedEvents?.().length ? ev.getCoalescedEvents() : [ev]) {
+      const [x, y] = [clamp(((p.clientX - r.left) / r.width) * w, 0, w), clamp(((p.clientY - r.top) / r.height) * hh, 0, hh)];
+      if (points.length && Math.hypot(x - points[points.length - 2], y - points[points.length - 1]) < 0.7) continue;
+      if (points.length < 100000) points.push(x, y);
+    }
+    if (ev.shiftKey && points.length > 4) points = [points[0], points[1], points[points.length - 2], points[points.length - 1]];
+    line.setAttribute('d', points.length === 2 ? `M${points[0]} ${points[1]}l0 .01` : pePath(points));
+  };
+  add(e);
+  const end = () => {
+    for (const [type, fn] of /** @type {[string, any][]} */ ([['pointermove', add], ['pointerup', end], ['pointercancel', end]])) el.removeEventListener(type, fn);
+    done(points.map((v) => Math.round(v * 100) / 100), svg);
+  };
+  el.setPointerCapture(e.pointerId);
+  el.addEventListener('pointermove', add);
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+}
+
+/** @param {PdfPageInfo} page @param {number[]} points */
+function peToPdfPath(page, points) {
+  const out = [];
+  for (let i = 0; i < points.length; i += 2) out.push(...peToPdf(page, points[i], points[i + 1]));
+  return out;
+}
+
+// ----- PDF: EDITING: PICTURES AND SIGNATURE -----
+
+/** Asks for a file of this computer. @param {string} accept @param {(file: File) => void} pick */
+function peAskFile(accept, pick) {
+  const input = /** @type {HTMLInputElement} */ (h('input', { type: 'file', accept, class: 'pe-file', hidden: true }));
+  input.addEventListener('change', () => {
+    const file = input.files?.[0];
+    input.remove();
+    if (file) pick(file);
+  });
+  input.addEventListener('cancel', () => input.remove());
+  root.querySelector('.pe-file')?.remove();
+  root.append(input);
+  input.click();
+}
+
+/** @param {PdfEditor} pe @param {Blob} file @param {boolean} [signature] */
+async function peAddPicture(pe, file, signature = false) {
+  peCommit(pe);
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    if (pe.closed) return;
+    const [pw, ph] = [img.naturalWidth || 300, img.naturalHeight || 150];
+    /** @type {Uint8Array} */
+    let data = new Uint8Array(await file.arrayBuffer());
+    const png = data[0] === 0x89 && data[1] === 0x50;
+    // The engine takes JPEG and plain PNG; everything else becomes a PNG here.
+    const plain = (data[0] === 0xff && data[1] === 0xd8) || (png && data[28] === 0 && !(data[24] === 16 && data[25] >= 4));
+    if (!plain || data.length > PE_MAX_BYTES || pw * ph > 40e6) {
+      const k = Math.min(1, 4000 / Math.max(pw, ph));
+      const canvas = document.createElement('canvas');
+      [canvas.width, canvas.height] = [Math.max(1, Math.round(pw * k)), Math.max(1, Math.round(ph * k))];
+      canvas.getContext('2d')?.drawImage(img, 0, 0, canvas.width, canvas.height);
+      data = peCanvasBytes(canvas);
+    }
+    if (data.length > PE_MAX_BYTES) return pdfSay(pe.view, 'This picture is too large (more than 31 MB). Make it smaller and try again.');
+    const { page, at } = peMiddle(pe);
+    const [w, hh] = peSize(page);
+    const k = Math.min(0.75, (signature ? 180 : w * 0.6) / pw, (signature ? 80 : hh * 0.6) / ph);
+    const [width, height] = [Math.max(4, pw * k), Math.max(4, ph * k)];
+    /** @type {PeBox} */
+    const box = [clamp(at[0] - width / 2, 0, w - width), clamp(at[1] - height / 2, 0, hh - height), width, height];
+    const ghost = /** @type {HTMLCanvasElement} */ (h('canvas', { class: 'pe-ghost', style: peStyleBox(page, box) }));
+    [ghost.width, ghost.height] = [Math.ceil(width * 2), Math.ceil(height * 2)];
+    ghost.getContext('2d')?.drawImage(img, 0, 0, ghost.width, ghost.height);
+    pePageEl(pe, page.id).append(ghost);
+    peSetTool(pe, 'select');
+    peSend(pe, { kind: 'addImage', page: page.id, rect: peRectOf(page, box), data, rotate: page.rotate, date: Date.now(), ...(signature ? { text: 'Signature' } : {}) }, [ghost]);
+  } catch (err) {
+    log('warn', `A picture could not be read: ${errorDetail(err)}`);
+    pdfSay(pe.view, 'This file is not a picture FileStudio can read. Use PNG, JPEG, WebP, GIF or SVG.');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/** The lines of the last signature, for the next page. @type {{ paths: number[][], color: PdfColor } | null} */
+let peLastSignature = null;
+
+/** @param {PdfEditor} pe */
+function peSignature(pe) {
+  const [w, hh] = [440, 150];
+  let paths = peLastSignature?.paths ?? [];
+  let color = peLastSignature?.color ?? peColor('#15317e');
+  const pad = h('div', { class: 'pe-pad', role: 'img', 'aria-label': 'Field to draw your signature with the mouse, a pen or a finger' });
+  const name = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field pe-sign-name', type: 'text', maxlength: '80', autocomplete: 'off', placeholder: 'Or type your name', 'aria-label': 'Or type your name' }));
+  const typed = h('div', { class: 'pe-sign-typed', 'aria-hidden': 'true' });
+  const add = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-btn', type: 'button', onclick: () => insert() }, 'Add to Page'));
+  const style = () => ({ ...pe.styles.ink, color, width: 2.2, opacity: 1 });
+  const show = () => {
+    typed.textContent = name.value;
+    typed.style.color = peHex(color);
+    pad.replaceChildren(typed);
+    if (!name.value) {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', `0 0 ${w} ${hh}`);
+      svg.setAttribute('class', 'pe-ink');
+      for (const p of paths) {
+        const line = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        for (const [key, value] of Object.entries({ d: pePath(p), fill: 'none', stroke: peHex(color), 'stroke-width': 2.2, 'stroke-linecap': 'round' })) line.setAttribute(key, String(value));
+        svg.append(line);
+      }
+      pad.append(svg);
+    }
+    add.disabled = !paths.length && !name.value.trim();
+  };
+  pad.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    if (name.value) {
+      name.value = '';
+      paths = [];
+      show();
+    }
+    peStroke(e, pad, [w, hh], style(), (points) => {
+      paths = [...paths, points];
+      show();
+    });
+  });
+  name.addEventListener('input', show);
+  const insert = async () => {
+    if (name.value.trim()) {
+      const canvas = document.createElement('canvas');
+      const ctx = /** @type {CanvasRenderingContext2D} */ (canvas.getContext('2d'));
+      const font = `96px ${getComputedStyle(typed).fontFamily}`;
+      ctx.font = font;
+      [canvas.width, canvas.height] = [Math.ceil(ctx.measureText(name.value.trim()).width) + 60, 170];
+      ctx.font = font;
+      ctx.fillStyle = peHex(color);
+      ctx.fillText(name.value.trim(), 30, 115);
+      peCloseFloat();
+      await peAddPicture(pe, new Blob([peCanvasBytes(canvas)], { type: 'image/png' }), true);
+      return;
+    }
+    peLastSignature = { paths, color };
+    peCloseFloat();
+    const [xs, ys] = [paths.flatMap((p) => p.filter((_, i) => i % 2 === 0)), paths.flatMap((p) => p.filter((_, i) => i % 2 === 1))];
+    const [x1, y1] = [xs.reduce((a, b) => Math.min(a, b)), ys.reduce((a, b) => Math.min(a, b))];
+    const [width, height] = [xs.reduce((a, b) => Math.max(a, b)) - x1, ys.reduce((a, b) => Math.max(a, b)) - y1];
+    const { page, at } = peMiddle(pe);
+    const k = Math.min(0.45, (peSize(page)[0] * 0.5) / Math.max(1, width), (peSize(page)[1] * 0.4) / Math.max(1, height));
+    const moved = paths.map((p) => peToPdfPath(page, p.map((v, i) => (i % 2 ? at[1] + (v - y1 - height / 2) * k : at[0] + (v - x1 - width / 2) * k))));
+    peSetTool(pe, 'select');
+    peSend(pe, { kind: 'addInk', page: page.id, paths: moved, color, width: 1.2, text: 'Signature', date: Date.now() });
+  };
+  const colors = h('span', { class: 'fv-group', role: 'group', 'aria-label': 'Colour' }, ...[['Dark blue', '#15317e'], ['Blue', '#1a5fd0'], ['Black', '#000000']].map(([label, hex]) =>
+    h('button', { class: 'fv-icon-btn pe-swatch-btn', type: 'button', title: label, 'aria-label': label, 'aria-pressed': String(peHex(color) === hex), onclick: (/** @type {Event} */ e) => {
+      color = peColor(hex);
+      for (const b of colors.children) b.setAttribute('aria-pressed', String(b === e.currentTarget));
+      show();
+    } }, h('span', { class: 'pe-dot', style: { backgroundColor: hex } }))));
+  peDialog(pe, 'Signature', [
+    h('p', { class: 'pe-dialog-text' }, 'This adds a picture of your signature. It is not a digital signature: it does not prove who signed and does not protect the file.'),
+    pad,
+    h('div', { class: 'pe-dialog-row' }, name, colors, h('button', { class: 'fv-btn fv-btn-secondary', type: 'button', onclick: () => {
+      paths = [];
+      name.value = '';
+      show();
+    } }, 'Clear')),
+  ], [
+    h('button', { class: 'fv-btn fv-btn-secondary', type: 'button', onclick: () => {
+      peCloseFloat();
+      peAskFile('image/*', (file) => void peAddPicture(pe, file, true));
+    } }, 'Use a Picture…'),
+    add,
+  ]);
+  show();
+}
+
+// ----- PDF: EDITING: NOTES, DIALOGS, MENUS -----
+
+/** The one dialog, menu or note that is open. @type {{ el: HTMLElement, close: () => void } | null} */
+let peFloat = null;
+
+function peCloseFloat() {
+  const open = peFloat;
+  peFloat = null; // first: taking away the focused element fires its focusout
+  open?.close();
+  open?.el.remove();
+}
+
+/** @param {string} date a PDF date */
+function peDate(date) {
+  const m = /^D?:?(\d{4})(\d\d)?(\d\d)?(\d\d)?(\d\d)?(\d\d)?(Z|[+-]\d\d)?'?(\d\d)?/.exec(date);
+  if (!m) return '';
+  const zone = !m[7] ? '' : m[7] === 'Z' ? 'Z' : `${m[7]}:${m[8] ?? '00'}`;
+  const time = new Date(`${m[1]}-${m[2] ?? '01'}-${m[3] ?? '01'}T${m[4] ?? '00'}:${m[5] ?? '00'}:${m[6] ?? '00'}${zone}`);
+  return Number.isNaN(time.getTime()) ? '' : time.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+
+/**
+ * The window of a note, or of the comment on something else. Closing it saves the text.
+ * @param {PdfEditor} pe
+ * @param {PdfPageInfo} page
+ * @param {[number, number]} at a new note goes here
+ * @param {PdfAnnotInfo} [annot]
+ */
+function peNote(pe, page, at, annot) {
+  peCommit(pe);
+  peCloseFloat();
+  const pageEl = pePageEl(pe, page.id);
+  const box = annot ? peBoxOf(page, annot.rect) : /** @type {PeBox} */ ([at[0], at[1], 20, 20]);
+  const locked = annot && !annot.can.includes('text');
+  const text = annot?.text ?? '';
+  const color = annot?.color ?? pe.styles.note.color;
+  const area = /** @type {HTMLTextAreaElement} */ (h('textarea', { class: 'pe-note-text fv-field', 'aria-label': 'Text of the note', placeholder: annot?.type === 'image' ? 'Describe the picture' : 'Write a comment', readonly: !!locked }));
+  area.value = text;
+  const replies = annot ? (pe.contents.get(page.id)?.annots ?? []).filter((a) => a.replyTo === annot.id && a.text) : [];
+  const about = annot ? [annot.author, annot.modified && peDate(annot.modified)].filter(Boolean).join(' · ') : '';
+  const pin = annot ? null : h('div', { class: 'pe-ghost pe-pin', style: { ...peStyleBox(page, box), color: peHex(color) } }, icon(PE_ICONS.note));
+  const card = h('div', { class: 'pe-note fv-dialog', role: 'dialog', 'aria-label': annot ? PE_TYPE_NAMES[annot.type] : 'New note' },
+    h('div', { class: 'pe-note-head' }, h('span', { class: 'pe-dot', style: { backgroundColor: peHex(color) } }), h('span', { class: 'fv-dialog-title' }, annot ? PE_TYPE_NAMES[annot.type] : 'Note'), h('span', { class: 'pe-note-about' }, about)),
+    area,
+    locked ? h('p', { class: 'pe-dialog-text' }, 'This comment is locked in the file.') : null,
+    ...replies.map((a) => h('div', { class: 'pe-note-reply' }, h('b', null, a.author || 'Answer'), h('div', null, a.text))),
+    h('div', { class: 'pe-dialog-buttons' },
+      annot?.can.includes('delete') ? h('button', { class: 'fv-btn fv-btn-secondary', type: 'button', onclick: () => {
+        gone = true;
+        peSelect(pe, [annot.id]);
+        peDelete(pe);
+      } }, 'Delete') : null,
+      h('button', { class: 'fv-btn', type: 'button', onclick: () => finish() }, 'Done')),
+  );
+  const finish = () => {
+    if (pe.draft === draft) peCommit(pe);
+    else peCloseFloat();
+    pe.view.dom.container.focus({ preventScroll: true });
+  };
+  let done = false;
+  let gone = false;
+  const live = peLive(pe, annot?.id, () => (annot || area.value.trim() ? area.value : ''), (now) => {
+    const next = area.value;
+    if (now) return annot || next.trim() ? { kind: 'changeAnnot', id: now.id, text: next, date: Date.now() } : { kind: 'deleteAnnots', ids: [now.id] };
+    // (only a note can be put back when it was taken away meanwhile, not the comment on something else)
+    return next.trim() && (!annot || annot.type === 'note') ? { kind: 'addNote', page: page.id, at: peToPdfTop(page, at), text: next, color, date: Date.now() } : null;
+  });
+  /** @type {PeDraft} */
+  const draft = {
+    flush: () => live.flush(),
+    commit: () => {
+      if (done) return;
+      done = true;
+      if (peFloat?.el === card) peCloseFloat();
+      if (gone || locked) return pin?.remove();
+      live.send(pin ? [pin] : [], () => pin && peGhostGone(pe, pin));
+    },
+  };
+  area.addEventListener('input', () => {
+    pe.draft = draft;
+    peTyped(pe);
+  });
+  card.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if (e.key === 'Escape' || (e.key === 'Enter' && (e.ctrlKey || e.metaKey))) finish();
+    else if (e.key === 'Tab') peKeepTab(card, e);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  if (pin) pageEl.append(pin);
+  pe.layer.append(card);
+  // Beside the note, inside the part of the page that is in view.
+  const { container } = pe.view.dom;
+  const [c, r] = [container.getBoundingClientRect(), pageEl.getBoundingClientRect()];
+  const k = peK(pageEl);
+  const right = r.left + (box[0] + box[2]) * k + 8;
+  const fits = right + card.offsetWidth < c.left + container.clientWidth - 8;
+  const left = fits ? right : clamp(r.left + box[0] * k - card.offsetWidth - 8, c.left + 8, c.left + container.clientWidth - card.offsetWidth - 8);
+  const under = fits || left + card.offsetWidth + 4 < r.left + box[0] * k ? box[1] : box[1] + Math.min(box[3], 40) + 6;
+  const top = clamp(r.top + under * k, c.top + 8, Math.max(c.top + 8, c.top + container.clientHeight - card.offsetHeight - 8));
+  Object.assign(card.style, { left: `${left - c.left + container.scrollLeft}px`, top: `${top - c.top + container.scrollTop}px` });
+  peFloat = { el: card, close: () => {
+    if (pe.draft === draft) pe.draft = null;
+    draft.commit();
+  } };
+  pe.draft = draft;
+  area.focus({ preventScroll: true });
+}
+
+/** The engine puts the icon under a point: its top left corner in the direction of the PDF. @param {PdfPageInfo} page @param {[number, number]} at @returns {[number, number]} */
+function peToPdfTop(page, at) {
+  const [w, hh] = peSize(page);
+  const rect = peRectOf(page, [clamp(at[0], 0, w - 20), clamp(at[1], 0, hh - 20), 20, 20]);
+  return [rect[0], rect[3]];
+}
+
+/** Tab stays inside a dialog. @param {HTMLElement} el @param {KeyboardEvent} e */
+function peKeepTab(el, e) {
+  const all = /** @type {HTMLElement[]} */ ([...el.querySelectorAll('button:not(:disabled), input:not(:disabled), textarea, select')]).filter((b) => b.offsetParent);
+  const at = all.indexOf(/** @type {HTMLElement} */ (document.activeElement));
+  all[(at + (e.shiftKey ? -1 : 1) + all.length) % all.length]?.focus();
+}
+
+/** @param {PdfEditor} pe @param {string} title @param {(Node | null)[]} body @param {Node[]} buttons the last one is the answer of Enter */
+function peDialog(pe, title, body, buttons) {
+  peCommit(pe);
+  peCloseFloat();
+  const back = /** @type {HTMLElement | null} */ (document.activeElement);
+  const cancel = h('button', { class: 'fv-btn fv-btn-secondary', type: 'button', onclick: () => leave() }, 'Cancel');
+  const box = h('div', { class: 'pe-dialog fv-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1' }, h('h2', { class: 'fv-dialog-title' }, title), ...body, h('div', { class: 'pe-dialog-buttons' }, cancel, ...buttons));
+  const el = h('div', { class: 'pe-modal' }, box);
+  const leave = () => {
+    peCloseFloat();
+    (back?.isConnected ? back : pe.view.dom.container).focus({ preventScroll: true });
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (e.target === el) leave();
+  });
+  el.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    if (e.key === 'Escape') leave();
+    else if (e.key === 'Tab') peKeepTab(box, e);
+    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) /** @type {HTMLButtonElement} */ (buttons.at(-1)).click();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  root.append(el);
+  peFloat = { el, close: () => {} };
+  /** @type {HTMLElement} */ (box.querySelector('input:not([type="radio"]), .fv-btn:not(.fv-btn-secondary):not(:disabled)') ?? box).focus();
+  return box;
+}
+
+/** @param {PdfEditor} pe @param {HTMLButtonElement} btn @param {[name: string, hex: string][]} colors @param {string} now @param {(color: PdfColor) => void} pick */
+function peColorMenu(pe, btn, colors, now, pick) {
+  if (peFloat?.el.dataset.owner === 'color') {
+    peCloseFloat();
+    return;
+  }
+  peCloseFloat();
+  const row = 4;
+  const items = colors.map(([label, hex]) =>
+    h('button', { class: 'fv-menu-item pe-color', type: 'button', role: 'menuitemradio', 'aria-checked': String(hex === now), 'aria-label': label, title: label, onclick: () => {
+      peCloseFloat();
+      btn.focus({ preventScroll: true });
+      pick(peColor(hex));
+    } }, h('span', { class: 'pe-dot', style: { backgroundColor: hex } })));
+  const el = h('div', { class: 'fv-menu pe-colors', role: 'menu', 'aria-label': 'Colour', dataset: { owner: 'color' } }, items);
+  el.addEventListener('keydown', (e) => {
+    const at = items.indexOf(/** @type {HTMLElement} */ (document.activeElement));
+    const next = { ArrowRight: at + 1, ArrowLeft: at - 1, ArrowDown: at + row, ArrowUp: at - row, Home: 0, End: items.length - 1 }[e.key];
+    if (e.key === 'Escape' || e.key === 'Tab') {
+      peCloseFloat();
+      btn.focus({ preventScroll: true });
+    } else if (next !== undefined) items[clamp(next, 0, items.length - 1)].focus();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  el.addEventListener('focusout', (e) => {
+    if (peFloat?.el === el && !(e.relatedTarget instanceof Node && (el.contains(e.relatedTarget) || btn.contains(e.relatedTarget)))) peCloseFloat();
+  });
+  root.append(el);
+  const r = btn.getBoundingClientRect();
+  Object.assign(el.style, { left: `${clamp(r.left, 4, Math.max(4, window.innerWidth - el.offsetWidth - 4))}px`, top: `${r.bottom + 4}px` });
+  btn.setAttribute('aria-expanded', 'true');
+  peFloat = { el, close: () => btn.setAttribute('aria-expanded', 'false') };
+  (items.find((item) => item.getAttribute('aria-checked') === 'true') ?? items[0]).focus({ preventScroll: true });
+}
+
+// ----- PDF: EDITING: THE BAR OF TOOLS -----
+
+/** @param {string} label @param {string} markup @param {() => void} run @param {Record<string, any>} [attrs] */
+const peButton = (label, markup, run, attrs) => /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-icon-btn', type: 'button', title: label, 'aria-label': label.replace(/ \(.*\)$/, ''), onmousedown: (/** @type {Event} */ e) => e.preventDefault(), onclick: run, ...attrs }, icon(markup)));
+
+/** @param {PdfEditor} pe @returns {PdfEditor['ui']} */
+function peBuildTools(pe) {
+  /** @type {Record<string, HTMLButtonElement>} */
+  const tools = {};
+  for (const { tool, label, key } of PE_TOOLS) {
+    // (mousedown keeps the focus and the selected text where they are: the button marks that text)
+    tools[tool] = peButton(`${label} (${key})`, PE_ICONS[/** @type {keyof typeof PE_ICONS} */ (tool)], () => peChoose(pe, tool), { 'aria-pressed': 'false' });
+  }
+  const panel = peBuildPanel(pe);
+  const command = (/** @type {'undo' | 'redo'} */ id) => () => {
+    peCommit(pe);
+    post({ type: 'command', id });
+  };
+  const undo = peButton(`Undo (${IS_MAC ? 'Cmd' : 'Ctrl'}+Z)`, PE_ICONS.undo, command('undo'));
+  const redo = peButton(`Redo (${IS_MAC ? 'Cmd+Shift+Z' : 'Ctrl+Y'})`, PE_ICONS.redo, command('redo'));
+  const pagesBtn = peButton('Pages (turn, move, delete, insert)', PE_ICONS.pages, () => panel.toggle(), { 'aria-pressed': 'false', 'aria-controls': 'pe-pages' });
+  const options = h('div', { class: 'pe-options', role: 'group', 'aria-label': 'Options' });
+  const group = (/** @type {string} */ label, /** @type {Node[]} */ ...buttons) => h('span', { class: 'fv-group', role: 'group', 'aria-label': label }, ...buttons);
+  const bar = h('div', { class: 'pe-tools fv-bar', role: 'toolbar', 'aria-label': 'Edit tools' },
+    group('Pages', pagesBtn),
+    group('Mark text', tools.select, tools.highlight, tools.underline, tools.strikeout),
+    group('Add', tools.text, tools.ink, tools.note, peButton('Add picture (P)', PE_ICONS.picture, () => peChoose(pe, 'picture')), peButton('Add signature (S)', PE_ICONS.signature, () => peChoose(pe, 'signature'))),
+    group('Undo', undo, redo),
+    options,
+  );
+  return { bar, options, undo, redo, pagesBtn, tools, panel };
+}
+
+/** A tool button or its key. @param {PdfEditor} pe @param {PeTool | 'picture' | 'signature'} tool */
+function peChoose(pe, tool) {
+  if (tool === 'picture') return peAskFile('image/*', (file) => void peAddPicture(pe, file));
+  if (tool === 'signature') return peSignature(pe);
+  peCommit(pe);
+  // Text that is selected already is marked at once.
+  if ((tool === 'highlight' || tool === 'underline' || tool === 'strikeout') && pe.tool !== tool && peMark(pe, tool)) return;
+  peSetTool(pe, pe.tool === tool ? 'select' : tool);
+}
+
+/** @param {PdfEditor} pe @param {PeTool} tool */
+function peSetTool(pe, tool) {
+  peCommit(pe);
+  peCloseFloat();
+  pe.tool = tool;
+  if (tool !== 'select' && pe.selected.size) peSelect(pe, []);
+  peShowTool(pe);
+}
+
+/** @param {PdfEditor} pe */
+function peShowTool(pe) {
+  for (const [name, btn] of Object.entries(pe.ui.tools)) btn.setAttribute('aria-pressed', String(name === pe.tool));
+  pe.view.dom.app.dataset.tool = pe.tool;
+  peOptions(pe);
+}
+
+/** @param {PdfEditor} pe @param {keyof PeStyle} key @param {any} value */
+function peSetStyle(pe, key, value) {
+  const one = pe.selected.size === 1 ? peFind(pe, [...pe.selected][0]) : null;
+  const group = pe.draft?.look ? 'text' : one ? one.annot.type : pe.tool;
+  if (pe.styles[group]) {
+    /** @type {any} */ (pe.styles[group])[key] = value;
+    setStateKey(PE_STATE_KEY, pe.styles);
+  }
+  if (pe.draft?.style) {
+    pe.draft.style(key, value);
+    pe.draft.focus?.();
+  } else if (one) {
+    /** @type {any} */
+    const op = { kind: 'changeAnnot', id: one.annot.id, [key]: value, date: Date.now() };
+    if (one.annot.type === 'text' && !pdfPlainText(one.annot.text)) op.picture = peTextPicture(one.annot.text, { ...peLookOf(one.annot), [key]: value }, peBoxOf(one.page, one.annot.rect)[2]);
+    peSend(pe, op);
+  }
+  peOptions(pe);
+}
+
+/** What belongs to the tool, to the text being typed, or to the selected comment. @param {PdfEditor} pe */
+function peOptions(pe) {
+  const { options } = pe.ui;
+  const focused = options.contains(document.activeElement) ? /** @type {HTMLElement} */ (document.activeElement).dataset.opt : undefined;
+  const found = [...pe.selected].flatMap((id) => peFind(pe, id) ?? []);
+  const one = found.length === 1 ? found[0].annot : null;
+  const type = pe.draft?.look ? 'text' : one ? (one.can.includes('style') ? one.type : '') : found.length ? '' : pe.tool;
+  /** @type {any} */
+  const look = pe.draft?.look ?? (one ? { ...peLookOf(one), opacity: one.opacity ?? 1, width: one.width ?? 1 } : pe.styles[pe.tool]);
+  /** @type {(Node | null)[]} */
+  const parts = [];
+  const select = (/** @type {keyof PeStyle} */ key, /** @type {string} */ label, /** @type {[value: string | number, text: string][]} */ values) => {
+    const now = String(look[key]);
+    if (!values.some(([v]) => String(v) === now)) values = [...values, /** @type {[string, string]} */ ([now, key === 'opacity' ? `${Math.round(Number(now) * 100)}%` : `${Math.round(Number(now) * 10) / 10}${key === 'width' ? ' pt' : ''}`])].sort((a, b) => Number(a[0]) - Number(b[0]));
+    const el = /** @type {HTMLSelectElement} */ (h('select', { class: `fv-field pe-select pe-select-${key}`, 'aria-label': label, title: label, dataset: { opt: key } }, values.map(([value, text]) => h('option', { value }, text))));
+    el.value = now;
+    el.addEventListener('change', () => peSetStyle(pe, key, key === 'font' ? el.value : Number(el.value)));
+    return el;
+  };
+  const toggle = (/** @type {keyof PeStyle} */ key, /** @type {any} */ value, /** @type {string} */ label, /** @type {string} */ markup) =>
+    peButton(label, markup, () => peSetStyle(pe, key, typeof value === 'boolean' ? !look[key] : value), { 'aria-pressed': String(look[key] === value), dataset: { opt: `${key}-${value}` } });
+  if (type && type !== 'select') {
+    const marker = type === 'highlight' || type === 'note';
+    const btn = peButton('Colour', '', () => peColorMenu(pe, btn, marker ? PE_MARKERS : PE_COLORS, peHex(look.color), (color) => peSetStyle(pe, 'color', color)), { 'aria-haspopup': 'menu', 'aria-expanded': 'false', dataset: { opt: 'color' } });
+    btn.replaceChildren(h('span', { class: 'pe-dot', style: { backgroundColor: peHex(look.color) } }), icon(ICONS.chevronDown));
+    parts.push(btn);
+  }
+  if (type === 'highlight' || type === 'ink') parts.push(select('opacity', 'Opacity', [0.25, 0.5, 0.75, 1].map((v) => [v, `${v * 100}%`])));
+  if (type === 'ink') parts.push(select('width', 'Line width', PE_WIDTHS.map((v) => [v, `${v} pt`])));
+  if (type === 'text') {
+    parts.push(
+      select('font', 'Font', Object.entries(PE_FONT_NAMES)),
+      select('size', 'Text size', PE_TEXT_SIZES.map((v) => [v, String(v)])),
+      h('span', { class: 'fv-group', role: 'group', 'aria-label': 'Style' }, toggle('bold', true, 'Bold', PE_ICONS.bold), toggle('italic', true, 'Italic', PE_ICONS.italic)),
+      h('span', { class: 'fv-group', role: 'group', 'aria-label': 'Alignment' }, toggle('align', 'left', 'Align left', PE_ICONS.left), toggle('align', 'center', 'Centre', PE_ICONS.center), toggle('align', 'right', 'Align right', PE_ICONS.right)),
+    );
+  }
+  if (found.length) {
+    if (found.length > 1) parts.push(h('span', { class: 'pe-hint' }, `${found.length} selected`));
+    else if (!type) parts.push(h('span', { class: 'pe-hint' }, PE_TYPE_NAMES[found[0].annot.type]));
+    if (one && one.type === 'text' && one.can.includes('text')) parts.push(peButton('Change the text (Enter)', PE_ICONS.text, () => peOpenText(pe), { dataset: { opt: 'edit' } }));
+    else if (one) parts.push(peButton(`${one.type === 'image' ? 'Description' : 'Comment'} (Enter)`, PE_ICONS.note, () => peOpenText(pe), { dataset: { opt: 'edit' } }));
+    if (found.some((f) => f.annot.can.includes('delete'))) parts.push(peButton('Delete (Del)', PE_ICONS.trash, () => peDelete(pe), { dataset: { opt: 'delete' } }));
+  } else if (!pe.draft?.look) {
+    const hint = PE_TOOLS.find((t) => t.tool === pe.tool)?.hint ?? '';
+    parts.push(h('span', { class: 'pe-hint', role: 'status', title: hint }, hint));
+  }
+  options.replaceChildren(.../** @type {Node[]} */ (parts.filter(Boolean)));
+  if (focused) /** @type {HTMLElement | null} */ (options.querySelector(`[data-opt="${focused}"]`))?.focus({ preventScroll: true });
+}
+
+/** Opens the text of the selected comment. @param {PdfEditor} pe */
+function peOpenText(pe) {
+  const found = pe.selected.size === 1 ? peFind(pe, [...pe.selected][0]) : null;
+  if (!found) return;
+  const { page, annot } = found;
+  const box = peBoxOf(page, annot.rect);
+  if (annot.type === 'text' && annot.can.includes('text')) peType(pe, page, [box[0], box[1]], annot);
+  else peNote(pe, page, [box[0], box[1]], annot);
+}
+
+// ----- PDF: EDITING: POINTER AND KEYS -----
+
+/** @param {PdfEditor} pe */
+function peWire(pe) {
+  const { view, layer } = pe;
+  const { container } = view.dom;
+  const busOn = (/** @type {string} */ type, /** @type {() => void} */ fn) => {
+    view.eventBus.on(type, fn);
+    peDisposers.push(() => view.eventBus.off(type, fn));
+  };
+  const moved = () => {
+    pe.stamp++;
+    peLayout(pe);
+  };
+  busOn('updateviewarea', () => peLayout(pe));
+  busOn('scalechanging', () => queueMicrotask(moved)); // (the pages get their new size after the event)
+  busOn('pagesloaded', moved);
+  const observer = new ResizeObserver(moved);
+  observer.observe(container);
+  peDisposers.push(() => observer.disconnect());
+
+  // A press outside of what is being typed sends it.
+  peListen(container, 'pointerdown', (/** @type {PointerEvent} */ e) => {
+    const target = /** @type {Element} */ (e.target);
+    if (pe.draft && !target.closest('.pe-typing, .pe-note') && !(/** @type {any} */ (pe.draft).nudge && target.closest('.pe-annot'))) peCommit(pe);
+    if (peFloat && !target.closest('.pe-note')) peCloseFloat();
+  }, true);
+  peListen(layer, 'pointerdown', (/** @type {PointerEvent} */ e) => pePointerDown(pe, e));
+  peListen(layer, 'dblclick', (/** @type {MouseEvent} */ e) => {
+    if (e.target instanceof Element && e.target.closest('.pe-annot')) peOpenText(pe);
+  });
+  // The end of a selection of text marks it; a click without one selects the mark under it.
+  let started = false;
+  // (capture: a press on a comment makes its element again)
+  peListen(container, 'pointerdown', (/** @type {PointerEvent} */ e) => (started = e.button === 0 && !layer.contains(/** @type {Node} */ (e.target))), true);
+  peListen(window, 'pointerup', (/** @type {PointerEvent} */ e) => {
+    if (!started) return;
+    started = false;
+    setTimeout(() => {
+      // (the browser changes the selection after this event)
+      if (pe.closed) return;
+      const { tool } = pe;
+      if (tool === 'highlight' || tool === 'underline' || tool === 'strikeout') {
+        if (!document.getSelection()?.isCollapsed) peMark(pe, tool);
+      } else if (tool === 'select' && document.getSelection()?.isCollapsed) {
+        const id = peMarkAt(pe, e);
+        if (id && (e.shiftKey || e.ctrlKey || e.metaKey)) peSelect(pe, pe.selected.has(id) ? [...pe.selected].filter((x) => x !== id) : [...pe.selected, id]);
+        else if (id || pe.selected.size) peSelect(pe, id ? [id] : []);
+      }
+    }, 0);
+  });
+  peListen(container, 'dblclick', (/** @type {MouseEvent} */ e) => {
+    if (pe.tool === 'select' && !layer.contains(/** @type {Node} */ (e.target)) && peMarkAt(pe, e)) peOpenText(pe);
+  });
+  // Keyboard and screen reader: the comment that has the focus is the selected one.
+  peListen(layer, 'keydown', (/** @type {KeyboardEvent} */ e) => {
+    const el = e.target instanceof HTMLElement && e.target.classList.contains('pe-annot') ? e.target : null;
+    if (!el || (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'F2')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const id = el.dataset.id ?? '';
+    if (pe.selected.has(id) && e.key !== ' ') peOpenText(pe);
+    else peSelect(pe, [id]);
+  });
+  peListen(document, 'visibilitychange', () => document.hidden && void peFlush(pe));
+  peListen(document, 'paste', (/** @type {ClipboardEvent} */ e) => {
+    const file = [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/'));
+    if (!file || pdfIsTextField(e.target)) return;
+    e.preventDefault();
+    void peAddPicture(pe, file);
+  });
+}
+
+/** @param {PdfEditor} pe @param {PointerEvent} e */
+function pePointerDown(pe, e) {
+  const target = /** @type {HTMLElement} */ (e.target);
+  const pageEl = /** @type {HTMLElement | null} */ (target.closest('.pe-page'));
+  const page = pageEl && pePage(pe, pageEl.dataset.page ?? '');
+  if (!page || e.button !== 0 || target.closest('.pe-field, .pe-typing, .pe-note')) return;
+  if (pe.tool === 'text' || pe.tool === 'note') {
+    e.preventDefault();
+    const at = pePoint(page, pageEl, e);
+    const { size } = pe.styles.text;
+    if (pe.tool === 'text') peType(pe, page, [at[0], clamp(at[1] - size * 0.6, 0, peSize(page)[1] - size)]); // the line stands at the pointer
+    else {
+      pe.tool = 'select';
+      peShowTool(pe);
+      peNote(pe, page, [clamp(at[0] - 2, 0, peSize(page)[0] - 20), clamp(at[1] - 18, 0, peSize(page)[1] - 20)]);
+    }
+    return;
+  }
+  if (pe.tool === 'ink') {
+    e.preventDefault();
+    const { color, width, opacity } = pe.styles.ink;
+    peStroke(e, pageEl, peSize(page), pe.styles.ink, (points, svg) => {
+      if (pe.closed) return;
+      peSend(pe, { kind: 'addInk', page: page.id, paths: [peToPdfPath(page, points)], color, width, ...(opacity < 1 ? { opacity } : {}), date: Date.now() }, [svg]);
+    });
+    return;
+  }
+  const annot = /** @type {HTMLElement | null} */ (target.closest('.pe-annot'));
+  if (!annot || pe.tool !== 'select') return;
+  e.preventDefault();
+  document.getSelection()?.removeAllRanges();
+  const id = annot.dataset.id ?? '';
+  if (!target.dataset.side) {
+    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+      peSelect(pe, pe.selected.has(id) ? [...pe.selected].filter((x) => x !== id) : [...pe.selected, id]);
+      return;
+    }
+    if (!pe.selected.has(id)) peSelect(pe, [id]);
+  }
+  // (peSelect made the element again)
+  const now = /** @type {HTMLElement | null} */ (pe.layer.querySelector(`.pe-annot[data-id="${id}"]`));
+  if (now) peDrag(pe, e, now);
+}
+
+/**
+ * Keys of the editor, before those of the view.
+ * @param {PdfEditor} pe
+ * @param {KeyboardEvent} e
+ * @returns {boolean} true: done
+ */
+function peOnKeyDown(pe, e) {
+  const { target, key } = e;
+  const ctrl = e.ctrlKey || e.metaKey;
+  const typing = pdfIsTextField(target);
+  const undo = ctrl && !e.altKey && key.toLowerCase() === 'z';
+  const redo = (undo && e.shiftKey) || (ctrl && !e.altKey && !e.shiftKey && key.toLowerCase() === 'y');
+  const take = () => {
+    e.preventDefault();
+    e.stopPropagation();
+    return true;
+  };
+  if (undo || redo) {
+    if (typing && (pe.draftSaid || pe.draft?.flushed)) {
+      e.stopPropagation(); // the browser takes back typed letters; VS Code must not undo an edit as well
+      return true;
+    }
+    if (peFloat?.el.classList.contains('pe-modal')) return take();
+    peCommit(pe);
+    post({ type: 'command', id: redo ? 'redo' : 'undo' });
+    return take();
+  }
+  const inUi = target instanceof Element && !!target.closest('.fv-menu, .fv-dialog, .pe-pages');
+  if (typing || inUi) {
+    // Page keys belong to what has the focus here; the shortcuts with Ctrl stay those of the view.
+    return !ctrl && !['Escape', 'F3'].includes(key);
+  }
+  // A check box or radio button of the form: letters, arrows and Delete are not for the tools or the selected comment.
+  if (target instanceof Element && target.closest('.pe-field') && key !== 'Escape') return false;
+  if (ctrl && !e.altKey && pe.selected.size && key.startsWith('Arrow')) {
+    const step = e.shiftKey ? 10 : 1;
+    peNudge(pe, key === 'ArrowRight' ? step : key === 'ArrowLeft' ? -step : 0, key === 'ArrowDown' ? step : key === 'ArrowUp' ? -step : 0, true);
+    return take();
+  }
+  if (ctrl || e.altKey) return false;
+  if (key === 'Escape') {
+    if (!pe.view.dom.findBar.hidden) return false;
+    if (pe.draft) peCommit(pe);
+    else if (pe.tool !== 'select') peSetTool(pe, 'select');
+    else if (pe.selected.size) {
+      peSelect(pe, []);
+      pe.view.dom.container.focus({ preventScroll: true });
+    } else return false;
+    return take();
+  }
+  if (target instanceof HTMLButtonElement && (key === 'Enter' || key === ' ')) return false;
+  if (pe.selected.size) {
+    const step = e.shiftKey ? 10 : 1;
+    if (key.startsWith('Arrow')) {
+      peNudge(pe, key === 'ArrowRight' ? step : key === 'ArrowLeft' ? -step : 0, key === 'ArrowDown' ? step : key === 'ArrowUp' ? -step : 0, false);
+      return take();
+    }
+    if (key === 'Delete' || key === 'Backspace') {
+      peDelete(pe);
+      return take();
+    }
+    if ((key === 'Enter' || key === 'F2') && target === pe.view.dom.container) {
+      peOpenText(pe);
+      return take();
+    }
+  }
+  if (key === 'Enter') {
+    const { tool } = pe;
+    if (tool === 'highlight' || tool === 'underline' || tool === 'strikeout') {
+      if (!peMark(pe, tool)) pdfSay(pe.view, 'Select text first: with the mouse, or find it with Ctrl+F.');
+      return take();
+    }
+    if (tool === 'text' || tool === 'note') {
+      const { page, at } = peMiddle(pe);
+      if (tool === 'text') peType(pe, page, [Math.max(0, at[0] - 60), at[1]]);
+      else {
+        pe.tool = 'select';
+        peShowTool(pe);
+        peNote(pe, page, at);
+      }
+      return take();
+    }
+    return false;
+  }
+  // (not while a text box waits for its place: the letters are meant for it)
+  if (!e.shiftKey && key.length === 1 && pe.tool !== 'text') {
+    const upper = key.toUpperCase();
+    const tool = upper === 'P' ? 'picture' : upper === 'S' ? 'signature' : PE_TOOLS.find((t) => t.key === upper)?.tool;
+    if (tool) {
+      peChoose(pe, tool);
+      return take();
+    }
+  }
+  return false;
+}
+
+// ----- PDF: EDITING: THE PANEL WITH THE PAGES -----
+
+/**
+ * @typedef {object} PePanel
+ * @property {HTMLElement} el
+ * @property {() => void} toggle
+ * @property {(touched: Set<string>) => void} update the pages or their content changed
+ * @property {(touched: Set<string>) => void} drawn the document on screen has the change now
+ * @property {() => void} close
+ */
+
+const PE_THUMB_WIDTH = 132;
+
+/** @param {PdfEditor} pe @returns {PePanel} */
+function peBuildPanel(pe) {
+  const { view } = pe;
+  /** @type {Set<string>} */
+  let chosen = new Set();
+  let last = ''; // the page the keyboard is on
+  /** @type {Map<string, HTMLElement>} */
+  const items = new Map();
+  /** @type {Set<string>} */
+  const waiting = new Set(); // pages in view of the panel without a picture
+  let busy = false;
+  const list = h('div', { class: 'pe-thumbs', role: 'listbox', 'aria-label': 'Pages', 'aria-multiselectable': 'true' });
+  /** @type {Record<string, HTMLButtonElement>} */
+  const buttons = {
+    left: peButton('Turn left', PE_ICONS.turnLeft, () => turn(270)),
+    right: peButton('Turn right', PE_ICONS.turnRight, () => turn(90)),
+    up: peButton('Move up (Alt+Up)', ICONS.chevronUp, () => shift(-1)),
+    down: peButton('Move down (Alt+Down)', ICONS.chevronDown, () => shift(1)),
+    remove: peButton('Delete pages (Del)', PE_ICONS.trash, () => remove()),
+    insert: peButton('Insert pages from a PDF…', PE_ICONS.insert, () => peAskFile('.pdf,application/pdf', (file) => void insert(file))),
+    extract: peButton('Save the selected pages as a new PDF…', PE_ICONS.extract, () => {
+      peCommit(pe);
+      post({ type: 'extractPages', pages: ordered() });
+    }),
+  };
+  const say = h('div', { class: 'pe-pages-count', role: 'status' });
+  const el = h('nav', { class: 'pe-pages fv-side', id: 'pe-pages', 'aria-label': 'Pages', hidden: true },
+    h('div', { class: 'pe-pages-bar', role: 'toolbar', 'aria-label': 'Page tools' }, ...Object.values(buttons)), say, list);
+
+  const ordered = () => pe.pages.filter((p) => chosen.has(p.id)).map((p) => p.id);
+  const show = () => {
+    const reason = pe.pagesLocked;
+    for (const [name, btn] of Object.entries(buttons)) {
+      const off = !!reason && name !== 'extract' ? reason : name !== 'insert' && !chosen.size ? 'Select a page first' : '';
+      btn.disabled = !!off;
+    }
+    const at = pe.pages.findIndex((p) => chosen.has(p.id));
+    if (!reason && chosen.size === 1) {
+      buttons.up.disabled = at === 0;
+      buttons.down.disabled = at === pe.pages.length - 1;
+    }
+    say.textContent = reason ?? (chosen.size > 1 ? `${chosen.size} of ${pe.pages.length} pages selected` : 'Drag a page to move it');
+    for (const [id, item] of items) {
+      item.setAttribute('aria-selected', String(chosen.has(id)));
+      item.tabIndex = id === last ? 0 : -1;
+    }
+  };
+  /** @param {string} id @param {boolean} [range] @param {boolean} [add] @param {boolean} [focus] */
+  const choose = (id, range = false, add = false, focus = true) => {
+    const at = pe.pages.findIndex((p) => p.id === id);
+    if (range && chosen.size) {
+      const from = pe.pages.findIndex((p) => p.id === anchor);
+      chosen = new Set(pe.pages.slice(Math.min(from, at), Math.max(from, at) + 1).map((p) => p.id));
+    } else {
+      anchor = id;
+      if (!add) chosen = new Set([id]);
+      else if (!chosen.delete(id)) chosen.add(id);
+    }
+    last = id;
+    show();
+    if (focus) items.get(id)?.focus();
+    const shown = pe.shown.indexOf(id);
+    if (shown >= 0 && !peInView(pe, id)) pdfGoToPage(view, shown + 1);
+  };
+  let anchor = '';
+
+  /** @param {90 | 270} by */
+  const turn = (by) => send({ kind: 'rotatePages', pages: ordered(), by });
+  /** @param {PdfOp} op @param {(change: PdfChange | undefined) => void} [done] */
+  const send = (op, done) => {
+    peCommit(pe);
+    peSend(pe, op, [], done);
+  };
+  /** @param {string[]} pages @param {string | null} before */
+  const move = (pages, before) => {
+    pe.goTo = pages[0];
+    send({ kind: 'movePages', pages, before });
+  };
+  /** @param {-1 | 1} by */
+  const shift = (by) => {
+    const ids = ordered();
+    const at = pe.pages.findIndex((p) => p.id === (by < 0 ? ids[0] : ids[ids.length - 1]));
+    const target = at + by;
+    if (!ids.length || pe.pagesLocked || target < 0 || target >= pe.pages.length) return;
+    move(ids, by < 0 ? pe.pages[target].id : pe.pages[target + 1]?.id ?? null);
+  };
+  const remove = () => {
+    const ids = ordered();
+    if (!ids.length || pe.pagesLocked) return;
+    if (ids.length === pe.pages.length) return pdfSay(view, 'A PDF needs at least one page.');
+    const what = ids.length === 1 ? `page ${pe.pages.findIndex((p) => p.id === ids[0]) + 1}` : `${ids.length} pages`;
+    peDialog(pe, `Delete ${what}?`, [
+      h('p', { class: 'pe-dialog-text' }, 'You can undo this until you close the file.'),
+      h('p', { class: 'pe-dialog-text' }, 'If the page is secret: its content is not shown any more, but it stays inside the saved file and an expert can read it. For a clean file, select the pages you want to keep and use “Save the selected pages as a new PDF”.'),
+    ], [h('button', { class: 'fv-btn', type: 'button', onclick: () => {
+      const at = pe.pages.findIndex((p) => p.id === ids[0]);
+      peCloseFloat();
+      const next = pe.pages.slice(at).find((p) => !chosen.has(p.id)) ?? pe.pages.slice(0, at).filter((p) => !chosen.has(p.id)).at(-1);
+      send({ kind: 'deletePages', pages: ids }, () => next && choose(next.id));
+    } }, 'Delete')]);
+  };
+  /** @param {File} file */
+  const insert = async (file) => {
+    if (pe.pagesLocked) return;
+    if (file.size > PE_MAX_BYTES) return pdfSay(view, 'This PDF is too large to insert (more than 31 MB).');
+    const lib = /** @type {PdfjsLib} */ (view.lib);
+    const data = new Uint8Array(await file.arrayBuffer());
+    const task = lib.getDocument({ ...pdfOpenOptions(lib), data: data.slice(), ...(pe.view.editWorker ? { worker: pe.view.editWorker } : {}) });
+    task.onPassword = () => void task.destroy().catch(() => {});
+    let count = 0;
+    try {
+      count = (await task.promise).numPages;
+    } catch (err) {
+      log('info', `A PDF to insert could not be opened: ${pdfErrorDetail(err)}`);
+      return pdfSay(view, `“${file.name}” cannot be inserted: it is protected with a password, damaged or not a PDF.`);
+    } finally {
+      void task.destroy().catch(() => {});
+    }
+    if (pe.closed) return;
+    const at = pe.pages.findIndex((p) => p.id === (ordered().at(-1) ?? pe.shown[view.viewer.currentPageNumber - 1])) + 1;
+    const which = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'text', value: count === 1 ? '1' : `1-${count}`, autocomplete: 'off', 'aria-label': 'Pages to insert' }));
+    const where = /** @type {HTMLSelectElement} */ (h('select', { class: 'fv-field', 'aria-label': 'Place' }, h('option', { value: 'start' }, 'Before page 1'), pe.pages.map((p, i) => h('option', { value: p.id }, `After page ${i + 1}`))));
+    where.value = pe.pages[at - 1]?.id ?? 'start';
+    const ok = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-btn', type: 'button', onclick: () => {
+      const take = pePageNumbers(which.value, count);
+      if (!take) return;
+      const index = where.value === 'start' ? 0 : pe.pages.findIndex((p) => p.id === where.value) + 1;
+      const before = new Set(pe.pages.map((p) => p.id));
+      peCloseFloat();
+      send({ kind: 'insertPages', data, before: pe.pages[index]?.id ?? null, ...(take.length < count || take.some((n, i) => n !== i) ? { take } : {}) }, (change) => {
+        const added = (change?.pages ?? []).filter((p) => !before.has(p.id)).map((p) => p.id);
+        if (!added.length) return;
+        pe.goTo = added[0];
+        chosen = new Set(added);
+        last = anchor = added[0];
+        show();
+      });
+    } }, 'Insert'));
+    which.addEventListener('input', () => {
+      const good = !!pePageNumbers(which.value, count);
+      which.setAttribute('aria-invalid', String(!good));
+      ok.disabled = !good;
+    });
+    peDialog(pe, 'Insert pages', [
+      h('p', { class: 'pe-dialog-text' }, `“${file.name}” has ${count === 1 ? '1 page' : `${count} pages`}.`),
+      h('div', { class: 'pe-dialog-grid' }, h('span', null, 'Pages'), which, h('span', null, 'Place'), where),
+      h('p', { class: 'pe-dialog-text' }, 'Example: 1-3, 5'),
+    ], [ok]);
+    which.select();
+  };
+
+  // ----- pictures of the pages -----
+  const draw = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      while (!pe.closed && !el.hidden) {
+        if (pe.refreshing) await pe.refreshing;
+        const id = [...waiting].find((x) => pe.shown.includes(x));
+        if (!id || pe.closed) break;
+        waiting.delete(id);
+        const doc = pe.doc ?? view.pdfDocument;
+        const box = /** @type {HTMLElement | undefined} */ (items.get(id)?.querySelector('.pe-thumb'));
+        if (!box) continue;
+        try {
+          const page = await doc.getPage(pe.shown.indexOf(id) + 1);
+          const size = page.getViewport({ scale: 1 });
+          const viewport = page.getViewport({ scale: (Math.min(PE_THUMB_WIDTH / size.width, 180 / size.height) * Math.min(2, window.devicePixelRatio || 1)) });
+          const canvas = document.createElement('canvas');
+          [canvas.width, canvas.height] = [Math.ceil(viewport.width), Math.ceil(viewport.height)];
+          await page.render({ canvas, viewport }).promise;
+          box.replaceChildren(canvas);
+        } catch (err) {
+          if (doc !== (pe.doc ?? view.pdfDocument)) waiting.add(id); // the document was replaced meanwhile
+          else log('warn', `A small picture of a page could not be drawn: ${pdfErrorDetail(err)}`);
+        }
+      }
+    } finally {
+      busy = false;
+    }
+  };
+  const seen = new IntersectionObserver((entries) => {
+    for (const { isIntersecting, target } of entries) {
+      const { page = '' } = /** @type {HTMLElement} */ (target).dataset;
+      if (isIntersecting && (!target.querySelector('canvas') || /** @type {HTMLElement} */ (target).dataset.old)) {
+        delete (/** @type {HTMLElement} */ (target).dataset.old);
+        waiting.add(page);
+      } else if (!isIntersecting) waiting.delete(page);
+    }
+    void draw();
+  }, { root: el, rootMargin: '200px' });
+  /** @param {Set<string>} touched */
+  const redraw = (touched) => {
+    for (const id of touched) {
+      const item = items.get(id);
+      if (!item) continue;
+      item.dataset.old = '1';
+      seen.unobserve(item);
+      seen.observe(item); // tells again whether it is in view
+    }
+  };
+  const fill = () => {
+    if (el.hidden) return;
+    const ids = new Set(pe.pages.map((p) => p.id));
+    for (const [id, item] of items) {
+      if (ids.has(id)) continue;
+      seen.unobserve(item);
+      items.delete(id);
+      waiting.delete(id);
+    }
+    chosen = new Set([...chosen].filter((id) => ids.has(id)));
+    if (!ids.has(last)) last = [...chosen][0] ?? pe.shown[view.viewer.currentPageNumber - 1] ?? pe.pages[0].id;
+    if (!ids.has(last)) last = pe.pages[0].id;
+    if (!ids.has(anchor)) anchor = last;
+    const focused = list.contains(document.activeElement) ? /** @type {HTMLElement} */ (document.activeElement).dataset.page : undefined;
+    pe.pages.forEach((page, i) => {
+      let item = items.get(page.id);
+      const [w, hh] = peSize(page);
+      const k = Math.min(PE_THUMB_WIDTH / w, 180 / hh);
+      if (!item) {
+        item = h('div', { class: 'pe-thumb-item', role: 'option', dataset: { page: page.id } }, h('div', { class: 'pe-thumb' }), h('span', { class: 'pe-thumb-number' }));
+        items.set(page.id, item);
+        seen.observe(item);
+      }
+      Object.assign(/** @type {HTMLElement} */ (item.children[0]).style, { width: `${w * k}px`, height: `${hh * k}px` });
+      item.children[1].textContent = String(i + 1);
+      item.setAttribute('aria-label', `Page ${i + 1}`);
+      if (list.children[i] !== item) list.insertBefore(item, list.children[i] ?? null);
+    });
+    while (list.children.length > pe.pages.length) list.lastElementChild?.remove();
+    show();
+    if (focused) items.get(items.has(focused) ? focused : last)?.focus({ preventScroll: true });
+  };
+
+  // ----- pointer and keys -----
+  list.addEventListener('pointerdown', (e) => {
+    const item = /** @type {HTMLElement | null} */ (/** @type {Element} */ (e.target).closest('.pe-thumb-item'));
+    if (!item || e.button !== 0) return;
+    const id = item.dataset.page ?? '';
+    const add = e.ctrlKey || e.metaKey;
+    const late = chosen.has(id) && !add && !e.shiftKey; // a press on the selection may start to drag all of it
+    if (!late) choose(id, e.shiftKey, add);
+    let dragging = false;
+    /** @type {{ before: string | null } | null} */
+    let drop = null;
+    let scroll = 0;
+    const mark = () => {
+      for (const x of list.querySelectorAll('.pe-drop, .pe-drop-end')) x.classList.remove('pe-drop', 'pe-drop-end');
+    };
+    const over = (/** @type {PointerEvent} */ ev) => {
+      if (!dragging) {
+        if (Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 6 || pe.pagesLocked || !chosen.has(id)) return;
+        dragging = true;
+        list.classList.add('pe-moving');
+        const tick = () => {
+          if (!dragging) return;
+          el.scrollTop += scroll;
+          requestAnimationFrame(tick);
+        };
+        tick();
+      }
+      const r = el.getBoundingClientRect();
+      scroll = ev.clientY < r.top + 90 ? -8 : ev.clientY > r.bottom - 40 ? 8 : 0;
+      const all = [...items].sort((a, b) => pe.pages.findIndex((p) => p.id === a[0]) - pe.pages.findIndex((p) => p.id === b[0]));
+      const next = all.find(([, x]) => {
+        const box = x.getBoundingClientRect();
+        return ev.clientY < box.top + box.height / 2;
+      });
+      drop = { before: next?.[0] ?? null };
+      mark();
+      if (next) next[1].classList.add('pe-drop');
+      else all.at(-1)?.[1].classList.add('pe-drop-end');
+    };
+    const end = (/** @type {PointerEvent} */ ev) => {
+      for (const [type, fn] of /** @type {[string, any][]} */ ([['pointermove', over], ['pointerup', end], ['pointercancel', end]])) item.removeEventListener(type, fn);
+      mark();
+      list.classList.remove('pe-moving');
+      if (dragging && drop && ev.type === 'pointerup') move(ordered(), drop.before);
+      else if (!dragging && late) choose(id);
+      dragging = false;
+    };
+    item.setPointerCapture(e.pointerId);
+    item.addEventListener('pointermove', over);
+    item.addEventListener('pointerup', end);
+    item.addEventListener('pointercancel', end);
+  });
+  el.addEventListener('keydown', (e) => {
+    const at = pe.pages.findIndex((p) => p.id === last);
+    const inList = list.contains(/** @type {Node} */ (e.target));
+    const next = { ArrowDown: at + 1, ArrowUp: at - 1, ArrowRight: at + 1, ArrowLeft: at - 1, PageDown: at + 5, PageUp: at - 5, Home: 0, End: pe.pages.length - 1 }[e.key];
+    if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) shift(e.key === 'ArrowUp' ? -1 : 1);
+    else if (!inList || e.altKey) return;
+    else if (next !== undefined) choose(pe.pages[clamp(next, 0, pe.pages.length - 1)].id, e.shiftKey);
+    else if (e.key === ' ') choose(last, false, true);
+    else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
+      chosen = new Set(pe.pages.map((p) => p.id));
+      show();
+    } else if (e.key === 'Delete' || e.key === 'Backspace') remove();
+    else if (e.key === 'Enter') pdfGoToPage(view, pe.shown.indexOf(last) + 1);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  const toggle = (open = el.hidden) => {
+    if (open) pdfShowOutline(view, false);
+    if (!open && el.contains(document.activeElement)) pe.ui.pagesBtn.focus({ preventScroll: true });
+    el.hidden = !open;
+    pe.ui.pagesBtn.setAttribute('aria-pressed', String(open));
+    if (!open) return;
+    fill();
+    if (!chosen.size) choose(pe.shown[view.viewer.currentPageNumber - 1] ?? pe.pages[0].id, false, false, false);
+    items.get(last)?.scrollIntoView({ block: 'nearest' });
+    items.get(last)?.focus({ preventScroll: true });
+    void draw();
+  };
+  peListen(view.dom.container, 'pointerdown', () => sideFloats() && !el.hidden && toggle(false));
+  return { el, toggle: () => toggle(), update: () => fill(), drawn: redraw, close: () => seen.disconnect() };
+}
+
+/** "1-3, 5" -> [0, 1, 2, 4]; null when it is not a list of pages. @param {string} text @param {number} count */
+function pePageNumbers(text, count) {
+  /** @type {number[]} */
+  const out = [];
+  for (const part of text.split(',')) {
+    const m = /^\s*(\d+)\s*(?:[-\u2013]\s*(\d+)\s*)?$/.exec(part);
+    if (!m) return null;
+    const [from, to] = [Number(m[1]), Number(m[2] ?? m[1])];
+    if (from < 1 || to > count || from > to || out.length + to - from > 20000) return null;
+    for (let i = from; i <= to; i++) out.push(i - 1);
+  }
+  return out;
 }
 
 // ===== PPTX =====

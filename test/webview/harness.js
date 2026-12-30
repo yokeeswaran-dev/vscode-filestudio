@@ -99,6 +99,12 @@ function buildCsp(cspSource, nonce, kind) {
   return cspBuilder(cspSource, nonce, kind);
 }
 
+// ===== MESSAGES =====
+// Messages travel as JSON. Bytes (Uint8Array: pictures, PDF data) as { $bytes: base64 }, on both sides (see also page()).
+
+const toJson = (value) => JSON.stringify(value, (_key, v) => (v instanceof Uint8Array ? { $bytes: Buffer.from(v).toString('base64') } : v));
+const fromJson = (json) => JSON.parse(json, (_key, v) => (v && typeof v === 'object' && typeof v.$bytes === 'string' ? new Uint8Array(Buffer.from(v.$bytes, 'base64')) : v));
+
 // ===== HTTP SERVER =====
 
 /** Extra files served at /res/<name> (PDF bytes, markdown images): name -> Buffer. */
@@ -155,12 +161,12 @@ function page(kind, fileName, theme, origin, letters) {
   window.acquireVsCodeApi = function () {
     return {
       postMessage(msg) {
-        const json = JSON.stringify(msg);
+        const json = JSON.stringify(msg, (k, v) => (v instanceof Uint8Array ? { $bytes: v.toBase64() } : v));
         window.__posted.push(JSON.parse(json));
         hostBusy++;
         chain = chain
           .then(() => window.__fsHost(json))
-          .then((r) => deliver(JSON.parse(r)))
+          .then((r) => deliver(JSON.parse(r, (k, v) => (v && typeof v === 'object' && typeof v.$bytes === 'string' ? Uint8Array.fromBase64(v.$bytes) : v))))
           .catch((e) => console.error('mock host failure', e))
           .finally(() => hostBusy--);
       },
@@ -269,7 +275,7 @@ async function startHarness() {
     pg.on('response', (r) => {
       if (r.status() >= 400 && !/\/favicon\.ico$/.test(r.url())) errors.push(`HTTP ${r.status()}: ${r.url()}`);
     });
-    await pg.exposeFunction('__fsHost', async (json) => JSON.stringify(await host.receive(JSON.parse(json))));
+    await pg.exposeFunction('__fsHost', async (json) => toJson(await host.receive(fromJson(json))));
     await pg.evaluateOnNewDocument(() => {
       window.__csp = [];
       document.addEventListener('securitypolicyviolation', (e) => window.__csp.push(`${e.violatedDirective} ${e.blockedURI}`));
@@ -648,6 +654,90 @@ function pdfHost(fileName, build) {
   return host;
 }
 
+/**
+ * A PDF host with the editing messages, on the real engine (src/renderers/pdf-edit.ts), like EngineDocument in viewerProvider.ts.
+ * `opts.editState`: what init says. The host keeps `ops` (accepted), `refused`, `extracted`, `drafts`; `bytes()` is what a save would write.
+ */
+function pdfEditHost(fileName, build, opts = {}) {
+  const host = pdfHost(fileName, build);
+  Object.assign(host, { editState: opts.editState || { editable: true, kinds: ['pdfEdit'] }, version: 0, minBase: 0, editing: false, ops: [], refused: [], extracted: [], flushed: [], drafts: 0, undoStack: [], redoStack: [] });
+  const base = host.receive.bind(host);
+  const run = { purpose: 'save', onYield() {} };
+  host.bytes = async () => {
+    const snapshot = host.engine.snapshot();
+    const built = await snapshot.build(run);
+    await snapshot.verify(built.bytes, run);
+    return Buffer.from(built.bytes);
+  };
+  const model = () => {
+    host.minBase = host.version;
+    return { type: 'editModel', version: host.version, model: structuredClone(host.engine.model()), ops: [...host.engine.ops] };
+  };
+  host.receive = async (msg) => {
+    switch (msg.type) {
+      case 'ready':
+        host.editing = false;
+        return (await base(msg)).map((m) => (m.type === 'init' ? { ...m, editState: host.editState } : m));
+      case 'startEdit':
+        try {
+          host.engine ||= await renderer('pdf-edit').openPdfEngine(new Uint8Array(await build()), { fileName, log() {} });
+        } catch (err) {
+          return [{ type: 'editModel', version: host.version, error: { code: err.code, reason: err.message } }, { type: 'editState', state: { editable: false, code: err.code, reason: err.message, kinds: [] } }];
+        }
+        host.editing = true;
+        return [model()];
+      case 'stopEdit':
+        host.editing = false;
+        if (!host.undoStack.length) return [];
+        return [{ type: 'init', kind: 'pdf', fileName, source: { data: new Uint8Array(await host.bytes()) }, fileSize: 1, editState: host.editState }];
+      case 'edit': {
+        const refuse = (code, reason) => {
+          host.refused.push({ code, reason, op: msg.intent.op });
+          host.version++;
+          return [{ type: 'editResult', editId: msg.editId, accepted: false, code, reason, version: host.version }, model()];
+        };
+        if (msg.baseVersion < host.minBase) return refuse('stale', 'stale');
+        try {
+          const step = host.engine.apply(host.engine.parse(msg.intent.op));
+          if (step) {
+            host.ops.push(msg.intent.op);
+            host.undoStack.push(step);
+            host.redoStack.length = 0;
+            host.version++;
+          }
+          return [{ type: 'editResult', editId: msg.editId, accepted: true, version: host.version, ...(step ? { change: structuredClone(step.change) } : {}) }];
+        } catch (err) {
+          if (!err.code) throw err;
+          return refuse(err.code, err.message);
+        }
+      }
+      case 'command': {
+        const [from, to] = msg.id === 'undo' ? [host.undoStack, host.redoStack] : [host.redoStack, host.undoStack];
+        const step = msg.id === 'save' ? undefined : from.pop();
+        if (!step) return [];
+        to.push(step);
+        const change = host.engine[msg.id](step);
+        host.minBase = ++host.version;
+        return [{ type: 'engineChange', version: host.version, change: structuredClone(change), origin: msg.id }];
+      }
+      case 'engineRead':
+        return [{ type: 'engineReadResult', reqId: msg.reqId, version: host.version, result: host.engine.read(msg.query) }];
+      case 'extractPages':
+        host.extracted.push(host.engine.read({ kind: 'extract', pages: msg.pages }).data);
+        return [];
+      case 'draftTyped':
+        host.drafts++;
+        return [];
+      case 'flushed':
+        host.flushed.push(msg.id);
+        return [];
+      default:
+        return base(msg);
+    }
+  };
+  return host;
+}
+
 /** A sample file of test/samples (bytes). */
 const sample = (name) => fs.readFileSync(path.join(SAMPLES, name));
 
@@ -856,5 +946,5 @@ function grid(view) {
 
 module.exports = {
   ROOT, DIST, SAMPLES, BROWSER, SKIP, REQUIRE_BROWSER, sleep, colName,
-  renderer, buildCsp, startHarness, suite, becomes, SLOWED, inTime, sheetHost, csvHost, markdownHost, docxHost, pdfHost, pptxHost, sample, grid,
+  renderer, buildCsp, startHarness, suite, becomes, SLOWED, inTime, sheetHost, csvHost, markdownHost, docxHost, pdfHost, pdfEditHost, pptxHost, sample, grid,
 };

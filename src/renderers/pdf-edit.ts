@@ -1,0 +1,3007 @@
+// The edit engine of PDF files (0.2.5): fills in forms, adds and changes comments (highlight, underline, text, drawing, picture, note)
+// and changes the pages. Pure module (no `vscode` import); see engine.ts for the contract with the host.
+//
+// The file is never written again: an edit puts new versions of the objects it touches after the old bytes (an "incremental
+// update"), so everything FileStudio does not understand stays as it is. The state is the file plus a map of new objects;
+// undo puts the old objects back, and a build writes only objects that differ from the file and are still in use.
+//
+// Not in pdf.ts: that file is part of the webview bundle, and this one needs node:zlib.
+
+import { createHash } from 'node:crypto';
+import { deflateSync, inflateSync } from 'node:zlib';
+import { type EditEngine, type EngineBuild, type EngineContext, EngineRefusal, type EngineRunOptions, type EngineSnapshot, type EngineStep } from './engine';
+import { CP1252, PDF_TEXT_LINE } from './pdf';
+
+// ===== PDF OBJECTS =====
+
+class Name {
+  constructor(readonly name: string) {}
+}
+class Ref {
+  constructor(
+    readonly num: number,
+    readonly gen: number,
+  ) {}
+}
+/** A string: its bytes as Latin-1 text. */
+class Str {
+  constructor(readonly bytes: string) {}
+}
+/** A dictionary. `src` keeps the source text of values that nobody replaced, so writing it again changes nothing else. */
+class Dict {
+  constructor(
+    readonly map: Map<string, Obj> = new Map(),
+    private readonly src: Map<string, string> = new Map(),
+  ) {}
+  /** The raw value (a Ref stays a Ref). */
+  raw(key: string): Obj | undefined {
+    return this.map.get(key);
+  }
+  has(key: string): boolean {
+    return this.map.has(key);
+  }
+  source(key: string): string | undefined {
+    return this.src.get(key);
+  }
+  put(key: string, value: Obj, source?: string): void {
+    this.map.set(key, value);
+    if (source === undefined) this.src.delete(key);
+    else this.src.set(key, source);
+  }
+  /** A changed copy (`undefined` removes a key). Objects are never changed in place: undo and snapshots share them. */
+  with(changes: Record<string, Obj | undefined>): Dict {
+    const next = new Dict(new Map(this.map), new Map(this.src));
+    for (const [key, value] of Object.entries(changes)) {
+      next.src.delete(key);
+      if (value === undefined) next.map.delete(key);
+      else next.map.set(key, value);
+    }
+    return next;
+  }
+}
+/** `data` is what stands in the file (still packed by /Filter). */
+class Stream {
+  constructor(
+    readonly dict: Dict,
+    readonly data: Uint8Array,
+  ) {}
+}
+type Obj = null | boolean | number | Name | Ref | Str | Dict | Stream | Obj[];
+
+const name = (text: string): Name => new Name(text);
+const dict = (entries: Record<string, Obj | undefined>): Dict => new Dict().with(entries);
+const refOf = (num: number, gen = 0): Ref => new Ref(num, gen);
+const latin1 = (text: string): Buffer => Buffer.from(text, 'latin1');
+
+/** The user text for a file whose structure does not fit together: pdf.js can guess and show it, a change could lose something. */
+const DAMAGED = 'This PDF has small errors in its structure. FileStudio can show it, but editing it is not safe.';
+class Damaged extends EngineRefusal {
+  constructor(readonly detail: string) {
+    super('blocked', DAMAGED);
+  }
+}
+
+// ----- reading -----
+
+const MAX_DEPTH = 100;
+/** Largest object number a PDF can have (limit of Acrobat and pdf.js). */
+const MAX_OBJECTS = 8_388_607;
+const MAX_UNPACKED = 256 * 1024 * 1024;
+/** Comments and form boxes of all pages together: far above real files, but few enough to read in a moment. */
+const MAX_ANNOTS = 300_000;
+
+const isSpace = (c: number): boolean => c === 32 || c === 10 || c === 13 || c === 9 || c === 12 || c === 0;
+/** ( ) < > [ ] { } / % */
+const isDelimiter = (c: number): boolean =>
+  c === 40 || c === 41 || c === 60 || c === 62 || c === 91 || c === 93 || c === 123 || c === 125 || c === 47 || c === 37;
+const hexValue = (c: number): number => (c >= 48 && c <= 57 ? c - 48 : c >= 65 && c <= 70 ? c - 55 : c >= 97 && c <= 102 ? c - 87 : -1);
+
+class Reader {
+  constructor(
+    readonly buf: Buffer,
+    public pos = 0,
+    readonly end = buf.length,
+  ) {}
+
+  skipSpace(): void {
+    while (this.pos < this.end) {
+      const c = this.buf[this.pos];
+      if (isSpace(c)) this.pos++;
+      else if (c === 37) while (this.pos < this.end && this.buf[this.pos] !== 10 && this.buf[this.pos] !== 13) this.pos++;
+      else return;
+    }
+  }
+
+  /** The next run of letters and digits (a keyword or a number). */
+  word(): string {
+    this.skipSpace();
+    const from = this.pos;
+    while (this.pos < this.end && !isSpace(this.buf[this.pos]) && !isDelimiter(this.buf[this.pos])) this.pos++;
+    return this.buf.toString('latin1', from, this.pos);
+  }
+
+  expect(word: string): void {
+    if (this.word() !== word) throw new Damaged(`"${word}" expected before byte ${this.pos}`);
+  }
+
+  integer(): number {
+    const word = this.word();
+    if (!/^\+?\d{1,15}$/.test(word)) throw new Damaged(`a number expected before byte ${this.pos}`);
+    return Number(word);
+  }
+
+  value(depth = 0): Obj {
+    if (depth > MAX_DEPTH) throw new Damaged('nested too deeply');
+    this.skipSpace();
+    const { buf } = this;
+    if (this.pos >= this.end) throw new Damaged('unexpected end');
+    switch (buf[this.pos]) {
+      case 47:
+        this.pos++;
+        return new Name(this.nameText());
+      case 40:
+        return new Str(this.literal());
+      case 91: {
+        this.pos++;
+        const items: Obj[] = [];
+        for (;;) {
+          this.skipSpace();
+          if (buf[this.pos] === 93) break;
+          items.push(this.value(depth + 1));
+        }
+        this.pos++;
+        return items;
+      }
+      case 60:
+        return buf[this.pos + 1] === 60 ? this.dictionary(depth) : new Str(this.hex());
+    }
+    const at = this.pos;
+    const word = this.word();
+    if (word === 'true') return true;
+    if (word === 'false') return false;
+    if (word === 'null') return null;
+    if (/^\d{1,10}$/.test(word)) {
+      // "12 0 R" is a reference; anything else after the number belongs to the next value.
+      const back = this.pos;
+      const m = /^[\s\0]+(\d{1,5})[\s\0]+R(?![^\s\0()<>[\]{}/%])/.exec(buf.toString('latin1', back, Math.min(this.end, back + 40)));
+      if (m) {
+        this.pos = back + m[0].length;
+        return new Ref(Number(word), Number(m[1]));
+      }
+      return Number(word);
+    }
+    // Some programs write "--5" or "1.-2": what pdf.js guesses for them is not certain, so such a file is not edited.
+    if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(word)) return Number(word);
+    throw new Damaged(`unknown word at byte ${at}`);
+  }
+
+  private nameText(): string {
+    const word = this.nameWord();
+    return word.includes('#') ? word.replace(/#([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))) : word;
+  }
+
+  private nameWord(): string {
+    const from = this.pos;
+    while (this.pos < this.end && !isSpace(this.buf[this.pos]) && !isDelimiter(this.buf[this.pos])) this.pos++;
+    return this.buf.toString('latin1', from, this.pos);
+  }
+
+  private literal(): string {
+    const { buf } = this;
+    const out: number[] = [];
+    let level = 0;
+    for (;;) {
+      if (this.pos >= this.end) throw new Damaged('a string without an end');
+      let c = buf[this.pos++];
+      if (c === 40) {
+        if (level++ === 0) continue;
+      } else if (c === 41) {
+        if (--level === 0) break;
+      } else if (c === 13) {
+        if (buf[this.pos] === 10) this.pos++;
+        c = 10;
+      } else if (c === 92) {
+        c = buf[this.pos++];
+        const plain = 'nrtbf'.indexOf(String.fromCharCode(c));
+        if (plain >= 0) c = [10, 13, 9, 8, 12][plain];
+        else if (c >= 48 && c <= 55) {
+          let code = c - 48;
+          for (let i = 0; i < 2 && buf[this.pos] >= 48 && buf[this.pos] <= 55; i++) code = code * 8 + buf[this.pos++] - 48;
+          c = code & 255;
+        } else if (c === 13 || c === 10) {
+          if (c === 13 && buf[this.pos] === 10) this.pos++;
+          continue;
+        }
+      }
+      out.push(c);
+    }
+    let text = '';
+    for (let i = 0; i < out.length; i += 8192) text += String.fromCharCode(...out.slice(i, i + 8192));
+    return text;
+  }
+
+  private hex(): string {
+    this.pos++;
+    let text = '';
+    let high = -1;
+    for (;;) {
+      if (this.pos >= this.end) throw new Damaged('a string without an end');
+      const c = this.buf[this.pos++];
+      if (c === 62) break;
+      const digit = hexValue(c);
+      if (digit < 0) {
+        if (isSpace(c)) continue;
+        throw new Damaged('a wrong character in a hexadecimal string');
+      }
+      if (high < 0) high = digit;
+      else {
+        text += String.fromCharCode(high * 16 + digit);
+        high = -1;
+      }
+    }
+    return high < 0 ? text : text + String.fromCharCode(high * 16);
+  }
+
+  private dictionary(depth: number): Dict {
+    this.pos += 2;
+    const out = new Dict();
+    for (;;) {
+      this.skipSpace();
+      const c = this.buf[this.pos];
+      if (c === 62 && this.buf[this.pos + 1] === 62) break;
+      if (c !== 47) throw new Damaged(`a name expected at byte ${this.pos}`);
+      this.pos++;
+      const key = this.nameText();
+      this.skipSpace();
+      const from = this.pos;
+      const value = this.value(depth + 1);
+      out.put(key, value, this.buf.toString('latin1', from, this.pos));
+    }
+    this.pos += 2;
+    return out;
+  }
+}
+
+/** Unpacks FlateDecode data (with PNG predictors), or null when the stream uses another filter. */
+function unpack(stream: Stream, resolve: (value: Obj | undefined) => Obj, limit = MAX_UNPACKED): Buffer | null {
+  const single = (value: Obj): Obj => (Array.isArray(value) && value.length < 2 ? (value.length ? resolve(value[0]) : null) : value);
+  const filter = single(resolve(stream.dict.raw('Filter')));
+  const data = Buffer.from(stream.data.buffer, stream.data.byteOffset, stream.data.byteLength);
+  if (filter === null) return data;
+  if (!(filter instanceof Name) || (filter.name !== 'FlateDecode' && filter.name !== 'Fl')) return null;
+  let out: Buffer;
+  try {
+    out = inflateSync(data, { maxOutputLength: limit });
+  } catch (err) {
+    throw new Damaged(`packed data cannot be read: ${(err as Error).message}`);
+  }
+  const parms = single(resolve(stream.dict.raw('DecodeParms')));
+  if (!(parms instanceof Dict)) return out;
+  const num = (key: string, or: number): number => {
+    const value = resolve(parms.raw(key));
+    return typeof value === 'number' ? value : or;
+  };
+  const predictor = num('Predictor', 1);
+  if (predictor < 2) return out;
+  if (predictor < 10) return null;
+  return unfilterPng(out, Math.ceil((num('Colors', 1) * num('BitsPerComponent', 8)) / 8), Math.ceil((num('Colors', 1) * num('BitsPerComponent', 8) * num('Columns', 1)) / 8));
+}
+
+/** Takes the PNG line filters off. `bpp` = bytes of one pixel, `row` = bytes of one line. */
+function unfilterPng(data: Buffer, bpp: number, row: number): Buffer {
+  if (!(bpp >= 1 && row >= 1 && row < MAX_UNPACKED)) throw new Damaged('wrong size of packed lines');
+  const rows = Math.floor(data.length / (row + 1));
+  const out = Buffer.alloc(rows * row);
+  for (let y = 0; y < rows; y++) {
+    const type = data[y * (row + 1)];
+    const from = y * (row + 1) + 1;
+    const to = y * row;
+    for (let x = 0; x < row; x++) {
+      const left = x >= bpp ? out[to + x - bpp] : 0;
+      const up = y ? out[to + x - row] : 0;
+      const corner = y && x >= bpp ? out[to + x - row - bpp] : 0;
+      let add = 0;
+      if (type === 1) add = left;
+      else if (type === 2) add = up;
+      else if (type === 3) add = (left + up) >> 1;
+      else if (type === 4) {
+        const p = left + up - corner;
+        const [a, b, c] = [Math.abs(p - left), Math.abs(p - up), Math.abs(p - corner)];
+        add = a <= b && a <= c ? left : b <= c ? up : corner;
+      }
+      out[to + x] = data[from + x] + add;
+    }
+  }
+  return out;
+}
+
+/** Where an object stands: at a byte of the file, or in an object stream (`at` = its number, `gen` = the index there). */
+interface XrefEntry {
+  packed: boolean;
+  at: number;
+  gen: number;
+}
+
+/** A PDF file, read on demand. Strict: what does not fit together exactly is refused, not guessed. */
+class PdfFile {
+  readonly buf: Buffer;
+  /** Byte of the %PDF- header: offsets in the file count from here. */
+  readonly start: number;
+  readonly entries = new Map<number, XrefEntry>();
+  readonly trailer: Dict;
+  /** The last cross-reference section is a stream (PDF 1.5+): an update must use the same kind. */
+  readonly usesStream: boolean;
+  readonly startXref: number;
+  readonly encrypted: boolean;
+  /** The first object number nobody uses. */
+  readonly next: number;
+  /** The highest object number a reference was seen to. A broken reference must not lead to an object that is added later. */
+  highest = 0;
+  private readonly cache = new Map<number, Obj>();
+  private readonly packs = new Map<number, Map<number, Obj>>();
+  /** Objects that are being read: one that needs itself to be read is damaged. */
+  private readonly reading = new Set<number>();
+  // What a small hostile file can still make this read, all parts together (the engine runs on the extension host).
+  private rowsLeft: number;
+  private unpackLeft = MAX_UNPACKED;
+  private parseLeft: number;
+
+  constructor(bytes: Uint8Array) {
+    this.buf = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    this.parseLeft = this.buf.length * 4 + 1024;
+    this.rowsLeft = Math.min(MAX_OBJECTS, 500_000 + this.buf.length); // (every object takes some bytes)
+    this.start = this.buf.subarray(0, 1024).indexOf('%PDF-');
+    if (this.start < 0) throw new Damaged('no %PDF header');
+    const tail = this.buf.lastIndexOf('startxref');
+    if (tail < 0 || tail < this.buf.length - 4096) throw new Damaged('no startxref at the end');
+    this.startXref = new Reader(this.buf, tail + 9).integer();
+    const sections: { trailer: Dict; stream: boolean }[] = [];
+    const seen = new Set<number>();
+    const queue = [this.startXref];
+    while (queue.length) {
+      const at = queue.shift()!;
+      if (seen.has(at)) continue;
+      seen.add(at);
+      const section = this.readSection(at);
+      sections.push(section);
+      const prev = section.trailer.raw('Prev');
+      if (typeof prev === 'number') queue.push(prev);
+      else if (prev !== undefined) throw new Damaged('wrong /Prev');
+    }
+    this.trailer = sections[0].trailer;
+    this.usesStream = sections[0].stream;
+    this.encrypted = sections.some((section) => section.trailer.has('Encrypt'));
+    const size = this.trailer.raw('Size');
+    let next = typeof size === 'number' ? size : 0;
+    for (const num of this.entries.keys()) if (num >= next) next = num + 1;
+    this.next = next;
+    if (next > MAX_OBJECTS) throw new Damaged('too many objects');
+  }
+
+  private readSection(offset: number): { trailer: Dict; stream: boolean } {
+    const reader = new Reader(this.buf, this.start + offset);
+    if (offset >= this.buf.length) throw new Damaged('a cross-reference table outside the file');
+    const at = reader.pos;
+    if (reader.word() !== 'xref') {
+      const { value } = this.readObject(at);
+      if (!(value instanceof Stream) || !isName(value.dict.raw('Type'), 'XRef')) throw new Damaged('no cross-reference table where it should be');
+      this.readXrefStream(value);
+      return { trailer: value.dict, stream: true };
+    }
+    const free: number[] = [];
+    for (;;) {
+      const word = reader.word();
+      if (word === 'trailer') break;
+      if (!/^\d{1,10}$/.test(word)) throw new Damaged('wrong cross-reference table');
+      let first = Number(word);
+      const count = reader.integer();
+      for (let i = 0; i < count; i++) {
+        this.countRow();
+        const at = reader.integer();
+        const gen = reader.integer();
+        const kind = reader.word();
+        if (kind !== 'n' && kind !== 'f') throw new Damaged('wrong cross-reference table');
+        // A known mistake of some programs: the table of all objects starts at 1 instead of 0.
+        if (i === 0 && first === 1 && kind === 'f' && gen === 65535) first = 0;
+        if (kind === 'n' && at > 0) this.addEntry(first + i, { packed: false, at, gen });
+        else free.push(first + i);
+      }
+    }
+    const trailer = reader.value();
+    if (!(trailer instanceof Dict)) throw new Damaged('no trailer');
+    // A hybrid file says "free" in this table for objects that only newer readers find, in a stream next to it.
+    const hidden = trailer.raw('XRefStm');
+    if (typeof hidden === 'number') {
+      const { value } = this.readObject(this.start + hidden);
+      if (!(value instanceof Stream)) throw new Damaged('wrong /XRefStm');
+      this.readXrefStream(value);
+    }
+    for (const id of free) this.addEntry(id, null);
+    return { trailer, stream: false };
+  }
+
+  private readXrefStream(stream: Stream): void {
+    const widths = stream.dict.raw('W');
+    const size = stream.dict.raw('Size');
+    if (!Array.isArray(widths) || widths.length < 3 || typeof size !== 'number') throw new Damaged('wrong cross-reference stream');
+    const w = widths.map((v) => (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 8 ? v : 99));
+    if (w.includes(99)) throw new Damaged('wrong cross-reference stream');
+    const index = stream.dict.raw('Index') ?? [0, size];
+    if (!Array.isArray(index)) throw new Damaged('wrong cross-reference stream');
+    const row = w.reduce((a, b) => a + b, 0);
+    const data = row ? this.unpackPart(stream, (v) => v ?? null, (this.rowsLeft + 1) * (row + 1)) : null; // (+ 1: the filter byte of a line)
+    if (!data) throw new Damaged('wrong cross-reference stream');
+    let pos = 0;
+    const field = (width: number, or: number): number => {
+      if (!width) return or;
+      let value = 0;
+      for (let i = 0; i < width; i++) value = value * 256 + data[pos++];
+      return value;
+    };
+    for (let i = 0; i + 1 < index.length; i += 2) {
+      const [first, count] = [index[i], index[i + 1]];
+      if (typeof first !== 'number' || typeof count !== 'number') throw new Damaged('wrong cross-reference stream');
+      for (let k = 0; k < count; k++) {
+        if (pos + row > data.length) return; // (pdf.js: a table that is shorter than it says)
+        this.countRow();
+        const from = pos;
+        const kind = field(w[0], 1);
+        const at = field(w[1], 0);
+        const gen = field(w[2], 0);
+        pos = from + row;
+        this.addEntry(first + k, kind === 1 && at > 0 ? { packed: false, at, gen } : kind === 2 ? { packed: true, at, gen } : null);
+      }
+    }
+  }
+
+  private countRow(): void {
+    if (--this.rowsLeft < 0) throw new Damaged('too many objects');
+  }
+
+  private unpackPart(stream: Stream, resolve: (value: Obj | undefined) => Obj, limit = this.unpackLeft): Buffer | null {
+    const data = unpack(stream, resolve, Math.max(1, Math.min(limit, this.unpackLeft)));
+    this.unpackLeft -= data?.length ?? 0;
+    return data;
+  }
+
+  private readonly free = new Set<number>();
+  private addEntry(num: number, entry: XrefEntry | null): void {
+    if (num > MAX_OBJECTS) throw new Damaged('too many objects');
+    if (this.entries.has(num) || this.free.has(num)) return; // a newer section already said where it is
+    if (entry) this.entries.set(num, entry);
+    else this.free.add(num);
+  }
+
+  /** The object that starts at this byte of the buffer. */
+  private readObject(at: number): { num: number; gen: number; value: Obj } {
+    const reader = new Reader(this.buf, at);
+    const num = reader.integer();
+    const gen = reader.integer();
+    reader.expect('obj');
+    const value = reader.value();
+    this.parseLeft -= reader.pos - at;
+    if (this.parseLeft < 0) throw new Damaged('objects inside each other');
+    if (!(value instanceof Dict)) return { num, gen, value };
+    const after = reader.pos;
+    if (reader.word() !== 'stream') {
+      reader.pos = after;
+      return { num, gen, value };
+    }
+    let from = reader.pos;
+    if (this.buf[from] === 13) from++;
+    if (this.buf[from] === 10) from++;
+    const rawLength = value.raw('Length');
+    const length = rawLength instanceof Ref ? this.get(rawLength.num) : rawLength;
+    if (typeof length === 'number' && length >= 0 && from + length <= this.buf.length) {
+      const end = new Reader(this.buf, from + length);
+      if (end.word() === 'endstream') return { num, gen, value: new Stream(value, this.buf.subarray(from, from + length)) };
+    }
+    throw new Damaged(`object ${num}: wrong length of its data`);
+  }
+
+  get(num: number): Obj {
+    const known = this.cache.get(num);
+    if (known !== undefined) return known;
+    const entry = this.entries.get(num);
+    let value: Obj = null;
+    // (one object needs at most a few others to be read: the length of its data, the packed object it is in)
+    if (this.reading.has(num) || this.reading.size > 20) throw new Damaged(`object ${num} needs itself to be read`);
+    this.reading.add(num);
+    try {
+      if (entry && !entry.packed) {
+        const found = this.readObject(this.start + entry.at);
+        if (found.num !== num || found.gen !== entry.gen) throw new Damaged(`object ${num} is not where the table says`);
+        value = found.value;
+      } else if (entry) {
+        value = this.pack(entry.at).get(num) ?? null;
+      }
+    } finally {
+      this.reading.delete(num);
+    }
+    eachRef(value, (ref) => {
+      if (ref.num > this.highest && ref.num <= MAX_OBJECTS) this.highest = ref.num;
+    });
+    this.cache.set(num, value);
+    return value;
+  }
+
+  gen(num: number): number {
+    const entry = this.entries.get(num);
+    return entry && !entry.packed ? entry.gen : 0;
+  }
+
+  /** The objects of an object stream. */
+  private pack(num: number): Map<number, Obj> {
+    const known = this.packs.get(num);
+    if (known) return known;
+    const entry = this.entries.get(num);
+    if (!entry || entry.packed) throw new Damaged(`no object stream ${num}`);
+    const stream = this.get(num);
+    const data = stream instanceof Stream ? this.unpackPart(stream, (v) => (v instanceof Ref ? this.get(v.num) : (v ?? null))) : null;
+    if (!(stream instanceof Stream) || !data) throw new Damaged(`object stream ${num} cannot be read`);
+    const count = this.number(stream.dict.raw('N'));
+    const first = this.number(stream.dict.raw('First'));
+    const head = new Reader(data);
+    const out = new Map<number, Obj>();
+    let parsed = 0;
+    for (let i = 0; i < count; i++) {
+      const id = head.integer();
+      const at = head.integer();
+      const own = this.entries.get(id);
+      // An object that moved to another place since is not read from here.
+      if (!own?.packed || own.at !== num) continue;
+      const reader = new Reader(data, first + at);
+      out.set(id, reader.value());
+      parsed += reader.pos - first - at;
+      if (parsed > data.length) throw new Damaged('objects inside each other');
+    }
+    this.packs.set(num, out);
+    return out;
+  }
+
+  private number(value: Obj | undefined): number {
+    const found = value instanceof Ref ? this.get(value.num) : value;
+    if (typeof found !== 'number') throw new Damaged('a number is missing');
+    return found;
+  }
+}
+
+const isName = (value: Obj | undefined, text: string): boolean => value instanceof Name && value.name === text;
+
+// ----- writing -----
+
+/** A number for a drawing: at most 5 decimals (0.00001 pt is far below what a printer can show). */
+function num(value: number): string {
+  if (Number.isInteger(value)) return Math.abs(value) < 1e15 ? String(value) : value.toFixed(0);
+  const text = value.toFixed(5).replace(/\.?0+$/, '');
+  return text === '-0' ? '0' : text;
+}
+
+/** A number of an object with all its digits; PDF knows no exponents. */
+const numberSource = (value: number): string => {
+  const text = String(value);
+  return text.includes('e') ? value.toFixed(20).replace(/\.?0+$/, '') : text;
+};
+
+const nameSource = (text: string): string => `/${text.replace(/[^!-~]|[#()<>[\]{}/%]/g, (c) => `#${c.charCodeAt(0).toString(16).padStart(2, '0')}`)}`;
+const stringSource = (bytes: string): string => `(${bytes.replace(/[\\()\r\n]/g, (c) => (c === '\r' ? '\\r' : c === '\n' ? '\\n' : `\\${c}`))})`;
+
+/** Calls `ref` for every reference in the value that is written; the number it gives back is used. */
+function source(value: Obj, ref: (ref: Ref) => Ref = (r) => r, keepSource = true): string {
+  if (value === null) return 'null';
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'number') return numberSource(value);
+  if (value instanceof Name) return nameSource(value.name);
+  if (value instanceof Str) return stringSource(value.bytes);
+  if (value instanceof Ref) {
+    const to = ref(value);
+    return `${to.num} ${to.gen} R`;
+  }
+  if (Array.isArray(value)) return `[${value.map((item) => source(item, ref, keepSource)).join(' ')}]`;
+  if (value instanceof Stream) throw new Error('a stream inside another object');
+  const parts: string[] = [];
+  for (const [key, item] of value.map) parts.push(`${nameSource(key)} ${(keepSource && value.source(key)) || source(item, ref, keepSource)}`);
+  return `<< ${parts.join(' ')} >>`;
+}
+
+/** The text between "obj" and "endobj" as bytes. */
+function objectBytes(value: Obj, ref?: (ref: Ref) => Ref, keepSource = true): Buffer {
+  if (!(value instanceof Stream)) return latin1(source(value, ref, keepSource));
+  const head = source(value.dict.with({ Length: value.data.length }), ref, keepSource);
+  return Buffer.concat([latin1(`${head}\nstream\n`), value.data, latin1('\nendstream')]);
+}
+
+const makeStream = (entries: Record<string, Obj | undefined>, data: Uint8Array | string): Stream => {
+  const packed = deflateSync(typeof data === 'string' ? latin1(data) : data);
+  return new Stream(dict({ ...entries, Filter: name('FlateDecode'), Length: packed.length }), packed);
+};
+
+function eachRef(value: Obj | undefined, visit: (ref: Ref) => void): void {
+  if (value instanceof Ref) visit(value);
+  else if (Array.isArray(value)) for (const item of value) eachRef(item, visit);
+  else if (value instanceof Dict) for (const item of value.map.values()) eachRef(item, visit);
+  else if (value instanceof Stream) eachRef(value.dict, visit);
+}
+
+/** Objects and their cross-reference section, as they are put after `at` bytes. */
+function writeObjects(objects: [num: number, gen: number, body: Buffer][], at: number, trailer: Record<string, Obj | undefined>, asStream: boolean, next: number): Buffer {
+  const out: Buffer[] = [];
+  let pos = at;
+  const push = (part: Buffer): void => {
+    out.push(part);
+    pos += part.length;
+  };
+  const rows: [num: number, at: number, gen: number][] = [];
+  objects.sort((a, b) => a[0] - b[0]);
+  for (const [id, gen, body] of objects) {
+    rows.push([id, pos, gen]);
+    push(Buffer.concat([latin1(`${id} ${gen} obj\n`), body, latin1('\nendobj\n')]));
+  }
+  const startXref = pos;
+  if (asStream) rows.push([next, pos, 0]);
+  else if (!trailer.Prev) rows.unshift([0, 0, 65535]);
+  const runs: [number, typeof rows][] = [];
+  for (const row of rows) {
+    const last = runs.at(-1);
+    if (last && row[0] === last[0] + last[1].length) last[1].push(row);
+    else runs.push([row[0], [row]]);
+  }
+  if (asStream) {
+    const data = Buffer.alloc(rows.length * 8);
+    rows.forEach(([, offset, gen], i) => {
+      data[i * 8] = 1;
+      data.writeUIntBE(offset, i * 8 + 1, 5);
+      data.writeUInt16BE(gen, i * 8 + 6);
+    });
+    const index = runs.flatMap(([first, items]) => [first, items.length]);
+    const table = makeStream({ Type: name('XRef'), W: [1, 5, 2], Index: index, ...trailer, Size: next + 1 }, data);
+    push(Buffer.concat([latin1(`${next} 0 obj\n`), objectBytes(table), latin1('\nendobj\n')]));
+  } else {
+    const pad = (value: number, width: number): string => String(value).padStart(width, '0');
+    let text = 'xref\n';
+    for (const [first, items] of runs) {
+      text += `${first} ${items.length}\n`;
+      for (const [id, offset, gen] of items) text += `${pad(offset, 10)} ${pad(gen, 5)} ${id === 0 ? 'f' : 'n'} \n`;
+    }
+    push(latin1(`${text}trailer\n${source(dict({ ...trailer, Size: next }))}\n`));
+  }
+  push(latin1(`startxref\n${startXref}\n%%EOF\n`));
+  return Buffer.concat(out);
+}
+
+// ----- text -----
+
+/** Unicode of the bytes 0x18-0x1F and 0x80-0xA0 of PDFDocEncoding; the others are the same as in Latin-1. */
+const PDF_DOC_LOW = '\u02d8\u02c7\u02c6\u02d9\u02dd\u02db\u02da\u02dc';
+const PDF_DOC_HIGH = '\u2022\u2020\u2021\u2026\u2014\u2013\u0192\u2044\u2039\u203a\u2212\u2030\u201e\u201c\u201d\u2018\u2019\u201a\u2122\ufb01\ufb02\u0141\u0152\u0160\u0178\u017d\u0131\u0142\u0153\u0161\u017e\ufffd\u20ac';
+
+function decodeText(value: Obj | undefined): string {
+  if (!(value instanceof Str)) return '';
+  const { bytes } = value;
+  if (bytes.startsWith('\xfe\xff') || bytes.startsWith('\xff\xfe')) {
+    const data = latin1(bytes.slice(2, 2 + ((bytes.length - 2) & ~1)));
+    return (bytes[0] === '\xfe' ? data.swap16() : data).toString('utf16le').replace(/\u001b[^\u001b]*\u001b/g, '');
+  }
+  if (bytes.startsWith('\xef\xbb\xbf')) return latin1(bytes.slice(3)).toString('utf8');
+  return bytes.replace(/[\x18-\x1f\x80-\xa0]/g, (c) => {
+    const code = c.charCodeAt(0);
+    return code < 32 ? PDF_DOC_LOW[code - 24] : PDF_DOC_HIGH[code - 128];
+  });
+}
+
+const encodeText = (text: string): Str =>
+  /^[\t\n\r\x20-\x7e]*$/.test(text) ? new Str(text) : new Str(`\xfe\xff${Buffer.from(text, 'utf16le').swap16().toString('latin1')}`);
+
+// ===== FONTS =====
+
+/** Glyph names of the bytes 32-255 of WinAnsiEncoding (Windows-1252). */
+const GLYPH_NAMES =
+  'space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft parenright asterisk plus comma hyphen ' +
+  'period slash zero one two three four five six seven eight nine colon semicolon less equal greater question at A B C D ' +
+  'E F G H I J K L M N O P Q R S T U V W X Y Z bracketleft backslash bracketright asciicircum underscore grave a b c d e ' +
+  'f g h i j k l m n o p q r s t u v w x y z braceleft bar braceright asciitilde bullet Euro bullet quotesinglbase ' +
+  'florin quotedblbase ellipsis dagger daggerdbl circumflex perthousand Scaron guilsinglleft OE bullet Zcaron bullet ' +
+  'bullet quoteleft quoteright quotedblleft quotedblright bullet endash emdash tilde trademark scaron guilsinglright oe ' +
+  'bullet zcaron Ydieresis space exclamdown cent sterling currency yen brokenbar section dieresis copyright ordfeminine ' +
+  'guillemotleft logicalnot hyphen registered macron degree plusminus twosuperior threesuperior acute mu paragraph ' +
+  'periodcentered cedilla onesuperior ordmasculine guillemotright onequarter onehalf threequarters questiondown Agrave ' +
+  'Aacute Acircumflex Atilde Adieresis Aring AE Ccedilla Egrave Eacute Ecircumflex Edieresis Igrave Iacute Icircumflex ' +
+  'Idieresis Eth Ntilde Ograve Oacute Ocircumflex Otilde Odieresis multiply Oslash Ugrave Uacute Ucircumflex Udieresis ' +
+  'Yacute Thorn germandbls agrave aacute acircumflex atilde adieresis aring ae ccedilla egrave eacute ecircumflex ' +
+  'edieresis igrave iacute icircumflex idieresis eth ntilde ograve oacute ocircumflex otilde odieresis divide oslash ' +
+  'ugrave uacute ucircumflex udieresis yacute thorn ydieresis';
+
+/** Widths (1/1000 of the size) of the bytes 32-255 of the standard fonts: facts from Adobe's font metric files. */
+const STANDARD_WIDTHS: Record<string, string> = {
+  'Helvetica':
+    '278 278 355 556 556 889 667 191 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 ' +
+    '584 584 556 1015 667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 ' +
+    '611 278 278 278 469 556 333 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 556 333 500 278 556 500 ' +
+    '722 500 500 500 334 260 334 584 350 556 350 222 556 333 1000 556 556 333 1000 667 333 1000 350 611 350 350 222 222 ' +
+    '333 333 350 556 1000 333 1000 500 333 944 350 500 667 278 333 556 556 556 556 260 556 333 737 370 556 584 333 737 333 ' +
+    '400 584 333 333 333 556 537 278 333 333 365 556 834 834 834 611 667 667 667 667 667 667 1000 722 667 667 667 667 278 ' +
+    '278 278 278 722 722 778 778 778 778 778 584 778 722 722 722 722 667 667 611 556 556 556 556 556 556 889 500 556 556 ' +
+    '556 556 278 278 278 278 556 556 556 556 556 556 556 584 611 556 556 556 556 500 556 500',
+  'Helvetica-Bold':
+    '278 333 474 556 556 889 722 238 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 333 333 584 ' +
+    '584 584 611 975 722 722 722 722 667 611 778 722 278 556 722 611 833 722 778 667 778 722 667 611 722 667 944 667 667 ' +
+    '611 333 278 333 584 556 333 556 611 556 611 556 333 611 611 278 278 556 278 889 611 611 611 611 389 556 333 611 556 ' +
+    '778 556 556 500 389 280 389 584 350 556 350 278 556 500 1000 556 556 333 1000 667 333 1000 350 611 350 350 278 278 ' +
+    '500 500 350 556 1000 333 1000 556 333 944 350 500 667 278 333 556 556 556 556 280 556 333 737 370 556 584 333 737 333 ' +
+    '400 584 333 333 333 611 556 278 333 333 365 556 834 834 834 611 722 722 722 722 722 722 1000 722 667 667 667 667 278 ' +
+    '278 278 278 722 722 778 778 778 778 778 584 778 722 722 722 722 667 667 611 556 556 556 556 556 556 889 556 556 556 ' +
+    '556 556 278 278 278 278 611 611 611 611 611 611 611 584 611 611 611 611 611 556 611 556',
+  'Times-Roman':
+    '250 333 408 500 500 833 778 180 333 333 500 564 250 333 250 278 500 500 500 500 500 500 500 500 500 500 278 278 564 ' +
+    '564 564 444 921 722 667 667 722 611 556 722 722 333 389 722 611 889 722 722 556 722 667 556 611 722 722 944 722 722 ' +
+    '611 333 278 333 469 500 333 444 500 444 500 444 333 500 500 278 278 500 278 778 500 500 500 500 333 389 278 500 500 ' +
+    '722 500 500 444 480 200 480 541 350 500 350 333 500 444 1000 500 500 333 1000 556 333 889 350 611 350 350 333 333 444 ' +
+    '444 350 500 1000 333 980 389 333 722 350 444 722 250 333 500 500 500 500 200 500 333 760 276 500 564 333 760 333 400 ' +
+    '564 300 300 333 500 453 250 333 300 310 500 750 750 750 444 722 722 722 722 722 722 889 667 611 611 611 611 333 333 ' +
+    '333 333 722 722 722 722 722 722 722 564 722 722 722 722 722 722 556 500 444 444 444 444 444 444 667 444 444 444 444 ' +
+    '444 278 278 278 278 500 500 500 500 500 500 500 564 500 500 500 500 500 500 500 500',
+  'Times-Bold':
+    '250 333 555 500 500 1000 833 278 333 333 500 570 250 333 250 278 500 500 500 500 500 500 500 500 500 500 333 333 570 ' +
+    '570 570 500 930 722 667 722 722 667 611 778 778 389 500 778 667 944 722 778 611 778 722 556 667 722 722 1000 722 722 ' +
+    '667 333 278 333 581 500 333 500 556 444 556 444 333 500 556 278 333 556 278 833 556 500 556 556 444 389 333 556 500 ' +
+    '722 500 500 444 394 220 394 520 350 500 350 333 500 500 1000 500 500 333 1000 556 333 1000 350 667 350 350 333 333 ' +
+    '500 500 350 500 1000 333 1000 389 333 722 350 444 722 250 333 500 500 500 500 220 500 333 747 300 500 570 333 747 333 ' +
+    '400 570 300 300 333 556 540 250 333 300 330 500 750 750 750 500 722 722 722 722 722 722 1000 722 667 667 667 667 389 ' +
+    '389 389 389 722 722 778 778 778 778 778 570 778 722 722 722 722 722 611 556 500 500 500 500 500 500 722 444 444 444 ' +
+    '444 444 278 278 278 278 500 556 500 500 500 500 500 570 500 556 556 556 556 500 556 500',
+  'Times-Italic':
+    '250 333 420 500 500 833 778 214 333 333 500 675 250 333 250 278 500 500 500 500 500 500 500 500 500 500 333 333 675 ' +
+    '675 675 500 920 611 611 667 722 611 611 722 722 333 444 667 556 833 667 722 611 722 611 500 556 722 611 833 611 556 ' +
+    '556 389 278 389 422 500 333 500 500 444 500 444 278 500 500 278 278 444 278 722 500 500 500 500 389 389 278 500 444 ' +
+    '667 444 444 389 400 275 400 541 350 500 350 333 500 556 889 500 500 333 1000 500 333 944 350 556 350 350 333 333 556 ' +
+    '556 350 500 889 333 980 389 333 667 350 389 556 250 389 500 500 500 500 275 500 333 760 276 500 675 333 760 333 400 ' +
+    '675 300 300 333 500 523 250 333 300 310 500 750 750 750 500 611 611 611 611 611 611 889 667 611 611 611 611 333 333 ' +
+    '333 333 722 667 722 722 722 722 722 675 722 722 722 722 722 556 611 500 500 500 500 500 500 500 667 444 444 444 444 ' +
+    '444 278 278 278 278 500 500 500 500 500 500 500 675 500 500 500 500 500 444 500 444',
+  'Times-BoldItalic':
+    '250 389 555 500 500 833 778 278 333 333 500 570 250 333 250 278 500 500 500 500 500 500 500 500 500 500 333 333 570 ' +
+    '570 570 500 832 667 667 667 722 667 667 722 778 389 500 667 611 889 722 722 611 722 667 556 611 722 667 889 667 611 ' +
+    '611 333 278 333 570 500 333 500 500 444 500 444 333 500 556 278 278 500 278 778 556 500 500 500 389 389 278 556 444 ' +
+    '667 500 444 389 348 220 348 570 350 500 350 333 500 500 1000 500 500 333 1000 556 333 944 350 611 350 350 333 333 500 ' +
+    '500 350 500 1000 333 1000 389 333 722 350 389 611 250 389 500 500 500 500 220 500 333 747 266 500 606 333 747 333 400 ' +
+    '570 300 300 333 576 500 250 333 300 300 500 750 750 750 500 667 667 667 667 667 667 944 667 667 667 667 667 389 389 ' +
+    '389 389 722 722 722 722 722 722 722 570 722 722 722 722 722 611 611 500 500 500 500 500 500 500 722 444 444 444 444 ' +
+    '444 278 278 278 278 500 556 500 500 500 500 500 570 500 556 556 556 556 444 500 444',
+};
+
+const once = <T>(make: () => T): (() => T) => {
+  let value: T | undefined;
+  return () => (value ??= make());
+};
+const glyphNames = once(() => GLYPH_NAMES.split(' '));
+const winAnsiChar = (code: number): string => (code >= 128 && code < 160 ? CP1252[code - 128] : String.fromCharCode(code));
+const glyphChar = (glyph: string): string | undefined => {
+  if (glyph === 'bullet') return '\u2022'; // (WinAnsi shows it for unused codes too)
+  const at = glyphNames().indexOf(glyph);
+  return at < 0 ? undefined : winAnsiChar(at + 32);
+};
+/** Where StandardEncoding has the letters of Windows-1252 that are not plain ASCII: the base of a standard font that names no other. */
+const STANDARD_CODES: Record<number, string> = {
+  39: 'quoteright', 96: 'quoteleft', 161: 'exclamdown', 162: 'cent', 163: 'sterling', 165: 'yen', 166: 'florin', 167: 'section', 168: 'currency', 169: 'quotesingle',
+  170: 'quotedblleft', 171: 'guillemotleft', 172: 'guilsinglleft', 173: 'guilsinglright', 177: 'endash', 178: 'dagger', 179: 'daggerdbl', 180: 'periodcentered', 182: 'paragraph',
+  183: 'bullet', 184: 'quotesinglbase', 185: 'quotedblbase', 186: 'quotedblright', 187: 'guillemotright', 188: 'ellipsis', 189: 'perthousand', 191: 'questiondown',
+};
+const winAnsiCodes = once(() => {
+  const codes = new Map<string, number>();
+  for (let code = 255; code >= 32; code--) if (code !== 127 && winAnsiChar(code) !== '\0') codes.set(winAnsiChar(code), code);
+  return codes;
+});
+
+/** What is needed to write text with a font: the byte of a character and its width. */
+interface FontUse {
+  /** The font for the resources of the appearance. */
+  font: Obj;
+  codes: Map<string, number>;
+  width(code: number): number;
+}
+
+/** The names Acrobat uses for the standard fonts in /DA; the family and style of a text box are read back from them. */
+const FONT_KEYS: Record<string, [family: PdfFont, bold: boolean, italic: boolean, base: string, widths: string]> = {
+  Helv: ['sans', false, false, 'Helvetica', 'Helvetica'],
+  HeBo: ['sans', true, false, 'Helvetica-Bold', 'Helvetica-Bold'],
+  HeOb: ['sans', false, true, 'Helvetica-Oblique', 'Helvetica'],
+  HeBO: ['sans', true, true, 'Helvetica-BoldOblique', 'Helvetica-Bold'],
+  TiRo: ['serif', false, false, 'Times-Roman', 'Times-Roman'],
+  TiBo: ['serif', true, false, 'Times-Bold', 'Times-Bold'],
+  TiIt: ['serif', false, true, 'Times-Italic', 'Times-Italic'],
+  TiBI: ['serif', true, true, 'Times-BoldItalic', 'Times-BoldItalic'],
+  Cour: ['mono', false, false, 'Courier', ''],
+  CoBo: ['mono', true, false, 'Courier-Bold', ''],
+  CoOb: ['mono', false, true, 'Courier-Oblique', ''],
+  CoBO: ['mono', true, true, 'Courier-BoldOblique', ''],
+};
+const fontKey = (family: PdfFont, bold: boolean, italic: boolean): string =>
+  Object.keys(FONT_KEYS).find((key) => FONT_KEYS[key][0] === family && FONT_KEYS[key][1] === bold && FONT_KEYS[key][2] === italic)!;
+
+const widthTables = new Map<string, number[]>();
+function standardFont(key: string): FontUse {
+  const [, , , base, widths] = FONT_KEYS[key];
+  if (widths && !widthTables.has(widths)) widthTables.set(widths, STANDARD_WIDTHS[widths].split(' ').map(Number));
+  const table = widthTables.get(widths);
+  return {
+    font: dict({ Type: name('Font'), Subtype: name('Type1'), BaseFont: name(base), Encoding: name('WinAnsiEncoding') }),
+    codes: winAnsiCodes(),
+    width: (code) => (table ? table[code - 32] : 600),
+  };
+}
+
+/** The bytes of a text in a font, or null when the font has no byte for one of its characters. */
+function encodeWith(font: FontUse, text: string): string | null {
+  let out = '';
+  for (const char of text) {
+    // (a font often has no code of its own for the no-break space and the soft hyphen)
+    const code = font.codes.get(char === '\t' ? ' ' : char) ?? (char === '\xa0' ? font.codes.get(' ') : char === '\xad' ? font.codes.get('-') : undefined);
+    if (code === undefined) return null;
+    out += String.fromCharCode(code);
+  }
+  return out;
+}
+
+const textWidth = (font: FontUse, bytes: string, size: number): number => {
+  let sum = 0;
+  for (let i = 0; i < bytes.length; i++) sum += font.width(bytes.charCodeAt(i));
+  return (sum * size) / 1000;
+};
+
+/** Lines of a text, broken at spaces (a word that is too long: anywhere). Works on the encoded bytes. */
+function wrapLines(font: FontUse, bytes: string, size: number, width: number): string[] {
+  const out: string[] = [];
+  for (const line of bytes.split('\n')) {
+    let from = 0;
+    let used = 0;
+    let space = -1;
+    for (let i = 0; i < line.length; i++) {
+      const code = line.charCodeAt(i);
+      const w = (font.width(code) * size) / 1000;
+      if (code !== 32 && used + w > width + 0.01 && i > from) {
+        const to = space > from ? space : i;
+        out.push(line.slice(from, to));
+        from = space > from ? space + 1 : i;
+        space = -1;
+        used = textWidth(font, line.slice(from, i), size);
+      }
+      if (code === 32) space = i;
+      used += w;
+    }
+    out.push(line.slice(from));
+  }
+  return out;
+}
+
+const splitText = (text: string): string => text.replace(/\r\n?/g, '\n');
+/** encodeWith for text of several lines. */
+function encodeLines(font: FontUse, text: string): string | null {
+  const lines = splitText(text).split('\n').map((line) => encodeWith(font, line));
+  return lines.includes(null) ? null : lines.join('\n');
+}
+
+// ===== TYPES OF THE MODEL AND THE OPS =====
+
+export type PdfFont = 'sans' | 'serif' | 'mono';
+/** [left, bottom, right, top] in points of the page, as in the PDF (y goes up, not turned with the page). */
+export type PdfRect = [number, number, number, number];
+export type PdfColor = [red: number, green: number, blue: number];
+
+export interface PdfPageInfo {
+  /** Stays the same during the session, also when the page moves. Ids are those of pdf.js ('12R'), so its elements can be found. */
+  id: string;
+  /** The visible part of the page (crop box). */
+  box: PdfRect;
+  /** 0, 90, 180 or 270 (clockwise). */
+  rotate: number;
+  /** The page's own name ('iv', 'A-3') when the file has page labels. */
+  label?: string;
+}
+
+export type PdfAnnotType = 'highlight' | 'underline' | 'strikeout' | 'squiggly' | 'text' | 'ink' | 'image' | 'note' | 'other';
+export type PdfAnnotAction = 'move' | 'resize' | 'style' | 'text' | 'delete';
+
+export interface PdfAnnotInfo {
+  id: string;
+  type: PdfAnnotType;
+  /** The PDF name of a kind that is only shown ('Line', 'FileAttachment', ...). */
+  subtype?: string;
+  rect: PdfRect;
+  /** Highlight, underline, ...: 8 numbers per piece of text (x, y of top left, top right, bottom left, bottom right). */
+  quads?: number[];
+  /** Ink: x, y, x, y, ... of every line. */
+  paths?: number[][];
+  color?: PdfColor;
+  opacity?: number;
+  /** Ink: line width. */
+  width?: number;
+  /** Text box: its text. Others: the comment. */
+  text: string;
+  author?: string;
+  /** PDF date ('D:20260101120000Z'). */
+  modified?: string;
+  /** Text box. */
+  size?: number;
+  font?: PdfFont;
+  bold?: boolean;
+  italic?: boolean;
+  align?: 'left' | 'center' | 'right';
+  /** Text box, picture: turned (counter-clockwise) so that it stands upright on a page with this rotation. */
+  rotate?: number;
+  /** The id of the comment this one answers. */
+  replyTo?: string;
+  /** The file hides it from the reader. */
+  hidden?: boolean;
+  /** Made by FileStudio (also in an earlier session): everything can be changed. */
+  own: boolean;
+  can: PdfAnnotAction[];
+}
+
+export type PdfFieldType = 'text' | 'check' | 'radio' | 'combo' | 'list' | 'button' | 'signature' | 'unknown';
+export interface PdfFieldInfo {
+  id: string;
+  type: PdfFieldType;
+  /** Full name ('person.address.city'). */
+  name: string;
+  /** Text for the user (/TU). */
+  label?: string;
+  /** text, combo: the text or export value. radio: the state name of the chosen button ('' = none). check: '' or the state name. */
+  value: string;
+  /** list: the chosen export values. */
+  values?: string[];
+  options?: { value: string; label: string }[];
+  /** Why the field cannot be filled in. */
+  locked?: string;
+  multiline?: boolean;
+  /** Text size in points (0 = the text fills the box), where the text stands, and one cell per letter: for the input on the page. */
+  size?: number;
+  align?: 'left' | 'center' | 'right';
+  comb?: boolean;
+  /** radio: one button always stays chosen. */
+  keepOne?: true;
+  /** list: more than one option; combo: own text is allowed. */
+  multiple?: boolean;
+  custom?: boolean;
+  maxLength?: number;
+  required?: boolean;
+  /** The form has a script for this field (check, format, calculate). FileStudio does not run it. */
+  script?: boolean;
+  /** The boxes of the field on the page it is listed for. `state`: the value a check box or radio button stands for; `blank`: a dropdown whose value the file has no picture of (pdf.js leaves it empty). */
+  boxes: { id: string; page: string; rect: PdfRect; state?: string; blank?: true }[];
+}
+
+export interface PdfPageContent {
+  id: string;
+  annots: PdfAnnotInfo[];
+  /** Fields with a box on this page. */
+  fields: PdfFieldInfo[];
+}
+
+export interface PdfEditModel {
+  /** The bytes the changes stand on (`id` = SHA-256): a page that has other bytes asks for them (read 'base'). */
+  file: { size: number; id: string };
+  pages: PdfPageInfo[];
+  /** Pages with something to edit; a page that is not listed has none. */
+  contents: PdfPageContent[];
+  /** Names of the form fields a script of the form calculates. FileStudio does not run scripts: they keep their old value. */
+  calculated?: string[];
+  /** Why the form / the pages cannot be changed. */
+  formLocked?: string;
+  pagesLocked?: string;
+}
+
+export interface PdfChange {
+  /** The new list, when pages were added, removed, moved or turned. */
+  pages?: PdfPageInfo[];
+  /** The full new content of every page the action touched. */
+  contents: PdfPageContent[];
+}
+
+/** A drawn text for letters the standard PDF fonts do not have: a PNG with its size in points. */
+export interface PdfTextPicture {
+  data: Uint8Array;
+  width: number;
+  height: number;
+}
+/** `date`: milliseconds since 1970, set by the page (the engine has no clock: same edits = same bytes). */
+interface PdfStamp {
+  author?: string;
+  date?: number;
+}
+export interface PdfTextStyle {
+  size?: number;
+  font?: PdfFont;
+  bold?: boolean;
+  italic?: boolean;
+  align?: 'left' | 'center' | 'right';
+}
+
+export type PdfOp =
+  | { kind: 'setField'; id: string; value: string | boolean | string[]; picture?: PdfTextPicture }
+  /** `more`: the parts of the text on other pages (one selection = one step). */
+  | ({ kind: 'addMarkup'; page: string; style: 'highlight' | 'underline' | 'strikeout'; quads: number[]; more?: { page: string; quads: number[] }[]; color: PdfColor; opacity?: number; text?: string } & PdfStamp)
+  /** The box grows downwards with its text; `rotate` = the rotation of the page. */
+  | ({ kind: 'addText'; page: string; rect: PdfRect; text: string; color: PdfColor; rotate?: number; picture?: PdfTextPicture } & PdfTextStyle & PdfStamp)
+  | ({ kind: 'addInk'; page: string; paths: number[][]; color: PdfColor; width: number; opacity?: number; text?: string } & PdfStamp)
+  /** PNG or JPEG. `text`: what the picture shows (alternative text). */
+  | ({ kind: 'addImage'; page: string; rect: PdfRect; data: Uint8Array; rotate?: number; text?: string } & PdfStamp)
+  /** `at`: the top left corner of the icon. */
+  | ({ kind: 'addNote'; page: string; at: [number, number]; text: string; color?: PdfColor } & PdfStamp)
+  | ({ kind: 'changeAnnot'; id: string; text?: string; color?: PdfColor; opacity?: number; width?: number; rect?: PdfRect; picture?: PdfTextPicture } & PdfTextStyle & PdfStamp)
+  | { kind: 'moveAnnots'; ids: string[]; dx: number; dy: number }
+  | { kind: 'deleteAnnots'; ids: string[] }
+  | { kind: 'rotatePages'; pages: string[]; by: 90 | 180 | 270 }
+  | { kind: 'deletePages'; pages: string[] }
+  /** `before`: the page they go in front of; null = the end. */
+  | { kind: 'movePages'; pages: string[]; before: string | null }
+  /** Pages of another PDF; `take`: their numbers from 0 (default: all). */
+  | { kind: 'insertPages'; data: Uint8Array; take?: number[]; before: string | null };
+
+export const PDF_OPS = [
+  'setField', 'addMarkup', 'addText', 'addInk', 'addImage', 'addNote', 'changeAnnot', 'moveAnnots', 'deleteAnnots', 'rotatePages', 'deletePages', 'movePages', 'insertPages',
+] as const;
+
+const LABELS: Record<PdfOp['kind'], string> = {
+  setField: 'Fill In Form', addMarkup: 'Mark Text', addText: 'Add Text', addInk: 'Draw', addImage: 'Add Picture', addNote: 'Add Note', changeAnnot: 'Change Comment',
+  moveAnnots: 'Move', deleteAnnots: 'Delete Comment', rotatePages: 'Rotate Pages', deletePages: 'Delete Pages', movePages: 'Move Pages', insertPages: 'Insert Pages',
+};
+
+// ===== THE DOCUMENT: FILE + NEW OBJECTS =====
+
+const blocked = (text: string): never => {
+  throw new EngineRefusal('blocked', text);
+};
+const invalid = (text = 'FileStudio could not read this change. Nothing was changed.'): never => {
+  throw new EngineRefusal('invalid', text);
+};
+
+/** Values a page takes from the page tree above it when it has none of its own. */
+const INHERITED = ['Resources', 'MediaBox', 'CropBox', 'Rotate'] as const;
+
+interface PageNode {
+  num: number;
+  parent: number;
+  inherited: Partial<Record<(typeof INHERITED)[number], Obj>>;
+}
+
+/** Reads the document at one state. `changed` holds the objects that are not (or not like this) in the file. */
+class View {
+  constructor(
+    readonly file: PdfFile,
+    readonly changed: ReadonlyMap<number, Obj>,
+  ) {}
+
+  object(num: number): Obj {
+    const value = this.changed.get(num);
+    return value !== undefined ? value : this.file.get(num);
+  }
+  /** Follows references. */
+  value(value: Obj | undefined): Obj {
+    for (let i = 0; value instanceof Ref; i++) {
+      if (i > 20) throw new Damaged('references in a circle');
+      value = this.object(value.num);
+    }
+    return value ?? null;
+  }
+  dict(value: Obj | undefined): Dict | null {
+    const found = this.value(value);
+    return found instanceof Dict ? found : found instanceof Stream ? found.dict : null;
+  }
+  at(from: Dict | null, key: string): Obj {
+    return this.value(from?.raw(key));
+  }
+  list(value: Obj | undefined): Obj[] {
+    const found = this.value(value);
+    return Array.isArray(found) ? found : [];
+  }
+  number(value: Obj | undefined, or: number): number {
+    const found = this.value(value);
+    return typeof found === 'number' ? found : or;
+  }
+  numbers(value: Obj | undefined): number[] | null {
+    const items = this.list(value).map((item) => this.value(item));
+    return items.length && items.every((item) => typeof item === 'number') ? (items as number[]) : null;
+  }
+  rect(value: Obj | undefined): PdfRect | null {
+    const n = this.numbers(value);
+    return n && n.length === 4 ? [Math.min(n[0], n[2]), Math.min(n[1], n[3]), Math.max(n[0], n[2]), Math.max(n[1], n[3])] : null;
+  }
+  ref(num: number): Ref {
+    return new Ref(num, this.file.gen(num));
+  }
+  /** The id pdf.js gives this object. */
+  id(num: number): string {
+    const gen = this.file.gen(num);
+    return gen ? `${num}R${gen}` : `${num}R`;
+  }
+  root(): { num: number; dict: Dict } {
+    const ref = this.file.trailer.raw('Root');
+    const found = this.dict(ref);
+    if (!(ref instanceof Ref) || !found) throw new Damaged('no catalog');
+    return { num: ref.num, dict: found };
+  }
+
+  /** The boxes of a form field by its number (fieldOf). */
+  readonly fieldBoxes = new Map<number, number[]>();
+  private pageList: PageNode[] | undefined;
+  /** The pages in their order. */
+  pages(): PageNode[] {
+    if (this.pageList) return this.pageList;
+    const out: PageNode[] = [];
+    const seen = new Set<number>();
+    const walk = (ref: Obj | undefined, parent: number, inherited: PageNode['inherited'], depth: number): void => {
+      if (!(ref instanceof Ref) || seen.has(ref.num) || depth > MAX_DEPTH) throw new Damaged('the list of pages is not a tree');
+      seen.add(ref.num);
+      const node = this.dict(ref);
+      if (!node) throw new Damaged(`page ${out.length + 1} is missing`);
+      if (!node.has('Kids')) {
+        out.push({ num: ref.num, parent, inherited });
+        return;
+      }
+      const below = { ...inherited };
+      for (const key of INHERITED) if (node.has(key)) below[key] = node.raw(key);
+      for (const kid of this.list(node.raw('Kids'))) walk(kid, ref.num, below, depth + 1);
+    };
+    walk(this.root().dict.raw('Pages'), 0, {}, 0);
+    return (this.pageList = out);
+  }
+
+  /** A value of a page, its own or inherited. */
+  pageValue(page: PageNode, key: (typeof INHERITED)[number]): Obj {
+    return this.value(this.dict(this.object(page.num))?.raw(key) ?? page.inherited[key]);
+  }
+  pageRotate(page: PageNode): number {
+    const angle = this.pageValue(page, 'Rotate');
+    return typeof angle === 'number' && angle % 90 === 0 ? ((angle % 360) + 360) % 360 : 0;
+  }
+  pageBox(page: PageNode): PdfRect {
+    // As pdf.js: the crop box inside the media box, US Letter when there is none.
+    const size = (box: PdfRect | null): PdfRect | null => (box && box[2] > box[0] && box[3] > box[1] ? box : null);
+    const media = size(this.rect(this.pageValue(page, 'MediaBox'))) ?? [0, 0, 612, 792];
+    const crop = size(this.rect(this.pageValue(page, 'CropBox'))) ?? media;
+    const both: PdfRect = [Math.max(media[0], crop[0]), Math.max(media[1], crop[1]), Math.min(media[2], crop[2]), Math.min(media[3], crop[3])];
+    return size(both) ?? media;
+  }
+  /** Object numbers of the annotations of a page; one that stands directly in the list has no number (null). */
+  annots(page: number): (number | null)[] {
+    return this.list(this.dict(this.object(page))?.raw('Annots')).map((item) => (item instanceof Ref ? item.num : null));
+  }
+}
+
+type Labels = Map<number, { style?: string; prefix: string; value: number }>;
+
+/** The page labels by page (object number), or null when the file has none. */
+function readLabels(view: View): Labels | null {
+  const tree = view.dict(view.root().dict.raw('PageLabels'));
+  if (!tree) return null;
+  const ranges: { from: number; style?: string; prefix: string; first: number }[] = [];
+  const walk = (node: Dict | null, depth: number): void => {
+    if (!node || depth > MAX_DEPTH) throw new Damaged('wrong page labels');
+    const nums = view.list(node.raw('Nums'));
+    for (let i = 0; i + 1 < nums.length; i += 2) {
+      const from = view.value(nums[i]);
+      const label = view.dict(nums[i + 1]);
+      if (typeof from !== 'number' || !label) throw new Damaged('wrong page labels');
+      const style = view.at(label, 'S');
+      ranges.push({ from, style: style instanceof Name ? style.name : undefined, prefix: decodeText(view.at(label, 'P')), first: view.number(label.raw('St'), 1) });
+    }
+    for (const kid of view.list(node.raw('Kids'))) walk(view.dict(kid), depth + 1);
+  };
+  walk(tree, 0);
+  ranges.sort((a, b) => a.from - b.from);
+  const out: Labels = new Map();
+  let at = -1;
+  view.pages().forEach((page, i) => {
+    while (at + 1 < ranges.length && ranges[at + 1].from <= i) at++;
+    const range = ranges[at];
+    out.set(page.num, range ? { style: range.style, prefix: range.prefix, value: range.first + i - range.from } : { style: 'D', prefix: '', value: i + 1 });
+  });
+  return out;
+}
+
+function labelText({ style, prefix, value }: { style?: string; prefix: string; value: number }): string {
+  if (style === 'D') return prefix + value;
+  if (style === 'R' || style === 'r') {
+    let text = '';
+    let left = value;
+    for (const [sign, size] of [['M', 1000], ['CM', 900], ['D', 500], ['CD', 400], ['C', 100], ['XC', 90], ['L', 50], ['XL', 40], ['X', 10], ['IX', 9], ['V', 5], ['IV', 4], ['I', 1]] as const) {
+      while (left >= size && text.length < 100) {
+        text += sign;
+        left -= size;
+      }
+    }
+    return prefix + (style === 'r' ? text.toLowerCase() : text);
+  }
+  if (style === 'A' || style === 'a') {
+    const letter = String.fromCharCode((style === 'A' ? 65 : 97) + ((value - 1) % 26));
+    return prefix + letter.repeat(Math.min(100, Math.floor((value - 1) / 26) + 1));
+  }
+  return prefix;
+}
+
+function pageInfos(view: View): PdfPageInfo[] {
+  const labels = readLabels(view);
+  return view.pages().map((page) => {
+    const label = labels?.get(page.num);
+    return { id: view.id(page.num), box: view.pageBox(page), rotate: view.pageRotate(page), ...(label ? { label: labelText(label) } : {}) };
+  });
+}
+
+// ===== READING ANNOTATIONS =====
+
+/** Comments made by FileStudio have a name (/NM) that starts with this. */
+const OWN = 'filestudio-';
+const TYPES: Record<string, PdfAnnotType> = { Highlight: 'highlight', Underline: 'underline', StrikeOut: 'strikeout', Squiggly: 'squiggly', FreeText: 'text', Ink: 'ink', Stamp: 'image', Text: 'note' };
+/** Kinds of other programs that can be moved (all their points are known) and deleted. */
+const SHAPES = ['Line', 'Square', 'Circle', 'Polygon', 'PolyLine', 'Caret'];
+const MARKUP: PdfAnnotType[] = ['highlight', 'underline', 'strikeout', 'squiggly'];
+
+const ALIGN = ['left', 'center', 'right'] as const;
+const round = (value: number): number => Math.round(value * 1e5) / 1e5;
+const roundAll = (values: number[]): number[] => values.map(round);
+
+/** Font name, size and colour of a default appearance text ("/Helv 12 Tf 0 0 1 rg"); `rest` = all but the font. */
+function parseDA(text: string): { font: string; size: number; color: PdfColor; rest: string } {
+  const tf = /\/([^\s/[\]()<>]+)\s+(-?[\d.]+)\s+Tf/.exec(text);
+  const rest = (tf ? text.replace(tf[0], ' ') : text).trim();
+  const n = String.raw`(-?[\d.]+)\s+`;
+  const rgb = new RegExp(`${n}${n}${n}rg`).exec(rest);
+  const cmyk = new RegExp(`${n}${n}${n}${n}k(?![a-zA-Z])`).exec(rest);
+  const gray = new RegExp(`${n}g(?![a-zA-Z])`).exec(rest);
+  const at = (m: RegExpExecArray, i: number): number => Math.min(1, Math.max(0, Number(m[i]) || 0));
+  const color: PdfColor = rgb
+    ? [at(rgb, 1), at(rgb, 2), at(rgb, 3)]
+    : cmyk
+      ? ([1, 2, 3].map((i) => (1 - at(cmyk, i)) * (1 - at(cmyk, 4))) as PdfColor)
+      : gray
+        ? [at(gray, 1), at(gray, 1), at(gray, 1)]
+        : [0, 0, 0];
+  return { font: tf?.[1] ?? '', size: Math.abs(Number(tf?.[2] ?? 0)) || 0, color, rest };
+}
+
+function readColor(view: View, value: Obj | undefined): PdfColor | undefined {
+  const c = view.numbers(value);
+  if (!c) return undefined;
+  if (c.length === 1) return [c[0], c[0], c[0]];
+  if (c.length === 3) return [c[0], c[1], c[2]];
+  if (c.length === 4) return [0, 1, 2].map((i) => round((1 - c[i]) * (1 - c[3]))) as PdfColor;
+  return undefined;
+}
+
+/** One annotation for the page, or null for a kind that is not a comment (links, form fields, the window of a comment). */
+function readAnnot(view: View, id: number): PdfAnnotInfo | null {
+  const a = view.dict(view.object(id));
+  const subtype = view.at(a, 'Subtype');
+  if (!a || !(subtype instanceof Name) || ['Link', 'Widget', 'Popup', 'PrinterMark', 'TrapNet', 'Watermark'].includes(subtype.name)) return null;
+  const type = Object.hasOwn(TYPES, subtype.name) ? TYPES[subtype.name] : 'other';
+  const rect = view.rect(a.raw('Rect'));
+  if (!rect) return null;
+  const own = decodeText(view.at(a, 'NM')).startsWith(OWN);
+  const flags = view.number(a.raw('F'), 0);
+  const can: PdfAnnotAction[] = [];
+  const fixed = (flags & (64 | 128)) !== 0; // read-only, locked
+  const lockedText = (flags & (64 | 512)) !== 0;
+  const known = type !== 'other' || SHAPES.includes(subtype.name);
+  if (!fixed && known) {
+    if (!MARKUP.includes(type)) can.push('move');
+    if (own && (type === 'text' || type === 'image' || type === 'ink')) can.push('resize');
+    if (own || type === 'highlight' || type === 'underline' || type === 'strikeout') if (type !== 'image') can.push('style');
+  }
+  // The text of a box of another program can have formats of its own (/RC): only its own program can change it without a loss.
+  if (!lockedText && (own || type !== 'text')) can.push('text');
+  if (!fixed && (known || subtype.name === 'FileAttachment')) can.push('delete');
+  const info: PdfAnnotInfo = { id: view.id(id), type, rect: roundAll(rect) as PdfRect, text: splitText(decodeText(view.at(a, 'Contents'))), own, can };
+  if (type === 'other') info.subtype = subtype.name;
+  if (flags & (2 | 32)) info.hidden = true;
+  const color = readColor(view, a.raw('C'));
+  if (color) info.color = color;
+  const opacity = view.number(a.raw('CA'), 1);
+  if (opacity !== 1) info.opacity = opacity;
+  if (a.has('T')) info.author = decodeText(view.at(a, 'T'));
+  if (a.has('M')) info.modified = decodeText(view.at(a, 'M'));
+  const reply = a.raw('IRT');
+  if (reply instanceof Ref) info.replyTo = view.id(reply.num);
+  if (MARKUP.includes(type)) {
+    const quads = view.numbers(a.raw('QuadPoints'));
+    if (quads && quads.length % 8 === 0) info.quads = quads;
+  } else if (type === 'ink') {
+    info.paths = view.list(a.raw('InkList')).flatMap((path) => view.numbers(path) ?? []).length ? view.list(a.raw('InkList')).map((path) => view.numbers(path) ?? []) : [];
+    info.width = view.number(view.dict(a.raw('BS'))?.raw('W'), view.numbers(a.raw('Border'))?.[2] ?? 1);
+  } else if (type === 'text') {
+    const da = parseDA(decodeText(view.at(a, 'DA')));
+    const font = Object.hasOwn(FONT_KEYS, da.font) ? FONT_KEYS[da.font] : FONT_KEYS.Helv;
+    Object.assign(info, { size: da.size || 12, font: font[0], bold: font[1], italic: font[2], color: da.color, align: ALIGN[view.number(a.raw('Q'), 0)] ?? 'left' });
+  }
+  if (type === 'text' || type === 'image') {
+    const rotate = view.number(a.raw('Rotate'), 0);
+    if (rotate) info.rotate = ((rotate % 360) + 360) % 360;
+  }
+  return info;
+}
+
+// ===== READING FORM FIELDS =====
+
+const FIELD_READ_ONLY = 1;
+const FIELD_REQUIRED = 2;
+const TEXT_MULTILINE = 1 << 12;
+const TEXT_PASSWORD = 1 << 13;
+const TEXT_FILE = 1 << 20;
+const TEXT_COMB = 1 << 24;
+const TEXT_RICH = 1 << 25;
+const BUTTON_KEEP_ONE = 1 << 14;
+const BUTTON_RADIO = 1 << 15;
+const BUTTON_PUSH = 1 << 16;
+const BUTTON_UNISON = 1 << 25;
+const CHOICE_COMBO = 1 << 17;
+const CHOICE_EDIT = 1 << 18;
+const CHOICE_MULTI = 1 << 21;
+
+/** A form field: the dictionary with its value. Its boxes are its /Kids without a name of their own, or itself. */
+interface Field {
+  num: number;
+  widgets: number[];
+}
+
+/** The field a box on a page belongs to. */
+function fieldOf(view: View, widget: number): Field | null {
+  let num_ = widget;
+  for (let i = 0; i < MAX_DEPTH; i++) {
+    const node = view.dict(view.object(num_));
+    if (!node) return null;
+    if (node.has('T') || !(node.raw('Parent') instanceof Ref)) {
+      let widgets = view.fieldBoxes.get(num_);
+      if (!widgets) {
+        const kids = view.list(node.raw('Kids')).flatMap((kid) => (kid instanceof Ref && !view.dict(kid)?.has('T') ? [kid.num] : []));
+        view.fieldBoxes.set(num_, (widgets = kids.length ? kids : [num_]));
+      }
+      return { num: num_, widgets };
+    }
+    num_ = (node.raw('Parent') as Ref).num;
+  }
+  return null;
+}
+
+/** A value of a field, its own or of the fields above it, or of the form. */
+function fieldValue(view: View, num_: number, key: string, fromForm = false): Obj {
+  let node = view.dict(view.object(num_));
+  for (let i = 0; node && i < MAX_DEPTH; i++) {
+    if (node.has(key)) return view.at(node, key);
+    node = view.dict(node.raw('Parent'));
+  }
+  return fromForm ? view.at(view.dict(view.root().dict.raw('AcroForm')), key) : null;
+}
+
+function fieldName(view: View, num_: number): string {
+  const parts: string[] = [];
+  let node = view.dict(view.object(num_));
+  for (let i = 0; node && i < MAX_DEPTH; i++) {
+    if (node.has('T')) parts.unshift(decodeText(view.at(node, 'T')));
+    node = view.dict(node.raw('Parent'));
+  }
+  return parts.join('.');
+}
+
+function fieldType(view: View, num_: number): { type: PdfFieldType; flags: number } {
+  const kind = fieldValue(view, num_, 'FT');
+  const flags = Number(fieldValue(view, num_, 'Ff') ?? 0) || 0;
+  const text = kind instanceof Name ? kind.name : '';
+  const type: PdfFieldType =
+    text === 'Tx' ? 'text'
+    : text === 'Sig' ? 'signature'
+    : text === 'Ch' ? (flags & CHOICE_COMBO ? 'combo' : 'list')
+    : text !== 'Btn' ? 'unknown'
+    : flags & BUTTON_PUSH ? 'button'
+    : flags & BUTTON_RADIO ? 'radio' : 'check';
+  return { type, flags };
+}
+
+/** The name of the "on" look of a check box or radio button; null when it has none. */
+function onState(view: View, widget: number): string | null {
+  const normal = view.at(view.dict(view.dict(view.object(widget))?.raw('AP')), 'N');
+  if (!(normal instanceof Dict)) return null;
+  return [...normal.map.keys()].find((key) => key !== 'Off') ?? null;
+}
+
+function fieldOptions(view: View, num_: number): { value: string; label: string }[] {
+  const options = fieldValue(view, num_, 'Opt');
+  return view.list(options).map((item) => {
+    const pair = view.value(item);
+    if (Array.isArray(pair)) return { value: decodeText(view.value(pair[0])), label: decodeText(view.value(pair[1] ?? pair[0])) };
+    return { value: decodeText(pair), label: decodeText(pair) };
+  });
+}
+
+/** Hidden or NoView: no program shows this box, so its value is not for the user. */
+const isHidden = (view: View, widget: number): boolean => (view.number(view.dict(view.object(widget))?.raw('F'), 0) & 34) !== 0;
+
+function readField(view: View, { num: num_, widgets }: Field, pageOf: Map<number, number>): PdfFieldInfo {
+  const { type, flags } = fieldType(view, num_);
+  const value = fieldValue(view, num_, 'V');
+  const label = decodeText(view.at(view.dict(view.object(num_)), 'TU'));
+  const button = type === 'check' || type === 'radio';
+  const info: PdfFieldInfo = {
+    id: view.id(num_),
+    type,
+    name: fieldName(view, num_),
+    ...(label ? { label } : {}),
+    value: button ? (value instanceof Name && value.name !== 'Off' ? value.name : '') : value instanceof Str ? splitText(decodeText(value)) : '',
+    boxes: widgets.flatMap((w) => {
+      if (isHidden(view, w)) return [];
+      const page = pageOf.get(w);
+      const rect = view.rect(view.dict(view.object(w))?.raw('Rect'));
+      const state = button ? onState(view, w) : null;
+      const blank = type === 'combo' && value instanceof Str && view.at(view.dict(view.dict(view.object(w))?.raw('AP')), 'N') === null;
+      return page !== undefined && rect ? [{ id: view.id(w), page: view.id(page), rect, ...(state !== null ? { state } : {}), ...(blank ? { blank } : {}) }] : [];
+    }),
+  };
+  if (type === 'combo' || type === 'list') info.options = fieldOptions(view, num_);
+  if (type === 'list') info.values = value instanceof Str ? [decodeText(value)] : view.list(value).map((item) => decodeText(view.value(item)));
+  if (type === 'text') {
+    if (flags & TEXT_MULTILINE) info.multiline = true;
+    const max = fieldValue(view, num_, 'MaxLen');
+    if (typeof max === 'number' && max > 0) info.maxLength = max;
+  }
+  if (type === 'text' || type === 'combo' || type === 'list') {
+    const box = widgets.map((w) => view.dict(view.object(w))).find((w) => w?.has('DA'));
+    info.size = parseDA(decodeText(view.at(box ?? null, 'DA')) || decodeText(fieldValue(view, num_, 'DA', true))).size;
+    info.align = ALIGN[Number(fieldValue(view, num_, 'Q', true) ?? 0)] ?? 'left';
+    if (flags & TEXT_COMB && type === 'text' && info.maxLength) info.comb = true;
+  }
+  if (type === 'radio' && flags & BUTTON_KEEP_ONE) info.keepOne = true;
+  if (type === 'list' && flags & CHOICE_MULTI) info.multiple = true;
+  if (type === 'combo' && flags & CHOICE_EDIT) info.custom = true;
+  if (flags & FIELD_REQUIRED) info.required = true;
+  if (fieldValue(view, num_, 'AA') instanceof Dict) info.script = true;
+  const locked = whyLocked(view, num_, type, flags, value, widgets);
+  if (locked) info.locked = locked;
+  return info;
+}
+
+/** The fields that take their value from a script: the form's list of them (/CO), and those with a "calculate" action. */
+function calculated(view: View): string[] {
+  const found = new Set<string>();
+  const add = (num_: number): void => void found.add(fieldName(view, num_));
+  const seen = new Set<number>();
+  for (const page of view.pages()) {
+    for (const id of view.annots(page.num)) {
+      const field = id !== null && isName(view.at(view.dict(view.object(id)), 'Subtype'), 'Widget') ? fieldOf(view, id) : null;
+      if (!field || seen.has(field.num)) continue;
+      seen.add(field.num);
+      const actions = fieldValue(view, field.num, 'AA');
+      if (actions instanceof Dict && actions.has('C')) add(field.num);
+    }
+  }
+  for (const ref of view.list(view.dict(view.root().dict.raw('AcroForm'))?.raw('CO')).slice(0, 10_000)) if (ref instanceof Ref && view.dict(ref)) add(ref.num);
+  found.delete('');
+  return [...found].slice(0, 100);
+}
+
+function whyLocked(view: View, num_: number, type: PdfFieldType, flags: number, value: Obj, widgets: number[]): string | undefined {
+  if (flags & FIELD_READ_ONLY) return 'This field is read-only.';
+  if (type === 'button') return 'This is a button with an action. FileStudio does not run actions.';
+  if (type === 'signature') return 'This field is for a digital signature. FileStudio cannot sign.';
+  if (type === 'unknown') return 'FileStudio does not know this kind of field.';
+  if (type === 'text' && flags & TEXT_PASSWORD) return 'This is a password field. FileStudio does not save passwords in a file.';
+  if (type === 'text' && flags & TEXT_FILE) return 'This field takes a file. FileStudio cannot fill it in.';
+  if (type === 'text' && (flags & TEXT_RICH || fieldValue(view, num_, 'RV') !== null)) return 'This field has formatted text that would be lost.';
+  if (value instanceof Stream || widgets.some((w) => view.dict(view.object(w))?.has('PMD'))) return 'FileStudio cannot fill in this kind of field.';
+  if ((type === 'check' || type === 'radio') && widgets.every((w) => onState(view, w) === null)) return 'This box has no picture for "checked" in the file.';
+  return undefined;
+}
+
+/** Comments and fields of the given pages (all when not given). */
+function readContents(view: View, only?: ReadonlySet<number>): PdfPageContent[] {
+  const pageOf = new Map<number, number>();
+  for (const page of view.pages()) for (const id of view.annots(page.num)) if (id !== null) pageOf.set(id, page.num);
+  const fields = new Map<number, { info: PdfFieldInfo; boxes: Map<string, PdfFieldInfo['boxes']> }>();
+  const out: PdfPageContent[] = [];
+  for (const page of view.pages()) {
+    if (only && !only.has(page.num)) continue;
+    const content: PdfPageContent = { id: view.id(page.num), annots: [], fields: [] };
+    const seen = new Set<number>();
+    for (const id of view.annots(page.num)) {
+      if (id === null) continue;
+      const annot = readAnnot(view, id);
+      if (annot) content.annots.push(annot);
+      if (!isName(view.at(view.dict(view.object(id)), 'Subtype'), 'Widget') || isHidden(view, id)) continue;
+      const field = fieldOf(view, id);
+      if (!field || seen.has(field.num)) continue;
+      seen.add(field.num);
+      let known = fields.get(field.num);
+      if (!known) {
+        const info = readField(view, field, pageOf);
+        const boxes = new Map<string, PdfFieldInfo['boxes']>();
+        for (const box of info.boxes) {
+          const list = boxes.get(box.page);
+          if (list) list.push(box);
+          else boxes.set(box.page, [box]);
+        }
+        fields.set(field.num, (known = { info, boxes }));
+      }
+      content.fields.push({ ...known.info, boxes: known.boxes.get(content.id) ?? [] });
+    }
+    if (only || content.annots.length || content.fields.length) out.push(content);
+  }
+  return out;
+}
+
+// ===== CHANGES =====
+
+/** Changes the state during one op; `before` brings the old state back (undo, or a throw in the middle). */
+class Change {
+  readonly before = new Map<number, Obj | undefined>();
+  /** Pages (object numbers) whose content the page has to draw again. */
+  readonly touched = new Set<number>();
+  pagesChanged = false;
+  private current: View | undefined;
+
+  constructor(
+    readonly file: PdfFile,
+    private readonly objects: Map<number, Obj>,
+    public next: number,
+  ) {}
+
+  get view(): View {
+    return (this.current ??= new View(this.file, this.objects));
+  }
+  set(num_: number, value: Obj): void {
+    if (!this.before.has(num_)) this.before.set(num_, this.objects.get(num_));
+    this.objects.set(num_, value);
+    this.current = undefined; // the list of pages can be another one now
+  }
+  /** Changes keys of a dictionary (or of the dictionary of a stream). */
+  edit(num_: number, changes: Record<string, Obj | undefined>): void {
+    const old = this.view.object(num_);
+    if (old instanceof Dict) this.set(num_, old.with(changes));
+    else if (old instanceof Stream) this.set(num_, new Stream(old.dict.with(changes), old.data));
+    else throw new Error(`object ${num_} is not a dictionary`);
+  }
+  add(value: Obj): Ref {
+    const num_ = Math.max(this.next, this.file.highest + 1);
+    this.next = num_ + 1;
+    if (num_ > MAX_OBJECTS) blocked('This PDF is too large to be changed.');
+    this.set(num_, value);
+    return refOf(num_);
+  }
+}
+
+// ----- drawing -----
+
+const rotation = (angle: number): number[] => (angle === 90 ? [0, 1, -1, 0, 0, 0] : angle === 180 ? [-1, 0, 0, -1, 0, 0] : angle === 270 ? [0, -1, 1, 0, 0, 0] : [1, 0, 0, 1, 0, 0]);
+/** Size of a box as the reader sees it. */
+const upright = (rect: PdfRect, angle: number): [width: number, height: number] =>
+  angle % 180 ? [rect[3] - rect[1], rect[2] - rect[0]] : [rect[2] - rect[0], rect[3] - rect[1]];
+/** The box with a new size: its top left corner (as the reader sees it) stays. */
+function resized(rect: PdfRect, angle: number, width: number, height: number): PdfRect {
+  const [x1, y1, x2, y2] = rect;
+  if (angle === 90) return [x1, y1, x1 + height, y1 + width];
+  if (angle === 180) return [x2 - width, y1, x2, y1 + height];
+  if (angle === 270) return [x2 - height, y2 - width, x2, y2];
+  return [x1, y2 - height, x1 + width, y2];
+}
+
+const rgb = (color: PdfColor, op: 'rg' | 'RG'): string => `${color.map(num).join(' ')} ${op}`;
+
+/** An appearance: a drawing in the box [0 0 width height], or in page coordinates when `box` is given. */
+function drawing(content: string, box: number[], resources: Record<string, Obj | undefined>, matrix?: number[]): Stream {
+  return makeStream({ Type: name('XObject'), Subtype: name('Form'), BBox: roundAll(box), ...(matrix && matrix.some((v, i) => v !== [1, 0, 0, 1, 0, 0][i]) ? { Matrix: matrix } : {}), Resources: dict(resources) }, content);
+}
+
+const graphicsState = (opacity: number, multiply: boolean): Dict =>
+  dict({ GS0: dict({ Type: name('ExtGState'), ca: opacity, CA: opacity, AIS: false, ...(multiply ? { BM: name('Multiply') } : {}) }) });
+
+function markupLook(style: PdfAnnotType, quads: number[], color: PdfColor, opacity: number): { look: Stream; rect: PdfRect } {
+  const parts = ['/GS0 gs'];
+  const xs: number[] = [];
+  const ys: number[] = [];
+  let pad = 0;
+  for (let i = 0; i < quads.length; i += 8) {
+    const q = quads.slice(i, i + 8);
+    xs.push(q[0], q[2], q[4], q[6]);
+    ys.push(q[1], q[3], q[5], q[7]);
+    if (style === 'highlight') {
+      parts.push(`${rgb(color, 'rg')} ${num(q[0])} ${num(q[1])} m ${num(q[2])} ${num(q[3])} l ${num(q[6])} ${num(q[7])} l ${num(q[4])} ${num(q[5])} l h f`);
+      continue;
+    }
+    // A line along the text, a part of the letter height above its bottom edge.
+    const height = Math.hypot(q[0] - q[4], q[1] - q[5]);
+    const up = style === 'strikeout' ? 0.42 : 0.08;
+    const line = Math.min(3, Math.max(0.5, height / 16));
+    pad = Math.max(pad, line);
+    const point = (bottom: number, top: number): string => `${num(q[bottom] + (q[top] - q[bottom]) * up)} ${num(q[bottom + 1] + (q[top + 1] - q[bottom + 1]) * up)}`;
+    parts.push(`${rgb(color, 'RG')} ${num(line)} w ${point(4, 0)} m ${point(6, 2)} l S`);
+  }
+  const rect: PdfRect = [Math.min(...xs) - pad, Math.min(...ys) - pad, Math.max(...xs) + pad, Math.max(...ys) + pad];
+  return { look: drawing(parts.join('\n'), rect, { ExtGState: graphicsState(opacity, style === 'highlight') }), rect: roundAll(rect) as PdfRect };
+}
+
+/** Bezier curves through the middle of the points: a drawing by hand looks smooth, a line of two points stays straight. */
+function inkLook(paths: number[][], color: PdfColor, width: number, opacity: number): { look: Stream; rect: PdfRect } {
+  const parts = [`/GS0 gs ${rgb(color, 'RG')} ${num(width)} w 1 J 1 j`];
+  let [x1, y1, x2, y2] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const p of paths) {
+    for (let i = 0; i < p.length; i += 2) {
+      x1 = Math.min(x1, p[i]);
+      x2 = Math.max(x2, p[i]);
+      y1 = Math.min(y1, p[i + 1]);
+      y2 = Math.max(y2, p[i + 1]);
+    }
+    let line = `${num(p[0])} ${num(p[1])} m`;
+    let [x, y] = p;
+    for (let i = 2; i < p.length - 2; i += 2) {
+      const [cx, cy] = [p[i], p[i + 1]];
+      const [ex, ey] = [(cx + p[i + 2]) / 2, (cy + p[i + 3]) / 2];
+      line += ` ${num(x + ((cx - x) * 2) / 3)} ${num(y + ((cy - y) * 2) / 3)} ${num(ex + ((cx - ex) * 2) / 3)} ${num(ey + ((cy - ey) * 2) / 3)} ${num(ex)} ${num(ey)} c`;
+      [x, y] = [ex, ey];
+    }
+    // A single point is a dot: a line of no length with round ends.
+    parts.push(`${line} ${num(p[p.length - 2])} ${num(p[p.length - 1])} l S`);
+  }
+  const pad = width / 2 + 0.5;
+  const rect: PdfRect = [x1 - pad, y1 - pad, x2 + pad, y2 + pad];
+  return { look: drawing(parts.join('\n'), rect, { ExtGState: graphicsState(opacity, false) }), rect: roundAll(rect) as PdfRect };
+}
+
+/** First baseline of a text box as a part of the font size: where a browser puts it for PDF_TEXT_LINE. */
+const TEXT_BASELINE = 0.9465;
+const NEEDS_PICTURE = 'This text has letters that the standard PDF fonts do not have, and the page did not send a picture of them.';
+
+interface TextLook {
+  text: string;
+  size: number;
+  color: PdfColor;
+  key: string;
+  align: 'left' | 'center' | 'right';
+}
+
+/** The look of a text box and its box, which gets the height its lines need. */
+function textLook(change: Change, style: TextLook, rect: PdfRect, angle: number, picture?: PdfTextPicture): { look: Stream; rect: PdfRect } {
+  const matrix = rotation(angle);
+  if (picture) {
+    const box = resized(rect, angle, picture.width, picture.height);
+    const image = addPicture(change, picture.data);
+    return { look: drawing(`q ${num(picture.width)} 0 0 ${num(picture.height)} 0 0 cm /Im0 Do Q`, [0, 0, picture.width, picture.height], { XObject: dict({ Im0: image.ref }) }, matrix), rect: roundAll(box) as PdfRect };
+  }
+  const font = standardFont(style.key);
+  const bytes = encodeLines(font, style.text) ?? invalid(NEEDS_PICTURE);
+  const width = upright(rect, angle)[0];
+  const lines = wrapLines(font, bytes, style.size, width);
+  if (lines.length > 5000) invalid('This text is too long for one text box.');
+  const height = lines.length * style.size * PDF_TEXT_LINE;
+  const parts = [`BT ${rgb(style.color, 'rg')} /${style.key} ${num(style.size)} Tf`];
+  lines.forEach((line, i) => {
+    const free = width - textWidth(font, line, style.size);
+    const x = style.align === 'center' ? free / 2 : style.align === 'right' ? free : 0;
+    parts.push(`1 0 0 1 ${num(x)} ${num(height - (i * PDF_TEXT_LINE + TEXT_BASELINE) * style.size)} Tm ${stringSource(line)} Tj`);
+  });
+  parts.push('ET');
+  return { look: drawing(parts.join('\n'), [0, 0, width, height], { Font: dict({ [style.key]: font.font }) }, matrix), rect: roundAll(resized(rect, angle, width, height)) as PdfRect };
+}
+
+/** The small speech bubble of a note, 20 x 20 points. */
+function noteLook(color: PdfColor): Stream {
+  return drawing(
+    `${rgb(color, 'rg')} 0.25 0.25 0.25 RG 1 w 1 j 1 5 m 1 19 l 19 19 l 19 5 l 9 5 l 5 1 l 5 5 l h B 4 15 m 16 15 l 4 12 m 16 12 l 4 9 m 12 9 l S`,
+    [0, 0, 20, 20],
+    {},
+  );
+}
+
+// ----- pictures -----
+
+const MAX_PIXELS = 50_000_000;
+const BAD_PICTURE = 'FileStudio cannot read this picture. Use a PNG or JPEG file.';
+
+interface Picture {
+  ref: Ref;
+  width: number;
+  height: number;
+  /** EXIF orientation of a photo (1-8): how it has to be turned. */
+  turn: number;
+}
+
+function addPicture(change: Change, data: Uint8Array): Picture {
+  const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  if (bytes.length > 8 && bytes.toString('latin1', 0, 8) === '\x89PNG\r\n\x1a\n') return addPng(change, bytes);
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return addJpeg(change, bytes);
+  return invalid(BAD_PICTURE);
+}
+
+const imageDict = (width: number, height: number, bits: number, space: Obj, more: Record<string, Obj | undefined>): Record<string, Obj | undefined> => ({
+  Type: name('XObject'), Subtype: name('Image'), Width: width, Height: height, BitsPerComponent: bits, ColorSpace: space, ...more,
+});
+
+function addPng(change: Change, bytes: Buffer): Picture {
+  const data: Buffer[] = [];
+  let head: Buffer | undefined;
+  let palette: Buffer | undefined;
+  let clear: Buffer | undefined;
+  for (let at = 8; at + 12 <= bytes.length; ) {
+    const length = bytes.readUInt32BE(at);
+    const type = bytes.toString('latin1', at + 4, at + 8);
+    const body = bytes.subarray(at + 8, at + 8 + length);
+    if (body.length !== length) invalid(BAD_PICTURE);
+    if (type === 'IHDR') head = body;
+    else if (type === 'PLTE') palette = body;
+    else if (type === 'tRNS') clear = body;
+    else if (type === 'IDAT') data.push(body);
+    else if (type === 'IEND') break;
+    at += length + 12;
+  }
+  if (!head || head.length < 13 || !data.length) return invalid(BAD_PICTURE);
+  const [width, height, bits, kind] = [head.readUInt32BE(0), head.readUInt32BE(4), head[8], head[9]];
+  const channels = ({ 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 } as Record<number, number>)[kind];
+  if (!channels || !width || !height || ![1, 2, 4, 8, 16].includes(bits) || width * height > MAX_PIXELS || (kind === 3 && !palette)) return invalid(BAD_PICTURE);
+  if (head[12] !== 0 || ((kind > 3 || clear) && bits !== 8)) return invalid('FileStudio cannot use this kind of PNG (interlaced or 16 bit). Save it as a normal PNG first.');
+  const packed = Buffer.concat(data);
+  const row = Math.ceil((width * channels * bits) / 8);
+  let raw: Buffer;
+  try {
+    raw = inflateSync(packed, { maxOutputLength: (row + 1) * height + 64 });
+  } catch {
+    return invalid(BAD_PICTURE);
+  }
+  if (raw.length < (row + 1) * height) return invalid(BAD_PICTURE);
+  const space: Obj = kind === 3 ? [name('Indexed'), name('DeviceRGB'), Math.floor(palette!.length / 3) - 1, new Str(palette!.toString('latin1'))] : name(channels < 3 ? 'DeviceGray' : 'DeviceRGB');
+  if (kind <= 3 && !clear) {
+    // A PDF reads the lines of a PNG as they are.
+    const parms = dict({ Predictor: 15, Colors: channels, BitsPerComponent: bits, Columns: width });
+    return { ref: change.add(new Stream(dict(imageDict(width, height, bits, space, { Filter: name('FlateDecode'), DecodeParms: parms, Length: packed.length })), packed)), width, height, turn: 1 };
+  }
+  const pixels = unfilterPng(raw.subarray(0, (row + 1) * height), channels, row);
+  const mask = Buffer.alloc(width * height, 255);
+  const colors = kind === 6 ? 3 : 1;
+  const plain = kind > 3 ? Buffer.alloc(width * height * colors) : pixels;
+  for (let i = 0; i < width * height; i++) {
+    if (kind > 3) {
+      for (let c = 0; c < colors; c++) plain[i * colors + c] = pixels[i * channels + c];
+      mask[i] = pixels[i * channels + colors];
+    } else if (kind === 3) mask[i] = clear![pixels[i]] ?? 255;
+    else if (kind === 0) mask[i] = clear!.readUInt16BE(0) === pixels[i] ? 0 : 255;
+    else if ([0, 1, 2].every((c) => clear!.readUInt16BE(c * 2) === pixels[i * 3 + c])) mask[i] = 0;
+  }
+  const maskRef = change.add(makeStream(imageDict(width, height, 8, name('DeviceGray'), {}), mask));
+  return { ref: change.add(makeStream(imageDict(width, height, 8, space, { SMask: maskRef }), plain)), width, height, turn: 1 };
+}
+
+function addJpeg(change: Change, bytes: Buffer): Picture {
+  let turn = 1;
+  let adobe = false;
+  for (let at = 2; at + 9 < bytes.length; ) {
+    if (bytes[at] !== 0xff) return invalid(BAD_PICTURE);
+    const marker = bytes[at + 1];
+    if (marker === 0xff) {
+      at++;
+      continue;
+    }
+    const length = bytes.readUInt16BE(at + 2);
+    const body = bytes.subarray(at + 4, at + 2 + length);
+    if (marker === 0xe1 && body.toString('latin1', 0, 6) === 'Exif\0\0') turn = exifTurn(body.subarray(6));
+    if (marker === 0xee && body.toString('latin1', 0, 5) === 'Adobe') adobe = true;
+    if (marker >= 0xc0 && marker <= 0xc2) {
+      const [bits, height, width, parts] = [body[0], body.readUInt16BE(1), body.readUInt16BE(3), body[5]];
+      if (bits !== 8 || !width || !height || width * height > MAX_PIXELS || ![1, 3, 4].includes(parts)) return invalid(BAD_PICTURE);
+      const space = name(parts === 1 ? 'DeviceGray' : parts === 3 ? 'DeviceRGB' : 'DeviceCMYK');
+      const more = { Filter: name('DCTDecode'), Length: bytes.length, ...(parts === 4 && adobe ? { Decode: [1, 0, 1, 0, 1, 0, 1, 0] } : {}) };
+      return { ref: change.add(new Stream(dict(imageDict(width, height, 8, space, more)), new Uint8Array(bytes))), width, height, turn };
+    }
+    if (marker === 0xda || marker === 0xd9 || length < 2) break;
+    at += 2 + length;
+  }
+  return invalid(BAD_PICTURE);
+}
+
+function exifTurn(tiff: Buffer): number {
+  const little = tiff.toString('latin1', 0, 2) === 'II';
+  const short = (at: number): number => (at + 2 <= tiff.length ? (little ? tiff.readUInt16LE(at) : tiff.readUInt16BE(at)) : 0);
+  if (tiff.length < 8) return 1;
+  const ifd = little ? tiff.readUInt32LE(4) : tiff.readUInt32BE(4);
+  for (let i = 0; i < short(ifd); i++) {
+    const at = ifd + 2 + i * 12;
+    if (short(at) === 0x0112) return short(at + 8) >= 1 && short(at + 8) <= 8 ? short(at + 8) : 1;
+  }
+  return 1;
+}
+
+/** Maps the unit square of the picture to itself, turned as EXIF says. */
+const EXIF_MATRIX: Record<number, string> = {
+  1: '1 0 0 1 0 0', 2: '-1 0 0 1 1 0', 3: '-1 0 0 -1 1 1', 4: '1 0 0 -1 0 1', 5: '0 -1 -1 0 1 1', 6: '0 -1 1 0 0 1', 7: '0 1 1 0 0 0', 8: '0 1 -1 0 1 0',
+};
+
+// ===== FORM: THE LOOK OF A FIELD =====
+
+/** The font of a field's /DA when this text can be written with it safely; else the standard font that is nearest to it. */
+function fieldFont(view: View, key: string, looks: Dict | null, text: string): { font: FontUse; key: string } {
+  const form = view.dict(view.root().dict.raw('AcroForm'));
+  for (const resources of [view.dict(form?.raw('DR')), view.dict(looks?.raw('Resources'))]) {
+    const raw = view.dict(resources?.raw('Font'))?.raw(key);
+    const found = raw === undefined ? null : simpleFont(view, raw);
+    if (found && encodeLines(found, text) !== null) return { font: found, key };
+  }
+  const lower = key.toLowerCase();
+  const standard = Object.hasOwn(FONT_KEYS, key) ? key : /^(co|cour)/.test(lower) ? 'Cour' : /^(ti|times)/.test(lower) ? 'TiRo' : 'Helv';
+  return { font: standardFont(standard), key: `Fs${standard}` };
+}
+
+function simpleFont(view: View, raw: Obj): FontUse | null {
+  const font = view.dict(raw);
+  const kind = view.at(font, 'Subtype');
+  const base = view.at(font, 'BaseFont');
+  if (!font || !(kind instanceof Name) || !(base instanceof Name) || !['Type1', 'TrueType'].includes(kind.name)) return null;
+  // Only some letters of the font are in the file ("ABCDEF+Arial"): the new text could need others.
+  if (/^[A-Z]{6}\+/.test(base.name) || /symbol|dingbat/i.test(base.name)) return null;
+  const standard = Object.values(FONT_KEYS).find((entry) => entry[3] === base.name);
+  const encoding = view.value(font.raw('Encoding'));
+  const table = encoding instanceof Dict ? view.at(encoding, 'BaseEncoding') : encoding;
+  if (!isName(table, 'WinAnsiEncoding') && !(standard && encoding !== null)) return null;
+  // Without WinAnsi as the base only the ASCII letters are where Windows-1252 has them.
+  const all = isName(table, 'WinAnsiEncoding');
+  const codes = new Map([...winAnsiCodes()].filter(([, code]) => all || (code > 31 && code < 127 && code !== 39 && code !== 96)));
+  if (!all && table === null) for (const [code, glyph] of Object.entries(STANDARD_CODES)) codes.set(glyphChar(glyph)!, Number(code));
+  if (encoding instanceof Dict) {
+    let code = 0;
+    for (const item of view.list(encoding.raw('Differences'))) {
+      if (typeof item === 'number') code = item;
+      else if (item instanceof Name) {
+        for (const [char, old] of codes) if (old === code) codes.delete(char);
+        const char = glyphChar(item.name);
+        if (char !== undefined) codes.set(char, code);
+        code++;
+      }
+    }
+  }
+  const widths = view.numbers(font.raw('Widths'));
+  const first = view.number(font.raw('FirstChar'), 0);
+  if (!widths && !standard) return null;
+  if (widths && !standard) for (const [char, code] of codes) if (!widths[code - first]) codes.delete(char);
+  const own = standard && standardFont(Object.keys(FONT_KEYS).find((key) => FONT_KEYS[key] === standard)!);
+  const chars = new Map([...codes].map(([char, code]) => [code, char]));
+  const missing = view.number(view.dict(font.raw('FontDescriptor'))?.raw('MissingWidth'), 500);
+  return { font: raw, codes, width: (code) => widths?.[code - first] ?? (own ? own.width(own.codes.get(chars.get(code)!)!) : missing) };
+}
+
+/** Background and border of a box from its /MK and /BS. */
+function boxLook(view: View, widget: Dict, width: number, height: number): { content: string; border: number } {
+  const mk = view.dict(widget.raw('MK'));
+  const back = readColor(view, mk?.raw('BG'));
+  const line = readColor(view, mk?.raw('BC'));
+  const bs = view.dict(widget.raw('BS'));
+  const border = line ? view.number(bs?.raw('W'), view.numbers(widget.raw('Border'))?.[2] ?? 1) : 0;
+  const style = view.at(bs, 'S');
+  let content = back ? `q ${rgb(back, 'rg')} 0 0 ${num(width)} ${num(height)} re f Q\n` : '';
+  if (line && border > 0) {
+    const dash = isName(style, 'D') ? `[${(view.numbers(bs?.raw('D')) ?? [3]).map(num).join(' ')}] 0 d ` : '';
+    const shape = isName(style, 'U') ? `0 ${num(border / 2)} m ${num(width)} ${num(border / 2)} l` : `${num(border / 2)} ${num(border / 2)} ${num(width - border)} ${num(height - border)} re`;
+    content += `q ${rgb(line, 'RG')} ${num(border)} w ${dash}${shape} S Q\n`;
+  }
+  // A raised or sunken border is drawn as a plain one, but the text stays inside of both of its lines.
+  return { content, border: isName(style, 'B') || isName(style, 'I') ? border * 2 : border };
+}
+
+/** The new look of one box of a text, combo or list field. */
+function fieldLook(change: Change, field: Field, widget: number, info: PdfFieldInfo, flags: number, picture: { ref: Ref; width: number; height: number } | null): void {
+  const { view } = change;
+  const box = view.dict(view.object(widget))!;
+  const rect = view.rect(box.raw('Rect')) ?? invalid();
+  const looks = view.dict(box.raw('AP'));
+  const old = view.value(looks?.raw('N'));
+  let [width, height] = [rect[2] - rect[0], rect[3] - rect[1]];
+  if (width <= 0 || height <= 0) return; // a hidden field has no look
+  const angle = ((view.number(view.dict(box.raw('MK'))?.raw('R'), 0) % 360) + 360) % 360;
+  let matrix: number[] = angle === 90 ? [0, 1, -1, 0, width, 0] : angle === 180 ? [-1, 0, 0, -1, width, height] : angle === 270 ? [0, -1, 1, 0, 0, height] : [1, 0, 0, 1, 0, 0];
+  if (angle % 180) [width, height] = [height, width];
+  const frame = boxLook(view, box, width, height);
+  let before = frame.content;
+  let after = '';
+  let resources = dict({});
+  // Another program drew this box: only its text is replaced, between the marks that stand around it.
+  const oldBox = old instanceof Stream ? view.rect(old.dict.raw('BBox')) : null;
+  const text = old instanceof Stream && oldBox ? unpack(old, (v) => view.value(v))?.toString('latin1') : undefined;
+  const marks = text === undefined ? null : /^([\s\S]*?\/Tx\s+BMC)[\s\S]*(\bEMC[\s\S]*)$/.exec(text);
+  if (old instanceof Stream && oldBox && marks && oldBox[0] === 0 && oldBox[1] === 0 && !marks[2].slice(3).includes('BMC')) {
+    before = marks[1].slice(0, marks[1].lastIndexOf('/Tx'));
+    after = marks[2].slice(3);
+    [width, height] = [oldBox[2], oldBox[3]];
+    matrix = view.numbers(old.dict.raw('Matrix')) ?? [1, 0, 0, 1, 0, 0];
+    resources = view.dict(old.dict.raw('Resources')) ?? resources;
+  }
+  const da = parseDA(decodeText(view.at(box, 'DA')) || decodeText(fieldValue(view, field.num, 'DA', true)));
+  const shown = info.type === 'combo' ? (info.options?.find((o) => o.value === info.value)?.label ?? info.value) : info.value;
+  const letters = picture ? '' : info.type === 'list' ? (info.options ?? []).map((o) => o.label).join('\n') : shown;
+  const { font, key } = fieldFont(view, da.font, old instanceof Stream ? old.dict : null, letters);
+  const align = Number(view.value(box.raw('Q')) ?? fieldValue(view, field.num, 'Q', true) ?? 0) || 0;
+  const pad = Math.max(2, frame.border * 2);
+  const inner = Math.max(1, width - pad * 2);
+  const at = (used: number): number => (align === 1 ? (width - used) / 2 : align === 2 ? width - pad - used : pad);
+  const multiline = !!info.multiline;
+  const body: string[] = [];
+  let ref: Ref | undefined;
+  if (picture) {
+    ref = picture.ref;
+    const y = multiline || info.type === 'list' ? height - pad - picture.height : (height - picture.height) / 2;
+    body.push(`${num(picture.width)} 0 0 ${num(picture.height)} ${num(info.type === 'list' ? pad : at(picture.width))} ${num(y)} cm /FsText Do`);
+  } else if (info.type === 'list') {
+    listLook(font, key, da, info, height, width, pad, body);
+  } else {
+    const bytes = encodeLines(font, shown) ?? invalid(NEEDS_PICTURE);
+    const start = `BT ${da.rest || '0 g'} ${nameSource(key)}`;
+    if (multiline) {
+      let size = da.size || 12;
+      let lines = wrapLines(font, bytes, size, inner);
+      if (!da.size) while (size > 4 && lines.length * size * 1.15 > height - pad * 2) lines = wrapLines(font, bytes, --size, inner);
+      body.push(`${start} ${num(size)} Tf`);
+      lines.forEach((line, i) => body.push(`1 0 0 1 ${num(at(textWidth(font, line, size)))} ${num(height - pad - size * (0.93 + i * 1.15))} Tm ${stringSource(line)} Tj`));
+    } else {
+      const one = bytes.replaceAll('\n', ' ');
+      const cells = flags & TEXT_COMB && info.maxLength ? width / info.maxLength : 0;
+      const fit = Math.min(12 * 6, (height - frame.border * 2) / 1.35);
+      const natural = textWidth(font, one, 1);
+      const size = da.size || Math.max(4, cells || !natural ? fit : Math.min(fit, inner / natural));
+      const y = (height - size * 0.718) / 2;
+      body.push(`${start} ${num(size)} Tf`);
+      if (cells) {
+        const skip = align === 1 ? Math.floor((info.maxLength! - one.length) / 2) : align === 2 ? info.maxLength! - one.length : 0;
+        [...one].forEach((char, i) => body.push(`1 0 0 1 ${num((i + skip + 0.5) * cells - textWidth(font, char, size) / 2)} ${num(y)} Tm ${stringSource(char)} Tj`));
+      } else {
+        body.push(`1 0 0 1 ${num(Math.max(align ? 0 : pad, at(textWidth(font, one, size))))} ${num(y)} Tm ${stringSource(one)} Tj`);
+      }
+    }
+    body.push('ET');
+  }
+  const b = frame.border;
+  const content = `${before}/Tx BMC\nq ${num(b)} ${num(b)} ${num(Math.max(0, width - b * 2))} ${num(Math.max(0, height - b * 2))} re W n\n${body.join('\n')}\nQ\nEMC${after}`;
+  if (ref) resources = resources.with({ XObject: (view.dict(resources.raw('XObject')) ?? dict({})).with({ FsText: ref }) });
+  else resources = resources.with({ Font: (view.dict(resources.raw('Font')) ?? dict({})).with({ [key]: font.font }) });
+  const look = drawing(content, [0, 0, width, height], {}, matrix);
+  const made = change.add(new Stream(look.dict.with({ Resources: resources }), look.data));
+  change.edit(widget, { AP: (looks ?? dict({})).with({ N: made }) });
+}
+
+function listLook(font: FontUse, key: string, da: ReturnType<typeof parseDA>, info: PdfFieldInfo, height: number, width: number, pad: number, body: string[]): void {
+  const size = da.size || 12;
+  const line = size * 1.15;
+  const options = info.options ?? [];
+  const chosen = options.flatMap((o, i) => (info.values?.includes(o.value) ? [i] : []));
+  const room = Math.max(1, Math.floor((height - pad * 2) / line));
+  // The first chosen line is visible.
+  const top = chosen.length && chosen[0] >= room ? Math.min(chosen[0], Math.max(0, options.length - room)) : 0;
+  options.slice(top, top + room + 1).forEach((option, i) => {
+    const y = height - pad - (i + 1) * line;
+    if (chosen.includes(top + i)) body.push(`q 0.6 0.75686 0.8549 rg ${num(pad / 2)} ${num(y)} ${num(width - pad)} ${num(line)} re f Q`);
+    const bytes = encodeWith(font, option.label.replace(/[\r\n]+/g, ' ')) ?? invalid(NEEDS_PICTURE);
+    body.push(`BT ${da.rest || '0 g'} ${nameSource(key)} ${num(size)} Tf 1 0 0 1 ${num(pad)} ${num(y + size * 0.25)} Tm ${stringSource(bytes)} Tj ET`);
+  });
+}
+
+// ===== OPS: FORM AND COMMENTS =====
+
+const CHANGED_SINCE = 'This does not exist any more in the PDF.';
+
+/** The object number of an id, when that object is on a page now. */
+function idNumber(view: View, id: string): number {
+  const num_ = Number.parseInt(id, 10);
+  if (!Number.isInteger(num_) || view.id(num_) !== id) return invalid();
+  return num_;
+}
+function pageOf(view: View, id: string): PageNode {
+  const num_ = idNumber(view, id);
+  return view.pages().find((page) => page.num === num_) ?? invalid(CHANGED_SINCE);
+}
+function annotOf(view: View, id: string): { num: number; page: PageNode; info: PdfAnnotInfo; dict: Dict } {
+  const num_ = idNumber(view, id);
+  const page = view.pages().find((p) => view.annots(p.num).includes(num_)) ?? invalid(CHANGED_SINCE);
+  const info = readAnnot(view, num_) ?? invalid(CHANGED_SINCE);
+  return { num: num_, page, info, dict: view.dict(view.object(num_))! };
+}
+
+function setField(change: Change, op: PdfOp & { kind: 'setField' }): void {
+  const { view } = change;
+  if (xfaReason(view)) blocked(xfaReason(view)!);
+  const target = idNumber(view, op.id);
+  const places = new Map<number, number>();
+  for (const page of view.pages()) for (const id of view.annots(page.num)) if (id !== null) places.set(id, page.num);
+  const field = fieldOf(view, target);
+  if (!field || !field.widgets.some((w) => places.has(w) && !isHidden(view, w))) return invalid(CHANGED_SINCE);
+  const info = readField(view, field, places);
+  if (info.locked) blocked(info.locked);
+  const { flags } = fieldType(view, field.num);
+  for (const w of field.widgets) if (places.has(w)) change.touched.add(places.get(w)!);
+
+  if (info.type === 'check' || info.type === 'radio') {
+    if (typeof op.value !== 'boolean') return invalid();
+    const box = field.widgets.includes(target) ? target : field.widgets[0];
+    const state = onState(view, box);
+    if (state === null) return blocked('This box has no picture for "checked" in the file.');
+    if (!op.value && info.type === 'radio' && flags & BUTTON_KEEP_ONE) return blocked('One of these buttons has to stay chosen.');
+    const isOn = (w: number): boolean => isName(view.at(view.dict(view.object(w)), 'AS'), onState(view, w) ?? 'Off') && view.dict(view.object(w))!.has('AS');
+    if (isOn(box) === op.value && (info.value === state) === op.value) return;
+    const value = name(op.value ? state : 'Off');
+    change.edit(field.num, { V: value });
+    for (const w of field.widgets) {
+      // Buttons that stand for the same value go on together only when the form says so (check boxes: always).
+      const same = onState(view, w) === state && (w === box || info.type === 'check' || (flags & BUTTON_UNISON) !== 0);
+      change.edit(w, { AS: op.value && same ? value : name('Off') });
+    }
+    return;
+  }
+
+  const next: PdfFieldInfo = { ...info };
+  let value: Obj;
+  const extra: Record<string, Obj | undefined> = {};
+  if (info.type === 'list') {
+    if (!Array.isArray(op.value)) return invalid();
+    const wanted = op.value;
+    if (wanted.length > 1 && !info.multiple) return invalid('Only one entry of this list can be chosen.');
+    const options = info.options ?? [];
+    if (wanted.some((v) => !options.some((o) => o.value === v))) return invalid('This entry is not in the list.');
+    const chosen = options.flatMap((o, i) => (wanted.includes(o.value) ? [i] : []));
+    next.values = chosen.map((i) => options[i].value);
+    if (JSON.stringify(next.values) === JSON.stringify(info.values)) return;
+    value = next.values.length === 1 ? encodeText(next.values[0]) : next.values.map(encodeText);
+    extra.I = chosen;
+  } else {
+    if (typeof op.value !== 'string') return invalid();
+    const text = splitText(op.value);
+    if (!info.multiline && text.includes('\n')) return invalid('This field takes only one line.');
+    if (info.maxLength && [...text].length > info.maxLength) return invalid(`This field takes at most ${info.maxLength} characters.`);
+    const at = info.options?.findIndex((o) => o.value === text) ?? -1;
+    if (info.type === 'combo' && !info.custom && text !== '' && at < 0) return invalid('This entry is not in the list.');
+    if (text === info.value) return;
+    next.value = text;
+    value = encodeText(text);
+    if (info.type === 'combo') extra.I = at >= 0 ? [at] : undefined;
+  }
+  const picture = op.picture ? { ref: addPicture(change, op.picture.data).ref, width: op.picture.width, height: op.picture.height } : null;
+  change.edit(field.num, { V: value, ...extra });
+  for (const w of field.widgets) if (view.dict(view.object(w))) fieldLook(change, field, w, next, flags, picture);
+}
+
+const pdfDate = (ms: number): Str => new Str(`D:${new Date(ms).toISOString().replace(/[-:T]/g, '').slice(0, 14)}Z`);
+
+/** Puts a new annotation on a page, over the others. */
+function addAnnot(change: Change, page: PageNode, entries: Record<string, Obj | undefined>, look: Stream, stamp: PdfStamp, flags = 4): void {
+  const ap = dict({ N: change.add(look) });
+  const id = Math.max(change.next, change.file.highest + 1);
+  const date = stamp.date === undefined ? undefined : pdfDate(stamp.date);
+  const ref = change.add(
+    dict({
+      Type: name('Annot'),
+      ...entries,
+      F: flags,
+      P: change.view.ref(page.num),
+      NM: new Str(`${OWN}${id}`),
+      ...(stamp.author ? { T: encodeText(stamp.author) } : {}),
+      CreationDate: date,
+      M: date,
+      AP: ap,
+    }),
+  );
+  setAnnots(change, page.num, [...change.view.list(change.view.dict(change.view.object(page.num))?.raw('Annots')), ref]);
+}
+
+/** The list always goes into the page itself: a list object of its own could belong to two pages. */
+function setAnnots(change: Change, page: number, list: Obj[]): void {
+  change.edit(page, { Annots: list.length ? list : undefined });
+  change.touched.add(page);
+}
+
+/** A box has to be seen: at least a point of it lies on the page. */
+function checkOnPage(view: View, page: PageNode, rect: PdfRect): void {
+  const box = view.pageBox(page);
+  if (rect[2] < box[0] + 1 || rect[0] > box[2] - 1 || rect[3] < box[1] + 1 || rect[1] > box[3] - 1) invalid('This place is outside the page.');
+}
+
+function pictureLook(change: Change, data: Uint8Array, rect: PdfRect, angle: number): Stream {
+  const picture = addPicture(change, data);
+  const [width, height] = upright(rect, angle);
+  return drawing(`q ${num(width)} 0 0 ${num(height)} 0 0 cm ${EXIF_MATRIX[picture.turn]} cm /Im0 Do Q`, [0, 0, width, height], { XObject: dict({ Im0: picture.ref }) }, rotation(angle));
+}
+
+const textDA = (key: string, size: number, color: PdfColor): Str => new Str(`/${key} ${num(size)} Tf ${rgb(color, 'rg')}`);
+const MARKUP_NAMES = { highlight: 'Highlight', underline: 'Underline', strikeout: 'StrikeOut' } as const;
+
+function addMarkup(change: Change, op: PdfOp & { kind: 'addMarkup' }): void {
+  const opacity = op.opacity ?? 1;
+  for (const part of [op, ...(op.more ?? [])]) {
+    const page = pageOf(change.view, part.page);
+    const { look, rect } = markupLook(op.style, part.quads, op.color, opacity);
+    checkOnPage(change.view, page, rect);
+    addAnnot(change, page, { Subtype: name(MARKUP_NAMES[op.style]), Rect: rect, QuadPoints: roundAll(part.quads), C: op.color, CA: opacity === 1 ? undefined : opacity, Contents: encodeText(op.text ?? '') }, look, op);
+  }
+}
+
+function addText(change: Change, op: PdfOp & { kind: 'addText' }): void {
+  if (!op.text.trim()) return;
+  const page = pageOf(change.view, op.page);
+  const key = fontKey(op.font ?? 'sans', !!op.bold, !!op.italic);
+  const size = op.size ?? 12;
+  const align = op.align ?? 'left';
+  const angle = op.rotate ?? 0;
+  const { look, rect } = textLook(change, { text: op.text, size, color: op.color, key, align }, op.rect, angle, op.picture);
+  checkOnPage(change.view, page, rect);
+  addAnnot(change, page, { Subtype: name('FreeText'), Rect: rect, Contents: encodeText(splitText(op.text)), DA: textDA(key, size, op.color), Q: ALIGN.indexOf(align), Border: [0, 0, 0], Rotate: angle || undefined }, look, op);
+}
+
+function addInk(change: Change, op: PdfOp & { kind: 'addInk' }): void {
+  const page = pageOf(change.view, op.page);
+  const opacity = op.opacity ?? 1;
+  const { look, rect } = inkLook(op.paths, op.color, op.width, opacity);
+  checkOnPage(change.view, page, rect);
+  addAnnot(change, page, { Subtype: name('Ink'), Rect: rect, InkList: op.paths.map(roundAll), C: op.color, CA: opacity === 1 ? undefined : opacity, BS: dict({ W: op.width, S: name('S') }), Contents: encodeText(op.text ?? '') }, look, op);
+}
+
+function addImage(change: Change, op: PdfOp & { kind: 'addImage' }): void {
+  const page = pageOf(change.view, op.page);
+  checkOnPage(change.view, page, op.rect);
+  const look = pictureLook(change, op.data, op.rect, op.rotate ?? 0);
+  addAnnot(change, page, { Subtype: name('Stamp'), Rect: roundAll(op.rect), Contents: encodeText(op.text ?? ''), Rotate: op.rotate || undefined }, look, op);
+}
+
+function addNote(change: Change, op: PdfOp & { kind: 'addNote' }): void {
+  const page = pageOf(change.view, op.page);
+  const color = op.color ?? [1, 0.82, 0.2];
+  const rect: PdfRect = [op.at[0], op.at[1] - 20, op.at[0] + 20, op.at[1]];
+  checkOnPage(change.view, page, rect);
+  // Flags: print; keeps its size and stands upright when the page is zoomed or turned.
+  addAnnot(change, page, { Subtype: name('Text'), Rect: roundAll(rect), Name: name('Comment'), C: color, Contents: encodeText(splitText(op.text)) }, noteLook(color), op, 4 | 8 | 16);
+}
+
+function changeAnnot(change: Change, op: PdfOp & { kind: 'changeAnnot' }): void {
+  const { num: id, page, info, dict: old } = annotOf(change.view, op.id);
+  const needs = (action: PdfAnnotAction, ...values: unknown[]): boolean => {
+    if (values.every((v) => v === undefined)) return false;
+    if (!info.can.includes(action)) blocked('This comment was made by another program or is locked. FileStudio cannot change this part of it.');
+    return true;
+  };
+  const text = op.text === undefined ? undefined : splitText(op.text);
+  const newText = needs('text', text) && text !== info.text;
+  const styled = needs('style', op.color, op.opacity, op.width, op.size, op.font, op.bold, op.italic, op.align);
+  const sized = needs('resize', op.rect);
+  const color = op.color ?? info.color ?? ([0, 0, 0] as PdfColor);
+  const opacity = op.opacity ?? info.opacity ?? 1;
+  const set: Record<string, Obj | undefined> = {};
+  let look: Stream | undefined;
+  if (newText) Object.assign(set, { Contents: encodeText(text!), RC: undefined });
+
+  if (info.type === 'text') {
+    const next = {
+      text: text ?? info.text,
+      size: op.size ?? info.size!,
+      color,
+      key: fontKey(op.font ?? info.font!, op.bold ?? info.bold!, op.italic ?? info.italic!),
+      align: op.align ?? info.align!,
+    };
+    if (newText && !next.text.trim()) return deleteAnnots(change, [op.id]);
+    const same = !newText && next.size === info.size && next.align === info.align && next.color.every((c, i) => c === info.color![i]) && next.key === fontKey(info.font!, info.bold!, info.italic!);
+    if (same && !sized) return;
+    const made = textLook(change, next, op.rect ?? info.rect, info.rotate ?? 0, op.picture);
+    look = made.look;
+    Object.assign(set, { Rect: made.rect, DA: textDA(next.key, next.size, color), Q: ALIGN.indexOf(next.align) });
+  } else if (MARKUP.includes(info.type) && styled) {
+    if (!info.quads) return blocked('This comment does not say which text it marks.');
+    const made = markupLook(info.type, info.quads, color, opacity);
+    look = made.look;
+    Object.assign(set, { Rect: made.rect, C: color, CA: opacity === 1 ? undefined : opacity });
+  } else if (info.type === 'ink' && (styled || sized)) {
+    const width = op.width ?? info.width!;
+    let paths = info.paths!;
+    if (op.rect) {
+      // The line keeps its width: only the points are moved and stretched.
+      const [pad, newPad] = [info.width! / 2 + 0.5, width / 2 + 0.5];
+      const [a, b] = [info.rect, op.rect];
+      const map = (v: number, lo: 0 | 1): number => {
+        const [from, to] = [a[lo + 2] - a[lo] - pad * 2, b[lo + 2] - b[lo] - newPad * 2];
+        return from > 0.01 ? b[lo] + newPad + ((v - a[lo] - pad) * Math.max(0, to)) / from : (b[lo] + b[lo + 2]) / 2;
+      };
+      paths = paths.map((p) => p.map((v, i) => map(v, (i % 2) as 0 | 1)));
+    }
+    const made = inkLook(paths, color, width, opacity);
+    look = made.look;
+    Object.assign(set, { Rect: made.rect, InkList: paths.map(roundAll), C: color, CA: opacity === 1 ? undefined : opacity, BS: dict({ W: width, S: name('S') }) });
+  } else if (info.type === 'image' && op.rect) {
+    // A viewer stretches the picture into its box.
+    set.Rect = roundAll(op.rect);
+  } else if (info.type === 'note' && op.color) {
+    look = noteLook(color);
+    set.C = color;
+  }
+  if (!Object.keys(set).length) return;
+  if (set.Rect) checkOnPage(change.view, page, set.Rect as PdfRect);
+  if (Object.entries(set).every(([key, value]) => source(value ?? null) === source(change.view.value(old.raw(key))))) return;
+  if (look) set.AP = dict({ N: change.add(look) });
+  if (op.date !== undefined) set.M = pdfDate(op.date);
+  change.edit(id, set);
+  change.touched.add(page.num);
+}
+
+function moveAnnots(change: Change, ids: string[], dx: number, dy: number): void {
+  if (!dx && !dy) return;
+  for (const id of ids) {
+    const { view } = change;
+    const { num: id_, page, info, dict: old } = annotOf(view, id);
+    if (!info.can.includes('move')) blocked(MARKUP.includes(info.type) ? 'A mark on text stays with its text.' : 'This comment is locked.');
+    const moved = (values: number[]): number[] => values.map((v, i) => round(v + (i % 2 ? dy : dx)));
+    const rect = moved(info.rect) as PdfRect;
+    checkOnPage(view, page, rect);
+    const set: Record<string, Obj | undefined> = { Rect: rect };
+    for (const key of ['L', 'CL', 'Vertices']) {
+      const points = view.numbers(old.raw(key));
+      if (points) set[key] = moved(points);
+    }
+    if (old.has('InkList')) set.InkList = view.list(old.raw('InkList')).map((path) => moved(view.numbers(path) ?? []));
+    change.edit(id_, set);
+    change.touched.add(page.num);
+  }
+}
+
+function deleteAnnots(change: Change, ids: string[]): void {
+  for (const id of ids) {
+    const { view } = change;
+    const num_ = idNumber(view, id);
+    const page = view.pages().find((p) => view.annots(p.num).includes(num_));
+    if (!page && ids.length > 1) continue; // an answer that went with its comment
+    if (!annotOf(view, id).info.can.includes('delete')) blocked('This comment is locked.');
+    // Its answers and its window go with it.
+    const gone = new Set([num_]);
+    const list = view.list(view.dict(view.object(page!.num))?.raw('Annots'));
+    for (let size = 0; size !== gone.size; ) {
+      size = gone.size;
+      for (const item of list) {
+        if (!(item instanceof Ref)) continue;
+        const a = view.dict(item);
+        for (const key of ['IRT', 'Parent']) {
+          const to = a?.raw(key);
+          if (to instanceof Ref && gone.has(to.num) && (key === 'IRT' || isName(view.at(a, 'Subtype'), 'Popup'))) gone.add(item.num);
+        }
+      }
+    }
+    setAnnots(change, page!.num, list.filter((item) => !(item instanceof Ref && gone.has(item.num))));
+  }
+}
+
+// ===== OPS: PAGES =====
+
+function xfaReason(view: View): string | undefined {
+  const form = view.dict(view.root().dict.raw('AcroForm'));
+  return form?.has('XFA') ? 'This PDF has an XFA form (Adobe LiveCycle). FileStudio cannot change it without damage.' : undefined;
+}
+
+/** The objects of the named pages, each once. */
+function pagesOf(view: View, ids: string[]): PageNode[] {
+  const nodes = new Map(view.pages().map((page) => [view.id(page.num), page]));
+  return [...new Set(ids)].map((id) => nodes.get(id) ?? invalid(CHANGED_SINCE));
+}
+
+function checkPages(view: View): void {
+  const reason = xfaReason(view);
+  if (reason) blocked(reason);
+}
+
+function rotatePages(change: Change, ids: string[], by: number): void {
+  checkPages(change.view);
+  for (const page of pagesOf(change.view, ids)) {
+    change.edit(page.num, { Rotate: (change.view.pageRotate(page) + by) % 360 });
+    change.touched.add(page.num);
+  }
+  change.pagesChanged = true;
+}
+
+/** Runs `move`, then writes the page labels so that every page keeps its own name (they are stored by position). */
+function keepLabels(change: Change, move: () => void): void {
+  const labels = readLabels(change.view);
+  move();
+  change.pagesChanged = true;
+  if (!labels) return;
+  const nums: Obj[] = [];
+  let last: { style?: string; prefix: string; value: number } | undefined;
+  change.view.pages().forEach((page, i) => {
+    const label = labels.get(page.num) ?? { style: 'D', prefix: '', value: i + 1 };
+    if (!last || last.style !== label.style || last.prefix !== label.prefix || (label.style !== undefined && last.value + 1 !== label.value)) {
+      nums.push(i, dict({ S: label.style === undefined ? undefined : name(label.style), P: label.prefix ? encodeText(label.prefix) : undefined, St: label.value === 1 ? undefined : label.value }));
+    }
+    last = label;
+  });
+  change.edit(change.view.root().num, { PageLabels: dict({ Nums: nums }) });
+}
+
+/** Sets /Count of every page tree node to the real number of pages. */
+function recount(change: Change): void {
+  const { view } = change;
+  const count = (id: number): number => {
+    const node = view.dict(view.object(id));
+    if (!node?.has('Kids')) return 1;
+    const sum = view.list(node.raw('Kids')).reduce<number>((total, kid) => total + (kid instanceof Ref ? count(kid.num) : 0), 0);
+    if (view.number(node.raw('Count'), -1) !== sum) change.edit(id, { Count: sum });
+    return sum;
+  };
+  count((view.root().dict.raw('Pages') as Ref).num);
+}
+
+/** Takes pages out of the tree; a node of the tree that is empty now goes too. */
+function takeOut(change: Change, pages: PageNode[]): void {
+  let gone = new Map<number, Set<number>>();
+  const add = (to: Map<number, Set<number>>, parent: number, child: number): void => void (to.get(parent) ?? to.set(parent, new Set()).get(parent)!).add(child);
+  for (const page of pages) add(gone, page.parent, page.num);
+  while (gone.size) {
+    const next = new Map<number, Set<number>>();
+    for (const [parent, children] of gone) {
+      const node = change.view.dict(change.view.object(parent))!;
+      const kids = change.view.list(node.raw('Kids')).filter((kid) => !(kid instanceof Ref && children.has(kid.num)));
+      change.edit(parent, { Kids: kids });
+      const above = node.raw('Parent');
+      if (!kids.length && above instanceof Ref) add(next, above.num, parent);
+    }
+    gone = next;
+  }
+  recount(change);
+}
+
+/** Puts pages into the tree in front of `before` (or at the end). They get the values they had where they came from. */
+function putIn(change: Change, pages: PageNode[], before: PageNode | null): void {
+  const { view } = change;
+  const all = view.pages();
+  const next = before ?? all[all.length - 1];
+  const parent = next.parent;
+  const kids = view.list(view.dict(view.object(parent))?.raw('Kids'));
+  const at = kids.findIndex((kid) => kid instanceof Ref && kid.num === next.num) + (before ? 0 : 1);
+  const above = next.inherited;
+  for (const page of pages) {
+    const own = view.dict(view.object(page.num))!;
+    const set: Record<string, Obj | undefined> = { Parent: view.ref(parent) };
+    if (page.parent !== parent) {
+      for (const key of INHERITED) {
+        if (own.has(key)) continue;
+        if (page.inherited[key] !== undefined) set[key] = page.inherited[key];
+        else if (above[key] !== undefined) set[key] = key === 'Rotate' ? 0 : key === 'Resources' ? dict({}) : view.pageBox(page);
+      }
+    }
+    change.edit(page.num, set);
+  }
+  change.edit(parent, { Kids: [...kids.slice(0, at), ...pages.map((page) => change.view.ref(page.num)), ...kids.slice(at)] });
+  recount(change);
+}
+
+function deletePages(change: Change, ids: string[]): void {
+  checkPages(change.view);
+  const gone = pagesOf(change.view, ids);
+  if (gone.length >= change.view.pages().length) blocked('A PDF needs at least one page.');
+  keepLabels(change, () => takeOut(change, gone));
+}
+
+function movePages(change: Change, ids: string[], before: string | null): void {
+  const { view } = change;
+  checkPages(view);
+  const wanted = new Set(pagesOf(view, ids).map((page) => page.num));
+  const order = view.pages();
+  let at = before === null ? order.length : order.indexOf(pageOf(view, before));
+  while (at < order.length && wanted.has(order[at].num)) at++;
+  const moved = order.filter((page) => wanted.has(page.num));
+  const rest = order.filter((page) => !wanted.has(page.num));
+  const target = order[at];
+  const slot = target ? rest.indexOf(target) : rest.length;
+  const result = [...rest.slice(0, slot), ...moved, ...rest.slice(slot)];
+  if (result.every((page, i) => page === order[i])) return;
+  keepLabels(change, () => {
+    takeOut(change, moved);
+    putIn(change, moved, target ? change.view.pages().find((p) => p.num === target.num)! : null);
+  });
+}
+
+// ----- pages of another file, and pages as a new file -----
+
+interface Sink {
+  /** Reserves a number for an object that is written later. */
+  reserve(): Ref;
+  fill(ref: Ref, value: Obj): void;
+}
+
+interface Copied {
+  pages: Ref[];
+  /** The top fields of the form boxes on the pages. */
+  fields: { ref: Ref; name: string; dict: Dict }[];
+  /** Layers used by the pages; `off` = hidden in the source. */
+  layers: { ref: Ref; off: boolean }[];
+}
+
+/** Named destination -> the explicit one. */
+function namedDestination(view: View, value: Obj): Obj[] | null {
+  const found = view.value(value);
+  if (Array.isArray(found)) return found;
+  const root = view.root().dict;
+  let target: Obj = null;
+  if (found instanceof Name) target = view.at(view.dict(root.raw('Dests')), found.name);
+  else if (found instanceof Str) {
+    const walk = (node: Dict | null, depth: number): void => {
+      if (!node || depth > MAX_DEPTH || target !== null) return;
+      const names = view.list(node.raw('Names'));
+      for (let i = 0; i + 1 < names.length; i += 2) {
+        const key = view.value(names[i]);
+        if (key instanceof Str && key.bytes === found.bytes) target = view.value(names[i + 1]);
+      }
+      for (const kid of view.list(node.raw('Kids'))) walk(view.dict(kid), depth + 1);
+    };
+    walk(view.dict(view.dict(root.raw('Names'))?.raw('Dests')), 0);
+  }
+  if (target instanceof Dict) target = view.at(target, 'D');
+  return Array.isArray(target) ? target : null;
+}
+
+/** Copies pages with everything they use. What leads out of them (other pages, the outline, the structure tree) is cut off. */
+function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => void): Copied {
+  const map = new Map<number, Ref>();
+  const queue: number[] = [];
+  const every = new Set(view.pages().map((page) => page.num));
+  for (const page of pages) map.set(page.num, sink.reserve());
+
+  // Of a field only the boxes on these pages come along.
+  const keep = new Set<number>();
+  const tops = new Set<number>();
+  for (const page of pages) {
+    for (const id of view.annots(page.num)) {
+      if (id === null || !isName(view.at(view.dict(view.object(id)), 'Subtype'), 'Widget')) continue;
+      let node = id;
+      for (let i = 0; i < MAX_DEPTH; i++) {
+        keep.add(node);
+        const parent = view.dict(view.object(node))?.raw('Parent');
+        if (!(parent instanceof Ref)) break;
+        node = parent.num;
+      }
+      tops.add(node);
+    }
+  }
+  const layers = new Map<number, Ref>();
+
+  const copy = (value: Obj, depth = 0): Obj => {
+    if (depth > MAX_DEPTH) throw new Damaged('nested too deeply');
+    if (value instanceof Ref) {
+      const known = map.get(value.num);
+      if (known) return known;
+      if (every.has(value.num)) return null; // a page that does not come along
+      const target = view.object(value.num);
+      if (target === null) return null;
+      const type = target instanceof Dict ? target.raw('Type') : undefined;
+      if (isName(type, 'Pages') || isName(type, 'Catalog') || isName(type, 'StructElem') || isName(type, 'StructTreeRoot')) return null;
+      const ref = sink.reserve();
+      map.set(value.num, ref);
+      if (isName(type, 'OCG')) layers.set(value.num, ref);
+      queue.push(value.num);
+      return ref;
+    }
+    if (Array.isArray(value)) return value.map((item) => copy(item, depth + 1));
+    if (value instanceof Dict) {
+      const out = new Dict();
+      for (const [key, item] of value.map) if (key !== 'StructParent' && key !== 'StructParents') out.map.set(key, copy(item, depth + 1));
+      return out;
+    }
+    return value;
+  };
+  const link = (d: Dict): Dict => {
+    // A link by name would need the list of names of the old file.
+    const action = view.dict(d.raw('A'));
+    const goTo = action && isName(view.at(action, 'S'), 'GoTo') ? action : null;
+    const raw = d.raw('Dest') ?? goTo?.raw('D');
+    if (raw === undefined) return d;
+    const to = namedDestination(view, raw);
+    const inside = to && to[0] instanceof Ref && map.has(to[0].num);
+    return d.with({ Dest: inside ? to : undefined, ...(goTo ? { A: undefined } : {}) });
+  };
+  const object = (id: number): Obj => {
+    const value = view.object(id);
+    if (value instanceof Stream) return new Stream(copy(value.dict) as Dict, value.data);
+    if (!(value instanceof Dict)) return copy(value);
+    let d = value;
+    if (isName(view.at(d, 'Subtype'), 'Link')) d = link(d);
+    if (keep.has(id) && d.has('Kids')) d = d.with({ Kids: view.list(d.raw('Kids')).filter((kid) => kid instanceof Ref && keep.has(kid.num)) });
+    return copy(d);
+  };
+  for (const page of pages) {
+    let d = view.dict(view.object(page.num))!;
+    const set: Record<string, Obj | undefined> = { Parent: undefined, B: undefined };
+    for (const key of INHERITED) if (!d.has(key) && page.inherited[key] !== undefined) set[key] = page.inherited[key];
+    d = d.with(set);
+    sink.fill(map.get(page.num)!, copy(d));
+  }
+  while (queue.length) {
+    const id = queue.pop()!;
+    onYield?.();
+    sink.fill(map.get(id)!, object(id));
+  }
+  const fields = [...tops].flatMap((id) => {
+    const ref = map.get(id);
+    const d = view.dict(view.object(id));
+    return ref && d ? [{ ref, name: decodeText(view.at(d, 'T')), dict: d }] : [];
+  });
+  const layerConfig = view.dict(view.dict(view.root().dict.raw('OCProperties'))?.raw('D'));
+  const hidden = new Set(view.list(layerConfig?.raw('OFF')).flatMap((ref) => (ref instanceof Ref ? [ref.num] : [])));
+  const shown = new Set(view.list(layerConfig?.raw('ON')).flatMap((ref) => (ref instanceof Ref ? [ref.num] : [])));
+  const base = isName(view.at(layerConfig, 'BaseState'), 'OFF');
+  return { pages: pages.map((page) => map.get(page.num)!), fields, layers: [...layers].map(([id, ref]) => ({ ref, off: hidden.has(id) || (base && !shown.has(id)) })) };
+}
+
+/** Adds the copied fields and layers to the catalog entries of the file they are in now. */
+function catalogWith(view: View | null, root: Dict, from: View, copied: Copied, copyValue: (value: Obj) => Obj): Record<string, Obj | undefined> {
+  const set: Record<string, Obj | undefined> = {};
+  if (copied.fields.length) {
+    const old = view?.dict(root.raw('AcroForm')) ?? dict({});
+    const source_ = from.dict(from.root().dict.raw('AcroForm'));
+    const list = (key: string): Obj[] => view?.list(old.raw(key)) ?? [];
+    const own = view?.dict(old.raw('DR')) ?? null;
+    const other = from.dict(source_?.raw('DR'));
+    const fonts = view?.dict(own?.raw('Font')) ?? dict({});
+    const more: Record<string, Obj | undefined> = {};
+    for (const [key, value] of from.dict(other?.raw('Font'))?.map ?? []) if (!fonts.has(key)) more[key] = copyValue(value);
+    set.AcroForm = old.with({
+      Fields: [...list('Fields'), ...copied.fields.map((field) => field.ref)],
+      DR: (own ?? dict({})).with({ Font: fonts.with(more) }),
+      ...(old.has('DA') || !source_?.has('DA') ? {} : { DA: from.at(source_, 'DA') }),
+      ...(from.at(source_, 'NeedAppearances') !== true ? {} : { NeedAppearances: true }),
+    });
+  }
+  if (copied.layers.length) {
+    const old = view?.dict(root.raw('OCProperties')) ?? dict({ D: dict({}) });
+    const config = (view ? view.dict(old.raw('D')) : null) ?? dict({});
+    const refs = copied.layers.map((layer) => layer.ref);
+    const off = copied.layers.filter((layer) => layer.off).map((layer) => layer.ref);
+    set.OCProperties = old.with({
+      OCGs: [...(view?.list(old.raw('OCGs')) ?? []), ...refs],
+      D: config.with({ OFF: [...(view?.list(config.raw('OFF')) ?? []), ...off], ON: [...(view?.list(config.raw('ON')) ?? []), ...copied.layers.filter((layer) => !layer.off).map((layer) => layer.ref)] }),
+    });
+  }
+  return set;
+}
+
+function insertPages(change: Change, op: PdfOp & { kind: 'insertPages' }): void {
+  checkPages(change.view);
+  let from: View;
+  try {
+    from = openView(op.data);
+  } catch (err) {
+    if (err instanceof EngineRefusal) return blocked(err instanceof Damaged ? 'The other PDF has errors in its structure. Its pages cannot be inserted.' : `The other PDF: ${err.message}`);
+    throw err;
+  }
+  checkPages(from);
+  const all = from.pages();
+  const pages = (op.take ?? all.map((_, i) => i)).map((i) => all[i] ?? invalid('The other PDF does not have this page.'));
+  if (!pages.length) return;
+  if (new Set(pages).size !== pages.length) invalid();
+  const sink: Sink = { reserve: () => change.add(null), fill: (ref, value) => change.set(ref.num, value) };
+  const copied = copyPages(from, pages, sink);
+  // Two fields with one name would be the same field: the new ones get a number.
+  const form = change.view.dict(change.view.root().dict.raw('AcroForm'));
+  const names = new Set(change.view.list(form?.raw('Fields')).map((ref) => decodeText(change.view.at(change.view.dict(ref), 'T'))));
+  for (const field of copied.fields) {
+    let free = field.name;
+    for (let i = 2; names.has(free); i++) free = `${field.name}_${i}`;
+    names.add(free);
+    const set: Record<string, Obj | undefined> = free === field.name ? {} : { T: encodeText(free) };
+    // Values the field took from its own form.
+    const other = from.dict(from.root().dict.raw('AcroForm'));
+    for (const key of ['DA', 'Q']) if (!field.dict.has(key) && other?.has(key)) set[key] = from.at(other, key);
+    if (Object.keys(set).length) change.edit(field.ref.num, set);
+  }
+  const copyValue = (value: Obj): Obj => copyLoose(from, value, sink);
+  const root = change.view.root();
+  const set = catalogWith(change.view, root.dict, from, copied, copyValue);
+  if (Object.keys(set).length) change.edit(root.num, set);
+  const before = op.before === null ? null : pageOf(change.view, op.before);
+  keepLabels(change, () => putIn(change, copied.pages.map((ref) => ({ num: ref.num, parent: -1, inherited: {} })), before));
+  for (const ref of copied.pages) change.touched.add(ref.num);
+}
+
+/** Copies one value (a font) with all it uses. */
+function copyLoose(from: View, value: Obj, sink: Sink): Obj {
+  const map = new Map<number, Ref>();
+  const copy = (v: Obj): Obj => {
+    if (v instanceof Ref) {
+      let ref = map.get(v.num);
+      if (!ref) {
+        map.set(v.num, (ref = sink.reserve()));
+        const target = from.object(v.num);
+        sink.fill(ref, target instanceof Stream ? new Stream(copy(target.dict) as Dict, target.data) : copy(target));
+      }
+      return ref;
+    }
+    if (Array.isArray(v)) return v.map(copy);
+    if (v instanceof Dict) return dict(Object.fromEntries([...v.map].map(([key, item]) => [key, copy(item)])));
+    return v;
+  };
+  return copy(value);
+}
+
+/** A new PDF with only these pages: nothing of the other pages is in it. Bookmarks and page labels stay behind. */
+function extractPages(view: View, ids: string[]): Uint8Array {
+  checkPages(view);
+  const wanted = new Set(pagesOf(view, ids).map((page) => page.num));
+  const pages = view.pages().filter((page) => wanted.has(page.num));
+  if (!pages.length) invalid();
+  const objects: Obj[] = [null, null]; // 1 = catalog, 2 = page tree
+  const sink: Sink = {
+    reserve: () => refOf(objects.push(null)),
+    fill: (ref, value) => {
+      objects[ref.num - 1] = value;
+    },
+  };
+  const copied = copyPages(view, pages, sink);
+  for (const ref of copied.pages) objects[ref.num - 1] = (objects[ref.num - 1] as Dict).with({ Parent: refOf(2) });
+  const old = view.root().dict;
+  const keep: Record<string, Obj | undefined> = {};
+  for (const key of ['Lang', 'ViewerPreferences', 'PageLayout']) if (old.has(key)) keep[key] = copyLoose(view, old.raw(key)!, sink);
+  objects[1] = dict({ Type: name('Pages'), Kids: copied.pages, Count: pages.length });
+  const da = view.at(view.dict(old.raw('AcroForm')), 'DA');
+  const more = catalogWith(null, dict({}), view, copied, (value) => copyLoose(view, value, sink));
+  if (more.AcroForm instanceof Dict && da !== null) more.AcroForm = more.AcroForm.with({ DA: da });
+  objects[0] = dict({ Type: name('Catalog'), Pages: refOf(2), ...keep, ...more });
+  const info = view.dict(view.file.trailer.raw('Info'));
+  const title = view.at(info, 'Title');
+  const head = latin1('%PDF-1.7\n%\xe2\xe3\xcf\xd3\n');
+  if (title instanceof Str) objects.push(dict({ Title: title }));
+  const body = writeObjects(
+    objects.map((value, i) => [i + 1, 0, objectBytes(value, undefined, false)]),
+    head.length,
+    { Root: refOf(1), ...(title instanceof Str ? { Info: refOf(objects.length) } : {}) },
+    false,
+    objects.length + 1,
+  );
+  return plainBytes(Buffer.concat([head, body]));
+}
+
+const plainBytes = (buf: Buffer): Uint8Array => new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+
+// ===== CHECKING AN OP =====
+
+const LIMIT = { ids: 20_000, points: 150_000, text: 100_000, author: 200 };
+
+type Raw = Record<string, unknown>;
+const oneOf = <T extends string | number>(value: unknown, ...allowed: T[]): T => (allowed.includes(value as T) ? (value as T) : invalid());
+/** Rounded as it is written, so that the open document and the saved file have the same numbers. */
+const numberIn = (value: unknown, min: number, max: number): number => (typeof value === 'number' && value >= min && value <= max ? round(value) : invalid());
+const place = (value: unknown): number => numberIn(value, -1e6, 1e6);
+const textOf = (value: unknown, max: number): string => (typeof value === 'string' && value.length <= max && !value.includes('\0') ? value : invalid());
+const idText = (value: unknown): string => (typeof value === 'string' && /^\d{1,7}R\d{0,5}$/.test(value) ? value : invalid());
+const idList = (value: unknown): string[] => (Array.isArray(value) && value.length > 0 && value.length <= LIMIT.ids ? value.map(idText) : invalid());
+const places = (value: unknown, min: number): number[] => (Array.isArray(value) && value.length >= min && value.length <= LIMIT.points ? value.map(place) : invalid());
+const flag = (value: unknown): boolean => (typeof value === 'boolean' ? value : invalid());
+const bytesOf = (value: unknown): Uint8Array => (value instanceof Uint8Array && value.length > 0 ? value : invalid());
+const colorOf = (value: unknown): PdfColor => {
+  if (!Array.isArray(value) || value.length !== 3) return invalid();
+  return value.map((v) => numberIn(v, 0, 1)) as PdfColor;
+};
+const rectOf = (value: unknown): PdfRect => {
+  const [x1, y1, x2, y2, more] = places(value, 4);
+  return more === undefined && x2 - x1 >= 1 && y2 - y1 >= 1 ? [x1, y1, x2, y2] : invalid();
+};
+const pictureOf = (value: unknown): PdfTextPicture => {
+  if (typeof value !== 'object' || value === null) return invalid();
+  const { data, width, height } = value as Raw;
+  return { data: bytesOf(data), width: numberIn(width, 0.1, 20_000), height: numberIn(height, 0.1, 20_000) };
+};
+
+/** Only the optional keys that are set. */
+function optional<T extends object>(raw: Raw, checks: { [K in keyof T]-?: (value: unknown) => T[K] }): Partial<T> {
+  const out: Partial<T> = {};
+  for (const key of Object.keys(checks) as (keyof T & string)[]) if (raw[key] !== undefined) out[key] = checks[key](raw[key]);
+  return out;
+}
+const STAMP = { author: (v: unknown) => textOf(v, LIMIT.author), date: (v: unknown) => (Number.isInteger(v) && (v as number) >= 0 && (v as number) < 253402300800000 ? (v as number) : invalid()) };
+const STYLE = {
+  size: (v: unknown) => numberIn(v, 1, 1000),
+  font: (v: unknown) => oneOf<PdfFont>(v, 'sans', 'serif', 'mono'),
+  bold: flag,
+  italic: flag,
+  align: (v: unknown) => oneOf(v, ...ALIGN),
+};
+const opacityOf = (v: unknown): number => numberIn(v, 0.05, 1);
+const widthOf = (v: unknown): number => numberIn(v, 0.1, 100);
+const noteText = (v: unknown): string => textOf(v, LIMIT.text);
+const angleOf = (v: unknown): number => oneOf(v, 0, 90, 180, 270);
+
+function parseOp(raw: Raw): PdfOp {
+  const kind = oneOf(raw.kind, ...PDF_OPS);
+  switch (kind) {
+    case 'setField': {
+      const value = typeof raw.value === 'boolean' ? raw.value : Array.isArray(raw.value) && raw.value.length <= LIMIT.ids ? raw.value.map(noteText) : noteText(raw.value);
+      return { kind, id: idText(raw.id), value, ...optional<{ picture: PdfTextPicture }>(raw, { picture: pictureOf }) };
+    }
+    case 'addMarkup': {
+      const quadsOf = (value: unknown): number[] => {
+        const quads = places(value, 8);
+        return quads.length % 8 ? invalid() : quads;
+      };
+      const more = (v: unknown): { page: string; quads: number[] }[] => (Array.isArray(v) && v.length <= 1000 ? v.map((part: Raw | null) => ({ page: idText(part?.page), quads: quadsOf(part?.quads) })) : invalid());
+      return { kind, page: idText(raw.page), style: oneOf(raw.style, 'highlight', 'underline', 'strikeout'), quads: quadsOf(raw.quads), color: colorOf(raw.color), ...optional(raw, { more, opacity: opacityOf, text: noteText, ...STAMP }) };
+    }
+    case 'addText':
+      return { kind, page: idText(raw.page), rect: rectOf(raw.rect), text: noteText(raw.text), color: colorOf(raw.color), ...optional(raw, { rotate: angleOf, picture: pictureOf, ...STYLE, ...STAMP }) };
+    case 'addInk': {
+      if (!Array.isArray(raw.paths) || !raw.paths.length || raw.paths.length > 10_000) return invalid();
+      const paths = raw.paths.map((path) => places(path, 2));
+      if (paths.some((path) => path.length % 2)) return invalid();
+      return { kind, page: idText(raw.page), paths, color: colorOf(raw.color), width: widthOf(raw.width), ...optional(raw, { opacity: opacityOf, text: noteText, ...STAMP }) };
+    }
+    case 'addImage':
+      return { kind, page: idText(raw.page), rect: rectOf(raw.rect), data: bytesOf(raw.data), ...optional(raw, { rotate: angleOf, text: noteText, ...STAMP }) };
+    case 'addNote': {
+      const at = places(raw.at, 2);
+      if (at.length !== 2) return invalid();
+      return { kind, page: idText(raw.page), at: [at[0], at[1]], text: noteText(raw.text), ...optional(raw, { color: colorOf, ...STAMP }) };
+    }
+    case 'changeAnnot':
+      return { kind, id: idText(raw.id), ...optional(raw, { text: noteText, color: colorOf, opacity: opacityOf, width: widthOf, rect: rectOf, picture: pictureOf, ...STYLE, date: STAMP.date }) };
+    case 'moveAnnots':
+      return { kind, ids: idList(raw.ids), dx: place(raw.dx), dy: place(raw.dy) };
+    case 'deleteAnnots':
+      return { kind, ids: idList(raw.ids) };
+    case 'rotatePages':
+      return { kind, pages: idList(raw.pages), by: oneOf(raw.by, 90, 180, 270) };
+    case 'deletePages':
+      return { kind, pages: idList(raw.pages) };
+    case 'movePages':
+      return { kind, pages: idList(raw.pages), before: raw.before === null ? null : idText(raw.before) };
+    case 'insertPages': {
+      const take = (v: unknown): number[] => (Array.isArray(v) && v.length > 0 && v.length <= LIMIT.ids && v.every((i) => Number.isInteger(i) && i >= 0) ? (v as number[]) : invalid());
+      return { kind, data: bytesOf(raw.data), before: raw.before === null ? null : idText(raw.before), ...optional<{ take: number[] }>(raw, { take }) };
+    }
+  }
+}
+
+function runOp(change: Change, op: PdfOp): void {
+  switch (op.kind) {
+    case 'setField': return setField(change, op);
+    case 'addMarkup': return addMarkup(change, op);
+    case 'addText': return addText(change, op);
+    case 'addInk': return addInk(change, op);
+    case 'addImage': return addImage(change, op);
+    case 'addNote': return addNote(change, op);
+    case 'changeAnnot': return changeAnnot(change, op);
+    case 'moveAnnots': return moveAnnots(change, [...new Set(op.ids)], op.dx, op.dy);
+    case 'deleteAnnots': return deleteAnnots(change, [...new Set(op.ids)]);
+    case 'rotatePages': return rotatePages(change, op.pages, op.by);
+    case 'deletePages': return deletePages(change, op.pages);
+    case 'movePages': return movePages(change, op.pages, op.before);
+    case 'insertPages': return insertPages(change, op);
+  }
+}
+
+// ===== OPENING, BUILDING, CHECKING =====
+
+/** Opens a file as a base for changes; refuses what cannot be changed safely. */
+function openView(bytes: Uint8Array): View {
+  const file = new PdfFile(bytes);
+  if (file.encrypted) blocked('This PDF is protected (encrypted). FileStudio can show it, but not change it.');
+  const view = new View(file, new Map());
+  const root = view.root().dict;
+  if (root.has('Perms')) blocked('This PDF is digitally signed or has special rights from Adobe. A change would break them.');
+  const pages = view.pages();
+  if (!pages.length) throw new Damaged('no pages');
+  if (view.number(view.dict(root.raw('Pages'))?.raw('Count'), -1) !== pages.length) throw new Damaged('wrong number of pages');
+  const signed = 'This PDF is digitally signed. A change would make the signature invalid.';
+  const seen = new Set<number>();
+  const walk = (ref: Obj, depth = 0): void => {
+    if (depth > MAX_DEPTH) throw new Damaged('nested too deeply');
+    if (ref instanceof Ref) {
+      if (seen.has(ref.num)) return;
+      seen.add(ref.num);
+    }
+    const field = view.dict(ref);
+    if (!field) return;
+    if (isName(view.at(field, 'FT'), 'Sig') && view.at(field, 'V') !== null) blocked(signed);
+    if (seen.size < 200_000) for (const kid of view.list(field.raw('Kids'))) walk(kid, depth + 1);
+  };
+  for (const field of view.list(view.dict(root.raw('AcroForm'))?.raw('Fields'))) walk(field);
+  // A signature a field does not lead to. The bytes it covers are always written like this, outside of packed objects.
+  if (file.buf.includes('/ByteRange')) blocked(signed);
+  // Every page can be read, and its list of comments too: a problem shows up now and not in the middle of an edit.
+  let annots = 0;
+  for (const page of pages) {
+    view.pageBox(page);
+    const list = view.annots(page.num);
+    if ((annots += list.length) > MAX_ANNOTS) blocked('This PDF has too many comments and form fields to be edited here.');
+    for (const id of list) if (id !== null) view.object(id);
+    // What the page draws with: a broken reference in it must be known before new objects get their numbers.
+    const resources = view.pageValue(page, 'Resources');
+    if (resources instanceof Dict) for (const value of resources.map.values()) view.value(value);
+  }
+  return view;
+}
+
+/** The new objects that have to be written: they differ from the file and something in use leads to them. */
+function changedObjects(view: View): [num: number, value: Obj][] {
+  const { file, changed } = view;
+  const out: [number, Obj][] = [];
+  const seen = new Set<number>();
+  const queue: number[] = [];
+  const see = (value: Obj): void => eachRef(value, (ref) => {
+    if (ref.num >= file.next && !seen.has(ref.num) && changed.has(ref.num)) {
+      seen.add(ref.num);
+      queue.push(ref.num);
+    }
+  });
+  for (const [id, value] of changed) {
+    if (id >= file.next || same(value, file.get(id))) continue;
+    out.push([id, value]);
+    see(value);
+  }
+  while (queue.length) {
+    const id = queue.pop()!;
+    const value = changed.get(id)!;
+    out.push([id, value]);
+    see(value);
+  }
+  return out;
+}
+
+const same = (a: Obj, b: Obj): boolean =>
+  a === b || (a instanceof Stream || b instanceof Stream ? a instanceof Stream && b instanceof Stream && a.data === b.data && source(a.dict) === source(b.dict) : source(a, undefined, false) === source(b, undefined, false));
+
+/** The file with the changes after it. No change = the very bytes that were opened. */
+function buildFile(view: View, onYield?: () => void): Buffer {
+  const { file } = view;
+  const objects = changedObjects(view);
+  if (!objects.length) return file.buf;
+  const written = objects.map(([id, value]): [number, number, Buffer] => {
+    onYield?.();
+    return [id, file.gen(id), objectBytes(value)];
+  });
+  const last = file.buf[file.buf.length - 1];
+  const gap = last === 10 || last === 13 ? Buffer.alloc(0) : latin1('\n');
+  const trailer: Record<string, Obj | undefined> = {};
+  for (const [key, value] of file.trailer.map) {
+    if (!['Size', 'Prev', 'XRefStm', 'Type', 'W', 'Index', 'Length', 'Filter', 'DecodeParms', 'DL', 'F', 'FFilter', 'FDecodeParms'].includes(key)) trailer[key] = value;
+  }
+  trailer.Prev = file.startXref;
+  const id = file.trailer.raw('ID');
+  if (Array.isArray(id) && id.length === 2) {
+    const hash = createHash('sha256');
+    for (const [, , body] of written) hash.update(body);
+    trailer.ID = [id[0], new Str(hash.digest().toString('latin1', 0, 16))];
+  }
+  const at = file.buf.length + gap.length - file.start;
+  if (at > 0xffffffff || (!file.usesStream && at > 9_999_999_999)) throw new Error('the file is too large');
+  const next = Math.max(file.next, file.highest + 1, ...[objects.reduce((max, [num_]) => Math.max(max, num_), 0) + 1]);
+  return Buffer.concat([file.buf, gap, writeObjects(written, at, trailer, file.usesStream, next)]);
+}
+
+class Snapshot implements EngineSnapshot {
+  constructor(private readonly view: View) {}
+
+  async build(o: EngineRunOptions): Promise<EngineBuild> {
+    return { bytes: plainBytes(buildFile(this.view, () => o.onYield())), incremental: true };
+  }
+
+  async verify(bytes: Uint8Array, o: EngineRunOptions): Promise<void> {
+    checkBuilt(this.view, bytes, () => o.onYield());
+  }
+}
+
+function checkBuilt(view: View, bytes: Uint8Array, onYield?: () => void): void {
+  const fail = (what: string): never => {
+    throw new Error(`the new PDF is not right: ${what}`);
+  };
+  const { file } = view;
+  if (bytes.length < file.buf.length || file.buf.compare(bytes, 0, file.buf.length) !== 0) fail('its old content changed');
+  const after = openView(bytes); // strict, with nothing taken from the open document
+  onYield?.();
+  const written = new Map(changedObjects(view));
+  for (const [id, value] of written) {
+    onYield?.();
+    const now = after.object(id);
+    const equal = value instanceof Stream && now instanceof Stream ? Buffer.compare(value.data, now.data) === 0 && source(value.dict, undefined, false) === source(now.dict, undefined, false) : source(value, undefined, false) === source(now, undefined, false);
+    if (!equal) fail(`object ${id}`);
+  }
+  for (const [id, entry] of file.entries) {
+    const now = after.file.entries.get(id);
+    if (!written.has(id) && (!now || now.at !== entry.at || now.gen !== entry.gen || now.packed !== entry.packed)) fail(`object ${id} moved`);
+  }
+  if (JSON.stringify(pageInfos(after)) !== JSON.stringify(pageInfos(view))) fail('its pages');
+  onYield?.();
+  if (JSON.stringify(readContents(after)) !== JSON.stringify(readContents(view))) fail('its comments or form');
+}
+
+// ===== ENGINE =====
+
+interface StepData {
+  before: Map<number, Obj | undefined>;
+  after: Map<number, Obj>;
+  touched: number[];
+  pagesChanged: boolean;
+}
+
+class PdfEngine implements EditEngine<PdfOp, PdfChange> {
+  readonly ops = PDF_OPS;
+  private readonly objects = new Map<number, Obj>();
+  private next: number;
+  private readonly file: PdfFile;
+  private id: string | undefined;
+
+  constructor(base: View) {
+    this.file = base.file;
+    this.next = base.file.next;
+  }
+
+  parse(raw: Record<string, unknown>): PdfOp {
+    return parseOp(raw);
+  }
+
+  apply(op: PdfOp): EngineStep<PdfChange> | null {
+    const change = new Change(this.file, this.objects, this.next);
+    try {
+      runOp(change, op);
+      if (!change.before.size || !(change.touched.size || change.pagesChanged)) {
+        restore(this.objects, change.before);
+        return null;
+      }
+      const after = new Map([...change.before.keys()].map((id) => [id, this.objects.get(id)!]));
+      const data: StepData = { before: change.before, after, touched: [...change.touched], pagesChanged: change.pagesChanged };
+      const step = { label: LABELS[op.kind], change: this.change(data), undo: data };
+      this.next = change.next; // numbers are not used twice, also not after an undo
+      return step;
+    } catch (err) {
+      restore(this.objects, change.before);
+      throw err;
+    }
+  }
+
+  undo(step: EngineStep<PdfChange>): PdfChange {
+    const data = step.undo as StepData;
+    restore(this.objects, data.before);
+    return this.change(data);
+  }
+
+  redo(step: EngineStep<PdfChange>): PdfChange {
+    const data = step.undo as StepData;
+    restore(this.objects, data.after);
+    return this.change(data);
+  }
+
+  private view(): View {
+    return new View(this.file, this.objects);
+  }
+
+  private change({ touched, pagesChanged }: StepData): PdfChange {
+    const view = this.view();
+    return { ...(pagesChanged ? { pages: pageInfos(view) } : {}), contents: readContents(view, new Set(touched)) };
+  }
+
+  model(): PdfEditModel {
+    const view = this.view();
+    const xfa = xfaReason(view);
+    const sums = calculated(view);
+    this.id ??= createHash('sha256').update(this.file.buf).digest('hex');
+    return { file: { size: this.file.buf.length, id: this.id }, pages: pageInfos(view), contents: readContents(view), ...(sums.length ? { calculated: sums } : {}), ...(xfa ? { formLocked: xfa, pagesLocked: xfa } : {}) };
+  }
+
+  /**
+   * `file`: the part after the old bytes (`tail`), so that the page can show the edited state: its own bytes up to `base`, then
+   * the tail. `base`: all the old bytes, for a page that has others. `extract`: a new PDF with only the given pages.
+   */
+  read(query: Record<string, unknown>): { base: number; tail: Uint8Array } | { data: Uint8Array } {
+    if (query.kind === 'file') {
+      const bytes = buildFile(this.view());
+      return { base: this.file.buf.length, tail: new Uint8Array(bytes.subarray(this.file.buf.length)) };
+    }
+    if (query.kind === 'base') return { data: new Uint8Array(this.file.buf) };
+    if (query.kind === 'extract') return { data: extractPages(this.view(), idList(query.pages)) };
+    return invalid();
+  }
+
+  snapshot(): EngineSnapshot {
+    return new Snapshot(new View(this.file, new Map(this.objects)));
+  }
+}
+
+function restore(objects: Map<number, Obj>, values: ReadonlyMap<number, Obj | undefined>): void {
+  for (const [id, value] of values) {
+    if (value === undefined) objects.delete(id);
+    else objects.set(id, value);
+  }
+}
+
+/** Opens a PDF for editing. Throws EngineRefusal with the reason for a file that stays view-only. */
+export async function openPdfEngine(base: Uint8Array, context: EngineContext): Promise<EditEngine<PdfOp, PdfChange>> {
+  try {
+    return new PdfEngine(openView(base));
+  } catch (err) {
+    if (err instanceof Damaged) context.log('info', `[pdf] ${context.fileName} is view-only: ${err.detail}`);
+    throw err;
+  }
+}

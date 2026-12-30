@@ -61,10 +61,11 @@ H.suite('Word, PDF and PowerPoint: look', ({ test }) => {
       assert.equal((await menu(view))[4][2], 'true', 'the menu shows what is on');
     }));
 
+  // (the switch Preview | Edit of a PDF stays away until the host says whether the file can be edited)
   test('a wide panel has every tool in the bar and no "More"', async (h) => {
     for (const host of [pdf(), pptx()]) {
       await h.use(host, { width: 900 }, async (view) => {
-        assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-bar button')].filter((b) => !b.offsetParent).map((b) => b.title)), ['More']);
+        assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-bar button')].filter((b) => !b.offsetParent && !b.closest('.pdf-modes')).map((b) => b.title)), ['More']);
       });
     }
   });

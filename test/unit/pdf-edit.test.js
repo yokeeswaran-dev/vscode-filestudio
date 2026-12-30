@@ -1,0 +1,532 @@
+// The edit engine of PDF files (src/renderers/pdf-edit.ts). Every result is opened again with pdf.js, which shares no code with it.
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const zlib = require('node:zlib');
+const { openPdfEngine } = require('../.out/pdf-edit.js');
+const { pdfPlainText } = require('../.out/pdf.js');
+const F = require('./helpers/pdf-files.js');
+
+const RUN = { purpose: 'save', onYield() {} };
+const LAYOUTS = { table: {}, stream: { layout: 'stream' }, 'CRLF, bytes before and after': { eol: '\r\n', before: 'junk\r\n', after: '\r\n' } };
+const open = (bytes) => openPdfEngine(new Uint8Array(bytes), { fileName: 'a.pdf', log() {} });
+const run = (engine, op) => engine.apply(engine.parse(op));
+const red = [1, 0, 0];
+
+/** Builds, lets the engine check it, checks the old bytes, and returns the new file. */
+async function save(engine, base) {
+  const snapshot = engine.snapshot();
+  const { bytes, incremental } = await snapshot.build(RUN);
+  assert.equal(incremental, true);
+  assert.equal(Buffer.compare(Buffer.from(bytes.subarray(0, base.length)), Buffer.from(base)), 0, 'the old bytes are the start of the new file');
+  await snapshot.verify(bytes, RUN);
+  return bytes;
+}
+
+/** What pdf.js finds in a file. */
+async function seen(bytes, fn) {
+  const lib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const task = lib.getDocument({ data: new Uint8Array(bytes), verbosity: 0, useSystemFonts: false, stopAtErrors: true });
+  const doc = await task.promise;
+  try {
+    return await fn(doc, lib);
+  } finally {
+    await task.destroy();
+  }
+}
+const annots = (bytes, page = 1) => seen(bytes, async (doc) => (await doc.getPage(page)).getAnnotations());
+const pageTexts = (bytes) =>
+  seen(bytes, async (doc) => {
+    const out = [];
+    for (let i = 1; i <= doc.numPages; i++) out.push((await (await doc.getPage(i)).getTextContent()).items[0]?.str);
+    return out;
+  });
+/** The drawing commands of a page with its annotations: fails when an appearance cannot be read. */
+const drawn = (bytes, page = 1) => seen(bytes, async (doc, lib) => (await (await doc.getPage(page)).getOperatorList({ annotationMode: lib.AnnotationMode.ENABLE })).fnArray.length);
+
+function png(width, height, kind = 6) {
+  const crc = (b) => { const o = Buffer.alloc(4); o.writeUInt32BE(zlib.crc32(b)); return o; };
+  const chunk = (type, body) => { const t = Buffer.concat([Buffer.from(type), body]); const l = Buffer.alloc(4); l.writeUInt32BE(body.length); return Buffer.concat([l, t, crc(t)]); };
+  const n = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[kind];
+  const raw = Buffer.alloc((width * n + 1) * height);
+  for (let y = 0; y < height; y++) {
+    raw[y * (width * n + 1)] = y % 5; // every line filter
+    for (let x = 0; x < width * n; x++) raw[y * (width * n + 1) + 1 + x] = (x * 7 + y * 13) & (kind === 3 ? 1 : 255);
+  }
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(width, 0);
+  head.writeUInt32BE(height, 4);
+  head.set([8, kind, 0, 0, 0], 8);
+  return new Uint8Array(Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), chunk('IHDR', head), ...(kind === 3 ? [chunk('PLTE', Buffer.from([255, 0, 0, 0, 0, 255]))] : []), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]));
+}
+
+for (const [title, layout] of Object.entries(LAYOUTS)) {
+  test(`${title}: nothing edited = the very same bytes; the model shows pages, comments and fields`, async () => {
+    const base = F.rich(layout);
+    const engine = await open(base);
+    const built = await engine.snapshot().build(RUN);
+    assert.equal(Buffer.compare(Buffer.from(built.bytes), base), 0);
+    const model = structuredClone(engine.model());
+    assert.deepEqual(model.pages.map((p) => [p.label, p.rotate, p.box.slice(2)]), [['i', 0, [612, 792]], ['ii', 0, [612, 792]], ['1', 0, [400, 300]], ['2', 90, [612, 792]], ['3', 90, [612, 792]]]);
+    const [one, two] = model.contents;
+    assert.deepEqual(one.fields.map((f) => [f.name, f.type, f.value]), [
+      ['name', 'text', 'old name'], ['address', 'text', ''], ['agree', 'check', ''], ['choice', 'radio', 'a'], ['country', 'combo', 'in'], ['langs', 'list', ''], ['locked', 'text', 'read only'],
+    ]);
+    assert.equal(one.fields[0].maxLength, 40);
+    assert.match(one.fields[6].locked, /read-only/);
+    assert.deepEqual(one.fields[3].boxes.map((b) => b.state), ['a', 'b']);
+    assert.deepEqual(two.annots.map((a) => [a.type, a.text, a.own]), [['note', 'An old note', false], ['highlight', '', false]]);
+  });
+
+  test(`${title}: every kind of edit is in the file for pdf.js, and undoing all gives the same bytes`, async () => {
+    const base = F.rich(layout);
+    const engine = await open(base);
+    const model = engine.model();
+    const [p1, p2] = model.pages.map((p) => p.id);
+    const field = (n) => model.contents[0].fields.find((f) => f.name === n);
+    const steps = [];
+    const act = (op) => { const step = run(engine, op); assert.ok(step, op.kind); steps.push(step); return step; };
+    act({ kind: 'setField', id: field('name').id, value: 'New (name) \\ é€' });
+    act({ kind: 'setField', id: field('address').id, value: 'Line 1\nLine 2 that is long enough to need a second line in this box' });
+    act({ kind: 'setField', id: field('agree').id, value: true });
+    act({ kind: 'setField', id: field('choice').boxes[1].id, value: true });
+    act({ kind: 'setField', id: field('country').id, value: 'fr' });
+    act({ kind: 'setField', id: field('langs').id, value: ['Tamil', 'Hindi'] });
+    const quads = [72, 736, 200, 736, 72, 716, 200, 716];
+    act({ kind: 'addMarkup', page: p1, style: 'highlight', quads, color: [1, 1, 0], opacity: 0.6, text: 'why?' });
+    act({ kind: 'addMarkup', page: p1, style: 'underline', quads, color: red });
+    act({ kind: 'addMarkup', page: p1, style: 'strikeout', quads, color: red });
+    act({ kind: 'addText', page: p2, rect: [100, 300, 300, 320], text: 'Typed text\nsecond (line)', color: [0, 0, 1], size: 14, bold: true, align: 'center', date: 1767225600000, author: 'தமிழ்' });
+    act({ kind: 'addInk', page: p2, paths: [[10, 10, 20, 30, 40, 10], [50, 50]], color: red, width: 3 });
+    act({ kind: 'addImage', page: p2, rect: [300, 300, 400, 380], data: png(6, 5), text: 'a picture' });
+    act({ kind: 'addNote', page: p2, at: [50, 700], text: 'A note: தமிழ்' });
+    const bytes = await save(engine, base);
+
+    const one = await annots(bytes, 1);
+    const by = (n) => one.filter((a) => a.fieldName === n);
+    assert.equal(by('name')[0].fieldValue, 'New (name) \\ é€');
+    assert.equal(by('agree')[0].fieldValue, 'Yes');
+    assert.deepEqual(by('choice').map((a) => a.fieldValue), ['b', 'b']);
+    assert.deepEqual(by('country')[0].fieldValue, ['fr']);
+    assert.deepEqual(by('langs')[0].fieldValue, ['Tamil', 'Hindi']);
+    const marks = one.filter((a) => a.quadPoints && a.subtype !== 'Link');
+    assert.deepEqual(marks.map((a) => a.subtype), ['Highlight', 'Underline', 'StrikeOut']);
+    assert.equal(marks[0].contentsObj.str, 'why?');
+    const two = (await annots(bytes, 2)).filter((a) => a.subtype !== 'Popup');
+    assert.deepEqual(two.map((a) => a.subtype), ['Link', 'Link', 'Text', 'Highlight', 'FreeText', 'Ink', 'Stamp', 'Text']);
+    assert.deepEqual(two[4].textContent, ['Typed text', 'second (line)']);
+    assert.equal(two[4].titleObj.str, 'தமிழ்');
+    assert.equal(two[4].modificationDate, 'D:20260101000000Z');
+    assert.equal(two[7].contentsObj.str, 'A note: தமிழ்');
+    assert.ok((await drawn(bytes, 1)) > 20);
+    assert.ok((await drawn(bytes, 2)) > 20);
+    // What nobody edited is still there.
+    await seen(bytes, async (doc) => {
+      assert.equal((await doc.getOutline()).length, 2);
+      assert.deepEqual(await doc.getPageLabels(), ['i', 'ii', '1', '2', '3']);
+      assert.ok(await doc.getDestination('last'));
+    });
+
+    // The change of a step is what the model says for its pages.
+    const now = engine.model();
+    assert.deepEqual(steps.at(-1).change.contents, now.contents.filter((c) => c.id === p2));
+    assert.equal(engine.model().contents[1].annots.at(-1).own, true);
+    for (const step of [...steps].reverse()) engine.undo(step);
+    assert.deepEqual(engine.model(), model);
+    assert.equal(Buffer.compare(Buffer.from((await engine.snapshot().build(RUN)).bytes), base), 0);
+    for (const step of steps) engine.redo(step);
+    assert.deepEqual(engine.model(), now);
+    assert.equal(Buffer.compare(Buffer.from((await engine.snapshot().build(RUN)).bytes), Buffer.from(bytes)), 0, 'the same edits give the same bytes');
+  });
+}
+
+test('the file saved by FileStudio can be edited again: everything it added can be changed, moved and deleted', async () => {
+  for (const layout of Object.values(LAYOUTS)) {
+    const base = F.rich(layout);
+    const first = await open(base);
+    const page = first.model().pages[3].id; // turned by 90 degrees
+    run(first, { kind: 'addText', page, rect: [100, 100, 130, 300], text: 'old text', color: [0, 0, 0], rotate: 90, font: 'serif', italic: true });
+    run(first, { kind: 'addInk', page, paths: [[200, 200, 220, 240, 260, 200]], color: red, width: 2 });
+    run(first, { kind: 'addImage', page, rect: [300, 300, 400, 380], data: png(4, 4, 2), rotate: 90 });
+    run(first, { kind: 'addNote', page, at: [50, 700], text: 'note' });
+    run(first, { kind: 'addMarkup', page, style: 'underline', quads: [10, 30, 90, 30, 10, 10, 90, 10], color: red });
+    const saved = await save(first, base);
+
+    const engine = await open(saved);
+    const list = () => engine.model().contents.find((c) => c.id === page)?.annots ?? [];
+    assert.deepEqual(list(), first.model().contents.find((c) => c.id === page).annots, 'the same comments after reopening');
+    const [text, ink, image, note, mark] = list();
+    assert.deepEqual([text.font, text.italic, text.bold, text.rotate, text.own], ['serif', true, false, 90, true]);
+    run(engine, { kind: 'changeAnnot', id: text.id, text: 'new text', size: 20, color: red });
+    run(engine, { kind: 'changeAnnot', id: ink.id, width: 5, rect: [100, 100, 200, 200] });
+    run(engine, { kind: 'changeAnnot', id: image.id, rect: [300, 300, 350, 340] });
+    run(engine, { kind: 'moveAnnots', ids: [note.id, image.id], dx: 5, dy: -7 });
+    run(engine, { kind: 'changeAnnot', id: mark.id, color: [0, 0, 1], text: 'a comment' });
+    const after = list();
+    assert.deepEqual([after[0].text, after[0].size, after[0].color], ['new text', 20, red]);
+    assert.deepEqual(after[1].rect.map(Math.round), [100, 100, 200, 200]);
+    assert.deepEqual(after[2].rect, [305, 293, 355, 333]);
+    assert.deepEqual(after[3].rect, [55, 673, 75, 693]);
+    assert.deepEqual([after[4].text, after[4].color, after[4].quads], ['a comment', [0, 0, 1], mark.quads]);
+    const again = await save(engine, saved);
+    assert.deepEqual((await annots(again, 4)).map((a) => a.subtype), ['FreeText', 'Ink', 'Stamp', 'Text', 'Underline']);
+    assert.ok(await drawn(again, 4));
+    assert.throws(() => run(engine, { kind: 'moveAnnots', ids: [mark.id], dx: 1, dy: 1 }), /stays with its text/);
+    run(engine, { kind: 'deleteAnnots', ids: after.map((a) => a.id) });
+    assert.deepEqual(list(), []);
+    assert.deepEqual(await annots(await save(engine, saved), 4), []);
+  }
+});
+
+test('comments of other programs: deleted with their window, text changed, their look is not drawn again', async () => {
+  const base = F.rich();
+  const engine = await open(base);
+  const [note, mark] = engine.model().contents[1].annots;
+  assert.deepEqual(note.can, ['move', 'text', 'delete']);
+  run(engine, { kind: 'changeAnnot', id: note.id, text: 'changed' });
+  assert.throws(() => run(engine, { kind: 'changeAnnot', id: note.id, color: red }), { name: 'EngineRefusal', code: 'blocked' });
+  assert.equal(engine.model().contents[1].annots[0].text, 'changed');
+  run(engine, { kind: 'deleteAnnots', ids: [note.id] });
+  assert.deepEqual((await annots(await save(engine, base), 2)).map((a) => a.subtype), ['Link', 'Link', 'Highlight']);
+  run(engine, { kind: 'changeAnnot', id: mark.id, color: [0, 1, 0] });
+  await save(engine, base);
+});
+
+test('pages: turn, delete, move; every page keeps its size, turn, name and text', async () => {
+  for (const layout of Object.values(LAYOUTS)) {
+    const base = F.rich({ ...layout, pages: 7 });
+    const engine = await open(base);
+    const start = engine.model().pages;
+    const ids = start.map((p) => p.id);
+    const steps = [];
+    const act = (op) => steps.push(run(engine, op));
+    act({ kind: 'movePages', pages: [ids[5], ids[0]], before: ids[3] });
+    assert.deepEqual(steps[0].change.pages.map((p) => p.id), [1, 2, 0, 5, 3, 4, 6].map((i) => ids[i]));
+    for (const p of engine.model().pages) assert.deepEqual(p, start.find((q) => q.id === p.id), 'a moved page is the same page');
+    assert.deepEqual(await pageTexts(await save(engine, base)), [2, 3, 1, 6, 4, 5, 7].map((n) => `Page ${n} needle`));
+    act({ kind: 'deletePages', pages: [ids[4], ids[5], ids[6], ids[3]] });
+    act({ kind: 'rotatePages', pages: [ids[0], ids[2]], by: 270 });
+    const bytes = await save(engine, base);
+    await seen(bytes, async (doc) => {
+      assert.equal(doc.numPages, 3);
+      assert.deepEqual(await doc.getPageLabels(), ['ii', '1', 'i']);
+      assert.deepEqual([(await doc.getPage(1)).rotate, (await doc.getPage(2)).rotate, (await doc.getPage(3)).rotate], [0, 270, 270]);
+      assert.deepEqual((await doc.getPage(2)).view, [0, 0, 400, 300]);
+      assert.equal((await doc.getOutline()).length, 2);
+    });
+    assert.throws(() => run(engine, { kind: 'deletePages', pages: [ids[0], ids[1], ids[2]] }), /at least one page/);
+    assert.equal(run(engine, { kind: 'movePages', pages: [ids[1]], before: ids[2] }), null);
+    for (const step of steps.reverse()) engine.undo(step);
+    assert.equal(Buffer.compare(Buffer.from((await engine.snapshot().build(RUN)).bytes), base), 0);
+  }
+});
+
+test('pages of another PDF: with their form, links, look; a doubled field name gets a number', async () => {
+  for (const layout of Object.values(LAYOUTS)) {
+    const base = F.rich(layout);
+    const engine = await open(base);
+    const other = F.rich({ layout: 'stream', pages: 4 });
+    const before = engine.model().pages[1].id;
+    const step = run(engine, { kind: 'insertPages', data: new Uint8Array(other), take: [0, 1, 3], before });
+    assert.equal(step.change.pages.length, 8);
+    const bytes = await save(engine, base);
+    assert.deepEqual(await pageTexts(bytes), [1, 1, 2, 4, 2, 3, 4, 5].map((n) => `Page ${n} needle`));
+    await seen(bytes, async (doc) => {
+      assert.deepEqual((await Promise.all([1, 2, 3, 4, 5].map((i) => doc.getPage(i)))).map((p) => p.rotate), [0, 0, 0, 90, 0]);
+      const fields = await doc.getFieldObjects();
+      for (const n of ['name', 'name_2', 'choice_2', 'langs_2']) assert.ok(fields.has ? fields.has(n) : fields[n], n);
+      const copy = await (await doc.getPage(3)).getAnnotations();
+      assert.deepEqual(copy.map((a) => a.subtype).sort(), ['Highlight', 'Link', 'Link', 'Popup', 'Text']);
+      const link = copy.find((a) => a.subtype === 'Link' && a.dest);
+      assert.equal(await doc.getPageIndex(link.dest[0]), 2, 'the link goes to the copied page');
+    });
+    // The copied form works.
+    const page = engine.model().contents.find((c) => c.id === step.change.pages[1].id);
+    run(engine, { kind: 'setField', id: page.fields.find((f) => f.name === 'name_2').id, value: 'second' });
+    assert.equal((await annots(await save(engine, base), 2)).find((a) => a.fieldName === 'name_2').fieldValue, 'second');
+    assert.equal((await annots(await save(engine, base), 1)).find((a) => a.fieldName === 'name').fieldValue, 'old name');
+  }
+});
+
+test('a new file with some pages: only their content is in it', async () => {
+  const base = F.rich();
+  const engine = await open(base);
+  const ids = engine.model().pages.map((p) => p.id);
+  run(engine, { kind: 'addNote', page: ids[1], at: [50, 700], text: 'keep this' });
+  const { data } = engine.read({ kind: 'extract', pages: [ids[3], ids[1]] });
+  assert.deepEqual(await pageTexts(data), ['Page 2 needle', 'Page 4 needle']);
+  assert.ok(!Buffer.from(data).includes('Page 1 needle') && !Buffer.from(data).includes('old name'));
+  const again = await open(data);
+  assert.deepEqual(again.model().pages.map((p) => p.rotate), [0, 90]);
+  assert.equal(again.model().contents[0].annots.at(-1).text, 'keep this');
+  const form = engine.read({ kind: 'extract', pages: [ids[0]] }).data;
+  assert.deepEqual((await open(form)).model().contents[0].fields.map((f) => f.name), engine.model().contents[0].fields.map((f) => f.name));
+  assert.equal((await annots(form)).find((a) => a.fieldName === 'name').fieldValue, 'old name');
+});
+
+test('the tail for the page: old bytes + tail = the file that would be saved', async () => {
+  const base = F.rich({ layout: 'stream' });
+  const engine = await open(base);
+  assert.equal(engine.read({ kind: 'file' }).tail.length, 0);
+  run(engine, { kind: 'rotatePages', pages: [engine.model().pages[0].id], by: 90 });
+  const { base: at, tail } = engine.read({ kind: 'file' });
+  assert.equal(at, base.length);
+  assert.equal(Buffer.compare(Buffer.concat([base, tail]), Buffer.from((await engine.snapshot().build(RUN)).bytes)), 0);
+});
+
+test('text outside Windows-1252 needs a picture of it; the text itself is kept', async () => {
+  assert.equal(pdfPlainText('Grüße – 5 €'), true);
+  assert.equal(pdfPlainText('தமிழ்'), false);
+  const base = F.rich();
+  const engine = await open(base);
+  const page = engine.model().pages[1].id;
+  const op = { kind: 'addText', page, rect: [100, 300, 200, 320], text: 'தமிழ்', color: red };
+  assert.throws(() => run(engine, op), { code: 'invalid' });
+  const field = engine.model().contents[0].fields[0].id;
+  assert.throws(() => run(engine, { kind: 'setField', id: field, value: 'தமிழ்' }), { code: 'invalid' });
+  assert.equal(Buffer.compare(Buffer.from((await engine.snapshot().build(RUN)).bytes), base), 0, 'a refused op leaves nothing behind');
+  run(engine, { ...op, picture: { data: png(40, 10), width: 80, height: 20 } });
+  run(engine, { kind: 'setField', id: field, value: 'தமிழ்', picture: { data: png(40, 10), width: 80, height: 12 } });
+  const bytes = await save(engine, base);
+  assert.equal((await annots(bytes, 2)).find((a) => a.subtype === 'FreeText').contentsObj.str, 'தமிழ்');
+  assert.equal((await annots(bytes, 1)).find((a) => a.fieldName === 'name').fieldValue, 'தமிழ்');
+  const text = engine.model().contents[1].annots.at(-1);
+  assert.deepEqual([text.text, text.rect], ['தமிழ்', [100, 300, 180, 320]]);
+});
+
+test('PNG kinds and JPEG; other data is refused', async () => {
+  const engine = await open(F.plain());
+  const page = engine.model().pages[0].id;
+  const add = (data) => run(engine, { kind: 'addImage', page, rect: [10, 10, 60, 60], data });
+  for (const kind of [0, 2, 3, 4, 6]) assert.ok(add(png(7, 9, kind)));
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0, 17, 8, 0, 9, 0, 7, 3]), Buffer.alloc(30)]);
+  assert.ok(add(new Uint8Array(jpeg)));
+  for (const bad of [Buffer.from('GIF89a'), Buffer.from(png(7, 9)).subarray(0, 60), jpeg.subarray(0, 8)]) assert.throws(() => add(new Uint8Array(bad)), { code: 'invalid' });
+  assert.equal((await annots(await save(engine, F.plain()))).length, 6);
+});
+
+test('files that stay view-only say why', async () => {
+  const refused = (bytes, text) => assert.rejects(open(bytes), (err) => err.name === 'EngineRefusal' && err.code === 'blocked' && text.test(err.message));
+  const cat = (extra, more = []) => F.write([`<< /Type /Catalog /Pages 2 0 R ${extra} >>`, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>', ...more]);
+  await refused(cat('/AcroForm << /Fields [4 0 R] >>', ['<< /FT /Sig /T (s) /V 5 0 R >>', '<< /Type /Sig >>']), /signed/);
+  await refused(cat('', ['<< /Type /Sig /ByteRange [0 1 2 3] >>']), /signed/);
+  await refused(cat('/Perms << >>'), /signed/);
+  await refused(F.plain({ trailer: '/Encrypt << >>' }), /protected/);
+  const plain = F.plain();
+  await refused(plain.subarray(0, plain.length - 30), /small errors/);
+  await refused(Buffer.from(plain.toString('latin1').replace('/Count 1', '/Count 2'), 'latin1'), /small errors/);
+  await refused(Buffer.from(plain.toString('latin1').replace('%PDF-1.7\n', '%PDF-1.7\n%xyz\n'), 'latin1'), /small errors/);
+  // An empty field for a signature is no signature.
+  await open(cat('/AcroForm << /Fields [4 0 R] >>', ['<< /FT /Sig /T (s) >>']));
+  const xfa = await open(cat('/AcroForm << /Fields [] /XFA (x) >>'));
+  assert.match(xfa.model().formLocked, /XFA/);
+  assert.throws(() => run(xfa, { kind: 'rotatePages', pages: ['3R'], by: 90 }), { code: 'blocked' });
+});
+
+test('wrong ops are refused and change nothing', async () => {
+  const base = F.rich();
+  const engine = await open(base);
+  const page = engine.model().pages[0].id;
+  const [name_, , agree, choice, country, langs, locked] = engine.model().contents[0].fields;
+  const quads = [72, 736, 200, 736, 72, 716, 200, 716];
+  const bad = [
+    { kind: 'nothing' }, { kind: 'toString' },
+    { kind: 'addMarkup', page, style: 'highlight', quads: quads.slice(1), color: red }, { kind: 'addMarkup', page, style: 'highlight', quads, color: [2, 0, 0] },
+    { kind: 'addMarkup', page: '999R', style: 'highlight', quads, color: red }, { kind: 'addMarkup', page: '9R', style: 'highlight', quads, color: red }, { kind: 'addMarkup', page: 'x', style: 'highlight', quads, color: red },
+    { kind: 'addText', page, rect: [0, 0, 10], text: 'x', color: red }, { kind: 'addText', page, rect: [5000, 0, 5100, 20], text: 'x', color: red }, { kind: 'addText', page, rect: [0, 0, 50, 20], text: 'x', color: red, rotate: 45 },
+    { kind: 'addInk', page, paths: [[1, 2, 3]], color: red, width: 1 }, { kind: 'addInk', page, paths: [], color: red, width: 1 }, { kind: 'addInk', page, paths: [[1, 2]], color: red, width: 0 },
+    { kind: 'setField', id: name_.id, value: 'x'.repeat(41) }, { kind: 'setField', id: name_.id, value: 'a\nb' }, { kind: 'setField', id: name_.id, value: true }, { kind: 'setField', id: agree.id, value: 'Yes' },
+    { kind: 'setField', id: choice.boxes[0].id, value: false }, { kind: 'setField', id: country.id, value: 'xx' }, { kind: 'setField', id: langs.id, value: ['Klingon'] }, { kind: 'setField', id: locked.id, value: 'x' }, { kind: 'setField', id: page, value: 'x' },
+    { kind: 'deleteAnnots', ids: [] }, { kind: 'deleteAnnots', ids: [name_.id] }, { kind: 'moveAnnots', ids: ['27R'], dx: 1, dy: 1 }, { kind: 'moveAnnots', ids: ['25R'], dx: 9000, dy: 1 },
+    { kind: 'rotatePages', pages: [page], by: 45 }, { kind: 'movePages', pages: [page], before: '1R' }, { kind: 'insertPages', data: new Uint8Array(5), before: null }, { kind: 'insertPages', data: new Uint8Array(F.plain()), take: [1], before: null },
+  ];
+  for (const op of bad) assert.throws(() => run(engine, op), (err) => err.name === 'EngineRefusal' || assert.fail(`${JSON.stringify(op).slice(0, 80)}: ${err.stack}`), JSON.stringify(op).slice(0, 80));
+  for (const op of [{ kind: 'setField', id: name_.id, value: 'old name' }, { kind: 'moveAnnots', ids: ['25R'], dx: 0, dy: 0 }, { kind: 'changeAnnot', id: '25R', text: 'An old note' }, { kind: 'addText', page, rect: [0, 0, 50, 20], text: ' ', color: red }]) assert.equal(run(engine, op), null);
+  assert.equal(Buffer.compare(Buffer.from((await engine.snapshot().build(RUN)).bytes), base), 0);
+});
+
+test('verify finds a wrong file', async () => {
+  const base = F.rich();
+  const engine = await open(base);
+  run(engine, { kind: 'addNote', page: engine.model().pages[0].id, at: [50, 700], text: 'needle in the tail' });
+  const snapshot = engine.snapshot();
+  const { bytes } = await snapshot.build(RUN);
+  const broken = (fn) => { const b = new Uint8Array(bytes); return fn(b) ?? b; };
+  const at = Buffer.from(bytes).lastIndexOf('needle in');
+  await assert.rejects(snapshot.verify(broken((b) => { b[at] = 78; }), RUN));
+  await assert.rejects(snapshot.verify(broken((b) => { b[100] ^= 1; }), RUN));
+  await assert.rejects(snapshot.verify(broken((b) => b.subarray(0, b.length - 20)), RUN));
+  await assert.rejects(snapshot.verify(new Uint8Array(base), RUN));
+  // A snapshot does not see what is edited after it.
+  run(engine, { kind: 'deletePages', pages: [engine.model().pages[0].id] });
+  await snapshot.verify(bytes, RUN);
+});
+
+test('a hybrid file: objects that its table calls free stand in the stream next to it', async () => {
+  // The form of the packed file, but with a table for old readers that knows only the first objects.
+  const packed = F.rich({ layout: 'stream' });
+  const text = packed.toString('latin1');
+  const stream = Number(/startxref\s+(\d+)/.exec(text)[1]);
+  const at = (n) => String(text.search(new RegExp(`\\n${n} 0 obj`)) + 1).padStart(10, '0');
+  const size = Number(/\/Size (\d+)/.exec(text)[1]);
+  const rows = Array.from({ length: size }, (_, n) => (Number(at(n)) > 0 ? `${at(n)} 00000 n \n` : '0000000000 65535 f \n')).join('');
+  const table = packed.length + 1;
+  const base = Buffer.concat([packed, Buffer.from(`\nxref\n0 ${size}\n${rows}trailer\n<< /Size ${size} /Root 1 0 R /XRefStm ${stream} >>\nstartxref\n${table}\n%%EOF\n`, 'latin1')]);
+  const engine = await open(base);
+  assert.equal(engine.model().pages.length, 5);
+  run(engine, { kind: 'addNote', page: engine.model().pages[1].id, at: [50, 700], text: 'hybrid' });
+  const bytes = await save(engine, base);
+  assert.match(Buffer.from(bytes.subarray(base.length)).toString('latin1'), /\nxref\n[\s\S]*\/Prev/);
+  assert.ok((await annots(bytes, 2)).some((a) => a.contentsObj?.str === 'hybrid'));
+});
+
+test('copied pages keep their numbers exactly', async () => {
+  const other = F.plain({ page: '/Resources << /Font << /T3 << /Type /Font /Subtype /Type3 /FontMatrix [0.00048828125 0 0 0.00000012 0 0] >> >> >>' });
+  const engine = await open(F.plain());
+  run(engine, { kind: 'insertPages', data: new Uint8Array(other), before: null });
+  assert.match(Buffer.from(await save(engine, F.plain())).toString('latin1'), /\/FontMatrix \[0\.00048828125 0 0 0\.00000012 0 0\]/);
+});
+
+test('a form like those of Acrobat: old frame kept, font with its own letter table, comb, turned box, one field on two pages', async () => {
+  const look = '0.9 g 0 0 200 20 re f\n/Tx BMC\nq BT /Helv 10 Tf (old) Tj ET Q\nEMC\n1 0 0 RG 0 0 200 20 re S';
+  const box = (rect, page, more) => `<< /Type /Annot /Subtype /Widget /Rect [${rect}] /P ${page} 0 R /F 4 ${more} >>`;
+  const base = F.write([
+    '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] /DA (/Helv 0 Tf 0 g) /DR << /Encoding << /PDFDocEncoding 13 0 R >> /Font << /Helv 12 0 R >> >> >> >>',
+    '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Annots [7 0 R 9 0 R 10 0 R] >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Annots [8 0 R] >>',
+    '<< /T (person) /Kids [6 0 R 9 0 R 10 0 R] >>',
+    '<< /T (name) /Parent 5 0 R /FT /Tx /V (old) /Q 2 /Kids [7 0 R 8 0 R] >>',
+    box('20 300 220 320', 3, '/Parent 6 0 R /AP << /N 11 0 R >>'),
+    box('20 300 120 330', 4, '/Parent 6 0 R /DA (/Helv 9 Tf 0 0 1 rg)'),
+    box('20 200 120 220', 3, '/Parent 5 0 R /T (code) /FT /Tx /Ff 16777216 /MaxLen 5'),
+    box('200 100 220 200', 3, '/Parent 5 0 R /T (turned) /FT /Tx /MK << /R 90 /BC [0 0 0] >>'),
+    { dict: '/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /Helv 12 0 R >> /ProcSet [/PDF /Text] >>', data: Buffer.from(look) },
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Name /Helv /Encoding 13 0 R >>',
+    '<< /Type /Encoding /Differences [24 /breve 128 /bullet 160 /Euro 233 /eacute] >>',
+  ]);
+  const engine = await open(base);
+  const model = engine.model();
+  const [name_, code, turned] = model.contents[0].fields;
+  assert.deepEqual([name_.name, code.name, turned.name], ['person.name', 'person.code', 'person.turned']);
+  assert.deepEqual(model.contents.map((c) => c.fields.find((f) => f.id === name_.id).boxes.map((b) => b.page)), model.pages.map((p) => [p.id]), 'every page lists its own boxes');
+  const step = run(engine, { kind: 'setField', id: name_.id, value: 'caf\u00e9 5 \u20ac' });
+  assert.equal(step.change.contents.length, 2, 'both pages');
+  run(engine, { kind: 'setField', id: code.id, value: 'A1b' });
+  run(engine, { kind: 'setField', id: turned.id, value: 'up' });
+  const bytes = await save(engine, base);
+  await seen(bytes, async (doc, lib) => {
+    const texts = async (n) => {
+      const ops = await (await doc.getPage(n)).getOperatorList({ annotationMode: lib.AnnotationMode.ENABLE });
+      return ops.argsArray.filter((_, i) => ops.fnArray[i] === lib.OPS.showText).map(([glyphs]) => glyphs.filter((g) => typeof g === 'object').map((g) => g.unicode).join(''));
+    };
+    assert.deepEqual(await texts(1), ['caf\u00e9 5 \u20ac', 'A', '1', 'b', 'up']);
+    assert.deepEqual(await texts(2), ['caf\u00e9 5 \u20ac']);
+    assert.equal((await doc.getFieldObjects()).get('person.name')[1].value, 'caf\u00e9 5 \u20ac');
+  });
+  // The frame another program drew is still around the new text.
+  const looks = [...Buffer.from(bytes.subarray(base.length)).toString('latin1').matchAll(/stream\n([\s\S]*?)\nendstream/g)].map((m) => zlib.inflateSync(Buffer.from(m[1], 'latin1')).toString('latin1'));
+  assert.ok(looks.some((l) => l.startsWith('0.9 g 0 0 200 20 re f\n/Tx BMC') && l.endsWith('EMC\n1 0 0 RG 0 0 200 20 re S') && !l.includes('(old)')));
+  if (process.env.FS_PDF_OUT) fs.writeFileSync(path.join(process.env.FS_PDF_OUT, 'acro.pdf'), bytes);
+});
+
+test('every letter the page does not send a picture for can be written with the font of the form, and is read back', async () => {
+  const plain = [];
+  for (let c = 32; c < 0x2200; c++) if (pdfPlainText(String.fromCharCode(c))) plain.push(String.fromCharCode(c));
+  assert.ok(plain.length > 210);
+  for (const encoding of [undefined, '/Encoding /MacRomanEncoding', '/Encoding /WinAnsiEncoding', '']) {
+    const engine = await open(F.acrobatForm(encoding));
+    for (const letter of plain) run(engine, { kind: 'setField', id: '5R', value: `a${letter}b` });
+    run(engine, { kind: 'setField', id: '10R', value: ['yen'] });
+  }
+  const base = F.acrobatForm();
+  const engine = await open(base);
+  const text = 'Total £100 § ¥ «a» ¿¡ • ¶ ¢ “x” ’ – …';
+  run(engine, { kind: 'setField', id: '5R', value: text });
+  const read = await seen(await save(engine, base), async (doc, lib) => {
+    const ops = await (await doc.getPage(1)).getOperatorList({ annotationMode: lib.AnnotationMode.ENABLE });
+    return ops.argsArray.filter((_, i) => ops.fnArray[i] === lib.OPS.showText).map(([glyphs]) => glyphs.filter((g) => typeof g === 'object').map((g) => g.unicode).join(''));
+  });
+  assert.ok(read.includes(text), JSON.stringify(read));
+});
+
+test('hidden boxes of a form are not offered and cannot be filled in; the calculated fields are named', async () => {
+  const engine = await open(F.acrobatForm());
+  const model = engine.model();
+  assert.deepEqual(model.contents[0].fields.map((f) => f.name), ['amount', 'price', 'total', 'coin']);
+  assert.deepEqual(model.calculated, ['total']);
+  for (const id of ['8R', '9R']) assert.throws(() => run(engine, { kind: 'setField', id, value: 'x' }), { code: 'invalid' });
+  assert.equal((await open(F.rich())).model().calculated, undefined);
+});
+
+test('a broken reference never leads to an object that was added', async () => {
+  for (const layout of ['table', 'stream']) {
+    const base = F.write(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Count 1 /Kids [3 0 R] >>', '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im1 6 0 R >> >> /Annots [7 0 R] >>'], { layout });
+    const engine = await open(base);
+    run(engine, { kind: 'addNote', page: '3R', at: [100, 300], text: 'x' });
+    const added = Buffer.from((await save(engine, base)).subarray(base.length)).toString('latin1');
+    const numbers = [...added.matchAll(/(\d+) 0 obj/g)].map((m) => Number(m[1]));
+    assert.ok(numbers.length > 2 && !numbers.includes(6) && !numbers.includes(7), String(numbers));
+    assert.equal(engine.model().contents[0].annots.length, 1);
+  }
+});
+
+test('small files made to keep the engine busy are refused, or read in a moment', async () => {
+  const table = (widths, index, data) => {
+    const head = Buffer.from('%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n');
+    const packed = zlib.deflateSync(data);
+    return Buffer.concat([head, Buffer.from(`4 0 obj\n<< /Type /XRef /W [${widths}] /Index [${index}] /Size 5 /Root 1 0 R /Filter /FlateDecode /Length ${packed.length} >>\nstream\n`), packed, Buffer.from(`\nendstream\nendobj\nstartxref\n${head.length}\n%%EOF\n`)]);
+  };
+  const page = (more) => ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] ${more} >>`];
+  const started = performance.now();
+  const bad = {
+    'rows of no bytes': table('0 0 0', '0 8388607 '.repeat(200), Buffer.alloc(8)),
+    'a table that unpacks to 64 MB': table('1 0 0', '0 8388607 '.repeat(32), Buffer.alloc(64e6)),
+    'data whose length is the data itself': Buffer.from(F.write([...page('/Annots [4 0 R]'), '<< /Length 0 0 R >> stream']).toString('latin1').replace('<< /Length 0 0 R >> stream', '<< /Length 4 0 R >> stream'), 'latin1'),
+  };
+  for (const [what, bytes] of Object.entries(bad)) await assert.rejects(open(bytes), { code: 'blocked' }, what);
+  const n = 20_000;
+  const kids = Array.from({ length: n }, (_, i) => `${i + 5} 0 R`).join(' ');
+  const objects = ['<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>', ...page(`/Annots [${kids}]`).slice(1), `<< /T (a) /FT /Tx /Kids [${kids}] >>`, ...Array(n).fill('<< /Type /Annot /Subtype /Widget /Parent 4 0 R /Rect [1 1 9 9] >>')];
+  const engine = await open(F.write(objects));
+  assert.equal(engine.model().contents[0].fields[0].boxes.length, n);
+  const took = performance.now() - started;
+  assert.ok(took < 15_000, `${Math.round(took)} ms (about 500 ms on a free PC; it was minutes)`);
+});
+
+test('sample.pdf of the samples', async () => {
+  const base = fs.readFileSync(path.join(__dirname, '..', 'samples', 'sample.pdf'));
+  const engine = await open(base);
+  const page = engine.model().pages[0].id;
+  run(engine, { kind: 'addText', page, rect: [50, 50, 250, 70], text: 'hello', color: red });
+  assert.equal((await annots(await save(engine, base))).at(-1).textContent[0], 'hello');
+});
+
+test('what the page needs to show a field: size, place of the text, a dropdown without a picture, a radio button that stays chosen', async () => {
+  const engine = await open(F.rich());
+  const field = (name) => engine.model().contents.flatMap((c) => c.fields).find((f) => f.name === name);
+  assert.deepEqual([field('name').size, field('address').size, field('country').size, field('name').align], [11, 10, 0, 'left']);
+  assert.equal(field('choice').keepOne, true);
+  assert.equal(field('agree').keepOne, undefined);
+  assert.equal(field('country').boxes[0].blank, true);
+  assert.equal(field('name').boxes[0].blank, undefined);
+  run(engine, { kind: 'setField', id: field('country').id, value: 'fr' });
+  assert.equal(field('country').boxes[0].blank, undefined);
+});
+
+test('one mark over two pages is one step', async () => {
+  const base = F.rich();
+  const engine = await open(base);
+  const [a, b] = engine.model().pages.map((p) => p.id);
+  const quads = [72, 736, 160, 736, 72, 716, 160, 716];
+  const marks = () => engine.model().contents.flatMap((c) => c.annots.filter((x) => x.own).map((x) => [c.id, x.type]));
+  const step = run(engine, { kind: 'addMarkup', style: 'underline', page: a, quads, more: [{ page: b, quads }], color: red });
+  assert.deepEqual(marks(), [[a, 'underline'], [b, 'underline']]);
+  assert.equal((await annots(await save(engine, base), 2)).some((x) => x.subtype === 'Underline'), true);
+  engine.undo(step);
+  assert.deepEqual(marks(), []);
+  assert.throws(() => run(engine, { kind: 'addMarkup', style: 'underline', page: a, quads, more: [{ page: '999R', quads }], color: red }));
+  assert.deepEqual(marks(), [], 'all or nothing');
+});

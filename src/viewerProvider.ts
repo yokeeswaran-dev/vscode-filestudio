@@ -515,7 +515,9 @@ export type WebviewMessage =
   | { type: 'startEdit' }
   | { type: 'stopEdit' }
   /** (0.2.5) docx, pptx, pdf: a question to the engine that changes nothing (answered with `engineReadResult`). */
-  | { type: 'engineRead'; reqId: number; query: Record<string, unknown> };
+  | { type: 'engineRead'; reqId: number; query: Record<string, unknown> }
+  /** (0.2.5) pdf: save these pages (ids of the edit model) as a new PDF. The host asks where. */
+  | { type: 'extractPages'; pages: string[] };
 
 // ===== IMPLEMENTATION =====
 
@@ -1307,6 +1309,11 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
       const reqId = toIndex(raw.reqId, Number.MAX_SAFE_INTEGER);
       const query = engineOpShape(raw.query);
       return isEngineFormat(kind) && reqId !== undefined && query.ok ? { type: 'engineRead', reqId, query: query.op } : undefined;
+    }
+    case 'extractPages': {
+      const { pages } = raw;
+      const valid = kind === 'pdf' && Array.isArray(pages) && pages.length > 0 && pages.length <= 20_000 && pages.every((id) => typeof id === 'string' && id.length <= 16);
+      return valid ? { type: 'extractPages', pages: [...pages] as string[] } : undefined;
     }
     case 'setMode': {
       if (raw.mode === 'preview' || raw.mode === 'wysiwyg') return { type: 'setMode', mode: raw.mode };
@@ -8227,7 +8234,10 @@ function resourceBaseOf(uri: vscode.Uri, webview: vscode.Webview): string {
 // steps, the versions and the file; a file that was not edited is never written.
 
 /** The engines of the formats that can be edited. A format without one is view-only: no edit state is sent for it. */
-const ENGINES: Partial<Record<EngineFormat, EngineLoader>> = {};
+const ENGINES: Partial<Record<EngineFormat, EngineLoader>> = {
+  // Loaded with the first edit: opening a file does not wait for it.
+  pdf: async (base, context) => (await import('./renderers/pdf-edit')).openPdfEngine(base, context),
+};
 
 /** Seam for tests: engines that replace ENGINES (null = none), and how long the Preview of an edited document waits. */
 export const engineHooks: { loaders: Partial<Record<EngineFormat, EngineLoader | null>>; previewDelayMs: number } = { loaders: {}, previewDelayMs: 500 };
@@ -8326,6 +8336,8 @@ export class EngineDocument<T extends FileOutcome> implements vscode.CustomDocum
   private reverting = 0;
   /** Typed text a page has not sent yet: a save asks for it first. */
   draftPending = false;
+  /** A save asks the pages for it now: a letter typed after the answer is not in that save. */
+  flushing = false;
   private draftTypedInSave = false;
   private disposed = false;
 
@@ -8572,7 +8584,7 @@ export class EngineDocument<T extends FileOutcome> implements vscode.CustomDocum
   markDraftTyped(): void {
     if (this.disposed || !editingEnabled(this.format, this.uri)) return;
     this.draftPending = true;
-    if (this.saves > 0) this.draftTypedInSave = true;
+    if (this.saves > 0 || this.flushing) this.draftTypedInSave = true;
     if (!this.hasUnsavedChanges) this.fireContentChange();
   }
 
@@ -8885,7 +8897,10 @@ abstract class EngineEditorProvider<T extends FileOutcome> implements vscode.Cus
   }
 
   async saveCustomDocument(document: EngineDocument<T>, token: vscode.CancellationToken): Promise<void> {
-    if (document.draftPending) await this.flushDrafts(document);
+    if (document.draftPending) {
+      document.flushing = true;
+      await this.flushDrafts(document).finally(() => (document.flushing = false));
+    }
     return document.save(token);
   }
 
@@ -9245,6 +9260,7 @@ export class PdfViewerProvider extends EngineEditorProvider<PdfOutcome> {
 
     const session: ViewerSession = new ViewerSession(panel, document.uri, 'pdf', async (msg) => {
       if (msg.type === 'ready') await sendContent();
+      else if (msg.type === 'extractPages') await this.extractPages(document, msg.pages);
       else await handleCommonMessage(session, msg, { allowLocal: true });
     });
     const sendContent = this.connect(document, session, (outcome, editState) => {
@@ -9256,6 +9272,36 @@ export class PdfViewerProvider extends EngineEditorProvider<PdfOutcome> {
       const source = outcome.data ? { data: outcome.data } : { uri: panel.webview.asWebviewUri(document.uri).toString() };
       session.post({ type: 'init', kind: 'pdf', fileName, source, fileSize: outcome.fileSize, ...(editState ? { editState } : {}) });
     });
+  }
+
+  /** Writes some pages, as they are now, into a new PDF. The open file is never the target. */
+  private async extractPages(document: EngineDocument<PdfOutcome>, pages: string[]): Promise<void> {
+    try {
+      const { data } = await document.queue.run(async () => {
+        if (!document.engine?.read) throw new EngineRefusal('blocked', EDIT_TEXT.notAvailable);
+        return (await document.engine.read({ kind: 'extract', pages })) as { data: Uint8Array };
+      });
+      const { dir, name } = path.posix.parse(document.uri.path);
+      let target = await vscode.window.showSaveDialog({
+        defaultUri: document.uri.with({ path: path.posix.join(dir, `${name}-pages.pdf`), query: '', fragment: '' }),
+        filters: { PDF: ['pdf'] },
+        saveLabel: 'Save Pages',
+        title: pages.length === 1 ? 'Save the page as a new PDF' : `Save ${pages.length} pages as a new PDF`,
+      });
+      if (!target) return;
+      if (!target.path.toLowerCase().endsWith('.pdf')) {
+        target = target.with({ path: `${target.path}.pdf` });
+        // The dialog asked about the name without the extension.
+        if (await vscode.workspace.fs.stat(target).then(() => true, () => false)) throw new EngineRefusal('blocked', `${path.posix.basename(target.path)} already exists. Choose another name.`);
+      }
+      if ([...engineDocs.keys()].some((open) => sameUri(vscode.Uri.parse(open), target!))) throw new EngineRefusal('blocked', 'The file is open here. Choose another name.');
+      await vscode.workspace.fs.writeFile(target, data);
+      const answer = await vscode.window.showInformationMessage(`Saved ${pages.length === 1 ? '1 page' : `${pages.length} pages`} as ${path.posix.basename(target.path)}.`, 'Open');
+      if (answer === 'Open') await vscode.commands.executeCommand('vscode.openWith', target, VIEW_TYPES.pdf);
+    } catch (err) {
+      if (!isEngineRefusal(err)) logError(`[pdf] Could not save pages of ${document.fileName}`, err);
+      void vscode.window.showErrorMessage(`FileStudio did not save the pages: ${errorMessageOf(err)}`);
+    }
   }
 }
 

@@ -35,6 +35,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   a value. The list follows the cells it is read from, also after Replace All. The list only helps
   you type: other values are not refused.
 
+#### PDF (`.pdf`)
+
+- **Edit:** a switch **Preview | Edit** at the top left, a bar with tools, and undo and redo for everything. FileStudio adds
+  your changes at the end of the file; the old content is not written again. The first save keeps the original as
+  `<name>.pdf.bak`.
+- **Fill in forms:** text fields, check boxes, radio buttons, dropdowns and lists. Scripts in a form are not run; FileStudio
+  tells you when a form has one, and which fields keep their old value because a script calculates them.
+- **Mark text:** highlight, underline and strike through, with the mouse or on a match of Find.
+- **Add** text boxes (font, size, colour, bold, italic, alignment), drawings, pictures, notes and a **signature** that you
+  draw, type or take from a picture. The signature is a picture, not a digital signature.
+- **Change, move, resize or delete** what you added, also after you closed the file, and most comments of other programs.
+- **Pages:** turn, move and delete pages, insert pages from another PDF, and save some pages as a new PDF. The content of a
+  deleted page is not shown any more, but it stays inside the file; FileStudio says so before it deletes.
+- The printed text of a PDF cannot be changed. Signed, encrypted and damaged files stay view-only, with the reason. See
+  **Known limitations** in the README.
+
 ### Fixed
 
 #### Spreadsheets (`.xlsx`)

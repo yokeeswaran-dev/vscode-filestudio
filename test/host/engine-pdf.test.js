@@ -1,0 +1,129 @@
+// The real PDF engine (src/renderers/pdf-edit.ts) in the edit and save path of the host: messages, undo, save, backup, a refused file.
+'use strict';
+const { test, afterEach } = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { vscode, T, host, tmp, extensionUri, token, waitFor } = require('./load-host');
+const { openPdfEngine } = require('../.out/pdf-edit.js');
+const F = require('../unit/helpers/pdf-files.js');
+
+const api = host.createTestApi();
+const open = [];
+afterEach(() => {
+  for (const doc of open.splice(0)) doc.dispose();
+  api.setEngine('pdf', undefined);
+});
+
+let n = 0;
+async function editing(bytes, { uri, context = {}, connected = false } = {}) {
+  T.reset();
+  if (!connected) api.setEngine('pdf', openPdfEngine);
+  if (!uri) {
+    uri = vscode.Uri.file(path.join(tmp, `pdf${++n}`, 'file.pdf'));
+    fs.mkdirSync(path.dirname(uri.fsPath), { recursive: true });
+    fs.writeFileSync(uri.fsPath, bytes);
+  }
+  const provider = new host.PdfViewerProvider(extensionUri, vscode.Uri.file(path.join(tmp, 'storage')));
+  const steps = [];
+  provider.onDidChangeCustomDocument((e) => e.undo && steps.push(e));
+  const doc = provider.openCustomDocument(uri, context, token);
+  open.push(doc);
+  const panel = T.createPanel();
+  panel.active = true;
+  panel.reveal = () => undefined;
+  provider.resolveCustomEditor(doc, panel, token);
+  const wait = (match) => waitFor(() => panel.posted.find(match), 5000, 'a message');
+  panel.send({ type: 'ready' });
+  await wait((m) => m.type === 'init' || m.type === 'error');
+  panel.send({ type: 'startEdit' });
+  const model = await wait((m) => m.type === 'editModel');
+  let id = 0;
+  const edit = (op) => {
+    panel.send({ type: 'edit', editId: ++id, baseVersion: doc.version, intent: { kind: 'pdfEdit', op } });
+    const mine = id;
+    return wait((m) => m.type === 'editResult' && m.editId === mine);
+  };
+  const read = (query) => {
+    const reqId = ++id;
+    panel.send({ type: 'engineRead', reqId, query });
+    return wait((m) => m.type === 'engineReadResult' && m.reqId === reqId);
+  };
+  return { uri, provider, panel, doc, steps, model, edit, read, disk: () => fs.readFileSync(uri.fsPath) };
+}
+
+test('fill in, comment, change pages, save, save again, undo all = the original bytes on disk', async () => {
+  const base = F.rich({ layout: 'stream' });
+  const file = await editing(base);
+  const [page] = file.model.model.pages;
+  const field = file.model.model.contents[0].fields[0];
+  assert.equal((await file.edit({ kind: 'setField', id: field.id, value: 'Asha' })).accepted, true);
+  const text = await file.edit({ kind: 'addText', page: page.id, rect: [50, 50, 200, 70], text: 'hello', color: [1, 0, 0] });
+  assert.equal(text.accepted, true, text.reason);
+  assert.equal(text.change.contents[0].annots.at(-1).text, 'hello');
+  await file.provider.saveCustomDocument(file.doc, token);
+  assert.equal(Buffer.compare(file.disk().subarray(0, base.length), base), 0);
+  const saved = await openPdfEngine(file.disk(), { fileName: 'x', log() {} });
+  assert.equal(saved.model().contents[0].fields[0].value, 'Asha');
+  assert.deepEqual(fs.readFileSync(`${file.uri.fsPath}.bak`), base);
+
+  const { result } = await file.read({ kind: 'file' });
+  assert.equal(Buffer.compare(Buffer.concat([base, result.tail]), file.disk()), 0, 'the page can show what is saved');
+  assert.equal((await file.edit({ kind: 'deletePages', pages: [file.model.model.pages[2].id] })).change.pages.length, 4);
+  await file.provider.saveCustomDocument(file.doc, token);
+  assert.equal(file.steps.length, 3);
+  for (const step of [...file.steps].reverse()) await step.undo();
+  await file.provider.saveCustomDocument(file.doc, token);
+  assert.equal(Buffer.compare(file.disk(), base), 0);
+});
+
+test('a refused op answers with its reason and leaves the file clean; a backup brings the edits back', async () => {
+  const base = F.rich();
+  const file = await editing(base);
+  const no = await file.edit({ kind: 'deletePages', pages: file.model.model.pages.map((p) => p.id) });
+  assert.deepEqual([no.accepted, no.code], [false, 'blocked']);
+  assert.match(no.reason, /at least one page/);
+  assert.equal(file.doc.hasUnsavedChanges, false);
+  await file.edit({ kind: 'addNote', page: file.model.model.pages[0].id, at: [50, 700], text: 'kept' });
+  const backup = await file.provider.backupCustomDocument(file.doc, { destination: vscode.Uri.file(path.join(tmp, `pdf-backup${n}`)) }, token);
+  assert.equal(Buffer.compare(file.disk(), base), 0);
+  const again = await editing(null, { uri: file.uri, context: { backupId: backup.id } });
+  assert.equal(again.model.model.contents[0].annots.at(-1).text, 'kept');
+});
+
+test('a signed file cannot be edited and says why', async () => {
+  const base = F.write(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', '<< /Type /Page /Parent 2 0 R >>', '<< /Type /Sig /ByteRange [0 1 2 3] >>']);
+  const file = await editing(base);
+  assert.equal(file.model.error.code, 'blocked');
+  assert.match(file.model.error.reason, /signed/);
+});
+
+test('the extension connects this engine itself, and tells the page which bytes the changes stand on', async () => {
+  const base = F.rich();
+  const file = await editing(base, { connected: true });
+  assert.equal(file.model.error, undefined, JSON.stringify(file.model.error));
+  assert.deepEqual(file.model.model.file, { size: base.length, id: crypto.createHash('sha256').update(base).digest('hex') });
+  assert.equal((await file.edit({ kind: 'rotatePages', pages: [file.model.model.pages[1].id], by: 90 })).change.pages[1].rotate, 90);
+  assert.equal(Buffer.compare(Buffer.from((await file.read({ kind: 'base' })).result.data), base), 0);
+});
+
+test('save pages as a new PDF: as they are now; not over the open file; messages that are not lists of pages do nothing', async () => {
+  const base = F.rich();
+  const file = await editing(base, { connected: true });
+  const pages = file.model.model.pages.map((p) => p.id);
+  await file.edit({ kind: 'addText', page: pages[1], rect: [50, 50, 200, 70], text: 'on page 2', color: [1, 0, 0] });
+  const target = path.join(path.dirname(file.uri.fsPath), 'part.pdf');
+  T.saveDialog.answer = async () => vscode.Uri.file(target);
+  for (const wrong of [undefined, [], [1], ['x'.repeat(17)]]) file.panel.send({ type: 'extractPages', pages: wrong });
+  file.panel.send({ type: 'extractPages', pages: [pages[1], pages[3]] });
+  await waitFor(() => fs.existsSync(target) && fs.statSync(target).size > 0, 5000, 'the new file');
+  const model = (await openPdfEngine(fs.readFileSync(target), { fileName: 'x', log() {} })).model();
+  assert.equal(model.pages.length, 2);
+  assert.ok(model.contents.some((c) => c.annots.some((a) => a.text === 'on page 2')));
+  assert.equal(T.calls.filter((c) => c[0] === 'saveDialog').length, 1);
+  T.saveDialog.answer = async () => file.uri;
+  file.panel.send({ type: 'extractPages', pages: [pages[0]] });
+  await waitFor(() => T.calls.some((c) => /open here/.test(JSON.stringify(c))), 5000, 'the reason');
+  assert.equal(Buffer.compare(file.disk(), base), 0);
+});
