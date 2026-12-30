@@ -269,6 +269,27 @@
           "order": 3,
           "description": "Allow FileStudio to change Markdown files (Edit, Text edit and task checkboxes). When it is off, the Text edit button opens VS Code's own text editor. Has no effect when fileStudio.editing.enabled is off."
         },
+        "fileStudio.docx.editing": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "order": 4,
+          "description": "Allow editing of Word documents (.docx) in FileStudio. Has no effect when fileStudio.editing.enabled is off."
+        },
+        "fileStudio.pptx.editing": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "order": 5,
+          "description": "Allow editing of PowerPoint presentations (.pptx) in FileStudio. Has no effect when fileStudio.editing.enabled is off."
+        },
+        "fileStudio.pdf.editing": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "order": 6,
+          "description": "Allow editing of PDF files (.pdf) in FileStudio. Has no effect when fileStudio.editing.enabled is off."
+        },
         "fileStudio.markdown.defaultMode": {
           "type": "string",
           "enum": [
@@ -304,6 +325,24 @@
           "default": true,
           "scope": "resource",
           "description": "Before the first save of a workbook, copy the original file to <name>.xlsx.bak (once; an existing .bak is never overwritten). If the copy fails, FileStudio asks before saving."
+        },
+        "fileStudio.docx.backupOnSave": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Before the first save of a document, copy the original file to <name>.docx.bak (once; an existing .bak is never overwritten). If the copy fails, FileStudio asks before saving."
+        },
+        "fileStudio.pptx.backupOnSave": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Before the first save of a presentation, copy the original file to <name>.pptx.bak (once; an existing .bak is never overwritten). If the copy fails, FileStudio asks before saving."
+        },
+        "fileStudio.pdf.backupOnSave": {
+          "type": "boolean",
+          "default": true,
+          "scope": "resource",
+          "description": "Before the first save of a PDF, copy the original file to <name>.pdf.bak (once; an existing .bak is never overwritten). If the copy fails, FileStudio asks before saving."
         }
       }
     }

@@ -371,7 +371,9 @@ export type EditIntent =
   // ---- markdown (P6) ----
   /** `raw`: typed as Markdown text (Text edit), not made by the Edit mode editor. */
   /** `blocks` (after a move): the places of the blocks around it in the new text; the host checks that Markdown sees the same blocks. */
-  | { kind: 'mdText'; edits: MdTextEdit[]; raw?: true; blocks?: [number, number][] };
+  | { kind: 'mdText'; edits: MdTextEdit[]; raw?: true; blocks?: [number, number][] }
+  // ---- docx, pptx, pdf (0.2.5): one op of the format's edit engine (engine.ts); only its shape is checked before EditEngine.parse ----
+  | { kind: 'docxEdit' | 'pptxEdit' | 'pdfEdit'; op: Record<string, unknown> };
 
 export type EditKind = EditIntent['kind'];
 

@@ -2,9 +2,9 @@
 //
 //   SheetEditorProvider  - .xlsx  (CustomEditorProvider, ExcelJS workbook + edit stack)
 //   TextViewerProvider   - .csv/.tsv/.psv/.ssv/.md (CustomTextEditorProvider, TextDocument is the source of truth)
-//   DocxViewerProvider   - .docx  (CustomReadonlyEditorProvider)
-//   PdfViewerProvider    - .pdf   (CustomReadonlyEditorProvider; pdf.js renders in the webview)
-//   PptxViewerProvider   - .pptx  (CustomReadonlyEditorProvider; slides are sent one at a time)
+//   DocxViewerProvider   - .docx  (EngineEditorProvider)
+//   PdfViewerProvider    - .pdf   (EngineEditorProvider; pdf.js renders in the webview)
+//   PptxViewerProvider   - .pptx  (EngineEditorProvider; slides are sent one at a time)
 //
 // All of them share getHtml() (strict CSP + nonce) and the message protocol below.
 
@@ -76,6 +76,18 @@ import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_
 import { renderDocx, type DocxResult } from './renderers/docx';
 import { checkPdf, PDF_HEADER_SEARCH_BYTES } from './renderers/pdf';
 import { renderPptx, type PptxDocument as PptxDeck } from './renderers/pptx';
+import {
+  checkEngineBuild,
+  engineOpShape,
+  EngineRefusal,
+  isEngineRefusal,
+  type EditEngine,
+  type EngineFormat,
+  type EngineLoader,
+  type EngineRunOptions,
+  type EngineSnapshot,
+  type EngineStep,
+} from './renderers/engine';
 
 // ===== MESSAGE PROTOCOL (shared with media/viewer.js — keep in sync) =====
 
@@ -228,6 +240,8 @@ export type HostMessage =
       html: string;
       /** Conversion warnings from mammoth (shown collapsed). */
       warnings: string[];
+      /** (0.2.5) docx, pdf, pptx: only when the format can be edited (then the page may offer Edit). */
+      editState?: EditState;
     }
   | {
       /**
@@ -240,6 +254,7 @@ export type HostMessage =
       source: { uri: string } | { data: Uint8Array };
       fileSize: number;
       banner?: string;
+      editState?: EditState;
     }
   | {
       /** PPTX view: deck outline only; slides are fetched with getSlide. */
@@ -248,6 +263,7 @@ export type HostMessage =
       fileName: string;
       deck: PptxDeckMeta;
       banner?: string;
+      editState?: EditState;
     }
   | {
       /** Reply to getSlide (`reqId` / `index` echo the request). */
@@ -361,6 +377,8 @@ export type HostMessage =
       select?: { sheetId: SheetId; range: Range };
       /** (0.2.2, additive) xlsx Replace All: how many cells it changed. */
       replaced?: number;
+      /** (0.2.5) docx, pptx, pdf: what the engine changed (absent: nothing). */
+      change?: unknown;
     }
   /** Answer to one `edit`: not applied; the webview rolls back its overlay and shows `reason` in the status line. */
   | {
@@ -415,6 +433,16 @@ export type HostMessage =
   | { type: 'columnTexts'; reqId: number; version: number; sheetId: SheetId; axis: 'row' | 'col'; index: number; texts: { text: string; s?: number }[]; error?: string }
   /** P6 WYSIWYG: send pending typing now (answered by `edit` messages, then `flushed`). */
   | { type: 'flushRequest'; id: number }
+  /**
+   * (0.2.5) docx, pptx, pdf: answer to `startEdit` (the engine's model and the ops it takes, or why the file stays view-only). Also
+   * sent when the editor must replace its state: after a refused edit, a revert, a reload from disk.
+   */
+  | { type: 'editModel'; version: number; model: unknown; ops: string[]; error?: undefined }
+  | { type: 'editModel'; version: number; error: { code: EditRejectCode; reason: string } }
+  /** (0.2.5) docx, pptx, pdf: another panel's edit, or an undo / redo (to every panel in the editor). */
+  | { type: 'engineChange'; version: number; change: unknown; origin: 'edit' | 'undo' | 'redo' }
+  /** (0.2.5) Answer to `engineRead`. */
+  | { type: 'engineReadResult'; reqId: number; version: number; result?: unknown; error?: string }
   /** (0.2.2 M6) Only to the tab of one Mermaid diagram (openDiagramTab): the diagram to show, instead of an `init`. */
   | { type: 'diagram'; fileName: string; index: number; source: string };
 
@@ -482,7 +510,12 @@ export type WebviewMessage =
   /** (0.2.1 D5) Save a Mermaid diagram as an image: `data` is the SVG text, or the PNG bytes as base64. The host asks where. */
   | { type: 'saveDiagram'; format: 'svg' | 'png'; name: string; data: string }
   /** (0.2.2 M6) Show a Mermaid diagram in its own tab: its number in the document (1 = the first) and its source. */
-  | { type: 'openDiagram'; index: number; source: string };
+  | { type: 'openDiagram'; index: number; source: string }
+  /** (0.2.5) docx, pptx, pdf: the Edit switch (answered with `editModel`), and back to the Preview (an `init` follows when it is out of date). */
+  | { type: 'startEdit' }
+  | { type: 'stopEdit' }
+  /** (0.2.5) docx, pptx, pdf: a question to the engine that changes nothing (answered with `engineReadResult`). */
+  | { type: 'engineRead'; reqId: number; query: Record<string, unknown> };
 
 // ===== IMPLEMENTATION =====
 
@@ -990,8 +1023,13 @@ const SHEET_INTENTS: ReadonlySet<string> = new Set([
 ]);
 const CSV_INTENTS: ReadonlySet<string> = new Set(['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll']);
 const MD_INTENTS: ReadonlySet<string> = new Set(['mdText']);
+/** (0.2.5) The formats with an edit engine: one intent each, `<format>Edit`. */
+function isEngineFormat(kind: ViewKind | undefined): kind is EngineFormat {
+  return kind === 'docx' || kind === 'pptx' || kind === 'pdf';
+}
 function intentAllowedIn(kind: ViewKind | undefined, intent: string): boolean {
   if (kind === undefined) return true; // shape check only
+  if (isEngineFormat(kind)) return intent === `${kind}Edit`;
   const allowed = kind === 'sheet' ? SHEET_INTENTS : kind === 'csv' ? CSV_INTENTS : kind === 'markdown' ? MD_INTENTS : undefined;
   return allowed?.has(intent) ?? false;
 }
@@ -1088,6 +1126,12 @@ function editIntentOf(value: unknown, kind: ViewKind | undefined, budget: EditTe
       return { kind: 'tabColor', sheetId: editSheetId(value.sheetId, kind), argb: value.argb === null ? null : editArgb(value.argb) };
     case 'mdText':
       return { kind: 'mdText', edits: editMdTextEdits(value.edits, budget), ...(value.raw === true ? { raw: true } : {}), ...(value.blocks === undefined ? {} : { blocks: editMdBlocks(value.blocks) }) };
+    case 'docxEdit':
+    case 'pptxEdit':
+    case 'pdfEdit': {
+      const shape = engineOpShape(value.op); // the engine checks the meaning (EditEngine.parse)
+      return shape.ok ? { kind: value.kind, op: shape.op } : badEdit(shape.reason);
+    }
     default:
       return badEdit(); // unknown kind
   }
@@ -1255,7 +1299,15 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
     case 'command':
       return raw.id === 'undo' || raw.id === 'redo' || raw.id === 'save' ? { type: 'command', id: raw.id } : undefined;
     case 'draftTyped':
-      return kind === 'sheet' ? { type: 'draftTyped' } : undefined;
+      return kind === 'sheet' || isEngineFormat(kind) ? { type: 'draftTyped' } : undefined;
+    case 'startEdit':
+    case 'stopEdit':
+      return isEngineFormat(kind) ? { type: raw.type } : undefined;
+    case 'engineRead': {
+      const reqId = toIndex(raw.reqId, Number.MAX_SAFE_INTEGER);
+      const query = engineOpShape(raw.query);
+      return isEngineFormat(kind) && reqId !== undefined && query.ok ? { type: 'engineRead', reqId, query: query.op } : undefined;
+    }
     case 'setMode': {
       if (raw.mode === 'preview' || raw.mode === 'wysiwyg') return { type: 'setMode', mode: raw.mode };
       if (raw.mode !== 'text' && raw.mode !== 'vscode') return undefined;
@@ -1386,6 +1438,11 @@ export interface ViewEditHandlers {
   onDraftTyped?(msg: MessageOf<'draftTyped'>): unknown;
   onSetMode?(msg: MessageOf<'setMode'>): unknown;
   onFlushed?(msg: MessageOf<'flushed'>): unknown;
+  /** (0.2.5) After an `edit` that could not be read was refused. */
+  onInvalidEdit?(): unknown;
+  onStartEdit?(msg: MessageOf<'startEdit'>): unknown;
+  onStopEdit?(msg: MessageOf<'stopEdit'>): unknown;
+  onEngineRead?(msg: MessageOf<'engineRead'>): unknown;
 }
 
 /** Every open session (the test API finds a document's first panel here). */
@@ -1563,6 +1620,7 @@ class ViewerSession implements vscode.Disposable {
         } else {
           this.openEdit(parsed.editId);
           this.rejectEdit(parsed.editId, 'invalid', parsed.reason);
+          return Promise.resolve(this.editHandlers.onInvalidEdit?.()).then(() => undefined);
         }
         return Promise.resolve();
       }
@@ -1641,6 +1699,12 @@ class ViewerSession implements vscode.Disposable {
         return h.onSetMode ? h.onSetMode(msg) : this.notAvailable(msg);
       case 'flushed':
         return h.onFlushed ? h.onFlushed(msg) : this.notAvailable(msg);
+      case 'startEdit':
+        return h.onStartEdit ? h.onStartEdit(msg) : this.notAvailable(msg);
+      case 'stopEdit':
+        return h.onStopEdit ? h.onStopEdit(msg) : this.notAvailable(msg);
+      case 'engineRead':
+        return h.onEngineRead ? h.onEngineRead(msg) : this.answerRead(msg, EDIT_TEXT.notAvailable);
       default:
         return this.handler(msg);
     }
@@ -1653,7 +1717,8 @@ class ViewerSession implements vscode.Disposable {
     if (reqId === undefined) return;
     const version = this.editHandlers.version?.() ?? 0;
     const sheetId = toSheetId(raw.sheetId) ?? '';
-    if (raw.type === 'find') this.post({ type: 'findResult', reqId, version, matches: [], total: 0, truncated: false, error });
+    if (raw.type === 'engineRead') this.post({ type: 'engineReadResult', reqId, version, error });
+    else if (raw.type === 'find') this.post({ type: 'findResult', reqId, version, matches: [], total: 0, truncated: false, error });
     else if (raw.type === 'filter') this.post({ type: 'filterResult', reqId, version, sheetId, error });
     else if (raw.type === 'measure') {
       this.post({ type: 'columnTexts', reqId, version, sheetId, axis: raw.axis === 'row' ? 'row' : 'col', index: 0, texts: [], error });
@@ -2074,14 +2139,17 @@ export async function ask(
 // ----- kill switch and read-only (contract §3.2 steps 1-2) -----
 
 /** The document formats FileStudio can change. */
-export type EditFormat = 'xlsx' | 'csv' | 'markdown';
+export type EditFormat = 'xlsx' | 'csv' | 'markdown' | EngineFormat;
 
-/** The four editing settings (contract §11): the master switch and one per format. */
+/** The editing settings (contract §11): the master switch and one per format. */
 export const EDIT_SETTINGS = [
   'fileStudio.editing.enabled',
   'fileStudio.xlsx.editing',
   'fileStudio.csv.editing',
   'fileStudio.markdown.editing',
+  'fileStudio.docx.editing',
+  'fileStudio.pptx.editing',
+  'fileStudio.pdf.editing',
 ] as const;
 
 /**
@@ -2889,7 +2957,7 @@ async function writeAllAt(handle: fsp.FileHandle, bytes: Uint8Array): Promise<vo
 export async function writeFileSafely(
   target: vscode.Uri,
   bytes: Uint8Array,
-  o: { storageDir?: string; fs?: SafeFs } = {},
+  o: { storageDir?: string; fs?: SafeFs; program?: string } = {},
 ): Promise<SafeWriteResult> {
   if (target.scheme !== 'file') {
     await vscode.workspace.fs.writeFile(target, bytes);
@@ -2941,7 +3009,7 @@ export async function writeFileSafely(
       const code = errnoCode(err);
       if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
         logError(`[sheet] Could not replace ${name}`, err);
-        throw new Error(`“${name}” is open in another program (for example Excel). Close it there, then save again.`);
+        throw new Error(`“${name}” is open in another program (for example ${o.program ?? 'Excel'}). Close it there, then save again.`);
       }
       throw err;
     }
@@ -3126,7 +3194,7 @@ async function ownerFileOf(fs: SafeFs, uri: vscode.Uri): Promise<string | undefi
 }
 
 /** A user text when `uri` cannot be written now (read-only attribute, or open in another program), else undefined. */
-async function writeBlockOf(fs: SafeFs, uri: vscode.Uri): Promise<string | undefined> {
+async function writeBlockOf(fs: SafeFs, uri: vscode.Uri, program = 'Excel'): Promise<string | undefined> {
   if (uri.scheme !== 'file') return undefined;
   const name = path.basename(uri.fsPath);
   try {
@@ -3142,10 +3210,188 @@ async function writeBlockOf(fs: SafeFs, uri: vscode.Uri): Promise<string | undef
     const code = errnoCode(err);
     if (code === 'EACCES') return `“${name}” cannot be written (no write permission). Use Save As to keep your edits.`;
     if (code === 'EBUSY' || code === 'EPERM' || code === 'ETXTBSY') {
-      return `“${name}” is open in another program (for example Excel). Close it there, then save again.`;
+      return `“${name}” is open in another program (for example ${program}). Close it there, then save again.`;
     }
   }
   return undefined;
+}
+
+// ----- save steps shared by every document FileStudio writes itself (xlsx, docx, pptx, pdf) -----
+
+/** The document a save step works for. */
+interface SaveOwner {
+  uri: vscode.Uri;
+  fileName: string;
+  /** Log tag. */
+  tag: string;
+  /** A program that may have the file open, for messages. */
+  program: string;
+  /** The `fileStudio.<…>` setting that turns the .bak copy off. */
+  backupSetting: string;
+  storageDir: string | undefined;
+}
+
+/** §4.2 step 2 / 4b for the disk stamp: asks when the file changed since `known`; returns the stamp that was accepted. */
+async function confirmDiskStamp(o: SaveOwner, known: DiskStamp | undefined, force: boolean): Promise<DiskStamp | undefined> {
+  const current = await diskStampOf(o.uri);
+  if (current === undefined && known !== undefined && o.uri.scheme === 'file') {
+    const answer = await ask(
+      'diskChangedOnSave',
+      `“${o.fileName}” was deleted or moved after you opened it. Saving creates it again at the old place.`,
+      { modal: true },
+      'Recreate',
+      'Save As…',
+    );
+    if (answer === 'Save As…') void vscode.commands.executeCommand('workbench.action.files.saveAs');
+    if (answer !== 'Recreate') throw new vscode.CancellationError();
+    return undefined;
+  }
+  const changed = current !== undefined && (force || (known !== undefined && !sameStamp(current, known)));
+  if (!changed) return current;
+  const answer = await ask(
+    'diskChangedOnSave',
+    `“${o.fileName}” changed on disk after you opened it. Saving replaces that version.`,
+    { modal: true },
+    'Overwrite',
+    'Save As…',
+  );
+  if (answer === 'Save As…') void vscode.commands.executeCommand('workbench.action.files.saveAs');
+  if (answer !== 'Overwrite') throw new vscode.CancellationError();
+  return current;
+}
+
+/** §4.2 step 2 / 4b for the own file: read-only, locked, owner file. Throws a user error or CancellationError. */
+async function checkOwnFile(o: SaveOwner, seen: { owner: boolean }): Promise<void> {
+  const why = await readonlyReasonOf(o.uri);
+  if (why !== undefined) throw new Error(`“${o.fileName}” is read-only (${why}). Use Save As to keep your edits.`);
+  const block = await writeBlockOf(sheetSaveHooks.fs, o.uri, o.program);
+  if (block !== undefined) throw new Error(block);
+  const owner = await ownerFileOf(sheetSaveHooks.fs, o.uri);
+  if (owner !== undefined && !seen.owner) {
+    seen.owner = true; // asked once per save (steps 2 and 4b)
+    const answer = await ask(
+      'ownerFile',
+      `“${o.fileName}” may be open in another program (found ${owner}). If it is, that program can later overwrite your changes.`,
+      { modal: true },
+      'Save',
+    );
+    if (answer !== 'Save') throw new vscode.CancellationError();
+  }
+}
+
+/**
+ * Steps 6-7: safe write, then read back and compare length + SHA-256. A mismatch is an error (the document stays dirty);
+ * `onOwnStamp` then gets the new stamp of the own file, so a retry does not ask about an external change.
+ */
+async function writeAndVerify(
+  o: SaveOwner,
+  target: vscode.Uri,
+  bytes: Uint8Array,
+  onOwnStamp: (stamp: DiskStamp | undefined) => void,
+): Promise<{ stamp: DiskStamp | undefined }> {
+  const own = sameUri(target, o.uri);
+  const name = fileNameOf(target);
+  const result = await writeFileSafely(target, bytes, { program: o.program, ...(o.storageDir ? { storageDir: o.storageDir } : {}) });
+  let back: Uint8Array | undefined;
+  let readError: unknown;
+  try {
+    back = target.scheme === 'file' ? new Uint8Array(await sheetSaveHooks.fs.readFile(target.fsPath)) : await vscode.workspace.fs.readFile(target);
+  } catch (err) {
+    readError = err;
+  }
+  const stamp = await diskStampOf(target);
+  if (back === undefined || back.length !== bytes.length || sha256Of(back) !== sha256Of(bytes)) {
+    const expected = sha256Of(bytes);
+    const actual = back === undefined ? `unreadable (${errorMessageOf(readError)})` : sha256Of(back);
+    getLog().error(`[${o.tag}] Read-back of ${name} differs: wrote ${bytes.length} bytes sha256 ${expected}; found ${back?.length ?? '?'} bytes sha256 ${actual}`);
+    if (own) onOwnStamp(stamp);
+    let original = result.preImage;
+    if (original === undefined && own) {
+      const bak = target.with({ path: `${target.path}.bak` });
+      original = await vscode.workspace.fs.stat(bak).then(() => fileNameOf(bak), () => undefined);
+    }
+    throw new Error(
+      `FileStudio saved “${name}” but the file on disk does not match what was written. Your edits are kept; save again or use Save As. ` +
+        (original !== undefined ? `The original is in ${original}.` : 'No copy of the original was kept.'),
+    );
+  }
+  await result.finish();
+  return { stamp };
+}
+
+/** Copies the original to `<name>.bak` before the first save (never overwritten). True: done, do not try again for this document. */
+async function writeBak(o: SaveOwner): Promise<boolean> {
+  if (!vscode.workspace.getConfiguration('fileStudio', o.uri).get<boolean>(o.backupSetting, true)) return true;
+  const bak = o.uri.with({ path: `${o.uri.path}.bak` });
+  try {
+    let exists = false;
+    let isFolder = false;
+    try {
+      const st = await vscode.workspace.fs.stat(bak);
+      isFolder = (st.type & vscode.FileType.Directory) !== 0;
+      exists = !isFolder;
+    } catch {
+      // No backup yet.
+    }
+    if (isFolder) throw new Error(`“${fileNameOf(bak)}” is a folder`);
+    if (exists) {
+      getLog().info(`[${o.tag}] ${displayPath(bak)} already exists; keeping it`);
+    } else if (o.uri.scheme === 'file') {
+      if (!(await sheetSaveHooks.fs.stat(o.uri.fsPath).then(() => true, () => false))) return false; // deleted outside: nothing to keep
+      await sheetSaveHooks.fs.copyFile(o.uri.fsPath, bak.fsPath, fsConstants.COPYFILE_EXCL);
+      getLog().info(`[${o.tag}] Wrote backup ${displayPath(bak)}`);
+    } else {
+      await vscode.workspace.fs.copy(o.uri, bak, { overwrite: false });
+    }
+    return true;
+  } catch (err) {
+    if (errnoCode(err) === 'EEXIST') return true; // another program made it just now: keep it
+    logError(`[${o.tag}] Could not write backup ${displayPath(bak)}`, err);
+    const answer = await ask(
+      'bakFailed',
+      `Could not create the backup “${fileNameOf(bak)}” (${errorMessageOf(err)}). Save without a backup?`,
+      { modal: true },
+      'Save',
+    );
+    if (answer !== 'Save') throw new vscode.CancellationError(); // asked again at the next save
+    return true;
+  }
+}
+
+/**
+ * The reload chosen in the external-change warning (contract §4.2). VS Code keeps its own "dirty" mark for the editor and
+ * only its own Revert File command clears it. In real VS Code that command ignores a Uri for a custom editor and works
+ * on the ACTIVE editor (tested, decisions.md 29), so the panel is revealed first, and the command is sent only while
+ * this document's own panel is the active one: it can never revert another file's edits. When the command did not
+ * reach the document (no panel, panel not active, command failed), the caller reverts it; the tab may then show a
+ * dirty mark with nothing to write (the next save writes nothing and clears it).
+ */
+async function revertActiveEditor(panels: ReadonlySet<vscode.WebviewPanel>, what: { fileName: string; tag: string }): Promise<void> {
+  const panel = [...panels].find((p) => p.active) ?? [...panels][0];
+  if (!panel) return;
+  try {
+    if (!panel.active) panel.reveal(undefined, false);
+    for (let i = 0; i < 20 && !panel.active; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+    if (panel.active) await vscode.commands.executeCommand('workbench.action.files.revert');
+  } catch (err) {
+    logError(`[${what.tag}] VS Code could not revert ${what.fileName}; reverting it directly`, err);
+  }
+}
+
+/** VS Code's own undo / redo / save of the active editor, only while it shows `document`. */
+async function runEditorCommand(document: { uri: vscode.Uri; fileName: string }, viewType: string, tag: string, id: 'undo' | 'redo' | 'save'): Promise<void> {
+  const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+  const active = input instanceof vscode.TabInputCustom && isSameFile(input.uri, document.uri) && input.viewType === viewType;
+  if (!active) {
+    getLog().info(`[${tag}] '${id}' for ${document.fileName} not run: this editor is not the active tab`);
+    vscode.window.setStatusBarMessage(`FileStudio: ${id} was not run because this editor is not the active tab.`, 5000);
+    return;
+  }
+  try {
+    await vscode.commands.executeCommand(id === 'save' ? 'workbench.action.files.save' : id);
+  } catch (err) {
+    logError(`[${tag}] '${id}' failed for ${document.fileName}`, err);
+  }
 }
 
 // ----- SheetDocument -----
@@ -3320,6 +3566,10 @@ export class SheetDocument implements vscode.CustomDocument {
 
   get fileName(): string {
     return fileNameOf(this.uri);
+  }
+
+  private get saveOwner(): SaveOwner {
+    return { uri: this.uri, fileName: this.fileName, tag: 'sheet', program: 'Excel', backupSetting: 'xlsx.backupOnSave', storageDir: this.storageDir };
   }
 
   /** Settles (never rejects) when the current load / reload has finished. */
@@ -3654,54 +3904,6 @@ export class SheetDocument implements vscode.CustomDocument {
     };
   }
 
-  /** §4.2 step 2 / 4b for the disk stamp: asks when the file changed since `known`; returns the stamp that was accepted. */
-  private async confirmDiskStamp(known: DiskStamp | undefined, force: boolean): Promise<DiskStamp | undefined> {
-    const current = await diskStampOf(this.uri);
-    if (current === undefined && known !== undefined && this.uri.scheme === 'file') {
-      const answer = await ask(
-        'diskChangedOnSave',
-        `“${this.fileName}” was deleted or moved after you opened it. Saving creates it again at the old place.`,
-        { modal: true },
-        'Recreate',
-        'Save As…',
-      );
-      if (answer === 'Save As…') void vscode.commands.executeCommand('workbench.action.files.saveAs');
-      if (answer !== 'Recreate') throw new vscode.CancellationError();
-      return undefined;
-    }
-    const changed = current !== undefined && (force || (known !== undefined && !sameStamp(current, known)));
-    if (!changed) return current;
-    const answer = await ask(
-      'diskChangedOnSave',
-      `“${this.fileName}” changed on disk after you opened it. Saving replaces that version.`,
-      { modal: true },
-      'Overwrite',
-      'Save As…',
-    );
-    if (answer === 'Save As…') void vscode.commands.executeCommand('workbench.action.files.saveAs');
-    if (answer !== 'Overwrite') throw new vscode.CancellationError();
-    return current;
-  }
-
-  /** §4.2 step 2 / 4b for the own file: read-only, locked, owner file. Throws a user error or CancellationError. */
-  private async checkOwnFile(seen: { owner: boolean }): Promise<void> {
-    const why = await readonlyReasonOf(this.uri);
-    if (why !== undefined) throw new Error(`“${this.fileName}” is read-only (${why}). Use Save As to keep your edits.`);
-    const block = await writeBlockOf(sheetSaveHooks.fs, this.uri);
-    if (block !== undefined) throw new Error(block);
-    const owner = await ownerFileOf(sheetSaveHooks.fs, this.uri);
-    if (owner !== undefined && !seen.owner) {
-      seen.owner = true; // asked once per save (steps 2 and 4b)
-      const answer = await ask(
-        'ownerFile',
-        `“${this.fileName}” may be open in another program (found ${owner}). If it is, that program can later overwrite your changes.`,
-        { modal: true },
-        'Save',
-      );
-      if (answer !== 'Save') throw new vscode.CancellationError();
-    }
-  }
-
   private async saveNow(token: vscode.CancellationToken): Promise<void> {
     await this.initialLoad;
     // Step 1: nothing to write.
@@ -3715,8 +3917,8 @@ export class SheetDocument implements vscode.CustomDocument {
     }
     // Step 2: preflight.
     const seen = { owner: false };
-    let accepted = await this.confirmDiskStamp(this.diskStamp, this.stampUnknown);
-    await this.checkOwnFile(seen);
+    let accepted = await confirmDiskStamp(this.saveOwner, this.diskStamp, this.stampUnknown);
+    await checkOwnFile(this.saveOwner, seen);
     if (token.isCancellationRequested) throw new vscode.CancellationError();
     const notice = startSavingNotice(this.fileName);
     try {
@@ -3725,13 +3927,13 @@ export class SheetDocument implements vscode.CustomDocument {
       const { bytes, report } = await this.buildAndVerify(snap, token, false, notice.say);
       await sheetSaveHooks.afterVerify?.();
       // Step 4b: steps 3-4 can take seconds; look again right before writing.
-      accepted = await this.confirmDiskStamp(accepted, false);
-      await this.checkOwnFile(seen);
+      accepted = await confirmDiskStamp(this.saveOwner, accepted, false);
+      await checkOwnFile(this.saveOwner, seen);
       if (token.isCancellationRequested) throw new vscode.CancellationError();
       // Step 5: .bak (the disk stamp was just checked). Steps 6-7: write, read back.
       notice.say('step 3 of 3: writing the file');
-      await this.writeBakOnce();
-      const write = this.writeAndVerify(this.uri, bytes);
+      if (!this.bakAttempted) this.bakAttempted = await writeBak(this.saveOwner);
+      const write = writeAndVerify(this.saveOwner, this.uri, bytes, (stamp) => (this.diskStamp = stamp));
       this.ownWrite = write.then(
         () => undefined,
         () => undefined,
@@ -3774,85 +3976,7 @@ export class SheetDocument implements vscode.CustomDocument {
     const block = await writeBlockOf(fs, target);
     if (block !== undefined) throw new Error(block);
     if (token.isCancellationRequested) throw new vscode.CancellationError();
-    await this.writeAndVerify(target, bytes);
-  }
-
-  /** Steps 6-7: safe write, then read back and compare length + SHA-256. A mismatch is an error (the document stays dirty). */
-  private async writeAndVerify(target: vscode.Uri, bytes: Uint8Array): Promise<{ stamp: DiskStamp | undefined }> {
-    const own = sameUri(target, this.uri);
-    const name = fileNameOf(target);
-    const result = await writeFileSafely(target, bytes, this.storageDir ? { storageDir: this.storageDir } : {});
-    let back: Uint8Array | undefined;
-    let readError: unknown;
-    try {
-      back = target.scheme === 'file' ? new Uint8Array(await sheetSaveHooks.fs.readFile(target.fsPath)) : await vscode.workspace.fs.readFile(target);
-    } catch (err) {
-      readError = err;
-    }
-    const stamp = await diskStampOf(target);
-    if (back === undefined || back.length !== bytes.length || sha256Of(back) !== sha256Of(bytes)) {
-      const expected = sha256Of(bytes);
-      const actual = back === undefined ? `unreadable (${errorMessageOf(readError)})` : sha256Of(back);
-      getLog().error(`[sheet] Read-back of ${name} differs: wrote ${bytes.length} bytes sha256 ${expected}; found ${back?.length ?? '?'} bytes sha256 ${actual}`);
-      if (own) this.diskStamp = stamp; // a retry must not ask about an external change
-      let original = result.preImage;
-      if (original === undefined && own) {
-        const bak = target.with({ path: `${target.path}.bak` });
-        original = await vscode.workspace.fs.stat(bak).then(() => fileNameOf(bak), () => undefined);
-      }
-      throw new Error(
-        `FileStudio saved “${name}” but the file on disk does not match what was written. Your edits are kept; save again or use Save As. ` +
-          (original !== undefined ? `The original is in ${original}.` : 'No copy of the original was kept.'),
-      );
-    }
-    await result.finish();
-    return { stamp };
-  }
-
-  /** `fileStudio.xlsx.backupOnSave`: copy the original to `<name>.xlsx.bak` before the first save (never overwritten). */
-  private async writeBakOnce(): Promise<void> {
-    if (this.bakAttempted) return;
-    if (!vscode.workspace.getConfiguration('fileStudio', this.uri).get<boolean>('xlsx.backupOnSave', true)) {
-      this.bakAttempted = true;
-      return;
-    }
-    const bak = this.uri.with({ path: `${this.uri.path}.bak` });
-    try {
-      let exists = false;
-      let isFolder = false;
-      try {
-        const st = await vscode.workspace.fs.stat(bak);
-        isFolder = (st.type & vscode.FileType.Directory) !== 0;
-        exists = !isFolder;
-      } catch {
-        // No backup yet.
-      }
-      if (isFolder) throw new Error(`“${fileNameOf(bak)}” is a folder`);
-      if (exists) {
-        getLog().info(`[sheet] ${displayPath(bak)} already exists; keeping it`);
-      } else if (this.uri.scheme === 'file') {
-        if (!(await sheetSaveHooks.fs.stat(this.uri.fsPath).then(() => true, () => false))) return; // deleted outside: nothing to keep
-        await sheetSaveHooks.fs.copyFile(this.uri.fsPath, bak.fsPath, fsConstants.COPYFILE_EXCL);
-        getLog().info(`[sheet] Wrote backup ${displayPath(bak)}`);
-      } else {
-        await vscode.workspace.fs.copy(this.uri, bak, { overwrite: false });
-      }
-      this.bakAttempted = true;
-    } catch (err) {
-      if (errnoCode(err) === 'EEXIST') {
-        this.bakAttempted = true; // another program made it just now: keep it
-        return;
-      }
-      logError(`[sheet] Could not write backup ${displayPath(bak)}`, err);
-      const answer = await ask(
-        'bakFailed',
-        `Could not create the backup “${fileNameOf(bak)}” (${errorMessageOf(err)}). Save without a backup?`,
-        { modal: true },
-        'Save',
-      );
-      if (answer !== 'Save') throw new vscode.CancellationError(); // asked again at the next save
-      this.bakAttempted = true;
-    }
+    await writeAndVerify(this.saveOwner, target, bytes, (stamp) => (this.diskStamp = stamp));
   }
 
   private markSaved(): void {
@@ -3964,28 +4088,11 @@ export class SheetDocument implements vscode.CustomDocument {
     }
   }
 
-  /**
-   * The reload chosen in the external-change warning (contract §4.2). VS Code keeps its own "dirty" mark for the editor and
-   * only its own Revert File command clears it. In real VS Code that command ignores a Uri for a custom editor and works
-   * on the ACTIVE editor (tested, decisions.md 29), so the panel is revealed first, and the command is sent only while
-   * this document's own panel is the active one: it can never revert another file's edits. When the command did not
-   * reach `revert()` (no panel, panel not active, command failed), the document reverts itself; the tab may then show a
-   * dirty mark with nothing to write (the next save writes nothing and clears it).
-   */
+  /** Reload chosen in the external-change warning (see revertActiveEditor). */
   private async revertThroughVsCode(): Promise<void> {
     const generation = this.generation;
-    const panel = [...this.panels].find((p) => p.active) ?? [...this.panels][0];
-    if (panel) {
-      try {
-        if (!panel.active) panel.reveal(undefined, false);
-        for (let i = 0; i < 20 && !panel.active; i++) await new Promise((resolve) => setTimeout(resolve, 50));
-        if (panel.active) await vscode.commands.executeCommand('workbench.action.files.revert');
-      } catch (err) {
-        logError(`[sheet] VS Code could not revert ${this.fileName}; reverting it directly`, err);
-      }
-      if (this.generation !== generation) return; // the command ran revertCustomDocument
-    }
-    await this.revert();
+    await revertActiveEditor(this.panels, this.saveOwner);
+    if (this.generation === generation) await this.revert(); // else the command ran revertCustomDocument
   }
 
   // ----- hot exit (contract §4.6) -----
@@ -5620,19 +5727,8 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   }
 
   /** VS Code's own undo / redo / save of the active editor (the closures run in the queue themselves: never call this inside it). */
-  private async runVsCodeCommand(document: SheetDocument, id: 'undo' | 'redo' | 'save'): Promise<void> {
-    const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
-    const active = input instanceof vscode.TabInputCustom && isSameFile(input.uri, document.uri) && input.viewType === VIEW_TYPES.sheet;
-    if (!active) {
-      getLog().info(`[sheet] '${id}' for ${document.fileName} not run: this editor is not the active tab`);
-      vscode.window.setStatusBarMessage(`FileStudio: ${id} was not run because this editor is not the active tab.`, 5000);
-      return;
-    }
-    try {
-      await vscode.commands.executeCommand(id === 'save' ? 'workbench.action.files.save' : id);
-    } catch (err) {
-      logError(`[sheet] '${id}' failed for ${document.fileName}`, err);
-    }
+  private runVsCodeCommand(document: SheetDocument, id: 'undo' | 'redo' | 'save'): Promise<void> {
+    return runEditorCommand(document, VIEW_TYPES.sheet, 'sheet', id);
   }
 
   private async sendInit(document: SheetDocument, session: ViewerSession): Promise<void> {
@@ -8124,13 +8220,898 @@ function resourceBaseOf(uri: vscode.Uri, webview: vscode.Webview): string {
   return folder.endsWith('/') ? folder : `${folder}/`;
 }
 
+// ===== EDITABLE FILE DOCUMENTS (DOCX / PPTX / PDF) =====
+// (0.2.5) One document, save path and provider for the three formats. Viewing works as before: the file is turned into what
+// the panels show, once for all panels, and again when another program changes it. Editing starts only when a panel asks for it
+// (startEdit): then the format's edit engine (src/renderers/engine.ts) opens the bytes. The host owns the queue, the undo
+// steps, the versions and the file; a file that was not edited is never written.
+
+/** The engines of the formats that can be edited. A format without one is view-only: no edit state is sent for it. */
+const ENGINES: Partial<Record<EngineFormat, EngineLoader>> = {};
+
+/** Seam for tests: engines that replace ENGINES (null = none), and how long the Preview of an edited document waits. */
+export const engineHooks: { loaders: Partial<Record<EngineFormat, EngineLoader | null>>; previewDelayMs: number } = { loaders: {}, previewDelayMs: 500 };
+
+function engineLoaderOf(format: EngineFormat): EngineLoader | undefined {
+  const test = engineHooks.loaders[format];
+  return test === undefined ? ENGINES[format] : (test ?? undefined);
+}
+
+const ENGINE_PROGRAMS: Record<EngineFormat, string> = { docx: 'Word', pptx: 'PowerPoint', pdf: 'a PDF reader' };
+const ENGINE_FLUSH_TIMEOUT_MS = 2000;
+
+/** What a document's loader gives: `ok` = it can be shown. */
+interface FileOutcome {
+  ok: boolean;
+}
+
+/** The unsaved state of an edited document as a new file (rejects when it cannot be built). */
+type CurrentBytes = () => Promise<Uint8Array>;
+
+interface EngineJournalStep {
+  id: number;
+  step: EngineStep;
+}
+
+/** Next to a hot-exit backup (`<backup>.json`): what the file was, and the hash of the backup itself. */
+interface EngineSidecar {
+  v: 1;
+  sourceStamp: DiskStamp | null;
+  sha256: string;
+}
+
+/** One panel of an EngineDocument. */
+interface EngineView<T> {
+  readonly session: ViewerSession;
+  readonly send: (outcome: T, editState: EditState | undefined) => void;
+  readonly gate: EditGateHandle | undefined;
+  /** The panel shows the editor (it got an editModel). */
+  editing: boolean;
+  /** Edits made on an older version are stale: something else changed the document since. */
+  minBase: number;
+  /** Version of the last editModel. A stale edit from before it needs no new one: the page has it already. */
+  modelAt: number;
+  /** The content of its last init (undefined: none since 'ready'). */
+  shown: Promise<T> | undefined;
+}
+
+/**
+ * A docx / pptx / pdf file. `loader` turns the file (or the bytes it is given: the edited state) into what the panels show and
+ * must not reject (failures are part of its result). Everything that changes state runs in `queue`.
+ */
+export class EngineDocument<T extends FileOutcome> implements vscode.CustomDocument {
+  readonly queue = new SerialQueue();
+  readonly views = new Set<EngineView<T>>();
+
+  private readonly _onDidChange = new vscode.EventEmitter<vscode.CustomDocumentEditEvent<EngineDocument<T>>>();
+  /** Edit events for VS Code (undo steps, and content changes that only mark the tab as unsaved). */
+  readonly onDidChange = this._onDidChange.event;
+  private readonly _onDidReload = new vscode.EventEmitter<void>();
+  /** Fired after the file was read again (changed on disk, reverted). */
+  readonly onDidReload = this._onDidReload.event;
+  private readonly _onDidStep = new vscode.EventEmitter<{ change: unknown; origin: 'undo' | 'redo' }>();
+  readonly onDidStep = this._onDidStep.event;
+  private readonly _onDidChangeState = new vscode.EventEmitter<void>();
+  /** The state changed (edited, saved, poisoned, reloaded). */
+  readonly onDidChangeState = this._onDidChangeState.event;
+  private readonly watcher: vscode.Disposable;
+
+  private readonly initialLoad: Promise<void>;
+  private _loading: Promise<T>;
+  /** The state id `_loading` shows. */
+  private contentStateId = 0;
+  /** The bytes the engine opened; undefined until editing starts (or a backup was restored). */
+  private base: Uint8Array | undefined;
+  private _engine: EditEngine | undefined;
+  /** Why the engine refused the file. */
+  private blocked: string | undefined;
+  private journal: EngineJournalStep[] = [];
+  private pos = 0;
+  private stateId = 0;
+  private savedStateId = 0;
+  private baseStateId = 0;
+  private nextStateId = 1;
+  private generation = 0;
+  private _version = 0;
+  private poisoned = false;
+  /** Restored from hot exit, or the disk changed while dirty and the user kept the edits. */
+  private divergedFromDisk = false;
+  /** The file as last read or written; a watcher event with the same stamp is not a change. */
+  private diskStamp: DiskStamp | undefined;
+  private stampUnknown = false;
+  private warnedStamp: DiskStamp | undefined;
+  private ownWrite: Promise<unknown> = Promise.resolve();
+  private bakAttempted = false;
+  private saves = 0;
+  private reverting = 0;
+  /** Typed text a page has not sent yet: a save asks for it first. */
+  draftPending = false;
+  private draftTypedInSave = false;
+  private disposed = false;
+
+  constructor(
+    readonly uri: vscode.Uri,
+    readonly format: EngineFormat,
+    private readonly loader: (uri: vscode.Uri, bytes?: CurrentBytes) => Promise<T>,
+    private readonly options: { backupId?: string; storageDir?: string } = {},
+  ) {
+    const { backupId } = options;
+    this._loading = backupId === undefined ? this.load() : this.restore(vscode.Uri.parse(backupId));
+    this.initialLoad = this._loading.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.watcher = watchForDiskChanges(uri, () => this.reloadIfChangedOnDisk());
+    engineDocs.set(uri.toString(), this);
+  }
+
+  get fileName(): string {
+    return fileNameOf(this.uri);
+  }
+
+  /** What the panels show now (settles, never rejects). */
+  get loading(): Promise<T> {
+    return this._loading;
+  }
+
+  get engine(): EditEngine | undefined {
+    return this._engine;
+  }
+
+  /** +1 on every change, and on every refused edit (see EngineEditorProvider.applyEdit). */
+  get version(): number {
+    return this._version;
+  }
+
+  get hasUnsavedChanges(): boolean {
+    return this.stateId !== this.savedStateId || this.divergedFromDisk;
+  }
+
+  get gateState(): DocGateState {
+    // Rule: files that can hold macros are never written, whatever is in them.
+    const macros = /\.(?:pptm|ppsm|potm|docm|dotm)$/i.test(this.uri.path) ? 'Files that can contain macros are view-only in FileStudio.' : undefined;
+    const block = macros ?? this.blocked;
+    return { ...(this.poisoned ? { poisoned: true } : {}), ...(block !== undefined ? { block } : {}) };
+  }
+
+  get testState(): { stateId: number; savedStateId: number; generation: number; poisoned: boolean; pos: number; journalLength: number; diverged: boolean; engineOpen: boolean } {
+    const { stateId, savedStateId, generation, poisoned, pos } = this;
+    return { stateId, savedStateId, generation, poisoned, pos, journalLength: this.journal.length, diverged: this.divergedFromDisk, engineOpen: this._engine !== undefined };
+  }
+
+  private get saveOwner(): SaveOwner {
+    const tag = this.format;
+    return { uri: this.uri, fileName: this.fileName, tag, program: ENGINE_PROGRAMS[tag], backupSetting: `${tag}.backupOnSave`, storageDir: this.options.storageDir };
+  }
+
+  async computeEditState(): Promise<EditState> {
+    if (!(await this._loading).ok || !engineLoaderOf(this.format)) return viewOnlyEditState();
+    return editStateOf(await checkEditable(this.format, this.uri, this.gateState), [`${this.format}Edit`]);
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (engineDocs.get(this.uri.toString()) === this) engineDocs.delete(this.uri.toString());
+    this.watcher.dispose();
+    void this.queue.run(() => this.closeEngine()); // after a save or backup that still runs
+    for (const emitter of [this._onDidChange, this._onDidReload, this._onDidStep, this._onDidChangeState]) emitter.dispose();
+  }
+
+  // ----- content -----
+
+  private async load(): Promise<T> {
+    this.diskStamp = await diskStampOf(this.uri); // before reading, like SheetDocument.load
+    return this.loader(this.uri);
+  }
+
+  /** Makes `loading` show the current state when it shows an older one (an edited document in a Preview panel). */
+  refreshContent(): void {
+    if (this.contentStateId === this.stateId) return;
+    this.contentStateId = this.stateId;
+    this._loading = this.hasUnsavedChanges ? this.loader(this.uri, () => this.currentBytes()) : this.loader(this.uri);
+  }
+
+  private async currentBytes(): Promise<Uint8Array> {
+    const never = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose: () => undefined }) };
+    const state = await this.queue.run(() => this.snapshot());
+    return this.build(state, 'backup', never);
+  }
+
+  // ----- engine -----
+
+  /** Opens the engine (in the queue). Throws EngineRefusal for a file that stays view-only, any other error when it cannot be read. */
+  async openEngine(): Promise<EditEngine> {
+    if (this._engine) return this._engine;
+    if (this.blocked !== undefined) throw new EngineRefusal('blocked', this.blocked);
+    const loader = engineLoaderOf(this.format);
+    if (!loader) throw new EngineRefusal('blocked', EDIT_TEXT.notAvailable);
+    let base = this.base;
+    if (!base) {
+      const stamp = await diskStampOf(this.uri);
+      base = await readDocumentBytes(this.uri, this.format === 'pdf' ? (bytes) => checkPdf(bytes.subarray(0, PDF_HEADER_SEARCH_BYTES)).error === undefined : isZipPackage);
+      if (!isUnchanged(stamp, this.diskStamp)) {
+        // The file changed after it was shown and before the watcher said so: show what will be edited.
+        this.diskStamp = stamp;
+        this._loading = this.loader(this.uri);
+        if (!(await this._loading).ok) throw new Error('the file changed on disk and cannot be opened');
+      }
+    }
+    try {
+      const engine = await loader(base, {
+        fileName: this.fileName,
+        log: (level, message) => getLog()[level](`[${this.format}] ${this.fileName}: ${message}`),
+      });
+      this.base = base;
+      this._engine = engine;
+      return engine;
+    } catch (err) {
+      if (isEngineRefusal(err)) {
+        getLog().info(`[${this.format}] ${this.fileName} stays view-only: ${err.message}`);
+        this.blocked = err.message;
+        this.changed();
+      }
+      throw err;
+    }
+  }
+
+  private closeEngine(): void {
+    const engine = this._engine;
+    this._engine = undefined;
+    try {
+      engine?.dispose?.();
+    } catch (err) {
+      logError(`[${this.format}] Could not close the editor of ${this.fileName}`, err);
+    }
+  }
+
+  poison(why: unknown): void {
+    this.poisoned = true;
+    logError(`[${this.format}] ${this.fileName} is poisoned; edits stop, the file on disk is not changed`, why);
+    this.changed();
+  }
+
+  /** A new version without a change: edits the page made on a refused edit are stale. */
+  bumpVersion(): number {
+    return ++this._version;
+  }
+
+  /** Records a step the engine has applied (in the queue): one undo step of VS Code. */
+  commit(step: EngineStep): void {
+    const entry: EngineJournalStep = { id: this.nextStateId++, step };
+    this.journal.length = this.pos;
+    this.journal.push(entry);
+    this.pos++;
+    this.stateId = entry.id;
+    this._version++;
+    const { generation } = this;
+    this._onDidChange.fire({
+      document: this,
+      label: step.label.slice(0, 100),
+      undo: () => this.queueStep('undo', entry, generation),
+      redo: () => this.queueStep('redo', entry, generation),
+    });
+    this.fireContentChange(); // VS Code's undo stack alone can show the tab clean while the document is dirty (see SheetDocument.commit)
+    this.changed();
+  }
+
+  private queueStep(direction: 'undo' | 'redo', entry: EngineJournalStep, generation: number): Promise<void> {
+    const duringSave = this.saves > 0;
+    return this.queue.run(() => this.step(direction, entry, generation, duringSave));
+  }
+
+  private async step(direction: 'undo' | 'redo', entry: EngineJournalStep, generation: number, duringSave: boolean): Promise<void> {
+    const engine = this._engine;
+    if (generation !== this.generation || !engine || (direction === 'undo' ? this.journal[this.pos - 1] : this.journal[this.pos]) !== entry) {
+      this.stepRefused('This undo step belongs to an earlier version of the file (reloaded or reverted). Nothing was changed.');
+      return;
+    }
+    if (this.poisoned) {
+      this.stepRefused(EDIT_TEXT.poisoned);
+      return;
+    }
+    let change: unknown;
+    try {
+      change = await engine[direction](entry.step);
+    } catch (err) {
+      this.poison(err);
+      this.stepRefused(EDIT_TEXT.poisoned);
+      return;
+    }
+    this.pos += direction === 'undo' ? -1 : 1;
+    this.stateId = this.pos > 0 ? this.journal[this.pos - 1].id : this.baseStateId;
+    this._version++;
+    if (!this.disposed) this._onDidStep.fire({ change, origin: direction });
+    this.changed();
+    if (duringSave) this.markDirtyLater();
+  }
+
+  private stepRefused(message: string): void {
+    getLog().info(`[${this.format}] undo/redo of ${this.fileName} did nothing: ${message}`);
+    void vscode.window.showInformationMessage(message);
+    if (this.hasUnsavedChanges) this.fireDirtyMark();
+  }
+
+  // ----- VS Code's dirty mark (the reasons are in SheetDocument: commit, fireDirtyMark, fireDirtyMarkLater) -----
+
+  private fireContentChange(): void {
+    if (!this.disposed) this._onDidChange.fire({ document: this } as unknown as vscode.CustomDocumentEditEvent<EngineDocument<T>>);
+  }
+
+  private fireNoopEdit(): void {
+    if (this.disposed) return;
+    const again = (): void => {
+      if (this.hasUnsavedChanges) this.fireNoopEdit();
+    };
+    this._onDidChange.fire({ document: this, label: 'Unsaved changes', undo: again, redo: again });
+  }
+
+  private fireDirtyMark(): void {
+    if (this.journal.length === 0) this.fireNoopEdit();
+    else this.fireContentChange();
+  }
+
+  /** VS Code clears its mark a moment after a save returned to it: set it again for changes that came in meanwhile. */
+  private markDirtyLater(): void {
+    for (const ms of [150, 600, 2000]) {
+      const timer = setTimeout(() => {
+        if (this.reverting) return; // VS Code marked the tab clean when the revert was asked for, it does not wait for it
+        if (this.hasUnsavedChanges) this.fireDirtyMark();
+        else if (this.draftPending) this.fireContentChange();
+      }, ms);
+      timer.unref?.();
+    }
+  }
+
+  /** After a revert that failed: VS Code shows the tab clean, but the edits are still here. */
+  keepDirtyMark(): void {
+    if (this.hasUnsavedChanges) this.fireNoopEdit();
+  }
+
+  /** The user types text that is not sent yet: the tab is marked, so closing it asks. Writes nothing. */
+  markDraftTyped(): void {
+    if (this.disposed || !editingEnabled(this.format, this.uri)) return;
+    this.draftPending = true;
+    if (this.saves > 0) this.draftTypedInSave = true;
+    if (!this.hasUnsavedChanges) this.fireContentChange();
+  }
+
+  private changed(): void {
+    if (!this.disposed) this._onDidChangeState.fire();
+  }
+
+  // ----- save, save as, revert -----
+
+  /** The state now; `engineState` undefined = exactly `base`. Call it in the queue. */
+  private snapshot(): { base: Uint8Array | undefined; engineState: EngineSnapshot | undefined } {
+    return { base: this.base, engineState: this.pos > 0 ? this._engine?.snapshot() : undefined };
+  }
+
+  /** The new file, checked by the host and by the engine; nothing is written. */
+  private async build(
+    state: { base: Uint8Array | undefined; engineState: EngineSnapshot | undefined },
+    purpose: 'save' | 'backup',
+    token: vscode.CancellationToken,
+    say?: (step: string) => void,
+  ): Promise<Uint8Array> {
+    const { base, engineState } = state;
+    if (!base) throw new Error(`“${this.fileName}” has no loaded content to save.`);
+    if (!engineState) return base;
+    const run: EngineRunOptions = {
+      purpose,
+      onYield: () => {
+        if (token.isCancellationRequested) throw new vscode.CancellationError();
+      },
+    };
+    try {
+      say?.('step 1 of 3: building the new file');
+      const built = await engineState.build(run);
+      say?.('step 2 of 3: checking the new file');
+      await checkEngineBuild(this.format, base, built, run.onYield);
+      await engineState.verify(built.bytes, run);
+      return built.bytes;
+    } catch (err) {
+      if (err instanceof vscode.CancellationError) throw err;
+      logError(`[${this.format}] Could not build ${this.fileName} safely`, err);
+      throw new Error(`FileStudio could not save “${this.fileName}” safely (${errorMessageOf(err)}). Your edits are kept. Details are in the FileStudio output.`);
+    }
+  }
+
+  save(token: vscode.CancellationToken): Promise<void> {
+    this.saves++;
+    return this.queue
+      .run(() => this.saveNow(token))
+      .then(() => this.markDirtyLater())
+      .finally(() => {
+        this.saves--;
+        if (this.saves === 0) this.draftTypedInSave = false;
+      });
+  }
+
+  private async saveNow(token: vscode.CancellationToken): Promise<void> {
+    await this.initialLoad;
+    if (!this.hasUnsavedChanges) {
+      getLog().info(`[${this.format}] Save of ${this.fileName} skipped: no changes, the file on disk is left untouched`);
+      this.markSaved();
+      return;
+    }
+    // The steps and their order are those of SheetDocument.saveNow (contract §4.2).
+    const owner = this.saveOwner;
+    const seen = { owner: false };
+    let accepted = await confirmDiskStamp(owner, this.diskStamp, this.stampUnknown);
+    await checkOwnFile(owner, seen);
+    const notice = startSavingNotice(this.fileName);
+    try {
+      const bytes = await this.build(this.snapshot(), 'save', token, notice.say);
+      await sheetSaveHooks.afterVerify?.();
+      accepted = await confirmDiskStamp(owner, accepted, false); // the build can take seconds: look again
+      await checkOwnFile(owner, seen);
+      if (token.isCancellationRequested) throw new vscode.CancellationError();
+      notice.say('step 3 of 3: writing the file');
+      if (!this.bakAttempted) this.bakAttempted = await writeBak(owner);
+      const write = writeAndVerify(owner, this.uri, bytes, (stamp) => (this.diskStamp = stamp));
+      this.ownWrite = write.catch(() => undefined);
+      try {
+        this.diskStamp = (await write).stamp;
+      } catch (err) {
+        if (typeof err === 'object' && err !== null && restoredWrites.has(err)) this.diskStamp = await diskStampOf(this.uri);
+        throw err;
+      }
+      this.stampUnknown = false;
+    } finally {
+      notice.done();
+    }
+    this.markSaved();
+    this.changed();
+  }
+
+  private markSaved(): void {
+    this.draftPending = this.draftTypedInSave;
+    this.draftTypedInSave = false;
+    this.savedStateId = this.stateId;
+    this.divergedFromDisk = false;
+  }
+
+  /** Save As: the edited state, or an exact copy of a file that was not edited. */
+  saveAs(target: vscode.Uri, token: vscode.CancellationToken): Promise<void> {
+    if (sameUri(target, this.uri)) return this.save(token);
+    return this.queue.run(async () => {
+      await this.initialLoad;
+      const state = this.snapshot();
+      state.base ??= await readDocumentBytes(this.uri, () => true);
+      const notice = startSavingNotice(fileNameOf(target));
+      let bytes: Uint8Array;
+      try {
+        bytes = await this.build(state, 'save', token, notice.say);
+      } finally {
+        notice.done();
+      }
+      const block = await writeBlockOf(sheetSaveHooks.fs, target, ENGINE_PROGRAMS[this.format]);
+      if (block !== undefined) throw new Error(block);
+      if (token.isCancellationRequested) throw new vscode.CancellationError();
+      await writeAndVerify(this.saveOwner, target, bytes, () => undefined);
+    });
+  }
+
+  /** Discards the edits and reads the file again. When it cannot be shown, nothing changes and this throws. */
+  async revert(): Promise<void> {
+    this.reverting++;
+    try {
+      await this.queue.run(() => this.reloadNow());
+    } finally {
+      this.reverting--;
+    }
+  }
+
+  private async reloadNow(): Promise<void> {
+    await this.initialLoad;
+    const stamp = await diskStampOf(this.uri); // before reading, like SheetDocument.load
+    const loading = this.loader(this.uri);
+    if (this.hasUnsavedChanges && !(await loading).ok) throw new Error(`Could not reload "${this.fileName}": the file on disk cannot be opened.`);
+    this._loading = loading;
+    this.diskStamp = stamp;
+    this.closeEngine();
+    this.base = undefined;
+    this.blocked = undefined;
+    this.journal = [];
+    this.pos = 0;
+    this.generation++;
+    this._version++;
+    this.baseStateId = this.stateId = this.savedStateId = this.contentStateId = this.nextStateId++;
+    this.poisoned = this.divergedFromDisk = this.stampUnknown = this.draftPending = false;
+    this.warnedStamp = undefined;
+    await loading;
+    if (this.disposed) return;
+    this.changed();
+    this._onDidReload.fire();
+  }
+
+  /** Called (debounced) by the file watcher: reloads a clean document, asks for one with unsaved edits. */
+  private async reloadIfChangedOnDisk(): Promise<void> {
+    await this.initialLoad;
+    await this.ownWrite;
+    if (this.disposed || isUnchanged(await diskStampOf(this.uri), this.diskStamp)) return;
+    await this.queue.run(async () => {
+      const current = await diskStampOf(this.uri);
+      if (this.disposed || isUnchanged(current, this.diskStamp)) return;
+      if (!this.hasUnsavedChanges) {
+        getLog().info(`[${this.format}] ${this.fileName} changed on disk; reloading`);
+        await this.reloadNow();
+      } else if (!sameStamp(current, this.warnedStamp)) {
+        this.warnedStamp = current;
+        getLog().warn(`[${this.format}] ${this.fileName} changed on disk; not reloaded because it has unsaved changes`);
+        void this.askExternalChange();
+      }
+    });
+  }
+
+  private async askExternalChange(): Promise<void> {
+    const { generation, stateId } = this;
+    const unchanged = (): boolean => this.generation === generation && this.stateId === stateId && this.hasUnsavedChanges;
+    try {
+      const answer = await ask(
+        'externalChange',
+        `“${this.fileName}” was changed on disk by another program. Your unsaved edits are kept.`,
+        { modal: false },
+        'Reload from Disk (discard my edits)',
+        'Keep My Edits',
+      );
+      if (answer === undefined) return;
+      if (!unchanged()) {
+        getLog().info(`[${this.format}] The answer to the "changed on disk" message of ${this.fileName} came too late (the document changed meanwhile); ignored`);
+      } else if (answer === 'Keep My Edits') {
+        await this.queue.run(() => {
+          if (!unchanged()) return;
+          this.divergedFromDisk = true; // the next save asks about the disk version
+          this.fireDirtyMark();
+          this.changed();
+        });
+      } else {
+        await revertActiveEditor(new Set([...this.views].map((v) => v.session.panel)), this.saveOwner);
+        if (this.generation === generation) await this.revert(); // else VS Code's command did it
+      }
+    } catch (err) {
+      logError(`[${this.format}] Could not handle the change of ${this.fileName} on disk`, err);
+    }
+  }
+
+  // ----- hot exit -----
+
+  /** Writes the current state as a built and checked file + EngineSidecar. The build runs outside the queue: typing goes on. */
+  async backup(destination: vscode.Uri, token: vscode.CancellationToken): Promise<vscode.CustomDocumentBackup> {
+    await this.initialLoad;
+    const sidecarUri = destination.with({ path: `${destination.path}.json` });
+    const remove = async (): Promise<void> => {
+      for (const target of [destination, sidecarUri]) await Promise.resolve(vscode.workspace.fs.delete(target)).catch(() => undefined);
+    };
+    const { generation, stamp, ...state } = await this.queue.run(() => ({ ...this.snapshot(), generation: this.generation, stamp: this.diskStamp }));
+    state.base ??= await readDocumentBytes(this.uri, () => true); // only a typed draft: nothing was edited yet
+    const bytes = await this.build(state, 'backup', token);
+    if (token.isCancellationRequested) throw new vscode.CancellationError();
+    try {
+      const sidecar: EngineSidecar = { v: 1, sourceStamp: stamp ?? null, sha256: sha256Of(bytes) };
+      await vscode.workspace.fs.writeFile(sidecarUri, new TextEncoder().encode(JSON.stringify(sidecar)));
+      await vscode.workspace.fs.writeFile(destination, bytes);
+      if (generation !== this.generation) throw new vscode.CancellationError(); // reverted meanwhile: the backup is stale
+    } catch (err) {
+      await remove();
+      throw err;
+    }
+    return { id: destination.toString(), delete: remove };
+  }
+
+  /** The first load from a hot-exit backup. One that cannot be used is kept as a copy, and the file itself is opened. */
+  private async restore(backup: vscode.Uri): Promise<T> {
+    try {
+      const bytes = await vscode.workspace.fs.readFile(backup);
+      const sidecar = JSON.parse(new TextDecoder().decode(await vscode.workspace.fs.readFile(backup.with({ path: `${backup.path}.json` })))) as Partial<EngineSidecar>;
+      if (sidecar.v !== 1 || sidecar.sha256 !== sha256Of(bytes)) throw new Error('the backup is damaged');
+      const outcome = await this.loader(this.uri, () => Promise.resolve(bytes));
+      if (!outcome.ok) throw new Error('the backup cannot be opened');
+      const s = sidecar.sourceStamp;
+      this.base = bytes;
+      this.divergedFromDisk = true;
+      this.diskStamp = s && typeof s.size === 'number' && typeof s.mtime === 'number' ? { size: s.size, mtime: s.mtime } : undefined;
+      this.stampUnknown = this.diskStamp === undefined;
+      queueMicrotask(() => this.fireNoopEdit()); // unsaved work VS Code knows nothing about
+      return outcome;
+    } catch (err) {
+      await this.keepFailedBackup(backup, err);
+      return this.load();
+    }
+  }
+
+  private async keepFailedBackup(backup: vscode.Uri, err: unknown): Promise<void> {
+    logError(`[${this.format}] The backup ${backup.toString(true)} of ${this.fileName} could not be restored`, err);
+    let where = backup.fsPath;
+    try {
+      const folder = path.join(this.options.storageDir ?? path.join(os.tmpdir(), 'FileStudio'), 'restore-failed');
+      await fsp.mkdir(folder, { recursive: true });
+      const { name, ext } = path.parse(this.fileName);
+      const target = path.join(folder, `${name}-${new Date().toISOString().replace(/[:.]/g, '-')}${ext}`);
+      await fsp.writeFile(target, await vscode.workspace.fs.readFile(backup));
+      where = target;
+    } catch (copyErr) {
+      logError(`[${this.format}] Could not copy the failed backup`, copyErr);
+    }
+    void vscode.window.showWarningMessage(`FileStudio could not restore the unsaved changes of “${this.fileName}”. A copy of the backup is at ${where}.`);
+  }
+}
+
+/** Open docx / pptx / pdf documents by uri (the test API reaches them here). */
+const engineDocs = new Map<string, Pick<EngineDocument<FileOutcome>, 'testState' | 'version' | 'hasUnsavedChanges'>>();
+
+/** The shared part of the docx, pptx and pdf editors: panels, edits, save, revert and backup. Subclasses load and show the format. */
+abstract class EngineEditorProvider<T extends FileOutcome> implements vscode.CustomEditorProvider<EngineDocument<T>> {
+  private readonly _onDidChangeCustomDocument = new vscode.EventEmitter<vscode.CustomDocumentEditEvent<EngineDocument<T>>>();
+  readonly onDidChangeCustomDocument = this._onDidChangeCustomDocument.event;
+  /** flushRequest id -> ends the wait. */
+  private readonly flushes = new Map<number, () => void>();
+  private flushId = 0;
+
+  /** `storageUri`: the extension's global storage (copies kept during in-place saves, backups that could not be restored). */
+  constructor(
+    protected readonly extensionUri: vscode.Uri,
+    private readonly storageUri?: vscode.Uri,
+  ) {}
+
+  protected abstract readonly format: EngineFormat;
+  protected abstract loadFile(uri: vscode.Uri, bytes?: CurrentBytes): Promise<T>;
+  abstract resolveCustomEditor(document: EngineDocument<T>, panel: vscode.WebviewPanel, token: vscode.CancellationToken): void;
+
+  openCustomDocument(uri: vscode.Uri, openContext: vscode.CustomDocumentOpenContext): EngineDocument<T> {
+    const document = new EngineDocument<T>(uri, this.format, (u, bytes) => this.loadFile(u, bytes), {
+      backupId: openContext?.backupId,
+      storageDir: this.storageUri?.fsPath,
+    });
+    document.onDidChange((e) => this._onDidChangeCustomDocument.fire(e));
+    document.onDidReload(() => {
+      for (const view of document.views) {
+        if (view.session.isReady) void (view.editing ? this.startEdit(document, view) : this.sendContent(document, view));
+      }
+    });
+    document.onDidStep(({ change, origin }) => this.postChange(document, change, origin));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    document.onDidChangeState(() => {
+      for (const view of document.views) void view.gate?.doc.refresh();
+      // Preview panels follow the edits a short time after the last one.
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        for (const view of document.views) if (view.session.isReady && !view.editing) void this.sendContent(document, view);
+      }, engineHooks.previewDelayMs);
+      timer.unref?.();
+    });
+    return document;
+  }
+
+  async saveCustomDocument(document: EngineDocument<T>, token: vscode.CancellationToken): Promise<void> {
+    if (document.draftPending) await this.flushDrafts(document);
+    return document.save(token);
+  }
+
+  async saveCustomDocumentAs(document: EngineDocument<T>, destination: vscode.Uri, token: vscode.CancellationToken): Promise<void> {
+    if (document.draftPending) await this.flushDrafts(document);
+    return document.saveAs(destination, token);
+  }
+
+  async revertCustomDocument(document: EngineDocument<T>, _token: vscode.CancellationToken): Promise<void> {
+    try {
+      await document.revert();
+    } catch (err) {
+      document.keepDirtyMark();
+      throw err;
+    }
+  }
+
+  backupCustomDocument(document: EngineDocument<T>, context: vscode.CustomDocumentBackupContext, token: vscode.CancellationToken): Promise<vscode.CustomDocumentBackup> {
+    return document.backup(context.destination, token);
+  }
+
+  /**
+   * Connects a panel. `send` posts the init (or the error page) for an outcome. Returns what the panel's 'ready' must call. The
+   * init is sent again after a reload, and when a Preview panel should follow the edits of another panel.
+   */
+  protected connect(document: EngineDocument<T>, session: ViewerSession, send: EngineView<T>['send']): () => Promise<void> {
+    const gate = engineLoaderOf(document.format)
+      ? attachEditGateDoc(
+          {
+            format: document.format,
+            uri: document.uri,
+            computeEditState: () => document.computeEditState(),
+            version: () => document.version,
+            dirty: () => document.hasUnsavedChanges,
+          },
+          (state) => {
+            if (session.isReady && session.shown === 'content') session.post({ type: 'editState', state });
+          },
+        )
+      : undefined;
+    const view: EngineView<T> = { session, send, gate, editing: false, minBase: 0, modelAt: 0, shown: undefined };
+    document.views.add(view);
+    if (gate) {
+      session.onDispose(gate);
+      session.editHandlers = {
+        version: () => document.version,
+        onEdit: async (msg) => {
+          const accepted = await document.queue.run(() => this.applyEdit(document, view, msg));
+          if (accepted && msg.then === 'save') await this.runCommand(document, 'save');
+        },
+        onInvalidEdit: () => document.queue.run(() => this.resync(document, view)),
+        onStartEdit: () => this.startEdit(document, view),
+        onStopEdit: async () => {
+          await document.queue.run(() => undefined); // the edits before it are done
+          view.editing = false;
+          await this.sendContent(document, view);
+        },
+        onEngineRead: (msg) => this.answerRead(document, view, msg),
+        onCommand: async (msg) => {
+          await document.queue.run(() => undefined);
+          await this.runCommand(document, msg.id);
+        },
+        onDraftTyped: () => {
+          if (view.editing) document.markDraftTyped();
+        },
+        onFlushed: async (msg) => {
+          await document.queue.run(() => undefined); // the edit sent before it is done
+          this.flushes.get(msg.id)?.();
+        },
+      };
+    }
+    session.onDispose({ dispose: () => void document.views.delete(view) });
+    return () => {
+      view.editing = false; // a page that loads starts in the Preview
+      view.shown = undefined;
+      return this.sendContent(document, view);
+    };
+  }
+
+  /** Posts the content of the current state, unless the panel shows it already or is in the editor. */
+  private async sendContent(document: EngineDocument<T>, view: EngineView<T>): Promise<void> {
+    for (;;) {
+      document.refreshContent();
+      const { loading } = document;
+      const outcome = await loading;
+      const editState = await view.gate?.doc.refresh();
+      if (view.session.isDisposed || !view.session.isReady || view.editing || view.shown === loading) return;
+      if (loading !== document.loading) continue; // superseded by a newer one
+      view.shown = loading;
+      view.send(outcome, editState);
+      return;
+    }
+  }
+
+  private runCommand(document: EngineDocument<T>, id: 'undo' | 'redo' | 'save'): Promise<void> {
+    return runEditorCommand(document, VIEW_TYPES[document.format], document.format, id);
+  }
+
+  // ----- editing -----
+
+  /** Opens the engine and sends the panel its model, or the reason why the file stays view-only. */
+  private startEdit(document: EngineDocument<T>, view: EngineView<T>): Promise<void> {
+    return document.queue.run(async () => {
+      const refuse = (code: EditRejectCode, reason: string): void => {
+        const wasEditing = view.editing;
+        view.editing = false;
+        view.session.post({ type: 'editModel', version: document.version, error: { code, reason } });
+        if (wasEditing) void this.sendContent(document, view); // a reload ended the editing: the Preview needs the new content
+      };
+      try {
+        if (!(await document.loading).ok) return refuse('blocked', 'This file could not be opened, so it cannot be edited.');
+        const gate = await checkEditable(document.format, document.uri, document.gateState);
+        if (!gate.ok) return refuse(gate.code, gate.reason);
+        await document.openEngine();
+        await this.sendModel(document, view);
+      } catch (err) {
+        if (isEngineRefusal(err)) return refuse('blocked', err.message);
+        logError(`[${document.format}] Could not open ${document.fileName} for editing`, err);
+        refuse('internal', `This file cannot be edited: ${errorMessageOf(err)}`);
+      }
+    });
+  }
+
+  /** In the queue. */
+  private async sendModel(document: EngineDocument<T>, view: EngineView<T>): Promise<void> {
+    const { engine, version } = document;
+    if (!engine) return;
+    const model = await engine.model();
+    view.editing = true;
+    view.minBase = view.modelAt = version;
+    view.session.post({ type: 'editModel', version, model, ops: [...engine.ops] });
+  }
+
+  /** After a refused edit the page shows a wrong state: a new version (edits it made on that state are stale) and the model. */
+  private async resync(document: EngineDocument<T>, view: EngineView<T>): Promise<void> {
+    if (!view.editing || view.session.isDisposed) return;
+    document.bumpVersion();
+    await this.sendModel(document, view).catch((err: unknown) => logError(`[${document.format}] Could not send the content of ${document.fileName} to its editor`, err));
+  }
+
+  /** One `edit`, in the queue: gate, stale rule, engine, undo step, exactly one answer. True when it was applied. */
+  private async applyEdit(document: EngineDocument<T>, view: EngineView<T>, msg: MessageOf<'edit'>): Promise<boolean> {
+    const { session } = view;
+    const reject = async (code: EditRejectCode, reason: string): Promise<false> => {
+      session.rejectEdit(msg.editId, code, reason);
+      if (msg.baseVersion >= view.modelAt) await this.resync(document, view);
+      return false;
+    };
+    const { intent } = msg;
+    const { engine } = document;
+    if (!engine || !view.editing || !('op' in intent)) return reject('blocked', EDIT_TEXT.notAvailable);
+    const gate = await checkEditable(document.format, document.uri, document.gateState);
+    if (!gate.ok) return reject(gate.code, gate.reason);
+    if (msg.baseVersion < view.minBase) return reject('stale', EDIT_TEXT.stale);
+    let step: EngineStep | null;
+    try {
+      step = await engine.apply(engine.parse(intent.op));
+    } catch (err) {
+      if (isEngineRefusal(err)) return reject(err.code, err.message);
+      logError(`[${document.format}] Edit ${msg.editId} of ${document.fileName} failed`, err);
+      return reject('internal', EDIT_TEXT.internal);
+    }
+    if (step) document.commit(step);
+    session.post({ type: 'editResult', editId: msg.editId, accepted: true, version: document.version, ...(step ? { change: step.change } : {}) });
+    if (step) this.postChange(document, step.change, 'edit', view);
+    return true;
+  }
+
+  /** A change the other editing panels did not make themselves: what they send on an older version is stale. */
+  private postChange(document: EngineDocument<T>, change: unknown, origin: 'edit' | 'undo' | 'redo', except?: EngineView<T>): void {
+    for (const view of document.views) {
+      if (view === except || !view.editing) continue;
+      view.minBase = document.version;
+      view.session.post({ type: 'engineChange', version: document.version, change, origin });
+    }
+  }
+
+  private answerRead(document: EngineDocument<T>, view: EngineView<T>, msg: MessageOf<'engineRead'>): Promise<void> {
+    return document.queue.run(async () => {
+      const answer = (r: { result: unknown } | { error: string }): void =>
+        view.session.post({ type: 'engineReadResult', reqId: msg.reqId, version: document.version, ...r });
+      const { engine } = document;
+      if (!view.editing || !engine?.read) return answer({ error: EDIT_TEXT.notAvailable });
+      try {
+        answer({ result: await engine.read(msg.query) });
+      } catch (err) {
+        if (!(isEngineRefusal(err))) logError(`[${document.format}] Could not answer a question about ${document.fileName}`, err);
+        answer({ error: isEngineRefusal(err) ? err.message : EDIT_TEXT.badRequest });
+      }
+    });
+  }
+
+  /** Before a save: the editors send their typed text. A page that does not answer never blocks the save. */
+  private async flushDrafts(document: EngineDocument<T>): Promise<void> {
+    document.draftPending = false;
+    await Promise.all(
+      [...document.views]
+        .filter((view) => view.editing && view.session.isReady)
+        .map(
+          (view) =>
+            new Promise<void>((resolve) => {
+              const id = ++this.flushId;
+              const end = (): void => {
+                clearTimeout(timer);
+                this.flushes.delete(id);
+                resolve();
+              };
+              const timer = setTimeout(() => {
+                getLog().warn(`[${document.format}] ${document.fileName}: the editor did not answer the flush request in time`);
+                end();
+              }, ENGINE_FLUSH_TIMEOUT_MS);
+              this.flushes.set(id, end);
+              view.session.post({ type: 'flushRequest', id });
+            }),
+        ),
+    );
+  }
+}
+
 // ===== DOCX =====
 
 type DocxOutcome = { ok: true; result: DocxResult } | { ok: false; error: unknown };
 
-async function renderDocxFile(uri: vscode.Uri): Promise<DocxOutcome> {
+async function renderDocxFile(uri: vscode.Uri, bytes?: CurrentBytes): Promise<DocxOutcome> {
   try {
-    const data = await readDocumentBytes(uri, isZipPackage);
+    const data = bytes ? await bytes() : await readDocumentBytes(uri, isZipPackage);
     const result = await renderDocx(data);
     if (data.length === 0) {
       getLog().info(`[docx] ${uri.toString(true)} is empty (0 bytes): shown as an empty document, as Word opens it`);
@@ -8144,77 +9125,17 @@ async function renderDocxFile(uri: vscode.Uri): Promise<DocxOutcome> {
   }
 }
 
-/**
- * A .docx opened in the preview. The file is converted once and shared by all its panels, and converted again when
- * another program changes it (the panels then get a fresh init).
- */
-export class DocxDocument implements vscode.CustomDocument {
-  private _rendering: Promise<DocxOutcome>;
-  /** The file as last converted; a watcher event with the same stamp is not a change. */
-  private diskStamp: DiskStamp | undefined;
-  private disposed = false;
-  private readonly watcher: vscode.Disposable;
-  private readonly _onDidReload = new vscode.EventEmitter<void>();
-  /** Fired when `rendering` holds a new conversion after a change on disk. */
-  readonly onDidReload = this._onDidReload.event;
-
-  constructor(readonly uri: vscode.Uri) {
-    this._rendering = this.render();
-    this.watcher = watchForDiskChanges(uri, () => this.reloadIfChangedOnDisk());
-  }
-
-  /** The current conversion (settles, never rejects). */
-  get rendering(): Promise<DocxOutcome> {
-    return this._rendering;
-  }
-
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.watcher.dispose();
-    this._onDidReload.dispose();
-  }
-
-  private async render(): Promise<DocxOutcome> {
-    this.diskStamp = await diskStampOf(this.uri); // before reading, like SheetDocument.load
-    return renderDocxFile(this.uri);
-  }
-
-  private async reloadIfChangedOnDisk(): Promise<void> {
-    await this._rendering;
-    if (this.disposed || isUnchanged(await diskStampOf(this.uri), this.diskStamp)) return;
-    getLog().info(`[docx] ${fileNameOf(this.uri)} changed on disk; reloading`);
-    this._rendering = this.render();
-    await this._rendering;
-    if (!this.disposed) this._onDidReload.fire();
-  }
-}
-
-/** Read-only .docx preview: the document's conversion is sent when the webview is ready, and again after a reload. */
-export class DocxViewerProvider implements vscode.CustomReadonlyEditorProvider<DocxDocument> {
+/** .docx view: the document's conversion is sent when the webview is ready, and again after a reload. */
+export class DocxViewerProvider extends EngineEditorProvider<DocxOutcome> {
   static readonly viewType = VIEW_TYPES.docx;
+  protected readonly format = 'docx';
+  protected readonly loadFile = renderDocxFile;
 
-  constructor(private readonly extensionUri: vscode.Uri) {}
-
-  openCustomDocument(uri: vscode.Uri, _openContext: vscode.CustomDocumentOpenContext): DocxDocument {
-    return new DocxDocument(uri);
-  }
-
-  resolveCustomEditor(document: DocxDocument, panel: vscode.WebviewPanel, _token: vscode.CancellationToken): void {
+  resolveCustomEditor(document: EngineDocument<DocxOutcome>, panel: vscode.WebviewPanel, _token: vscode.CancellationToken): void {
     const fileName = fileNameOf(document.uri);
     panel.webview.options = webviewOptions(baseResourceRoots(this.extensionUri));
     panel.webview.html = getHtml(panel.webview, this.extensionUri, 'docx', fileName);
 
-    const sendContent = async (): Promise<void> => {
-      const rendering = document.rendering;
-      const outcome = await rendering;
-      if (rendering !== document.rendering) return; // superseded by a newer conversion, which is sent instead
-      if (outcome.ok) {
-        session.post({ type: 'init', kind: 'docx', fileName, html: outcome.result.html, warnings: outcome.result.warnings });
-      } else {
-        session.postError(`Could not open "${fileName}"`, outcome.error);
-      }
-    };
     // Word documents link to other files with absolute (file:///C:\...) or relative paths: they open in VS Code like
     // Markdown links (same checks: no command:/other schemes, directories revealed); a link to the document itself
     // (self.docx#bookmark) scrolls the page.
@@ -8227,87 +9148,15 @@ export class DocxViewerProvider implements vscode.CustomReadonlyEditorProvider<D
         });
       }
     });
-    session.onDispose(
-      document.onDidReload(() => {
-        if (session.isReady) void sendContent(); // otherwise the pending 'ready' sends the new conversion
-      }),
-    );
+    const sendContent = this.connect(document, session, (outcome, editState) => {
+      if (outcome.ok) {
+        const { html, warnings } = outcome.result;
+        session.post({ type: 'init', kind: 'docx', fileName, html, warnings, ...(editState ? { editState } : {}) });
+      } else {
+        session.postError(`Could not open "${fileName}"`, outcome.error);
+      }
+    });
   }
-}
-
-// ===== READ-ONLY FILE DOCUMENTS (PDF / PPTX) =====
-
-/**
- * A read-only file shown by PdfViewerProvider / PptxViewerProvider. `loader` turns the file into what the panels show
- * and must not reject (failures are part of its result). The result is shared by all panels of the document and made
- * again when another program changes the file (onDidReload; the panels then get a fresh init), like DocxDocument.
- */
-export class ReadonlyFileDocument<T> implements vscode.CustomDocument {
-  private _loading: Promise<T>;
-  /** The file as last loaded; a watcher event with the same stamp is not a change. */
-  private diskStamp: DiskStamp | undefined;
-  private disposed = false;
-  private readonly watcher: vscode.Disposable;
-  private readonly _onDidReload = new vscode.EventEmitter<void>();
-  /** Fired when `loading` holds a new result after a change on disk. */
-  readonly onDidReload = this._onDidReload.event;
-
-  constructor(
-    readonly uri: vscode.Uri,
-    private readonly kind: ViewKind,
-    private readonly loader: (uri: vscode.Uri) => Promise<T>,
-  ) {
-    this._loading = this.load();
-    this.watcher = watchForDiskChanges(uri, () => this.reloadIfChangedOnDisk());
-  }
-
-  /** The current load (settles, never rejects). */
-  get loading(): Promise<T> {
-    return this._loading;
-  }
-
-  dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.watcher.dispose();
-    this._onDidReload.dispose();
-  }
-
-  private async load(): Promise<T> {
-    this.diskStamp = await diskStampOf(this.uri); // before reading, like SheetDocument.load
-    return this.loader(this.uri);
-  }
-
-  private async reloadIfChangedOnDisk(): Promise<void> {
-    await this._loading;
-    if (this.disposed || isUnchanged(await diskStampOf(this.uri), this.diskStamp)) return;
-    getLog().info(`[${this.kind}] ${fileNameOf(this.uri)} changed on disk; reloading`);
-    this._loading = this.load();
-    await this._loading;
-    if (!this.disposed) this._onDidReload.fire();
-  }
-}
-
-/**
- * Sends a read-only document's current result when the webview is ready and again after each reload: `send` gets the
- * result of the newest load only (a result superseded while it was awaited is dropped; the newer one follows).
- */
-function sendOnReadyAndReload<T>(
-  session: ViewerSession,
-  document: ReadonlyFileDocument<T>,
-  send: (result: T) => void,
-): () => Promise<void> {
-  const sendContent = async (): Promise<void> => {
-    const loading = document.loading;
-    const result = await loading;
-    if (loading === document.loading) send(result);
-  };
-  session.onDispose(
-    document.onDidReload(() => {
-      if (session.isReady) void sendContent(); // otherwise the pending 'ready' sends the new result
-    }),
-  );
-  return sendContent;
 }
 
 // ===== PDF =====
@@ -8343,20 +9192,20 @@ async function readFileHead(fsPath: string, length: number): Promise<{ head: Uin
 }
 
 /**
- * Checks a PDF's header. A local file is only opened for its first bytes: pdf.js fetches it from its webview URI with
+ * Checks a PDF's header. The edited state (`bytes`) goes to the webview as it is. A local file is only opened for its first bytes: pdf.js fetches it from its webview URI with
  * range requests, so a large file is never read whole by the extension host. Other resources are read whole (their
  * bytes go to the webview).
  */
-async function loadPdfFile(uri: vscode.Uri): Promise<PdfOutcome> {
+async function loadPdfFile(uri: vscode.Uri, bytes?: CurrentBytes): Promise<PdfOutcome> {
   try {
     let head: Uint8Array;
     let fileSize: number;
     let data: Uint8Array | undefined;
-    if (uri.scheme === 'file') {
+    if (!bytes && uri.scheme === 'file') {
       ({ head, size: fileSize } = await readFileHead(uri.fsPath, PDF_HEADER_SEARCH_BYTES));
     } else {
       const isPdf = (bytes: Uint8Array): boolean => checkPdf(bytes.subarray(0, PDF_HEADER_SEARCH_BYTES)).error === undefined;
-      data = await readDocumentBytes(uri, isPdf);
+      data = bytes ? await bytes() : await readDocumentBytes(uri, isPdf);
       // The bytes go to the webview in init. A Node Buffer (what git, and so the Git file system, returns) would arrive
       // as { type: 'Buffer', data: [...] }: VS Code's postMessage serializer meets Buffer.toJSON before its typed-array
       // handling. A plain Uint8Array (a copy) is transferred as bytes.
@@ -8374,21 +9223,17 @@ async function loadPdfFile(uri: vscode.Uri): Promise<PdfOutcome> {
 }
 
 /**
- * Read-only PDF view. The host checks the header; pdf.js loads and renders the file in the webview, from its webview
+ * PDF view. The host checks the header; pdf.js loads and renders the file in the webview, from its webview
  * URI for local files (the file's folder is a resource root of that panel), otherwise from the bytes sent in init.
  * Links in the PDF that leave the document arrive as openLink (the docx policy: web/mail links and local files).
  */
-export class PdfViewerProvider implements vscode.CustomReadonlyEditorProvider<ReadonlyFileDocument<PdfOutcome>> {
+export class PdfViewerProvider extends EngineEditorProvider<PdfOutcome> {
   static readonly viewType = VIEW_TYPES.pdf;
-
-  constructor(private readonly extensionUri: vscode.Uri) {}
-
-  openCustomDocument(uri: vscode.Uri, _openContext: vscode.CustomDocumentOpenContext): ReadonlyFileDocument<PdfOutcome> {
-    return new ReadonlyFileDocument(uri, 'pdf', loadPdfFile);
-  }
+  protected readonly format = 'pdf';
+  protected readonly loadFile = loadPdfFile;
 
   resolveCustomEditor(
-    document: ReadonlyFileDocument<PdfOutcome>,
+    document: EngineDocument<PdfOutcome>,
     panel: vscode.WebviewPanel,
     _token: vscode.CancellationToken,
   ): void {
@@ -8402,14 +9247,14 @@ export class PdfViewerProvider implements vscode.CustomReadonlyEditorProvider<Re
       if (msg.type === 'ready') await sendContent();
       else await handleCommonMessage(session, msg, { allowLocal: true });
     });
-    const sendContent = sendOnReadyAndReload(session, document, (outcome) => {
+    const sendContent = this.connect(document, session, (outcome, editState) => {
       if (!outcome.ok) {
         if (outcome.reason !== undefined) session.postError(`Could not open "${fileName}": ${outcome.reason}`);
         else session.postError(`Could not open "${fileName}"`, outcome.error);
         return;
       }
       const source = outcome.data ? { data: outcome.data } : { uri: panel.webview.asWebviewUri(document.uri).toString() };
-      session.post({ type: 'init', kind: 'pdf', fileName, source, fileSize: outcome.fileSize });
+      session.post({ type: 'init', kind: 'pdf', fileName, source, fileSize: outcome.fileSize, ...(editState ? { editState } : {}) });
     });
   }
 }
@@ -8419,9 +9264,9 @@ export class PdfViewerProvider implements vscode.CustomReadonlyEditorProvider<Re
 type PptxOutcome = { ok: true; deck: PptxDeck } | { ok: false; error: unknown };
 
 /** Parses the deck once (renderPptx throws readable messages, keeping the library's error as `cause`). */
-async function loadPptxFile(uri: vscode.Uri): Promise<PptxOutcome> {
+async function loadPptxFile(uri: vscode.Uri, bytes?: CurrentBytes): Promise<PptxOutcome> {
   try {
-    const deck = await renderPptx(await readDocumentBytes(uri, isZipPackage));
+    const deck = await renderPptx(bytes ? await bytes() : await readDocumentBytes(uri, isZipPackage));
     const { slideCount, lossy } = deck.meta;
     getLog().info(
       `[pptx] Loaded ${uri.toString(true)} (${slideCount} slide${slideCount === 1 ? '' : 's'}` +
@@ -8434,20 +9279,16 @@ async function loadPptxFile(uri: vscode.Uri): Promise<PptxOutcome> {
 }
 
 /**
- * Read-only presentation view. init carries the deck outline (slide size, titles, hidden flags); the webview asks for
+ * Presentation view. init carries the deck outline (slide size, titles, hidden flags); the webview asks for
  * each slide it draws with getSlide (thumbnails included), so a deck with many large pictures is not sent at once.
  */
-export class PptxViewerProvider implements vscode.CustomReadonlyEditorProvider<ReadonlyFileDocument<PptxOutcome>> {
+export class PptxViewerProvider extends EngineEditorProvider<PptxOutcome> {
   static readonly viewType = VIEW_TYPES.pptx;
-
-  constructor(private readonly extensionUri: vscode.Uri) {}
-
-  openCustomDocument(uri: vscode.Uri, _openContext: vscode.CustomDocumentOpenContext): ReadonlyFileDocument<PptxOutcome> {
-    return new ReadonlyFileDocument(uri, 'pptx', loadPptxFile);
-  }
+  protected readonly format = 'pptx';
+  protected readonly loadFile = loadPptxFile;
 
   resolveCustomEditor(
-    document: ReadonlyFileDocument<PptxOutcome>,
+    document: EngineDocument<PptxOutcome>,
     panel: vscode.WebviewPanel,
     _token: vscode.CancellationToken,
   ): void {
@@ -8500,13 +9341,13 @@ export class PptxViewerProvider implements vscode.CustomReadonlyEditorProvider<R
           await handleCommonMessage(session, msg, { allowLocal: true });
       }
     });
-    const sendContent = sendOnReadyAndReload(session, document, (outcome) => {
+    const sendContent = this.connect(document, session, (outcome, editState) => {
       if (!outcome.ok) {
         session.postError(`Could not open "${fileName}"`, outcome.error);
         return;
       }
       const deck = outcome.deck.meta;
-      session.post({ type: 'init', kind: 'pptx', fileName, deck, banner: lossyBanner(deck.lossy, 'presentation') });
+      session.post({ type: 'init', kind: 'pptx', fileName, deck, banner: lossyBanner(deck.lossy, 'presentation'), ...(editState ? { editState } : {}) });
       slidesShown = Math.max(slidesShown, deck.slideCount);
     });
   }
@@ -8548,6 +9389,8 @@ export interface FileStudioTestApi {
   answer(id: AskId, button: string | undefined): void;
   /** P1: push one Edit with these package ops into the SheetDocument journal (display apply = no-op). */
   pushPackageOps?(uri: string, ops: PackageOp[], label?: string): Promise<void>;
+  /** (0.2.5) Connects an edit engine for documents opened from now on (null = none, undefined = the product's own). */
+  setEngine?(format: EngineFormat, loader: EngineLoader | null | undefined): void;
   /** P1: the report of the last save of this workbook. */
   lastSaveReport?(uri: string): SaveReport | undefined;
 }
@@ -8595,13 +9438,14 @@ export function createTestApi(): FileStudioTestApi {
       const target = key(uri);
       const doc = [...editGateDocs.values()].find((d) => d.spec.uri.toString() === target);
       const sheet = sheetDocs.get(target);
-      if (!doc && !sheet) throw new Error(`FileStudio has no open document ${uri}`);
-      const s = sheet?.testState;
+      const engineDoc = engineDocs.get(target);
+      if (!doc && !sheet && !engineDoc) throw new Error(`FileStudio has no open document ${uri}`);
+      const s = sheet?.testState ?? engineDoc?.testState;
       const view = [...liveSessions].find((v) => !v.isDisposed && v.uri.toString() === target);
       const markdownMode = view ? mdViewModes.get(view)?.() : undefined;
       return {
-        version: doc?.spec.version?.() ?? sheet?.versions.version ?? 0,
-        dirty: doc?.spec.dirty?.() ?? sheet?.hasUnsavedChanges ?? false,
+        version: doc?.spec.version?.() ?? sheet?.versions.version ?? engineDoc?.version ?? 0,
+        dirty: doc?.spec.dirty?.() ?? sheet?.hasUnsavedChanges ?? engineDoc?.hasUnsavedChanges ?? false,
         ...(doc?.state ? { editState: doc.state } : {}),
         ...(s ? { stateId: s.stateId, savedStateId: s.savedStateId, generation: s.generation, poisoned: s.poisoned } : {}),
         viewReady: view?.isReady ?? false,
@@ -8617,6 +9461,9 @@ export function createTestApi(): FileStudioTestApi {
       await sheet.queue.run(() => {
         sheet.commit({ label, after: { ops, expect: expectationsOfOps(ops) } });
       });
+    },
+    setEngine(format: EngineFormat, loader: EngineLoader | null | undefined): void {
+      engineHooks.loaders[format] = loader;
     },
     lastSaveReport(uri: string): SaveReport | undefined {
       return sheetDocs.get(key(uri))?.lastSaveReport;

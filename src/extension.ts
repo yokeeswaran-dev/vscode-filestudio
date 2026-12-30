@@ -41,15 +41,15 @@ export function activate(context: vscode.ExtensionContext): FileStudioTestApi | 
       new TextViewerProvider(context.extensionUri, 'markdown', context.globalState),
       { webviewOptions, supportsMultipleEditorsPerDocument: true },
     ),
-    vscode.window.registerCustomEditorProvider(VIEW_TYPES.docx, new DocxViewerProvider(context.extensionUri), {
+    vscode.window.registerCustomEditorProvider(VIEW_TYPES.docx, new DocxViewerProvider(context.extensionUri, context.globalStorageUri), {
       webviewOptions,
       supportsMultipleEditorsPerDocument: true,
     }),
-    vscode.window.registerCustomEditorProvider(VIEW_TYPES.pdf, new PdfViewerProvider(context.extensionUri), {
+    vscode.window.registerCustomEditorProvider(VIEW_TYPES.pdf, new PdfViewerProvider(context.extensionUri, context.globalStorageUri), {
       webviewOptions,
       supportsMultipleEditorsPerDocument: true,
     }),
-    vscode.window.registerCustomEditorProvider(VIEW_TYPES.pptx, new PptxViewerProvider(context.extensionUri), {
+    vscode.window.registerCustomEditorProvider(VIEW_TYPES.pptx, new PptxViewerProvider(context.extensionUri, context.globalStorageUri), {
       webviewOptions,
       supportsMultipleEditorsPerDocument: true,
     }),
