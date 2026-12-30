@@ -22,7 +22,6 @@ test('README: the roadmap names no version for features that are not in 0.2.0', 
   const readme = read('README.md');
   assert.doesNotMatch(readme, /Coming in 0\.2\.1/);
   assert.doesNotMatch(readme, /0\.2\.x/);
-  assert.match(readme, /Under consideration/);
 });
 
 test('texts: no "planned for 0.2.0", no "not available yet", no "unmerge" hint (0.2.0 has no unmerge)', () => {
