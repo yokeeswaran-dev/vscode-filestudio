@@ -75,7 +75,7 @@ import { currentExpectations, ModelCalc, prepareStructureEdits, scanStructureFac
 import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_WEIGHT_LIMIT, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
 import { renderDocx, type DocxResult } from './renderers/docx';
 import { checkPdf, PDF_HEADER_SEARCH_BYTES } from './renderers/pdf';
-import { renderPptx, type PptxDocument as PptxDeck } from './renderers/pptx';
+import { openPptxEngine, renderPptx, type PptxDocument as PptxDeck } from './renderers/pptx';
 import {
   checkEngineBuild,
   engineOpShape,
@@ -8235,6 +8235,7 @@ function resourceBaseOf(uri: vscode.Uri, webview: vscode.Webview): string {
 
 /** The engines of the formats that can be edited. A format without one is view-only: no edit state is sent for it. */
 const ENGINES: Partial<Record<EngineFormat, EngineLoader>> = {
+  pptx: openPptxEngine,
   // Loaded with the first edit: opening a file does not wait for it.
   pdf: async (base, context) => (await import('./renderers/pdf-edit')).openPdfEngine(base, context),
 };
@@ -9054,10 +9055,13 @@ abstract class EngineEditorProvider<T extends FileOutcome> implements vscode.Cus
     if (!engine || !view.editing || !('op' in intent)) return reject('blocked', EDIT_TEXT.notAvailable);
     const gate = await checkEditable(document.format, document.uri, document.gateState);
     if (!gate.ok) return reject(gate.code, gate.reason);
-    if (msg.baseVersion < view.minBase) return reject('stale', EDIT_TEXT.stale);
+    const stale = msg.baseVersion < view.minBase;
+    if (stale && (msg.baseVersion < view.modelAt || !engine.rebases)) return reject('stale', EDIT_TEXT.stale);
     let step: EngineStep | null;
     try {
-      step = await engine.apply(engine.parse(intent.op));
+      const op = engine.parse(intent.op);
+      if (stale && !engine.rebases?.(op)) return reject('stale', EDIT_TEXT.stale);
+      step = await engine.apply(op);
     } catch (err) {
       if (isEngineRefusal(err)) return reject(err.code, err.message);
       logError(`[${document.format}] Edit ${msg.editId} of ${document.fileName} failed`, err);

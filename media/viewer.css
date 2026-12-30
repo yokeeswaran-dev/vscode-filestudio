@@ -6560,7 +6560,7 @@ body.vscode-reduce-motion .pdf-container .pdfViewer .page.loadingIcon::after {
 
 /* ===== PPTX ===== */
 /*
- * Read-only presentation view: toolbar, thumbnail strip, the current slide centred on a tinted canvas, notes pane.
+ * Presentation view: toolbar, thumbnail strip, the current slide centred on a tinted canvas, notes pane.
  * The chrome follows the VS Code theme; slides keep their own colours (white paper by default) in every theme, like
  * the pages of the PDF view. Slide content is laid out in points and scaled by a CSS transform (see viewer.js).
  */
@@ -7118,7 +7118,435 @@ body[data-kind='pptx'] {
   }
 }
 
+/* ----- PPTX: EDITING ----- */
+.pptx-menu .fv-menu-icon {
+  min-width: 16px;
+}
+
+.pptx-tools {
+  position: relative;
+  flex-wrap: nowrap;
+  min-height: 44px;
+  padding-block: 4px;
+  overflow: hidden;
+}
+
+/* What does not fit is in "More" (PTE_FIT_STEPS in viewer.js). */
+.pptx-tools > .fv-more {
+  margin-inline-start: auto;
+}
+
+.pptx-tools[data-fit*='history'] > .fv-more {
+  display: inline-flex;
+}
+
+.pptx-tools[data-fit*='history'] > [data-group='history'],
+.pptx-tools[data-fit*='find'] > [data-group='find'],
+.pptx-tools[data-fit*='font'] > [data-group='font'],
+.pptx-tools[data-fit*='paragraph'] > [data-group='paragraph'],
+.pptx-tools[data-fit*='shape'] > [data-group='shape'],
+.pptx-tools[data-fit*='insert'] > [data-group='insert'],
+.pptx-tools[data-fit*='style'] > [data-group='style'] {
+  display: none;
+}
+
+.pptx-tools .pptx-caret {
+  margin-inline-start: 3px;
+  color: var(--fs-muted);
+}
+
+.pptx-tool-text {
+  overflow: hidden;
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.4;
+}
+
+.pptx-tool-font .pptx-tool-text {
+  width: 104px;
+}
+
+.pptx-tool-size .pptx-tool-text {
+  width: 30px;
+}
+
+/* The slide is a place to work on: the frame does not cut the handles at its edge. */
+.pptx-editing .pptx-frame {
+  overflow: visible;
+}
+
+.pptx-editing .pptx-stage:focus-visible {
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
+}
+
+/* The frame around the object shows where the keys go. */
+.pptx-editing .pptx-stage:has(.pptx-sel) {
+  outline: none;
+}
+
+.pptx-editing .pptx-frame > .pptx-slide {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.pptx-editing .pptx-stage {
+  touch-action: pan-x pan-y;
+}
+
+.pptx-editing .pptx-stage [data-shape],
+.pptx-editing .pptx-stage [data-shape] a {
+  cursor: move;
+}
+
+.pptx-editing .pptx-stage[data-insert],
+.pptx-editing .pptx-stage[data-insert] * {
+  cursor: crosshair;
+}
+
+.pptx-editing .pptx-stage[data-insert='text'],
+.pptx-editing .pptx-stage[data-insert='text'] * {
+  cursor: text;
+}
+
+/* An object that draws nothing (an empty title): its place. */
+.pptx-ghost {
+  outline: 1pt dashed transparent;
+}
+
+.pptx-ghost:hover,
+.pptx-ghost-hint {
+  outline-color: rgba(110, 110, 110, 0.75);
+}
+
+.pptx-ghost-hint > span {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  color: #6b6b6b;
+  font-size: 16pt;
+}
+
+.pptx-slide-dark .pptx-ghost-hint > span {
+  color: #d0d0d0;
+}
+
+.pptx-ghost-open > span {
+  display: none;
+}
+
+.pptx-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.pptx-overlay > * {
+  position: absolute;
+  box-sizing: border-box;
+}
+
+/* Blue on a white edge: seen on a light and on a dark slide, in every theme. */
+.pptx-overlay {
+  --pptx-mark: #0b6bcb;
+}
+
+.pptx-sel {
+  outline: 1.5px solid var(--pptx-mark);
+  box-shadow: 0 0 0 2.5px rgba(255, 255, 255, 0.75);
+}
+
+.pptx-sel-line {
+  outline: none;
+  box-shadow: none;
+}
+
+.pptx-sel-inner,
+.pptx-sel-text {
+  outline-style: dashed;
+  box-shadow: none;
+}
+
+.pptx-sel-text {
+  outline-offset: 2px;
+}
+
+.pptx-handle,
+.pptx-rotate {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  margin: -5.5px 0 0 -5.5px;
+  box-sizing: border-box;
+  border: 1.5px solid var(--pptx-mark);
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 0 2px rgba(0, 0, 0, 0.35);
+  pointer-events: auto;
+  touch-action: none;
+}
+
+/* The place to take it is larger than what is seen. */
+.pptx-handle::before,
+.pptx-rotate::before {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
+
+.pptx-rotate {
+  left: 50%;
+  top: -24px;
+  cursor: grab;
+}
+
+.pptx-rotate::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 9.5px;
+  width: 1.5px;
+  height: 13px;
+  margin-left: -0.75px;
+  background: var(--pptx-mark);
+}
+
+.pptx-guide {
+  background: #d6336c;
+}
+
+.pptx-guide-x {
+  top: -8px;
+  bottom: -8px;
+  width: 1px;
+}
+
+.pptx-guide-y {
+  left: -8px;
+  right: -8px;
+  height: 1px;
+}
+
+.pptx-drag-tip {
+  z-index: 1;
+  padding: 2px 7px;
+  border-radius: var(--fs-r-small);
+  background: #1f2937;
+  color: #ffffff;
+  font: 12px/18px var(--fv-ui-font);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transform: translateX(-50%);
+}
+
+.pptx-marquee {
+  border: 1px solid var(--pptx-mark);
+  background: color-mix(in srgb, var(--pptx-mark) 12%, transparent);
+}
+
+.pptx-draw {
+  overflow: visible;
+  fill: color-mix(in srgb, var(--pptx-mark) 12%, transparent);
+  stroke: var(--pptx-mark);
+  stroke-width: 1.5px;
+}
+
+/* ----- PPTX: text being edited (ProseMirror) ----- */
+.pptx-slide .pptx-editor,
+.pptx-notes .pptx-editor {
+  position: relative;
+  outline: none;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+  font-variant-ligatures: none;
+}
+
+.pptx-slide .pptx-editor * {
+  cursor: text;
+}
+
+.pptx-notes .pptx-editor p {
+  margin: 0;
+}
+
+.pptx-nowrap .pptx-editor {
+  white-space: pre;
+}
+
+/* The bullet is drawn, not typed. */
+.pptx-editor p[data-marker]::before {
+  content: attr(data-marker);
+  display: inline-block;
+  min-width: var(--pptx-marker-width, 0);
+  padding-right: var(--pptx-marker-gap, 0);
+  color: var(--pptx-marker-color, inherit);
+  font-family: var(--pptx-marker-font, inherit);
+  font-size: var(--pptx-marker-size, inherit);
+  text-indent: 0;
+  white-space: pre;
+}
+
+.pptx-editor .pptx-locked {
+  border-radius: 2px;
+  background: rgba(128, 128, 128, 0.25);
+  cursor: default;
+}
+
+.pptx-slide .pptx-editor ::selection,
+.pptx-slide .pptx-editor::selection {
+  background: rgba(11, 107, 203, 0.35);
+}
+
+/* ----- PPTX: slides that are moved or marked ----- */
+.pptx-thumb-marked .pptx-thumb-pic {
+  outline: 2px solid color-mix(in srgb, var(--fs-accent-ink) 60%, transparent);
+  outline-offset: 2px;
+}
+
+.pptx-thumbs-drag .pptx-thumb {
+  cursor: grabbing;
+}
+
+.pptx-drop-line {
+  position: absolute;
+  left: 30px;
+  right: 14px;
+  height: 3px;
+  margin-top: -1.5px;
+  border-radius: 2px;
+  background: var(--fs-accent-ink);
+  pointer-events: none;
+}
+
+/* ----- PPTX: notes, messages, dialog, find of the editor ----- */
+.pptx-editing .pptx-notes-body:focus-within {
+  box-shadow: inset 0 2px 0 var(--fs-ring);
+}
+
+.pptx-editing .pptx-notes-body {
+  position: relative;
+  cursor: text;
+}
+
+.pptx-editing .pptx-notes-body > .pptx-editor {
+  min-height: 100%;
+  color: var(--fs-ink);
+}
+
+.pptx-editing .pptx-notes-body.pptx-notes-empty::before {
+  content: 'Click to add notes for the speaker';
+  position: absolute;
+  pointer-events: none;
+}
+
+.pptx-main {
+  position: relative;
+}
+
+.pptx-flash {
+  top: var(--fs-3);
+  right: auto;
+  left: 50%;
+  z-index: 7;
+  width: max-content;
+  padding: 9px 14px;
+  line-height: 1.45;
+  transform: translateX(-50%);
+}
+
+.pptx-file {
+  position: fixed;
+  left: 40%;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.pptx-cover {
+  position: fixed;
+  inset: 0;
+  z-index: 1002;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.pptx-dialog {
+  width: min(420px, calc(100vw - 32px));
+}
+
+.pptx-dialog-text {
+  margin: var(--fs-2) 0;
+  color: var(--fs-muted);
+  line-height: 1.5;
+}
+
+.pptx-dialog-field {
+  width: 100%;
+}
+
+textarea.pptx-dialog-field {
+  height: auto;
+  padding: 8px 10px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.pptx-dialog-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--fs-2);
+  margin-top: var(--fs-4);
+}
+
+.pptx-find.pdf-findbar {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.pptx-find-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.pptx-find-row .fv-btn {
+  min-height: var(--fs-control);
+  margin-inline-start: 4px;
+}
+
+.pptx-find .pdf-find-status {
+  min-width: 74px;
+  padding: 0 6px;
+}
+
+.pptx-find-row + .pptx-find-row .pdf-find-input {
+  padding-inline-end: 10px;
+}
+
+.pptx-app::highlight(pptx-find) {
+  background-color: #ffd33d;
+  color: #1f2328;
+}
+
 /* ----- PPTX: HIGH CONTRAST & MOTION ----- */
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .pptx-thumb-marked .pptx-thumb-pic {
+  outline: 2px dashed var(--fs-accent);
+}
+
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .pptx-thumb:not(.pptx-thumb-current):hover .pptx-thumb-pic {
   outline: 1px dashed var(--fs-accent);
 }

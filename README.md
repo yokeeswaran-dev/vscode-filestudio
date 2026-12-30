@@ -1,6 +1,6 @@
 # FileStudio – Excel, CSV, Word, PDF & PowerPoint Viewer for VS Code
 
-**Open `.xlsx`, `.csv`, `.docx`, `.pdf`, `.pptx` and `.md` files right inside VS Code, and edit Excel, CSV and Markdown files.**
+**Open `.xlsx`, `.csv`, `.docx`, `.pdf`, `.pptx` and `.md` files right inside VS Code, and edit Excel, CSV, PowerPoint and Markdown files.**
 No Microsoft Office, no LibreOffice, no browser: click the file and work with it next to your code.
 
 ⚡ Fast · 🔒 Offline and private · 🎨 Follows your VS Code theme · ⌨️ Keyboard and screen-reader friendly
@@ -37,7 +37,7 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 | 🧾 | **CSV and delimited text** | `.csv` `.tsv` `.psv` `.ssv` | view and edit |
 | 📄 | **Word documents** | `.docx` | view |
 | 📕 | **PDF documents** | `.pdf` | view, fill in and comment |
-| 📽️ | **PowerPoint presentations** | `.pptx` `.pptm` `.ppsx` `.ppsm` `.potx` `.potm` | view |
+| 📽️ | **PowerPoint presentations** | `.pptx` `.pptm` `.ppsx` `.ppsm` `.potx` `.potm` | view and edit (`.pptx` `.ppsx` `.potx`) |
 | 📝 | **Markdown** | `.md` `.markdown` | view and edit |
 
 ## 🆕 What's new in 0.2.4
@@ -117,10 +117,22 @@ The [changelog](CHANGELOG.md) has all changes.
 - Undo and redo for all of it. Your changes are added at the end of the file; the old content is not written again.
 - The printed text of a PDF cannot be changed (see **Known limitations**).
 
-### 📽️ PowerPoint / PPTX viewer
+### 📽️ PowerPoint / PPTX viewer and editor
+The toolbar has two modes: **Preview** and **Edit**.
+
 - **Slides** with text, shapes, pictures, **tables and charts**.
 - Slide thumbnails, **speaker notes** and hidden slides. In a narrow panel, zoom and speaker notes are in the **More**
   menu (`…`).
+- **Edit text on the slide:** in titles, text boxes, shapes and table cells. The text keeps its look while you type. Change the
+  font, size, colour, highlight, alignment, bullets, numbers, level and line spacing.
+- **Slides:** add (with a layout of the file), duplicate, delete and hide slides. Drag a thumbnail to move a slide. Change the
+  background colour. Click the notes to edit them.
+- **Objects:** select, move, resize, turn, align, duplicate and delete. Lines show when an object is in line with others.
+- **Insert** text boxes, shapes, lines and pictures. Change the fill, the line and the order. Replace a picture, or write its
+  alternative text.
+- **Tables:** add and delete rows and columns.
+- **Find and replace** (Ctrl+F) in all slides and notes.
+- **Only what you edit changes in the file.** Everything else stays as it was, and the first save keeps a copy as `<name>.pptx.bak`.
 
 ### 📝 Markdown preview and editor
 
@@ -241,6 +253,26 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | Alt+Up, Alt+Down | PDF, in the Pages panel: move the selected pages |
 | Esc | PDF, in Edit: end the tool, then the selection |
 
+**PowerPoint, Edit**
+
+| Key | What it does |
+| --- | --- |
+| Tab, Shift+Tab | Next / previous object. In a text: more / less indent. In a table: next / previous cell |
+| Enter or F2 | Edit the text of the object (or just start to type) |
+| Esc | Leave the text, then the object |
+| Arrow keys (with Ctrl) | Move the object by 5 points (1 point) |
+| Shift+arrow keys | Change the size |
+| Alt+Left, Alt+Right | Turn by 15 degrees |
+| Ctrl+D, Delete | Duplicate / delete the object, or the slide when the thumbnails have the focus |
+| Ctrl+Shift+], Ctrl+Shift+[ | To the front / to the back |
+| Ctrl+M | New slide |
+| Alt+Up, Alt+Down | Move the slide (in the thumbnails) |
+| Ctrl+B, Ctrl+I, Ctrl+U | Bold, italic, underline |
+| Ctrl+L, Ctrl+E, Ctrl+R, Ctrl+J | Align left, centre, right, justify |
+| Ctrl+Shift+>, Ctrl+Shift+< | Bigger / smaller text |
+| Ctrl+F | Find and replace |
+| While you drag | Shift: straight or in proportion. Alt: no snap lines. Ctrl: a copy |
+
 ## ✏️ Editing
 
 ### Settings
@@ -250,6 +282,8 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | **FileStudio > Editing: Enabled** (`fileStudio.editing.enabled`) | on | Turn off to make every FileStudio view read-only. |
 | **FileStudio > Xlsx: Editing** (`fileStudio.xlsx.editing`) | on | Editing of `.xlsx` workbooks. |
 | **FileStudio > Csv: Editing** (`fileStudio.csv.editing`) | on | Editing of `.csv`, `.tsv`, `.psv` and `.ssv` files in the grid. |
+| **FileStudio > Pptx: Editing** (`fileStudio.pptx.editing`) | on | Editing of `.pptx` presentations. |
+| **FileStudio > Pptx: Backup On Save** (`fileStudio.pptx.backupOnSave`) | on | Copy the file to `<name>.pptx.bak` before the first save. An existing `.bak` is never replaced. |
 | **FileStudio > Markdown: Editing** (`fileStudio.markdown.editing`) | on | Edit, Text edit and task checkboxes in Markdown. When it is off, the **Text edit** button opens VS Code's own text editor. |
 | **FileStudio > Markdown: Default Mode** (`fileStudio.markdown.defaultMode`) | Preview | The mode a Markdown file opens in: `preview` or `edit`. Old values still work: `wysiwyg` = edit, `split` = preview. FileStudio shows an **Update setting** button once; the setting changes only when you click it. |
 | **FileStudio > Markdown: Double Click To Text Edit** (`fileStudio.markdown.doubleClickToTextEdit`) | off | Double-click in the Preview to open **Text edit** at that line. |
@@ -291,8 +325,8 @@ Not yet. Save them as `.docx`, `.xlsx` or `.pptx` first.
 **Can I edit the files?**
 Yes: cells, rows, columns, sorting, cell formatting and sheets in `.xlsx` workbooks (cells from 0.2.0, the rest
 from 0.2.2), delimited text files `.csv` `.tsv` `.psv` `.ssv` (from 0.2.1), and
-Markdown files (Edit, Text edit and task checkboxes). In PDF files (from 0.2.5) you can fill in forms, add comments,
-text and pictures, and change the pages. Word and PowerPoint files are view-only in FileStudio.
+Markdown files (Edit, Text edit and task checkboxes). From 0.2.5 also PowerPoint files (`.pptx`), and in PDF files you can
+fill in forms, add comments, text and pictures, and change the pages. Word files are view-only in FileStudio.
 
 **Can I change the text of a PDF?**
 No. A PDF keeps each letter at a fixed place, without paragraphs, so FileStudio does not change the printed text. You can
@@ -441,6 +475,14 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - **White page** is for `.xlsx` files in dark themes. It is not there in light and high contrast themes or for text tables.
 - **Outside borders** need selected cells, not whole rows or columns.
 - Charts and pivot tables in `.xlsx`, and video and animations in `.pptx`, are not shown yet.
+- In `.pptx` files, FileStudio keeps these parts but cannot change them: SmartArt, charts, equations, fields (for example the
+  date), video, sound, animations, and the layouts and masters. An object inside a group can get other text and colours, but only
+  the whole group can be moved. A copied object can be pasted on its own slide only.
+- In `.pptx` files, text that does not fit its box is not made smaller while you type, also in a box that is set to
+  *Shrink text on overflow*. PowerPoint does it when you edit the text there.
+- New pictures in `.pptx` files are saved as PNG, JPEG or GIF. Table cells cannot be merged or split.
+- The text on a slide can break its lines a little differently than in PowerPoint, because the fonts are drawn by VS Code.
+- A presentation with a password, a digital signature or macros (`.pptm`, `.ppsm`, `.potm`) is view-only.
 - `.docx` shows the content, not the exact Word page layout. In a narrow panel, a table with many columns can break long
   words.
 - **PDF, Edit:**
@@ -470,9 +512,9 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
 - **0.2.3:** a new look for all formats, and small new tools in `.xlsx` and Markdown.
 - **0.2.4:** Text edit in the same tab, moving blocks and sections, and Find and zoom in all Markdown modes.
 - **Later (planned, no date):** change text and table cells in Word files and add
-  comments; change slide text and speaker notes in PowerPoint files, hide slides and change their order.
+  comments.
 
-- **After that (planned, no date):** track changes in Word files; delete and copy slides.
+- **After that (planned, no date):** track changes in Word files.
 - **Not planned:** layout and design editing (fonts, images, page setup). Use Word, PowerPoint or a PDF editor for that.
 - **Safety first:** FileStudio changes only the parts of a file that you edit, checks the new file before it saves,
   and keeps a backup. Encrypted, digitally signed or damaged files stay view-only.

@@ -1,0 +1,726 @@
+// The PowerPoint editor in the real webview with the real host and engine (pptx-host.js): text, formats, notes, objects,
+// slides, tables, find and replace, undo, save and reopen. `saved` reads the file on the disk with a second engine.
+'use strict';
+const assert = require('node:assert/strict');
+const JSZip = require('jszip');
+const H = require('./harness');
+const { pptxEditHost } = require('./pptx-host');
+
+const S = (n) => `ppt/slides/slide${n}.xml`;
+
+/** Opens a deck in the editor. `opts.slide`: the slide to show (from 1). */
+const edit = async (h, opts, fn) => {
+  const host = await pptxEditHost('deck.pptx', opts.bytes ?? H.sample('sample.pptx'), opts);
+  try {
+    await h.use(host, { width: 1200, height: 800, before: host.before, ...opts }, async (v) => {
+      await v.page.click('.pptx-mode-btn[data-mode="edit"]');
+      await v.page.waitForSelector('.pptx-editing');
+      await v.settle();
+      if (opts.slide > 1) await go(v, opts.slide);
+      await fn(v, host);
+      await calm(v);
+      if (!opts.refusals) assert.deepEqual(host.refused(), [], 'no edit is refused');
+    });
+  } finally {
+    host.dispose();
+  }
+};
+
+const press = async (v, keys) => {
+  const list = keys.split('+');
+  const key = list.pop() || '+';
+  for (const k of list) await v.page.keyboard.down(k);
+  await v.page.keyboard.press(key);
+  for (const k of list.reverse()) await v.page.keyboard.up(k);
+};
+/** Until typed text and arrow keys are sent (they wait for a pause) and every answer is shown. */
+const calm = async (v) => {
+  await v.settle();
+  await v.after(700);
+  await v.settle();
+  await v.settle();
+};
+const go = async (v, n) => {
+  await v.eval((n) => {
+    const box = document.querySelector('.pptx-page-input');
+    box.focus();
+    box.value = String(n);
+    box.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+  }, n);
+  await v.settle();
+  await v.page.focus('.pptx-stage');
+  await v.settle();
+};
+/** The place of a drawn shape (or a cell of it) on the screen. */
+const place = (v, id, cell) =>
+  v.eval((id, cell) => {
+    const el = document.querySelector(`.pptx-frame [data-shape="${id}"]${cell ? ` [data-cell="${cell}"]` : ''}`);
+    const r = el.getBoundingClientRect();
+    return { x: r.x, y: r.y, w: r.width, h: r.height, cx: r.x + r.width / 2, cy: r.y + r.height / 2 };
+  }, id, cell ?? null);
+const click = async (v, id, cell) => {
+  const r = await place(v, id, cell);
+  await v.page.mouse.click(r.cx, r.cy);
+  await v.settle();
+};
+const selected = (v) => v.eval(() => [...document.querySelectorAll('.pptx-overlay .pptx-sel')].map((el) => el.dataset.id));
+/** Selects a shape and opens its text; the caret is at the end. */
+const open = async (v, id, cell) => {
+  if (!(await selected(v)).includes(id) || cell) await click(v, id, cell);
+  await v.page.focus('.pptx-stage');
+  await press(v, 'F2');
+  await v.page.waitForSelector(`.pptx-frame [data-shape="${id}"] .pptx-editor`);
+  await v.settle();
+  await v.after(250); // ProseMirror undoes a caret at the very start in the first 200 ms after the focus
+};
+/** The text the slide shows for a shape. */
+const shown = (v, id) => v.eval((id) => [...document.querySelectorAll(`.pptx-frame [data-shape="${id}"] p`)].map((p) => p.innerText.replace(/\u00a0/g, ' ').replace(/\n$/, '')), id);
+const tool = async (v, key) => {
+  await v.page.click(`.pptx-tool-${key}`);
+  await v.frames(1);
+};
+const choose = async (v, label) => {
+  await v.eval((label) => {
+    const item = [...document.querySelectorAll('.pptx-menu [role^="menuitem"]')].find((x) => (x.getAttribute('aria-label') || x.textContent).trim().startsWith(label));
+    if (!item) throw new Error(`no "${label}" in the menu: ${document.querySelector('.pptx-menu')?.innerText}`);
+    item.click();
+  }, label);
+  await v.settle();
+};
+
+/** Pastes `data` (type: text) where the focus is. */
+const paste = (v, data) =>
+  v.eval((data) => {
+    const dt = new DataTransfer();
+    for (const [type, text] of Object.entries(data)) dt.setData(type, text);
+    document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, data);
+
+/** Reads the file on the disk: `text(slide, shape, cell)`, `runs`, `shapes(slide)`, `notes(slide)`, `slides`, `xml(part)`. */
+async function saved(host) {
+  const bytes = await host.file();
+  const zip = await JSZip.loadAsync(bytes);
+  const engine = await H.renderer('pptx').openPptxEngine(new Uint8Array(bytes), { fileName: 'deck.pptx', log() {} });
+  const read = (query) => engine.read(query);
+  const paragraphs = async (slide, shape, cell) => (await read({ kind: 'text', slide, shape, ...(cell ? { cell } : {}) })).paragraphs;
+  return {
+    paragraphs,
+    text: async (...at) => (await paragraphs(...at)).map((p) => p.text).join('\n'),
+    shapes: async (slide) => (await read({ kind: 'slide', slide })).shapes,
+    shape: async (slide, id) => (await read({ kind: 'slide', slide })).shapes.find((x) => x.id === id),
+    notes: async (slide) => (await read({ kind: 'notes', slide })).text,
+    slides: engine.model().slides,
+    xml: (part) => zip.file(part).async('string'),
+  };
+}
+
+H.suite('pptx editor: text (P1, P2, P3)', ({ test }) => {
+  test('type into a title: shown at once, sent as one small edit, saved, undone and done again', (h) =>
+    edit(h, {}, async (v, host) => {
+      await open(v, '2');
+      await v.page.keyboard.type(' 2026');
+      assert.deepEqual(await shown(v, '2'), ['FileStudio Sample Presentation 2026']);
+      await calm(v);
+      assert.deepEqual(host.ops(), [{ kind: 'text', slide: S(1), shape: '2', from: [0, 30], to: [0, 30], text: ' 2026' }]);
+      assert.equal(host.done.length, 1);
+      assert.equal(await v.eval(() => document.querySelector('.pptx-thumb .pptx-slide [class*="pptx-text-body"]').textContent.includes('2026')), true, 'the thumbnail follows');
+      let file = await saved(host);
+      assert.equal(await file.text(S(1), '2'), 'FileStudio Sample Presentation 2026');
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.deepEqual(await shown(v, '2'), ['FileStudio Sample Presentation']);
+      await press(v, 'Control+y');
+      await calm(v);
+      assert.deepEqual(await shown(v, '2'), ['FileStudio Sample Presentation 2026']);
+      await press(v, 'Escape');
+      await v.settle();
+      assert.equal(await v.eval(() => !!document.querySelector('.pptx-frame .pptx-editor')), false);
+      assert.deepEqual(await selected(v), ['2'], 'the shape stays selected');
+      await v.reload();
+      file = await saved(host);
+      assert.equal(await file.text(S(1), '2'), 'FileStudio Sample Presentation 2026');
+    }));
+
+  test('typing on a selected shape, Enter, Shift+Enter, Backspace over paragraphs, the caret stays where it is', (h) =>
+    edit(h, { slide: 2 }, async (v, host) => {
+      await click(v, '2');
+      await v.page.focus('.pptx-stage');
+      await v.page.keyboard.type('!!');
+      await calm(v);
+      assert.deepEqual(await shown(v, '2'), ['Bullets and text formatting!!']);
+      await press(v, 'Enter');
+      await v.page.keyboard.type('second');
+      await press(v, 'Shift+Enter');
+      await v.page.keyboard.type('line');
+      await calm(v);
+      await v.page.keyboard.type('s'); // the slide was drawn again: the caret did not move
+      await calm(v);
+      const file = await saved(host);
+      assert.equal(await file.text(S(2), '2'), 'Bullets and text formatting!!\nsecond\vlines');
+      for (let i = 0; i < 14; i++) await press(v, 'Backspace');
+      await calm(v);
+      assert.equal(await (await saved(host)).text(S(2), '2'), 'Bullets and text formatting!');
+    }));
+
+  test('formats of the selection: bold, size, colour, font, highlight, clear; the bar shows them', (h) =>
+    edit(h, {}, async (v, host) => {
+      await open(v, '2');
+      await press(v, 'Home');
+      for (let i = 0; i < 10; i++) await press(v, 'Shift+ArrowRight');
+      await press(v, 'Control+b');
+      await tool(v, 'size');
+      await choose(v, '60');
+      await tool(v, 'color');
+      await choose(v, 'Red');
+      await calm(v);
+      assert.equal(await v.eval(() => document.querySelector('.pptx-tool-bold').getAttribute('aria-pressed')), 'true');
+      assert.equal(await v.eval(() => document.querySelector('.pptx-tool-size').innerText.trim()), '60');
+      let [p] = await (await saved(host)).paragraphs(S(1), '2');
+      assert.deepEqual(p.runs.map((r) => [r.text, r.bold, r.size]), [['FileStudio', true, 60], [' Sample Presentation', false, 48]]);
+      assert.notEqual(p.runs[0].color, p.runs[1].color);
+      await tool(v, 'clear');
+      await calm(v);
+      [p] = await (await saved(host)).paragraphs(S(1), '2');
+      assert.deepEqual([...new Set(p.runs.map((r) => `${r.bold} ${r.size} ${r.color}`))].length, 1, JSON.stringify(p.runs));
+      // Without a selection: for the next typed text only.
+      await press(v, 'End');
+      await press(v, 'Control+i');
+      await v.page.keyboard.type('new');
+      await calm(v);
+      [p] = await (await saved(host)).paragraphs(S(1), '2');
+      assert.deepEqual(p.runs.map((r) => [r.text, r.italic]).at(-1), ['new', true]);
+    }));
+
+  test('format of whole objects; alignment, bullets, level, line spacing', (h) =>
+    edit(h, { slide: 2 }, async (v, host) => {
+      await click(v, '2');
+      await press(v, 'Control+u');
+      await press(v, 'Control+e');
+      await calm(v);
+      let file = await saved(host);
+      let list = await file.paragraphs(S(2), '2');
+      assert.equal(list[0].align, 'center');
+      assert.ok(list[0].runs.every((r) => r.underline));
+      await open(v, '3');
+      await press(v, 'Control+Home');
+      await press(v, 'Tab');
+      await v.settle();
+      assert.equal((await host.ops()).at(-1)?.style?.level, 1, 'Tab at the start of a paragraph = one level more');
+      await tool(v, 'bullets');
+      await choose(v, 'None');
+      await tool(v, 'spacing');
+      await choose(v, '1.5');
+      await calm(v);
+      file = await saved(host);
+      list = await file.paragraphs(S(2), '3');
+      assert.equal(list[0].level, 1);
+      assert.equal(list[0].bullet, 'none');
+      assert.match(await file.xml(S(2)), /<a:lnSpc><a:spcPct val="150000"\/><\/a:lnSpc>/);
+    }));
+
+  test('paste and copy are text; an input method (IME) is sent when it is done; a table cell', (h) =>
+    edit(h, { slide: 5 }, async (v, host) => {
+      await open(v, '10', '2,0');
+      await press(v, 'Control+a');
+      await paste(v, { 'text/plain': 'One\r\nTwo\u0000' });
+      await calm(v);
+      assert.equal(await (await saved(host)).text(S(5), '10', [2, 0]), 'One\nTwo');
+      await press(v, 'Tab');
+      await v.settle();
+      await v.page.waitForFunction(() => document.querySelector('.pptx-frame [data-cell="2,1"] .pptx-editor'));
+      await press(v, 'Control+a');
+      const cdp = await v.page.createCDPSession();
+      await cdp.send('Input.imeSetComposition', { text: 'か', selectionStart: 1, selectionEnd: 1 });
+      await v.after(700);
+      const before = host.ops().length;
+      await cdp.send('Input.imeSetComposition', { text: 'かな', selectionStart: 2, selectionEnd: 2 });
+      await cdp.send('Input.insertText', { text: '仮名' });
+      await calm(v);
+      assert.equal(host.ops().length, before + 1);
+      assert.equal(await (await saved(host)).text(S(5), '10', [2, 1]), '仮名');
+    }));
+
+  test('speaker notes: typed, a slide without notes gets them, saved', (h) =>
+    edit(h, { slide: 3 }, async (v, host) => {
+      await v.page.click('.pptx-notes-body');
+      await v.page.keyboard.type('Say hello');
+      await press(v, 'Enter');
+      await v.page.keyboard.type('and wait');
+      await calm(v);
+      assert.equal(await (await saved(host)).notes(S(3)), 'Say hello\nand wait');
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.equal(host.undone.length, 1);
+      await go(v, 1);
+      assert.match(await v.eval(() => document.querySelector('.pptx-notes-body').innerText), /^Speaker notes for the title slide/);
+    }));
+});
+
+/** Drags from one point to another in steps. */
+const drag = async (v, from, to, keys = []) => {
+  const m = v.page.mouse;
+  await m.move(from.x, from.y);
+  await m.down();
+  await m.move((from.x + to.x) / 2, (from.y + to.y) / 2, { steps: 3 });
+  await m.move(to.x, to.y, { steps: 3 });
+  for (const k of keys) await v.page.keyboard.down(k);
+  if (keys.length) await m.move(to.x + 1, to.y);
+  await m.up();
+  for (const k of keys) await v.page.keyboard.up(k);
+  await v.settle();
+};
+/** Pixels on the screen for one point of the slide. */
+const px = (v) => v.eval(() => document.querySelector('.pptx-frame').getBoundingClientRect().width / 960);
+const near = (a, b, by = 1.2) => assert.ok(Math.abs(a - b) <= by, `${a} is about ${b}`);
+const thumbs = (v) => v.eval(() => [...document.querySelectorAll('.pptx-thumb')].map((x) => x.querySelector('.pptx-slide')?.innerText.trim().split('\n')[0] ?? ''));
+
+H.suite('pptx editor: objects (P5, P6, P7, P9)', ({ test }) => {
+  test('move with the mouse at 68 % and at 150 %; a title gets its own place only now; the arrow keys are one step', (h) =>
+    edit(h, {}, async (v, host) => {
+      const k = await px(v);
+      const a = await place(v, '3');
+      await drag(v, { x: a.cx, y: a.cy }, { x: a.cx + 60 * k, y: a.cy + 45 * k }, ['Alt']);
+      await calm(v);
+      let info = await (await saved(host)).shape(S(1), '3');
+      near(info.x, 181, 2);
+      near(info.y, 341, 2);
+      near(info.w, 720, 0.01);
+      assert.match(await (await saved(host)).xml(S(1)), /<p:ph type="subTitle"[^>]*\/><\/p:nvPr><\/p:nvSpPr><p:spPr><a:xfrm>/);
+      const steps = host.done.length;
+      for (let i = 0; i < 4; i++) await press(v, 'ArrowLeft');
+      await press(v, 'Control+ArrowUp');
+      await calm(v);
+      assert.equal(host.done.length, steps + 1);
+      const now = await (await saved(host)).shape(S(1), '3');
+      near(now.x, info.x - 20, 0.01);
+      near(now.y, info.y - 1, 0.01);
+      await press(v, 'Control+z');
+      await press(v, 'Control+z');
+      await calm(v);
+      info = await (await saved(host)).shape(S(1), '3');
+      near(info.x, 120, 0.01);
+      // Another zoom: the same way on the screen is less on the slide.
+      while ((await v.eval(() => parseInt(document.querySelector('.pptx-zoom-label, [class*="zoom"] [aria-live], .pptx-zoom').textContent, 10))) < 150) await press(v, 'Control+=');
+      await v.settle();
+      const k2 = await px(v);
+      assert.ok(k2 > 1.9, String(k2));
+      const b = await place(v, '3');
+      await drag(v, { x: 700, y: b.cy }, { x: 700 + 50 * k2, y: b.cy }, ['Alt']);
+      await calm(v);
+      info = await (await saved(host)).shape(S(1), '3');
+      near(info.x, 170, 2);
+    }));
+
+  test('resize, turn, snap to the middle of the slide, several objects, Escape while dragging', (h) =>
+    edit(h, { slide: 3 }, async (v, host) => {
+      const k = await px(v);
+      await click(v, '10');
+      const handle = (sel) => v.eval((sel) => { const r = document.querySelector(`.pptx-sel ${sel}`).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, sel);
+      let at = await handle('[data-hx="1"][data-hy="1"]');
+      await drag(v, at, { x: at.x + 30 * k, y: at.y + 8 * k }, ['Alt']);
+      await calm(v);
+      let info = await (await saved(host)).shape(S(3), '10');
+      near(info.w, 150, 2.5);
+      near(info.h, 98, 1.5);
+      near(info.x, 60, 0.01);
+      at = await handle('.pptx-rotate');
+      const c = await place(v, '10');
+      await drag(v, at, { x: c.cx + 100, y: c.cy }, []);
+      await calm(v);
+      info = await (await saved(host)).shape(S(3), '10');
+      near(info.rot, 90, 0.01);
+      // The middle of the slide is 480 pt: the ellipse (middle at 408) stops there.
+      const e = await place(v, '12');
+      await v.page.mouse.move(e.cx, e.cy);
+      await v.page.mouse.down();
+      await v.page.mouse.move(e.cx + 40 * k, e.cy + 60 * k, { steps: 4 });
+      await v.page.mouse.move(e.cx + 72 * k + 3, e.cy + 60 * k, { steps: 4 });
+      assert.equal(await v.eval(() => document.querySelectorAll('.pptx-guide-x').length), 1, 'a snap line');
+      await v.page.mouse.up();
+      await calm(v);
+      info = await (await saved(host)).shape(S(3), '12');
+      near(info.x + info.w / 2, 480, 0.1);
+      // Two objects, then Escape while they are dragged.
+      const n = host.done.length;
+      await click(v, '14');
+      const h15 = await place(v, '15');
+      await v.page.keyboard.down('Shift');
+      await v.page.mouse.click(h15.cx, h15.cy);
+      await v.page.keyboard.up('Shift');
+      assert.deepEqual(await selected(v), ['14', '15']);
+      await v.page.mouse.move(h15.cx, h15.cy);
+      await v.page.mouse.down();
+      await v.page.mouse.move(h15.cx + 50, h15.cy + 50, { steps: 4 });
+      await press(v, 'Escape');
+      await v.page.mouse.up();
+      await calm(v);
+      assert.equal(host.done.length, n);
+      near((await place(v, '15')).cx, h15.cx, 0.6);
+      await press(v, 'Delete');
+      await calm(v);
+      const file = await saved(host);
+      assert.equal(await file.shape(S(3), '14'), undefined);
+      assert.equal(await file.shape(S(3), '15'), undefined);
+      assert.equal(host.done.length, n + 1);
+    }));
+
+  test('a line keeps its ends; a group moves as one, a child is only for text; the order; duplicate', (h) =>
+    edit(h, { slide: 4 }, async (v, host) => {
+      await click(v, '12');
+      assert.deepEqual(await selected(v), ['10'], 'the first click takes the group');
+      await click(v, '12');
+      assert.deepEqual(await selected(v), ['12'], 'the second click the object inside');
+      await open(v, '12');
+      await v.page.keyboard.type('Z');
+      await calm(v);
+      await press(v, 'Escape');
+      await press(v, 'Escape');
+      assert.deepEqual(await selected(v), ['10']);
+      await press(v, 'ArrowRight');
+      await calm(v);
+      let file = await saved(host);
+      assert.equal(await file.text(S(4), '12'), 'AZ');
+      near((await file.shape(S(4), '10')).x, 65, 0.01);
+      await click(v, '21');
+      await press(v, 'Control+Shift+[');
+      await calm(v);
+      file = await saved(host);
+      assert.equal((await file.shapes(S(4)))[0].id, '21');
+      await press(v, 'Control+d');
+      await calm(v);
+      file = await saved(host);
+      const copy = (await file.shapes(S(4))).filter((x) => x.kind === 'picture');
+      assert.equal(copy.length, 3);
+      assert.deepEqual(await selected(v), [copy.find((x) => !['20', '21'].includes(x.id)).id], 'the copy is selected');
+    }));
+
+  test('insert a text box, a shape and a line by drawing, a shape with the keyboard; fill, line, width', (h) =>
+    edit(h, { slide: 3 }, async (v, host) => {
+      const k = await px(v);
+      const f = await v.eval(() => { const r = document.querySelector('.pptx-frame').getBoundingClientRect(); return { x: r.x, y: r.y }; });
+      const at = (x, y) => ({ x: f.x + x * k, y: f.y + y * k });
+      await tool(v, 'textBox');
+      await drag(v, at(500, 40), at(800, 90));
+      await v.page.waitForSelector('.pptx-frame .pptx-editor');
+      await v.page.keyboard.type('New box');
+      await calm(v);
+      let file = await saved(host);
+      const box = (await file.shapes(S(3))).at(-1);
+      assert.equal(await file.text(S(3), box.id), 'New box');
+      near(box.x, 500, 1.5);
+      near(box.w, 300, 2);
+      await press(v, 'Escape');
+      await tool(v, 'shapes');
+      await choose(v, 'Rectangle');
+      await drag(v, at(700, 440), at(820, 500));
+      await tool(v, 'fill');
+      await choose(v, 'Green');
+      await tool(v, 'line');
+      await choose(v, '3 pt');
+      await calm(v);
+      file = await saved(host);
+      const rect = (await file.shapes(S(3))).at(-1);
+      assert.equal(rect.lineWidth, 3);
+      assert.match(rect.fill, /^[0-9A-F]{6}$/);
+      await tool(v, 'shapes');
+      await choose(v, 'Arrow');
+      await drag(v, at(900, 100), at(800, 60));
+      await calm(v);
+      const line = (await (await saved(host)).shapes(S(3))).at(-1);
+      assert.equal(line.kind, 'line');
+      assert.ok(line.flipH && line.flipV, JSON.stringify(line));
+      await v.page.focus('.pptx-tool-shapes');
+      await press(v, 'Enter');
+      await press(v, 'Escape');
+      await press(v, 'Escape');
+      await calm(v);
+    }));
+
+  test('pictures: pasted, replaced from a file, alternative text', (h) =>
+    edit(h, { slide: 4 }, async (v, host) => {
+      const png = await (await JSZip.loadAsync(H.sample('sample.pptx'))).file('ppt/media/image1.png').async('base64');
+      await v.eval((png) => {
+        const dt = new DataTransfer();
+        dt.items.add(new File([Uint8Array.from(atob(png), (c) => c.charCodeAt(0))], 'a.png', { type: 'image/png' }));
+        document.querySelector('.pptx-stage').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      }, png);
+      await calm(v);
+      let pics = (await (await saved(host)).shapes(S(4))).filter((x) => x.kind === 'picture');
+      assert.equal(pics.length, 3);
+      await click(v, '20');
+      await tool(v, 'arrange');
+      await choose(v, 'Alternative text');
+      await v.page.waitForSelector('.pptx-dialog textarea');
+      await press(v, 'Control+a');
+      await v.page.keyboard.type('A colour field');
+      await v.page.click('.pptx-dialog button[type="submit"]');
+      await calm(v);
+      const chooser = v.page.waitForFileChooser();
+      await tool(v, 'arrange');
+      await choose(v, 'Replace picture');
+      const file = require('node:path').join(require('node:os').tmpdir(), `fs-pic-${process.pid}.png`);
+      require('node:fs').writeFileSync(file, Buffer.from(png, 'base64'));
+      await (await chooser).accept([file]);
+      await calm(v);
+      require('node:fs').rmSync(file);
+      const out = await saved(host);
+      assert.equal((await out.shape(S(4), '20')).alt, 'A colour field');
+      assert.equal(host.ops().at(-1).kind, 'pictureReplace');
+      pics = (await out.shapes(S(4))).filter((x) => x.kind === 'picture');
+      assert.equal(pics.length, 3);
+    }));
+});
+
+H.suite('pptx editor: slides, tables, find (P4, P8, P10)', ({ test }) => {
+  test('slides: new, duplicate, hide, move with keys and by dragging, delete, undo', (h) =>
+    edit(h, {}, async (v, host) => {
+      await press(v, 'Control+m');
+      await calm(v);
+      assert.equal(await v.eval(() => document.querySelector('.pptx-page-total').textContent), 'of 9');
+      assert.equal(await v.eval(() => document.querySelector('.pptx-page-input').value), '2', 'the new slide is shown');
+      assert.match(await v.eval(() => document.querySelector('.pptx-frame').innerText), /Click to add/);
+      await v.eval(() => document.querySelector('.pptx-thumbs').focus());
+      await press(v, 'Alt+ArrowUp');
+      await calm(v);
+      let slides = (await saved(host)).slides.map((s) => s.title);
+      assert.equal(slides[1], 'FileStudio Sample Presentation');
+      await press(v, 'Delete');
+      await calm(v);
+      slides = (await saved(host)).slides;
+      assert.equal(slides.length, 8);
+      await v.eval(() => document.querySelector('.pptx-thumbs').focus());
+      await press(v, 'Control+d');
+      await calm(v);
+      slides = (await saved(host)).slides.map((s) => s.title);
+      assert.deepEqual(slides.slice(0, 3), ['FileStudio Sample Presentation', 'FileStudio Sample Presentation', 'Bullets and text formatting']);
+      await tool(v, 'slide');
+      await choose(v, 'Hide');
+      await calm(v);
+      assert.equal((await saved(host)).slides[1].hidden, true);
+      // Drag the first slide behind the third.
+      const r = await v.eval(() => [...document.querySelectorAll('.pptx-thumb')].map((x) => { const b = x.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y, b: b.bottom, i: x.dataset.index }; }).sort((a, b) => a.i - b.i));
+      await drag(v, { x: r[0].x, y: r[0].y + 30 }, { x: r[0].x, y: r[2].b - 5 });
+      await calm(v);
+      const moved = (await saved(host)).slides;
+      assert.deepEqual(moved.slice(0, 3).map((s) => [s.title, s.hidden]), [['FileStudio Sample Presentation', true], ['Bullets and text formatting', false], ['FileStudio Sample Presentation', false]]);
+      while (host.done.length) await press(v, 'Control+z');
+      await calm(v);
+      assert.deepEqual((await saved(host)).slides.map((s) => s.id), [1, 2, 3, 4, 5, 6, 7, 8].map(S));
+      assert.equal(await v.eval(() => document.querySelector('.pptx-page-total').textContent), 'of 8');
+    }));
+
+  test('several slides at once: Shift+click, delete; the last slide stays', (h) =>
+    edit(h, { refusals: true }, async (v, host) => {
+      const at = (i) => v.eval((i) => { const r = document.querySelector(`.pptx-thumb[data-index="${i}"]`).getBoundingClientRect(); return [r.x + r.width / 2, r.y + 40]; }, i);
+      await v.page.keyboard.down('Shift');
+      await v.page.mouse.click(...(await at(3)));
+      await v.page.keyboard.up('Shift');
+      await v.settle();
+      assert.equal(await v.eval(() => document.querySelectorAll('.pptx-thumb-marked').length), 3, 'and the slide on screen');
+      await v.eval(() => document.querySelector('.pptx-thumbs').focus());
+      await press(v, 'Delete');
+      await calm(v);
+      assert.equal((await saved(host)).slides.length, 4);
+      await v.eval(() => document.querySelector('.pptx-thumbs').focus());
+      await press(v, 'Shift+ArrowDown');
+      await press(v, 'Shift+ArrowDown');
+      await press(v, 'Shift+ArrowDown');
+      await press(v, 'Delete');
+      await calm(v);
+      assert.equal((await saved(host)).slides.length, 4);
+      assert.equal(host.refused().length, 1);
+      assert.equal(await v.eval(() => document.querySelector('.pptx-flash').hidden), false, 'the reason is shown');
+    }));
+
+  test('table: rows and columns from the menu, Tab in the last cell adds a row; slide background', (h) =>
+    edit(h, { slide: 5 }, async (v, host) => {
+      await click(v, '10', '3,1');
+      await tool(v, 'table');
+      await choose(v, 'Row below');
+      await calm(v);
+      let info = await (await saved(host)).shape(S(5), '10');
+      assert.deepEqual([info.rows, info.columns], [8, 4]);
+      await click(v, '10', '4,1');
+      await tool(v, 'table');
+      await choose(v, 'Delete row');
+      await calm(v);
+      await open(v, '10', '6,3');
+      await press(v, 'Tab');
+      await calm(v);
+      info = await (await saved(host)).shape(S(5), '10');
+      assert.deepEqual([info.rows, info.columns], [8, 4]);
+      await tool(v, 'slide');
+      await choose(v, 'Background colour');
+      await choose(v, 'Yellow');
+      await calm(v);
+      assert.match(await (await saved(host)).xml(S(5)), /<p:bg><p:bgPr><a:solidFill><a:srgbClr val="[0-9A-F]{6}"/);
+    }));
+
+  test('find goes over slides and notes; replace one, replace all in one step', (h) =>
+    edit(h, {}, async (v, host) => {
+      await press(v, 'Control+f');
+      await v.page.keyboard.type('slide');
+      await v.after(300);
+      await v.settle();
+      const status = () => v.eval(() => document.querySelector('.pdf-find-status').textContent);
+      const n = Number(/of (\d+)/.exec(await status())[1]);
+      assert.ok(n > 3, await status());
+      await press(v, 'Enter');
+      await v.settle();
+      assert.equal(await status(), `1 of ${n}`);
+      assert.equal(await v.eval(() => CSS.highlights.get('pptx-find')?.size), 1);
+      await v.page.click('[aria-label="Replace with"]');
+      await v.page.keyboard.type('page');
+      await v.eval(() => [...document.querySelectorAll('.pptx-find button')].find((b) => b.textContent === 'Replace').click());
+      await calm(v);
+      assert.equal(await status(), `1 of ${n - 1}`);
+      const steps = host.done.length;
+      await v.eval(() => [...document.querySelectorAll('.pptx-find button')].find((b) => b.textContent === 'Replace all').click());
+      await calm(v);
+      assert.equal(await status(), 'No results');
+      assert.equal(host.done.length, steps + 1);
+      const file = await saved(host);
+      for (const s of file.slides) {
+        assert.doesNotMatch(await file.notes(s.id), /slide/i);
+        for (const x of await file.shapes(s.id)) if (x.text && x.kind !== 'table') assert.doesNotMatch(await file.text(s.id, x.id), /slide/i);
+      }
+      await press(v, 'Escape');
+      assert.equal(await v.eval(() => !!document.querySelector('.pptx-find')), false);
+    }));
+
+  test('back to the Preview: the slides are the edited ones, the editor is gone; a refused edit shows the reason', (h) =>
+    edit(h, {}, async (v) => {
+      await open(v, '2');
+      await v.page.keyboard.type(' X');
+      await v.page.click('.pptx-mode-btn[data-mode="preview"]');
+      await v.page.waitForFunction(() => window.__received.filter((m) => m.type === 'init').length === 2);
+      await calm(v);
+      assert.equal(await v.eval(() => !!document.querySelector('.pptx-editing, .pptx-frame .pptx-editor, .pptx-sel')), false);
+      assert.match(await v.eval(() => document.querySelector('.pptx-frame').innerText), /Presentation X/);
+      assert.equal(await v.eval(() => document.querySelector('.pptx-tools').hidden), true);
+    }));
+});
+
+H.suite('pptx editor: small panels, slow host, other slides', ({ test }) => {
+  test('a narrow panel: one row of tools, the others in More, their menus open there; no sideways scroll', (h) =>
+    edit(h, { width: 420, slide: 2 }, async (v, host) => {
+      const bar = await v.eval(() => { const b = document.querySelector('.pptx-tools'); return [b.scrollWidth <= b.clientWidth, b.clientHeight < 56, document.documentElement.scrollWidth <= innerWidth]; });
+      assert.deepEqual(bar, [true, true, true]);
+      await click(v, '2');
+      await v.page.click('.pptx-tools > .fv-more');
+      await v.eval(() => [...document.querySelectorAll('.fv-menu .fv-menu-item')].find((x) => x.textContent.startsWith('Font size')).click());
+      await v.frames(2);
+      const r = await v.eval(() => { const b = document.querySelector('.pptx-menu').getBoundingClientRect(); return [b.left >= 0, b.right <= innerWidth, b.bottom <= innerHeight]; });
+      assert.deepEqual(r, [true, true, true]);
+      await choose(v, '54');
+      await calm(v);
+      assert.equal((await (await saved(host)).paragraphs(S(2), '2'))[0].runs[0].size, 54);
+    }));
+
+  test('a slow host: fast typing, a format and another slide in between lose nothing', (h) =>
+    edit(h, { slow: 120 }, async (v, host) => {
+      await open(v, '2');
+      await v.page.keyboard.type(' and more words than one');
+      await press(v, 'Control+b');
+      await v.page.keyboard.type(' bold');
+      await go(v, 2);
+      await open(v, '2');
+      await v.page.keyboard.type('.');
+      await go(v, 1);
+      await calm(v);
+      const file = await saved(host);
+      const [p] = await file.paragraphs(S(1), '2');
+      assert.deepEqual(p.runs.map((r) => [r.text, r.bold]), [['FileStudio Sample Presentation and more words than one', false], [' bold', true]]);
+      assert.equal(await file.text(S(2), '2'), 'Bullets and text formatting.');
+      assert.deepEqual(await shown(v, '2'), ['FileStudio Sample Presentation and more words than one bold']);
+    }));
+
+  test('an object that is inserted, or changes its fill, while a text is open is shown; the text stays open', (h) =>
+    edit(h, { slide: 3 }, async (v, host) => {
+      await open(v, '10');
+      const color = () => v.eval(() => document.querySelector('.pptx-frame [data-shape="10"] svg path').getAttribute('fill'));
+      const old = await color();
+      await tool(v, 'fill');
+      await choose(v, 'Green');
+      await calm(v);
+      assert.notEqual(await color(), old);
+      await v.page.keyboard.type('!');
+      await calm(v);
+      assert.deepEqual(await shown(v, '10'), ['Rectangle!']);
+      assert.equal(await v.eval(() => document.activeElement.matches('.pptx-frame .pptx-editor')), true);
+      await v.eval(() => document.querySelector('.pptx-tool-textBox').click());
+      await calm(v);
+      const box = (await (await saved(host)).shapes(S(3))).at(-1).id;
+      assert.equal(await v.eval((id) => document.activeElement.closest('[data-shape]')?.dataset.shape === id, box), true, 'the new text box is open');
+    }));
+
+  test('undo while a text is open puts the caret behind the change; undo of a deleted slide shows it', (h) =>
+    edit(h, {}, async (v, host) => {
+      await open(v, '2');
+      await v.page.keyboard.type('123');
+      await calm(v);
+      await press(v, 'Home');
+      await v.page.keyboard.type('A');
+      await calm(v);
+      await press(v, 'Control+z');
+      await calm(v);
+      await v.page.keyboard.type('B');
+      await calm(v);
+      assert.equal(await (await saved(host)).text(S(1), '2'), 'BFileStudio Sample Presentation123');
+      await press(v, 'Escape');
+      await v.eval(() => document.querySelector('.pptx-thumbs').focus());
+      await press(v, 'Delete');
+      await calm(v);
+      assert.match(await v.eval(() => document.querySelector('.pptx-frame').innerText), /\n\nBullets/);
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.match(await v.eval(() => document.querySelector('.pptx-frame').innerText), /^BFileStudio/m);
+    }));
+
+  for (const slow of [0, 60, 300]) {
+    test(`typing goes on at once after Undo (answers after ${slow} ms)`, (h) =>
+      edit(h, { slow }, async (v, host) => {
+        await open(v, '2');
+        await press(v, 'Home');
+        for (let i = 0; i < 11; i++) await press(v, 'Delete');
+        await calm(v);
+        await press(v, 'End');
+        await press(v, 'Control+z');
+        await v.page.keyboard.type('NEW');
+        await calm(v);
+        assert.equal(await (await saved(host)).text(S(1), '2'), 'FileStudio Sample PresentationNEW');
+        assert.deepEqual(await shown(v, '2'), ['FileStudio Sample PresentationNEW']);
+        await v.page.keyboard.type(' first');
+        await press(v, 'Control+z');
+        await v.page.keyboard.type(' one two three four five six seven', { delay: 40 });
+        await calm(v);
+        assert.equal(await (await saved(host)).text(S(1), '2'), 'FileStudio Sample PresentationNEW one two three four five six seven');
+        assert.deepEqual(await shown(v, '2'), ['FileStudio Sample PresentationNEW one two three four five six seven']);
+      }));
+
+    test(`another panel edits the same text or the same notes while the user types (answers after ${slow} ms)`, (h) =>
+      edit(h, { slow }, async (v, host) => {
+        await open(v, '2');
+        await v.page.keyboard.type(' typed');
+        await host.other({ kind: 'text', slide: S(1), shape: '2', from: [0, 0], to: [0, 0], text: 'OTHER ' });
+        await v.page.keyboard.type(' text here', { delay: 60 });
+        await calm(v);
+        await v.page.keyboard.type(' ok');
+        await calm(v);
+        const text = 'OTHER FileStudio Sample Presentation typed text here ok';
+        assert.equal(await (await saved(host)).text(S(1), '2'), text);
+        assert.deepEqual(await shown(v, '2'), [text]);
+        await press(v, 'Escape');
+        const notes = () => v.eval(() => [...document.querySelectorAll('.pptx-notes .pptx-editor p')].map((p) => p.textContent).join('\n'));
+        const old = await notes();
+        await v.eval(() => document.querySelector('.pptx-notes .pptx-editor').focus());
+        await press(v, 'Control+End');
+        await v.page.keyboard.type(' typed');
+        await host.other({ kind: 'notes', slide: S(1), text: `OTHER PANEL ${old}` });
+        await v.page.keyboard.type(' here', { delay: 60 });
+        await calm(v);
+        assert.equal(await (await saved(host)).notes(S(1)), `OTHER PANEL ${old} typed here`);
+        assert.equal(await notes(), `OTHER PANEL ${old} typed here`);
+      }));
+  }
+});

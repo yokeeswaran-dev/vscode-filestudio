@@ -65,7 +65,7 @@ H.suite('Word, PDF and PowerPoint: look', ({ test }) => {
   test('a wide panel has every tool in the bar and no "More"', async (h) => {
     for (const host of [pdf(), pptx()]) {
       await h.use(host, { width: 900 }, async (view) => {
-        assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-bar button')].filter((b) => !b.offsetParent && !b.closest('.pdf-modes')).map((b) => b.title)), ['More']);
+        assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-bar:not([hidden]) button')].filter((b) => !b.offsetParent && !b.closest('.pdf-modes, [hidden]')).map((b) => b.title)), ['More']);
       });
     }
   });
@@ -322,7 +322,7 @@ H.suite('Word, PDF and PowerPoint: look', ({ test }) => {
     }
     await h.use(changed(pptx(), (m) => ({ ...m, deck: { ...m.deck, slides: [], slideCount: 0 } })), {}, async (view) => {
       assert.match(await view.page.$eval('.fv-empty', (e) => e.textContent), /This presentation is empty/);
-      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-bar button:not(:disabled)')].map((b) => b.title)), ['More']);
+      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-bar:not([hidden]) button:not(:disabled)')].filter((b) => !b.closest('[hidden]')).map((b) => b.title)), ['More']);
     });
   });
 });

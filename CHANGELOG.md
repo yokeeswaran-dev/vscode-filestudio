@@ -51,7 +51,38 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - The printed text of a PDF cannot be changed. Signed, encrypted and damaged files stay view-only, with the reason. See
   **Known limitations** in the README.
 
+#### PowerPoint (`.pptx`)
+
+- **Edit PowerPoint files.** The toolbar has two modes, **Preview** and **Edit**. Undo, redo and save work as in every VS Code
+  tab. Only what you edit changes in the file, the new file is checked before it is written, and the first save keeps a copy
+  of the original as `<name>.pptx.bak`.
+- **Text on the slide:** type in titles, text boxes, shapes and table cells. The text keeps its look while you type. Input
+  methods (for example Tamil or Japanese) and emoji work.
+- **Text format:** bold, italic, underline, strikethrough, colour, highlight, size, font, clear format, alignment, bullets,
+  numbers, levels and line spacing. It works on the selected text or on whole objects.
+- **Speaker notes:** click the notes and type, also on a slide that had none.
+- **Slides:** add (with a layout of the file), duplicate, delete, hide and move them, by dragging the thumbnails or with the
+  keyboard. Change the background colour.
+- **Objects:** select, move, resize, turn, align, duplicate and delete them with the mouse or the keyboard. Lines show when an
+  object is in line with others.
+- **Insert** text boxes, shapes, lines, arrows and pictures. Change the fill, the line and the order. **Replace a picture** and
+  keep its place, or write its alternative text.
+- **Find and replace** in all slides, tables and notes. **Replace all** is one undo step.
+- **Tables:** add and delete rows and columns.
+- Not possible yet: move an object inside a group, change SmartArt, charts, equations, fields, animations, layouts and
+  masters, merge or split table cells, and paste an object on another slide. FileStudio keeps these parts as they are. Text
+  that does not fit its box is not made smaller automatically: PowerPoint does it when you edit the text there. Files
+  with a password, a digital signature or macros stay view-only.
+- New settings **FileStudio > Pptx: Editing** (`fileStudio.pptx.editing`) and **FileStudio > Pptx: Backup On Save**
+  (`fileStudio.pptx.backupOnSave`), both on by default.
+
 ### Fixed
+
+#### PowerPoint (`.pptx`)
+
+- Text in placeholders had the wrong size, colour or font in some presentations.
+- Space before and after a paragraph was about 80 times too big when the file gives it in percent.
+- Superscript and subscript have the smaller size of PowerPoint.
 
 #### Spreadsheets (`.xlsx`)
 

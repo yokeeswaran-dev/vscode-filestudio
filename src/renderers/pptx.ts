@@ -11,6 +11,7 @@
 // ===== IMPORTS =====
 
 import JSZip from 'jszip';
+import { SaxesParser } from 'saxes';
 import type {
   BaseElement as PjBaseElement,
   Element as PjElement,
@@ -24,6 +25,8 @@ import type {
 // file as ESM, where the UMD wrapper finds no `module`/`exports` and puts the API on globalThis — `parse` is then
 // undefined in dist/extension.js. The ESM build (jszip and txml bundled inside) works; its types are dist/index.d.ts.
 import { parse as parseDeck } from 'pptxtojson/dist/index.js';
+import { EngineRefusal, type EditEngine, type EngineBuild, type EngineContext, type EngineSnapshot, type EngineStep } from './engine';
+import { parseZip, readEntry, writeZip, type ZipPackage } from './sheet';
 
 // ===== TYPES (shared with media/viewer.js — keep in sync) =====
 
@@ -1850,6 +1853,29 @@ function shapeChain(shape: string, markup: PartMarkup, lstStyle: string): (lvl: 
   return (lvl) => [levelStyle(lstStyle, lvl), levelStyle(layout?.lstStyle ?? '', lvl), levelStyle(master?.lstStyle ?? '', lvl), levelStyle(txStyle, lvl)];
 }
 
+/**
+ * Size, colour and font a placeholder's runs inherit, written into the runs: pptxtojson can take them from the wrong
+ * placeholder of the master (it compares the idx numbers of layout and master, which have nothing to do with each other).
+ */
+function withInherited(body: string, chain: (lvl: number) => string[]): string {
+  return body.replace(PARAGRAPH_RE, (p: string) => {
+    const lvl = Math.min(8, Math.max(0, Number(firstTagAttrs(p, 'a:pPr').lvl) || 0));
+    const styles = chain(lvl).map((style) => /<a:defRPr\b[^>]*?(?:\/>|>[\s\S]*?<\/a:defRPr>)/.exec(style)?.[0] ?? '');
+    const sz = styles.map((style) => firstTagAttrs(style, 'a:defRPr').sz).find(Boolean);
+    const fill = styles.map((style) => /<a:(solidFill|gradFill)\b[^>]*>[\s\S]*?<\/a:\1>/.exec(style.replace(/<a:ln\b[\s\S]*?<\/a:ln>/g, ''))?.[0]).find(Boolean);
+    const latin = styles.map((style) => /<a:latin\b[^>]*?\/>/.exec(style)?.[0]).find(Boolean);
+    return p
+      .replace(/(<a:r>|<a:fld\b[^>]*>)(\s*)(?=<a:t\b)/g, '$1$2<a:rPr/>')
+      .replace(/<a:(rPr|endParaRPr)\b[^>]*?(?:\/>|>[\s\S]*?<\/a:\1>)/g, (own: string, name: string) => {
+        const text = own.replace(/<a:ln\b[\s\S]*?<\/a:ln>/g, '');
+        const more = `${fill && !/<a:(?:solidFill|gradFill|noFill|pattFill|blipFill|grpFill)\b/.test(text) ? fill : ''}${latin && !/<a:latin\b/.test(text) ? latin : ''}`;
+        const open = sz && !firstTagAttrs(own, `a:${name}`).sz ? own.replace(`<a:${name}`, `<a:${name} sz="${sz}"`) : own;
+        if (!more) return open;
+        return open.endsWith('/>') ? `${open.slice(0, -2)}>${more}</a:${name}>` : open.replace(`</a:${name}>`, `${more}</a:${name}>`);
+      });
+  });
+}
+
 const SHAPE_OR_BODY_RE = /<p:sp\b[^>]*>[\s\S]*?<\/p:sp>|<a:tc\b[^>]*?(?<!\/)>[\s\S]*?<\/a:tc>|<(a|dsp):txBody\b[^>]*>[\s\S]*?<\/\1:txBody>/g;
 
 /** Default table cell margins (EMU): 0.1 in left / right, 0.05 in top / bottom. */
@@ -1880,9 +1906,11 @@ function patchPart(xml: string, markup: PartMarkup): string {
   const out = xml.replace(SHAPE_OR_BODY_RE, (block: string) => {
     if (block.startsWith('<a:tc')) return patchCell(block, markup);
     if (!block.startsWith('<p:sp')) return patchTextBody(block, markup, (lvl) => [levelStyle(LST_STYLE_RE.exec(block)?.[1] ?? '', lvl)]);
-    return block.replace(/<p:txBody\b[^>]*>[\s\S]*?<\/p:txBody>/, (body: string) =>
-      patchTextBody(body, markup, shapeChain(block, markup, LST_STYLE_RE.exec(body)?.[1] ?? '')),
-    );
+    return block.replace(/<p:txBody\b[^>]*>[\s\S]*?<\/p:txBody>/, (body: string) => {
+      const chain = shapeChain(block, markup, LST_STYLE_RE.exec(body)?.[1] ?? '');
+      const ph = /<p:ph\b[^>]*>/.exec(block);
+      return patchTextBody(markup.layout && ph ? withInherited(body, chain) : body, markup, chain);
+    });
   });
   return fixTints(fixOutlines(out, markup), markup);
 }
@@ -1961,7 +1989,9 @@ async function patchMarkup(zip: JSZip, data: ArrayBuffer): Promise<ArrayBuffer> 
 }
 
 /** Markers in pptxtojson's HTML -> HTML; sets the vertical text flags of `el`. */
-function fixHtml(html: string, el?: Record<string, unknown>): string {
+function fixHtml(source: string, el?: Record<string, unknown>): string {
+  // pptxtojson writes a space of 20 % of a line as 20em.
+  const html = source.replace(/(margin-(?:top|bottom):\s*)(\d+(?:\.\d+)?)em/g, (_m: string, name: string, pct: string) => `${name}${Math.round(Number(pct) * 1.2) / 100}em`);
   if (!/[\uE000-\uE009]/.test(html)) return html;
   if (el && html.includes(MARK.vert270)) {
     el.isVertical = true;
@@ -2048,4 +2078,3358 @@ export async function renderPptx(data: Uint8Array): Promise<PptxDocument> {
   } catch (err) {
     throw new Error(describeFailure(err), { cause: err });
   }
+}
+
+// ===== EDIT ENGINE =====
+//
+// Editing of .pptx files (0.2.5). The engine keeps every XML part of the package as text; an edit replaces only the
+// characters of the touched paragraph, shape or list entry, and `build` copies every other zip entry byte for byte (writeZip).
+//  - A shape is addressed by its cNvPr id: pptxtojson gives its elements the same id, so a drawn element (without
+//    `layout`) belongs to the shape with that id. Files with doubled or missing ids get computed ids (planShapeIds); the
+//    first edit of such a slide writes them.
+//  - A slide is addressed by its part name ('ppt/slides/slide3.xml'); names are never used twice in a session.
+//  - Text is addressed by [paragraph, offset]; a line break counts 1, a field / equation counts 1 and is locked.
+//  - Undo data = the replaced pieces of the changed parts.
+
+// ----- types (shared with media/viewer.js) -----
+
+/** [paragraph, offset in its text], 0-based. */
+export type PptxTextPos = [number, number];
+
+/** 'RRGGBB' or a theme colour name ('accent1' … 'accent6', 'tx1', 'tx2', 'bg1', 'bg2', 'hlink', 'folHlink'). */
+export type PptxColor = string;
+
+/** Text format to set. A missing field stays as it is; null = back to the inherited value. */
+export interface PptxTextStyle {
+  bold?: boolean | null;
+  italic?: boolean | null;
+  underline?: boolean | null;
+  strike?: boolean | null;
+  /** Points. */
+  size?: number | null;
+  font?: string | null;
+  color?: PptxColor | null;
+  highlight?: PptxColor | null;
+  /** 1 = superscript, -1 = subscript, 0 = normal. */
+  script?: 1 | 0 | -1 | null;
+}
+
+export type PptxBullet = 'none' | { char: string } | { number: string; start?: number };
+
+export interface PptxParagraphStyle {
+  align?: 'left' | 'center' | 'right' | 'justify' | null;
+  /** 0-8. */
+  level?: number;
+  /** null = as the layout says. `number`: a DrawingML scheme ('arabicPeriod', 'alphaLcPeriod', 'romanUcPeriod', …). */
+  bullet?: PptxBullet | null;
+  /** Points. */
+  before?: number | null;
+  after?: number | null;
+  /** Percent of a single line (100 = single). */
+  lineSpacing?: number | null;
+}
+
+/** Where a text is: a shape, or one cell [row, column] of a table. */
+export interface PptxTextTarget {
+  slide: string;
+  shape: string;
+  cell?: [number, number];
+}
+
+export interface PptxGeometry {
+  shape: string;
+  /** Points; missing = unchanged. */
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+  /** Degrees. */
+  rot?: number;
+  flipH?: boolean;
+  flipV?: boolean;
+}
+
+export type PptxNewShape = 'text' | 'rect' | 'roundRect' | 'ellipse' | 'line' | 'arrow';
+
+/** `was`: the whole text the positions belong to. When the text is another one by now (undo, another panel), they move with it. */
+interface PptxBasedOn {
+  was?: string;
+}
+
+export type PptxEditOp =
+  /** Replaces the text between two positions. '\n' = new paragraph, '\v' = line break. `style`: format of the new text. */
+  | ({ kind: 'text'; from: PptxTextPos; to: PptxTextPos; text: string; style?: PptxTextStyle } & PptxTextTarget & PptxBasedOn)
+  /** Without from / to: the whole text. `clear`: removes the direct format first. */
+  | ({ kind: 'format'; from?: PptxTextPos; to?: PptxTextPos; style: PptxTextStyle; clear?: boolean } & PptxTextTarget & PptxBasedOn)
+  /** Paragraphs from..to (inclusive); without: all. */
+  | ({ kind: 'paragraph'; from?: number; to?: number; style: PptxParagraphStyle } & PptxTextTarget & PptxBasedOn)
+  /** The whole speaker notes as plain text ('\n' = paragraph, '\v' = line break; U+FFFC = a locked piece that must stay). */
+  | ({ kind: 'notes'; slide: string; text: string } & PptxBasedOn)
+  /** A new slide after `after` (null = first), with a layout of the deck (missing: a content layout like the slide before). */
+  | { kind: 'slideAdd'; after: string | null; layout?: string }
+  | { kind: 'slideDuplicate'; slides: string[] }
+  | { kind: 'slideDelete'; slides: string[] }
+  /** Moves the slides (kept in deck order) so that they stand before the slide `before` (null = at the end). */
+  | { kind: 'slideMove'; slides: string[]; before: string | null }
+  | { kind: 'slideHide'; slides: string[]; hidden: boolean }
+  /** null = the background of the layout. */
+  | { kind: 'slideBackground'; slides: string[]; color: PptxColor | null }
+  | { kind: 'geometry'; slide: string; items: PptxGeometry[] }
+  | { kind: 'shapeDelete'; slide: string; shapes: string[] }
+  | { kind: 'shapeDuplicate'; slide: string; shapes: string[]; dx: number; dy: number }
+  | { kind: 'shapeOrder'; slide: string; shapes: string[]; to: 'front' | 'back' | 'forward' | 'backward' }
+  | { kind: 'shapeInsert'; slide: string; type: PptxNewShape; x: number; y: number; w: number; h: number; flipH?: boolean; flipV?: boolean; text?: string }
+  | { kind: 'pictureInsert'; slide: string; data: Uint8Array; x: number; y: number; w: number; h: number; alt?: string }
+  /** The new picture is centred in the old frame with its own proportions. */
+  | { kind: 'pictureReplace'; slide: string; shape: string; data: Uint8Array }
+  | { kind: 'altText'; slide: string; shape: string; text: string }
+  /** 'none' = no fill / no line; null = back to the inherited one; width in points. */
+  | { kind: 'shapeStyle'; slide: string; shapes: string[]; fill?: PptxColor | null; line?: PptxColor | null; lineWidth?: number }
+  /** Inserts one row / column before the index `at` (at = count: at the end), or deletes `count` from `at`. */
+  | { kind: 'tableInsert'; slide: string; shape: string; what: 'row' | 'column'; at: number }
+  | { kind: 'tableDelete'; slide: string; shape: string; what: 'row' | 'column'; at: number; count: number }
+  /** Every match in the deck in one step. */
+  | { kind: 'replaceAll'; query: PptxFindQuery; text: string };
+
+export interface PptxFindQuery {
+  text: string;
+  matchCase?: boolean;
+  wholeWord?: boolean;
+  /** Search the speaker notes too. */
+  notes?: boolean;
+}
+
+export interface PptxFindMatch {
+  slide: string;
+  /** Missing: in the speaker notes. */
+  shape?: string;
+  cell?: [number, number];
+  paragraph: number;
+  start: number;
+  end: number;
+}
+
+export interface PptxEditSlide {
+  /** Part name, stable in the session. */
+  id: string;
+  title: string;
+  hidden: boolean;
+  hasNotes: boolean;
+  layout: string;
+  /** Why the content of this slide cannot be edited (it can still be moved, hidden and deleted). */
+  locked?: string;
+}
+
+export interface PptxEditModel {
+  /** Points. */
+  width: number;
+  height: number;
+  slides: PptxEditSlide[];
+  layouts: Array<{ id: string; name: string; type: string }>;
+  /** Theme colours of the first master by name (RRGGBB), for the colour picker. */
+  themeColors: Record<string, string>;
+  fonts: string[];
+}
+
+export interface PptxEditChange {
+  /** The whole slide list, when it (or a title, hidden or notes flag) changed. */
+  slides?: PptxEditSlide[];
+  /** Slides that look different now: read them again ({kind:'slide'}). */
+  touched: string[];
+  /** Slides whose speaker notes changed. */
+  notes: string[];
+  /** Shapes the action was about (new shapes of an insert / duplicate): what to select. */
+  select?: { slide: string; shapes: string[] };
+}
+
+export interface PptxShapeInfo {
+  id: string;
+  /** The group it is in. */
+  parent?: string;
+  kind: 'shape' | 'line' | 'picture' | 'table' | 'chart' | 'group' | 'object';
+  name: string;
+  alt: string;
+  /** Placeholder type ('title', 'body', 'obj', 'pic', …). */
+  placeholder?: string;
+  /** Points, not rotated; missing in a group or when the file gives none. */
+  x?: number;
+  y?: number;
+  w?: number;
+  h?: number;
+  rot?: number;
+  flipH?: boolean;
+  flipV?: boolean;
+  /** Has a text that can be edited (a table: see `rows` / `columns` and the cells). */
+  text: boolean;
+  /** move, resize, rotate, delete, duplicate, order. */
+  arrange: boolean;
+  /** fill and line. */
+  style: boolean;
+  rows?: number;
+  columns?: number;
+  /** Own fill / line colour of the shape, 'none', or missing (inherited or not a plain colour). */
+  fill?: PptxColor;
+  line?: PptxColor;
+  lineWidth?: number;
+  /** Why something is locked (text for the user). */
+  locked?: string;
+}
+
+/** A piece of a paragraph with its effective (inherited) format. */
+export interface PptxTextRun {
+  text: string;
+  /** 'break': '\v'. 'locked': a field or an equation, `text` is U+FFFC and `shown` what it shows. */
+  type: 'text' | 'break' | 'locked';
+  shown?: string;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strike: boolean;
+  script: 1 | 0 | -1;
+  size?: number;
+  font?: string;
+  /** RRGGBB. */
+  color?: string;
+  highlight?: string;
+  link?: boolean;
+}
+
+export interface PptxTextParagraph {
+  text: string;
+  runs: PptxTextRun[];
+  /** Format of text typed into the empty paragraph. */
+  end: Omit<PptxTextRun, 'text' | 'type'>;
+  align: 'left' | 'center' | 'right' | 'justify';
+  level: number;
+  bullet: PptxBullet;
+}
+
+/** Answer of the read {kind:'slide', slide, known?: string[]}. */
+export interface PptxEditSlideView {
+  id: string;
+  /** Same shape as the `slide` message; `elements[].id` of elements without `layout` = PptxShapeInfo.id. */
+  slide: PptxSlide;
+  /** Document (drawing) order, children after their group. */
+  shapes: PptxShapeInfo[];
+}
+
+// ----- xml with offsets -----
+
+interface XNode {
+  name: string;
+  /** Offsets in the part: '<' of the start tag, after its '>', '<' of the end tag, after its '>'. */
+  start: number;
+  openEnd: number;
+  closeStart: number;
+  end: number;
+  kids: XNode[];
+  parent?: XNode;
+}
+
+const XML_NAME_RE = /[A-Za-z_][\w.\-]*(?::[A-Za-z_][\w.\-]*)?/y;
+const MAX_XML_DEPTH = 256;
+
+/** Strict enough to be safe for splicing: every tag closed and nested, no DTD, quotes balanced. Throws otherwise. */
+function parseXmlTree(xml: string): XNode {
+  const fail = (at: number): never => {
+    throw new Error(`the XML is damaged near character ${at}`);
+  };
+  let root: XNode | undefined;
+  let open: XNode | undefined;
+  let depth = 0;
+  let i = 0;
+  for (;;) {
+    const lt = xml.indexOf('<', i);
+    if (!open && /[^\s\ufeff]/.test(xml.slice(i, lt < 0 ? undefined : lt))) fail(i);
+    if (lt < 0) break;
+    const c = xml.charCodeAt(lt + 1);
+    if (c === 0x21 || c === 0x3f) {
+      const end = xml.startsWith('<!--', lt) ? '-->' : c === 0x3f ? '?>' : open && xml.startsWith('<![CDATA[', lt) ? ']]>' : fail(lt);
+      const at = xml.indexOf(end, lt + 2);
+      if (at < 0) fail(lt);
+      i = at + end.length;
+      continue;
+    }
+    XML_NAME_RE.lastIndex = c === 0x2f ? lt + 2 : lt + 1;
+    const name = XML_NAME_RE.exec(xml)?.[0] ?? fail(lt);
+    let p = XML_NAME_RE.lastIndex;
+    if (c === 0x2f) {
+      while (/\s/.test(xml[p] ?? '')) p++;
+      if (xml[p] !== '>' || !open || open.name !== name) fail(lt);
+      open!.closeStart = lt;
+      open!.end = p + 1;
+      open = open!.parent;
+      depth--;
+      i = p + 1;
+      continue;
+    }
+    for (;;) {
+      const ch = xml.charCodeAt(p);
+      if (ch === 0x3e) break;
+      if (ch === 0x22 || ch === 0x27) {
+        p = xml.indexOf(xml[p], p + 1);
+        if (p < 0) fail(lt);
+      } else if (ch === 0x3c || Number.isNaN(ch)) fail(lt);
+      p++;
+    }
+    const end = p + 1;
+    const node: XNode = { name, start: lt, openEnd: end, closeStart: end, end, kids: [], parent: open };
+    if (open) open.kids.push(node);
+    else if (root) fail(lt);
+    else root = node;
+    if (xml.charCodeAt(p - 1) !== 0x2f) {
+      if (++depth > MAX_XML_DEPTH) fail(lt);
+      open = node;
+    }
+    i = end;
+  }
+  if (open || !root) fail(xml.length);
+  return root!;
+}
+
+const kid = (node: XNode | undefined, name: string): XNode | undefined => node?.kids.find((k) => k.name === name);
+const path = (node: XNode | undefined, ...names: string[]): XNode | undefined => names.reduce<XNode | undefined>((n, name) => kid(n, name), node);
+const isSelfClosed = (node: XNode): boolean => node.openEnd === node.end;
+const src = (xml: string, node: XNode | undefined): string => (node ? xml.slice(node.start, node.end) : '');
+const attrsAt = (xml: string, node: XNode | undefined): Record<string, string> => (node ? attrsOf(xml.slice(node.start, node.openEnd)) : {});
+
+function* walkNodes(node: XNode): Generator<XNode> {
+  yield node;
+  for (const k of node.kids) yield* walkNodes(k);
+}
+
+interface Splice {
+  start: number;
+  end: number;
+  text: string;
+}
+
+/** Applies non-overlapping replacements (inserts at the same place keep their order). */
+function splice(xml: string, edits: readonly Splice[]): string {
+  const sorted = edits.map((e, i) => ({ e, i })).sort((a, b) => a.e.start - b.e.start || a.e.end - b.e.end || a.i - b.i);
+  let out = '';
+  let at = 0;
+  for (const { e } of sorted) {
+    if (e.start < at) throw new Error('overlapping edits');
+    out += xml.slice(at, e.start) + e.text;
+    at = e.end;
+  }
+  return out + xml.slice(at);
+}
+
+/** Replacement that puts `text` inside `node` before its child `before` (missing: as the last child). */
+function insertInto(xml: string, node: XNode, text: string, before?: XNode): Splice {
+  if (!isSelfClosed(node)) {
+    const at = before ? before.start : node.closeStart;
+    return { start: at, end: at, text };
+  }
+  return { start: node.start, end: node.end, text: `${openTagBody(xml.slice(node.start, node.end))}>${text}</${node.name}>` };
+}
+
+/** A start tag without its end ('>' or '/>') and the spaces before it. Not a regex: that is slow on a long run of spaces. */
+const openTagBody = (tag: string): string => tag.slice(0, tag.endsWith('/>') ? -2 : -1).trimEnd();
+
+/** XML 1.0 text; characters XML cannot hold never get here (checked in parse). */
+const escText = (s: string): string => s.replace(/[&<>\r]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : '&#13;'));
+const escAttr = (s: string): string => escText(s).replace(/"/g, '&quot;').replace(/\n/g, '&#10;').replace(/\t/g, '&#9;');
+
+/** A start tag (`<a …>` or `<a …/>`) with attributes set or (null) removed; the others stay as written. */
+function withAttrs(tag: string, set: Record<string, string | number | null | undefined>): string {
+  const left = new Map(Object.entries(set).filter(([, value]) => value !== undefined));
+  let out = tag.replace(/(?<!\s)\s+([\w.:-]+)\s*=\s*(?:"[^"]*"|'[^']*')/g, (all: string, name: string) => {
+    const value = left.get(name);
+    if (value === undefined) return all;
+    left.delete(name);
+    return value === null ? '' : ` ${name}="${escAttr(String(value))}"`;
+  });
+  for (const [name, value] of left) {
+    if (value !== null) out = `${openTagBody(out)} ${name}="${escAttr(String(value))}"${out.endsWith('/>') ? '/>' : '>'}`;
+  }
+  return out;
+}
+
+/** A small element taken apart to change its attributes and children (rPr, pPr, spPr, ln). */
+class XEl {
+  open: string;
+  readonly name: string;
+  readonly kids: Array<{ name: string; xml: string }>;
+
+  constructor(xml: string) {
+    const root = parseXmlTree(xml);
+    this.name = root.name;
+    this.open = xml.slice(root.start, root.openEnd);
+    this.kids = root.kids.map((k) => ({ name: k.name, xml: src(xml, k) }));
+  }
+
+  attrs(set: Record<string, string | number | null | undefined>): this {
+    this.open = withAttrs(this.open, set);
+    return this;
+  }
+
+  get(...names: string[]): string | undefined {
+    return this.kids.find((k) => names.includes(k.name))?.xml;
+  }
+
+  remove(...names: string[]): this {
+    for (let i = this.kids.length - 1; i >= 0; i--) if (names.includes(this.kids[i].name)) this.kids.splice(i, 1);
+    return this;
+  }
+
+  /** Adds a child at its place in the schema `order` (after every child whose name comes before it). */
+  add(xml: string, order: readonly string[]): this {
+    const name = /^<([^\s/>]+)/.exec(xml)![1];
+    const rank = order.indexOf(name);
+    let at = this.kids.length;
+    while (at > 0) {
+      const other = order.indexOf(this.kids[at - 1].name);
+      if (other >= 0 && other <= rank) break;
+      at--;
+    }
+    this.kids.splice(at, 0, { name, xml });
+    return this;
+  }
+
+  toString(): string {
+    const start = openTagBody(this.open);
+    const body = this.kids.map((k) => k.xml).join('');
+    return body ? `${start}>${body}</${this.name}>` : `${start}/>`;
+  }
+}
+
+/** Children of a:rPr, a:pPr, p:spPr and a:ln in schema order. */
+const FILLS = ['a:noFill', 'a:solidFill', 'a:gradFill', 'a:blipFill', 'a:pattFill', 'a:grpFill'];
+const RPR_ORDER = ['a:ln', ...FILLS, 'a:effectLst', 'a:effectDag', 'a:highlight', 'a:uLnTx', 'a:uLn', 'a:uFillTx', 'a:uFill', 'a:latin', 'a:ea', 'a:cs', 'a:sym', 'a:hlinkClick', 'a:hlinkMouseOver', 'a:rtl', 'a:extLst'];
+const BULLET_KIDS = ['a:buClrTx', 'a:buClr', 'a:buSzTx', 'a:buSzPct', 'a:buSzPts', 'a:buFontTx', 'a:buFont', 'a:buNone', 'a:buAutoNum', 'a:buChar', 'a:buBlip'];
+const PPR_ORDER = ['a:lnSpc', 'a:spcBef', 'a:spcAft', ...BULLET_KIDS, 'a:tabLst', 'a:defRPr', 'a:extLst'];
+const SPPR_ORDER = ['a:xfrm', 'a:custGeom', 'a:prstGeom', ...FILLS, 'a:ln', 'a:effectLst', 'a:effectDag', 'a:scene3d', 'a:sp3d', 'a:extLst'];
+const LN_ORDER = [...FILLS, 'a:prstDash', 'a:custDash', 'a:round', 'a:bevel', 'a:miter', 'a:headEnd', 'a:tailEnd', 'a:extLst'];
+
+const colorXml = (color: PptxColor): string => (/^[0-9A-F]{6}$/i.test(color) ? `<a:srgbClr val="${color.toUpperCase()}"/>` : `<a:schemeClr val="${color}"/>`);
+const solidFill = (color: PptxColor): string => `<a:solidFill>${colorXml(color)}</a:solidFill>`;
+/** The colour of a solidFill / highlight that is one plain colour (no tint, alpha, …). */
+const plainColor = (xml: string | undefined): PptxColor | undefined => {
+  const m = xml && /^<a:(?:solidFill|highlight)\s*>\s*<a:(?:srgbClr|schemeClr)\s+val="(\w+)"\s*(?:\/>|>\s*<\/a:\w+>)\s*<\/a:(?:solidFill|highlight)>$/.exec(xml);
+  return m ? m[1] : undefined;
+};
+
+// ----- the package while it is edited -----
+
+type PartData = string | Uint8Array;
+
+/** One changed part of a step: a replaced piece of text, or the whole part when it is new, gone or binary (undefined = as in the file). */
+type PartEdit =
+  | { name: string; at: number; from: string; to: string }
+  | { name: string; before: PartData | null | undefined; after: PartData | null | undefined };
+
+interface PptxUndo {
+  parts: PartEdit[];
+  select?: { slide: string; shapes: string[] };
+}
+
+const PRESENTATION = 'ppt/presentation.xml';
+const CONTENT_TYPES = '[Content_Types].xml';
+const VIEW_PROPS = 'ppt/viewprops.xml'; // lower case
+const PML_TYPE = 'application/vnd.openxmlformats-officedocument.presentationml.';
+const XML_HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n';
+const PACKAGE_RELS_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
+const PML_NAMESPACES: Record<string, string> = {
+  a: 'http://schemas.openxmlformats.org/drawingml/2006/main',
+  r: REL_NS,
+  p: 'http://schemas.openxmlformats.org/presentationml/2006/main',
+};
+const PML_ROOT_ATTRS = Object.entries(PML_NAMESPACES).map(([prefix, uri]) => `xmlns:${prefix}="${uri}"`).join(' ');
+/** Unpacked XML of a deck that may be edited (the engine keeps it in memory). */
+const MAX_DECK_XML = 256 * 1024 * 1024;
+
+const blocked = (reason: string): EngineRefusal => new EngineRefusal('blocked', reason);
+const relsOf = (part: string): string => {
+  const slash = part.lastIndexOf('/');
+  return `${part.slice(0, slash + 1)}_rels/${part.slice(slash + 1)}.rels`;
+};
+/** Relative target from the part `from` to the part `to` ('../media/image1.png'). */
+function relativeTarget(from: string, to: string): string {
+  const a = from.split('/').slice(0, -1);
+  const b = to.split('/');
+  let same = 0;
+  while (same < a.length && same < b.length - 1 && a[same] === b[same]) same++;
+  return [...a.slice(same).map(() => '..'), ...b.slice(same)].map((s) => encodeURI(s)).join('/');
+}
+
+/** A copy that does not keep the (large) string it was cut from alive. */
+const ownCopy = (s: string): string => Buffer.from(s, 'utf16le').toString('utf16le');
+
+/** The smallest replaced piece between two versions of a part. */
+function textDiff(name: string, before: string, after: string): PartEdit {
+  const max = Math.min(before.length, after.length);
+  let at = 0;
+  while (at < max && before.charCodeAt(at) === after.charCodeAt(at)) at++;
+  let tail = 0;
+  while (tail < max - at && before.charCodeAt(before.length - 1 - tail) === after.charCodeAt(after.length - 1 - tail)) tail++;
+  return { name, at, from: ownCopy(before.slice(at, before.length - tail)), to: ownCopy(after.slice(at, after.length - tail)) };
+}
+
+const isTextPart = (name: string): boolean => /\.(?:xml|rels)$/i.test(name);
+
+/** The parts of the package: the file as it was opened plus the changed, added and removed parts. */
+class DeckParts {
+  /** Changed parts by lower-case name (null = removed). Values are never modified, so a copy of the map is a snapshot. */
+  readonly over = new Map<string, { name: string; data: PartData | null }>();
+  /** Lower-case names used in this session (a deleted part's name is not used again). */
+  private readonly used = new Set<string>();
+  private readonly trees = new Map<string, { xml: string; root: XNode }>();
+
+  constructor(
+    readonly zip: ZipPackage,
+    /** Text of every XML part (undefined: not UTF-8, so not editable). */
+    readonly baseTexts: ReadonlyMap<string, string>,
+  ) {
+    for (const entry of zip.entries) this.used.add(entry.name.toLowerCase());
+  }
+
+  has(name: string): boolean {
+    const changed = this.over.get(name.toLowerCase());
+    return changed ? changed.data !== null : this.zip.get(name) !== undefined;
+  }
+
+  /** Name as it is written in the package. */
+  realName(name: string): string {
+    return this.over.get(name.toLowerCase())?.name ?? this.zip.get(name)?.name ?? name;
+  }
+
+  names(): string[] {
+    const out = this.zip.entries.filter((e) => !e.name.endsWith('/') && !this.over.has(e.name.toLowerCase())).map((e) => e.name);
+    for (const { name, data } of this.over.values()) if (data !== null) out.push(name);
+    return out;
+  }
+
+  text(name: string): string | undefined {
+    const changed = this.over.get(name.toLowerCase());
+    if (changed) return typeof changed.data === 'string' ? changed.data : undefined;
+    return this.baseTexts.get(name.toLowerCase());
+  }
+
+  async bytes(name: string): Promise<Uint8Array | undefined> {
+    const changed = this.over.get(name.toLowerCase());
+    if (changed) return typeof changed.data === 'string' ? Buffer.from(changed.data, 'utf8') : (changed.data ?? undefined);
+    const entry = this.zip.get(name);
+    return entry && readEntry(this.zip, entry);
+  }
+
+  set(name: string, data: PartData | null): void {
+    const key = name.toLowerCase();
+    const inBase = this.zip.get(name);
+    this.used.add(key);
+    this.trees.delete(key);
+    if (data === null ? !inBase : inBase !== undefined && typeof data === 'string' && this.baseTexts.get(key) === data) this.over.delete(key);
+    else this.over.set(key, { name: inBase?.name ?? name, data });
+  }
+
+  /** Parsed part (cached while its text stays the same). */
+  tree(name: string): XNode {
+    const key = name.toLowerCase();
+    const xml = this.text(name);
+    if (xml === undefined) throw new Error(`the part ${name} is missing`);
+    let hit = this.trees.get(key);
+    if (hit?.xml !== xml) {
+      hit = { xml, root: parseXmlTree(xml) };
+      if (this.trees.size >= 32) this.trees.delete(this.trees.keys().next().value!);
+      this.trees.set(key, hit);
+    }
+    return hit!.root;
+  }
+
+  /** The next free name like `name` ('ppt/slides/slide3.xml' -> 'ppt/slides/slide12.xml'). */
+  freshName(name: string, ext?: string): string {
+    const m = /^(.*?)(\d*)(\.[^./]+)?$/.exec(name)!;
+    const stem = m[1];
+    const suffix = ext ?? m[3] ?? '';
+    // Numbers of the same family whatever their extension: image5.png and image5.jpg do not meet.
+    let max = 0;
+    const lower = stem.toLowerCase();
+    for (const used of this.used) {
+      if (!used.startsWith(lower)) continue;
+      const n = /^(\d+)(?:\.[^./]+)?$/.exec(used.slice(lower.length));
+      if (n && n[1].length < 10) max = Math.max(max, Number(n[1]));
+    }
+    return `${stem}${max + 1}${suffix}`;
+  }
+
+  rels(part: string): Relationship[] {
+    const xml = this.text(relsOf(part));
+    return xml ? readRels(part, xml) : [];
+  }
+
+  /** Real name of the first internal target of `type`. */
+  relTarget(part: string, type: string): string | undefined {
+    const rel = this.rels(part).find((r) => r.type === type && !r.external);
+    return rel && this.has(rel.target) ? this.realName(rel.target) : undefined;
+  }
+
+  /** Adds a relationship and returns its id. */
+  addRel(part: string, type: string, target: string): string {
+    const name = relsOf(part);
+    const xml = this.text(name) ?? `${XML_HEAD}<Relationships xmlns="${PACKAGE_RELS_NS}"></Relationships>`;
+    const root = parseXmlTree(xml);
+    let n = 0;
+    for (const m of xml.matchAll(/\bId\s*=\s*["']rId(\d{1,9})["']/g)) n = Math.max(n, Number(m[1]));
+    const id = `rId${n + 1}`;
+    const rel = `<Relationship Id="${id}" Type="${type.includes(':') ? type : `${REL_NS}/${type}`}" Target="${escAttr(relativeTarget(part, target))}"/>`;
+    this.set(name, splice(xml, [insertInto(xml, root, rel)]));
+    return id;
+  }
+
+  /** Removes relationships by id. */
+  removeRels(part: string, ids: ReadonlySet<string>): void {
+    const name = relsOf(part);
+    const xml = this.text(name);
+    if (!xml || ids.size === 0) return;
+    const gone = parseXmlTree(xml).kids.filter((k) => ids.has(attrsAt(xml, k).Id ?? ''));
+    if (gone.length > 0) this.set(name, splice(xml, gone.map((k) => ({ start: k.start, end: k.end, text: '' }))));
+  }
+
+  contentType(name: string): string | undefined {
+    const xml = this.text(CONTENT_TYPES)!;
+    const want = `/${name}`.toLowerCase();
+    let byExt: string | undefined;
+    const ext = /\.([^./]+)$/.exec(name)?.[1].toLowerCase();
+    for (const node of this.tree(CONTENT_TYPES).kids) {
+      const a = attrsAt(xml, node);
+      if (/(?:^|:)Override$/.test(node.name) && a.PartName?.toLowerCase() === want) return a.ContentType;
+      if (/(?:^|:)Default$/.test(node.name) && a.Extension?.toLowerCase() === ext) byExt = a.ContentType;
+    }
+    return byExt;
+  }
+
+  /** Adds a part with its content type (an Override, or the Default of a picture extension). */
+  add(name: string, data: PartData, type: string): void {
+    this.set(name, data);
+    if (this.contentType(name) === type) return;
+    const xml = this.text(CONTENT_TYPES)!;
+    const root = this.tree(CONTENT_TYPES);
+    const ext = /\.([^./]+)$/.exec(name)?.[1] ?? '';
+    const asDefault = type.startsWith('image/') && !root.kids.some((k) => /Default$/.test(k.name) && attrsAt(xml, k).Extension?.toLowerCase() === ext.toLowerCase());
+    const prefix = root.name.includes(':') ? `${root.name.split(':')[0]}:` : '';
+    const node = asDefault
+      ? `<${prefix}Default Extension="${ext}" ContentType="${type}"/>`
+      : `<${prefix}Override PartName="/${escAttr(name)}" ContentType="${type}"/>`;
+    // Defaults stand before the overrides, as Office writes them.
+    this.set(CONTENT_TYPES, splice(xml, [insertInto(xml, root, node, asDefault ? root.kids[0] : undefined)]));
+  }
+
+  /** Removes parts together with their relationship parts and content types. */
+  removeParts(names: readonly string[]): void {
+    if (names.length === 0) return;
+    const gone = new Set(names.map((n) => `/${n}`.toLowerCase()));
+    for (const name of names) {
+      this.set(name, null);
+      if (this.has(relsOf(name))) this.set(relsOf(name), null);
+    }
+    const xml = this.text(CONTENT_TYPES)!;
+    const nodes = this.tree(CONTENT_TYPES).kids.filter((k) => /Override$/.test(k.name) && gone.has((attrsAt(xml, k).PartName ?? '').toLowerCase()));
+    if (nodes.length > 0) this.set(CONTENT_TYPES, splice(xml, nodes.map((k) => ({ start: k.start, end: k.end, text: '' }))));
+  }
+
+  /** Lower-case names of the parts that `from` leads to (itself included). */
+  reachable(from: string): Set<string> {
+    const seen = new Set<string>();
+    const todo = [from];
+    while (todo.length > 0) {
+      const part = todo.pop()!;
+      const key = part.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      for (const rel of this.rels(part)) if (!rel.external && this.has(rel.target)) todo.push(rel.target);
+    }
+    return seen;
+  }
+
+  /** Removes the parts of `candidates` nothing in the package leads to any more. */
+  dropUnreachable(candidates: ReadonlySet<string>): void {
+    if (candidates.size === 0) return;
+    const live = this.reachable('');
+    this.removeParts([...candidates].filter((name) => name !== '' && !live.has(name) && this.has(name)).map((name) => this.realName(name)));
+  }
+
+  /**
+   * Copies a part for a second owner, with the parts below it (a chart with its workbook). Pictures and media, layouts,
+   * masters, themes and other slides are shared, as PowerPoint does. `owner`: old -> new name of the parts above.
+   */
+  async copyPart(name: string, owner = new Map<string, string>()): Promise<string> {
+    const known = owner.get(name.toLowerCase());
+    if (known) return known;
+    const copy = this.freshName(name);
+    owner.set(name.toLowerCase(), copy);
+    const text = isTextPart(name) ? this.text(name) : undefined;
+    const data = text ?? (await this.bytes(name));
+    if (data === undefined) throw new Error(`the part ${name} is missing`);
+    this.add(copy, data, this.contentType(name) ?? 'application/octet-stream');
+    await this.copyRels(name, copy, owner);
+    return copy;
+  }
+
+  private async copyRels(from: string, to: string, owner: Map<string, string>): Promise<void> {
+    const xml = this.text(relsOf(from));
+    if (xml === undefined) return;
+    const edits: Splice[] = [];
+    for (const node of parseXmlTree(xml).kids) {
+      const rel = readRels(from, src(xml, node))[0];
+      if (!rel || rel.external || !this.has(rel.target)) continue;
+      const retarget = (target: string): void => {
+        edits.push({ start: node.start, end: node.openEnd, text: withAttrs(xml.slice(node.start, node.openEnd), { Target: relativeTarget(to, target) }) });
+      };
+      const copied = owner.get(rel.target.toLowerCase());
+      if (copied) {
+        retarget(copied); // the notes page of a copied slide leads back to the copy
+      } else if (rel.type === 'comments') {
+        edits.push({ start: node.start, end: node.end, text: '' });
+      } else if (!SHARED_RELS.has(rel.type)) {
+        retarget(await this.copyPart(this.realName(rel.target), owner));
+      }
+    }
+    // Same folder, so the kept relative targets stay right.
+    this.set(relsOf(to), splice(xml, edits));
+  }
+
+  /** Turns the changes since `before` (a copy of `over`) into undo data. */
+  diff(before: ReadonlyMap<string, { name: string; data: PartData | null }>): PartEdit[] {
+    const out: PartEdit[] = [];
+    for (const key of new Set([...before.keys(), ...this.over.keys()])) {
+      const old = before.get(key);
+      const now = this.over.get(key);
+      if (old?.data === now?.data) continue;
+      const name = (now ?? old)!.name;
+      const a = old ? old.data : this.baseTexts.get(key);
+      const b = now ? now.data : this.baseTexts.get(key);
+      if (typeof a === 'string' && typeof b === 'string') out.push(textDiff(name, a, b));
+      else out.push({ name, before: old?.data, after: now?.data });
+    }
+    return out;
+  }
+
+  /** Applies undo data backwards ('undo') or forwards ('redo'). */
+  restore(parts: readonly PartEdit[], direction: 'undo' | 'redo'): void {
+    const next = parts.map((edit): PartData | null | undefined => {
+      if (!('at' in edit)) return direction === 'undo' ? edit.before : edit.after;
+      const [now, then] = direction === 'undo' ? [edit.to, edit.from] : [edit.from, edit.to];
+      const text = this.text(edit.name);
+      if (text === undefined || !text.startsWith(now, edit.at)) throw new Error(`the part ${edit.name} is not in the expected state`);
+      return text.slice(0, edit.at) + then + text.slice(edit.at + now.length);
+    });
+    parts.forEach((edit, i) => {
+      const data = next[i];
+      if (data === undefined) this.over.delete(edit.name.toLowerCase());
+      else this.set(edit.name, data);
+    });
+  }
+
+  /** Back to a copy of `over` taken before (an edit that failed half-way). */
+  reset(before: ReadonlyMap<string, { name: string; data: PartData | null }>): void {
+    this.over.clear();
+    for (const [key, value] of before) this.over.set(key, value);
+  }
+}
+
+/** Relationship types whose target is shared by a copied slide. */
+const SHARED_RELS: ReadonlySet<string> = new Set(['slideLayout', 'slideMaster', 'notesMaster', 'theme', 'image', 'media', 'video', 'audio', 'hdphoto', 'slide', 'font', 'customXml']);
+
+function readRels(part: string, xml: string): Relationship[] {
+  return [...xml.matchAll(/<(?:\w+:)?Relationship\s[^>]*>/g)].map((m) => {
+    const a = attrsOf(m[0]);
+    const external = a.TargetMode === 'External';
+    return {
+      id: a.Id ?? '',
+      type: (a.Type ?? '').replace(/^.*\//, ''),
+      target: external ? (a.Target ?? '') : resolvePart(part, a.Target ?? ''),
+      external,
+    };
+  });
+}
+
+const deckDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/** Reads the package for editing; refuses what must stay view-only. */
+async function openDeckParts(data: Uint8Array, onYield?: () => void): Promise<DeckParts> {
+  let zip: ZipPackage;
+  try {
+    zip = parseZip(data);
+  } catch (err) {
+    throw blocked(`This presentation cannot be edited: ${err instanceof Error ? err.message : String(err)}.`);
+  }
+  const names = zip.entries.map((e) => e.name.toLowerCase());
+  if (names.some((n) => n.startsWith('_xmlsignatures/'))) throw blocked('This presentation is digitally signed. An edit would break the signature, so it stays view-only.');
+  if (names.some((n) => n.endsWith('vbaproject.bin'))) throw blocked('This presentation has macros. It stays view-only.');
+  const texts = new Map<string, string>();
+  let total = 0;
+  for (const entry of zip.entries) {
+    if (!isTextPart(entry.name) || (!/^(?:ppt|_rels)\//i.test(entry.name) && entry.name.toLowerCase() !== CONTENT_TYPES.toLowerCase())) continue;
+    total += entry.usize;
+    if (total > MAX_DECK_XML) throw blocked('This presentation is too large to edit here.');
+    try {
+      texts.set(entry.name.toLowerCase(), deckDecoder.decode(await readEntry(zip, entry, onYield)));
+    } catch {
+      // Not UTF-8 or damaged: a slide like that is locked, a main part is refused below.
+    }
+  }
+  const parts = new DeckParts(zip, texts);
+  const presentation = parts.text(PRESENTATION);
+  for (const name of [CONTENT_TYPES, '_rels/.rels', PRESENTATION, relsOf(PRESENTATION)]) {
+    try {
+      parts.tree(name);
+    } catch {
+      throw blocked('This presentation cannot be edited: its main parts are damaged or not in the usual place.');
+    }
+  }
+  if (!isKnownPml(presentation!, 'p:presentation', parts.tree(PRESENTATION))) {
+    throw blocked('This presentation cannot be edited: it is saved in a format (Strict Open XML) FileStudio only shows.');
+  }
+  if (kid(parts.tree(PRESENTATION), 'p:sldIdLst')?.kids.length && deckSlides(parts).length === 0) {
+    throw blocked('This presentation cannot be edited: FileStudio does not find its slides.');
+  }
+  if (kid(parts.tree(PRESENTATION), 'p:modifyVerifier')) throw blocked('This presentation is protected with a password against changes. It stays view-only.');
+  if (/macroEnabled/i.test(parts.contentType(PRESENTATION) ?? '')) throw blocked('This presentation has macros. It stays view-only.');
+  return parts;
+}
+
+/** The root element and the usual prefixes (p, a, r) with the usual namespaces, not bound to anything else inside. */
+function isKnownPml(xml: string, rootName: string, root: XNode): boolean {
+  if (root.name !== rootName) return false;
+  const at = attrsAt(xml, root);
+  if (at['xmlns:p'] !== PML_NAMESPACES.p) return false;
+  for (const m of xml.matchAll(/\sxmlns:([apr])\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) if ((m[2] ?? m[3]) !== PML_NAMESPACES[m[1]]) return false;
+  return true;
+}
+
+// ----- text of a shape, cell or notes page -----
+
+/** A direct child of a paragraph other than its properties. */
+interface TextPiece {
+  type: 'text' | 'break' | 'locked';
+  /** Text ('\v' for a break, U+FFFC for a locked piece). */
+  text: string;
+  /** `<a:rPr>` as written ('' = none). */
+  rPr: string;
+  xml: string;
+  /** Written new by this edit (neighbours with the same rPr may be joined with it). */
+  fresh?: boolean;
+}
+
+interface TextPara {
+  open: string;
+  pPr: string;
+  pieces: TextPiece[];
+  /** `<a:endParaRPr>` as written ('' = none). */
+  end: string;
+  /** The text of all pieces. */
+  text: string;
+}
+
+const OBJECT_CHAR = '\uFFFC';
+const paraText = (pieces: readonly TextPiece[]): string => pieces.map((p) => p.text).join('');
+
+function readPiece(xml: string, node: XNode): TextPiece {
+  const raw = src(xml, node);
+  const rPr = src(xml, kid(node, 'a:rPr'));
+  if (node.name === 'a:br') return { type: 'break', text: '\v', rPr, xml: raw };
+  const t = kid(node, 'a:t');
+  const plain = node.name === 'a:r' && node.kids.every((k) => k.name === 'a:rPr' || k.name === 'a:t') && node.kids.length <= 2 && !t?.kids.length;
+  const inner = t ? xml.slice(t.openEnd, t.closeStart) : '';
+  if (!plain || inner.includes('<')) return { type: 'locked', text: OBJECT_CHAR, rPr, xml: raw };
+  // A line break Office writes as _x000B_ and an object character would count wrong: as locked text they stay as they are.
+  const text = decodeXml(inner);
+  if (/[\v\n\uFFFC]/.test(text)) return { type: 'locked', text: OBJECT_CHAR, rPr, xml: raw };
+  return { type: 'text', text, rPr, xml: raw };
+}
+
+function readPara(xml: string, node: XNode): TextPara {
+  const pieces = node.kids.filter((k) => k.name !== 'a:pPr' && k.name !== 'a:endParaRPr').map((k) => readPiece(xml, k));
+  return {
+    open: isSelfClosed(node) ? `${openTagBody(src(xml, node))}>` : xml.slice(node.start, node.openEnd),
+    pPr: src(xml, kid(node, 'a:pPr')),
+    pieces,
+    end: src(xml, kid(node, 'a:endParaRPr')),
+    text: paraText(pieces),
+  };
+}
+
+const renameElement = (xml: string, to: string): string => {
+  const from = /^<([^\s/>]+)/.exec(xml)?.[1];
+  return from ? `<${to}${xml.slice(from.length + 1)}`.replace(new RegExp(`</${from}>$`), `</${to}>`) : '';
+};
+const asRPr = (end: string): string => (end ? renameElement(end, 'a:rPr') : '');
+/** Run properties as the end-of-paragraph ones: no link there. */
+const asEnd = (rPr: string): string => (rPr ? renameElement(withoutLink(rPr), 'a:endParaRPr') : '');
+
+function withoutLink(rPr: string): string {
+  return /<a:hlink/.test(rPr) ? new XEl(rPr).remove('a:hlinkClick', 'a:hlinkMouseOver').toString() : rPr;
+}
+
+const textRun = (text: string, rPr: string): TextPiece => ({ type: 'text', text, rPr, xml: `<a:r>${rPr}<a:t>${escText(text)}</a:t></a:r>`, fresh: true });
+
+/** New text with '\v' as runs and breaks. */
+function newPieces(text: string, rPr: string): TextPiece[] {
+  return text.split('\v').flatMap((line, i): TextPiece[] => [
+    ...(i > 0 ? [{ type: 'break' as const, text: '\v', rPr, xml: rPr ? `<a:br>${rPr}</a:br>` : '<a:br/>', fresh: true }] : []),
+    ...(line ? [textRun(line, rPr)] : []),
+  ]);
+}
+
+/** The pieces of a paragraph cut at an offset. */
+function cutPieces(pieces: readonly TextPiece[], at: number): [TextPiece[], TextPiece[]] {
+  const left: TextPiece[] = [];
+  const right: TextPiece[] = [];
+  let pos = 0;
+  for (const piece of pieces) {
+    const len = piece.text.length;
+    if (pos + len <= at) left.push(piece);
+    else if (pos >= at) right.push(piece);
+    else {
+      left.push(textRun(piece.text.slice(0, at - pos), piece.rPr));
+      right.push(textRun(piece.text.slice(at - pos), piece.rPr));
+    }
+    pos += len;
+  }
+  return [left, right];
+}
+
+/** Joins a piece written by this edit with a neighbour of the same format. */
+function joinPieces(pieces: readonly TextPiece[]): TextPiece[] {
+  const out: TextPiece[] = [];
+  for (const piece of pieces) {
+    const last = out[out.length - 1];
+    if (last?.type === 'text' && piece.type === 'text' && last.rPr === piece.rPr && (last.fresh || piece.fresh)) out[out.length - 1] = textRun(last.text + piece.text, piece.rPr);
+    else if (piece.type !== 'text' || piece.text !== '' || !piece.fresh) out.push(piece);
+  }
+  return out;
+}
+
+const paraXml = (p: Omit<TextPara, 'text'>): string => {
+  const body = p.pPr + p.pieces.map((x) => x.xml).join('') + p.end;
+  return body ? `${p.open}${body}</a:p>` : `${p.open.slice(0, -1)}/>`;
+};
+
+function checkPos(paras: readonly unknown[], textOf: (i: number) => string, [p, o]: PptxTextPos): void {
+  const text = p < paras.length ? textOf(p) : undefined;
+  if (text === undefined || o > text.length) throw new EngineRefusal('invalid', TEXT_CHANGED);
+  if (o > 0 && o < text.length && /^[\uD800-\uDBFF][\uDC00-\uDFFF]$/.test(text.slice(o - 1, o + 1))) throw new EngineRefusal('invalid', 'The position is inside a character. Nothing was changed.');
+}
+
+const LOCKED_PIECE = 'This text has a locked piece (a field such as the slide number, or an equation). FileStudio keeps it: select the text beside it.';
+
+/** The text body `body` (p:txBody / a:txBody) with a range replaced. */
+function replaceInBody(xml: string, body: XNode, from: PptxTextPos, to: PptxTextPos, text: string, style?: PptxTextStyle): Splice[] {
+  const nodes = body.kids.filter((k) => k.name === 'a:p');
+  if (to[0] < from[0] || (to[0] === from[0] && to[1] < from[1])) throw new EngineRefusal('invalid', 'The range is not valid.');
+  const cache = new Map<number, TextPara>();
+  const para = (i: number): TextPara => {
+    let p = cache.get(i);
+    if (!p) cache.set(i, (p = readPara(xml, nodes[i])));
+    return p;
+  };
+  checkPos(nodes, (i) => para(i).text, from);
+  checkPos(nodes, (i) => para(i).text, to);
+  const first = para(from[0]);
+  const last = para(to[0]);
+  const [before, afterFirst] = cutPieces(first.pieces, from[1]);
+  const after = cutPieces(last.pieces, to[1])[1];
+  const removed: TextPiece[] = from[0] === to[0] ? cutPieces(afterFirst, to[1] - from[1])[0] : [...afterFirst, ...cutPieces(last.pieces, to[1])[0]];
+  for (let i = from[0] + 1; i < to[0]; i++) removed.push(...para(i).pieces);
+  if (removed.some((piece) => piece.type === 'locked')) throw blocked(LOCKED_PIECE);
+
+  // The new text looks like the text it replaces, else like the text before it, else like the text after it.
+  const model = removed.find((piece) => piece.text) ?? before[before.length - 1] ?? after[0];
+  let rPr = model ? model.rPr : asRPr(first.end);
+  // Text typed at the edge of a link is not part of the link.
+  if (removed.length === 0 && /<a:hlink/.test(rPr) && !(before.length > 0 && after.length > 0 && before[before.length - 1].rPr === after[0].rPr)) rPr = withoutLink(rPr);
+  if (/\serr=/.test(rPr)) rPr = rPr.replace(/^<[^>]*>/, (tag) => withAttrs(tag, { err: null }));
+  if (style) rPr = applyTextStyle(rPr || '<a:rPr/>', style, 'a:rPr');
+
+  const lines = text.split('\n');
+  const out: string[] = [];
+  lines.forEach((line, i) => {
+    const firstLine = i === 0;
+    const lastLine = i === lines.length - 1;
+    const pieces = joinPieces([...(firstLine ? before : []), ...newPieces(line, rPr), ...(lastLine ? after : [])]);
+    // Joined paragraphs look like the first one, unless nothing of it is left.
+    const props = lastLine && firstLine && from[0] !== to[0] && before.length === 0 && line === '' && after.length > 0 ? last : first;
+    const end = pieces.length === 0 ? asEnd(rPr) || props.end : lastLine ? last.end : first.end;
+    out.push(paraXml({ open: props.open, pPr: props.pPr, pieces, end }));
+  });
+  return [{ start: nodes[from[0]].start, end: nodes[to[0]].end, text: out.join('') }];
+}
+
+// An op made on an older text (`was`): where its positions are in the text of now.
+
+const TEXT_CHANGED = 'The text on the slide is not the same any more. Nothing was changed.';
+/** Largest table (words × words) for comparing two texts; larger changes count as one replaced piece. */
+const MAX_WORD_TABLE = 1_000_000;
+
+/** Pieces of `was` that are still in `now`: [index in was, index in now, length], in order. */
+function keptPieces(was: string, now: string): Array<[number, number, number]> {
+  const max = Math.min(was.length, now.length);
+  let head = 0;
+  while (head < max && was[head] === now[head]) head++;
+  if (head > 0 && /[\uD800-\uDBFF]/.test(was[head - 1])) head--;
+  let tail = 0;
+  while (tail < max - head && was[was.length - 1 - tail] === now[now.length - 1 - tail]) tail++;
+  if (tail > 0 && /[\uDC00-\uDFFF]/.test(was[was.length - tail])) tail--;
+  const out: Array<[number, number, number]> = [];
+  const add = (a: number, b: number, length: number): void => {
+    const last = out[out.length - 1];
+    if (last && last[0] + last[2] === a && last[1] + last[2] === b) last[2] += length;
+    else if (length > 0) out.push([a, b, length]);
+  };
+  add(0, 0, head);
+  const words = (text: string): string[] => text.slice(head, text.length - tail).match(/[\p{L}\p{N}]+|[^\p{L}\p{N}]/gu) ?? [];
+  const [a, b] = [words(was), words(now)];
+  if (a.length > 0 && b.length > 0 && (a.length + 1) * (b.length + 1) <= MAX_WORD_TABLE) {
+    // Longest common subsequence of the words in between.
+    const width = b.length + 1;
+    const table = new Uint32Array((a.length + 1) * width);
+    for (let i = a.length - 1; i >= 0; i--) {
+      for (let j = b.length - 1; j >= 0; j--) table[i * width + j] = a[i] === b[j] ? table[(i + 1) * width + j + 1] + 1 : Math.max(table[(i + 1) * width + j], table[i * width + j + 1]);
+    }
+    let [i, j, p, q] = [0, 0, head, head];
+    while (i < a.length && j < b.length) {
+      if (a[i] === b[j]) {
+        add(p, q, a[i].length);
+        p += a[i++].length;
+        q += b[j++].length;
+      } else if (table[(i + 1) * width + j] >= table[i * width + j + 1]) p += a[i++].length;
+      else q += b[j++].length;
+    }
+  }
+  add(was.length - tail, now.length - tail, tail);
+  return out;
+}
+
+/**
+ * The range from..to of `was` in `now`: the parts of it that are still there. Never empty: when nothing is left (or the range
+ * was empty) one empty range, behind what was put in at that place.
+ */
+function rangesNow(was: string, now: string, from: number, to: number): Array<[number, number]> {
+  const kept = keptPieces(was, now);
+  const out: Array<[number, number]> = [];
+  for (const [a, b, length] of kept) {
+    const [start, end] = [Math.max(a, from), Math.min(a + length, to)];
+    if (start < end) out.push([b + start - a, b + end - a]);
+  }
+  if (out.length > 0) return out;
+  const next = kept.find(([a, , length]) => a + length > from);
+  const at = next ? next[1] + Math.max(0, from - next[0]) : now.length;
+  return [[at, at]];
+}
+
+function indexOfPos(text: string, [p, o]: PptxTextPos): number {
+  const lines = text.split('\n');
+  if (p >= lines.length || o > lines[p].length) throw new EngineRefusal('invalid', TEXT_CHANGED);
+  return lines.slice(0, p).reduce((n, line) => n + line.length + 1, 0) + o;
+}
+
+function posOfIndex(text: string, index: number): PptxTextPos {
+  const lines = text.slice(0, index).split('\n');
+  return [lines.length - 1, lines[lines.length - 1].length];
+}
+
+/** `text`, made from `was` while the notes became `now`: both changes together. */
+function mergeText(was: string, now: string, text: string): string {
+  if (was === now) return text;
+  const max = Math.min(was.length, text.length);
+  let head = 0;
+  while (head < max && was[head] === text[head]) head++;
+  if (head > 0 && /[\uD800-\uDBFF]/.test(was[head - 1])) head--;
+  let tail = 0;
+  while (tail < max - head && was[was.length - 1 - tail] === text[text.length - 1 - tail]) tail++;
+  if (tail > 0 && /[\uDC00-\uDFFF]/.test(was[was.length - tail])) tail--;
+  if (head + tail === was.length && was.length === text.length) return now;
+  let out = now;
+  const ranges = rangesNow(was, now, head, was.length - tail);
+  for (const [i, [a, b]] of [...ranges.entries()].reverse()) out = out.slice(0, a) + (i === 0 ? text.slice(head, text.length - tail) : '') + out.slice(b);
+  return out;
+}
+
+/** Direct text format of an a:rPr / a:endParaRPr / a:defRPr element. */
+function applyTextStyle(rPr: string, style: PptxTextStyle, name: string, clear = false): string {
+  const el = new XEl(rPr);
+  if (clear) {
+    const a = attrsOf(el.open);
+    el.open = withAttrs(`<${name}/>`, { lang: a.lang, altLang: a.altLang });
+    const keep = el.kids.filter((k) => /^a:(?:hlinkClick|hlinkMouseOver|rtl|extLst)$/.test(k.name));
+    el.kids.splice(0, el.kids.length, ...keep);
+  }
+  const onOff = (value: boolean | null | undefined): string | null | undefined => (value === undefined || value === null ? value : value ? '1' : '0');
+  el.attrs({
+    sz: style.size === undefined || style.size === null ? style.size : Math.round(style.size * 100),
+    b: onOff(style.bold),
+    i: onOff(style.italic),
+    u: style.underline === undefined || style.underline === null ? style.underline : style.underline ? 'sng' : 'none',
+    strike: style.strike === undefined || style.strike === null ? style.strike : style.strike ? 'sngStrike' : 'noStrike',
+    baseline: style.script === undefined || style.script === null ? style.script : { 1: '30000', 0: '0', [-1]: '-25000' }[style.script],
+  });
+  if (style.color !== undefined) {
+    el.remove(...FILLS);
+    if (style.color !== null) el.add(solidFill(style.color), RPR_ORDER);
+  }
+  if (style.highlight !== undefined) {
+    el.remove('a:highlight');
+    if (style.highlight !== null) el.add(`<a:highlight>${colorXml(style.highlight)}</a:highlight>`, RPR_ORDER);
+  }
+  if (style.font !== undefined) {
+    // As PowerPoint: the font is set for Latin and complex scripts; East Asian text keeps its font.
+    el.remove('a:latin', 'a:cs');
+    if (style.font !== null) {
+      const face = escAttr(style.font);
+      el.add(`<a:latin typeface="${face}"/>`, RPR_ORDER).add(`<a:cs typeface="${face}"/>`, RPR_ORDER);
+    }
+  }
+  return el.toString();
+}
+
+/** A range of a text body with another format (a locked piece takes the format too: only its a:rPr changes). */
+function formatInBody(xml: string, body: XNode, from: PptxTextPos, to: PptxTextPos, style: PptxTextStyle, clear: boolean): Splice[] {
+  const nodes = body.kids.filter((k) => k.name === 'a:p');
+  if (to[0] < from[0] || (to[0] === from[0] && to[1] < from[1])) throw new EngineRefusal('invalid', 'The range is not valid.');
+  const out: Splice[] = [];
+  for (const pos of [from, to]) checkPos(nodes, (i) => readPara(xml, nodes[i]).text, pos);
+  for (let i = from[0]; i <= to[0]; i++) {
+    const p = readPara(xml, nodes[i]);
+    const a = i === from[0] ? from[1] : 0;
+    const b = i === to[0] ? to[1] : p.text.length;
+    const [left, rest] = cutPieces(p.pieces, a);
+    const [mid, right] = cutPieces(rest, b - a);
+    const styled = mid.map((piece): TextPiece => {
+      if (piece.type === 'locked' && !/^<a:(?:fld|r)\b/.test(piece.xml)) return piece; // an equation
+      const rPr = applyTextStyle(piece.rPr || '<a:rPr/>', style, 'a:rPr', clear);
+      if (piece.type === 'text') return textRun(piece.text, rPr);
+      const at = piece.rPr ? piece.xml.indexOf(piece.rPr) : piece.xml.indexOf('>') + 1;
+      const xmlOut = !piece.rPr && /^[^>]*\/>$/.test(piece.xml) ? `${openTagBody(piece.xml)}>${rPr}</a:br>` : piece.xml.slice(0, at) + rPr + piece.xml.slice(at + piece.rPr.length);
+      return { ...piece, rPr, xml: xmlOut };
+    });
+    // The end mark goes with the text when the range reaches it (always in an empty paragraph).
+    const end = b === p.text.length && (p.end || p.pieces.length === 0) ? applyTextStyle(p.end || '<a:endParaRPr/>', style, 'a:endParaRPr', clear) : p.end;
+    const text = paraXml({ ...p, pieces: joinPieces([...left, ...styled, ...right]), end });
+    out.push({ start: nodes[i].start, end: nodes[i].end, text });
+  }
+  return out;
+}
+
+const ALIGN_XML = { left: 'l', center: 'ctr', right: 'r', justify: 'just' } as const;
+const INDENT_EMU = 457200;
+
+/** Paragraph properties of the paragraphs first..last. `inherited(p, level)`: the style chain below the paragraph's own a:pPr. */
+function styleParagraphs(xml: string, body: XNode, first: number, last: number, style: PptxParagraphStyle, inherited: (lvl: number) => string[]): Splice[] {
+  const nodes = body.kids.filter((k) => k.name === 'a:p');
+  if (first > last || last >= nodes.length) throw new EngineRefusal('invalid', TEXT_CHANGED);
+  const out: Splice[] = [];
+  for (let i = first; i <= last; i++) {
+    const node = nodes[i];
+    const old = kid(node, 'a:pPr');
+    const el = new XEl(src(xml, old) || '<a:pPr/>');
+    const own = attrsOf(el.open);
+    const oldLevel = Math.min(8, Math.max(0, Number(own.lvl) || 0));
+    const level = style.level ?? oldLevel;
+    if (style.align !== undefined) el.attrs({ algn: style.align && ALIGN_XML[style.align] });
+    if (level !== oldLevel) {
+      el.attrs({ lvl: level === 0 ? null : level });
+      if (own.marL !== undefined) el.attrs({ marL: Math.min(51206400, Math.max(0, (Number(own.marL) || 0) + (level - oldLevel) * INDENT_EMU)) });
+    }
+    if (style.bullet !== undefined) {
+      const bullet = style.bullet;
+      el.remove('a:buNone', 'a:buAutoNum', 'a:buChar', 'a:buBlip');
+      if (bullet === null) {
+        el.remove(...BULLET_KIDS).attrs({ marL: null, indent: null });
+      } else if (bullet === 'none') {
+        el.remove(...BULLET_KIDS).add('<a:buNone/>', PPR_ORDER).attrs({ marL: 0, indent: 0 });
+      } else {
+        // Without a hanging indent (a text box) the bullet would stand on the text: PowerPoint's own values.
+        const own2 = attrsOf(el.open);
+        const chain = inherited(level).map((s) => attrsOf(/^<[^>]*>/.exec(s)?.[0] ?? ''));
+        const indent = Number(own2.indent ?? chain.find((a) => a.indent !== undefined)?.indent ?? 0);
+        const width = 'char' in bullet ? 285750 : 342900;
+        if (!(indent < 0)) el.attrs({ marL: level * INDENT_EMU + width, indent: -width });
+        if ('char' in bullet) {
+          el.remove('a:buFont', 'a:buFontTx').add(`<a:buFont typeface="Arial" panose="020B0604020202020204" pitchFamily="34" charset="0"/>`, PPR_ORDER);
+          el.add(`<a:buChar char="${escAttr(bullet.char)}"/>`, PPR_ORDER);
+        } else {
+          el.remove('a:buFont', 'a:buFontTx').add('<a:buFont typeface="+mj-lt"/>', PPR_ORDER);
+          el.add(`<a:buAutoNum type="${bullet.number}"${bullet.start !== undefined && bullet.start !== 1 ? ` startAt="${bullet.start}"` : ''}/>`, PPR_ORDER);
+        }
+      }
+    }
+    const spacing = (name: string, value: number | null | undefined, inner: (v: number) => string): void => {
+      if (value === undefined) return;
+      el.remove(name);
+      if (value !== null) el.add(`<${name}>${inner(value)}</${name}>`, PPR_ORDER);
+    };
+    const points = (v: number): string => `<a:spcPts val="${Math.round(v * 100)}"/>`;
+    spacing('a:lnSpc', style.lineSpacing, (v) => `<a:spcPct val="${Math.round(v * 1000)}"/>`);
+    spacing('a:spcBef', style.before, points);
+    spacing('a:spcAft', style.after, points);
+    const text = el.toString();
+    const pPr = text === '<a:pPr/>' ? '' : text;
+    if (old) out.push({ start: old.start, end: old.end, text: pPr });
+    else if (pPr) out.push(insertInto(xml, node, pPr, node.kids[0]));
+  }
+  return out;
+}
+
+// ----- effective text format (for the toolbar and the text editor) -----
+
+interface TextContext {
+  markup: PartMarkup;
+  /** Style chain below the paragraph's own a:pPr. */
+  chain(lvl: number): string[];
+  /** Colour of the shape's p:style fontRef. */
+  fontRef?: string;
+  fonts: { major: string; minor: string };
+}
+
+function plainHex(xml: string | undefined, markup: PartMarkup): string | undefined {
+  const m = xml && /<a:(srgbClr|schemeClr|sysClr)\b([^>]*)>/.exec(xml);
+  if (!m) return undefined;
+  const a = attrsOf(m[0]);
+  const hex = m[1] === 'srgbClr' ? a.val : m[1] === 'sysClr' ? a.lastClr : schemeColor(a.val ?? '', markup);
+  if (!hex || !/^[0-9A-Fa-f]{6}$/.test(hex)) return undefined;
+  // lumMod / lumOff, the way the colour picker writes lighter and darker theme colours.
+  const val = (name: string): number | undefined => {
+    const v = new RegExp(`<a:${name}\\s+val="(\\d+)"`).exec(xml)?.[1];
+    return v === undefined ? undefined : Number(v) / 100000;
+  };
+  const mod = val('lumMod');
+  const off = val('lumOff');
+  if (mod === undefined && off === undefined) return hex.toUpperCase();
+  const [h, s, l] = rgbToHsl([0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255));
+  return hslToRgb([h, s, clamp01(l * (mod ?? 1) + (off ?? 0))]).map((c) => Math.round(clamp01(c) * 255).toString(16).padStart(2, '0')).join('').toUpperCase();
+}
+
+/** Effective format of a run: its a:rPr, then the inherited a:defRPr elements. */
+function effectiveStyle(rPr: string, chain: readonly string[], ctx: TextContext): Omit<PptxTextRun, 'text' | 'type'> {
+  const defs = chain.map((s) => /<a:defRPr\b[^>]*?(?:\/>|>[\s\S]*?<\/a:defRPr>)/.exec(s)?.[0] ?? '').filter(Boolean);
+  const all = rPr ? [rPr, ...defs] : defs;
+  const heads = all.map((s) => attrsOf(/^<[^>]*>/.exec(s)?.[0] ?? ''));
+  const attr = (name: string): string | undefined => heads.find((a) => a[name] !== undefined)?.[name];
+  const child = (re: RegExp): string | undefined => {
+    for (const s of all) {
+      const hit = re.exec(s.replace(/<a:ln\b[^>]*?(?:\/>|>[\s\S]*?<\/a:ln>)/, ''))?.[0];
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+  const on = (v: string | undefined): boolean => v === '1' || v === 'true';
+  const link = /<a:hlinkClick\b/.test(rPr);
+  const baseline = Number(attr('baseline')) || 0;
+  const face = attrsOf(child(/<a:latin\b[^>]*>/) ?? '').typeface ?? '+mn-lt';
+  const ownFill = /<a:solidFill>[\s\S]*?<\/a:solidFill>/.exec(rPr.replace(/<a:ln\b[^>]*?(?:\/>|>[\s\S]*?<\/a:ln>)/, ''))?.[0];
+  const color = plainHex(ownFill, ctx.markup) ?? plainHex(ctx.fontRef, ctx.markup) ?? plainHex(child(/<a:solidFill>[\s\S]*?<\/a:solidFill>/), ctx.markup) ?? schemeColor('tx1', ctx.markup);
+  const highlight = plainHex(/<a:highlight>[\s\S]*?<\/a:highlight>/.exec(rPr)?.[0], ctx.markup);
+  const size = Number(attr('sz'));
+  const font = face.startsWith('+mj') ? ctx.fonts.major : face.startsWith('+mn') ? ctx.fonts.minor : face;
+  return {
+    bold: on(attr('b')),
+    italic: on(attr('i')),
+    underline: (attr('u') ?? 'none') !== 'none' || link,
+    strike: (attr('strike') ?? 'noStrike') !== 'noStrike',
+    script: baseline > 0 ? 1 : baseline < 0 ? -1 : 0,
+    size: size > 0 ? size / 100 : 18,
+    ...(font ? { font } : {}),
+    ...(link ? { color: schemeColor('hlink', ctx.markup) ?? color } : color ? { color } : {}),
+    ...(highlight ? { highlight } : {}),
+    ...(link ? { link: true } : {}),
+  };
+}
+
+function textModel(xml: string, body: XNode, ctx: TextContext): PptxTextParagraph[] {
+  return body.kids
+    .filter((k) => k.name === 'a:p')
+    .map((node): PptxTextParagraph => {
+      const p = readPara(xml, node);
+      const level = Math.min(8, Math.max(0, Number(firstTagAttrs(p.pPr, 'a:pPr').lvl) || 0));
+      const chain = ctx.chain(level);
+      const all = [p.pPr, ...chain];
+      const align = all.map((s) => attrsOf(/^<[^>]*>/.exec(s)?.[0] ?? '').algn).find((a) => a !== undefined);
+      const bulletXml = all.map((s) => /<a:bu(?:None|Char|AutoNum|Blip)\b[^>]*>/.exec(s)?.[0]).find(Boolean) ?? '';
+      const b = attrsOf(bulletXml);
+      const start = Number(b.startAt) || 1;
+      const bullet: PptxBullet = bulletXml.startsWith('<a:buChar') ? { char: b.char || '•' } : bulletXml.startsWith('<a:buAutoNum') ? { number: b.type ?? 'arabicPeriod', ...(start > 1 ? { start } : {}) } : bulletXml.startsWith('<a:buBlip') ? { char: '•' } : 'none';
+      return {
+        text: p.text,
+        runs: p.pieces.map((piece) => ({
+          text: piece.text,
+          type: piece.type,
+          ...(piece.type === 'locked' ? { shown: paragraphText(piece.xml) } : {}),
+          ...effectiveStyle(piece.rPr, chain, ctx),
+        })),
+        end: effectiveStyle(p.end || (p.pieces[p.pieces.length - 1]?.rPr ?? ''), chain, ctx),
+        align: align === 'ctr' ? 'center' : align === 'r' ? 'right' : align === 'just' || align === 'dist' ? 'justify' : 'left',
+        level,
+        bullet,
+      };
+    });
+}
+
+// ----- shapes of a slide -----
+
+/** Properties element of each drawable node. */
+const NV_NAMES: Record<string, string> = {
+  'p:sp': 'p:nvSpPr',
+  'p:cxnSp': 'p:nvCxnSpPr',
+  'p:pic': 'p:nvPicPr',
+  'p:graphicFrame': 'p:nvGraphicFramePr',
+  'p:grpSp': 'p:nvGrpSpPr',
+};
+
+interface ShapeEntry {
+  id: string;
+  /** p:sp, p:cxnSp, p:pic, p:graphicFrame, p:grpSp or mc:AlternateContent (locked: equations, ink, 3D models, …). */
+  node: XNode;
+  cNvPr?: XNode;
+  parent?: ShapeEntry;
+}
+
+interface SlideShapes {
+  xml: string;
+  root: XNode;
+  spTree: XNode;
+  list: ShapeEntry[];
+  byId: Map<string, ShapeEntry>;
+  /** Replacements that write the computed ids (doubled or missing ids in the file). */
+  idFixes: Splice[];
+  maxId: number;
+}
+
+const isDrawable = (node: XNode): boolean => DRAWABLE_NODES.has(node.name);
+
+/**
+ * Every shape with the id it is addressed by: its cNvPr id; when that id was used before on the slide (or is missing or not a
+ * number) the next free number, always in the same document order.
+ */
+function readShapes(xml: string, root: XNode): SlideShapes {
+  const spTree = path(root, 'p:cSld', 'p:spTree');
+  if (!spTree) throw new Error('the slide has no shape tree');
+  let maxId = 0;
+  for (const node of walkNodes(spTree)) {
+    if (!node.name.endsWith(':cNvPr')) continue;
+    const id = Number(attrsAt(xml, node).id);
+    if (Number.isInteger(id) && id > maxId && id < 0x7fffffff) maxId = id;
+  }
+  const out: SlideShapes = { xml, root, spTree, list: [], byId: new Map(), idFixes: [], maxId };
+  const seen = new Set<string>([attrsAt(xml, path(spTree, 'p:nvGrpSpPr', 'p:cNvPr')).id ?? '']);
+  const visit = (node: XNode, parent?: ShapeEntry): void => {
+    for (const child of node.kids) {
+      if (!isDrawable(child)) continue;
+      const nv = NV_NAMES[child.name];
+      const holder = nv ? kid(child, nv) : (kid(child, 'mc:Choice') ?? child);
+      const cNvPr = nv ? kid(holder, 'p:cNvPr') : [...walkNodes(holder ?? child)].find((n) => n.name.endsWith(':cNvPr'));
+      let id = attrsAt(xml, cNvPr).id ?? '';
+      if (!/^[1-9]\d{0,9}$/.test(id) || seen.has(id)) {
+        id = String(++out.maxId);
+        // The other versions in an mc:AlternateContent have the same id.
+        const old = attrsAt(xml, cNvPr).id;
+        const same = nv ? [cNvPr] : [...walkNodes(child)].filter((n) => n === cNvPr || (n.name.endsWith(':cNvPr') && old !== undefined && attrsAt(xml, n).id === old));
+        for (const n of same) if (n) out.idFixes.push({ start: n.start, end: n.openEnd, text: withAttrs(xml.slice(n.start, n.openEnd), { id }) });
+      }
+      seen.add(id);
+      const entry: ShapeEntry = { id, node: child, cNvPr, parent };
+      out.list.push(entry);
+      out.byId.set(id, entry);
+      if (child.name === 'p:grpSp') visit(child, entry);
+    }
+  };
+  visit(spTree);
+  return out;
+}
+
+const spPrOf = (node: XNode): XNode | undefined => kid(node, node.name === 'p:grpSp' ? 'p:grpSpPr' : 'p:spPr');
+const xfrmOf = (node: XNode): XNode | undefined => (node.name === 'p:graphicFrame' ? kid(node, 'p:xfrm') : kid(spPrOf(node), 'a:xfrm'));
+const tableOf = (node: XNode): XNode | undefined => (node.name === 'p:graphicFrame' ? path(node, 'a:graphic', 'a:graphicData', 'a:tbl') : undefined);
+const placeholderOf = (node: XNode): XNode | undefined => path(node, NV_NAMES[node.name] ?? '', 'p:nvPr', 'p:ph');
+
+interface Box {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  rot: number;
+  flipH: boolean;
+  flipV: boolean;
+}
+
+/** EMU box of an a:xfrm / p:xfrm, or undefined without position or size. */
+function readBox(xml: string, xfrm: XNode | undefined): Box | undefined {
+  const off = attrsAt(xml, kid(xfrm, 'a:off'));
+  const ext = attrsAt(xml, kid(xfrm, 'a:ext'));
+  const [x, y, w, h] = [off.x, off.y, ext.cx, ext.cy].map((v) => (v === undefined ? NaN : Number(v)));
+  if (![x, y, w, h].every(Number.isFinite)) return undefined;
+  const a = attrsAt(xml, xfrm);
+  return { x, y, w, h, rot: Number(a.rot) || 0, flipH: a.flipH === '1' || a.flipH === 'true', flipV: a.flipV === '1' || a.flipV === 'true' };
+}
+
+/** Replacements that give a shape the box (a group keeps its child space, so its children scale with it). */
+function writeBox(xml: string, node: XNode, box: Box): Splice[] {
+  const flags = { rot: box.rot ? Math.round(box.rot) : null, flipH: box.flipH ? 1 : null, flipV: box.flipV ? 1 : null };
+  const off = `<a:off x="${Math.round(box.x)}" y="${Math.round(box.y)}"/>`;
+  const ext = `<a:ext cx="${Math.round(box.w)}" cy="${Math.round(box.h)}"/>`;
+  const xfrm = xfrmOf(node);
+  if (xfrm) {
+    const el = new XEl(src(xml, xfrm)).attrs(flags).remove('a:off', 'a:ext');
+    el.kids.unshift({ name: 'a:off', xml: off }, { name: 'a:ext', xml: ext });
+    return [{ start: xfrm.start, end: xfrm.end, text: el.toString() }];
+  }
+  const spPr = spPrOf(node);
+  if (!spPr || node.name === 'p:grpSp') throw blocked('This object has no position of its own. It cannot be moved here.');
+  return [insertInto(xml, spPr, withAttrs('<a:xfrm>', flags) + off + ext + '</a:xfrm>', spPr.kids[0])];
+}
+
+const LOCK_NAMES = ['a:spLocks', 'a:cxnSpLocks', 'a:picLocks', 'a:graphicFrameLocks', 'a:grpSpLocks'];
+function shapeLocks(xml: string, node: XNode): Record<string, string> {
+  const props = kid(node, NV_NAMES[node.name] ?? '')?.kids.find((k) => k.name.startsWith('p:cNv') && k.name !== 'p:cNvPr');
+  return attrsAt(xml, props?.kids.find((k) => LOCK_NAMES.includes(k.name)));
+}
+const isSet = (v: string | undefined): boolean => v === '1' || v === 'true';
+
+// ----- animations -----
+
+/** Nodes of p:timing that go when `match` finds a shape target (p:spTgt) in them. */
+function removeAnimations(xml: string, root: XNode, match: (spTgt: XNode) => boolean, alsoBuild: (spid: string) => boolean): Splice[] {
+  const timings = [...walkNodes(root)].filter((n) => n.name === 'p:timing');
+  const out: Splice[] = [];
+  for (const timing of timings) {
+    const gone = new Set<XNode>();
+    for (const target of walkNodes(timing)) {
+      if (target.name !== 'p:spTgt' || !match(target)) continue;
+      let effect: XNode | undefined;
+      let trigger: XNode | undefined;
+      let outer: XNode | undefined;
+      for (let n = target.parent; n && n !== timing; n = n.parent) {
+        if (/Cond$|condLst$/i.test(n.name) || n.name === 'p:cond') trigger ??= n;
+        if (n.parent?.name === 'p:childTnLst' || n.parent?.name === 'p:subTnLst') {
+          outer ??= n;
+          if (!effect && n.name === 'p:par' && /\spreset(?:ID|Class)=/.test(xml.slice(n.start, kid(n, 'p:cTn')?.openEnd ?? n.openEnd))) effect = n;
+        }
+        // A sequence that starts when this shape is clicked goes as a whole.
+        if (trigger && n.name === 'p:seq') effect = n;
+      }
+      const node = effect ?? outer;
+      if (node) gone.add(node);
+    }
+    // Groups that became empty go too, up to the whole p:timing.
+    let all = false;
+    for (let changed = true; changed && gone.size > 0; ) {
+      changed = false;
+      for (const list of walkNodes(timing)) {
+        if ((list.name !== 'p:childTnLst' && list.name !== 'p:subTnLst') || list.kids.length === 0 || !list.kids.every((k) => gone.has(k))) continue;
+        let owner = list.parent;
+        while (owner && owner !== timing && owner.parent?.name !== 'p:childTnLst' && owner.parent?.name !== 'p:tnLst') owner = owner.parent;
+        if (!owner || owner === timing || owner.parent?.name === 'p:tnLst') {
+          all = true;
+        } else if (!gone.has(owner)) {
+          gone.add(owner);
+          changed = true;
+        }
+      }
+    }
+    if (all) {
+      const alternate = timing.parent?.parent?.name === 'mc:AlternateContent' ? timing.parent.parent : timing;
+      if (!out.some((s) => s.start === alternate.start)) out.push({ start: alternate.start, end: alternate.end, text: '' });
+      continue;
+    }
+    const top = [...gone].filter((n) => {
+      for (let p = n.parent; p; p = p.parent) if (gone.has(p)) return false;
+      return true;
+    });
+    const inGone = (n: XNode): boolean => top.some((g) => n.start >= g.start && n.end <= g.end);
+    const left = new Set([...walkNodes(timing)].filter((n) => n.name === 'p:spTgt' && !inGone(n)).map((n) => attrsAt(xml, n).spid ?? ''));
+    const build = kid(timing, 'p:bldLst');
+    const builds = build?.kids.filter((k) => alsoBuild(attrsAt(xml, k).spid ?? '') && !left.has(attrsAt(xml, k).spid ?? '')) ?? [];
+    for (const n of top) out.push({ start: n.start, end: n.end, text: '' });
+    if (build && builds.length > 0) {
+      if (builds.length === build.kids.length) out.push({ start: build.start, end: build.end, text: '' });
+      else for (const k of builds) out.push({ start: k.start, end: k.end, text: '' });
+    }
+  }
+  return out;
+}
+
+// ----- new shapes -----
+
+const SHAPE_NAMES: Record<PptxNewShape, string> = { text: 'TextBox', rect: 'Rectangle', roundRect: 'Rectangle: Rounded Corners', ellipse: 'Oval', line: 'Straight Connector', arrow: 'Straight Arrow Connector' };
+
+function newShapeXml(op: Extract<PptxEditOp, { kind: 'shapeInsert' }>, id: number): string {
+  const name = `${SHAPE_NAMES[op.type]} ${id - 1}`;
+  const emu = (v: number): number => Math.round(v * EMU_PER_PT);
+  const xfrm = `${withAttrs('<a:xfrm>', { flipH: op.flipH ? 1 : null, flipV: op.flipV ? 1 : null })}<a:off x="${emu(op.x)}" y="${emu(op.y)}"/><a:ext cx="${emu(op.w)}" cy="${emu(op.h)}"/></a:xfrm>`;
+  const style = (line: number, fill: number, font: string): string =>
+    `<p:style><a:lnRef idx="${line}"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="${fill}"><a:schemeClr val="accent1"/></a:fillRef>` +
+    `<a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="${font}"/></a:fontRef></p:style>`;
+  if (op.type === 'line' || op.type === 'arrow') {
+    return (
+      `<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="${id}" name="${name}"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>${xfrm}` +
+      `<a:prstGeom prst="${op.type === 'arrow' ? 'straightConnector1' : 'line'}"><a:avLst/></a:prstGeom><a:ln w="19050">${op.type === 'arrow' ? '<a:tailEnd type="triangle"/>' : ''}</a:ln></p:spPr>${style(1, 0, 'tx1')}</p:cxnSp>`
+    );
+  }
+  const box = op.type === 'text';
+  const paras = (op.text ?? '')
+    .split('\n')
+    .map((line) => paraXml({ open: '<a:p>', pPr: box ? '' : '<a:pPr algn="ctr"/>', pieces: newPieces(line, ''), end: '' }))
+    .join('');
+  return (
+    `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="${name}"/><p:cNvSpPr${box ? ' txBox="1"' : ''}/><p:nvPr/></p:nvSpPr>` +
+    `<p:spPr>${xfrm}<a:prstGeom prst="${box ? 'rect' : op.type}"><a:avLst/></a:prstGeom>${box ? '<a:noFill/>' : ''}</p:spPr>${box ? '' : style(2, 1, 'lt1')}` +
+    `<p:txBody><a:bodyPr ${box ? 'wrap="square" rtlCol="0"><a:spAutoFit/></a:bodyPr>' : 'rtlCol="0" anchor="ctr"/>'}<a:lstStyle/>${paras}</p:txBody></p:sp>`
+  );
+}
+
+/** Type, extension and size (pixels) of a picture PowerPoint can hold and a browser can draw. */
+function readPicture(data: Uint8Array): { type: string; ext: string; width: number; height: number } {
+  const b = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  const ok = (type: string, ext: string, width: number, height: number): { type: string; ext: string; width: number; height: number } => {
+    if (width > 0 && height > 0) return { type, ext, width, height };
+    throw blocked('This picture is damaged.');
+  };
+  try {
+    if (b.length > 24 && b.readUInt32BE(0) === 0x89504e47 && b.readUInt32BE(4) === 0x0d0a1a0a) return ok('image/png', 'png', b.readUInt32BE(16), b.readUInt32BE(20));
+    if (b.length > 10 && /^GIF8[79]a$/.test(b.toString('latin1', 0, 6))) return ok('image/gif', 'gif', b.readUInt16LE(6), b.readUInt16LE(8));
+    if (b.length > 4 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) {
+      let turned = false;
+      for (let p = 2; p + 9 < b.length; ) {
+        if (b[p] !== 0xff) throw blocked('This picture is damaged.');
+        const marker = b[p + 1];
+        if (marker === 0xff) {
+          p++;
+          continue;
+        }
+        // Exif orientation 5-8: shown turned by 90 degrees.
+        if (marker === 0xe1 && b.toString('latin1', p + 4, p + 8) === 'Exif') turned = exifTurned(b.subarray(p + 10, p + 2 + b.readUInt16BE(p + 2)));
+        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+          const [h, w] = [b.readUInt16BE(p + 5), b.readUInt16BE(p + 7)];
+          return ok('image/jpeg', 'jpg', turned ? h : w, turned ? w : h);
+        }
+        p += 2 + b.readUInt16BE(p + 2);
+      }
+    }
+  } catch (err) {
+    throw err instanceof EngineRefusal ? err : blocked('This picture is damaged.');
+  }
+  throw blocked('Only PNG, JPEG and GIF pictures can be inserted.');
+}
+
+function exifTurned(tiff: Buffer): boolean {
+  if (tiff.length < 14) return false;
+  const le = tiff.toString('latin1', 0, 2) === 'II';
+  const u16 = (at: number): number => (at + 2 > tiff.length ? 0 : le ? tiff.readUInt16LE(at) : tiff.readUInt16BE(at));
+  const at = le ? tiff.readUInt32LE(4) : tiff.readUInt32BE(4);
+  for (let i = 0, n = u16(at); i < n; i++) if (u16(at + 2 + i * 12) === 0x0112) return u16(at + 2 + i * 12 + 8) >= 5;
+  return false;
+}
+
+// ----- checking the ops -----
+
+const invalid = (what: string): EngineRefusal => new EngineRefusal('invalid', `FileStudio could not read this change (${what}). Nothing was changed.`);
+/** Largest coordinate / size in points (PowerPoint's largest slide is 4032 pt). */
+const MAX_POINTS = 100_000;
+const SCHEME_COLOR_RE = /^(?:accent[1-6]|tx[12]|bg[12]|hlink|folHlink)$/;
+const AUTO_NUMBER_RE = /^(?:(?:alphaLc|alphaUc|arabic|romanLc|romanUc)(?:ParenBoth|ParenR|Period)|arabicPlain)$/;
+
+/** Typed access to the fields of an op (engineOpShape already made it plain data). */
+class OpReader {
+  constructor(private readonly raw: Record<string, unknown>) {}
+
+  has(name: string): boolean {
+    return this.raw[name] !== undefined;
+  }
+
+  isString(name: string): boolean {
+    return typeof this.raw[name] === 'string';
+  }
+
+  string(name: string, max = 1024): string {
+    const v = this.raw[name];
+    if (typeof v !== 'string' || v.length > max) throw invalid(name);
+    return v;
+  }
+
+  /** Text for the file: line ends as '\n', no characters XML cannot hold. */
+  text(name: string, max = 1_000_000): string {
+    const v = this.string(name, max).replace(/\r\n?/g, '\n');
+    if (/[\x00-\x08\x0c\x0e-\x1f\uFFFE\uFFFF]/.test(v)) throw new EngineRefusal('invalid', 'The text has control characters that cannot be saved.');
+    return v;
+  }
+
+  number(name: string, min: number, max: number, integer = false): number {
+    const v = this.raw[name];
+    if (typeof v !== 'number' || !(v >= min && v <= max) || (integer && !Number.isInteger(v))) throw invalid(name);
+    return v;
+  }
+
+  bool(name: string): boolean {
+    const v = this.raw[name];
+    if (typeof v !== 'boolean') throw invalid(name);
+    return v;
+  }
+
+  choice<T extends string>(name: string, values: readonly T[]): T {
+    const v = this.raw[name];
+    if (!values.includes(v as T)) throw invalid(name);
+    return v as T;
+  }
+
+  object(name: string): OpReader {
+    const v = this.raw[name];
+    if (typeof v !== 'object' || v === null || Array.isArray(v) || v instanceof Uint8Array) throw invalid(name);
+    return new OpReader(v as Record<string, unknown>);
+  }
+
+  list<T>(name: string, max: number, read: (item: unknown) => T): T[] {
+    const v = this.raw[name];
+    if (!Array.isArray(v) || v.length === 0 || v.length > max) throw invalid(name);
+    return v.map(read);
+  }
+
+  strings(name: string): string[] {
+    const out = this.list(name, 10_000, (item) => {
+      if (typeof item !== 'string' || item.length > 1024) throw invalid(name);
+      return item;
+    });
+    return [...new Set(out)];
+  }
+
+  bytes(name: string): Uint8Array {
+    const v = this.raw[name];
+    if (!(v instanceof Uint8Array) || v.length === 0) throw invalid(name);
+    return v;
+  }
+
+  color(name: string, special?: string): PptxColor {
+    const v = this.string(name, 16);
+    if (v === special) return v;
+    if (/^[0-9A-Fa-f]{6}$/.test(v)) return v.toUpperCase();
+    if (!SCHEME_COLOR_RE.test(v)) throw invalid(name);
+    return v;
+  }
+
+  /** `read` unless the field is missing (undefined) or null. */
+  opt<T>(name: string, read: () => T): T | undefined {
+    return this.raw[name] === undefined ? undefined : read();
+  }
+
+  nullable<T>(name: string, read: () => T): T | null | undefined {
+    return this.raw[name] === undefined ? undefined : this.raw[name] === null ? null : read();
+  }
+
+  pos(name: string): PptxTextPos {
+    const v = this.raw[name];
+    if (!Array.isArray(v) || v.length !== 2 || !v.every((n) => Number.isInteger(n) && n >= 0)) throw invalid(name);
+    return [v[0] as number, v[1] as number];
+  }
+}
+
+/** Drops the undefined fields (exactly the fields that were sent). */
+function defined<T extends object>(value: T): T {
+  for (const key of Object.keys(value) as Array<keyof T>) if (value[key] === undefined) delete value[key];
+  return value;
+}
+
+function parseTextStyle(o: OpReader): PptxTextStyle {
+  return defined({
+    bold: o.nullable('bold', () => o.bool('bold')),
+    italic: o.nullable('italic', () => o.bool('italic')),
+    underline: o.nullable('underline', () => o.bool('underline')),
+    strike: o.nullable('strike', () => o.bool('strike')),
+    size: o.nullable('size', () => o.number('size', 1, 4000)),
+    font: o.nullable('font', () => {
+      const font = o.text('font', 200).trim();
+      if (!font || /[\n\v\t]/.test(font)) throw invalid('font');
+      return font;
+    }),
+    color: o.nullable('color', () => o.color('color')),
+    highlight: o.nullable('highlight', () => o.color('highlight')),
+    script: o.nullable('script', () => o.number('script', -1, 1, true) as 1 | 0 | -1),
+  });
+}
+
+function parseParagraphStyle(o: OpReader): PptxParagraphStyle {
+  const bullet = o.nullable('bullet', (): PptxBullet => {
+    if (o.isString('bullet')) return o.choice<'none'>('bullet', ['none']);
+    const b = o.object('bullet');
+    if (b.has('char')) {
+      const char = b.text('char', 8);
+      if (!char.trim() || /[\n\v\t]/.test(char)) throw invalid('bullet');
+      return { char };
+    }
+    const number = b.string('number', 32);
+    if (!AUTO_NUMBER_RE.test(number)) throw invalid('bullet');
+    return defined({ number, start: b.opt('start', () => b.number('start', 1, 32767, true)) });
+  });
+  return defined({
+    align: o.nullable('align', () => o.choice('align', ['left', 'center', 'right', 'justify'])),
+    level: o.opt('level', () => o.number('level', 0, 8, true)),
+    bullet,
+    before: o.nullable('before', () => o.number('before', 0, 1584)),
+    after: o.nullable('after', () => o.number('after', 0, 1584)),
+    lineSpacing: o.nullable('lineSpacing', () => o.number('lineSpacing', 10, 1000)),
+  });
+}
+
+function parseTarget(o: OpReader): PptxTextTarget {
+  return defined({ slide: o.string('slide'), shape: o.string('shape', 16), cell: o.opt('cell', () => o.pos('cell')) });
+}
+
+function parseFindQuery(o: OpReader): PptxFindQuery {
+  const text = o.text('text', 1000);
+  if (!text || /[\n\v\uFFFC]/.test(text)) throw invalid('text');
+  return defined({ text, matchCase: o.opt('matchCase', () => o.bool('matchCase')), wholeWord: o.opt('wholeWord', () => o.bool('wholeWord')), notes: o.opt('notes', () => o.bool('notes')) });
+}
+
+const PPTX_OPS: ReadonlyArray<PptxEditOp['kind']> = [
+  'text', 'format', 'paragraph', 'notes',
+  'slideAdd', 'slideDuplicate', 'slideDelete', 'slideMove', 'slideHide', 'slideBackground',
+  'geometry', 'shapeDelete', 'shapeDuplicate', 'shapeOrder', 'shapeInsert', 'pictureInsert', 'pictureReplace', 'altText', 'shapeStyle',
+  'tableInsert', 'tableDelete', 'replaceAll',
+];
+
+function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
+  const o = new OpReader(raw);
+  const kind = o.choice('kind', PPTX_OPS);
+  const slide = (): string => o.string('slide');
+  const point = (name: string): number => o.number(name, -MAX_POINTS, MAX_POINTS);
+  const size = (name: string): number => o.number(name, 0, MAX_POINTS);
+  const flag = (r: OpReader, name: string): boolean | undefined => r.opt(name, () => r.bool(name));
+  const noObject = (text: string): string => {
+    if (text.includes(OBJECT_CHAR)) throw new EngineRefusal('invalid', 'The text has a character (U+FFFC) that stands for an object. It cannot be typed.');
+    return text;
+  };
+  const was = (): string | undefined => o.opt('was', () => o.text('was'));
+  switch (kind) {
+    case 'text':
+      return defined({ kind, ...parseTarget(o), was: was(), from: o.pos('from'), to: o.pos('to'), text: noObject(o.text('text')), style: o.opt('style', () => parseTextStyle(o.object('style'))) });
+    case 'format':
+      return defined({ kind, ...parseTarget(o), was: was(), from: o.opt('from', () => o.pos('from')), to: o.opt('to', () => o.pos('to')), style: parseTextStyle(o.object('style')), clear: flag(o, 'clear') });
+    case 'paragraph': {
+      const index = (name: string): number | undefined => o.opt(name, () => o.number(name, 0, 1_000_000, true));
+      return defined({ kind, ...parseTarget(o), was: was(), from: index('from'), to: index('to'), style: parseParagraphStyle(o.object('style')) });
+    }
+    case 'notes':
+      return defined({ kind, slide: slide(), text: o.text('text'), was: was() });
+    case 'slideAdd':
+      return defined({ kind, after: o.nullable('after', () => o.string('after')) ?? null, layout: o.opt('layout', () => o.string('layout')) });
+    case 'slideDuplicate':
+    case 'slideDelete':
+      return { kind, slides: o.strings('slides') };
+    case 'slideMove':
+      return { kind, slides: o.strings('slides'), before: o.nullable('before', () => o.string('before')) ?? null };
+    case 'slideHide':
+      return { kind, slides: o.strings('slides'), hidden: o.bool('hidden') };
+    case 'slideBackground':
+      return { kind, slides: o.strings('slides'), color: o.nullable('color', () => o.color('color')) ?? null };
+    case 'geometry':
+      return {
+        kind,
+        slide: slide(),
+        items: o.list('items', 10_000, (item) => {
+          const i = new OpReader({ item }).object('item');
+          const opt = (name: string, min: number, max: number): number | undefined => i.opt(name, () => i.number(name, min, max));
+          return defined({
+            shape: i.string('shape', 16),
+            x: opt('x', -MAX_POINTS, MAX_POINTS),
+            y: opt('y', -MAX_POINTS, MAX_POINTS),
+            w: opt('w', 0, MAX_POINTS),
+            h: opt('h', 0, MAX_POINTS),
+            rot: opt('rot', -36000, 36000),
+            flipH: flag(i, 'flipH'),
+            flipV: flag(i, 'flipV'),
+          });
+        }),
+      };
+    case 'shapeDelete':
+      return { kind, slide: slide(), shapes: o.strings('shapes') };
+    case 'shapeDuplicate':
+      return { kind, slide: slide(), shapes: o.strings('shapes'), dx: point('dx'), dy: point('dy') };
+    case 'shapeOrder':
+      return { kind, slide: slide(), shapes: o.strings('shapes'), to: o.choice('to', ['front', 'back', 'forward', 'backward']) };
+    case 'shapeInsert':
+      return defined({
+        kind,
+        slide: slide(),
+        type: o.choice('type', ['text', 'rect', 'roundRect', 'ellipse', 'line', 'arrow']),
+        x: point('x'), y: point('y'), w: size('w'), h: size('h'),
+        flipH: flag(o, 'flipH'),
+        flipV: flag(o, 'flipV'),
+        text: o.opt('text', () => noObject(o.text('text'))),
+      });
+    case 'pictureInsert':
+      return defined({ kind, slide: slide(), data: o.bytes('data'), x: point('x'), y: point('y'), w: size('w'), h: size('h'), alt: o.opt('alt', () => o.text('alt', 10_000)) });
+    case 'pictureReplace':
+      return { kind, slide: slide(), shape: o.string('shape', 16), data: o.bytes('data') };
+    case 'altText':
+      return { kind, slide: slide(), shape: o.string('shape', 16), text: o.text('text', 10_000).replace(/\v/g, '\n') };
+    case 'shapeStyle':
+      return defined({
+        kind,
+        slide: slide(),
+        shapes: o.strings('shapes'),
+        fill: o.nullable('fill', () => o.color('fill', 'none')),
+        line: o.nullable('line', () => o.color('line', 'none')),
+        lineWidth: o.opt('lineWidth', () => o.number('lineWidth', 0, 1584)),
+      });
+    case 'tableInsert':
+      return { kind, slide: slide(), shape: o.string('shape', 16), what: o.choice('what', ['row', 'column']), at: o.number('at', 0, 10_000, true) };
+    case 'tableDelete':
+      return { kind, slide: slide(), shape: o.string('shape', 16), what: o.choice('what', ['row', 'column']), at: o.number('at', 0, 10_000, true), count: o.number('count', 1, 10_000, true) };
+    case 'replaceAll':
+      return { kind, query: parseFindQuery(o.object('query')), text: noObject(o.text('text')).replace(/\n/g, '\v') };
+  }
+}
+
+// ----- the engine -----
+
+interface DeckSlideRef {
+  /** Real part name = the slide's id. */
+  part: string;
+  /** p:sldId/@id. */
+  id: string;
+  rid: string;
+  node: XNode;
+}
+
+interface NewSelection {
+  slide: string;
+  shapes: string[];
+}
+
+const SLIDE_GONE = 'This slide is not in the presentation any more. Nothing was changed.';
+const SHAPE_GONE = 'This object is not on the slide any more. Nothing was changed.';
+const IN_GROUP = 'This object is part of a group. Move, copy or delete the whole group instead.';
+
+class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
+  readonly ops = PPTX_OPS;
+  private readonly outlineCache = new Map<string, { xml: string; notes: string; info: { title: string; hidden: boolean; hasNotes: boolean; locked?: string } }>();
+  private readonly masterCache = new Map<string, { xml: string; info: MasterInfo; fonts: { major: string; minor: string } }>();
+  private lastSlides = '';
+  /** The file as it was opened. */
+  private readonly original: DeckParts;
+
+  constructor(
+    private readonly parts: DeckParts,
+    private readonly base: Uint8Array,
+  ) {
+    this.original = new DeckParts(parts.zip, parts.baseTexts);
+    this.lastSlides = JSON.stringify(this.slideList());
+  }
+
+  parse(raw: Record<string, unknown>): PptxEditOp {
+    return parsePptxOp(raw);
+  }
+
+  rebases(op: PptxEditOp): boolean {
+    return 'was' in op;
+  }
+
+  async apply(op: PptxEditOp): Promise<EngineStep<PptxEditChange> | null> {
+    const before = new Map(this.parts.over);
+    try {
+      const done = await this.run(op);
+      this.writeIds(before);
+      const parts = this.parts.diff(before);
+      if (parts.length === 0) {
+        this.parts.reset(before);
+        return null;
+      }
+      this.checkEdited(parts);
+      const undo: PptxUndo = { parts, ...(done.select ? { select: done.select } : {}) };
+      return { label: done.label, change: this.changeOf(undo, 'redo'), undo };
+    } catch (err) {
+      this.parts.reset(before);
+      throw err;
+    }
+  }
+
+  undo(step: EngineStep<PptxEditChange>): PptxEditChange {
+    return this.replay(step, 'undo');
+  }
+
+  redo(step: EngineStep<PptxEditChange>): PptxEditChange {
+    return this.replay(step, 'redo');
+  }
+
+  private replay(step: EngineStep<PptxEditChange>, direction: 'undo' | 'redo'): PptxEditChange {
+    const undo = step.undo as PptxUndo;
+    this.parts.restore(undo.parts, direction);
+    return this.changeOf(undo, direction);
+  }
+
+  model(): PptxEditModel {
+    const xml = this.text(PRESENTATION);
+    const size = attrsAt(xml, kid(this.parts.tree(PRESENTATION), 'p:sldSz'));
+    const fonts = new Set<string>();
+    const master = this.masters()[0];
+    const info = master ? this.master(master) : undefined;
+    if (info) for (const face of [info.fonts.major, info.fonts.minor]) if (face) fonts.add(face);
+    for (const slide of this.slides()) collectFonts(this.parts.text(slide.part) ?? '', fonts);
+    return {
+      width: (Number(size.cx) || 9144000) / EMU_PER_PT,
+      height: (Number(size.cy) || 6858000) / EMU_PER_PT,
+      slides: this.slideList(),
+      layouts: this.layouts().map((l) => ({ id: l.part, name: l.name, type: l.type })),
+      themeColors: Object.fromEntries(
+        info ? ['tx1', 'bg1', 'tx2', 'bg2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink'].flatMap((name) => {
+          const hex = schemeColor(name, { master: info.info, defaultStyle: '' });
+          return hex ? [[name, hex]] : [];
+        }) : [],
+      ),
+      fonts: [...fonts],
+    };
+  }
+
+  async read(raw: Record<string, unknown>): Promise<unknown> {
+    const o = new OpReader(raw);
+    switch (o.choice('kind', ['slide', 'text', 'notes', 'find'])) {
+      case 'slide':
+        return this.slideView(o.string('slide'), new Set(o.has('known') ? o.strings('known') : []));
+      case 'text': {
+        const target = parseTarget(o);
+        const { xml, body, shape } = this.textBody(target);
+        return { paragraphs: textModel(xml, body, this.textContext(target, shape, xml, body)) };
+      }
+      case 'notes':
+        return { text: this.notesPlain(o.string('slide')) };
+      case 'find':
+        return this.find(parseFindQuery(o.object('query')));
+    }
+  }
+
+  snapshot(): EngineSnapshot {
+    const over = new Map(this.parts.over);
+    const view = new DeckParts(this.parts.zip, this.parts.baseTexts);
+    view.reset(over);
+    return {
+      build: async (o): Promise<EngineBuild> => buildDeck(this.base, view, o.onYield),
+      verify: async (bytes, o): Promise<void> => verifyDeck(bytes, view, o),
+    };
+  }
+
+  // ----- reading -----
+
+  private text(part: string): string {
+    const xml = this.parts.text(part);
+    if (xml === undefined) throw new Error(`the part ${part} is missing`);
+    return xml;
+  }
+
+  private slides(): DeckSlideRef[] {
+    return deckSlides(this.parts);
+  }
+
+  private slide(id: string): DeckSlideRef {
+    const slide = this.slides().find((s) => s.part === id);
+    if (!slide) throw blocked(SLIDE_GONE);
+    return slide;
+  }
+
+  private slideLock(part: string): string | undefined {
+    const xml = this.parts.text(part);
+    try {
+      const root = xml === undefined ? undefined : this.parts.tree(part);
+      if (root && isKnownPml(xml!, 'p:sld', root) && path(root, 'p:cSld', 'p:spTree')) return undefined;
+    } catch {
+      // damaged
+    }
+    return 'This slide is damaged or written in a way FileStudio cannot edit. It stays as it is.';
+  }
+
+  private slideList(): PptxEditSlide[] {
+    return this.slides().map(({ part }) => {
+      const xml = this.parts.text(part) ?? '';
+      const notesPart = this.parts.relTarget(part, 'notesSlide');
+      const notes = (notesPart && this.parts.text(notesPart)) || '';
+      let hit = this.outlineCache.get(part);
+      if (!hit || hit.xml !== xml || hit.notes !== notes) {
+        const locked = this.slideLock(part);
+        hit = { xml, notes, info: { title: slideTitle(xml), hidden: isHiddenSlide(xml), hasNotes: notesText(notes).trim() !== '', ...(locked ? { locked } : {}) } };
+        this.outlineCache.set(part, hit);
+      }
+      return { id: part, layout: this.parts.relTarget(part, 'slideLayout') ?? '', ...hit.info };
+    });
+  }
+
+  private masters(): string[] {
+    const xml = this.text(PRESENTATION);
+    const rels = this.parts.rels(PRESENTATION);
+    return (kid(this.parts.tree(PRESENTATION), 'p:sldMasterIdLst')?.kids ?? []).flatMap((k) => {
+      const rel = rels.find((r) => r.id === attrsAt(xml, k)['r:id'] && !r.external);
+      return rel && this.parts.has(rel.target) ? [this.parts.realName(rel.target)] : [];
+    });
+  }
+
+  /** Layouts of every master in their order. */
+  private layouts(): Array<{ part: string; name: string; type: string; master: string }> {
+    return this.masters().flatMap((master) => {
+      const xml = this.parts.text(master);
+      if (!xml) return [];
+      const rels = this.parts.rels(master);
+      const list = /<p:sldLayoutIdLst\b[\s\S]*?<\/p:sldLayoutIdLst>/.exec(xml)?.[0] ?? '';
+      return [...list.matchAll(/<p:sldLayoutId\s[^>]*>/g)].flatMap((m) => {
+        const rel = rels.find((r) => r.id === attrsOf(m[0])['r:id'] && !r.external);
+        const part = rel && this.parts.has(rel.target) ? this.parts.realName(rel.target) : undefined;
+        const layout = part && this.parts.text(part);
+        if (!part || !layout) return [];
+        return [{ part, master, name: firstTagAttrs(layout, 'p:cSld').name ?? '', type: firstTagAttrs(layout, 'p:sldLayout').type ?? 'cust' }];
+      });
+    });
+  }
+
+  private master(part: string): { info: MasterInfo; fonts: { major: string; minor: string } } {
+    const xml = this.parts.text(part) ?? '';
+    const themePart = this.parts.relTarget(part, 'theme');
+    const theme = (themePart && this.parts.text(themePart)) || '';
+    const hit = this.masterCache.get(part);
+    if (hit?.xml === xml) return hit;
+    const txStyle = (name: string): string => new RegExp(`<p:${name}>([\\s\\S]*?)</p:${name}>`).exec(xml)?.[1] ?? '';
+    const face = (name: string): string => attrsOf(new RegExp(`<a:${name}>[\\s\\S]*?(<a:latin\\b[^>]*>)`).exec(theme)?.[1] ?? '').typeface ?? '';
+    const made = {
+      xml,
+      info: {
+        theme: readTheme(theme),
+        clrMap: firstTagAttrs(xml, 'p:clrMap'),
+        placeholders: placeholderStyles(xml),
+        titleStyle: txStyle('titleStyle'),
+        bodyStyle: txStyle('bodyStyle'),
+        otherStyle: txStyle('otherStyle'),
+      },
+      fonts: { major: face('majorFont'), minor: face('minorFont') },
+    };
+    this.masterCache.set(part, made);
+    return made;
+  }
+
+  private textContext(target: PptxTextTarget, shape: ShapeEntry, xml: string, body: XNode): TextContext {
+    const layoutPart = this.parts.relTarget(target.slide, 'slideLayout');
+    const masterPart = (layoutPart && this.parts.relTarget(layoutPart, 'slideMaster')) || this.masters()[0];
+    const master = masterPart ? this.master(masterPart) : { info: { theme: readTheme(''), clrMap: {}, placeholders: [], titleStyle: '', bodyStyle: '', otherStyle: '' }, fonts: { major: '', minor: '' } };
+    const markup: PartMarkup = {
+      master: master.info,
+      layout: layoutPart ? placeholderStyles(this.parts.text(layoutPart) ?? '') : [],
+      defaultStyle: /<p:defaultTextStyle>([\s\S]*?)<\/p:defaultTextStyle>/.exec(this.text(PRESENTATION))?.[1] ?? '',
+    };
+    const list = kid(body, 'a:lstStyle');
+    const lstStyle = list ? xml.slice(list.openEnd, list.closeStart) : '';
+    const chain = target.cell ? (lvl: number): string[] => [levelStyle(lstStyle, lvl), levelStyle(markup.defaultStyle, lvl)] : shapeChain(src(xml, shape.node), markup, lstStyle);
+    const fontRef = target.cell ? undefined : path(shape.node, 'p:style', 'a:fontRef');
+    return { markup, chain: (lvl) => chain(lvl).filter(Boolean), fonts: master.fonts, ...(fontRef ? { fontRef: src(xml, fontRef) } : {}) };
+  }
+
+  private shapes(slide: string): SlideShapes {
+    return readShapes(this.text(slide), this.parts.tree(slide));
+  }
+
+  private shape(shapes: SlideShapes, id: string): ShapeEntry {
+    const shape = shapes.byId.get(id);
+    if (!shape) throw blocked(SHAPE_GONE);
+    return shape;
+  }
+
+  /** Shapes for move / delete / copy: on the slide itself, not in a group. */
+  private topShapes(shapes: SlideShapes, ids: readonly string[]): ShapeEntry[] {
+    const picked = new Set(ids.map((id) => this.shape(shapes, id)));
+    for (const shape of picked) if (shape.parent) throw blocked(IN_GROUP);
+    return shapes.list.filter((s) => picked.has(s));
+  }
+
+  /** The text body of a target (checked: it exists and can be edited). */
+  private textBody(target: PptxTextTarget): { shapes: SlideShapes; shape: ShapeEntry; xml: string; body: XNode } {
+    this.slide(target.slide);
+    const lock = this.slideLock(target.slide);
+    if (lock) throw blocked(lock);
+    const shapes = this.shapes(target.slide);
+    const shape = this.shape(shapes, target.shape);
+    const { xml } = shapes;
+    let body: XNode | undefined;
+    let missing: Splice | undefined;
+    if (target.cell) {
+      const cell = this.cell(xml, shape, target.cell);
+      if (isSet(attrsAt(xml, cell).hMerge) || isSet(attrsAt(xml, cell).vMerge)) throw blocked('This cell is covered by a merged cell. Edit the merged cell instead.');
+      body = kid(cell, 'a:txBody');
+      if (!body) missing = insertInto(xml, cell, '<a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody>', cell.kids[0]);
+    } else if (shape.node.name === 'p:sp') {
+      if (isSet(shapeLocks(xml, shape.node).noTextEdit)) throw blocked('The text of this object is locked in the presentation.');
+      body = kid(shape.node, 'p:txBody');
+      if (!body) missing = insertInto(xml, shape.node, EMPTY_SHAPE_TEXT, kid(shape.node, 'p:extLst'));
+    }
+    if (missing) {
+      // An object without a text body: as if it had an empty one (written only with an edit).
+      const withBody = splice(xml, [missing]);
+      const now = readShapes(withBody, parseXmlTree(withBody));
+      const same = this.shape(now, target.shape);
+      const place = target.cell ? kid(this.cell(withBody, same, target.cell), 'a:txBody') : kid(same.node, 'p:txBody');
+      return { shapes: now, shape: same, xml: withBody, body: place! };
+    }
+    if (!body || !kid(body, 'a:p')) throw blocked('This object has no text that can be edited here.');
+    return { shapes, shape, xml, body };
+  }
+
+  private cell(xml: string, shape: ShapeEntry, [r, c]: [number, number]): XNode {
+    const table = tableOf(shape.node);
+    const row = table?.kids.filter((k) => k.name === 'a:tr')[r];
+    const cell = row?.kids.filter((k) => k.name === 'a:tc')[c];
+    if (!cell) throw blocked('This table cell does not exist any more. Nothing was changed.');
+    return cell;
+  }
+
+  // ----- the slide as it looks now -----
+
+  private async slideView(id: string, known: ReadonlySet<string>): Promise<PptxEditSlideView> {
+    this.slide(id);
+    const index = this.slides().findIndex((s) => s.part === id);
+    const slide = (await renderPptx(await slidePackage(this.parts, id))).getSlide(0);
+    const strip = (elements: readonly unknown[]): void => {
+      for (const el of elements as Array<{ type?: string; ref?: string; base64?: string; pictureKnown?: boolean; elements?: unknown[] }>) {
+        if (el.type === 'image' && el.ref && known.has(el.ref)) {
+          el.base64 = '';
+          el.pictureKnown = true;
+        }
+        if (Array.isArray(el.elements)) strip(el.elements);
+      }
+    };
+    if (known.size > 0) strip(slide.elements);
+    return { id, slide: { ...slide, index }, shapes: this.slideLock(id) ? [] : this.shapeInfos(id) };
+  }
+
+  private shapeInfos(slide: string): PptxShapeInfo[] {
+    const shapes = this.shapes(slide);
+    const { xml } = shapes;
+    const video = 'Video and sound are not edited here.';
+    return shapes.list.map((s): PptxShapeInfo => {
+      const { node } = s;
+      const c = attrsAt(xml, s.cNvPr);
+      const info: PptxShapeInfo = {
+        id: s.id,
+        ...(s.parent ? { parent: s.parent.id } : {}),
+        kind: 'object',
+        name: c.name ?? '',
+        alt: c.descr ?? '',
+        text: false,
+        arrange: !s.parent,
+        style: false,
+      };
+      const locks = shapeLocks(xml, node);
+      const ph = placeholderOf(node);
+      if (ph) info.placeholder = attrsAt(xml, ph).type ?? 'obj';
+      const table = tableOf(node);
+      const uri = attrsAt(xml, path(node, 'a:graphic', 'a:graphicData')).uri ?? '';
+      if (node.name === 'mc:AlternateContent') {
+        info.locked = 'FileStudio keeps this object as it is (an equation, ink, 3D model or newer chart). It can be deleted or put to the front or back.';
+      } else if (node.name === 'p:grpSp') info.kind = 'group';
+      else if (node.name === 'p:cxnSp') info.kind = 'line';
+      else if (node.name === 'p:pic') {
+        info.kind = 'picture';
+        if (isMedia(node)) info.locked = video;
+      } else if (table) {
+        info.kind = 'table';
+        info.rows = table.kids.filter((k) => k.name === 'a:tr').length;
+        info.columns = kid(table, 'a:tblGrid')?.kids.filter((k) => k.name === 'a:gridCol').length ?? 0;
+        info.text = true;
+      } else if (node.name === 'p:sp') {
+        info.kind = 'shape';
+        info.text = (!kid(node, 'p:txBody') || path(node, 'p:txBody', 'a:p') !== undefined) && !isSet(locks.noTextEdit);
+      } else if (/\/chart(?:ex)?$/.test(uri)) info.kind = 'chart';
+      const spPr = kid(node, 'p:spPr');
+      if (spPr && (node.name === 'p:sp' || node.name === 'p:cxnSp' || node.name === 'p:pic')) {
+        info.style = !isMedia(node);
+        const color = (owner: XNode | undefined): PptxColor | undefined => (kid(owner, 'a:noFill') ? 'none' : plainColor(src(xml, kid(owner, 'a:solidFill'))));
+        const ln = kid(spPr, 'a:ln');
+        const width = Number(attrsAt(xml, ln).w);
+        Object.assign(info, defined({ fill: color(spPr), line: color(ln), lineWidth: width > 0 ? width / EMU_PER_PT : undefined }));
+      }
+      const box = s.parent ? undefined : this.boxOf(slide, xml, node);
+      if (box) {
+        const pt = (v: number): number => Math.round((v / EMU_PER_PT) * 1000) / 1000;
+        Object.assign(info, { x: pt(box.x), y: pt(box.y), w: pt(box.w), h: pt(box.h), rot: box.rot / 60000, flipH: box.flipH, flipV: box.flipV });
+      }
+      return info;
+    });
+  }
+
+  /** The box of a shape: its own, else the one of its placeholder in the layout or master. */
+  private boxOf(slide: string, xml: string, node: XNode): Box | undefined {
+    const own = readBox(xml, xfrmOf(node));
+    const ph = placeholderOf(node);
+    if (own || !ph) return own;
+    const layout = this.parts.relTarget(slide, 'slideLayout');
+    if (!layout) return undefined;
+    const { type, idx } = attrsAt(xml, ph);
+    const find = (part: string, t: string | undefined, i: string | undefined): { node: XNode; xml: string; type?: string } | undefined => {
+      let tree: XNode;
+      try {
+        tree = this.parts.tree(part);
+      } catch {
+        return undefined;
+      }
+      const text = this.text(part);
+      const list = (path(tree, 'p:cSld', 'p:spTree')?.kids ?? []).flatMap((n) => {
+        const p = placeholderOf(n);
+        return p ? [{ n, a: attrsAt(text, p) }] : [];
+      });
+      const hit = (i !== undefined ? list.find((x) => x.a.idx === i) : undefined) ?? (t !== undefined || i === undefined ? list.find((x) => (x.a.type ?? 'obj') === (t ?? 'obj')) : undefined);
+      return hit && { node: hit.n, xml: text, type: hit.a.type };
+    };
+    const inLayout = find(layout, type, idx);
+    const box = inLayout && readBox(inLayout.xml, xfrmOf(inLayout.node));
+    if (box) return box;
+    const master = this.parts.relTarget(layout, 'slideMaster');
+    const t = type ?? inLayout?.type ?? 'obj';
+    const inMaster = master && find(master, MASTER_TYPE[t] ?? t, undefined);
+    return inMaster ? readBox(inMaster.xml, xfrmOf(inMaster.node)) : undefined;
+  }
+
+  // ----- changing -----
+
+  /** The slide ready for a change: ids written, prefixes declared (both only where the file lacks them). */
+  private edit(slide: string): SlideShapes {
+    this.slide(slide);
+    const lock = this.slideLock(slide);
+    if (lock) throw blocked(lock);
+    this.declarePrefixes(slide);
+    const shapes = this.shapes(slide);
+    if (shapes.idFixes.length === 0) return shapes;
+    this.parts.set(slide, splice(shapes.xml, shapes.idFixes));
+    return this.shapes(slide);
+  }
+
+  /** Every slide this edit changed gets its computed ids, also when it did not go through edit() (a copy, Replace All, a link). */
+  private writeIds(before: ReadonlyMap<string, { data: PartData | null }>): void {
+    for (const { part } of this.slides()) {
+      const key = part.toLowerCase();
+      if (this.parts.over.get(key)?.data === before.get(key)?.data || this.slideLock(part)) continue;
+      const { xml, idFixes } = this.shapes(part);
+      if (idFixes.length > 0) this.parts.set(part, splice(xml, idFixes));
+    }
+  }
+
+  private declarePrefixes(part: string): void {
+    const xml = this.text(part);
+    const root = this.parts.tree(part);
+    const tag = xml.slice(root.start, root.openEnd);
+    const have = attrsOf(tag);
+    const missing = Object.entries(PML_NAMESPACES).filter(([prefix]) => have[`xmlns:${prefix}`] === undefined);
+    if (missing.length > 0) this.parts.set(part, splice(xml, [{ start: root.start, end: root.openEnd, text: withAttrs(tag, Object.fromEntries(missing.map(([p, uri]) => [`xmlns:${p}`, uri]))) }]));
+  }
+
+  private async run(op: PptxEditOp): Promise<{ label: string; select?: NewSelection }> {
+    switch (op.kind) {
+      case 'text':
+        // From the last range to the first one, so that the places before stay right.
+        for (const [i, [from, to]] of [...this.placesNow(op, op.from, op.to).entries()].reverse()) {
+          if (i === 0 && !op.text && op.was !== undefined && from[0] === to[0] && from[1] === to[1]) continue; // it is gone already
+          this.editText(op, (xml, body) => replaceInBody(xml, body, from, to, i === 0 ? op.text : '', op.style));
+        }
+        return { label: 'Edit Text', select: { slide: op.slide, shapes: [op.shape] } };
+      case 'format': {
+        const places = op.from && op.to && this.placesNow(op, op.from, op.to, true);
+        const [from, to] = places ? [places[0][0], places[places.length - 1][1]] : [op.from, op.to];
+        this.editText(op, (xml, body) => {
+          const nodes = body.kids.filter((k) => k.name === 'a:p');
+          const last = nodes.length - 1;
+          return formatInBody(xml, body, from ?? [0, 0], to ?? [last, readPara(xml, nodes[last]).text.length], op.style, op.clear === true);
+        });
+        return { label: 'Format Text', select: { slide: op.slide, shapes: [op.shape] } };
+      }
+      case 'paragraph': {
+        let { from, to } = op;
+        if (op.was !== undefined && from !== undefined) {
+          const line = op.was.split('\n')[to ?? from] ?? '';
+          const places = this.placesNow(op, [from, 0], [to ?? from, line.length], true);
+          [from, to] = [places[0][0][0], places[places.length - 1][1][0]];
+        }
+        this.editText(op, (xml, body, ctx) => styleParagraphs(xml, body, from ?? 0, to ?? from ?? body.kids.filter((k) => k.name === 'a:p').length - 1, op.style, ctx().chain));
+        return { label: 'Format Paragraph', select: { slide: op.slide, shapes: [op.shape] } };
+      }
+      case 'notes':
+        this.setNotes(op.slide, op.was === undefined ? op.text : mergeText(op.was, this.notesPlain(op.slide), op.text));
+        return { label: 'Edit Notes' };
+      case 'slideAdd':
+        return { label: 'Add Slide', select: { slide: this.addSlide(op.after, op.layout), shapes: [] } };
+      case 'slideDuplicate':
+        return { label: 'Duplicate Slide', select: { slide: await this.duplicateSlides(op.slides), shapes: [] } };
+      case 'slideDelete':
+        this.deleteSlides(op.slides);
+        return { label: 'Delete Slide' };
+      case 'slideMove':
+        this.moveSlides(op.slides, op.before);
+        return { label: 'Move Slide' };
+      case 'slideHide':
+        for (const slide of op.slides) {
+          this.edit(slide);
+          const xml = this.text(slide);
+          const root = this.parts.tree(slide);
+          if (isHiddenSlide(xml) !== op.hidden) this.parts.set(slide, splice(xml, [{ start: root.start, end: root.openEnd, text: withAttrs(xml.slice(root.start, root.openEnd), { show: op.hidden ? 0 : null }) }]));
+        }
+        return { label: op.hidden ? 'Hide Slide' : 'Show Slide' };
+      case 'slideBackground':
+        for (const slide of op.slides) this.setBackground(slide, op.color);
+        return { label: 'Slide Background' };
+      case 'geometry':
+        this.setGeometry(op);
+        return { label: 'Move Object', select: { slide: op.slide, shapes: op.items.map((i) => i.shape) } };
+      case 'shapeDelete':
+        this.deleteShapes(op.slide, op.shapes);
+        return { label: 'Delete Object' };
+      case 'shapeDuplicate':
+        return { label: 'Duplicate Object', select: { slide: op.slide, shapes: await this.duplicateShapes(op) } };
+      case 'shapeOrder':
+        this.orderShapes(op);
+        return { label: 'Change Order', select: { slide: op.slide, shapes: op.shapes } };
+      case 'shapeInsert': {
+        const { xml, spTree, maxId } = this.edit(op.slide);
+        this.parts.set(op.slide, splice(xml, [insertInto(xml, spTree, newShapeXml(op, maxId + 1), kid(spTree, 'p:extLst'))]));
+        return { label: 'Insert Object', select: { slide: op.slide, shapes: [String(maxId + 1)] } };
+      }
+      case 'pictureInsert':
+        return { label: 'Insert Picture', select: { slide: op.slide, shapes: [this.insertPicture(op)] } };
+      case 'pictureReplace':
+        this.replacePicture(op.slide, op.shape, op.data);
+        return { label: 'Replace Picture', select: { slide: op.slide, shapes: [op.shape] } };
+      case 'altText': {
+        const { xml, byId } = this.edit(op.slide);
+        const { cNvPr } = byId.get(op.shape) ?? this.shape(this.shapes(op.slide), op.shape);
+        if (!cNvPr) throw blocked('This object cannot have an alternative text.');
+        const text = withAttrs(xml.slice(cNvPr.start, cNvPr.openEnd), { descr: op.text || null });
+        this.parts.set(op.slide, splice(xml, [{ start: cNvPr.start, end: cNvPr.openEnd, text }]));
+        return { label: 'Alternative Text', select: { slide: op.slide, shapes: [op.shape] } };
+      }
+      case 'shapeStyle':
+        this.styleShapes(op);
+        return { label: 'Format Object', select: { slide: op.slide, shapes: op.shapes } };
+      case 'tableInsert':
+      case 'tableDelete':
+        this.editTable(op);
+        return { label: op.kind === 'tableInsert' ? `Insert Table ${op.what === 'row' ? 'Row' : 'Column'}` : `Delete Table ${op.what === 'row' ? 'Rows' : 'Columns'}`, select: { slide: op.slide, shapes: [op.shape] } };
+      case 'replaceAll':
+        this.replaceAll(op.query, op.text);
+        return { label: 'Replace All' };
+    }
+  }
+
+  /** The range from..to of an op in the text of now (PptxBasedOn). `whole`: refused when nothing of the range is left. */
+  private placesNow(op: PptxTextTarget & PptxBasedOn, from: PptxTextPos, to: PptxTextPos, whole = false): Array<[PptxTextPos, PptxTextPos]> {
+    if (op.was === undefined) return [[from, to]];
+    const { xml, body } = this.textBody(op);
+    const now = body.kids.filter((k) => k.name === 'a:p').map((k) => readPara(xml, k).text).join('\n');
+    if (op.was === now) return [[from, to]];
+    const { was } = op;
+    const word = /[\p{L}\p{N}]/u;
+    // Rows and columns can have moved: a cell with nothing of the old text is another cell.
+    if (op.cell && (word.test(was) ? !keptPieces(was, now).some(([a, , length]) => word.test(was.slice(a, a + length))) : word.test(now))) throw new EngineRefusal('invalid', TEXT_CHANGED);
+    const [a, b] = [indexOfPos(was, from), indexOfPos(was, to)];
+    if (b < a) throw new EngineRefusal('invalid', 'The range is not valid.');
+    const ranges = rangesNow(was, now, a, b);
+    if (whole && a < b && ranges[0][0] === ranges[0][1]) throw new EngineRefusal('invalid', TEXT_CHANGED);
+    return ranges.map(([x, y]) => [posOfIndex(now, x), posOfIndex(now, y)]);
+  }
+
+  private editText(target: PptxTextTarget, make: (xml: string, body: XNode, ctx: () => TextContext) => Splice[]): void {
+    this.edit(target.slide);
+    const { xml, body, shape } = this.textBody(target);
+    if (xml !== this.text(target.slide)) this.parts.set(target.slide, xml); // the missing text body
+    const count = body.kids.filter((k) => k.name === 'a:p').length;
+    const edits = make(xml, body, () => this.textContext(target, shape, xml, body));
+    this.parts.set(target.slide, splice(xml, edits));
+    if (!target.cell) this.moveParagraphAnimations(target, count, edits);
+    this.pruneRels(target.slide, xml);
+  }
+
+  /** Effects of single paragraphs (p:pRg) follow their paragraph when the number of paragraphs changes. */
+  private moveParagraphAnimations(target: PptxTextTarget, oldCount: number, edits: readonly Splice[]): void {
+    const now = this.textBody(target);
+    const added = now.body.kids.filter((k) => k.name === 'a:p').length - oldCount;
+    if (added === 0 || !now.xml.includes('<p:pRg')) return;
+    // One replaced range: the paragraphs from its start; the ones it removed lose their effects.
+    const old = edits[0];
+    const first = now.body.kids.filter((k) => k.name === 'a:p' && k.start < old.start).length;
+    const lastRemoved = added < 0 ? first - added : first;
+    const { root, xml } = now.shapes;
+    const isTarget = (n: XNode): XNode | undefined => (attrsAt(xml, n).spid === target.shape ? path(n, 'p:txEl', 'p:pRg') : undefined);
+    const range = (n: XNode): [number, number] => [Number(attrsAt(xml, n).st), Number(attrsAt(xml, n).end)];
+    const shifts: Splice[] = [];
+    for (const n of walkNodes(root)) {
+      const pRg = n.name === 'p:spTgt' ? isTarget(n) : undefined;
+      if (!pRg) continue;
+      const map = (p: number): number => (p <= first ? p : added < 0 && p <= lastRemoved ? first : p + added);
+      const [st, end] = range(pRg);
+      shifts.push({ start: pRg.start, end: pRg.openEnd, text: withAttrs(xml.slice(pRg.start, pRg.openEnd), { st: map(st), end: map(end) }) });
+    }
+    const removed = removeAnimations(
+      xml,
+      root,
+      (n) => {
+        const pRg = isTarget(n);
+        if (!pRg || added > 0) return false;
+        const [st, end] = range(pRg);
+        return st > first && end <= lastRemoved;
+      },
+      (spid) => spid === target.shape,
+    );
+    const kept = shifts.filter((s) => !removed.some((r) => s.start >= r.start && s.end <= r.end));
+    this.parts.set(target.slide, splice(xml, [...kept, ...removed]));
+  }
+
+  /** Removes the relationships of `part` that `before` used and nothing uses any more, and the parts only they led to. */
+  private pruneRels(part: string, before: string): void {
+    const now = this.text(part);
+    const ids = (xml: string): Set<string> => new Set([...xml.matchAll(/\s(?:r|\w+):(?:id|embed|link|pict|dm|lo|qs|cs)\s*=\s*["']([^"']+)["']/g)].map((m) => m[1]));
+    const used = ids(now);
+    const gone = new Set([...ids(before)].filter((id) => !used.has(id)));
+    if (gone.size === 0) return;
+    const rels = this.parts.rels(part).filter((r) => gone.has(r.id));
+    // A SmartArt drawing has no r:id in the slide: it goes with the data part.
+    const all = this.parts.rels(part);
+    if (rels.some((r) => r.type === 'diagramData') && !all.some((r) => r.type === 'diagramData' && !gone.has(r.id))) rels.push(...all.filter((r) => r.type === 'diagramDrawing'));
+    const candidates = new Set<string>();
+    for (const rel of rels) if (!rel.external && this.parts.has(rel.target)) for (const name of this.parts.reachable(rel.target)) candidates.add(name);
+    this.parts.removeRels(part, new Set(rels.map((r) => r.id)));
+    this.parts.dropUnreachable(candidates);
+  }
+
+  // ----- notes -----
+
+  private notesBody(part: string): { xml: string; body: XNode } | undefined {
+    const xml = this.text(part);
+    const tree = path(this.parts.tree(part), 'p:cSld', 'p:spTree');
+    for (const node of tree?.kids ?? []) {
+      const ph = node.name === 'p:sp' ? placeholderOf(node) : undefined;
+      const body = kid(node, 'p:txBody');
+      if (ph && attrsAt(xml, ph).type === 'body' && kid(body, 'a:p')) return { xml, body: body! };
+    }
+    return undefined;
+  }
+
+  private notesPlain(slide: string): string {
+    this.slide(slide);
+    const part = this.parts.relTarget(slide, 'notesSlide');
+    if (!part || !this.notesEditable(part)) return part ? notesText(this.parts.text(part) ?? '') : '';
+    const found = this.notesBody(part);
+    return found ? found.body.kids.filter((k) => k.name === 'a:p').map((k) => readPara(found.xml, k).text).join('\n') : '';
+  }
+
+  private notesEditable(part: string): boolean {
+    try {
+      return isKnownPml(this.text(part), 'p:notes', this.parts.tree(part));
+    } catch {
+      return false;
+    }
+  }
+
+  private setNotes(slide: string, text: string): void {
+    this.slide(slide);
+    let part = this.parts.relTarget(slide, 'notesSlide');
+    if (part && !this.notesEditable(part)) throw blocked('The notes of this slide are damaged or written in a way FileStudio cannot edit.');
+    const old = this.notesPlain(slide);
+    if (old === text) return;
+    if (!part) {
+      part = this.addNotesPart(slide);
+    } else {
+      this.declarePrefixes(part);
+      if (!this.notesBody(part)) {
+        const { xml, spTree, maxId } = readShapes(this.text(part), this.parts.tree(part));
+        this.parts.set(part, splice(xml, [insertInto(xml, spTree, notesBodyShape(maxId + 1), kid(spTree, 'p:extLst'))]));
+      }
+    }
+    // Only the changed piece: the format of the other paragraphs stays.
+    const max = Math.min(old.length, text.length);
+    let head = 0;
+    while (head < max && old[head] === text[head]) head++;
+    let tail = 0;
+    while (tail < max - head && old[old.length - 1 - tail] === text[text.length - 1 - tail]) tail++;
+    if (head > 0 && /[\uDC00-\uDFFF]/.test((old[head] ?? '') + (text[head] ?? ''))) head--;
+    if (tail > 0 && /[\uDC00-\uDFFF]/.test(old[old.length - tail])) tail--;
+    const at = (index: number): PptxTextPos => {
+      const lines = old.slice(0, index).split('\n');
+      return [lines.length - 1, lines[lines.length - 1].length];
+    };
+    const inserted = text.slice(head, text.length - tail);
+    if (inserted.includes(OBJECT_CHAR)) throw blocked(LOCKED_PIECE);
+    const { xml, body } = this.notesBody(part)!;
+    this.parts.set(part, splice(xml, replaceInBody(xml, body, at(head), at(old.length - tail), inserted)));
+    this.pruneRels(part, xml);
+  }
+
+  private addNotesPart(slide: string): string {
+    const master = this.parts.relTarget(PRESENTATION, 'notesMaster') ?? this.addNotesMaster();
+    const part = this.parts.freshName('ppt/notesSlides/notesSlide1.xml');
+    this.parts.add(
+      part,
+      `${XML_HEAD}<p:notes ${PML_ROOT_ATTRS}><p:cSld><p:spTree>${GROUP_HEAD}` +
+        '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide Image Placeholder 1"/><p:cNvSpPr><a:spLocks noGrp="1" noRot="1" noChangeAspect="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp>' +
+        `${notesBodyShape(3)}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>`,
+      `${PML_TYPE}notesSlide+xml`,
+    );
+    this.parts.addRel(part, 'notesMaster', master);
+    this.parts.addRel(part, 'slide', slide);
+    this.parts.addRel(slide, 'notesSlide', part);
+    return part;
+  }
+
+  /** A deck without notes has no notes master: PowerPoint's default one (slide picture and text), with a copy of the deck's theme. */
+  private addNotesMaster(): string {
+    const master = this.masters()[0];
+    const themePart = master && this.parts.relTarget(master, 'theme');
+    const theme = themePart && this.parts.text(themePart);
+    if (!themePart || !theme || this.parts.rels(themePart).length > 0) {
+      throw blocked('This presentation has no notes page yet, and FileStudio cannot add one to it. Add a note in PowerPoint first.');
+    }
+    const themeCopy = this.parts.freshName(themePart);
+    this.parts.add(themeCopy, theme, 'application/vnd.openxmlformats-officedocument.theme+xml');
+    const part = this.parts.freshName('ppt/notesMasters/notesMaster1.xml');
+    this.parts.add(part, notesMasterXml(), `${PML_TYPE}notesMaster+xml`);
+    this.parts.addRel(part, 'theme', themeCopy);
+    const rid = this.parts.addRel(PRESENTATION, 'notesMaster', part);
+    this.declarePrefixes(PRESENTATION);
+    const xml = this.text(PRESENTATION);
+    const root = this.parts.tree(PRESENTATION);
+    const after = kid(root, 'p:sldMasterIdLst');
+    const next = after ? root.kids[root.kids.indexOf(after) + 1] : root.kids[0];
+    this.parts.set(PRESENTATION, splice(xml, [insertInto(xml, root, `<p:notesMasterIdLst><p:notesMasterId r:id="${rid}"/></p:notesMasterIdLst>`, next)]));
+    return part;
+  }
+
+  // ----- slides -----
+
+  /**
+   * Writes a new slide order. `order`: the p:sldId elements in their new order (known refs keep their markup). The sections
+   * (p14:sectionLst) are written again: a moved or new slide belongs to the section of the slide before it.
+   */
+  private writeOrder(order: ReadonlyArray<{ id: string; xml: string; moved: boolean }>): void {
+    const xml = this.text(PRESENTATION);
+    const root = this.parts.tree(PRESENTATION);
+    const edits: Splice[] = [];
+    const list = kid(root, 'p:sldIdLst');
+    const inner = order.map((o) => o.xml).join('');
+    if (list) edits.push({ start: list.start, end: list.end, text: inner ? `<p:sldIdLst>${inner}</p:sldIdLst>` : '<p:sldIdLst/>' });
+    else {
+      const next = root.kids.find((k) => !['p:sldMasterIdLst', 'p:notesMasterIdLst', 'p:handoutMasterIdLst'].includes(k.name));
+      edits.push(insertInto(xml, root, `<p:sldIdLst>${inner}</p:sldIdLst>`, next));
+    }
+    const sections = [...walkNodes(root)].find((n) => n.name.endsWith(':sectionLst'));
+    if (sections) {
+      const lists = sections.kids.flatMap((s) => s.kids.filter((k) => k.name.endsWith(':sldIdLst')));
+      const prefix = sections.name.split(':')[0];
+      const home = new Map<string, number>();
+      lists.forEach((l, i) => l.kids.forEach((k) => home.set(attrsAt(xml, k).id ?? '', i)));
+      const next = lists.map((): string[] => []);
+      let current = 0;
+      for (const slide of order) {
+        const own = slide.moved ? undefined : home.get(slide.id);
+        if (own !== undefined) current = own;
+        else if (!slide.moved && !home.has(slide.id)) continue; // was in no section before
+        next[current]?.push(slide.id);
+      }
+      lists.forEach((l, i) => {
+        const ids = l.kids.map((k) => attrsAt(xml, k).id ?? '');
+        if (ids.join() === next[i].join()) return;
+        const body = next[i].map((id) => `<${prefix}:sldId id="${id}"/>`).join('');
+        edits.push({ start: l.start, end: l.end, text: body ? `<${l.name}>${body}</${l.name}>` : `<${l.name}/>` });
+      });
+    }
+    this.parts.set(PRESENTATION, splice(xml, edits));
+  }
+
+  /** The p:sldId elements as they are, for writeOrder (entries without a slide part stay in place). */
+  private orderItems(): Array<{ id: string; xml: string; moved: boolean; part?: string }> {
+    const xml = this.text(PRESENTATION);
+    const bySlide = new Map(this.slides().map((s) => [s.node, s.part]));
+    return (kid(this.parts.tree(PRESENTATION), 'p:sldIdLst')?.kids ?? []).map((node) => ({ id: attrsAt(xml, node).id ?? '', xml: src(xml, node), moved: false, part: bySlide.get(node) }));
+  }
+
+  /** Puts new slide parts (already added) into the deck after `after` (null = first). */
+  private insertSlides(parts: readonly string[], after: string | null): void {
+    this.declarePrefixes(PRESENTATION);
+    const rids = parts.map((part) => this.parts.addRel(PRESENTATION, 'slide', part));
+    const items = this.orderItems();
+    let id = Math.max(255, ...items.map((i) => Number(i.id) || 0), ...[...this.text(PRESENTATION).matchAll(/:sldId\s[^>]*?\bid="(\d+)"/g)].map((m) => Number(m[1])));
+    if (id + parts.length >= 0x7fffffff) throw blocked('This presentation has no free slide number.');
+    const at = after === null ? 0 : items.findIndex((i) => i.part === after) + 1;
+    if (after !== null && at === 0) throw blocked(SLIDE_GONE);
+    items.splice(at, 0, ...rids.map((rid) => ({ id: String(++id), xml: `<p:sldId id="${id}" r:id="${rid}"/>`, moved: true })));
+    this.writeOrder(items);
+  }
+
+  private addSlide(after: string | null, layoutId: string | undefined): string {
+    const layouts = this.layouts();
+    const deck = this.slides();
+    let layout = layouts.find((l) => l.part === layoutId);
+    if (layoutId !== undefined && !layout) throw blocked('This slide layout is not in the presentation any more.');
+    if (!layout) {
+      const near = after ?? deck[0]?.part;
+      const like = layouts.find((l) => l.part === (near && this.parts.relTarget(near, 'slideLayout')));
+      // After a title or section slide comes a content slide, as in PowerPoint.
+      layout = like && !['title', 'secHead'].includes(like.type) ? like : (layouts.find((l) => l.type === 'obj' && (!like || l.master === like.master)) ?? like ?? layouts[0]);
+    }
+    if (!layout) throw blocked('This presentation has no slide layout to make a slide from.');
+    const xml = this.text(layout.part);
+    let id = 1;
+    const shapes = (path(this.parts.tree(layout.part), 'p:cSld', 'p:spTree')?.kids ?? []).flatMap((node) => {
+      const ph = node.name === 'p:sp' ? placeholderOf(node) : undefined;
+      if (!ph) return [];
+      const a = attrsAt(xml, ph);
+      if (['dt', 'ftr', 'sldNum', 'hdr'].includes(a.type)) return [];
+      id++;
+      const name = (attrsAt(xml, path(node, 'p:nvSpPr', 'p:cNvPr')).name ?? 'Placeholder').replace(/\s*\d+$/, '');
+      const tag = withAttrs('<p:ph/>', { type: a.type, orient: a.orient, sz: a.sz, idx: a.idx });
+      return [
+        `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="${escAttr(`${name} ${id - 1}`)}"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr>${tag}</p:nvPr></p:nvSpPr>` +
+          '<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr/></a:p></p:txBody></p:sp>',
+      ];
+    });
+    const part = this.parts.freshName('ppt/slides/slide1.xml');
+    this.parts.add(
+      part,
+      `${XML_HEAD}<p:sld ${PML_ROOT_ATTRS}><p:cSld><p:spTree>${GROUP_HEAD}${shapes.join('')}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>`,
+      SLIDE_CONTENT_TYPE,
+    );
+    this.parts.addRel(part, 'slideLayout', layout.part);
+    this.insertSlides([part], after);
+    return part;
+  }
+
+  private pickSlides(ids: readonly string[]): DeckSlideRef[] {
+    const picked = new Set(ids.map((id) => this.slide(id).part));
+    return this.slides().filter((s) => picked.has(s.part));
+  }
+
+  /** Copies go after the last of the picked slides. Returns the first copy. */
+  private async duplicateSlides(ids: readonly string[]): Promise<string> {
+    const picked = this.pickSlides(ids);
+    const copies: string[] = [];
+    for (const { part } of picked) {
+      const lock = this.slideLock(part);
+      if (lock) throw blocked(lock);
+      const copy = await this.parts.copyPart(part);
+      // The copy has its own creation id, and no comments.
+      const xml = this.text(copy);
+      const edits: Splice[] = [];
+      for (const node of walkNodes(this.parts.tree(copy))) {
+        if (node.name.endsWith(':creationId') && /^\d+$/.test(attrsAt(xml, node).val ?? '')) {
+          edits.push({ start: node.start, end: node.openEnd, text: withAttrs(xml.slice(node.start, node.openEnd), { val: otherNumber(attrsAt(xml, node).val, copy) }) });
+        } else if (node.name.endsWith(':commentRel') && node.parent?.name.endsWith(':ext')) {
+          edits.push({ start: node.parent.start, end: node.parent.end, text: '' });
+        }
+      }
+      const next = splice(xml, edits).replace(/<p:extLst>\s*<\/p:extLst>/g, '');
+      if (next !== xml) this.parts.set(copy, next);
+      copies.push(copy);
+    }
+    this.insertSlides(copies, picked[picked.length - 1].part);
+    return copies[0];
+  }
+
+  private deleteSlides(ids: readonly string[]): void {
+    const picked = this.pickSlides(ids);
+    if (picked.length >= this.slides().length) throw blocked('A presentation needs at least one slide.');
+    const gone = new Set(picked.map((s) => s.part.toLowerCase()));
+    const numbers = new Set(picked.map((s) => s.id));
+    const rids = new Set(picked.map((s) => s.rid));
+    const candidates = new Set<string>();
+    const goneNotes = new Set(picked.map((s) => (this.parts.relTarget(s.part, 'notesSlide') ?? '').toLowerCase()));
+    for (const { part } of picked) for (const name of this.parts.reachable(part)) candidates.add(name);
+    // Links to the deleted slides from the parts that stay.
+    for (const name of this.parts.names()) {
+      const m = /^(.*\/)_rels\/([^/]+)\.rels$/i.exec(name);
+      const owner = m && m[1] + m[2];
+      if (!owner || !/\.xml$/i.test(owner) || gone.has(owner.toLowerCase()) || goneNotes.has(owner.toLowerCase()) || owner.toLowerCase() === PRESENTATION) continue;
+      const dead = new Set(this.parts.rels(owner).filter((r) => !r.external && r.type === 'slide' && gone.has(r.target.toLowerCase())).map((r) => r.id));
+      if (dead.size === 0) continue;
+      const xml = this.parts.text(owner);
+      const isViewState = owner.toLowerCase() === VIEW_PROPS;
+      if (xml === undefined || (!isViewState && !/^ppt\/(?:slides|slideLayouts|slideMasters|notesSlides)\//i.test(owner))) {
+        throw blocked('Another part of the presentation leads to this slide. FileStudio cannot delete it safely.');
+      }
+      const edits: Splice[] = [];
+      for (const node of walkNodes(this.parts.tree(owner))) {
+        const a = attrsAt(xml, node);
+        if (!Object.entries(a).some(([k, v]) => k.startsWith('r:') && dead.has(v))) continue;
+        if (isViewState && node.name === 'p:sld' && node.parent?.name === 'p:sldLst') {
+          edits.push({ start: node.start, end: node.end, text: '' }); // collapsed in the outline view
+          continue;
+        }
+        if (!/^a:hlink(?:Click|MouseOver|Hover)$/.test(node.name)) throw blocked('Another slide shows a preview of this slide (Zoom). FileStudio cannot delete it safely.');
+        edits.push({ start: node.start, end: node.openEnd, text: withAttrs(xml.slice(node.start, node.openEnd), { 'r:id': '', action: 'ppaction://noaction' }) });
+      }
+      this.parts.set(owner, splice(xml, edits));
+      this.parts.removeRels(owner, dead);
+    }
+    for (const { part } of this.slides()) {
+      if (!gone.has(part.toLowerCase()) && [...(this.parts.text(part) ?? '').matchAll(/<\w+:sldZmObj\b[^>]*\bsldId="(\d+)"/g)].some((m) => numbers.has(m[1]))) {
+        throw blocked('Another slide shows a preview of this slide (Zoom). FileStudio cannot delete it safely.');
+      }
+    }
+    this.writeOrder(this.orderItems().filter((i) => !numbers.has(i.id)));
+    // Custom shows name slides by relationship id.
+    const xml = this.text(PRESENTATION);
+    const shows = kid(this.parts.tree(PRESENTATION), 'p:custShowLst');
+    const entries = shows ? [...walkNodes(shows)].filter((n) => n.name === 'p:sld' && rids.has(attrsAt(xml, n)['r:id'] ?? '')) : [];
+    if (entries.length > 0) this.parts.set(PRESENTATION, splice(xml, entries.map((n) => ({ start: n.start, end: n.end, text: '' }))));
+    this.parts.removeRels(PRESENTATION, rids);
+    this.parts.dropUnreachable(candidates);
+  }
+
+  private moveSlides(ids: readonly string[], before: string | null): void {
+    const picked = new Set(this.pickSlides(ids).map((s) => s.part));
+    const items = this.orderItems();
+    if (before !== null) this.slide(before);
+    // `before` may be one of the moved slides: the next one that stays counts.
+    let at = before === null ? items.length : items.findIndex((i) => i.part === before);
+    while (at < items.length && items[at].part !== undefined && picked.has(items[at].part!)) at++;
+    const stay = items.filter((i) => i.part === undefined || !picked.has(i.part));
+    const anchor = at < items.length ? stay.indexOf(items[at]) : stay.length;
+    const next = [...stay.slice(0, anchor), ...items.filter((i) => i.part !== undefined && picked.has(i.part)).map((i) => ({ ...i, moved: true })), ...stay.slice(anchor)];
+    if (next.every((item, i) => item.id === items[i].id)) return;
+    this.writeOrder(next);
+  }
+
+  private setBackground(slide: string, color: PptxColor | null): void {
+    this.edit(slide);
+    const xml = this.text(slide);
+    const cSld = kid(this.parts.tree(slide), 'p:cSld')!;
+    const old = kid(cSld, 'p:bg');
+    const bg = color === null ? '' : `<p:bg><p:bgPr>${solidFill(color)}<a:effectLst/></p:bgPr></p:bg>`;
+    if (!old && !bg) return;
+    this.parts.set(slide, splice(xml, [old ? { start: old.start, end: old.end, text: bg } : insertInto(xml, cSld, bg, cSld.kids[0])]));
+    this.pruneRels(slide, xml);
+  }
+
+  // ----- objects -----
+
+  private setGeometry(op: Extract<PptxEditOp, { kind: 'geometry' }>): void {
+    if (new Set(op.items.map((i) => i.shape)).size !== op.items.length) throw invalid('items');
+    const shapes = this.edit(op.slide);
+    const { xml } = shapes;
+    const edits: Splice[] = [];
+    this.topShapes(shapes, op.items.map((i) => i.shape));
+    for (const item of op.items) {
+      const { node } = shapes.byId.get(item.shape)!;
+      if (node.name === 'mc:AlternateContent') throw blocked('FileStudio keeps this object as it is. It cannot be moved here.');
+      const old = this.boxOf(op.slide, xml, node);
+      if (!old) throw blocked('This object has no position in the file. It cannot be moved here.');
+      const emu = (v: number | undefined, was: number): number => (v === undefined || Math.abs(v * EMU_PER_PT - was) < 7 ? was : Math.round(v * EMU_PER_PT));
+      const rot = item.rot === undefined ? old.rot : ((Math.round(item.rot * 60000) % 21600000) + 21600000) % 21600000;
+      const box: Box = { x: emu(item.x, old.x), y: emu(item.y, old.y), w: emu(item.w, old.w), h: emu(item.h, old.h), rot, flipH: item.flipH ?? old.flipH, flipV: item.flipV ?? old.flipV };
+      if ((Object.keys(box) as Array<keyof Box>).every((k) => box[k] === old[k])) continue;
+      const locks = shapeLocks(xml, node);
+      const moved = box.x !== old.x || box.y !== old.y;
+      const sized = box.w !== old.w || box.h !== old.h;
+      const turned = box.rot !== old.rot;
+      if ((moved && isSet(locks.noMove)) || (sized && isSet(locks.noResize)) || (turned && isSet(locks.noRot))) throw blocked('This object is locked in the presentation.');
+      const table = tableOf(node);
+      if (node.name === 'p:graphicFrame' && (turned || box.flipH !== old.flipH || box.flipV !== old.flipV)) throw blocked('A table or chart cannot be turned.');
+      if (table && sized) {
+        // Column widths and row heights are the real size of a table.
+        const scale = (nodes: XNode[], attr: string, to: number): void => {
+          const sizes = nodes.map((n) => Number(attrsAt(xml, n)[attr]) || 0);
+          const sum = sizes.reduce((a, b) => a + b, 0);
+          if (!(sum > 0) || !(to > 0)) throw blocked('A table needs a width and a height.');
+          let used = 0;
+          let done = 0;
+          nodes.forEach((n, i) => {
+            done += sizes[i];
+            const end = Math.round((done / sum) * to);
+            edits.push({ start: n.start, end: n.openEnd, text: withAttrs(xml.slice(n.start, n.openEnd), { [attr]: end - used }) });
+            used = end;
+          });
+        };
+        if (box.w !== old.w) scale(kid(table, 'a:tblGrid')?.kids.filter((k) => k.name === 'a:gridCol') ?? [], 'w', box.w);
+        if (box.h !== old.h) scale(table.kids.filter((k) => k.name === 'a:tr'), 'h', box.h);
+      }
+      if (node.name === 'p:grpSp' && sized && (box.w === 0 || box.h === 0)) throw blocked('A group needs a width and a height.');
+      edits.push(...writeBox(xml, node, box));
+    }
+    this.parts.set(op.slide, splice(xml, edits));
+  }
+
+  private deleteShapes(slide: string, ids: readonly string[]): void {
+    const shapes = this.edit(slide);
+    const { xml, root } = shapes;
+    const picked = this.topShapes(shapes, ids);
+    const gone = new Set<string>();
+    for (const s of shapes.list) {
+      let top: ShapeEntry = s;
+      while (top.parent) top = top.parent;
+      if (picked.includes(top)) gone.add(s.id);
+    }
+    const edits: Splice[] = picked.map((s) => ({ start: s.node.start, end: s.node.end, text: '' }));
+    // Connectors that were attached to a deleted object stay where they are.
+    for (const s of shapes.list) {
+      if (gone.has(s.id) || s.node.name !== 'p:cxnSp') continue;
+      for (const end of path(s.node, 'p:nvCxnSpPr', 'p:cNvCxnSpPr')?.kids ?? []) {
+        if ((end.name === 'a:stCxn' || end.name === 'a:endCxn') && gone.has(attrsAt(xml, end).id ?? '')) edits.push({ start: end.start, end: end.end, text: '' });
+      }
+    }
+    edits.push(...removeAnimations(xml, root, (n) => gone.has(attrsAt(xml, n).spid ?? ''), (spid) => gone.has(spid)));
+    this.parts.set(slide, splice(xml, edits));
+    this.pruneRels(slide, xml);
+  }
+
+  private async duplicateShapes(op: Extract<PptxEditOp, { kind: 'shapeDuplicate' }>): Promise<string[]> {
+    const shapes = this.edit(op.slide);
+    const { xml, spTree } = shapes;
+    const picked = this.topShapes(shapes, op.shapes);
+    let nextId = shapes.maxId;
+    const ids = new Map<string, string>();
+    const newId = (old: string): string => {
+      let id = ids.get(old);
+      if (!id) ids.set(old, (id = String(++nextId)));
+      return id;
+    };
+    const all = picked.map((s) => [...walkNodes(s.node)]);
+    for (const node of all.flat()) if (node.name.endsWith(':cNvPr') && attrsAt(xml, node).id !== '0') newId(attrsAt(xml, node).id ?? '');
+    const rels = this.parts.rels(op.slide);
+    const copiedRels = new Map<string, string>();
+    const copies: string[] = [];
+    const result: string[] = [];
+    for (const [i, s] of picked.entries()) {
+      if (s.node.name === 'mc:AlternateContent' || all[i].some((n) => n.name === 'p:oleObj' || n.name === 'p:control' || n.name.endsWith(':relIds'))) {
+        throw blocked('FileStudio keeps this object as it is. It cannot be copied here.');
+      }
+      const raw = src(xml, s.node);
+      const edits: Splice[] = [];
+      const put = (node: XNode, set: Record<string, string | null>): void => {
+        edits.push({ start: node.start - s.node.start, end: node.openEnd - s.node.start, text: withAttrs(xml.slice(node.start, node.openEnd), set) });
+      };
+      for (const node of all[i]) {
+        const a = attrsAt(xml, node);
+        const set: Record<string, string | null> = {};
+        if (node.name.endsWith(':cNvPr') && a.id !== '0') set.id = newId(a.id ?? '');
+        if ((node.name === 'a:stCxn' || node.name === 'a:endCxn') && ids.has(a.id)) set.id = ids.get(a.id)!;
+        if (node.name.endsWith(':creationId') && /^\{[0-9A-F-]{36}\}$/i.test(a.id ?? '')) set.id = otherGuid(a.id, String(nextId + i));
+        for (const [name, value] of Object.entries(a)) {
+          const rel = /^\w+:/.test(name) && !name.startsWith('xmlns:') ? rels.find((r) => r.id === value) : undefined;
+          if (!rel || rel.external || SHARED_RELS.has(rel.type) || !this.parts.has(rel.target)) continue;
+          // A chart gets its own copy.
+          let rid = copiedRels.get(`${i} ${value}`);
+          if (!rid) {
+            const type = attrsOf(this.text(relsOf(op.slide)).match(new RegExp(`<[^<>]*\\sId=["']${regexText(value)}["'][^<>]*>`))?.[0] ?? '').Type ?? rel.type;
+            rid = this.parts.addRel(op.slide, type, await this.parts.copyPart(this.parts.realName(rel.target)));
+            copiedRels.set(`${i} ${value}`, rid);
+          }
+          set[name] = rid;
+        }
+        if (Object.keys(set).length > 0) put(node, set);
+      }
+      const copy = splice(raw, edits);
+      const node = parseXmlTree(copy);
+      const box = this.boxOf(op.slide, copy, node);
+      const at = box && { ...box, x: box.x + Math.round(op.dx * EMU_PER_PT), y: box.y + Math.round(op.dy * EMU_PER_PT) };
+      copies.push(at ? splice(copy, writeBox(copy, node, at)) : copy);
+      result.push(newId(attrsAt(xml, s.cNvPr).id ?? ''));
+    }
+    this.parts.set(op.slide, splice(xml, [insertInto(xml, spTree, copies.join(''), kid(spTree, 'p:extLst'))]));
+    return result;
+  }
+
+  private orderShapes(op: Extract<PptxEditOp, { kind: 'shapeOrder' }>): void {
+    const shapes = this.edit(op.slide);
+    const { xml } = shapes;
+    const picked = new Set(this.topShapes(shapes, op.shapes));
+    const slots = shapes.list.filter((s) => !s.parent);
+    let order = slots.slice();
+    if (op.to === 'front') order = [...slots.filter((s) => !picked.has(s)), ...slots.filter((s) => picked.has(s))];
+    else if (op.to === 'back') order = [...slots.filter((s) => picked.has(s)), ...slots.filter((s) => !picked.has(s))];
+    else {
+      const up = op.to === 'forward';
+      const seq = up ? [...order.keys()].reverse() : [...order.keys()];
+      const step = up ? 1 : -1;
+      for (const i of seq) {
+        const other = order[i + step];
+        if (picked.has(order[i]) && other && !picked.has(other)) [order[i], order[i + step]] = [other, order[i]];
+      }
+    }
+    const edits = slots.flatMap((slot, i) => (order[i] === slot ? [] : [{ start: slot.node.start, end: slot.node.end, text: src(xml, order[i].node) }]));
+    if (edits.length > 0) this.parts.set(op.slide, splice(xml, edits));
+  }
+
+  private styleShapes(op: Extract<PptxEditOp, { kind: 'shapeStyle' }>): void {
+    const shapes = this.edit(op.slide);
+    const { xml } = shapes;
+    const edits: Splice[] = [];
+    for (const id of op.shapes) {
+      const { node } = this.shape(shapes, id);
+      const spPr = kid(node, 'p:spPr');
+      if (!spPr || isMedia(node) || !['p:sp', 'p:cxnSp', 'p:pic'].includes(node.name)) throw blocked('This object has no fill or line that can be changed here.');
+      const el = new XEl(src(xml, spPr));
+      if (op.fill !== undefined) {
+        if (node.name !== 'p:sp') throw blocked('A line or picture has no fill.');
+        el.remove(...FILLS);
+        if (op.fill !== null) el.add(op.fill === 'none' ? '<a:noFill/>' : solidFill(op.fill), SPPR_ORDER);
+      }
+      if (op.line !== undefined || op.lineWidth !== undefined) {
+        const ln = new XEl(el.get('a:ln') ?? '<a:ln/>');
+        if (op.lineWidth !== undefined) ln.attrs({ w: Math.round(op.lineWidth * EMU_PER_PT) });
+        if (op.line !== undefined) {
+          ln.remove(...FILLS);
+          if (op.line !== null) ln.add(op.line === 'none' ? '<a:noFill/>' : solidFill(op.line), LN_ORDER);
+        }
+        el.remove('a:ln');
+        const text = ln.toString();
+        if (text !== '<a:ln/>') el.add(text, SPPR_ORDER);
+      }
+      edits.push({ start: spPr.start, end: spPr.end, text: el.toString() });
+    }
+    this.parts.set(op.slide, splice(xml, edits));
+    this.pruneRels(op.slide, xml);
+  }
+
+  private addPicture(slide: string, data: Uint8Array): { rid: string; width: number; height: number } {
+    const info = readPicture(data);
+    const part = this.parts.freshName('ppt/media/image1.png', `.${info.ext}`);
+    this.parts.add(part, new Uint8Array(data), info.type);
+    return { rid: this.parts.addRel(slide, 'image', part), width: info.width, height: info.height };
+  }
+
+  private insertPicture(op: Extract<PptxEditOp, { kind: 'pictureInsert' }>): string {
+    const { spTree, maxId, xml } = this.edit(op.slide);
+    if (op.w <= 0 || op.h <= 0) throw invalid('size');
+    const id = maxId + 1;
+    const { rid } = this.addPicture(op.slide, op.data);
+    const emu = (v: number): number => Math.round(v * EMU_PER_PT);
+    const pic =
+      `<p:pic><p:nvPicPr>${withAttrs('<p:cNvPr/>', { id, name: `Picture ${id - 1}`, descr: op.alt || undefined })}<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>` +
+      `<p:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>` +
+      `<p:spPr><a:xfrm><a:off x="${emu(op.x)}" y="${emu(op.y)}"/><a:ext cx="${emu(op.w)}" cy="${emu(op.h)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>`;
+    this.parts.set(op.slide, splice(xml, [insertInto(xml, spTree, pic, kid(spTree, 'p:extLst'))]));
+    return String(id);
+  }
+
+  private replacePicture(slide: string, id: string, data: Uint8Array): void {
+    const shapes = this.edit(slide);
+    const { xml } = shapes;
+    const { node } = this.shape(shapes, id);
+    const fill = kid(node, 'p:blipFill');
+    const blip = kid(fill, 'a:blip');
+    if (node.name !== 'p:pic' || !fill || !blip || isMedia(node)) throw blocked('This object is not a picture that can be replaced.');
+    const { rid, width, height } = this.addPicture(slide, data);
+    // Effects and the SVG version in the extension list belong to the old picture, and so does the crop.
+    const el = new XEl(src(xml, blip)).remove('a:extLst').attrs({ 'r:embed': rid, 'r:link': null });
+    const edits: Splice[] = [{ start: blip.start, end: blip.end, text: el.toString() }];
+    const crop = kid(fill, 'a:srcRect');
+    if (crop) edits.push({ start: crop.start, end: crop.end, text: '' });
+    const box = this.boxOf(slide, xml, node);
+    if (box && box.w > 0 && box.h > 0) {
+      const scale = Math.min(box.w / width, box.h / height);
+      const [w, h] = [Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale))];
+      if (Math.abs(w - box.w) > 1 || Math.abs(h - box.h) > 1) edits.push(...writeBox(xml, node, { ...box, x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h }));
+    }
+    this.parts.set(slide, splice(xml, edits));
+    this.pruneRels(slide, xml);
+  }
+
+  // ----- tables -----
+
+  private editTable(op: Extract<PptxEditOp, { kind: 'tableInsert' | 'tableDelete' }>): void {
+    const shapes = this.edit(op.slide);
+    const { xml } = shapes;
+    const { node } = this.shape(shapes, op.shape);
+    const table = tableOf(node);
+    const grid = kid(table, 'a:tblGrid');
+    if (!table || !grid) throw blocked('This object is not a table.');
+    const rows = table.kids.filter((k) => k.name === 'a:tr');
+    const cols = grid.kids.filter((k) => k.name === 'a:gridCol');
+    const cells = rows.map((r) => r.kids.filter((k) => k.name === 'a:tc'));
+    if (cells.some((r) => r.length !== cols.length)) throw blocked('This table is not regular. FileStudio does not change its rows and columns.');
+    const row = op.what === 'row';
+    const lines = row ? rows : cols;
+    const lineCells = (i: number): XNode[] => (row ? cells[i] : cells.map((r) => r[i]));
+    // A merged area that crosses the place would be torn apart.
+    const [cover, span] = row ? ['vMerge', 'rowSpan'] : ['hMerge', 'gridSpan'];
+    const merged = 'This place is inside merged cells. FileStudio does not change it.';
+    const edits: Splice[] = [];
+    let grown: number;
+    if (op.kind === 'tableInsert') {
+      if (op.at > lines.length || lines.length === 0) throw invalid('at');
+      if (op.at < lines.length && lineCells(op.at).some((c) => isSet(attrsAt(xml, c)[cover]))) throw blocked(merged);
+      const model = op.at > 0 ? op.at - 1 : 0;
+      const emptyCell = (c: XNode): string => {
+        const body = kid(c, 'a:txBody');
+        const first = kid(body, 'a:p');
+        const p = first ? readPara(xml, first) : { open: '<a:p>', pPr: '', pieces: [], end: '', text: '' };
+        const end = p.end || asEnd(p.pieces.find((x) => x.type === 'text')?.rPr ?? '');
+        const text = `<a:txBody>${src(xml, kid(body, 'a:bodyPr')) || '<a:bodyPr/>'}${src(xml, kid(body, 'a:lstStyle'))}${paraXml({ open: '<a:p>', pPr: p.pPr, pieces: [], end })}</a:txBody>`;
+        const open = withAttrs(`${openTagBody(xml.slice(c.start, c.openEnd))}>`, { [cover]: null, [span]: null, id: null });
+        return `${open}${text}${src(xml, kid(c, 'a:tcPr'))}</a:tc>`;
+      };
+      const line = lines[model];
+      const own = (raw: string): string => this.freshTableIds(xml, raw);
+      const at = (list: XNode[], owner: XNode): number => (op.at < list.length ? list[op.at].start : (list[list.length - 1]?.end ?? owner.openEnd));
+      if (row) {
+        const ext = kid(line, 'a:extLst');
+        const text = `${xml.slice(line.start, line.openEnd)}${lineCells(model).map(emptyCell).join('')}${own(src(xml, ext))}</a:tr>`;
+        edits.push({ start: at(rows, table), end: at(rows, table), text });
+        grown = Number(attrsAt(xml, line).h) || 0;
+      } else {
+        edits.push({ start: at(cols, grid), end: at(cols, grid), text: own(src(xml, line)) });
+        cells.forEach((r, i) => edits.push({ start: at(r, rows[i]), end: at(r, rows[i]), text: emptyCell(r[model]) }));
+        grown = Number(attrsAt(xml, line).w) || 0;
+      }
+    } else {
+      const end = op.at + op.count;
+      if (end > lines.length) throw invalid('at');
+      if (op.count === lines.length) throw blocked('A table needs at least one row and one column. Delete the table instead.');
+      for (let i = op.at; i < end; i++) {
+        for (const c of lineCells(i)) if (isSet(attrsAt(xml, c)[cover]) || Number(attrsAt(xml, c)[span]) > 1) throw blocked(merged);
+        edits.push({ start: lines[i].start, end: lines[i].end, text: '' });
+        if (!row) for (const c of lineCells(i)) edits.push({ start: c.start, end: c.end, text: '' });
+      }
+      grown = -lines.slice(op.at, end).reduce((sum, n) => sum + (Number(attrsAt(xml, n)[row ? 'h' : 'w']) || 0), 0);
+    }
+    const box = readBox(xml, xfrmOf(node));
+    if (box) edits.push(...writeBox(xml, node, { ...box, w: Math.max(0, box.w + (row ? 0 : grown)), h: Math.max(0, box.h + (row ? grown : 0)) }));
+    this.parts.set(op.slide, splice(xml, edits));
+    this.pruneRels(op.slide, xml);
+  }
+
+  /** a16:rowId / a16:colId of a copied row or column get a number no other one has. */
+  private freshTableIds(xml: string, raw: string): string {
+    return raw.replace(/(<\w+:(?:rowId|colId)\b[^>]*\bval=")(\d+)"/g, (_all, head: string, val: string) => {
+      let n = val;
+      do n = String(otherNumber(n, 'table'));
+      while (xml.includes(`val="${n}"`));
+      return `${head}${n}"`;
+    });
+  }
+
+  // ----- find and replace -----
+
+  private *textBodies(notes: boolean): Generator<{ part: string; slide: string; shape?: string; cell?: [number, number]; xml: string; body: XNode }> {
+    for (const { part } of this.slides()) {
+      if (!this.slideLock(part)) {
+        const { xml, list } = this.shapes(part);
+        for (const { id, node } of list) {
+          if (node.name === 'p:sp') {
+            const body = kid(node, 'p:txBody');
+            if (body && !isSet(shapeLocks(xml, node).noTextEdit)) yield { part, slide: part, shape: id, xml, body };
+          }
+          const rows = tableOf(node)?.kids.filter((k) => k.name === 'a:tr') ?? [];
+          for (const [r, row] of rows.entries()) {
+            for (const [c, tc] of row.kids.filter((k) => k.name === 'a:tc').entries()) {
+              const body = kid(tc, 'a:txBody');
+              const a = attrsAt(xml, tc);
+              if (body && !isSet(a.hMerge) && !isSet(a.vMerge)) yield { part, slide: part, shape: id, cell: [r, c], xml, body };
+            }
+          }
+        }
+      }
+      const notesPart = notes ? this.parts.relTarget(part, 'notesSlide') : undefined;
+      const found = notesPart && this.notesEditable(notesPart) ? this.notesBody(notesPart) : undefined;
+      if (found) yield { part: notesPart!, slide: part, ...found };
+    }
+  }
+
+  private find(query: PptxFindQuery): { matches: PptxFindMatch[]; more: boolean } {
+    const re = findPattern(query);
+    const matches: PptxFindMatch[] = [];
+    for (const { slide, shape, cell, xml, body } of this.textBodies(query.notes === true)) {
+      for (const [paragraph, node] of body.kids.filter((k) => k.name === 'a:p').entries()) {
+        for (const m of readPara(xml, node).text.matchAll(re)) {
+          if (matches.length >= MAX_FIND_MATCHES) return { matches, more: true };
+          matches.push(defined({ slide, shape, cell, paragraph, start: m.index, end: m.index + m[0].length }));
+        }
+      }
+    }
+    return { matches, more: false };
+  }
+
+  private replaceAll(query: PptxFindQuery, text: string): void {
+    const re = findPattern(query);
+    const edits = new Map<string, Splice[]>();
+    for (const { part, xml, body } of this.textBodies(query.notes === true)) {
+      for (const node of body.kids.filter((k) => k.name === 'a:p')) {
+        const p = readPara(xml, node);
+        const matches = [...p.text.matchAll(re)];
+        if (matches.length === 0) continue;
+        let { pieces } = p;
+        let end = p.end;
+        for (const m of matches.reverse()) {
+          const [left, rest] = cutPieces(pieces, m.index);
+          const [old, right] = cutPieces(rest, m[0].length);
+          pieces = joinPieces([...left, ...newPieces(text, old[0].rPr), ...right]);
+          if (pieces.length === 0) end = asEnd(old[0].rPr) || end;
+        }
+        const list = edits.get(part) ?? [];
+        list.push({ start: node.start, end: node.end, text: paraXml({ ...p, pieces, end }) });
+        edits.set(part, list);
+      }
+    }
+    for (const [part, list] of edits) {
+      const xml = this.text(part);
+      this.parts.set(part, splice(xml, list));
+      this.pruneRels(part, xml);
+    }
+  }
+
+  // ----- after a change -----
+
+  /** What verifyDeck would refuse is refused here: an edit that is accepted can also be saved. */
+  private checkEdited(edits: readonly PartEdit[]): void {
+    const { parts } = this;
+    const changed = new Set(edits.map((e) => parts.realName(e.name)));
+    const removed = edits.some((e) => !parts.has(e.name));
+    let defect: string | undefined;
+    for (const name of changed) {
+      const xml = isTextPart(name) ? parts.text(name) : undefined;
+      if (xml !== undefined) defect ??= xmlDefect(xml, name);
+    }
+    for (const name of removed ? parts.names() : changed) {
+      if (parts.has(name)) defect ??= relsDefect(parts, this.original, name, changed.has(name));
+    }
+    for (const { part } of this.slides()) if (changed.has(part)) defect ??= slideDefect(parts, this.original, part);
+    if (defect !== undefined) throw blocked(`The presentation is damaged here, and FileStudio could not save it after this change (${defect}). Nothing was changed.`);
+  }
+
+  private changeOf(undo: PptxUndo, direction: 'undo' | 'redo'): PptxEditChange {
+    const names = new Set(undo.parts.map((p) => p.name.toLowerCase()));
+    const deck = this.slides();
+    const notesChanged = [...names].some((n) => n.startsWith('ppt/notesslides/'));
+    const change: PptxEditChange = {
+      touched: deck.filter((s) => names.has(s.part.toLowerCase())).map((s) => s.part),
+      notes: notesChanged
+        ? deck.filter((s) => names.has((this.parts.relTarget(s.part, 'notesSlide') ?? '').toLowerCase()) || names.has(relsOf(s.part).toLowerCase())).map((s) => s.part)
+        : [],
+    };
+    const slides = this.slideList();
+    const text = JSON.stringify(slides);
+    if (text !== this.lastSlides) {
+      this.lastSlides = text;
+      change.slides = slides;
+    }
+    const { select } = undo;
+    if (select && deck.some((s) => s.part === select.slide)) {
+      // After an undo the new shapes are gone again: only the ones that are there.
+      const ids = direction === 'undo' && !this.slideLock(select.slide) ? this.shapes(select.slide).byId : undefined;
+      change.select = { slide: select.slide, shapes: ids ? select.shapes.filter((id) => ids.has(id)) : select.shapes };
+    }
+    return change;
+  }
+}
+
+const MAX_FIND_MATCHES = 10_000;
+const EMPTY_SHAPE_TEXT = '<p:txBody><a:bodyPr rtlCol="0" anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/></a:p></p:txBody>';
+const regexText = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function findPattern(query: PptxFindQuery): RegExp {
+  const text = regexText(query.text);
+  return new RegExp(query.wholeWord ? `(?<![\\p{L}\\p{N}_])${text}(?![\\p{L}\\p{N}_])` : text, query.matchCase ? 'gu' : 'giu');
+}
+
+const isMedia = (node: XNode): boolean => (path(node, 'p:nvPicPr', 'p:nvPr')?.kids ?? []).some((k) => /^a:(?:videoFile|audioFile|wavAudioFile|audioCd|quickTimeFile)$/.test(k.name));
+
+/** Another number / GUID for a copy: from the old one, so the same edit always writes the same bytes. */
+function otherNumber(old: string, salt: string): number {
+  let h = 0x811c9dc5;
+  for (const c of `${old} ${salt}`) h = Math.imul(h ^ c.codePointAt(0)!, 0x01000193) >>> 0;
+  return (h % 0x7ffffffe) + 1;
+}
+const otherGuid = (old: string, salt: string): string =>
+  `{${otherNumber(old, salt).toString(16).padStart(8, '0').toUpperCase()}${old.slice(9)}`;
+
+const GROUP_HEAD =
+  '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>' +
+  '<a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>';
+
+const notesBodyShape = (id: number): string =>
+  `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="Notes Placeholder ${id - 1}"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>` +
+  '<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>';
+
+function notesMasterXml(): string {
+  const box = (x: number, y: number, cx: number, cy: number): string => `<a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom>`;
+  const levels = Array.from({ length: 9 }, (_v, i) =>
+    `<a:lvl${i + 1}pPr marL="${i * INDENT_EMU}" algn="l" defTabSz="914400" rtl="0" eaLnBrk="1" latinLnBrk="0" hangingPunct="1"><a:defRPr sz="1200" kern="1200"><a:solidFill><a:schemeClr val="tx1"/></a:solidFill>` +
+    `<a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:lvl${i + 1}pPr>`).join('');
+  return (
+    `${XML_HEAD}<p:notesMaster ${PML_ROOT_ATTRS}><p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg><p:spTree>${GROUP_HEAD}` +
+    '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Slide Image Placeholder 1"/><p:cNvSpPr><a:spLocks noGrp="1" noRot="1" noChangeAspect="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldImg" idx="2"/></p:nvPr></p:nvSpPr>' +
+    `<p:spPr>${box(685800, 1143000, 5486400, 3086100)}<a:noFill/><a:ln w="12700"><a:solidFill><a:prstClr val="black"/></a:solidFill></a:ln></p:spPr></p:sp>` +
+    '<p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes Placeholder 2"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="body" sz="quarter" idx="3"/></p:nvPr></p:nvSpPr>' +
+    `<p:spPr>${box(685800, 4400550, 5486400, 3600450)}</p:spPr><p:txBody><a:bodyPr vert="horz" lIns="91440" tIns="45720" rIns="91440" bIns="45720" rtlCol="0"/><a:lstStyle/>` +
+    '<a:p><a:pPr lvl="0"/><a:r><a:rPr lang="en-US"/><a:t>Click to edit Master text styles</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>' +
+    '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>' +
+    `<p:notesStyle>${levels}</p:notesStyle></p:notesMaster>`
+  );
+}
+
+/** The slides in deck order (entries of p:sldIdLst whose slide part exists; a part named twice counts once). */
+function deckSlides(parts: DeckParts): DeckSlideRef[] {
+  const xml = parts.text(PRESENTATION)!;
+  const rels = new Map(parts.rels(PRESENTATION).filter((r) => r.type === 'slide' && !r.external).map((r) => [r.id, r.target]));
+  const seen = new Set<string>();
+  return (kid(parts.tree(PRESENTATION), 'p:sldIdLst')?.kids ?? []).flatMap((node) => {
+    const a = attrsAt(xml, node);
+    const target = rels.get(a['r:id'] ?? '');
+    if (!target || !parts.has(target) || seen.has(target.toLowerCase())) return [];
+    seen.add(target.toLowerCase());
+    return [{ part: parts.realName(target), id: a.id ?? '', rid: a['r:id'], node }];
+  });
+}
+
+/** A small package with one slide and what it needs, for renderPptx: the slide as it is now, drawn by the normal viewer code. */
+async function slidePackage(parts: DeckParts, slide: string): Promise<Uint8Array> {
+  const zip = new JSZip();
+  const names = new Set<string>([slide]);
+  const todo = [slide];
+  const skip = new Set(['slide', 'notesSlide', 'notesMaster', 'comments', 'package', 'video', 'audio', 'media', 'font', 'customXml']);
+  while (todo.length > 0) {
+    const part = todo.pop()!;
+    for (const rel of parts.rels(part)) {
+      if (rel.external || skip.has(rel.type) || (rel.type === 'slideLayout' && part !== slide) || !parts.has(rel.target)) continue;
+      const name = parts.realName(rel.target);
+      if (names.has(name)) continue;
+      names.add(name);
+      todo.push(name);
+    }
+  }
+  for (const name of parts.names()) if (/^ppt\/(?:theme\/|tableStyles\.xml$)/i.test(name)) names.add(name);
+  for (const name of names) {
+    if (name === slide) {
+      // With the ids the shapes are addressed by (a damaged slide as it is).
+      const xml = parts.text(name);
+      try {
+        zip.file(name, xml === undefined ? new Uint8Array(0) : splice(xml, readShapes(xml, parts.tree(name)).idFixes));
+      } catch {
+        zip.file(name, xml ?? '');
+      }
+    } else zip.file(name, (await parts.bytes(name).catch(() => undefined)) ?? new Uint8Array(0));
+    const rels = parts.text(relsOf(name));
+    if (rels !== undefined) zip.file(relsOf(name), rels);
+  }
+  zip.file('_rels/.rels', parts.text('_rels/.rels')!);
+  zip.file(relsOf(PRESENTATION), parts.text(relsOf(PRESENTATION))!);
+  const ref = deckSlides(parts).find((s) => s.part === slide)!;
+  const xml = parts.text(PRESENTATION)!;
+  const list = kid(parts.tree(PRESENTATION), 'p:sldIdLst')!;
+  zip.file(PRESENTATION, splice(xml, [{ start: list.openEnd, end: list.closeStart, text: src(xml, ref.node) }]));
+  const types = parts.text(CONTENT_TYPES)!;
+  const others = parts.tree(CONTENT_TYPES).kids.filter((k) => {
+    const a = attrsAt(types, k);
+    return a.ContentType === SLIDE_CONTENT_TYPE && a.PartName?.toLowerCase() !== `/${slide}`.toLowerCase();
+  });
+  zip.file(CONTENT_TYPES, splice(types, others.map((k) => ({ start: k.start, end: k.end, text: '' }))));
+  return zip.generateAsync({ type: 'uint8array' });
+}
+
+// ----- build and verify -----
+
+async function buildDeck(base: Uint8Array, parts: DeckParts, onYield: () => void): Promise<EngineBuild> {
+  const changes = new Map<string, readonly Uint8Array[] | null>();
+  const added: Array<{ name: string; parts: readonly Uint8Array[] }> = [];
+  const names = { changed: [] as string[], added: [] as string[], removed: [] as string[] };
+  // In name order, so the same state always gives the same bytes.
+  for (const [, { name, data }] of [...parts.over].sort(([a], [b]) => (a < b ? -1 : 1))) {
+    const bytes = data === null ? null : [typeof data === 'string' ? Buffer.from(data, 'utf8') : data];
+    if (parts.zip.get(name)) {
+      changes.set(name, bytes);
+      names[bytes ? 'changed' : 'removed'].push(name);
+    } else if (bytes) {
+      added.push({ name, parts: bytes });
+      names.added.push(name);
+    }
+  }
+  if (changes.size === 0 && added.length === 0) return { bytes: base, parts: names };
+  const { bytes } = await writeZip(parts.zip, changes, { added, onYield });
+  return { bytes, parts: names };
+}
+
+/** Text of every shape and cell of a slide or notes page, read without the edit code (for verify). */
+const allTexts = (xml: string): string => JSON.stringify(paragraphs(xml));
+
+/** Opens the built file as a new one and compares it with the state it was built from. */
+async function verifyDeck(bytes: Uint8Array, want: DeckParts, o: { purpose: 'save' | 'backup'; onYield(): void }): Promise<void> {
+  const fail = (what: string): never => {
+    throw new Error(`check of the new file failed: ${what}`);
+  };
+  const got = await openDeckParts(bytes, o.onYield);
+  const wantNames = want.names().map((n) => n.toLowerCase()).sort();
+  const gotNames = got.names().map((n) => n.toLowerCase()).sort();
+  if (wantNames.join('\n') !== gotNames.join('\n')) fail('the parts of the file are not the expected ones');
+  for (const { name, data } of want.over.values()) {
+    if (data === null) continue;
+    const now = await got.bytes(name);
+    if (!now || Buffer.compare(now, typeof data === 'string' ? Buffer.from(data, 'utf8') : data) !== 0) fail(`${name} has other content`);
+    const defect = typeof data === 'string' ? xmlDefect(data, name) : undefined;
+    if (defect !== undefined) fail(defect);
+    if (!got.contentType(name)) fail(`${name} has no content type`);
+  }
+  // Content types and relationships that this edit wrote lead to parts that exist.
+  const types = got.text(CONTENT_TYPES)!;
+  const lost = new Set(want.zip.entries.map((e) => `/${e.name}`.toLowerCase()).filter((n) => !got.has(n.slice(1))));
+  for (const node of got.tree(CONTENT_TYPES).kids) if (lost.has(attrsAt(types, node).PartName?.toLowerCase() ?? '')) fail('a removed part still has a content type');
+  const original = new DeckParts(want.zip, want.baseTexts);
+  for (const name of got.names()) {
+    const defect = relsDefect(got, original, name, want.over.has(name.toLowerCase()));
+    if (defect !== undefined) fail(defect);
+  }
+  const wantSlides = deckSlides(want);
+  const gotSlides = deckSlides(got);
+  if (wantSlides.map((s) => s.part).join() !== gotSlides.map((s) => s.part).join()) fail('the slides are not in the expected order');
+  if (want.over.has(PRESENTATION) && new Set(gotSlides.map((s) => s.id)).size !== gotSlides.length) fail('two slides have the same number');
+  for (const { part } of gotSlides) {
+    o.onYield();
+    if (allTexts(want.text(part) ?? '') !== allTexts(got.text(part) ?? '')) fail(`the text of ${part} is different`);
+    if (!want.over.has(part.toLowerCase())) continue;
+    const defect = slideDefect(got, original, part);
+    if (defect !== undefined) fail(defect);
+  }
+}
+
+/** Something wrong in the relationships `name` (a .rels part) that the original file does not have as well. `changed`: by an edit. */
+function relsDefect(parts: DeckParts, original: DeckParts, name: string, changed: boolean): string | undefined {
+  const m = /^(.*\/|)_rels\/([^/]*)\.rels$/i.exec(name);
+  if (!m) return undefined;
+  const owner = m[1] + m[2];
+  if (owner && !parts.has(owner) && original.has(owner)) return `${name} has lost its part`;
+  const ids = new Set<string>();
+  for (const rel of parts.rels(owner)) {
+    if (changed && ids.has(rel.id)) return `${name} has the id ${rel.id} twice`;
+    ids.add(rel.id);
+    if (rel.external || parts.has(rel.target)) continue;
+    // A copied slide has the dead relationships of the slide it was copied from: the original file has them somewhere too.
+    if (original.has(rel.target) || (changed && !originalRels(original).some((r) => r.target.toLowerCase() === rel.target.toLowerCase()))) return `${name} leads to ${rel.target}, which is not there`;
+  }
+  return undefined;
+}
+
+const originalRels = (original: DeckParts): Relationship[] => original.names().flatMap((name) => {
+  const m = /^(.*\/|)_rels\/([^/]*)\.rels$/i.exec(name);
+  return m ? original.rels(m[1] + m[2]) : [];
+});
+
+/** r:… ids of a slide that have no relationship. */
+function deadIds(parts: DeckParts, part: string): string[] {
+  const ids = new Set(parts.rels(part).map((r) => r.id));
+  return [...(parts.text(part) ?? '').matchAll(/\sr:\w+="([^"]+)"/g)].map((m) => m[1]).filter((id) => !ids.has(id));
+}
+
+/** Something wrong in a changed slide that no slide of the original file has as well. */
+function slideDefect(parts: DeckParts, original: DeckParts, part: string): string | undefined {
+  const dead = deadIds(parts, part);
+  if (dead.length > 0) {
+    const old = new Set((original.has(part) ? [part] : deckSlides(original).map((s) => s.part)).flatMap((p) => deadIds(original, p)));
+    const id = dead.find((x) => !old.has(x));
+    if (id !== undefined) return `${part} uses the relationship ${id}, which is not there`;
+  }
+  try {
+    if (readShapes(parts.text(part)!, parts.tree(part)).idFixes.length > 0) return `${part} has two objects with the same id`;
+  } catch (err) {
+    return `${part}: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  return undefined;
+}
+
+/** Well-formed XML with every prefix declared, checked by a parser that shares nothing with the edit code. */
+function xmlDefect(xml: string, where: string): string | undefined {
+  const parser = new SaxesParser({ xmlns: true });
+  let error: string | undefined;
+  parser.on('error', (err: Error) => {
+    error ??= err.message;
+  });
+  parser.write(xml.replace(/^\ufeff/, '')).close();
+  return error === undefined ? undefined : `${where} is not well-formed (${error})`;
+}
+
+/** Opens a presentation for editing (EngineLoader). Throws EngineRefusal for a file that must stay view-only. */
+export async function openPptxEngine(base: Uint8Array, _context: EngineContext): Promise<EditEngine<PptxEditOp, PptxEditChange>> {
+  return new PptxEditEngine(await openDeckParts(base), base);
 }

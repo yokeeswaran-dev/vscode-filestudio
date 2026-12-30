@@ -48,6 +48,8 @@ export interface EditEngine<Op = unknown, Change = unknown> {
   parse(raw: Record<string, unknown>): Op;
   /** null = the op changes nothing (no undo step, the file stays clean). Throws EngineRefusal to refuse it. */
   apply(op: Op): EngineStep<Change> | null | Promise<EngineStep<Change> | null>;
+  /** True for an op that carries what it was made on: `apply` moves it to the state of now, so a change of another panel does not make it stale. */
+  rebases?(op: Op): boolean;
   /** Return the change for the webviews. A throw means the model is broken: the host stops all further edits. */
   undo(step: EngineStep<Change>): Change | Promise<Change>;
   redo(step: EngineStep<Change>): Change | Promise<Change>;
