@@ -9100,6 +9100,8 @@ export interface Edit {
   before?: UndoData;
   /** (v0.2.5) The results its recalculation changed: the undo step holds them too. Display-only; a save writes the results shown (ModelCalc.fileResults). */
   results?: [sheet: SheetId, key: number, prev: CalcCellResult | undefined, next: CalcCellResult][];
+  /** (v0.2.5) Its recalculation changed WorkbookModel.formulasStale: the value before and after. */
+  marked?: [before: boolean, after: boolean];
   /**
    * (v0.2.2, additive) The host asks the user before it commits the edit (contract §5.5 prompts): 'mergeClears' = a merge
    * removes values outside the upper-left cell.
@@ -9643,9 +9645,10 @@ export function applyEdit(m: WorkbookModel, e: Edit): RowsChange {
   try {
     const change = applyEditNow(m, e);
     m.calc?.edited(e, false);
-    if (!e.results) return change;
+    const all = m.calc?.markedAgain(e, 1); // redo
+    if (!e.results) return all ? { ...change, more: all } : change;
     for (const [id, key, , next] of e.results) m.setResult(id, key, next); // redo
-    return { ...change, more: resultRows(m, e) };
+    return { ...change, more: all ?? resultRows(m, e) };
   } finally {
     bumpEditSerial(m);
   }
@@ -9719,7 +9722,8 @@ export function invertEdit(m: WorkbookModel, e: Edit): RowsChange {
     const change = invertEditNow(m, e);
     for (const [id, key, prev] of e.before?.results ?? []) m.setResult(id, key, prev);
     m.calc?.edited(e, true);
-    return results ? { ...change, more: resultRows(m, e) } : change;
+    const all = m.calc?.markedAgain(e, 0);
+    return results || all ? { ...change, more: all ?? resultRows(m, e) } : change;
   } finally {
     bumpEditSerial(m);
   }
@@ -13059,8 +13063,10 @@ interface CalcVector {
   sorted?: Map<string, CalcSortedVector>;
   /** For the criteria of COUNTIF ...: rows by value, rows of texts with digits, rows of texts Excel may compare in a wider way. */
   rows?: { at: Map<string, number[]>; digits: number[]; loose: number[] };
-  /** Sorted, for RANK. */
+  /** Sorted, for RANK, LARGE and SMALL. */
   numbers?: Float64Array;
+  /** The result of COUNTIF for one criterion. */
+  count?: number;
 }
 interface CalcSortedVector {
   vals: (number | string | boolean)[];
@@ -13468,8 +13474,8 @@ export class FormulaEvaluator {
         values.push(null);
         continue;
       }
-      let v: CalcValue = node === null ? null : this.eval(node, kind === 'R' ? (Math.max(mode, 1) as CalcMode) : kind === 'N' || kind === 'A' ? mode : plainMode);
-      if (!'rRNA'.includes(kind)) {
+      let v: CalcValue = node === null ? null : this.eval(node, kind === 'R' ? (Math.max(mode, 1) as CalcMode) : 'NAZ'.includes(kind) ? mode : plainMode);
+      if (!'rRNAZ'.includes(kind)) {
         // The Analysis ToolPak functions (kind i) take one cell or an array, never a range.
         if ('ij'.includes(kind) && v instanceof CalcRef && !this.single(v)) v = ERR.VALUE;
         v = this.scalar(v, plainMode);
@@ -13482,13 +13488,13 @@ export class FormulaEvaluator {
     }
     if (!lifted.length) {
       // Single values first: SUM(<range with #N/A>, 1/0) is #DIV/0!.
-      const isList = (i: number): boolean => 'NA'.includes(kindAt(i)) && (values[i] instanceof CalcRef || values[i] instanceof CalcArray);
+      const isList = (i: number): boolean => 'NAZ'.includes(kindAt(i)) && (values[i] instanceof CalcRef || values[i] instanceof CalcArray);
       const ready: CalcArg[] = values.map((v, i) => (isList(i) ? v : this.convert(kindAt(i), v)));
       return def.run(ready.map((v, i) => (isList(i) ? this.convert(kindAt(i), v) : v)), this, mode);
     }
     // Aggregate arguments are read once, not for every element.
-    const ready = values.map((v, i) => ('NA'.includes(kindAt(i)) ? this.convert(kindAt(i), v) : v));
-    const kinds = values.map((_, i) => ('NA'.includes(kindAt(i)) ? 'x' : kindAt(i)));
+    const ready = values.map((v, i) => ('NAZ'.includes(kindAt(i)) ? this.convert(kindAt(i), v) : v));
+    const kinds = values.map((_, i) => ('NAZ'.includes(kindAt(i)) ? 'x' : kindAt(i)));
     return this.lift(lifted.map((i) => values[i] as CalcArray), (one) => {
       const list = ready.slice();
       lifted.forEach((i, k) => (list[i] = one[k]));
@@ -13518,6 +13524,8 @@ export class FormulaEvaluator {
         return this.numbers(v);
       case 'A':
         return this.numbersA(v);
+      case 'Z':
+        return v instanceof CalcRef && v.areas.length === 1 ? this.sortedNumbers(v) : calcSorted(this.numbers(v));
       default: // e, r, R, x
         return v;
     }
@@ -13573,11 +13581,15 @@ export class FormulaEvaluator {
   private markVector(vec: CalcVector, build: () => void): void {
     const { tainted, stale } = this;
     this.tainted = this.stale = false;
-    build();
-    vec.tainted ||= this.tainted;
-    vec.stale ||= this.stale;
-    this.tainted = tainted;
-    this.stale = stale;
+    try {
+      build();
+      vec.tainted ||= this.tainted;
+      vec.stale ||= this.stale;
+      this.tainted = this.stale = false;
+    } finally {
+      this.tainted ||= tainted;
+      this.stale ||= stale;
+    }
   }
   private useVector(vec: CalcVector): void {
     this.tainted ||= !!vec.tainted;
@@ -13623,7 +13635,17 @@ export class FormulaEvaluator {
     return more.length ? [...new Set([...same, ...more])].sort((a, b) => a - b) : same;
   }
 
-  /** The numbers of one area in order, for RANK. */
+  /** COUNTIF: one count for each criterion of a range, however many rows ask for it. */
+  counted(ref: CalcArg, crit: CalcScalar, count: () => number): number {
+    if (!(ref instanceof CalcRef) || ref.areas.length !== 1 || (typeof crit !== 'number' && typeof crit !== 'string')) return count();
+    const a = ref.areas[0];
+    const vec = this.vector(`${a.sheet},${a.top},${a.left},${a.bottom},${a.right},${typeof crit},${crit}`);
+    if (vec.count === undefined) this.markVector(vec, () => void (vec.count = count()));
+    this.useVector(vec);
+    return vec.count as number;
+  }
+
+  /** The numbers of one area in order, for RANK, LARGE and SMALL. */
   sortedNumbers(ref: CalcRef): Float64Array {
     const a = ref.areas[0];
     const vec = this.vector(`${a.sheet},${a.top},${a.left},${a.bottom},${a.right},rank`);
@@ -13893,7 +13915,7 @@ function calcMatchedNumbers(ev: FormulaEvaluator, target: CalcArg, pairs: readon
 
 // ----- calc functions -----
 // Argument kinds: n number, i number (Analysis ToolPak rules: no TRUE/FALSE, no range; j: checked by the function), s text, b TRUE/FALSE, v any value,
-// e any value or error, N numbers of an aggregate, A the same with text = 0 and TRUE = 1, r value as it is, R the same in
+// e any value or error, N numbers of an aggregate, Z the same in order, A the same with text = 0 and TRUE = 1, r value as it is, R the same in
 // array mode. '?' starts the optional ones; '+' repeats the last kind, '++' the last two. An omitted optional argument is
 // undefined; an empty one (ROUND(1.5,)) counts as an empty cell, and as omitted for the kinds o (number) and p (TRUE/FALSE). Every function here was compared with Excel's own values.
 type CalcArg = any; // the kinds above say what each argument is
@@ -14375,11 +14397,13 @@ CALC_LAZY.set('SINGLE', (ev, args) => {
 });
 
 // criteria
-calcDefine('COUNTIF', 're', (a, ev) => {
-  let n = 0;
-  const rest = calcMatches(ev, a, null, () => n++);
-  return n + rest;
-});
+calcDefine('COUNTIF', 're', (a, ev) =>
+  ev.counted(a[0], a[1], () => {
+    let n = 0;
+    const rest = calcMatches(ev, a, null, () => n++);
+    return n + rest;
+  }),
+);
 calcDefine('COUNTIFS', 're++', (a, ev) => {
   if (a.length % 2) throw CALC_UNSUPPORTED;
   let n = 0;
@@ -14498,11 +14522,11 @@ calcDefine('MODE MODE.SNGL', 'R+', (a: CalcValue[], ev) => {
   for (const [x, n] of count) if (n > most) [best, most] = [x, n];
   return best ?? ERR.NA;
 });
-const calcNth = (name: string, whole: 'up' | 'down', f: (s: number[], k: number) => number): void =>
-  calcDefine(name, 'Nn', ([l, k]) => {
+const calcNth = (name: string, whole: 'up' | 'down', f: (s: ArrayLike<number>, k: number) => number): void =>
+  calcDefine(name, 'Zn', ([l, k]) => {
     const i = calcRound(k, 0, whole);
     if (k < 1 || i > l.length) throw ERR.NUM;
-    return f(calcSorted(l), i);
+    return f(l, i);
   });
 calcNth('LARGE', 'up', (s, k) => s[s.length - k]);
 calcNth('SMALL', 'down', (s, k) => s[k - 1]);
@@ -14661,7 +14685,7 @@ calcDefine('AGGREGATE', 'nnr+', ([code, option, ...rest], ev, mode) => {
     if (rest.length !== 2 || !(rest[0] instanceof CalcRef)) throw CALC_UNSUPPORTED; // over an array: only in array mode, not recorded
     const k = ev.scalar(rest[1], 0);
     if (k instanceof CalcArray) throw CALC_UNSUPPORTED;
-    return def.run([ev.numbers(calcVisible(ev, [rest[0]], o)), ev.num(k)], ev, mode);
+    return def.run([calcSorted(ev.numbers(calcVisible(ev, [rest[0]], o))), ev.num(k)], ev, mode);
   }
   const data = calcVisible(ev, rest, o);
   return def.run([def.kinds === 'N' ? ev.numbers(data) : data], ev, mode);
@@ -15212,7 +15236,8 @@ calcDefine('YEARFRAC', 'ij?i', ([a, b, basis], ev) => {
     return (hi - lo) / ((p.y === q.y ? leap(p.y) : feb29(p.y) || feb29(q.y)) ? 366 : 365);
   }
   const years = q.y - p.y + 1;
-  return (hi - lo) / ((calcSerial(q.y, 12, 31, ev.date1904) - calcSerial(p.y, 1, 1, ev.date1904) + 1) / years);
+  const days = calcSerial(q.y, 12, 31, ev.date1904) - calcSerial(p.y, 1, 1, ev.date1904) + (p.y === 1900 ? 0 : 1); // 1900 has 365 days here, not Excel's 366
+  return (hi - lo) / (days / years);
 });
 /** Days off by weekday (0 = Monday) of a weekend code or a '0000011' text. */
 function calcWeekend(v: CalcScalar | undefined, ev: FormulaEvaluator): boolean[] {
@@ -16608,7 +16633,7 @@ export class ModelCalc implements CalcSource {
     if (e.kind === 'resize' && !this.doubt) return {}; // columns only
     await this.prepare();
     if (!this.base && !this.off) return {}; // the workbook has no formula
-    if (this.off) return this.markAll();
+    if (this.off) return this.markAll(e);
     const full = this.doubt;
     this.doubt = true;
     if (full && e.before) e.before.doubt = true;
@@ -16620,21 +16645,31 @@ export class ModelCalc implements CalcSource {
       if (!(err instanceof CalcTooLong)) throw err;
       this.off = `a calculation takes longer than ${CALC_LIMIT_MS / 1000} seconds`;
       this.tooSlow = true;
-      return this.markAll();
+      return this.markAll(e);
     }
     this.doubt = false;
     this.m.dropListCaches();
     if (!this.m.formulasStale) return { more: resultRows(this.m, e) };
     this.m.formulasStale = false; // an earlier calculation failed
+    e.marked = [true, false];
     return { more: this.allRows() };
   }
 
-  /** Nothing could be calculated: every formula cell shows that its result can be old. */
-  markAll(): Pick<RowsChange, 'more'> {
+  /** Nothing could be calculated after `e`: every formula cell shows that its result can be old. */
+  markAll(e: Edit): Pick<RowsChange, 'more'> {
     if (this.m.formulasStale) return {};
     this.m.formulasStale = true;
+    e.marked = [false, true];
     this.m.dropListCaches();
     return { more: this.allRows() };
+  }
+
+  /** Undo (0) / redo (1) of an edit that marked every formula, or took these marks away: the state of that time and all rows. */
+  markedAgain(e: Edit, state: 0 | 1): RowsChange['more'] {
+    if (!e.marked) return undefined;
+    this.m.formulasStale = e.marked[state];
+    this.m.dropListCaches();
+    return this.allRows();
   }
 
   /** The first cell of a circular reference ("Sheet1!B8"), or undefined. */

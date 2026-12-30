@@ -45,8 +45,8 @@ const say = async (view, msg) => {
 const calcText = (view) => view.eval(() => document.querySelector('.fv-status-calc')?.textContent ?? '');
 
 H.suite('xlsx: recalculated cells', ({ test }) => {
-  const withView = (sheets, fn) => async (h) => {
-    const view = await h.open(calcHost(sheets));
+  const withView = (sheets, fn, opts) => async (h) => {
+    const view = await h.open(calcHost(sheets), opts);
     const g = H.grid(view);
     await g.ready();
     try {
@@ -113,7 +113,43 @@ H.suite('xlsx: recalculated cells', ({ test }) => {
     assert.equal(await calcText(view), '');
     await say(view, { type: 'recalcState', busy: false, failed: true });
     assert.match(await view.eval(() => document.querySelector('.fv-status-msg').textContent), /could not calculate/i);
+    await say(view, { type: 'recalcState', busy: false, failed: true, stopped: true });
+    assert.match(await view.eval(() => document.querySelector('.fv-status-msg').textContent), /longer than 10 seconds.*until you open the file again.*change is kept/i);
+    assert.equal(await calcText(view), 'Formulas not calculated');
+    assert.match(await view.eval(() => document.querySelector('.fv-status-calc').title), /10 seconds.*open the file again/i);
   }));
+
+  for (const theme of ['light', 'dark', 'hc', 'hcl']) {
+    test(`a cell that was not calculated has a corner mark, unlike a note, and nothing moves (${theme})`, withView(BOOK, async ({ view, g, p }) => {
+      const cells = () => view.eval(() => [...document.querySelectorAll('.fv-c')].filter((el) => el.textContent).map((el) => {
+        const mark = getComputedStyle(el, '::before');
+        const box = el.getBoundingClientRect();
+        return { text: el.textContent, on: el.classList.contains('fv-calc-mark'), mark: mark.content !== 'none', color: mark.borderTopColor, left: mark.left, top: mark.top, bg: getComputedStyle(document.body).getPropertyValue('--fv-cell-bg'), at: [box.left, box.top, box.width, box.height] };
+      }));
+      const before = await cells();
+      assert.ok(before.length > 4 && before.every((x) => !x.mark && !x.on));
+      await g.clickCell(0, 0);
+      await p.keyboard.type('1');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      await g.clickCell(0, 0);
+      await p.keyboard.type('5');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      const after = await cells();
+      const marked = after.filter((x) => x.mark);
+      assert.deepEqual(marked.map((x) => x.text).sort(), ['#NAME?', '5', '6'], JSON.stringify(after));
+      for (const x of marked) {
+        assert.deepEqual([x.left, x.top], ['0px', '0px'], 'the top left corner; a note has the right one');
+        assert.notEqual(x.color, 'rgba(0, 0, 0, 0)');
+      }
+      for (const x of before) assert.ok(after.some((y) => y.at.join() === x.at.join()), `${x.text} did not move`);
+      if (process.env.FS_SHOTS) {
+        await g.clickCell(8, 5);
+        await p.screenshot({ path: `${process.env.FS_SHOTS}/calc-mark-${theme}.png`, clip: { x: 0, y: 0, width: 700, height: 330 } });
+      }
+    }, { theme }));
+  }
 
   test('narrow panels: the circular reference is readable, and the zoom stays inside the bar', withView(BOOK, async ({ view, g, p }) => {
     await say(view, { type: 'recalcState', busy: false, circular: 'S!A1' });

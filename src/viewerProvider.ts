@@ -386,7 +386,7 @@ export type HostMessage =
    * (0.2.5) Recalculation: `busy` (sent when it takes longer than RECALC_NOTICE_MS) with the formulas done so far; at the end
    * the first cell of a circular reference, or `failed` (the edit stays, the formulas are marked).
    */
-  | { type: 'recalcState'; busy: boolean; done?: number; total?: number; circular?: string; failed?: boolean }
+  | { type: 'recalcState'; busy: boolean; done?: number; total?: number; circular?: string; failed?: boolean; stopped?: true }
   /** P3/P4: answer to `find`. */
   | {
       type: 'findResult';
@@ -4150,6 +4150,8 @@ export class SheetDocument implements vscode.CustomDocument {
 
   /** (0.2.5) The circular reference the panels show now. */
   circularShown: string | undefined;
+  /** (0.2.5) The panels were told that a calculation passed its time limit. */
+  stoppedShown = false;
 
   /** Starts the patch check at the first edit, save or backup (when editing is on). */
   lazyScan(): Promise<void> | undefined {
@@ -5512,17 +5514,19 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       return model.calc.tooSlow && model.calc.off !== wasOff;
     } catch (err) {
       if (!document.isDisposed) logError(`[sheet] Could not calculate the formulas of ${document.fileName}; they are marked as not calculated`, err);
-      Object.assign(change, model.calc.markAll());
+      Object.assign(change, model.calc.markAll(plan));
       return true;
     }
   }
 
-  /** The end of a calculation, or of an undo / redo: sent when the panels saw it run, it failed, or the circular reference is another one. */
+  /** The end of a calculation, or of an undo / redo: sent when the panels saw it run, it failed, or what the status bar says changes. */
   private postRecalcEnd(document: SheetDocument, failed = false): void {
     const circular = document.model?.calc?.circular();
-    if (!this.calculating.delete(document) && !failed && circular === document.circularShown) return;
+    const stopped = document.model?.calc?.tooSlow === true;
+    if (!this.calculating.delete(document) && !failed && circular === document.circularShown && stopped === document.stoppedShown) return;
     document.circularShown = circular;
-    this.postToPanels(document, { type: 'recalcState', busy: false, ...(circular ? { circular } : {}), ...(failed ? { failed } : {}) });
+    document.stoppedShown = stopped;
+    this.postToPanels(document, { type: 'recalcState', busy: false, ...(circular ? { circular } : {}), ...(stopped ? { stopped } : {}), ...(failed ? { failed } : {}) });
   }
 
   private postToPanels(document: SheetDocument, msg: HostMessage): void {
@@ -5653,7 +5657,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         editState,
         ...(this.memory?.get<unknown>(WHITE_PAGE_KEY) === true ? { whitePage: true } : {}),
       });
-      if (document.circularShown) session.post({ type: 'recalcState', busy: false, circular: document.circularShown });
+      if (document.circularShown || document.stoppedShown) session.post({ type: 'recalcState', busy: false, circular: document.circularShown, ...(document.stoppedShown ? { stopped: true } : {}) });
     } catch (err) {
       session.postError(`Could not open "${document.fileName}"`, err);
     }

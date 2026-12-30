@@ -223,6 +223,13 @@ test('unknown functions, tables, other workbooks and nested results are not gues
   ]);
 });
 
+test('YEARFRAC over actual days: 1900 has 365 days in the average year (values of real Excel)', async () => {
+  await check([
+    ['YEARFRAC(61,43831,1)', 119.83640683335219], ['YEARFRAC(366,43831,1)', 119.00135761964023], ['YEARFRAC(366,732,1)', 1.0027397260273974], ['YEARFRAC(61,426,1)', 1], ['YEARFRAC(61,427,1)', 1.0027397260273974],
+    ['YEARFRAC(200,1462,1)', 3.4556407447973716], ['YEARFRAC(200,2000,1)', 4.92925604746691], ['YEARFRAC(70,1156,1)', 2.9753424657534246], ['YEARFRAC(100,366,1)', 0.7287671232876712], ['YEARFRAC(367,43831,1)', 118.99794661190965],
+  ]);
+});
+
 test('the 1904 date system', async () => {
   await check([['DATE(1904,1,1)', 0], ['DATE(2020,3,1)', 42429], ['YEAR(0)', 1904], ['DAY(1)', 2], ['WEEKDAY(0)', 6], ['TEXT(42429,"yyyy-mm-dd")', '2020-03-01'], ['EDATE(42429,1)', 42460], ['DATEVALUE("2020-03-01")', 42429]], {}, { date1904: true });
 });

@@ -288,9 +288,9 @@ formulas, names and rules that use them are updated too, as in Excel. The new fi
 and it is never left half-written. The first save keeps a copy of the original as `<name>.xlsx.bak`.
 
 **Why is a formula not calculated?**
-Point at the cell: a tooltip gives the reason. FileStudio calculates a formula when a cell that it uses changes. It does not
+Such a cell has a small grey triangle in its top left corner. Point at the cell: a tooltip gives the reason. FileStudio calculates a formula when a cell that it uses changes. It does not
 guess: a formula that it cannot calculate, and the formulas that use it, keep the last result. A formula that never had a
-result (for example a new one with a function it does not know) shows `#NAME?`. Both are marked, and Excel calculates the whole workbook the next time you open the file.
+result (for example a new one with a function it does not know) shows `#NAME?`. Both have the triangle, and Excel calculates the whole workbook the next time you open the file.
 See **Known limitations** for the list.
 
 **How do I turn editing off?**
@@ -307,8 +307,8 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   not edit. The 25 MB limit is the same as in 0.2.0.
 - On a big sheet that is read row by row, one paste into cells more than 10,000 rows apart is refused ("Change fewer
   rows at a time"). Paste into each place separately.
-- Formulas in `.xlsx` are calculated after an edit, with these limits. A cell that was not calculated is marked (tooltip),
-  and Excel calculates it when it opens the file:
+- Formulas in `.xlsx` are calculated after an edit, with these limits. A cell that was not calculated is marked (a small
+  grey triangle in its top left corner, and a tooltip), and Excel calculates it when it opens the file:
   - A column with formulas cannot be the sort key after an edit.
   - `SUBTOTAL` and `AGGREGATE` do not follow the column filter of FileStudio (it is only in your view).
   - Array formulas over several cells, spilled results, data tables, references to tables (`Table1[Price]`) and the formulas
@@ -321,11 +321,13 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
     your computer.
   - Nothing is calculated in a workbook with more than 300,000 formulas, or one that uses Excel's "precision as displayed".
     When one calculation takes longer than 10 seconds, FileStudio stops it, tells you, and marks the formulas until you
-    open the file again.
+    open the file again. If you save then, the file gets the old results of the marked formulas. Excel corrects them when it
+    opens the file; a program that only reads the stored results does not.
   - `IFS`, `SWITCH`, `CONCAT`, `TEXTJOIN`, `MAXIFS`, `MINIFS`, `XLOOKUP`, `XMATCH` and `LET` follow Microsoft's documentation, but
     were not compared with real Excel.
   - The marks are not saved in the file: after you save, close and open it again, an old result has no mark until the next edit.
-  - A calculation of 300,000 formulas takes about 3 seconds and about 600 MB of memory.
+  - With 300,000 formulas, the first edit takes about 7 seconds, later ones about 3 seconds, and it needs about 700 MB of
+    memory.
 - In `.xlsx`, a **conditional format** that FileStudio cannot show exactly is **not drawn**. It stays in the file. A rule
   with a lower priority that sets the same part of the cell is then not drawn either. Not drawn:
   - Rules that use a formula, "above average" rules and date rules (for example "yesterday").

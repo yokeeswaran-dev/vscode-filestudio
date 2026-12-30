@@ -850,7 +850,7 @@ const NO_CELLS = [];
  * @property {HTMLElement} statusStats
  * @property {HTMLElement} statusInfo
  * @property {HTMLElement} statusFilter  (0.2.2) which columns of the sheet are filtered
- * @property {HTMLElement} statusCalc  (0.2.5) a running calculation, or a circular reference
+ * @property {HTMLElement} statusCalc  (0.2.5) a running calculation, a circular reference, or that nothing is calculated
  * @property {HTMLButtonElement} zoomLabel
  * @property {HTMLButtonElement} zoomOut
  * @property {HTMLButtonElement} pageBtn    white page in a dark theme (STATUS BAR)
@@ -2570,7 +2570,7 @@ function renderCell(p, view, L, r, cell, cells, rowS) {
   if (c >= L.nCols || colWidth(L, c) === 0) return;
   if (view.mergeIndex.size && mergeAt(view, r, c) >= 0) return;
   const s = paintStyle(view, r, cell);
-  if (isEmptyCell(cell) && !cell.note && !styleInfo(s).visual) {
+  if (isEmptyCell(cell) && !cell.note && !cell.calc && !styleInfo(s).visual) {
     // An explicitly unstyled cell inside a painted row/column band hides the band.
     if (!(rowS && styleInfo(rowS).visual) && !(L.colStyle[c] && styleInfo(L.colStyle[c]).visual)) return;
   }
@@ -2723,6 +2723,7 @@ function paintCell(p, view, L, key, m, r, c, cell, s, rowCells) {
   if (ov) cls += ' fv-ovc';
   if (m) cls += ' fv-m';
   if (cell && cell.note) cls += ' fv-note';
+  if (cell && cell.calc) cls += ' fv-calc-mark';
   if (cell && cell.link) cls += ' fv-link';
 
   /** @type {string | null} */
@@ -11449,9 +11450,10 @@ function onRecalcState(msg) {
     el.title = '';
     return;
   }
-  el.textContent = msg.circular ? `Circular reference: ${msg.circular}` : '';
-  el.title = msg.circular ? 'Formulas that read their own cell cannot be calculated. They keep their old values.' : '';
-  if (msg.failed) setStatusMessage('FileStudio could not calculate the formulas. Your change is kept; the values can be out of date.', 'warn');
+  const stopped = 'A calculation took longer than 10 seconds. FileStudio does not calculate the formulas until you open the file again.';
+  el.textContent = msg.stopped ? 'Formulas not calculated' : msg.circular ? `Circular reference: ${msg.circular}` : '';
+  el.title = msg.stopped ? stopped : msg.circular ? 'Formulas that read their own cell cannot be calculated. They keep their old values.' : '';
+  if (msg.failed) setStatusMessage(`${msg.stopped ? stopped : 'FileStudio could not calculate the formulas.'} Your change is kept; the marked values can be out of date.`, 'warn');
 }
 
 /** Names of the delimiters parseDelimited uses (' ' = runs of spaces). */

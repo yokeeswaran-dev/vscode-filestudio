@@ -1335,6 +1335,19 @@ body.vscode-high-contrast-light .fv-cf-icon {
   pointer-events: none;
 }
 
+/* A formula that was not calculated: a quiet triangle in the other top corner (a note is red, on the right). */
+.fv-c.fv-calc-mark::before {
+  content: '';
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  left: 0;
+  border-style: solid;
+  border-width: 6px 6px 0 0;
+  border-color: color-mix(in srgb, var(--fv-cell-fg) 55%, var(--fv-cell-bg)) transparent transparent;
+  pointer-events: none;
+}
+
 /* Hyperlinks keep the cell style; Ctrl/Cmd held shows that they can be followed. */
 #app.fv-ctrl .fv-c.fv-link {
   cursor: pointer;

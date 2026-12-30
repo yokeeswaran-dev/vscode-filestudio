@@ -398,3 +398,32 @@ test('colours and lists follow the new results: own cells, operands, another she
   await set(o, { A1: '7' });
   assert.deepEqual(look(), [undefined, undefined, undefined, undefined], 'nothing calculated: no colour is certain');
 });
+
+test('a calculation over the time limit: the panels hear it once, a new panel too; undo keeps the message, a revert takes it away', async () => {
+  const o = await openBook(await rawXlsx(BOOK), 2);
+  const { calc } = o.doc.model;
+  const real = calc.recalculate.bind(calc);
+  calc.recalculate = (plan, opts) => real(plan, { ...opts, sliceMs: 0, limitMs: -1 });
+  await set(o, { A1: '5' });
+  for (const p of o.panels) assert.deepEqual(await waitFor(() => states(p).at(-1), 3000, 'state'), { type: 'recalcState', busy: false, stopped: true, failed: true });
+  assert.equal(shown(o, 'B1'), 'stale:2');
+  const res = await set(o, { D1: '3', D2: '=D1+1' });
+  assert.equal(cellOf(res, 's1', 'D2').calc, 'stale');
+  assert.deepEqual(states(o.panel), [], 'no second message');
+  const late = T.createPanel();
+  o.provider.resolveCustomEditor(o.doc, late, token);
+  late.send({ type: 'ready' });
+  const first = await waitFor(() => states(late).at(-1), 5000, 'state');
+  assert.deepEqual([first.busy, first.stopped, first.failed], [false, true, undefined]);
+  await o.events[1].undo();
+  o.panel.posted.length = 0;
+  await o.events[0].undo();
+  assert.equal(cellOf(lastOf(o.panel, 'patch'), 's1', 'B1').calc, undefined, 'the state before the stop had right values');
+  await o.events[0].redo();
+  assert.equal(shown(o, 'B1'), 'stale:2');
+  assert.deepEqual(states(o.panel), []);
+  await o.provider.revertCustomDocument(o.doc, token);
+  assert.deepEqual(await waitFor(() => states(o.panel).at(-1), 5000, 'state'), { type: 'recalcState', busy: false });
+  await set(o, { A1: '5' });
+  assert.equal(shown(o, 'B1'), 10);
+});

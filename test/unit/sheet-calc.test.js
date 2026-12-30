@@ -511,3 +511,87 @@ test('a calculation over its time limit stops: every formula is marked, the edit
   assert.equal(get(b, 'B1'), 'stale:2');
   assert.match(await sheetXml(await save(b)), /<c r="B1"><f>A1\+1<\/f><v>2<\/v>/);
 });
+
+test('undo and redo around a failed, a stopped and a restored calculation: never an old number without its mark', async () => {
+  const cells = { A1: 1, B1: ['A1*2', 2], E1: 5, F1: ['E1*2', 10] };
+  const look = (b) => values(b, 'A1', 'B1', 'F1');
+  const redo = (b, e) => {
+    S.applyEdit(b.m, e);
+    b.edits.push(e);
+  };
+  const apply = (b, a, text) => {
+    const { r, c } = at(a);
+    const plan = S.planEdit(b.m, { kind: 'setCells', sheetId: 's1', cells: [[r, c, text]] });
+    S.applyEdit(b.m, plan);
+    b.edits.push(plan);
+    return plan;
+  };
+  const failed = [[7, 'stale:2', 'stale:10'], [7, 14, 12], [1, 2, 10]];
+  const check = async (b) => {
+    assert.deepEqual(look(b), failed[0]);
+    await set(b, { E1: '6' }); // calculates everything: the marks go
+    assert.deepEqual(look(b), failed[1]);
+    const later = undo(b);
+    assert.deepEqual(look(b), failed[0], 'undo: the old numbers are marked again');
+    redo(b, later);
+    assert.deepEqual(look(b), failed[1]);
+    undo(b);
+    if (!b.edits.length) return;
+    const first = undo(b);
+    assert.deepEqual(look(b), failed[2]);
+    redo(b, first);
+    assert.deepEqual(look(b), failed[0]);
+    await set(b, { E1: '6' });
+    assert.deepEqual(look(b), failed[1]);
+  };
+  // a failure
+  const b = await open({ S1: cells });
+  const real = b.m.calc.engine.recalc;
+  b.m.calc.engine.recalc = () => Promise.reject(new Error('test'));
+  const plan = apply(b, 'A1', '7');
+  await assert.rejects(b.m.calc.recalculate(plan), /test/);
+  const { more } = b.m.calc.markAll(plan);
+  assert.equal(more.length, 1);
+  b.m.calc.engine.recalc = real;
+  await check(b);
+  // the time limit, then a hot exit
+  const c = await open({ S1: cells });
+  await c.m.calc.recalculate(apply(c, 'A1', '7'), { sliceMs: 0, limitMs: -1 });
+  assert.equal(c.m.calc.tooSlow, true);
+  assert.deepEqual(look(c), failed[0]);
+  const again = await open(Buffer.from(await save(c)));
+  again.m.calc.restoreMarks(c.m.calc.marks());
+  await check(again);
+  // while nothing is calculated any more
+  await set(c, { E1: '6' });
+  undo(c);
+  assert.deepEqual(look(c), failed[0]);
+  undo(c);
+  assert.deepEqual(look(c), failed[2]);
+});
+
+test('one COUNTIF, LARGE and SMALL per row over the whole column stay fast and right', async () => {
+  const n = 20_000;
+  const cells = {};
+  for (let r = 1; r <= n; r++) {
+    cells[`A${r}`] = `t${r % 50}`;
+    cells[`B${r}`] = [`COUNTIF($A$1:$A$${n},A${r})`, 0];
+    if (r > 3000) continue;
+    cells[`D${r}`] = (r * 7) % 3001;
+    cells[`E${r}`] = [`LARGE($D$1:$D$3000,${r})`, 0];
+    cells[`F${r}`] = [`SMALL($D$1:$D$3000,${r})`, 0];
+  }
+  const b = await open({ S1: cells });
+  await set(b, { A1: 't2', D1: 0 });
+  assert.equal(b.m.calc.tooSlow, false);
+  assert.deepEqual(values(b, 'B1', 'B2', 'B20000', 'E1', 'E3000', 'F1', 'F3000'), [401, 401, 400, 3000, 0, 0, 3000]);
+  assert.equal(get(b, 'B51'), 399);
+  await set(b, { H1: '=LARGE(A1:A9,1)', H2: '=LARGE((D1:D3,D5),1)', H3: '=SMALL({3,1,2},2)', H4: '=LARGE(D1:D3,{1,2})', H5: '=LARGE(D1:D3,1/0)', H6: '=AGGREGATE(14,6,D1:D3,1)', H7: '=LARGE(D1:D3,4)' });
+  assert.deepEqual(values(b, 'H1', 'H2', 'H3', 'H5', 'H6', 'H7'), ['#NUM!', 35, 2, '#DIV/0!', 21, '#NUM!']);
+});
+
+test('a range whose error is caught does not hide that another part of the formula is not certain', async () => {
+  const b = await open({ S1: { A1: { e: '#N/A' }, A2: 5, Z1: 1 } });
+  await set(b, { B1: '=CUBEVALUE("x")', B2: '=IFERROR(B1,1)+IFERROR(LARGE(A1:A2,1),0)', B3: '=IFERROR(B1,1)+IFERROR(RANK(5,A1:A2),0)' });
+  for (const a of ['B2', 'B3']) assert.match(String(get(b, a)), /^unsupported/, a);
+});
