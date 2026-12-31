@@ -900,6 +900,9 @@ export interface PdfPageInfo {
   /** The page number and the watermark FileStudio put on the page. */
   numbers?: string;
   watermark?: string;
+  /** Header and footer of FileStudio as they were typed: left, middle and right with a tab between them. */
+  header?: string;
+  footer?: string;
   /** The crop box hides a part of the page. */
   cropped?: true;
   /** /UserUnit: the points of one unit of the boxes, when it is not 1. */
@@ -1016,6 +1019,14 @@ export interface PdfBookmark {
   italic?: true;
 }
 
+/** What the file says about itself; '' = nothing. */
+export interface PdfProperties {
+  title: string;
+  author: string;
+  subject: string;
+  keywords: string;
+}
+
 export interface PdfEditModel {
   /** The bytes the changes stand on (`id` = SHA-256): a page that has other bytes asks for them (read 'base'). */
   file: { size: number; id: string };
@@ -1025,6 +1036,7 @@ export interface PdfEditModel {
   bookmarks: PdfBookmark[];
   /** Why the bookmarks cannot be changed. */
   bookmarksLocked?: string;
+  properties: PdfProperties;
   /** The user's name on this computer, for answers to comments. */
   author: string;
   /** Names of the form fields a script of the form calculates. FileStudio does not run scripts: they keep their old value. */
@@ -1039,6 +1051,7 @@ export interface PdfChange {
   pages?: PdfPageInfo[];
   /** The new list, when bookmarks or pages changed. */
   bookmarks?: PdfBookmark[];
+  properties?: PdfProperties;
   /** The full new content of every page the action touched. */
   contents: PdfPageContent[];
 }
@@ -1105,9 +1118,11 @@ export type PdfOp =
   | { kind: 'addPage'; like: string; before: string | null }
   /** The copies stand after the last of the pages. */
   | { kind: 'duplicatePages'; pages: string[] }
-  /** Both replace what FileStudio put there before, on every page. */
+  /** These replace what FileStudio put there before, on every page. */
   | { kind: 'addNumbers'; pages: string[]; format: PdfNumberFormat; start: number; place: PdfNumberPlace; size: number; color: PdfColor }
   | { kind: 'addWatermark'; pages: string[]; text: string; color: PdfColor; opacity: number; diagonal: boolean; scale: number; picture?: PdfTextPicture }
+  /** `texts`: left, middle, right; {page} and {pages} stand for the number of the page and of all pages. `pictures`: for texts the fonts cannot write. */
+  | { kind: 'addHeader'; pages: string[]; where: 'header' | 'footer'; texts: string[]; size: number; color: PdfColor; pictures?: (PdfTextPicture | null)[] }
   | { kind: 'removeMarks'; what: PdfPageMark }
   /** `at`: the top left corner of the view, in points of the PDF. `parent` null = the top level; `before` null = the end. */
   | { kind: 'addBookmark'; title: string; page: string; at: [number, number]; parent: string | null; before: string | null }
@@ -1124,7 +1139,11 @@ export type PdfOp =
   | ({ kind: 'addField'; page: string; type: PdfNewField; rect: PdfRect; name: string; rotate?: number } & PdfFieldLook)
   | ({ kind: 'changeField'; id: string; name?: string; rect?: PdfRect; picture?: PdfTextPicture } & PdfFieldLook)
   | { kind: 'moveFields'; ids: string[]; dx: number; dy: number }
-  | { kind: 'deleteFields'; ids: string[] };
+  | { kind: 'deleteFields'; ids: string[] }
+  /** Only what changes; '' takes it out of the file. */
+  | ({ kind: 'setProperties' } & Partial<PdfProperties>)
+  /** Comments made here (not notes and links) and / or the form become a part of the content of their pages. */
+  | { kind: 'flatten'; comments: boolean; fields: boolean };
 
 export interface PdfNewFile {
   type: 'pdf' | 'picture';
@@ -1132,7 +1151,9 @@ export interface PdfNewFile {
   data: Uint8Array;
 }
 
-export type PdfPageMark = 'numbers' | 'watermark';
+/** In the order they are drawn. */
+const PAGE_MARKS = ['watermark', 'header', 'footer', 'numbers'] as const;
+export type PdfPageMark = (typeof PAGE_MARKS)[number];
 const NUMBER_FORMATS = ['1', '1 / 9', 'Page 1', 'Page 1 of 9'] as const;
 export type PdfNumberFormat = (typeof NUMBER_FORMATS)[number];
 const NUMBER_PLACES = ['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right'] as const;
@@ -1140,17 +1161,17 @@ export type PdfNumberPlace = (typeof NUMBER_PLACES)[number];
 
 export const PDF_OPS = [
   'setField', 'addMarkup', 'addText', 'addInk', 'addImage', 'addNote', 'changeAnnot', 'moveAnnots', 'deleteAnnots', 'rotatePages', 'deletePages', 'movePages', 'insertPages',
-  'addShape', 'addStamp', 'addLink', 'addPage', 'duplicatePages', 'addNumbers', 'addWatermark', 'removeMarks',
-  'addBookmark', 'changeBookmark', 'moveBookmark', 'deleteBookmark', 'addReply', 'insertFiles', 'cropPages', 'uncropPages', 'addField', 'changeField', 'moveFields', 'deleteFields',
+  'addShape', 'addStamp', 'addLink', 'addPage', 'duplicatePages', 'addNumbers', 'addWatermark', 'addHeader', 'removeMarks',
+  'addBookmark', 'changeBookmark', 'moveBookmark', 'deleteBookmark', 'addReply', 'insertFiles', 'cropPages', 'uncropPages', 'addField', 'changeField', 'moveFields', 'deleteFields', 'setProperties', 'flatten',
 ] as const;
 
 const LABELS: Record<PdfOp['kind'], string> = {
   setField: 'Fill In Form', addMarkup: 'Mark Text', addText: 'Add Text', addInk: 'Draw', addImage: 'Add Picture', addNote: 'Add Note', changeAnnot: 'Change Comment',
   moveAnnots: 'Move', deleteAnnots: 'Delete Comment', rotatePages: 'Rotate Pages', deletePages: 'Delete Pages', movePages: 'Move Pages', insertPages: 'Insert Pages',
   addShape: 'Add Shape', addStamp: 'Add Stamp', addLink: 'Add Link', addPage: 'Add Blank Page', duplicatePages: 'Duplicate Pages', addNumbers: 'Add Page Numbers', addWatermark: 'Add Watermark',
-  removeMarks: 'Remove Page Numbers or Watermark', addBookmark: 'Add Bookmark', changeBookmark: 'Change Bookmark', moveBookmark: 'Move Bookmark', deleteBookmark: 'Delete Bookmark',
+  addHeader: 'Add Header or Footer', removeMarks: 'Remove Text from Pages', addBookmark: 'Add Bookmark', changeBookmark: 'Change Bookmark', moveBookmark: 'Move Bookmark', deleteBookmark: 'Delete Bookmark',
   addReply: 'Answer Comment', insertFiles: 'Insert Files', cropPages: 'Crop Pages', uncropPages: 'Show Whole Pages', addField: 'Add Form Field', changeField: 'Change Form Field',
-  moveFields: 'Move Form Field', deleteFields: 'Delete Form Field',
+  moveFields: 'Move Form Field', deleteFields: 'Delete Form Field', setProperties: 'Change Document Properties', flatten: 'Flatten',
 };
 
 // ===== THE DOCUMENT: FILE + NEW OBJECTS =====
@@ -1170,6 +1191,9 @@ interface PageNode {
   parent: number;
   inherited: Partial<Record<(typeof INHERITED)[number], Obj>>;
 }
+
+/** The key of the changes of the trailer in the map of changed objects: it is a dictionary without a number. */
+const TRAILER = -1;
 
 /** Reads the document at one state. `changed` holds the objects that are not (or not like this) in the file. */
 class View {
@@ -1226,6 +1250,11 @@ class View {
     const found = this.dict(ref);
     if (!(ref instanceof Ref) || !found) throw new Damaged('no catalog');
     return { num: ref.num, dict: found };
+  }
+
+  /** Title, author, ... of the document. */
+  info(): Obj {
+    return this.dict(this.changed.get(TRAILER) ?? null)?.raw('Info') ?? this.file.trailer.raw('Info') ?? null;
   }
 
   /** The boxes of a form field by its number (fieldOf). */
@@ -1335,10 +1364,10 @@ function pageInfos(view: View): PdfPageInfo[] {
   const labels = readLabels(view);
   return view.pages().map((page) => {
     const label = labels?.get(page.num);
-    const [numbers, watermark] = [markText(view, page, 'numbers'), markText(view, page, 'watermark')];
+    const marks = PAGE_MARKS.map((mark) => [mark, markText(view, page, mark)]).filter(([, text]) => text !== undefined);
     return {
       id: view.id(page.num), box: view.pageBox(page), rotate: view.pageRotate(page), ...(label ? { label: labelText(label) } : {}),
-      ...(numbers === undefined ? {} : { numbers }), ...(watermark === undefined ? {} : { watermark }), ...(isCropped(view, page) ? { cropped: true as const } : {}), ...(userUnit(view, page) === 1 ? {} : { unit: userUnit(view, page) }),
+      ...Object.fromEntries(marks), ...(isCropped(view, page) ? { cropped: true as const } : {}), ...(userUnit(view, page) === 1 ? {} : { unit: userUnit(view, page) }),
     };
   });
 }
@@ -1689,6 +1718,7 @@ class Change {
   readonly touched = new Set<number>();
   pagesChanged = false;
   bookmarksChanged = false;
+  propertiesChanged = false;
   private current: View | undefined;
 
   constructor(
@@ -3058,14 +3088,14 @@ function uncropPages(change: Change, ids: string[]): void {
   }
 }
 
-// ----- page numbers and watermark -----
-// Both are drawn over the content of a page by streams of their own: [Start, the old content, End, Watermark, Numbers]. Start and
+// ----- page numbers, watermark, header and footer -----
+// They are drawn over the content of a page by streams of their own: [Start, the old content, End, Watermark, ..., Numbers]. Start and
 // End save the graphics state and bring it back, whatever the old content leaves behind. The streams and the drawings have a
 // key of FileStudio, so they are found again, also in a later session, and taken out without touching the rest.
 
 const PART = 'FileStudioPart';
 /** The names of the drawings in the resources of the page, and of the streams that place them. */
-const MARK_NAMES: Record<PdfPageMark, string> = { watermark: 'FileStudioWatermark', numbers: 'FileStudioNumbers' };
+const MARK_NAMES: Record<PdfPageMark, string> = { watermark: 'FileStudioWatermark', header: 'FileStudioHeader', footer: 'FileStudioFooter', numbers: 'FileStudioNumbers' };
 
 /** The text of a mark on a page (undefined: it has none). */
 function markText(view: View, page: PageNode, mark: PdfPageMark): string | undefined {
@@ -3120,8 +3150,14 @@ interface MarkDrawing {
   content: string;
 }
 
-/** Puts a mark on the pages that `draw` gives a drawing for; the other pages lose theirs. */
-function setMarks(change: Change, mark: PdfPageMark, chosen: ReadonlySet<number>, draw: (page: PageNode, index: number) => MarkDrawing): void {
+/** What stands over the old content of a page: the streams in their order, and what changes in the drawings of its resources. */
+interface OverPage {
+  placed: Obj[];
+  drawings: Record<string, Obj | undefined>;
+}
+
+/** Writes new streams over the content of the pages. `of`: the streams of FileStudio a page has already, by their key. */
+function overPages(change: Change, wanted: (page: PageNode) => boolean, make: (page: PageNode, of: (part: string) => Obj[], stream: (part: string, content: string) => Ref) => OverPage): void {
   const { view } = change;
   checkPages(view);
   const partOf = (item: Obj): string | undefined => {
@@ -3132,7 +3168,7 @@ function setMarks(change: Change, mark: PdfPageMark, chosen: ReadonlySet<number>
   let room = MAX_UNPACKED;
   // First everything is read, then written: a page that cannot be read refuses all of it.
   const plan = view.pages().flatMap((page, i) => {
-    if (!chosen.has(page.num) && markText(view, page, mark) === undefined) return [];
+    if (!wanted(page)) return [];
     const raw = view.dict(view.object(page.num))?.raw('Contents');
     const all = view.value(raw) instanceof Stream ? [raw!] : view.list(raw).filter((item) => view.value(item) instanceof Stream);
     const base = all.filter((item) => partOf(item) === undefined);
@@ -3162,18 +3198,26 @@ function setMarks(change: Change, mark: PdfPageMark, chosen: ReadonlySet<number>
     if (!streams.has(key)) streams.set(key, change.add(makeStream({ [PART]: name(part) }, content)));
     return streams.get(key)!;
   };
-  let index = 0;
   for (const { page, base, end, others } of plan) {
-    const made = chosen.has(page.num) ? draw(page, index++) : null;
-    const placed = (['watermark', 'numbers'] as const).flatMap((kind): Obj[] =>
-      kind !== mark ? others.filter((item) => partOf(item) === MARK_NAMES[kind]) : made ? [stream(MARK_NAMES[mark], made.content)] : []);
+    const { placed, drawings: made } = make(page, (part) => others.filter((item) => partOf(item) === part), stream);
     const contents: Obj[] = placed.length && base.length ? [stream('Start', 'q\n'), ...base, stream('End', end!), ...placed] : [...base, ...placed];
     const resources = view.dict(view.pageValue(page, 'Resources')) ?? dict({});
-    const drawings = (view.dict(resources.raw('XObject')) ?? dict({})).with({ [MARK_NAMES[mark]]: made?.look });
+    const drawings = (view.dict(resources.raw('XObject')) ?? dict({})).with(made);
     change.edit(page.num, { Contents: contents.length > 1 ? contents : contents[0], Resources: resources.with({ XObject: drawings.map.size ? drawings : undefined }) });
     change.touched.add(page.num);
     change.pagesChanged = true;
   }
+}
+
+/** Puts a mark on the pages that `draw` gives a drawing for; the other pages lose theirs. */
+function setMarks(change: Change, mark: PdfPageMark, chosen: ReadonlySet<number>, draw: (page: PageNode, index: number) => MarkDrawing): void {
+  const { view } = change;
+  let index = 0;
+  overPages(change, (page) => chosen.has(page.num) || markText(view, page, mark) !== undefined, (page, of, stream) => {
+    const made = chosen.has(page.num) ? draw(page, index++) : null;
+    const placed = PAGE_MARKS.flatMap((kind): Obj[] => (kind !== mark ? of(MARK_NAMES[kind]) : made ? [stream(MARK_NAMES[mark], made.content)] : []));
+    return { placed: [...placed, ...of(FLAT)], drawings: { [MARK_NAMES[mark]]: made?.look } };
+  });
 }
 
 /** Points of the page as the reader sees it (from its bottom left corner) -> points of the PDF. */
@@ -3206,6 +3250,46 @@ function addNumbers(change: Change, op: PdfOp & { kind: 'addNumbers' }): void {
   });
 }
 
+function addHeader(change: Change, op: PdfOp & { kind: 'addHeader' }): void {
+  const { view } = change;
+  const all = view.pages().map((page) => page.num);
+  const chosen = new Set(pagesOf(view, op.pages).map((page) => page.num));
+  const font = standardFont('Helv');
+  const { size } = op;
+  const pictures = op.texts.map((_, i) => op.pictures?.[i] ?? null);
+  const images = pictures.map((picture) => (picture ? addPicture(change, picture.data).ref : undefined));
+  const looks = new Map<string, Ref>();
+  setMarks(change, op.where, chosen, (page) => {
+    const [width, height] = upright(view.pageBox(page), view.pageRotate(page));
+    const unit = 1 / userUnit(view, page);
+    const k = Math.min(unit, (height * 0.2) / size);
+    const margin = Math.min(28 * unit, width / 20, height / 20);
+    const line = (width - margin * 2) / k;
+    const texts = op.texts.map((text, i) => (pictures[i] ? '' : text.replaceAll('{pages}', String(all.length)).replaceAll('{page}', String(all.indexOf(page.num) + 1))));
+    const key = JSON.stringify([texts, num(line)]);
+    let look = looks.get(key);
+    if (!look) {
+      const bytes = texts.map((text) => encodeWith(font, text) ?? invalid(NEEDS_PICTURE));
+      const [left, middle, right] = bytes.map((text, i) => pictures[i]?.width ?? textWidth(font, text, size));
+      // Smaller letters when the three texts would run into each other.
+      const need = middle ? middle + 2 * (Math.max(left, right) + (left || right ? size : 0)) : left + right + (left && right ? size : 0);
+      const fit = Math.min(1, line / need);
+      const parts = bytes.map((text, i) => {
+        const x = [0, (line - middle * fit) / 2, line - right * fit][i];
+        const picture = pictures[i];
+        if (picture) return `q ${num(picture.width * fit)} 0 0 ${num(picture.height * fit)} ${num(x)} ${num(-size * 0.25 * fit)} cm /Im${i} Do Q`;
+        return text ? `BT ${rgb(op.color, 'rg')} /Helv ${num(size * fit)} Tf ${num(x)} 0 Td ${stringSource(text)} Tj ET` : '';
+      });
+      const top = Math.max(size, ...pictures.map((picture) => picture?.height ?? 0));
+      looks.set(key, (look = change.add(markLook(drawing(parts.filter(Boolean).join('\n'), [0, -size * 0.25, line, top], {
+        Font: dict({ Helv: font.font }), ...(op.pictures ? { XObject: dict(Object.fromEntries(images.map((image, i) => [`Im${i}`, image]))) } : {}),
+      }), op.texts.join('\t')))));
+    }
+    const y = op.where === 'header' ? height - margin - size * 0.72 * k : margin;
+    return { look, content: placing(op.where === 'header' ? 'Header' : 'Footer', view, page, [k, 0, 0, k, margin, y], op.where) };
+  });
+}
+
 function addWatermark(change: Change, op: PdfOp & { kind: 'addWatermark' }): void {
   const { view } = change;
   const chosen = new Set(pagesOf(view, op.pages).map((page) => page.num));
@@ -3226,6 +3310,94 @@ function addWatermark(change: Change, op: PdfOp & { kind: 'addWatermark' }): voi
     const [a, b] = [cos * k, sin * k];
     return { look, content: placing('Watermark', view, page, [a, b, -b, a, (width - wide * a + high * b) / 2, (height - wide * b - high * a) / 2], 'watermark') };
   });
+}
+
+// ----- flatten -----
+
+const FLAT = 'FileStudioFlat';
+
+/** The drawing an annotation shows now (its number), or null when it shows none. */
+function lookOf(view: View, a: Dict): Ref | null {
+  let look = view.dict(a.raw('AP'))?.raw('N');
+  if (!(view.value(look) instanceof Stream)) {
+    const state = view.at(a, 'AS');
+    look = state instanceof Name ? view.dict(look)?.raw(state.name) : undefined;
+  }
+  return look instanceof Ref && view.value(look) instanceof Stream ? look : null;
+}
+
+/** Where a drawing stands on the page: its box, turned by its own matrix, fills the box of the annotation (PDF 32000, 12.5.5). */
+function lookPlace(view: View, look: Dict, rect: PdfRect): number[] {
+  const box = view.rect(look.raw('BBox')) ?? [0, 0, 0, 0];
+  const m = view.numbers(look.raw('Matrix')) ?? [1, 0, 0, 1, 0, 0];
+  const corners = [[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]].map(([x, y]) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]);
+  const [xs, ys] = [corners.map(([x]) => x), corners.map(([, y]) => y)];
+  const [x1, y1, x2, y2] = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+  if (x1 === x2 || y1 === y2) return [1, 0, 0, 1, rect[0], rect[1]]; // (as pdf.js)
+  const [w, h] = [(rect[2] - rect[0]) / (x2 - x1), (rect[3] - rect[1]) / (y2 - y1)];
+  return [w, 0, 0, h, rect[0] - x1 * w, rect[1] - y1 * h];
+}
+
+/** The drawings of comments and fields are placed by the page itself; the comments and fields go. Refused when a page would look different. */
+function flatten(change: Change, op: PdfOp & { kind: 'flatten' }): void {
+  const { view } = change;
+  checkPages(view);
+  const root = view.root();
+  const form = view.dict(root.dict.raw('AcroForm'));
+  if (op.fields && view.at(form, 'NeedAppearances') === true) return blocked('This form asks every program to draw its fields itself, so the file has no sure picture of them. FileStudio cannot flatten it.');
+  const plan = new Map<number, { look: Ref; at: number[] }[]>();
+  const comments: string[] = [];
+  view.pages().forEach((page, i) => {
+    const list: { look: Ref; at: number[] }[] = [];
+    const left: PdfRect[] = [];
+    for (const id of view.annots(page.num)) {
+      const a = id === null ? null : view.dict(view.object(id));
+      const rect = view.rect(a?.raw('Rect'));
+      if (id === null || !a || !rect || isHidden(view, id)) continue;
+      const field = isName(view.at(a, 'Subtype'), 'Widget');
+      const info = field ? null : readAnnot(view, id);
+      const goes = field ? op.fields : op.comments && !!info?.own && !info.replyTo && info.type !== 'note' && info.type !== 'link';
+      const look = lookOf(view, a);
+      if (!goes) {
+        if (look || (info && info.type !== 'link')) left.push(rect); // (a reader draws a comment without a picture itself)
+        continue;
+      }
+      if (info) comments.push(info.id);
+      if (!look) {
+        const node = field ? fieldOf(view, id) : null;
+        const { name: title, value } = node ? readField(view, node, new Map()) : { name: '', value: '' };
+        if (value) return blocked(`The field “${title}” on page ${i + 1} has a value, but the file has no picture of it. Fill the field in again, then flatten.`);
+        continue;
+      }
+      if (a.has('OC')) return blocked(`Page ${i + 1} has a field or comment on a layer that can be switched off. FileStudio cannot flatten it.`);
+      if (left.some((box) => box[0] < rect[2] && rect[0] < box[2] && box[1] < rect[3] && rect[1] < box[3])) return blocked(`On page ${i + 1} something to flatten lies over a comment or field that stays. It would go behind it, so nothing was flattened.`);
+      const stream = view.dict(look)!;
+      // (some programs leave out what a drawing on the page needs)
+      if (!isName(view.at(stream, 'Subtype'), 'Form') || !stream.has('Resources')) change.edit(look.num, { Subtype: name('Form'), ...(stream.has('Resources') ? {} : { Resources: dict({}) }) });
+      list.push({ look, at: lookPlace(view, stream, rect) });
+    }
+    if (list.length) plan.set(page.num, list);
+  });
+  if (!comments.length && !(op.fields && form)) return invalid('There is nothing to flatten in this PDF.');
+  overPages(change, (page) => plan.has(page.num), (page, of, stream) => {
+    const known = view.dict(view.dict(view.pageValue(page, 'Resources'))?.raw('XObject'));
+    const drawings: Record<string, Obj> = {};
+    let next = 1;
+    const content = plan.get(page.num)!.map(({ look, at }) => {
+      while (known?.has(FLAT + next)) next++;
+      drawings[FLAT + next] = look;
+      return `q ${at.map(num).join(' ')} cm /${FLAT}${next++} Do Q`;
+    });
+    return { placed: [...PAGE_MARKS.flatMap((mark) => of(MARK_NAMES[mark])), ...of(FLAT), stream(FLAT, content.join('\n'))], drawings };
+  });
+  if (comments.length) deleteAnnots(change, comments);
+  if (!op.fields) return;
+  for (const page of change.view.pages()) {
+    const list = change.view.list(view.dict(change.view.object(page.num))?.raw('Annots'));
+    const kept = list.filter((item) => !isName(view.at(view.dict(item), 'Subtype'), 'Widget'));
+    if (kept.length < list.length) setAnnots(change, page.num, kept);
+  }
+  change.edit(root.num, { AcroForm: undefined });
 }
 
 /** Copies one value (a font) with all it uses. */
@@ -3271,8 +3443,7 @@ function extractPages(view: View, ids: string[]): Uint8Array {
   const more = catalogWith(null, dict({}), view, copied, (value) => copyLoose(view, value, sink));
   if (more.AcroForm instanceof Dict && da !== null) more.AcroForm = more.AcroForm.with({ DA: da });
   objects[0] = dict({ Type: name('Catalog'), Pages: refOf(2), ...keep, ...more });
-  const info = view.dict(view.file.trailer.raw('Info'));
-  const title = view.at(info, 'Title');
+  const title = view.at(view.dict(view.info()), 'Title');
   const head = latin1('%PDF-1.7\n%\xe2\xe3\xcf\xd3\n');
   if (title instanceof Str) objects.push(dict({ Title: title }));
   const body = writeObjects(
@@ -3659,6 +3830,138 @@ function deleteFields(change: Change, ids: string[]): void {
 
 const plainBytes = (buf: Buffer): Uint8Array => new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 
+// ===== OPS: DOCUMENT PROPERTIES =====
+// They can stand in two places: the info dictionary, and a description in XML (XMP) that newer programs and archive files (PDF/A)
+// use. Both have to say the same. The XML is changed as text: only the elements of the changed properties are taken out and written new.
+
+const PROPERTIES = { title: 'Title', author: 'Author', subject: 'Subject', keywords: 'Keywords' } as const;
+const PROPERTY_KEYS = Object.keys(PROPERTIES) as (keyof PdfProperties)[];
+const NS_DC = 'http://purl.org/dc/elements/1.1/';
+const NS_PDF = 'http://ns.adobe.com/pdf/1.3/';
+const NS_RDF = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#';
+const XMP_NAMES: Record<keyof PdfProperties, [space: string, name: string]> = { title: [NS_DC, 'title'], author: [NS_DC, 'creator'], subject: [NS_DC, 'description'], keywords: [NS_PDF, 'Keywords'] };
+
+const xmlText = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const plainXml = (xml: string): string =>
+  xml.replace(/<[^>]*>/g, '').replace(/&(?:#(\d{1,7})|#x([\da-f]{1,6})|(lt|gt|amp|quot|apos));/gi, (all, dec, hex, word) => {
+    const code = dec ? Number(dec) : hex ? parseInt(hex, 16) : { lt: 60, gt: 62, amp: 38, quot: 34, apos: 39 }[String(word).toLowerCase()];
+    return code && code <= 0x10ffff ? String.fromCodePoint(code) : all;
+  }).trim();
+
+/** The XML description, or null when the file has none. Undefined: FileStudio cannot read it safely. */
+function readXmp(view: View): { num: number; stream: Stream; text: string } | null | undefined {
+  const ref = view.root().dict.raw('Metadata');
+  const stream = view.value(ref);
+  if (stream === null) return null;
+  try {
+    const data = stream instanceof Stream && ref instanceof Ref ? unpack(stream, (v) => view.value(v), 4_000_000) : null;
+    if (!data) return undefined;
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data);
+    const spaces = new Map<string, string>();
+    for (const [, prefix, a, b] of text.matchAll(XMLNS)) {
+      if ((spaces.get(prefix) ?? a ?? b) !== (a ?? b) || spaces.size > 200) return undefined;
+      spaces.set(prefix, a ?? b);
+    }
+    // (comments, CDATA and a DOCTYPE could hide what a search in the text finds)
+    return !text.includes('<!') && /<\/[\w.-]+:RDF\s*>/.test(text) ? { num: (ref as Ref).num, stream: stream as Stream, text } : undefined;
+  } catch {
+    return undefined; // (not UTF-8, or not unpacked)
+  }
+}
+const XMLNS = /xmlns:([\w.-]+)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')/g;
+/** The prefixes a namespace has in the XML. */
+const prefixesOf = (text: string, space: string): string[] => [...new Set([...text.matchAll(XMLNS)].filter((m) => (m[2] ?? m[3]) === space).map((m) => m[1]))];
+const escaped = (text: string): string => text.replace(/[.-]/g, '\\$&');
+/** Where the elements with this name stand, and what is in them. */
+function elementsOf(text: string, tag: string): { from: number; to: number; inner: string }[] {
+  const out: { from: number; to: number; inner: string }[] = [];
+  const start = new RegExp(`<${escaped(tag)}(?:\\s(?:[^<>"']|"[^"<]*"|'[^'<]*')*)?>`, 'g');
+  for (let m = start.exec(text); m; m = start.exec(text)) {
+    const empty = m[0].endsWith('/>');
+    const inner = m.index + m[0].length;
+    const end = empty ? inner : text.indexOf(`</${tag}`, inner);
+    const to = empty ? inner : text.indexOf('>', end) + 1;
+    if (end < 0 || !to) break;
+    out.push({ from: m.index, to, inner: text.slice(inner, end) });
+    start.lastIndex = to;
+  }
+  return out;
+}
+const attributeOf = (tag: string): RegExp => new RegExp(`\\s${escaped(tag)}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'g');
+
+function xmpValue(text: string, key: keyof PdfProperties): string {
+  const [space, local] = XMP_NAMES[key];
+  for (const prefix of prefixesOf(text, space)) {
+    const inner = elementsOf(text, `${prefix}:${local}`)[0]?.inner;
+    if (inner !== undefined) {
+      const items = [...inner.matchAll(/<[\w.-]+:li(?:\s[^<>]*)?>([^<]*)</g)];
+      if (!items.length) return plainXml(inner);
+      if (key === 'author') return items.map((m) => plainXml(m[1])).join('; ');
+      return plainXml((items.find((m) => m[0].includes('x-default')) ?? items[0])[1]);
+    }
+    const value = attributeOf(`${prefix}:${local}`).exec(text);
+    if (value) return plainXml(value[1] ?? value[2]);
+  }
+  return '';
+}
+
+function readProperties(view: View): PdfProperties {
+  const info = view.dict(view.info());
+  const xmp = readXmp(view);
+  const read = (key: keyof PdfProperties): string => (view.at(info, PROPERTIES[key]) instanceof Str ? decodeText(view.at(info, PROPERTIES[key])).trim() : xmp ? xmpValue(xmp.text, key) : '');
+  return { title: read('title'), author: read('author'), subject: read('subject'), keywords: read('keywords') };
+}
+
+/** The description with other values for these properties. */
+function changeXmp(text: string, values: Partial<PdfProperties>): string {
+  const [rdf] = prefixesOf(text, NS_RDF);
+  let out = text;
+  const drop = (space: string, local: string): void => {
+    for (const prefix of prefixesOf(text, space)) {
+      for (const { from, to } of elementsOf(out, `${prefix}:${local}`).reverse()) out = out.slice(0, from) + out.slice(to);
+      out = out.replace(/<[\w.:-]+\s(?:[^<>"']|"[^"<]*"|'[^'<]*')*>/g, (tag) => tag.replace(attributeOf(`${prefix}:${local}`), ''));
+    }
+  };
+  const lines: string[] = [];
+  for (const key of PROPERTY_KEYS) {
+    const value = values[key];
+    if (value === undefined) continue;
+    drop(...XMP_NAMES[key]);
+    if (key === 'keywords') drop(NS_DC, 'subject');
+    if (!value) continue;
+    const list = (kind: string, items: string[]): string => `<${rdf}:${kind}>${items.map((item) => `<${rdf}:li${kind === 'Alt' ? ' xml:lang="x-default"' : ''}>${xmlText(item)}</${rdf}:li>`).join('')}</${rdf}:${kind}>`;
+    if (key === 'title') lines.push(`<dc:title>${list('Alt', [value])}</dc:title>`);
+    else if (key === 'subject') lines.push(`<dc:description>${list('Alt', [value])}</dc:description>`);
+    else if (key === 'author') lines.push(`<dc:creator>${list('Seq', [value])}</dc:creator>`);
+    else lines.push(`<pdf:Keywords>${xmlText(value)}</pdf:Keywords>`, `<dc:subject>${list('Bag', value.split(/[,;]/).map((word) => word.trim()).filter(Boolean))}</dc:subject>`);
+  }
+  if (!lines.length) return out;
+  const about = new RegExp(`\\s${escaped(rdf)}:about\\s*=\\s*("[^"]*"|'[^']*')`).exec(out)?.[1] ?? '""';
+  const end = [...out.matchAll(new RegExp(`</${escaped(rdf)}:RDF\\s*>`, 'g'))].at(-1)!.index;
+  return `${out.slice(0, end)}<${rdf}:Description ${rdf}:about=${about} xmlns:dc="${NS_DC}" xmlns:pdf="${NS_PDF}">${lines.join('')}</${rdf}:Description>\n${out.slice(end)}`;
+}
+
+function setProperties(change: Change, op: PdfOp & { kind: 'setProperties' }): void {
+  const { view } = change;
+  const now = readProperties(view);
+  const keys = PROPERTY_KEYS.filter((key) => op[key] !== undefined && op[key] !== now[key]);
+  if (!keys.length) return;
+  const xmp = readXmp(view);
+  if (xmp !== null) {
+    const values = Object.fromEntries(keys.map((key) => [key, op[key]]));
+    const text = xmp && prefixesOf(xmp.text, NS_RDF).length === 1 ? changeXmp(xmp.text, values) : '';
+    // What is written has to be read again as it was meant: else the XML has a form FileStudio does not know.
+    if (!text || PROPERTY_KEYS.some((key) => xmpValue(text, key) !== (values[key] ?? xmpValue(xmp!.text, key)))) return blocked('This PDF has a description (XMP) FileStudio cannot change safely, so its properties stay as they are.');
+    const data = Buffer.from(text, 'utf8');
+    change.set(xmp!.num, new Stream(xmp!.stream.dict.with({ Filter: undefined, DecodeParms: undefined, Length: data.length }), data));
+  }
+  const changes = Object.fromEntries(keys.map((key) => [PROPERTIES[key], op[key] ? encodeText(op[key]) : undefined]));
+  const ref = view.info();
+  if (ref instanceof Ref && view.value(ref) instanceof Dict) change.edit(ref.num, changes);
+  else change.set(TRAILER, dict({ Info: change.add((view.dict(ref) ?? dict({})).with(changes)) }));
+  change.propertiesChanged = true;
+}
+
 // ===== CHECKING AN OP =====
 
 const LIMIT = { ids: 20_000, points: 150_000, text: 100_000, author: 200, stamp: 300, title: 1000, files: 200, options: 1000 };
@@ -3734,6 +4037,8 @@ const optionsOf = (v: unknown): string[] => {
   const list = v.map((item) => textOf(item, 500).replace(/\s+/g, ' ').trim());
   return list.includes('') || new Set(list).size !== list.length ? invalid('Every entry of a dropdown needs a text of its own.') : list;
 };
+/** One line without spaces at its ends, so that it is read again as it was typed. */
+const propertyOf = (v: unknown): string => textOf(v, 5000).replace(/[\s\x00-\x1f]+/g, ' ').trim();
 const FIELD_LOOK = { label: (v: unknown) => textOf(v, 1000).trim(), required: flag, multiline: flag, size: (v: unknown) => numberIn(v, 0, 144), options: optionsOf };
 
 function parseOp(raw: Raw): PdfOp {
@@ -3744,7 +4049,7 @@ function parseOp(raw: Raw): PdfOp {
       return { kind, id: idText(raw.id), value, ...optional<{ picture: PdfTextPicture }>(raw, { picture: pictureOf }) };
     }
     case 'addMarkup': {
-      const more = (v: unknown): { page: string; quads: number[] }[] => (Array.isArray(v) && v.length <= 1000 ? v.map((part: Raw | null) => ({ page: idText(part?.page), quads: quadsOf(part?.quads) })) : invalid());
+      const more = (v: unknown): { page: string; quads: number[] }[] => (Array.isArray(v) && v.length <= 2000 ? v.map((part: Raw | null) => ({ page: idText(part?.page), quads: quadsOf(part?.quads) })) : invalid());
       return { kind, page: idText(raw.page), style: oneOf(raw.style, 'highlight', 'underline', 'strikeout'), quads: quadsOf(raw.quads), color: colorOf(raw.color), ...optional(raw, { more, opacity: opacityOf, text: noteText, ...STAMP }) };
     }
     case 'addText':
@@ -3801,8 +4106,17 @@ function parseOp(raw: Raw): PdfOp {
       if (!text.trim() || /[\r\n]/.test(text)) return invalid('A watermark needs a text of one line.');
       return { kind, pages: idList(raw.pages), text, color: colorOf(raw.color), opacity: opacityOf(raw.opacity), diagonal: flag(raw.diagonal), scale: numberIn(raw.scale, 0.1, 1), ...optional<{ picture: PdfTextPicture }>(raw, { picture: pictureOf }) };
     }
+    case 'addHeader': {
+      const three = <T>(v: unknown, check: (item: unknown) => T): T[] => (Array.isArray(v) && v.length === 3 ? v.map(check) : invalid());
+      const texts = three(raw.texts, (v) => textOf(v, 300));
+      if (!texts.some((text) => text.trim()) || texts.some((text) => /[\x00-\x1f]/.test(text))) return invalid('A header or footer needs a text of one line.');
+      const pictures = (v: unknown): (PdfTextPicture | null)[] => three(v, (item) => (item === null ? null : pictureOf(item)));
+      const op = { kind, pages: idList(raw.pages), where: oneOf<'header' | 'footer'>(raw.where, 'header', 'footer'), texts, size: numberIn(raw.size, 4, 72), color: colorOf(raw.color), ...optional<{ pictures: (PdfTextPicture | null)[] }>(raw, { pictures }) };
+      if (op.pictures?.some((picture, i) => picture && /\{pages?\}/.test(texts[i]))) return invalid('FileStudio cannot write the page number together with these letters. Put {page} in another part of the line.');
+      return op;
+    }
     case 'removeMarks':
-      return { kind, what: oneOf<PdfPageMark>(raw.what, 'numbers', 'watermark') };
+      return { kind, what: oneOf(raw.what, ...PAGE_MARKS) };
     case 'addBookmark':
       return { kind, title: titleOf(raw.title), page: idText(raw.page), at: pairOf(raw.at), parent: idOrNull(raw.parent), before: idOrNull(raw.before) };
     case 'changeBookmark':
@@ -3836,6 +4150,10 @@ function parseOp(raw: Raw): PdfOp {
       return { kind, ids: idList(raw.ids), dx: place(raw.dx), dy: place(raw.dy) };
     case 'deleteFields':
       return { kind, ids: idList(raw.ids) };
+    case 'flatten':
+      return { kind, comments: flag(raw.comments), fields: flag(raw.fields) };
+    case 'setProperties':
+      return { kind, ...optional<PdfProperties>(raw, { title: propertyOf, author: propertyOf, subject: propertyOf, keywords: propertyOf }) };
   }
 }
 
@@ -3861,6 +4179,7 @@ function runOp(change: Change, op: PdfOp): void {
     case 'duplicatePages': return duplicatePages(change, op.pages);
     case 'addNumbers': return addNumbers(change, op);
     case 'addWatermark': return addWatermark(change, op);
+    case 'addHeader': return addHeader(change, op);
     case 'removeMarks': return setMarks(change, op.what, new Set(), () => invalid());
     case 'addBookmark': return addBookmark(change, op);
     case 'changeBookmark': return changeBookmark(change, op);
@@ -3877,6 +4196,8 @@ function runOp(change: Change, op: PdfOp): void {
     case 'changeField': return changeField(change, op);
     case 'moveFields': return moveFields(change, [...new Set(op.ids)], op.dx, op.dy);
     case 'deleteFields': return deleteFields(change, [...new Set(op.ids)]);
+    case 'setProperties': return setProperties(change, op);
+    case 'flatten': return flatten(change, op);
   }
 }
 
@@ -3935,6 +4256,10 @@ function changedObjects(view: View): [num: number, value: Obj][] {
     }
   });
   for (const [id, value] of changed) {
+    if (id === TRAILER) {
+      see(value);
+      continue;
+    }
     if (id >= file.next || same(value, file.get(id))) continue;
     out.push([id, value]);
     see(value);
@@ -3966,6 +4291,8 @@ function buildFile(view: View, onYield?: () => void): Buffer {
   for (const [key, value] of file.trailer.map) {
     if (!['Size', 'Prev', 'XRefStm', 'Type', 'W', 'Index', 'Length', 'Filter', 'DecodeParms', 'DL', 'F', 'FFilter', 'FDecodeParms'].includes(key)) trailer[key] = value;
   }
+  const info = view.info();
+  if (info !== null) trailer.Info = info;
   trailer.Prev = file.startXref;
   const id = file.trailer.raw('ID');
   if (Array.isArray(id) && id.length === 2) {
@@ -4014,6 +4341,7 @@ function checkBuilt(view: View, bytes: Uint8Array, onYield?: () => void): void {
   onYield?.();
   if (JSON.stringify(readContents(after)) !== JSON.stringify(readContents(view))) fail('its comments or form');
   if (JSON.stringify(bookmarkModel(after)) !== JSON.stringify(bookmarkModel(view))) fail('its bookmarks');
+  if (JSON.stringify(readProperties(after)) !== JSON.stringify(readProperties(view))) fail('its properties');
 }
 
 // ===== ENGINE =====
@@ -4024,6 +4352,7 @@ interface StepData {
   touched: number[];
   pagesChanged: boolean;
   bookmarksChanged: boolean;
+  propertiesChanged: boolean;
 }
 
 function userName(): string {
@@ -4055,12 +4384,12 @@ class PdfEngine implements EditEngine<PdfOp, PdfChange> {
     const change = new Change(this.file, this.objects, this.next);
     try {
       runOp(change, op);
-      if (!change.before.size || !(change.touched.size || change.pagesChanged || change.bookmarksChanged)) {
+      if (!change.before.size || !(change.touched.size || change.pagesChanged || change.bookmarksChanged || change.propertiesChanged)) {
         restore(this.objects, change.before);
         return null;
       }
       const after = new Map([...change.before.keys()].map((id) => [id, this.objects.get(id)!]));
-      const data: StepData = { before: change.before, after, touched: [...change.touched], pagesChanged: change.pagesChanged, bookmarksChanged: change.bookmarksChanged };
+      const data: StepData = { before: change.before, after, touched: [...change.touched], pagesChanged: change.pagesChanged, bookmarksChanged: change.bookmarksChanged, propertiesChanged: change.propertiesChanged };
       const step = { label: LABELS[op.kind], change: this.change(data), undo: data };
       this.next = change.next; // numbers are not used twice, also not after an undo
       return step;
@@ -4086,9 +4415,9 @@ class PdfEngine implements EditEngine<PdfOp, PdfChange> {
     return new View(this.file, this.objects);
   }
 
-  private change({ touched, pagesChanged, bookmarksChanged }: StepData): PdfChange {
+  private change({ touched, pagesChanged, bookmarksChanged, propertiesChanged }: StepData): PdfChange {
     const view = this.view();
-    return { ...(pagesChanged ? { pages: pageInfos(view) } : {}), ...(pagesChanged || bookmarksChanged ? { bookmarks: bookmarkModel(view).bookmarks } : {}), contents: readContents(view, new Set(touched)) };
+    return { ...(pagesChanged ? { pages: pageInfos(view) } : {}), ...(pagesChanged || bookmarksChanged ? { bookmarks: bookmarkModel(view).bookmarks } : {}), ...(propertiesChanged ? { properties: readProperties(view) } : {}), contents: readContents(view, new Set(touched)) };
   }
 
   model(): PdfEditModel {
@@ -4096,7 +4425,7 @@ class PdfEngine implements EditEngine<PdfOp, PdfChange> {
     const xfa = xfaReason(view);
     const sums = calculated(view);
     this.id ??= createHash('sha256').update(this.file.buf).digest('hex');
-    return { file: { size: this.file.buf.length, id: this.id }, pages: pageInfos(view), contents: readContents(view), ...bookmarkModel(view), author: userName(), ...(sums.length ? { calculated: sums } : {}), ...(xfa ? { formLocked: xfa, pagesLocked: xfa } : {}) };
+    return { file: { size: this.file.buf.length, id: this.id }, pages: pageInfos(view), contents: readContents(view), ...bookmarkModel(view), properties: readProperties(view), author: userName(), ...(sums.length ? { calculated: sums } : {}), ...(xfa ? { formLocked: xfa, pagesLocked: xfa } : {}) };
   }
 
   /**

@@ -128,6 +128,30 @@ test('save pages as a new PDF: as they are now; not over the open file; messages
   assert.equal(Buffer.compare(file.disk(), base), 0);
 });
 
+test('save a page as a picture and the text as a file: only a real PNG, never over an open file or without a question', async () => {
+  const file = await editing(F.rich(), { connected: true });
+  const dir = path.dirname(file.uri.fsPath);
+  const png = new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAEklEQVR42mP8z4APMOGVHbHSAEEsAROxCnMTAAAAAElFTkSuQmCC', 'base64'));
+  const picture = path.join(dir, 'page.png');
+  T.saveDialog.answer = async () => vscode.Uri.file(picture);
+  for (const wrong of [{ format: 'png', page: 2 }, { format: 'png', page: 'x', data: png }, { format: 'png', page: 2, data: new Uint8Array([60, 115, 118, 103]) }, { format: 'png', page: 2, data: 'iVBOR' }, { format: 'txt', text: '' }, { format: 'txt', text: 5 }, { format: 'html', text: 'a' }]) file.panel.send({ type: 'savePdfAs', ...wrong });
+  file.panel.send({ type: 'savePdfAs', format: 'png', page: 2, data: png });
+  await waitFor(() => fs.existsSync(picture) && fs.statSync(picture).size === png.length, 5000, 'the picture');
+  const asked = () => T.calls.filter((c) => c[0] === 'saveDialog');
+  assert.equal(asked().length, 1);
+  assert.match(JSON.stringify(asked()[0]), /-page-2\.png/);
+  // A name without the ending that is there with it already is not replaced.
+  fs.writeFileSync(path.join(dir, 'notes.txt'), 'old');
+  T.saveDialog.answer = async () => vscode.Uri.file(path.join(dir, 'notes'));
+  file.panel.send({ type: 'savePdfAs', format: 'txt', text: 'new' });
+  await waitFor(() => T.calls.some((c) => /already exists/.test(JSON.stringify(c))), 5000, 'the reason');
+  assert.equal(fs.readFileSync(path.join(dir, 'notes.txt'), 'utf8'), 'old');
+  T.saveDialog.answer = async () => vscode.Uri.file(path.join(dir, 'text.txt'));
+  file.panel.send({ type: 'savePdfAs', format: 'txt', text: 'été தமிழ்\nline 2\n' });
+  await waitFor(() => fs.existsSync(path.join(dir, 'text.txt')) && fs.statSync(path.join(dir, 'text.txt')).size > 0, 5000, 'the text');
+  assert.equal(fs.readFileSync(path.join(dir, 'text.txt'), 'utf8'), 'été தமிழ்\nline 2\n');
+});
+
 test('split: every part is a new file of the same version; nothing is replaced; wrong messages do nothing', async () => {
   const base = F.rich();
   const file = await editing(base, { connected: true });

@@ -562,7 +562,10 @@ export type WebviewMessage =
   /** (0.2.5) pptx: the slide show starts or ends. A page cannot fill the screen itself: the host takes VS Code's Zen Mode for it. */
   | { type: 'present'; on: boolean }
   /** (0.2.5) pdf: save each part as a new PDF. The host asks for the folder and makes the names. */
-  | { type: 'splitPages'; parts: { pages: string[]; title?: string }[] };
+  | { type: 'splitPages'; parts: { pages: string[]; title?: string }[] }
+  /** (0.2.5) pdf: a picture of one page (its number, PNG), or the text of the pages, as a file. The host asks where. */
+  | { type: 'savePdfAs'; format: 'png'; page: number; data: Uint8Array }
+  | { type: 'savePdfAs'; format: 'txt'; text: string };
 
 // ===== IMPLEMENTATION =====
 
@@ -1552,6 +1555,14 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
       if (kind !== 'pdf' || !Array.isArray(parts) || !parts.length || parts.length > 500) return undefined;
       const valid = parts.every((part) => isPageList(part?.pages) && (part.title === undefined || (typeof part.title === 'string' && part.title.length <= 1000)));
       return valid ? { type: 'splitPages', parts: parts.map(({ pages, title }) => ({ pages: [...pages], ...(title === undefined ? {} : { title }) })) } : undefined;
+    }
+    case 'savePdfAs': {
+      if (kind !== 'pdf') return undefined;
+      const { data, text } = raw;
+      if (raw.format === 'txt') return typeof text === 'string' && text.length > 0 && text.length <= MAX_DIAGRAM_IMAGE_LENGTH ? { type: 'savePdfAs', format: 'txt', text } : undefined;
+      const page = toInt(raw.page, 1, 1_000_000);
+      const valid = raw.format === 'png' && page !== undefined && data instanceof Uint8Array && data.length <= MAX_DIAGRAM_IMAGE_LENGTH && pictureExtensions(data)?.[0] === 'png';
+      return valid ? { type: 'savePdfAs', format: 'png', page, data } : undefined;
     }
     case 'pickSlides':
       return kind === 'pptx' ? { type: 'pickSlides' } : undefined;
@@ -10079,6 +10090,7 @@ export class PdfViewerProvider extends EngineEditorProvider<PdfOutcome> {
       if (msg.type === 'ready') await sendContent();
       else if (msg.type === 'extractPages') await this.extractPages(document, msg.pages);
       else if (msg.type === 'splitPages') await this.splitPages(document, msg.parts);
+      else if (msg.type === 'savePdfAs') await this.savePart(document, msg);
       else await handleCommonMessage(session, msg, { allowLocal: true });
     });
     const sendContent = this.connect(document, session, (outcome, editState) => {
@@ -10092,28 +10104,45 @@ export class PdfViewerProvider extends EngineEditorProvider<PdfOutcome> {
     });
   }
 
-  /** Writes some pages, as they are now, into a new PDF. The open file is never the target. */
+  /** Asks for the place of a new file and writes it. An open file is never the target. Undefined: the user stopped. */
+  private async saveNew(document: EngineDocument<PdfOutcome>, ending: string, ext: string, dialog: vscode.SaveDialogOptions, data: Uint8Array): Promise<vscode.Uri | undefined> {
+    const { dir, name } = path.posix.parse(document.uri.path);
+    let target = await vscode.window.showSaveDialog({ defaultUri: document.uri.with({ path: path.posix.join(dir, `${name}${ending}.${ext}`), query: '', fragment: '' }), ...dialog });
+    if (!target) return undefined;
+    if (!target.path.toLowerCase().endsWith(`.${ext}`)) {
+      target = target.with({ path: `${target.path}.${ext}` });
+      // The dialog asked about the name without the extension.
+      if (await vscode.workspace.fs.stat(target).then(() => true, () => false)) throw new EngineRefusal('blocked', `${path.posix.basename(target.path)} already exists. Choose another name.`);
+    }
+    if ([...engineDocs.keys()].some((open) => sameUri(vscode.Uri.parse(open), target!))) throw new EngineRefusal('blocked', 'The file is open here. Choose another name.');
+    await vscode.workspace.fs.writeFile(target, data);
+    return target;
+  }
+
+  /** A picture of a page or the text, made by the page. */
+  private async savePart(document: EngineDocument<PdfOutcome>, msg: MessageOf<'savePdfAs'>): Promise<void> {
+    const what = msg.format === 'png' ? `page ${msg.page}` : 'the text';
+    try {
+      const target = msg.format === 'png'
+        ? await this.saveNew(document, `-page-${msg.page}`, 'png', { filters: { 'PNG picture': ['png'] }, saveLabel: 'Save Picture', title: `Save ${what} as a picture` }, msg.data)
+        : await this.saveNew(document, '', 'txt', { filters: { Text: ['txt'] }, saveLabel: 'Save Text', title: 'Save the text of the PDF' }, new TextEncoder().encode(msg.text));
+      if (target) void vscode.window.showInformationMessage(`Saved ${what} as ${path.posix.basename(target.path)}.`);
+    } catch (err) {
+      if (!isEngineRefusal(err)) logError(`[pdf] Could not save ${what} of ${document.fileName}`, err);
+      void vscode.window.showErrorMessage(`FileStudio did not save ${what}: ${errorMessageOf(err)}`);
+    }
+  }
+
+  /** Writes some pages, as they are now, into a new PDF. */
   private async extractPages(document: EngineDocument<PdfOutcome>, pages: string[]): Promise<void> {
     try {
       const { data } = await document.queue.run(async () => {
         if (!document.engine?.read) throw new EngineRefusal('blocked', EDIT_TEXT.notAvailable);
         return (await document.engine.read({ kind: 'extract', pages })) as { data: Uint8Array };
       });
-      const { dir, name } = path.posix.parse(document.uri.path);
-      let target = await vscode.window.showSaveDialog({
-        defaultUri: document.uri.with({ path: path.posix.join(dir, `${name}-pages.pdf`), query: '', fragment: '' }),
-        filters: { PDF: ['pdf'] },
-        saveLabel: 'Save Pages',
-        title: pages.length === 1 ? 'Save the page as a new PDF' : `Save ${pages.length} pages as a new PDF`,
-      });
+      const title = pages.length === 1 ? 'Save the page as a new PDF' : `Save ${pages.length} pages as a new PDF`;
+      const target = await this.saveNew(document, '-pages', 'pdf', { filters: { PDF: ['pdf'] }, saveLabel: 'Save Pages', title }, data);
       if (!target) return;
-      if (!target.path.toLowerCase().endsWith('.pdf')) {
-        target = target.with({ path: `${target.path}.pdf` });
-        // The dialog asked about the name without the extension.
-        if (await vscode.workspace.fs.stat(target).then(() => true, () => false)) throw new EngineRefusal('blocked', `${path.posix.basename(target.path)} already exists. Choose another name.`);
-      }
-      if ([...engineDocs.keys()].some((open) => sameUri(vscode.Uri.parse(open), target!))) throw new EngineRefusal('blocked', 'The file is open here. Choose another name.');
-      await vscode.workspace.fs.writeFile(target, data);
       const answer = await vscode.window.showInformationMessage(`Saved ${pages.length === 1 ? '1 page' : `${pages.length} pages`} as ${path.posix.basename(target.path)}.`, 'Open');
       if (answer === 'Open') await vscode.commands.executeCommand('vscode.openWith', target, VIEW_TYPES.pdf);
     } catch (err) {

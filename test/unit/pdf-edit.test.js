@@ -541,7 +541,7 @@ test('one mark over two pages is one step', async () => {
 // ----- 0.2.5 part 3: shapes, stamps, links, more for pages -----
 
 /** The texts of a page with their place and direction. */
-const pageText = (bytes, n = 1) => seen(bytes, async (doc) => (await (await doc.getPage(n)).getTextContent()).items.filter((i) => i.str.trim()).map((i) => ({ text: i.str, at: i.transform.slice(4).map(Math.round), turn: Math.round((Math.atan2(i.transform[1], i.transform[0]) * 180) / Math.PI) })));
+const pageText = (bytes, n = 1) => seen(bytes, async (doc) => (await (await doc.getPage(n)).getTextContent()).items.filter((i) => i.str.trim()).map((i) => ({ text: i.str, at: i.transform.slice(4).map(Math.round), turn: Math.round((Math.atan2(i.transform[1], i.transform[0]) * 180) / Math.PI), width: i.width })));
 
 test('shapes: rectangle, ellipse, line, arrow; standard annotations, changed again after reopening', async () => {
   for (const layout of Object.values(LAYOUTS)) {
@@ -766,6 +766,52 @@ test('page numbers and watermark: on chosen pages, as the reader sees them, chan
   }
 });
 
+test('header and footer: left, middle, right with page numbers, on turned pages, next to the other marks; changed, taken out, reopened', async () => {
+  for (const layout of Object.values(LAYOUTS)) {
+    const base = F.rich(layout);
+    const engine = await open(base);
+    const start = engine.model();
+    const ids = start.pages.map((p) => p.id);
+    const header = (more) => run(engine, { kind: 'addHeader', pages: ids, where: 'header', texts: ['Report', '', '{page} / {pages}'], size: 10, color: red, ...more });
+    header();
+    header({ where: 'footer', texts: ['', '31 Dec 2026', ''], pages: [ids[0], ids[3]] });
+    run(engine, { kind: 'addNumbers', pages: ids, format: '1', start: 1, place: 'bottom-right', size: 10, color: red });
+    assert.deepEqual(engine.model().pages.map((p) => [p.header, p.footer]), ids.map((_, i) => ['Report\t\t{page} / {pages}', i % 3 ? undefined : '\t31 Dec 2026\t']));
+    let bytes = await save(engine, base);
+    const p1 = (await pageText(bytes, 1)).slice(-4);
+    assert.deepEqual(p1.map((t) => t.text), ['Report', '1 / 5', '31 Dec 2026', '1']);
+    assert.ok(p1[0].at[0] === 28 && p1[0].at[1] > 750 && p1[1].at[0] > 550 && Math.abs(p1[2].at[0] - 278) < 6 && p1[2].at[1] === 28, JSON.stringify(p1));
+    const p4 = (await pageText(bytes, 4)).slice(-4); // turned by 90 degrees: the top for the reader is the left side of the page
+    assert.deepEqual([p4[0].text, p4[1].text, p4[0].turn], ['Report', '4 / 5', 90]);
+    assert.ok(p4[0].at[0] < 40 && p4[0].at[1] === 28, JSON.stringify(p4[0]));
+    // Long texts get smaller letters and do not run into each other.
+    header({ texts: ['A long text on the left side of the page', 'A long text in the middle of the page', 'A long text on the right side of the page'], size: 18, pages: [ids[1]] });
+    const [left, middle, right] = (await pageText(await save(engine, base), 2)).slice(-4, -1);
+    assert.ok(left.at[0] + left.width < middle.at[0] && middle.at[0] + middle.width < right.at[0] && right.at[0] + right.width < 585, JSON.stringify([left, middle, right]));
+    assert.equal(engine.model().pages[0].header, undefined, 'only on the chosen pages');
+
+    bytes = await save(engine, base);
+    const again = await open(bytes);
+    assert.deepEqual(again.model(), { ...engine.model(), file: again.model().file });
+    for (const what of ['header', 'numbers', 'footer']) run(again, { kind: 'removeMarks', what });
+    assert.deepEqual(again.model().pages, start.pages);
+    const clean = await save(again, bytes);
+    for (const n of [1, 2, 3, 4, 5]) assert.deepEqual(await pageText(clean, n), await pageText(base, n));
+  }
+});
+
+test('header: letters without a font come as a picture; wrong ones are refused', async () => {
+  const engine = await open(F.rich());
+  const [page] = engine.model().pages.map((p) => p.id);
+  const op = { kind: 'addHeader', pages: [page], where: 'footer', texts: ['வரைவு', '', '{page}'], size: 10, color: red };
+  assert.throws(() => run(engine, op), /did not send a picture/);
+  const pictures = [{ data: png(8, 4), width: 40, height: 12 }, null, null];
+  for (const wrong of [{ where: 'left' }, { texts: ['', ' ', ''] }, { texts: ['a\tb', '', ''] }, { texts: ['a'] }, { texts: ['வ{page}', '', ''], pictures }, { pictures: [null] }, { size: 900 }, { pages: [] }]) assert.throws(() => run(engine, { ...op, ...wrong }), (err) => err.code === 'invalid', JSON.stringify(wrong));
+  run(engine, { ...op, pictures });
+  assert.equal(engine.model().pages[0].footer, 'வரைவு\t\t{page}');
+  assert.equal((await pageText(await save(engine, F.rich()), 1)).at(-1).text, '1');
+});
+
 test('numbers stand right on a page with a crop box, large units, content that leaves the drawing state changed, or no content', async () => {
   const page = (more) => `<< /Type /Page /Parent 2 0 R ${more} >>`;
   const contents = [
@@ -814,6 +860,174 @@ test('a page whose content closes more than it opened, or that cannot be read, g
     assert.throws(() => run(engine, op), (err) => err.code === 'blocked' && /page 2/.test(err.message));
     assert.equal(Buffer.compare(Buffer.from((await engine.snapshot().build(RUN)).bytes), base), 0);
     assert.ok(run(engine, { ...op, pages: [a] }));
+  }
+});
+
+// ----- flatten -----
+
+/** F.rich without the values no picture in the file belongs to. */
+const flatBase = (layout) => {
+  const bytes = F.rich(layout);
+  if (layout.layout === 'stream') return null;
+  return Buffer.from(bytes.toString('latin1').replace('/V (read only)', '              ').replace('/V [(Tamil)] /I [0]', '                   ').replace('/V (in)', '       '), 'latin1');
+};
+
+test('flatten: comments and fields are drawn by the page, at their place, with their text; the rest stays; undone, reopened, with other marks', async () => {
+  for (const layout of Object.values(LAYOUTS)) {
+    const base = flatBase(layout);
+    if (!base) continue;
+    const engine = await open(base);
+    const [one, two, , four] = engine.model().pages.map((p) => p.id);
+    run(engine, { kind: 'addNumbers', pages: [one], format: '1', start: 7, place: 'bottom-left', size: 10, color: red });
+    run(engine, { kind: 'addText', page: one, rect: [300, 200, 500, 240], text: 'Flat text', color: red });
+    run(engine, { kind: 'addText', page: four, rect: [100, 100, 130, 300], text: 'Turned text', color: red, rotate: 90 });
+    run(engine, { kind: 'addMarkup', page: two, style: 'highlight', quads: [72, 700, 160, 700, 72, 686, 160, 686], color: [1, 1, 0], text: 'a comment' });
+    run(engine, { kind: 'addNote', page: one, at: [400, 500], text: 'stays' });
+    run(engine, { kind: 'addReply', id: engine.model().contents.find((c) => c.id === two).annots.find((a) => a.own).id, text: 'an answer' });
+    const name_ = engine.model().contents[0].fields.find((f) => f.name === 'name');
+    run(engine, { kind: 'setField', id: name_.id, value: 'Kumar' });
+    const before = engine.model();
+    const textBefore = await seen(await save(engine, base), async (doc) => (await (await doc.getPage(1)).getAnnotations()).length);
+    const step = run(engine, { kind: 'flatten', comments: true, fields: true });
+    assert.equal(step.label, 'Flatten');
+    const flat = engine.model();
+    assert.deepEqual(flat.contents.flatMap((c) => c.fields), []);
+    assert.deepEqual(flat.contents.flatMap((c) => c.annots.map((a) => a.text)).sort(), ['', 'An old note', 'stays'], 'the note, and the comments of another program');
+    const bytes = await save(engine, base);
+    const texts = await pageText(bytes, 1);
+    assert.deepEqual(texts.slice(-4).map((t) => t.text), ['7', 'Kumar', '4', 'Flat text'], '(4: the mark of a radio button)');
+    assert.ok(Math.abs(texts.at(-1).at[0] - 302) < 4 && texts.at(-1).at[1] > 222 && texts.at(-1).at[1] < 240, JSON.stringify(texts.at(-1)));
+    const turned = (await pageText(bytes, 4)).at(-1);
+    assert.deepEqual([turned.text, turned.turn], ['Turned text', 90]);
+    assert.ok(turned.at[0] > 100 && turned.at[0] < 130 && Math.abs(turned.at[1] - 102) < 4, JSON.stringify(turned));
+    assert.ok(await seen(bytes, async (doc) => (await doc.getFieldObjects()) === null && (await (await doc.getPage(1)).getAnnotations()).length < textBefore));
+    // Later marks and a second flatten keep the first one.
+    const again = await open(bytes);
+    assert.deepEqual(again.model(), { ...flat, file: again.model().file });
+    run(again, { kind: 'addText', page: one, rect: [300, 100, 500, 140], text: 'Second', color: red });
+    run(again, { kind: 'flatten', comments: true, fields: false });
+    run(again, { kind: 'removeMarks', what: 'numbers' });
+    assert.deepEqual((await pageText(await save(again, bytes), 1)).slice(-3).map((t) => t.text), ['4', 'Flat text', 'Second']);
+    assert.throws(() => run(again, { kind: 'flatten', comments: true, fields: true }), /nothing to flatten/);
+    engine.undo(step);
+    assert.deepEqual(engine.model(), before);
+    engine.redo(step);
+    assert.deepEqual(engine.model(), flat);
+  }
+});
+
+test('flatten is refused with the reason when the page would look different; nothing is changed then', async () => {
+  const refused = async (base, text, prepare = () => {}, what = { comments: true, fields: true }) => {
+    const engine = await open(base);
+    prepare(engine);
+    const before = JSON.stringify(engine.model());
+    const bytes = await save(engine, base);
+    assert.throws(() => run(engine, { kind: 'flatten', ...what }), (err) => text.test(err.message), String(text));
+    assert.equal(JSON.stringify(engine.model()), before);
+    assert.equal(Buffer.compare(Buffer.from(await save(engine, base)), Buffer.from(bytes)), 0);
+  };
+  await refused(F.rich(), /“name” on page 1 has a value, but the file has no picture/);
+  await refused(F.write(['<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /NeedAppearances true >> >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300] >>', '<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>', '<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [10 10 90 30] >>']), /draw its fields itself/);
+  await refused(F.rich(), /nothing to flatten/, undefined, { comments: true, fields: false });
+  // An own highlight over the highlight of another program, which stays: it would go behind it.
+  await refused(F.rich(), /page 2 something to flatten lies over/, (engine) => run(engine, { kind: 'addMarkup', page: engine.model().pages[1].id, style: 'highlight', quads: [72, 736, 160, 736, 72, 716, 160, 716], color: red }), { comments: true, fields: false });
+  const engine = await open(F.rich());
+  assert.throws(() => run(engine, { kind: 'flatten', comments: 1, fields: true }), { code: 'invalid' });
+});
+
+// ----- document properties -----
+
+/** What pdf.js reads: the info dictionary and the XML description. */
+const about = (bytes) => seen(bytes, async (doc) => {
+  const { info, metadata } = await doc.getMetadata();
+  return { info: [info.Title, info.Author, info.Subject, info.Keywords], xmp: metadata && ['dc:title', 'dc:creator', 'dc:description', 'pdf:keywords', 'dc:subject'].map((key) => metadata.get(key)), raw: metadata?.getRaw() };
+});
+const tree = (more = '') => ['<< /Type /Catalog /Pages 2 0 R /Metadata 4 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300] >>', `<< /Type /Page /Parent 2 0 R ${more}>>`];
+const xmpFile = (xml, trailer = '') => F.write([...tree(), { dict: '/Type /Metadata /Subtype /XML', data: Buffer.from(xml) }, '<< /Title (Old) /Producer (P) >>'], { trailer });
+const RDF = 'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"';
+const packet = (inner) => `<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF ${RDF}>${inner}</rdf:RDF></x:xmpmeta><?xpacket end="w"?>`;
+
+test('document properties: set, changed, taken out, undone; a file without any gets its first ones; the rest of the file stays', async () => {
+  for (const layout of Object.values(LAYOUTS)) {
+    const base = F.rich(layout);
+    const engine = await open(base);
+    const before = engine.model();
+    const values = { title: 'Yearly (report) 2026', author: 'தமிழ் Asha', subject: 'été', keywords: 'one, two' };
+    const step = run(engine, { kind: 'setProperties', ...values, title: '  Yearly (report)\n2026 ' });
+    assert.deepEqual(step.change, { properties: values, contents: [] });
+    let bytes = await save(engine, base);
+    assert.deepEqual((await about(bytes)).info, Object.values(values));
+    const again = await open(bytes);
+    assert.deepEqual(again.model(), { ...engine.model(), file: again.model().file });
+    run(again, { kind: 'setProperties', author: '' });
+    assert.equal(run(again, { kind: 'setProperties', title: values.title }), null, 'nothing new');
+    bytes = await save(again, bytes);
+    assert.deepEqual((await about(bytes)).info.map((v) => v || ''), [values.title, '', values.subject, values.keywords]);
+    engine.undo(step);
+    assert.deepEqual(engine.model(), before);
+    assert.equal(Buffer.compare(Buffer.from((await engine.snapshot().build(RUN)).bytes), base), 0);
+    engine.redo(step);
+    run(engine, { kind: 'addPage', like: before.pages[0].id, before: null });
+    await save(engine, base);
+    const part = await open(engine.read({ kind: 'extract', pages: [before.pages[0].id] }).data);
+    assert.equal(part.model().properties.title, values.title);
+  }
+  const engine = await open(F.rich());
+  for (const wrong of [{ title: 5 }, { author: 'x'.repeat(5001) }, { keywords: 'a\0b' }]) assert.throws(() => run(engine, { kind: 'setProperties', ...wrong }), { code: 'invalid' });
+});
+
+test('document properties: the XML description says the same afterwards, in every form it can have', async () => {
+  const forms = {
+    elements: packet(`<rdf:Description rdf:about="uuid:1" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:pdf="http://ns.adobe.com/pdf/1.3/" xmlns:xmp="http://ns.adobe.com/xap/1.0/"><dc:title><rdf:Alt><rdf:li xml:lang="de">Alt</rdf:li><rdf:li xml:lang="x-default">Old &amp; &#x201c;good&#8221;</rdf:li></rdf:Alt></dc:title><dc:creator><rdf:Seq><rdf:li>A</rdf:li><rdf:li>B</rdf:li></rdf:Seq></dc:creator><dc:subject><rdf:Bag><rdf:li>old</rdf:li></rdf:Bag></dc:subject><pdf:Keywords>old</pdf:Keywords><xmp:CreatorTool>Tool</xmp:CreatorTool></rdf:Description>`),
+    attributes: packet(`<rdf:Description rdf:about='uuid:1' xmlns:q="http://purl.org/dc/elements/1.1/" xmlns:pdf="http://ns.adobe.com/pdf/1.3/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" q:title="Old &amp; &#x201c;good&#8221;" pdf:Keywords='old' xmp:CreatorTool="Tool"/><rdf:Description rdf:about='uuid:1' xmlns:q="http://purl.org/dc/elements/1.1/"><q:creator><rdf:Seq><rdf:li>A; B</rdf:li></rdf:Seq></q:creator><q:description/></rdf:Description>`),
+  };
+  for (const [form, xml] of Object.entries(forms)) {
+    const base = xmpFile(xml); // no info dictionary
+    const engine = await open(base);
+    assert.deepEqual(engine.model().properties, { title: 'Old & “good”', author: 'A; B', subject: '', keywords: 'old' }, form);
+    run(engine, { kind: 'setProperties', title: 'New <b> & "c"', subject: 'About தமிழ்' });
+    let bytes = await save(engine, base);
+    let now = await about(bytes);
+    assert.deepEqual([now.info[0], now.info[2]], ['New <b> & "c"', 'About தமிழ்']);
+    const titleOf = (value) => (typeof value === 'string' ? value : value['x-default'] ?? Object.values(value)[0]);
+    assert.equal(titleOf(now.xmp[0]), 'New <b> & "c"');
+    assert.match(now.raw, /Tool/);
+    assert.equal((now.raw.match(/:title/g) ?? []).length, 2, 'one title, opened and closed');
+    assert.ok(now.raw.includes('rdf:about="uuid:1"') || now.raw.includes("rdf:about='uuid:1'"));
+    run(engine, { kind: 'setProperties', title: '', author: 'Asha', keywords: 'one, two; three' });
+    bytes = await save(engine, base);
+    now = await about(bytes);
+    assert.doesNotMatch(now.raw, /:title/);
+    assert.deepEqual([now.xmp[1], now.xmp[3], now.xmp[4]].map(String), ['Asha', 'one, two; three', 'one,two,three']);
+    assert.deepEqual((await open(bytes)).model().properties, { title: '', author: 'Asha', subject: 'About தமிழ்', keywords: 'one, two; three' });
+  }
+  // The info dictionary of the file is changed, not replaced.
+  const base = xmpFile(forms.elements, '/Info 5 0 R');
+  const engine = await open(base);
+  assert.equal(engine.model().properties.title, 'Old');
+  run(engine, { kind: 'setProperties', title: 'New' });
+  assert.match(Buffer.from((await save(engine, base)).subarray(base.length)).toString('latin1'), /5 0 obj\s*<< \/Title \(New\) \/Producer \(P\) >>/);
+});
+
+test('document properties: a description that is not safe to change refuses the change with the reason; a hostile one takes no time', async () => {
+  const good = '<rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"/>';
+  const bad = { doctype: `<!DOCTYPE a [<!ENTITY b "c">]>${packet(good)}`, comment: packet(`<!-- <dc:title>x</dc:title> -->${good}`), text: 'nothing', utf16: Buffer.from(packet(good), 'utf16le'), twice: packet(`${good}<rdf:Description xmlns:dc="urn:other"/>`), noend: packet('').replace('</rdf:RDF>', '') };
+  for (const [form, xml] of Object.entries(bad)) {
+    const base = xmpFile(xml);
+    const engine = await open(base);
+    assert.throws(() => run(engine, { kind: 'setProperties', title: 'a' }), (err) => err.code === 'blocked' && /XMP/.test(err.message), form);
+    assert.equal(Buffer.compare(Buffer.from((await engine.snapshot().build(RUN)).bytes), base), 0);
+  }
+  for (const part of ['<dc:title ', '<dc:title>', '<dc:title a="', ' xmlns:dc="http://purl.org/dc/elements/1.1/"', '<rdf:li>', 'dc:title= ', 'a']) {
+    const engine = await open(xmpFile(packet(good + part.repeat(Math.floor(3e6 / part.length)))));
+    const start = performance.now();
+    engine.model();
+    try {
+      run(engine, { kind: 'setProperties', title: 'a' });
+    } catch (err) {
+      assert.equal(err.code, 'blocked');
+    }
+    assert.ok(performance.now() - start < 3000, `${part}: ${performance.now() - start} ms`);
   }
 });
 

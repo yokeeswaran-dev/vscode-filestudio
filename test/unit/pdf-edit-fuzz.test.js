@@ -36,7 +36,7 @@ function randomOp(rnd, model, other) {
   const text = pick(WORDS);
   const mark = pick(model.bookmarks);
   const own = pick(fields.filter((f) => f.own));
-  switch (Math.floor(rnd() * 30)) {
+  switch (Math.floor(rnd() * 33)) {
     case 0:
     case 1: {
       const f = pick(fields);
@@ -83,7 +83,13 @@ function randomOp(rnd, model, other) {
     case 19:
       return pages.length ? { kind: 'addWatermark', pages, text: pick(['DRAFT', 'été (1)']), color, opacity: 0.2, diagonal: rnd() < 0.5, scale: between(0.2, 1) } : null;
     case 20:
-      return rnd() < 0.5 ? { kind: 'removeMarks', what: pick(['numbers', 'watermark']) } : null;
+      return rnd() < 0.5 ? { kind: 'removeMarks', what: pick(['numbers', 'watermark', 'header', 'footer']) } : null;
+    case 30:
+      return pages.length ? { kind: 'addHeader', pages, where: pick(['header', 'footer']), texts: [pick(['', 'été (1)']), pick(['{page} / {pages}', 'My long title of this file']), pick(['', '31 Dec 2026'])], size: between(6, 30), color } : null;
+    case 32:
+      return rnd() < 0.3 ? { kind: 'flatten', comments: true, fields: rnd() < 0.3 } : null;
+    case 31:
+      return { kind: 'setProperties', [pick(['title', 'author', 'subject', 'keywords'])]: pick(['', 'My (own) file', 'தமிழ் <&> "x"', 'one, two']) };
     case 21:
       return { kind: 'addBookmark', title: pick(WORDS), page: page.id, at: [x, y], parent: rnd() < 0.5 ? null : (mark?.id ?? null), before: null };
     case 22:

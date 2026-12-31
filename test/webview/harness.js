@@ -660,7 +660,7 @@ function pdfHost(fileName, build) {
  */
 function pdfEditHost(fileName, build, opts = {}) {
   const host = pdfHost(fileName, build);
-  Object.assign(host, { editState: opts.editState || { editable: true, kinds: ['pdfEdit'] }, version: 0, minBase: 0, editing: false, ops: [], refused: [], extracted: [], split: [], flushed: [], drafts: 0, undoStack: [], redoStack: [] });
+  Object.assign(host, { editState: opts.editState || { editable: true, kinds: ['pdfEdit'] }, version: 0, minBase: 0, editing: false, ops: [], refused: [], extracted: [], split: [], saved: [], flushed: [], drafts: 0, undoStack: [], redoStack: [] });
   const base = host.receive.bind(host);
   const run = { purpose: 'save', onYield() {} };
   host.bytes = async () => {
@@ -724,6 +724,9 @@ function pdfEditHost(fileName, build, opts = {}) {
         return [{ type: 'engineReadResult', reqId: msg.reqId, version: host.version, result: host.engine.read(msg.query) }];
       case 'extractPages':
         host.extracted.push(host.engine.read({ kind: 'extract', pages: msg.pages }).data);
+        return [];
+      case 'savePdfAs':
+        host.saved.push(msg);
         return [];
       case 'splitPages':
         host.split.push(msg.parts);

@@ -6983,6 +6983,15 @@ body.vscode-high-contrast-light #app.pdf-app {
   isolation: isolate;
 }
 /* (over the sign that pdf.js shows on a page while it is drawn, z-index 5) */
+/* A page of text that is laid out only to be measured. */
+.pe-measure {
+  position: fixed;
+  z-index: -1;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
 .pe-layer {
   position: absolute;
   z-index: 6;

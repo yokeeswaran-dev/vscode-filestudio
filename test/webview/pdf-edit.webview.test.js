@@ -655,6 +655,127 @@ H.suite('pdf editing', ({ test }) => {
     assert.ok(mark.rect[2] - mark.rect[0] < 80 && mark.rect[0] > 110, 'only the word');
   }));
 
+  test('F23 mark all matches of Find: on every page, turned and cropped ones too, as the mark by hand; once only; one undo', edited('find.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    const press23 = () => view.page.click('.pdf-findbar [aria-label="Mark all matches"]');
+    const said = (part) => view.page.waitForFunction((t) => document.querySelector('.pdf-say').textContent.includes(t), {}, part);
+    const marks = () => host.engine.model().contents.map((c) => c.annots.filter((a) => a.own && a.type === 'highlight'));
+    await view.page.focus('.pdf-container');
+    await press(view, 'Control+f');
+    await press23();
+    await said('Type the text');
+    await view.page.type('.pdf-find-input', 'needle');
+    await press23(); // (the search is still running)
+    await sent(view, 1);
+    await said('Marked 5 matches');
+    assert.equal(host.ops.length, 1);
+    const all = marks();
+    assert.deepEqual(all.map((list) => list.length), [1, 1, 1, 1, 1]);
+    // The same place as the mark by hand: pdf.js selects the match on the first page, H marks it.
+    const quads = all[0][0].quads;
+    await view.eval(() => document.querySelector('.pdfViewer .page[data-page-number="1"] .textLayer .highlight').classList.add('selected'));
+    await view.page.focus('.pdf-container');
+    await press(view, 'h');
+    await sent(view, 2);
+    near(marks()[0][1].quads, quads, 1.5);
+    await press(view, 'Control+z');
+    await drawn(view);
+    // Where the word stands in the file: after "Page 1 ", 18 points high. Page 3 is cropped, 4 and 5 are turned.
+    for (const [i, [mark]] of all.entries()) near(mark.rect, [134, i === 2 ? 196 : 716, 188, i === 2 ? 215 : 735], 4);
+    await press23();
+    await said('marked already');
+    assert.equal(marks().flat().length, 5);
+    await view.eval(() => document.querySelector('.pdf-find-input').select());
+    await view.page.keyboard.type('Zebra');
+    await press23();
+    await said('nothing to mark');
+    await reopened(host);
+    await undoAll(view, host, before);
+    await view.page.click('.pdf-modes [data-label="Preview"]');
+    await view.page.waitForFunction(() => !document.querySelector('.pdf-findbar [aria-label="Mark all matches"]'));
+  }, () => Buffer.from(F.rich().toString('latin1').replace('/MediaBox [0 0 400 300]', '/CropBox [9 90 400 300]'), 'latin1')));
+
+  test('F24 flatten: every kind of comment and the form look exactly the same afterwards, on turned and cropped pages too; one undo', edited('flat.pdf', {}, async (view, host) => {
+    const { page } = view;
+    const before = await host.bytes();
+    const menu = async (part) => {
+      await pageTool(view, 'More');
+      await view.eval((t) => [...document.querySelectorAll('.pe-menu [role="menuitem"]')].find((b) => b.textContent.includes(t)).click(), part);
+    };
+    const pictures = async () => {
+      const out = [];
+      for (const n of [1, 3, 4]) {
+        await thumb(view, n);
+        const have = host.saved.length;
+        await menu(`page ${n} as a picture`);
+        for (let i = 0; host.saved.length === have && i < 1500; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+        out.push(Buffer.from(host.saved.at(-1).data).toString('base64'));
+      }
+      return out;
+    };
+    await openPages(view);
+    const old = await pictures();
+    await menu('Flatten');
+    await page.waitForSelector('.pe-dialog');
+    assert.match(await text(view, '.pe-dialog'), /Comments made with FileStudio \(\d\d\).*Form fields \(7\).*hides nothing/s);
+    await okay(view);
+    await sent(view, 1);
+    assert.deepEqual(host.refused, []);
+    assert.deepEqual(host.engine.model().contents.flatMap((c) => [...c.fields, ...c.annots.filter((a) => a.own)]), []);
+    assert.equal(await view.eval(() => document.querySelectorAll('.pe-field').length), 0);
+    const now = await pictures();
+    // pdf.js smooths the letters of a comment with colours at their edges and those of a page without: that must not count, so
+    // the mean brightness of 3 x 3 dots is compared. Equal pictures give 9, letters that stand one dot (0.36 pt) away 85.
+    const differ = await view.eval(async (pairs) => {
+      const pixels = async (data) => {
+        const bitmap = await createImageBitmap(new Blob([Uint8Array.fromBase64(data)], { type: 'image/png' }));
+        const ctx = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
+        ctx.drawImage(bitmap, 0, 0);
+        const { data: d, width: w, height: hh } = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+        const grey = Float32Array.from({ length: w * hh }, (_, i) => (d[i * 4] + d[i * 4 + 1] + d[i * 4 + 2]) / 3);
+        return grey.map((v, i) => (i < w || i >= w * (hh - 1) ? v : (grey[i - w - 1] + grey[i - w] + grey[i - w + 1] + grey[i - 1] + v + grey[i + 1] + grey[i + w - 1] + grey[i + w] + grey[i + w + 1]) / 9));
+      };
+      const out = [];
+      for (const [a, b] of pairs) {
+        const [x, y] = [await pixels(a), await pixels(b)];
+        let [most, ink] = [0, 0];
+        for (let i = 0; i < x.length; i++) {
+          most = Math.max(most, Math.abs(x[i] - y[i]));
+          if (x[i] < 200) ink++;
+        }
+        out.push([x.length === y.length, Math.round(most), ink > 20000]);
+      }
+      return out;
+    }, old.map((data, i) => [data, now[i]]));
+    for (const [same, most, ink] of differ) assert.ok(same && most <= 25 && ink, JSON.stringify(differ));
+    await reopened(host);
+    await undoAll(view, host, before);
+  }, async () => {
+    const base = Buffer.from(F.rich().toString('latin1').replace('/MediaBox [0 0 400 300]', '/CropBox [9 90 400 300]').replace('/V (read only)', '              '), 'latin1');
+    const host = H.pdfEditHost('a.pdf', async () => base);
+    await host.receive({ type: 'startEdit' });
+    const { pages, contents: [{ fields }] } = host.engine.model();
+    const run = (op) => host.engine.apply(host.engine.parse(op));
+    const color = [0.9, 0.1, 0.2];
+    for (const name of ['name', 'address', 'country', 'langs', 'agree']) {
+      const f = fields.find((x) => x.name === name);
+      run({ kind: 'setField', id: name === 'agree' ? f.boxes[0].id : f.id, value: { country: 'fr', langs: ['Hindi'], agree: true }[name] ?? 'Hello (one)\u0020two' });
+    }
+    for (const { id, rotate } of [pages[0], pages[2], pages[3]]) {
+      const own = { page: id, color, date: 1e12 };
+      run({ kind: 'addMarkup', ...own, style: 'highlight', quads: [72, 216, 180, 216, 72, 196, 180, 196], opacity: 0.6 });
+      run({ kind: 'addMarkup', ...own, style: 'highlight', quads: [120, 210, 220, 210, 120, 190, 220, 190], color: [1, 1, 0] });
+      run({ kind: 'addMarkup', ...own, style: 'underline', quads: [72, 186, 180, 186, 72, 166, 180, 166] });
+      run({ kind: 'addInk', ...own, paths: [[230, 100, 260, 150, 300, 110, 330, 170]], width: 6, opacity: 0.5 });
+      run({ kind: 'addShape', ...own, shape: 'ellipse', points: [250, 200, 380, 280], width: 3, opacity: 0.4, fill: [0, 0.5, 1] });
+      run({ kind: 'addShape', ...own, shape: 'arrow', points: [30, 110, 200, 160], width: 2 });
+      run({ kind: 'addText', ...own, rect: [60, 230, 200, 290], text: 'Text (box)\nfür dich', rotate });
+      run({ kind: 'addStamp', ...own, at: [300, 140], text: 'Approved\n31 Dec 2026', rotate });
+      run({ kind: 'addImage', page: id, rect: [20.3, 100.7, 71.9, 131.1], data: new Uint8Array(PNG), rotate });
+    }
+    return host.bytes();
+  }));
+
   // ----- F3 -----
   test('F3 text box: click, type, click away; change text and style; reopen and change it again', edited('text.pdf', {}, async (view, host) => {
     const before = await host.bytes();
@@ -1428,6 +1549,116 @@ H.suite('pdf editing', ({ test }) => {
       [{ pages: ids.slice(0, 4), title: 'First part' }, { pages: ids.slice(4), title: 'Last part' }],
     ]);
     assert.equal(host.ops.length, 0);
+  }));
+
+  test('F20 header and footer: the dialog, page numbers in it, letters without a font, changed, taken away; undo', edited('header.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    const pages = () => host.engine.model().pages;
+    const shown = (part) => view.page.waitForFunction((t) => document.querySelector('.pdfViewer .page .textLayer').textContent.includes(t), {}, part);
+    const open = async () => {
+      await pageTool(view, 'More');
+      await view.eval(() => [...document.querySelectorAll('.pe-menu [role="menuitem"]')].find((b) => b.textContent.includes('Header')).click());
+      await view.page.waitForSelector('.pe-dialog');
+    };
+    const insert = (name) => view.eval((n) => [...document.querySelectorAll('.pe-dialog [aria-label="Insert"] button')].find((b) => b.textContent === n).click(), name);
+    const okOff = () => view.eval(() => document.querySelector('.pe-dialog-buttons .fv-btn').disabled);
+    await openPages(view);
+    await open();
+    assert.equal(await okOff(), true, 'nothing typed yet');
+    await fill(view, '.pe-dialog [aria-label="Left"]', 'அறிக்கை');
+    await insert('Page number');
+    assert.equal(await okOff(), true);
+    assert.match(await text(view, '.pe-dialog-error'), /another part of the line/);
+    await fill(view, '.pe-dialog [aria-label="Left"]', 'அறிக்கை');
+    await view.page.focus('.pe-dialog [aria-label="Centre"]');
+    await insert('File name');
+    await fill(view, '.pe-dialog [aria-label="Right"]', 'Page ');
+    await insert('Page number');
+    await view.page.keyboard.type(' of ');
+    await insert('Number of pages');
+    await okay(view);
+    await sent(view, 1);
+    assert.deepEqual(pages().map((p) => p.header), Array(5).fill('அறிக்கை\theader.pdf\tPage {page} of {pages}'));
+    await shown('Page 1 of 5');
+    await open();
+    assert.equal(await view.eval(() => document.querySelector('.pe-dialog [aria-label="Right"]').value), 'Page {page} of {pages}', 'the dialog shows what is there');
+    await view.page.select('.pe-dialog [aria-label="Place"]', 'footer');
+    assert.equal(await view.eval(() => document.querySelector('.pe-dialog [aria-label="Right"]').value), '');
+    await fill(view, '.pe-dialog [aria-label="Centre"]', 'Internal');
+    await fill(view, '.pe-dialog [aria-label="Pages"]', '1, 3');
+    await okay(view);
+    await sent(view, 2);
+    assert.deepEqual(pages().map((p) => p.footer), ['\tInternal\t', undefined, '\tInternal\t', undefined, undefined]);
+    await shown('Internal');
+    await reopened(host);
+    await open();
+    await view.page.click('.pe-dialog-buttons .fv-btn-secondary');
+    await sent(view, 3);
+    assert.ok(pages().every((p) => p.header === undefined));
+    assert.deepEqual(host.refused, []);
+    await reopened(host);
+    await undoAll(view, host, before);
+  }));
+
+  test('F21 save a page as a picture and the text as a file, with the last change in it', edited('export.pdf', {}, async (view, host) => {
+    const { page } = view;
+    const menu = async (part) => {
+      await pageTool(view, 'More');
+      await view.eval((t) => [...document.querySelectorAll('.pe-menu [role="menuitem"]')].find((b) => b.textContent.includes(t)).click(), part);
+    };
+    const saved = async (n) => {
+      for (let i = 0; host.saved.length < n && i < 300; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+      return host.saved[n - 1];
+    };
+    await openPages(view);
+    await thumb(view, 4); // turned by 90 degrees
+    // The change is on its way when the picture is asked for.
+    await pageTool(view, 'Turn right');
+    await menu('page 4 as a picture');
+    const { data, ...rest } = await saved(1);
+    assert.deepEqual(rest, { type: 'savePdfAs', format: 'png', page: 4 });
+    assert.deepEqual([...data.subarray(0, 4)], [137, 80, 78, 71]);
+    const size = Buffer.from(data).readUInt32BE(16) / Buffer.from(data).readUInt32BE(20);
+    const [x1, y1, x2, y2] = host.engine.model().pages[3].box;
+    near([size], [(x2 - x1) / (y2 - y1)], 0.01);
+    assert.equal(Math.round((Buffer.from(data).readUInt32BE(16) / (x2 - x1)) * 72), 200, 'dots per inch');
+    await menu('text of all pages');
+    const { text: all } = await saved(2);
+    assert.ok(all.startsWith('Page 1 needle\nsome (more) text\n\nPage 2 '), JSON.stringify(all.slice(0, 60)));
+    await page.keyboard.down('Shift');
+    await thumb(view, 5);
+    await page.keyboard.up('Shift');
+    await menu('text of 2 pages');
+    assert.ok((await saved(3)).text.length < all.length);
+    assert.deepEqual(host.refused, []);
+  }));
+
+  test('F22 document properties: seen, changed, saved, undone', edited('props.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    const open = async () => {
+      await pageTool(view, 'More');
+      await view.eval(() => [...document.querySelectorAll('.pe-menu [role="menuitem"]')].find((b) => b.textContent.includes('properties')).click());
+      await view.page.waitForSelector('.pe-dialog');
+    };
+    const values = () => view.eval(() => [...document.querySelectorAll('.pe-dialog input')].map((i) => i.value));
+    await openPages(view);
+    await open();
+    assert.deepEqual(await values(), Object.values(host.engine.model().properties));
+    await okay(view);
+    assert.equal(host.ops.length, 0, 'nothing changed');
+    await open();
+    await fill(view, '.pe-dialog [aria-label="Title"]', ' Yearly report ');
+    await fill(view, '.pe-dialog [aria-label="Author"]', 'ஆஷா');
+    await view.page.keyboard.press('Enter');
+    await sent(view, 1);
+    assert.deepEqual(host.ops, [{ kind: 'setProperties', title: 'Yearly report', author: 'ஆஷா' }]);
+    await reopened(host);
+    await open();
+    assert.deepEqual((await values()).slice(0, 2), ['Yearly report', 'ஆஷா']);
+    await view.page.keyboard.press('Escape');
+    await undoAll(view, host, before);
+    await open();
+    assert.deepEqual(await values(), ['', '', '', '']);
   }));
 
   test('F18 crop: with a box on the page and with numbers; what is hidden is said; the whole page again; undo', edited('crop.pdf', {}, async (view, host) => {
