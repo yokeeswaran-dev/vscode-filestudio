@@ -205,3 +205,51 @@ test('addPicture: a picture in the same workspace folder is linked with ../, not
   assert.equal((await picture(opened)).link.src, '../assets/b%20c.png');
   assert.deepEqual(fs.readdirSync(opened.dir), ['a.md']);
 });
+
+// ===== SAVE AS HTML =====
+
+/** Opens a file whose page answers every export at once; `saved(n)` waits for the n-th file. */
+async function openForExport(name) {
+  const opened = await openMd(name, '# A\n');
+  let seen = 0;
+  const { panel } = opened;
+  const page = setInterval(() => {
+    const asked = panel.posted.filter((m) => m.type === 'mdExportRender');
+    for (const m of asked.slice(seen)) panel.send({ type: 'mdExported', id: m.id, html: '<p>x</p>' });
+    seen = asked.length;
+  }, 5);
+  return { ...opened, saved: (n) => waitFor(() => callsOf('info').length >= n, 3000, `file ${n}`), end: () => clearInterval(page) };
+}
+
+test('save as HTML: a second one can start while the message of the first one is still open', async () => {
+  const opened = await openForExport('twice.md');
+  T.infoMessage.answer = () => new Promise(() => {}); // nobody closes it
+  T.saveDialog.answer = () => vscode.Uri.file(path.join(tmp, `twice-${callsOf('saveDialog').length}.html`));
+  try {
+    opened.panel.send({ type: 'mdExport' });
+    await opened.saved(1);
+    await tick(20);
+    opened.panel.send({ type: 'mdExport' });
+    await opened.saved(2);
+    assert.equal(callsOf('saveDialog').length, 2);
+  } finally {
+    opened.end();
+  }
+});
+
+test('save as HTML: a file that was closed, or a page that was loaded again, ends it at once', async () => {
+  for (const how of ['closed', 'loaded again']) {
+    const opened = await openMd('gone.md', '# A\n');
+    T.reset();
+    T.saveDialog.answer = () => {
+      if (how === 'closed') opened.panel.dispose();
+      return vscode.Uri.file(path.join(tmp, 'gone.html'));
+    };
+    opened.panel.send({ type: 'mdExport' });
+    if (how !== 'closed') {
+      await waitFor(() => lastOf(opened.panel, 'mdExportRender'), 3000, 'the request');
+      opened.panel.send({ type: 'ready' });
+    }
+    await waitFor(() => callsOf('errorMessage').length, 3000, how);
+  }
+});

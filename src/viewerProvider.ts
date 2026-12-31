@@ -7225,8 +7225,10 @@ async function saveAsNewFile(source: vscode.Uri, kind: { ext: string; name: stri
       const bytes = await build();
       await vscode.workspace.fs.writeFile(file, bytes);
     });
-    const answer = await vscode.window.showInformationMessage(`Saved a copy as ${path.posix.basename(file.path)}.${kind.note?.() ?? ''}`, 'Open');
-    if (answer === 'Open') await vscode.commands.executeCommand('vscode.open', file);
+    // Not awaited: the message can stay open for hours, and the save is done.
+    void Promise.resolve(vscode.window.showInformationMessage(`Saved a copy as ${path.posix.basename(file.path)}.${kind.note?.() ?? ''}`, 'Open'))
+      .then((answer) => (answer === 'Open' ? vscode.commands.executeCommand('vscode.open', file) : undefined))
+      .catch((err: unknown) => logError(`Could not open ${file.toString(true)}`, err));
   } catch (err) {
     if (!(err instanceof CsvExportError)) logError(`Could not save ${source.toString(true)} as ${what}`, err);
     void vscode.window.showErrorMessage(`FileStudio did not save the copy: ${errorMessageOf(err)}`);
@@ -8242,6 +8244,7 @@ class MarkdownView {
   private onMessage(msg: WebviewMessage): Promise<void> | void {
     switch (msg.type) {
       case 'ready':
+        this.exporting?.done(''); // the page that was asked is gone
         return this.firstEditStateCheck.then(() => this.sendInit());
       case 'toggleTask':
         return this.toggleTask(msg);
@@ -8678,6 +8681,7 @@ class MarkdownView {
     try {
       await saveAsNewFile(document.uri, { ext: 'html', name: 'HTML', what: 'an HTML file', note: () => note }, async () => {
         if (this.mayHoldTyping() && !(await this.requestFlush())) throw new CsvExportError('Your last typing is not in the file yet. Try again.');
+        if (this.session.isDisposed) throw new CsvExportError('The file was closed.');
         const base = `https://${randomBytes(12).toString('hex')}.invalid/`; // not a name that the document can know
         const local: string[] = [];
         const { html, toc } = renderMarkdown(document.getText(), {

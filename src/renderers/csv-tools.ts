@@ -65,8 +65,20 @@ export function csvColumnValues(rows: readonly (readonly string[])[], rowCount: 
   }
   const collator = new Intl.Collator('en', { sensitivity: 'base' });
   const rank = (v: { text: string; num: number | undefined }): number => (v.text === '' ? 2 : v.num !== undefined ? 0 : 1);
-  const list = [...seen.values()].sort((a, b) => rank(a) - rank(b) || (a.num !== undefined && b.num !== undefined ? a.num - b.num : collator.compare(a.text, b.text)));
-  return { values: list.slice(0, max).map(({ text, count }) => ({ text, count })), ...(list.length > max ? { truncated: true as const } : {}) };
+  type Value = { text: string; count: number; num: number | undefined };
+  const order = (a: Value, b: Value): number => rank(a) - rank(b) || (a.num !== undefined && b.num !== undefined ? a.num - b.num : collator.compare(a.text, b.text));
+  // Only the first `max` are listed: sorting all of 300,000 different texts would block the host for seconds.
+  let list: Value[] = [];
+  let last: Value | undefined;
+  for (const v of seen.values()) {
+    if (last && order(v, last) >= 0) continue;
+    list.push(v);
+    if (list.length < 2 * max) continue;
+    list = list.sort(order).slice(0, max);
+    last = list[max - 1];
+  }
+  list = list.sort(order).slice(0, max);
+  return { values: list.map(({ text, count }) => ({ text, count })), ...(seen.size > max ? { truncated: true as const } : {}) };
 }
 
 // ----- facts -----
@@ -219,7 +231,7 @@ function joinBytes(parts: readonly Uint8Array[]): Uint8Array {
 }
 
 /** The widest record of the table and, per column, whether every value is a plain number (then it is written as one). */
-function csvColumns(rows: readonly (readonly string[])[], rowCount: number, delimiter: string): { numeric: boolean[] } {
+async function csvColumns(rows: readonly (readonly string[])[], rowCount: number, delimiter: string, pause: Pause): Promise<{ numeric: boolean[] }> {
   const numeric: boolean[] = [];
   const filled: boolean[] = [];
   for (let r = 0; r < rowCount; r++) {
@@ -234,6 +246,7 @@ function csvColumns(rows: readonly (readonly string[])[], rowCount: number, deli
       filled[c] = true;
       if (!plainNumber(row[c], delimiter)) numeric[c] = false;
     }
+    if (r % PAUSE_ROWS === 0) await pause();
   }
   return { numeric: numeric.map((yes, c) => yes && filled[c]) };
 }
@@ -247,7 +260,7 @@ function plainNumber(text: string, delimiter: string): string | undefined {
 
 /** One object per row, named by row 1. A column that holds only numbers gives numbers (empty = null), others text. */
 async function toJson(rows: readonly (readonly string[])[], rowCount: number, delimiter: string, pause: Pause): Promise<Uint8Array> {
-  const { numeric } = csvColumns(rows, rowCount, delimiter);
+  const { numeric } = await csvColumns(rows, rowCount, delimiter, pause);
   const used = new Set<string>();
   const names = numeric.map((_, c) => {
     const base = (rows[0]?.[c] ?? '').trim() || `Column ${colName(c)}`;
@@ -307,7 +320,7 @@ function mdCell(v: string): string {
 
 /** A GitHub table; columns of numbers are aligned right. */
 async function toMarkdown(rows: readonly (readonly string[])[], rowCount: number, delimiter: string, pause: Pause): Promise<Uint8Array> {
-  const { numeric } = csvColumns(rows, rowCount, delimiter);
+  const { numeric } = await csvColumns(rows, rowCount, delimiter, pause);
   const w = new Chunks();
   const line = (row: readonly string[]): void => {
     for (let c = 0; c < numeric.length; c++) w.add(`| ${mdCell(row[c] ?? '')} `);

@@ -228,4 +228,16 @@ H.suite('markdown: the bigger insert menu and live diagrams (0.2.5)', ({ test })
       await v.after(600);
       assert.equal(host.edits.length, 0);
     }));
+
+  test('R4 Ctrl+Alt+Enter while only the search is open changes nothing', (h) =>
+    open(h, 'a cat b cat\n', async (v, host) => {
+      await v.page.focus('.ProseMirror');
+      await key(v, 'Control+f');
+      await v.page.keyboard.type('cat');
+      await count(v, '1 of 2');
+      await key(v, 'Control+Alt+Enter');
+      await v.after(700);
+      assert.equal(host.edits.length, 0);
+      await count(v, '1 of 2');
+    }));
 });

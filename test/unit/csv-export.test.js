@@ -127,3 +127,22 @@ test('300,000 rows: filter, facts and every format stay fast and give the event 
   assert.ok(pauses >= 180);
   assert.ok(Date.now() - start < 30_000, `${Date.now() - start} ms`);
 });
+
+test('filter values: a cut list is the start of the whole list, in the same order', () => {
+  const rows = [['h'], ...Array.from({ length: 500 }, (_, i) => [['Zoë', 'zoe', 'Ab ', '', '-3', '12', '1.5'][i % 7] + (i % 3 ? String((i * 37) % 101) : '')])];
+  const all = C.csvColumnValues(rows, rows.length, 0, ',', 10000);
+  assert.equal(all.truncated, undefined);
+  for (const max of [1, 2, 7, 50]) {
+    const cut = C.csvColumnValues(rows, rows.length, 0, ',', max);
+    assert.deepEqual(cut, { values: all.values.slice(0, max), truncated: true });
+  }
+});
+
+test('JSON and Markdown: the first look at the columns lets the host do other work too', async () => {
+  const rows = [['h'], ...Array.from({ length: 20000 }, (_, i) => [String(i)])];
+  for (const format of ['json', 'md']) {
+    let pauses = 0;
+    await C.exportCsv(format, rows, rows.length, ',', 's', async () => void pauses++);
+    assert.equal(pauses, 8, format);
+  }
+});

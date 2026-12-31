@@ -191,4 +191,75 @@ H.suite('csv: filter, sort by several columns, facts, save a copy (0.2.5)', ({ t
       assert.equal(host.document.getText(), TEXT);
     });
   });
+
+  test('V6 a filtered range: copy and the status bar leave the hidden rows out; Remove duplicate rows is not sent', (h) => {
+    const host = realHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await rightClick(view, 1, 2);
+      await pick(view, 'Filter…');
+      await view.eval(() => document.querySelector('.fv-filter-item input[data-value="red"]').click());
+      await p.keyboard.press('Enter');
+      await view.settle();
+      await g.goto('A3');
+      await p.keyboard.down('Shift');
+      for (const key of ['ArrowRight', 'ArrowDown']) await p.keyboard.press(key);
+      await p.keyboard.up('Shift');
+      await view.after(400);
+      assert.equal((await g.copy()).text, 'apple\t12\r\napple\t5');
+      assert.match(await view.eval(() => document.querySelector('.fv-status-stats').textContent), /Sum: 17Average/);
+      await rightClick(view, 2, 0);
+      await pick(view, 'Rows', 'Remove duplicate rows…');
+      assert.match(await status(view), /rows hidden by the filter/);
+      assert.equal(host.sent.filter((m) => m.type === 'edit').length, 0);
+    });
+  });
+
+  test('V7 the file is shown again while a filter is on its way: no side has a filter then', (h) => {
+    const host = realHost();
+    const { receive } = host;
+    let again = false;
+    host.receive = async (msg) => {
+      if (msg.type === 'filter' && msg.keep && !again) {
+        again = true;
+        host.panel.send({ type: 'ready' }); // the host posts an init before it reads the filter
+        await tick(50);
+      }
+      return receive(msg);
+    };
+    return h.use(host, {}, async (view) => {
+      await rightClick(view, 1, 2);
+      await pick(view, 'Filter…');
+      await view.eval(() => document.querySelector('.fv-filter-item input[data-value="red"]').click());
+      await view.page.keyboard.press('Enter');
+      await view.settle();
+      assert.equal(again, true);
+      assert.deepEqual((await rowHeads(view)).slice(0, 5), ['1', '2', '3', '4', '5']);
+      await rightClick(view, 1, 0);
+      await pick(view, 'Column facts…');
+      assert.match((await box(view)).text, /Rows \(without row 1\)4/);
+    });
+  });
+
+  test('V8 a long file: Ctrl+Down goes over an empty cell in a hidden row', (h) => {
+    const lines = Array.from({ length: 40000 }, (_, i) => `${i === 30000 ? '' : i},${i > 29000 && i < 31000 ? 'b' : 'a'}`);
+    const host = realHost('n,kind\n' + lines.join('\n') + '\n');
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await rightClick(view, 1, 1);
+      await pick(view, 'Filter…');
+      await view.eval(() => document.querySelector('.fv-filter-item input[data-value="b"]').click()); // row 30002 is "b"
+      await p.keyboard.press('Enter');
+      await view.settle();
+      await g.goto('A3');
+      await p.keyboard.down('Control');
+      await p.keyboard.press('ArrowDown');
+      await p.keyboard.up('Control');
+      const name = () => view.eval(() => document.querySelector('.fv-namebox').value);
+      for (let i = 0; i < 100 && (await name()) === 'A3'; i++) await view.after(100);
+      assert.equal(await name(), 'A40001');
+    });
+  });
 });

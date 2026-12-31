@@ -51,3 +51,14 @@ test('the page: title escaped, a policy that allows only its own styles and data
   assert.match(page, /content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"/);
   assert.doesNotMatch(page, /<script|https?:|url\(|@import/i);
 });
+
+test('a style with a character reference that a browser would not write is not kept', async () => {
+  for (const style of ['background:&#x75;rl(//a.b)', 'background:u&bsol;72l(//a.b)']) assert.equal((await run(`<p style="${style}">a</p>`)).html, '<p>a</p>');
+  assert.equal((await run('<p style="font-family:&quot;A &amp; B&quot;">a</p>')).html, '<p style="font-family:&quot;A &amp; B&quot;">a</p>');
+});
+
+test('an SVG: words in its texts are no attributes; a real attribute is found behind tricks', () => {
+  const ok = (s) => X.pictureDataUrl(new TextEncoder().encode(`<svg xmlns="http://www.w3.org/2000/svg">${s}</svg>`)) !== undefined;
+  for (const s of ['<text>set onclick="go"</text>', '<text>one = "1" javascript: x</text>', '<!-- onload="x" --><path d="M0 0"/>', '<text a="1>2">on="x"</text>']) assert.equal(ok(s), true, s);
+  for (const s of ['<g onload="x"/>', "<g a='>' onload='x'/>", '<g a=">" onload="x"/>', "<!-- ' --><g a=\"'>\" onload=\"x\"/>", '<![CDATA[<!--]]><g onload="x"/><![CDATA[-->]]>', '<?a <!-- ?><g onload="x"/><!-- -->', '<a href="javascript:x"/>', '<text>a</text><script/>', '<g a="\n>"\nonload\n=\n"x"/>', '<g onload="x"']) assert.equal(ok(s), false, s);
+});

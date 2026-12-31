@@ -22,6 +22,8 @@ const ATTRIBUTES = words(
 );
 /** What a style attribute could load something with, or hide that with. */
 const STYLE_LOADS_RE = /url|image|src\(|import|expression|[\\@]|\/\*/i;
+/** A reference that is still there after the page read the value ("&colon;") could hide a scheme or a url(). */
+const HIDING_REF_RE = /&(?!amp;|quot;|lt;|gt;|nbsp;)/;
 const LINK_RE = /^(https?:|mailto:|tel:|ftp:|[^:]*$|[^:]*[/?#])/i;
 
 const NAME_RE = /(\/?)([a-z][a-z0-9-]*)/iy;
@@ -97,7 +99,7 @@ export async function finishMdExport(html: string, source: MdExportSource): Prom
     const keep: string[] = [];
     for (const [name, value] of attrs) {
       if (!ATTRIBUTES.has(name) && !/^aria-[a-z]+$/.test(name)) continue;
-      if (name === 'style' && STYLE_LOADS_RE.test(value.replace(/&\w+;/g, ' '))) continue;
+      if (name === 'style' && (HIDING_REF_RE.test(value) || STYLE_LOADS_RE.test(value.replace(/&\w+;/g, ' ')))) continue;
       keep.push(` ${name}="${value}"`);
     }
     if (tag === 'math') keep.push(' xmlns="http://www.w3.org/1998/Math/MathML"');
@@ -108,8 +110,7 @@ export async function finishMdExport(html: string, source: MdExportSource): Prom
     if (tag === 'a') {
       const index = indexOf(attrs.get('href') ?? '');
       const href = index === undefined ? attrs.get('href') : escapeText(source.link(index) ?? '');
-      // A reference that is still there after the page read the value ("&colon;") could hide a scheme.
-      if (href && LINK_RE.test(href) && !/&(?!amp;|quot;|lt;|gt;|nbsp;)/.test(href)) keep.push(` href="${href}"`);
+      if (href && LINK_RE.test(href) && !HIDING_REF_RE.test(href)) keep.push(` href="${href}"`);
     }
     if (tag === 'img') {
       const src = attrs.get('src') ?? '';
@@ -160,10 +161,13 @@ export function pictureDataUrl(bytes: Uint8Array): string | undefined {
   return type && `data:image/${type};base64,${Buffer.from(bytes).toString('base64')}`;
 }
 
+/** Comments, CDATA, instructions; or a whole tag (kept) with the text behind it. Text may say onclick="…", for example in a diagram. */
+const SVG_TEXT_RE = /(?:<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?(?:\]\]>|$)|<\?[\s\S]*?(?:\?>|$)|(<[^"'<>]*(?:(?:"[^"<]*"|'[^'<]*')[^"'<>]*)*>))[^<]*/g;
+
 /** In an <img> a browser runs no script of an SVG and loads nothing for it; one with a script stays out all the same. */
 function isInertSvg(text: string): boolean {
   if (!/^\uFEFF?\s*(<\?xml|<!--|<!DOCTYPE|<svg[\s>])/i.test(text) || !/<svg[\s>]/i.test(text)) return false;
-  return !/<([^\s<>/=:'"!?]+:)?(script|foreignObject[^>]*\bsrc|iframe|embed|object)[\s>/]|<!ENTITY|[\s"'/]on[a-z]+\s*=\s*["']|(java|vb)script:/i.test(text);
+  return !/<([^\s<>/=:'"!?]+:)?(script|foreignObject[^>]*\bsrc|iframe|embed|object)[\s>/]|<!ENTITY/i.test(text) && !/[\s"'/]on[a-z]+\s*=\s*["']|(java|vb)script:/i.test(text.replace(SVG_TEXT_RE, '$1'));
 }
 
 function inertDataUrl(src: string): boolean {

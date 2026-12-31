@@ -109,4 +109,22 @@ H.suite('markdown: save as HTML (0.2.5)', ({ test }) => {
       }
     });
   });
+
+  test('E2 code words in a label do not take the diagram out of the file; styles, links and comments that could load or run are gone', (h) => {
+    const text = '```mermaid\ngraph LR\n  A["set onclick = \'go()\'"] --> B["javascript: links"]\n```\n\n<!-- c --><p style="background:u\\72l(https://a.invalid/x)">s</p>\n\n<a href="java&#x73;cript:alert(1)">l</a> <a href="data:text/html,x">d</a>\n\n<svg viewBox="0 0 9 9"><style>@import "https://a.invalid/s"</style><image href="https://a.invalid/i.png"/><a xlink:href="javascript:alert(1)"><text>x</text></a></svg>\n';
+    const host = realHost('export2.md', text);
+    return h.use(host, {}, async (view) => {
+      T.reset();
+      T.textDocuments.set(host.document.uri.toString(), host.document);
+      const target = path.join(tmp, 'export2-out.html');
+      T.saveDialog.answer = () => vscode.Uri.file(target);
+      await view.eval(() => document.querySelector('.md-export-btn').click());
+      await waitFor(() => callsOf('info')[0] || callsOf('errorMessage')[0], 30000, 'the end of the save');
+      assert.deepEqual(callsOf('errorMessage'), []);
+      const html = fs.readFileSync(target, 'utf8');
+      assert.match(html, /alt="Diagram \(flowchart-v2\)"/);
+      const body = html.slice(html.indexOf('<main>')).replace(/src="data:[^"]*"/g, '');
+      assert.doesNotMatch(body, /javascript|https:|data:|<!--|72l/);
+    });
+  });
 });

@@ -1014,8 +1014,8 @@ function showGrid(msg) {
     closeMenu();
     disposeFindBar();
     closeFilter(false);
+    dropFilterApplies();
     panelFilters.clear();
-    filterApplies.clear();
     cancelTabTools();
     cancelResize();
     painter = null;
@@ -5783,7 +5783,15 @@ function hiddenRows(view) {
     const r = Number(key);
     if (r >= 0 && r < L.nRows && rowHeight(L, r) === 0) out.push(r);
   }
-  return out.sort((a, b) => a - b);
+  return withFilterHidden(view, out.sort((a, b) => a - b));
+}
+
+/** These hidden rows and the ones of the panel's filter, ascending. @param {SheetView} view @param {number[]} rows */
+function withFilterHidden(view, rows) {
+  if (!view.filterHidden) return rows;
+  const all = new Set(rows);
+  for (const [a, b] of view.filterHidden) for (let r = a; r < b; r++) all.add(r);
+  return [...all].sort((a, b) => a - b);
 }
 
 /**
@@ -6271,6 +6279,12 @@ function buildCopyPayload(view, ranges, mode, rowOf) {
     for (let i = a; i <= b; i++) out.push(i);
     return out;
   };
+  const filtered = new Set(withFilterHidden(view, []));
+  const shownRows = (/** @type {number} */ a, /** @type {number} */ b) => {
+    const rows = shown(a, b, sm.rows);
+    const left = filtered.size ? rows.filter((r) => !filtered.has(r)) : rows;
+    return left.length ? left : rows;
+  };
   /** @type {string[][]} */
   const table = [];
   /** Per table cell: a text cell (marked as text in the HTML). @type {boolean[][]} */
@@ -6315,7 +6329,7 @@ function buildCopyPayload(view, ranges, mode, rowOf) {
   if (mode === 'cols') {
     const { r0, r1 } = ranges[0];
     const colsOf = ranges.map((rg) => shown(rg.c0, rg.c1, sm.cols));
-    for (const r of shown(r0, r1, sm.rows)) {
+    for (const r of shownRows(r0, r1)) {
       /** @type {string[]} */
       const out = [];
       /** @type {boolean[]} */
@@ -6333,7 +6347,7 @@ function buildCopyPayload(view, ranges, mode, rowOf) {
   } else {
     for (const rg of ranges) {
       const cols = shown(rg.c0, rg.c1, sm.cols);
-      for (const r of shown(rg.r0, rg.r1, sm.rows)) {
+      for (const r of shownRows(rg.r0, rg.r1)) {
         /** @type {string[]} */
         const out = [];
         /** @type {boolean[]} */
@@ -10232,6 +10246,7 @@ function hitsFilterHidden(intent) {
     else if (op.t === 'dupRows') rows = [[op.at, op.at + op.count - 1]];
     else if (op.t === 'moveRows') rows = [[Math.min(op.at, op.to), Math.max(op.at, op.to) + op.count - 1]];
     else if (op.t === 'sort') rows = [[op.header ? 1 : 0, Infinity]];
+    else if (op.t === 'dedupe') rows = [[0, Infinity]];
   }
   const hit = rows.some(([a, b]) => hidden.some(([h0, h1]) => h0 <= b && h1 > a));
   if (hit) setStatusMessage('Not changed: the selection includes rows hidden by the filter. Select only the shown rows, or clear the filter.', 'warn');
@@ -10259,9 +10274,13 @@ function resetFilters() {
   closeFilter(false);
   const csv = G?.kind === 'csv';
   if (panelFilters.size) setStatusMessage(csv ? 'The rows changed: the filter was cleared.' : 'The workbook changed: the filter was cleared.', 'info');
-  // A filter that the host sets after this message is not shown here: take it away there too.
-  if (csv) for (const { sheetId, col } of filterApplies.values()) post({ type: 'filter', reqId: ++filterSeq, sheetId, col, keep: null });
+  dropFilterApplies();
   panelFilters.clear();
+}
+
+/** csv: a filter that the host sets after its init / invalidate is not shown here: take it away there too. */
+function dropFilterApplies() {
+  if (G?.kind === 'csv') for (const { sheetId, col } of filterApplies.values()) post({ type: 'filter', reqId: ++filterSeq, sheetId, col, keep: null });
   filterApplies.clear();
 }
 
@@ -13194,7 +13213,7 @@ const scheduleStats = debounce(() => {
     const c1 = Math.min(rg.c1, sm.colCount - 1);
     if (rg.r0 <= r1 && rg.c0 <= c1) ranges.push({ r0: rg.r0, c0: rg.c0, r1, c1 });
   }
-  const parts = withoutHiddenRows(hiddenRowsOf(sm), ranges);
+  const parts = withoutHiddenRows(withFilterHidden(view, hiddenRowsOf(sm)), ranges);
   if (!parts.length) {
     G.statsReq = null;
     clearStats();
@@ -18615,7 +18634,8 @@ function mdBuildFind() {
     if (e.key === 'Enter' && e.altKey && (e.ctrlKey || e.metaKey) && !e.isComposing && mdFind.replace?.toggle.isConnected) {
       e.preventDefault();
       e.stopPropagation();
-      return void mdFindReplace(true);
+      if (!mdFind.replace.row.hidden) void mdFindReplace(true); // closed: nobody sees what would be put in
+      return;
     }
     const pressed = e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.isComposing ? { KeyC: caseBtn, KeyW: wordBtn }[e.code] : null;
     if (!pressed) return;
