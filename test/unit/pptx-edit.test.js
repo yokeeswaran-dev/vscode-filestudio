@@ -1015,6 +1015,77 @@ test('charts that cannot be changed safely are locked with a reason (S12)', asyn
   assert.deepEqual((await d.build()).parts, { changed: [], added: [], removed: [] });
 });
 
+/** The chart part `n` of a deck with `f` applied (for chartDeck). */
+const inChart = (n, f) => async (zip) => zip.file(`ppt/charts/chart${n}.xml`, f(await zip.file(`ppt/charts/chart${n}.xml`).async('string')));
+
+test('a title for a chart that says nothing about one stands before autoTitleDeleted', async () => {
+  const { d, change } = await charts({ zip: inChart(1, (x) => x.replace(/<c:title>[\s\S]*?<\/c:title>/, '').replace(/<c:autoTitleDeleted[^>]*>/, '').replace(/<c:chart>\s+/, '<c:chart>')) });
+  await change({ title: 'New' });
+  assert.match(await d.part('ppt/charts/chart1.xml'), /<c:chart><c:title>.*?<\/c:title><c:autoTitleDeleted val="0"\/><c:plotArea>/s);
+});
+
+test('numbers as categories (years) and as names stay numbers in the workbook of the chart', async () => {
+  const years = [2021, 2022, 2023, 2024];
+  const cat = `<c:cat><c:numRef><c:f>Sheet1!$A$2:$A$5</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="4"/>${years.map((y, i) => `<c:pt idx="${i}"><c:v>${y}</c:v></c:pt>`).join('')}</c:numCache></c:numRef></c:cat>`;
+  const { d, view, change } = await charts({
+    book: (sheet, _workbook, n) => n === 1 && [...years.map((y, i) => [`A${i + 2}`, y]), ['B1', 2023], ['C1', 2024]].forEach(([at, y]) => (sheet.getCell(at).value = y)),
+    zip: inChart(1, (x) => x.replace(/<c:cat>[\s\S]*?<\/c:cat>/g, () => cat)),
+  });
+  const { data } = await view();
+  data.series[0].values[0] = 5;
+  data.categories.push('2025');
+  for (const s of data.series) s.values.push(1);
+  await change({ data });
+  const { cells } = await chartBook((await d.build()).bytes);
+  assert.deepEqual(cells.map((r) => r[0]).slice(1), [...years, 2025]);
+  assert.deepEqual(cells[0].slice(1), [2023, 2024]);
+  // "007" is a text: then all categories are, in the chart as in the workbook, and the numbers can be changed again.
+  data.categories[3] = '007';
+  await change({ data });
+  const now = await view();
+  assert.equal(now.dataLocked, undefined);
+  assert.deepEqual(now.data.categories, data.categories);
+  await d.roundTrip();
+});
+
+test('slides of another presentation: its bytes are not kept; missing and damaged parts, a password', async () => {
+  const zip = await JSZip.loadAsync(sample('sample.pptx'));
+  zip.file('ppt/media/large.bin', Buffer.alloc(5_000_000));
+  const big = await zip.generateAsync({ type: 'uint8array', compression: 'STORE' });
+  const d = await deck();
+  const take = async (data, slide = 3) => {
+    const { slides } = await d.engine.read({ kind: 'source', id: 's', data });
+    return d.op({ kind: 'slideImport', source: 's', slides: [slides[slide].id], after: null, keepLook: true });
+  };
+  await take(big);
+  const pictures = [...d.engine.parts.over.values()].filter((x) => x.data instanceof Uint8Array);
+  assert.ok(pictures.length > 0);
+  for (const { name, data } of pictures) assert.ok(data.buffer.byteLength < 1_000_000, `${name} keeps ${data.buffer.byteLength} bytes`);
+  await d.engine.read({ kind: 'sourceClose', id: 'other' });
+  assert.ok(d.engine.source);
+  await d.engine.read({ kind: 'sourceClose', id: 's' });
+  assert.equal(d.engine.source, undefined);
+
+  const steps = d.steps.length;
+  // The slide or its layout shows a picture that is not in the file.
+  await assert.rejects(take(await patched((_zip, change) => change('ppt/slides/_rels/slide4.xml.rels', (x) => x.replace(/media\/[^"]+/, 'media/gone.png')))), refused(/of that file .*gone\.png.* missing/));
+  const layout = /slideLayout\d+\.xml/.exec(await zip.file('ppt/slides/_rels/slide4.xml.rels').async('string'))[0];
+  const noPicture = await patched(async (_zip, change) => {
+    await change(`ppt/slideLayouts/_rels/${layout}.rels`, (x) => x.replace('</Relationships>', '<Relationship Id="rId77" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/gone.png"/></Relationships>'));
+    await change(`ppt/slideLayouts/${layout}`, (x) => x.replace(/(<p:cSld[^>]*>)/, '$1<p:bg><p:bgPr><a:blipFill><a:blip r:embed="rId77"/><a:stretch><a:fillRect/></a:stretch></a:blipFill><a:effectLst/></p:bgPr></p:bg>'));
+  });
+  await assert.rejects(take(noPicture), refused(/of that file .*gone\.png.* missing/));
+  const damaged = Buffer.from(big);
+  const entry = parseZip(damaged).get('ppt/media/image1.png');
+  damaged[entry.dataStart + entry.csize - 1] ^= 255;
+  await assert.rejects(take(damaged), refused(/of that file .*damaged/));
+  const locked = Buffer.alloc(4096);
+  locked.write('d0cf11e0a1b11ae1', 'hex');
+  await assert.rejects(d.engine.read({ kind: 'source', id: 's', data: locked }), refused(/password/));
+  assert.equal(d.steps.length, steps);
+  await d.roundTrip();
+});
+
 test('a deck without a table style part opens, also with a table that names a style; a part with another name is used', async () => {
   const without = (rename) => patched(async (zip, change) => {
     await change('ppt/slides/slide5.xml', (x) => x.replace(/<a:tblPr([^>]*)\/>/, `<a:tblPr$1><a:tableStyleId>${ID}</a:tableStyleId></a:tblPr>`));

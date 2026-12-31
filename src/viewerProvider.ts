@@ -10188,6 +10188,8 @@ export class PdfViewerProvider extends EngineEditorProvider<PdfOutcome> {
 // ===== PPTX =====
 
 const SLIDE_SOURCE_MAX_BYTES = 200 * 1024 * 1024;
+/** In the memory of the window: a slide show put VS Code into Zen Mode. */
+const ZEN_KEY = 'fileStudio.pptx.showInZenMode';
 
 type PptxOutcome = { ok: true; deck: PptxDeck } | { ok: false; error: unknown };
 
@@ -10216,6 +10218,13 @@ export class PptxViewerProvider extends EngineEditorProvider<PptxOutcome> {
   protected readonly loadFile = loadPptxFile;
   /** The panel whose slide show has VS Code in Zen Mode. */
   private presenting: vscode.WebviewPanel | undefined;
+  /** The changes of the window, one after another. */
+  private windowChange = Promise.resolve();
+
+  /** `memory`: of the window. VS Code opens a window again in Zen Mode, but without the show. */
+  constructor(extensionUri: vscode.Uri, storageUri?: vscode.Uri, private readonly memory?: vscode.Memento) {
+    super(extensionUri, storageUri);
+  }
 
   private sources = 0;
 
@@ -10249,12 +10258,23 @@ export class PptxViewerProvider extends EngineEditorProvider<PptxOutcome> {
   }
 
   /** Zen Mode is the only full screen an extension can leave again without knowing how the window was before. */
-  private async present(panel: vscode.WebviewPanel, on: boolean): Promise<void> {
-    if (on === (this.presenting === panel)) return;
+  private present(panel: vscode.WebviewPanel, on: boolean): Promise<void> {
+    if (on === (this.presenting === panel)) return Promise.resolve();
     this.presenting = on ? panel : undefined;
+    return this.changeWindow(on ? panel : undefined);
+  }
+
+  /** `panel`: the one with the show; without: the show is over. */
+  private changeWindow(panel: vscode.WebviewPanel | undefined): Promise<void> {
+    return (this.windowChange = this.windowChange.then(() => this.setZenMode(panel)));
+  }
+
+  private async setZenMode(panel: vscode.WebviewPanel | undefined): Promise<void> {
+    if (panel && this.presenting !== panel) return; // over before it began
     try {
       await vscode.commands.executeCommand('workbench.action.exitZenMode');
-      if (!on) return;
+      await this.memory?.update(ZEN_KEY, panel ? true : undefined);
+      if (!panel) return;
       await vscode.commands.executeCommand('workbench.action.toggleZenMode');
       // Zen Mode puts wide margins beside a single editor.
       if (vscode.workspace.getConfiguration('zenMode').get('centerLayout') === true) await vscode.commands.executeCommand('workbench.action.toggleCenteredLayout');
@@ -10270,6 +10290,7 @@ export class PptxViewerProvider extends EngineEditorProvider<PptxOutcome> {
     _token: vscode.CancellationToken,
   ): void {
     const fileName = fileNameOf(document.uri);
+    if (!this.presenting && this.memory?.get(ZEN_KEY)) void this.changeWindow(undefined);
     panel.webview.options = webviewOptions(baseResourceRoots(this.extensionUri));
     panel.webview.html = getHtml(panel.webview, this.extensionUri, 'pptx', fileName);
     /**

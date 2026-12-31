@@ -56,6 +56,7 @@ async function pptxEditHost(fileName, bytes, opts = {}) {
 
   const host = {
     kind: 'pptx',
+    provider,
     fileName,
     doc,
     uri,

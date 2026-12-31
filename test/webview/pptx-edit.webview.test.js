@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const JSZip = require('jszip');
 const H = require('./harness');
 const { pptxEditHost } = require('./pptx-host');
+const { T, token, waitFor } = require('../host/load-host');
 
 const S = (n) => `ppt/slides/slide${n}.xml`;
 
@@ -450,6 +451,61 @@ H.suite('pptx: slide show (S7)', ({ test }) => {
       await v.page.click('.pptx-show-end');
       assert.equal(await count(v), null);
       assert.deepEqual(present(host), [true, false], 'the window was given back already');
+    }));
+
+  test('F5 again does not reach VS Code (it starts debugging); Enter follows a link that has the focus', (h) =>
+    edit(h, {}, async (v, host) => {
+      await host.other({ kind: 'link', slide: S(1), shape: '2', from: [0, 0], to: [0, 4], link: { slide: S(5) } });
+      await calm(v);
+      await v.eval(() => {
+        window.leaked = [];
+        window.addEventListener('keydown', (e) => window.leaked.push(e.key));
+      });
+      await press(v, 'F5');
+      await v.settle();
+      await press(v, 'ArrowRight');
+      await v.settle();
+      await press(v, 'Shift+F5');
+      assert.equal(await count(v), '2 / 8');
+      await press(v, 'F5');
+      await v.settle();
+      assert.equal(await count(v), '1 / 8', 'from the start again');
+      assert.deepEqual((await v.eval(() => window.leaked)).filter((k) => k === 'F5'), []);
+      await v.eval(() => document.querySelector('.pptx-show-frame a[href]').focus());
+      await press(v, 'Enter');
+      await v.settle();
+      assert.equal(await count(v), '5 / 8');
+      await press(v, 'Escape');
+    }));
+
+  test('an edit in a second panel of the file: the show goes on, in the same window', (h) =>
+    preview(h, {}, async (v, host) => {
+      await press(v, 'F5');
+      await v.page.keyboard.type('3');
+      await press(v, 'Enter');
+      await press(v, 's');
+      await v.settle();
+      const other = T.createPanel();
+      host.provider.resolveCustomEditor(host.doc, other, token);
+      const ask = (msg, type) => (other.send(msg), waitFor(() => other.posted.find((m) => m.type === type), 15000, type));
+      await ask({ type: 'ready' }, 'init');
+      await ask({ type: 'startEdit' }, 'editModel');
+      const change = (editId, op) => other.send({ type: 'edit', editId, baseVersion: host.doc.version, intent: { kind: 'pptxEdit', op } });
+      const { shapes } = await host.doc.engine.read({ kind: 'slide', slide: S(3) });
+      const inits = () => host.panel.posted.filter((m) => m.type === 'init').length;
+      const before = inits();
+      change(1, { kind: 'text', slide: S(3), shape: shapes[0].id, from: [0, 0], to: [0, 0], text: 'NEW ' });
+      await until(() => inits() > before);
+      await calm(v);
+      assert.equal(await count(v), '3 / 8');
+      assert.match(await v.eval(() => document.querySelector('.pptx-show-frame').textContent), /NEW /);
+      assert.equal(await v.eval(() => document.querySelector('.pptx-show-side').hidden), false, 'the speaker view stays');
+      await press(v, 'ArrowRight');
+      assert.equal(await count(v), '4 / 8', 'the keys go to the show');
+      await press(v, 'Escape');
+      await v.settle();
+      assert.deepEqual(present(host), [true, false]);
+      other.dispose();
     }));
 
   test('speaker view: next slide, notes, time; typed text is shown at once in a show from Edit; the show does not edit', (h) =>

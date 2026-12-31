@@ -49,7 +49,7 @@ export function activate(context: vscode.ExtensionContext): FileStudioTestApi | 
       webviewOptions,
       supportsMultipleEditorsPerDocument: true,
     }),
-    vscode.window.registerCustomEditorProvider(VIEW_TYPES.pptx, new PptxViewerProvider(context.extensionUri, context.globalStorageUri), {
+    vscode.window.registerCustomEditorProvider(VIEW_TYPES.pptx, new PptxViewerProvider(context.extensionUri, context.globalStorageUri, context.workspaceState), {
       webviewOptions,
       supportsMultipleEditorsPerDocument: true,
     }),

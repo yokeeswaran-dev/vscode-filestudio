@@ -146,6 +146,48 @@ test('the slide show takes Zen Mode and always gives it back', async () => {
   }
 });
 
+test('Zen Mode does not stay on: a show that ends at once, and a window that was loaded again during the show', async () => {
+  const ran = [];
+  const old = vscode.commands.executeCommand;
+  vscode.commands.executeCommand = async (id) => {
+    await new Promise((r) => setTimeout(r, 10)); // VS Code answers later
+    ran.push(id.replace('workbench.action.', ''));
+  };
+  const wait = () => new Promise((r) => setTimeout(r, 120));
+  const values = new Map();
+  const memory = { get: (key) => values.get(key), update: async (key, value) => void (value === undefined ? values.delete(key) : values.set(key, value)) };
+  try {
+    const a = await open(SAMPLE);
+    const panel = [...a.doc.views][0].session.panel;
+    panel.send({ type: 'present', on: true });
+    panel.send({ type: 'present', on: false });
+    await wait();
+    assert.equal(ran.at(-1), 'exitZenMode', ran.join());
+    a.close();
+
+    const provider = () => new host.PptxViewerProvider(extensionUri, vscode.Uri.file(path.join(tmp, 'storage')), memory);
+    const show = async (p) => {
+      const doc = p.openCustomDocument(a.uri, {}, token);
+      const own = T.createPanel();
+      p.resolveCustomEditor(doc, own, token);
+      await wait();
+      return own;
+    };
+    const first = await show(provider());
+    first.send({ type: 'present', on: true });
+    await wait();
+    ran.length = 0;
+    const second = provider(); // the window is loaded again: the old page never says that the show is over
+    await show(second);
+    assert.deepEqual(ran, ['exitZenMode']);
+    await show(second);
+    assert.deepEqual(ran, ['exitZenMode'], 'only once');
+    assert.equal(values.size, 0);
+  } finally {
+    vscode.commands.executeCommand = old;
+  }
+});
+
 test('slides from another file: only a small enough presentation comes from the dialog; its slides go in with one undo step', async () => {
   const old = vscode.window.showOpenDialog;
   let pick;

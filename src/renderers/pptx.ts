@@ -4598,11 +4598,10 @@ function withChartTitle(model: ChartModel, text: string | null): string {
   const edits: Splice[] = [];
   const auto = kid(chart, 'c:autoTitleDeleted');
   const flag = `<c:autoTitleDeleted val="${text === null ? 1 : 0}"/>`;
-  if (auto) edits.push({ start: auto.start, end: auto.end, text: flag });
-  else edits.push(insertInto(xml, chart, flag, chart.kids.find((k) => k !== old)));
+  const flagAt = auto ? { start: auto.start, end: auto.end, text: flag } : insertInto(xml, chart, flag, chart.kids.find((k) => k !== old));
   if (text === null) {
     if (old) edits.push({ start: old.start, end: old.end, text: '' });
-    return splice(xml, edits);
+    return splice(xml, [...edits, flagAt]);
   }
   const rich = path(old, 'c:tx', 'c:rich');
   const p = kid(rich, 'a:p');
@@ -4622,7 +4621,7 @@ function withChartTitle(model: ChartModel, text: string | null): string {
     else if (old) edits.push(insertInto(xml, old, tx, old.kids[0]));
     else edits.push({ start: chart.openEnd, end: chart.openEnd, text: `<c:title>${tx}<c:overlay val="0"/></c:title>` });
   }
-  return splice(xml, edits.sort((a, b) => a.start - b.start));
+  return splice(xml, [...edits, flagAt]); // last: a new title at the same place stands before it
 }
 
 /** The chart with other names, categories and numbers; the look of each series stays. */
@@ -4636,7 +4635,7 @@ function withChartData(model: ChartModel, area: ChartArea, data: PptxChartData):
   const strings = (c: number, r1: number, r2: number, values: readonly string[]): string => `<c:strRef>${formula(c, r1, r2)}<c:strCache>${points(values)}</c:strCache></c:strRef>`;
   const numbers = (c: number, values: ReadonlyArray<string | number | null>, format = 'General'): string =>
     `<c:numRef>${formula(c, top, bottom)}<c:numCache><c:formatCode>${escText(format)}</c:formatCode>${points(values)}</c:numCache></c:numRef>`;
-  const areNumbers = series[0].cat.numeric && data.categories.every(isNumberText);
+  const areNumbers = numberCategories(model, data);
   const cat = `<c:cat>${areNumbers ? numbers(area.col, data.categories.map(Number)) : strings(area.col, top, bottom, data.categories)}</c:cat>`;
   const next = (name: string): number => Math.max(...series.map((s) => Number(valueAt(xml, s.node, name)) || 0));
   const [idx, order] = [next('c:idx'), next('c:order')];
@@ -4664,7 +4663,9 @@ function withChartData(model: ChartModel, area: ChartArea, data: PptxChartData):
   return splice(xml, [{ start: series[0].node.start, end: series[series.length - 1].node.end, text: out.join('') }]);
 }
 
-const isNumberText = (text: string): boolean => /^-?\d+(?:\.\d+)?$/.test(text);
+/** The categories of the chart are numbers (years) and stay numbers: not with a text like "007", which would become 7. */
+const numberCategories = ({ series }: ChartModel, data: PptxChartData): boolean =>
+  series[0].cat.numeric && data.categories.every((text) => /^-?\d+(?:\.\d+)?$/.test(text) && String(Number(text)) === text);
 
 /** The colour a series is drawn in. */
 function seriesFill(xml: string, ser: XNode): string | undefined {
@@ -4849,8 +4850,8 @@ function checkChartSheet(sheet: ChartSheet, area: ChartArea, data: PptxChartData
   if (differs) throw blocked(`The chart shows other numbers than its workbook. ${IN_POWERPOINT}`);
 }
 
-/** The workbook with the new names, categories and numbers. */
-async function withSheetData(sheet: ChartSheet, area: ChartArea, data: PptxChartData): Promise<Uint8Array> {
+/** The workbook with the new names, categories (`areNumbers`: as numbers) and numbers. */
+async function withSheetData(sheet: ChartSheet, area: ChartArea, data: PptxChartData, areNumbers: boolean): Promise<Uint8Array> {
   const { xml, root } = sheet;
   const { rows, cells, value } = chartCells(sheet);
   const want = chartValues(data);
@@ -4870,10 +4871,12 @@ async function withSheetData(sheet: ChartSheet, area: ChartArea, data: PptxChart
       const c = area.col + j;
       const cell = cells.get(`${r} ${c}`);
       const now = value(r, c);
-      const next = want[i]?.[j] ?? null;
+      const wanted = want[i]?.[j] ?? null;
+      const next = areNumbers && i > 0 && j === 0 && wanted !== null ? Number(wanted) : wanted;
       const isNew = i > area.rows || j > area.columns;
       if (isNew && now !== null && now !== '') throw blocked(`The sheet of this chart has other cells where the new numbers would go. ${IN_POWERPOINT}`);
-      if (next === null ? now === null : now === next) continue;
+      // (A number as a name, a year, stays as it is.)
+      if (next === null ? now === null : now === next || (typeof now === 'number' && String(now) === next)) continue;
       const open = withAttrs('<c>', { r: `${columnLetters(c)}${r}`, s: styleOf(r, c), t: typeof next === 'string' ? 'inlineStr' : undefined });
       const text = next === null ? `${open.slice(0, -1)}/>` : `${open}${typeof next === 'string' ? `<is><t xml:space="preserve">${escText(next)}</t></is>` : `<v>${next}</v>`}</c>`;
       if (cell) edits.push({ start: cell.start, end: cell.end, text });
@@ -5042,7 +5045,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
 
   async read(raw: Record<string, unknown>): Promise<unknown> {
     const o = new OpReader(raw);
-    switch (o.choice('kind', ['slide', 'text', 'notes', 'find', 'copy', 'link', 'source', 'sourceSlide', 'chart'])) {
+    switch (o.choice('kind', ['slide', 'text', 'notes', 'find', 'copy', 'link', 'source', 'sourceSlide', 'sourceClose', 'chart'])) {
       case 'slide':
         return this.slideView(o.string('slide'), new Set(o.has('known') ? o.strings('known') : []));
       case 'text': {
@@ -5060,6 +5063,9 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
         return this.chartView(o.string('slide'), o.string('shape', 16));
       case 'source':
         return this.openSource(o.string('id', 64), o.bytes('data'));
+      case 'sourceClose':
+        if (this.source?.id === o.string('id', 64)) this.source = undefined;
+        return null;
       case 'sourceSlide': {
         const { parts } = this.sourceOf(o.string('source', 64));
         const slide = o.string('slide');
@@ -5939,6 +5945,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   }
 
   private async openSource(id: string, data: Uint8Array): Promise<PptxSourceView> {
+    if (Buffer.from(data.subarray(0, 8)).toString('hex') === 'd0cf11e0a1b11ae1') throw blocked('Slides of that file cannot be taken over: it is protected with a password, or it is an old .ppt file.');
     let parts: DeckParts;
     try {
       parts = await openDeckParts(data, undefined, true);
@@ -6032,24 +6039,31 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     made.set(key, copy);
     const real = from.realName(name);
     const text = isTextPart(real) ? from.text(real) : undefined;
-    const data = text ?? (await from.bytes(real));
-    if (data === undefined) throw blocked(`A part of that file (${name}) is missing. The slide cannot be inserted.`);
+    // (A copy: the bytes of an uncompressed part are a piece of the whole file, which would stay in memory with it.)
+    const data = text ?? (await from.bytes(real).then((b) => b && new Uint8Array(b), () => null));
+    if (!data) throw blocked(`A part of that file (${name}) is ${data === null ? 'damaged' : 'missing'}. The slide cannot be inserted.`);
     this.parts.set(copy, null);
     this.parts.add(copy, data, from.contentType(real) ?? 'application/octet-stream');
     const relsXml = from.text(relsOf(real));
     if (relsXml === undefined) return copy;
     const edits: Splice[] = [];
     const dead = new Set<string>();
+    const missing = new Map<string, string>();
     for (const node of parseXmlTree(relsXml).kids) {
       const [rel] = readRels(real, src(relsXml, node));
       if (!rel || rel.external) continue;
       const drop = ['comments', 'notesSlide'].includes(rel.type) || !from.has(rel.target) || (rel.type === 'slide' && !made.has(rel.target.toLowerCase()));
       if (drop) {
         if (rel.type === 'slide') dead.add(rel.id);
+        else if (!from.has(rel.target)) missing.set(rel.id, rel.target);
         edits.push({ start: node.start, end: node.end, text: '' });
       } else edits.push({ start: node.start, end: node.openEnd, text: withAttrs(relsXml.slice(node.start, node.openEnd), { Target: relativeTarget(copy, await this.importPart(from, rel.target, made)) }) });
     }
     this.parts.set(relsOf(copy), splice(relsXml, edits));
+    if (missing.size > 0) {
+      const used = [...(text ?? '').matchAll(/\sr:\w+="([^"]+)"/g)].find((m) => missing.has(m[1]));
+      if (used) throw blocked(`A part of that file (${missing.get(used[1])}) is missing. The slide cannot be inserted.`);
+    }
     if (dead.size > 0) {
       const xml = this.text(copy);
       const links = [...walkNodes(this.parts.tree(copy))].filter((n) => dead.has(attrsAt(xml, n)['r:id'] ?? ''));
@@ -7079,7 +7093,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       const { part: book, sheet } = await this.chartSheet(model, area);
       checkChartSheet(sheet, area, chartData(model));
       if (JSON.stringify(op.data) !== JSON.stringify(chartData(model))) {
-        const bytes = await withSheetData(sheet, area, op.data);
+        const bytes = await withSheetData(sheet, area, op.data, numberCategories(model, op.data));
         write(withChartData(model, area, op.data));
         // The chart and the workbook say the same, read with the code that reads a file.
         const next = chartArea(model);

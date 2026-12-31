@@ -35007,6 +35007,7 @@ function showPptx(msg) {
     const dom = pptxBuildApp(msg, deck);
     s.dom = dom;
     onDispose(() => {
+      pptxShowHold();
       pteDispose();
       pptxDisposeCharts();
       s.deck = null;
@@ -35037,6 +35038,7 @@ function showPptx(msg) {
     pptxRenderThumbs();
     pptxShowSlide(s.current, false);
     dom.app.focus({ preventScroll: true });
+    if (pptxShow.again) pptxShowStart(false);
   } catch (err) {
     mdFail(err, 'Could not display the presentation.', false);
   }
@@ -35825,6 +35827,8 @@ const pptxShow = {
   /** @type {ResizeObserver | null} */
   observer: null,
   notesOf: '',
+  /** The show that goes on when the presentation comes again (edited in another panel, or on the disk). @type {{ index: number, screen: 'slide' | 'black' | 'white' | 'end', full: boolean, laser: boolean, speaker: boolean, started: number } | null} */
+  again: null,
 };
 
 const PPTX_SHOW_ICONS = {
@@ -35838,6 +35842,20 @@ const PPTX_SHOW_ICONS = {
 window.addEventListener('focus', () => {
   if (pptxShow.el && !pptxShow.el.contains(document.activeElement)) pptxShow.el.focus({ preventScroll: true });
 });
+
+/** The view goes away in the show: a new one that comes at once takes the show over, else it is over. */
+function pptxShowHold() {
+  const { index, screen, full, laser, speaker, started } = pptxShow;
+  if (!pptxShow.el) return;
+  pptxShow.again = { index, screen, full, laser, speaker, started };
+  pte.handOver ??= new Map(pptxState.cache);
+  pptxShow.full = false; // the window stays as it is
+  pptxShowEnd();
+  setTimeout(() => {
+    if (pptxShow.again?.full) post({ type: 'present', on: false });
+    if (pptxShow.again) pptxShow.again = pte.handOver = null;
+  });
+}
 
 /** @param {boolean} first from the first slide, else from the one on screen */
 function pptxShowStart(first) {
@@ -35903,10 +35921,16 @@ function pptxShowStart(first) {
   show.observer = new ResizeObserver(() => pptxShowFit());
   show.observer.observe(el);
   show.clock = window.setInterval(pptxShowTick, 1000);
-  pptxShowFull(true);
+  const { again } = show;
+  show.again = null;
+  if (again) Object.assign(show, { full: again.full, started: again.started });
+  else pptxShowFull(true);
   el.focus({ preventScroll: true });
   pptxShowAwake();
-  pptxShowGo(first && from >= 0 ? from : clamp(s.current, 0, count - 1));
+  pptxShowGo(again ? again.index : first && from >= 0 ? from : clamp(s.current, 0, count - 1));
+  if (again?.laser) pptxShowToggle('laser');
+  if (again?.speaker) pptxShowToggle('speaker');
+  if (again && again.screen !== 'slide') pptxShowScreen(again.screen);
 }
 
 function pptxShowEnd() {
@@ -36115,6 +36139,8 @@ function pptxShowOnKey(e) {
     const at = list.indexOf(/** @type {HTMLElement} */ (on));
     list[at < 0 && e.shiftKey ? list.length - 1 : (at + (e.shiftKey ? -1 : 1) + list.length) % list.length]?.focus();
   } else if (control && (key === 'Enter' || key === ' ')) return; // the button
+  else if (key === 'Enter' && !digits && on instanceof HTMLAnchorElement && show.el.contains(on)) return; // the link (click)
+  else if (key === 'F5') pptxShowGo(e.shiftKey ? show.index : Math.max(0, deck.slides.findIndex((x) => !x.hidden)));
   else if (/^\d$/.test(key)) show.digits = (digits + key).slice(-5);
   else if (key === 'Enter' && digits) pptxShowGo(Number(digits) - 1);
   else if (['ArrowRight', 'ArrowDown', 'PageDown', ' ', 'Enter', 'n'].includes(key)) pptxShowStep(1);
@@ -40214,7 +40240,8 @@ async function ptePickSlides(name, source) {
   });
   open = false;
   observer.disconnect();
-  if (slides) void pteEdit({ kind: 'slideImport', source: source.id, slides, after, keepLook: look.value === 'there' });
+  if (slides) await pteEdit({ kind: 'slideImport', source: source.id, slides, after, keepLook: look.value === 'there' });
+  void pteRead({ kind: 'sourceClose', id: source.id }).catch(() => undefined); // it can be large
 }
 
 /** @param {string} [layout] */
