@@ -1,0 +1,149 @@
+// Pictures and charts of a worksheet through the host: the `drawings` message (once per sheet and change, pictures only
+// once), edits with undo / redo / save / reopen, two panels, a reload from disk, and the check of every message.
+// No VS Code window: the host runs against test/host/fake-vscode.js.
+'use strict';
+const { test, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const ExcelJS = require('exceljs');
+
+const { T, host, extensionUri, token, writeTmp, lastOf, waitFor } = require('./load-host');
+
+const OBJECTS = fs.readFileSync(path.join(__dirname, '..', 'samples', 'xlsx-save', 'objects.xlsx'));
+const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const place = (r0, c0, r1, c1) => ({ from: { r: r0, c: c0, dx: 4, dy: 2 }, to: { r: r1, c: c1, dx: 10, dy: 6 }, x: 100, y: 50, w: 300, h: 200 });
+const range = { r0: 0, c0: 0, r1: 3, c1: 1 };
+
+beforeEach(() => T.reset());
+
+async function tableBytes() {
+  const wb = new ExcelJS.Workbook();
+  wb.addWorksheet('Data').addRows([['', 'North'], ['Jan', 10], ['Feb', 11], ['Mar', 12]]);
+  wb.addWorksheet('Two');
+  return Buffer.from(await wb.xlsx.writeBuffer());
+}
+
+let counter = 0;
+async function openBook(bytes, panels = 1) {
+  const uri = writeTmp(`draw-${++counter}.xlsx`, bytes);
+  const provider = new host.SheetEditorProvider(extensionUri);
+  const doc = provider.openCustomDocument(uri, {}, token);
+  const events = [];
+  doc.onDidChange((e) => typeof e.undo === 'function' && events.push(e));
+  const list = [];
+  for (let i = 0; i < panels; i++) {
+    const panel = T.createPanel();
+    provider.resolveCustomEditor(doc, panel, token);
+    panel.send({ type: 'ready' });
+    await waitFor(() => lastOf(panel, 'init'), 5000, 'init');
+    list.push(panel);
+  }
+  return { uri, provider, doc, events, panels: list, panel: list[0] };
+}
+let id = 900;
+const rows = (panel, sheetId = 's1') => panel.send({ type: 'getRows', reqId: ++id, sheet: 0, sheetId, start: 0, end: 10 });
+const drawings = (panel) => panel.posted.filter((m) => m.type === 'drawings');
+/** The next `drawings` after the ones the panel has now. */
+async function next(panel, act) {
+  const n = drawings(panel).length;
+  await act();
+  return waitFor(() => drawings(panel)[n], 5000, 'drawings');
+}
+async function edit(o, op, intent = { kind: 'drawing', sheetId: 's1', op }) {
+  const editId = ++id;
+  o.panel.send({ type: 'edit', editId, baseVersion: o.doc.versions.version, intent });
+  return waitFor(() => o.panel.posted.find((m) => m.type === 'editResult' && m.editId === editId), 5000, 'editResult');
+}
+const quiet = () => new Promise((r) => setTimeout(r, 200));
+
+test('the objects come after the first rows of their sheet, once; a picture is not sent twice', async () => {
+  const o = await openBook(OBJECTS);
+  assert.equal(drawings(o.panel).length, 0);
+  const msg = await next(o.panel, () => rows(o.panel));
+  assert.deepEqual(msg.items.map((x) => [x.key, x.kind, x.alt]), [['s1-0', 'picture', 'Badge'], ['s1-1', 'chart', '']]);
+  const sheet = lastOf(o.panel, 'init').meta.sheets[0];
+  assert.deepEqual(Object.values(msg.media), [0]);
+  assert.match(sheet.images[0].src, /^data:image\/png/);
+  rows(o.panel);
+  await quiet();
+  assert.equal(drawings(o.panel).length, 1);
+  // A panel loaded again starts from the beginning.
+  o.panel.send({ type: 'ready' });
+  await waitFor(() => o.panel.posted.filter((m) => m.type === 'init').length === 2, 5000, 'init');
+  assert.deepEqual((await next(o.panel, () => rows(o.panel))).media, msg.media);
+});
+
+test('insert, change, undo, redo, save and reopen; the other panel follows', async () => {
+  const o = await openBook(await tableBytes(), 2);
+  for (const p of o.panels) rows(p);
+  await quiet();
+  assert.equal(drawings(o.panel).length, 0, 'nothing to say about a sheet without objects');
+  const msg = await next(o.panels[1], async () => assert.equal((await edit(o, { t: 'addPicture', mime: 'image/png', data: PNG, name: 'Logo', place: place(1, 3, 5, 5) })).accepted, true));
+  assert.deepEqual([msg.items[0].alt, msg.media.n1], ['Logo', `data:image/png;base64,${PNG}`]);
+  const chart = await next(o.panel, () => edit(o, { t: 'addChart', chart: 'line', range, place: place(6, 0, 15, 5) }));
+  assert.deepEqual([chart.items[1].type, chart.items[1].range, chart.media], ['line', 'Data!A1:B4', undefined]);
+  // A cell the chart reads.
+  const typed = await next(o.panel, () => edit(o, null, { kind: 'setCells', sheetId: 's1', cells: [[1, 1, '77']] }));
+  assert.equal(typed.items[1].chart.data[0].values[0].y, 77);
+  // A cell it does not read: no message.
+  const n = drawings(o.panel).length;
+  await edit(o, null, { kind: 'setCells', sheetId: 's1', cells: [[9, 9, '1']] });
+  await quiet();
+  assert.equal(drawings(o.panel).length, n);
+  const pie = await next(o.panel, () => edit(o, { t: 'chart', key: chart.items[1].key, chart: 'pie', title: ' One\r\nTwo ' }));
+  assert.deepEqual([pie.items[1].type, pie.items[1].title], ['pie', 'One\nTwo']);
+  const back = await next(o.panel, () => o.events.at(-1).undo());
+  assert.equal(back.items[1].type, 'line');
+  await next(o.panel, () => o.events.at(-1).redo());
+  assert.deepEqual(drawings(o.panel).at(-1).items, pie.items);
+  await o.provider.saveCustomDocument(o.doc, token);
+  const again = await openBook(fs.readFileSync(o.uri.fsPath));
+  const saved = await next(again.panel, () => rows(again.panel));
+  const strip = (items) => items.map(({ key, src, ...x }) => x);
+  assert.deepEqual(strip(saved.items), strip(pie.items));
+});
+
+test('a file changed on disk: the panel gets the new objects, and an empty list when they are gone', async () => {
+  const o = await openBook(OBJECTS);
+  await next(o.panel, () => rows(o.panel));
+  const msg = await next(o.panel, async () => {
+    fs.writeFileSync(o.uri.fsPath, await tableBytes());
+    await o.provider.revertCustomDocument(o.doc, token);
+  });
+  assert.deepEqual(msg.items, []);
+});
+
+test('rows inserted before the objects were shown move the picture too', async () => {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Data');
+  ws.getCell('A1').value = 1;
+  ws.addImage(wb.addImage({ base64: PNG, extension: 'png' }), { tl: { col: 1, row: 5 }, br: { col: 3, row: 9 } });
+  const o = await openBook(Buffer.from(await wb.xlsx.writeBuffer()));
+  assert.equal((await edit(o, null, { kind: 'insertRows', sheetId: 's1', at: 2, count: 2 })).accepted, true);
+  const msg = await next(o.panel, () => rows(o.panel));
+  assert.deepEqual([msg.items[0].from.r, msg.items[0].to.r], [7, 11]);
+});
+
+test('every message is checked: type, size, range, text', () => {
+  const ok = (op) => host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 0, intent: { kind: 'drawing', sheetId: 's1', op } }, 'sheet');
+  const good = [
+    { t: 'addPicture', mime: 'image/png', data: PNG, name: 'a', place: place(0, 0, 1, 1) },
+    { t: 'addChart', chart: 'pie', range, place: place(0, 0, 1, 1) },
+    { t: 'place', key: 's1-0', place: place(0, 0, 1, 1) },
+    { t: 'delete', key: 'n12' },
+    { t: 'alt', key: 'n12', text: '' },
+    { t: 'chart', key: 'n1', chart: 'bar', title: 'x\ny', legend: 'none', range: 'A1:B2' },
+  ];
+  for (const op of good) assert.deepEqual(ok({ ...op, extra: 1 }).msg.intent.op, op);
+  const bad = [
+    null, 'delete', {}, { t: 'x', key: 'n1' }, { t: 'delete' }, { t: 'delete', key: '../x' }, { t: 'delete', key: 's1' },
+    { ...good[0], mime: 'image/svg+xml' }, { ...good[0], data: '' }, { ...good[0], data: 'abc' }, { ...good[0], data: 'ab"=' }, { ...good[0], name: 'a\u0001' }, { ...good[0], name: 5 },
+    { ...good[0], data: 'A'.repeat(14_000_000) }, { ...good[0], place: undefined }, { ...good[0], place: { ...place(0, 0, 1, 1), w: 0 } }, { ...good[0], place: { ...place(0, 0, 1, 1), x: NaN } },
+    { ...good[0], place: place(0, 0, 1_048_576, 1) }, { ...good[0], place: place(0, 0, 1, 16_384) }, { ...good[0], place: place(-1, 0, 1, 1) }, { ...good[0], place: { ...place(0, 0, 1, 1), h: Infinity } },
+    { ...good[1], chart: 'radar' }, { ...good[1], range: { r0: 0 } }, { ...good[4], text: 'x'.repeat(2001) }, { ...good[4], text: '\ud800' },
+    { ...good[5], title: 7 }, { ...good[5], legend: 'x' }, { ...good[5], range: 'x'.repeat(1001) }, { ...good[5], chart: null },
+  ];
+  for (const op of bad) assert.equal(ok(op).ok, false, JSON.stringify(op)?.slice(0, 200));
+  assert.equal(host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 0, intent: { kind: 'drawing', sheetId: 'csv', op: good[3] } }, 'csv').ok, false);
+});

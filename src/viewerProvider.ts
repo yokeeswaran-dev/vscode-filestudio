@@ -75,6 +75,7 @@ import {
   type WorkbookModel,
 } from './renderers/sheet';
 // (v0.2.2 S4) xlsx structure edits: the host offers the P4 kinds, reads the structure facts and warms the planner.
+import { CHART_LEGENDS, CHART_TYPES, chartRows, drawingRows, drawViews, loadDrawings, MAX_PICTURE_CHARS, PICTURE_MIMES, pictureUri, type DrawIntent, type DrawPlace, type DrawView } from './renderers/sheet';
 import { currentExpectations, ModelCalc, prepareStructureEdits, scanStructureFacts, withResultExpectations, XLSX_EDIT_LIMITS, XLSX_LAZY_EDIT_BYTES } from './renderers/sheet';
 import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_WEIGHT_LIMIT, mdLinkText, planMdFootnote, planMdTidyTable, planMdToc, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
 import { openDocxEngine, renderDocx, type DocxResult } from './renderers/docx';
@@ -300,6 +301,11 @@ export type HostMessage =
       /** (v0.2.0) Sheet the rows belong to (the webview drops rows of a sheet it did not ask for). */
       sheetId?: SheetId;
     }
+  /**
+   * (0.2.5) The pictures and charts of a sheet: after its first rows, and again when they change. `media`: the pictures this
+   * panel does not have yet, by id (a data: URI, or the index of the same picture in the sheet's `meta.images`).
+   */
+  | { type: 'drawings'; sheetId: SheetId; version: number; items: DrawView[]; media?: Record<string, string | number> }
   /**
    * Reply to getStats. Besides the numbers, `stats.errors` counts error cells (then the status bar shows only Count,
    * like Excel) and `stats.text` has Sum / Average / Min / Max in the number format of the first numeric cell (dates,
@@ -1048,6 +1054,51 @@ function editMdTextEdits(value: unknown, budget: EditTextBudget): MdTextEdit[] {
   return edits;
 }
 
+/** A place of a picture or chart: cells inside the grid, finite px of a sensible size. */
+function editPlace(value: unknown, kind: ViewKind | undefined): DrawPlace {
+  if (!isRecord(value)) badEdit();
+  const { maxRow, maxCol } = gridBounds(kind);
+  const px = (v: unknown, min: number): number => (typeof v === 'number' && v >= min && v <= 100_000_000 ? v : badEdit());
+  const end = (v: unknown): DrawPlace['from'] => (isRecord(v) ? { r: editIndex(v.r, maxRow), c: editIndex(v.c, maxCol), dx: px(v.dx, 0), dy: px(v.dy, 0) } : badEdit());
+  return { from: end(value.from), to: end(value.to), x: px(value.x, 0), y: px(value.y, 0), w: px(value.w, 1), h: px(value.h, 1) };
+}
+
+/** Text of a drawing: one kind of line end, no other control character. */
+function editDrawText(value: unknown, max: number, budget: EditTextBudget, tooLong: string): string {
+  const text = editText(value, max, budget, tooLong).replace(/\r\n?/g, '\n').trim();
+  return XML_INVALID_RE.test(text.replace(/[\n\t]/g, '')) ? badEdit() : text;
+}
+
+/** (0.2.5) The change of a drawing intent. */
+function editDrawing(value: unknown, kind: ViewKind | undefined, budget: EditTextBudget): DrawIntent {
+  if (!isRecord(value)) badEdit();
+  if (value.t === 'addPicture') {
+    const data = editText(value.data, MAX_PICTURE_CHARS, budget, '10 MB in one picture');
+    if (!data || data.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) badEdit();
+    return { t: 'addPicture', mime: editEnum(value.mime, PICTURE_MIMES), data, name: editDrawText(value.name, 255, budget, '255 characters in a name'), place: editPlace(value.place, kind) };
+  }
+  if (value.t === 'addChart') return { t: 'addChart', chart: editEnum(value.chart, CHART_TYPES), range: editRange(value.range, kind), place: editPlace(value.place, kind) };
+  const key = typeof value.key === 'string' && /^(s\d{1,10}-\d{1,9}|n\d{1,9})$/.test(value.key) ? value.key : badEdit();
+  switch (value.t) {
+    case 'place':
+      return { t: 'place', key, place: editPlace(value.place, kind) };
+    case 'delete':
+      return { t: 'delete', key };
+    case 'alt':
+      return { t: 'alt', key, text: editDrawText(value.text, 2000, budget, '2,000 characters in an alternative text') };
+    case 'chart': {
+      const op: Extract<DrawIntent, { t: 'chart' }> = { t: 'chart', key };
+      if (value.chart !== undefined) op.chart = editEnum(value.chart, CHART_TYPES);
+      if (value.title !== undefined) op.title = editDrawText(value.title, 1000, budget, '1,000 characters in a title');
+      if (value.legend !== undefined) op.legend = editEnum(value.legend, CHART_LEGENDS);
+      if (value.range !== undefined) op.range = editDrawText(value.range, 1000, budget, '1,000 characters in a data range');
+      return op;
+    }
+    default:
+      return badEdit();
+  }
+}
+
 /** The places of blocks after a move. */
 function editMdBlocks(value: unknown): [number, number][] {
   if (!Array.isArray(value) || value.length > 100_000) badEdit();
@@ -1060,7 +1111,7 @@ function editMdBlocks(value: unknown): [number, number][] {
 /** Intent kinds each view can send (a message for another document kind is `invalid`). Views not listed: none. */
 const SHEET_INTENTS: ReadonlySet<string> = new Set([
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
-  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link',
+  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'drawing',
 ]);
 const CSV_INTENTS: ReadonlySet<string> = new Set(['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'csvTool']);
 /** Characters of the separator of Split column / Join columns. */
@@ -1214,6 +1265,8 @@ function editIntentOf(value: unknown, kind: ViewKind | undefined, budget: EditTe
         target: value.target === null ? null : editText(value.target, 4096, budget, '4,096 characters in a link'),
         ...(value.text === undefined ? {} : { text: editText(value.text, EDIT_LIMITS.xlsxValueChars, budget, '32,767 characters in one cell') }),
       };
+    case 'drawing':
+      return { kind: 'drawing', sheetId: editSheetId(value.sheetId, kind), op: editDrawing(value.op, kind, budget) };
     case 'sheetAdd': {
       const intent: Extract<EditIntent, { kind: 'sheetAdd' }> = { kind: 'sheetAdd', index: editIndex(value.index, MAX_INDEX) };
       if (value.name !== undefined) intent.name = editSheetName(value.name, budget);
@@ -3558,7 +3611,7 @@ export interface JournalEdit {
 /** The intents the xlsx editor implements (P2: cells; P4 S4: structure, sort, formatting, merge, sheet operations, Replace All). */
 const XLSX_EDIT_KINDS: readonly EditKind[] = [
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
-  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link',
+  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'drawing',
 ];
 
 /** The kinds offered now (host tests narrow them through sheetEditHooks.kinds to prove the host's own kind check). */
@@ -4358,6 +4411,28 @@ export class SheetDocument implements vscode.CustomDocument {
     return this.factsScan;
   }
 
+  private drawingsRead: Promise<void> | undefined;
+  private drawingsModel: WorkbookModel | undefined;
+
+  /** (0.2.5) Reads the pictures and charts of the loaded file once per load. Never rejects: without them no object can be shown or edited. */
+  ensureDrawings(): Promise<void> {
+    const model = this._model;
+    if (!model) return Promise.resolve();
+    if (this.drawingsModel !== model || !this.drawingsRead) {
+      this.drawingsModel = model;
+      this.drawingsRead = loadDrawings(this.base).then(
+        (loaded) => model.setLoadedDrawings(loaded),
+        (err: unknown) => logError(`[sheet] Could not read the pictures and charts of ${this.fileName}`, err),
+      );
+    }
+    return this.drawingsRead;
+  }
+
+  /** (0.2.5) The picture as a data: URI. */
+  pictureUri(picture: Parameters<typeof pictureUri>[1]): Promise<string | undefined> {
+    return pictureUri(this.base, picture);
+  }
+
   /** After a load, in idle time: builds the formula index and warms the planner (S2 note), in the queue, so no edit waits on it twice. */
   private prepareWhenIdle(): void {
     const model = this._model;
@@ -4885,6 +4960,9 @@ function needsStructureFacts(intent: EditIntent): boolean {
 
 /** (0.2.5) A calculation shorter than this says nothing; a longer one tells its progress this often. */
 const RECALC_NOTICE_MS = 150;
+
+/** (0.2.5) Wait after a change before the charts are read again. */
+const DRAWINGS_WAIT_MS = 60;
 
 const EDIT_CANCELLED_TEXT = 'Cancelled. Nothing was changed.';
 
@@ -5572,6 +5650,10 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
           }
         }
         answerGetRows(session, model, msg, document.loadError, { index, version: document.versions.version });
+        if (msg.sheetId !== undefined && index >= 0 && !this.drawingsOf(session).sent.has(msg.sheetId)) {
+          this.drawingsOf(session).sent.set(msg.sheetId, '[]');
+          void this.pushDrawings(document, session);
+        }
         return;
       }
       case 'setWhitePage':
@@ -5644,10 +5726,15 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       // The check of every worksheet part (§4.7) is finished before the edit is judged.
       await document.lazyScan();
       // (S4) What the planner must know from the file (lossy content, page breaks, filters) before a structural edit.
-      if (needsStructureFacts(msg.intent)) await document.ensureStructureFacts();
+      if (needsStructureFacts(msg.intent)) {
+        await document.ensureStructureFacts();
+        await document.ensureDrawings(); // a change that moves rows must find the objects it moves
+      }
       // A big sheet: the rows the edit reads are loaded (and kept loaded for undo / redo) before the synchronous steps below.
       try {
         await ensureEditRows(model, msg.intent);
+        const chartData = msg.intent.kind === 'drawing' ? drawingRows(model, msg.intent.sheetId, msg.intent.op) : undefined;
+        if (chartData) await model.ensureRows(chartData.sheet, [chartData.range]);
       } catch (err) {
         if (err instanceof LazyLimitError) return reject('blocked', err.message);
         throw err;
@@ -5790,6 +5877,72 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     this.postToPanels(document, { type: 'recalcState', busy: false, ...(circular ? { circular } : {}), ...(stopped ? { stopped } : {}), ...(failed ? { failed } : {}) });
   }
 
+  // ----- pictures and charts (0.2.5) -----
+
+  /** What each panel has: the objects of the sheets it showed (as JSON) and the ids of the pictures it received. */
+  private readonly panelDrawings = new WeakMap<ViewerSession, { sent: Map<SheetId, string>; media: Set<string>; model?: WorkbookModel }>();
+  private readonly drawingTimers = new WeakMap<SheetDocument, ReturnType<typeof setTimeout>>();
+
+  private drawingsOf(session: ViewerSession): { sent: Map<SheetId, string>; media: Set<string>; model?: WorkbookModel } {
+    let has = this.panelDrawings.get(session);
+    if (!has) this.panelDrawings.set(session, (has = { sent: new Map(), media: new Set() }));
+    return has;
+  }
+
+  /** After a change of cells or objects: the panels get the objects that look different now (typing in a row waits a moment). */
+  private refreshDrawings(document: SheetDocument): void {
+    clearTimeout(this.drawingTimers.get(document));
+    const timer = setTimeout(() => {
+      for (const panel of document.panels) {
+        const session = this.sessions.get(panel);
+        if (session?.isReady && session.shown === 'content') void this.pushDrawings(document, session);
+      }
+    }, DRAWINGS_WAIT_MS);
+    timer.unref?.();
+    this.drawingTimers.set(document, timer);
+  }
+
+  /** Sends the objects of the sheets this panel showed, where they changed. */
+  private async pushDrawings(document: SheetDocument, session: ViewerSession): Promise<void> {
+    const model = document.model;
+    if (!model) return;
+    try {
+      await document.ensureDrawings();
+      const has = this.drawingsOf(session);
+      if (has.model !== model) has.media.clear(); // the ids of inserted pictures start again after a reload
+      has.model = model;
+      for (const sheetId of [...has.sent.keys()]) {
+        const items = model.drawingsOf(sheetId) ?? [];
+        if (!items.length && has.sent.get(sheetId) === '[]') continue;
+        for (const [id, ranges] of chartRows(model, items)) {
+          await model.ensureRows(id, ranges).catch((err: unknown) => {
+            if (!(err instanceof LazyLimitError)) throw err; // too many rows: the chart shows the values stored in the file
+          });
+        }
+        const version = document.versions.version;
+        const views = drawViews(model, sheetId);
+        const json = JSON.stringify(views);
+        if (has.sent.get(sheetId) === json) continue;
+        const images = model.getMeta().sheets.find((s) => s.id === sheetId)?.images ?? [];
+        const media: Record<string, string | number> = {};
+        for (const view of views) {
+          const picture = view.src !== undefined && !has.media.has(view.src) && items.find((it) => it.key === view.key)?.picture;
+          const uri = picture && (await document.pictureUri(picture));
+          if (!uri) continue;
+          const same = images.findIndex((x) => x.src === uri);
+          media[picture.id] = same >= 0 ? same : uri;
+        }
+        if (document.isDisposed || document.model !== model || this.drawingsOf(session) !== has) return;
+        if (document.versions.version !== version) return this.refreshDrawings(document); // an edit came in between
+        for (const id of Object.keys(media)) has.media.add(id);
+        has.sent.set(sheetId, json);
+        session.post({ type: 'drawings', sheetId, version, items: views, ...(Object.keys(media).length ? { media } : {}) });
+      }
+    } catch (err) {
+      logError(`[sheet] Could not show the pictures and charts of ${document.fileName}`, err);
+    }
+  }
+
   private postToPanels(document: SheetDocument, msg: HostMessage): void {
     for (const panel of document.panels) {
       const session = this.sessions.get(panel);
@@ -5799,6 +5952,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
 
   /** (S4) `invalidate {meta, version}` to every panel of the document (structural edits, their undo / redo); `own`: the panel that made the edit. */
   private broadcastInvalidate(document: SheetDocument, model: WorkbookModel, version: number, own?: { session: ViewerSession; editId: number }): void {
+    this.refreshDrawings(document);
     try {
       model.listsAfterEdit(null); // Replace All changes cells of any sheet, without their rows
     } catch (err) {
@@ -5824,6 +5978,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     const model = document.model;
     if (!model) return;
     if ((change as SheetChange).invalidate) return this.broadcastInvalidate(document, model, version);
+    this.refreshDrawings(document);
     let rows: ReturnType<typeof rowsPatchOf>;
     try {
       rows = known ?? rowsPatchOf(model, change);
@@ -5887,6 +6042,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
 
   private async sendInit(document: SheetDocument, session: ViewerSession): Promise<void> {
     xlsxPanelFilters.delete(session); // a new view starts without filters
+    this.panelDrawings.delete(session);
     const model = document.model;
     if (!model) {
       // SheetDocument.load logged the failure once; every panel and every 'ready' only shows it.
@@ -5916,6 +6072,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
   /** After a revert or a change on disk: every panel of the document shows the reloaded workbook. */
   private refreshPanels(document: SheetDocument): void {
     this.postRecalcEnd(document); // a circular reference of the edits that are gone
+    this.refreshDrawings(document);
     for (const panel of document.panels) {
       const session = this.sessions.get(panel);
       if (session) void this.refreshAfterReload(document, session);

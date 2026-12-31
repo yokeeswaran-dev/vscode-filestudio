@@ -380,6 +380,7 @@ export type EditIntent =
   | { kind: 'hideLines'; sheetId: SheetId; axis: 'row' | 'col'; lines: [first: number, last: number][]; hidden: boolean }
   /** (0.2.5) The link of a cell: a web or mail address, '#Sheet2!A1' / '#Name' in this workbook, null = no link. `text`: the text of the cell. */
   | { kind: 'link'; sheetId: SheetId; r: number; c: number; target: string | null; text?: string }
+  | { kind: 'drawing'; sheetId: SheetId; op: DrawIntent } // (0.2.5) pictures and charts
   | { kind: 'sheetAdd'; index: number; name?: string }
   | { kind: 'sheetRename'; sheetId: SheetId; name: string }
   | { kind: 'sheetDelete' | 'sheetDuplicate'; sheetId: SheetId }
@@ -490,6 +491,7 @@ import {
   NOMINAL as FML_NOMINAL, PDURATION as FML_PDURATION, PMT as FML_PMT, PPMT as FML_PPMT, PV as FML_PV, RRI as FML_RRI,
 } from '@formulajs/formulajs';
 import type { MdTextEdit } from './markdown';
+import { applyDrawOp, buildDrawingStage, isDrawingOp, pictureAnchors, planDrawing, verifyDrawingStage, type DrawIntent, type DrawItem, type DrawingOp, type LoadedDrawings } from './sheet-draw';
 
 /** The part of ssf (SheetJS number formatter, untyped CommonJS) used here. */
 interface SsfLib {
@@ -588,6 +590,7 @@ export type PackageOp =
   | { kind: 'colProps'; sheet: number; cols: number[]; width?: number | null; style?: StyleDelta[]; hidden?: boolean } // Excel char units
   | { kind: 'pane'; sheet: number; rows: number; cols: number } // (0.2.5) frozen rows and columns, 0 and 0 = none
   | { kind: 'link'; sheet: number; cells: [r: number, c: number, target: string | null][] } // (0.2.5) hyperlinks of cells; null = none
+  | DrawingOp // (0.2.5) pictures and charts
   | { kind: 'sheetAdd'; sheet: number; name: string; index: number }
   | { kind: 'sheetRename'; sheet: number; name: string }
   | { kind: 'sheetDelete'; sheet: number }
@@ -5342,6 +5345,8 @@ interface SheetContext {
   /** (v0.2.0, P2) Lazy lookups of the loaded merges and tables, and the used range of the loaded sheet. */
   mergeIndex?: RangeIndex;
   tables?: LoadedTable[];
+  /** (0.2.5) The drawing as loaded (setLoadedDrawings). */
+  drawings?: DrawItem[];
   loadedExtent?: { rowCount: number; colCount: number };
   /** (v0.2.2) Used range of the loaded cells and rows only (no merges, pictures, filter): the base of a moved view's extent. */
   cellExtent?: { rowCount: number; colCount: number };
@@ -5418,6 +5423,8 @@ export class WorkbookModel implements GridSource {
   private names: DefinedName[] | undefined;
   /** (v0.2.2, S2b) Ids of the loaded worksheets, in workbook order (a localSheetId counts these). */
   private loadedIds: SheetId[] = [];
+  private drawingsLoaded = false;
+  private drawKeys = 0;
 
   constructor(workbook: ExcelJS.Workbook) {
     this.workbook = workbook;
@@ -6153,6 +6160,7 @@ export class WorkbookModel implements GridSource {
       pane: o.pane !== undefined ? o.pane : pane,
       images: o.images ?? this.sheetImageObjects(ws),
       tables: o.tables ?? (ctx.tables ??= loadedTables(ws)),
+      drawings: o.drawings ?? ctx.drawings,
     };
   }
 
@@ -6190,6 +6198,32 @@ export class WorkbookModel implements GridSource {
     const ctx = this.ctxOf(id);
     if (!ctx) throw new Error('objectsOf: unknown sheet');
     return this.objectsNow(ctx);
+  }
+
+  /** (0.2.5) The drawings of the loaded file; until then no picture or chart can be edited. */
+  setLoadedDrawings(loaded: LoadedDrawings): void {
+    for (const ctx of this.allSheets.values()) if (!loaded.unreadable.has(ctx.id)) ctx.drawings = loaded.sheets.get(ctx.id) ?? [];
+    this.drawingsLoaded = true;
+  }
+
+  /** (0.2.5) The pictures and charts of a sheet now (undefined: not read, or not readable). */
+  drawingsOf(id: SheetId): DrawItem[] | undefined {
+    const ctx = this.ctxOf(id);
+    return ctx && (ctx.view.objects.drawings ?? ctx.drawings ?? (this.drawingsLoaded && !this.loadedIds.includes(id) ? [] : undefined));
+  }
+
+  /** (0.2.5) A sheet has a chart: its ranges cannot follow moved cells yet. */
+  hasCharts(): boolean {
+    return this.sheets.some((ctx) => this.drawingsOf(ctx.id)?.some((it) => it.kind === 'chart'));
+  }
+
+  nextDrawKey(): string {
+    return `n${++this.drawKeys}`;
+  }
+
+  /** The six accent colours of the theme ('#RRGGBB'). */
+  accentColors(): string[] {
+    return this.palette.colors.slice(4, 10);
   }
 
   /** Sets object fields of a sheet (a field set to undefined = as loaded again). */
@@ -9257,6 +9291,8 @@ export interface SheetObjects {
   /** Frozen panes (state 'frozen' only). */
   pane: { xSplit: number; ySplit: number; topLeft: { r: number; c: number } } | null;
   images: { anchor: ImageAnchor; kind: DrawingAnchor['kind']; editAs: DrawingAnchor['editAs'] }[];
+  /** (0.2.5) Everything of the sheet's drawing in file order (sheet-draw.ts); undefined = not read yet or not readable. */
+  drawings?: DrawItem[];
   tables: { name: string; range: Range; header: boolean; totals: boolean }[];
 }
 
@@ -10151,7 +10187,7 @@ function invertEditNow(m: WorkbookModel, e: Edit): RowsChange {
 // (applyEdit) and whose `before` takes it back (invertEdit).
 
 /** The P4 kinds planned here (S2a). */
-const S2A_KINDS: ReadonlySet<string> = new Set(['style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link']);
+const S2A_KINDS: ReadonlySet<string> = new Set(['style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'drawing']);
 
 /** (v0.2.2) The P4 kinds of S2b: structure, sort, sheet rename / delete / duplicate, Replace All. */
 const S2B_KINDS: ReadonlySet<string> = new Set(['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'replaceAll']);
@@ -10204,6 +10240,8 @@ function planP4(m: WorkbookModel, i: EditIntent): PlanResult {
       return planHideLines(m, i);
     case 'link':
       return planLink(m, i);
+    case 'drawing':
+      return planDrawing(m, i);
     case 'sheetAdd':
     case 'sheetMove':
     case 'sheetHide':
@@ -10988,6 +11026,7 @@ function structureGate(m: WorkbookModel, kind: string, sheets: readonly SheetId[
   if (!facts) return one('unsupported', `FileStudio has not checked this workbook for content that holds cell positions, so ${what.toLowerCase()} is not available.`);
   const lossy = facts.lossy.filter((l) => !LOSSY_WITHOUT_POSITIONS.includes(l));
   if (lossy.length) return one('lossy', `This workbook has ${listText(lossy.map((l) => l.toLowerCase()))} that may use these cells. ${what} is blocked so they are not broken.`);
+  if (m.hasCharts()) return one('unsupported', `This workbook has charts that may use these cells. ${what} is blocked so they are not broken.`);
   if (o.structure) {
     const wb = m.workbookFacts();
     if (!wb) return one('unsupported', `FileStudio cannot read the workbook settings of this file, so ${what.toLowerCase()} is not available.`);
@@ -11494,6 +11533,13 @@ function computeAxis(m: WorkbookModel, sheetId: SheetId, axis: 'row' | 'col', at
     if (a.to && n.to) moved.to = { ...a.to, r: n.to.r, c: n.to.c };
     next.images.push({ ...img, anchor: moved });
   }
+  // The loop above has refused what cannot move; a chart or shape is refused by the gate.
+  if (ob.drawings) {
+    next.drawings = ob.drawings.map((it) => {
+      const n = it.anchor.from ? shiftAnchor(it.anchor, aop) : it.anchor;
+      return n === it.anchor || isShiftBlock(n) ? it : { ...it, anchor: { ...it.anchor, from: n.from, to: n.to } };
+    });
+  }
   if (blocks.any) return { blocked: blocks.result() };
   // The op sheet's object entry: the moved objects with the rewritten CF / DV formulas (replaces the pass's entry).
   change.objects = change.objects.filter(([id]) => id !== sheetId);
@@ -11980,7 +12026,7 @@ function planSheetDuplicate(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sh
   if (m.sheetMeta(sheetId)?.state === 'hidden') return { blocked: [{ code: 'unsupported', message: 'This sheet is hidden. Unhide it first.', where: [q] }] };
   const ob = m.objectsOf(sheetId);
   if (ob.tables.length) return { blocked: [{ code: 'unsupported', message: 'Sheets with tables or charts cannot be duplicated in FileStudio yet.', where: ob.tables.map((t) => `${q}!${rangeText(t.range)}`).slice(0, 12) }] };
-  if (ob.images.length) return { blocked: [{ code: 'unsupported', message: 'Sheets with pictures cannot be duplicated in FileStudio yet.', where: [q] }] };
+  if (ob.images.length || ob.drawings?.length) return { blocked: [{ code: 'unsupported', message: 'Sheets with pictures cannot be duplicated in FileStudio yet.', where: [q] }] };
   if (m.structureFacts?.sheetsWithRels?.has(sheetId) || m.viewOf(sheetId)?.links?.size) return { blocked: [{ code: 'unsupported', message: 'Sheets with links, notes, drawings or printer settings cannot be duplicated in FileStudio yet.', where: [q] }] };
   const own = (m.definedNamesNow() ?? []).filter((n) => n.local !== undefined && m.sheetIdOfLocal(n.local) === sheetId);
   if (own.length) return { blocked: [{ code: 'unsupported', message: 'This sheet has names of its own (such as a print area). Duplicate it in Excel.', where: own.map((n) => n.name).slice(0, 12) }] };
@@ -13052,6 +13098,18 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
         if (!view) throw new Error('applyEdit: unknown sheet');
         if (record) objects.push([id, { pane: view.objects.pane }]);
         m.setObjects(id, { pane: op.rows || op.cols ? { xSplit: op.cols, ySplit: op.rows, topLeft: { r: op.rows, c: op.cols } } : null });
+        touched.add(id);
+        meta = true;
+        break;
+      }
+      case 'drawing': {
+        const id = sheetIdOfOp(op);
+        const view = m.viewOf(id);
+        const items = m.drawingsOf(id);
+        if (!view || !items) throw new Error('applyEdit: unknown sheet');
+        const next = applyDrawOp(items, op.op);
+        if (record) objects.push([id, { drawings: view.objects.drawings, images: view.objects.images }]);
+        m.setObjects(id, { drawings: next, images: pictureAnchors(next) });
         touched.add(id);
         meta = true;
         break;
@@ -19984,7 +20042,8 @@ function scanZipEntry(file: JSZip.JSZipObject, inspect: (text: string) => boolea
 
 /** What happens to each kind of lossy content when cells change (the "Edit anyway" details, contract §4.7). */
 const LOSSY_GROUPS: { labels: readonly string[]; effect: string }[] = [
-  { labels: [LOSSY.charts, LOSSY.sparklines], effect: 'show the old numbers until the file is opened in Excel' },
+  { labels: [LOSSY.charts], effect: 'FileStudio shows them with the new numbers; other programs can show the old numbers until the file is opened in Excel' },
+  { labels: [LOSSY.sparklines], effect: 'show the old numbers until the file is opened in Excel' },
   { labels: [LOSSY.pivots, LOSSY.slicers], effect: 'show the old numbers until you refresh them in Excel' },
   { labels: [LOSSY.externalLinks], effect: 'linked values stay as they were last saved until Excel updates the links' },
   { labels: [LOSSY.dataTables, LOSSY.queryTables, LOSSY.dataModel], effect: 'results stay old until Excel recalculates or refreshes them' },
@@ -19994,7 +20053,11 @@ const LOSSY_GROUPS: { labels: readonly string[]; effect: string }[] = [
 /** Banner of a workbook with lossy content (undefined: none). Replaces the 0.1.x "does not display" text. */
 export function lossyBannerText(features: readonly string[]): string | undefined {
   if (features.length === 0) return undefined;
-  return `Nothing in this file will be removed. FileStudio does not show these objects and cannot update them: ${features.join(', ')}.`;
+  const hidden = features.filter((label) => label !== LOSSY.charts);
+  const parts = ['Nothing in this file will be removed.'];
+  if (hidden.length) parts.push(`FileStudio does not show these objects and cannot update them: ${hidden.join(', ')}.`);
+  if (hidden.length < features.length) parts.push('Charts are shown on their sheets; the numbers the file stores for them are updated when Excel opens it.');
+  return parts.join(' ');
 }
 
 /**
@@ -20079,6 +20142,7 @@ function xmlTextBytes(s: string): number {
 export function opsGrowthBytes(ops: readonly PackageOp[]): number {
   let n = 0;
   for (const op of ops) {
+    if (op.kind === 'drawing' && op.op.t === 'add') n += op.op.picture?.data.length ?? 0;
     if (op.kind !== 'cells') continue;
     for (const [, , patch] of op.cells) {
       const v = patch.value;
@@ -25176,6 +25240,12 @@ async function buildXlsxHere(
   ops: readonly PackageOp[],
   o?: { yieldEvery?: number; onYield?: SaveYieldHook },
 ): Promise<{ bytes: Uint8Array; report: SaveReport }> {
+  if (ops.some(isDrawingOp)) {
+    const t0 = saveNow();
+    let bytes = base;
+    for (const stage of await drawingStages(base, ops, o)) bytes = stage.bytes;
+    return { bytes, report: { ...zipDiffReport(base, bytes), timings: { total: saveNow() - t0 } } };
+  }
   if (!ops.some((op) => STRUCTURE_OP_KINDS.has(op.kind))) return buildPatchStage(base, ops, o);
   const t0 = saveNow();
   for (const op of ops) if (!PATCH_OP_KINDS.has(op.kind)) throw new PatchError(`saving "${op.kind}" changes is not supported yet`);
@@ -25198,6 +25268,43 @@ async function buildXlsxHere(
     i = j;
   }
   return { bytes, report: { ...zipDiffReport(base, bytes), timings: { total: saveNow() - t0 } } };
+}
+
+interface DrawingStage {
+  base: Uint8Array;
+  bytes: Uint8Array;
+  ops: PackageOp[];
+}
+
+/**
+ * (0.2.5) A journal with picture and chart ops, in stages. A cell op and a drawing op do not depend on each other, so the
+ * drawing ops wait for the next op that moves cells or sheets (an anchor has the position it had at edit time).
+ */
+async function drawingStages(base: Uint8Array, ops: readonly PackageOp[], o?: { yieldEvery?: number; onYield?: SaveYieldHook }): Promise<DrawingStage[]> {
+  const reserved = new Set(parseZip(base).entries.map((e) => e.name.toLowerCase()));
+  const out: DrawingStage[] = [];
+  let bytes = base;
+  let rest: PackageOp[] = [];
+  let draws: DrawingOp[] = [];
+  const flush = async (): Promise<void> => {
+    for (const list of [rest, draws]) {
+      if (!list.length) continue;
+      const next = list === rest ? (await buildXlsxHere(bytes, rest, o)).bytes : await buildDrawingStage(bytes, draws, o?.onYield, reserved);
+      if (next !== bytes) out.push({ base: bytes, bytes: next, ops: list });
+      bytes = next;
+    }
+    rest = [];
+    draws = [];
+  };
+  for (const op of ops) {
+    if (isDrawingOp(op)) draws.push(op);
+    else {
+      if (draws.length && STRUCTURE_OP_KINDS.has(op.kind)) await flush();
+      rest.push(op);
+    }
+  }
+  await flush();
+  return out;
 }
 
 /** A worksheet part over the size that loads row by row (also one loaded whole because it has notes, links, ...). */
@@ -27157,6 +27264,20 @@ async function verifyXlsxHere(
   } catch (err) {
     throw new SaveVerifyError('V1', `the new file is not a valid zip package (${saveErrorText(err)})`);
   }
+  if (ops.some(isDrawingOp)) {
+    // Each stage is built again and checked on its own; the last one must be the new file.
+    let last = base;
+    for (const stage of await drawingStages(base, ops, { onYield })) {
+      const draws = stage.ops.filter(isDrawingOp);
+      if (draws.length) await verifyDrawingStage(stage.base, stage.bytes, draws, onYield);
+      else await verifyXlsxHere(stage.base, stage.bytes, stage.ops, [], false, onYield);
+      last = stage.bytes;
+    }
+    if (asNodeBuffer(last).compare(bytes) !== 0) throw new SaveVerifyError('V1', 'the new file is not the one the changes make');
+    await verifyReadBack(zip, expect, new Map(), onYield);
+    if (deep) await verifyDeep(bytes, expect);
+    return;
+  }
   // ----- V1: entry set, order, raw bytes -----
   const allowedChanged = new Set<string>();
   const allowedRemoved = new Set<string>();
@@ -28159,3 +28280,11 @@ export function lazySheetCount(workbook: ExcelJS.Workbook): number {
   for (const ws of (workbook as unknown as XWorkbook).worksheets) if (lazySheets.has(ws)) n++;
   return n;
 }
+
+export { chartRows, drawingRows, drawViews, loadDrawings, pictureUri, readChart, CHART_LEGENDS, CHART_TYPES, MAX_PICTURE_CHARS, PICTURE_MIMES } from './sheet-draw';
+export type { ChartLegend, ChartType, DrawIntent, DrawItem, DrawPlace, DrawView } from './sheet-draw';
+// (0.2.5) For sheet-draw.ts, the part of this module that reads and writes pictures and charts.
+export {
+  RELATIONSHIPS_NS, decodeRange, entryNameOf, indexToCol, maskXmlMarkup, openXlsxPackage, parseRels, parseXmlAttrs, partSliceText, readPartText, relsPartOf, resolvePartTarget,
+  setXmlAttr, sheetLayout, sheetTailStart, startTagEnd, verifyXmlWellFormed, withStartTag, worksheetOf, xmlAttrText, xmlEscapeAttr, xmlEscapeText, xmlTopElements, xmlUnescape,
+};

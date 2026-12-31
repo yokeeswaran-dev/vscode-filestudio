@@ -1436,6 +1436,89 @@ body.vscode-high-contrast-light .fv-cf-icon {
   cursor: copy;
 }
 
+/* (0.2.5) Pictures and charts: a chart is a card on the sheet; the selected object has a frame with eight handles. */
+.fv-chart {
+  box-sizing: border-box;
+  border: 1px solid var(--fv-gridline);
+  background: var(--fv-cell-bg);
+}
+
+.fv-sub-objs {
+  z-index: 3;
+  pointer-events: none;
+}
+
+.fv-obj {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--fv-accent);
+}
+
+.fv-obj-h {
+  position: absolute;
+  box-sizing: border-box;
+  width: 9px;
+  height: 9px;
+  margin: -5px;
+  left: 50%;
+  top: 50%;
+  border: 1px solid var(--fv-accent);
+  border-radius: 50%;
+  background: var(--fv-cell-bg);
+}
+
+.fv-obj-nw,
+.fv-obj-w,
+.fv-obj-sw {
+  left: 0;
+}
+
+.fv-obj-ne,
+.fv-obj-e,
+.fv-obj-se {
+  left: 100%;
+}
+
+.fv-obj-nw,
+.fv-obj-n,
+.fv-obj-ne {
+  top: 0;
+}
+
+.fv-obj-sw,
+.fv-obj-s,
+.fv-obj-se {
+  top: 100%;
+}
+
+.fv-scroller[data-object='move'] {
+  cursor: move;
+}
+
+.fv-scroller[data-object='n'],
+.fv-scroller[data-object='s'] {
+  cursor: ns-resize;
+}
+
+.fv-scroller[data-object='e'],
+.fv-scroller[data-object='w'] {
+  cursor: ew-resize;
+}
+
+.fv-scroller[data-object='nw'],
+.fv-scroller[data-object='se'],
+.fv-scroller.fv-rtl[data-object='ne'],
+.fv-scroller.fv-rtl[data-object='sw'] {
+  cursor: nwse-resize;
+}
+
+.fv-scroller[data-object='ne'],
+.fv-scroller[data-object='sw'],
+.fv-scroller.fv-rtl[data-object='nw'],
+.fv-scroller.fv-rtl[data-object='se'] {
+  cursor: nesw-resize;
+}
+
 /* The cells that Find found. */
 .fv-found {
   position: absolute;

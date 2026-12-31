@@ -687,11 +687,12 @@ test('lossy v2: data tables, query tables, connections, data model, rich values 
 test('lossy v2 texts: banner, "Edit anyway" details per kind of content, hard read-only message', async () => {
   assert.equal(S.lossyBannerText([]), undefined);
   assert.equal(S.lossyBannerText(['Charts', 'Pivot tables']),
-    'Nothing in this file will be removed. FileStudio does not show these objects and cannot update them: Charts, Pivot tables.');
+    'Nothing in this file will be removed. FileStudio does not show these objects and cannot update them: Pivot tables. Charts are shown on their sheets; the numbers the file stores for them are updated when Excel opens it.');
   const ask = S.lossyEditAnyway(['Charts', 'Pivot tables', 'Macros (VBA project)', 'External links', 'Sparklines', 'What-if data tables', 'Shapes / text boxes', 'Pictures in cells / linked data types']);
   assert.equal(ask.title, 'This workbook has content that FileStudio cannot update. Edit it anyway?');
   assert.deepEqual(ask.details, [
-    'Charts, Sparklines: show the old numbers until the file is opened in Excel.',
+    'Charts: FileStudio shows them with the new numbers; other programs can show the old numbers until the file is opened in Excel.',
+    'Sparklines: show the old numbers until the file is opened in Excel.',
     'Pivot tables: show the old numbers until you refresh them in Excel.',
     'External links: linked values stay as they were last saved until Excel updates the links.',
     'What-if data tables: results stay old until Excel recalculates or refreshes them.',

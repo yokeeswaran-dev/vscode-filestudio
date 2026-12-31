@@ -181,6 +181,9 @@ function dispatch(msg) {
     case 'patch':
       if (acceptsViewMessage(msg.type, ['sheet', 'csv'])) onPatch(msg);
       break;
+    case 'drawings':
+      if (acceptsViewMessage(msg.type, ['sheet'])) onDrawings(msg);
+      break;
     case 'editState':
       mdOnEditState(msg); // P6 (ignored unless the view is Markdown)
       if (currentKind() === 'docx') dxOnEditState(msg.state); // 0.2.5
@@ -786,7 +789,7 @@ const NO_CELLS = [];
  * @property {number | undefined} renderY  scroll position of the last frame (direction for the prefetch)
  * @property {number} scrollDir       1 = scrolling down, -1 = up, 0 = not scrolled yet
  * @property {number} scrollLeft
- * @property {{ x: number, y: number, w: number, h: number, src: string }[]} images  content-coordinate rects
+ * @property {GridImage[]} images  content-coordinate rects
  * @property {[number, number][]} [filterHidden]  (0.2.2) rows [start, end) hidden by this panel's column filter (FILTER)
  */
 
@@ -815,6 +818,7 @@ const NO_CELLS = [];
  * @property {Recycler} cells
  * @property {Recycler} imgs
  * @property {Recycler} sel
+ * @property {Recycler} objs     (0.2.5) the frame of the selected picture or chart
  * @property {Recycler} hdrs
  * @property {string} sigCells
  * @property {string} sigSel
@@ -924,7 +928,7 @@ const NO_CELLS = [];
  * @property {boolean} renderQueued
  * @property {number} statsSeq
  * @property {StatsRequest | null} statsReq  selection statistics being gathered (scheduleStats)
- * @property {{ mode: 'cells' | 'rows' | 'cols' | 'deselect' | 'fill', x: number, y: number, raf: number, anchor: number, last: number, frozenR: boolean, frozenC: boolean, deselect?: { from: Cell, base: Selection, to: Cell }, fill?: { from: Range, to: Range, ctrl: boolean } } | null} drag
+ * @property {{ mode: 'cells' | 'rows' | 'cols' | 'deselect' | 'fill' | 'object', x: number, y: number, raf: number, anchor: number, last: number, frozenR: boolean, frozenC: boolean, deselect?: { from: Cell, base: Selection, to: Cell }, fill?: { from: Range, to: Range, ctrl: boolean }, object?: ObjDrag, shift?: boolean } | null} drag
  *   frozenR / frozenC: the drag started in the frozen rows / columns (else it auto-scrolls instead of entering them);
  *   deselect: Ctrl+drag from a selected cell (deselectCells) - the cell, the selection before, the cell last hovered;
  *   fill: the fill handle (FILL) - the source, the range it reaches now, Ctrl is held
@@ -1016,6 +1020,7 @@ function showGrid(msg) {
     cancelResize();
     painter = null;
     editRollback.clear();
+    resetDrawings();
     saveGridState.flush();
     scheduleStats.cancel();
     announceActive.cancel();
@@ -1442,6 +1447,8 @@ function activateSheet(index, force = false) {
   hideTooltip();
   closeMenu();
   if (G.drag?.fill) G.drag = null; // the ranges of a fill belong to the sheet it started on
+  if (G.sheet >= 0) cancelObjectDrag(activeView());
+  selectObject(null);
   if (G.meta.sheets[index].state !== 'visible') G.revealed.add(index);
   G.sheet = index;
   const view = getView(index);
@@ -1825,7 +1832,7 @@ function onInvalidate(msg) {
     cancelTabTools(own ? msg.meta : undefined);
     cancelResize();
     painter = null;
-    if (G.drag?.fill) G.drag = null;
+    if (G.drag?.fill || G.drag?.object) G.drag = null;
     G.dom.scroller.classList.remove('fv-painting');
     resetFilters();
     editRollback.clear();
@@ -1911,8 +1918,8 @@ function buildLayout(view) {
     usedR = Math.max(usedR, m.r1 + 1);
     usedC = Math.max(usedC, m.c1 + 1);
   }
-  for (const im of sm.images) {
-    const to = im.to ?? im.from;
+  for (const im of drawItems(view) ?? sm.images) {
+    const to = im.to ?? im.from ?? { r: 0, c: 0 };
     usedR = Math.max(usedR, to.r + 1);
     usedC = Math.max(usedC, to.c + 1);
   }
@@ -2221,13 +2228,17 @@ function applyLayout(view) {
  * @param {SheetView} view @param {Layout} L
  */
 function computeImageRects(view, L) {
+  /** @type {GridImage[]} */
   const out = [];
-  for (const im of view.meta.images) {
-    if (!im || !im.src || !im.from) continue;
-    const fc = clamp(im.from.c, 0, L.nCols);
-    const fr = clamp(im.from.r, 0, L.nRows);
-    const x = L.hdrW + L.colLeft[fc] + (im.from.dx || 0) * L.z;
-    const y = L.hdrH + L.rowTop[fr] + (im.from.dy || 0) * L.z;
+  const items = drawItems(view);
+  for (const im of items ?? view.meta.images) {
+    const item = items ? /** @type {DrawView} */ (im) : undefined;
+    const from = im?.from ?? (item?.at && { r: 0, c: 0, dx: item.at.x, dy: item.at.y });
+    if (!from || (!item && !im.src)) continue;
+    const fc = clamp(from.c, 0, L.nCols);
+    const fr = clamp(from.r, 0, L.nRows);
+    const x = L.hdrW + L.colLeft[fc] + (from.dx || 0) * L.z;
+    const y = L.hdrH + L.rowTop[fr] + (from.dy || 0) * L.z;
     let w = 0;
     let hh = 0;
     if (im.to) {
@@ -2238,7 +2249,7 @@ function computeImageRects(view, L) {
       w = im.ext.w * L.z;
       hh = im.ext.h * L.z;
     }
-    if (w > 0 && hh > 0) out.push({ x, y, w, h: hh, src: im.src });
+    if (w > 0 && hh > 0) out.push({ x, y, w, h: hh, src: item ? '' : (im.src ?? ''), item });
   }
   return out;
 }
@@ -2342,6 +2353,7 @@ function makePane(name) {
   const cellsEl = sub('fv-sub-cells');
   const imgsEl = sub('fv-sub-imgs');
   const selEl = sub('fv-sub-sel');
+  const objsEl = sub('fv-sub-objs');
   const hdrsEl = sub('fv-sub-hdrs');
   return {
     name,
@@ -2353,6 +2365,7 @@ function makePane(name) {
     cells: makeRecycler(cellsEl),
     imgs: makeRecycler(imgsEl, 'img'),
     sel: makeRecycler(selEl),
+    objs: makeRecycler(objsEl),
     hdrs: makeRecycler(hdrsEl),
     sigCells: '',
     sigSel: '',
@@ -2367,6 +2380,7 @@ function clearPane(p) {
   rcClear(p.cells);
   rcClear(p.imgs);
   rcClear(p.sel);
+  rcClear(p.objs);
   rcClear(p.hdrs);
   p.sigCells = p.sigSel = p.sigHdr = p.sigImg = '';
 }
@@ -2395,7 +2409,7 @@ function updateEmptyHint() {
   const view = activeView();
   const sm = view.meta;
   const row = sm.rowCount > 1 || sm.colCount > 1 ? undefined : getRow(view.index, 0);
-  const empty = row !== undefined && !g.bannerText && !row?.cells.some((c) => !isEmptyCell(c) || c.s || c.note) && !sm.merges.length && !sm.images.length && !getRowOverlay(view.index, 0) && !g.cellBox;
+  const empty = row !== undefined && !g.bannerText && !row?.cells.some((c) => !isEmptyCell(c) || c.s || c.note) && !sm.merges.length && !view.images.length && !getRowOverlay(view.index, 0) && !g.cellBox;
   const el = g.dom.emptyHint;
   if (el.hidden === empty) {
     setHidden(el, !empty);
@@ -2537,8 +2551,8 @@ function renderPane(p, view, ra, rb, ca, cb, region) {
     p.sigSel = selSig;
     renderPaneSelection(p, view, L, region);
   }
-  if (view.images.length) {
-    const imgSig = `${g.layoutVersion},${regionKey}`;
+  if (view.images.length || p.imgs.map.size) {
+    const imgSig = `${g.layoutVersion},${regionKey},${drawings.version}`;
     if (p.sigImg !== imgSig) {
       p.sigImg = imgSig;
       renderPaneImages(p, view, L, region);
@@ -3670,6 +3684,7 @@ function drawSelRect(p, rc, key, rect, region, cls, border) {
 function renderPaneImages(p, view, L, region) {
   const rc = p.imgs;
   rcBegin(rc);
+  rcBegin(p.objs);
   const right = p.name === 'main' || p.name === 'top';
   const bottom = p.name === 'main' || p.name === 'left';
   view.images.forEach((im, i) => {
@@ -3677,16 +3692,26 @@ function renderPaneImages(p, view, L, region) {
     if (bottom ? im.y + im.h <= L.A : im.y >= L.A) return;
     if (im.x + im.w < region.x0 || im.x > region.x1 || im.y + im.h < region.y0 || im.y > region.y1) return;
     const el = /** @type {RcEl & HTMLImageElement} */ (rcGet(rc, i));
-    if (el._html !== im.src) {
-      el._html = im.src;
-      el.src = im.src;
-      el.alt = '';
+    const src = objectSrc(view, im);
+    if (el._html !== src) {
+      el._html = src;
+      if (src) el.src = src;
+      else el.removeAttribute('src');
       el.draggable = false;
     }
-    setCss(el, `left:${im.x - p.ox}px;top:${im.y - p.oy}px;width:${im.w}px;height:${im.h}px;`);
-    setCls(el, 'fv-img');
+    const alt = im.item ? objectName(im.item) : '';
+    if (el.alt !== alt) el.alt = alt;
+    setCss(el, objectCss(im, p, L.rtl));
+    setCls(el, im.item?.chart ? 'fv-img fv-chart' : 'fv-img');
+    if (im.item && im === selectedObject()) {
+      const frame = rcGet(p.objs, 0);
+      if (!frame.childElementCount) frame.append(...OBJECT_HANDLES.map((at) => h('div', { class: `fv-obj-h fv-obj-${at}` })));
+      setCss(frame, `left:${im.x - p.ox}px;top:${im.y - p.oy}px;width:${im.w}px;height:${im.h}px;`);
+      setCls(frame, 'fv-obj');
+    }
   });
   rcEnd(rc);
+  rcEnd(p.objs);
 }
 
 // ----- RENDER: style table → CSS -----
@@ -4575,6 +4600,7 @@ function extendedRange(view, cursor) {
  */
 function selectionChanged(view, reveal) {
   if (!G) return;
+  selectObject(null);
   G.selVersion++;
   computeHeaderSel(view);
   if (reveal) scrollCellIntoView(view, reveal.r, reveal.c);
@@ -4829,6 +4855,7 @@ function onGridMouseDown(e) {
     return;
   }
   if (e.button === 0 && fillMouseDown(e, view, vx, vy)) return; // (0.2.5) the corner of the selection (FILL)
+  if (objectMouseDown(e, view, vx, vy)) return; // (0.2.5) a picture or chart (PICTURES AND CHARTS)
   const hit = hitTest(vx, vy);
   if (e.button === 2) {
     // Right click keeps a selection that contains the cell (context menu acts on it), else selects the cell.
@@ -4880,7 +4907,7 @@ function onGridMouseDown(e) {
 }
 
 /**
- * @param {'cells' | 'rows' | 'cols' | 'deselect' | 'fill'} mode @param {MouseEvent} e @param {number} anchor
+ * @param {'cells' | 'rows' | 'cols' | 'deselect' | 'fill' | 'object'} mode @param {MouseEvent} e @param {number} anchor
  * @param {{ from: Cell, base: Selection }} [deselect]  mode 'deselect': the Ctrl+clicked cell and the selection before
  */
 function startDrag(mode, e, anchor, deselect) {
@@ -4915,6 +4942,7 @@ function onWindowMouseMove(e) {
   G.drag.x = e.clientX;
   G.drag.y = e.clientY;
   if (G.drag.fill) G.drag.fill.ctrl = e.ctrlKey || e.metaKey;
+  G.drag.shift = e.shiftKey;
   dragUpdate();
   if (!G.drag.raf) G.drag.raf = requestAnimationFrame(autoScrollStep);
 }
@@ -4922,9 +4950,10 @@ function onWindowMouseMove(e) {
 function onWindowMouseUp() {
   if (!G || !G.drag) return;
   if (G.drag.raf) cancelAnimationFrame(G.drag.raf);
-  const { fill, mode } = G.drag;
+  const { fill, object, mode } = G.drag;
   G.drag = null;
   if (fill) fillDrop(activeView(), fill);
+  else if (object) objectDrop(activeView(), object);
   else if (painter && mode !== 'deselect') paintFormat(activeView());
 }
 
@@ -4940,6 +4969,7 @@ function dragUpdate() {
   const min = dragMin(d, L);
   const vx = clamp(scrollerX(rect, d.x), min.x, Math.max(min.x, sc.clientWidth - 1));
   const vy = clamp(d.y - rect.top, min.y, Math.max(min.y, sc.clientHeight - 1));
+  if (d.object) return objectDragTo(view, d.object, vx, vy, !!d.shift);
   const hit = hitTest(vx, vy);
   if (d.fill) fillDragTo(view, d.fill, hit, vx, vy);
   else if (d.mode === 'rows' || d.mode === 'cols') {
@@ -5006,7 +5036,14 @@ function onGridHover(e) {
   const vy = e.clientY - rect.top;
   const L = /** @type {Layout} */ (activeView().L);
   resizeHover(vx, vy); // (0.2.2) the resize cursor on a row / column edge (RESIZE)
-  sc.classList.toggle('fv-over-fill', onFillHandle(activeView(), vx, vy));
+  const over = onFillHandle(activeView(), vx, vy);
+  sc.classList.toggle('fv-over-fill', over);
+  const object = over ? null : objectAt(activeView(), vx, vy);
+  if ((sc.dataset.object ?? '') !== (object?.mode ?? '')) object ? (sc.dataset.object = object.mode) : delete sc.dataset.object;
+  if (object) {
+    hoverReset(); // the note of the cell below it
+    return;
+  }
   if (vx < L.hdrW || vy < L.hdrH || vx >= sc.clientWidth || vy >= sc.clientHeight) {
     hoverReset();
     return;
@@ -5175,6 +5212,11 @@ function onGridKeyDown(e) {
   const view = activeView();
   const L = view.L;
   if (!L || holdKey(e)) return;
+  if (objectKeyDown(e)) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
   const ctrl = e.ctrlKey || e.metaKey;
   const shift = e.shiftKey;
   // An edit of this panel is in flight (or queued): VS Code's undo would hit the edit BEFORE it, so Ctrl+Z / Ctrl+Y are
@@ -6461,6 +6503,7 @@ function onGridDblClick(e) {
   const vy = e.clientY - rect.top;
   if (vx >= sc.clientWidth || vy >= sc.clientHeight || vx < 0 || vy < 0) return; // scrollbars
   if (onListButton(e)) return; // the button lies over the cell beside it
+  if (objectAt(activeView(), vx, vy)) return;
   const hit = hitTest(vx, vy);
   if (hit.area !== 'cell') return;
   const view = activeView();
@@ -7430,6 +7473,7 @@ function onEditResult(msg) {
   const waits = newSheetWaits();
   g.inFlightEdit = null;
   if (!msg.accepted && newSheet?.editId === msg.editId) newSheet = null;
+  if (!msg.accepted && sent.intent.kind === 'drawing') drawings.inserting = false;
   g.version = Math.max(g.version, msg.version);
   drawnEdits.delete(msg.editId);
   settleRollback(msg.editId, !msg.accepted);
@@ -9130,6 +9174,14 @@ function onGridContextMenu(e) {
   if (vx >= sc.clientWidth || vy >= sc.clientHeight || vx < 0 || vy < 0) return; // scrollbars keep VS Code's menu
   const view = activeView();
   if (!view.L) return;
+  const object = objectAt(view, vx, vy);
+  if (object) {
+    e.preventDefault();
+    e.stopPropagation();
+    selectObject(object.im.item.key);
+    openObjectMenu(view, object.im.item, e.clientX, e.clientY);
+    return;
+  }
   const hit = hitTest(vx, vy);
   if (hit.area === 'corner' || g.cellBox) return;
   /** @type {'row' | 'col' | 'cell'} */
@@ -11489,6 +11541,8 @@ const TOOL_ICONS = (() => {
     page: svg('M8 5.2a2.8 2.8 0 1 1 0 5.6 2.8 2.8 0 0 1 0-5.6zM8 1.5v1M8 13.5v1M1.5 8h1M13.5 8h1M3.4 3.4l.7.7M11.9 11.9l.7.7M12.6 3.4l-.7.7M4.1 11.9l-.7.7'),
     list: svg('M5.5 4h8M5.5 8h8M5.5 12h8M2.5 4h.01M2.5 8h.01M2.5 12h.01'),
     pasteValues: svg('M10 3h1.5a1 1 0 0 1 1 1v8.5a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1H6M6.5 2h3v2h-3zM6.7 7.8 8.2 6.7v4.6M6.7 11.3h3'),
+    picture: svg('M2.5 3h11v10h-11zM2.5 11l3.2-3.4 2.6 2.7 1.7-1.6 3.5 3.3M10.8 5.8h.01'),
+    chart: svg('M2.5 2.5v11h11M5.5 11V7.5M8.5 11V4.5M11.5 11V6.5'),
     paste: svg('M10 3h1.5a1 1 0 0 1 1 1v8.5a1 1 0 0 1-1 1h-7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1H6M6.5 2h3a.5.5 0 0 1 .5.5v1a.5.5 0 0 1-.5.5h-3a.5.5 0 0 1-.5-.5v-1a.5.5 0 0 1 .5-.5z'),
     more: svg('M3.5 8h.01M8 8h.01M12.5 8h.01').replace('"1.5"', '"2"'),
     check: svg('M3.5 8.5l3 3 6-7'),
@@ -11650,6 +11704,605 @@ function openBorderMenu(view, btn) {
   );
 }
 
+// ===== GRID: PICTURES AND CHARTS =====
+// (0.2.5) The host sends the objects of a sheet (`drawings`) after its first rows and after each change. They are drawn in
+// the picture layer of the panes, so they scroll with the cells and cost nothing on cells. A chart becomes one SVG picture
+// (the chart drawing of the presentation view) when it is first seen, and again only when its data, size or page colour
+// changes. On an editable sheet a click selects an object: its frame moves and resizes it, its menu has the rest.
+
+/** @typedef {import('../src/renderers/sheet').DrawView} DrawView */
+/** @typedef {import('../src/renderers/sheet').DrawIntent} DrawIntent */
+/** @typedef {import('../src/renderers/sheet').DrawPlace} DrawPlace */
+/** @typedef {{ x: number, y: number, w: number, h: number }} ObjBox content coordinates */
+/** @typedef {ObjBox & { src: string, item?: DrawView }} GridImage */
+/** @typedef {{ key: string, mode: string, from: ObjBox, x: number, y: number, moved: boolean }} ObjDrag `mode`: 'move' or the edges ('nw', 'e', ...) */
+/** @typedef {{ chart: unknown, w: number, h: number, dark: boolean, src: string }} ChartPicture */
+
+/** @typedef {import('../src/renderers/sheet').ChartType} ChartType */
+/** @type {[ChartType, string][]} */
+const CHART_KINDS = [['column', 'Column'], ['bar', 'Bar'], ['line', 'Line'], ['area', 'Area'], ['pie', 'Pie'], ['doughnut', 'Doughnut'], ['scatter', 'Scatter']];
+/** @type {['b' | 't' | 'l' | 'r' | 'none', string][]} */
+const CHART_LEGEND_PLACES = [['b', 'Bottom'], ['t', 'Top'], ['l', 'Left'], ['r', 'Right'], ['none', 'No legend']];
+const OBJECT_HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+const OBJECT_HANDLE_PX = 6;
+/** The smallest side of an object (px at 100%). */
+const OBJECT_MIN_PX = 8;
+const OBJECT_STEP_PX = 10;
+const MAX_PICTURE_BYTES = 10 * 1024 * 1024;
+
+const drawings = {
+  /** The objects of each sheet the host has told. @type {Map<string, DrawView[]>} */
+  sheets: new Map(),
+  /** Pictures by id. @type {Map<string, string>} */
+  media: new Map(),
+  /** The drawn charts by sheet and key. @type {Map<string, ChartPicture>} */
+  charts: new Map(),
+  /** Charts to draw. @type {Map<string, { chart: unknown, w: number, h: number }>} */
+  queue: new Map(),
+  busy: false,
+  /** Counts what the picture layer shows (panes draw it again when it changes). */
+  version: 0,
+  /** Key of the selected object of the active sheet. @type {string | null} */
+  selected: null,
+  /** Arrow keys moved the selected object; sent after a short pause. */
+  nudged: false,
+  /** This panel inserts an object: it is selected when it comes. */
+  inserting: false,
+};
+
+function resetDrawings() {
+  sendNudge.cancel();
+  for (const map of [drawings.sheets, drawings.media, drawings.charts, drawings.queue]) map.clear();
+  drawings.selected = null;
+  drawings.nudged = drawings.inserting = false;
+}
+
+/** The objects of a sheet (undefined: not told yet). @param {SheetView} view */
+function drawItems(view) {
+  return view.meta.id === undefined ? undefined : drawings.sheets.get(view.meta.id);
+}
+
+/** @param {Extract<HostMessage, { type: 'drawings' }>} msg */
+function onDrawings(msg) {
+  const g = G;
+  const index = sheetIndexById(msg.sheetId);
+  if (!g || index < 0) return;
+  sendNudge.flush();
+  const images = g.meta.sheets[index].images;
+  for (const [id, src] of Object.entries(msg.media ?? {})) drawings.media.set(id, typeof src === 'number' ? (images[src]?.src ?? '') : src);
+  const old = new Map((drawings.sheets.get(msg.sheetId) ?? []).map((d) => [d.key, d]));
+  for (const item of msg.items) {
+    // The same chart object = nothing to draw again (chartSrc).
+    const was = old.get(item.key)?.chart;
+    if (was && JSON.stringify(was) === JSON.stringify(item.chart)) item.chart = was;
+  }
+  drawings.sheets.set(msg.sheetId, msg.items);
+  for (const key of old.keys()) if (!msg.items.some((d) => d.key === key)) drawings.charts.delete(`${msg.sheetId} ${key}`);
+  const view = g.views.get(index);
+  if (!view) return;
+  if (index !== g.sheet) {
+    view.L = null;
+    return;
+  }
+  if (g.drag?.object) g.drag = null;
+  const L = view.L;
+  if (!L) return;
+  if (msg.items.some((d) => (d.to ?? d.from ?? { r: 0 }).r >= L.nRows || (d.to ?? d.from ?? { c: 0 }).c >= L.nCols)) {
+    const [top, left] = [virtualScrollTop(), g.dom.scroller.scrollLeft];
+    view.L = null;
+    applyLayout(view);
+    setVirtualScroll(view, top, left);
+    g.selVersion++;
+  } else view.images = computeImageRects(view, L);
+  const added = drawings.inserting && msg.items.length > old.size ? msg.items[msg.items.length - 1] : undefined;
+  if (added) {
+    drawings.inserting = false;
+    selectObject(added.key, `${added.kind === 'chart' ? 'Inserted the chart' : 'Inserted the picture'}. `);
+  } else if (drawings.selected && !msg.items.some((d) => d.key === drawings.selected)) selectObject(null);
+  redrawObjects();
+}
+
+function redrawObjects() {
+  drawings.version++;
+  scheduleRender();
+}
+
+/** A quiet card with a text, for what cannot be drawn. @param {string} text @param {number} w @param {number} hh */
+function objectCard(text, w, hh) {
+  const ink = G?.dark ? '#D9D9D9' : '#595959';
+  const safe = text.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+  return svgUri(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${hh}"><text x="50%" y="50%" text-anchor="middle" dominant-baseline="middle" font-family="sans-serif" font-size="12" fill="${ink}">${safe}</text></svg>`);
+}
+
+/** @param {string} svg */
+const svgUri = (svg) => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+
+/** What to say for an object without its own description. @param {DrawView} item */
+function objectName(item) {
+  if (item.kind === 'picture') return item.alt || item.name || 'Picture';
+  const kind = CHART_KINDS.find(([type]) => type === item.type)?.[1];
+  return item.alt || `${kind ? `${kind} chart` : 'Chart'}${item.title ? `: ${oneLine(item.title)}` : ''}`;
+}
+
+/** The picture of an object; a chart that is not drawn yet is queued. @param {SheetView} view @param {GridImage} im */
+function objectSrc(view, im) {
+  const { item } = im;
+  if (!item) return im.src;
+  const z = view.zoom / 100;
+  const w = Math.max(1, Math.round(im.w / z));
+  const hh = Math.max(1, Math.round(im.h / z));
+  if (!item.chart) return (item.src && drawings.media.get(item.src)) || objectCard(`${objectName(item)} (this picture format cannot be shown)`, w, hh);
+  const key = `${view.meta.id} ${item.key}`;
+  const have = drawings.charts.get(key);
+  // Zoom rounds the size by a pixel or two: the same picture is still right.
+  if (have && have.chart === item.chart && have.dark === G?.dark && Math.abs(have.w - w) < 3 && Math.abs(have.h - hh) < 3) return have.src;
+  if (!G?.drag?.object && !drawings.nudged) {
+    drawings.queue.set(key, { chart: item.chart, w, h: hh });
+    void drawCharts();
+  }
+  return have?.src ?? '';
+}
+
+/** Draws the queued charts, one per frame. */
+async function drawCharts() {
+  if (drawings.busy) return;
+  drawings.busy = true;
+  const grid = G;
+  try {
+    /** @type {typeof import('echarts') | null} */
+    let echarts = null;
+    try {
+      echarts = await pptxLoadEcharts();
+    } catch (err) {
+      logError('Could not load the chart library', err);
+    }
+    while (G === grid && grid && drawings.queue.size) {
+      const [key, job] = [...drawings.queue][0];
+      drawings.queue.delete(key);
+      const el = /** @type {any} */ (job.chart);
+      const kind = pptxChartKind(el);
+      let src = '';
+      try {
+        if (echarts && kind && el.data?.length) src = chartSvg(echarts, el, kind, job.w, job.h, grid.dark);
+      } catch (err) {
+        logError('Could not draw a chart', err);
+      }
+      src ||= objectCard(echarts && !kind ? 'This type of chart cannot be shown' : echarts && !el.data?.length ? 'This chart has no data' : 'This chart could not be drawn', job.w, job.h);
+      drawings.charts.set(key, { ...job, dark: grid.dark, src });
+      redrawObjects();
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+  } finally {
+    drawings.busy = false;
+  }
+  if (G && drawings.queue.size) void drawCharts(); // another file was opened meanwhile
+}
+
+/** @param {typeof import('echarts')} echarts @param {any} el @param {string} kind @param {number} w @param {number} hh @param {boolean} dark */
+function chartSvg(echarts, el, kind, w, hh, dark) {
+  const option = pptxChartOption(/** @type {any} */ ({ el, kind, dark, width: w, height: hh }));
+  option.textStyle.fontFamily = PPTX_SANS_FALLBACK.replace(/"/g, "'"); // echarts writes it into an attribute as it is
+  // A worksheet's scatter series each have their own X values, and can be joined by lines.
+  if (kind === 'scatter' && Array.isArray(el.xs)) {
+    option.series.forEach((/** @type {any} */ s, /** @type {number} */ i) => {
+      s.data = el.data[i + 1].map((/** @type {number | null} */ y, /** @type {number} */ k) => [el.xs[i]?.[k] ?? null, y]);
+      if (el.lines?.[i]) Object.assign(s, { type: 'line', symbol: 'circle', lineStyle: { width: 2, color: s.itemStyle.color } });
+    });
+  }
+  const pie = option.series?.[0];
+  if (pie?.type === 'pie') {
+    // Charts of a sheet are small: the pie takes the room that the title and the legend leave, and never lies under them.
+    const t = option.title;
+    const box = { left: 8, right: 8, top: 8 + (t ? t.textStyle.fontSize * 1.3 * String(t.text).split('\n').length + 8 : 0), bottom: 8 };
+    const l = option.legend;
+    if (l) {
+      const font = l.textStyle.fontSize;
+      if (l.orient === 'vertical') box[l.left !== undefined ? 'left' : 'right'] += 30 + Math.max(0, ...l.data.map((/** @type {string} */ n) => n.length)) * font * 0.55;
+      else box[l.bottom !== undefined ? 'bottom' : 'top'] += font * 1.4 + 8;
+    }
+    const [pw, ph] = [Math.max(10, w - box.left - box.right), Math.max(10, hh - box.top - box.bottom)];
+    const radius = Math.min(pw, ph) / 2;
+    pie.center = [box.left + pw / 2, box.top + ph / 2];
+    pie.radius = Array.isArray(pie.radius) ? [(radius * parseFloat(pie.radius[0])) / parseFloat(pie.radius[1]), radius] : radius;
+  }
+  const chart = echarts.init(null, null, { renderer: 'svg', ssr: true, width: w, height: hh });
+  try {
+    chart.setOption(option);
+    return svgUri(chart.renderToSVGString());
+  } finally {
+    chart.dispose();
+  }
+}
+
+/** Crop, rotation and flip of a picture as CSS; the box is `im` (a quarter turn: Excel stores the box of the turned picture). @param {GridImage} im @param {Pane} p @param {boolean} rtl */
+function objectCss(im, p, rtl) {
+  let { x, y, w, h: hh } = im;
+  const { crop, rot = 0, flipH, flipV } = /** @type {Partial<DrawView>} */ (im.item ?? {});
+  const turn = ((rot % 180) + 180) % 180;
+  if (turn >= 45 && turn < 135) [x, y, w, hh] = [x + (w - hh) / 2, y + (hh - w) / 2, hh, w];
+  let css = `left:${x - p.ox}px;top:${y - p.oy}px;width:${w}px;height:${hh}px;`;
+  if (crop?.some((v) => v > 0)) css += `object-view-box:inset(${[1, 2, 3, 0].map((i) => `${Math.max(0, crop[i]) * 100}%`).join(' ')});`;
+  if (rot || flipH || flipV) css += `transform:${rtl ? 'scaleX(-1) ' : ''}rotate(${rot}deg) scale(${flipH ? -1 : 1},${flipV ? -1 : 1});`;
+  return css;
+}
+
+/** Can the objects of this sheet be changed now? */
+function objectsOn() {
+  return xlsxToolsOn() && hasEditKind('drawing');
+}
+
+/** The selected object on the screen. @returns {GridImage & { item: DrawView } | undefined} */
+function selectedObject() {
+  if (!G || G.sheet < 0 || !drawings.selected || !objectsOn()) return undefined;
+  return /** @type {any} */ (activeView().images.find((im) => im.item?.key === drawings.selected));
+}
+
+/** Content coordinates of a point of the scroller. @param {Layout} L @param {number} vx @param {number} vy */
+function contentPoint(L, vx, vy) {
+  return { x: vx < L.B ? vx : vx + (G?.dom.scroller.scrollLeft ?? 0), y: vy < L.A ? vy : vy + virtualScrollTop() };
+}
+
+/**
+ * The object at a point (scroller coordinates), and the part of its frame: 'move' or a handle.
+ * @param {SheetView} view @param {number} vx @param {number} vy @returns {{ im: GridImage & { item: DrawView }, mode: string } | null}
+ */
+function objectAt(view, vx, vy) {
+  const L = view.L;
+  if (!L || !objectsOn() || vx < L.hdrW || vy < L.hdrH) return null;
+  const { x, y } = contentPoint(L, vx, vy);
+  const sel = selectedObject();
+  if (sel) {
+    for (const mode of OBJECT_HANDLES) {
+      const at = handlePoint(sel, mode);
+      if (Math.abs(x - at.x) <= OBJECT_HANDLE_PX && Math.abs(y - at.y) <= OBJECT_HANDLE_PX) return { im: sel, mode };
+    }
+  }
+  for (let i = view.images.length - 1; i >= 0; i--) {
+    const im = view.images[i];
+    if (im.item && x >= im.x && x <= im.x + im.w && y >= im.y && y <= im.y + im.h) return { im: /** @type {any} */ (im), mode: 'move' };
+  }
+  return null;
+}
+
+/** @param {ObjBox} b @param {string} mode */
+function handlePoint(b, mode) {
+  return { x: b.x + (mode.includes('w') ? 0 : mode.includes('e') ? b.w : b.w / 2), y: b.y + (mode.includes('n') ? 0 : mode.includes('s') ? b.h : b.h / 2) };
+}
+
+/** A press of the mouse on an object: selects it and starts to move or resize it. @param {MouseEvent} e @param {SheetView} view @param {number} vx @param {number} vy */
+function objectMouseDown(e, view, vx, vy) {
+  const L = view.L;
+  const hit = L && (e.button === 0 || e.button === 2) ? objectAt(view, vx, vy) : null;
+  if (!G || !L || !hit) {
+    selectObject(null);
+    return false;
+  }
+  G.dom.scroller.focus({ preventScroll: true });
+  if (drawings.selected !== hit.im.item.key) selectObject(hit.im.item.key);
+  if (e.button === 2) return true;
+  e.preventDefault();
+  sendNudge.flush();
+  startDrag('object', e, 0);
+  if (!G.drag) return true;
+  const { im } = hit;
+  Object.assign(G.drag, { frozenR: vy < L.A, frozenC: vx < L.B });
+  G.drag.object = { key: im.item.key, mode: hit.mode, from: { x: im.x, y: im.y, w: im.w, h: im.h }, ...contentPoint(L, vx, vy), moved: false };
+  return true;
+}
+
+/** @param {SheetView} view @param {ObjDrag} d @param {number} vx @param {number} vy @param {boolean} shift */
+function objectDragTo(view, d, vx, vy, shift) {
+  const L = view.L;
+  const im = view.images.find((x) => x.item?.key === d.key);
+  if (!L || !im) return;
+  const p = contentPoint(L, vx, vy);
+  if (!d.moved && Math.abs(p.x - d.x) < 3 && Math.abs(p.y - d.y) < 3) return;
+  d.moved = true;
+  // A corner keeps the shape of a picture; Shift changes that, and keeps the shape of a chart.
+  Object.assign(im, objectBox(L, d.from, d.mode, p.x - d.x, p.y - d.y, (im.item?.kind === 'picture') !== shift));
+  redrawObjects();
+}
+
+/** The box after its part `mode` moved by dx, dy; it stays on the sheet. @param {Layout} L @param {ObjBox} b @param {string} mode @param {number} dx @param {number} dy @param {boolean} ratio @returns {ObjBox} */
+function objectBox(L, b, mode, dx, dy, ratio) {
+  const right = L.hdrW + L.colLeft[L.nCols];
+  const bottom = L.hdrH + L.rowTop[L.nRows];
+  if (mode === 'move') return { ...b, x: Math.max(L.hdrW, Math.min(b.x + dx, right - b.w)), y: Math.max(L.hdrH, Math.min(b.y + dy, bottom - b.h)) };
+  const min = OBJECT_MIN_PX * L.z;
+  const [west, north] = [mode.includes('w'), mode.includes('n')];
+  const maxW = west ? b.x + b.w - L.hdrW : right - b.x;
+  const maxH = north ? b.y + b.h - L.hdrH : bottom - b.y;
+  let w = west ? b.w - dx : mode.includes('e') ? b.w + dx : b.w;
+  let hh = north ? b.h - dy : mode.includes('s') ? b.h + dy : b.h;
+  if (ratio && mode.length === 2) {
+    const by = clamp(Math.max(w / b.w, hh / b.h), Math.max(min / b.w, min / b.h), Math.min(maxW / b.w, maxH / b.h));
+    [w, hh] = [b.w * by, b.h * by];
+  } else [w, hh] = [clamp(w, Math.min(min, maxW), maxW), clamp(hh, Math.min(min, maxH), maxH)];
+  return { x: west ? b.x + b.w - w : b.x, y: north ? b.y + b.h - hh : b.y, w, h: hh };
+}
+
+/** The mouse button is up. @param {SheetView} view @param {ObjDrag} d */
+function objectDrop(view, d) {
+  const im = view.images.find((x) => x.item?.key === d.key);
+  if (im && d.moved) sendPlace(view, /** @type {any} */ (im));
+  redrawObjects();
+}
+
+/** Takes back a drag (Escape, another sheet). @param {SheetView} view */
+function cancelObjectDrag(view) {
+  if (!G?.drag?.object) return;
+  if (G.drag.raf) cancelAnimationFrame(G.drag.raf);
+  G.drag = null;
+  if (view.L) view.images = computeImageRects(view, view.L);
+  redrawObjects();
+}
+
+/** A box as cells and px at 100%. @param {Layout} L @param {ObjBox} b @returns {DrawPlace} */
+function placeOfBox(L, b) {
+  const px = (/** @type {number} */ v) => Math.max(0, Math.round((v / L.z) * 100) / 100);
+  /** @param {number} x @param {number} y */
+  const end = (x, y) => {
+    const c = findIndex(L.colLeft, L.nCols, x - L.hdrW);
+    const r = findIndex(L.rowTop, L.nRows, y - L.hdrH);
+    return { r, c, dx: px(Math.min(x - L.hdrW - L.colLeft[c], colWidth(L, c))), dy: px(Math.min(y - L.hdrH - L.rowTop[r], rowHeight(L, r))) };
+  };
+  return { from: end(b.x, b.y), to: end(b.x + b.w, b.y + b.h), x: px(b.x - L.hdrW), y: px(b.y - L.hdrH), w: Math.max(1, px(b.w)), h: Math.max(1, px(b.h)) };
+}
+
+/** Sends the place an object has on the screen; a refusal puts it back. @param {SheetView} view @param {GridImage & { item: DrawView }} im */
+function sendPlace(view, im) {
+  const L = view.L;
+  const sheetId = view.meta.id;
+  if (!L || sheetId === undefined) return;
+  const place = placeOfBox(L, im);
+  const old = im.item;
+  /** @param {DrawView} now */
+  const put = (now) => {
+    const items = drawings.sheets.get(sheetId);
+    const i = items?.findIndex((d) => d.key === old.key) ?? -1;
+    if (items && i >= 0) items[i] = now;
+  };
+  const { from: _from, to: _to, at: _at, ext: _ext, ...rest } = old;
+  const ext = { w: place.w, h: place.h };
+  put(old.at ? { ...rest, at: { x: place.x, y: place.y }, ext } : old.to ? { ...rest, from: place.from, to: place.to } : { ...rest, from: place.from, ext });
+  view.images = computeImageRects(view, L);
+  sendUiEdit({ kind: 'drawing', sheetId, op: { t: 'place', key: old.key, place } }, [[`object ${sheetId} ${old.key}`, () => put(old)]], () => {
+    if (view.L) view.images = computeImageRects(view, view.L);
+    redrawObjects();
+  });
+}
+
+const sendNudge = debounce(() => {
+  if (!drawings.nudged) return;
+  drawings.nudged = false;
+  const im = selectedObject();
+  if (im) sendPlace(activeView(), im);
+  redrawObjects();
+}, 400);
+
+/** Selects an object (null = none) and says it. @param {string | null} key @param {string} [before] */
+function selectObject(key, before = '') {
+  if (key === drawings.selected && !before) return;
+  sendNudge.flush();
+  drawings.selected = key;
+  redrawObjects();
+  const im = selectedObject();
+  if (!im) return;
+  hoverReset();
+  setStatusMessage(`${before}${oneLine(objectName(im.item))} is selected. Arrow keys move it, Shift+arrow keys resize it, Enter opens its menu, Escape goes back to the cells.`, 'info', 8000);
+}
+
+/** The next object of the sheet (also from the menu), scrolled into view. @param {number} dir */
+function selectNextObject(dir) {
+  const view = activeView();
+  const list = view.images.filter((im) => im.item);
+  if (!list.length) return;
+  const at = list.findIndex((im) => im.item?.key === drawings.selected);
+  const im = list[at < 0 ? (dir > 0 ? 0 : list.length - 1) : (at + dir + list.length) % list.length];
+  G?.dom.scroller.focus({ preventScroll: true });
+  selectObject(im.item?.key ?? null);
+  const L = view.L;
+  if (L) scrollCellIntoView(view, findIndex(L.rowTop, L.nRows, im.y - L.hdrH), findIndex(L.colLeft, L.nCols, im.x - L.hdrW));
+}
+
+/** Keys while an object is selected. @param {KeyboardEvent} e @returns {boolean} true = done */
+function objectKeyDown(e) {
+  const view = activeView();
+  const ctrl = e.ctrlKey || e.metaKey;
+  if (ctrl && e.altKey && e.key === '5' && objectsOn() && view.images.some((im) => im.item)) {
+    selectNextObject(1);
+    return true;
+  }
+  const im = selectedObject();
+  const L = view.L;
+  if (!im || !L || !G) return false;
+  if (e.key === 'Escape') {
+    if (G.drag?.object) cancelObjectDrag(view);
+    else {
+      selectObject(null);
+      announceActive();
+    }
+    return true;
+  }
+  if (G.drag) return true;
+  const arrow = /** @type {Record<string, [number, number]>} */ ({ ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] })[e.key];
+  if (arrow && !e.altKey) {
+    const step = (ctrl ? 1 : OBJECT_STEP_PX) * L.z;
+    const [dx, dy] = [arrow[0] * step * (L.rtl ? -1 : 1), arrow[1] * step];
+    Object.assign(im, objectBox(L, im, e.shiftKey ? (dx ? 'e' : 's') : 'move', dx, dy, false));
+    drawings.nudged = true;
+    sendNudge();
+    redrawObjects();
+    return true;
+  }
+  if (e.key === 'Tab' && !ctrl && !e.altKey) selectNextObject(e.shiftKey ? -1 : 1);
+  else if ((e.key === 'Delete' || e.key === 'Backspace') && !ctrl && !e.altKey) sendObject({ t: 'delete', key: im.item.key });
+  else if (e.key === 'Enter' || e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) openObjectMenuAtKeys(view, im);
+  else if (ctrl && !e.altKey && (e.key.toLowerCase() === 'c' || e.key.toLowerCase() === 'x')) setStatusMessage('Copy and cut are not available for pictures and charts.', 'info');
+  else if (!editStartKey(e)) {
+    if (/^(Page|Home|End|F2)/.test(e.key)) selectObject(null); // the cells take over
+    return false;
+  }
+  return true;
+}
+
+/** One change of an object, as one edit. @param {DrawIntent} op */
+function sendObject(op) {
+  const sheetId = activeView().meta.id;
+  if (sheetId === undefined) return;
+  sendNudge.flush();
+  closeMenu();
+  G?.dom.scroller.focus({ preventScroll: true });
+  sendEdit({ kind: 'drawing', sheetId, op });
+}
+
+/** The keyboard twin of the right click. @param {SheetView} view @param {GridImage & { item: DrawView }} im */
+function openObjectMenuAtKeys(view, im) {
+  const L = view.L;
+  if (!G || !L) return;
+  const sc = G.dom.scroller;
+  const rect = sc.getBoundingClientRect();
+  const x = clamp(im.x - (im.x >= L.B ? sc.scrollLeft : 0) + 8, 0, sc.clientWidth);
+  const y = clamp(im.y - (im.y >= L.A ? virtualScrollTop() : 0) + 8, 0, sc.clientHeight);
+  ctxKeyAt = Date.now();
+  openObjectMenu(view, im.item, clientXOf(rect, x), rect.top + y);
+}
+
+/** The menu of an object. @param {SheetView} view @param {DrawView} item @param {number} x @param {number} y */
+function openObjectMenu(view, item, x, y) {
+  sendNudge.flush();
+  const { key } = item;
+  /** @param {string} name @param {string} label @param {string} value @param {(text: string) => DrawIntent} op */
+  const ask = (name, label, value, op) => {
+    const now = oneLine(value);
+    openFieldDialog(view, name, [{ label, value: now }], ([text]) => {
+      closeSizeDialog(true);
+      if (text !== now) sendObject(op(text));
+      return '';
+    });
+  };
+  const at = { cls: 'fv-ctx', x, y };
+  /** @type {(UiMenuItem | null)[]} */
+  const items = [];
+  if (item.kind === 'chart') {
+    const fixed = { disabled: !!item.fixed, title: item.fixed };
+    const pivot = { disabled: !!item.pivot, title: item.pivot && item.fixed };
+    items.push(
+      { label: 'Chart type', icon: TOOL_ICONS.chart, sub: true, ...fixed, run: () => showMenu(CHART_KINDS.map(([type, label]) => ({ label, checked: type === item.type, run: () => sendObject({ t: 'chart', key, chart: type }) })), { label: 'Chart type', title: 'Chart type', ...at }) },
+      { label: 'Data range…', icon: TOOL_ICONS.borderAll, ...fixed, run: () => ask('Data range', 'Cells of the chart', item.range ?? '', (range) => ({ t: 'chart', key, range })) },
+      { label: 'Chart title…', icon: TOOL_ICONS.fontName, ...pivot, run: () => ask('Chart title', 'Title of the chart (empty: no title)', item.title ?? '', (title) => ({ t: 'chart', key, title })) },
+      { label: 'Legend', icon: TOOL_ICONS.list, sub: true, ...pivot, run: () => showMenu(CHART_LEGEND_PLACES.map(([legend, label]) => ({ label, checked: legend === item.legend, run: () => sendObject({ t: 'chart', key, legend }) })), { label: 'Legend', title: 'Legend', ...at }) },
+      null,
+    );
+  }
+  items.push({ label: 'Alternative text…', icon: TOOL_ICONS.rename, title: 'A description for people who cannot see it.', run: () => ask('Alternative text', item.kind === 'chart' ? 'Description of the chart' : 'Description of the picture', item.alt, (text) => ({ t: 'alt', key, text })) });
+  if (item.kind === 'picture' && item.src && !item.crop && !item.rot) items.push({ label: 'Original size', icon: TOOL_ICONS.fitWidth, run: () => void originalSize(view, key) });
+  items.push({ label: item.kind === 'chart' ? 'Delete chart' : 'Delete picture', icon: TOOL_ICONS.trash, hint: 'Delete', run: () => sendObject({ t: 'delete', key }) });
+  showMenu(items, { label: item.kind === 'chart' ? 'Chart menu' : 'Picture menu', ...at });
+}
+
+/** @param {SheetView} view @param {string} key */
+async function originalSize(view, key) {
+  const find = () => (G && activeView() === view && view.L ? view.images.find((x) => x.item?.key === key) : undefined);
+  const img = new Image();
+  img.src = drawings.media.get(find()?.item?.src ?? '') ?? '';
+  try {
+    await img.decode();
+  } catch {
+    return setStatusMessage('The size of this picture cannot be read.', 'warn');
+  }
+  const im = find();
+  const L = view.L;
+  if (!im || !L) return;
+  Object.assign(im, objectBox(L, im, 'se', img.naturalWidth * L.z - im.w, img.naturalHeight * L.z - im.h, false));
+  sendPlace(view, /** @type {any} */ (im));
+  redrawObjects();
+}
+
+// ----- insert -----
+
+/** The Insert menu of the toolbar. @param {SheetView} view @returns {(UiMenuItem | null)[]} */
+function insertEntries(view) {
+  /** @type {(UiMenuItem | null)[]} */
+  const items = [{ label: 'Picture…', icon: TOOL_ICONS.picture, run: () => pickPicture(view) }, null, ...CHART_KINDS.map(([type, label]) => ({ label: `${label} chart`, icon: TOOL_ICONS.chart, title: 'Draws the selected cells as a chart.', run: () => insertChart(view, type) }))];
+  if (view.images.some((im) => im.item)) items.push(null, { label: 'Select next picture or chart', icon: TOOL_ICONS.list, hint: 'Ctrl+Alt+5', run: () => selectNextObject(1) });
+  return items;
+}
+
+/**
+ * A free place on the screen next to `rg`: at its right when there is room, else at the edge of the window.
+ * @param {SheetView} view @param {number} w @param {number} hh px at 100% @param {Range} rg
+ */
+function placeNear(view, w, hh, rg) {
+  const g = /** @type {GridState} */ (G);
+  const L = /** @type {Layout} */ (view.L);
+  const [bw, bh] = [w * L.z, hh * L.z];
+  const gap = 12 * L.z;
+  const left = L.B + g.dom.scroller.scrollLeft;
+  const top = L.A + virtualScrollTop();
+  const x = L.hdrW + L.colLeft[Math.min(rg.c1 + 1, L.nCols)] + gap;
+  const y = L.hdrH + L.rowTop[Math.min(rg.r0, L.nRows - 1)];
+  const maxX = Math.max(left + gap, left - L.B + g.viewW - bw - gap);
+  const maxY = Math.max(top, top - L.A + g.viewH - bh - gap);
+  return placeOfBox(L, objectBox(L, { x: clamp(x, left + gap, maxX), y: clamp(y, top, maxY), w: bw, h: bh }, 'move', 0, 0, false));
+}
+
+/** @param {SheetView} view @param {ChartType} chart */
+function insertChart(view, chart) {
+  const sheetId = view.meta.id;
+  const last = view.sel.ranges[view.sel.ranges.length - 1];
+  if (sheetId === undefined || !last) return;
+  if (view.sel.ranges.length > 1) return setStatusMessage('Select one block of cells for the chart.', 'warn');
+  /** @param {Range} rg */
+  const send = (rg) => {
+    if (!G || activeView() !== view || !view.L) return;
+    drawings.inserting = true;
+    const { r0, c0, r1, c1 } = rg;
+    sendObject({ t: 'addChart', chart, range: { r0, c0, r1, c1 }, place: placeNear(view, 480, 288, rg) });
+  };
+  G?.dom.scroller.focus({ preventScroll: true });
+  // One cell stands for the block of filled cells around it (Excel).
+  if (sameRange(last, cellArea(view, view.sel.active.r, view.sel.active.c))) searchThen(() => null, (alive) => currentRegion(view, alive), send);
+  else send(last);
+}
+
+/** @param {SheetView} view */
+function pickPicture(view) {
+  const input = /** @type {HTMLInputElement} */ (h('input', { type: 'file', accept: 'image/png,image/jpeg,image/gif,image/webp,image/bmp', class: 'pptx-file', 'aria-hidden': 'true', tabindex: '-1' }));
+  input.addEventListener('change', () => {
+    const file = input.files?.[0];
+    if (file) void insertPicture(view, file);
+    input.remove();
+  });
+  input.addEventListener('cancel', () => input.remove());
+  root.append(input);
+  input.click();
+}
+
+/** @param {SheetView} view @param {File} file */
+async function insertPicture(view, file) {
+  try {
+    const p = await pteReadPicture(file);
+    if (!G || activeView() !== view || !view.L) return;
+    if (p.data.length > MAX_PICTURE_BYTES) return setStatusMessage('This picture is too large (max 10 MB).', 'warn');
+    const mime = p.data[0] === 0x89 ? 'image/png' : p.data[0] === 0xff ? 'image/jpeg' : 'image/gif';
+    const uri = await new Promise((/** @type {(v: string) => void} */ resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(new Blob([p.data]));
+    });
+    if (!G || activeView() !== view || !view.L) return;
+    const [w, hh] = [p.w * PPTX_PX_PER_PT, p.h * PPTX_PX_PER_PT];
+    const fit = Math.min(1, ((G.viewW - view.L.B) * 0.7) / view.L.z / w, ((G.viewH - view.L.A) * 0.7) / view.L.z / hh);
+    const a = view.sel.active;
+    drawings.inserting = true;
+    sendObject({ t: 'addPicture', mime, data: uri.slice(uri.indexOf(',') + 1), name: file.name.replace(/\.[^.]*$/, '').slice(0, 255), place: placeNear(view, Math.max(OBJECT_MIN_PX, w * fit), Math.max(OBJECT_MIN_PX, hh * fit), cellArea(view, a.r, a.c)) });
+  } catch {
+    setStatusMessage('This picture cannot be read. PNG, JPEG, GIF, WebP and BMP files work.', 'warn');
+  }
+}
+
 const TOOL_FONTS = ['Aptos', 'Arial', 'Calibri', 'Cambria', 'Consolas', 'Courier New', 'Georgia', 'Segoe UI', 'Tahoma', 'Times New Roman', 'Trebuchet MS', 'Verdana'];
 const TOOL_FONT_SIZES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 26, 28, 36, 48, 72];
 
@@ -11744,6 +12397,7 @@ const TOOL_ITEMS = [
   { label: 'Fill', kind: 'fill', glyph: TOOL_ICONS.fillDown, menu: true, fold: 0, run: (v, b) => showMenu(fillEntries(v), { label: 'Fill', title: 'Fill', cls: 'fv-tb-menu', anchor: b }) },
   { label: 'Freeze panes', kind: 'freeze', glyph: TOOL_ICONS.freeze, menu: true, fold: 0, run: (v, b) => showMenu(freezeEntries(v), { label: 'Freeze panes', title: 'Freeze panes', cls: 'fv-tb-menu', anchor: b }) },
   { label: 'Link', keys: 'Ctrl+K', kind: 'link', glyph: TOOL_ICONS.link, fold: 0, run: (v) => openLinkDialog(v) },
+  { label: 'Insert picture or chart', kind: 'drawing', glyph: TOOL_ICONS.picture, menu: true, fold: 0, run: (v, b) => showMenu(insertEntries(v), { label: 'Insert picture or chart', title: 'Insert', cls: 'fv-tb-menu', anchor: b }) },
 ];
 
 /**
@@ -12046,6 +12700,8 @@ function toolDoneText(it) {
       return it.argb ? `Tab colour: ${TOOL_COLORS.find(([, argb]) => argb === it.argb)?.[0] ?? 'changed'}.` : 'Tab colour removed.';
     case 'autoSum':
       return 'Added the sum.';
+    case 'drawing':
+      return { place: 'Moved.', delete: 'Deleted.', alt: 'Changed the alternative text.', chart: 'Changed the chart.', addPicture: '', addChart: '' }[it.op.t];
     case 'freeze': {
       const parts = [...(it.rows ? [countOf(it.rows, 'row')] : []), ...(it.cols ? [countOf(it.cols, 'column')] : [])];
       return parts.length ? `Froze ${parts.join(' and ')}.` : 'Unfroze the panes.';

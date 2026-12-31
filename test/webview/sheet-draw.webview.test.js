@@ -1,0 +1,449 @@
+// Webview tests for the pictures and charts of a worksheet: they are drawn on their cells (scroll, zoom, frozen panes,
+// themes), charts follow the cells, and on an editable sheet they are inserted, moved, resized, described, changed and
+// deleted with the mouse and the keyboard. The mock host plans and applies every edit with the real edit model.
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const ExcelJS = require('exceljs');
+const H = require('./harness');
+
+const KINDS = [
+  'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize',
+  'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'drawing',
+];
+const RED = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
+const OBJECTS = path.join(__dirname, '..', 'samples', 'xlsx-save', 'objects.xlsx');
+
+const table = (ws) => {
+  ws.addRows([['', 'North', 'South'], ['Jan', 10, 20], ['Feb', 11, 21], ['Mar', 12, 22]]);
+  ws.getCell('H60').value = 'end';
+};
+
+/** An xlsx view with the real edit model that sends `drawings` like the host. `opts.ops`: objects that are there from the start. */
+function drawHost(build, opts = {}) {
+  const S = H.renderer('sheet');
+  let loading;
+  const load = () => (loading ||= (async () => {
+    let bytes;
+    if (typeof build === 'string') bytes = new Uint8Array(fs.readFileSync(build));
+    else {
+      const wb = new ExcelJS.Workbook();
+      build(wb.addWorksheet('Data'), wb);
+      wb.addWorksheet('Two');
+      bytes = new Uint8Array(await wb.xlsx.writeBuffer());
+    }
+    const model = S.workbookToModel(await S.loadWorkbook(bytes));
+    model.structureFacts = { lossy: [], positionContent: new Map(), filterColumns: new Map() };
+    model.setLoadedDrawings(await S.loadDrawings(bytes));
+    host.bytes = bytes;
+    for (const op of opts.ops ?? []) S.applyEdit(model, S.planEdit(model, { kind: 'drawing', sheetId: 's1', op }));
+    return model;
+  })());
+  const plans = [];
+  const sentMedia = new Set();
+  const host = {
+    kind: 'sheet',
+    fileName: 'draw.xlsx',
+    edits: [],
+    version: 1,
+    refuse: false,
+    editState: opts.editState ?? { editable: true, kinds: KINDS },
+    model: load,
+    async views(id = 's1') {
+      return S.drawViews(await load(), id);
+    },
+    async drawings(id) {
+      const model = await load();
+      const items = S.drawViews(model, id);
+      const media = {};
+      for (const it of model.drawingsOf(id) ?? []) {
+        if (!it.picture?.mime || sentMedia.has(it.picture.id)) continue;
+        media[it.picture.id] = await S.pictureUri(host.bytes, it.picture);
+        sentMedia.add(it.picture.id);
+      }
+      return { type: 'drawings', sheetId: id, version: host.version, items: JSON.parse(JSON.stringify(items)), media };
+    },
+    change(model, change) {
+      host.version++;
+      const id = change.sheetId;
+      const [start, end] = change.rows ?? [0, 0];
+      const { rows, styles } = model.getRows(model.sheetIndexOf(id), start, end);
+      return { version: host.version, patches: [{ sheetId: id, start, end, rows, styles }], ...(change.meta ? { sheets: [model.refreshSheet(id)] } : {}) };
+    },
+    async undo() {
+      const model = await load();
+      return [{ type: 'patch', ...host.change(model, S.invertEdit(model, plans.pop())) }, await host.drawings('s1')];
+    },
+    async receive(msg) {
+      const model = await load();
+      switch (msg.type) {
+        case 'ready':
+          sentMedia.clear();
+          return [{ type: 'init', kind: 'sheet', fileName: host.fileName, meta: model.getMeta(), readOnly: !host.editState.editable, version: host.version, editState: host.editState }];
+        case 'getRows': {
+          const { rows, styles } = model.getRows(msg.sheet, msg.start, msg.end, msg.c0, msg.c1);
+          const id = model.sheetIdAt(msg.sheet);
+          const cols = msg.c0 === undefined ? {} : { c0: msg.c0, c1: msg.c1 };
+          return [{ type: 'rows', reqId: msg.reqId, sheet: msg.sheet, sheetId: id, version: host.version, start: msg.start, end: msg.end, ...cols, rows, styles }, ...(msg.start === 0 ? [await host.drawings(id)] : [])];
+        }
+        case 'getStats':
+          return [{ type: 'stats', reqId: msg.reqId, stats: model.getStats(msg.sheet, msg.ranges) }];
+        case 'edit': {
+          host.edits.push(msg.intent);
+          const answer = { type: 'editResult', editId: msg.editId, version: host.version };
+          if (host.refuse) return [{ ...answer, accepted: false, code: 'blocked', reason: 'Not now.' }];
+          const plan = S.planEdit(model, msg.intent);
+          if ('noop' in plan) return [{ ...answer, accepted: true }];
+          if (!plan.after) return [{ ...answer, accepted: false, code: 'blocked', reason: plan.invalid ?? plan.blocked[0].message }];
+          plans.push(plan);
+          return [{ ...answer, accepted: true, ...host.change(model, S.applyEdit(model, plan)) }, await host.drawings(msg.intent.sheetId)];
+        }
+        default:
+          return [];
+      }
+    },
+  };
+  return host;
+}
+
+const status = (view) => view.eval(() => document.querySelector('.fv-status-msg')?.textContent || '');
+/** The drawn objects (each once), with their box and the decoded text of a chart. */
+const shown = (view) => view.eval(() => {
+  const main = document.querySelector('.fv-scroller').getBoundingClientRect();
+  return [...document.querySelectorAll('.fv-img')].map((e) => {
+    const r = e.getBoundingClientRect();
+    const svg = e.src.startsWith('data:image/svg') ? decodeURIComponent(e.src.slice(e.src.indexOf(',') + 1)) : '';
+    return { alt: e.alt, x: r.left - main.left, y: r.top - main.top, w: r.width, h: r.height, left: r.left, top: r.top, chart: e.classList.contains('fv-chart'), ok: e.complete && e.naturalWidth > 0, svg, layer: e.closest('.fv-layer').className };
+  });
+});
+const chartDrawn = (view, re) => view.page.waitForFunction((s) => [...document.querySelectorAll('.fv-chart')].some((e) => new RegExp(s).test(decodeURIComponent(e.src)) && e.complete && e.naturalWidth), { timeout: 20000 }, re.source).catch(() => assert.fail(`no chart with ${re}`));
+const frame = (view) => view.eval(() => {
+  const e = [...document.querySelectorAll('.fv-obj')].find((x) => x.offsetParent !== null || x.getClientRects().length);
+  if (!e) return null;
+  const r = e.getBoundingClientRect();
+  return { x: r.left, y: r.top, w: r.width, h: r.height, handles: e.childElementCount };
+});
+const click = (view, label) => view.eval((l) => document.querySelector(`.fv-tb-btn[aria-label="${l}"]`).click(), label);
+const labels = (view) => view.eval(() => [...document.querySelectorAll('.fv-menu .fv-menu-label')].map((e) => e.textContent));
+const pick = (view, label) => view.eval((l) => [...document.querySelectorAll('.fv-menu-item')].find((e) => e.querySelector('.fv-menu-label')?.textContent === l).click(), label);
+const near = (a, b, d = 2) => assert.ok(Math.abs(a - b) <= d, `${a} is not near ${b}`);
+const fill = async (view, text) => {
+  await view.eval((t) => { document.querySelector('.fv-dialog input').value = t; }, text);
+  await view.page.keyboard.press('Enter');
+  await view.settle();
+};
+async function drag(view, from, to, mods = []) {
+  const m = view.page.mouse;
+  await m.move(from.x, from.y);
+  await m.down();
+  for (const k of mods) await view.page.keyboard.down(k);
+  await m.move((from.x + to.x) / 2, (from.y + to.y) / 2, { steps: 3 });
+  await m.move(to.x, to.y, { steps: 3 });
+  return async () => {
+    await m.up();
+    for (const k of mods) await view.page.keyboard.up(k);
+    await view.settle();
+  };
+}
+const PIC = { t: 'addPicture', mime: 'image/png', data: RED, name: 'Red square', place: { from: { r: 6, c: 1, dx: 0, dy: 0 }, to: { r: 11, c: 3, dx: 0, dy: 0 }, x: 64, y: 120, w: 128, h: 100 } };
+const CHART = { t: 'addChart', chart: 'column', range: { r0: 0, c0: 0, r1: 3, c1: 2 }, place: { from: { r: 1, c: 4, dx: 0, dy: 0 }, to: { r: 15, c: 10, dx: 0, dy: 0 }, x: 256, y: 20, w: 384, h: 280 } };
+
+H.suite('sheet: pictures and charts', ({ test }) => {
+  test('D1 the picture and the chart of a file are shown on their cells, also read-only; a click there goes to the cell', (h) => {
+    const host = drawHost(OBJECTS, { editState: { editable: false, reason: 'Read-only' } });
+    return h.use(host, {}, async (view) => {
+      await chartDrawn(view, /<path/);
+      const g = H.grid(view);
+      const [pic, chart] = await shown(view);
+      assert.deepEqual([pic.alt, pic.ok, chart.chart, chart.ok], ['Badge', true, true, true]);
+      const cell = await g.cellXY(1, 5);
+      assert.ok(cell.x > pic.left && cell.y > pic.top, 'the picture starts at F2');
+      await view.page.mouse.click(cell.x, cell.y);
+      assert.equal(await g.nameBox(), 'F2');
+      assert.equal(await frame(view), null);
+    });
+  });
+
+  test('D2 all seven types are drawn; a chart follows its cells; dark theme', (h) => {
+    const host = drawHost(table, { ops: ['column', 'bar', 'line', 'area', 'pie', 'doughnut', 'scatter'].map((chart, i) => ({ ...CHART, chart, place: { ...CHART.place, from: { r: 5 + (i % 4) * 6, c: i < 4 ? 0 : 6, dx: 0, dy: 0 }, to: { r: 10 + (i % 4) * 6, c: i < 4 ? 5 : 11, dx: 0, dy: 0 } } })) });
+    return h.use(host, { theme: 'dark' }, async (view) => {
+      await view.page.waitForFunction(() => [...document.querySelectorAll('.fv-chart')].filter((e) => e.src && e.complete).length === 7, { timeout: 30000 });
+      for (const c of await shown(view)) {
+        assert.ok(c.ok && c.svg.includes('<path'), c.alt);
+        assert.ok(!/could not|cannot/.test(c.svg), c.alt);
+        assert.match(c.svg, /#D9D9D9/i, `${c.alt}: light text on the dark page`);
+      }
+      assert.deepEqual((await shown(view)).map((c) => c.alt).sort(), ['Area chart', 'Bar chart', 'Column chart', 'Doughnut chart', 'Line chart', 'Pie chart', 'Scatter chart']);
+      const g = H.grid(view);
+      await g.goto('A2');
+      await view.page.keyboard.type('Winter');
+      await view.page.keyboard.press('Enter');
+      await chartDrawn(view, /Winter/);
+    });
+  });
+
+  test('D3 scroll, zoom and frozen panes: the objects stay on their cells; scrolling draws no chart again', (h) => {
+    const host = drawHost((ws) => {
+      table(ws);
+      ws.views = [{ state: 'frozen', xSplit: 1, ySplit: 2 }];
+    }, { ops: [PIC, { ...CHART, place: { ...CHART.place, from: { r: 0, c: 4, dx: 0, dy: 0 } } }] });
+    return h.use(host, {}, async (view) => {
+      await chartDrawn(view, /North/);
+      const g = H.grid(view);
+      const at = async () => (await shown(view)).find((x) => x.alt === 'Red square');
+      const c0 = await g.cellXY(6, 1);
+      const p0 = await at();
+      const [dx, dy] = [c0.x - p0.left, c0.y - p0.top];
+      const parts = (await shown(view)).filter((x) => x.chart).map((x) => x.layer);
+      assert.ok(parts.some((l) => l.includes('top')) && parts.some((l) => l.includes('main')), 'a chart over the frozen edge is in both panes');
+      const src = await view.eval(() => document.querySelector('.fv-chart').src);
+      await view.eval(() => { document.querySelector('.fv-scroller').scrollTop = 40; });
+      await view.settle();
+      const p1 = await at();
+      near(p1.top, p0.top - 40);
+      assert.equal(await view.eval(() => document.querySelector('.fv-chart').src), src);
+      await view.eval(() => { document.querySelector('.fv-scroller').scrollTop = 0; });
+      await view.eval(() => document.querySelector('.fv-scroller').dispatchEvent(new WheelEvent('wheel', { ctrlKey: true, deltaY: -100, bubbles: true, cancelable: true })));
+      await view.settle();
+      const p2 = await at();
+      const c2 = await g.cellXY(6, 1);
+      const z = p2.w / p0.w;
+      assert.ok(z > 1.05, `zoomed: ${z}`);
+      near(c2.x - p2.left, dx * z, 3);
+      near(c2.y - p2.top, dy * z, 3);
+    });
+  });
+
+  test('D4 the mouse: select, move, resize (a picture keeps its shape), Escape cancels, a refusal puts it back, undo', (h) => {
+    const host = drawHost(table, { ops: [PIC] });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await view.page.waitForSelector('.fv-img');
+      await g.goto('A1');
+      const p0 = (await shown(view))[0];
+      const mid = { x: p0.left + p0.w / 2, y: p0.top + p0.h / 2 };
+      await view.page.mouse.click(mid.x, mid.y);
+      await view.settle();
+      assert.equal(await g.nameBox(), 'A1', 'the cells keep their selection');
+      assert.equal((await frame(view)).handles, 8);
+      assert.match(await status(view), /^Red square is selected\. Arrow keys/);
+      assert.equal(host.edits.length, 0);
+      await (await drag(view, mid, { x: mid.x + 100, y: mid.y + 45 }))();
+      const p1 = (await shown(view))[0];
+      near(p1.left, p0.left + 100);
+      near(p1.top, p0.top + 45);
+      near(p1.w, p0.w);
+      assert.equal(host.edits.at(-1).op.t, 'place');
+      const [saved] = await host.views();
+      assert.deepEqual([saved.from.r, saved.from.c], [host.edits.at(-1).op.place.from.r, host.edits.at(-1).op.place.from.c]);
+      // The corner: twice as wide is twice as high; Shift lets the shape go.
+      const se = { x: p1.left + p1.w, y: p1.top + p1.h };
+      await view.page.mouse.move(se.x, se.y);
+      assert.equal(await view.eval(() => getComputedStyle(document.querySelector('.fv-scroller')).cursor), 'nwse-resize');
+      await (await drag(view, se, { x: se.x + p1.w, y: se.y }))();
+      const p2 = (await shown(view))[0];
+      near(p2.w, p1.w * 2, 3);
+      near(p2.h, p1.h * 2, 3);
+      // Escape during a drag.
+      const n = host.edits.length;
+      const drop = await drag(view, { x: p2.left + 20, y: p2.top + 20 }, { x: p2.left + 90, y: p2.top + 20 });
+      near((await shown(view))[0].left, p2.left + 70, 3);
+      await view.page.keyboard.press('Escape');
+      await drop();
+      near((await shown(view))[0].left, p2.left);
+      assert.equal(host.edits.length, n);
+      // A refusal.
+      host.refuse = true;
+      await (await drag(view, { x: p2.left + 20, y: p2.top + 20 }, { x: p2.left + 90, y: p2.top + 20 }))();
+      host.refuse = false;
+      assert.equal(await status(view), 'Not now.');
+      near((await shown(view))[0].left, p2.left);
+      await view.push(...(await host.undo()));
+      await view.push(...(await host.undo()));
+      await view.settle();
+      near((await shown(view))[0].left, p0.left);
+      near((await shown(view))[0].w, p0.w);
+    });
+  });
+
+  test('D5 the keyboard: Ctrl+Alt+5 selects, Tab goes on, arrows move, Shift+arrows resize, typing is not a cell edit, Delete, Escape', (h) => {
+    const host = drawHost(table, { ops: [PIC, CHART] });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await chartDrawn(view, /North/);
+      await g.goto('A1');
+      await g.press('5', ['Control', 'Alt']);
+      assert.match(await status(view), /^Red square is selected/);
+      const p0 = (await shown(view))[0];
+      for (let i = 0; i < 3; i++) await view.page.keyboard.press('ArrowRight');
+      await g.press('ArrowDown', ['Shift']);
+      await view.after(700);
+      await view.settle();
+      assert.equal(host.edits.length, 1, 'one edit, so one undo step');
+      const p1 = (await shown(view))[0];
+      near(p1.left, p0.left + 30);
+      near(p1.h, p0.h + 10);
+      await view.page.keyboard.press('Tab');
+      assert.match(await status(view), /^Column chart is selected/);
+      await view.page.keyboard.press('x');
+      assert.equal(await view.eval(() => !!document.querySelector('.fv-cellbox')), false);
+      await view.page.keyboard.press('Delete');
+      await view.settle();
+      assert.deepEqual(host.edits.at(-1), { kind: 'drawing', sheetId: 's1', op: { t: 'delete', key: 'n2' } });
+      assert.equal((await shown(view)).filter((x) => x.chart).length, 0);
+      assert.equal(await status(view), 'Deleted.');
+      await g.press('5', ['Control', 'Alt']);
+      await view.page.keyboard.press('Escape');
+      await view.settle();
+      assert.equal(await frame(view), null);
+      await view.page.keyboard.press('ArrowDown');
+      assert.equal(await g.nameBox(), 'A2');
+      // The last one: the layer is empty.
+      await g.press('5', ['Control', 'Alt']);
+      await view.page.keyboard.press('Delete');
+      await view.settle();
+      assert.equal((await shown(view)).length, 0);
+    });
+  });
+
+  test('D6 insert a chart from the block around the cell, then change type, title, legend and data range in its menu', (h) => {
+    const host = drawHost(table);
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('B2');
+      await click(view, 'Insert picture or chart');
+      assert.deepEqual(await labels(view), ['Picture…', 'Column chart', 'Bar chart', 'Line chart', 'Area chart', 'Pie chart', 'Doughnut chart', 'Scatter chart']);
+      await pick(view, 'Line chart');
+      await chartDrawn(view, /North/);
+      await view.settle();
+      assert.deepEqual(host.edits[0].op.range, { r0: 0, c0: 0, r1: 3, c1: 2 });
+      assert.match(await status(view), /^Inserted the chart\. Line chart is selected/);
+      const f = await frame(view);
+      near(f.w, 480);
+      near(f.h, 288);
+      const menu = async () => {
+        await view.page.mouse.click(f.x + 30, f.y + 30, { button: 'right' });
+        await view.settle();
+      };
+      await menu();
+      assert.deepEqual(await labels(view), ['Chart type', 'Data range…', 'Chart title…', 'Legend', 'Alternative text…', 'Delete chart']);
+      await pick(view, 'Chart type');
+      await pick(view, 'Pie');
+      await view.settle();
+      assert.equal((await host.views())[0].type, 'pie');
+      await menu();
+      await pick(view, 'Chart title…');
+      await fill(view, 'Sales <2026>');
+      await chartDrawn(view, /Sales &lt;2026&gt;/);
+      await menu();
+      await pick(view, 'Legend');
+      await pick(view, 'No legend');
+      await view.settle();
+      await menu();
+      await pick(view, 'Data range…');
+      assert.equal(await view.eval(() => document.querySelector('.fv-dialog input').value), 'Data!A1:C4');
+      await fill(view, 'nonsense');
+      assert.match(await status(view), /Type the data range as cells/);
+      await menu();
+      await pick(view, 'Data range…');
+      await fill(view, 'A1:B4');
+      await menu();
+      await pick(view, 'Alternative text…');
+      await fill(view, 'Sales per month');
+      const [v] = await host.views();
+      assert.deepEqual([v.type, v.title, v.legend, v.range, v.alt], ['pie', 'Sales <2026>', 'none', 'Data!A1:B4', 'Sales per month']);
+      assert.equal((await shown(view))[0].alt, 'Sales per month');
+      // Refused: a chart of empty cells.
+      await g.goto('F20:G22');
+      await click(view, 'Insert picture or chart');
+      await pick(view, 'Bar chart');
+      await view.settle();
+      assert.match(await status(view), /no numbers/);
+    });
+  });
+
+  test('D7 insert a picture from a file; original size; a file that is no picture; the menu by the keyboard', (h) => {
+    const host = drawHost(table);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fs-draw-'));
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const file = path.join(dir, 'My logo.png');
+      const png = await view.eval(() => {
+        const c = document.createElement('canvas');
+        c.width = 120;
+        c.height = 60;
+        c.getContext('2d').fillRect(0, 0, 120, 60);
+        return c.toDataURL('image/png').split(',')[1];
+      });
+      fs.writeFileSync(file, Buffer.from(png, 'base64'));
+      fs.writeFileSync(path.join(dir, 'bad.png'), 'no picture');
+      const choose = async (name) => {
+        await g.goto('C3');
+        const wait = view.page.waitForFileChooser();
+        await click(view, 'Insert picture or chart');
+        await pick(view, 'Picture…');
+        await (await wait).accept([path.join(dir, name)]);
+      };
+      await choose('My logo.png');
+      await view.page.waitForSelector('.fv-obj');
+      await view.settle();
+      const [v] = await host.views();
+      assert.deepEqual([v.kind, v.alt], ['picture', 'My logo']);
+      const p = (await shown(view))[0];
+      near(p.w, 120);
+      near(p.h, 60);
+      assert.ok(p.ok);
+      await g.press('ArrowRight', ['Shift']);
+      await view.page.keyboard.press('Enter');
+      assert.deepEqual(await labels(view), ['Alternative text…', 'Original size', 'Delete picture']);
+      await pick(view, 'Original size');
+      await view.settle();
+      near((await shown(view))[0].w, 120);
+      await choose('bad.png');
+      await view.page.waitForFunction(() => /cannot be read/.test(document.querySelector('.fv-status-msg').textContent));
+      assert.equal((await host.views()).length, 1);
+    }).finally(() => fs.rmSync(dir, { recursive: true, force: true }));
+  });
+
+  test('D8 a right-to-left sheet: the picture is not mirrored on the screen side, a drag to the left moves it to the left', (h) => {
+    const host = drawHost((ws) => {
+      table(ws);
+      ws.views = [{ rightToLeft: true }];
+    }, { ops: [PIC] });
+    return h.use(host, {}, async (view) => {
+      await view.page.waitForSelector('.fv-img');
+      const p0 = (await shown(view))[0];
+      const mid = { x: p0.left + p0.w / 2, y: p0.top + p0.h / 2 };
+      await view.page.mouse.click(mid.x, mid.y);
+      await (await drag(view, mid, { x: mid.x - 60, y: mid.y }))();
+      near((await shown(view))[0].left, p0.left - 60);
+      await view.page.keyboard.press('ArrowRight');
+      await view.after(700);
+      await view.settle();
+      near((await shown(view))[0].left, p0.left - 50);
+    });
+  });
+
+  test('D9 rotated, flipped and cropped pictures; high contrast shows the frame', (h) => {
+    const host = drawHost(table, { ops: [PIC] });
+    return h.use(host, { theme: 'hc' }, async (view) => {
+      await view.page.waitForSelector('.fv-img');
+      const p0 = (await shown(view))[0];
+      const msg = await host.drawings('s1');
+      Object.assign(msg.items[0], { rot: 90, flipH: true, crop: [0.1, 0.2, 0.3, 0] });
+      await view.push(msg);
+      await view.settle();
+      const p1 = (await shown(view))[0];
+      near(p1.left, p0.left);
+      near(p1.w, p0.w);
+      near(p1.h, p0.h);
+      const css = await view.eval(() => getComputedStyle(document.querySelector('.fv-img')).objectViewBox);
+      assert.match(css, /inset\(20% 30% 0(%|px) 10%\)/);
+      await view.page.mouse.click(p1.left + 20, p1.top + 20);
+      await view.settle();
+      assert.equal((await frame(view)).handles, 8);
+    });
+  });
+});
