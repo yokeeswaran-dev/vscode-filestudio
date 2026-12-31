@@ -96,6 +96,21 @@ export const CP1252 = '\u20ac\0\u201a\u0192\u201e\u2026\u2020\u2021\u02c6\u2030\
 /** Line height of a text box as a part of the font size: the same on the page and in the file. */
 export const PDF_TEXT_LINE = 1.2;
 
+/**
+ * The address of a link: only what the viewer opens too (http, https, mailto; see openLink of the host), written as a PDF needs it (ASCII).
+ * undefined: it is not such an address.
+ */
+export function pdfLinkAddress(text: string): string | undefined {
+  let url: URL;
+  try {
+    url = new URL(text.trim());
+  } catch {
+    return undefined;
+  }
+  const good = url.protocol === 'mailto:' ? /[^@\s]@[^@\s]/.test(url.pathname) : (url.protocol === 'http:' || url.protocol === 'https:') && url.hostname !== '';
+  return good && url.href.length <= 2000 && /^[\x20-\x7e]+$/.test(url.href) ? url.href : undefined;
+}
+
 /** The standard PDF fonts have all letters of this text. If not, a text op needs a picture of it (PdfTextPicture in pdf-edit.ts). */
 export function pdfPlainText(text: string): boolean {
   return [...text].every((char) => /[\t\r\n\x20-\x7e\xa0-\xff]/.test(char) || (char !== '\0' && CP1252.includes(char)));

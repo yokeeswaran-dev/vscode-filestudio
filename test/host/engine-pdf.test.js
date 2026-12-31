@@ -127,3 +127,36 @@ test('save pages as a new PDF: as they are now; not over the open file; messages
   await waitFor(() => T.calls.some((c) => /open here/.test(JSON.stringify(c))), 5000, 'the reason');
   assert.equal(Buffer.compare(file.disk(), base), 0);
 });
+
+test('shapes, a stamp, a link, new pages, numbers and a watermark: saved, in a backup, undone; an address that is not allowed is refused', async () => {
+  const base = F.rich();
+  const file = await editing(base, { connected: true });
+  const [one, two] = file.model.model.pages.map((p) => p.id);
+  const ops = [
+    { kind: 'addShape', page: one, shape: 'arrow', points: [300, 100, 400, 200], color: [1, 0, 0], width: 2 },
+    { kind: 'addStamp', page: one, at: [300, 400], text: 'Approved', color: [0, 0.5, 0] },
+    { kind: 'addLink', page: one, rect: [300, 300, 400, 320], href: 'https://example.com/' },
+    { kind: 'addPage', like: one, before: two },
+    { kind: 'duplicatePages', pages: [one] },
+    { kind: 'addNumbers', pages: [one, two], format: 'Page 1 of 9', start: 1, place: 'bottom-center', size: 10, color: [0, 0, 0] },
+    { kind: 'addWatermark', pages: [one], text: 'DRAFT', color: [0.5, 0.5, 0.5], opacity: 0.2, diagonal: true, scale: 0.8 },
+  ];
+  for (const op of ops) {
+    const answer = await file.edit(op);
+    assert.equal(answer.accepted, true, `${op.kind}: ${answer.reason}`);
+  }
+  for (const href of ['javascript:alert(1)', 'file:///c:/x', 'command:workbench.action.quit', 'vscode://x/y']) assert.equal((await file.edit({ kind: 'addLink', page: one, rect: [1, 1, 50, 50], href })).accepted, false, href);
+  assert.equal(file.steps.length, ops.length);
+  const backup = await file.provider.backupCustomDocument(file.doc, { destination: vscode.Uri.file(path.join(tmp, `pdf-backup${n}`)) }, token);
+  await file.provider.saveCustomDocument(file.doc, token);
+  assert.equal(Buffer.compare(file.disk().subarray(0, base.length), base), 0);
+  const saved = (await openPdfEngine(file.disk(), { fileName: 'x', log() {} })).model();
+  assert.equal(saved.pages.length, 7);
+  assert.deepEqual([saved.pages[0].numbers, saved.pages[0].watermark], ['Page 1 of 2', 'DRAFT']);
+  assert.deepEqual(saved.contents.find((c) => c.id === saved.pages[0].id).annots.filter((a) => a.own).map((a) => a.type), ['arrow', 'stamp', 'link']);
+  for (const step of [...file.steps].reverse()) await step.undo();
+  await file.provider.saveCustomDocument(file.doc, token);
+  assert.equal(Buffer.compare(file.disk(), base), 0);
+  const again = await editing(null, { uri: file.uri, context: { backupId: backup.id }, connected: true });
+  assert.equal(again.model.model.pages.length, 7);
+});

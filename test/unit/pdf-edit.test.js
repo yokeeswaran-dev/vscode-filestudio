@@ -340,10 +340,17 @@ test('wrong ops are refused and change nothing', async () => {
     { kind: 'setField', id: name_.id, value: 'x'.repeat(41) }, { kind: 'setField', id: name_.id, value: 'a\nb' }, { kind: 'setField', id: name_.id, value: true }, { kind: 'setField', id: agree.id, value: 'Yes' },
     { kind: 'setField', id: choice.boxes[0].id, value: false }, { kind: 'setField', id: country.id, value: 'xx' }, { kind: 'setField', id: langs.id, value: ['Klingon'] }, { kind: 'setField', id: locked.id, value: 'x' }, { kind: 'setField', id: page, value: 'x' },
     { kind: 'deleteAnnots', ids: [] }, { kind: 'deleteAnnots', ids: [name_.id] }, { kind: 'moveAnnots', ids: ['27R'], dx: 1, dy: 1 }, { kind: 'moveAnnots', ids: ['25R'], dx: 9000, dy: 1 },
+    { kind: 'addShape', page, shape: 'star', points: [1, 1, 50, 50], color: red, width: 1 }, { kind: 'addShape', page, shape: 'rect', points: [1, 1, 1, 50], color: red, width: 1 }, { kind: 'addShape', page, shape: 'line', points: [1, 1, 1, 1], color: red, width: 1 }, { kind: 'addShape', page, shape: 'line', points: [1, 1, 50], color: red, width: 1 }, { kind: 'addShape', page, shape: 'rect', points: [1000, 1, 2000, 50], color: red, width: 1 }, { kind: 'addShape', page, shape: 'rect', points: [1, 1, 50, 50], color: red, width: 1, fill: 'red' },
+    { kind: 'addStamp', page, at: [100, 100], text: ' \nx', color: red }, { kind: 'addStamp', page, at: [100, 100], text: 'x'.repeat(301), color: red }, { kind: 'addStamp', page, at: [100, 100], text: 'a\nb\nc\nd\ne', color: red }, { kind: 'addStamp', page, at: [100, 100], text: 'தமிழ்', color: red }, { kind: 'addStamp', page, at: [100], text: 'a', color: red },
+    ...['javascript:alert(1)', 'java\nscript:x', 'file:///C:/x', 'command:x', 'vscode://x', 'ftp://x.org/', '//example.com', 'www.example.com', 'mailto:', 'http://', 'data:text/html,x', `https://e.com/${'x'.repeat(2000)}`].map((href) => ({ kind: 'addLink', page, rect: [0, 0, 50, 20], href })),
+    { kind: 'addLink', page, rect: [0, 0, 50, 20] }, { kind: 'addLink', page, rect: [0, 0, 50, 20], href: 'https://e.com', to: page }, { kind: 'addLink', page, rect: [0, 0, 50, 20], to: '9R' }, { kind: 'addLink', page, rect: [0, 0, 50, 20], href: 'https://e.com', quads: [1, 2] },
+    { kind: 'addPage', like: '9R', before: null }, { kind: 'addPage', like: page, before: '9R' }, { kind: 'duplicatePages', pages: [] }, { kind: 'duplicatePages', pages: ['9R'] },
+    { kind: 'addNumbers', pages: [page], format: '%d', start: 1, place: 'top-left', size: 10, color: red }, { kind: 'addNumbers', pages: [page], format: '1', start: 1.5, place: 'top-left', size: 10, color: red }, { kind: 'addNumbers', pages: [page], format: '1', start: 1, place: 'middle', size: 10, color: red },
+    { kind: 'addWatermark', pages: [page], text: 'a\nb', color: red, opacity: 0.2, diagonal: true, scale: 1 }, { kind: 'addWatermark', pages: [page], text: 'தமிழ்', color: red, opacity: 0.2, diagonal: true, scale: 1 }, { kind: 'addWatermark', pages: [page], text: 'a', color: red, opacity: 0, diagonal: true, scale: 1 }, { kind: 'removeMarks', what: 'all' },
     { kind: 'rotatePages', pages: [page], by: 45 }, { kind: 'movePages', pages: [page], before: '1R' }, { kind: 'insertPages', data: new Uint8Array(5), before: null }, { kind: 'insertPages', data: new Uint8Array(F.plain()), take: [1], before: null },
   ];
   for (const op of bad) assert.throws(() => run(engine, op), (err) => err.name === 'EngineRefusal' || assert.fail(`${JSON.stringify(op).slice(0, 80)}: ${err.stack}`), JSON.stringify(op).slice(0, 80));
-  for (const op of [{ kind: 'setField', id: name_.id, value: 'old name' }, { kind: 'moveAnnots', ids: ['25R'], dx: 0, dy: 0 }, { kind: 'changeAnnot', id: '25R', text: 'An old note' }, { kind: 'addText', page, rect: [0, 0, 50, 20], text: ' ', color: red }]) assert.equal(run(engine, op), null);
+  for (const op of [{ kind: 'setField', id: name_.id, value: 'old name' }, { kind: 'moveAnnots', ids: ['25R'], dx: 0, dy: 0 }, { kind: 'changeAnnot', id: '25R', text: 'An old note' }, { kind: 'addText', page, rect: [0, 0, 50, 20], text: ' ', color: red }, { kind: 'removeMarks', what: 'numbers' }]) assert.equal(run(engine, op), null);
   assert.equal(Buffer.compare(Buffer.from((await engine.snapshot().build(RUN)).bytes), base), 0);
 });
 
@@ -529,4 +536,273 @@ test('one mark over two pages is one step', async () => {
   assert.deepEqual(marks(), []);
   assert.throws(() => run(engine, { kind: 'addMarkup', style: 'underline', page: a, quads, more: [{ page: '999R', quads }], color: red }));
   assert.deepEqual(marks(), [], 'all or nothing');
+});
+
+// ----- 0.2.5 part 3: shapes, stamps, links, more for pages -----
+
+/** The texts of a page with their place and direction. */
+const pageText = (bytes, n = 1) => seen(bytes, async (doc) => (await (await doc.getPage(n)).getTextContent()).items.filter((i) => i.str.trim()).map((i) => ({ text: i.str, at: i.transform.slice(4).map(Math.round), turn: Math.round((Math.atan2(i.transform[1], i.transform[0]) * 180) / Math.PI) })));
+
+test('shapes: rectangle, ellipse, line, arrow; standard annotations, changed again after reopening', async () => {
+  for (const layout of Object.values(LAYOUTS)) {
+    const base = F.rich(layout);
+    const first = await open(base);
+    const page = first.model().pages[3].id; // turned
+    const add = (shape, points, more) => run(first, { kind: 'addShape', page, shape, points, color: red, width: 3, ...more });
+    add('rect', [300, 200, 100, 100], { fill: [1, 1, 0], opacity: 0.5, text: 'look' });
+    add('ellipse', [100, 300, 200, 350]);
+    add('line', [50, 50, 150, 80]);
+    add('arrow', [50, 400, 250, 300], { width: 2 });
+    const saved = await save(first, base);
+    const engine = await open(saved);
+    const list = () => engine.model().contents.find((c) => c.id === page)?.annots ?? [];
+    assert.deepEqual(list(), first.model().contents.find((c) => c.id === page).annots);
+    const [rect, ellipse, line, arrow] = list();
+    assert.deepEqual([rect.type, rect.rect, rect.fill, rect.opacity, rect.width, rect.text], ['rect', [100, 100, 300, 200], [1, 1, 0], 0.5, 3, 'look']);
+    assert.deepEqual([ellipse.type, ellipse.fill], ['ellipse', undefined]);
+    assert.deepEqual([line.type, line.points, arrow.type, arrow.points], ['line', [50, 50, 150, 80], 'arrow', [50, 400, 250, 300]]);
+    for (const a of list()) assert.deepEqual(a.can, ['move', 'resize', 'style', 'text', 'delete']);
+    const seenNow = await annots(saved, 4);
+    assert.deepEqual(seenNow.map((a) => a.subtype), ['Square', 'Circle', 'Line', 'Line']);
+    assert.deepEqual([...seenNow[3].lineCoordinates], [50, 300, 250, 400]);
+    assert.deepEqual(seenNow[3].lineEndings, ['None', 'ClosedArrow']);
+    assert.ok(seenNow.every((a) => a.hasAppearance));
+    assert.ok(await drawn(saved, 4));
+    run(engine, { kind: 'changeAnnot', id: rect.id, fill: null, opacity: 1, rect: [10, 10, 60, 40] });
+    run(engine, { kind: 'changeAnnot', id: ellipse.id, color: [0, 0, 1], fill: [0, 1, 0], width: 1 });
+    run(engine, { kind: 'changeAnnot', id: line.id, points: [50, 50, 60, 300], width: 6 });
+    run(engine, { kind: 'moveAnnots', ids: [arrow.id, rect.id], dx: 10, dy: -5 });
+    const [r, e, l, a] = list();
+    assert.deepEqual([r.rect, r.fill, r.opacity], [[20, 5, 70, 35], undefined, undefined]);
+    assert.deepEqual([e.color, e.fill, e.width], [[0, 0, 1], [0, 1, 0], 1]);
+    assert.deepEqual([l.points, l.width], [[50, 50, 60, 300], 6]);
+    assert.deepEqual(a.points, [60, 395, 260, 295]);
+    assert.throws(() => run(engine, { kind: 'changeAnnot', id: line.id, rect: [1, 1, 50, 50] }), { code: 'invalid' });
+    assert.throws(() => run(engine, { kind: 'changeAnnot', id: rect.id, points: [1, 1, 50, 50] }), { code: 'invalid' });
+    const again = await save(engine, saved);
+    assert.deepEqual([...(await annots(again, 4))[2].lineCoordinates], [50, 50, 60, 300]);
+    run(engine, { kind: 'deleteAnnots', ids: list().map((x) => x.id) });
+    assert.deepEqual(await annots(await save(engine, saved), 4), []);
+  }
+});
+
+test('a rectangle and a line of another program stay as they are: only moved and deleted', async () => {
+  const file = F.write(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Annots [4 0 R 5 0 R 6 0 R 7 0 R] >>',
+    '<< /Type /Annot /Subtype /Square /Rect [10 10 50 50] /C [1 0 0] /BS << /W 2 >> /BE << /S /C /I 1 >> >>', '<< /Type /Annot /Subtype /Line /L [10 100 50 150] /LE [/Butt /ClosedArrow] /Rect [5 95 55 155] >>',
+    '<< /Type /Annot /Subtype /Stamp /Name /Approved /Rect [100 100 200 130] /Contents (theirs) >>', '<< /Type /Annot /Subtype /Link /Rect [1 1 9 9] /A << /S /URI /URI (https://e.com) >> >>']);
+  const engine = await open(file);
+  const list = engine.model().contents[0].annots;
+  assert.deepEqual(list.map((a) => [a.type, a.can.join()]), [['other', 'move,text,delete'], ['other', 'move,text,delete'], ['image', 'move,text,delete']]);
+  assert.throws(() => run(engine, { kind: 'changeAnnot', id: '4R', color: red }), { code: 'blocked' });
+  assert.throws(() => run(engine, { kind: 'changeAnnot', id: '7R', href: 'https://x.com' }), { code: 'invalid' });
+  assert.throws(() => run(engine, { kind: 'deleteAnnots', ids: ['7R'] }), { code: 'invalid' });
+});
+
+test('stamps: ready ones, own text, date line, turned page, other letters; text, colour and size change later', async () => {
+  const base = F.rich();
+  const engine = await open(base);
+  const [p1, , , p4] = engine.model().pages.map((p) => p.id);
+  const add = (text, more) => run(engine, { kind: 'addStamp', page: p1, at: [300, 300], text, color: red, ...more });
+  add('Approved');
+  add('Seen by (me) – ok\n31 Dec 2026');
+  add('Wide '.repeat(50)); // smaller than the page
+  add('x', { at: [612, 792] }); // whole on the page
+  add('Draft', { page: p4, rotate: 90 });
+  add('அங்கீகாரம்', { picture: { data: png(40, 10), width: 80, height: 30 } });
+  const list = () => engine.model().contents.flatMap((c) => c.annots).filter((a) => a.type === 'stamp');
+  assert.deepEqual(list().map((a) => a.text.slice(0, 10)), ['Approved', 'Seen by (m', 'Wide Wide ', 'x', 'அங்கீகாரம்', 'Draft']);
+  for (const a of list().slice(0, 5)) assert.ok(a.rect[0] >= 0 && a.rect[1] >= 0 && a.rect[2] <= 612 && a.rect[3] <= 792, String(a.rect));
+  const turned = list()[5];
+  assert.equal(turned.rotate, 90);
+  assert.ok(turned.rect[3] - turned.rect[1] > turned.rect[2] - turned.rect[0], 'upright for the reader');
+  const [stamp] = list();
+  const high = (a) => a.rect[3] - a.rect[1];
+  run(engine, { kind: 'changeAnnot', id: stamp.id, rect: [100, 100, 100 + (stamp.rect[2] - stamp.rect[0]) * 2, 100 + high(stamp) * 2] });
+  run(engine, { kind: 'changeAnnot', id: stamp.id, text: 'Confidential', color: [0, 0, 1] });
+  assert.ok(Math.abs(high(list()[0]) - high(stamp) * 2) < 0.1, 'a new text keeps the size');
+  assert.throws(() => run(engine, { kind: 'changeAnnot', id: stamp.id, text: '' }), { code: 'invalid' });
+  const bytes = await save(engine, base);
+  const found = (await annots(bytes)).filter((a) => a.subtype === 'Stamp');
+  assert.equal(found[0].contentsObj.str, 'Confidential');
+  assert.match(Buffer.from(bytes.subarray(base.length)).toString('latin1'), /\/Name \/Confidential/);
+  assert.ok(await drawn(bytes, 1));
+  assert.ok(await drawn(bytes, 4));
+  assert.deepEqual((await open(bytes)).model().contents, engine.model().contents);
+});
+
+test('links: web, mail and page; only the addresses the viewer opens; change, move, delete; a copied page', async () => {
+  for (const layout of Object.values(LAYOUTS)) {
+    const base = F.rich(layout);
+    const engine = await open(base);
+    const ids = engine.model().pages.map((p) => p.id);
+    const add = (more) => run(engine, { kind: 'addLink', page: ids[2], rect: [50, 50, 150, 70], ...more });
+    add({ href: ' https://example.com/ä b?q=(1)\\ ', quads: [50, 70, 150, 70, 50, 50, 150, 50] });
+    add({ href: 'mailto:asha@example.com?subject=Hello you' });
+    add({ to: ids[3] });
+    const list = () => engine.model().contents.find((c) => c.id === ids[2]).annots;
+    assert.deepEqual(list().map((a) => [a.type, a.href, a.to, a.can.join()]), [
+      ['link', 'https://example.com/%C3%A4%20b?q=(1)\\', undefined, 'move,resize,link,delete'],
+      ['link', 'mailto:asha@example.com?subject=Hello%20you', undefined, 'move,resize,link,delete'],
+      ['link', undefined, ids[3], 'move,resize,link,delete'],
+    ]);
+    const bytes = await save(engine, base);
+    assert.deepEqual((await open(bytes)).model().contents.find((c) => c.id === ids[2]).annots, list());
+    await seen(bytes, async (doc) => {
+      const links = await (await doc.getPage(3)).getAnnotations();
+      assert.deepEqual(links.map((a) => a.unsafeUrl ?? a.dest?.[1].name), ['https://example.com/%C3%A4%20b?q=(1)\\', 'mailto:asha@example.com?subject=Hello%20you', 'XYZ']);
+      assert.equal(await doc.getPageIndex(links[2].dest[0]), 3);
+      assert.deepEqual(links[2].dest.slice(2), [0, 0, null], 'the top of a page turned by 90 degrees');
+    });
+    const [web, , inside] = list().map((a) => a.id);
+    run(engine, { kind: 'moveAnnots', ids: [web], dx: 5, dy: 6 });
+    run(engine, { kind: 'changeAnnot', id: inside, href: 'http://example.org' });
+    run(engine, { kind: 'changeAnnot', id: web, to: ids[0] });
+    assert.equal(run(engine, { kind: 'changeAnnot', id: web, to: ids[0] }), null, 'the same again is no change');
+    assert.deepEqual([list()[0].to, list()[0].href, list()[0].rect, list()[2].href, list()[2].to], [ids[0], undefined, [55, 56, 155, 76], 'http://example.org/', undefined]);
+    run(engine, { kind: 'changeAnnot', id: web, rect: [10, 10, 90, 30] });
+    const after = (await annots(await save(engine, base), 3))[0];
+    assert.deepEqual([after.rect, after.quadPoints ?? null], [[10, 10, 90, 30], null]);
+    run(engine, { kind: 'deleteAnnots', ids: list().map((a) => a.id) });
+    assert.deepEqual(await annots(await save(engine, base), 3), []);
+    // The links that were there before are not touched.
+    assert.equal((await annots(await save(engine, base), 2)).filter((a) => a.subtype === 'Link').length, 2);
+  }
+});
+
+test('a blank page has the size the reader sees; with a crop box, a turned page and large units', async () => {
+  const base = F.write(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 612 792] /CropBox [100 100 300 400] /Rotate 90 >>', '<< /Type /Page /Parent 2 0 R >>', '<< /Type /Page /Parent 2 0 R /Rotate 0 /UserUnit 2 >>']);
+  const engine = await open(base);
+  const [a, b] = engine.model().pages.map((p) => p.id);
+  const one = run(engine, { kind: 'addPage', like: a, before: a });
+  assert.deepEqual([one.change.pages.length, one.change.pages[0].box, one.change.pages[0].rotate], [3, [0, 0, 300, 200], 0]);
+  run(engine, { kind: 'addPage', like: b, before: null });
+  const bytes = await save(engine, base);
+  await seen(bytes, async (doc) => {
+    assert.equal(doc.numPages, 4);
+    const pages = await Promise.all([1, 4].map((n) => doc.getPage(n)));
+    assert.deepEqual(pages.map((p) => [p.view, p.rotate, p.userUnit]), [[[0, 0, 300, 200], 0, 1], [[0, 0, 200, 300], 0, 2]]);
+    assert.equal((await pages[0].getTextContent()).items.length, 0);
+  });
+  // It is a page like any other.
+  run(engine, { kind: 'addText', page: one.change.pages[0].id, rect: [10, 10, 100, 30], text: 'on the new page', color: red });
+  assert.equal((await annots(await save(engine, base)))[0].textContent[0], 'on the new page');
+});
+
+test('duplicate pages: same content (once in the file), own comments, own form fields; the original stays', async () => {
+  for (const layout of Object.values(LAYOUTS)) {
+    const base = F.rich(layout);
+    const engine = await open(base);
+    const ids = engine.model().pages.map((p) => p.id);
+    run(engine, { kind: 'addShape', page: ids[1], shape: 'arrow', points: [10, 10, 90, 90], color: red, width: 2 });
+    const before = engine.model();
+    const step = run(engine, { kind: 'duplicatePages', pages: [ids[1], ids[0]] });
+    const now = step.change.pages.map((p) => p.id);
+    assert.equal(now.length, 7);
+    assert.deepEqual([...now.slice(0, 2), ...now.slice(4)], ids, 'the copies stand after the last chosen page');
+    const bytes = await save(engine, base);
+    assert.deepEqual(await pageTexts(bytes), [1, 2, 1, 2, 3, 4, 5].map((n) => `Page ${n} needle`));
+    assert.ok(!Buffer.from(bytes.subarray(base.length)).includes('Page 1 needle'), 'the content is not copied');
+    assert.ok(bytes.length - base.length < 14_000, String(bytes.length - base.length));
+    await seen(bytes, async (doc) => {
+      const [old, copy] = [await (await doc.getPage(2)).getAnnotations(), await (await doc.getPage(4)).getAnnotations()];
+      assert.deepEqual(copy.map((a) => a.subtype), old.map((a) => a.subtype));
+      assert.equal(copy.filter((a) => old.some((o) => o.id === a.id)).length, 0, 'no comment belongs to two pages');
+      assert.equal(copy.find((a) => a.subtype === 'Text').popupRef, copy.find((a) => a.subtype === 'Popup').id);
+      const link = copy.find((a) => a.subtype === 'Link' && a.dest);
+      assert.ok(link);
+      assert.equal((await doc.getOutline()).length, 2);
+      const fields = await doc.getFieldObjects();
+      for (const n of ['name', 'name_2', 'choice', 'choice_2', 'langs_2']) assert.ok(fields.has ? fields.has(n) : fields[n], n);
+    });
+    // Each side changes alone.
+    const content = (i) => engine.model().contents.find((c) => c.id === now[i]);
+    run(engine, { kind: 'setField', id: content(2).fields.find((f) => f.name === 'name_2').id, value: 'copy' });
+    run(engine, { kind: 'setField', id: content(2).fields.find((f) => f.name === 'choice_2').boxes[1].id, value: true });
+    run(engine, { kind: 'deleteAnnots', ids: content(3).annots.map((a) => a.id) });
+    assert.equal(content(0).fields.find((f) => f.name === 'name').value, 'old name');
+    assert.equal(content(0).fields.find((f) => f.name === 'choice').value, 'a');
+    assert.deepEqual(content(1), before.contents.find((c) => c.id === ids[1]));
+    await save(engine, base);
+    run(engine, { kind: 'deletePages', pages: [ids[0], ids[1]] });
+    assert.equal((await annots(await save(engine, base), 1)).find((a) => a.fieldName === 'name_2').fieldValue, 'copy');
+  }
+});
+
+test('page numbers and watermark: on chosen pages, as the reader sees them, changed and taken out, also after reopening', async () => {
+  for (const layout of Object.values(LAYOUTS)) {
+    const base = F.rich(layout);
+    const engine = await open(base);
+    const start = engine.model();
+    const ids = start.pages.map((p) => p.id);
+    const number = (pages, more) => run(engine, { kind: 'addNumbers', pages, format: 'Page 1 of 9', start: 1, place: 'bottom-center', size: 10, color: red, ...more });
+    const one = number(ids);
+    assert.deepEqual(one.change.pages.map((p) => p.numbers), [1, 2, 3, 4, 5].map((n) => `Page ${n} of 5`));
+    let bytes = await save(engine, base);
+    const p1 = await pageText(bytes, 1);
+    assert.deepEqual([p1.at(-1).text, p1.at(-1).at[1], p1.at(-1).turn], ['Page 1 of 5', 28, 0]);
+    assert.ok(Math.abs(p1.at(-1).at[0] - 280) < 6, String(p1.at(-1).at));
+    const p4 = (await pageText(bytes, 4)).at(-1); // turned by 90 degrees: the bottom for the reader is the right side of the page
+    assert.deepEqual([p4.text, p4.at[0], p4.turn], ['Page 4 of 5', 584, 90]);
+    // Other pages, another form: the old numbers go.
+    number([ids[1], ids[2]], { format: '1 / 9', start: 9, place: 'top-right' });
+    run(engine, { kind: 'addWatermark', pages: [ids[0], ids[1], ids[3]], text: 'DRAFT', color: red, opacity: 0.2, diagonal: true, scale: 0.8 });
+    assert.deepEqual(engine.model().pages.map((p) => [p.numbers, p.watermark]), [[undefined, 'DRAFT'], ['9 / 10', 'DRAFT'], ['10 / 10', undefined], [undefined, 'DRAFT'], [undefined, undefined]]);
+    bytes = await save(engine, base);
+    assert.deepEqual((await pageText(bytes, 2)).slice(-2).map((t) => t.text), ['DRAFT', '9 / 10']);
+    assert.deepEqual([(await pageText(bytes, 1)).at(-1).turn, (await pageText(bytes, 4)).at(-1).turn], [45, 135], 'diagonal for the reader');
+    assert.equal((await pageText(bytes, 5)).length, (await pageText(base, 5)).length);
+
+    const again = await open(bytes);
+    assert.deepEqual(again.model(), { ...engine.model(), file: again.model().file });
+    run(again, { kind: 'removeMarks', what: 'watermark' });
+    assert.equal((await pageText(await save(again, bytes), 2)).at(-1).text, '9 / 10');
+    run(again, { kind: 'removeMarks', what: 'numbers' });
+    assert.deepEqual(again.model().pages, start.pages);
+    const clean = await save(again, bytes);
+    for (const n of [1, 2, 3, 4, 5]) assert.deepEqual(await pageText(clean, n), await pageText(base, n));
+    run(engine, { kind: 'removeMarks', what: 'watermark' });
+    run(engine, { kind: 'removeMarks', what: 'numbers' });
+    await save(engine, base);
+  }
+});
+
+test('numbers stand right on a page with a crop box, large units, content that leaves the drawing state changed, or no content', async () => {
+  const page = (more) => `<< /Type /Page /Parent 2 0 R ${more} >>`;
+  const contents = [
+    'q 3 0 0 3 50 50 cm q 0.5 0 0 0.5 9 9 cm % Q in a comment\n/P << /A (Q \\) Q (Q)) /B <51> >> DP /Q ri', // two states left open
+    '/OC /MC0 BDC 2 0 0 2 0 0 cm 1 0 0 RG',
+    'q BI /W 4 /H 1 /BPC 8 /CS /G ID \x01 Q\x02 EI Q 5 0 0 5 0 0 cm', // Q inside of a picture
+    'q 7 0 0 7 0 0 cm /P << /Q (>>) /R [(Q) 3 (Q)] >> DP',
+  ];
+  const n = contents.length;
+  const base = F.write([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    `<< /Type /Pages /Kids [${Array.from({ length: n + 2 }, (_, i) => `${3 + i} 0 R`).join(' ')}] /Count ${n + 2} /MediaBox [0 0 612 792] /Resources 20 0 R >>`,
+    ...contents.map((_, i) => page(`/Contents [${10 + i} 0 R]${i === 1 ? ' /CropBox [100 200 500 700]' : ''}${i === 2 ? ' /UserUnit 2' : ''}`)),
+    page(''), page('/Contents 19 0 R'), 'null',
+    ...contents.map((text) => ({ dict: '', data: Buffer.from(text, 'latin1') })), ...Array(5).fill('null'),
+    { dict: '/Filter /FlateDecode', data: zlib.deflateSync(Buffer.from('q 1 0 0 1 5 5 cm Q')) },
+    '<< /ProcSet [/PDF] >>',
+  ]);
+  const engine = await open(base);
+  const ids = engine.model().pages.map((p) => p.id);
+  run(engine, { kind: 'addNumbers', pages: ids, format: '1', start: 1, place: 'bottom-left', size: 12, color: red });
+  const bytes = await save(engine, base);
+  const places = [];
+  for (let i = 1; i <= n + 2; i++) places.push((await pageText(bytes, i)).at(-1));
+  assert.deepEqual(places.map((p) => [p.text, ...p.at]), [['1', 28, 28], ['2', 120, 220], ['3', 14, 14], ['4', 28, 28], ['5', 28, 28], ['6', 28, 28]]);
+  run(engine, { kind: 'removeMarks', what: 'numbers' });
+  assert.deepEqual(engine.model().pages.map((p) => p.numbers).filter(Boolean), []);
+});
+
+test('a page whose content closes more than it opened, or that cannot be read, gets nothing over it', async () => {
+  for (const content of [{ dict: '', data: Buffer.from('q Q Q 2 0 0 2 0 0 cm') }, { dict: '/Filter /ASCII85Decode', data: Buffer.from('87cUR~>') }, { dict: '/Filter /FlateDecode', data: Buffer.from('nothing') }]) {
+    const base = F.write(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 300] >>', '<< /Type /Page /Parent 2 0 R >>', '<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>', content]);
+    const engine = await open(base);
+    const [a, b] = engine.model().pages.map((p) => p.id);
+    const op = { kind: 'addWatermark', pages: [a, b], text: 'X', color: red, opacity: 0.2, diagonal: false, scale: 0.5 };
+    assert.throws(() => run(engine, op), (err) => err.code === 'blocked' && /page 2/.test(err.message));
+    assert.equal(Buffer.compare(Buffer.from((await engine.snapshot().build(RUN)).bytes), base), 0);
+    assert.ok(run(engine, { ...op, pages: [a] }));
+  }
 });

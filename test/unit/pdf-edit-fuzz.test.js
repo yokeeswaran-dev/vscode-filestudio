@@ -34,7 +34,7 @@ function randomOp(rnd, model, other) {
   const fields = model.contents.flatMap((c) => c.fields);
   const annot = pick(all);
   const text = pick(WORDS);
-  switch (Math.floor(rnd() * 13)) {
+  switch (Math.floor(rnd() * 21)) {
     case 0:
     case 1: {
       const f = pick(fields);
@@ -54,7 +54,7 @@ function randomOp(rnd, model, other) {
     case 5:
       return { kind: 'addNote', page: page.id, at: [x, y + 5], text, color, author: 'me', date: Math.floor(rnd() * 1e12) };
     case 6:
-      return annot && { kind: 'changeAnnot', id: annot.id, ...pick([{ text }, { color }, { opacity: 0.5 }, { size: 9 }, { bold: true }, { width: 4 }, { rect: [x, y, x + 50, y + 40] }, { align: 'right', text }]) };
+      return annot && { kind: 'changeAnnot', id: annot.id, ...pick([{ text }, { color }, { opacity: 0.5 }, { size: 9 }, { bold: true }, { width: 4 }, { rect: [x, y, x + 50, y + 40] }, { align: 'right', text }, { fill: rnd() < 0.5 ? null : color }, { points: [x, y, x + 40, y - 30] }, { href: 'https://example.com/b' }, { to: page.id }]) };
     case 7:
       return annot && { kind: 'moveAnnots', ids: [annot.id], dx: between(-60, 60), dy: between(-60, 60) };
     case 8:
@@ -65,6 +65,23 @@ function randomOp(rnd, model, other) {
       return pages.length && rnd() < 0.6 ? { kind: 'deletePages', pages } : null;
     case 11:
       return pages.length ? { kind: 'movePages', pages, before: rnd() < 0.3 ? null : page.id } : null;
+    case 12:
+    case 13:
+      return { kind: 'addShape', page: page.id, shape: pick(['rect', 'ellipse', 'line', 'arrow']), points: [x, y, x + between(-60, 60), y + between(-60, 60)], color, width: between(0.2, 20), opacity: rnd() < 0.5 ? 1 : 0.4, fill: rnd() < 0.5 ? null : color };
+    case 14:
+      return { kind: 'addStamp', page: page.id, at: [x, y], text: pick(['Approved', 'My (own) stamp\n31 Dec 2026', text]), color, rotate: page.rotate, date: 1e12 };
+    case 15:
+      return { kind: 'addLink', page: page.id, rect: [x, y, x + 50, y + 12], ...(rnd() < 0.5 ? { href: 'https://example.com/ä?q=(1)' } : { to: pick(model.pages).id }), ...(rnd() < 0.5 ? { quads: [x, y + 12, x + 50, y + 12, x, y, x + 50, y] } : {}) };
+    case 16:
+      return model.pages.length < 30 ? { kind: 'addPage', like: page.id, before: rnd() < 0.3 ? null : pick(model.pages).id } : null;
+    case 17:
+      return pages.length && model.pages.length < 30 ? { kind: 'duplicatePages', pages } : null;
+    case 18:
+      return pages.length ? { kind: 'addNumbers', pages, format: pick(['1', '1 / 9', 'Page 1', 'Page 1 of 9']), start: Math.floor(rnd() * 12), place: pick(['top-left', 'top-center', 'bottom-right', 'bottom-center']), size: between(6, 30), color } : null;
+    case 19:
+      return pages.length ? { kind: 'addWatermark', pages, text: pick(['DRAFT', 'été (1)']), color, opacity: 0.2, diagonal: rnd() < 0.5, scale: between(0.2, 1) } : null;
+    case 20:
+      return rnd() < 0.5 ? { kind: 'removeMarks', what: pick(['numbers', 'watermark']) } : null;
     default:
       return rnd() < 0.5 && model.pages.length < 30 ? { kind: 'insertPages', data: other, take: rnd() < 0.5 ? undefined : [Math.floor(rnd() * 3)], before: rnd() < 0.3 ? null : page.id } : null;
   }

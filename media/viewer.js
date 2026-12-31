@@ -40,7 +40,7 @@ import '@milkdown/crepe/theme/common/table.css';
 import '@milkdown/crepe/theme/frame.css';
 // @ts-ignore -- side-effect CSS import: esbuild adds the pdf.js viewer styles (page, text and annotation layers) to dist/viewer.css.
 import 'pdfjs-dist/web/pdf_viewer.css';
-import { describePdfFailure, missingPdfEngineFeatures, PDF_ENGINE_UNSUPPORTED, PDF_TEXT_LINE, pdfPlainText } from '../src/renderers/pdf';
+import { describePdfFailure, missingPdfEngineFeatures, PDF_ENGINE_UNSUPPORTED, PDF_TEXT_LINE, pdfLinkAddress, pdfPlainText } from '../src/renderers/pdf';
 import DOMPurify from 'dompurify';
 
 /** @typedef {import('../src/renderers/sheet').Range} Range */
@@ -27246,8 +27246,9 @@ function pdfLinkHref(href, baseUrl) {
 /** @typedef {import('../src/renderers/pdf-edit').PdfRect} PdfRect */
 /** @typedef {import('../src/renderers/pdf-edit').PdfColor} PdfColor */
 /** @typedef {import('../src/renderers/pdf-edit').PdfTextPicture} PdfTextPicture */
-/** @typedef {'select' | 'highlight' | 'underline' | 'strikeout' | 'text' | 'ink' | 'note'} PeTool */
-/** @typedef {{ color: PdfColor, opacity: number, width: number, size: number, font: 'sans' | 'serif' | 'mono', bold: boolean, italic: boolean, align: 'left' | 'center' | 'right' }} PeStyle */
+/** @typedef {import('../src/renderers/pdf-edit').PdfShape} PdfShape */
+/** @typedef {'select' | 'highlight' | 'underline' | 'strikeout' | 'text' | 'ink' | 'note' | PdfShape | 'link'} PeTool */
+/** @typedef {{ color: PdfColor, fill: PdfColor | null, opacity: number, width: number, size: number, font: 'sans' | 'serif' | 'mono', bold: boolean, italic: boolean, align: 'left' | 'center' | 'right' }} PeStyle */
 /** @typedef {[left: number, top: number, width: number, height: number]} PeBox  in points of the page as the reader sees it (turned, y goes down) */
 /** @typedef {{ el: Element, version: number }} PeGhost  shows an edit until the page is drawn with it; version Infinity = not answered yet */
 /** @typedef {{ commit(): void, flush?: () => Promise<void>, flushed?: boolean, style?: (key: keyof PeStyle, value: any) => void, look?: PeStyle, focus?: () => void }} PeDraft  something typed or moved that is not sent yet; `flush` sends it and lets the user go on typing */
@@ -27278,6 +27279,7 @@ function pdfLinkHref(href, baseUrl) {
  * @property {string[]} shown ids of the pages on screen, in their order
  * @property {string} shownKey
  * @property {Set<string>} stale pages that are not drawn with the last change yet
+ * @property {Set<string>} retext pages whose own text changed (page numbers, watermark)
  * @property {any} doc the pdf.js document the pages are drawn from (null: the one the view opened)
  * @property {any[]} retired documents to close with the next change
  * @property {Promise<void> | null} refreshing
@@ -27286,7 +27288,7 @@ function pdfLinkHref(href, baseUrl) {
  * @property {boolean} scriptSaid
  * @property {string[]} calculated names of the fields a script of the form calculates
  * @property {boolean} calculatedSaid
- * @property {{ bar: HTMLElement, options: HTMLElement, undo: HTMLButtonElement, redo: HTMLButtonElement, pagesBtn: HTMLButtonElement, tools: Record<string, HTMLButtonElement>, panel: PePanel }} ui
+ * @property {{ bar: HTMLElement, options: HTMLElement, undo: HTMLButtonElement, redo: HTMLButtonElement, pagesBtn: HTMLButtonElement, shapesBtn: HTMLButtonElement, stampBtn: HTMLButtonElement, tools: Record<string, HTMLButtonElement>, panel: PePanel }} ui
  */
 
 const PE_STATE_KEY = 'pdfStyles';
@@ -27305,9 +27307,24 @@ const PE_COLORS = [
 const PE_MARKERS = [['Yellow', '#ffe14d'], ['Green', '#9be564'], ['Blue', '#8fd3ff'], ['Pink', '#ffa8d5'], ['Orange', '#ffc073'], ['Purple', '#d3b4ff'], ['Red', '#ff9c94'], ['Grey', '#d0d0d0']];
 /** Largest file for a picture or an inserted PDF (the host takes 32 MB in one edit). */
 const PE_MAX_BYTES = 31 * 1024 * 1024;
-const PE_TYPE_NAMES = { highlight: 'Highlight', underline: 'Underline', strikeout: 'Strikethrough', squiggly: 'Wavy underline', text: 'Text box', ink: 'Drawing', image: 'Picture', note: 'Note', other: 'Comment' };
+const PE_TYPE_NAMES = { highlight: 'Highlight', underline: 'Underline', strikeout: 'Strikethrough', squiggly: 'Wavy underline', text: 'Text box', ink: 'Drawing', image: 'Picture', note: 'Note', rect: 'Rectangle', ellipse: 'Ellipse', line: 'Line', arrow: 'Arrow', stamp: 'Stamp', link: 'Link', other: 'Comment' };
+/** @type {PdfShape[]} */
+const PE_SHAPES = ['rect', 'ellipse', 'line', 'arrow'];
+/** @param {string} type @returns {type is PdfShape} */
+const peIsShape = (type) => PE_SHAPES.includes(/** @type {PdfShape} */ (type));
 
 const PE_ICONS = {
+  rect: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="2" y="3.5" width="12" height="9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  ellipse: '<svg viewBox="0 0 16 16" width="16" height="16"><ellipse cx="8" cy="8" rx="6" ry="4.7" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  line: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 13.5l11-11" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  arrow: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 13.5 13 3M7.5 3H13v5.5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  shapes: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2 2.5h7V6M2 2.5V9h3" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="10" cy="10" r="4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  stamp: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M3 13.8h10M3 11.3V9.8a1 1 0 0 1 1-1h2.6c.4-1.2-.8-2.2-.8-3.8a2.2 2.2 0 0 1 4.4 0c0 1.6-1.2 2.6-.8 3.8H12a1 1 0 0 1 1 1v1.5z" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+  link: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M6.8 9.2a2.6 2.6 0 0 0 3.7 0l2.3-2.3a2.6 2.6 0 0 0-3.7-3.7l-.9.9M9.2 6.8a2.6 2.6 0 0 0-3.7 0L3.2 9.1a2.6 2.6 0 0 0 3.7 3.7l.9-.9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  blank: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M12.5 7V6L9 2.5H4.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1H7M9 2.5V6h3.5M11.5 9v5M9 11.5h5" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  copy: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="5.5" y="5.5" width="8" height="8" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 3.5v-1h-8v8h1" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  numbers: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M5.8 2.5 4.6 13.5M11.4 2.5l-1.2 11M2.8 5.8h10.8M2.4 10.2h10.8" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>',
+  watermark: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="2.5" y="1.8" width="11" height="12.4" rx="1" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="m5 11.3 6-6.6M5.2 7.6l2.3-2.5M8.5 11l2.3-2.5" fill="none" stroke="currentColor" stroke-width="1.2" opacity=".75"/></svg>',
   select: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4 2.5v10l2.7-2.4 1.6 3.6 1.8-.8-1.6-3.5h3.6z" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   highlight: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="m6 8.5 5-6 2.5 2.1-5 6H6zM6 10.6 4.6 12H2.5l2.4-2.5M2.5 14.5h11" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   underline: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4.5 2.5v5a3.5 3.5 0 0 0 7 0v-5M3.5 13.5h9" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
@@ -27341,6 +27358,11 @@ const PE_TOOLS = [
   { tool: 'text', label: 'Add text', key: 'T', hint: 'Click on the page and type. Enter puts it in the middle.' },
   { tool: 'ink', label: 'Draw', key: 'D', hint: 'Draw on the page. Hold Shift for a straight line.' },
   { tool: 'note', label: 'Add note', key: 'N', hint: 'Click on the page to put a note there. Enter puts it in the middle.' },
+  { tool: 'rect', label: 'Rectangle', key: 'R', hint: 'Drag on the page. Shift makes a square. Enter puts it in the middle.' },
+  { tool: 'ellipse', label: 'Ellipse', key: 'E', hint: 'Drag on the page. Shift makes a circle. Enter puts it in the middle.' },
+  { tool: 'line', label: 'Line', key: 'L', hint: 'Drag from the start to the end. Shift keeps it straight. Enter puts it in the middle.' },
+  { tool: 'arrow', label: 'Arrow', key: 'A', hint: 'Drag from the start to the tip. Shift keeps it straight. Enter puts it in the middle.' },
+  { tool: 'link', label: 'Add link', key: 'W', hint: 'Drag a box around the place to click. Enter puts it in the middle.' },
 ];
 
 /** @param {string} hex @returns {PdfColor} */
@@ -27353,7 +27375,7 @@ const peKey = (pages) => pages.map((p) => `${p.id}/${p.rotate}`).join(' ');
 /** @returns {Record<string, PeStyle>} */
 function peReadStyles() {
   /** @type {PeStyle} */
-  const all = { color: [0, 0, 0], opacity: 1, width: 2, size: 14, font: 'sans', bold: false, italic: false, align: 'left' };
+  const all = { color: [0, 0, 0], fill: null, opacity: 1, width: 2, size: 14, font: 'sans', bold: false, italic: false, align: 'left' };
   /** @type {Record<string, PeStyle>} */
   const styles = {
     highlight: { ...all, color: peColor(PE_MARKERS[0][1]) },
@@ -27362,12 +27384,13 @@ function peReadStyles() {
     text: { ...all },
     ink: { ...all, color: peColor('#1a5fd0') },
     note: { ...all, color: peColor(PE_MARKERS[0][1]) },
+    ...Object.fromEntries(PE_SHAPES.map((shape) => [shape, { ...all, color: peColor('#e5261f') }])),
   };
   const saved = /** @type {any} */ (getStateKey(PE_STATE_KEY));
   for (const [tool, style] of Object.entries(styles)) {
     for (const [key, value] of Object.entries(saved?.[tool] ?? {})) {
       const old = /** @type {any} */ (style)[key];
-      if (typeof old === typeof value && Array.isArray(old) === Array.isArray(value)) /** @type {any} */ (style)[key] = value;
+      if (typeof old === typeof value && (Array.isArray(old) === Array.isArray(value) || key === 'fill')) /** @type {any} */ (style)[key] = value;
     }
   }
   return styles;
@@ -27482,7 +27505,7 @@ function peOpen(view, msg) {
   const pe = {
     view, closed: false, pages: model.pages, contents: new Map(model.contents.map((c) => [c.id, c])), formLocked: model.formLocked, pagesLocked: model.pagesLocked, file: model.file, base: null,
     version: msg.version, lastId: 0, sent: new Map(), reads: new Map(), tool: 'select', styles: peReadStyles(), selected: new Set(), draft: null, draftSaid: false, ghosts: [],
-    layer, pageEls: new Map(), stamp: 1, shown: model.pages.map((p) => p.id), shownKey: peKey(model.pages), stale: new Set(), doc: view.viewer.pdfDocument === view.pdfDocument ? null : view.viewer.pdfDocument, retired: [], refreshing: null, swap: null, goTo: null, scriptSaid: false, calculated: model.calculated ?? [], calculatedSaid: false,
+    layer, pageEls: new Map(), stamp: 1, shown: model.pages.map((p) => p.id), shownKey: peKey(model.pages), stale: new Set(), retext: new Set(), doc: view.viewer.pdfDocument === view.pdfDocument ? null : view.viewer.pdfDocument, retired: [], refreshing: null, swap: null, goTo: null, scriptSaid: false, calculated: model.calculated ?? [], calculatedSaid: false,
     ui: /** @type {any} */ (null),
   };
   view.edit = pe;
@@ -27491,6 +27514,7 @@ function peOpen(view, msg) {
   root.querySelector('.pdf-toolbar')?.after(pe.ui.bar);
   view.dom.sidebar.after(pe.ui.panel.el);
   view.dom.container.append(layer);
+  docMenus = { menu: null, scroller: view.dom.container, say: (text) => pdfSay(view, text) };
   peWire(pe);
   peUpdateSwitch(view);
   peSetTool(pe, 'select');
@@ -27525,6 +27549,8 @@ function peClose(pe) {
   view.edit = null;
   for (const fn of peDisposers.splice(0)) fn();
   peCloseFloat();
+  closeMenu();
+  docMenus = null;
   ui.panel.close();
   for (const el of [pe.layer, ui.bar, ui.panel.el, ...root.querySelectorAll('.pe-curtain')]) el.remove();
   view.dom.app.classList.remove('pdf-editing');
@@ -27608,7 +27634,11 @@ function peRead(pe, query) {
  * @param {boolean} show scroll to it (undo, redo)
  */
 function peApply(pe, change, show) {
-  if (change.pages) pe.pages = change.pages;
+  if (change.pages) {
+    const old = new Map(pe.pages.map((p) => [p.id, p]));
+    for (const p of change.pages) if (p.numbers !== old.get(p.id)?.numbers || p.watermark !== old.get(p.id)?.watermark) pe.retext.add(p.id);
+    pe.pages = change.pages;
+  }
   for (const content of change.contents) {
     pe.contents.set(content.id, content);
     pe.stale.add(content.id);
@@ -27864,8 +27894,9 @@ async function peSwapPages(pe, doc, touched) {
   for (const pv of views) {
     const ready = pv.renderingState === 3 && view.settled.get(pv) === pv.canvas;
     pv.pdfPage = fresh.get(pv) ?? null; // null: pdf.js asks for it when it draws the page
-    if (pv.renderingState !== 0 && (touched.has(pe.shown[pv.id - 1]) || !ready || !pv.pdfPage)) pv.reset({ keepTextLayer: ready && !!pv.pdfPage, keepCanvasWrapper: true });
+    if (pv.renderingState !== 0 && (touched.has(pe.shown[pv.id - 1]) || !ready || !pv.pdfPage)) pv.reset({ keepTextLayer: ready && !!pv.pdfPage && !pe.retext.has(pe.shown[pv.id - 1]), keepCanvasWrapper: true });
   }
+  pe.retext.clear();
   viewer.update();
   await peDrawn(pe, (n) => touched.has(pe.shown[n - 1]));
   peRetire(pe, [old]);
@@ -28255,18 +28286,52 @@ async function peSetField(pe, id, box, value, wrap) {
 /** @param {PdfEditor} pe @param {PdfPageInfo} page @param {PdfAnnotInfo} annot */
 function peAnnotEl(pe, page, annot) {
   const marks = ['highlight', 'underline', 'strikeout', 'squiggly'].includes(annot.type);
-  const name = `${PE_TYPE_NAMES[annot.type]}${annot.text ? `: ${annot.text.slice(0, 200)}` : ''}`;
+  const text = annot.type === 'link' ? peLinkText(pe, annot) : annot.text;
+  const name = `${PE_TYPE_NAMES[annot.type]}${text ? `: ${text.slice(0, 200)}` : ''}`;
   const on = pe.selected.has(annot.id);
+  const hit = peHit(page, annot);
   const el = h('div', {
-    class: `pe-annot pe-annot-${annot.type}${marks ? ' pe-mark' : ''}${annot.can.includes('move') ? ' pe-moves' : ''}`,
-    role: 'button', tabindex: '0', 'aria-label': name, 'aria-pressed': String(on), title: marks ? null : annot.text.slice(0, 500) || null,
+    class: `pe-annot pe-annot-${annot.type}${marks ? ' pe-mark' : ''}${annot.can.includes('move') ? ' pe-moves' : ''}${peIsShape(annot.type) ? ' pe-shape' : ''}${hit ? ' pe-hollow' : ''}`,
+    role: 'button', tabindex: '0', 'aria-label': name, 'aria-pressed': String(on), title: marks ? null : text.slice(0, 500) || null,
     dataset: { id: annot.id }, style: peStyleBox(page, peBoxOf(page, annot.rect)),
-  });
-  if (on && pe.selected.size === 1 && annot.can.includes('resize')) {
+  }, hit);
+  if (on && pe.selected.size === 1 && annot.can.includes('resize') && annot.points) {
+    const box = peBoxOf(page, annot.rect);
+    peToViewPath(page, annot.points).forEach((v, i, p) => {
+      if (i % 2 === 0) el.append(h('span', { class: 'pe-handle pe-handle-end', style: { left: `${((v - box[0]) / box[2]) * 100}%`, top: `${((p[i + 1] - box[1]) / box[3]) * 100}%` }, dataset: { side: i ? 'end' : 'start' } }));
+    });
+  } else if (on && pe.selected.size === 1 && annot.can.includes('resize')) {
     const turned = annot.type === 'text' && ((page.rotate - (annot.rotate ?? 0)) % 360 !== 0);
     if (!turned) for (const side of annot.type === 'text' ? ['w', 'e'] : ['nw', 'ne', 'sw', 'se']) el.append(h('span', { class: `pe-handle pe-handle-${side}`, dataset: { side } }));
   }
   return el;
+}
+
+/**
+ * Lines and empty rectangles take a click only where they are drawn: what lies inside can still be clicked and selected.
+ * @param {PdfPageInfo} page @param {PdfAnnotInfo} annot @returns {HTMLElement | null} the part to click, null = the whole box
+ */
+function peHit(page, annot) {
+  const [left, top, width, height] = peBoxOf(page, annot.rect);
+  const [pad, band] = [6, Math.max(5, (annot.width ?? 1) / 2 + 4)];
+  /** @type {[number, number][]} */
+  let shape;
+  if (annot.points) {
+    const [x1, y1, x2, y2] = peToViewPath(page, annot.points);
+    const length = Math.hypot(x2 - x1, y2 - y1) || 1;
+    const [dx, dy] = [((x2 - x1) / length) * band, ((y2 - y1) / length) * band];
+    shape = [[x1 - dx - dy, y1 - dy + dx], [x2 + dx - dy, y2 + dy + dx], [x2 + dx + dy, y2 + dy - dx], [x1 - dx + dy, y1 - dy - dx]];
+  } else {
+    const inside = band + (annot.width ?? 1);
+    if (annot.type !== 'rect' || annot.fill || width < inside * 3 || height < inside * 3) return null;
+    const ring = (/** @type {number} */ d) => /** @type {[number, number][]} */ ([[left + d, top + d], [left + width - d, top + d], [left + width - d, top + height - d], [left + d, top + height - d], [left + d, top + d]]);
+    shape = [...ring(-pad), ...ring(inside)];
+  }
+  const [w, hh] = [width + pad * 2, height + pad * 2];
+  return h('span', { class: 'pe-hit', style: {
+    left: `${(-pad / width) * 100}%`, top: `${(-pad / height) * 100}%`, width: `${(w / width) * 100}%`, height: `${(hh / height) * 100}%`,
+    clipPath: `polygon(evenodd, ${shape.map(([x, y]) => `${(((x - left + pad) / w) * 100).toFixed(3)}% ${(((y - top + pad) / hh) * 100).toFixed(3)}%`).join(', ')})`,
+  } });
 }
 
 /** @param {PdfEditor} pe @param {Iterable<string>} ids */
@@ -28323,6 +28388,7 @@ function peDrag(pe, e, target) {
   const { page } = found;
   const pageEl = /** @type {HTMLElement} */ (target.closest('.pe-page'));
   const side = e.target instanceof HTMLElement ? e.target.dataset.side : undefined;
+  if (side === 'start' || side === 'end') return peDragEnd(pe, e, page, pageEl, found.annot, side);
   const annots = side ? [found.annot] : [...pe.selected].flatMap((id) => peFind(pe, id) ?? []).filter((f) => f.page.id === page.id).map((f) => f.annot);
   if (!side && !annots.every((a) => a.can.includes('move'))) return;
   const [w, hh] = peSize(page);
@@ -28347,7 +28413,7 @@ function peDrag(pe, e, target) {
       pe.layer.classList.add('pe-dragging');
       pe.layer.setPointerCapture(e.pointerId); // (not before: a double click belongs to the comment)
     }
-    if (side) to = peResized(boxes[0], side, dx, dy, annots[0].type !== 'text' && !ev.shiftKey, [w, hh]);
+    if (side) to = peResized(boxes[0], side, dx, dy, annots[0].type !== 'text' && ev.shiftKey === peFree(annots[0]), [w, hh]);
     else {
       // The whole selection stays on the page.
       const edge = (/** @type {number} */ d, /** @type {0 | 1} */ i, /** @type {number} */ size) => clamp(d, Math.min(0, -Math.min(...boxes.map((b) => b[i]))), Math.max(0, size - Math.max(...boxes.map((b) => b[i] + b[i + 2]))));
@@ -28373,6 +28439,9 @@ function peDrag(pe, e, target) {
   window.addEventListener('pointerup', end);
   window.addEventListener('pointercancel', end);
 }
+
+/** Shapes and links have no form of their own to keep when their size changes (Shift keeps it). @param {PdfAnnotInfo} annot */
+const peFree = (annot) => ['rect', 'ellipse', 'link'].includes(annot.type);
 
 /** @param {PeBox} box @param {string} side @param {number} dx @param {number} dy @param {boolean} keep the shape @param {[number, number]} size of the page @returns {PeBox} */
 function peResized([left, top, width, height], side, dx, dy, keep, [w, hh]) {
@@ -28408,6 +28477,7 @@ function peNudge(pe, dx, dy, size) {
   const found = [...pe.selected].flatMap((id) => peFind(pe, id) ?? []);
   const page = found[0]?.page;
   if (!page || found.some((f) => f.page !== page || !f.annot.can.includes(size ? 'resize' : 'move')) || (size && found.length > 1)) return;
+  if (size && found[0].annot.points) return peNudgeEnd(pe, page, found[0].annot, dx, dy);
   const pageEl = pePageEl(pe, page.id);
   const boxes = found.map((f) => peBoxOf(page, f.annot.rect));
   const [w, hh] = peSize(page);
@@ -28417,7 +28487,7 @@ function peNudge(pe, dx, dy, size) {
   state.x = clamp(state.x + dx, -Math.min(...boxes.map((b) => (size ? b[2] - 8 : b[0]))), w - Math.max(...boxes.map((b) => b[0] + b[2])));
   state.y = clamp(state.y + dy, -Math.min(...boxes.map((b) => (size ? b[3] - 8 : b[1]))), hh - Math.max(...boxes.map((b) => b[1] + b[3])));
   const { annot } = found[0];
-  const sized = () => (annot.type === 'text' ? /** @type {PeBox} */ ([boxes[0][0], boxes[0][1], boxes[0][2] + state.x, boxes[0][3]]) : peResized(boxes[0], 'se', state.x, state.y, true, [w, hh]));
+  const sized = () => (annot.type === 'text' ? /** @type {PeBox} */ ([boxes[0][0], boxes[0][1], boxes[0][2] + state.x, boxes[0][3]]) : peResized(boxes[0], 'se', state.x, state.y, !peFree(annot), [w, hh]));
   if (!same) pageEl.append(...state.ghosts);
   state.ghosts.forEach((/** @type {HTMLElement} */ ghost, /** @type {number} */ i) => Object.assign(ghost.style, peStyleBox(page, size ? sized() : [boxes[i][0] + state.x, boxes[i][1] + state.y, boxes[i][2], boxes[i][3]])));
   clearTimeout(state.timer);
@@ -28525,7 +28595,7 @@ function peMark(pe, style) {
 // ----- PDF: EDITING: TEXT BOXES -----
 
 /** @param {PdfAnnotInfo} annot @returns {PeStyle} */
-const peLookOf = (annot) => ({ color: annot.color ?? [0, 0, 0], opacity: 1, width: 1, size: annot.size ?? 12, font: annot.font ?? 'sans', bold: !!annot.bold, italic: !!annot.italic, align: annot.align ?? 'left' });
+const peLookOf = (annot) => ({ color: annot.color ?? [0, 0, 0], fill: annot.fill ?? null, opacity: 1, width: 1, size: annot.size ?? 12, font: annot.font ?? 'sans', bold: !!annot.bold, italic: !!annot.italic, align: annot.align ?? 'left' });
 
 /** @param {PeStyle} style @param {number} size */
 const peFont = (style, size) => `${style.italic ? 'italic ' : ''}${style.bold ? 'bold ' : ''}${size}px ${PE_FONTS[style.font]}`;
@@ -28720,6 +28790,337 @@ function peToPdfPath(page, points) {
   return out;
 }
 
+/** The way back. @param {PdfPageInfo} page @param {number[]} points */
+function peToViewPath(page, points) {
+  const out = [];
+  for (let i = 0; i < points.length; i += 2) out.push(...peToView(page, points[i], points[i + 1]));
+  return out;
+}
+
+// ----- PDF: EDITING: SHAPES -----
+
+/**
+ * A shape on the page while it is drawn; as the engine draws it.
+ * @param {Element} pageEl @param {[number, number]} size @param {PdfShape | 'link'} type @param {{ color: PdfColor, fill: PdfColor | null, width: number, opacity: number }} style
+ */
+function peShapeGhost(pageEl, [w, hh], type, { color, fill, width, opacity }) {
+  const make = (/** @type {string} */ name, /** @type {Record<string, unknown>} */ attrs) => {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', name);
+    for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, String(value));
+    return el;
+  };
+  const line = make('path', type === 'link' ? { fill: 'none', stroke: '#005fb8', 'stroke-dasharray': '4 3' } : { fill: fill ? peHex(fill) : 'none', stroke: peHex(color), 'stroke-width': width });
+  const tip = make('path', { fill: peHex(color) });
+  const el = make('svg', { viewBox: `0 0 ${w} ${hh}`, class: 'pe-ghost pe-ink', opacity });
+  el.append(line, tip);
+  pageEl.append(el);
+  return {
+    el,
+    /** @param {number[]} points */
+    set: ([x1, y1, x2, y2]) => {
+      if (type === 'line' || type === 'arrow') {
+        const length = Math.hypot(x2 - x1, y2 - y1) || 1;
+        const [dx, dy] = [(x2 - x1) / length, (y2 - y1) / length];
+        const head = type === 'arrow' ? Math.min(length, width * 3 + 6) : 0;
+        const [bx, by, wide] = [x2 - dx * head, y2 - dy * head, head * 0.4];
+        line.setAttribute('d', `M${x1} ${y1}L${bx} ${by}`);
+        if (head) tip.setAttribute('d', `M${x2} ${y2}L${bx - dy * wide} ${by + dx * wide}L${bx + dy * wide} ${by - dx * wide}z`);
+        return;
+      }
+      const inset = type === 'link' ? 0 : Math.min(width, Math.abs(x2 - x1) / 2, Math.abs(y2 - y1) / 2) / 2;
+      const [left, top, right, bottom] = [Math.min(x1, x2) + inset, Math.min(y1, y2) + inset, Math.max(x1, x2) - inset, Math.max(y1, y2) - inset];
+      const [rx, ry] = [(right - left) / 2, (bottom - top) / 2];
+      line.setAttribute('d', type === 'ellipse' ? `M${left} ${top + ry}a${rx} ${ry} 0 1 0 ${rx * 2} 0a${rx} ${ry} 0 1 0 ${-rx * 2} 0z` : `M${left} ${top}H${right}V${bottom}H${left}z`);
+    },
+  };
+}
+
+/** Follows a pointer until it is up. @param {PointerEvent} e @param {(ev: PointerEvent) => void} move @param {(ok: boolean) => void} done */
+function peFollow(e, move, done) {
+  const on = (/** @type {PointerEvent} */ ev) => ev.pointerId === e.pointerId && (ev.buttons ? move(ev) : end(ev));
+  const end = (/** @type {PointerEvent} */ ev) => {
+    if (ev.pointerId !== e.pointerId) return;
+    window.removeEventListener('pointermove', on);
+    window.removeEventListener('pointerup', end);
+    window.removeEventListener('pointercancel', end);
+    done(ev.type !== 'pointercancel');
+  };
+  window.addEventListener('pointermove', on);
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
+}
+
+/** The end of a shape under the pointer; `straight` (Shift): a square, a circle, a line in steps of 45 degrees. @param {string} type @param {[number, number]} from @param {[number, number]} to @param {boolean} straight @param {[number, number]} size @returns {[number, number]} */
+function peShapeEnd(type, [x, y], to, straight, [w, hh]) {
+  if (!straight) return to;
+  const [dx, dy] = [to[0] - x, to[1] - y];
+  if (type !== 'line' && type !== 'arrow') {
+    const side = Math.min(Math.max(Math.abs(dx), Math.abs(dy)), dx < 0 ? x : w - x, dy < 0 ? y : hh - y);
+    return [x + (dx < 0 ? -side : side), y + (dy < 0 ? -side : side)];
+  }
+  const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+  const length = dx * Math.cos(angle) + dy * Math.sin(angle);
+  return [x + Math.cos(angle) * length, y + Math.sin(angle) * length];
+}
+
+/** Drags a new shape, or the box of a link. A click without a drag puts one of a usual size there. @param {PdfEditor} pe @param {PointerEvent} e @param {HTMLElement} pageEl @param {PdfPageInfo} page */
+function peDrawShape(pe, e, pageEl, page) {
+  const type = /** @type {PdfShape | 'link'} */ (pe.tool);
+  const size = peSize(page);
+  const from = pePoint(page, pageEl, e);
+  let to = from;
+  const ghost = peShapeGhost(pageEl, size, type, type === 'link' ? pe.styles.rect : pe.styles[type]);
+  peFollow(e, (ev) => {
+    to = peShapeEnd(type, from, pePoint(page, pageEl, ev), ev.shiftKey, size);
+    ghost.set([...from, ...to]);
+  }, (ok) => {
+    ghost.el.remove();
+    if (!ok || pe.closed || !pageEl.isConnected || pe.tool !== type) return;
+    if (Math.hypot(to[0] - from[0], to[1] - from[1]) * peK(pageEl) < 4) pePutShape(pe, page, from);
+    else peAddShape(pe, page, type, [...from, ...to]);
+  });
+}
+
+/** A shape of a usual size around a point (a click, or Enter). @param {PdfEditor} pe @param {PdfPageInfo} page @param {[number, number]} at */
+function pePutShape(pe, page, at) {
+  const type = /** @type {PdfShape | 'link'} */ (pe.tool);
+  const [w, hh] = peSize(page);
+  const [width, height] = [Math.min(120, w), Math.min(type === 'link' ? 24 : type === 'line' || type === 'arrow' ? 0 : 80, hh)];
+  const [left, top] = [clamp(at[0] - width / 2, 0, w - width), clamp(at[1] - height / 2, 0, hh - height)];
+  peAddShape(pe, page, type, [left, top, left + width, top + height]);
+}
+
+/** @param {PdfEditor} pe @param {PdfPageInfo} page @param {PdfShape | 'link'} type @param {number[]} points on the page as the reader sees it */
+function peAddShape(pe, page, type, points) {
+  if (type === 'link') {
+    // (a box that can be hit)
+    const [x1, y1, x2, y2] = points;
+    const rect = peRectOf(page, [Math.min(x1, x2), Math.min(y1, y2), Math.max(8, Math.abs(x2 - x1)), Math.max(8, Math.abs(y2 - y1))]);
+    return peAskLink(pe, page, rect);
+  }
+  const { color, fill, width, opacity } = pe.styles[type];
+  if (type === 'rect' || type === 'ellipse') {
+    const [w, hh] = peSize(page);
+    for (const [i, max] of /** @type {const} */ ([[0, w], [1, hh]])) if (Math.abs(points[i + 2] - points[i]) < 2) points[i + 2] = points[i] + (points[i] + 2 > max ? -2 : 2);
+  }
+  const ghost = peShapeGhost(pePageEl(pe, page.id), peSize(page), type, pe.styles[type]);
+  ghost.set(points);
+  peSetTool(pe, 'select');
+  peSend(pe, { kind: 'addShape', page: page.id, shape: type, points: peToPdfPath(page, points), color, width, ...(opacity < 1 ? { opacity } : {}), ...(fill && (type === 'rect' || type === 'ellipse') ? { fill } : {}), date: Date.now() }, [ghost.el]);
+}
+
+/** Drags one end of a line. @param {PdfEditor} pe @param {PointerEvent} e @param {PdfPageInfo} page @param {HTMLElement} pageEl @param {PdfAnnotInfo} annot @param {'start' | 'end'} side */
+function peDragEnd(pe, e, page, pageEl, annot, side) {
+  const points = peToViewPath(page, annot.points ?? []);
+  const [at, fixed] = side === 'start' ? [0, 2] : [2, 0];
+  /** @type {ReturnType<typeof peShapeGhost> | null} */
+  let ghost = null;
+  peFollow(e, (ev) => {
+    if (!ghost && Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 3) return;
+    ghost ??= peShapeGhost(pageEl, peSize(page), /** @type {PdfShape} */ (annot.type), { ...peLookOf(annot), width: annot.width ?? 1, opacity: annot.opacity ?? 1 });
+    [points[at], points[at + 1]] = peShapeEnd(annot.type, [points[fixed], points[fixed + 1]], pePoint(page, pageEl, ev), ev.shiftKey, peSize(page));
+    ghost.set(points);
+  }, (ok) => {
+    if (!ghost) return;
+    if (!ok || pe.closed || !pageEl.isConnected) return ghost.el.remove();
+    peSend(pe, { kind: 'changeAnnot', id: annot.id, points: peToPdfPath(page, points), date: Date.now() }, [ghost.el]);
+  });
+}
+
+/** Ctrl+arrows on a line move its end; the steps of one moment are one edit. @param {PdfEditor} pe @param {PdfPageInfo} page @param {PdfAnnotInfo} annot @param {number} dx @param {number} dy */
+function peNudgeEnd(pe, page, annot, dx, dy) {
+  const same = pe.draft && /** @type {any} */ (pe.draft).nudge === 'end' ? /** @type {any} */ (pe.draft) : null;
+  if (!same) peCommit(pe);
+  const state = same ?? { nudge: 'end', timer: 0, points: peToViewPath(page, annot.points ?? []), ghost: peShapeGhost(pePageEl(pe, page.id), peSize(page), /** @type {PdfShape} */ (annot.type), { ...peLookOf(annot), width: annot.width ?? 1, opacity: annot.opacity ?? 1 }) };
+  const [w, hh] = peSize(page);
+  state.points[2] = clamp(state.points[2] + dx, 0, w);
+  state.points[3] = clamp(state.points[3] + dy, 0, hh);
+  state.ghost.set(state.points);
+  clearTimeout(state.timer);
+  state.commit = () => {
+    clearTimeout(state.timer);
+    peSend(pe, { kind: 'changeAnnot', id: annot.id, points: peToPdfPath(page, state.points), date: Date.now() }, [state.ghost.el]);
+  };
+  pe.draft = state;
+  state.timer = setTimeout(() => pe.draft === state && peCommit(pe), 500);
+  peTyped(pe);
+}
+
+// ----- PDF: EDITING: STAMPS -----
+
+/** A stamp whose letters the PDF fonts do not have, as a picture. @param {string} text @param {PdfColor} color @returns {PdfTextPicture} */
+function peStampPicture(text, color) {
+  const rows = text.split(/\r\n|\r|\n/).map((line, i) => ({ line, size: i ? 10 : 24, font: `${i ? '' : 'bold '}${i ? 10 : 24}px ${PE_FONTS.sans}` }));
+  const canvas = document.createElement('canvas');
+  const ctx = /** @type {CanvasRenderingContext2D} */ (canvas.getContext('2d'));
+  const measure = (/** @type {typeof rows[number]} */ row) => {
+    ctx.font = row.font;
+    return ctx.measureText(row.line).width;
+  };
+  const width = Math.max(1, ...rows.map(measure)) + 1;
+  const height = rows.reduce((sum, row) => sum + row.size * PDF_TEXT_LINE, 0);
+  const k = Math.min(4, 8000 / width);
+  [canvas.width, canvas.height] = [Math.ceil(width * k), Math.ceil(height * k)];
+  ctx.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
+  ctx.fillStyle = peHex(color);
+  let y = 0;
+  for (const row of rows) {
+    ctx.fillText(row.line, (width - measure(row)) / 2, y + row.size * 0.9465);
+    y += row.size * PDF_TEXT_LINE;
+  }
+  return { data: peCanvasBytes(canvas), width, height };
+}
+
+/** What an edit of a stamp needs besides its text. @param {string} text @param {PdfColor} color */
+const peStampMore = (text, color) => (pdfPlainText(text) ? {} : { picture: peStampPicture(text, color) });
+
+/** @param {PdfEditor} pe @param {string} text @param {PdfColor} color */
+function peAddStamp(pe, text, color) {
+  const { page, at } = peMiddle(pe);
+  const [x, y] = peToPdf(page, ...at);
+  peSetTool(pe, 'select');
+  peSend(pe, { kind: 'addStamp', page: page.id, at: [x, y], text, color, rotate: page.rotate, date: Date.now(), ...peStampMore(text, color) });
+}
+
+const peToday = () => new Date().toLocaleDateString(undefined, { dateStyle: 'medium' });
+
+/** @param {PdfEditor} pe */
+function peStampMenu(pe) {
+  const btn = pe.ui.stampBtn;
+  if (docMenus?.menu && toolMenuClosed.owner === btn) return closeMenu();
+  peCommit(pe);
+  peCloseFloat();
+  const item = (/** @type {string} */ text, /** @type {string} */ hex, label = text) => ({ label, dot: hex, run: () => peAddStamp(pe, text, peColor(hex)) });
+  showMenu([
+    item('Approved', '#1b6e2c'), item('Draft', '#4d4d4d'), item('Confidential', '#a31515'), item(peToday(), '#15317e', `Today: ${peToday()}`),
+    null,
+    { label: 'Own text…', dot: '', run: () => peStampDialog(pe) },
+  ], { label: 'Add stamp', cls: 'pe-menu', anchor: btn });
+}
+
+/** @param {PdfEditor} pe */
+function peStampDialog(pe) {
+  const text = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field pe-wide', type: 'text', maxlength: '100', autocomplete: 'off', 'aria-label': 'Text of the stamp', placeholder: 'For example: Checked' }));
+  const date = /** @type {HTMLInputElement} */ (h('input', { type: 'checkbox' }));
+  const swatches = peSwatches([['Dark red', '#a31515'], ['Dark green', '#1b6e2c'], ['Dark blue', '#15317e'], ['Dark grey', '#4d4d4d']]);
+  const ok = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-btn', type: 'button', disabled: true, onclick: () => {
+    peCloseFloat();
+    peAddStamp(pe, text.value.trim() + (date.checked ? `\n${peToday()}` : ''), swatches.color());
+    pe.view.dom.container.focus({ preventScroll: true });
+  } }, 'Add to page'));
+  text.addEventListener('input', () => (ok.disabled = !text.value.trim()));
+  peDialog(pe, 'Stamp', [
+    h('div', { class: 'pe-dialog-row' }, text, swatches.el),
+    h('label', { class: 'pe-check' }, date, `Add the date below: ${peToday()}`),
+    h('p', { class: 'pe-dialog-text' }, 'A stamp is a picture on the page. It is not a signature and does not protect the file.'),
+  ], [ok]);
+}
+
+/** A row of colours to choose from. @param {[name: string, hex: string][]} colors @param {string} [now] */
+function peSwatches(colors, now = colors[0][1]) {
+  if (!colors.some(([, hex]) => hex === now)) now = colors[0][1];
+  const el = h('span', { class: 'fv-group', role: 'group', 'aria-label': 'Colour' }, ...colors.map(([label, hex]) =>
+    h('button', { class: 'fv-icon-btn pe-swatch-btn', type: 'button', title: label, 'aria-label': label, 'aria-pressed': String(now === hex), onclick: (/** @type {Event} */ e) => {
+      now = hex;
+      for (const b of el.children) b.setAttribute('aria-pressed', String(b === e.currentTarget));
+    } }, h('span', { class: 'pe-dot', style: { backgroundColor: hex } }))));
+  return { el, color: () => peColor(now) };
+}
+
+// ----- PDF: EDITING: LINKS -----
+
+/** Where a link goes, for the reader. @param {PdfEditor} pe @param {PdfAnnotInfo} annot */
+function peLinkText(pe, annot) {
+  if (annot.href) return annot.href;
+  const at = pe.pages.findIndex((p) => p.id === annot.to);
+  return at < 0 ? 'to a page that is not in the file any more' : `Page ${at + 1}`;
+}
+
+/** A link on the selected text. @param {PdfEditor} pe @returns {boolean} false: no text is selected */
+function peLinkSelection(pe) {
+  const parts = peSelectedText(pe);
+  if (!parts.length) return false;
+  if (parts.length > 1) {
+    pdfSay(pe.view, 'Select text on one page only: a link belongs to one page.');
+    return true;
+  }
+  const [{ page, quads }] = parts;
+  const [xs, ys] = [quads.filter((_, i) => i % 2 === 0), quads.filter((_, i) => i % 2 === 1)];
+  peAskLink(pe, pePage(pe, page), [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)], quads);
+  return true;
+}
+
+/** Asks where a new link goes, and adds it. @param {PdfEditor} pe @param {PdfPageInfo} page @param {PdfRect} rect @param {number[]} [quads] */
+function peAskLink(pe, page, rect, quads) {
+  peSetTool(pe, 'select');
+  const [left, top, width, height] = peBoxOf(page, rect);
+  const ghost = peShapeGhost(pePageEl(pe, page.id), peSize(page), 'link', pe.styles.rect);
+  ghost.set([left, top, left + width, top + height]);
+  document.getSelection()?.removeAllRanges();
+  peLinkDialog(pe, {}, (to) => peSend(pe, { kind: 'addLink', page: page.id, rect, ...(quads ? { quads } : {}), ...to }, [ghost.el]), () => ghost.el.remove());
+}
+
+/**
+ * @param {PdfEditor} pe
+ * @param {{ href?: string, to?: string }} old
+ * @param {(to: { href: string } | { to: string }) => void} done
+ * @param {() => void} [cancelled]
+ */
+function peLinkDialog(pe, old, done, cancelled) {
+  const at = pe.pages.findIndex((p) => p.id === old.to);
+  const kind = /** @type {HTMLSelectElement} */ (h('select', { class: 'fv-field', 'aria-label': 'Goes to' }, h('option', { value: 'web' }, 'Web or e-mail address'), h('option', { value: 'page' }, 'Page of this PDF')));
+  const url = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'text', maxlength: '2000', autocomplete: 'off', spellcheck: 'false', placeholder: 'https://', 'aria-label': 'Address', value: old.href ?? '' }));
+  const number = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'number', min: '1', max: String(pe.pages.length), 'aria-label': `Page, 1 to ${pe.pages.length}`, value: String(at < 0 ? 1 : at + 1) }));
+  const label = h('span', null);
+  const error = h('p', { class: 'pe-dialog-error', role: 'alert' });
+  kind.value = old.to === undefined ? 'web' : 'page';
+  const show = () => {
+    const web = kind.value === 'web';
+    label.textContent = web ? 'Address' : 'Page';
+    [url.hidden, number.hidden] = [!web, web];
+    error.textContent = '';
+    for (const input of [url, number]) input.removeAttribute('aria-invalid');
+  };
+  const wrong = (/** @type {HTMLInputElement} */ input, /** @type {string} */ text) => {
+    error.textContent = text;
+    input.setAttribute('aria-invalid', 'true');
+    input.focus();
+  };
+  const ok = h('button', { class: 'fv-btn', type: 'button', onclick: () => {
+    /** @type {{ href: string } | { to: string }} */
+    let to;
+    if (kind.value === 'web') {
+      const text = url.value.trim();
+      const href = pdfLinkAddress(/^[^\s@/:]+@[^\s@/:]+\.\w+$/.test(text) ? `mailto:${text}` : /^(www\.|[\w-]+(\.[\w-]+)+([/:?#]|$))/i.test(text) ? `https://${text}` : text);
+      if (!href) return wrong(url, 'Type a web or e-mail address, for example https://example.com or name@example.com.');
+      to = { href };
+    } else {
+      const page = pe.pages[Number(number.value) - 1];
+      if (!page) return wrong(number, `Type a page number from 1 to ${pe.pages.length}.`);
+      to = { to: page.id };
+    }
+    sent = true;
+    peCloseFloat();
+    pe.view.dom.container.focus({ preventScroll: true });
+    done(to);
+  } }, old.href || old.to ? 'Change' : 'Add link');
+  kind.addEventListener('change', () => {
+    show();
+    (url.hidden ? number : url).focus();
+  });
+  for (const input of [url, number]) input.addEventListener('input', () => {
+    input.removeAttribute('aria-invalid');
+    error.textContent = '';
+  });
+  show();
+  let sent = false;
+  peDialog(pe, old.href || old.to ? 'Change the link' : 'Add link', [h('div', { class: 'pe-dialog-grid' }, h('span', null, 'Goes to'), kind, label, h('div', { class: 'pe-dialog-row' }, url, number)), error], [ok]);
+  if (peFloat) peFloat.close = () => sent || cancelled?.();
+  const input = url.hidden ? number : url;
+  input.focus();
+  input.select();
+}
+
 // ----- PDF: EDITING: PICTURES AND SIGNATURE -----
 
 /** Asks for a file of this computer. @param {string} accept @param {(file: File) => void} pick */
@@ -28908,7 +29309,7 @@ function peNote(pe, page, at, annot) {
   const locked = annot && !annot.can.includes('text');
   const text = annot?.text ?? '';
   const color = annot?.color ?? pe.styles.note.color;
-  const area = /** @type {HTMLTextAreaElement} */ (h('textarea', { class: 'pe-note-text fv-field', 'aria-label': 'Text of the note', placeholder: annot?.type === 'image' ? 'Describe the picture' : 'Write a comment', readonly: !!locked }));
+  const area = /** @type {HTMLTextAreaElement} */ (h('textarea', { class: 'pe-note-text fv-field', 'aria-label': 'Text of the note', placeholder: annot?.type === 'image' ? 'Describe the picture' : annot?.type === 'stamp' ? 'Text of the stamp' : 'Write a comment', readonly: !!locked }));
   area.value = text;
   const replies = annot ? (pe.contents.get(page.id)?.annots ?? []).filter((a) => a.replyTo === annot.id && a.text) : [];
   const about = annot ? [annot.author, annot.modified && peDate(annot.modified)].filter(Boolean).join(' · ') : '';
@@ -28935,6 +29336,7 @@ function peNote(pe, page, at, annot) {
   let gone = false;
   const live = peLive(pe, annot?.id, () => (annot || area.value.trim() ? area.value : ''), (now) => {
     const next = area.value;
+    if (now?.type === 'stamp') return next.split('\n')[0].trim() ? { kind: 'changeAnnot', id: now.id, text: next, date: Date.now(), ...peStampMore(next, now.color ?? [0, 0, 0]) } : null;
     if (now) return annot || next.trim() ? { kind: 'changeAnnot', id: now.id, text: next, date: Date.now() } : { kind: 'deleteAnnots', ids: [now.id] };
     // (only a note can be put back when it was taken away meanwhile, not the comment on something else)
     return next.trim() && (!annot || annot.type === 'note') ? { kind: 'addNote', page: page.id, at: peToPdfTop(page, at), text: next, color, date: Date.now() } : null;
@@ -29026,7 +29428,7 @@ function peDialog(pe, title, body, buttons) {
   return box;
 }
 
-/** @param {PdfEditor} pe @param {HTMLButtonElement} btn @param {[name: string, hex: string][]} colors @param {string} now @param {(color: PdfColor) => void} pick */
+/** @param {PdfEditor} pe @param {HTMLButtonElement} btn @param {[name: string, hex: string][]} colors hex '' = no colour @param {string} now @param {(color: PdfColor | null) => void} pick */
 function peColorMenu(pe, btn, colors, now, pick) {
   if (peFloat?.el.dataset.owner === 'color') {
     peCloseFloat();
@@ -29038,8 +29440,8 @@ function peColorMenu(pe, btn, colors, now, pick) {
     h('button', { class: 'fv-menu-item pe-color', type: 'button', role: 'menuitemradio', 'aria-checked': String(hex === now), 'aria-label': label, title: label, onclick: () => {
       peCloseFloat();
       btn.focus({ preventScroll: true });
-      pick(peColor(hex));
-    } }, h('span', { class: 'pe-dot', style: { backgroundColor: hex } })));
+      pick(hex ? peColor(hex) : null);
+    } }, h('span', { class: hex ? 'pe-dot' : 'pe-dot pe-dot-none', style: { backgroundColor: hex } })));
   const el = h('div', { class: 'fv-menu pe-colors', role: 'menu', 'aria-label': 'Colour', dataset: { owner: 'color' } }, items);
   el.addEventListener('keydown', (e) => {
     const at = items.indexOf(/** @type {HTMLElement} */ (document.activeElement));
@@ -29073,6 +29475,7 @@ function peBuildTools(pe) {
   /** @type {Record<string, HTMLButtonElement>} */
   const tools = {};
   for (const { tool, label, key } of PE_TOOLS) {
+    if (peIsShape(tool)) continue; // in the menu of the shapes
     // (mousedown keeps the focus and the selected text where they are: the button marks that text)
     tools[tool] = peButton(`${label} (${key})`, PE_ICONS[/** @type {keyof typeof PE_ICONS} */ (tool)], () => peChoose(pe, tool), { 'aria-pressed': 'false' });
   }
@@ -29083,26 +29486,39 @@ function peBuildTools(pe) {
   };
   const undo = peButton(`Undo (${IS_MAC ? 'Cmd' : 'Ctrl'}+Z)`, PE_ICONS.undo, command('undo'));
   const redo = peButton(`Redo (${IS_MAC ? 'Cmd+Shift+Z' : 'Ctrl+Y'})`, PE_ICONS.redo, command('redo'));
-  const pagesBtn = peButton('Pages (turn, move, delete, insert)', PE_ICONS.pages, () => panel.toggle(), { 'aria-pressed': 'false', 'aria-controls': 'pe-pages' });
+  const shapesBtn = peButton('Add shape (R, E, L, A)', PE_ICONS.shapes, () => peShapeMenu(pe), { 'aria-haspopup': 'menu', 'aria-expanded': 'false' });
+  const stampBtn = peButton('Add stamp (M)', PE_ICONS.stamp, () => peStampMenu(pe), { 'aria-haspopup': 'menu', 'aria-expanded': 'false' });
+  const pagesBtn = peButton('Pages (turn, move, delete, insert, numbers, watermark)', PE_ICONS.pages, () => panel.toggle(), { 'aria-pressed': 'false', 'aria-controls': 'pe-pages' });
   const options = h('div', { class: 'pe-options', role: 'group', 'aria-label': 'Options' });
   const group = (/** @type {string} */ label, /** @type {Node[]} */ ...buttons) => h('span', { class: 'fv-group', role: 'group', 'aria-label': label }, ...buttons);
   const bar = h('div', { class: 'pe-tools fv-bar', role: 'toolbar', 'aria-label': 'Edit tools' },
     group('Pages', pagesBtn),
     group('Mark text', tools.select, tools.highlight, tools.underline, tools.strikeout),
-    group('Add', tools.text, tools.ink, tools.note, peButton('Add picture (P)', PE_ICONS.picture, () => peChoose(pe, 'picture')), peButton('Add signature (S)', PE_ICONS.signature, () => peChoose(pe, 'signature'))),
+    group('Add', tools.text, tools.ink, shapesBtn, tools.note, tools.link, stampBtn, peButton('Add picture (P)', PE_ICONS.picture, () => peChoose(pe, 'picture')), peButton('Add signature (S)', PE_ICONS.signature, () => peChoose(pe, 'signature'))),
     group('Undo', undo, redo),
     options,
   );
-  return { bar, options, undo, redo, pagesBtn, tools, panel };
+  return { bar, options, undo, redo, pagesBtn, shapesBtn, stampBtn, tools, panel };
 }
 
-/** A tool button or its key. @param {PdfEditor} pe @param {PeTool | 'picture' | 'signature'} tool */
+/** @param {PdfEditor} pe */
+function peShapeMenu(pe) {
+  const btn = pe.ui.shapesBtn;
+  if (docMenus?.menu && toolMenuClosed.owner === btn) return closeMenu();
+  peCommit(pe);
+  peCloseFloat();
+  showMenu(PE_TOOLS.flatMap(({ tool, label, key }) => (peIsShape(tool) ? { label, hint: key, icon: PE_ICONS[tool], checked: pe.tool === tool, run: () => peSetTool(pe, tool) } : [])), { label: 'Add shape', cls: 'pe-menu', anchor: btn });
+}
+
+/** A tool button or its key. @param {PdfEditor} pe @param {PeTool | 'picture' | 'signature' | 'stamp'} tool */
 function peChoose(pe, tool) {
   if (tool === 'picture') return peAskFile('image/*', (file) => void peAddPicture(pe, file));
   if (tool === 'signature') return peSignature(pe);
+  if (tool === 'stamp') return peStampMenu(pe);
   peCommit(pe);
   // Text that is selected already is marked at once.
   if ((tool === 'highlight' || tool === 'underline' || tool === 'strikeout') && pe.tool !== tool && peMark(pe, tool)) return;
+  if (tool === 'link' && pe.tool !== tool && peLinkSelection(pe)) return;
   peSetTool(pe, pe.tool === tool ? 'select' : tool);
 }
 
@@ -29118,6 +29534,9 @@ function peSetTool(pe, tool) {
 /** @param {PdfEditor} pe */
 function peShowTool(pe) {
   for (const [name, btn] of Object.entries(pe.ui.tools)) btn.setAttribute('aria-pressed', String(name === pe.tool));
+  const shape = peIsShape(pe.tool);
+  pe.ui.shapesBtn.setAttribute('aria-pressed', String(shape));
+  pe.ui.shapesBtn.replaceChildren(icon(PE_ICONS[shape ? /** @type {PdfShape} */ (pe.tool) : 'shapes']));
   pe.view.dom.app.dataset.tool = pe.tool;
   peOptions(pe);
 }
@@ -29137,6 +29556,7 @@ function peSetStyle(pe, key, value) {
     /** @type {any} */
     const op = { kind: 'changeAnnot', id: one.annot.id, [key]: value, date: Date.now() };
     if (one.annot.type === 'text' && !pdfPlainText(one.annot.text)) op.picture = peTextPicture(one.annot.text, { ...peLookOf(one.annot), [key]: value }, peBoxOf(one.page, one.annot.rect)[2]);
+    if (one.annot.type === 'stamp') Object.assign(op, peStampMore(one.annot.text, value));
     peSend(pe, op);
   }
   peOptions(pe);
@@ -29163,14 +29583,19 @@ function peOptions(pe) {
   };
   const toggle = (/** @type {keyof PeStyle} */ key, /** @type {any} */ value, /** @type {string} */ label, /** @type {string} */ markup) =>
     peButton(label, markup, () => peSetStyle(pe, key, typeof value === 'boolean' ? !look[key] : value), { 'aria-pressed': String(look[key] === value), dataset: { opt: `${key}-${value}` } });
-  if (type && type !== 'select') {
+  if (type && type !== 'select' && type !== 'link') {
     const marker = type === 'highlight' || type === 'note';
-    const btn = peButton('Colour', '', () => peColorMenu(pe, btn, marker ? PE_MARKERS : PE_COLORS, peHex(look.color), (color) => peSetStyle(pe, 'color', color)), { 'aria-haspopup': 'menu', 'aria-expanded': 'false', dataset: { opt: 'color' } });
+    const btn = peButton(peIsShape(type) ? 'Line colour' : 'Colour', '', () => peColorMenu(pe, btn, marker ? PE_MARKERS : PE_COLORS, peHex(look.color), (color) => peSetStyle(pe, 'color', color)), { 'aria-haspopup': 'menu', 'aria-expanded': 'false', dataset: { opt: 'color' } });
     btn.replaceChildren(h('span', { class: 'pe-dot', style: { backgroundColor: peHex(look.color) } }), icon(ICONS.chevronDown));
     parts.push(btn);
   }
-  if (type === 'highlight' || type === 'ink') parts.push(select('opacity', 'Opacity', [0.25, 0.5, 0.75, 1].map((v) => [v, `${v * 100}%`])));
-  if (type === 'ink') parts.push(select('width', 'Line width', PE_WIDTHS.map((v) => [v, `${v} pt`])));
+  if (type === 'rect' || type === 'ellipse') {
+    const btn = peButton('Fill colour', '', () => peColorMenu(pe, btn, [['No fill', ''], ...PE_COLORS], look.fill ? peHex(look.fill) : '', (color) => peSetStyle(pe, 'fill', color)), { 'aria-haspopup': 'menu', 'aria-expanded': 'false', dataset: { opt: 'fill' } });
+    btn.replaceChildren(h('span', { class: `pe-dot pe-dot-fill${look.fill ? '' : ' pe-dot-none'}`, style: { backgroundColor: look.fill ? peHex(look.fill) : '' } }), icon(ICONS.chevronDown));
+    parts.push(btn);
+  }
+  if (type === 'highlight' || type === 'ink' || peIsShape(type)) parts.push(select('opacity', 'Opacity', [0.25, 0.5, 0.75, 1].map((v) => [v, `${v * 100}%`])));
+  if (type === 'ink' || peIsShape(type)) parts.push(select('width', 'Line width', PE_WIDTHS.map((v) => [v, `${v} pt`])));
   if (type === 'text') {
     const mod = IS_MAC ? 'Cmd' : 'Ctrl';
     parts.push(
@@ -29182,9 +29607,10 @@ function peOptions(pe) {
   }
   if (found.length) {
     if (found.length > 1) parts.push(h('span', { class: 'pe-hint' }, `${found.length} selected`));
-    else if (!type) parts.push(h('span', { class: 'pe-hint' }, PE_TYPE_NAMES[found[0].annot.type]));
+    else if (!type) parts.push(h('span', { class: 'pe-hint' }, one?.type === 'link' ? `Link: ${peLinkText(pe, one)}` : PE_TYPE_NAMES[found[0].annot.type]));
     if (one && one.type === 'text' && one.can.includes('text')) parts.push(peButton('Change the text (Enter)', PE_ICONS.text, () => peOpenText(pe), { dataset: { opt: 'edit' } }));
-    else if (one) parts.push(peButton(`${one.type === 'image' ? 'Description' : 'Comment'} (Enter)`, PE_ICONS.note, () => peOpenText(pe), { dataset: { opt: 'edit' } }));
+    else if (one?.type === 'link') parts.push(peButton('Change the link (Enter)', PE_ICONS.link, () => peOpenText(pe), { dataset: { opt: 'edit' } }));
+    else if (one) parts.push(peButton(`${one.type === 'image' ? 'Description' : one.type === 'stamp' ? 'Change the text' : 'Comment'} (Enter)`, PE_ICONS.note, () => peOpenText(pe), { dataset: { opt: 'edit' } }));
     if (found.some((f) => f.annot.can.includes('delete'))) parts.push(peButton('Delete (Del)', PE_ICONS.trash, () => peDelete(pe), { dataset: { opt: 'delete' } }));
   } else if (!pe.draft?.look) {
     const hint = PE_TOOLS.find((t) => t.tool === pe.tool)?.hint ?? '';
@@ -29200,7 +29626,9 @@ function peOpenText(pe) {
   if (!found) return;
   const { page, annot } = found;
   const box = peBoxOf(page, annot.rect);
-  if (annot.type === 'text' && annot.can.includes('text')) peType(pe, page, [box[0], box[1]], annot);
+  if (annot.type === 'link') {
+    if (annot.can.includes('link')) peLinkDialog(pe, annot, (to) => peSend(pe, { kind: 'changeAnnot', id: annot.id, ...to }));
+  } else if (annot.type === 'text' && annot.can.includes('text')) peType(pe, page, [box[0], box[1]], annot);
   else peNote(pe, page, [box[0], box[1]], annot);
 }
 
@@ -29302,6 +29730,11 @@ function pePointerDown(pe, e) {
       if (pe.closed) return;
       peSend(pe, { kind: 'addInk', page: page.id, paths: [peToPdfPath(page, points)], color, width, ...(opacity < 1 ? { opacity } : {}), date: Date.now() }, [svg]);
     });
+    return;
+  }
+  if (peIsShape(pe.tool) || pe.tool === 'link') {
+    e.preventDefault();
+    peDrawShape(pe, e, pageEl, page);
     return;
   }
   const annot = /** @type {HTMLElement | null} */ (target.closest('.pe-annot'));
@@ -29413,12 +29846,17 @@ function peOnKeyDown(pe, e) {
       }
       return take();
     }
+    if (peIsShape(tool) || tool === 'link') {
+      const { page, at } = peMiddle(pe);
+      if (tool !== 'link' || !peLinkSelection(pe)) pePutShape(pe, page, at);
+      return take();
+    }
     return false;
   }
   // (not while a text box waits for its place: the letters are meant for it)
   if (!e.shiftKey && key.length === 1 && pe.tool !== 'text') {
     const upper = key.toUpperCase();
-    const tool = upper === 'P' ? 'picture' : upper === 'S' ? 'signature' : PE_TOOLS.find((t) => t.key === upper)?.tool;
+    const tool = upper === 'P' ? 'picture' : upper === 'S' ? 'signature' : upper === 'M' ? 'stamp' : PE_TOOLS.find((t) => t.key === upper)?.tool;
     if (tool) {
       peChoose(pe, tool);
       return take();
@@ -29464,6 +29902,28 @@ function peBuildPanel(pe) {
       peCommit(pe);
       post({ type: 'extractPages', pages: ordered() });
     }),
+    copy: peButton(`Duplicate pages (${IS_MAC ? 'Cmd' : 'Ctrl'}+D)`, PE_ICONS.copy, () => duplicate()),
+    blank: peButton('Add a blank page', PE_ICONS.blank, () => {
+      const like = ordered().at(-1) ?? pe.shown[view.viewer.currentPageNumber - 1];
+      send({ kind: 'addPage', like, before: pe.pages[pe.pages.findIndex((p) => p.id === like) + 1]?.id ?? null }, chooseNew());
+    }),
+    numbers: peButton('Page numbers…', PE_ICONS.numbers, () => pePageMarkDialog(pe, 'numbers', ordered(), send)),
+    watermark: peButton('Watermark…', PE_ICONS.watermark, () => pePageMarkDialog(pe, 'watermark', ordered(), send)),
+  };
+  /** Selects the pages an edit adds. @returns {(change: PdfChange | undefined) => void} */
+  const chooseNew = () => {
+    const before = new Set(pe.pages.map((p) => p.id));
+    return (change) => {
+      const added = (change?.pages ?? []).filter((p) => !before.has(p.id)).map((p) => p.id);
+      if (!added.length) return;
+      pe.goTo = added[0];
+      chosen = new Set(added);
+      last = anchor = added[0];
+      show();
+    };
+  };
+  const duplicate = () => {
+    if (chosen.size && !pe.pagesLocked) send({ kind: 'duplicatePages', pages: ordered() }, chooseNew());
   };
   const say = h('div', { class: 'pe-pages-count', role: 'status' });
   const el = h('nav', { class: 'pe-pages fv-side', id: 'pe-pages', 'aria-label': 'Pages', hidden: true },
@@ -29473,7 +29933,7 @@ function peBuildPanel(pe) {
   const show = () => {
     const reason = pe.pagesLocked;
     for (const [name, btn] of Object.entries(buttons)) {
-      const off = !!reason && name !== 'extract' ? reason : name !== 'insert' && !chosen.size ? 'Select a page first' : '';
+      const off = !!reason && name !== 'extract' ? reason : !['insert', 'blank', 'numbers', 'watermark'].includes(name) && !chosen.size ? 'Select a page first' : '';
       btn.disabled = !!off;
     }
     const at = pe.pages.findIndex((p) => chosen.has(p.id));
@@ -29567,16 +30027,8 @@ function peBuildPanel(pe) {
       const take = pePageNumbers(which.value, count);
       if (!take) return;
       const index = where.value === 'start' ? 0 : pe.pages.findIndex((p) => p.id === where.value) + 1;
-      const before = new Set(pe.pages.map((p) => p.id));
       peCloseFloat();
-      send({ kind: 'insertPages', data, before: pe.pages[index]?.id ?? null, ...(take.length < count || take.some((n, i) => n !== i) ? { take } : {}) }, (change) => {
-        const added = (change?.pages ?? []).filter((p) => !before.has(p.id)).map((p) => p.id);
-        if (!added.length) return;
-        pe.goTo = added[0];
-        chosen = new Set(added);
-        last = anchor = added[0];
-        show();
-      });
+      send({ kind: 'insertPages', data, before: pe.pages[index]?.id ?? null, ...(take.length < count || take.some((n, i) => n !== i) ? { take } : {}) }, chooseNew());
     } }, 'Insert'));
     which.addEventListener('input', () => {
       const good = !!pePageNumbers(which.value, count);
@@ -29737,7 +30189,8 @@ function peBuildPanel(pe) {
     else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
       chosen = new Set(pe.pages.map((p) => p.id));
       show();
-    } else if (e.key === 'Delete' || e.key === 'Backspace') remove();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') duplicate();
+    else if (e.key === 'Delete' || e.key === 'Backspace') remove();
     else if (e.key === 'Enter') pdfGoToPage(view, pe.shown.indexOf(last) + 1);
     else return;
     e.preventDefault();
@@ -29757,6 +30210,78 @@ function peBuildPanel(pe) {
   };
   peListen(view.dom.container, 'pointerdown', () => sideFloats() && !el.hidden && toggle(false));
   return { el, toggle: () => toggle(), update: () => fill(), drawn: redraw, close: () => seen.disconnect() };
+}
+
+/**
+ * Page numbers or a watermark on all or some pages; or takes them away.
+ * @param {PdfEditor} pe
+ * @param {'numbers' | 'watermark'} what
+ * @param {string[]} chosen pages selected in the panel
+ * @param {(op: PdfOp) => void} send
+ */
+function pePageMarkDialog(pe, what, chosen, send) {
+  const count = pe.pages.length;
+  const has = pe.pages.some((p) => p[what] !== undefined);
+  const select = (/** @type {string} */ label, /** @type {string} */ value, /** @type {[value: string, text: string][]} */ options) => {
+    const el = /** @type {HTMLSelectElement} */ (h('select', { class: 'fv-field', 'aria-label': label }, options.map(([v, text]) => h('option', { value: v }, text))));
+    el.value = value;
+    return el;
+  };
+  const pages = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'text', autocomplete: 'off', 'aria-label': 'Pages', value: chosen.length > 1 && chosen.length < count ? peRanges(chosen.map((id) => pe.pages.findIndex((p) => p.id === id) + 1)) : count === 1 ? '1' : `1-${count}` }));
+  const text = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'text', maxlength: '100', autocomplete: 'off', 'aria-label': 'Text', value: pe.pages.find((p) => p.watermark)?.watermark ?? 'DRAFT' }));
+  const format = select('Look', 'Page 1 of 9', [['1', '1'], ['1 / 9', `1 / ${count}`], ['Page 1', 'Page 1'], ['Page 1 of 9', `Page 1 of ${count}`]]);
+  const place = select('Position', 'bottom-center', [['bottom-left', 'Bottom left'], ['bottom-center', 'Bottom centre'], ['bottom-right', 'Bottom right'], ['top-left', 'Top left'], ['top-center', 'Top centre'], ['top-right', 'Top right']]);
+  const start = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'number', min: '0', max: '999999', value: '1', 'aria-label': 'First number' }));
+  const size = select('Text size', '10', [8, 9, 10, 11, 12, 14, 18, 24].map((v) => [String(v), String(v)]));
+  const direction = select('Direction', 'diagonal', [['diagonal', 'Diagonal'], ['across', 'Horizontal']]);
+  const scale = select('Size', '0.8', [['0.4', 'Small'], ['0.6', 'Medium'], ['0.8', 'Large'], ['1', 'Whole page']]);
+  const opacity = select('Strength', '0.2', [['0.1', 'Very light'], ['0.2', 'Light'], ['0.4', 'Medium'], ['0.7', 'Strong']]);
+  const swatches = peSwatches(what === 'numbers' ? [['Black', '#000000'], ['Grey', '#777777'], ['Dark blue', '#15317e'], ['Dark red', '#a31515']] : [['Grey', '#777777'], ['Red', '#e5261f'], ['Blue', '#1a5fd0'], ['Green', '#2e9e44']]);
+  const ids = () => {
+    const list = pePageNumbers(pages.value, count);
+    return list && [...new Set(list)].map((n) => pe.pages[n].id);
+  };
+  const first = () => (/^\d{1,6}$/.test(start.value) ? Number(start.value) : null);
+  const ok = /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-btn', type: 'button', onclick: () => {
+    const [list, from] = [ids(), first()];
+    if (!list || from === null) return;
+    peCloseFloat();
+    const color = swatches.color();
+    if (what === 'numbers') return send({ kind: 'addNumbers', pages: list, format: /** @type {any} */ (format.value), start: from, place: /** @type {any} */ (place.value), size: Number(size.value), color });
+    const mark = text.value.trim();
+    send({ kind: 'addWatermark', pages: list, text: mark, color, opacity: Number(opacity.value), diagonal: direction.value === 'diagonal', scale: Number(scale.value), ...(pdfPlainText(mark) ? {} : { picture: peTextPicture(mark, { ...pe.styles.text, color, size: 100, font: 'sans', bold: true, italic: false, align: 'left' }, 0) }) });
+  } }, has ? 'Replace' : 'Add'));
+  const check = () => {
+    pages.setAttribute('aria-invalid', String(!ids()));
+    start.setAttribute('aria-invalid', String(first() === null));
+    ok.disabled = !ids() || first() === null || (what === 'watermark' && !text.value.trim());
+  };
+  for (const input of [pages, start, text]) input.addEventListener('input', check);
+  const row = (/** @type {string} */ label, /** @type {Node} */ el) => [h('span', null, label), el];
+  const box = peDialog(pe, what === 'numbers' ? 'Page numbers' : 'Watermark', [
+    h('div', { class: 'pe-dialog-grid' }, ...(what === 'numbers'
+      ? [...row('Pages', pages), ...row('Look', format), ...row('Position', place), ...row('First number', start), ...row('Text size', size)]
+      : [...row('Text', text), ...row('Pages', pages), ...row('Direction', direction), ...row('Size', scale), ...row('Strength', opacity)]), ...row('Colour', swatches.el)),
+    h('p', { class: 'pe-dialog-text' }, what === 'numbers'
+      ? 'Pages, for example: 1-3, 5. The numbers do not change by themselves: after you move, add or delete pages, open this window again.'
+      : 'Pages, for example: 1-3, 5. A watermark is only a text over the page. It hides nothing and does not protect the file: others can take it away.'),
+  ], [ok, ...(has ? [h('button', { class: 'fv-btn fv-btn-secondary', type: 'button', onclick: () => {
+    peCloseFloat();
+    send({ kind: 'removeMarks', what });
+  } }, 'Remove from all pages')] : [])]);
+  /** @type {HTMLInputElement | null} */ (box.querySelector('input'))?.select();
+}
+
+/** [1, 2, 3, 5] -> "1-3, 5". @param {number[]} numbers in their order */
+function peRanges(numbers) {
+  /** @type {[number, number][]} */
+  const runs = [];
+  for (const n of numbers) {
+    const run = runs.at(-1);
+    if (run && run[1] === n - 1) run[1] = n;
+    else runs.push([n, n]);
+  }
+  return runs.map(([a, b]) => (a === b ? String(a) : `${a}-${b}`)).join(', ');
 }
 
 /** "1-3, 5" -> [0, 1, 2, 4]; null when it is not a list of pages. @param {string} text @param {number} count */

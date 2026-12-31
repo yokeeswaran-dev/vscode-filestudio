@@ -154,10 +154,15 @@ H.suite('pdf editing', ({ test }) => {
     }
   });
 
-  test('F8 the buttons of the pages panel stand in one row', edited('pages.pdf', {}, async (view) => {
+  test('F8 the buttons of the pages panel stand in two rows, none is cut off', edited('pages.pdf', {}, async (view) => {
     await tool(view, 'Pages');
-    const tops = await view.eval(() => [...document.querySelectorAll('.pe-pages-bar button')].map((b) => b.getBoundingClientRect().top));
-    assert.equal(new Set(tops).size, 1, String(tops));
+    const [tops, cut] = await view.eval(() => {
+      const bar = document.querySelector('.pe-pages-bar').getBoundingClientRect();
+      const all = [...document.querySelectorAll('.pe-pages-bar button')].map((b) => b.getBoundingClientRect());
+      return [all.map((r) => r.top), all.filter((r) => r.left < bar.left || r.right > bar.right).length];
+    });
+    assert.equal(new Set(tops).size, 2, String(tops));
+    assert.equal(cut, 0);
   }));
 
   test('a file that cannot be edited: the switch says why', edited('locked.pdf', {}, async (view) => {
@@ -166,6 +171,298 @@ H.suite('pdf editing', ({ test }) => {
     assert.equal((await view.posted('startEdit')).length, 0);
     assert.equal(await view.eval(() => document.querySelector('.pdf-modes [data-label="Edit"]').getAttribute('aria-disabled')), 'true');
   }, undefined, { editState: { editable: false, reason: 'This PDF is signed. A change would break the signature.', kinds: [] } }));
+
+  // ----- F10 to F14 -----
+  const near = (is, want, by = 3) => assert.ok(is.length === want.length && is.every((v, i) => Math.abs(v - want[i]) < by), `${is} is not near ${want}`);
+  const choose = async (view, button, item) => {
+    await tool(view, button);
+    await view.page.waitForSelector('.pe-menu [role^="menuitem"]');
+    await view.eval((item) => [...document.querySelectorAll('.pe-menu [role^="menuitem"]')].find((b) => b.textContent.includes(item)).click(), item);
+  };
+  const okay = (view) => view.page.click('.pe-dialog-buttons .fv-btn:first-child');
+
+  test('F10 rectangle and ellipse: drag, colour, fill, width, size, move; reopen; undo', edited('shapes.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    await choose(view, 'Add shape', 'Rectangle');
+    assert.equal(await view.eval(() => document.querySelector('.pdf-app').dataset.tool), 'rect');
+    await drag(view, [300, 380], [420, 300]);
+    await sent(view, 1);
+    let [box] = newOnes(host);
+    assert.equal(box.type, 'rect');
+    near(box.rect, [300, 300, 420, 380]);
+    assert.equal(await view.eval(() => document.querySelector('.pdf-app').dataset.tool), 'select');
+    assert.equal(await view.eval(() => document.querySelector('.pe-annot[aria-pressed="true"]')?.getAttribute('aria-label')), 'Rectangle');
+    assert.ok((await pixel(view, 360, 340, 20, 20)).every((v) => v > 250), 'empty inside');
+    await view.page.click('.pe-options [data-opt="fill"]');
+    await view.page.click('.pe-colors [aria-label="Blue"]');
+    await sent(view, 2);
+    let c = await pixel(view, 360, 340, 20, 20);
+    assert.ok(c[2] > c[0] + 60, `blue inside: ${c}`);
+    await view.page.click('.pe-options [data-opt="color"]');
+    await view.page.click('.pe-colors [aria-label="Black"]');
+    await sent(view, 3);
+    await view.page.select('.pe-options select[data-opt="width"]', '6');
+    await sent(view, 4);
+    c = await pixel(view, 360, box.rect[1] + 3, 20, 1);
+    assert.ok(c.every((v) => v < 60), `black line: ${c}`);
+    // The size with the handle, the place with the mouse.
+    const handle = await view.eval(() => { const r = document.querySelector('.pe-handle-se').getBoundingClientRect(); return [r.left + 4, r.top + 4]; });
+    const [px, py] = await spot(view, 500, 300);
+    await view.page.mouse.move(...handle);
+    await view.page.mouse.down();
+    await view.page.mouse.move(px, py, { steps: 5 });
+    await view.page.mouse.up();
+    await sent(view, 5);
+    [box] = newOnes(host);
+    near(box.rect, [300, 300, 500, 380], 8);
+    await drag(view, [360, 340], [340, 300]);
+    await sent(view, 6);
+    near(newOnes(host)[0].rect, [box.rect[0] - 20, box.rect[1] - 40, box.rect[2] - 20, box.rect[3] - 40]);
+    // "No fill" makes it hollow again: what is inside can be clicked.
+    await view.page.click('.pe-options [data-opt="fill"]');
+    await view.page.click('.pe-colors [aria-label="No fill"]');
+    await sent(view, 7);
+    assert.equal(newOnes(host)[0].fill, undefined);
+    await click(view, 380, 300);
+    await view.page.waitForFunction(() => document.querySelectorAll('.pe-annot[aria-pressed="true"]').length === 0, { timeout: 5000 });
+    // An ellipse with Shift is a circle.
+    await press(view, 'e');
+    await view.page.keyboard.down('Shift');
+    await drag(view, [300, 200], [400, 150]);
+    await view.page.keyboard.up('Shift');
+    await sent(view, 8);
+    const oval = newOnes(host).find((a) => a.type === 'ellipse');
+    assert.ok(Math.abs(oval.rect[2] - oval.rect[0] - (oval.rect[3] - oval.rect[1])) < 0.5, String(oval.rect));
+    assert.deepEqual(host.refused, []);
+    await reopened(host);
+    await undoAll(view, host, before);
+  }));
+
+  test('F10 line and arrow: without a mouse, the ends, a comment; a click picks only the line', edited('lines.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    await view.page.focus('.pdf-container');
+    await press(view, 'a');
+    await press(view, 'Enter');
+    await sent(view, 1);
+    const [arrow] = newOnes(host);
+    assert.equal(arrow.type, 'arrow');
+    near([arrow.points[2] - arrow.points[0], arrow.points[3] - arrow.points[1]], [120, 0]);
+    for (let i = 0; i < 2; i++) await press(view, 'Control+Shift+ArrowDown');
+    await sent(view, 2);
+    near(newOnes(host)[0].points, [arrow.points[0], arrow.points[1], arrow.points[2], arrow.points[3] - 20], 0.5);
+    await press(view, 'Enter');
+    await view.page.waitForSelector('.pe-note textarea');
+    await view.page.keyboard.type('Look here');
+    await press(view, 'Control+Enter');
+    await sent(view, 3);
+    assert.equal(newOnes(host)[0].text, 'Look here');
+    await press(view, 'Delete');
+    await sent(view, 4);
+    await choose(view, 'Add shape', 'Line');
+    await drag(view, [300, 100], [500, 200]);
+    await sent(view, 5);
+    near(newOnes(host)[0].points, [300, 100, 500, 200]);
+    const c = await pixel(view, 400, 150, 3, 3);
+    assert.ok(c[0] > c[2] + 60, `red line: ${c}`);
+    const end = await view.eval(() => { const r = document.querySelector('.pe-handle[data-side="end"]').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; });
+    near(end, await spot(view, 500, 200), 4);
+    await view.page.mouse.move(...end);
+    await view.page.mouse.down();
+    await view.page.mouse.move(...(await spot(view, 520, 120)), { steps: 5 });
+    await view.page.mouse.up();
+    await sent(view, 6);
+    near(newOnes(host)[0].points, [300, 100, 520, 120]);
+    await click(view, 330, 118); // in the box of the line, not on it
+    await view.page.waitForFunction(() => document.querySelectorAll('.pe-annot[aria-pressed="true"]').length === 0, { timeout: 5000 });
+    await click(view, 410, 110);
+    await view.page.waitForFunction(() => document.querySelectorAll('.pe-annot[aria-pressed="true"]').length === 1, { timeout: 5000 });
+    await drag(view, [410, 110], [410, 160]);
+    await sent(view, 7);
+    near(newOnes(host)[0].points, [300, 150, 520, 170]);
+    assert.deepEqual(host.refused, []);
+    await reopened(host);
+    await undoAll(view, host, before);
+  }));
+
+  test('F11 stamps: ready, own text with the date, other letters; colour and text changed later', edited('stamps.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    await choose(view, 'Add stamp', 'Approved');
+    await sent(view, 1);
+    let [stamp] = newOnes(host);
+    assert.deepEqual([stamp.type, stamp.text], ['stamp', 'Approved']);
+    await view.page.click('.pe-options [data-opt="color"]');
+    await view.page.click('.pe-colors [aria-label="Blue"]');
+    await sent(view, 2);
+    assert.ok(newOnes(host)[0].color[2] > 0.6);
+    await press(view, 'Delete');
+    await sent(view, 3);
+    await view.page.focus('.pdf-container');
+    await press(view, 'm');
+    await view.page.waitForSelector('.pe-menu [role="menuitem"]');
+    await press(view, 'End');
+    await press(view, 'Enter');
+    await view.page.waitForSelector('.pe-dialog');
+    assert.match(await view.eval(() => document.querySelector('.pe-dialog').textContent), /not a signature and does not protect/);
+    assert.equal(await view.eval(() => document.querySelector('.pe-dialog-buttons .fv-btn').disabled), true);
+    await fill(view, '.pe-dialog .fv-field', 'சரி');
+    await view.page.click('.pe-check input');
+    await okay(view);
+    await sent(view, 4);
+    [stamp] = newOnes(host);
+    assert.match(stamp.text, /^சரி\n.*\d{4}/);
+    const [x, y] = [(stamp.rect[0] + stamp.rect[2]) / 2, (stamp.rect[1] + stamp.rect[3]) / 2];
+    const c = await pixel(view, x, y, stamp.rect[2] - stamp.rect[0] - 10, stamp.rect[3] - stamp.rect[1] - 10);
+    assert.ok(c[0] > c[1] + 5, `the letters are drawn: ${c}`);
+    await view.page.focus('.pdf-container');
+    await press(view, 'Enter');
+    await view.page.waitForSelector('.pe-note textarea');
+    await press(view, 'Control+a');
+    await view.page.keyboard.type('Checked');
+    await press(view, 'Control+Enter');
+    await sent(view, 5);
+    assert.equal(newOnes(host)[0].text, 'Checked');
+    assert.deepEqual(host.refused, []);
+    await reopened(host);
+    await undoAll(view, host, before);
+  }));
+
+  test('F12 a blank page and a copy of a page; Ctrl+D', edited('blank.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    const ids = () => host.engine.model().pages.map((p) => p.id);
+    const start = ids();
+    await openPages(view);
+    await pageTool(view, 'Add a blank page');
+    await drawn(view);
+    assert.equal(ids().length, 6);
+    assert.equal(ids()[0], start[0]);
+    assert.equal(ids()[2], start[1]);
+    assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.pe-thumb-item[aria-selected="true"]')].map((t) => t.getAttribute('aria-label'))), ['Page 2']);
+    await thumb(view, 1);
+    await press(view, 'Control+d');
+    await drawn(view);
+    await sent(view, 2);
+    assert.equal(ids().length, 7);
+
+    assert.equal(ids()[0], start[0]);
+    assert.deepEqual(host.refused, []);
+    await view.page.waitForFunction(() => document.querySelectorAll('.pdfViewer .page').length === 7);
+    await reopened(host);
+    await undoAll(view, host, before);
+  }));
+
+  test('F13 page numbers and a watermark: on all or some pages, replaced, taken away; the text of the page is new', edited('numbers.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    const pages = () => host.engine.model().pages;
+    const text = () => view.eval(() => document.querySelector('.pdfViewer .page .textLayer').textContent);
+    await openPages(view);
+    await pageTool(view, 'Page numbers');
+    await view.page.waitForSelector('.pe-dialog');
+    assert.match(await view.eval(() => document.querySelector('.pe-dialog').textContent), /do not change by themselves/);
+    await okay(view);
+    await sent(view, 1);
+    assert.deepEqual(pages().map((p) => p.numbers), ['Page 1 of 5', 'Page 2 of 5', 'Page 3 of 5', 'Page 4 of 5', 'Page 5 of 5']);
+    await view.page.waitForFunction(() => /Page 1 of 5/.test(document.querySelector('.pdfViewer .page .textLayer').textContent));
+    await pageTool(view, 'Watermark');
+    await view.page.waitForSelector('.pe-dialog');
+    assert.match(await view.eval(() => document.querySelector('.pe-dialog').textContent), /hides nothing and does not protect/);
+    await fill(view, '.pe-dialog [aria-label="Pages"]', '9');
+    assert.equal(await view.eval(() => document.querySelector('.pe-dialog-buttons .fv-btn').disabled), true);
+    await fill(view, '.pe-dialog [aria-label="Pages"]', '1-2, 2');
+    await fill(view, '.pe-dialog [aria-label="Text"]', 'வரைவு');
+    await okay(view);
+    await sent(view, 2);
+    assert.deepEqual(pages().map((p) => p.watermark), ['வரைவு', 'வரைவு', undefined, undefined, undefined]);
+    await pageTool(view, 'Watermark');
+    await view.page.waitForSelector('.pe-dialog');
+    await fill(view, '.pe-dialog [aria-label="Text"]', 'COPY');
+    await okay(view);
+    await sent(view, 3);
+    assert.equal(pages()[4].watermark, 'COPY');
+    await view.page.waitForFunction(() => /COPY/.test(document.querySelector('.pdfViewer .page .textLayer').textContent));
+    await reopened(host);
+    await pageTool(view, 'Page numbers');
+    await view.page.waitForSelector('.pe-dialog');
+    await view.page.click('.pe-dialog-buttons .fv-btn-secondary');
+    await sent(view, 4);
+    assert.ok(pages().every((p) => p.numbers === undefined && p.watermark === 'COPY'));
+    await view.page.waitForFunction(() => !/of 5/.test(document.querySelector('.pdfViewer .page .textLayer').textContent));
+    assert.match(await text(), /needle/);
+    assert.deepEqual(host.refused, []);
+    await reopened(host);
+    await undoAll(view, host, before);
+  }));
+
+  test('F14 a link on selected text or in a box; to the web or a page; wrong addresses are not taken', edited('links.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    await selectLine(view, 0);
+    await tool(view, 'Add link');
+    await view.page.waitForSelector('.pe-dialog');
+    for (const bad of ['javascript:alert(1)', 'file:///c:/x', 'hello', '']) {
+      await fill(view, '.pe-dialog [aria-label="Address"]', bad || ' ');
+      await okay(view);
+      assert.match(await view.eval(() => document.querySelector('.pe-dialog-error').textContent), /Type a web or e-mail address/, bad);
+    }
+    assert.equal(host.ops.length, 0);
+    await fill(view, '.pe-dialog [aria-label="Address"]', 'example.org/a');
+    await press(view, 'Enter');
+    await sent(view, 1);
+    let [link] = newOnes(host);
+    assert.deepEqual([link.type, link.href], ['link', 'https://example.org/a']);
+    assert.ok(Math.abs(link.rect[0] - 72) < 3, String(link.rect));
+    await click(view, 100, 725);
+    assert.match(await view.eval(() => document.querySelector('.pe-options').textContent), /example\.org/);
+    await press(view, 'Enter');
+    await view.page.waitForSelector('.pe-dialog');
+    await view.page.select('.pe-dialog select', 'page');
+    await fill(view, '.pe-dialog input[type="number"]', '3');
+    await okay(view);
+    await sent(view, 2);
+    [link] = newOnes(host);
+    assert.deepEqual([link.href, link.to], [undefined, host.engine.model().pages[2].id]);
+    assert.equal(await view.eval((id) => document.querySelector(`.pe-annot[data-id="${id}"]`).getAttribute('aria-label'), link.id), 'Link: Page 3');
+    // A box; Escape in the window leaves nothing on the page.
+    await press(view, 'Escape');
+    await tool(view, 'Add link');
+    await drag(view, [300, 380], [400, 350]);
+    await view.page.waitForSelector('.pe-dialog');
+    await press(view, 'Escape');
+    assert.equal(await view.eval(() => document.querySelectorAll('.pe-dialog, .pe-ghost').length), 0);
+    await tool(view, 'Add link');
+    await drag(view, [300, 380], [400, 350]);
+    await view.page.waitForSelector('.pe-dialog');
+    await fill(view, '.pe-dialog [aria-label="Address"]', 'asha@example.com');
+    await okay(view);
+    await sent(view, 3);
+    near(newOnes(host)[1].rect, [300, 350, 400, 380]);
+    assert.equal(newOnes(host)[1].href, 'mailto:asha@example.com');
+    assert.deepEqual(host.refused, []);
+    await reopened(host);
+    await view.page.click('.pdf-modes [data-label="Preview"]');
+    await view.page.waitForSelector('.annotationLayer .linkAnnotation a[href^="mailto:asha"], .annotationLayer .linkAnnotation a[title^="mailto:asha"]', { timeout: 15000 });
+    await view.page.click(EDIT);
+    await view.page.waitForSelector('.pe-page .pe-fields');
+    await view.settle();
+    await undoAll(view, host, before);
+  }));
+
+  test('F10 to F14 fit in a narrow window; every new button has a name and a tooltip', edited('narrow.pdf', { width: 360, height: 700 }, async (view, host) => {
+    for (const [name, item] of [['Add shape', 'Arrow'], ['Add stamp', 'Own text']]) {
+      await choose(view, name, item);
+    }
+    await view.page.waitForSelector('.pe-dialog');
+    const wide = () => view.eval(() => [...document.querySelectorAll('.pe-dialog, .pe-dialog *')].filter((el) => { const r = el.getBoundingClientRect(); return r.width && (r.left < 0 || r.right > innerWidth); }).length);
+    assert.equal(await wide(), 0, 'stamp');
+    await press(view, 'Escape');
+    await tool(view, 'Pages');
+    for (const name of ['Page numbers', 'Watermark']) {
+      await pageTool(view, name);
+      await view.page.waitForSelector('.pe-dialog');
+      assert.equal(await wide(), 0, name);
+      await press(view, 'Escape');
+    }
+    assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.pe-tools button, .pe-pages-bar button')].filter((b) => !b.getAttribute('aria-label') || !b.title).length), 0);
+    assert.equal(host.ops.length, 0);
+  }));
 
   // ----- F1 -----
   test('F1 every kind of field: type, tick, choose; the tab is unsaved with the first letter; save, reopen, undo', edited('form.pdf', {}, async (view, host) => {

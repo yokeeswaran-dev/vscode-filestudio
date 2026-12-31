@@ -10,7 +10,7 @@
 import { createHash } from 'node:crypto';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { type EditEngine, type EngineBuild, type EngineContext, EngineRefusal, type EngineRunOptions, type EngineSnapshot, type EngineStep } from './engine';
-import { CP1252, PDF_TEXT_LINE } from './pdf';
+import { CP1252, PDF_TEXT_LINE, pdfLinkAddress } from './pdf';
 
 // ===== PDF OBJECTS =====
 
@@ -896,10 +896,14 @@ export interface PdfPageInfo {
   rotate: number;
   /** The page's own name ('iv', 'A-3') when the file has page labels. */
   label?: string;
+  /** The page number and the watermark FileStudio put on the page. */
+  numbers?: string;
+  watermark?: string;
 }
 
-export type PdfAnnotType = 'highlight' | 'underline' | 'strikeout' | 'squiggly' | 'text' | 'ink' | 'image' | 'note' | 'other';
-export type PdfAnnotAction = 'move' | 'resize' | 'style' | 'text' | 'delete';
+export type PdfShape = 'rect' | 'ellipse' | 'line' | 'arrow';
+export type PdfAnnotType = 'highlight' | 'underline' | 'strikeout' | 'squiggly' | 'text' | 'ink' | 'image' | 'note' | PdfShape | 'stamp' | 'link' | 'other';
+export type PdfAnnotAction = 'move' | 'resize' | 'style' | 'text' | 'link' | 'delete';
 
 export interface PdfAnnotInfo {
   id: string;
@@ -913,8 +917,15 @@ export interface PdfAnnotInfo {
   paths?: number[][];
   color?: PdfColor;
   opacity?: number;
-  /** Ink: line width. */
+  /** Ink, shapes: line width. */
   width?: number;
+  /** Rectangle, ellipse: the colour inside. */
+  fill?: PdfColor;
+  /** Line, arrow: x, y of the start and of the end. */
+  points?: number[];
+  /** Link: the address, or the id of the page it goes to. */
+  href?: string;
+  to?: string;
   /** Text box: its text. Others: the comment. */
   text: string;
   author?: string;
@@ -1027,7 +1038,13 @@ export type PdfOp =
   | ({ kind: 'addImage'; page: string; rect: PdfRect; data: Uint8Array; rotate?: number; text?: string } & PdfStamp)
   /** `at`: the top left corner of the icon. */
   | ({ kind: 'addNote'; page: string; at: [number, number]; text: string; color?: PdfColor } & PdfStamp)
-  | ({ kind: 'changeAnnot'; id: string; text?: string; color?: PdfColor; opacity?: number; width?: number; rect?: PdfRect; picture?: PdfTextPicture } & PdfTextStyle & PdfStamp)
+  /** `points`: two corners of the box, or the start and the end of the line. */
+  | ({ kind: 'addShape'; page: string; shape: PdfShape; points: number[]; color: PdfColor; width: number; opacity?: number; fill?: PdfColor | null; text?: string } & PdfStamp)
+  /** The first line of the text is large; `at`: the middle of the stamp. */
+  | ({ kind: 'addStamp'; page: string; at: [number, number]; text: string; color: PdfColor; rotate?: number; picture?: PdfTextPicture } & PdfStamp)
+  /** To an address (`href`) or to a page (`to`). */
+  | ({ kind: 'addLink'; page: string; rect: PdfRect; quads?: number[]; href?: string; to?: string } & PdfStamp)
+  | ({ kind: 'changeAnnot'; id: string; text?: string; color?: PdfColor; opacity?: number; width?: number; rect?: PdfRect; points?: number[]; fill?: PdfColor | null; href?: string; to?: string; picture?: PdfTextPicture } & PdfTextStyle & PdfStamp)
   | { kind: 'moveAnnots'; ids: string[]; dx: number; dy: number }
   | { kind: 'deleteAnnots'; ids: string[] }
   | { kind: 'rotatePages'; pages: string[]; by: 90 | 180 | 270 }
@@ -1035,15 +1052,32 @@ export type PdfOp =
   /** `before`: the page they go in front of; null = the end. */
   | { kind: 'movePages'; pages: string[]; before: string | null }
   /** Pages of another PDF; `take`: their numbers from 0 (default: all). */
-  | { kind: 'insertPages'; data: Uint8Array; take?: number[]; before: string | null };
+  | { kind: 'insertPages'; data: Uint8Array; take?: number[]; before: string | null }
+  /** An empty page as large as the page `like`. */
+  | { kind: 'addPage'; like: string; before: string | null }
+  /** The copies stand after the last of the pages. */
+  | { kind: 'duplicatePages'; pages: string[] }
+  /** Both replace what FileStudio put there before, on every page. */
+  | { kind: 'addNumbers'; pages: string[]; format: PdfNumberFormat; start: number; place: PdfNumberPlace; size: number; color: PdfColor }
+  | { kind: 'addWatermark'; pages: string[]; text: string; color: PdfColor; opacity: number; diagonal: boolean; scale: number; picture?: PdfTextPicture }
+  | { kind: 'removeMarks'; what: PdfPageMark };
+
+export type PdfPageMark = 'numbers' | 'watermark';
+const NUMBER_FORMATS = ['1', '1 / 9', 'Page 1', 'Page 1 of 9'] as const;
+export type PdfNumberFormat = (typeof NUMBER_FORMATS)[number];
+const NUMBER_PLACES = ['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right'] as const;
+export type PdfNumberPlace = (typeof NUMBER_PLACES)[number];
 
 export const PDF_OPS = [
   'setField', 'addMarkup', 'addText', 'addInk', 'addImage', 'addNote', 'changeAnnot', 'moveAnnots', 'deleteAnnots', 'rotatePages', 'deletePages', 'movePages', 'insertPages',
+  'addShape', 'addStamp', 'addLink', 'addPage', 'duplicatePages', 'addNumbers', 'addWatermark', 'removeMarks',
 ] as const;
 
 const LABELS: Record<PdfOp['kind'], string> = {
   setField: 'Fill In Form', addMarkup: 'Mark Text', addText: 'Add Text', addInk: 'Draw', addImage: 'Add Picture', addNote: 'Add Note', changeAnnot: 'Change Comment',
   moveAnnots: 'Move', deleteAnnots: 'Delete Comment', rotatePages: 'Rotate Pages', deletePages: 'Delete Pages', movePages: 'Move Pages', insertPages: 'Insert Pages',
+  addShape: 'Add Shape', addStamp: 'Add Stamp', addLink: 'Add Link', addPage: 'Add Blank Page', duplicatePages: 'Duplicate Pages', addNumbers: 'Add Page Numbers', addWatermark: 'Add Watermark',
+  removeMarks: 'Remove Page Numbers or Watermark',
 };
 
 // ===== THE DOCUMENT: FILE + NEW OBJECTS =====
@@ -1223,7 +1257,11 @@ function pageInfos(view: View): PdfPageInfo[] {
   const labels = readLabels(view);
   return view.pages().map((page) => {
     const label = labels?.get(page.num);
-    return { id: view.id(page.num), box: view.pageBox(page), rotate: view.pageRotate(page), ...(label ? { label: labelText(label) } : {}) };
+    const [numbers, watermark] = [markText(view, page, 'numbers'), markText(view, page, 'watermark')];
+    return {
+      id: view.id(page.num), box: view.pageBox(page), rotate: view.pageRotate(page), ...(label ? { label: labelText(label) } : {}),
+      ...(numbers === undefined ? {} : { numbers }), ...(watermark === undefined ? {} : { watermark }),
+    };
   });
 }
 
@@ -1234,6 +1272,9 @@ const OWN = 'filestudio-';
 const TYPES: Record<string, PdfAnnotType> = { Highlight: 'highlight', Underline: 'underline', StrikeOut: 'strikeout', Squiggly: 'squiggly', FreeText: 'text', Ink: 'ink', Stamp: 'image', Text: 'note' };
 /** Kinds of other programs that can be moved (all their points are known) and deleted. */
 const SHAPES = ['Line', 'Square', 'Circle', 'Polygon', 'PolyLine', 'Caret'];
+/** The shapes FileStudio draws, and their PDF names. The same kinds of other programs stay 'other': they can have looks FileStudio does not draw. */
+const SHAPE_NAMES: Record<PdfShape, string> = { rect: 'Square', ellipse: 'Circle', line: 'Line', arrow: 'Line' };
+const isShape = (type: PdfAnnotType): type is PdfShape => Object.hasOwn(SHAPE_NAMES, type);
 const MARKUP: PdfAnnotType[] = ['highlight', 'underline', 'strikeout', 'squiggly'];
 
 const ALIGN = ['left', 'center', 'right'] as const;
@@ -1268,15 +1309,25 @@ function readColor(view: View, value: Obj | undefined): PdfColor | undefined {
   return undefined;
 }
 
-/** One annotation for the page, or null for a kind that is not a comment (links, form fields, the window of a comment). */
+/** The kind of an annotation FileStudio made that looks like another one by its PDF name. */
+function ownType(view: View, a: Dict, subtype: string): PdfAnnotType | undefined {
+  if (subtype === 'Square') return 'rect';
+  if (subtype === 'Circle') return 'ellipse';
+  if (subtype === 'Line') return isName(view.value(view.list(a.raw('LE'))[1]), 'ClosedArrow') ? 'arrow' : 'line';
+  if (subtype === 'Stamp' && a.has('Name')) return 'stamp'; // (a picture has no name)
+  return subtype === 'Link' ? 'link' : undefined;
+}
+
+/** One annotation for the page, or null for a kind that is not a comment (links of others, form fields, the window of a comment). */
 function readAnnot(view: View, id: number): PdfAnnotInfo | null {
   const a = view.dict(view.object(id));
   const subtype = view.at(a, 'Subtype');
-  if (!a || !(subtype instanceof Name) || ['Link', 'Widget', 'Popup', 'PrinterMark', 'TrapNet', 'Watermark'].includes(subtype.name)) return null;
-  const type = Object.hasOwn(TYPES, subtype.name) ? TYPES[subtype.name] : 'other';
+  if (!a || !(subtype instanceof Name) || ['Widget', 'Popup', 'PrinterMark', 'TrapNet', 'Watermark'].includes(subtype.name)) return null;
+  const own = decodeText(view.at(a, 'NM')).startsWith(OWN);
+  if (subtype.name === 'Link' && !own) return null;
+  const type = (own ? ownType(view, a, subtype.name) : undefined) ?? (Object.hasOwn(TYPES, subtype.name) ? TYPES[subtype.name] : 'other');
   const rect = view.rect(a.raw('Rect'));
   if (!rect) return null;
-  const own = decodeText(view.at(a, 'NM')).startsWith(OWN);
   const flags = view.number(a.raw('F'), 0);
   const can: PdfAnnotAction[] = [];
   const fixed = (flags & (64 | 128)) !== 0; // read-only, locked
@@ -1284,11 +1335,12 @@ function readAnnot(view: View, id: number): PdfAnnotInfo | null {
   const known = type !== 'other' || SHAPES.includes(subtype.name);
   if (!fixed && known) {
     if (!MARKUP.includes(type)) can.push('move');
-    if (own && (type === 'text' || type === 'image' || type === 'ink')) can.push('resize');
-    if (own || type === 'highlight' || type === 'underline' || type === 'strikeout') if (type !== 'image') can.push('style');
+    if (own && !MARKUP.includes(type) && type !== 'note') can.push('resize');
+    if (own || type === 'highlight' || type === 'underline' || type === 'strikeout') if (type !== 'image' && type !== 'link') can.push('style');
+    if (type === 'link') can.push('link');
   }
   // The text of a box of another program can have formats of its own (/RC): only its own program can change it without a loss.
-  if (!lockedText && (own || type !== 'text')) can.push('text');
+  if (!lockedText && (own || type !== 'text') && type !== 'link') can.push('text');
   if (!fixed && (known || subtype.name === 'FileAttachment')) can.push('delete');
   const info: PdfAnnotInfo = { id: view.id(id), type, rect: roundAll(rect) as PdfRect, text: splitText(decodeText(view.at(a, 'Contents'))), own, can };
   if (type === 'other') info.subtype = subtype.name;
@@ -1312,7 +1364,19 @@ function readAnnot(view: View, id: number): PdfAnnotInfo | null {
     const font = Object.hasOwn(FONT_KEYS, da.font) ? FONT_KEYS[da.font] : FONT_KEYS.Helv;
     Object.assign(info, { size: da.size || 12, font: font[0], bold: font[1], italic: font[2], color: da.color, align: ALIGN[view.number(a.raw('Q'), 0)] ?? 'left' });
   }
-  if (type === 'text' || type === 'image') {
+  if (isShape(type)) {
+    info.width = view.number(view.dict(a.raw('BS'))?.raw('W'), 1);
+    const line = view.numbers(a.raw('L'));
+    const fill = type === 'rect' || type === 'ellipse' ? readColor(view, a.raw('IC')) : undefined;
+    if (line?.length === 4 && SHAPE_NAMES[type] === 'Line') info.points = line;
+    if (fill) info.fill = fill;
+  } else if (type === 'link') {
+    const uri = view.at(view.dict(a.raw('A')), 'URI');
+    const page = view.list(a.raw('Dest'))[0];
+    if (uri instanceof Str) info.href = uri.bytes;
+    else if (page instanceof Ref) info.to = view.id(page.num);
+  }
+  if (type === 'text' || type === 'image' || type === 'stamp') {
     const rotate = view.number(a.raw('Rotate'), 0);
     if (rotate) info.rotate = ((rotate % 360) + 360) % 360;
   }
@@ -1640,6 +1704,95 @@ function inkLook(paths: number[][], color: PdfColor, width: number, opacity: num
   const pad = width / 2 + 0.5;
   const rect: PdfRect = [x1 - pad, y1 - pad, x2 + pad, y2 + pad];
   return { look: drawing(parts.join('\n'), rect, { ExtGState: graphicsState(opacity, false) }), rect: roundAll(rect) as PdfRect };
+}
+
+/** A box with round corners; with half of its size as the radius it is an ellipse. */
+function roundBox(x: number, y: number, width: number, height: number, rx: number, ry: number): string {
+  const [x2, y2, kx, ky] = [x + width, y + height, rx * 0.44772, ry * 0.44772];
+  const p = (...v: number[]): string => v.map(num).join(' ');
+  return `${p(x + rx, y)} m ${p(x2 - rx, y)} l ${p(x2 - kx, y, x2, y + ky, x2, y + ry)} c ${p(x2, y2 - ry)} l ${p(x2, y2 - ky, x2 - kx, y2, x2 - rx, y2)} c ${p(x + rx, y2)} l ${p(x + kx, y2, x, y2 - ky, x, y2 - ry)} c ${p(x, y + ry)} l ${p(x, y + ky, x + kx, y, x + rx, y)} c h`;
+}
+
+/** The look of a shape and the values it is drawn from. */
+function shapeParts(type: PdfShape, points: number[], color: PdfColor, width: number, opacity: number, fill: PdfColor | null): { entries: Record<string, Obj | undefined>; look: Stream; rect: PdfRect } {
+  const [x1, y1, x2, y2] = points;
+  const parts = [`/GS0 gs ${rgb(color, 'RG')} ${num(width)} w`];
+  const arrow = type === 'arrow';
+  let rect: PdfRect;
+  if (arrow || type === 'line') {
+    // One filled outline, so that a see-through arrow is not darker where its head begins.
+    const length = Math.hypot(x2 - x1, y2 - y1);
+    if (length < 1) return invalid('This line is too short.');
+    const [dx, dy] = [(x2 - x1) / length, (y2 - y1) / length];
+    const head = arrow ? Math.min(length, width * 3 + 6) : 0;
+    const [half, wide] = [width / 2, Math.max(width / 2, head * 0.4)];
+    const sides: [number, number][] = arrow ? [[0, half], [length - head, half], [length - head, wide], [length, 0], [length - head, -wide], [length - head, -half], [0, -half]] : [[0, half], [length, half], [length, -half], [0, -half]];
+    const outline = sides.map(([along, side]) => [x1 + dx * along - dy * side, y1 + dy * along + dx * side]);
+    parts.push(`${rgb(color, 'rg')} ${outline.map(([x, y], i) => `${num(x)} ${num(y)} ${i ? 'l' : 'm'}`).join(' ')} h f`);
+    const [xs, ys] = [outline.map((p) => p[0]), outline.map((p) => p[1])];
+    rect = [Math.min(...xs) - 1, Math.min(...ys) - 1, Math.max(...xs) + 1, Math.max(...ys) + 1];
+  } else {
+    rect = [Math.min(x1, x2), Math.min(y1, y2), Math.max(x1, x2), Math.max(y1, y2)];
+    const [w, h] = [rect[2] - rect[0], rect[3] - rect[1]];
+    if (w < 1 || h < 1) return invalid('This shape is too small.');
+    const line = Math.min(width, w / 2, h / 2);
+    const path = (inset: number): string => {
+      const box = [rect[0] + inset, rect[1] + inset, w - inset * 2, h - inset * 2] as const;
+      return type === 'rect' ? `${box.map(num).join(' ')} re` : roundBox(...box, box[2] / 2, box[3] / 2);
+    };
+    // (see-through: the inside ends where the line begins, or both would show there)
+    if (fill) parts.push(`${rgb(fill, 'rg')} ${path(opacity < 1 ? line : line / 2)} f`);
+    parts.push(`${num(line)} w ${path(line / 2)} S`);
+  }
+  rect = roundAll(rect) as PdfRect;
+  const straight = SHAPE_NAMES[type] === 'Line';
+  return {
+    rect,
+    look: drawing(parts.join('\n'), rect, { ExtGState: graphicsState(opacity, false) }),
+    entries: {
+      Rect: rect, L: straight ? roundAll(points) : undefined, LE: arrow ? [name('None'), name('ClosedArrow')] : undefined,
+      C: color, IC: arrow ? color : (!straight && fill) || undefined, CA: opacity === 1 ? undefined : opacity, BS: dict({ W: width, S: name('S') }),
+    },
+  };
+}
+
+/** A frame with the text in it: the first line large and bold, the others small. */
+function stampLook(change: Change, text: string, color: PdfColor, angle: number, picture?: PdfTextPicture): { look: Stream; width: number; height: number } {
+  const pad = 9;
+  const parts: string[] = [];
+  const resources: Record<string, Obj | undefined> = {};
+  let [width, height] = [picture?.width ?? 0, picture?.height ?? 0];
+  if (picture) {
+    resources.XObject = dict({ Im0: addPicture(change, picture.data).ref });
+    parts.push(`q ${num(width)} 0 0 ${num(height)} ${pad} ${pad} cm /Im0 Do Q`);
+  } else {
+    const rows = text.split('\n').map((line, i) => {
+      const [key, size] = i ? (['Helv', 10] as const) : (['HeBo', 24] as const);
+      const bytes = encodeWith(standardFont(key), line) ?? invalid(NEEDS_PICTURE);
+      return { key, size, bytes, width: textWidth(standardFont(key), bytes, size) };
+    });
+    resources.Font = dict({ HeBo: standardFont('HeBo').font, Helv: standardFont('Helv').font });
+    width = Math.max(...rows.map((row) => row.width));
+    height = rows.reduce((sum, row) => sum + row.size * PDF_TEXT_LINE, 0);
+    let y = height + pad;
+    for (const row of rows) {
+      parts.push(`BT ${rgb(color, 'rg')} /${row.key} ${row.size} Tf ${num(pad + (width - row.width) / 2)} ${num(y - row.size * TEXT_BASELINE)} Td ${stringSource(row.bytes)} Tj ET`);
+      y -= row.size * PDF_TEXT_LINE;
+    }
+  }
+  [width, height] = [width + pad * 2, height + pad * 2];
+  parts.push(`${rgb(color, 'RG')} 2.5 w ${roundBox(1.25, 1.25, width - 2.5, height - 2.5, 6, 6)} S`);
+  return { look: drawing(parts.join('\n'), [0, 0, width, height], resources, rotation(angle)), width, height };
+}
+
+/** The place of a stamp: around a point, but whole on the page. */
+function stampRect(view: View, page: PageNode, [x, y]: number[], width: number, height: number, angle: number): PdfRect {
+  const box = view.pageBox(page);
+  const [w, h] = angle % 180 ? [height, width] : [width, height];
+  const k = Math.min(1, ((box[2] - box[0]) * 0.95) / w, ((box[3] - box[1]) * 0.95) / h);
+  const left = Math.min(Math.max(x - (w * k) / 2, box[0]), box[2] - w * k);
+  const bottom = Math.min(Math.max(y - (h * k) / 2, box[1]), box[3] - h * k);
+  return roundAll([left, bottom, left + w * k, bottom + h * k]) as PdfRect;
 }
 
 /** First baseline of a text box as a part of the font size: where a browser puts it for PDF_TEXT_LINE. */
@@ -2059,8 +2212,8 @@ function setField(change: Change, op: PdfOp & { kind: 'setField' }): void {
 const pdfDate = (ms: number): Str => new Str(`D:${new Date(ms).toISOString().replace(/[-:T]/g, '').slice(0, 14)}Z`);
 
 /** Puts a new annotation on a page, over the others. */
-function addAnnot(change: Change, page: PageNode, entries: Record<string, Obj | undefined>, look: Stream, stamp: PdfStamp, flags = 4): void {
-  const ap = dict({ N: change.add(look) });
+function addAnnot(change: Change, page: PageNode, entries: Record<string, Obj | undefined>, look: Stream | null, stamp: PdfStamp, flags = 4): void {
+  const ap = look ? dict({ N: change.add(look) }) : undefined;
   const id = Math.max(change.next, change.file.highest + 1);
   const date = stamp.date === undefined ? undefined : pdfDate(stamp.date);
   const ref = change.add(
@@ -2146,6 +2299,38 @@ function addNote(change: Change, op: PdfOp & { kind: 'addNote' }): void {
   addAnnot(change, page, { Subtype: name('Text'), Rect: roundAll(rect), Name: name('Comment'), C: color, Contents: encodeText(splitText(op.text)) }, noteLook(color), op, 4 | 8 | 16);
 }
 
+function addShape(change: Change, op: PdfOp & { kind: 'addShape' }): void {
+  const page = pageOf(change.view, op.page);
+  const { entries, look, rect } = shapeParts(op.shape, op.points, op.color, op.width, op.opacity ?? 1, op.fill ?? null);
+  checkOnPage(change.view, page, rect);
+  addAnnot(change, page, { Subtype: name(SHAPE_NAMES[op.shape]), ...entries, Contents: encodeText(op.text ?? '') }, look, op);
+}
+
+/** The kinds of stamps every PDF program knows; any other text gets a name of its own. */
+const stampName = (text: string): Name => name(({ APPROVED: 'Approved', DRAFT: 'Draft', CONFIDENTIAL: 'Confidential' } as Record<string, string>)[text.split('\n')[0].toUpperCase()] ?? 'FileStudioStamp');
+
+function addStamp(change: Change, op: PdfOp & { kind: 'addStamp' }): void {
+  const page = pageOf(change.view, op.page);
+  const angle = op.rotate ?? 0;
+  const { look, width, height } = stampLook(change, op.text, op.color, angle, op.picture);
+  addAnnot(change, page, { Subtype: name('Stamp'), Rect: stampRect(change.view, page, op.at, width, height, angle), Name: stampName(op.text), C: op.color, Contents: encodeText(op.text), Rotate: angle || undefined }, look, op);
+}
+
+/** Where a link goes. A page is shown from its top, with the zoom the reader has. */
+function linkTarget(view: View, { href, to }: { href?: string; to?: string }): Record<string, Obj | undefined> {
+  if (to === undefined) return { A: dict({ S: name('URI'), URI: new Str(href!) }), Dest: undefined };
+  const page = pageOf(view, to);
+  const [x1, y1, x2, y2] = view.pageBox(page);
+  const angle = view.pageRotate(page);
+  return { A: undefined, Dest: [view.ref(page.num), name('XYZ'), angle === 180 || angle === 270 ? x2 : x1, angle === 90 || angle === 180 ? y1 : y2, null] };
+}
+
+function addLink(change: Change, op: PdfOp & { kind: 'addLink' }): void {
+  const page = pageOf(change.view, op.page);
+  checkOnPage(change.view, page, op.rect);
+  addAnnot(change, page, { Subtype: name('Link'), Rect: roundAll(op.rect), QuadPoints: op.quads && roundAll(op.quads), Border: [0, 0, 0], H: name('I'), ...linkTarget(change.view, op) }, null, op);
+}
+
 function changeAnnot(change: Change, op: PdfOp & { kind: 'changeAnnot' }): void {
   const { num: id, page, info, dict: old } = annotOf(change.view, op.id);
   const needs = (action: PdfAnnotAction, ...values: unknown[]): boolean => {
@@ -2155,8 +2340,8 @@ function changeAnnot(change: Change, op: PdfOp & { kind: 'changeAnnot' }): void 
   };
   const text = op.text === undefined ? undefined : splitText(op.text);
   const newText = needs('text', text) && text !== info.text;
-  const styled = needs('style', op.color, op.opacity, op.width, op.size, op.font, op.bold, op.italic, op.align);
-  const sized = needs('resize', op.rect);
+  const styled = needs('style', op.color, op.opacity, op.width, op.size, op.font, op.bold, op.italic, op.align, op.fill);
+  const sized = needs('resize', op.rect, op.points);
   const color = op.color ?? info.color ?? ([0, 0, 0] as PdfColor);
   const opacity = op.opacity ?? info.opacity ?? 1;
   const set: Record<string, Obj | undefined> = {};
@@ -2198,9 +2383,33 @@ function changeAnnot(change: Change, op: PdfOp & { kind: 'changeAnnot' }): void 
     const made = inkLook(paths, color, width, opacity);
     look = made.look;
     Object.assign(set, { Rect: made.rect, InkList: paths.map(roundAll), C: color, CA: opacity === 1 ? undefined : opacity, BS: dict({ W: width, S: name('S') }) });
-  } else if (info.type === 'image' && op.rect) {
+  } else if (isShape(info.type) && (styled || sized)) {
+    const straight = SHAPE_NAMES[info.type] === 'Line';
+    if (straight ? op.rect : op.points) return invalid();
+    const made = shapeParts(info.type, straight ? (op.points ?? info.points ?? invalid()) : (op.rect ?? info.rect), color, op.width ?? info.width!, opacity, op.fill === undefined ? (info.fill ?? null) : op.fill);
+    look = made.look;
+    Object.assign(set, made.entries);
+  } else if (info.type === 'stamp' && (newText || styled)) {
+    const next = text ?? info.text;
+    const angle = info.rotate ?? 0;
+    checkStampText(next);
+    const made = stampLook(change, next, color, angle, op.picture);
+    look = made.look;
+    set.C = color;
+    if (newText) {
+      // The new text gets the size the old one had on the page.
+      const { view } = change;
+      const oldBox = view.rect(view.dict(view.dict(old.raw('AP'))?.raw('N'))?.raw('BBox'));
+      const k = oldBox ? upright(info.rect, angle)[1] / Math.max(1, oldBox[3] - oldBox[1]) : 1;
+      const [x1, y1, x2, y2] = info.rect;
+      Object.assign(set, { Name: stampName(next), Rect: stampRect(view, page, [(x1 + x2) / 2, (y1 + y2) / 2], made.width * k, made.height * k, angle) });
+    }
+  } else if ((info.type === 'image' || info.type === 'stamp') && op.rect) {
     // A viewer stretches the picture into its box.
     set.Rect = roundAll(op.rect);
+  } else if (info.type === 'link') {
+    if (needs('link', op.href, op.to)) Object.assign(set, linkTarget(change.view, op));
+    if (op.rect) Object.assign(set, { Rect: roundAll(op.rect), QuadPoints: undefined });
   } else if (info.type === 'note' && op.color) {
     look = noteLook(color);
     set.C = color;
@@ -2224,7 +2433,7 @@ function moveAnnots(change: Change, ids: string[], dx: number, dy: number): void
     const rect = moved(info.rect) as PdfRect;
     checkOnPage(view, page, rect);
     const set: Record<string, Obj | undefined> = { Rect: rect };
-    for (const key of ['L', 'CL', 'Vertices']) {
+    for (const key of ['L', 'CL', 'Vertices', 'QuadPoints']) {
       const points = view.numbers(old.raw(key));
       if (points) set[key] = moved(points);
     }
@@ -2426,8 +2635,11 @@ function namedDestination(view: View, value: Obj): Obj[] | null {
   return Array.isArray(target) ? target : null;
 }
 
-/** Copies pages with everything they use. What leads out of them (other pages, the outline, the structure tree) is cut off. */
-function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => void): Copied {
+/**
+ * Copies pages with everything they use. What leads out of them (other pages, the outline, the structure tree) is cut off.
+ * `share`: the copies stay in the same file, so only comments and form fields are copied; both pages use the same content, fonts and pictures.
+ */
+function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => void, share = false): Copied {
   const map = new Map<number, Ref>();
   const queue: number[] = [];
   const every = new Set(view.pages().map((page) => page.num));
@@ -2449,6 +2661,15 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
       tops.add(node);
     }
   }
+  const own = new Set(keep);
+  if (share) {
+    for (const id of pages.flatMap((page) => view.annots(page.num))) {
+      if (id === null) continue;
+      own.add(id);
+      const popup = view.dict(view.object(id))?.raw('Popup');
+      if (popup instanceof Ref) own.add(popup.num);
+    }
+  }
   const layers = new Map<number, Ref>();
 
   const copy = (value: Obj, depth = 0): Obj => {
@@ -2456,6 +2677,7 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
     if (value instanceof Ref) {
       const known = map.get(value.num);
       if (known) return known;
+      if (share && !own.has(value.num)) return value;
       if (every.has(value.num)) return null; // a page that does not come along
       const target = view.object(value.num);
       if (target === null) return null;
@@ -2490,7 +2712,7 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
     if (value instanceof Stream) return new Stream(copy(value.dict) as Dict, value.data);
     if (!(value instanceof Dict)) return copy(value);
     let d = value;
-    if (isName(view.at(d, 'Subtype'), 'Link')) d = link(d);
+    if (!share && isName(view.at(d, 'Subtype'), 'Link')) d = link(d);
     if (keep.has(id) && d.has('Kids')) d = d.with({ Kids: view.list(d.raw('Kids')).filter((kid) => kid instanceof Ref && keep.has(kid.num)) });
     return copy(d);
   };
@@ -2498,6 +2720,7 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
     let d = view.dict(view.object(page.num))!;
     const set: Record<string, Obj | undefined> = { Parent: undefined, B: undefined };
     for (const key of INHERITED) if (!d.has(key) && page.inherited[key] !== undefined) set[key] = page.inherited[key];
+    if (share && d.has('Annots')) set.Annots = view.list(d.raw('Annots')); // (the list can be an object of its own)
     d = d.with(set);
     sink.fill(map.get(page.num)!, copy(d));
   }
@@ -2565,7 +2788,10 @@ function insertPages(change: Change, op: PdfOp & { kind: 'insertPages' }): void 
   if (!pages.length) return;
   if (new Set(pages).size !== pages.length) invalid();
   const sink: Sink = { reserve: () => change.add(null), fill: (ref, value) => change.set(ref.num, value) };
-  const copied = copyPages(from, pages, sink);
+  placeCopies(change, from, copyPages(from, pages, sink), sink, op.before);
+}
+
+function placeCopies(change: Change, from: View, copied: Copied, sink: Sink, target: string | null): void {
   // Two fields with one name would be the same field: the new ones get a number.
   const form = change.view.dict(change.view.root().dict.raw('AcroForm'));
   const names = new Set(change.view.list(form?.raw('Fields')).map((ref) => decodeText(change.view.at(change.view.dict(ref), 'T'))));
@@ -2583,9 +2809,206 @@ function insertPages(change: Change, op: PdfOp & { kind: 'insertPages' }): void 
   const root = change.view.root();
   const set = catalogWith(change.view, root.dict, from, copied, copyValue);
   if (Object.keys(set).length) change.edit(root.num, set);
-  const before = op.before === null ? null : pageOf(change.view, op.before);
+  const before = target === null ? null : pageOf(change.view, target);
   keepLabels(change, () => putIn(change, copied.pages.map((ref) => ({ num: ref.num, parent: -1, inherited: {} })), before));
   for (const ref of copied.pages) change.touched.add(ref.num);
+}
+
+function duplicatePages(change: Change, ids: string[]): void {
+  const { view } = change;
+  checkPages(view);
+  const wanted = new Set(pagesOf(view, ids).map((page) => page.num));
+  const all = view.pages();
+  const pages = all.filter((page) => wanted.has(page.num));
+  const next = all[all.indexOf(pages[pages.length - 1]) + 1];
+  const sink: Sink = { reserve: () => change.add(null), fill: (ref, value) => change.set(ref.num, value) };
+  placeCopies(change, view, copyPages(view, pages, sink, undefined, true), sink, next ? view.id(next.num) : null);
+}
+
+/** The size of one unit of the page in points (/UserUnit; 1 on almost all pages). */
+function userUnit(view: View, page: PageNode): number {
+  const unit = view.at(view.dict(view.object(page.num)), 'UserUnit');
+  return typeof unit === 'number' && unit > 0 ? unit : 1;
+}
+
+function addPage(change: Change, like: string, before: string | null): void {
+  const { view } = change;
+  checkPages(view);
+  const model = pageOf(view, like);
+  const unit = userUnit(view, model);
+  const page = change.add(dict({ Type: name('Page'), MediaBox: [0, 0, ...upright(view.pageBox(model), view.pageRotate(model))], Resources: dict({}), UserUnit: unit === 1 ? undefined : unit }));
+  keepLabels(change, () => putIn(change, [{ num: page.num, parent: -1, inherited: {} }], before === null ? null : pageOf(change.view, before)));
+  change.touched.add(page.num);
+}
+
+// ----- page numbers and watermark -----
+// Both are drawn over the content of a page by streams of their own: [Start, the old content, End, Watermark, Numbers]. Start and
+// End save the graphics state and bring it back, whatever the old content leaves behind. The streams and the drawings have a
+// key of FileStudio, so they are found again, also in a later session, and taken out without touching the rest.
+
+const PART = 'FileStudioPart';
+/** The names of the drawings in the resources of the page, and of the streams that place them. */
+const MARK_NAMES: Record<PdfPageMark, string> = { watermark: 'FileStudioWatermark', numbers: 'FileStudioNumbers' };
+
+/** The text of a mark on a page (undefined: it has none). */
+function markText(view: View, page: PageNode, mark: PdfPageMark): string | undefined {
+  const look = view.dict(view.dict(view.dict(view.pageValue(page, 'Resources'))?.raw('XObject'))?.raw(MARK_NAMES[mark]));
+  return look?.has(PART) ? decodeText(view.at(look, PART)) : undefined;
+}
+
+/** The drawing states (q) and marked parts (BDC) a content leaves open; null when it closes more than it opened. */
+function openStates(data: Buffer): { states: number; parts: number } | null {
+  let [states, parts, at] = [0, 0, 0];
+  while (at < data.length) {
+    const c = data[at];
+    if (c === 40) {
+      // A string: brackets inside of it count, those after a backslash do not.
+      for (let level = 0; at < data.length; at++) {
+        if (data[at] === 92) at++;
+        else if (data[at] === 40) level++;
+        else if (data[at] === 41 && --level === 0) break;
+      }
+      at++;
+    } else if (c === 37) while (at < data.length && data[at] !== 10 && data[at] !== 13) at++;
+    else if (c === 60 && data[at + 1] === 60) at += 2;
+    else if (c === 60) while (at < data.length && data[at++] !== 62);
+    else if (isSpace(c) || (isDelimiter(c) && c !== 47)) at++;
+    else {
+      const from = at++;
+      while (at < data.length && !isSpace(data[at]) && !isDelimiter(data[at])) at++;
+      if (at - from > 3 || c === 47) continue;
+      const word = data.toString('latin1', from, at);
+      if (word === 'q') states++;
+      else if (word === 'Q' && --states < 0) return null;
+      else if (word === 'BDC' || word === 'BMC') parts++;
+      else if (word === 'EMC') parts = Math.max(0, parts - 1);
+      else if (word === 'ID') {
+        // The bytes of a picture: up to an EI with plain text (or nothing) after it.
+        for (;;) {
+          at = data.indexOf('EI', at + 1);
+          if (at < 0) return null;
+          if (isSpace(data[at - 1]) && (at + 2 >= data.length || isSpace(data[at + 2])) && data.subarray(at + 2, at + 12).every((b) => isSpace(b) || (b > 31 && b < 127))) break;
+        }
+        at += 2;
+      }
+    }
+  }
+  return { states, parts };
+}
+
+interface MarkDrawing {
+  /** The drawing for the resources. */
+  look: Ref;
+  /** What places it: the content of the stream. */
+  content: string;
+}
+
+/** Puts a mark on the pages that `draw` gives a drawing for; the other pages lose theirs. */
+function setMarks(change: Change, mark: PdfPageMark, chosen: ReadonlySet<number>, draw: (page: PageNode, index: number) => MarkDrawing): void {
+  const { view } = change;
+  checkPages(view);
+  const partOf = (item: Obj): string | undefined => {
+    const part = view.at(view.dict(item), PART);
+    return part instanceof Name ? part.name : undefined;
+  };
+  const ends = new Map<string, string>(); // content -> what closes it (pages can share their content)
+  let room = MAX_UNPACKED;
+  // First everything is read, then written: a page that cannot be read refuses all of it.
+  const plan = view.pages().flatMap((page, i) => {
+    if (!chosen.has(page.num) && markText(view, page, mark) === undefined) return [];
+    const raw = view.dict(view.object(page.num))?.raw('Contents');
+    const all = view.value(raw) instanceof Stream ? [raw!] : view.list(raw).filter((item) => view.value(item) instanceof Stream);
+    const base = all.filter((item) => partOf(item) === undefined);
+    const key = source(base);
+    if (base.length && !ends.has(key)) {
+      const pieces: Buffer[] = [];
+      let open: ReturnType<typeof openStates> = null;
+      try {
+        for (const item of base) {
+          const piece = unpack(view.value(item) as Stream, (v) => view.value(v), Math.max(1, room));
+          if (!piece) break;
+          room -= piece.length;
+          pieces.push(piece, latin1('\n'));
+        }
+        if (pieces.length === base.length * 2) open = openStates(Buffer.concat(pieces));
+      } catch (err) {
+        if (!(err instanceof Damaged)) throw err;
+      }
+      if (!open) return blocked(`FileStudio cannot read the content of page ${i + 1} safely, so it puts nothing over it. Choose other pages.`);
+      ends.set(key, `${'EMC '.repeat(open.parts)}${'Q '.repeat(open.states + 1)}`);
+    }
+    return [{ page, base, end: ends.get(key), others: all.filter((item) => partOf(item) !== undefined) }];
+  });
+  const streams = new Map<string, Ref>();
+  const stream = (part: string, content: string): Ref => {
+    const key = `${part} ${content}`;
+    if (!streams.has(key)) streams.set(key, change.add(makeStream({ [PART]: name(part) }, content)));
+    return streams.get(key)!;
+  };
+  let index = 0;
+  for (const { page, base, end, others } of plan) {
+    const made = chosen.has(page.num) ? draw(page, index++) : null;
+    const placed = (['watermark', 'numbers'] as const).flatMap((kind): Obj[] =>
+      kind !== mark ? others.filter((item) => partOf(item) === MARK_NAMES[kind]) : made ? [stream(MARK_NAMES[mark], made.content)] : []);
+    const contents: Obj[] = placed.length && base.length ? [stream('Start', 'q'), ...base, stream('End', end!), ...placed] : [...base, ...placed];
+    const resources = view.dict(view.pageValue(page, 'Resources')) ?? dict({});
+    const drawings = (view.dict(resources.raw('XObject')) ?? dict({})).with({ [MARK_NAMES[mark]]: made?.look });
+    change.edit(page.num, { Contents: contents.length > 1 ? contents : contents[0], Resources: resources.with({ XObject: drawings.map.size ? drawings : undefined }) });
+    change.touched.add(page.num);
+    change.pagesChanged = true;
+  }
+}
+
+/** Points of the page as the reader sees it (from its bottom left corner) -> points of the PDF. */
+function pageMatrix(view: View, page: PageNode): string {
+  const [x1, y1, x2, y2] = view.pageBox(page);
+  const angle = view.pageRotate(page);
+  return [...rotation(angle).slice(0, 4), angle === 90 || angle === 180 ? x2 : x1, angle === 180 || angle === 270 ? y2 : y1].map(num).join(' ');
+}
+const placing = (kind: string, view: View, page: PageNode, matrix: number[], mark: PdfPageMark): string =>
+  `/Artifact << /Type /Pagination /Subtype /${kind} >> BDC q ${pageMatrix(view, page)} cm ${matrix.map(num).join(' ')} cm /${MARK_NAMES[mark]} Do Q EMC`;
+const markLook = (look: Stream, text: string): Stream => new Stream(look.dict.with({ [PART]: encodeText(text) }), look.data);
+
+function addNumbers(change: Change, op: PdfOp & { kind: 'addNumbers' }): void {
+  const { view } = change;
+  const chosen = new Set(pagesOf(view, op.pages).map((page) => page.num));
+  const last = op.start + chosen.size - 1;
+  const font = standardFont('Helv');
+  const { size } = op;
+  const [side, across] = op.place.split('-');
+  setMarks(change, 'numbers', chosen, (page, index) => {
+    const text = op.format.replace('9', String(last)).replace('1', String(op.start + index));
+    const wide = textWidth(font, text, size);
+    const look = drawing(`BT ${rgb(op.color, 'rg')} /Helv ${num(size)} Tf 0 0 Td ${stringSource(text)} Tj ET`, [0, -size * 0.25, wide, size], { Font: dict({ Helv: font.font }) });
+    const [width, height] = upright(view.pageBox(page), view.pageRotate(page));
+    const k = Math.min(1 / userUnit(view, page), (width * 0.9) / wide, (height * 0.2) / size);
+    const margin = Math.min(28 / userUnit(view, page), width / 20, height / 20);
+    const x = across === 'left' ? margin : across === 'right' ? width - margin - wide * k : (width - wide * k) / 2;
+    const y = side === 'top' ? height - margin - size * 0.72 * k : margin;
+    return { look: change.add(markLook(look, text)), content: placing(side === 'top' ? 'Header' : 'Footer', view, page, [k, 0, 0, k, x, y], 'numbers') };
+  });
+}
+
+function addWatermark(change: Change, op: PdfOp & { kind: 'addWatermark' }): void {
+  const { view } = change;
+  const chosen = new Set(pagesOf(view, op.pages).map((page) => page.num));
+  const font = standardFont('HeBo');
+  const bytes = op.picture ? '' : (encodeWith(font, op.text) ?? invalid(NEEDS_PICTURE));
+  // Drawn 100 points high, then fitted to each page.
+  const [wide, high] = op.picture ? [op.picture.width, op.picture.height] : [textWidth(font, bytes, 100), 100];
+  let look: Ref | undefined;
+  setMarks(change, 'watermark', chosen, (page) => {
+    look ??= change.add(markLook(drawing(
+      op.picture ? `/GS0 gs ${num(wide)} 0 0 ${num(high)} 0 0 cm /Im0 Do` : `/GS0 gs BT ${rgb(op.color, 'rg')} /HeBo 100 Tf 0 14 Td ${stringSource(bytes)} Tj ET`,
+      [0, op.picture ? 0 : -10, wide, high],
+      { ExtGState: graphicsState(op.opacity, false), ...(op.picture ? { XObject: dict({ Im0: addPicture(change, op.picture.data).ref }) } : { Font: dict({ HeBo: font.font }) }) },
+    ), op.text));
+    const [width, height] = upright(view.pageBox(page), view.pageRotate(page));
+    const [cos, sin] = op.diagonal ? [Math.SQRT1_2, Math.SQRT1_2] : [1, 0];
+    const k = op.scale * Math.min((width * 0.95) / (wide * cos + high * sin), (height * 0.95) / (wide * sin + high * cos));
+    const [a, b] = [cos * k, sin * k];
+    return { look, content: placing('Watermark', view, page, [a, b, -b, a, (width - wide * a + high * b) / 2, (height - wide * b - high * a) / 2], 'watermark') };
+  });
 }
 
 /** Copies one value (a font) with all it uses. */
@@ -2649,7 +3072,7 @@ const plainBytes = (buf: Buffer): Uint8Array => new Uint8Array(buf.buffer, buf.b
 
 // ===== CHECKING AN OP =====
 
-const LIMIT = { ids: 20_000, points: 150_000, text: 100_000, author: 200 };
+const LIMIT = { ids: 20_000, points: 150_000, text: 100_000, author: 200, stamp: 300 };
 
 type Raw = Record<string, unknown>;
 const oneOf = <T extends string | number>(value: unknown, ...allowed: T[]): T => (allowed.includes(value as T) ? (value as T) : invalid());
@@ -2694,6 +3117,20 @@ const opacityOf = (v: unknown): number => numberIn(v, 0.05, 1);
 const widthOf = (v: unknown): number => numberIn(v, 0.1, 100);
 const noteText = (v: unknown): string => textOf(v, LIMIT.text);
 const angleOf = (v: unknown): number => oneOf(v, 0, 90, 180, 270);
+const pointsOf = (v: unknown): number[] => (Array.isArray(v) && v.length === 4 ? v.map(place) : invalid());
+const fillOf = (v: unknown): PdfColor | null => (v === null ? null : colorOf(v));
+const quadsOf = (value: unknown): number[] => {
+  const quads = places(value, 8);
+  return quads.length % 8 ? invalid() : quads;
+};
+const hrefOf = (v: unknown): string => pdfLinkAddress(textOf(v, 10_000)) ?? invalid('This is not an address FileStudio can link to. Use a web address (https://…) or an e-mail address (mailto:…).');
+const TARGET = { href: hrefOf, to: idText };
+/** Checks the text of a stamp: a few short lines, the first one is not empty. */
+function checkStampText(text: string): string {
+  if (!text.split('\n')[0].trim()) return invalid('A stamp needs a text in its first line.');
+  if (text.length > LIMIT.stamp || text.split('\n').length > 4) return invalid(`A stamp has at most 4 lines and ${LIMIT.stamp} characters.`);
+  return text;
+}
 
 function parseOp(raw: Raw): PdfOp {
   const kind = oneOf(raw.kind, ...PDF_OPS);
@@ -2703,10 +3140,6 @@ function parseOp(raw: Raw): PdfOp {
       return { kind, id: idText(raw.id), value, ...optional<{ picture: PdfTextPicture }>(raw, { picture: pictureOf }) };
     }
     case 'addMarkup': {
-      const quadsOf = (value: unknown): number[] => {
-        const quads = places(value, 8);
-        return quads.length % 8 ? invalid() : quads;
-      };
       const more = (v: unknown): { page: string; quads: number[] }[] => (Array.isArray(v) && v.length <= 1000 ? v.map((part: Raw | null) => ({ page: idText(part?.page), quads: quadsOf(part?.quads) })) : invalid());
       return { kind, page: idText(raw.page), style: oneOf(raw.style, 'highlight', 'underline', 'strikeout'), quads: quadsOf(raw.quads), color: colorOf(raw.color), ...optional(raw, { more, opacity: opacityOf, text: noteText, ...STAMP }) };
     }
@@ -2725,8 +3158,19 @@ function parseOp(raw: Raw): PdfOp {
       if (at.length !== 2) return invalid();
       return { kind, page: idText(raw.page), at: [at[0], at[1]], text: noteText(raw.text), ...optional(raw, { color: colorOf, ...STAMP }) };
     }
+    case 'addShape':
+      return { kind, page: idText(raw.page), shape: oneOf<PdfShape>(raw.shape, 'rect', 'ellipse', 'line', 'arrow'), points: pointsOf(raw.points), color: colorOf(raw.color), width: widthOf(raw.width), ...optional(raw, { opacity: opacityOf, fill: fillOf, text: noteText, ...STAMP }) };
+    case 'addStamp': {
+      const at = places(raw.at, 2);
+      if (at.length !== 2) return invalid();
+      return { kind, page: idText(raw.page), at: [at[0], at[1]], text: checkStampText(splitText(noteText(raw.text))), color: colorOf(raw.color), ...optional(raw, { rotate: angleOf, picture: pictureOf, ...STAMP }) };
+    }
+    case 'addLink':
+      if ((raw.href === undefined) === (raw.to === undefined)) return invalid();
+      return { kind, page: idText(raw.page), rect: rectOf(raw.rect), ...optional(raw, { quads: quadsOf, ...TARGET, ...STAMP }) };
     case 'changeAnnot':
-      return { kind, id: idText(raw.id), ...optional(raw, { text: noteText, color: colorOf, opacity: opacityOf, width: widthOf, rect: rectOf, picture: pictureOf, ...STYLE, date: STAMP.date }) };
+      if (raw.href !== undefined && raw.to !== undefined) return invalid();
+      return { kind, id: idText(raw.id), ...optional(raw, { text: noteText, color: colorOf, opacity: opacityOf, width: widthOf, rect: rectOf, points: pointsOf, fill: fillOf, ...TARGET, picture: pictureOf, ...STYLE, date: STAMP.date }) };
     case 'moveAnnots':
       return { kind, ids: idList(raw.ids), dx: place(raw.dx), dy: place(raw.dy) };
     case 'deleteAnnots':
@@ -2741,6 +3185,20 @@ function parseOp(raw: Raw): PdfOp {
       const take = (v: unknown): number[] => (Array.isArray(v) && v.length > 0 && v.length <= LIMIT.ids && v.every((i) => Number.isInteger(i) && i >= 0) ? (v as number[]) : invalid());
       return { kind, data: bytesOf(raw.data), before: raw.before === null ? null : idText(raw.before), ...optional<{ take: number[] }>(raw, { take }) };
     }
+    case 'addPage':
+      return { kind, like: idText(raw.like), before: raw.before === null ? null : idText(raw.before) };
+    case 'duplicatePages':
+      return { kind, pages: idList(raw.pages) };
+    case 'addNumbers':
+      if (!Number.isInteger(raw.start)) return invalid();
+      return { kind, pages: idList(raw.pages), format: oneOf(raw.format, ...NUMBER_FORMATS), start: numberIn(raw.start, 0, 999_999), place: oneOf(raw.place, ...NUMBER_PLACES), size: numberIn(raw.size, 4, 72), color: colorOf(raw.color) };
+    case 'addWatermark': {
+      const text = textOf(raw.text, 200);
+      if (!text.trim() || /[\r\n]/.test(text)) return invalid('A watermark needs a text of one line.');
+      return { kind, pages: idList(raw.pages), text, color: colorOf(raw.color), opacity: opacityOf(raw.opacity), diagonal: flag(raw.diagonal), scale: numberIn(raw.scale, 0.1, 1), ...optional<{ picture: PdfTextPicture }>(raw, { picture: pictureOf }) };
+    }
+    case 'removeMarks':
+      return { kind, what: oneOf<PdfPageMark>(raw.what, 'numbers', 'watermark') };
   }
 }
 
@@ -2759,6 +3217,14 @@ function runOp(change: Change, op: PdfOp): void {
     case 'deletePages': return deletePages(change, op.pages);
     case 'movePages': return movePages(change, op.pages, op.before);
     case 'insertPages': return insertPages(change, op);
+    case 'addShape': return addShape(change, op);
+    case 'addStamp': return addStamp(change, op);
+    case 'addLink': return addLink(change, op);
+    case 'addPage': return addPage(change, op.like, op.before);
+    case 'duplicatePages': return duplicatePages(change, op.pages);
+    case 'addNumbers': return addNumbers(change, op);
+    case 'addWatermark': return addWatermark(change, op);
+    case 'removeMarks': return setMarks(change, op.what, new Set(), () => invalid());
   }
 }
 

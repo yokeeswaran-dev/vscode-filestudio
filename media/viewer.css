@@ -6583,6 +6583,12 @@ body.vscode-high-contrast-light #app.pdf-app {
   border: 1px solid color-mix(in srgb, var(--fs-ink) 35%, transparent);
   border-radius: 50%;
 }
+.pe-dot-fill {
+  border-radius: 4px;
+}
+.pe-dot-none {
+  background: linear-gradient(to top right, transparent calc(50% - 1px), #c42b1c calc(50% - 1px) calc(50% + 1px), transparent calc(50% + 1px)) white;
+}
 .pe-options .fv-icon-btn > .pe-dot + .fv-icon {
   margin-inline-start: 2px;
   color: var(--fs-muted);
@@ -6642,7 +6648,7 @@ body.vscode-high-contrast-light #app.pdf-app {
 .pe-fields {
   display: contents;
 }
-.pdf-app:is([data-tool='text'], [data-tool='ink'], [data-tool='note']) .pe-page {
+.pdf-app:is([data-tool='text'], [data-tool='ink'], [data-tool='note'], [data-tool='rect'], [data-tool='ellipse'], [data-tool='line'], [data-tool='arrow'], [data-tool='link']) .pe-page {
   pointer-events: auto;
   cursor: crosshair;
   touch-action: none;
@@ -6689,6 +6695,24 @@ body.vscode-high-contrast-light #app.pdf-app {
   outline: 2px dashed #005fb8;
   outline-offset: 2px;
 }
+/* Shapes lie under the other comments, so that a frame around them does not take their clicks. */
+.pe-shape {
+  z-index: -1;
+}
+.pdf-app[data-tool='select'] .pe-annot.pe-hollow:not(.pe-mark) {
+  pointer-events: none;
+}
+.pe-hit {
+  position: absolute;
+}
+.pdf-app[data-tool='select'] .pe-hit,
+.pdf-app[data-tool='select'] .pe-hollow .pe-handle {
+  pointer-events: auto;
+}
+/* A link has no look of its own: here it shows where it is. */
+.pe-annot-link:not([aria-pressed='true'], :focus-visible) {
+  outline: 1px dashed #005fb8;
+}
 .pe-handle {
   position: absolute;
   width: 11px;
@@ -6711,6 +6735,7 @@ body.vscode-high-contrast-light #app.pdf-app {
 .pe-handle-se { left: calc(100% + 3px); top: calc(100% + 3px); cursor: nwse-resize; }
 .pe-handle-w { left: -3px; top: 50%; cursor: ew-resize; }
 .pe-handle-e { left: calc(100% + 3px); top: 50%; cursor: ew-resize; }
+.pe-handle-end { cursor: crosshair; }
 
 /* What was done, until the page is drawn with it. */
 .pe-ghost {
@@ -6930,6 +6955,24 @@ select.pe-input {
   margin: 0;
   color: var(--fs-muted);
   line-height: 1.5;
+}
+.pe-dialog-error {
+  margin: 0;
+  color: var(--vscode-errorForeground, #c42b1c);
+  line-height: 1.5;
+}
+.pe-dialog-error:empty {
+  display: none;
+}
+.pe-check {
+  display: flex;
+  align-items: center;
+  gap: var(--fs-2);
+}
+.pe-wide,
+.pe-dialog-row > .fv-field:not([hidden]) {
+  flex: 1 1 160px;
+  min-width: 0;
 }
 .pe-dialog-row {
   display: flex;

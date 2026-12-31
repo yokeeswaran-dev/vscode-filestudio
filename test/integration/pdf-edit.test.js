@@ -150,4 +150,46 @@ suite('pdf editing', () => {
     assert.equal(h.isDirty(uri), false);
     assert.equal(Buffer.compare(fs.readFileSync(file), saved), 0);
   });
+
+  test('arrow, stamp, link, a copy of a page, page numbers: save; undo of VS Code', async () => {
+    const { uri, file, t, drawn } = await open('pdf-more.pdf');
+    const at = (x, y) => t.eval((x, y) => {
+      const r = document.querySelector('.pe-page').getBoundingClientRect();
+      return { cx: r.left + x * r.width, cy: r.top + y * r.width };
+    }, x, y);
+    await t.click('.pe-tools button', 'Add shape');
+    await t.click('.pe-menu [role^="menuitem"]', 'Arrow');
+    await t.drag(await at(0.55, 0.2), await at(0.7, 0.26));
+    await t.need('box', '.pe-annot-arrow');
+    await drawn();
+    await t.click('.pe-tools button', 'Add stamp');
+    await t.click('.pe-menu [role^="menuitem"]', 'Approved');
+    await t.need('box', '.pe-annot-stamp');
+    await drawn();
+    await t.press('Escape');
+    await t.click('.pe-tools button', 'Add link');
+    await t.drag(await at(0.75, 0.2), await at(0.9, 0.26));
+    await t.need('box', '.pe-dialog');
+    await t.type('example.org');
+    await t.press('Enter');
+    await t.need('box', '.pe-annot-link');
+    await drawn();
+    await t.click('.pe-tools button', 'Pages');
+    await t.need('box', '.pe-thumb canvas');
+    await t.click('.pe-thumb-item', 'Page 1');
+    await t.press('Control+d');
+    await h.waitFor(() => t.eval(() => document.querySelectorAll('.pe-thumb-item').length === 6), { message: 'the copy' });
+    await drawn();
+    await t.click('.pe-pages-bar button', 'Page numbers…');
+    await t.click('.pe-dialog-buttons button', 'Add');
+    await h.waitFor(() => t.eval(() => /Page 1 of 6/.test(document.querySelector('.pdfViewer .page .textLayer')?.textContent ?? '')), { message: 'the numbers' });
+    await h.save();
+    await h.waitFor(() => !h.isDirty(uri), { message: 'the save' });
+    const { pages, others } = await seen(file);
+    assert.equal(pages, 6);
+    for (const type of ['Line', 'Stamp', 'Link']) assert.ok(others.some(([is]) => is === type), `${type}: ${JSON.stringify(others)}`);
+    await vscode.commands.executeCommand('undo');
+    await h.waitFor(() => t.eval(() => !/Page 1 of 6/.test(document.querySelector('.pdfViewer .page .textLayer')?.textContent ?? '')), { message: 'the undo' });
+    assert.equal(h.isDirty(uri), true);
+  });
 });
