@@ -188,6 +188,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 #### Spreadsheets (`.xlsx`)
 
+- Workbooks made by other programs, such as openpyxl and the Open XML SDK, open with their pictures, charts, tables and notes.
+  Before, some of them did not open at all.
 - Auto Save: letters that you typed while two saves were running could stay out of the file, although the tab looked saved. This
   was also possible in 0.2.4.
 - Insert or delete rows or columns: a cell reference used as a limit of a colour scale, data bar or icon set (for example
