@@ -31,11 +31,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   bottom values, and values above or below the average, **rules with your own formula** (for example `=$B2>$D$1`), and also
   colour scales, data bars and icon sets. The cells are painted again after each edit, also when the rule reads other
   rows, other sheets or the result of a formula. Empty cells below and beside the data are painted too, when a rule
-  matches them. Date rules (for example "yesterday") are not shown yet. If FileStudio is not sure of the result of a rule,
+  matches them. Date rules (for example "yesterday") are shown too. You can **add, change and delete rules**. If FileStudio is not sure of the result of a rule,
   it does not draw it. See **Known limitations** in the README.
 - **Drop-down lists:** a cell with a list (data validation) has an arrow button. Click it, or press Alt+Down, and choose
-  a value. The list follows the cells it is read from, also after Replace All. The list only helps
-  you type: other values are not refused.
+  a value. The list follows the cells it is read from, also after Replace All.
+- **Data validation:** set which values a cell accepts, with a message. A wrong value is refused, or FileStudio asks first.
+- **Charts are shown** on their sheet and follow your edits. **Make a chart** from the selected cells, and change its type, title,
+  legend and data range. When you insert, delete or sort rows and columns, the charts and their data follow as in Excel.
+- **Pictures** are shown. Insert them, move and resize them, describe them for screen readers, or delete them.
+- **Cell notes:** add, change and delete them.
+- **Cut and paste** (Ctrl+X) moves cells in a sheet; formulas, notes, links and rules follow.
 - **Fill:** drag the corner of the selection, or press Ctrl+D (down) or Ctrl+R (right). Numbers and dates go on as a series, and
   formulas adjust. It works in CSV files too.
 - **Font and font size**, strikethrough (Ctrl+5) and a **format painter** that copies the look of cells to other cells.
@@ -49,6 +54,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Remove duplicate rows.** FileStudio tells you how many before it removes them.
 - Trim spaces, or change the selected cells to UPPER CASE or lower case.
 - Split a column at a separator, or join columns into one.
+- **Filter** the rows by the values of a column. The file does not change.
+- **Sort by up to eight columns** at once, each with its own order.
+- **Save a copy** as an Excel workbook, JSON or a Markdown table.
+- See the **facts of a column**, such as its count, sum, smallest and largest value.
+- Number the rows, and fill empty cells.
 
 #### Markdown (`.md`)
 
@@ -57,13 +67,20 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Edit: add, move, align and delete the rows and columns of a table from the menu.
 - Insert a **table of contents** with links to your headings, and update it with one click.
 - Text edit: **tidy the table** at the cursor, so that its columns line up.
+- **Save as one HTML file** that works offline, with its local pictures and diagrams inside.
+- Edit: **find and replace** (Ctrl+H), one match or all in one undo step.
+- Edit: the Insert menu has callouts, footnotes, formulas and eight diagram templates. A diagram is drawn while you type it.
+- **Check the links** of a document.
+- Edit: sort a table by a column, and paste cells from Excel as a table.
+- Edit: change the **front matter** in a small form.
 
 #### Word (`.docx`)
 
 - **Edit Word files.** The toolbar has two modes, **Preview** and **Edit**. Undo, redo and save work as in every VS Code tab.
   Only what you edit changes in the file, the new file is checked before it is written, and the first save keeps a copy of
   the original as `<name>.docx.bak`.
-- **Text:** type, delete, copy, cut and paste (as text). Input methods (for example Tamil or Japanese) and emoji work.
+- **Text:** type, delete, copy, cut and paste. **Paste keeps the format**, also from Word and web pages; Ctrl+Shift+V pastes only the
+  text. Input methods (for example Tamil or Japanese) and emoji work.
 - **Text format:** bold, italic, underline, strikethrough, font colour, highlight, size, font and **Clear format**.
 - **Paragraphs:** styles, alignment, indent and spacing. **Lists** with bullets or numbers, and levels.
 - **Find and Replace** with match case and whole word. **Replace all** is one undo step.
@@ -76,8 +93,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Merge and split table cells** (all text is kept), cell colours and borders.
 - **Superscript** (Ctrl+.), **subscript** (Ctrl+,), **format painter** (Ctrl+Alt+C, Ctrl+Alt+V) and **change case** (Shift+F3).
 - **Links, page breaks, horizontal lines, headers and footers.** The toolbar shows the **number of words**.
-- **Comments:** add (Ctrl+Alt+M), change and delete them. They are shown in a panel. **Tracked changes** are shown, and you can accept or reject one or all of them.
-- Not possible yet: text in text boxes, content controls and footnotes; answers to comments; crop or move a
+- **Comments:** add (Ctrl+Alt+M), change, answer, resolve and delete them. They are shown in a panel.
+- **Track changes:** your own typing, deleting and formatting are marked as changes. Accept or reject one or all of them.
+- Add, change and delete **footnotes and endnotes**.
+- Insert, update and delete a **table of contents**. Insert page numbers, the number of pages and today's date.
+- Not possible yet: text in text boxes and content controls; crop or move a
   picture freely. FileStudio keeps these parts as they are. Files with a password, a digital signature, macros or edit
   protection stay view-only.
 - New settings **FileStudio > Docx: Editing** (`fileStudio.docx.editing`) and **FileStudio > Docx: Backup On Save**
@@ -100,6 +120,16 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Add a **blank page** or **duplicate** pages.
 - **Pages:** turn, move and delete pages, insert pages from another PDF, and save some pages as a new PDF. The content of a
   deleted page is not shown any more, but it stays inside the file; FileStudio says so before it deletes.
+- **Bookmarks:** add, rename, move and delete them in the Outline panel.
+- **Comments panel:** all comments in one list. Search, filter, jump to one, and answer it.
+- **Merge** several PDFs and pictures into the open file, or **split** it into several new files.
+- **Crop** pages. What you cut off is hidden, not removed from the file.
+- **Make form fields:** text, check box, dropdown and a place for a signature.
+- Add a **header and a footer** with page number, date and file name.
+- Save a page as a **PNG picture**, or the text as a **.txt** file.
+- See and change the title, author, subject and keywords.
+- **Highlight all matches** of Find in one step.
+- **Flatten** comments and form fields, so that they become a part of the page.
 - The printed text of a PDF cannot be changed. Signed, encrypted and damaged files stay view-only, with the reason. See
   **Known limitations** in the README.
 
@@ -126,8 +156,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Make objects the **same size** as the first one you selected. Put text at the **top, middle or bottom** of a shape. Superscript
   and subscript.
 - **Crop a picture** with the mouse or the keyboard, and show the whole picture again at any time.
-- **Tables:** add and delete rows and columns, merge and split cells (all text is kept), and colour cells.
-- Not possible yet: change SmartArt, charts, equations, fields, animations, layouts
+- **Tables:** insert a table, add and delete rows and columns, merge and split cells (all text is kept), and colour cells.
+- **Slide show** with F5 (Shift+F5 from this slide), with keys, a laser pointer, a black screen, and a speaker view with notes and the
+  next slide.
+- Add, change and remove **links** on text and objects, to a web page, a mail address or a slide.
+- Dashed lines, arrow heads, transparency, shadows and many more shapes.
+- Insert **slides from another presentation**, with their own look or the look of this one.
+- Change the title, type and numbers of simple **charts**; the workbook inside the file changes with them.
+- Not possible yet: insert a chart, change SmartArt, equations, fields, animations, layouts
   and masters, and paste an object into another file. FileStudio keeps these parts as they are. Text
   that does not fit its box is not made smaller automatically: PowerPoint does it when you edit the text there. Files
   with a password, a digital signature or macros stay view-only.
@@ -147,6 +183,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Text in placeholders had the wrong size, colour or font in some presentations.
 - Space before and after a paragraph was about 80 times too big when the file gives it in percent.
 - Superscript and subscript have the smaller size of PowerPoint.
+- Presentations without a table style part open now.
 - A chart is drawn again when you open the file again after VS Code kept an empty FileStudio program file.
 
 #### Spreadsheets (`.xlsx`)
