@@ -1410,6 +1410,32 @@ body.vscode-high-contrast-light .fv-cf-icon {
   border-width: 1px;
 }
 
+/* The fill handle at the corner of the selection, and the range a drag of it reaches. */
+.fv-fill-handle {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid var(--fv-cell-bg);
+  background: var(--fv-accent);
+}
+
+.fv-scroller:has(.fv-cellbox) .fv-fill-handle {
+  display: none;
+}
+
+.fv-fill-to {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px dashed var(--fv-accent);
+}
+
+.fv-scroller.fv-over-fill {
+  cursor: crosshair;
+}
+
+.fv-scroller.fv-painting {
+  cursor: copy;
+}
+
 /* The cells that Find found. */
 .fv-found {
   position: absolute;
@@ -1671,6 +1697,10 @@ body.vscode-high-contrast-light .fv-cellbox[aria-readonly='false'] {
   white-space: nowrap;
 }
 
+.fv-tb-size {
+  width: 26px;
+}
+
 /* The line under the "A" and the bucket: the colour of the active cell. */
 .fv-tb-ink {
   fill: var(--fv-tb-ink, currentColor);
@@ -1913,6 +1943,11 @@ body.fv-resizing-row * {
 
 .fv-size-input {
   width: 100%;
+}
+
+.fv-size-caption {
+  color: var(--fs-muted);
+  font-size: 12px;
 }
 
 .fv-filter-buttons {

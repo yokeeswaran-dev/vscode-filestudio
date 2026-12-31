@@ -370,3 +370,15 @@ test('merge, clear formats and clear all with other edits: save, backup, restore
   assert.deepEqual([ws2.getCell('B2').isMerged, ws2.getCell('B2').border?.right?.style, ws2.getCell('A2').border?.right], [true, 'thin', undefined]);
   assert.deepEqual([ws2.getCell('D3').fill?.fgColor?.argb, ws2.getCell('E4').isMerged, ws2.getCell('E4').fill?.pattern ?? 'none'], ['FF00FF00', true, 'none']);
 });
+
+test('the edit options added later (fill, font, painter, sum, freeze, hide, link) with a structural edit: save, backup, restore and reopen show the same', async () => {
+  const rg = (r0, c0, r1 = r0, c1 = c0) => ({ r0, c0, r1, c1 });
+  const s = { sheetId: 's1' };
+  const wb = await runSaved(await bookBytes(), [
+    { kind: 'fill', ...s, from: rg(0, 0), to: rg(0, 0, 6, 0), mode: 'series' }, { kind: 'style', ...s, ranges: [rg(0, 0)], delta: { fontName: 'Georgia', fontSize: 20 } }, 'save',
+    { kind: 'formatPaint', ...s, from: rg(0, 0), to: rg(1, 0) }, { kind: 'autoSum', ...s, range: rg(7, 0) }, { kind: 'link', ...s, r: 9, c: 1, target: 'https://example.com' },
+    { kind: 'link', ...s, r: 10, c: 1, target: '#Data!A1' }, axis('insertRows', 's1', 0), { kind: 'freeze', ...s, rows: 1, cols: 0 }, { kind: 'hideLines', ...s, axis: 'row', lines: [[4, 5]], hidden: true },
+  ]);
+  const ws = wb.worksheets[0];
+  assert.deepEqual([ws.getCell('A3').font.name, ws.getCell('A9').value.formula, ws.getCell('B11').hyperlink, ws.views[0].ySplit, ws.getRow(6).hidden], ['Georgia', 'SUM(A2:A8)', 'https://example.com', 1, true]);
+});

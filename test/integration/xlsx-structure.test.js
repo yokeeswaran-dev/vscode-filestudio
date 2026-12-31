@@ -154,6 +154,17 @@ const KINDS = [
   ['sheetMove', [{ kind: 'sheetMove', sheetId: 's2', index: 0 }], [], (wb) => assert.deepEqual(wb.worksheets.map((w) => w.name), ['Two', 'Data'])],
   ['sheetHide', [{ kind: 'sheetHide', sheetId: 's2', hidden: true }], [], (wb) => assert.equal(wb.getWorksheet('Two').state, 'hidden')],
   ['tabColor', [{ kind: 'tabColor', sheetId: 's1', argb: 'FF00B050' }], [], (wb) => assert.equal(wb.getWorksheet('Data').properties.tabColor?.argb, 'FF00B050')],
+  ['fill', [{ kind: 'fill', sheetId: 's1', from: rg(3, 0, 4, 0), to: rg(3, 0, 7, 0), mode: 'auto' }], [], (wb) => assert.equal(wb.getWorksheet('Data').getCell('A8').value, 8)],
+  ['font', [{ kind: 'style', sheetId: 's1', ranges: [rg(0, 0)], delta: { fontName: 'Georgia', fontSize: 20 } }, { kind: 'style', sheetId: 's1', ranges: [rg(0, 0)], delta: { strike: true } }], [], (wb) => {
+    const { name, size, strike } = wb.getWorksheet('Data').getCell('A1').font;
+    assert.deepEqual([name, size, strike], ['Georgia', 20, true]);
+  }],
+  ['formatPaint', [{ kind: 'style', sheetId: 's1', ranges: [rg(0, 0)], delta: { bold: true } }, { kind: 'formatPaint', sheetId: 's1', from: rg(0, 0), to: rg(1, 0, 2, 0) }], [], (wb) => assert.equal(wb.getWorksheet('Data').getCell('A3').font.bold, true)],
+  ['paste values', [{ kind: 'setCells', sheetId: 's1', cells: [[6, 0, '=1+1']], values: true }], [], (wb) => assert.equal(wb.getWorksheet('Data').getCell('A7').value, '=1+1')],
+  ['autoSum', [{ kind: 'autoSum', sheetId: 's1', range: rg(5, 0) }], [], (wb) => assert.equal(wb.getWorksheet('Data').getCell('A6').value.result, 15)],
+  ['freeze', [{ kind: 'freeze', sheetId: 's1', rows: 1, cols: 1 }], [], (wb) => assert.equal(wb.getWorksheet('Data').views[0].topLeftCell, 'B2')],
+  ['hideLines', [{ kind: 'hideLines', sheetId: 's1', axis: 'row', lines: [[1, 2]], hidden: true }], [], (wb) => assert.equal(wb.getWorksheet('Data').getRow(3).hidden, true)],
+  ['link', [{ kind: 'link', sheetId: 's1', r: 0, c: 2, target: 'https://example.com' }], [], (wb) => assert.equal(wb.getWorksheet('Data').getCell('C1').hyperlink, 'https://example.com')],
 ];
 
 suite('xlsx structure edits (P4 S4)', () => {

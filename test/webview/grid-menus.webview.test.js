@@ -8,7 +8,7 @@
 const assert = require('node:assert/strict');
 const H = require('./harness');
 
-const ALL_KINDS = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll'];
+const ALL_KINDS = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill'];
 const TEXT = 'name,qty,note\napple,3,red\nbanana,12,yellow\ncherry,7,red\ndate,5,brown\n';
 
 /** A csv view whose host records edits and answers find. */
@@ -117,13 +117,13 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
       await g.goto('B3');
       await rightClick(g, 'cell', 2, 1);
       assert.deepEqual(await labels(view), [
-        'Copy', 'Paste', 'Insert 1 row above', 'Insert 1 row below', 'Insert 1 column left', 'Insert 1 column right', 'Delete 1 row', 'Delete 1 column', 'Clear contents', 'Sort A to Z', 'Sort Z to A',
+        'Copy', 'Paste', 'Insert 1 row above', 'Insert 1 row below', 'Insert 1 column left', 'Insert 1 column right', 'Delete 1 row', 'Delete 1 column', 'Clear contents', 'Fill down', 'Fill right', 'Continue series down', 'Continue series right', 'Sort A to Z', 'Sort Z to A',
       ]);
       const attrs = await view.eval(() => {
         const m = document.querySelector('.fv-ctx');
         return { role: m.getAttribute('role'), label: m.getAttribute('aria-label'), items: [...m.querySelectorAll('[role=menuitem]')].length, focus: document.activeElement?.querySelector('.fv-menu-label')?.textContent };
       });
-      assert.deepEqual(attrs, { role: 'menu', label: 'Cell menu', items: 11, focus: 'Copy' });
+      assert.deepEqual(attrs, { role: 'menu', label: 'Cell menu', items: 15, focus: 'Copy' });
       await p.keyboard.press('ArrowDown');
       await p.keyboard.press('ArrowUp');
       await p.keyboard.press('ArrowUp');

@@ -546,7 +546,7 @@ test('resize: hidden rows, size 0, too big, bad indexes', async () => {
   });
   blocked(model, { kind: 'resize', sheetId: 's1', axis: 'row', index: [1, 2], size: 30 }, 'unsupported', /hidden/i);
   blocked(model, { kind: 'resize', sheetId: 's1', axis: 'col', index: [2], size: 30 }, 'unsupported', /hidden/i);
-  blocked(model, { kind: 'resize', sheetId: 's1', axis: 'row', index: [0], size: 0 }, 'unsupported', /hide rows or columns/);
+  blocked(model, { kind: 'resize', sheetId: 's1', axis: 'row', index: [0], size: 0 }, 'unsupported', /Use Hide row in the cell menu/);
   for (const bad of [
     { axis: 'row', index: [0], size: 547 }, { axis: 'col', index: [0], size: 1786 }, { axis: 'row', index: [0], size: 2.5 },
     { axis: 'row', index: [MAX_ROWS], size: 20 }, { axis: 'col', index: [-1], size: 20 }, { axis: 'row', index: [], size: 20 },

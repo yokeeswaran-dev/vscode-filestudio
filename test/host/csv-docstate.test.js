@@ -92,7 +92,7 @@ test('init carries the version, the pinned delimiter, id "csv" and an editable s
   assert.equal(init.readOnly, !init.editState.editable, 'readOnly stays the opposite of editState.editable');
   const state = stateOf(opened);
   assert.equal(state.editable, true);
-  assert.deepEqual(state.kinds, ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll']);
+  assert.deepEqual(state.kinds, ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill']);
   const { msg } = await rowsOf(panel);
   assert.equal(msg.version, 1, 'rows carry the host version');
   assert.equal(msg.sheetId, 'csv');

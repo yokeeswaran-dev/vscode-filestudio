@@ -14,7 +14,7 @@ const { vscode, T, host, extensionUri, token, writeTmp, lastOf, waitFor, tick } 
 const api = host.createTestApi();
 const EDIT_TEXT = host.EDIT_TEXT;
 /** (0.2.2 S4) The kinds the xlsx editor offers. */
-const XLSX_KINDS = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor'];
+const XLSX_KINDS = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link'];
 
 beforeEach(() => T.reset());
 afterEach(() => {

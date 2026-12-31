@@ -31,12 +31,15 @@ const intents = (sheetId) => ({
   sheetMove: { kind: 'sheetMove', sheetId, index: 0 },
   sheetHide: { kind: 'sheetHide', sheetId, hidden: true },
   tabColor: { kind: 'tabColor', sheetId, argb: null },
+  fill: { kind: 'fill', sheetId, from: { r0: 0, c0: 0, r1: 0, c1: 0 }, to: { r0: 0, c0: 0, r1: 1, c1: 0 }, mode: 'auto' },
+  freeze: { kind: 'freeze', sheetId, rows: 1, cols: 0 },
+  link: { kind: 'link', sheetId, r: 0, c: 0, target: null },
   mdText: { kind: 'mdText', edits: [{ start: 0, end: 0, oldText: '', text: 'x' }] },
 });
 
 test('parseEditMessage ties the intent kind to the view kind', () => {
   const verdict = (name, view, sheetId) => parseEditMessage(edit(intents(sheetId)[name]), view);
-  const csvOk = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll'];
+  const csvOk = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill'];
   for (const name of Object.keys(intents('s1'))) {
     const isMd = name === 'mdText';
     assert.equal(verdict(name, 'sheet', 's1').ok, !isMd, `${name} from sheet`);

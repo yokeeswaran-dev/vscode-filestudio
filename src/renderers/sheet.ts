@@ -351,7 +351,8 @@ export interface CfPaint {
 /** What the webview asks for. Validated in parseWebviewMessage (shape + limits) and again by planEdit (meaning). */
 export type EditIntent =
   // ---- values (xlsx P2, csv P3) ----
-  | { kind: 'setCells'; sheetId: SheetId; cells: [r: number, c: number, text: string][] } // typing, paste, fill, replace one
+  /** `values` (0.2.5, xlsx): Paste values. The text gives the value alone: no format changes, a text that starts with '=' stays a text. */
+  | { kind: 'setCells'; sheetId: SheetId; cells: [r: number, c: number, text: string][]; values?: true } // typing, paste, fill, replace one
   | { kind: 'clear'; sheetId: SheetId; ranges: Range[]; what: 'contents' | 'formats' | 'all' } // csv: 'contents' only
   // ---- structure (csv P3, xlsx P4) ----
   | { kind: 'insertRows' | 'deleteRows' | 'insertCols' | 'deleteCols'; sheetId: SheetId; at: number; count: number }
@@ -362,6 +363,21 @@ export type EditIntent =
   | { kind: 'style'; sheetId: SheetId; ranges: Range[]; delta: StyleDelta; outline?: boolean }
   | { kind: 'merge' | 'unmerge'; sheetId: SheetId; range: Range }
   | { kind: 'resize'; sheetId: SheetId; axis: 'row' | 'col'; index: number[]; size: number | null } // px; null = default/auto height
+  /**
+   * (0.2.5) Fills `to` from the cells of `from` (inside `to`, which reaches past it on one side). 'auto' = Excel's fill handle
+   * (series, one number is copied), 'series' = one number counts up too, 'copy' = Ctrl+D / Ctrl+R. csv too.
+   */
+  | { kind: 'fill'; sheetId: SheetId; from: Range; to: Range; mode: 'auto' | 'copy' | 'series' }
+  /** (0.2.5) The formats of `from`, repeated over `to`. */
+  | { kind: 'formatPaint'; sheetId: SheetId; from: Range; to: Range }
+  /** (0.2.5) SUM formulas for the selected cells, placed as Excel's AutoSum does (planAutoSum). */
+  | { kind: 'autoSum'; sheetId: SheetId; range: Range }
+  /** (0.2.5) The first `rows` rows and `cols` columns stay in place while scrolling (0 and 0: unfreeze). */
+  | { kind: 'freeze'; sheetId: SheetId; rows: number; cols: number }
+  /** (0.2.5) Hides (shows) the rows / columns first..last of each entry. */
+  | { kind: 'hideLines'; sheetId: SheetId; axis: 'row' | 'col'; lines: [first: number, last: number][]; hidden: boolean }
+  /** (0.2.5) The link of a cell: a web or mail address, '#Sheet2!A1' / '#Name' in this workbook, null = no link. `text`: the text of the cell. */
+  | { kind: 'link'; sheetId: SheetId; r: number; c: number; target: string | null; text?: string }
   | { kind: 'sheetAdd'; index: number; name?: string }
   | { kind: 'sheetRename'; sheetId: SheetId; name: string }
   | { kind: 'sheetDelete' | 'sheetDuplicate'; sheetId: SheetId }
@@ -395,6 +411,10 @@ export interface StyleDelta {
   italic?: boolean;
   underline?: 'single' | 'double' | null;
   strike?: boolean;
+  /** (0.2.5) 1 to 31 characters. */
+  fontName?: string;
+  /** (0.2.5) Points: 1 to 409, in steps of 0.5. */
+  fontSize?: number;
   /** 'FFRRGGBB'. */
   fontColor?: string | null;
   /** 'FFRRGGBB'. */
@@ -544,8 +564,10 @@ export type PackageOp =
   | { kind: 'merge' | 'unmerge'; sheet: number; range: Range }
   | { kind: 'insertRows' | 'deleteRows' | 'insertCols' | 'deleteCols'; sheet: number; at: number; count: number }
   | { kind: 'sort'; sheet: number; range: Range; byRow: Int32Array } // new row range.r0+i <- old row range.r0+byRow[i]
-  | { kind: 'rowProps'; sheet: number; rows: number[]; height?: number | null; style?: StyleDelta[] } // points
-  | { kind: 'colProps'; sheet: number; cols: number[]; width?: number | null; style?: StyleDelta[] } // Excel char units
+  | { kind: 'rowProps'; sheet: number; rows: number[]; height?: number | null; style?: StyleDelta[]; auto?: true; hidden?: boolean } // points; auto (0.2.5): grown for a larger font, not a height of its own
+  | { kind: 'colProps'; sheet: number; cols: number[]; width?: number | null; style?: StyleDelta[]; hidden?: boolean } // Excel char units
+  | { kind: 'pane'; sheet: number; rows: number; cols: number } // (0.2.5) frozen rows and columns, 0 and 0 = none
+  | { kind: 'link'; sheet: number; cells: [r: number, c: number, target: string | null][] } // (0.2.5) hyperlinks of cells; null = none
   | { kind: 'sheetAdd'; sheet: number; name: string; index: number }
   | { kind: 'sheetRename'; sheet: number; name: string }
   | { kind: 'sheetDelete'; sheet: number }
@@ -5641,7 +5663,7 @@ export class WorkbookModel implements GridSource {
       wrap: !!st.align?.wrap,
       locked: this.cellLocked(ctx, base, rowId, colId),
       sharedMaster: sharedMaster && (!over || isStyleOnly(over)),
-      hasHyperlink: !!base && base._value.type === VT.Hyperlink,
+      hasHyperlink: this.linkOf(ctx, base, rowId, colId) !== undefined,
     };
   }
 
@@ -5742,7 +5764,7 @@ export class WorkbookModel implements GridSource {
     // Row properties (hidden) follow the row map; a row added by an edit is never hidden.
     const rowId = ctx.view.rowMap.get(r);
     const row = rowId < NEW_ROW_BASE ? ctx.ws._rows[rowId] : undefined;
-    return !!(row as { hidden?: boolean } | undefined)?.hidden;
+    return ctx.view.rowProps.get(rowId)?.hidden ?? !!(row as { hidden?: boolean } | undefined)?.hidden;
   }
 
   /**
@@ -5785,7 +5807,7 @@ export class WorkbookModel implements GridSource {
    */
   deriveStyle(base: number, deltas: readonly StyleDelta[]): number {
     const from = this.styleTable.styles[base] ?? {};
-    const next = styleWithDeltas(from, deltas);
+    const next = styleWithDeltas(from, deltas, this.defaultFont);
     return JSON.stringify(next) === JSON.stringify(from) ? base : this.styleTable.add(next);
   }
 
@@ -5923,7 +5945,7 @@ export class WorkbookModel implements GridSource {
       const column = colId < NEW_COL_BASE ? ctx.ws._columns?.[colId] : undefined;
       const set = ctx.view.colProps.get(colId)?.size;
       const width = column?.isCustomWidth ? column.width : undefined;
-      return { s: this.lineStyle(ctx, 'col', colId), size: set ?? (set === undefined && width !== undefined ? widthToPx(width) : undefined), width: set === undefined ? width : undefined, hidden: !!column?.hidden };
+      return { s: this.lineStyle(ctx, 'col', colId), size: set ?? (set === undefined && width !== undefined ? widthToPx(width) : undefined), width: set === undefined ? width : undefined, hidden: ctx.view.colProps.get(colId)?.hidden ?? !!column?.hidden };
     });
     if (left.hidden || right.hidden || left.s !== right.s || left.size !== right.size || left.width !== right.width) return undefined;
     return left.s === undefined && left.size === undefined ? undefined : { ...(left.s === undefined ? {} : { s: left.s }), ...(left.size === undefined ? {} : { size: left.size }) };
@@ -5990,6 +6012,11 @@ export class WorkbookModel implements GridSource {
     if (ctx.threadedNotes?.has(rowId * MAX_COLS + colId)) return true;
     const cell = rowId < NEW_ROW_BASE && colId < NEW_COL_BASE ? ctx.ws._rows[rowId]?._cells[colId] : undefined;
     return !!cell && !!noteText(cell);
+  }
+
+  /** (0.2.5) The number format shows a date or a time. */
+  isDateFormat(fmt: string): boolean {
+    return this.formatter.isDate(fmt);
   }
 
   /** True when the sheet's autofilter hides a row now (formatting whole rows / columns would reach hidden cells). */
@@ -6386,8 +6413,9 @@ export class WorkbookModel implements GridSource {
     const ctx = this.ctxOf(id);
     if (!ctx) return false;
     const rowId = ctx.view.rowMap.get(r);
-    const size = ctx.view.rowProps.get(rowId)?.size;
-    if (size === 0) return true;
+    const { size, hidden } = ctx.view.rowProps.get(rowId) ?? {};
+    if (size === 0 || hidden) return true;
+    if (hidden === false) return false;
     const row = rowId < NEW_ROW_BASE ? ctx.ws._rows[rowId] : undefined;
     return !!row && (!!row.hidden || (size === undefined && row.height === 0));
   }
@@ -6398,9 +6426,9 @@ export class WorkbookModel implements GridSource {
     const ctx = this.ctxOf(id);
     if (!ctx) return out;
     const props = ctx.view.rowProps;
-    for (const [rowId, p] of props) if (p.size === 0) out.add(rowId);
+    for (const [rowId, p] of props) if (p.size === 0 || p.hidden) out.add(rowId);
     ctx.ws._rows.forEach((row, rowId) => {
-      if (row && (row.hidden || (row.height === 0 && props.get(rowId)?.size === undefined))) out.add(rowId);
+      if (row && props.get(rowId)?.hidden !== false && (row.hidden || (row.height === 0 && props.get(rowId)?.size === undefined))) out.add(rowId);
     });
     return out;
   }
@@ -6551,6 +6579,7 @@ export class WorkbookModel implements GridSource {
         overRows: new Map([...v.overRows].map(([k, set]) => [k, new Set(set)])),
         rowProps: new Map(v.rowProps),
         colProps: new Map(v.colProps),
+        links: v.links && new Map(v.links),
         objects: { ...this.objectsNow(from) },
         props: v.props.tabColor === undefined ? { name } : { name, tabColor: v.props.tabColor },
         formulas: v.formulas ? new Map(v.formulas) : undefined,
@@ -6746,14 +6775,14 @@ export class WorkbookModel implements GridSource {
       out.f = displayFormula(o.f);
       const calc = res ? res.calc ?? this.staleMark() : o.calc ?? this.staleMark();
       if (calc) out.calc = calc;
-      const link = this.normalizeLink(hyperlinkFormulaTarget(out.f));
+      const link = this.normalizeLink(hyperlinkFormulaTarget(out.f)) ?? (ctx.view.links ? this.linkOf(ctx, cell, rowId, colId) : undefined);
       if (link) out.link = link;
     } else if (o.t === 'z' || o.v === undefined || o.v === null) {
       out = { c, t: 'z' };
     } else {
       out = this.overrideValueCell(c, o, fmt);
       // A hyperlink stays on its cell when the text is replaced (the link is a property of the cell).
-      const link = cell && cell._value.type === VT.Hyperlink ? this.normalizeLink(cell._value.model.hyperlink) : undefined;
+      const link = this.linkOf(ctx, cell, rowId, colId);
       if (link) out.link = link;
     }
     if (s) out.s = s;
@@ -6763,12 +6792,34 @@ export class WorkbookModel implements GridSource {
     return out;
   }
 
+  /** The link of a cell: what an edit set, else the loaded one. */
+  private linkOf(ctx: SheetContext, cell: XCell | undefined, rowId: number, colId: number): string | undefined {
+    const set = ctx.view.links?.get(cellKey(rowId, colId));
+    if (set !== undefined) return set === null ? undefined : this.normalizeLink(set);
+    return cell && cell._value.type === VT.Hyperlink ? this.normalizeLink(cell._value.model.hyperlink) : undefined;
+  }
+
+  /** (0.2.5) Sets the link of a cell by its ids (undefined = as loaded); answers what an edit had set before. */
+  setLink(id: SheetId, key: number, target: string | null | undefined): string | null | undefined {
+    const view = this.ctxOf(id)?.view;
+    if (!view) throw new Error('setLink: unknown sheet');
+    const prev = view.links?.get(key);
+    if (target === undefined) view.links?.delete(key);
+    else (view.links ??= new Map()).set(key, target);
+    return prev;
+  }
+
   /** (v0.2.2) A cell whose format an edit changed: the loaded content with the override's style (an empty cell shows only the style). */
   private styleOnlyCellData(ctx: SheetContext, cell: XCell | undefined, rowId: number, colId: number, c: number, o: CellOverride): CellData | undefined {
     const s = o.s ?? this.baseStyleIndex(ctx, cell, rowId, colId);
     // The loaded content, shown in the new style's number format.
     let out = cell ? this.safeCellData(cell, rowId, colId, ctx, s === this.styleTable.indexOf(cell.style) ? undefined : s) : undefined;
     if (!out) out = { c, t: 'z' };
+    if (ctx.view.links?.has(cellKey(rowId, colId))) {
+      const link = this.linkOf(ctx, cell, rowId, colId);
+      if (link) out.link = link;
+      else delete out.link;
+    }
     if (s) out.s = s;
     else delete out.s;
     // An empty cell in a formatted row / column is sent even with the default style: else the grid shows the line's format.
@@ -9142,6 +9193,8 @@ export interface SheetView {
    */
   rowProps: Map<number, LineProps>;
   colProps: Map<number, LineProps>;
+  /** (0.2.5) The links edits set, by cell key; null = taken away. */
+  links?: Map<number, string | null>;
   /** (v0.2.2, P4) Position-carrying objects changed by edits; an absent field = as loaded. */
   objects: Partial<SheetObjects>;
   /** (v0.2.2, P4) Sheet properties changed by edits (tab state, tab colour '#RRGGBB' or null = none); absent = as loaded. */
@@ -9159,6 +9212,10 @@ export interface SheetView {
 /** (v0.2.2) Size (px; null = the default) and format of one row or column, as an edit set it. */
 export interface LineProps {
   size?: number | null;
+  /** (0.2.5) `size` was not chosen: the row grew for a larger font. */
+  auto?: true;
+  /** (0.2.5) undefined = as loaded. */
+  hidden?: boolean;
   s?: number;
 }
 
@@ -9446,6 +9503,8 @@ export interface UndoData {
   formulaShift?: RefOp;
   /** (v0.2.2, S2b) Overlay entries before an edit that changes several sheets (formulas rewritten, Replace All). */
   overs?: [sheet: SheetId, key: number, prev: CellOverride | undefined][];
+  /** (0.2.5) Links an edit replaced (prev undefined = as loaded). */
+  links?: [sheet: SheetId, key: number, prev: string | null | undefined][];
   /** (v0.2.2, S2b) The defined names before the edit (prev undefined = as loaded). */
   names?: { prev: DefinedName[] | undefined };
   /** (v0.2.5) Results of formula cells whose content the edit replaced. */
@@ -9789,7 +9848,8 @@ function planSetCells(m: WorkbookModel, i: Extract<EditIntent, { kind: 'setCells
     }
     const st = m.cellState(sheetId, r, c);
     if (!st) return { invalid: EDIT_UNKNOWN_SHEET_TEXT };
-    const input = parseCellInput(text, { numFmt: st.numFmt, date1904, autoPercent: !multi });
+    let input = parseCellInput(text, { numFmt: i.values ? 'General' : st.numFmt, date1904, autoPercent: !multi });
+    if (i.values && input.kind === 'formula') input = { kind: 'text', text, quotePrefix: false };
     const patch: CellPatch = {};
     const deltas: StyleDelta[] = [];
     switch (input.kind) {
@@ -9798,15 +9858,15 @@ function planSetCells(m: WorkbookModel, i: Extract<EditIntent, { kind: 'setCells
         patch.value = null;
         break;
       case 'text': {
-        const wantWrap = input.text.includes('\n') && !st.wrap;
+        const wantWrap = !i.values && input.text.includes('\n') && !st.wrap;
         if (st.formula === undefined && st.value?.t === 's' && st.value.v === input.text && !wantWrap) continue;
         patch.value = { t: 's', v: input.text };
         if (wantWrap) deltas.push({ wrap: true });
-        if (input.quotePrefix) deltas.push({ quotePrefix: true });
+        if (input.quotePrefix && !i.values) deltas.push({ quotePrefix: true });
         break;
       }
       case 'number': {
-        const preset = st.numFmt === 'General' && input.numFmt ? input.numFmt : undefined;
+        const preset = !i.values && st.numFmt === 'General' && input.numFmt ? input.numFmt : undefined;
         if (st.formula === undefined && st.value?.t === 'n' && st.value.v === input.value && !preset) continue;
         patch.value = { t: 'n', v: input.value };
         if (preset) deltas.push({ numFmt: preset });
@@ -10071,7 +10131,7 @@ function invertEditNow(m: WorkbookModel, e: Edit): RowsChange {
 // (applyEdit) and whose `before` takes it back (invertEdit).
 
 /** The P4 kinds planned here (S2a). */
-const S2A_KINDS: ReadonlySet<string> = new Set(['style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetMove', 'sheetHide', 'tabColor']);
+const S2A_KINDS: ReadonlySet<string> = new Set(['style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link']);
 
 /** (v0.2.2) The P4 kinds of S2b: structure, sort, sheet rename / delete / duplicate, Replace All. */
 const S2B_KINDS: ReadonlySet<string> = new Set(['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'replaceAll']);
@@ -10112,6 +10172,18 @@ function planP4(m: WorkbookModel, i: EditIntent): PlanResult {
       return planUnmerge(m, i);
     case 'resize':
       return planResize(m, i);
+    case 'fill':
+      return planFill(m, i);
+    case 'formatPaint':
+      return planFormatPaint(m, i);
+    case 'autoSum':
+      return planAutoSum(m, i);
+    case 'freeze':
+      return planFreeze(m, i);
+    case 'hideLines':
+      return planHideLines(m, i);
+    case 'link':
+      return planLink(m, i);
     case 'sheetAdd':
     case 'sheetMove':
     case 'sheetHide':
@@ -10183,10 +10255,14 @@ export function expandToMerges(merges: readonly Range[], g: Range): Range {
 // ----- style -----
 
 const ARGB_TEXT_RE = /^[0-9A-Fa-f]{8}$/;
-const DELTA_KEYS: ReadonlySet<string> = new Set(['bold', 'italic', 'underline', 'strike', 'fontColor', 'fill', 'border', 'hAlign', 'vAlign', 'wrap', 'numFmt', 'quotePrefix']);
+const DELTA_KEYS: ReadonlySet<string> = new Set(['bold', 'italic', 'underline', 'strike', 'fontName', 'fontSize', 'fontColor', 'fill', 'border', 'hAlign', 'vAlign', 'wrap', 'numFmt', 'quotePrefix']);
 const BORDER_SIDE_STYLES: ReadonlySet<string> = new Set(['thin', 'medium', 'thick', 'dashed', 'dotted', 'double', 'hair']);
 /** C0 controls (but tab / line feed / carriage return) and U+FFFE / U+FFFF: XML cannot hold them. */
 const FORMAT_CODE_BAD_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/;
+
+/** Excel's limits: the characters of a font name and the points of a font size. */
+const MAX_FONT_NAME = 31;
+const MAX_FONT_SIZE = 409;
 
 /** A checked copy of a StyleDelta (colours in upper case), null when it changes nothing, or why it is not valid. */
 function checkStyleDelta(d: unknown): StyleDelta | null | string {
@@ -10209,6 +10285,14 @@ function checkStyleDelta(d: unknown): StyleDelta | null | string {
       case 'underline':
         if (v !== null && v !== 'single' && v !== 'double') return EDIT_BAD_REQUEST_TEXT;
         out.underline = v;
+        break;
+      case 'fontName':
+        if (typeof v !== 'string' || !v.trim() || v.length > MAX_FONT_NAME || FORMAT_CODE_BAD_RE.test(v) || /[\t\r\n]/.test(v) || hasLoneSurrogate(v)) return EDIT_BAD_REQUEST_TEXT;
+        out.fontName = v.trim();
+        break;
+      case 'fontSize':
+        if (typeof v !== 'number' || !(v >= 1 && v <= MAX_FONT_SIZE) || !Number.isInteger(v * 2)) return EDIT_BAD_REQUEST_TEXT;
+        out.fontSize = v;
         break;
       case 'fontColor':
       case 'fill': {
@@ -10260,7 +10344,7 @@ const argbToHex = (argb: string): string => `#${argb.slice(2).toUpperCase()}`;
  * A display style with deltas applied, as the file's xf will look (XLSX PATCH deriveXf): font flags / colour, solid fill or
  * none, border sides, alignment, wrap, number format. Keys in CellStyle order, empty parts dropped.
  */
-function styleWithDeltas(from: CellStyle, deltas: readonly StyleDelta[]): CellStyle {
+function styleWithDeltas(from: CellStyle, deltas: readonly StyleDelta[], defaultFont: { name: string; size: number }): CellStyle {
   const d = mergeStyleDeltas(deltas);
   const font: FontStyle = { ...from.font };
   const flag = (key: 'bold' | 'italic' | 'strike', on: boolean | undefined): void => {
@@ -10272,6 +10356,11 @@ function styleWithDeltas(from: CellStyle, deltas: readonly StyleDelta[]): CellSt
   flag('strike', d.strike);
   if (d.underline === null) delete font.underline;
   else if (d.underline) font.underline = d.underline;
+  // The workbook's own font is not kept in a style (StyleConverter.cellFont).
+  if (d.fontName === defaultFont.name) delete font.name;
+  else if (d.fontName) font.name = d.fontName;
+  if (d.fontSize === defaultFont.size) delete font.size;
+  else if (d.fontSize) font.size = d.fontSize;
   if (d.fontColor === null) delete font.color;
   else if (d.fontColor) font.color = argbToHex(d.fontColor);
   let fill = from.fill;
@@ -10320,6 +10409,19 @@ function extRuleRanges(m: WorkbookModel, sheetId: SheetId): { cf: Range[]; dv: R
     }
   }
   return out;
+}
+
+/** (0.2.5) Rows without a height of their own that are too low for a font size: they grow, as Excel does when it opens the file. */
+function rowsToGrow(m: WorkbookModel, sheetId: SheetId, rows: Iterable<number>, size: number): PackageOp | undefined {
+  const meta = m.sheetMeta(sheetId);
+  const view = m.viewOf(sheetId);
+  if (!meta || !view) return undefined;
+  const px = Math.min(MAX_ROW_PX, Math.ceil(ptToPx(size) * 1.3));
+  const low = [...rows].filter((r) => {
+    const set = view.rowProps.get(view.rowMap.get(r));
+    return !meta.rows[r]?.hidden && (meta.rows[r]?.h ?? meta.defaultRowHeight) < px && (set?.auto || !hasOwnSize(m, sheetId, true, r));
+  });
+  return low.length ? { kind: 'rowProps', sheet: sheetNumber(sheetId), rows: low.sort((a, b) => a - b), height: (px * 3) / 4, auto: true } : undefined;
 }
 
 /** The runs of such a text have their own fonts, which win over the format of the cell. */
@@ -10397,13 +10499,17 @@ function planStyle(m: WorkbookModel, i: Extract<EditIntent, { kind: 'style' }>):
     }
   }
   if (tooMany) return { invalid: EDIT_TOO_LARGE_TEXT };
-  if (['bold', 'italic', 'strike', 'underline', 'fontColor'].some((key) => key in delta)) {
+  if (['bold', 'italic', 'strike', 'underline', 'fontName', 'fontSize', 'fontColor'].some((key) => key in delta)) {
     const rich = new BlockCollector();
     for (const [r, c] of cells.values()) if (m.isRichTextAt(sheetId, r, c)) rich.add('unsupported', RICH_TEXT_FORMAT_TEXT, sheetWhere(m, sheetId, { r0: r, r1: r, c0: c, c1: c }));
     if (rich.any) return { blocked: rich.result() };
   }
   const sheet = sheetNumber(sheetId);
   const ops: PackageOp[] = [];
+  if (delta.fontSize) {
+    const taller = rowsToGrow(m, sheetId, new Set([...cells.values()].map(([r]) => r)), delta.fontSize);
+    if (taller) ops.push(taller);
+  }
   if (cells.size) ops.push({ kind: 'cells', sheet, cells: sortedCells(cells.values()) });
   if (rows.size) ops.push({ kind: 'rowProps', sheet, rows: [...rows].sort((a, b) => a - b), style: [delta] });
   if (cols.size) ops.push({ kind: 'colProps', sheet, cols: [...cols].sort((a, b) => a - b), style: [delta] });
@@ -10692,7 +10798,7 @@ function planResize(m: WorkbookModel, i: Extract<EditIntent, { kind: 'resize' }>
   const index = [...new Set(i.index)].sort((a, b) => a - b);
   const label = row ? 'Row height' : 'Column width';
   const where = (n: number): string => sheetWhere(m, sheetId, row ? { r0: n, r1: n, c0: 0, c1: 0 } : { r0: 0, r1: 0, c0: n, c1: n });
-  if (size === 0) return { blocked: [{ code: 'unsupported', message: 'FileStudio cannot hide rows or columns. Hide them in Excel.', where: [where(index[0])] }] };
+  if (size === 0) return { blocked: [{ code: 'unsupported', message: `Use Hide ${row ? 'row' : 'column'} in the cell menu instead of the size 0.`, where: [where(index[0])] }] };
   if (m.sheetProtected(sheetId)) return { blocked: [{ code: 'protected', message: 'The sheet is protected in Excel.', where: [where(index[0])] }] };
   if (row && m.isLazy(sheetId) && index.length > lazyTuning.maxRequestRows) return { blocked: [{ code: 'limit', message: LAZY_TOO_MANY_ROWS_TEXT, where: [where(index[0])] }] };
   const meta = m.sheetMeta(sheetId);
@@ -10703,7 +10809,7 @@ function planResize(m: WorkbookModel, i: Extract<EditIntent, { kind: 'resize' }>
   let changes = false;
   for (const n of index) {
     const info = infos[n] as (RowInfo & ColInfo) | undefined;
-    if (info?.hidden) blocks.add('unsupported', `Hidden ${row ? 'rows' : 'columns'} cannot be resized here. Unhide them in Excel first.`, where(n));
+    if (info?.hidden) blocks.add('unsupported', `Hidden ${row ? 'rows' : 'columns'} cannot be resized. Unhide them first.`, where(n));
     const now = (row ? info?.h : info?.w) ?? def;
     if (size === null ? (row ? info?.h : info?.w) !== undefined || hasOwnSize(m, sheetId, row, n) : now !== size) changes = true;
   }
@@ -11855,7 +11961,7 @@ function planSheetDuplicate(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sh
   const ob = m.objectsOf(sheetId);
   if (ob.tables.length) return { blocked: [{ code: 'unsupported', message: 'Sheets with tables or charts cannot be duplicated in FileStudio yet.', where: ob.tables.map((t) => `${q}!${rangeText(t.range)}`).slice(0, 12) }] };
   if (ob.images.length) return { blocked: [{ code: 'unsupported', message: 'Sheets with pictures cannot be duplicated in FileStudio yet.', where: [q] }] };
-  if (m.structureFacts?.sheetsWithRels?.has(sheetId)) return { blocked: [{ code: 'unsupported', message: 'Sheets with links, notes, drawings or printer settings cannot be duplicated in FileStudio yet.', where: [q] }] };
+  if (m.structureFacts?.sheetsWithRels?.has(sheetId) || m.viewOf(sheetId)?.links?.size) return { blocked: [{ code: 'unsupported', message: 'Sheets with links, notes, drawings or printer settings cannot be duplicated in FileStudio yet.', where: [q] }] };
   const own = (m.definedNamesNow() ?? []).filter((n) => n.local !== undefined && m.sheetIdOfLocal(n.local) === sheetId);
   if (own.length) return { blocked: [{ code: 'unsupported', message: 'This sheet has names of its own (such as a print area). Duplicate it in Excel.', where: own.map((n) => n.name).slice(0, 12) }] };
   // Excel gives the copy a sheet name for every workbook name that refers to the sheet (formulas there then read the copy).
@@ -12147,6 +12253,544 @@ function pasteFilterBlock(m: WorkbookModel, i: Extract<EditIntent, { kind: 'setC
   return blocks.any ? blocks.result() : undefined;
 }
 
+// ----- fill (0.2.5) -----
+// Fill handle, Ctrl+D, Ctrl+R. The rules are Excel's (AutoFill probe, Excel 16): each row / column of the source is split into
+// runs (numbers, dates, times, texts with a number, names of days / months, quarters); empty cells do not end a run, other
+// cells do. Numbers follow their trend line; other runs need equal steps, else they are copied.
+
+/** One source cell of a line: what a series can continue; 'copy' = copied and ends a run, 'empty' = copied, ends nothing. */
+export type FillItem = { t: 'n'; v: number; as?: 'date' | 'time' } | { t: 's'; v: string } | { t: 'copy' } | { t: 'empty' };
+
+const FILL_LISTS: Readonly<Record<string, readonly string[]>> = {
+  month: ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'],
+  mon: ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'],
+  day: ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'],
+  ddd: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
+};
+/** The number of a text this large or larger is copied, not counted. */
+const FILL_TEXT_MAX = 1e9;
+
+const ordinalSuffix = (n: number): string => (n % 100 >= 11 && n % 100 <= 13 ? 'th' : (['th', 'st', 'nd', 'rd'][n % 10] ?? 'th'));
+
+/** The ways to count a source cell up: a run holds cells that share a key. */
+interface FillWay {
+  key: string;
+  n: number;
+  /** The text of number n (texts only). */
+  text?: (n: number) => string;
+  /** The series starts again after this many steps. */
+  cycle?: number;
+}
+
+function fillWays(item: FillItem): FillWay[] {
+  if (item.t === 'n') return [{ key: item.as ?? 'n', n: item.v }];
+  if (item.t !== 's') return [];
+  const s = item.v;
+  const ways: FillWay[] = [];
+  for (const [key, list] of Object.entries(FILL_LISTS)) {
+    const n = list.indexOf(s.toLowerCase());
+    if (n < 0) continue;
+    const name = (at: number): string => (s === s.toUpperCase() ? list[at].toUpperCase() : s === s.toLowerCase() ? list[at] : list[at][0].toUpperCase() + list[at].slice(1));
+    ways.push({ key, n, cycle: list.length, text: name });
+  }
+  const quarter = /^(q|qtr|quarter)( ?)([1-4])$/i.exec(s);
+  if (quarter) ways.push({ key: `q ${quarter[1]}${quarter[2]}`, n: Number(quarter[3]) - 1, cycle: 4, text: (n) => `${quarter[1]}${quarter[2]}${n + 1}` });
+  const end = /\d+$/.exec(s);
+  const start = end ? null : /^(\d+)(st|nd|rd|th)?(?=\s|$)/i.exec(s);
+  const digits = end?.[0] ?? start?.[1];
+  if (digits !== undefined && Number(digits) < FILL_TEXT_MAX) {
+    const rest = end ? s.slice(0, end.index) : s.slice(start?.[0].length);
+    const width = digits.startsWith('0') ? digits.length : 1;
+    const suffix = start?.[2];
+    ways.push({
+      key: `${end ? 'end' : suffix ? 'ordinal' : 'start'} ${rest}`,
+      n: Number(digits),
+      text: (n) => {
+        const num = String(Math.abs(n)).padStart(width, '0'); // Excel counts through 0 without a sign
+        if (end) return rest + num;
+        const ord = suffix && ordinalSuffix(Math.abs(n));
+        return num + (suffix && ord ? (suffix === suffix.toUpperCase() ? ord.toUpperCase() : ord) : '') + rest;
+      },
+    });
+  }
+  return ways;
+}
+
+/** The step every pair of neighbours has, or undefined. */
+function equalStep(ns: readonly number[]): number | undefined {
+  const step = ns.length > 1 ? ns[1] - ns[0] : 1;
+  return ns.every((n, k) => !k || Math.abs(n - ns[k - 1] - step) < 1e-9) ? step : undefined;
+}
+
+/** Dates that are whole months apart on the same day (or all on the last day of a month): the date k steps after the first. */
+function monthSeries(ns: readonly number[], date1904: boolean): ((k: number) => number) | undefined {
+  try {
+    const at = ns.map((n) => calcYmd(n, date1904));
+    const time = ns[0] - Math.floor(ns[0]);
+    const step = equalStep(at.map((d) => d.y * 12 + d.m));
+    if (!step || ns.some((n) => Math.abs(n - Math.floor(n) - time) > 1e-9)) return undefined;
+    const lastDay = at.every((d) => d.d === calcMonthDays(d.y, d.m));
+    if (!lastDay && at.some((d) => d.d !== at[0].d)) return undefined;
+    const day = at.every((d) => d.d === at[0].d) ? at[0].d : 31;
+    return (k) => {
+      const months = at[0].y * 12 + at[0].m - 1 + k * step;
+      const [y, m] = [Math.floor(months / 12), (((months % 12) + 12) % 12) + 1];
+      return calcSerial(y, m, Math.min(day, calcMonthDays(y, m)), date1904) + time;
+    };
+  } catch (err) {
+    if (err instanceof Error) throw err;
+    return undefined; // not a date Excel knows (the calculation throws error values)
+  }
+}
+
+/** The value k steps after the first member of a run (k can be negative), or undefined = copy. */
+function runSeries(ns: readonly number[], as: string, date1904: boolean): ((k: number) => number) | undefined {
+  if (as === 'date' && ns.length > 1) {
+    const months = monthSeries(ns, date1904);
+    if (months) return months;
+  }
+  // 15 digits, as Excel shows and stores them; what is left of two equal numbers is 0.
+  const size = Math.max(...ns.map(Math.abs));
+  const clean = (v: number): number => (Math.abs(v) < size * 1e-14 ? 0 : Number(v.toPrecision(15)));
+  if (as === 'n' && ns.length > 2) {
+    const mean = (ns.length - 1) / 2;
+    const avg = ns.reduce((a, b) => a + b, 0) / ns.length;
+    const slope = ns.reduce((a, n, k) => a + (k - mean) * (n - avg), 0) / ns.reduce((a, _n, k) => a + (k - mean) ** 2, 0);
+    return (k) => clean(avg + (k - mean) * slope);
+  }
+  const step = ns.length === 1 && as === 'time' ? 1 / 24 : equalStep(ns);
+  return step === undefined ? undefined : (k) => clean(ns[0] + k * step);
+}
+
+/**
+ * The values that continue one line of source cells. The answer gives the value at position n (0 = the first source cell; before
+ * it: negative), or undefined = the source cell at n modulo the length is copied.
+ */
+export function fillSeries(items: readonly FillItem[], mode: 'auto' | 'copy' | 'series', date1904 = false): (n: number) => number | string | undefined {
+  const len = items.length;
+  const at = new Array<((cycle: number) => number | string | undefined) | undefined>(len);
+  const only = items[0];
+  if (mode === 'copy' || (mode === 'auto' && len === 1 && only.t === 'n' && !only.as)) return () => undefined;
+  const flush = (run: { i: number; ways: FillWay[] }[], keys: readonly string[]): void => {
+    if (!run.length) return;
+    const own = run.map(({ ways }) => ways.find((w) => w.key === keys[0]) as FillWay);
+    const { cycle } = own[0];
+    let ns = own.map((w) => w.n);
+    if (cycle) ns = ns.map((n, k) => (k ? ((((n - ns[k - 1]) % cycle) + cycle) % cycle) : n)).reduce<number[]>((out, d, k) => [...out, k ? out[k - 1] + d : d], []);
+    const series = runSeries(ns, own[0].text ? 'text' : keys[0], date1904);
+    if (!series) return;
+    // A text keeps the zeros of the widest number of its run.
+    const texter = own.reduce((a, b) => (a.text && b.text && b.text(0).length > a.text(0).length ? b : a)).text;
+    run.forEach(({ i }, k) => {
+      at[i] = (times) => {
+        const n = series(k + times * run.length);
+        return texter ? (own[k].cycle ? own[k] : { text: texter }).text?.(cycle ? ((n % cycle) + cycle) % cycle : n) : n;
+      };
+    });
+  };
+  let run: { i: number; ways: FillWay[] }[] = [];
+  let keys: string[] = [];
+  items.forEach((item, i) => {
+    if (item.t === 'empty') return;
+    const ways = fillWays(item);
+    const shared = keys.filter((key) => ways.some((w) => w.key === key));
+    if (!shared.length) {
+      flush(run, keys);
+      run = [];
+    }
+    keys = shared.length ? shared : ways.map((w) => w.key);
+    if (ways.length) run.push({ i, ways });
+  });
+  flush(run, keys);
+  return (n) => at[((n % len) + len) % len]?.(Math.floor(n / len));
+}
+
+/** The side of `from` that `to` reaches past, or undefined when the two do not make a fill. */
+function fillSide(from: Range, to: Range): 'down' | 'up' | 'right' | 'left' | undefined {
+  if (!isRange(from) || !isRange(to) || !inside(from, to)) return undefined;
+  const sides = ([['down', to.r1 > from.r1], ['up', to.r0 < from.r0], ['right', to.c1 > from.c1], ['left', to.c0 < from.c0]] as const).filter(([, on]) => on);
+  return sides.length === 1 ? sides[0][0] : undefined;
+}
+
+/** Calls `cell` for every target cell of a fill: its place, the source cell it copies, and its position in its line. */
+function forEachFillCell(from: Range, to: Range, side: 'down' | 'up' | 'right' | 'left', cell: (r: number, c: number, sr: number, sc: number, line: number, n: number) => void): void {
+  const down = side === 'down' || side === 'up';
+  const mod = (n: number, len: number): number => ((n % len) + len) % len;
+  for (let r = to.r0; r <= to.r1; r++) {
+    for (let c = to.c0; c <= to.c1; c++) {
+      if (r >= from.r0 && r <= from.r1 && c >= from.c0 && c <= from.c1) continue;
+      if (down) cell(r, c, from.r0 + mod(r - from.r0, from.r1 - from.r0 + 1), c, c - from.c0, r - from.r0);
+      else cell(r, c, r, from.c0 + mod(c - from.c0, from.c1 - from.c0 + 1), r - from.r0, c - from.c0);
+    }
+  }
+}
+
+/** The source cells of a fill, line by line (a line = a column when it fills down or up). */
+function fillLines<T>(from: Range, side: string, at: (r: number, c: number) => T): T[][] {
+  const [rows, cols] = [from.r1 - from.r0 + 1, from.c1 - from.c0 + 1];
+  const down = side === 'down' || side === 'up';
+  return Array.from({ length: down ? cols : rows }, (_x, line) => Array.from({ length: down ? rows : cols }, (_y, k) => (down ? at(from.r0 + k, from.c0 + line) : at(from.r0 + line, from.c0 + k))));
+}
+
+const isTimeFormat = (fmt: string): boolean => {
+  const code = fmt.replace(/"[^"]*"|\\./g, '');
+  return /[hs]/i.test(code) && !/[yd]/i.test(code.replace(/\[(?![hms]+\])[^\]]*\]/gi, ''));
+};
+
+function planFill(m: WorkbookModel, i: Extract<EditIntent, { kind: 'fill' }>): PlanResult {
+  const { sheetId, from, to, mode } = i;
+  const side = fillSide(from, to);
+  if (!side || (mode !== 'auto' && mode !== 'copy' && mode !== 'series')) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  if ((to.r1 - to.r0 + 1) * (to.c1 - to.c0 + 1) > MAX_EDIT_CELLS) return { invalid: EDIT_TOO_LARGE_TEXT };
+  const lazy = lazyRowsBlock(m, sheetId, [to]);
+  if (lazy) return { blocked: lazy };
+  const blocks = new BlockCollector();
+  const where = (r: number, c: number): string => sheetWhere(m, sheetId, { r0: r, c0: c, r1: r, c1: c });
+  for (const mg of m.mergesOf(sheetId)) if (overlaps(mg, to)) blocks.add('merge', `${rangeText(mg)} is a merged cell. Unmerge it before filling this range.`, sheetWhere(m, sheetId, mg));
+  for (let r = to.r0; r <= to.r1; r++) if (m.filterHidesRow(sheetId, r)) blocks.add('unsupported', 'Clear the filter before filling this range.', where(r, to.c0));
+  if (blocks.any) return { blocked: blocks.result() };
+  const lines = fillLines(from, side, (r, c) => m.cellState(sheetId, r, c));
+  const series = lines.map((line) => fillSeries(line.map((st): FillItem => {
+    if (!st || (st.value === undefined && st.formula === undefined)) return { t: 'empty' };
+    if (st.formula !== undefined || !st.value) return { t: 'copy' };
+    if (st.value.t === 's') return { t: 's', v: st.value.v };
+    if (st.value.t !== 'n') return { t: 'copy' };
+    return m.isDateFormat(st.numFmt) ? { t: 'n', v: st.value.v, as: isTimeFormat(st.numFmt) ? 'time' : 'date' } : { t: 'n', v: st.value.v };
+  }), mode, m.usesDate1904));
+  const sheetName = m.sheetNames()[m.sheetIndexOf(sheetId)];
+  const protectedSheet = m.sheetProtected(sheetId);
+  const planned = new Map<number, [number, number, CellPatch]>();
+  const separated = new Map<number, [number, number, CellPatch]>();
+  const down = side === 'down' || side === 'up';
+  forEachFillCell(from, to, side, (r, c, sr, sc, line, n) => {
+    const src = lines[line][down ? sr - from.r0 : sc - from.c0];
+    const st = m.cellState(sheetId, r, c);
+    if (!src || !st) return;
+    const content = st.value !== undefined || st.formula !== undefined;
+    const patch: CellPatch = { styleFrom: [sr, sc] };
+    if (src.formula !== undefined) {
+      const array = m.arrayRangeAt(sheetId, src.rowId, src.colId);
+      if (array) return blocks.add('array', `This cell is part of an array formula (${rangeText(array)}). Edit it in Excel.`, where(sr, sc));
+      const moved = fxTranslate(src.formula, r - sr, c - sc);
+      if (isShiftBlock(moved)) return blocks.add('ref', 'A formula cannot be filled here: it would use a cell outside the sheet.', where(r, c));
+      patch.formula = moved.text;
+      patch.cached = null;
+    } else {
+      const v = series[line](n);
+      if (typeof v === 'string' && v.length > MAX_CELL_TEXT) return blocks.add('limit', `This text is too long for a cell (max ${MAX_CELL_TEXT.toLocaleString('en-US')} characters).`, where(r, c));
+      patch.value = v === undefined ? (src.value ?? null) : typeof v === 'number' ? { t: 'n', v } : { t: 's', v };
+      if (patch.value === null && !content) {
+        if (st.style === src.style) return;
+        delete patch.value;
+      }
+    }
+    blockCell(m, sheetId, sheetName, protectedSheet, r, c, st, blocks);
+    if (st.sharedMaster) separateSharedFormula(m, sheetId, st, r, c, blocks, separated);
+    planned.set(st.key, [r, c, patch]);
+  });
+  if (blocks.any) return { blocked: blocks.result() };
+  if (!planned.size) return { noop: true };
+  for (const key of planned.keys()) separated.delete(key);
+  const sheet = sheetNumber(sheetId);
+  const ops: PackageOp[] = [];
+  if (separated.size) ops.push({ kind: 'cells', sheet, cells: sortedCells(separated.values()) });
+  ops.push({ kind: 'cells', sheet, cells: sortedCells(planned.values()) });
+  return { id: 0, kind: 'fill', sheetId, range: boxOf([...planned.values(), ...separated.values()]), label: `Fill ${rangeText(to)}`, structural: false, after: { ops } };
+}
+
+/** A fill in a delimited text, as the cells it writes. The cells are texts: a plain number and a date (2026-01-30) count up as in Excel. */
+export function csvFillCells(rows: readonly (readonly string[])[], i: Extract<EditIntent, { kind: 'fill' }>): [r: number, c: number, text: string][] {
+  const { from, to, mode } = i;
+  const side = fillSide(from, to);
+  if (!side) throw new Error(EDIT_BAD_REQUEST_TEXT);
+  const lines = fillLines(from, side, (r, c) => rows[r]?.[c] ?? '');
+  const isoDate = (s: string): number | undefined => (/^\d{4}-\d{2}-\d{2}$/.test(s) ? parseDateTimeText(s, false)?.value : undefined);
+  const series = lines.map((line) => fillSeries(line.map((s): FillItem => {
+    if (s === '') return { t: 'empty' };
+    if (/^-?(0|[1-9]\d{0,14})(\.\d{1,14})?$/.test(s)) return { t: 'n', v: Number(s) };
+    const date = isoDate(s);
+    if (date !== undefined) return { t: 'n', v: date, as: 'date' };
+    // Other dates, times and numbers (1,5  30/01/2026  9:30) would count up wrongly as texts.
+    return /\d[.,:]\d+$/.test(s) || (/^[\d\s.,:/+-]+$/.test(s) && !/^\d+$/.test(s)) ? { t: 'copy' } : { t: 's', v: s };
+  }), mode));
+  const out: [number, number, string][] = [];
+  const down = side === 'down' || side === 'up';
+  forEachFillCell(from, to, side, (r, c, sr, sc, line, n) => {
+    const src = lines[line][down ? sr - from.r0 : sc - from.c0];
+    const v = series[line](n);
+    if (typeof v !== 'number') return void out.push([r, c, v ?? src]);
+    if (isoDate(src) === undefined) return void out.push([r, c, String(v)]);
+    let text = src;
+    try {
+      const { y, m, d } = calcYmd(v, false);
+      text = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    } catch (err) {
+      if (err instanceof Error) throw err; // else: a date before 1900 is copied
+    }
+    out.push([r, c, text]);
+  });
+  return out;
+}
+
+// ----- format painter (0.2.5) -----
+
+function planFormatPaint(m: WorkbookModel, i: Extract<EditIntent, { kind: 'formatPaint' }>): PlanResult {
+  const sheetId = i.sheetId;
+  if ((i.to.r1 - i.to.r0 + 1) * (i.to.c1 - i.to.c0 + 1) > MAX_EDIT_CELLS) return { invalid: EDIT_TOO_LARGE_TEXT };
+  const merges = m.mergesOf(sheetId);
+  const to = expandToMerges(merges, i.to);
+  // A merged cell counts as one cell: the format of its first one.
+  const from = merges.some((mg) => sameRange(mg, i.from)) ? { ...i.from, r1: i.from.r0, c1: i.from.c0 } : i.from;
+  if (m.sheetProtected(sheetId)) return { blocked: [{ code: 'protected', message: 'The sheet is protected in Excel.', where: [sheetWhere(m, sheetId, to)] }] };
+  const lazy = lazyRowsBlock(m, sheetId, [from, to]);
+  if (lazy) return { blocked: lazy };
+  const [height, width] = [from.r1 - from.r0 + 1, from.c1 - from.c0 + 1];
+  const blocks = new BlockCollector();
+  const cells: [number, number, CellPatch][] = [];
+  const sizes = new Map<number, number>(); // the largest font of a target row
+  const { size: normal } = m.getMeta().defaultFont;
+  for (let r = to.r0; r <= to.r1; r++) {
+    if (m.filterHidesRow(sheetId, r)) continue;
+    for (let c = to.c0; c <= to.c1; c++) {
+      const [sr, sc] = [from.r0 + ((r - to.r0) % height), from.c0 + ((c - to.c0) % width)];
+      if (sr === r && sc === c) continue;
+      const where = sheetWhere(m, sheetId, { r0: r, r1: r, c0: c, c1: c });
+      if (r >= from.r0 && r <= from.r1 && c >= from.c0 && c <= from.c1) blocks.add('unsupported', 'These cells overlap the cells the format comes from. Select other cells.', where);
+      if (m.isRichTextAt(sheetId, r, c)) blocks.add('unsupported', RICH_TEXT_FORMAT_TEXT, where);
+      if (m.cellState(sheetId, r, c)?.style === m.cellState(sheetId, sr, sc)?.style) continue;
+      cells.push([r, c, { styleFrom: [sr, sc] }]);
+      sizes.set(r, Math.max(sizes.get(r) ?? 0, m.lookOf(sheetId, sr, sc).font?.size ?? normal));
+    }
+  }
+  if (blocks.any) return { blocked: blocks.result() };
+  if (!cells.length) return { noop: true };
+  const ops: PackageOp[] = [];
+  for (const size of new Set(sizes.values())) {
+    const taller = rowsToGrow(m, sheetId, [...sizes].flatMap(([r, z]) => (z === size ? [r] : [])), size);
+    if (taller) ops.push(taller);
+  }
+  const sheet = sheetNumber(sheetId);
+  ops.push({ kind: 'cells', sheet, cells });
+  return { id: 0, kind: 'formatPaint', sheetId, range: to, label: 'Copy format', structural: false, after: { ops } };
+}
+
+// ----- AutoSum (0.2.5) -----
+
+/** The rows above an empty cell that AutoSum looks at in a big sheet (they are loaded for it). */
+export const AUTOSUM_LAZY_ROWS = 5000;
+
+/**
+ * One empty cell: the numbers above it, else on its left. Cells with an empty last row / column: the sums go there; without one,
+ * below them (one row: on the right).
+ */
+function planAutoSum(m: WorkbookModel, i: Extract<EditIntent, { kind: 'autoSum' }>): PlanResult {
+  const { sheetId, range: g } = i;
+  const meta = m.sheetMeta(sheetId);
+  if (!meta) return { invalid: EDIT_UNKNOWN_SHEET_TEXT };
+  if ((g.r1 - g.r0 + 1) * (g.c1 - g.c0 + 1) > MAX_EDIT_CELLS) return { invalid: EDIT_TOO_LARGE_TEXT };
+  const lazy = lazyRowsBlock(m, sheetId, [g]);
+  if (lazy) return { blocked: lazy };
+  const refuse = (message: string): PlanResult => ({ blocked: [{ code: 'unsupported', message, where: [sheetWhere(m, sheetId, g)] }] });
+  const isEmpty = (r: number, c: number): boolean => {
+    const st = m.cellState(sheetId, r, c);
+    return !st || (st.value === undefined && st.formula === undefined);
+  };
+  // A formula without a result yet can be a number.
+  const isNumber = (r: number, c: number): boolean => {
+    const st = m.cellState(sheetId, r, c);
+    return st?.value ? st.value.t === 'n' : st?.formula !== undefined;
+  };
+  const targets: [r: number, c: number, from: Range][] = [];
+  let tooFar = false;
+  /** The numbers before (r, c) in its column (`up`) or row; empty cells between them and the cell are part of the range. */
+  const before = (r: number, c: number, up: boolean): Range | undefined => {
+    const has = (test: typeof isEmpty, k: number): boolean => (up ? test(k, c) : test(r, k));
+    const stop = up && m.isLazy(sheetId) ? Math.max(0, r - AUTOSUM_LAZY_ROWS) : 0;
+    let k = up ? Math.min(r, meta.rowCount) - 1 : Math.min(c, meta.colCount) - 1;
+    while (k >= stop && has(isEmpty, k)) k--;
+    if (k < stop || !has(isNumber, k)) return undefined;
+    while (k > stop && has(isNumber, k - 1)) k--;
+    if (k === stop && stop > 0) tooFar = true;
+    return up ? { r0: k, r1: r - 1, c0: c, c1: c } : { r0: r, r1: r, c0: k, c1: c - 1 };
+  };
+  const add = (r: number, c: number, from: Range | undefined): void => {
+    if (from) targets.push([r, c, from]);
+  };
+  const rows = Array.from({ length: g.r1 - g.r0 + 1 }, (_, k) => g.r0 + k);
+  const cols = Array.from({ length: g.c1 - g.c0 + 1 }, (_, k) => g.c0 + k);
+  const one = (rows.length === 1 && cols.length === 1) || m.mergesOf(sheetId).some((mg) => sameRange(mg, g));
+  if (one) {
+    if (!isEmpty(g.r0, g.c0)) return refuse('Select an empty cell for the sum, or the cells to add up.');
+    const sideFirst = !(g.r0 > 0 && isNumber(g.r0 - 1, g.c0)) && g.c0 > 0 && isNumber(g.r0, g.c0 - 1);
+    add(g.r0, g.c0, before(g.r0, g.c0, !sideFirst) ?? before(g.r0, g.c0, sideFirst));
+  } else {
+    const lastRow = rows.length > 1 && cols.every((c) => isEmpty(g.r1, c));
+    const lastCol = cols.length > 1 && rows.every((r) => isEmpty(r, g.c1));
+    if (rows.every((r) => cols.every((c) => isEmpty(r, c)))) {
+      if (rows.length === 1) for (const c of cols) add(g.r0, c, before(g.r0, c, true));
+      else if (cols.length === 1) for (const r of rows) add(r, g.c0, before(r, g.c0, false));
+    } else {
+      const d = { ...g, r1: lastRow ? g.r1 - 1 : g.r1, c1: lastCol ? g.c1 - 1 : g.c1 };
+      const sumRow = lastRow ? g.r1 : !lastCol && rows.length > 1 ? g.r1 + 1 : -1;
+      const sumCol = lastCol ? g.c1 : !lastRow && rows.length === 1 ? g.c1 + 1 : -1;
+      if (sumRow >= MAX_ROWS || sumCol >= MAX_COLS) return refuse('There is no room for the sum: it would go past the end of the sheet.');
+      if (sumRow >= 0) for (const c of cols) if (c <= d.c1 && rows.some((r) => r <= d.r1 && isNumber(r, c))) add(sumRow, c, { r0: d.r0, r1: d.r1, c0: c, c1: c });
+      if (sumCol >= 0) for (const r of rows) if (r <= d.r1 && cols.some((c) => c <= d.c1 && isNumber(r, c))) add(r, sumCol, { r0: r, r1: r, c0: d.c0, c1: d.c1 });
+      if (sumRow >= 0 && sumCol >= 0 && targets.length) add(sumRow, sumCol, { r0: sumRow, r1: sumRow, c0: d.c0, c1: d.c1 });
+    }
+  }
+  if (tooFar) return refuse('Too many numbers above this cell in a large sheet. Type the SUM formula.');
+  if (!targets.length) return refuse('There are no numbers here to add up.');
+  const blocks = new BlockCollector();
+  const sheetName = m.sheetNames()[m.sheetIndexOf(sheetId)];
+  const filtered = m.filterHidesSomeRow(sheetId);
+  const cells = targets.map(([r, c, from]): [number, number, CellPatch] => {
+    const where = sheetWhere(m, sheetId, { r0: r, r1: r, c0: c, c1: c });
+    const st = m.cellState(sheetId, r, c);
+    const merge = m.mergeAt(sheetId, r, c);
+    if (!isEmpty(r, c)) blocks.add('unsupported', 'The cells for the sums are not empty.', where);
+    if (merge && (merge.r0 !== r || merge.c0 !== c)) blocks.add('merge', `${rangeText(merge)} is a merged cell. Unmerge it before adding a sum here.`, where);
+    if (m.filterHidesRow(sheetId, r)) blocks.add('unsupported', 'Clear the filter before adding a sum in a hidden row.', where);
+    if (st) blockCell(m, sheetId, sheetName, m.sheetProtected(sheetId), r, c, st, blocks);
+    // Excel: a filtered list adds up its visible rows; the sum takes the number format of the numbers.
+    const patch: CellPatch = { formula: filtered && from.r1 > from.r0 ? `SUBTOTAL(9,${rangeText(from)})` : `SUM(${rangeText(from)})`, cached: null };
+    const numFmt = m.cellState(sheetId, from.r0, from.c0)?.numFmt;
+    if (st?.numFmt === 'General' && numFmt && numFmt !== 'General' && numFmt !== '@') patch.style = [{ numFmt }];
+    return [r, c, patch];
+  });
+  if (blocks.any) return { blocked: blocks.result() };
+  return { id: 0, kind: 'autoSum', sheetId, range: boxOf(cells), label: 'AutoSum', structural: false, after: { ops: [{ kind: 'cells', sheet: sheetNumber(sheetId), cells: sortedCells(cells) }] } };
+}
+
+// ----- freeze, hide (0.2.5) -----
+
+function planFreeze(m: WorkbookModel, i: Extract<EditIntent, { kind: 'freeze' }>): PlanResult {
+  const { sheetId, rows, cols } = i;
+  const meta = m.sheetMeta(sheetId);
+  if (!meta) return { invalid: EDIT_UNKNOWN_SHEET_TEXT };
+  if (!Number.isInteger(rows) || !Number.isInteger(cols) || rows < 0 || cols < 0 || rows >= MAX_ROWS || cols >= MAX_COLS) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  if (meta.frozen.rows === rows && meta.frozen.cols === cols) return { noop: true };
+  return { id: 0, kind: 'freeze', sheetId, range: null, label: rows || cols ? 'Freeze panes' : 'Unfreeze panes', structural: false, after: { ops: [{ kind: 'pane', sheet: sheetNumber(sheetId), rows, cols }] } };
+}
+
+/** The most rows one Hide writes (a row that is not in the file gets its own <row>). */
+const MAX_HIDE_ROWS = 100_000;
+
+function planHideLines(m: WorkbookModel, i: Extract<EditIntent, { kind: 'hideLines' }>): PlanResult {
+  const { sheetId, lines, hidden } = i;
+  const row = i.axis === 'row';
+  const max = row ? MAX_ROWS : MAX_COLS;
+  const meta = m.sheetMeta(sheetId);
+  if (!meta) return { invalid: EDIT_UNKNOWN_SHEET_TEXT };
+  if (!Array.isArray(lines) || !lines.length || !lines.every((l) => Array.isArray(l) && Number.isInteger(l[0]) && Number.isInteger(l[1]) && l[0] >= 0 && l[1] >= l[0] && l[1] < max)) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const infos: Record<number, RowInfo & ColInfo> = row ? meta.rows : meta.cols;
+  const name = row ? 'rows' : 'columns';
+  const where = (n: number): string => sheetWhere(m, sheetId, row ? { r0: n, r1: n, c0: 0, c1: 0 } : { r0: 0, r1: 0, c0: n, c1: n });
+  const refuse = (code: BlockReason['code'], message: string, n: number): PlanResult => ({ blocked: [{ code, message, where: [where(n)] }] });
+  if (m.sheetProtected(sheetId)) return refuse('protected', 'The sheet is protected in Excel.', lines[0][0]);
+  const inside = (n: number): boolean => lines.some(([a, b]) => n >= a && n <= b);
+  const now = Object.keys(infos).map(Number).filter((n) => infos[n].hidden);
+  const picked = new Set<number>();
+  if (hidden) {
+    const limit = row ? (m.isLazy(sheetId) ? lazyTuning.maxRequestRows : MAX_HIDE_ROWS) : MAX_COLS;
+    for (const [a, b] of lines) {
+      if (b - a >= limit) return refuse('limit', `Too many rows to hide at once (max ${limit.toLocaleString('en-US')}).`, a);
+      for (let n = a; n <= b; n++) if (!infos[n]?.hidden) picked.add(n);
+      if (picked.size > limit) return refuse('limit', `Too many rows to hide at once (max ${limit.toLocaleString('en-US')}).`, a);
+    }
+    if (picked.size + now.length >= max) return refuse('unsupported', `A sheet needs at least one visible ${row ? 'row' : 'column'}.`, lines[0][0]);
+  } else {
+    const filtered = row && !!m.objectsOf(sheetId).filterCols?.length;
+    for (const n of now) {
+      if (!inside(n)) continue;
+      if (filtered && m.filterHidesRow(sheetId, n)) return refuse('unsupported', 'A filter hides these rows. Clear the filter instead.', n);
+      picked.add(n);
+    }
+  }
+  if (!picked.size) return { noop: true };
+  const all = [...picked].sort((a, b) => a - b);
+  // A height / width of 0 hides a line too: it gets the default size again.
+  const flat = hidden ? [] : all.filter((n) => (row ? infos[n].h : infos[n].w) === 0);
+  const rest = flat.length ? all.filter((n) => !flat.includes(n)) : all;
+  const sheet = sheetNumber(sheetId);
+  const ops: PackageOp[] = [];
+  if (rest.length) ops.push(row ? { kind: 'rowProps', sheet, rows: rest, hidden } : { kind: 'colProps', sheet, cols: rest, hidden });
+  if (flat.length) ops.push(row ? { kind: 'rowProps', sheet, rows: flat, height: null, hidden } : { kind: 'colProps', sheet, cols: flat, width: null, hidden });
+  return { id: 0, kind: 'hideLines', sheetId, range: null, label: `${hidden ? 'Hide' : 'Unhide'} ${name}`, structural: false, after: { ops } };
+}
+
+// ----- link (0.2.5) -----
+
+/** Excel's limit for an address. */
+const MAX_LINK = 2079;
+
+/** The target as the file gets it, or why it is not a link FileStudio writes. */
+function checkLinkTarget(m: WorkbookModel, typed: string): { target: string } | string {
+  const bad = 'Type a web address (https://…), a mail address, or a place in this workbook such as #Sheet2!A1.';
+  const text = typed.trim().replace(/ /g, '%20');
+  if (!text || text.length > MAX_LINK || FORMAT_CODE_BAD_RE.test(text) || /[\t\r\n<>"]/.test(text) || hasLoneSurrogate(text)) return bad;
+  const inside = typed.trim().replace(/^#/, '');
+  const place = /^(?:'((?:[^']|'')+)'|([^'!]+))!\$?[A-Z]{1,3}\$?\d{1,7}(?::\$?[A-Z]{1,3}\$?\d{1,7})?$/i.exec(inside);
+  if (place && !/^[a-z]+:/i.test(inside)) {
+    const name = (place[1] ?? place[2]).replace(/''/g, "'");
+    const sheet = m.sheetNames().find((x) => x.toLowerCase() === name.toLowerCase());
+    return sheet === undefined ? `There is no sheet “${name}” in this workbook.` : { target: `#${quoteSheetForRef(sheet)}${inside.slice(inside.lastIndexOf('!')).toUpperCase()}` };
+  }
+  if (text.startsWith('#')) {
+    const names = m.definedNamesNow() ?? [];
+    return names.some((x) => x.name.toLowerCase() === inside.toLowerCase()) ? { target: `#${inside}` } : bad;
+  }
+  if (/^[^\s@/:]+@[^\s@/:]+\.[^\s@/:]+$/.test(text)) return { target: `mailto:${text}` };
+  const url = /^(https?:\/\/|mailto:)/i.test(text) ? text : /^[\w-]+(\.[\w-]+)+([/?#:]|$)/.test(text) ? `https://${text}` : '';
+  try {
+    if (url && (/^mailto:.+/i.test(url) || new URL(url).hostname)) return { target: url };
+  } catch {
+    // not an address
+  }
+  return bad;
+}
+
+/** The look Excel gives a new link. */
+const LINK_STYLE: StyleDelta = { underline: 'single', fontColor: 'FF0563C1' };
+
+function planLink(m: WorkbookModel, i: Extract<EditIntent, { kind: 'link' }>): PlanResult {
+  const sheetId = i.sheetId;
+  if (!Number.isInteger(i.r) || !Number.isInteger(i.c) || i.r < 0 || i.c < 0 || i.r >= MAX_ROWS || i.c >= MAX_COLS) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const merge = m.mergeAt(sheetId, i.r, i.c);
+  const [r, c] = merge ? [merge.r0, merge.c0] : [i.r, i.c];
+  const cell: Range = { r0: r, r1: r, c0: c, c1: c };
+  const st = m.cellState(sheetId, r, c);
+  if (!st) return { invalid: EDIT_UNKNOWN_SHEET_TEXT };
+  const refuse = (code: BlockReason['code'], message: string): PlanResult => ({ blocked: [{ code, message, where: [sheetWhere(m, sheetId, cell)] }] });
+  if (st.formula !== undefined && hyperlinkFormulaTarget(st.formula) !== undefined) return refuse('unsupported', 'This link comes from the HYPERLINK formula of the cell. Edit the formula.');
+  if (i.target === null && !st.hasHyperlink) return { noop: true };
+  // The loader shows only the text of a link cell: the formula would be gone from the grid after reopening.
+  if (i.target !== null && st.formula !== undefined) return refuse('unsupported', 'A cell with a formula cannot get a link here. Use the HYPERLINK function in the formula.');
+  // The links of a sheet are read with the whole sheet: a big sheet would be slow to open afterwards.
+  if (m.isLazy(sheetId)) return refuse('limit', 'Links in a large sheet cannot be changed here. Change them in Excel.');
+  const blocks = new BlockCollector();
+  blockCell(m, sheetId, m.sheetNames()[m.sheetIndexOf(sheetId)], m.sheetProtected(sheetId), r, c, st, blocks);
+  if (blocks.any) return { blocked: blocks.result() };
+  let target: string | null = null;
+  if (i.target !== null) {
+    const checked = checkLinkTarget(m, i.target);
+    if (typeof checked === 'string') return { invalid: checked };
+    target = checked.target;
+  }
+  const isText = st.formula === undefined && (st.value === undefined || st.value.t === 's');
+  const old = st.value?.t === 's' ? st.value.v : '';
+  const text = !isText || target === null ? old : i.text?.trim() ? i.text : old || target.replace(/^(#|mailto:)/, '');
+  if (text.length > MAX_CELL_TEXT || hasLoneSurrogate(text)) return { invalid: EDIT_BAD_TEXT };
+  const patch: CellPatch = {};
+  if (isText && text !== old) patch.value = { t: 's', v: text };
+  // Rich text keeps the fonts of its runs, and a changed link the look the user gave it.
+  if (target === null) patch.style = [{ underline: null, fontColor: null }];
+  else if (!st.hasHyperlink && !(isText && text === old && m.isRichTextAt(sheetId, r, c))) patch.style = [LINK_STYLE];
+  else patch.styleFrom = [r, c];
+  const sheet = sheetNumber(sheetId);
+  return { id: 0, kind: 'link', sheetId, range: cell, label: target === null ? 'Remove link' : 'Link', structural: false, after: { ops: [{ kind: 'link', sheet, cells: [[r, c, target]] }, { kind: 'cells', sheet, cells: [[r, c, patch]] }] } };
+}
+
 // ----- P4 apply / invert -----
 
 /** Meta of a row / column map entry, merged with what edits set (S2a: positions = ids; S2b maps moved ids). */
@@ -12170,6 +12814,8 @@ function withLineProps<T extends RowInfo | ColInfo>(infos: Record<number, T>, pr
       if (p.size === null || p.size === defaultPx) delete info[sizeKey];
       else info[sizeKey] = p.size;
     }
+    if (p.hidden) info.hidden = true;
+    else if (p.hidden === false) delete info.hidden;
     if (p.s !== undefined) {
       if (p.s && id < styleLimit) info.s = p.s;
       else delete info.s;
@@ -12243,6 +12889,7 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
   }
   const cellsBefore: [number, CellOverride | undefined][] = [];
   const props: NonNullable<UndoData['props']> = [];
+  const links: NonNullable<UndoData['links']> = [];
   const objects: NonNullable<UndoData['objects']> = [];
   let sheets: SheetListSnapshot | undefined;
   const touched = new Set<SheetId>();
@@ -12361,6 +13008,28 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
         meta = true;
         break;
       }
+      case 'link': {
+        const id = sheetIdOfOp(op);
+        const view = m.viewOf(id);
+        if (!view) throw new Error('applyEdit: unknown sheet');
+        for (const [r, c, target] of op.cells) {
+          const key = cellKey(view.contentMap.get(r), view.colMap.get(c));
+          const prev = m.setLink(id, key, target);
+          if (record) links.push([id, key, prev]);
+        }
+        touched.add(id);
+        break;
+      }
+      case 'pane': {
+        const id = sheetIdOfOp(op);
+        const view = m.viewOf(id);
+        if (!view) throw new Error('applyEdit: unknown sheet');
+        if (record) objects.push([id, { pane: view.objects.pane }]);
+        m.setObjects(id, { pane: op.rows || op.cols ? { xSplit: op.cols, ySplit: op.rows, topLeft: { r: op.rows, c: op.cols } } : null });
+        touched.add(id);
+        meta = true;
+        break;
+      }
       case 'rowProps':
       case 'colProps': {
         const id = sheetIdOfOp(op);
@@ -12376,7 +13045,12 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
           const prev = store.get(lineId);
           if (record) props.push([id, row ? 'row' : 'col', lineId, prev]);
           const next: LineProps = { ...prev };
-          if (size !== undefined) next.size = size === null ? null : row ? ptToPx(size) : widthToPx(size);
+          if (size !== undefined) {
+            next.size = size === null ? null : row ? ptToPx(size) : widthToPx(size);
+            if (op.kind === 'rowProps' && op.auto) next.auto = true;
+            else delete next.auto;
+          }
+          if (op.hidden !== undefined) next.hidden = op.hidden;
           if (op.style?.length) next.s = m.deriveStyle(m.lineStyleOf(id, row ? 'row' : 'col', lineId) ?? 0, op.style);
           store.set(lineId, next);
         }
@@ -12419,6 +13093,7 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
     const before: UndoData = {};
     if (cellsBefore.length) before.cells = cellsBefore;
     if (props.length) before.props = props;
+    if (links.length) before.links = links;
     if (objects.length || s2b.objects?.length) before.objects = [...objects, ...(s2b.objects ?? [])];
     if (sheets) before.sheets = sheets;
     if (maps.length) before.maps = maps;
@@ -12443,6 +13118,10 @@ function invertP4(m: WorkbookModel, e: Edit): RowsChange {
   let meta = false;
   // (S2b) In the reverse order of applyP4: names, objects, overlay entries, formula entries, maps, then the sheet list.
   if (b.names) m.setDefinedNames(b.names.prev);
+  for (const [id, key, prev] of (b.links ?? []).slice().reverse()) {
+    m.setLink(id, key, prev);
+    touched.add(id);
+  }
   for (let k = (b.objects ?? []).length - 1; k >= 0; k--) {
     const [id, prev] = (b.objects ?? [])[k];
     m.setObjects(id, prev);
@@ -16811,8 +17490,8 @@ export interface CalcMarks {
 }
 
 /** Edits that change only values: the formulas that use them are calculated. After other edits (not the neutral ones) every formula is. */
-const CALC_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['setCells', 'clear', 'replaceAll', 'merge']);
-const CALC_NEUTRAL_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['style', 'unmerge', 'tabColor', 'sheetHide']);
+const CALC_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['setCells', 'clear', 'replaceAll', 'merge', 'fill', 'autoSum', 'link']);
+const CALC_NEUTRAL_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['style', 'unmerge', 'tabColor', 'sheetHide', 'formatPaint', 'freeze']);
 
 interface CalcSheet {
   id: SheetId;
@@ -16906,8 +17585,9 @@ export class ModelCalc implements CalcSource {
     const { id, view, base } = this.sheets[sheet];
     const rowId = view.rowMap.get(r);
     const own = base?.hidden.get(rowId);
-    const size = view.rowProps.get(rowId)?.size;
-    if (size !== 0 && !(own === 'flag' || (own === 'height' && size === undefined))) return undefined;
+    const { size, hidden } = view.rowProps.get(rowId) ?? {};
+    if (hidden === false) return undefined;
+    if (size !== 0 && !hidden && !(own === 'flag' || (own === 'height' && size === undefined))) return undefined;
     const inside = (g: Range | null): boolean => !!g && r > g.r0 && r <= g.r1;
     if (base?.filtered && inside(this.m.objectsOf(id).autoFilter)) return 'filtered';
     return base?.filteredTables.size && this.m.tablesOf(id).some((t) => base.filteredTables.has(t.name) && inside(t.range)) ? 'filtered' : 'hidden';
@@ -16935,7 +17615,7 @@ export class ModelCalc implements CalcSource {
         });
         this.engine.update(keys, added.filter((cell) => cell !== undefined));
       }
-    } else if (e.kind === 'resize') {
+    } else if (e.kind === 'resize' || e.kind === 'hideLines') {
       if (!back && e.after.ops.some((op) => op.kind === 'rowProps')) this.doubt = true; // SUBTOTAL leaves out hidden rows
     } else if (!CALC_NEUTRAL_KINDS.has(e.kind)) {
       this.engine.invalidate();
@@ -16968,7 +17648,7 @@ export class ModelCalc implements CalcSource {
   async recalculate(e: Edit, o: { sliceMs?: number; limitMs?: number; textBudget?: number; onProgress?(done: number, total: number): void } = {}): Promise<Pick<RowsChange, 'more'>> {
     const changed = CALC_KINDS.has(e.kind) ? this.changedKeys(e) : [];
     if (!changed.length && (CALC_KINDS.has(e.kind) || CALC_NEUTRAL_KINDS.has(e.kind))) return {};
-    if (e.kind === 'resize' && !this.doubt) return {}; // columns only
+    if ((e.kind === 'resize' || e.kind === 'hideLines') && !this.doubt) return {}; // columns only
     const first = !this.base;
     await this.prepare();
     if (first && this.base?.doubt && e.before) e.before.doubt = true;
@@ -21118,7 +21798,7 @@ class StylesPatch {
     const d = mergeStyleDeltas(deltas);
     const xf = parseXmlElement(xfXml, this.where);
     const idOf = (name: string): number => Number(xmlAttrText(xf.attrs, name) ?? 0);
-    if (d.bold !== undefined || d.italic !== undefined || d.underline !== undefined || d.strike !== undefined || d.fontColor !== undefined) {
+    if (d.bold !== undefined || d.italic !== undefined || d.underline !== undefined || d.strike !== undefined || d.fontColor !== undefined || d.fontName !== undefined || d.fontSize !== undefined) {
       const fontXml = this.item('fonts', idOf('fontId'));
       if (fontXml === undefined) throw new PatchError(`${where}: the font ${idOf('fontId')} does not exist`);
       const font = parseXmlElement(fontXml, this.where);
@@ -21135,6 +21815,15 @@ class StylesPatch {
       if (d.fontColor !== undefined) {
         if (d.fontColor !== null && !ARGB_RE.test(d.fontColor)) throw new PatchError(`${where}: invalid font colour`);
         setXmlChild(font, 'color', d.fontColor === null ? null : `<${P}color rgb="${d.fontColor.toUpperCase()}"/>`, FONT_CHILD_ORDER);
+      }
+      if (d.fontSize !== undefined) {
+        if (!(d.fontSize >= 1 && d.fontSize <= MAX_FONT_SIZE)) throw new PatchError(`${where}: invalid font size`);
+        setXmlChild(font, 'sz', `<${P}sz val="${d.fontSize}"/>`, FONT_CHILD_ORDER);
+      }
+      if (d.fontName !== undefined && xmlAttrText(parseXmlAttrs(font.children.find((c) => c.local === 'name')?.open ?? ''), 'val') !== d.fontName) {
+        setXmlChild(font, 'name', `<${P}name val="${xmlEscapeAttr(d.fontName)}"/>`, FONT_CHILD_ORDER);
+        // They describe the old font; a scheme would also win over the name.
+        for (const old of ['family', 'charset', 'scheme']) setXmlChild(font, old, null, FONT_CHILD_ORDER);
       }
       setXmlAttr(xf.attrs, 'fontId', String(this.push('fonts', buildXmlElement(font))));
       setXmlAttr(xf.attrs, 'applyFont', '1');
@@ -21500,6 +22189,117 @@ function patchMergeCellsXml(tail: string, P: string, ops: readonly { kind: 'merg
   return tail.slice(0, at) + xml + tail.slice(at);
 }
 
+/** A range without one of its cells: at most four ranges. */
+function rangeWithout(g: Range, r: number, c: number): Range[] {
+  return [{ ...g, r1: r - 1 }, { ...g, r0: r + 1 }, { r0: r, r1: r, c0: g.c0, c1: c - 1 }, { r0: r, r1: r, c0: c + 1, c1: g.c1 }].filter((x) => x.r0 <= x.r1 && x.c0 <= x.c1);
+}
+
+/** A link target as the file has it: '#…' is a location, 'address#part' is split (as Excel does). */
+function splitLink(target: string): { url?: string; location?: string } {
+  const at = target.indexOf('#');
+  if (at < 0) return { url: target };
+  return { ...(at ? { url: target.slice(0, at) } : {}), ...(at + 1 < target.length ? { location: target.slice(at + 1) } : {}) };
+}
+
+/**
+ * (0.2.5) <hyperlinks> of a sheet tail after link ops, and the relationships of the sheet when they change (addresses are
+ * relationships; `rels` undefined = the sheet has none yet). A link over a range keeps its other cells. `hasR`: the sheet
+ * declares the prefix r.
+ */
+function patchLinksXml(tail: string, P: string, hasR: boolean, cells: readonly [r: number, c: number, target: string | null][], rels: string | undefined, where: string): { tail: string; rels?: string } {
+  const masked = maskXmlMarkup(tail, true, where);
+  const end = masked.lastIndexOf(`</${P}worksheet`);
+  if (end < 0) throw new PatchError(`${where} is damaged (no </worksheet>)`);
+  const kids = xmlTopElements(masked, 0, end, where);
+  const el = kids.find((k) => k.local === 'hyperlinks');
+  let items = (el ? parseXmlElement(masked.slice(el.start, el.end), where).children : []).map((child) => {
+    const range = decodeRange(xmlAttrText(parseXmlAttrs(child.open), 'ref') ?? '');
+    if (child.local !== 'hyperlink' || !range) throw new PatchError(`${where} has a hyperlink with a range that is not valid`);
+    return { range, xml: child.xml };
+  });
+  const list = parseRels(rels ?? '');
+  const idOf = (xml: string): string | undefined => [...parseXmlAttrs(xml.slice(0, startTagEnd(xml) + 1))].find(([name]) => /:id$/.test(name))?.[1].value;
+  const old = new Set(items.map((x) => idOf(x.xml)));
+  let next = rels;
+  for (const [r, c, target] of cells) {
+    items = items.flatMap((x) => {
+      const g = x.range;
+      if (r < g.r0 || r > g.r1 || c < g.c0 || c > g.c1) return [x];
+      return rangeWithout(g, r, c).map((range) => ({ range, xml: withStartTag(x.xml, (a) => {
+        setXmlAttr(a, 'ref', a1Range(range));
+        for (const name of [...a.keys()]) if (/:uid$/.test(name)) a.delete(name);
+      }) }));
+    });
+    if (target === null) continue;
+    const { url, location } = splitLink(target);
+    let id = '';
+    if (url !== undefined) {
+      id = list.find((rel) => rel.external && rel.type === HYPERLINK_REL_TYPE && rel.target === url)?.id ?? '';
+      if (!id) {
+        let k = list.length + 1;
+        while (list.some((rel) => rel.id.toLowerCase() === `rid${k}`)) k++;
+        id = `rId${k}`;
+        list.push({ id, type: HYPERLINK_REL_TYPE, target: url, external: true });
+        next ??= `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`;
+        const root = /<((?:[\w.-]+:)?)Relationships\b[^>]*>/.exec(next);
+        if (!root) throw new PatchError(`${where} has damaged relationships`);
+        const xml = `<${root[1]}Relationship Id="${id}" Type="${HYPERLINK_REL_TYPE}" Target="${xmlEscapeAttr(url)}" TargetMode="External"/>`;
+        const at = next.lastIndexOf(`</${root[1]}Relationships`);
+        if (root[0].endsWith('/>')) next = next.replace(root[0], () => `${root[0].slice(0, -2)}>${xml}</${root[1]}Relationships>`);
+        else if (at < 0) throw new PatchError(`${where} has damaged relationships`);
+        else next = next.slice(0, at) + xml + next.slice(at);
+      }
+    }
+    const rAttr = id ? `${hasR ? '' : ` xmlns:r="${RELATIONSHIPS_NS}"`} r:id="${id}"` : '';
+    items.push({ range: { r0: r, r1: r, c0: c, c1: c }, xml: `<${P}hyperlink ref="${a1Cell({ r, c })}"${rAttr}${location === undefined ? '' : ` location="${xmlEscapeAttr(location)}"`}/>` });
+  }
+  // The address of a removed link leaves the file too.
+  const used = new Set(items.map((x) => idOf(x.xml)));
+  for (const rel of list) {
+    if (rel.type !== HYPERLINK_REL_TYPE || used.has(rel.id) || !(old.has(rel.id) || !parseRels(rels ?? '').some((x) => x.id === rel.id))) continue;
+    next = next?.replace(/<((?:[\w.-]+:)?)Relationship\b[^>]*?(?:\/>|>\s*<\/\1Relationship\s*>)/g, (xml) => (xmlAttrText(parseXmlAttrs(xml.slice(0, startTagEnd(xml) + 1)), 'Id') === rel.id ? '' : xml));
+  }
+  if (rels === undefined && next !== undefined && !parseRels(next).length) next = undefined;
+  const body = items.map((x) => x.xml).join('');
+  const xml = body ? `<${P}hyperlinks>${body}</${P}hyperlinks>` : '';
+  const after = kids.find((k) => !BEFORE_MERGE_CELLS.includes(k.local) && !['mergeCells', 'phoneticPr', 'conditionalFormatting', 'dataValidations'].includes(k.local));
+  const [from, to] = el ? [el.start, el.end] : [after ? after.start : end, after ? after.start : end];
+  return { tail: tail.slice(0, from) + xml + tail.slice(to), rels: next === rels ? undefined : next };
+}
+
+/** One link of a sheet for V3: its cells, address (from the relationships) and location. */
+interface SheetLink {
+  ref: string;
+  location?: string;
+  target?: string;
+}
+
+/** The links after a link op (V3: from the links read, independent of patchLinksXml). */
+function linksAfter(links: readonly SheetLink[], cells: readonly [r: number, c: number, target: string | null][]): SheetLink[] {
+  let out = [...links];
+  for (const [r, c, target] of cells) {
+    out = out.flatMap((l) => {
+      const g = decodeRange(l.ref);
+      return !g || r < g.r0 || r > g.r1 || c < g.c0 || c > g.c1 ? [l] : rangeWithout(g, r, c).map((x) => ({ ...l, ref: a1Range(x) }));
+    });
+    if (target === null) continue;
+    const { url, location } = splitLink(target);
+    out.push({ ref: a1Range({ r0: r, r1: r, c0: c, c1: c }), location, target: url });
+  }
+  return out;
+}
+
+const linkKey = (links: readonly SheetLink[]): string => JSON.stringify(links.map((l) => JSON.stringify([l.ref, l.location ?? null, l.target ?? null])).sort());
+
+/** The links in a piece of sheet XML, with the addresses of the sheet's relationships. */
+function readSheetLinks(xml: string, P: string, rels: readonly XlsxRel[]): SheetLink[] {
+  return [...xml.matchAll(new RegExp(`<${regexEscape(P)}hyperlink\\b[^>]*>`, 'g'))].map((m) => {
+    const a = parseXmlAttrs(m[0]);
+    const id = [...a].find(([name]) => /:id$/.test(name))?.[1].value;
+    return { ref: xmlAttrText(a, 'ref') ?? '', location: xmlAttrText(a, 'location'), target: id === undefined ? undefined : rels.find((rel) => rel.id === id)?.target };
+  });
+}
+
 /** Cells with content (<v>, <f> or <is>) inside `ranges`, per row (the non-anchor cells a merge clears). */
 async function contentCellsIn(buf: Buffer, L: SheetXmlLayout, ranges: readonly Range[], onYield?: SaveYieldHook): Promise<Map<number, number[]>> {
   const out = new Map<number, number[]>();
@@ -21689,8 +22489,10 @@ function applyRowProps(attrs: Map<string, XmlAttr>, op: RowPropsOp, styles: () =
     attrs.delete('customHeight');
   } else if (op.height !== undefined) {
     setXmlAttr(attrs, 'ht', numberText(op.height, where));
-    setXmlAttr(attrs, 'customHeight', '1');
+    if (!op.auto) setXmlAttr(attrs, 'customHeight', '1');
   }
+  if (op.hidden) setXmlAttr(attrs, 'hidden', '1');
+  else if (op.hidden === false) attrs.delete('hidden');
   if (op.style?.length) {
     const custom = xmlAttrText(attrs, 'customFormat');
     const base = custom === '1' || custom === 'true' ? Number(xmlAttrText(attrs, 's') ?? 0) : 0;
@@ -21778,6 +22580,8 @@ function patchColsXml(head: string, P: string, ops: readonly ColPropsOp[], style
       setXmlAttr(attrs, 'width', numberText(op.width, where));
       setXmlAttr(attrs, 'customWidth', '1');
     }
+    if (op.hidden) setXmlAttr(attrs, 'hidden', '1');
+    else if (op.hidden === false) attrs.delete('hidden');
     if (op.style?.length) {
       const xf = styles().deriveXf(Number(xmlAttrText(attrs, 'style') ?? 0), op.style, where);
       if (xf === 0) attrs.delete('style');
@@ -21868,6 +22672,35 @@ function setTabColorXml(head: string, P: string, argb: string | null, where: str
   el.children = el.children.filter((child) => child.local !== 'tabColor');
   if (color) el.children.unshift({ local: 'tabColor', open: color, xml: color });
   return head.slice(0, pr.start) + buildXmlElement(el) + head.slice(pr.end);
+}
+
+/** (0.2.5) Frozen panes of the first <sheetView>: <pane> and its <selection>s are written again (the active cell stays), and the sheet starts at A1. */
+function setPaneXml(head: string, P: string, op: { rows: number; cols: number }, where: string): string {
+  const masked = maskXmlMarkup(head, true, where);
+  const from = headChildrenStart(masked, P, where);
+  const kids = xmlTopElements(masked, from, masked.length, where);
+  const views = kids.find((k) => k.local === 'sheetViews');
+  const el = parseXmlElement(views ? masked.slice(views.start, views.end) : `<${P}sheetViews><${P}sheetView workbookViewId="0"/></${P}sheetViews>`, where);
+  const first = el.children.findIndex((child) => child.local === 'sheetView');
+  if (first < 0) throw new PatchError(`${where} has no sheet view`);
+  const view = parseXmlElement(el.children[first].xml, where);
+  const attrsOf = (local: string): Map<string, XmlAttr>[] => view.children.filter((child) => child.local === local).map((child) => parseXmlAttrs(child.open));
+  const active = (attrsOf('pane')[0] && xmlAttrText(attrsOf('pane')[0], 'activePane')) ?? 'topLeft';
+  const selections = attrsOf('selection');
+  const cursor = selections.find((a) => (xmlAttrText(a, 'pane') ?? 'topLeft') === active) ?? selections[0] ?? new Map<string, XmlAttr>();
+  cursor.delete('pane');
+  const { rows, cols } = op;
+  const panes = [...(cols ? ['topRight'] : []), ...(rows ? ['bottomLeft'] : []), ...(rows && cols ? ['bottomRight'] : [])];
+  const xml = panes.map((pane, k) => `<${P}selection pane="${pane}"${k === panes.length - 1 ? emitXmlAttrs(cursor) : ''}/>`);
+  if (panes.length) xml.unshift(`<${P}pane${cols ? ` xSplit="${cols}"` : ''}${rows ? ` ySplit="${rows}"` : ''} topLeftCell="${a1Cell({ r: rows, c: cols })}" activePane="${panes[panes.length - 1]}" state="frozen"/>`);
+  else if (cursor.size) xml.push(`<${P}selection${emitXmlAttrs(cursor)}/>`);
+  view.attrs.delete('topLeftCell');
+  view.children = [...xml.map((x) => ({ local: '', open: x, xml: x })), ...view.children.filter((child) => child.local !== 'pane' && child.local !== 'selection')];
+  el.children[first] = { local: 'sheetView', open: '', xml: buildXmlElement(view) };
+  const out = buildXmlElement(el);
+  if (views) return head.slice(0, views.start) + out + head.slice(views.end);
+  const at = Math.max(from, ...kids.filter((k) => k.local === 'sheetPr' || k.local === 'dimension').map((k) => k.end));
+  return head.slice(0, at) + out + head.slice(at);
 }
 
 /** tabSelected on the first <sheetView> (on), or removed from every <sheetView> (off). */
@@ -24136,7 +24969,7 @@ export async function buildXlsx(
 }
 
 /** Op kinds buildXlsx writes (0.2.2 S3a: the sheet-level kinds; S3b: the structural kinds, STRUCTURE_OP_KINDS). */
-const PATCH_OP_KINDS: ReadonlySet<string> = new Set(['cells', 'merge', 'unmerge', 'rowProps', 'colProps', 'tabColor', 'sheetState', 'sheetAdd', 'sheetMove', ...STRUCTURE_OP_KINDS]);
+const PATCH_OP_KINDS: ReadonlySet<string> = new Set(['cells', 'merge', 'unmerge', 'rowProps', 'colProps', 'tabColor', 'pane', 'link', 'sheetState', 'sheetAdd', 'sheetMove', ...STRUCTURE_OP_KINDS]);
 /** Op kinds that change workbook.xml (planWorkbookSheets). */
 const WORKBOOK_OP_KINDS: ReadonlySet<string> = new Set(['sheetState', 'sheetAdd', 'sheetMove']);
 
@@ -24149,6 +24982,9 @@ interface SheetOps {
   /** cells, rowProps and colProps, in op order (resolveCellFormats). */
   formats: PackageOp[];
   tabColors: (string | null)[];
+  /** The last one wins. */
+  pane?: Extract<PackageOp, { kind: 'pane' }>;
+  links: [r: number, c: number, target: string | null][];
   /** tabSelected on (true) or off (false) after a sheet was hidden. */
   select?: boolean;
 }
@@ -24245,6 +25081,7 @@ async function buildPatchStage(
   // Sheet ops (workbook.xml); the sheets they add get a new part, made here.
   const plan = ops.some((op) => WORKBOOK_OP_KINDS.has(op.kind)) ? planWorkbookSheets(pkg, ops, reserved) : undefined;
   const newParts = new Map<number, Buffer>();
+  const newRels: { name: string; parts: Buffer[] }[] = [];
   const sheetRefs: XlsxSheetRef[] = [...pkg.sheets];
   for (const add of plan?.added ?? []) {
     sheetRefs.push({ name: add.name, sheetId: add.sheetId, part: add.part, type: WORKSHEET_REL_TYPE });
@@ -24258,7 +25095,7 @@ async function buildPatchStage(
   const bySheet = new Map<number, SheetOps>();
   const work = (sheetId: number): SheetOps => {
     let w = bySheet.get(sheetId);
-    if (!w) bySheet.set(sheetId, (w = { seq: [], rowOps: [], colOps: [], formats: [], tabColors: [] }));
+    if (!w) bySheet.set(sheetId, (w = { seq: [], rowOps: [], colOps: [], formats: [], tabColors: [], links: [] }));
     return w;
   };
   let needSst = false;
@@ -24293,6 +25130,12 @@ async function buildPatchStage(
         break;
       case 'tabColor':
         work(op.sheet).tabColors.push(op.argb);
+        break;
+      case 'link':
+        work(op.sheet).links.push(...op.cells);
+        break;
+      case 'pane':
+        work(op.sheet).pane = op;
         break;
       default:
         break; // sheet ops: planWorkbookSheets
@@ -24441,13 +25284,21 @@ async function buildPatchStage(
     // Head (before <sheetData>) and tail (after it): dimension, cols, tab colour, tabSelected; merges.
     let head: string | undefined;
     let tail: string | undefined;
-    if (w.colOps.length || w.tabColors.length || w.select !== undefined) {
+    if (w.colOps.length || w.tabColors.length || w.pane || w.select !== undefined) {
       head = partSliceText(buf, 0, L.sdOpen, L.where);
       if (w.colOps.length) head = patchColsXml(head, L.P, w.colOps, stylesOf, L.where);
       for (const argb of w.tabColors) head = setTabColorXml(head, L.P, argb, L.where);
+      if (w.pane) head = setPaneXml(head, L.P, w.pane, L.where);
       if (w.select !== undefined) head = setTabSelectedXml(head, L.P, w.select, L.where);
     }
     if (merges.length) tail = patchMergeCellsXml(partSliceText(buf, sheetTailStart(L), buf.length, L.where), L.P, merges, L.where);
+    if (w.links.length) {
+      const relsPath = entryNameOf(zip, relsPartOf(sheet.part));
+      const res = patchLinksXml(tail ?? partSliceText(buf, sheetTailStart(L), buf.length, L.where), L.P, /\sxmlns:r\s*=\s*["']http:\/\/schemas\.openxmlformats\.org\/officeDocument\/2006\/relationships["']/.test(partSliceText(buf, 0, L.sdOpen, L.where)), w.links, relsPath && (await readPartText(zip, relsPath, onYield)), L.where);
+      tail = res.tail;
+      if (res.rels !== undefined && relsPath) changes.set(relsPath, [Buffer.from(res.rels, 'utf8')]);
+      else if (res.rels !== undefined) newRels.push({ name: relsPartOf(sheet.part), parts: [Buffer.from(res.rels, 'utf8')] });
+    }
     formats = await resolveCellFormats(buf, L, w.formats, stylesOf, L.where, onYield);
     const res = await patchSheetCells(buf, L, fns, { yieldEvery, onYield }, {
       rowTags,
@@ -24510,7 +25361,7 @@ async function buildPatchStage(
   }
   t = lap('workbook', t);
   const added = (plan?.added ?? []).map((add) => ({ name: add.part, parts: addedParts.get(add.sheetId) ?? [newParts.get(add.sheetId) as Buffer] }));
-  const written = await writeZip(zip, changes, { added, onYield });
+  const written = await writeZip(zip, changes, { added: [...added, ...newRels], onYield });
   lap('zip', t);
   timings.total = saveNow() - t0;
   return {
@@ -24582,6 +25433,22 @@ interface SheetChangeSet {
   tail: Set<string>;
 }
 
+/** <sheetViews> without what setPaneXml writes ('' for a view that says nothing else). */
+function withoutPane(xml: string, where: string): string {
+  const el = parseXmlElement(xml, where);
+  el.children = el.children.map((child, k) => {
+    if (child.local !== 'sheetView') return child;
+    const view = parseXmlElement(child.xml, where);
+    if (k === el.children.findIndex((x) => x.local === 'sheetView')) {
+      view.attrs.delete('topLeftCell');
+      view.children = view.children.filter((x) => x.local !== 'pane' && x.local !== 'selection');
+    }
+    return { ...child, xml: buildXmlElement(view) };
+  });
+  const out = buildXmlElement(el);
+  return /^<([\w.-]+:)?sheetViews><([\w.-]+:)?sheetView workbookViewId="0"\/><\/([\w.-]+:)?sheetViews>$/.test(out) ? '' : out;
+}
+
 /**
  * A sheet head or tail with the elements the ops may change taken out (mergeCells, cols), or reduced to what the ops
  * do not change (sheetPr without tabColor, sheetView without tabSelected); the <dimension ref> is blanked and returned.
@@ -24604,6 +25471,7 @@ function sheetEdgeKey(text: string, P: string, isHead: boolean, allowed: Readonl
     } else if (allowed.has(k.local)) {
       if (k.local === 'sheetViews') {
         el = el.replace(/(<(?:[\w.-]+:)?sheetView(?=[\s/>])[^>]*?)\s+tabSelected\s*=\s*("[^"]*"|'[^']*')/g, '$1');
+        if (allowed.has('pane')) el = withoutPane(maskXmlMarkup(el, true, where), where);
       } else if (k.local === 'sheetPr') {
         const pr = parseXmlElement(masked.slice(k.start, k.end), where);
         pr.children = pr.children.filter((child) => child.local !== 'tabColor');
@@ -24678,21 +25546,33 @@ async function verifyStructure(
       }
     }
     // Per sheet: the expected merges, tab colour, row heights and column widths.
-    const sheets = new Map<number, { merges: Extract<PackageOp, { kind: 'merge' | 'unmerge' }>[]; tab?: { argb: string | null }; rows: Map<number, number | null>; cols: Map<number, number | null>; touched: Set<number> }>();
+    const sheets = new Map<number, { merges: Extract<PackageOp, { kind: 'merge' | 'unmerge' }>[]; tab?: { argb: string | null }; rows: Map<number, number | null>; grown: Set<number>; cols: Map<number, number | null>; touched: Set<number>; hiddenRows: Map<number, boolean>; hiddenCols: Map<number, boolean>; pane?: Extract<PackageOp, { kind: 'pane' }>; links: [r: number, c: number, target: string | null][] }>();
     const of = (id: number) => {
       let w = sheets.get(id);
-      if (!w) sheets.set(id, (w = { merges: [], rows: new Map(), cols: new Map(), touched: new Set() }));
+      if (!w) sheets.set(id, (w = { merges: [], rows: new Map(), grown: new Set(), cols: new Map(), touched: new Set(), hiddenRows: new Map(), hiddenCols: new Map(), links: [] }));
       return w;
     };
     for (const op of ops) {
       if (op.kind === 'merge' || op.kind === 'unmerge') of(op.sheet).merges.push(op);
       else if (op.kind === 'tabColor') of(op.sheet).tab = { argb: op.argb };
-      else if (op.kind === 'rowProps' && op.height !== undefined) for (const r of op.rows) of(op.sheet).rows.set(r, op.height);
+      else if (op.kind === 'pane') of(op.sheet).pane = op;
+      else if (op.kind === 'link') of(op.sheet).links.push(...op.cells);
+      else if (op.kind === 'rowProps') {
+        const w = of(op.sheet);
+        for (const r of op.rows) {
+          if (op.hidden !== undefined) w.hiddenRows.set(r, op.hidden);
+          if (op.height === undefined) continue;
+          w.rows.set(r, op.height);
+          if (op.auto) w.grown.add(r);
+          else w.grown.delete(r);
+        }
+      }
       else if (op.kind === 'colProps') {
         const w = of(op.sheet);
         for (const c of op.cols) {
           w.touched.add(c);
           if (op.width !== undefined) w.cols.set(c, op.width);
+          if (op.hidden !== undefined) w.hiddenCols.set(c, op.hidden);
         }
       }
     }
@@ -24726,7 +25606,24 @@ async function verifyStructure(
         const rgb = tag ? xmlAttrText(parseXmlAttrs(tag), 'rgb') : undefined;
         if (w.tab.argb === null ? tag !== undefined : rgb?.toUpperCase() !== w.tab.argb.toUpperCase()) fail(`${where}: the tab colour is not the expected one`);
       }
-      if (w.rows.size) {
+      if (w.links.length) {
+        const linksOf = async (z: ZipPackage, part: string, text: string, P: string, from?: ReadonlyMap<string, Buffer>): Promise<SheetLink[]> => {
+          const path = entryNameOf(z, relsPartOf(part));
+          const rels = path ? (from?.get(path)?.toString('utf8') ?? (await readPartText(z, path, onYield))) : undefined;
+          return readSheetLinks(maskXmlMarkup(text, true, where), P, parseRels(rels ?? ''));
+        };
+        const before = oldEntry && oldBuf && oldL ? await linksOf(baseZip, oldEntry.name, partSliceText(oldBuf, sheetTailStart(oldL), oldBuf.length, where), oldL.P) : [];
+        const now = await linksOf(zip, entry.name, partSliceText(buf, sheetTailStart(L), buf.length, where), L.P, cache);
+        if (linkKey(now) !== linkKey(linksAfter(before, w.links))) fail(`${where}: the links are not the expected ones`);
+      }
+      if (w.pane) {
+        const tag = /<(?:[\w.-]+:)?pane(?=[\s/>])[^>]*>/.exec(maskXmlMarkup(head, true, where))?.[0];
+        const attrs = parseXmlAttrs(tag ?? '');
+        const split = (name: string): number => (xmlAttrText(attrs, 'state') === 'frozen' ? Number(xmlAttrText(attrs, name) ?? 0) : 0);
+        if (split('ySplit') !== w.pane.rows || split('xSplit') !== w.pane.cols || (tag !== undefined && !w.pane.rows && !w.pane.cols)) fail(`${where}: the frozen panes are not the expected ones`);
+      }
+      const isHidden = (attrs: Map<string, XmlAttr>): boolean => ['1', 'true'].includes(xmlAttrText(attrs, 'hidden') ?? '');
+      if (w.rows.size || w.hiddenRows.size) {
         const spans = sheetRowsMemo.get(buf)?.rows ?? (await sheetRowSpans(buf, L, onYield));
         const byRow = new Map(spans.map((row) => [row.r, row]));
         for (const [r, h] of w.rows) {
@@ -24734,9 +25631,10 @@ async function verifyStructure(
           const attrs = row ? parseXmlAttrs(row.tag) : new Map<string, XmlAttr>();
           const ht = xmlAttrText(attrs, 'ht');
           const custom = xmlAttrText(attrs, 'customHeight');
-          const ok = h === null ? ht === undefined : ht !== undefined && Number(ht) === Number(numberText(h, where)) && (custom === '1' || custom === 'true');
+          const ok = h === null ? ht === undefined : ht !== undefined && Number(ht) === Number(numberText(h, where)) && (w.grown.has(r) || custom === '1' || custom === 'true');
           if (!ok) fail(`${where}: the height of row ${r + 1} is not the expected one`);
         }
+        for (const [r, hidden] of w.hiddenRows) if (isHidden(parseXmlAttrs(byRow.get(r)?.tag ?? '')) !== hidden) fail(`${where}: row ${r + 1} is not ${hidden ? 'hidden' : 'shown'}`);
       }
       if (w.touched.size) {
         const segs = readColSegments(head, L.P, where).segs;
@@ -24749,6 +25647,7 @@ async function verifyStructure(
           const ok = width === null ? got === undefined || (custom === undefined && got === defaultColWidthText(maskXmlMarkup(head, true, where))) : got !== undefined && Number(got) === Number(numberText(width, where)) && (custom === '1' || custom === 'true');
           if (!ok) fail(`${where}: the width of column ${indexToCol(c)} is not the expected one`);
         }
+        for (const [c, hidden] of w.hiddenCols) if (isHidden(at(segs, c + 1)?.attrs ?? new Map()) !== hidden) fail(`${where}: column ${indexToCol(c)} is not ${hidden ? 'hidden' : 'shown'}`);
         // Columns no op changed: same attributes as before (checked once per piece between range edges).
         const edges = new Set<number>([1]);
         for (const s of [...segs, ...oldSegs]) edges.add(s.min).add(s.max + 1);
@@ -25246,7 +26145,7 @@ interface ReplaySheet {
   merges: string[];
   cf: ReplayRule[];
   dv: ReplayRule[];
-  links: { ref: string; location?: string }[];
+  links: SheetLink[];
   notes: string[];
   /** Row start-tag attributes without r / spans (rows that have any), by row. */
   rows: Map<number, string>;
@@ -25365,6 +26264,7 @@ async function readReplayBook(zip: ZipPackage, pkg: XlsxPackage, cache: Readonly
       return undefined;
     });
     const tail = partSliceText(buf, sheetTailStart(L), buf.length, where);
+    let linksXml = '';
     editTopElements(tail, P, false, where, (local, xml) => {
       if (!REPLAY_OWN_ELEMENTS.has(local)) sheet.other.push(xml);
       if (local === 'mergeCells') {
@@ -25386,15 +26286,13 @@ async function readReplayBook(zip: ZipPackage, pkg: XlsxPackage, cache: Readonly
           (local === 'conditionalFormatting' ? sheet.cf : sheet.dv).push(rule);
         }
       } else if (local === 'hyperlinks') {
-        for (const m of xml.matchAll(new RegExp(`<${regexEscape(P)}hyperlink\\b[^>]*>`, 'g'))) {
-          const a = parseXmlAttrs(m[0]);
-          sheet.links.push({ ref: xmlAttrText(a, 'ref') ?? '', location: xmlAttrText(a, 'location') });
-        }
+        linksXml = xml;
       }
       return undefined;
     });
     const relsPath = entryNameOf(zip, relsPartOf(ref.part));
     const relsBuf = relsPath ? await read(relsPath) : undefined;
+    sheet.links = readSheetLinks(linksXml, P, relsBuf ? parseRels(relsBuf.toString('utf8')) : []);
     for (const rel of relsBuf ? parseRels(relsBuf.toString('utf8')) : []) {
       if (rel.external || !/\/(comments|drawing)$/.test(rel.type)) continue;
       const text = (await read(resolvePartTarget(ref.part, rel.target)))?.toString('utf8') ?? '';
@@ -25644,6 +26542,9 @@ function replayOp(book: ReplayBook, op: PackageOp): void {
     case 'tabColor':
       byId(op.sheet).skip.add('sheetPr');
       return;
+    case 'link':
+      byId(op.sheet).links = linksAfter(byId(op.sheet).links, op.cells);
+      return;
     default:
       return;
   }
@@ -25709,7 +26610,7 @@ async function verifyReplay(
       if (sorted(e.merges) !== sorted(a.merges)) replayFail(`${where}: the merged cells are not the expected ones`);
       if (JSON.stringify(e.cf) !== JSON.stringify(a.cf)) replayFail(`${where}: the conditional formats are not the expected ones`);
       if (JSON.stringify(e.dv) !== JSON.stringify(a.dv)) replayFail(`${where}: the data validations are not the expected ones`);
-      if (sorted(e.links.map((l) => JSON.stringify(l))) !== sorted(a.links.map((l) => JSON.stringify(l)))) replayFail(`${where}: the hyperlinks are not the expected ones`);
+      if (linkKey(e.links) !== linkKey(a.links)) replayFail(`${where}: the hyperlinks are not the expected ones`);
       if (sorted(e.notes) !== sorted(a.notes)) replayFail(`${where}: the notes are not the expected ones`);
       if (!e.skip.has('all')) {
         if (!e.skip.has('rows')) {
@@ -25733,7 +26634,7 @@ async function verifyReplay(
 
 /** Op kinds that change no tab selection: with only these, V1 knows which sheet parts a structural journal may change. */
 const V1_NARROW_KINDS: ReadonlySet<string> = new Set([
-  'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetRename', 'cells', 'merge', 'unmerge', 'rowProps', 'colProps', 'tabColor',
+  'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetRename', 'cells', 'merge', 'unmerge', 'rowProps', 'colProps', 'tabColor', 'pane', 'link',
 ]);
 
 /**
@@ -26086,6 +26987,7 @@ async function verifyXlsxHere(
   const patchedRows = new Map<string, SheetChangeSet>();
   /** Parts the sheet ops add, in order (writeZip appends them after the original parts). */
   let addedParts: string[] = [];
+  const linkRels: string[] = [];
   let basePkg: XlsxPackage | undefined;
   const structural = ops.some((op) => STRUCTURE_OP_KINDS.has(op.kind));
   if (ops.length) {
@@ -26127,9 +27029,23 @@ async function verifyXlsxHere(
           changeSet(op.sheet)?.head.add('cols');
         } else if (op.kind === 'tabColor') {
           changeSet(op.sheet)?.head.add('sheetPr');
+        } else if (op.kind === 'pane') {
+          changeSet(op.sheet)?.head.add('sheetViews').add('pane');
+        } else if (op.kind === 'link') {
+          changeSet(op.sheet)?.tail.add('hyperlinks');
         }
       }
       for (const id of [...(plan?.unselect ?? []), ...(plan?.select === undefined ? [] : [plan.select])]) changeSet(id)?.head.add('sheetViews');
+      // The relationships of a sheet with a changed link: changed, or a new part.
+      const linked = new Set(ops.flatMap((op) => (op.kind === 'link' ? [op.sheet] : [])));
+      for (const sheet of linked.size ? (await openXlsxPackage(zip, onYield)).sheets : []) {
+        if (!sheet.part || !linked.has(sheet.sheetId)) continue;
+        const rels = relsPartOf(sheet.part);
+        const old = entryNameOf(baseZip, rels);
+        if (old) allowedChanged.add(old.toLowerCase());
+        else linkRels.push(...zip.entries.filter((e) => e.name === rels).map((e) => e.name));
+      }
+      addedParts.push(...zip.entries.filter((e) => linkRels.includes(e.name)).map((e) => e.name));
     } catch (err) {
       if (err instanceof PatchError) throw new SaveVerifyError('V1', saveErrorText(err));
       throw err;
@@ -26219,7 +27135,7 @@ async function verifyXlsxHere(
     await verifyFormatCopies(baseZip, basePkg, zip, ops, rewritten, onYield);
     await verifyKeptContent(baseZip, basePkg, zip, ops, rewritten, onYield);
   }
-  if (basePkg && structural) await verifyReplay(baseZip, basePkg, zip, ops, rewritten, addedParts, onYield);
+  if (basePkg && structural) await verifyReplay(baseZip, basePkg, zip, ops, rewritten, addedParts.filter((name) => !linkRels.includes(name)), onYield);
   else if (basePkg && ops.some((op) => op.kind !== 'cells')) await verifyStructure(baseZip, basePkg, zip, ops, rewritten, onYield);
   // ----- V4: reload with the loader (small files) -----
   if (deep) await verifyDeep(bytes, expect);

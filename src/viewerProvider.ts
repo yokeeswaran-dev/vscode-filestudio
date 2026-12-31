@@ -59,6 +59,8 @@ import {
   indexCsv,
   loadWorkbook,
   parseCsv,
+  AUTOSUM_LAZY_ROWS,
+  csvFillCells,
   planCsvEdit,
   shiftCsvIndex,
   workbookToModel,
@@ -963,6 +965,11 @@ function editStyleDelta(value: unknown, budget: EditTextBudget): StyleDelta {
     if (value[key] !== undefined) delta[key] = editBool(value[key]);
   }
   if (value.underline !== undefined) delta.underline = value.underline === null ? null : editEnum(value.underline, ['single', 'double'] as const);
+  if (value.fontName !== undefined) delta.fontName = editText(value.fontName, 31, budget, '31 characters in a font name');
+  if (value.fontSize !== undefined) {
+    if (typeof value.fontSize !== 'number' || !(value.fontSize >= 1 && value.fontSize <= 409)) badEdit();
+    delta.fontSize = value.fontSize;
+  }
   if (value.fontColor !== undefined) delta.fontColor = value.fontColor === null ? null : editArgb(value.fontColor);
   if (value.fill !== undefined) delta.fill = value.fill === null ? null : editArgb(value.fill);
   if (value.hAlign !== undefined) {
@@ -1021,9 +1028,9 @@ function editMdBlocks(value: unknown): [number, number][] {
 /** Intent kinds each view can send (a message for another document kind is `invalid`). Views not listed: none. */
 const SHEET_INTENTS: ReadonlySet<string> = new Set([
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
-  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor',
+  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link',
 ]);
-const CSV_INTENTS: ReadonlySet<string> = new Set(['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll']);
+const CSV_INTENTS: ReadonlySet<string> = new Set(['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill']);
 const MD_INTENTS: ReadonlySet<string> = new Set(['mdText']);
 /** (0.2.5) The formats with an edit engine: one intent each, `<format>Edit`. */
 function isEngineFormat(kind: ViewKind | undefined): kind is EngineFormat {
@@ -1055,7 +1062,7 @@ function editIntentOf(value: unknown, kind: ViewKind | undefined, budget: EditTe
         if (!Array.isArray(cell) || cell.length !== 3) badEdit();
         cells[i] = [editIndex(cell[0], maxRow), editIndex(cell[1], maxCol), editText(cell[2], maxChars, budget, tooLong)];
       }
-      return { kind: 'setCells', sheetId, cells };
+      return { kind: 'setCells', sheetId, cells, ...(value.values === true && kind === 'sheet' ? { values: true } : {}) };
     }
     case 'clear': {
       const sheetId = editSheetId(value.sheetId, kind);
@@ -1110,6 +1117,33 @@ function editIntentOf(value: unknown, kind: ViewKind | undefined, budget: EditTe
       }
       return { kind: 'resize', sheetId, axis, index, size };
     }
+    case 'fill': {
+      const to = editRange(value.to, kind);
+      if ((to.r1 - to.r0 + 1) * (to.c1 - to.c0 + 1) > EDIT_LIMITS.cells) badEdit(EDIT_TEXT.tooLarge('1,000,000 cells'));
+      return { kind: 'fill', sheetId: editSheetId(value.sheetId, kind), from: editRange(value.from, kind), to, mode: editEnum(value.mode, ['auto', 'copy', 'series'] as const) };
+    }
+    case 'formatPaint': {
+      const to = editRange(value.to, kind);
+      if ((to.r1 - to.r0 + 1) * (to.c1 - to.c0 + 1) > EDIT_LIMITS.cells) badEdit(EDIT_TEXT.tooLarge('1,000,000 cells'));
+      return { kind: 'formatPaint', sheetId: editSheetId(value.sheetId, kind), from: editRange(value.from, kind), to };
+    }
+    case 'autoSum':
+      return { kind: 'autoSum', sheetId: editSheetId(value.sheetId, kind), range: editRange(value.range, kind) };
+    case 'freeze':
+      return { kind: 'freeze', sheetId: editSheetId(value.sheetId, kind), rows: editIndex(value.rows, maxRow), cols: editIndex(value.cols, maxCol) };
+    case 'hideLines': {
+      const axis = editEnum(value.axis, ['row', 'col'] as const);
+      const max = axis === 'row' ? maxRow : maxCol;
+      if (!Array.isArray(value.lines) || value.lines.length === 0 || value.lines.length > EDIT_LIMITS.ranges) badEdit();
+      const lines = value.lines.map((l: unknown): [number, number] => (Array.isArray(l) && l.length === 2 ? [editIndex(l[0], max), editIndex(l[1], max)] : badEdit()));
+      return { kind: 'hideLines', sheetId: editSheetId(value.sheetId, kind), axis, lines, hidden: editBool(value.hidden) };
+    }
+    case 'link':
+      return {
+        kind: 'link', sheetId: editSheetId(value.sheetId, kind), r: editIndex(value.r, maxRow), c: editIndex(value.c, maxCol),
+        target: value.target === null ? null : editText(value.target, 4096, budget, '4,096 characters in a link'),
+        ...(value.text === undefined ? {} : { text: editText(value.text, EDIT_LIMITS.xlsxValueChars, budget, '32,767 characters in one cell') }),
+      };
     case 'sheetAdd': {
       const intent: Extract<EditIntent, { kind: 'sheetAdd' }> = { kind: 'sheetAdd', index: editIndex(value.index, MAX_INDEX) };
       if (value.name !== undefined) intent.name = editSheetName(value.name, budget);
@@ -3419,7 +3453,7 @@ export interface JournalEdit {
 /** The intents the xlsx editor implements (P2: cells; P4 S4: structure, sort, formatting, merge, sheet operations, Replace All). */
 const XLSX_EDIT_KINDS: readonly EditKind[] = [
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
-  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor',
+  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link',
 ];
 
 /** The kinds offered now (host tests narrow them through sheetEditHooks.kinds to prove the host's own kind check). */
@@ -4542,6 +4576,14 @@ function formatBoxes(intent: EditIntent): Range[] | undefined {
     const g = intent.range;
     return [{ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1), c0: Math.min(g.c0, g.c1), c1: Math.max(g.c0, g.c1) }];
   }
+  if (intent.kind === 'fill') return [intent.to];
+  if (intent.kind === 'formatPaint') return [intent.from, intent.to];
+  if (intent.kind === 'link') return [{ r0: intent.r, r1: intent.r, c0: intent.c, c1: intent.c }];
+  if (intent.kind === 'autoSum') {
+    const g = intent.range;
+    // One row can take the sum of the numbers above it; the sums of several rows can go below them.
+    return [{ ...g, r0: g.r0 === g.r1 ? Math.max(0, g.r0 - AUTOSUM_LAZY_ROWS) : g.r0, r1: Math.min(EDIT_LIMITS.count - 1, g.r1 + 1) }];
+  }
   return undefined;
 }
 
@@ -4568,7 +4610,7 @@ async function ensureEditRows(model: WorkbookModel, intent: EditIntent): Promise
   const ranges = need.ranges.slice();
   const cellsOut = editCellBoxes(intent) ?? [];
   // A format reaches every cell of the merged areas it touches: all their rows (planStyle grows its ranges the same way).
-  for (const g of intent.kind === 'style' ? (formatBoxes(intent) ?? []) : []) {
+  for (const g of intent.kind === 'style' || intent.kind === 'formatPaint' ? (formatBoxes(intent) ?? []) : []) {
     const box = expandToMerges(merges, g);
     ranges.push(box);
     cellsOut.push(box);
@@ -4719,7 +4761,7 @@ const INVALIDATE_KINDS: ReadonlySet<EditKind> = new Set<EditKind>([
   'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove',
 ]);
 /** Kinds that change a sheet's meta in place (sizes, tab colour, hidden, merges): `patch {sheets}` (contract §5.1). */
-const SHEETS_PATCH_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['resize', 'tabColor', 'sheetHide', 'merge', 'unmerge']);
+const SHEETS_PATCH_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['resize', 'tabColor', 'sheetHide', 'merge', 'unmerge', 'freeze', 'hideLines']);
 
 /** A display change, with how the other panels follow it (S4). */
 type SheetChange = RowsChange & { invalidate?: boolean };
@@ -4733,7 +4775,7 @@ function sheetChangeOf(kind: EditKind, change: RowsChange): SheetChange {
 
 /** Cell edits (values, Clear contents) need no structure facts; every other kind does (StructureFacts, fail closed). */
 function needsStructureFacts(intent: EditIntent): boolean {
-  return intent.kind !== 'setCells' && !(intent.kind === 'clear' && intent.what === 'contents');
+  return intent.kind !== 'setCells' && intent.kind !== 'fill' && !(intent.kind === 'clear' && intent.what === 'contents');
 }
 
 /** (0.2.5) A calculation shorter than this says nothing; a longer one tells its progress this often. */
@@ -6085,7 +6127,7 @@ export async function changeDelimiter(uri: vscode.Uri): Promise<void> {
 // ----- CSV DOCUMENT STATE (v0.2.0, P3; contract §8) -----
 
 /** The edit kinds a delimited-text document supports (contract §8.2). The grid offers exactly these. */
-const CSV_EDIT_KINDS: EditKind[] = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll'];
+const CSV_EDIT_KINDS: EditKind[] = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill'];
 /** A `findResult` lists at most this many matches (`truncated` says there were more). */
 const CSV_FIND_MAX_MATCHES = 10_000;
 /** Find stops after this long and answers with the matches found so far (contract §8.4). */
@@ -6515,8 +6557,15 @@ class CsvDocState {
       view.refresh(false, true); // "the view was refreshed"
       return;
     }
+    if (!CSV_EDIT_KINDS.includes(msg.intent.kind)) return reject('blocked', EDIT_TEXT.notAvailable);
+    if (msg.intent.kind === 'fill') {
+      try {
+        msg = { ...msg, intent: { kind: 'setCells', sheetId: msg.intent.sheetId, cells: csvFillCells(model.csv.rows, msg.intent) } };
+      } catch (err) {
+        return reject('invalid', errorMessageOf(err));
+      }
+    }
     const intent = msg.intent;
-    if (!CSV_EDIT_KINDS.includes(intent.kind)) return reject('blocked', EDIT_TEXT.notAvailable);
 
     const text = this.readText();
     const eol = document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';

@@ -13,7 +13,7 @@ const H = require('./harness');
 const TODAY_KINDS = ['setCells', 'clear'];
 const P4_KINDS = [
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize',
-  'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor',
+  'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link',
 ];
 
 /** Data (values, a bold cell, a merge), Second, Third, Frozen (2 cols / 2 rows), a hidden sheet and a right-to-left sheet. */
@@ -329,11 +329,11 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await p.keyboard.press('ArrowRight');
       assert.equal(await view.eval(() => document.activeElement?.getAttribute('aria-label')), 'Italic');
       await p.keyboard.press('End');
-      assert.equal(await view.eval(() => document.activeElement?.getAttribute('aria-label')), 'Sort and filter');
+      assert.equal(await view.eval(() => document.activeElement?.getAttribute('aria-label')), 'Link');
       await p.keyboard.press('Home');
       assert.equal(await view.eval(() => [...document.querySelectorAll('.fv-toolbar button')].filter((b) => b.tabIndex === 0).length), 1, 'roving tabindex: one tab stop');
       await p.keyboard.press('ArrowLeft');
-      assert.equal(await view.eval(() => document.activeElement?.getAttribute('aria-label')), 'Sort and filter', 'ArrowLeft wraps');
+      assert.equal(await view.eval(() => document.activeElement?.getAttribute('aria-label')), 'Link', 'ArrowLeft wraps');
       await p.keyboard.press('Escape');
       assert.equal(await g.focus(), 'fv-scroller[tools.xlsx spreadsheet]');
       // a menu button opens from the keyboard (ArrowDown), Esc closes the menu and the focus goes back to the button
@@ -342,7 +342,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       await p.keyboard.press('F6');
       await p.keyboard.up('Shift');
       await p.keyboard.press('Home');
-      for (let i = 0; i < 4; i++) await p.keyboard.press('ArrowRight');
+      for (let i = 0; i < 7; i++) await p.keyboard.press('ArrowRight');
       assert.equal(await view.eval(() => document.activeElement?.getAttribute('aria-label')), 'Fill colour');
       await p.keyboard.press('ArrowDown');
       assert.equal(await hasMenu(view), true);
@@ -1155,7 +1155,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       const g = H.grid(view);
       const p = view.page;
       await g.ready();
-      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-toolbar .fv-tb-group')].map((e) => e.getAttribute('aria-label'))), ['Font', 'Alignment', 'Number', 'Merge', 'Rows and columns', 'Sort and filter']);
+      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-toolbar .fv-tb-group')].map((e) => e.getAttribute('aria-label'))), ['Font', 'Alignment', 'Number', 'Merge', 'Rows and columns', 'Sort and filter', 'Edit tools']);
       assert.equal(await view.eval(() => document.querySelector('.fv-tab').getAttribute('aria-keyshortcuts')), 'F2 Shift+F10');
       const b = await hdrRect(view, 'col', 'B');
       await p.mouse.move(b.right - 1, b.cy);
@@ -1471,7 +1471,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       const p = view.page;
       await g.goto('B2');
       const all = (await toolbar(view)).buttons;
-      assert.ok(!all.includes('More tools') && all.length === 21, all.join());
+      assert.ok(!all.includes('More tools') && all.length === 29, all.join());
       for (const width of [900, 600, 420, 220, 1280]) {
         await p.setViewport({ width, height: 700 });
         await view.settle();
@@ -1481,7 +1481,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
           return { h: tb.offsetHeight, over: tb.scrollWidth - tb.clientWidth, right: Math.max(...[...tb.querySelectorAll('button')].filter((b) => b.offsetParent).map((b) => b.getBoundingClientRect().right)) };
         });
         assert.ok(box.h <= 48 && box.over <= 0 && box.right <= width, `${width}: ${JSON.stringify(box)}`);
-        if (width >= 900) {
+        if (width >= 1280) {
           assert.deepEqual(shown, all, String(width));
           continue;
         }
@@ -2077,7 +2077,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
         await p.keyboard.press('F6');
         return view.eval(() => document.activeElement.getAttribute('aria-label') ?? document.activeElement.textContent);
       };
-      const tool = () => view.eval(() => { const b = [...document.querySelectorAll('.fv-tb-btn')].at(-1); return [b.getAttribute('aria-label'), b.title, getComputedStyle(b.querySelector('path')).fill !== 'none']; });
+      const tool = () => view.eval(() => { const b = document.querySelector('.fv-tb-btn[aria-label^="Sort and filter"]'); return [b.getAttribute('aria-label'), b.title, getComputedStyle(b.querySelector('path')).fill !== 'none']; });
       await g.goto('C3');
       assert.equal(await toBar(), 'White page');
       assert.deepEqual(await tool(), ['Sort and filter', 'Sort and filter', false]);

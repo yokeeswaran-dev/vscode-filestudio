@@ -11,7 +11,7 @@ const { connection } = require('./webview-driver');
 
 const CSV = 'fileStudio.csv';
 const CHECKING = 'Checking the file…';
-const KINDS = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll'];
+const KINDS = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill'];
 
 /** Settings this suite changes (Global), put back after every test. */
 const TOUCHED = [
