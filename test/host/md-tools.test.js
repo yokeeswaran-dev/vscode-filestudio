@@ -47,6 +47,11 @@ test('messages: only for Markdown, only known tools, a size limit', () => {
   assert.deepEqual(parse({ type: 'mdTool', op: 'toc', line: 3, x: 1 }, 'markdown'), { type: 'mdTool', op: 'toc', line: 3 });
   for (const bad of [{ op: 'x', line: 1 }, { op: 'toc', line: -1 }, { op: 'toc' }]) assert.equal(parse({ type: 'mdTool', ...bad }, 'markdown'), undefined);
   assert.equal(parse({ type: 'mdTool', op: 'toc', line: 3 }, 'csv'), undefined);
+  assert.deepEqual(parse({ type: 'mdTool', op: 'footnote', line: 3, ch: 2 }, 'markdown'), { type: 'mdTool', op: 'footnote', line: 3, ch: 2 });
+  for (const ch of [undefined, -1, 'x']) assert.equal(parse({ type: 'mdTool', op: 'footnote', line: 3, ch }, 'markdown'), undefined);
+  assert.deepEqual([parse({ type: 'mdExport', x: 1 }, 'markdown'), parse({ type: 'mdExport' }, 'csv')], [{ type: 'mdExport' }, undefined]);
+  assert.deepEqual(parse({ type: 'mdExported', id: 1, html: 'a' }, 'markdown'), { type: 'mdExported', id: 1, html: 'a' });
+  for (const bad of [{ id: 1 }, { id: -1, html: '' }, { html: '' }]) assert.equal(parse({ type: 'mdExported', ...bad }, 'markdown'), undefined);
   assert.equal(parse({ type: 'addPicture' }, 'docx'), undefined);
   assert.deepEqual(parse({ type: 'addPicture' }, 'markdown'), { type: 'addPicture' });
   assert.equal(parse({ type: 'addPicture', data: 5 }, 'markdown'), undefined);

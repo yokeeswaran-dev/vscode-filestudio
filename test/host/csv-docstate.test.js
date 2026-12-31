@@ -575,3 +575,90 @@ test('csvTool: bad messages are invalid and change nothing', async () => {
   }
   assert.equal(document.getText(), 'a,b\n1,2\n');
 });
+
+// ===== FILTER, FACTS, SAVE A COPY AS (0.2.5) =====
+
+let readCounter = 5000;
+/** Sends a filter / columnFacts request and returns its answer. */
+async function ask(panel, msg) {
+  const reqId = ++readCounter;
+  panel.send({ reqId, ...msg });
+  return waitFor(() => panel.posted.find((m) => m.reqId === reqId && /Result$/.test(m.type)), 3000, msg.type);
+}
+const filter = (panel, col, more = {}) => ask(panel, { type: 'filter', sheetId: 'csv', col, ...more });
+
+test('filter: values, keep, a second column, clear; it is a view: the document and the other panel do not change', async () => {
+  const opened = await openReady('filter.csv', 'n,q\na,1\nb,2\nA,2\nc,1\n');
+  const { panel, document, init } = opened;
+  assert.equal(init.csvTools, true);
+  const list = await filter(panel, 0);
+  assert.deepEqual(list.values, [{ text: 'a', count: 2 }, { text: 'b', count: 1 }, { text: 'c', count: 1 }]);
+  assert.deepEqual((await filter(panel, 0, { keep: ['a', 'c'] })).hidden, [[2, 3]]);
+  assert.deepEqual((await filter(panel, 1, { drop: ['1'] })).hidden, [[1, 3], [4, 5]]);
+  assert.deepEqual((await filter(panel, 0, { keep: null })).hidden, [[1, 2], [4, 5]]);
+  const { panel: second } = await addPanel(opened);
+  const facts = async (p) => (await ask(p, { type: 'columnFacts', col: 1 })).facts;
+  assert.deepEqual(await facts(panel), { rows: 2, shownOnly: true, filled: 2, empty: 0, unique: 1, numbers: 2, sum: 4, avg: 2, min: 2, max: 2 });
+  assert.equal((await facts(second)).rows, 4, 'the filter belongs to one panel');
+  assert.equal(document.getText(), 'n,q\na,1\nb,2\nA,2\nc,1\n');
+  assert.deepEqual(callsOf('applyEdit'), []);
+});
+
+test('filter: Find skips the hidden rows, Replace All is refused; a cell edit keeps the filter, a changed file ends it', async () => {
+  const { panel, document, init } = await openReady('filter2.csv', 'n,q\na,1\nb,1\n');
+  await filter(panel, 0, { keep: ['b'] });
+  const query = { scope: 'csv', text: '1', matchCase: false, regex: false, wholeCell: false, lookIn: 'values' };
+  const found = async () => (await ask(panel, { type: 'find', query, direction: 'all' })).matches;
+  assert.deepEqual(await found(), [{ sheetId: 'csv', r: 2, c: 1 }]);
+  const all = { kind: 'replaceAll', query, replace: '9' };
+  const no = await edit(panel, init.version, all);
+  assert.equal(no.code, 'blocked');
+  assert.match(no.reason, /hidden by the filter/);
+  const ok = await edit(panel, init.version, setCells([2, 0, 'c']));
+  assert.equal((await edit(panel, ok.version, all)).code, 'blocked', 'the filter is still there');
+  typeInto(document, 'n,q\na,1\nb,1\nc,1\n');
+  const inv = await waitFor(() => lastOf(panel, 'invalidate'), 3000, 'invalidate');
+  assert.equal((await found()).length, 3);
+  assert.equal((await edit(panel, inv.version, all)).accepted, true);
+});
+
+test('sort by several columns is one edit; bad keys are invalid', async () => {
+  const { panel, document, init } = await openReady('sort.csv', 'n,q\nb,1\na,1\na,2\n');
+  for (const keys of [[], undefined, [{ col: 0 }], [{ col: -1, desc: true }], new Array(9).fill({ col: 0, desc: true })]) {
+    assert.equal((await edit(panel, init.version, tool({ t: 'sort', keys, header: true }))).code, 'invalid');
+  }
+  const res = await edit(panel, init.version, tool({ t: 'sort', keys: [{ col: 0, desc: false }, { col: 1, desc: true }], header: true }));
+  assert.equal(res.done, 'Sorted by 2 columns. Row 1 stays on top.');
+  assert.equal(document.getText(), 'n,q\na,2\na,1\nb,1\n');
+  assert.equal(callsOf('applyEdit').length, 1);
+  const again = await edit(panel, res.version, tool({ t: 'sort', keys: [{ col: 0, desc: false }], header: true }));
+  assert.match(again.done, /in this order already/);
+});
+
+test('save a copy as: the dialog, the bytes, never over the file itself or an open file, not without the question', async () => {
+  const { panel, uri, document } = await openReady('export.csv', 'n,q\na,1\n');
+  const target = (name) => vscode.Uri.file(require('node:path').join(require('node:path').dirname(uri.fsPath), name));
+  const messages = () => T.calls.filter((c) => c[0] === 'info' || c[0] === 'errorMessage').map((c) => String(c[1]));
+  const save = async (format, answer) => {
+    T.saveDialog.answer = () => answer;
+    const before = messages().length;
+    const dialogs = callsOf('saveDialog').length;
+    panel.send({ type: 'csvExport', format });
+    await waitFor(() => callsOf('saveDialog').length > dialogs, 3000, 'dialog');
+    if (answer) await waitFor(() => messages().length > before, 5000, 'message');
+    return messages().slice(before).join();
+  };
+  assert.equal(await save('json', undefined), '', 'cancelled: nothing is said and nothing written');
+  assert.match(await save('json', target('x1.json')), /Saved a copy as x1\.json/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(target('x1.json').fsPath, 'utf8')), [{ n: 'a', q: 1 }]);
+  assert.match(await save('md', target('x2')), /Saved a copy as x2\.md/);
+  assert.equal(fs.readFileSync(target('x2.md').fsPath, 'utf8'), '| n | q |\n| --- | ---: |\n| a | 1 |\n');
+  assert.match(await save('md', target('x2')), /x2\.md already exists/, 'the dialog asked about "x2", not about "x2.md"');
+  assert.match(await save('xlsx', target('x3.xlsx')), /Saved a copy as x3\.xlsx/);
+  assert.equal(fs.readFileSync(target('x3.xlsx').fsPath).subarray(0, 2).toString(), 'PK');
+  T.addTab({ input: { uri: target('x1.json') }, label: 'x1.json' });
+  assert.match(await save('json', target('x1.json')), /is open/);
+  panel.send({ type: 'csvExport', format: 'exe' });
+  await tick(50);
+  assert.equal(document.getText(), 'n,q\na,1\n');
+});

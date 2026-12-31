@@ -97,7 +97,7 @@ function mdHost(fileName, text, opts = {}) {
       }
       case 'mdTool': {
         // (0.2.5) the real planner; like the host: the update first, then the answer
-        const plan = (msg.op === 'toc' ? M.planMdToc : M.planMdTidyTable)(host.text, msg.line, host.eol);
+        const plan = msg.op === 'footnote' ? M.planMdFootnote(host.text, msg.line, msg.ch, host.eol) : (msg.op === 'toc' ? M.planMdToc : M.planMdTidyTable)(host.text, msg.line, host.eol);
         host.tools.push([msg.op, msg.line]);
         if (plan.reason || !plan.edits.length) return [{ type: 'mdToolResult', text: plan.reason ?? plan.done }];
         host.undoStack.push(host.text);

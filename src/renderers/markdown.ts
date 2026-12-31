@@ -1928,6 +1928,27 @@ export function planMdToc(text: string, line: number, eol: string): MdToolResult
   return { edits, done: first < 0 ? 'Added the table of contents. Use the same command to update it.' : edits.length ? 'Updated the table of contents.' : 'The table of contents is up to date.' };
 }
 
+/** (0.2.5) A footnote: its number at `ch` of `line`, and its text ("Text", to type over) at the end of the file. */
+export function planMdFootnote(text: string, line: number, ch: number, eol: string): MdToolResult {
+  const starts = mdLineStarts(text);
+  const at = Math.min((starts[line] ?? text.length) + ch, text.length);
+  const used = [...text.matchAll(/\[\^(\d{1,9})\]/g)].map((m) => Number(m[1]));
+  const label = `[^${Math.max(0, ...used) + 1}]`;
+  const end = text.trimEnd().length;
+  if (!text.trim() || at > end) return { reason: 'Put the cursor in a text first, then add the footnote.' };
+  const note = `${eol}${eol}${label}: Text`;
+  const edits: MdTextEdit[] =
+    at === end
+      ? [{ start: at, end: at, oldText: '', text: label + note }]
+      : [{ start: at, end: at, oldText: '', text: label }, { start: end, end, oldText: '', text: note }];
+  const next = applyMdTextEdits(text, edits);
+  const count = (source: string, part: string): number => renderMarkdown(source).html.split(part).length;
+  const more = (part: string): number => count(next, part) - count(text, part);
+  // In code, HTML or a link the number would only be text there; an open code block at the end would take the note in.
+  if (more('class="footnote-ref"') !== 1 || more('class="footnote-item"') !== 1 || next.includes(`\\${label}`)) return { reason: 'A footnote cannot go here. Put the cursor in a text.' };
+  return { edits, done: `Footnote ${label.slice(2, -1)} added. Write its text at the end of the file.` };
+}
+
 /** A column is padded up to this width; a longer cell sticks out instead of widening every row. */
 const MD_TABLE_PAD_MAX = 60;
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });

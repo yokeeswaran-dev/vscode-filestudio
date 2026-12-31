@@ -1950,6 +1950,46 @@ body.fv-resizing-row * {
   font-size: 12px;
 }
 
+/* (0.2.5) CSV: sort by several columns, column facts */
+.fv-sort {
+  width: 360px;
+}
+
+.fv-sort-levels {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fs-1);
+}
+
+.fv-sort-level {
+  display: flex;
+  align-items: center;
+  gap: var(--fs-1);
+}
+
+.fv-sort-col {
+  flex: 1;
+  min-width: 0;
+}
+
+.fv-facts-list {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: var(--fs-1) var(--fs-3);
+  margin: 0;
+}
+
+.fv-facts-list dt {
+  color: var(--fs-muted);
+}
+
+.fv-facts-list dd {
+  margin: 0;
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
 .fv-filter-buttons {
   display: flex;
   flex-wrap: wrap;
@@ -4103,7 +4143,7 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
 .md-toolbar > .fv-more {
   display: inline-flex;
 }
-.md-toolbar > .md-vscode-btn {
+.md-toolbar > :is(.md-export-btn, .md-vscode-btn) {
   display: none;
 }
 .md-view-tools {
@@ -4234,6 +4274,35 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
 }
 
 /* ----- MARKDOWN: FIND ----- */
+.md-find.pdf-findbar {
+  flex-flow: column nowrap;
+  align-items: stretch;
+}
+.md-find-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.md-find > .fv-find-replace[hidden] {
+  display: none;
+}
+@media (max-width: 280px) {
+  .md-find-row {
+    flex-wrap: wrap;
+  }
+}
+/* In Edit the row also has the arrow: the field stays beside it, the rest goes below. */
+@media (max-width: 420px) {
+  .md-find:has(> .fv-find-replace) .md-find-row {
+    flex-wrap: wrap;
+  }
+  .md-find:has(> .fv-find-replace) .md-find-field {
+    flex: 1 1 calc(100% - 34px);
+  }
+  .md-find:has(> .fv-find-replace) .pdf-find-status {
+    margin-inline-end: auto;
+  }
+}
 .md-find-field {
   position: relative;
   flex: 0 1 auto;
@@ -4945,6 +5014,26 @@ body.md-move-no .md-move-label {
 .md-wysiwyg .milkdown .milkdown-slash-menu .menu-group + .menu-group::before {
   margin: 5px 10px;
   background: var(--fs-line);
+}
+/* The drawing of a Mermaid block while its text is typed */
+.md-wysiwyg .milkdown .md-live-diagram {
+  margin: 0 0 var(--md-gap-card);
+  text-align: center;
+  user-select: none;
+}
+.md-wysiwyg .milkdown .md-live-diagram svg {
+  max-width: 100%;
+  height: auto;
+}
+.md-wysiwyg .milkdown .md-live-old > div {
+  opacity: 0.45;
+}
+.md-wysiwyg .milkdown .md-live-error {
+  margin: 0;
+  color: var(--fs-muted);
+  font-size: 0.875em;
+  text-align: start;
+  overflow-wrap: anywhere;
 }
 /* A selected cell: the tint lies under the text, so the text keeps its contrast. */
 .md-wysiwyg .milkdown .milkdown-table-block .selectedCell {

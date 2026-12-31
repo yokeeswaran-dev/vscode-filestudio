@@ -76,7 +76,7 @@ import {
 } from './renderers/sheet';
 // (v0.2.2 S4) xlsx structure edits: the host offers the P4 kinds, reads the structure facts and warms the planner.
 import { currentExpectations, ModelCalc, prepareStructureEdits, scanStructureFacts, withResultExpectations, XLSX_EDIT_LIMITS, XLSX_LAZY_EDIT_BYTES } from './renderers/sheet';
-import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_WEIGHT_LIMIT, mdLinkText, planMdTidyTable, planMdToc, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
+import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_WEIGHT_LIMIT, mdLinkText, planMdFootnote, planMdTidyTable, planMdToc, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
 import { openDocxEngine, renderDocx, type DocxResult } from './renderers/docx';
 import { checkPdf, PDF_HEADER_SEARCH_BYTES } from './renderers/pdf';
 import { openPptxEngine, renderPptx, type PptxDocument as PptxDeck } from './renderers/pptx';
@@ -92,6 +92,8 @@ import {
   type EngineSnapshot,
   type EngineStep,
 } from './renderers/engine';
+import { finishMdExport, mdExportPage, pictureDataUrl } from './renderers/md-export';
+import { csvColumnFacts, csvColumnValues, CsvExportError, csvFilterKey, csvHiddenRows, exportCsv, type ColumnFacts, type CsvColumnFilter, type CsvExportFormat } from './renderers/csv-tools';
 
 // ===== MESSAGE PROTOCOL (shared with media/viewer.js — keep in sync) =====
 
@@ -202,6 +204,8 @@ export type HostMessage =
       editState?: EditState;
       /** (0.2.3) kind 'sheet' only: the user chose a white page in dark themes. */
       whitePage?: boolean;
+      /** (0.2.5) kind 'csv' only: the host answers `filter`, `columnFacts` and `csvExport` (also for a read-only file). */
+      csvTools?: true;
     }
   | {
       type: 'init';
@@ -436,6 +440,8 @@ export type HostMessage =
       /** The request could not be read (a read is never left unanswered). */
       error?: string;
     }
+  /** (0.2.5) csv: answer to `columnFacts`. */
+  | { type: 'columnFactsResult'; reqId: number; col: number; facts?: ColumnFacts; error?: string }
   /** P4 auto-fit: answer to `measure` (the longest texts of a row / column). */
   | { type: 'columnTexts'; reqId: number; version: number; sheetId: SheetId; axis: 'row' | 'col'; index: number; texts: { text: string; s?: number }[]; error?: string }
   /** P6 WYSIWYG: send pending typing now (answered by `edit` messages, then `flushed`). */
@@ -452,6 +458,8 @@ export type HostMessage =
   | { type: 'engineReadResult'; reqId: number; version: number; result?: unknown; error?: string }
   /** (0.2.5) Answer to `mdTool`: what happened, or why nothing did. The new text comes as a `markdownUpdate`. */
   | { type: 'mdToolResult'; text: string }
+  /** (0.2.5) The document as HTML with numbered pictures: the page cleans it, draws its diagrams and answers with `mdExported`. */
+  | { type: 'mdExportRender'; id: number; html: string }
   /** (0.2.5) Answer to `addPicture`: the link to put at the caret (`markdown`: the same as source), or only `text` (refused; '' = cancelled). */
   | { type: 'mdPicture'; text: string; link?: { src: string; alt: string; markdown: string } }
   /** (0.2.2 M6) Only to the tab of one Mermaid diagram (openDiagramTab): the diagram to show, instead of an `init`. */
@@ -496,6 +504,10 @@ export type WebviewMessage =
    * `drop`: hide only these values (the value list was cut, so `keep` cannot name every value that stays).
    */
   | { type: 'filter'; reqId: number; sheetId: SheetId; col: number; keep?: string[] | null; drop?: string[] }
+  /** (0.2.5) csv: counts and sums of a column (answered with `columnFactsResult`). */
+  | { type: 'columnFacts'; reqId: number; col: number }
+  /** (0.2.5) csv: save the table as a new file. The host asks where. */
+  | { type: 'csvExport'; format: CsvExportFormat }
   /** P4 auto-fit: the longest texts of a row / column (answered with `columnTexts`). */
   | { type: 'measure'; reqId: number; sheetId: SheetId; axis: 'row' | 'col'; index: number }
   /** P6 WYSIWYG; P2 grid while an edit is in flight (D-067). The host runs it after the queued edits. */
@@ -521,7 +533,10 @@ export type WebviewMessage =
   /** (0.2.1 D5) Save a Mermaid diagram as an image: `data` is the SVG text, or the PNG bytes as base64. The host asks where. */
   | { type: 'saveDiagram'; format: 'svg' | 'png'; name: string; data: string }
   /** (0.2.5) Edit / Text edit: write or update the table of contents, or tidy the table, at `line` (0-based). After a flush; answered with `mdToolResult`. */
-  | { type: 'mdTool'; op: 'toc' | 'tidyTable'; line: number }
+  | { type: 'mdTool'; op: 'toc' | 'tidyTable' | 'footnote'; line: number; ch?: number }
+  /** (0.2.5) Save as HTML: the host shows the save dialog, then asks the page with `mdExportRender`. */
+  | { type: 'mdExport' }
+  | { type: 'mdExported'; id: number; html: string }
   /** (0.2.5) Edit / Text edit: a picture for the document. With `data` (base64): a pasted one; without: the host shows the open dialog. Answered with `mdPicture`. */
   | { type: 'addPicture'; name?: string; data?: string }
   /** (0.2.2 M6) Show a Mermaid diagram in its own tab: its number in the document (1 = the first) and its source. */
@@ -1050,6 +1065,8 @@ const SHEET_INTENTS: ReadonlySet<string> = new Set([
 const CSV_INTENTS: ReadonlySet<string> = new Set(['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'csvTool']);
 /** Characters of the separator of Split column / Join columns. */
 const CSV_SEPARATOR_CHARS = 100;
+/** Columns one sort may use. */
+const CSV_SORT_KEYS = 8;
 const MD_INTENTS: ReadonlySet<string> = new Set(['mdText']);
 /** (0.2.5) The formats with an edit engine: one intent each, `<format>Edit`. */
 function isEngineFormat(kind: ViewKind | undefined): kind is EngineFormat {
@@ -1082,6 +1099,11 @@ function editCsvTool(value: unknown, budget: EditTextBudget): CsvToolOp {
       return { t: 'dedupe' };
     case 'text':
       return { t: 'text', ranges: editRanges(value.ranges, 'csv'), how: editEnum(value.how, ['trim', 'upper', 'lower'] as const) };
+    case 'sort': {
+      if (!Array.isArray(value.keys) || value.keys.length === 0 || value.keys.length > CSV_SORT_KEYS) badEdit();
+      const keys = value.keys.map((k: unknown) => (isRecord(k) ? { col: editIndex(k.col, MAX_INDEX), desc: editBool(k.desc) } : badEdit()));
+      return { t: 'sort', keys, header: editBool(value.header) };
+    }
     case 'splitCol':
       return { t: 'splitCol', col: editIndex(value.col, MAX_INDEX), sep: sep(false) };
     case 'joinCols':
@@ -1375,6 +1397,13 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
       return parseFindMessage(raw);
     case 'filter':
       return parseFilterMessage(raw);
+    case 'columnFacts': {
+      const reqId = toInt(raw.reqId, 0, Number.MAX_SAFE_INTEGER);
+      const col = toIndex(raw.col, MAX_INDEX);
+      return kind === 'csv' && reqId !== undefined && col !== undefined ? { type: 'columnFacts', reqId, col } : undefined;
+    }
+    case 'csvExport':
+      return kind === 'csv' && (raw.format === 'xlsx' || raw.format === 'json' || raw.format === 'md') ? { type: 'csvExport', format: raw.format } : undefined;
     case 'measure': {
       const reqId = toInt(raw.reqId, 0, Number.MAX_SAFE_INTEGER);
       const sheetId = toSheetId(raw.sheetId);
@@ -1437,7 +1466,18 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
         : undefined;
     case 'mdTool': {
       const line = toIndex(raw.line, MAX_INDEX);
-      return kind === 'markdown' && (raw.op === 'toc' || raw.op === 'tidyTable') && line !== undefined ? { type: 'mdTool', op: raw.op, line } : undefined;
+      if (kind !== 'markdown' || line === undefined) return undefined;
+      if (raw.op === 'footnote') {
+        const ch = toIndex(raw.ch, MAX_INDEX);
+        return ch === undefined ? undefined : { type: 'mdTool', op: raw.op, line, ch };
+      }
+      return raw.op === 'toc' || raw.op === 'tidyTable' ? { type: 'mdTool', op: raw.op, line } : undefined;
+    }
+    case 'mdExport':
+      return kind === 'markdown' ? { type: 'mdExport' } : undefined;
+    case 'mdExported': {
+      const id = toIndex(raw.id, MAX_INDEX);
+      return kind === 'markdown' && id !== undefined && typeof raw.html === 'string' && raw.html.length <= MD_EXPORT_MAX_CHARS ? { type: 'mdExported', id, html: raw.html } : undefined;
     }
     case 'addPicture':
       if (kind !== 'markdown') return undefined;
@@ -5974,6 +6014,10 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
 /** Re-parse / re-render delay after the TextDocument changes. */
 const TEXT_DEBOUNCE_MS = 150;
 
+/** Save as HTML: the page's answer, and all pictures together (characters). */
+const MD_EXPORT_MAX_CHARS = 64 * 1024 * 1024;
+const MD_EXPORT_TIMEOUT_MS = 120_000;
+
 /** Extensions whose relative references in markdown are loaded through the webview (images, media). */
 const MARKDOWN_MEDIA_EXTENSIONS: ReadonlySet<string> = new Set([
   '.png', '.jpg', '.jpeg', '.jpe', '.jfif', '.gif', '.svg', '.webp', '.bmp', '.ico', '.avif', '.apng', '.tif', '.tiff',
@@ -6257,6 +6301,8 @@ function csvToolDoneText(op: CsvToolOp, changed: boolean, removed = 0): string {
     case 'text':
       if (!changed) return op.how === 'trim' ? 'There are no spaces to remove in the selected cells.' : 'The selected cells are in this case already.';
       return op.how === 'trim' ? 'Removed the spaces at the start and end of the selected cells.' : `Changed the selected cells to ${op.how === 'upper' ? 'upper' : 'lower'} case.`;
+    case 'sort':
+      return changed ? `Sorted by ${n(op.keys.length, 'column')}.${op.header ? ' Row 1 stays on top.' : ''}` : 'The rows are in this order already.';
     case 'splitCol':
       return changed ? 'Split the column.' : 'No cell of this column has this separator. Nothing was changed.';
     case 'joinCols':
@@ -6621,7 +6667,7 @@ class CsvDocState {
         return area > CSV_LIGHT_MAX_EDITS ? `Clearing ${n(area)} cells…` : undefined;
       }
       case 'csvTool':
-        return i.op.t === 'dupRows' || i.op.t === 'moveRows' ? undefined : `Updating ${n(rows)} rows…`;
+        return i.op.t === 'dupRows' || i.op.t === 'moveRows' ? undefined : `${i.op.t === 'sort' ? 'Sorting' : 'Updating'} ${n(rows)} rows…`;
       default:
         return undefined;
     }
@@ -6667,6 +6713,7 @@ class CsvDocState {
       return;
     }
     if (!CSV_EDIT_KINDS.includes(msg.intent.kind)) return reject('blocked', EDIT_TEXT.notAvailable);
+    if (msg.intent.kind === 'replaceAll' && view.filter.cols.size) return reject('blocked', XLSX_READ_TEXT.replaceFiltered);
     if (msg.intent.kind === 'fill') {
       try {
         msg = { ...msg, intent: { kind: 'setCells', sheetId: msg.intent.sheetId, cells: csvFillCells(model.csv.rows, msg.intent) } };
@@ -6878,11 +6925,15 @@ class CsvDocState {
       const from = msg.from;
       const started = Date.now();
       const rows = model.csv.rows;
+      const hidden = view.filter.hidden;
+      let h = 0;
       scan: for (let r = 0; r < rows.length; r++) {
         if (!msg.query.regex && (r & 255) === 0 && Date.now() - started > CSV_FIND_BUDGET_MS) {
           partial = true;
           break scan;
         }
+        while (h < hidden.length && hidden[h][1] <= r) h++;
+        if (h < hidden.length && hidden[h][0] <= r) continue; // hidden by this panel's filter
         const row = rows[r];
         for (let c = 0; c < row.length; c++) {
           const v = row[c];
@@ -6928,6 +6979,89 @@ class CsvDocState {
       reply({ error: EDIT_TEXT.internal });
     }
   }
+
+  // ----- filter, facts, save as (0.2.5): they read the model and never change the document -----
+
+  /** The column filter of one panel, like the one of a workbook (runXlsxFilter); row 1 is the header. */
+  filter(view: CsvView, msg: MessageOf<'filter'>): void {
+    const reply = (r: Partial<Extract<HostMessage, { type: 'filterResult' }>>): void => view.session.post({ type: 'filterResult', reqId: msg.reqId, version: this.version, sheetId: 'csv', ...r });
+    this.ensureIndexed();
+    if (!this.model || msg.sheetId !== 'csv') return reply({ error: EDIT_TEXT.internal });
+    const { rows } = this.model.csv;
+    const rowCount = Math.min(this.model.getMeta().sheets[0].rowCount, rows.length);
+    const chosen = msg.keep ?? msg.drop;
+    if (msg.keep === undefined && msg.drop === undefined) return reply(csvColumnValues(rows, rowCount, msg.col, this.delimiter, xlsxFindTuning.maxValues));
+    const cols = new Map(view.filter.cols);
+    if (chosen) cols.set(msg.col, { keep: !msg.drop, texts: new Set(chosen.map(csvFilterKey)) });
+    else cols.delete(msg.col);
+    const hidden = cols.size ? csvHiddenRows(rows, rowCount, cols) : [];
+    view.filter = { cols, hidden };
+    reply({ hidden });
+  }
+
+  columnFacts(view: CsvView, msg: MessageOf<'columnFacts'>): void {
+    this.ensureIndexed();
+    const model = this.model;
+    const { reqId, col } = msg;
+    if (!model) return view.session.post({ type: 'columnFactsResult', reqId, col, error: EDIT_TEXT.internal });
+    const { rows } = model.csv;
+    const facts = csvColumnFacts(rows, Math.min(model.getMeta().sheets[0].rowCount, rows.length), col, this.delimiter, view.filter.hidden);
+    view.session.post({ type: 'columnFactsResult', reqId, col, facts });
+  }
+
+  async export(format: CsvExportFormat): Promise<void> {
+    const FORMATS = {
+      xlsx: { name: 'Excel workbook', what: 'an Excel workbook' },
+      json: { name: 'JSON', what: 'JSON' },
+      md: { name: 'Markdown', what: 'a Markdown table' },
+    };
+    const { name, what } = FORMATS[format];
+    await saveAsNewFile(this.document.uri, { ext: format, name, what }, async () => {
+      this.ensureIndexed();
+      const model = this.model;
+      if (!model) throw new CsvExportError(this.blockMessage() ?? EDIT_TEXT.internal);
+      const sheet = model.getMeta().sheets[0];
+      return exportCsv(format, model.csv.rows.slice(), sheet.rowCount, this.delimiter, sheet.name, yieldToHost);
+    });
+  }
+}
+
+/**
+ * Asks where to save a new file made from a document (never over the document itself or a file that is open), builds its bytes
+ * and writes them. The save dialog asks before it replaces a file.
+ */
+async function saveAsNewFile(source: vscode.Uri, kind: { ext: string; name: string; what: string; note?: () => string }, build: () => Promise<Uint8Array>): Promise<void> {
+  const { ext, name, what } = kind;
+  const { dir, name: base } = path.posix.parse(source.path);
+  try {
+    let target = await vscode.window.showSaveDialog({
+      defaultUri: source.with({ path: path.posix.join(dir, `${base}.${ext}`), query: '', fragment: '' }),
+      filters: { [name]: [ext] },
+      saveLabel: 'Save',
+      title: `Save a copy as ${what}`,
+    });
+    if (!target) return;
+    if (!target.path.toLowerCase().endsWith(`.${ext}`)) {
+      target = target.with({ path: `${target.path}.${ext}` });
+      // The dialog asked about the name without the extension.
+      if (await vscode.workspace.fs.stat(target).then(() => true, () => false)) throw new CsvExportError(`${path.posix.basename(target.path)} already exists. Choose another name.`);
+    }
+    const file = target;
+    const open = vscode.window.tabGroups.all.some((g) => g.tabs.some((t) => {
+      const uri = (t.input as { uri?: unknown } | undefined)?.uri;
+      return uri instanceof vscode.Uri && sameUri(uri, file);
+    }));
+    if (sameUri(source, file) || open) throw new CsvExportError(`${path.posix.basename(file.path)} is open. Close it, or choose another name.`);
+    await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `Saving ${path.posix.basename(file.path)}…` }, async () => {
+      const bytes = await build();
+      await vscode.workspace.fs.writeFile(file, bytes);
+    });
+    const answer = await vscode.window.showInformationMessage(`Saved a copy as ${path.posix.basename(file.path)}.${kind.note?.() ?? ''}`, 'Open');
+    if (answer === 'Open') await vscode.commands.executeCommand('vscode.open', file);
+  } catch (err) {
+    if (!(err instanceof CsvExportError)) logError(`Could not save ${source.toString(true)} as ${what}`, err);
+    void vscode.window.showErrorMessage(`FileStudio did not save the copy: ${errorMessageOf(err)}`);
+  }
 }
 
 // ----- csv view -----
@@ -6942,6 +7076,8 @@ class CsvView {
   stale = false;
   /** The editId of the last edit this panel had accepted (used by `then: 'save'`). */
   lastAccepted = -1;
+  /** (0.2.5) The column filter of this panel and the rows it hides. The webview drops its filters on an init or invalidate, so this goes with them. */
+  filter: { cols: Map<number, CsvColumnFilter>; hidden: [number, number][] } = { cols: new Map(), hidden: [] };
   private readonly state: CsvDocState;
   private readonly gate: EditGateHandle;
   /** Delimiter announced in the last init: the webview shows it, so a different one needs a new init. */
@@ -6962,6 +7098,7 @@ class CsvView {
       onEdit: (msg) => state.edit(this, msg),
       onEditAnyway: () => state.editAnyway(),
       onFind: (msg) => state.find(this, msg),
+      onFilter: (msg) => state.filter(this, msg),
       onCommand: (msg) => state.command(this, msg),
     };
     this.session.onDispose(this.gate);
@@ -7021,6 +7158,10 @@ class CsvView {
         this.state.ensureIndexed();
         answerGetStats(this.session, this.state.model, msg);
         return;
+      case 'columnFacts':
+        return this.state.columnFacts(this, msg);
+      case 'csvExport':
+        return this.state.export(msg.format);
       default:
         return handleCommonMessage(this.session, msg, { allowLocal: true });
     }
@@ -7033,6 +7174,7 @@ class CsvView {
       this.session.postError(`Could not parse "${this.session.fileName}"`, state.parseError, true); // logged by ensureIndexed
       return;
     }
+    this.filter = { cols: new Map(), hidden: [] };
     try {
       this.session.post({
         type: 'init',
@@ -7041,6 +7183,7 @@ class CsvView {
         meta: state.model.getMeta(),
         readOnly: !editState.editable,
         delimited: { format: state.format, delimiter: state.delimiter },
+        csvTools: true,
         version: state.version,
         editState,
       });
@@ -7072,6 +7215,7 @@ class CsvView {
       this.sendInit();
       return;
     }
+    this.filter = { cols: new Map(), hidden: [] };
     try {
       this.session.post({ type: 'invalidate', meta: state.model.getMeta(), version: state.version, editState: state.currentEditState() });
     } catch (err) {
@@ -7855,6 +7999,9 @@ class MarkdownView {
   /** WYSIWYG: flush requests the webview has not answered yet. */
   private flushId = 0;
   private readonly flushes = new Map<number, (ok: boolean) => void>();
+  /** The save as HTML that runs, and what takes the page's answer ('' = it failed). */
+  private exporting: { id: number; done: (html: string) => void } | undefined;
+  private exportId = 0;
   /** WYSIWYG: `edit` jobs queued or running (a `flushed` waits for them). */
   private readonly editJobs = new Set<Promise<void>>();
 
@@ -7918,6 +8065,7 @@ class MarkdownView {
     this.session.onDispose(vscode.workspace.onDidSaveTextDocument((saved) => void (saved === document && this.lost && this.mayHoldTyping() && this.requestFlush())));
     this.session.onDispose(onTextDocumentChanged(document, () => this.onCleanChange()));
     this.session.onDispose({ dispose: () => this.endFlushes() });
+    this.session.onDispose({ dispose: () => this.exporting?.done('') });
     startMdFidelityCheck(document, this.docState);
     this.firstEditStateCheck = this.refreshEditState(false);
   }
@@ -7943,6 +8091,11 @@ class MarkdownView {
           logError(`[markdown] Could not run "${msg.op}" on ${this.session.fileName}`, err);
           this.session.post({ type: 'mdToolResult', text: EDIT_TEXT.internal }); // the page waits for an answer
         });
+      case 'mdExport':
+        return this.exportHtml();
+      case 'mdExported':
+        if (this.exporting?.id === msg.id) this.exporting.done(msg.html);
+        return;
       case 'addPicture':
         return this.addPicture(msg);
       case 'openDiagram':
@@ -8323,7 +8476,8 @@ class MarkdownView {
     const gate = await checkEditable('markdown', document.uri, { fidelity: this.docState.fidelity }, document);
     if (!gate.ok) return answer(gate.reason);
     const { version } = document;
-    const plan = (msg.op === 'toc' ? planMdToc : planMdTidyTable)(document.getText(), msg.line, document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n');
+    const eol = document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
+    const plan = msg.op === 'footnote' ? planMdFootnote(document.getText(), msg.line, msg.ch ?? 0, eol) : (msg.op === 'toc' ? planMdToc : planMdTidyTable)(document.getText(), msg.line, eol);
     if ('reason' in plan) return answer(plan.reason);
     if (!plan.edits.length) return answer(plan.done);
     const lost = await unencodableText(document, plan.edits);
@@ -8343,6 +8497,75 @@ class MarkdownView {
       this.pushUpdate();
     }
     answer(applied ? plan.done : EDIT_TEXT.failed);
+  }
+
+  /** The document as one HTML file: cleaned and drawn by the page (DOMPurify, Mermaid), checked again and completed here. */
+  private async exportHtml(): Promise<void> {
+    if (this.exporting) return;
+    const { document } = this;
+    const id = ++this.exportId;
+    this.exporting = { id, done: () => {} };
+    let note = '';
+    try {
+      await saveAsNewFile(document.uri, { ext: 'html', name: 'HTML', what: 'an HTML file', note: () => note }, async () => {
+        if (this.mayHoldTyping() && !(await this.requestFlush())) throw new CsvExportError('Your last typing is not in the file yet. Try again.');
+        const base = `https://${randomBytes(12).toString('hex')}.invalid/`; // not a name that the document can know
+        const local: string[] = [];
+        const { html, toc } = renderMarkdown(document.getText(), {
+          ...mdRenderSettings(document.uri),
+          resolveResource: (href) => (MARKDOWN_MEDIA_EXTENSIONS.has(path.posix.extname(safeDecode(href)).toLowerCase()) ? base + (local.push(href) - 1) : undefined),
+        });
+        const clean = await new Promise<string>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new CsvExportError('The page took too long to draw.')), MD_EXPORT_TIMEOUT_MS);
+          this.exporting = {
+            id,
+            done: (answer) => {
+              clearTimeout(timer);
+              if (answer) resolve(answer);
+              else reject(new CsvExportError(this.session.isDisposed ? 'The file was closed.' : 'The page could not be drawn.'));
+            },
+          };
+          this.session.post({ type: 'mdExportRender', id, html });
+        });
+        const pictures = new Map<string, Promise<string | undefined>>();
+        let size = 0;
+        const body = await finishMdExport(clean, {
+          base,
+          link: (index) => local[index],
+          picture: async (index) => {
+            const href = local[index];
+            if (href === undefined) return undefined;
+            if (!pictures.has(href)) pictures.set(href, this.exportPicture(href));
+            const data = await pictures.get(href);
+            size += data?.length ?? 0;
+            if (size > MD_EXPORT_MAX_CHARS) throw new CsvExportError('Its pictures are too large for one file (64 MB together).');
+            return data;
+          },
+        });
+        const many = (n: number): string => (n === 1 ? '1 picture' : `${n} pictures`);
+        if (body.web) note += ` ${many(body.web)} from the web ${body.web === 1 ? 'is a link' : 'are links'} in it.`;
+        if (body.missing) note += ` ${many(body.missing)} could not be put in it.`;
+        return new TextEncoder().encode(mdExportPage(toc.find((t) => t.level === 1)?.text || path.posix.parse(document.uri.path).name, body.html));
+      });
+    } finally {
+      this.exporting = undefined;
+    }
+  }
+
+  /** A local picture for the HTML file: only from the folders that the preview itself may show pictures of. */
+  private async exportPicture(href: string): Promise<string | undefined> {
+    const uri = resolveLocalPath(href, this.document.uri);
+    if (!uri) return undefined;
+    const plain = (p: string): string => (process.platform === 'win32' ? path.posix.normalize(p).toLowerCase() : path.posix.normalize(p));
+    const file = plain(uri.path);
+    const roots = markdownResourceRoots(this.extensionUri, this.document.uri).slice(baseResourceRoots(this.extensionUri).length);
+    if (!roots.some((root) => root.scheme === uri.scheme && root.authority === uri.authority && file.startsWith(plain(root.path).replace(/\/?$/, '/')))) return undefined;
+    try {
+      const { size } = await vscode.workspace.fs.stat(uri);
+      return size > MD_EXPORT_MAX_CHARS ? undefined : pictureDataUrl(await vscode.workspace.fs.readFile(uri));
+    } catch {
+      return undefined;
+    }
   }
 
   /** The picture file is written here, never by the page; the page then puts the link at the caret (a normal edit: gate, undo). */

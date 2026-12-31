@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { planMdToc, planMdTidyTable, applyMdTextEdits, renderMarkdown } = require('../.out/markdown.js');
+const { planMdFootnote, planMdToc, planMdTidyTable, applyMdTextEdits, renderMarkdown } = require('../.out/markdown.js');
 
 const lines = (...l) => l.join('\n');
 const run = (plan, src, line, eol = '\n') => {
@@ -116,4 +116,18 @@ test('tidy: a table in a quote without a space after the >', () => {
 
 test('tidy: refuses outside a table and in a code block', () => {
   for (const [src, line] of [['a\n\n|a|\n|-|\n', 0], ['```\n|a|\n|-|\n```\n', 1]]) assert.match(planMdTidyTable(src, line, '\n').reason, /cursor in a table/);
+});
+
+// ----- footnote -----
+
+test('footnote: the next free number at the place, its text at the end of the file', () => {
+  const note = (src, line, ch, eol = '\n') => {
+    const r = planMdFootnote(src, line, ch, eol);
+    return r.reason ?? applyMdTextEdits(src, r.edits);
+  };
+  assert.equal(note('# T\n\nOne two.\n', 2, 3), '# T\n\nOne[^1] two.\n\n[^1]: Text\n');
+  assert.equal(note('One', 0, 3), 'One[^1]\n\n[^1]: Text');
+  assert.equal(note('One[^2] two\r\n\r\n[^2]: b\r\n', 0, 11, '\r\n'), 'One[^2] two[^3]\r\n\r\n[^2]: b\r\n\r\n[^3]: Text\r\n');
+  assert.equal(note('| a |\n| - |\n| b |\n', 2, 3), '| a |\n| - |\n| b[^1] |\n\n[^1]: Text\n');
+  for (const [src, line, ch] of [['```\ncode\n```\n', 1, 2], ['a `code` b\n', 0, 5], ['a\n\n```\nopen', 0, 1], ['<p>a</p>\n', 0, 4], ['', 0, 0], ['a\n\n\n', 2, 0], ['a \\', 0, 3]]) assert.match(note(src, line, ch), /^(A footnote cannot|Put the cursor)/, src);
 });

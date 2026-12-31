@@ -1,0 +1,194 @@
+// Webview tests for the CSV view tools (0.2.5): the column filter, sort by several columns, column facts and "Save a copy as".
+// The page talks to the REAL extension host code (test/.out/host.js on test/host/fake-vscode.js), so a message that one
+// side sends and the other does not understand fails here.
+'use strict';
+const assert = require('node:assert/strict');
+const { vscode, T, host: code, extensionUri, token, tick, writeTmp } = require('../host/load-host');
+const H = require('./harness');
+
+let n = 0;
+const TEXT = 'name,qty,note\npear,3,red\napple,12,yellow\ncherry,7,red\napple,5,brown\n';
+
+function realHost(text = TEXT, opts = {}) {
+  const uri = writeTmp(`tools-${++n}.csv`, text);
+  const document = new T.FakeTextDocument(uri, text);
+  T.textDocuments.set(uri.toString(), document);
+  const panel = T.createPanel();
+  new code.TextViewerProvider(extensionUri, 'csv').resolveCustomTextEditor(document, panel, token);
+  let at = 0;
+  const host = {
+    kind: 'csv', fileName: `tools-${n}.csv`, log: [], sent: [], document, panel,
+    async receive(msg) {
+      if (msg.type === 'log') return void host.log.push(msg) ?? [];
+      host.sent.push(msg);
+      panel.send(msg);
+      // the answers come in their own time: wait until the host is quiet
+      for (let quiet = 0, seen = panel.posted.length; quiet < 4; quiet++) {
+        await tick(10);
+        if (panel.posted.length !== seen) (seen = panel.posted.length), (quiet = 0);
+      }
+      const out = panel.posted.slice(at);
+      at = panel.posted.length;
+      for (const m of out) if (opts.readOnly && m.editState) Object.assign(m, { readOnly: true, editState: { editable: false, reason: 'Read-only', kinds: [] } });
+      return out;
+    },
+  };
+  return host;
+}
+
+const labels = (view) => view.eval(() => [...document.querySelectorAll('.fv-menu-item')].map((e) => e.querySelector('.fv-menu-label').textContent));
+async function pick(view, ...names) {
+  for (const name of names) {
+    await view.eval((t) => [...document.querySelectorAll('.fv-menu-item')].find((e) => e.querySelector('.fv-menu-label').textContent === t).click(), name);
+    await view.settle();
+  }
+}
+async function rightClick(view, r, c) {
+  const g = H.grid(view);
+  await g.ready();
+  const xy = await g.cellXY(r, c);
+  await g.page.mouse.click(xy.x, xy.y, { button: 'right' });
+  await view.settle();
+}
+const status = (view) => view.eval(() => document.querySelector('.fv-status-msg')?.textContent || '');
+const rowHeads = (view) => view.eval(() => [...document.querySelectorAll('.fv-rh')].filter((e) => e.offsetHeight > 0 && e.offsetParent).map((e) => e.textContent.trim()).filter(Boolean).slice(0, 5));
+/** The open box: its name, texts, and whether it is inside the panel. */
+const box = (view) => view.eval(() => {
+  const d = document.querySelector('[role="dialog"].fv-dialog');
+  if (!d) return null;
+  const r = d.getBoundingClientRect();
+  return { label: d.getAttribute('aria-label'), text: d.textContent, fits: r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && d.scrollWidth <= d.clientWidth, focus: d.contains(document.activeElement) };
+});
+
+H.suite('csv: filter, sort by several columns, facts, save a copy (0.2.5)', ({ test }) => {
+  test('V1 Alt+Down filters like in a workbook: rows go, the status bar says it, the file stays; Clear brings them back', (h) => {
+    const host = realHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('C2');
+      await p.keyboard.down('Alt');
+      await p.keyboard.press('ArrowDown');
+      await p.keyboard.up('Alt');
+      await view.settle();
+      assert.equal((await box(view)).label, 'Filter column C');
+      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-filter-item')].map((e) => e.querySelector('.fv-filter-value').textContent)), ['Select all', 'brown', 'red', 'yellow']);
+      await view.eval(() => document.querySelector('.fv-filter-item input[data-value="red"]').click());
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.deepEqual((await rowHeads(view)).slice(0, 3), ['1', '3', '5'], 'rows 2 and 4 are hidden');
+      assert.match(await view.eval(() => document.querySelector('.fv-status-filter').textContent), /Filtered: column C, 2 rows hidden/);
+      assert.equal(host.document.getText(), TEXT);
+
+      // an edit over hidden rows is not sent
+      await g.goto('A3');
+      await p.keyboard.down('Shift');
+      await p.keyboard.press('ArrowDown');
+      await p.keyboard.up('Shift');
+      await p.keyboard.press('Delete');
+      await view.settle();
+      assert.match(await status(view), /rows hidden by the filter/);
+      assert.equal(host.sent.filter((m) => m.type === 'edit').length, 0);
+
+      // a cell edit keeps the filter; a sort of the file by its rows is refused first
+      await rightClick(view, 2, 0);
+      assert.ok((await labels(view)).includes('Clear filter') === false, 'column A has no filter');
+      await p.keyboard.press('Escape');
+      await g.goto('A3');
+      await p.keyboard.type('fig');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.match(host.document.getText(), /fig,12/);
+      assert.match(await view.eval(() => document.querySelector('.fv-status-filter').textContent), /2 rows hidden/);
+
+      await view.eval(() => document.querySelector('.fv-status-filter').click());
+      await view.settle();
+      assert.deepEqual((await rowHeads(view)).slice(0, 5), ['1', '2', '3', '4', '5']);
+    });
+  });
+
+  test('V2 the filter ends when the rows change, on both sides', (h) => {
+    const host = realHost();
+    return h.use(host, {}, async (view) => {
+      await rightClick(view, 1, 0);
+      await pick(view, 'Filter…');
+      await view.eval(() => document.querySelector('.fv-filter-item input[data-value="apple"]').click());
+      await view.page.keyboard.press('Enter');
+      await view.settle();
+      await rightClick(view, 1, 0);
+      await pick(view, 'Rows', 'Duplicate 1 row');
+      assert.deepEqual((await rowHeads(view)).slice(0, 5), ['1', '2', '3', '4', '5']);
+      assert.equal(await view.eval(() => document.querySelector('.fv-status-filter').hidden), true);
+      await rightClick(view, 1, 0);
+      await pick(view, 'Column facts…');
+      assert.match((await box(view)).text, /Rows \(without row 1\)5/);
+    });
+  });
+
+  test('V3 sort by several columns: the columns of the selection are filled in; add, remove, order, header', (h) => {
+    const host = realHost();
+    return h.use(host, { width: 320, height: 420 }, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('A2');
+      await p.keyboard.down('Shift');
+      await p.keyboard.press('ArrowRight');
+      await p.keyboard.up('Shift');
+      await view.settle();
+      await rightClick(view, 1, 0);
+      await pick(view, 'Sort by several columns…');
+      const levels = () => view.eval(() => [...document.querySelectorAll('.fv-sort-level')].map((row) => [...row.querySelectorAll('select')].map((s) => s.selectedOptions[0].textContent)));
+      assert.deepEqual(await levels(), [['A: name', 'A to Z'], ['B: qty', 'A to Z']]);
+      const b = await box(view);
+      assert.equal(b.fits, true);
+      assert.equal(b.focus, true);
+      const click = (text) => view.eval((t) => [...document.querySelectorAll('.fv-sort button')].find((e) => e.textContent === t).click(), text);
+      await click('Add a column');
+      assert.deepEqual((await levels())[2], ['C: note', 'A to Z']);
+      await view.eval(() => document.querySelectorAll('.fv-sort-level')[2].querySelector('button').click());
+      assert.equal((await levels()).length, 2);
+      assert.equal((await box(view)).focus, true, 'the focus stays in the box');
+      await view.eval(() => (document.querySelectorAll('.fv-sort-order')[1].value = 'd'));
+      // Tab goes round in the box
+      await view.eval(() => document.querySelector('.fv-sort-col').focus());
+      await p.keyboard.down('Shift');
+      await p.keyboard.press('Tab');
+      await p.keyboard.up('Shift');
+      assert.equal(await view.eval(() => document.activeElement.textContent), 'Cancel');
+      await click('Sort');
+      await view.settle();
+      assert.equal(host.document.getText(), 'name,qty,note\napple,12,yellow\napple,5,brown\ncherry,7,red\npear,3,red\n');
+      assert.equal(await status(view), 'Sorted by 2 columns. Row 1 stays on top.');
+    });
+  });
+
+  test('V4 facts: numbers of the column, Escape closes the box and the grid has the focus; a narrow panel, high contrast', (h) => {
+    const host = realHost();
+    return h.use(host, { width: 300, height: 380, theme: 'hc' }, async (view) => {
+      await rightClick(view, 1, 1);
+      await pick(view, 'Column facts…');
+      const b = await box(view);
+      assert.equal(b.label, 'Column B: qty');
+      assert.equal(b.fits, true);
+      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-facts-list dd')].map((e) => e.textContent)), ['4', '4', '0', '4', '4', '27', '6.75', '3', '12']);
+      await view.page.keyboard.press('Escape');
+      await view.settle();
+      assert.equal(await box(view), null);
+      assert.equal(await view.eval(() => document.activeElement.getAttribute('role') === 'grid' || document.activeElement.classList.contains('fv-scroller')), true);
+    });
+  });
+
+  test('V5 a read-only file: filter, facts and Save a copy as work, nothing that changes the file is offered', (h) => {
+    const host = realHost(TEXT, { readOnly: true });
+    return h.use(host, {}, async (view) => {
+      await rightClick(view, 1, 1);
+      assert.deepEqual(await labels(view), ['Copy', 'Filter…', 'Column facts…', 'Save a copy as']);
+      const target = writeTmp(`out-${n}.json`, '');
+      T.saveDialog.answer = () => target;
+      await pick(view, 'Save a copy as', 'JSON (.json)…');
+      await view.after(200);
+      assert.equal(JSON.parse(require('node:fs').readFileSync(target.fsPath, 'utf8'))[1].qty, 12);
+      assert.equal(host.document.getText(), TEXT);
+    });
+  });
+});

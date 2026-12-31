@@ -160,6 +160,9 @@ function dispatch(msg) {
     case 'mdPicture':
       if (acceptsViewMessage(msg.type, ['markdown'])) mdOnPicture(msg);
       break;
+    case 'mdExportRender':
+      if (acceptsViewMessage(msg.type, ['markdown'])) void mdOnExport(msg);
+      break;
     case 'scrollToFragment':
       if (acceptsViewMessage(msg.type, ['markdown', 'docx'])) mdOnScrollToFragment(msg);
       break;
@@ -203,7 +206,10 @@ function dispatch(msg) {
       if (acceptsViewMessage(msg.type, ['sheet', 'csv'])) onFindResult(msg); // P3 (csv); P4 reuses it
       break;
     case 'filterResult':
-      if (acceptsViewMessage(msg.type, ['sheet'])) onFilterResult(msg); // 0.2.2 S5 (FILTER)
+      if (acceptsViewMessage(msg.type, ['sheet', 'csv'])) onFilterResult(msg); // 0.2.2 S5 (FILTER)
+      break;
+    case 'columnFactsResult':
+      if (acceptsViewMessage(msg.type, ['csv'])) onColumnFacts(msg); // 0.2.5
       break;
     case 'columnTexts':
       if (acceptsViewMessage(msg.type, ['sheet'])) onColumnTexts(msg); // 0.2.2 S5 (RESIZE auto-fit)
@@ -904,6 +910,7 @@ const NO_CELLS = [];
  * @property {number} styleZoom        zoom the style cache was built for
  * @property {boolean} dark             the cells are painted for a dark page
  * @property {boolean} whitePage        the user chose a white page in dark themes (xlsx)
+ * @property {boolean} csvTools         (0.2.5) csv: the host answers filter, columnFacts and csvExport
  * @property {string | undefined} defaultFontColor
  * @property {number} dataVersion
  * @property {number} selVersion
@@ -992,6 +999,7 @@ function showGrid(msg) {
     inFlightEdit: null,
     sendQueue: [],
     delimited: msg.kind === 'csv' ? msg.delimited : undefined,
+    csvTools: msg.kind === 'csv' && !!msg.csvTools,
   };
   resetRowCache();
   rowCache.metaFloor = rowCache.reqSeq;
@@ -1002,6 +1010,8 @@ function showGrid(msg) {
     closeMenu();
     disposeFindBar();
     closeFilter(false);
+    panelFilters.clear();
+    filterApplies.clear();
     cancelTabTools();
     cancelResize();
     painter = null;
@@ -8205,6 +8215,7 @@ function pasteTable(view, table, values = false) {
     block = { r0: last.r0, c0: last.c0, r1: last.r0 + rows - 1, c1: last.c0 + cols - 1 };
   }
   if (cells.length === 0) return;
+  if (G?.kind === 'csv' && hitsFilterHidden({ kind: 'setCells', sheetId, cells })) return; // before the overlay shows it
   if (cells.length <= OVERLAY_MAX_CELLS) for (const [r, c, text] of cells) setCellOverlay(view.index, r, c, text);
   scheduleRender();
   updateFormulaBar();
@@ -8663,7 +8674,8 @@ function structureEntries(view, scope, at = { x: 0, y: 0 }) {
   if (scope === 'cell') addGroup(fillEntries(view));
   addGroup(xlsx.merge);
   addGroup(xlsx.size);
-  if (scope !== 'row') addGroup([...sortEntries(view), ...xlsx.filter]);
+  if (scope !== 'row') addGroup([...sortEntries(view), ...csvSortEntries(view), ...xlsx.filter, ...csvViewEntries(view)]);
+  if (G?.csvTools) addGroup([csvSaveEntry(at)]);
   return out.length > clip ? out : []; // Copy alone: VS Code's own menu has it
 }
 
@@ -8733,6 +8745,7 @@ const CSV_ICONS = (() => {
     down: svg('M8 3v10M4.5 9.5 8 13l3.5-3.5'),
     text: svg('M1.5 12.5 5 3.5l3.5 9M2.6 9.5h4.8M14 7v5.5M14 9.8a2.3 2.3 0 1 1-4.6 0 2.3 2.3 0 0 1 4.6 0z'),
     upper: svg('M1 12.5l3.2-9 3.2 9M2.1 9.5h4.2M8.6 12.5l3.2-9 3.2 9M9.7 9.5h4.2'),
+    save: svg('M8 2v8M4.8 7 8 10.2 11.2 7M2.5 10.5v3h11v-3'),
     lower: svg('M6.5 6.5v6M6.5 9.5a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0zM14 6.5v6M14 9.5a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0z'),
   };
 })();
@@ -8747,6 +8760,196 @@ function csvToolDone(op, text) {
     if ('at' in op && (row ? rg.r0 : rg.c0) === op.at) selectRange(view, row ? { ...rg, r0: rg.r0 + by, r1: Math.min(rg.r1 + by, view.maxR - 1) } : { ...rg, c0: rg.c0 + by, c1: Math.min(rg.c1 + by, view.maxC - 1) });
   }
   if (text) setStatusMessage(text, 'info');
+}
+
+// (0.2.5) CSV: sort by several columns, the column filter, the facts of a column, save as another format. All but the
+// sort only read the file, so a read-only file has them too.
+
+/** @param {SheetView} view @returns {UiMenuItem[]} */
+function csvSortEntries(view) {
+  if (!hasEditKind('csvTool') || !G?.csvTools) return [];
+  return [{ icon: TOOL_ICONS.sortUp, label: 'Sort by several columns…', disabled: view.meta.rowCount < 2, run: () => openSortDialog(view) }];
+}
+
+/** @param {SheetView} view @returns {UiMenuItem[]} */
+function csvViewEntries(view) {
+  if (!G?.csvTools) return [];
+  const c = view.sel.active.c;
+  return [...filterEntries(view), { icon: TOOL_ICONS.sum, label: 'Column facts…', hint: `column ${colName(c)}`, disabled: c >= view.meta.colCount, run: () => openColumnFacts(view, c) }];
+}
+
+/** @param {{ x: number, y: number }} at @returns {UiMenuItem} */
+function csvSaveEntry(at) {
+  /** @param {string} label @param {'xlsx' | 'json' | 'md'} format @param {string} title @returns {UiMenuItem} */
+  const item = (label, format, title) => ({ icon: CSV_ICONS.save, label, title, run: () => post({ type: 'csvExport', format }) });
+  const items = [
+    item('Excel workbook (.xlsx)…', 'xlsx', 'Plain numbers become numbers; dates, codes such as 007 and other values stay text.'),
+    item('JSON (.json)…', 'json', 'One object for each row; row 1 gives the names.'),
+    item('Markdown table (.md)…', 'md', 'Row 1 is the head of the table.'),
+  ];
+  return { icon: CSV_ICONS.save, label: 'Save a copy as', sub: true, title: 'All rows, also the ones a filter hides. This file does not change.', run: () => showMenu(items, { label: 'Save a copy as', cls: 'fv-ctx', ...at, back: null }) };
+}
+
+/** The name of a column in a list: its letter and the text of row 1. @param {SheetView} view @param {number} c */
+function csvColumnTitle(view, c) {
+  const cell = cellAt(view, 0, c);
+  const name = cell ? String(cell.w ?? cell.v ?? '').trim() : '';
+  return name ? `${colName(c)}: ${name.slice(0, 60)}` : `Column ${colName(c)}`;
+}
+
+/**
+ * A box at the top left of the grid (the one of Column width) with any content; Escape and Close / Cancel close it.
+ * @param {SheetView} view @param {string} title @param {any[]} content @param {any[]} buttons @param {() => void} [enter] @param {string} [cls]
+ */
+function openGridDialog(view, title, content, buttons, enter, cls = '') {
+  const g = G;
+  const L = view.L;
+  if (!g || !L) return null;
+  closeSizeDialog(false);
+  closeFilter(false);
+  closeMenu();
+  const el = h(
+    'div',
+    { class: `fv-filter fv-size fv-dialog${cls}`, role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1', dir: L.rtl ? 'rtl' : 'ltr' },
+    h('div', { class: 'fv-filter-title fv-dialog-title', 'aria-hidden': 'true' }, title),
+    ...content,
+    h('div', { class: 'fv-filter-buttons' }, ...buttons),
+  );
+  el.addEventListener('keydown', (e) => {
+    if (e.isComposing || trapTab(el, e)) return;
+    if (e.key === 'Escape') closeSizeDialog(true);
+    else if (enter && e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) enter();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  el.addEventListener('focusout', (e) => {
+    const to = /** @type {Node | null} */ (e.relatedTarget);
+    if (sizeDialog === el && to && !el.contains(to)) closeSizeDialog(false);
+  });
+  sizeDialog = el;
+  root.appendChild(el);
+  const rect = g.dom.scroller.getBoundingClientRect();
+  const x = clientXOf(rect, L.hdrW + 8);
+  el.style.left = `${clamp(L.rtl ? x - el.offsetWidth : x, 4, Math.max(4, window.innerWidth - el.offsetWidth - 4))}px`;
+  el.style.top = `${clamp(rect.top + L.hdrH + 8, 4, Math.max(4, window.innerHeight - el.offsetHeight - 4))}px`;
+  return el;
+}
+
+/** Columns one sort may use (the host has the same limit). */
+const CSV_SORT_KEYS = 8;
+/** Columns a list offers; a file with more is sorted by the columns that are selected. */
+const CSV_LIST_COLUMNS = 1000;
+
+/** @param {SheetView} view */
+function openSortDialog(view) {
+  const sheetId = view.meta.id;
+  if (sheetId === undefined) return;
+  const { colCount } = view.meta;
+  const rg = view.sel.ranges[view.sel.ranges.length - 1];
+  const levels = h('div', { class: 'fv-sort-levels' });
+  /** @param {string} text @param {() => void} run @param {boolean} [primary] */
+  const button = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
+  const add = button('Add a column', () => {
+    const used = new Set([...levels.querySelectorAll('.fv-sort-col')].map((s) => Number(/** @type {HTMLSelectElement} */ (s).value)));
+    let c = 0;
+    while (used.has(c) && c < Math.min(colCount, CSV_LIST_COLUMNS) - 1) c++;
+    level(c).focus();
+  });
+  const sync = () => {
+    const list = [...levels.children];
+    list.forEach((row, i) => {
+      const [col, order, del] = /** @type {HTMLElement[]} */ ([...row.children]);
+      col.setAttribute('aria-label', i ? `Then by, column ${i + 1}` : 'Sort by');
+      order.setAttribute('aria-label', `Order ${i + 1}`);
+      del.setAttribute('aria-label', `Remove column ${i + 1} of the sort`);
+      setHidden(del, list.length === 1);
+    });
+    add.toggleAttribute('disabled', list.length >= Math.min(CSV_SORT_KEYS, colCount));
+    const box = sizeDialog;
+    if (box?.contains(levels)) box.style.top = `${clamp(parseFloat(box.style.top), 4, Math.max(4, window.innerHeight - box.offsetHeight - 4))}px`; // it grew
+  };
+  /** @param {number} c @returns {HTMLElement} the list of columns */
+  const level = (c) => {
+    const cols = Array.from({ length: Math.min(colCount, CSV_LIST_COLUMNS) }, (_, k) => k);
+    if (c >= CSV_LIST_COLUMNS) cols.push(c);
+    const col = /** @type {HTMLSelectElement} */ (h('select', { class: 'fv-field fv-sort-col' }, ...cols.map((k) => h('option', { value: String(k) }, csvColumnTitle(view, k)))));
+    col.value = String(c);
+    const order = h('select', { class: 'fv-field fv-sort-order' }, h('option', { value: 'a' }, 'A to Z'), h('option', { value: 'd' }, 'Z to A'));
+    const row = h('div', { class: 'fv-sort-level' }, col, order);
+    row.append(
+      h('button', { class: 'fv-icon-btn', type: 'button', title: 'Remove', onclick: () => {
+        const next = /** @type {HTMLElement} */ (row.nextElementSibling ?? row.previousElementSibling);
+        /** @type {HTMLElement} */ (next.firstElementChild).focus(); // before the row goes: the box closes when it loses the focus
+        row.remove();
+        sync();
+      } }, icon(ICONS.close)),
+    );
+    levels.append(row);
+    sync();
+    return col;
+  };
+  const header = /** @type {HTMLInputElement} */ (h('input', { type: 'checkbox' }));
+  header.checked = true;
+  const ok = () => {
+    /** @type {Map<number, boolean>} a column named twice counts the first time */
+    const keys = new Map();
+    for (const row of levels.children) {
+      const [col, order] = /** @type {HTMLSelectElement[]} */ ([...row.children]);
+      if (!keys.has(Number(col.value))) keys.set(Number(col.value), order.value === 'd');
+    }
+    closeSizeDialog(true);
+    runStructureEdit({ kind: 'csvTool', sheetId, op: { t: 'sort', keys: [...keys].map(([col, desc]) => ({ col, desc })), header: header.checked } });
+  };
+  const last = rg ? Math.min(rg.r0 === rg.r1 && rg.c0 === rg.c1 ? view.sel.active.c : rg.c1, rg.c0 + CSV_SORT_KEYS - 1, colCount - 1) : 0;
+  const first = rg ? Math.min(rg.c0, colCount - 1) : 0;
+  for (let c = first; c <= Math.max(first, last); c++) level(c);
+  const el = openGridDialog(
+    view,
+    'Sort by several columns',
+    [levels, add, h('label', { class: 'fv-filter-item' }, header, h('span', { class: 'fv-filter-value' }, 'Row 1 is the header'))],
+    [button('Sort', ok, true), button('Cancel', () => closeSizeDialog(true))],
+    ok,
+    ' fv-sort',
+  );
+  if (!el) return;
+  /** @type {HTMLElement} */ (levels.querySelector('select')).focus();
+}
+
+/** The open box of facts: its request and where the answer goes. @type {{ reqId: number, body: HTMLElement } | null} */
+let factsUi = null;
+
+/** @param {SheetView} view @param {number} c */
+function openColumnFacts(view, c) {
+  const reqId = ++filterSeq;
+  const body = h('div', { class: 'fv-facts', role: 'status', 'aria-live': 'polite' }, 'Counting…');
+  const close = h('button', { class: 'fv-btn', type: 'button', onclick: () => closeSizeDialog(true) }, 'Close');
+  if (!openGridDialog(view, `Column ${csvColumnTitle(view, c).replace(/^Column /, '')}`, [body], [close])) return;
+  factsUi = { reqId, body };
+  close.focus();
+  post({ type: 'columnFacts', reqId, col: c });
+}
+
+/** @param {Extract<HostMessage, { type: 'columnFactsResult' }>} msg */
+function onColumnFacts(msg) {
+  if (!factsUi || factsUi.reqId !== msg.reqId) return;
+  const { body } = factsUi;
+  factsUi = null;
+  const f = msg.facts;
+  if (!f) {
+    body.textContent = msg.error ?? 'The column could not be read.';
+    return;
+  }
+  /** @type {[string, string][]} */
+  const lines = [
+    [f.shownOnly ? 'Rows shown by the filter' : 'Rows (without row 1)', formatCount(f.rows)],
+    ['With a value', formatCount(f.filled)],
+    ['Empty', formatCount(f.empty)],
+    ['Different values', formatCount(f.unique)],
+    ['Numbers', formatCount(f.numbers)],
+  ];
+  if (f.sum !== undefined && f.avg !== undefined && f.min !== undefined && f.max !== undefined) lines.push(['Sum', formatStat(f.sum)], ['Average', formatStat(f.avg)], ['Smallest', formatStat(f.min)], ['Largest', formatStat(f.max)]);
+  body.replaceChildren(h('dl', { class: 'fv-facts-list' }, ...lines.flatMap(([name, value]) => [h('dt', {}, name), h('dd', {}, value)])));
 }
 
 /**
@@ -9695,9 +9898,9 @@ const panelFilters = new Map();
 /** Requests that apply / clear a filter, by reqId. @type {Map<number, { sheetId: SheetId, col: number, filter: ColumnFilter | null }>} */
 const filterApplies = new Map();
 
-/** @returns {boolean} the column filter is offered (xlsx, host offers `sort`) */
+/** @returns {boolean} the column filter is offered (xlsx: the host offers `sort`; csv: always, also read-only) */
 function canFilter() {
-  return xlsxToolsOn() && hasEditKind('sort');
+  return !!G?.csvTools || (xlsxToolsOn() && hasEditKind('sort'));
 }
 
 /** @param {SheetView} view @param {number} c @returns {ColumnFilter | undefined} the filter of column c */
@@ -9775,7 +9978,7 @@ function openFilter(view, c) {
  */
 function trapTab(el, e) {
   if (e.key !== 'Tab' || e.ctrlKey || e.altKey || e.metaKey) return false;
-  const list = /** @type {HTMLElement[]} */ ([...el.querySelectorAll('input, textarea, button')]).filter((x) => x.offsetParent !== null && !(/** @type {HTMLButtonElement} */ (x).disabled));
+  const list = /** @type {HTMLElement[]} */ ([...el.querySelectorAll('input, select, textarea, button')]).filter((x) => x.offsetParent !== null && !(/** @type {HTMLButtonElement} */ (x).disabled));
   const at = list.indexOf(/** @type {HTMLElement} */ (document.activeElement));
   if (!list.length || (e.shiftKey ? at > 0 : at >= 0 && at < list.length - 1)) return false;
   e.preventDefault();
@@ -9967,6 +10170,17 @@ function hitsFilterHidden(intent) {
   else if (intent.kind === 'hideLines' && intent.axis === 'row') rows = intent.lines;
   else if (intent.kind === 'link') rows = [[intent.r, intent.r]];
   else if (intent.kind === 'resize' && intent.axis === 'row') rows = intent.index.map((i) => [i, i]);
+  else if (intent.kind === 'setCells' && G.kind === 'csv') {
+    const set = new Set(intent.cells.map(([r]) => r));
+    for (const [a, b] of hidden) for (let r = a; r < b && !rows.length; r++) if (set.has(r)) rows.push([r, r]);
+  }
+  else if (intent.kind === 'csvTool') {
+    const { op } = intent;
+    if (op.t === 'text') rows = op.ranges.map((rg) => [rg.r0, rg.r1]);
+    else if (op.t === 'dupRows') rows = [[op.at, op.at + op.count - 1]];
+    else if (op.t === 'moveRows') rows = [[Math.min(op.at, op.to), Math.max(op.at, op.to) + op.count - 1]];
+    else if (op.t === 'sort') rows = [[op.header ? 1 : 0, Infinity]];
+  }
   const hit = rows.some(([a, b]) => hidden.some(([h0, h1]) => h0 <= b && h1 > a));
   if (hit) setStatusMessage('Not changed: the selection includes rows hidden by the filter. Select only the shown rows, or clear the filter.', 'warn');
   return hit;
@@ -9991,7 +10205,10 @@ function leaveFilterHiddenRow(view) {
 /** The sheets were reloaded (invalidate with meta): the panel's filters and the dialog go. */
 function resetFilters() {
   closeFilter(false);
-  if (panelFilters.size) setStatusMessage('The workbook changed: the filter was cleared.', 'info');
+  const csv = G?.kind === 'csv';
+  if (panelFilters.size) setStatusMessage(csv ? 'The rows changed: the filter was cleared.' : 'The workbook changed: the filter was cleared.', 'info');
+  // A filter that the host sets after this message is not shown here: take it away there too.
+  if (csv) for (const { sheetId, col } of filterApplies.values()) post({ type: 'filter', reqId: ++filterSeq, sheetId, col, keep: null });
   panelFilters.clear();
   filterApplies.clear();
 }
@@ -13969,14 +14186,16 @@ function mdMermaidTheme() {
  * colour as accent (contrast border in high contrast), the chart colours for multi-colour diagrams (pie, mindmap,
  * timeline), the UI font. So a diagram matches any theme, not only a generic light or dark look. Colours are resolved
  * to opaque #rrggbb (mermaid derives further shades from them with its own colour library).
+ * @param {boolean} [paper] dark on white in any theme (Save as HTML)
  * @returns {MdMermaidTheme}
  */
-function mdComputeMermaidTheme() {
+function mdComputeMermaidTheme(paper = false) {
   const classes = document.body.classList;
-  const hc = classes.contains('vscode-high-contrast') || classes.contains('vscode-high-contrast-light');
-  const darkClass = !classes.contains('vscode-high-contrast-light') && (classes.contains('vscode-dark') || classes.contains('vscode-high-contrast'));
+  const hc = !paper && (classes.contains('vscode-high-contrast') || classes.contains('vscode-high-contrast-light'));
+  const darkClass = !paper && !classes.contains('vscode-high-contrast-light') && (classes.contains('vscode-dark') || classes.contains('vscode-high-contrast'));
   const probe = document.createElement('span');
   probe.style.display = 'none';
+  if (paper) for (const name of ['editor-background', 'editor-foreground', 'focusBorder', 'charts-blue', 'charts-orange', 'charts-green', 'charts-purple', 'charts-red', 'charts-yellow']) probe.style.setProperty(`--vscode-${name}`, 'initial');
   document.body.append(probe);
   /** @param {string} value CSS colour (var(--vscode-…, fallback)) @param {number[]} under */
   const color = (value, under) => {
@@ -14082,6 +14301,7 @@ function mdRelativeLuminance(rgb) {
 function mdObserveTheme(redraw) {
   const observer = new MutationObserver(() => {
     mdMermaid.current = null;
+    for (const el of document.querySelectorAll('.md-live-diagram')) mdwLiveDraw(/** @type {HTMLElement} */ (el));
     if (redraw) redraw();
     else if (mdState.view && mdMermaidTheme().key !== mdState.theme.key) mdRethemeDiagrams();
   });
@@ -14921,9 +15141,10 @@ function mdDiagramOnPointerDown(event) {
  * The diagram as a stand-alone SVG document: the view (zoom) removed, a size from the view box, the page's background colour
  * (the diagram colours come from the theme and need it), the XML namespaces.
  * @param {SVGSVGElement} svg
+ * @param {string} [back] another background colour
  * @returns {{ text: string, width: number, height: number, background: string }}
  */
-function mdDiagramSvgText(svg) {
+function mdDiagramSvgText(svg, back = getComputedStyle(document.body).backgroundColor) {
   const copy = /** @type {SVGSVGElement} */ (svg.cloneNode(true));
   copy.style.removeProperty('transform');
   copy.style.removeProperty('transform-origin');
@@ -14932,7 +15153,6 @@ function mdDiagramSvgText(svg) {
   const size = box.length === 4 && box.every(Number.isFinite) ? { w: box[2], h: box[3] } : { w: svg.getBoundingClientRect().width, h: svg.getBoundingClientRect().height };
   const width = Math.max(1, Math.ceil(size.w));
   const height = Math.max(1, Math.ceil(size.h));
-  const back = getComputedStyle(document.body).backgroundColor;
   const background = back && back !== 'rgba(0, 0, 0, 0)' && back !== 'transparent' ? back : '#ffffff';
   copy.setAttribute('width', String(width));
   copy.setAttribute('height', String(height));
@@ -14940,6 +15160,50 @@ function mdDiagramSvgText(svg) {
   copy.setAttribute('xmlns:xlink', 'http://www.w3.org/1999/xlink');
   copy.style.backgroundColor = background;
   return { text: new XMLSerializer().serializeToString(copy), width, height, background };
+}
+
+/**
+ * Save as HTML: the document's HTML cleaned like the preview (DOMPurify), with its diagrams as pictures and its formulas as
+ * MathML. The host checks it again, puts the local pictures in and writes the file.
+ * @param {{ id: number, html: string }} msg
+ */
+async function mdOnExport({ id, html }) {
+  let out = '';
+  try {
+    const doc = new DOMParser().parseFromString('<!DOCTYPE html><body>' + sanitize(html, MD_SANITIZE_OPTIONS), 'text/html');
+    const picture = (/** @type {SVGSVGElement} */ svg, /** @type {string} */ alt) => {
+      if (!svg.hasAttribute('viewBox')) svg.setAttribute('viewBox', `0 0 ${parseFloat(svg.getAttribute('width') ?? '') || 300} ${parseFloat(svg.getAttribute('height') ?? '') || 150}`);
+      const { text, width, height } = mdDiagramSvgText(svg, '#ffffff');
+      const img = doc.createElement('img');
+      img.setAttribute('src', 'data:image/svg+xml,' + encodeURIComponent(text));
+      for (const [name, value] of Object.entries({ alt, width, height })) img.setAttribute(name, String(value));
+      return img;
+    };
+    for (const svg of doc.querySelectorAll('svg')) if (!svg.parentElement?.closest('svg')) svg.replaceWith(picture(/** @type {SVGSVGElement} */ (svg), svg.querySelector('title')?.textContent || 'Drawing'));
+    const theme = mdComputeMermaidTheme(true);
+    for (const div of doc.querySelectorAll('div.mermaid')) {
+      const source = div.textContent ?? '';
+      const result = await mdRenderMermaidSource(source, theme, () => true);
+      const template = document.createElement('template');
+      template.innerHTML = result?.svg ?? '';
+      mdHardenSvg(template.content);
+      const svg = /** @type {SVGSVGElement | null} */ (template.content.querySelector('svg'));
+      if (svg) div.replaceChildren(picture(svg, svg.querySelector(':scope > title')?.textContent || `Diagram (${svg.getAttribute('aria-roledescription') || 'Mermaid'})`));
+      else div.replaceWith(Object.assign(doc.createElement('pre'), { textContent: source }));
+    }
+    for (const formula of doc.querySelectorAll('.katex')) {
+      const math = formula.querySelector('math');
+      if (math) formula.replaceWith(math);
+    }
+    for (const media of doc.querySelectorAll('video, audio')) media.replaceWith(`[${media.localName}: ${media.getAttribute('title') || media.textContent?.trim() || 'not in this copy'}]`);
+    for (const attr of ['id', 'name']) {
+      for (const el of doc.querySelectorAll(`[${attr}^="${MD_ID_PREFIX}"]`)) el.setAttribute(attr, (el.getAttribute(attr) ?? '').slice(MD_ID_PREFIX.length));
+    }
+    out = doc.body.innerHTML || ' ';
+  } catch (err) {
+    log('error', 'Save as HTML failed: ' + mdErrorMessage(err));
+  }
+  post({ type: 'mdExported', id, html: out });
 }
 
 /**
@@ -16804,6 +17068,7 @@ function mdBuildFrame(view) {
   for (const type of ['pointerenter', 'focus']) radios.text.addEventListener(type, () => mdx.reloaded || mdTextAvailability().state === 'disabled' || void mdtLoad().catch(() => {}));
   // Never in the bar itself (viewer.css): an entry of More at every width.
   const vscodeBtn = h('button', { class: 'md-vscode-btn', type: 'button', title: MD_VSCODE_TITLE, onclick: () => post({ type: 'setMode', mode: 'vscode', line: mdTopLine() }) }, 'Open in VS Code text editor');
+  const exportBtn = h('button', { class: 'md-export-btn', type: 'button', title: 'Save a copy as one HTML file with its pictures inside', onclick: () => post({ type: 'mdExport' }) }, 'Save as HTML…');
   const tocBtn = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'fv-icon-btn md-toc-btn', type: 'button', title: 'Table of contents', 'aria-label': 'Table of contents', 'aria-pressed': 'false', 'aria-controls': 'md-toc', onclick: () => mdTocToggle() }, icon(MD_FRAME_ICONS.toc))
   );
@@ -16821,7 +17086,7 @@ function mdBuildFrame(view) {
     h('button', { class: 'md-tools-btn fv-btn fv-btn-secondary fv-overflow', type: 'button', hidden: true, 'aria-label': 'Tools', 'aria-haspopup': 'menu', 'aria-expanded': 'false', title: 'Picture, table and table of contents', onclick: () => mdToolsToggle() }, icon(MD_FRAME_ICONS.tools), h('span', {}, 'Tools'))
   );
   /** @type {HTMLElement} */
-  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, status, anyway, mdWords.bar, insertBtn, toolsBtn, viewTools, widthBtn, vscodeBtn, buildMoreButton(() => toolbar));
+  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, status, anyway, mdWords.bar, insertBtn, toolsBtn, viewTools, widthBtn, exportBtn, vscodeBtn, buildMoreButton(() => toolbar));
   const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true }, ...mdTocParts());
   const wysiwyg = h('div', { class: 'md-wysiwyg', hidden: true });
   const text = h('div', { class: 'md-text', hidden: true });
@@ -17285,10 +17550,11 @@ function mdPreviewOnKeyDown(e) {
     else if (key === '-' || key === '_' || e.code === 'NumpadSubtract') action = () => (stage ? mdDiagramZoom(stage, 1 / MD_DIAGRAM_ZOOM_STEP) : mdZoomStep(-1));
     else if (key === '0' || e.code === 'Numpad0') action = () => (stage ? mdDiagramFit(stage) : mdZoomSet(1));
     else if (stage || !searched) return;
-    else if (!e.shiftKey && (key === 'f' || key === 'F')) action = mdFindOpen;
+    else if (!e.shiftKey && (key === 'f' || key === 'F')) action = () => mdFindOpen();
+    else if (!e.shiftKey && (key === 'h' || key === 'H') && mdState.mode === 'wysiwyg') action = () => mdFindOpen(true);
     else if ((key === 'g' || key === 'G') && open) action = () => mdFindStep(e.shiftKey ? -1 : 1);
   } else if (stage || !searched) return;
-  else if (key === 'F3') action = open ? () => mdFindStep(e.shiftKey ? -1 : 1) : mdFindOpen;
+  else if (key === 'F3') action = open ? () => mdFindStep(e.shiftKey ? -1 : 1) : () => mdFindOpen();
   else if (key === 'Escape' && open && !(e.target instanceof Element && e.target.closest('.md-toc-row, .fv-menu'))) action = mdFindClose; // these close themselves
   if (!action) return;
   e.preventDefault();
@@ -17585,7 +17851,7 @@ const MD_FIND_DEBOUNCE_MS = 150;
 /** (0.2.4) How long the sign stays that the search went round the end. */
 const MD_FIND_TURN_MS = 2500;
 /** Not shown as text of the document: controls, the box of a missing image, the hidden MathML copy of a formula, a diagram not drawn yet. */
-const MD_FIND_SKIP = 'style, script, [hidden], .md-img-missing, .katex-mathml, .md-copy-button, .md-diagram-tools, .md-mermaid-pending, .label-wrapper, .handle, .drag-preview';
+const MD_FIND_SKIP = 'style, script, [hidden], .md-img-missing, .katex-mathml, .md-copy-button, .md-diagram-tools, .md-mermaid-pending, .md-live-diagram, .label-wrapper, .handle, .drag-preview';
 /** Elements inside a line of text; any other element ends it (a match never goes over two blocks). */
 const MD_FIND_INLINE = new Set('a abbr b bdi bdo cite code data del dfn em font i ins kbd label mark q s samp small span strong sub sup time tt tspan u var wbr'.split(' '));
 
@@ -17617,6 +17883,8 @@ const mdFind = {
   /** Says that the search went on from the other end of the file. @type {HTMLElement | null} */
   turn: null,
   turnTimer: 0,
+  /** (0.2.5) Edit only: the arrow and the second line with Replace; in the bar while it is open in Edit. */
+  replace: /** @type {{ toggle: HTMLElement, row: HTMLElement, input: HTMLInputElement, buttons: HTMLButtonElement[] } | null} */ (null),
   /** The marks beside the scroll bar, and what makes them again when the page changes its size. @type {HTMLElement | null} */
   marks: null,
   /** @type {ResizeObserver | null} */
@@ -17668,20 +17936,30 @@ function mdBuildFind() {
   mdFind.turn = h('span', { class: 'md-find-turn', role: 'status', 'aria-live': 'polite' });
   mdFind.input = input;
   mdFind.count = h('span', { class: 'pdf-find-status', role: 'status', 'aria-live': 'polite' });
+  mdFind.replace = mdFindBuildReplace();
   mdFind.bar = h(
     'div',
     { class: 'pdf-findbar md-find fv-float', role: 'search', hidden: true },
-    h('span', { class: 'md-find-field' }, input, caseBtn, wordBtn),
-    mdFind.turn,
-    mdFind.count,
-    button('Previous match (Shift+Enter)', 'Previous match', ICONS.chevronUp, () => mdFindStep(-1)),
-    button('Next match (Enter)', 'Next match', ICONS.chevronDown, () => mdFindStep(1)),
-    button('Close (Escape)', 'Close', ICONS.close, mdFindClose),
+    h(
+      'div',
+      { class: 'md-find-row' },
+      h('span', { class: 'md-find-field' }, input, caseBtn, wordBtn),
+      mdFind.turn,
+      mdFind.count,
+      button('Previous match (Shift+Enter)', 'Previous match', ICONS.chevronUp, () => mdFindStep(-1)),
+      button('Next match (Enter)', 'Next match', ICONS.chevronDown, () => mdFindStep(1)),
+      button('Close (Escape)', 'Close', ICONS.close, mdFindClose),
+    ),
   );
   // Typing in the field is undone by the browser, not by the document: the keys do not reach VS Code (D-026). Ctrl+A too: VS Code's
   // Select All came a moment later, and the next letter replaced the first ones.
   mdFind.bar.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zya]$/i.test(e.key)) e.stopPropagation();
+    if (e.key === 'Enter' && e.altKey && (e.ctrlKey || e.metaKey) && !e.isComposing && mdFind.replace?.toggle.isConnected) {
+      e.preventDefault();
+      e.stopPropagation();
+      return void mdFindReplace(true);
+    }
     const pressed = e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.isComposing ? { KeyC: caseBtn, KeyW: wordBtn }[e.code] : null;
     if (!pressed) return;
     e.preventDefault();
@@ -17706,8 +17984,9 @@ function mdFindSeed() {
   return true;
 }
 
-function mdFindOpen() {
-  const { bar, input } = mdFind;
+/** @param {boolean} [withReplace] Ctrl+H in Edit */
+function mdFindOpen(withReplace = false) {
+  const { bar, input, replace } = mdFind;
   if (mdState.mode === 'preview' && mdx.place) {
     mdx.findSoon = true;
     return;
@@ -17731,10 +18010,109 @@ function mdFindOpen() {
     mdFind.sizes = new ResizeObserver(() => mdFind.index && mdFindMarks()); // (no index: the search comes again anyway)
     mdFind.sizes.observe(target.page);
     mdFind.sizes.observe(target.scroller);
+    if (mdState.mode === 'wysiwyg' && !mdw.readonly && replace) {
+      bar.firstElementChild?.prepend(replace.toggle);
+      bar.append(replace.row);
+    }
     mdFindSearch(true);
   } else if (seeded) mdFindSearch(true);
-  input.focus();
-  input.select();
+  if (withReplace) mdFindReplaceRow(true);
+  const field = withReplace && input.value && replace?.row.isConnected ? replace.input : input;
+  field.focus();
+  field.select();
+}
+
+// ----- replace in Edit (0.2.5) -----
+
+/** The arrow and the second line of the bar. */
+function mdFindBuildReplace() {
+  const text = (/** @type {string} */ label, /** @type {string} */ title, /** @type {() => void} */ run) =>
+    /** @type {HTMLButtonElement} */ (h('button', { class: 'fv-find-btn fv-btn fv-btn-secondary', type: 'button', title, onclick: run }, label));
+  const input = /** @type {HTMLInputElement} */ (
+    h('input', { class: 'fv-find-input fv-field', type: 'text', placeholder: 'Replace', 'aria-label': 'Replace with', autocomplete: 'off', spellcheck: 'false' })
+  );
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+    e.preventDefault();
+    void mdFindReplace(false);
+  });
+  const buttons = [text('Replace', 'Replace this match, then go to the next one (Enter)', () => void mdFindReplace(false)), text('Replace all', 'Replace every match: one undo step (Ctrl+Alt+Enter)', () => void mdFindReplace(true))];
+  const row = h('div', { class: 'fv-find-row fv-find-replace', hidden: true }, input, buttons);
+  const toggle = h('button', { class: 'fv-icon-btn fv-find-toggle', type: 'button', title: 'Replace (Ctrl+H)', 'aria-label': 'Replace', 'aria-expanded': 'false', onclick: () => mdFindReplaceRow(row.hidden === true) }, icon(ICONS.chevronRight));
+  return { toggle, row, input, buttons };
+}
+
+/** @param {boolean} on */
+function mdFindReplaceRow(on) {
+  const { replace } = mdFind;
+  if (!replace) return;
+  replace.row.hidden = !on;
+  replace.toggle.setAttribute('aria-expanded', String(on));
+  replace.toggle.replaceChildren(icon(on ? ICONS.chevronDown : ICONS.chevronRight));
+  if (on && document.activeElement === replace.toggle) replace.input.focus({ preventScroll: true });
+}
+
+/**
+ * The place of a match in the document of the editor; null for text that only the page shows (the number of a footnote, a drawn formula).
+ * @param {any} view @param {number} i
+ */
+function mdFindEditPlace(view, i) {
+  const range = mdFindRange(i);
+  const from = view.posAtDOM(range.startContainer, range.startOffset);
+  const to = view.posAtDOM(range.endContainer, range.endOffset);
+  const plain = (/** @type {string} */ s) => s.replace(/[\s\u00a0]/g, ' ');
+  return to > from && plain(view.state.doc.textBetween(from, to, '\n', '\ufffc')) === plain(range.toString()) ? { from, to } : null;
+}
+
+/** Replaces the current match, or all of them in one step (one edit, one undo). The text goes in as it is typed: Markdown signs in it stay signs. @param {boolean} all */
+async function mdFindReplace(all) {
+  const { replace, bar } = mdFind;
+  mdFind.typed?.flush();
+  await mdwFlush(); // what was typed before is its own undo step
+  const view = mdwView();
+  if (!replace || !view || !bar || bar.hidden || mdState.mode !== 'wysiwyg' || !mdw.ready) return;
+  if (mdw.readonly) return mdFlash(mdWysiwygAvailability().reason || 'This file cannot be changed now.');
+  if (!mdFind.index) mdFindSearch(false);
+  const total = mdFind.matches.length;
+  if (!total) return;
+  const places = (all ? mdFind.matches.map((_, i) => i) : [mdFind.current]).map((i) => mdFindEditPlace(view, i));
+  const found = places.filter((place) => place !== null);
+  if (!found.length) {
+    mdFlash('This text is made by the page. It cannot be replaced here.');
+    if (!all) mdFindStep(1);
+    return;
+  }
+  const { tr, schema, doc } = view.state;
+  const text = replace.input.value;
+  for (const { from, to } of [...found].reverse()) {
+    if (!text) tr.delete(from, to);
+    else tr.replaceWith(from, to, schema.text(text, doc.nodeAt(from)?.marks));
+  }
+  const after = found[0].from + text.length;
+  view.dispatch(tr);
+  mdFind.index = null;
+  mdFind.at = null;
+  mdFindSearch(false);
+  if (!all && mdFind.matches.length) {
+    // The next match behind the new text (which may hold the word again).
+    let lo = 0;
+    let hi = mdFind.matches.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const { startContainer, startOffset } = mdFindRange(mid);
+      if (view.posAtDOM(startContainer, startOffset) < after) lo = mid + 1;
+      else hi = mid;
+    }
+    mdFind.current = lo % mdFind.matches.length;
+    if (lo === mdFind.matches.length) mdFindTurned(1);
+    mdFindShow(true);
+    mdFindMarkCurrent();
+  }
+  if (all) {
+    const left = total - found.length;
+    mdFlash(`Replaced ${total === MD_FIND_MAX ? 'the first ' : ''}${found.length} ${found.length === 1 ? 'match' : 'matches'}.${left ? ` ${left} not: made by the page.` : ''}`, true);
+  }
+  void mdwFlush();
 }
 
 function mdFindClose() {
@@ -17745,6 +18123,8 @@ function mdFindClose() {
   const match = mdFind.current >= 0 ? mdFind.at?.node.parentElement : null;
   const range = mdState.mode === 'wysiwyg' && match?.isConnected && mdFind.index ? mdFindRange(mdFind.current) : null;
   bar.hidden = true;
+  mdFind.replace?.toggle.remove();
+  mdFind.replace?.row.remove();
   for (const scroller of [mdState.view, mdFrame?.wysiwyg]) scroller?.classList.remove('md-find-open');
   mdFind.btn?.setAttribute('aria-expanded', 'false');
   mdFindReset();
@@ -18029,6 +18409,11 @@ function mdFindShow(reveal) {
   const none = !matches.length && !!input?.value;
   if (count) count.textContent = matches.length ? `${current + 1} of ${matches.length}${matches.length === MD_FIND_MAX ? '+' : ''}` : none ? 'No results' : '';
   input?.classList.toggle('fv-invalid', none);
+  if (mdFind.replace) {
+    // A button that is switched off would drop the focus.
+    if (!matches.length && mdFind.replace.buttons.some((b) => b === document.activeElement)) mdFind.replace.input.focus({ preventScroll: true });
+    for (const b of mdFind.replace.buttons) b.disabled = !matches.length;
+  }
   mdFindPaint();
   if (current < 0) return;
   const range = mdFindRange(current);
@@ -19375,7 +19760,34 @@ function mdwPlugins(mw, hooks) {
         },
       }),
   );
-  return [fsRaw, guard, cellCaret, liteDraw];
+  // (0.2.5) The drawing of a Mermaid block, below it, from the moment the caret is in the block: Mermaid is not loaded before that.
+  const liveDiagram = $prose(() => {
+    const { Decoration, DecorationSet } = mw.proseView;
+    const isDiagram = (/** @type {any} */ node) => node?.type.name === 'code_block' && String(node.attrs.language).toLowerCase() === 'mermaid';
+    /** @type {any} */
+    const plugin = new Plugin({
+      state: {
+        init: () => DecorationSet.empty,
+        apply: (/** @type {any} */ tr, /** @type {any} */ was, /** @type {any} */ _old, /** @type {any} */ state) => {
+          let set = tr.docChanged ? was.map(tr.mapping, tr.doc) : was;
+          const gone = tr.docChanged ? set.find().filter((/** @type {any} */ d) => !isDiagram(tr.doc.resolve(d.from).nodeBefore)) : [];
+          if (gone.length) set = set.remove(gone);
+          const { $head } = state.selection;
+          if (!isDiagram($head.parent) || set.find($head.after(), $head.after()).length) return set;
+          const el = h('div', { class: 'md-live-diagram', contenteditable: 'false' });
+          return set.add(tr.doc, [Decoration.widget($head.after(), el, { side: -1, ignoreSelection: true, stopEvent: () => true, el })]);
+        },
+      },
+      props: { decorations: (/** @type {any} */ state) => plugin.getState(state) },
+      view: () => ({
+        update: (/** @type {any} */ view) => {
+          for (const { from, spec } of plugin.getState(view.state).find()) mdwLiveDraw(spec.el, view.state.doc.resolve(from).nodeBefore.textContent);
+        },
+      }),
+    });
+    return plugin;
+  });
+  return [fsRaw, guard, cellCaret, liteDraw, liveDiagram];
 }
 
 /**
@@ -20221,6 +20633,7 @@ function mdwLineOfOffset(source, offset) {
  * @property {typeof import('@milkdown/kit/transformer')} transformer
  * @property {typeof import('@milkdown/kit/utils')} utils
  * @property {typeof import('@milkdown/kit/prose/state')} proseState
+ * @property {typeof import('@milkdown/kit/prose/view')} proseView
  * @property {typeof import('@milkdown/kit/plugin/history')} history
  * @property {typeof import('@milkdown/kit/plugin/trailing')} trailing
  * @property {typeof import('@milkdown/kit/preset/commonmark')} commonmark
@@ -20258,15 +20671,16 @@ function mdwLoad() {
       import('remark-gfm'),
       import('@milkdown/kit/preset/commonmark'),
       import('@milkdown/kit/component/table-block'),
+      import('@milkdown/kit/prose/view'),
     ]).then(
       (modules) => {
         if (modules.some((module) => !Object.keys(module).length)) throw new Error('A program file is empty.');
         const [builder, listItem, linkTooltip, toolbar, table, cursor, blockEdit, placeholder, core, transformer, utils,
-          proseState, history, trailing, upload, remarkStringify, remarkGfm, commonmark, tableBlock] = modules;
+          proseState, history, trailing, upload, remarkStringify, remarkGfm, commonmark, tableBlock, proseView] = modules;
         mdwKeepTables(tableBlock.TableNodeView);
         return {
           builder, listItem, linkTooltip, toolbar, table, cursor, blockEdit, placeholder, core, transformer, utils,
-          proseState, history, trailing, upload, remarkStringify, remarkGfm, commonmark,
+          proseState, proseView, history, trailing, upload, remarkStringify, remarkGfm, commonmark,
         };
       },
       (err) => {
@@ -20302,12 +20716,13 @@ const MDW_INSERT_MENU = {
   /** @param {{ build: () => { key: string, label: string, items: { key: string, icon: string, onRun?: (ctx: any) => void }[] }[] }} builder */
   buildMenu: (builder) => {
     const groups = builder.build();
-    groups.push({ key: 'small', label: 'Small headings', items: groups[0].items.splice(4, 3) });
+    groups.push(...mdwInsertGroups(), { key: 'small', label: 'Small headings', items: groups[0].items.splice(4, 3) });
     for (const item of groups.flatMap((group) => group.items)) {
       const keys = MDW_TYPED[item.key];
       if (keys) item.icon += `<kbd>${keys}</kbd>`;
       const { onRun } = item;
       item.onRun = (ctx) => {
+        mdw.insertFrom = mdw.insert?.caret ?? null;
         mdw.insert = null; // chosen: the new line stays
         onRun?.(ctx);
         mdwSchedule();
@@ -20317,6 +20732,128 @@ const MDW_INSERT_MENU = {
     requestAnimationFrame(() => mdw.holder?.querySelector('.milkdown-slash-menu .menu-groups')?.scrollTo({ top: 0, behavior: 'instant' }));
   },
 };
+// (0.2.5) More to insert. Each one is Markdown source with a part to type over (between « and »).
+
+/** @type {[string, string, string][]} name, kind of GitHub alert, text */
+const MDW_CALLOUTS = [
+  ['Note', 'NOTE', 'Good to know.'],
+  ['Tip', 'TIP', 'A better way to do it.'],
+  ['Important', 'IMPORTANT', 'What the reader must know.'],
+  ['Warning', 'WARNING', 'What can go wrong.'],
+  ['Caution', 'CAUTION', 'What this can break.'],
+];
+/** @type {[string, string][]} name, Mermaid source */
+const MDW_DIAGRAMS = [
+  ['Flowchart', 'flowchart TD\n    A[«Start»] --> B{Is it ready?}\n    B -->|Yes| C[Done]\n    B -->|No| A'],
+  ['Sequence', 'sequenceDiagram\n    participant U as «User»\n    participant S as Server\n    U->>S: Request\n    S-->>U: Answer'],
+  ['Class', 'classDiagram\n    class «Animal» {\n        +name\n        +eat()\n    }\n    class Dog\n    Animal <|-- Dog'],
+  ['State', 'stateDiagram-v2\n    [*] --> «Draft»\n    Draft --> Published: publish\n    Published --> [*]'],
+  ['Entity', 'erDiagram\n    «CUSTOMER» ||--o{ ORDER : places\n    ORDER ||--|{ ITEM : contains'],
+  ['Gantt', 'gantt\n    title «Plan»\n    dateFormat YYYY-MM-DD\n    section Work\n    Design :a, 2026-01-05, 5d\n    Build :after a, 10d'],
+  ['Pie', 'pie title «Share»\n    "One" : 60\n    "Two" : 40'],
+  ['Mind map', 'mindmap\n  root((«Idea»))\n    First\n      Detail\n    Second'],
+];
+const MDW_INSERT_ICONS = {
+  callout: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.750 2.250v11.500M6 5h7.500M6 8h7.500M6 11h4.500" fill="none" stroke="currentColor" stroke-width="1.500"/></svg>',
+  footnote: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.750 4.500h7.500M1.750 8h7.500M1.750 11.500h12.500M12 3l1.250-.750V8" fill="none" stroke="currentColor" stroke-width="1.500"/></svg>',
+  formula: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M12.250 4.250V2.750h-8.500L8 8l-4.250 5.250h8.500v-1.500" fill="none" stroke="currentColor" stroke-width="1.500"/></svg>',
+  diagram: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M5.250 1.750h5.500v3.500h-5.500zM1.750 10.750h4.500v3.500h-4.500zM9.750 10.750h4.500v3.500h-4.500zM8 5.250V8M4 10.750V8h8v2.750" fill="none" stroke="currentColor" stroke-width="1.500"/></svg>',
+};
+
+/** The groups of the "/" menu that Crepe does not have. */
+function mdwInsertGroups() {
+  const item = (/** @type {string} */ label, /** @type {string} */ icon, /** @type {(ctx: any) => void} */ onRun) => ({ key: label, label, icon, onRun });
+  return [
+    { key: 'callouts', label: 'Callouts', items: MDW_CALLOUTS.map(([name, kind, text]) => item(`${name} callout`, MDW_INSERT_ICONS.callout, () => mdwInsertSource('fs_raw', { kind: 'alert' }, `> [!${kind}]\n> «${text}»`))) },
+    {
+      key: 'notes', label: 'Footnote and formula',
+      items: [
+        item('Footnote', MDW_INSERT_ICONS.footnote, () => void mdwInsertFootnote()),
+        item('Formula', MDW_INSERT_ICONS.formula, () => mdwInsertSource('fs_raw', { kind: 'math_block' }, '$$\n«E = mc^2»\n$$')),
+      ],
+    },
+    { key: 'diagrams', label: 'Diagrams', items: MDW_DIAGRAMS.map(([name, source]) => item(`${name} diagram`, MDW_INSERT_ICONS.diagram, () => mdwInsertSource('code_block', { language: 'mermaid' }, source))) },
+  ];
+}
+
+/**
+ * Puts a block in place of the line of the menu; the part between « and » is selected.
+ * @param {'fs_raw' | 'code_block'} type @param {Record<string, string>} attrs @param {string} source
+ */
+function mdwInsertSource(type, attrs, source) {
+  const view = mdwView();
+  if (!view || !mdw.mw) return;
+  const { tr, schema, selection: { $from } } = view.state;
+  const node = schema.nodes[type].create(attrs, schema.text(source.replace(/[«»]/g, '')));
+  const at = $from.before();
+  const index = $from.index(-1);
+  if (!$from.node(-1).canReplaceWith(index, index + 1, node.type)) {
+    view.dispatch(tr.delete($from.start(), $from.end())); // the "/…" that was typed
+    return mdFlash('This cannot go here. Put the cursor in a line of its own.');
+  }
+  tr.replaceWith(at, $from.after(), node);
+  const from = at + 1 + source.indexOf('«');
+  view.dispatch(tr.setSelection(mdw.mw.proseState.TextSelection.create(tr.doc, from, at + source.indexOf('»'))).scrollIntoView());
+  view.focus();
+}
+
+/** A footnote for the text at the caret, or for the text above the empty line of the menu; the host writes both parts. */
+async function mdwInsertFootnote() {
+  const view = mdwView();
+  if (!view || !mdw.mw || mdToolWaits) return;
+  const { tr, doc, selection: { $from } } = view.state;
+  if ($from.depth === 1 && doc.childCount > 1) {
+    tr.delete($from.before(), $from.after());
+    tr.setSelection(mdw.insertFrom?.resolve(tr.doc) ?? mdw.mw.proseState.Selection.near(tr.doc.resolve(Math.min($from.before(), tr.doc.content.size)), -1));
+  } else tr.delete($from.start(), $from.end());
+  view.dispatch(tr);
+  if (!(await mdToolsFlush())) return;
+  const spot = mdwToolSpot();
+  mdToolWaits = 'footnote';
+  post({ type: 'mdTool', op: 'footnote', line: spot?.line ?? 0, ch: spot?.ch ?? 0 });
+}
+
+/** The new footnote stands at the end of the file: its text is selected, ready to be typed over. */
+function mdwFootnoteText() {
+  const view = mdwView();
+  const last = view?.state.doc.lastChild;
+  const lead = /^\[\^\d+\]: (?=Text$)/.exec(last?.textContent ?? '')?.[0].length;
+  if (!view || !mdw.mw || !lead) return;
+  const end = view.state.doc.content.size - 1;
+  view.dispatch(view.state.tr.setSelection(mdw.mw.proseState.TextSelection.create(view.state.doc, end - 4, end)).scrollIntoView());
+  view.focus();
+}
+
+/** What the drawings below the Mermaid blocks show. @type {WeakMap<HTMLElement, { source: string, timer: number }>} */
+const mdwLive = new WeakMap();
+const MDW_LIVE_MS = 250;
+
+/**
+ * Draws the diagram of a block a moment after the typing. A text that is not a diagram (yet) leaves the last drawing there, with the reason below.
+ * @param {HTMLElement} el @param {string} [text] none: the theme changed
+ */
+function mdwLiveDraw(el, text) {
+  const live = mdwLive.get(el);
+  const source = text ?? live?.source ?? '';
+  if (live && text === live.source) return;
+  window.clearTimeout(live?.timer);
+  const now = { source, timer: window.setTimeout(async () => {
+    const wanted = () => el.isConnected && mdwLive.get(el) === now;
+    const result = source.trim() ? await mdRenderMermaidSource(source, mdMermaidTheme(), wanted) : { svg: '', id: undefined, error: undefined };
+    if (!result || !wanted()) return;
+    el.querySelector('.md-live-error')?.remove();
+    el.classList.toggle('md-live-old', result.svg === undefined);
+    if (result.svg === undefined) return el.append(h('p', { class: 'md-live-error' }, `Not a diagram yet: ${(result.error ?? '').trim().split('\n')[0]}`));
+    const picture = h('div', { role: 'img', 'aria-label': 'The diagram of the text above' });
+    const template = document.createElement('template');
+    template.innerHTML = mdFreshSvgIds(result.svg, result.id);
+    mdHardenSvg(template.content);
+    picture.append(template.content);
+    el.replaceChildren(...(result.svg ? [picture] : []));
+  }, live ? MDW_LIVE_MS : 0) };
+  mdwLive.set(el, now);
+}
+
 /** @type {Record<string, string>} */
 const MDW_TYPED = { h1: '#', h2: '##', h3: '###', h4: '####', h5: '#####', h6: '######', quote: '&gt;', divider: '---', 'bullet-list': '-', 'ordered-list': '1.', 'task-list': '- [ ]', code: '```' };
 
@@ -21278,6 +21815,8 @@ const mdw = {
   given: null,
   /** (0.2.3) The empty line that Insert added while its menu is open, and the caret before it (mdwInsert). @type {{ line: any, caret: any } | null} */
   insert: null,
+  /** (0.2.5) The caret before the Insert button made its line, while the chosen entry runs. @type {any} */
+  insertFrom: null,
   /** (0.2.4) Where the caret was before the changes that are not sent yet. @type {number | null} */
   caret: null,
   /** (0.2.4) The last edits, with the caret before and after each: undo and redo put it back (mdwStepCaret). @type {{ edits: MdTextEdit[], before: number, after: number }[]} */
@@ -23893,7 +24432,7 @@ function mdwCaretBack() {
 const MD_PICTURE_MAX = 20 * 1024 * 1024;
 
 /** A tool that is running: the host has not answered yet. */
-let mdToolWaits = false;
+let mdToolWaits = /** @type {boolean | 'footnote'} */ (false);
 
 function mdToolsInit() {
   mdToolWaits = false;
@@ -23967,6 +24506,7 @@ function mdwToolSpot() {
 
 /** @param {string} text */
 function mdOnToolResult(text) {
+  if (mdToolWaits === 'footnote' && mdState.mode === 'wysiwyg' && /^Footnote \d/.test(text)) mdwFootnoteText();
   mdToolWaits = false;
   mdFlash(text);
 }

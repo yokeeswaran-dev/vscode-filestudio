@@ -236,6 +236,9 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
         ['Text', 'Text', 'Heading 1', 'Heading 2', 'Heading 3', 'Quote', 'Dividing line'],
         ['Lists', 'Bullet list', 'Ordered list', 'Task list'],
         ['Code and tables', 'Code block', 'Table'],
+        ['Callouts', 'Note callout', 'Tip callout', 'Important callout', 'Warning callout', 'Caution callout'],
+        ['Footnote and formula', 'Footnote', 'Formula'],
+        ['Diagrams', 'Flowchart diagram', 'Sequence diagram', 'Class diagram', 'State diagram', 'Entity diagram', 'Gantt diagram', 'Pie diagram', 'Mind map diagram'],
         ['Small headings', 'Heading 4', 'Heading 5', 'Heading 6'],
       ]);
       await view.page.keyboard.press('ArrowDown');

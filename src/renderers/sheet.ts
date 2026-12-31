@@ -404,7 +404,14 @@ export type CsvToolOp =
   | { t: 'text'; ranges: Range[]; how: 'trim' | 'upper' | 'lower' }
   | { t: 'splitCol'; col: number; sep: string }
   /** Empty values are left out, so no separator is doubled. */
-  | { t: 'joinCols'; at: number; count: number; sep: string };
+  | { t: 'joinCols'; at: number; count: number; sep: string }
+  /** Whole records, by the first key, then the next one. `header`: row 1 stays on top. */
+  | { t: 'sort'; keys: CsvSortKey[]; header: boolean };
+
+export interface CsvSortKey {
+  col: number;
+  desc: boolean;
+}
 
 export interface FindQuery {
   /** csv: always 'csv'. */
@@ -18468,7 +18475,7 @@ function unifyCsvNewlines(text: string, delimiter: string, newline: string): str
 }
 
 /** Numeric value of numeric-looking CSV text (Excel-like), else undefined. */
-function csvNumber(text: string, delimiter: string): number | undefined {
+export function csvNumber(text: string, delimiter: string): number | undefined {
   if (!text || text.length > 64) {
     return undefined;
   }
@@ -19264,26 +19271,39 @@ function planCsvDeleteCols(text: string, idx: CsvIndex, at: number, count: numbe
  */
 function planCsvSort(text: string, idx: CsvIndex, eol: string, range: Range, key: number, desc: boolean, header: boolean): CsvTextEdit[] {
   const lo = Math.min(csvIndexArg(range.r0), csvIndexArg(range.r1));
-  const r0 = Math.max(lo + (header ? 1 : 0), 1);
-  let r1 = Math.min(Math.max(range.r0, range.r1), idx.count - 1);
+  return csvSortRecords(text, idx, eol, Math.max(lo + (header ? 1 : 0), 1), Math.max(range.r0, range.r1), [{ col: key, desc }]);
+}
+
+/** Sorts the records r0..r1 by one or more columns (see planCsvSort). */
+function csvSortRecords(text: string, idx: CsvIndex, eol: string, r0: number, last: number, by: readonly CsvSortKey[]): CsvTextEdit[] {
+  let r1 = Math.min(last, idx.count - 1);
   while (r1 >= r0 && csvBlankFields(text, csvFieldSpans(text, idx, r1))) r1--;
   if (r1 - r0 < 1) return [];
   const collator = new Intl.Collator(undefined, { sensitivity: 'base' }); // accented letters sort with their base letter
-  const keys: { r: number; blank: boolean; num: number | undefined; str: string }[] = [];
+  const keys: { r: number; k: { blank: boolean; num: number | undefined; str: string }[] }[] = [];
   for (let r = r0; r <= r1; r++) {
     const fields = csvFieldSpans(text, idx, r);
-    const v = key < fields.length ? decodeCsvField(text, fields[key]) : '';
-    const t = v.trim();
-    const num = t === '' ? undefined : csvNumber(v, idx.delimiter);
-    keys.push({ r, blank: t === '', num, str: num === undefined ? t : '' });
+    const k = by.map(({ col }) => {
+      const v = col < fields.length ? decodeCsvField(text, fields[col]) : '';
+      const t = v.trim();
+      const num = t === '' ? undefined : csvNumber(v, idx.delimiter);
+      return { blank: t === '', num, str: num === undefined ? t : '' };
+    });
+    keys.push({ r, k });
   }
-  keys.sort((a, b) => {
-    if (a.blank || b.blank) return a.blank === b.blank ? a.r - b.r : a.blank ? 1 : -1;
-    let d: number;
-    if (a.num !== undefined && b.num !== undefined) d = a.num - b.num;
-    else if (a.num !== undefined || b.num !== undefined) d = a.num !== undefined ? -1 : 1;
-    else d = collator.compare(a.str, b.str);
-    return (desc ? -d : d) || a.r - b.r;
+  keys.sort((x, y) => {
+    for (let i = 0; i < by.length; i++) {
+      const a = x.k[i];
+      const b = y.k[i];
+      if (a.blank && b.blank) continue;
+      if (a.blank || b.blank) return a.blank ? 1 : -1;
+      let d: number;
+      if (a.num !== undefined && b.num !== undefined) d = a.num - b.num;
+      else if (a.num !== undefined || b.num !== undefined) d = a.num !== undefined ? -1 : 1;
+      else d = collator.compare(a.str, b.str);
+      if (d) return by[i].desc ? -d : d;
+    }
+    return x.r - y.r;
   });
   const parts = keys.map((k) => text.slice(idx.start[k.r], idx.contentEnd[k.r]));
   let joined = parts.join(eol);
@@ -19546,6 +19566,10 @@ function planCsvTool(text: string, idx: CsvIndex, policy: CsvQuotePolicy, eol: s
         k += n;
       }
       return joinCsvEdits(text, mergeTouchingEdits(edits));
+    }
+    case 'sort': {
+      if (!op.keys.length) return [];
+      return csvSortRecords(text, idx, eol, op.header ? 1 : 0, idx.count - 1, op.keys);
     }
     case 'text': {
       const { how } = op;
