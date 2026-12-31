@@ -32,7 +32,7 @@ const draw = (f, op, sheetId = 's1') => run(f, { kind: 'drawing', sheetId, op })
 const blocked = (f, intent) => S.planEdit(f.model, intent).blocked?.[0]?.message ?? '';
 
 async function save(f) {
-  const { bytes } = await S.buildAndVerifyXlsx(f.bytes, JSON.parse(JSON.stringify(f.ops)), [], { deep: true });
+  const { bytes } = await S.buildAndVerifyXlsx(f.bytes, structuredClone(f.ops), [], { deep: true });
   await checkNamespaces(bytes);
   return open(bytes);
 }
@@ -231,11 +231,6 @@ test('what cannot be done is refused with a reason', async () => {
   assert.match(blocked(f, { kind: 'drawing', sheetId: 's1', op: { t: 'addPicture', mime: 'image/png', data: Buffer.from('<svg/>').toString('base64'), name: '', place: place(0, 0, 1, 1) } }), /not a PNG/);
   assert.match(blocked(f, { kind: 'drawing', sheetId: 's1', op: { t: 'addChart', chart: 'line', range: { r0: 9, c0: 9, r1: 12, c1: 12 }, place: place(0, 0, 1, 1) } }), /no numbers/);
   assert.match(blocked(f, { kind: 'drawing', sheetId: 's1', op: { t: 'delete', key: 'x' } }), /no longer/);
-  // A chart in the session blocks what moves cells, on every sheet; without the chart it is possible again.
-  const edit = draw(f, { t: 'addChart', chart: 'line', range, place: place(6, 0, 9, 4) });
-  for (const intent of [{ kind: 'insertRows', sheetId: 's2', at: 0, count: 1 }, { kind: 'sheetRename', sheetId: 's1', name: 'X' }]) assert.match(blocked(f, intent), /has charts/);
-  S.invertEdit(f.model, edit);
-  assert.ok(S.planEdit(f.model, { kind: 'insertRows', sheetId: 's1', at: 0, count: 1 }).after);
   // A drawing that was not read is never edited.
   const model = new S.WorkbookModel(await S.loadWorkbook(OBJECTS));
   assert.match(S.planEdit(model, { kind: 'drawing', sheetId: 's1', op: { t: 'delete', key: 's1-0' } }).blocked[0].message, /cannot read/);
@@ -298,6 +293,11 @@ test('two sheets with one drawing: the objects are not edited, so the other shee
   zip.file(rels, (await zip.file(rels).async('string')).replace('drawing2.xml', 'drawing1.xml'));
   const g = await open(new Uint8Array(await zip.generateAsync({ type: 'uint8array' })));
   for (const sheetId of ['s1', 's2']) assert.match(blocked(g, { kind: 'drawing', sheetId, op: { t: 'delete', key: `${sheetId}-0` } }), /cannot read/);
+  const shared = await JSZip.loadAsync((await save(await charts())).bytes);
+  shared.file(rels, (await shared.file(rels).async('string')).replace('drawing2.xml', 'drawing1.xml'));
+  shared.remove('xl/drawings/drawing2.xml').remove('xl/drawings/_rels/drawing2.xml.rels').remove('xl/charts/chart2.xml');
+  const h = await open(new Uint8Array(await shared.generateAsync({ type: 'uint8array' })));
+  assert.match(blocked(h, { kind: 'insertRows', sheetId: 's1', at: 0, count: 1 }), /charts that may use/, 'the ranges of the shared chart are not known');
 });
 
 test('an automatic title: the name of the only series, or of the first series of a pie (as Excel shows it)', async () => {
@@ -323,4 +323,110 @@ test('the check of a save finds a wrong drawing', async () => {
   await S.verifyXlsx(f.bytes, bytes, f.ops, [], { deep: false });
   const other = [{ ...f.ops[0], op: { ...f.ops[0].op, anchor: { ...f.ops[0].op.anchor, from: { r: 0, c: 0, rOff: 0, cOff: 0 } } } }];
   await assert.rejects(S.verifyXlsx(f.bytes, bytes, other, [], { deep: false }), /V1/);
+});
+
+// ----- moved cells -----
+// The expected places and references are what Excel saved after the same change of the same file (0.2.5: 204 cases compared).
+
+const refs = (f, id = 's1') => f.model.drawingsOf(id).map((it) => it.chart.info.series.map((s) => [s.name?.f, s.cat?.f, s.val?.f].join(' ')));
+const ends = (f, id = 's1') => f.model.drawingsOf(id).map(({ anchor: a }) => [a.from.r, a.from.c, a.to.r, a.to.c]);
+const line = (kind, at, count = 1, sheetId = 's1') => ({ kind, sheetId, at, count });
+
+/** A chart next to its data and one on the other sheet, both of 'My data'!A1:B5. */
+async function charts() {
+  const f = await table();
+  const data = { r0: 0, c0: 0, r1: 4, c1: 1 };
+  draw(f, { t: 'addChart', chart: 'column', range: data, place: place(2, 5, 14, 11) });
+  draw(f, { t: 'addChart', chart: 'line', range: { r0: 0, c0: 0, r1: 1, c1: 1 }, place: place(1, 1, 9, 6) }, 's2');
+  draw(f, { t: 'chart', key: views(f, 's2')[0].key, range: "'My data'!A1:B5" }, 's2');
+  return f;
+}
+
+test('rows and columns with a chart: its place and the references of every chart follow like in Excel; undo, save, reopen', async () => {
+  for (const [intent, place1, ref] of [
+    [line('insertRows', 0), [3, 5, 15, 11], "'My data'!$B$2 'My data'!$A$3:$A$6 'My data'!$B$3:$B$6"],
+    [line('insertRows', 3, 2), [2, 5, 16, 11], "'My data'!$B$1 'My data'!$A$2:$A$7 'My data'!$B$2:$B$7"],
+    [line('insertRows', 5), [2, 5, 15, 11], "'My data'!$B$1 'My data'!$A$2:$A$5 'My data'!$B$2:$B$5"],
+    [line('deleteRows', 2), [2, 5, 13, 11], "'My data'!$B$1 'My data'!$A$2:$A$4 'My data'!$B$2:$B$4"],
+    [line('deleteRows', 10, 6), [2, 5, 10, 11], "'My data'!$B$1 'My data'!$A$2:$A$5 'My data'!$B$2:$B$5"],
+    [line('insertCols', 1), [2, 6, 14, 12], "'My data'!$C$1 'My data'!$A$2:$A$5 'My data'!$C$2:$C$5"],
+    [line('deleteCols', 2), [2, 4, 14, 10], "'My data'!$B$1 'My data'!$A$2:$A$5 'My data'!$B$2:$B$5"],
+    [{ kind: 'sort', sheetId: 's1', range, key: 1, desc: true, header: true }, [2, 5, 14, 11], "'My data'!$B$1 'My data'!$A$2:$A$5 'My data'!$B$2:$B$5"],
+    [{ kind: 'sheetRename', sheetId: 's1', name: "It's" }, [2, 5, 14, 11], "'It''s'!$B$1 'It''s'!$A$2:$A$5 'It''s'!$B$2:$B$5"],
+  ]) {
+    const f = await charts();
+    const before = [seen(f), seen(f, 's2')];
+    const edit = run(f, intent);
+    const label = JSON.stringify(intent);
+    assert.deepEqual([ends(f), refs(f), refs(f, 's2')], [[place1], [[ref]], [[ref]]], label);
+    assert.deepEqual(ends(f, 's2'), [[1, 1, 9, 6]], label);
+    const after = [seen(f), seen(f, 's2')];
+    S.invertEdit(f.model, edit);
+    assert.deepEqual([seen(f), seen(f, 's2')], before, label);
+    S.applyEdit(f.model, edit);
+    assert.deepEqual([seen(f), seen(f, 's2')], after, label);
+    const g = await save(f); // the charts are new in this save
+    assert.deepEqual([seen(g), seen(g, 's2')], after, label);
+    // The same change of a file that has the charts, then an edit of the moved chart.
+    const h = await save(await charts());
+    run(h, intent);
+    draw(h, { t: 'chart', key: views(h)[0].key, title: 'Moved' });
+    const k = await save(h);
+    assert.deepEqual([ends(k), refs(k), refs(k, 's2'), views(k)[0].title], [[place1], [[ref]], [[ref]], 'Moved'], label);
+  }
+});
+
+test('what a chart cannot follow exactly like in Excel is refused', async () => {
+  const f = await save(await charts());
+  assert.match(blocked(f, line('deleteRows', 0)), /^Row 1 holds a series or a name of the chart/);
+  assert.match(blocked(f, line('deleteCols', 1)), /^Column B holds a series/);
+  assert.match(blocked(f, line('deleteRows', 2, 14)), /^The chart “Chart 1” is placed on rows 3-16/);
+  assert.match(blocked(f, { kind: 'sheetDelete', sheetId: 's1' }), /is used by the chart “Chart 1”/);
+  assert.match(blocked(f, { kind: 'sheetDuplicate', sheetId: 's1' }), /cannot be duplicated/);
+  // The sheet with only the chart can go, with its chart.
+  run(f, { kind: 'sheetDelete', sheetId: 's2' });
+  assert.deepEqual((await names((await save(f)).bytes)).filter((n) => /charts\/chart/.test(n)).length, 1);
+
+  const change = async (part, edit) => {
+    const zip = await JSZip.loadAsync((await save(await charts())).bytes);
+    zip.file(part, edit(await zip.file(part).async('string')));
+    return open(new Uint8Array(await zip.generateAsync({ type: 'uint8array' })));
+  };
+  // "Move but do not size with cells": fine before the chart, not through it. "Do not move": not before its end.
+  const one = await change('xl/drawings/drawing1.xml', (x) => x.replace('<xdr:twoCellAnchor', '<xdr:twoCellAnchor editAs="oneCell"'));
+  assert.equal(views(one)[0].kind, 'chart');
+  run(one, line('insertRows', 0));
+  assert.deepEqual(ends(one), [[3, 5, 15, 11]]);
+  for (const intent of [line('insertRows', 6), line('deleteRows', 6), line('insertCols', 8)]) assert.match(blocked(one, intent), /keep its size/);
+  const fixed = await change('xl/drawings/drawing1.xml', (x) => x.replace('<xdr:twoCellAnchor', '<xdr:twoCellAnchor editAs="absolute"'));
+  assert.match(blocked(fixed, line('insertRows', 0)), /keep its size/);
+  run(fixed, line('insertRows', 20));
+  // References and content FileStudio does not follow.
+  for (const edit of [(x) => x.replace(/<c:f>[^<]*<\/c:f>/, '<c:f>$B$1</c:f>'), (x) => x.replace('</c:chartSpace>', '<c:userShapes r:id="rId9"/></c:chartSpace>')]) {
+    assert.match(blocked(await change('xl/charts/chart1.xml', edit), line('insertRows', 0)), /cannot change/);
+  }
+  // A chart that is on no sheet FileStudio reads.
+  const zip = await JSZip.loadAsync((await save(await charts())).bytes);
+  zip.file('xl/charts/chartEx1.xml', '<x/>');
+  assert.match(blocked(await open(new Uint8Array(await zip.generateAsync({ type: 'uint8array' }))), line('insertRows', 0)), /has charts that may use these cells/);
+});
+
+test('cells are not moved by cut and paste in a workbook with a chart; without the chart they are', async () => {
+  const f = await charts();
+  const move = { kind: 'moveCells', sheetId: 's1', from: { r0: 0, c0: 0, r1: 1, c1: 1 }, r: 30, c: 0 };
+  assert.match(blocked(f, move), /has charts that may use these cells/);
+  assert.match(blocked(f, { ...move, sheetId: f.model.sheetOrder()[1] ?? 's1' }), /has charts that may use these cells/);
+  assert.ok(S.planEdit((await table()).model, move).after);
+});
+
+test('V3s: a chart reference or a place that did not follow is caught', async () => {
+  const f = await save(await charts());
+  run(f, line('insertRows', 0));
+  const { bytes } = await S.buildXlsx(f.bytes, f.ops);
+  for (const [part, from, to] of [['xl/charts/chart1.xml', '$B$3:$B$6', '$B$2:$B$5'], ['xl/drawings/drawing1.xml', '<xdr:row>3<', '<xdr:row>2<']]) {
+    const xml = await (await JSZip.loadAsync(bytes)).file(part).async('string');
+    assert.ok(xml.includes(from), part);
+    const bad = (await S.writeZip(S.parseZip(bytes), new Map([[part, [Buffer.from(xml.replace(from, to))]]]))).bytes;
+    await assert.rejects(S.verifyXlsx(f.bytes, bad, f.ops, [], { deep: false }), /references of its charts|drawing anchors/);
+  }
 });

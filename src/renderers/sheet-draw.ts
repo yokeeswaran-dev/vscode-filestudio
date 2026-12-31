@@ -9,6 +9,7 @@ import {
   decodeRange,
   entryNameOf,
   indexToCol,
+  isShiftBlock,
   maskXmlMarkup,
   openXlsxPackage,
   parseRels,
@@ -20,6 +21,7 @@ import {
   readPartText,
   relsPartOf,
   resolvePartTarget,
+  rewriteFormula,
   setXmlAttr,
   sheetLayout,
   sheetTailStart,
@@ -41,9 +43,11 @@ import {
   type PackageOp,
   type PlanResult,
   type Range,
+  type RefOp,
   type RowData,
   type SaveYieldHook,
   type SheetId,
+  type ShiftBlock,
   type WorkbookModel,
   type ZipPackage,
 } from './sheet';
@@ -942,7 +946,7 @@ function relAttr(xml: string, n: XNode | undefined, local: string): string | und
 }
 
 /** The items of one drawing, in file order. */
-async function readItems(zip: ZipPackage, d: DrawingPart, tag: string, onYield?: SaveYieldHook): Promise<DrawItem[]> {
+async function readItems(zip: ZipPackage, d: DrawingPart, tag: string, onYield?: SaveYieldHook, stray?: Set<string>): Promise<DrawItem[]> {
   const root = parseTree(d.xml, d.part);
   if (root.local !== 'wsDr') throw new PatchError(`${d.part} is not a drawing`);
   const target = (id: string | undefined): string | undefined => {
@@ -980,6 +984,7 @@ async function readItems(zip: ZipPackage, d: DrawingPart, tag: string, onYield?:
       try {
         item.chart = { xml, info: readChart(xml, part) };
         item.kind = 'chart';
+        stray?.delete(part);
       } catch (err) {
         if (!(err instanceof PatchError)) throw err; // a damaged chart stays an unknown object
       }
@@ -988,7 +993,34 @@ async function readItems(zip: ZipPackage, d: DrawingPart, tag: string, onYield?:
   return out;
 }
 
+// ===== MOVED CELLS =====
+
+/** Content with positions or references of its own that is not followed: filtered series, shapes in the chart, pivot charts. */
+const FIXED_LOCALS: ReadonlySet<string> = new Set(['sqref', 'userShapes', 'pivotSource']);
+
+/** Every reference of a chart part, in file order. */
+export function chartFormulas(xml: string): string[] {
+  return [...deep(parseTree(xml, 'the chart'))].filter((n) => n.local === 'f').map((n) => textOf(xml, n));
+}
+
+/** The chart part after cells or sheets moved (the same text when nothing changes): its references follow like formulas. */
+export function shiftChart(xml: string, op: RefOp, where: string): string | ShiftBlock {
+  const edits: TextEdit[] = [];
+  for (const n of deep(parseTree(xml, where))) {
+    if (FIXED_LOCALS.has(n.local)) return { block: 'unknownContent', detail: n.local };
+    if (n.local !== 'f') continue;
+    const text = textOf(xml, n);
+    const res = rewriteFormula(text, op, { sheet: '', r: 0, c: 0 });
+    if (isShiftBlock(res)) return res;
+    if (text && !text.includes('!') && !text.includes('#REF')) return { block: 'unreadable', detail: text };
+    if (res.changed) edits.push([n.open, n.close, xmlEscapeText(res.text)]);
+  }
+  return edits.length ? splice(xml, edits) : xml;
+}
+
 export interface LoadedDrawings {
+  /** The file has charts that are not in `sheets` (chart sheets, new chart kinds, a damaged part). */
+  strayCharts: boolean;
   /** The items of every worksheet that has a drawing. */
   sheets: Map<SheetId, DrawItem[]>;
   /** Sheets whose drawing cannot be read: nothing is shown or edited there. */
@@ -997,8 +1029,10 @@ export interface LoadedDrawings {
 
 /** Reads the drawings of a package (small parts only, no sheet is opened). */
 export async function loadDrawings(base: Uint8Array, onYield?: SaveYieldHook): Promise<LoadedDrawings> {
-  const out: LoadedDrawings = { sheets: new Map(), unreadable: new Set() };
+  const out: LoadedDrawings = { sheets: new Map(), unreadable: new Set(), strayCharts: false };
   const zip = parseZip(base);
+  const stray = new Set(zip.entries.filter((e) => /^\/?xl\/(charts\/chart[^/]*\.xml$|chartsheets\/)/i.test(e.name)).map((e) => e.name));
+  out.strayCharts = stray.size > 0;
   if (!zip.entries.some((e) => /drawing/i.test(e.name))) return out;
   const pkg = await openXlsxPackage(zip, onYield);
   const users = new Map<string, SheetId>();
@@ -1015,12 +1049,14 @@ export async function loadDrawings(base: Uint8Array, onYield?: SaveYieldHook): P
         continue;
       }
       if (d) users.set(d.part, id);
-      if (d) out.sheets.set(id, (await readItems(zip, d, id, onYield)).map(({ raw: _raw, ...it }) => it));
+      if (d) out.sheets.set(id, (await readItems(zip, d, id, onYield, stray)).map(({ raw: _raw, ...it }) => it));
     } catch (err) {
       if (!(err instanceof PatchError)) throw err;
       out.unreadable.add(id);
     }
   }
+  // A chart of a drawing that cannot be edited is not in `sheets` either.
+  out.strayCharts &&= stray.size > 0 || out.unreadable.size > 0;
   return out;
 }
 

@@ -546,7 +546,7 @@ import {
   NOMINAL as FML_NOMINAL, PDURATION as FML_PDURATION, PMT as FML_PMT, PPMT as FML_PPMT, PV as FML_PV, RRI as FML_RRI,
 } from '@formulajs/formulajs';
 import type { MdTextEdit } from './markdown';
-import { applyDrawOp, buildDrawingStage, isDrawingOp, pictureAnchors, planDrawing, verifyDrawingStage, type DrawIntent, type DrawItem, type DrawingOp, type LoadedDrawings } from './sheet-draw';
+import { applyDrawOp, buildDrawingStage, chartFormulas, isDrawingOp, pictureAnchors, planDrawing, readChart, shiftChart, verifyDrawingStage, type DrawIntent, type DrawItem, type DrawingOp, type LoadedDrawings } from './sheet-draw';
 
 /** The part of ssf (SheetJS number formatter, untyped CommonJS) used here. */
 interface SsfLib {
@@ -3050,23 +3050,35 @@ export function shiftPane(
 }
 
 /**
- * A drawing anchor after an axis op. twoCellAnchor: both ends follow the interval rule (editAs="oneCell": `from`
- * moves, the size is kept; "absolute": fixed). absoluteAnchor: fixed. oneCellAnchor: blocked until it is checked
- * against Excel (D-074 a). A deleted band that touches the picture blocks ('anchor'; Excel deletes or shrinks it).
+ * A drawing anchor after an axis op (checked against Excel). twoCellAnchor: both ends follow the interval rule, an end in
+ * a deleted band goes to the start of the band (editAs="oneCell": `from` moves, the size is kept; "absolute": fixed).
+ * absoluteAnchor: fixed. oneCellAnchor: `from` moves. Blocked ('anchor'): the whole object is in the deleted band (Excel
+ * deletes it), and a band that touches an editAs="oneCell" object (its new end depends on the row heights).
  */
 export function shiftAnchor(a: DrawingAnchor, op: AxisOp): DrawingAnchor | ShiftBlock {
   if (a.kind === 'absolute' || a.editAs === 'absolute' || op.count === 0) return a;
-  if (a.kind === 'oneCell') return shiftBlock('anchor', 'oneCellAnchor');
   const { from, to } = a;
-  if (!from || !to) return shiftBlock('anchor', 'twoCellAnchor without from / to');
   const rows = op.axis === 'row';
   const max = axisMax(op);
+  const set = (e: AnchorEnd, v: number, off0 = false): AnchorEnd => (rows ? { ...e, r: v, ...(off0 ? { rOff: 0 } : {}) } : { ...e, c: v, ...(off0 ? { cOff: 0 } : {}) });
+  if (a.kind === 'oneCell') {
+    if (!from) return shiftBlock('anchor', 'oneCellAnchor without from');
+    const x = rows ? from.r : from.c;
+    const s = shiftInterval(x, x, op, max, false);
+    if (s === 'offSheet') return shiftBlock('offSheet', `${indexToCol(from.c)}${from.r + 1}`);
+    return s === 'deleted' ? { ...a, from: set(from, op.at, true) } : s.a === x ? a : { ...a, from: set(from, s.a) };
+  }
+  if (!from || !to) return shiftBlock('anchor', 'twoCellAnchor without from / to');
   const lo = rows ? from.r : from.c;
   const hi = rows ? to.r : to.c;
   // A 'to' corner with offset 0 lies on the boundary after the cell before it, and moves like that cell's end (oracle).
   const hiEnd = (rows ? to.rOff : to.cOff) === 0 && hi > lo ? hi - 1 : hi;
   const where = `${indexToCol(from.c)}${from.r + 1}:${indexToCol(to.c)}${to.r + 1}`;
-  if (!op.insert && op.at <= hiEnd && op.at + op.count - 1 >= lo) return shiftBlock('anchor', where);
+  if (!op.insert && op.at <= hiEnd && op.at + op.count - 1 >= lo) {
+    if (a.editAs === 'oneCell' || (op.at <= lo && op.at + op.count - 1 >= hiEnd)) return shiftBlock('anchor', where);
+    const end = (e: AnchorEnd, x: number): AnchorEnd => (x < op.at ? e : x >= op.at + op.count ? set(e, x - op.count) : set(e, op.at, true));
+    return { ...a, from: end(from, lo), to: end(to, hi) };
+  }
   const move = (x: number): number | null => {
     const s = shiftInterval(x, x, op, max, false);
     return typeof s === 'string' ? null : s.a;
@@ -3076,7 +3088,6 @@ export function shiftAnchor(a: DrawingAnchor, op: AxisOp): DrawingAnchor | Shift
   const nhi = nEnd === null ? null : nEnd + (hi - hiEnd);
   if (nlo === null || nhi === null || nhi > max - 1) return shiftBlock('offSheet', where);
   if (nlo === lo && nhi === hi) return a;
-  const set = (e: AnchorEnd, v: number): AnchorEnd => (rows ? { ...e, r: v } : { ...e, c: v });
   return { ...a, from: set(from, nlo), to: set(to, nhi) };
 }
 
@@ -5639,6 +5650,7 @@ export class WorkbookModel implements GridSource {
   /** (v0.2.2, S2b) Ids of the loaded worksheets, in workbook order (a localSheetId counts these). */
   private loadedIds: SheetId[] = [];
   private drawingsLoaded = false;
+  private strayCharts = false;
   private drawKeys = 0;
 
   constructor(workbook: ExcelJS.Workbook) {
@@ -6490,6 +6502,7 @@ export class WorkbookModel implements GridSource {
   setLoadedDrawings(loaded: LoadedDrawings): void {
     for (const ctx of this.allSheets.values()) if (!loaded.unreadable.has(ctx.id)) ctx.drawings = loaded.sheets.get(ctx.id) ?? [];
     this.drawingsLoaded = true;
+    this.strayCharts = loaded.strayCharts;
   }
 
   /** (0.2.5) The pictures and charts of a sheet now (undefined: not read, or not readable). */
@@ -6498,9 +6511,14 @@ export class WorkbookModel implements GridSource {
     return ctx && (ctx.view.objects.drawings ?? ctx.drawings ?? (this.drawingsLoaded && !this.loadedIds.includes(id) ? [] : undefined));
   }
 
-  /** (0.2.5) A sheet has a chart: its ranges cannot follow moved cells yet. */
+  /** (0.2.5) A sheet has a chart. */
   hasCharts(): boolean {
     return this.sheets.some((ctx) => this.drawingsOf(ctx.id)?.some((it) => it.kind === 'chart'));
+  }
+
+  /** (0.2.5) The file has a chart whose ranges cannot follow moved cells: not read yet, or not readable. */
+  hasUnreadCharts(): boolean {
+    return this.drawingsLoaded ? this.strayCharts : !!this.structureFacts?.lossy.includes(LOSSY.charts);
   }
 
   nextDrawKey(): string {
@@ -11511,9 +11529,10 @@ function structureGate(m: WorkbookModel, kind: string, sheets: readonly SheetId[
   const nameOf = (id: SheetId): string => quoteSheetForRef(m.sheetNames()[m.sheetIndexOf(id)] ?? '');
   const facts = m.structureFacts;
   if (!facts) return one('unsupported', `FileStudio has not checked this workbook for content that holds cell positions, so ${what.toLowerCase()} is not available.`);
-  const lossy = facts.lossy.filter((l) => !LOSSY_WITHOUT_POSITIONS.includes(l));
+  const lossy = facts.lossy.filter((l) => !LOSSY_WITHOUT_POSITIONS.includes(l) && (l !== LOSSY.charts || m.hasUnreadCharts()));
   if (lossy.length) return one('lossy', `This workbook has ${listText(lossy.map((l) => l.toLowerCase()))} that may use these cells. ${what} is blocked so they are not broken.`);
-  if (m.hasCharts()) return one('unsupported', `This workbook has charts that may use these cells. ${what} is blocked so they are not broken.`);
+  // Moved cells: the ranges of a chart do not follow them yet.
+  if (kind === 'moveCells' && m.hasCharts()) return one('unsupported', `This workbook has charts that may use these cells. ${what} is blocked so they are not broken.`);
   if (o.structure) {
     const wb = m.workbookFacts();
     if (!wb) return one('unsupported', `FileStudio cannot read the workbook settings of this file, so ${what.toLowerCase()} is not available.`);
@@ -11754,6 +11773,31 @@ function axisOfKind(kind: AxisKind): { axis: 'row' | 'col'; insert: boolean } {
   return { axis: kind === 'insertRows' || kind === 'deleteRows' ? 'row' : 'col', insert: kind === 'insertRows' || kind === 'insertCols' };
 }
 
+const CHART_UNREADABLE_TEXT = (name: string): string => `The chart “${name}” has references or content FileStudio cannot change. Make this change in Excel.`;
+
+/** The references of the charts of `sheets` after `op`, as new drawings in `change.objects`. */
+function chartPass(m: WorkbookModel, sheets: readonly SheetId[], op: RefOp, change: StructureChange, blocks: SortedBlocks, blockOf: (b: ShiftBlock, name: string) => [BlockReason['code'], string]): void {
+  for (const id of sheets) {
+    const items = m.drawingsOf(id);
+    if (!items?.some((it) => it.chart)) continue;
+    const index = m.sheetIndexOf(id);
+    let changed = false;
+    const next = items.map((it, k) => {
+      if (!it.chart) return it;
+      const xml = shiftChart(it.chart.xml, op, it.name);
+      if (isShiftBlock(xml)) {
+        const [code, text] = blockOf(xml, it.name);
+        blocks.add(code, text, [index, 5, k], quoteSheetForRef(m.sheetNames()[index]));
+      } else if (xml !== it.chart.xml) {
+        changed = true;
+        return { ...it, chart: { xml, info: readChart(xml) } };
+      }
+      return it;
+    });
+    if (changed) change.objects.push([id, { drawings: next }]);
+  }
+}
+
 function planAxis(m: WorkbookModel, i: Extract<EditIntent, { kind: AxisKind }>): PlanResult {
   const { axis, insert } = axisOfKind(i.kind);
   const max = axis === 'row' ? MAX_ROWS : MAX_COLS;
@@ -11920,6 +11964,16 @@ function computeAxis(m: WorkbookModel, sheetId: SheetId, axis: 'row' | 'col', at
     blockOf,
     dead,
   );
+  chartPass(m, m.sheetOrder(), op, change, blocks, (b, name) => {
+    switch (b.block) {
+      case 'ref':
+        return ['ref', `${band} ${count > 1 ? 'hold' : 'holds'} a series or a name of the chart “${name}”. Change the data range of the chart or delete the chart first.`];
+      case 'offSheet':
+        return ['ref', PUSH_OFF_REFS_TEXT];
+      default:
+        return ['unsupported', CHART_UNREADABLE_TEXT(name)];
+    }
+  });
   // The deleted cells' formulas go (undo brings them back): later passes must not see them.
   if (!insert) {
     m.forEachFormula(sheetId, (key, rowId, colId, _text, o) => {
@@ -12009,22 +12063,31 @@ function computeAxis(m: WorkbookModel, sheetId: SheetId, axis: 'row' | 'col', at
     };
     const n = shiftAnchor(anchor, aop);
     if (isShiftBlock(n)) {
-      if (n.block === 'anchor' && img.kind === 'oneCell') {
-        blocks.add('unsupported', `A picture on this sheet is anchored to one cell. ${STRUCTURE_WHAT[`${insert ? 'insert' : 'delete'}${rows ? 'Rows' : 'Cols'}`]} is not supported for it yet.`, [index, 4, a.from.r, a.from.c], `${q}!${indexToCol(a.from.c)}${a.from.r + 1}`);
-      } else if (n.block === 'anchor') {
-        blocks.add('unsupported', `A picture is placed on ${bandText(axis, at, count, true)}. Move or delete the picture in Excel first.`, [index, 4, a.from.r, a.from.c], `${q}!${indexToCol(a.from.c)}${a.from.r + 1}`);
+      if (n.block === 'anchor') {
+        blocks.add('unsupported', `A picture is placed on ${bandText(axis, at, count, true)}. Move or delete the picture first.`, [index, 4, a.from.r, a.from.c], `${q}!${indexToCol(a.from.c)}${a.from.r + 1}`);
       } else blocks.add('ref', PUSH_OFF_TEXT, [index, 4, a.from.r, a.from.c], `${q}!${indexToCol(a.from.c)}${a.from.r + 1}`);
       continue;
     }
-    const moved: ImageAnchor = { ...a, from: { ...a.from, r: n.from?.r ?? a.from.r, c: n.from?.c ?? a.from.c } };
-    if (a.to && n.to) moved.to = { ...a.to, r: n.to.r, c: n.to.c };
+    const end = (e: { r: number; c: number; rOff: number; cOff: number }): ImageAnchor['from'] => ({ r: e.r, c: e.c, dx: e.cOff, dy: e.rOff });
+    const moved: ImageAnchor = { ...a, from: n.from ? end(n.from) : a.from };
+    if (a.to && n.to) moved.to = end(n.to);
     next.images.push({ ...img, anchor: moved });
   }
-  // The loop above has refused what cannot move; a chart or shape is refused by the gate.
-  if (ob.drawings?.length) {
-    next.drawings = ob.drawings.map((it) => {
-      const n = it.anchor.from ? shiftAnchor(it.anchor, aop) : it.anchor;
-      return n === it.anchor || isShiftBlock(n) ? it : { ...it, anchor: { ...it.anchor, from: n.from, to: n.to } };
+  // The loop above has refused the pictures that cannot move; shapes are refused by the gate.
+  const items = change.objects.find(([id, o]) => id === sheetId && o.drawings)?.[1].drawings ?? ob.drawings;
+  if (items?.length) {
+    next.drawings = items.map((it) => {
+      const a = it.anchor;
+      const n = a.from ? shiftAnchor(a, aop) : a;
+      if (it.kind === 'chart' && a.from) {
+        const cell = `${q}!${indexToCol(a.from.c)}${a.from.r + 1}`;
+        const order = [index, 4, a.from.r, a.from.c];
+        // The size stays and the rows or columns under the chart change: its new end depends on their sizes.
+        const sized = a.kind === 'twoCell' && a.to && (a.editAs === 'absolute' ? at <= (rows ? a.to.r : a.to.c) : a.editAs === 'oneCell' && insert && at > (rows ? a.from.r : a.from.c) && at <= (rows ? a.to.r : a.to.c));
+        if (sized || (isShiftBlock(n) && n.block === 'anchor' && a.editAs === 'oneCell')) blocks.add('unsupported', `The chart “${it.name}” is set to keep its size when cells change. Make this change in Excel.`, order, cell);
+        else if (isShiftBlock(n)) blocks.add(n.block === 'anchor' ? 'unsupported' : 'ref', n.block === 'anchor' ? `The chart “${it.name}” is placed on ${bandText(axis, at, count, true)}. Move or delete the chart first.` : PUSH_OFF_TEXT, order, cell);
+      }
+      return n === a || isShiftBlock(n) ? it : { ...it, anchor: { ...a, from: n.from, to: n.to } };
     });
   }
   if (blocks.any) return { blocked: blocks.result() };
@@ -12431,6 +12494,7 @@ function computeRename(m: WorkbookModel, from: string, to: string): StructureCha
     },
     (b) => (b.block === 'tooLong' ? ['unsupported', TOO_LONG_TEXT] : ['unsupported', UNREADABLE_TEXT]),
   );
+  chartPass(m, m.sheetOrder(), op, change, blocks, (_b, name) => ['unsupported', CHART_UNREADABLE_TEXT(name)]);
   return blocks.any ? { blocked: blocks.result() } : change;
 }
 
@@ -12485,6 +12549,8 @@ function computeSheetDelete(m: WorkbookModel, sheetId: SheetId): StructureChange
     if (!isShiftBlock(res)) return;
     blocks.add(res.block === 'sheet3d' ? 'sheet3d' : res.block === 'sheetInUse' ? 'ref' : 'unsupported', res.block === 'sheet3d' ? `Deleting this sheet would change ${res.detail}.` : res.block === 'sheetInUse' ? inUse : UNREADABLE_TEXT, [Number.MAX_SAFE_INTEGER, k], n.name);
   });
+  chartPass(m, m.sheetOrder().filter((id) => id !== sheetId), op, change, blocks, (b, chart) =>
+    b.block === 'sheetInUse' ? ['ref', `Sheet “${name}” is used by the chart “${chart}”. Change its data range or delete the chart before you delete the sheet.`] : ['unsupported', CHART_UNREADABLE_TEXT(chart)]);
   if (blocks.any) return { blocked: blocks.result() };
   if (list.some(own)) change.names = list.filter((n) => !own(n));
   return change;
@@ -21151,7 +21217,7 @@ export function lossyEditAnyway(features: readonly string[]): { title: string; d
   }
   const rest = features.filter((label) => !grouped.has(label));
   if (rest.length) details.push(`${rest.join(', ')}: kept as they are; FileStudio does not update them.`);
-  details.push('Inserting or deleting rows and columns, sorting and sheet changes stay blocked for this file.');
+  if (features.some((label) => label !== LOSSY.charts && !LOSSY_WITHOUT_POSITIONS.includes(label))) details.push('Inserting or deleting rows and columns, sorting and sheet changes stay blocked for this file.');
   details.push('Nothing in this file will be removed.');
   return { title: 'This workbook has content that FileStudio cannot update. Edit it anyway?', details };
 }
@@ -24799,7 +24865,7 @@ const SHIFT_BLOCK_TEXT: Record<ShiftBlockCode, string> = {
   filter: 'the change would remove a filter',
   note: 'a note would be deleted',
   threaded: 'the workbook has threaded comments',
-  anchor: 'a picture or drawing would be cut, or it is anchored to one cell',
+  anchor: 'a picture or drawing would be deleted or change its size',
   sheet3d: 'a 3D reference would change the sheets it spans',
   sheetInUse: 'it uses the sheet',
   unreadable: 'a formula cannot be read',
@@ -24817,7 +24883,7 @@ function cellWhere(sheet: string, r: number, c: number): string {
 
 /** Parts whose references the structural patchers cannot move (lossy v2 for structure, SPEC-0.2.2 §3.3). */
 const STRUCTURE_LOSSY_PARTS: readonly [RegExp, string][] = [
-  [/^xl\/(charts\/chart[^/]*\.xml$|chartsheets\/)/i, 'charts'],
+  [/^xl\/(charts\/chartEx[^/]*\.xml$|chartsheets\/)/i, 'charts that FileStudio cannot read'],
   [/^xl\/pivot(Tables|Cache)\//i, 'pivot tables'],
   [/^xl\/(slicers|slicerCaches|timelines|timelineCaches)\//i, 'slicers or timelines'],
   [/^xl\/externalLinks\//i, 'external links'],
@@ -25712,7 +25778,7 @@ function moveNoteShapes(vml: string, where: string, map: (r: number, c: number) 
   });
 }
 
-/** The drawing of the op sheet: twoCellAnchor ends move (shiftAnchor); oneCellAnchor and unknown content block. */
+/** The drawing of the op sheet: the ends of its anchors move (shiftAnchor); unknown content blocks. */
 function shiftDrawingXml(text: string, op: AxisOp, where: string): string {
   const masked = maskXmlMarkup(text, true, where);
   const root = /<((?:[\w.-]+:)?)wsDr(?=[\s>/])/.exec(masked);
@@ -25746,7 +25812,9 @@ function shiftDrawingXml(text: string, op: AxisOp, where: string): string {
       if (!part || !e) return src;
       const body = part.m[1]
         .replace(new RegExp(`(<${regexEscape(X)}col>)\\s*-?\\d+\\s*(</${regexEscape(X)}col>)`), `$1${e.c}$2`)
-        .replace(new RegExp(`(<${regexEscape(X)}row>)\\s*-?\\d+\\s*(</${regexEscape(X)}row>)`), `$1${e.r}$2`);
+        .replace(new RegExp(`(<${regexEscape(X)}row>)\\s*-?\\d+\\s*(</${regexEscape(X)}row>)`), `$1${e.r}$2`)
+        .replace(new RegExp(`(<${regexEscape(X)}colOff>)\\s*-?\\d+\\s*(</${regexEscape(X)}colOff>)`), `$1${e.cOff}$2`)
+        .replace(new RegExp(`(<${regexEscape(X)}rowOff>)\\s*-?\\d+\\s*(</${regexEscape(X)}rowOff>)`), `$1${e.rOff}$2`);
       return src.replace(part.m[0], () => part.m[0].replace(part.m[1], () => body));
     };
     out += text.slice(last, k.start) + put(to, res.to, put(from, res.from, xml));
@@ -25902,7 +25970,21 @@ async function stageAxisOp(st: StructureStage, op: AxisPackageOp): Promise<void>
     await rewriteSheetParts(st, sheet, refOp, moves);
     await saveYield(st.onYield);
   }
+  await rewriteCharts(st, refOp);
   rewriteDefinedNames(st, refOp);
+}
+
+const CHART_PART_RE = /^\/?xl\/charts\/chart[^/]*\.xml$/i;
+
+/** The references of every chart after `refOp`; `skip`: parts that go with a deleted sheet. */
+async function rewriteCharts(st: StructureStage, refOp: RefOp, skip?: ReadonlySet<string>): Promise<void> {
+  for (const e of st.zip.entries) {
+    if (!CHART_PART_RE.test(e.name) || skip?.has(e.name)) continue;
+    const text = (await readPartText(st.zip, e.name, st.onYield)) ?? '';
+    const next = shiftChart(text, refOp, e.name);
+    if (isShiftBlock(next)) st.blocks.push(shiftError(next, `the chart ${e.name}`).message);
+    else if (next !== text) st.changes.set(e.name, [Buffer.from(next, 'utf8')]);
+  }
 }
 
 // ----- sort -----
@@ -26099,6 +26181,7 @@ async function stageRename(st: StructureStage, op: Extract<PackageOp, { kind: 's
     await rewriteStageSheet(st, sheet, refOp, null);
     await rewriteSheetParts(st, sheet, refOp, null);
   }
+  await rewriteCharts(st, refOp);
   rewriteDefinedNames(st, refOp);
   const masked = maskXmlMarkup(st.wbXml, true, st.pkg.wbPath);
   for (const m of masked.matchAll(/<(?:[\w.-]+:)?sheet(?=[\s/>])[^>]*>/g)) {
@@ -26196,6 +26279,7 @@ async function stageDelete(st: StructureStage, op: Extract<PackageOp, { kind: 's
     // The pass above must not have changed anything: a reference to the deleted sheet blocks, nothing else moves.
     if (st.changes.size && !st.blocks.length) throw new PatchError(`${sheet.where}: deleting the sheet would change it`);
   }
+  await rewriteCharts(st, refOp, new Set(await sheetOwnedParts(st.zip, target.part, st.onYield)));
   for (const n of definedNamesOf(st.wbXml, st.pkg.wbPath)) {
     if (n.local === idx) continue;
     const text = xmlUnescape(st.wbXml.slice(n.textStart, n.textEnd));
@@ -28086,6 +28170,8 @@ interface ReplaySheet {
   /** Head and tail elements no op changes (REPLAY_OWN_ELEMENTS excluded), in file order. */
   other: string[];
   anchors: DrawingAnchor[];
+  /** The references of its charts, chart by chart. */
+  charts: string[][];
   /** Parts of the model the journal changes in ways the replay does not model (rowProps, colProps, tabColor, a new sheet). */
   skip: Set<'rows' | 'cols' | 'sheetPr' | 'all'>;
 }
@@ -28150,7 +28236,7 @@ async function readReplayBook(zip: ZipPackage, pkg: XlsxPackage, cache: Readonly
     const P = (book.P = L.P);
     const sheet: ReplaySheet = {
       id: ref.sheetId, name: ref.name, state: states[i]?.state ?? 'visible', cells: new Map(), merges: [], cf: [], dv: [], links: [], notes: [],
-      rows: new Map(), cols: [], sheetPr: '', other: [], anchors: [], skip: new Set(),
+      rows: new Map(), cols: [], sheetPr: '', other: [], anchors: [], charts: [], skip: new Set(),
     };
     const masters = new Map<string, { r: number; c: number; text: string }>();
     const clones: { si: string; key: number; r: number; c: number }[] = [];
@@ -28217,6 +28303,11 @@ async function readReplayBook(zip: ZipPackage, pkg: XlsxPackage, cache: Readonly
       const text = (await read(resolvePartTarget(ref.part, rel.target)))?.toString('utf8') ?? '';
       if (/\/drawing$/.test(rel.type)) {
         sheet.anchors.push(...replayAnchors(text, `${where} (drawing)`));
+        const drawing = resolvePartTarget(ref.part, rel.target);
+        const chartRels = (await read(relsPartOf(drawing)))?.toString('utf8');
+        for (const c of chartRels ? parseRels(chartRels) : []) {
+          if (!c.external && /\/chart$/.test(c.type)) sheet.charts.push(chartFormulas((await read(resolvePartTarget(drawing, c.target)))?.toString('utf8') ?? ''));
+        }
         continue;
       }
       sheet.notes.push(...readNotes(text));
@@ -28300,6 +28391,7 @@ function replayOp(book: ReplayBook, op: PackageOp): void {
     sheet.cells = next;
   };
   const names = (refOp: RefOp): void => {
+    for (const s of book.sheets) s.charts = s.charts.map((list) => list.map((f) => ok(rewriteFormula(f, refOp, { sheet: '', r: 0, c: 0 }), `${s.name} (chart)`).text));
     for (const n of book.names) {
       const local = n.local === undefined ? null : book.sheets.find((s) => s.id === n.local)?.name ?? null;
       n.text = ok(shiftName(n.text, refOp, local), `the defined name "${n.name}"`).text;
@@ -28432,7 +28524,7 @@ function replayOp(book: ReplayBook, op: PackageOp): void {
       const copy: ReplaySheet = {
         ...src, id: op.newSheet, name: op.name, state: 'visible', cells: new Map(src.cells), merges: [...src.merges], cf: src.cf.map((x) => ({ ...x })),
         dv: src.dv.map((x) => ({ ...x })), links: [...src.links], notes: [...src.notes], rows: new Map(src.rows), cols: [...src.cols], other: [...src.other],
-        anchors: [...src.anchors], skip: new Set(src.skip),
+        anchors: [...src.anchors], charts: [...src.charts], skip: new Set(src.skip),
       };
       book.sheets.splice(op.index, 0, copy);
       return;
@@ -28440,7 +28532,7 @@ function replayOp(book: ReplayBook, op: PackageOp): void {
     case 'sheetAdd':
       book.sheets.splice(op.index, 0, {
         id: op.sheet, name: op.name, state: 'visible', cells: new Map(), merges: [], cf: [], dv: [], links: [], notes: [],
-        rows: new Map(), cols: [], sheetPr: '', other: [], anchors: [], skip: new Set(['all']),
+        rows: new Map(), cols: [], sheetPr: '', other: [], anchors: [], charts: [], skip: new Set(['all']),
       });
       return;
     case 'sheetMove': {
@@ -28565,6 +28657,7 @@ async function verifyReplay(
         if (JSON.stringify(e.other) !== JSON.stringify(a.other)) replayFail(`${where}: page setup or other sheet content changed`);
         if (JSON.stringify(e.anchors) !== JSON.stringify(a.anchors)) replayFail(`${where}: the drawing anchors are not the expected ones`);
       }
+      if (JSON.stringify(e.charts) !== JSON.stringify(a.charts)) replayFail(`${where}: the references of its charts are not the expected ones`);
       await saveYield(onYield);
     }
   } catch (err) {
@@ -28603,6 +28696,7 @@ async function learnStructuralParts(zip: ZipPackage, pkg: XlsxPackage, ops: read
   }
   const app = await appPropsPath(zip, onYield);
   if (app) changed.add(app.toLowerCase());
+  for (const e of zip.entries) if (CHART_PART_RE.test(e.name)) changed.add(e.name.toLowerCase());
   for (const op of ops) {
     if (op.kind !== 'sheetDelete') continue;
     const sheet = pkg.sheets.find((s) => s.sheetId === op.sheet);

@@ -370,7 +370,7 @@ function evaluateOp(book, o) {
       const moved = S.shiftNoteBox(n, dr, dc).join(',');
       cases.push({ site: 'vml', key, expect: ex ? ex.anchor : 'missing', got: moved });
     }
-    // drawing anchors (Excel deletes a picture in a deleted band: the spec blocks)
+    // drawing anchors (blocked: Excel deletes the picture, or its size stays and its new end depends on the row heights)
     (s.drawing ?? []).forEach((d, i) => {
       const exList = get('drawing');
       const ex = exList.find((x) => (x.editAs ?? '') === (d.editAs ?? ''));
@@ -383,7 +383,7 @@ function evaluateOp(book, o) {
       const res = moves ? S.shiftAnchor(anchor, op) : anchor;
       const got = isBlock(res) ? res : `${res.from.c},${res.from.r} ${res.to.c},${res.to.r}`;
       const ax = op.axis === 'row' ? 1 : 0;
-      const touch = moves && !op.insert && d.editAs !== 'absolute' && op.at <= d.to[ax] - 1 && op.at + op.count - 1 >= d.from[ax];
+      const touch = moves && !op.insert && d.editAs === 'oneCell' && op.at <= d.to[ax] - 1 && op.at + op.count - 1 >= d.from[ax];
       push('drawing', `${sh}!drawing${i}`, '', ex ? `${ex.from.join(',')} ${ex.to.join(',')}` : 'gone', got, !ex || touch);
     });
     // frozen pane
@@ -926,8 +926,17 @@ test('array, merge, sqref, table, autoFilter, pane, anchor rules', () => {
   assert.deepEqual([af.ref, af.colIds.get(0), af.colIds.get(3)], [{ r0: 2, c0: 1, r1: 14, c1: 4 }, 0, 2]);
   assert.deepEqual(S.shiftPane({ xSplit: 2, ySplit: 3, topLeft: { r: 3, c: 2 } }, ROW(0, 2, true)), { xSplit: 2, ySplit: 5, topLeft: { r: 5, c: 2 } });
   const pic = { kind: 'twoCell', from: { r: 4, c: 2, rOff: 0, cOff: 0 }, to: { r: 7, c: 5, rOff: 0, cOff: 0 } };
-  assert.equal(S.shiftAnchor(pic, ROW(6, 1, false)).block, 'anchor');
-  assert.equal(S.shiftAnchor({ ...pic, kind: 'oneCell' }, ROW(0, 1, true)).block, 'anchor');
+  const off = { ...pic, from: { r: 4, c: 2, rOff: 30, cOff: 10 }, to: { r: 7, c: 5, rOff: 40, cOff: 20 } };
+  const ends = (a) => [a.from.r, a.from.rOff, a.to.r, a.to.rOff];
+  assert.deepEqual(ends(S.shiftAnchor(off, ROW(5, 1, false))), [4, 30, 6, 40]); // an end in the deleted band goes to its start
+  assert.deepEqual(ends(S.shiftAnchor(off, ROW(4, 1, false))), [4, 0, 6, 40]);
+  assert.deepEqual(ends(S.shiftAnchor(off, ROW(7, 2, false))), [4, 30, 7, 0]);
+  assert.equal(S.shiftAnchor(off, ROW(4, 4, false)).block, 'anchor');
+  assert.equal(S.shiftAnchor({ ...off, editAs: 'oneCell' }, ROW(5, 1, false)).block, 'anchor');
+  const one = { kind: 'oneCell', from: off.from };
+  assert.deepEqual(S.shiftAnchor(one, ROW(0, 1, true)).from, { r: 5, c: 2, rOff: 30, cOff: 10 });
+  assert.deepEqual(S.shiftAnchor(one, ROW(3, 2, false)).from, { r: 3, c: 2, rOff: 0, cOff: 10 });
+  assert.equal(S.shiftAnchor(one, ROW(5, 1, false)), one);
   assert.deepEqual(S.shiftAnchor({ ...pic, editAs: 'oneCell' }, COL(3, 1, true)).to, pic.to);
   assert.deepEqual(S.shiftAnchor({ ...pic, editAs: 'absolute' }, ROW(0, 1, true)), { ...pic, editAs: 'absolute' });
   assert.deepEqual(S.shiftAnchor(pic, ROW(0, 1, true)).from, { r: 5, c: 2, rOff: 0, cOff: 0 });

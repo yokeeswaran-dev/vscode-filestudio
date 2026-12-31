@@ -271,7 +271,7 @@ test('blocks: off the end of the sheet, array cut, table crossing, uneven condit
   assert.deepEqual(b.where, ['Data!F1:F10']);
 });
 
-test('blocks: notes and pictures on deleted rows, one-cell pictures, filtered columns, protected sheet', async () => {
+test('blocks: notes and pictures on deleted rows, filtered columns, protected sheet', async () => {
   const { model } = await builtModel(objectsBook);
   let b = blocked(model, ins('deleteRows', 's1', 2), 'unsupported', /^Row 3 has notes\. Delete it first\.$/);
   assert.deepEqual(b.where, ['Data!A3']);
@@ -289,7 +289,8 @@ test('blocks: notes and pictures on deleted rows, one-cell pictures, filtered co
     const locked = wb.addWorksheet('Locked');
     locked.protect('', {});
   });
-  blocked(one.model, ins('insertRows', 's1', 0), 'unsupported', /picture/);
+  S.applyEdit(one.model, P(one.model, ins('insertRows', 's1', 0)));
+  assert.equal(one.model.objectsOf('s1').images[0].anchor.from.r, 6, 'a picture anchored to one cell moves with it');
   blocked(one.model, ins('insertRows', 's2', 0), 'protected', /^The sheet is protected in Excel\.$/);
 });
 

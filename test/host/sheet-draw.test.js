@@ -160,3 +160,13 @@ test('every message is checked: type, size, range, text', () => {
   for (const op of bad) assert.equal(ok(op).ok, false, JSON.stringify(op)?.slice(0, 200));
   assert.equal(host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 0, intent: { kind: 'drawing', sheetId: 'csv', op: good[3] } }, 'csv').ok, false);
 });
+
+test('inserted rows move a chart and its data range; undo brings them back', async () => {
+  const o = await openBook(await tableBytes());
+  await next(o.panel, () => edit(o, { t: 'addChart', chart: 'column', range, place: place(1, 3, 10, 8) }).then(() => rows(o.panel)));
+  const seen = (m) => [m.items[0].from.r, m.items[0].to.r, m.items[0].range];
+  const moved = await next(o.panel, () => edit(o, null, { kind: 'insertRows', sheetId: 's1', at: 0, count: 2 }));
+  assert.deepEqual(seen(moved), [3, 12, 'Data!A3:B6']);
+  const back = await next(o.panel, () => o.events.at(-1).undo());
+  assert.deepEqual(seen(back), [1, 10, 'Data!A1:B4']);
+});

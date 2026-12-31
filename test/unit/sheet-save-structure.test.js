@@ -682,12 +682,13 @@ test('insertRows / insertCols: autofilter (and its colId), notes (comments + VML
   assert.match(await part(b2, 'xl/drawings/drawing1.xml'), /<xdr:from><xdr:col>5<\/xdr:col>/);
 });
 
-test('structure blocks at save: a note on a deleted row, an op that crosses a table, a one-cell drawing anchor, threaded comments', async () => {
+test('structure blocks at save: a note on a deleted row, an op that crosses a table, threaded comments; a one-cell drawing anchor moves', async () => {
   const base = await objectsBook();
   await assert.rejects(S.buildXlsx(base, [ins('deleteRows', 1, 2, 1)]), isPatchError(/note/i));
   await assert.rejects(S.buildXlsx(base, [ins('insertRows', 1, 8, 1)]), isPatchError(/table/i));
   await assert.rejects(S.buildXlsx(base, [ins('deleteCols', 1, 5, 1)]), isPatchError(/table/i));
-  await assert.rejects(S.buildXlsx(await objectsBook({ anchor: 'oneCellAnchor' }), [ins('insertRows', 1, 0, 1)]), isPatchError(/drawing|picture|anchor/i));
+  const one = await S.buildXlsx(await objectsBook({ anchor: 'oneCellAnchor' }), [ins('insertRows', 1, 0, 1)]);
+  assert.match(await part(one.bytes, 'xl/drawings/drawing1.xml'), /<xdr:from><xdr:col>4<\/xdr:col><xdr:colOff>0<\/xdr:colOff><xdr:row>13<\/xdr:row>/);
   await assert.rejects(S.buildXlsx(await objectsBook({ threaded: true }), [ins('insertRows', 1, 0, 1)]), isPatchError(/threaded|comment/i));
 });
 
@@ -703,7 +704,7 @@ test('structure blocks at save: unknown position-carrying content, protection, l
     const base = await wBook(o);
     await assert.rejects(S.buildXlsx(base, [ins('insertRows', 1, label === 'array cut' ? 10 : 2, 1)]), isPatchError(re), label);
   }
-  const chart = await withParts(await wBook(), { files: { 'xl/charts/chart1.xml': `${DECL}<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>` } });
+  const chart = await withParts(await wBook(), { files: { 'xl/charts/chartEx1.xml': `${DECL}<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>` } });
   for (const op of [ins('insertRows', 1, 2, 1), { kind: 'sheetRename', sheet: 1, name: 'Z' }, { kind: 'sort', sheet: 4, range: R(1, 0, 3, 1), byRow: new Int32Array([1, 2, 0]) }]) {
     await assert.rejects(S.buildXlsx(chart, [op]), isPatchError(/chart/i), op.kind);
   }
