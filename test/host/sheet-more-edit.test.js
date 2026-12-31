@@ -590,3 +590,45 @@ test('note: a merged area, a new sheet, a sheet without the r prefix; what is re
   });
   assert.match((await send(p, note(0, 0, 'x'))).reason, /protected/);
 });
+
+test('note: a sheet with a picture in its page header: the note gets a drawing of its own', async () => {
+  const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const HEADER_VML = '<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><v:shape id="CH" style="width:10pt"><v:imagedata o:title="logo"/></v:shape></xml>';
+  const wb = new ExcelJS.Workbook();
+  wb.addWorksheet('Data').addRow([1]);
+  const zip = await JSZip.loadAsync(Buffer.from(await wb.xlsx.writeBuffer()));
+  zip.file(SHEET1, (await zip.file(SHEET1).async('string')).replace('</worksheet>', '<legacyDrawingHF r:id="rId9"/></worksheet>'));
+  zip.file('xl/worksheets/_rels/sheet1.xml.rels', `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="${REL}/vmlDrawing" Target="../drawings/vmlDrawing1.vml"/></Relationships>`);
+  zip.file('xl/drawings/vmlDrawing1.vml', HEADER_VML);
+  const types = await zip.file('[Content_Types].xml').async('string');
+  zip.file('[Content_Types].xml', types.replace(/(<Types[^>]*>)/, '$1<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>'));
+  const o = { ...(await reopen(writeTmp(`more-${++n}.xlsx`, await zip.generateAsync({ type: 'nodebuffer' })))), events: [] };
+  assert.equal((await send(o, note(0, 0, 'hello'))).accepted, true);
+  await saved(o);
+  assert.match(await part(o, SHEET1), /<legacyDrawing r:id="[^"]+"\/><legacyDrawingHF r:id="rId9"\/>/);
+  assert.equal(await part(o, 'xl/drawings/vmlDrawing1.vml'), HEADER_VML);
+  assert.match(await part(o, 'xl/drawings/vmlDrawing2.vml'), /ObjectType="Note"/);
+  // Now the sheet has both drawings: the next note goes to the one of the notes.
+  assert.equal((await send(o, note(3, 0, 'second'))).accepted, true);
+  await saved(o);
+  assert.equal(await part(o, 'xl/drawings/vmlDrawing1.vml'), HEADER_VML);
+  assert.deepEqual(await fileNotes(o), { A1: 'hello', A4: 'second' });
+});
+
+test('note: a thousand notes are cut and saved in seconds; a note made again after Delete is a new one', async () => {
+  const o = await openBook((ws) => {
+    for (let r = 1; r <= 1000; r++) {
+      ws.getCell(r, 1).value = r;
+      ws.getCell(r, 1).note = { texts: [{ font: { bold: true }, text: `n${r}` }] };
+    }
+  });
+  assert.equal((await send(o, note(999, 0, null))).accepted, true);
+  assert.equal((await send(o, note(999, 0, 'again'))).accepted, true);
+  assert.equal((await send(o, { kind: 'moveCells', sheetId: 's1', from: rg(0, 0, 998, 0), r: 0, c: 3 })).accepted, true);
+  const start = Date.now();
+  await saved(o);
+  assert.ok(Date.now() - start < 12000, `${Date.now() - start} ms`);
+  const notes = await fileNotes(o);
+  assert.deepEqual([Object.keys(notes).length, notes.D1, notes.D999, notes.A1000, notes.A1], [1000, 'n1', 'n999', 'again', undefined]);
+  assert.doesNotMatch(/<comment ref="A1000"[\s\S]*?<\/comment>/.exec(await part(o, 'xl/comments1.xml'))[0], /<b\/>/);
+});

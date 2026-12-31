@@ -689,6 +689,9 @@ export interface DvSpec {
   prompt?: { title: string; text: string };
 }
 
+/** `from`: a cut link takes the ScreenTip of this cell with it. */
+type LinkPatch = [r: number, c: number, target: string | null, from?: [r: number, c: number]];
+
 /** `sheet` = the numeric <sheet sheetId> attribute (SheetId = 's' + sheet). Positions are those at edit time. */
 export type PackageOp =
   | { kind: 'cells'; sheet: number; cells: [r: number, c: number, patch: CellPatch][] }
@@ -698,7 +701,7 @@ export type PackageOp =
   | { kind: 'rowProps'; sheet: number; rows: number[]; height?: number | null; style?: StyleDelta[]; auto?: true; hidden?: boolean } // points; auto (0.2.5): grown for a larger font, not a height of its own
   | { kind: 'colProps'; sheet: number; cols: number[]; width?: number | null; style?: StyleDelta[]; hidden?: boolean } // Excel char units
   | { kind: 'pane'; sheet: number; rows: number; cols: number } // (0.2.5) frozen rows and columns, 0 and 0 = none
-  | { kind: 'link'; sheet: number; cells: [r: number, c: number, target: string | null][] } // (0.2.5) hyperlinks of cells; null = none
+  | { kind: 'link'; sheet: number; cells: LinkPatch[] } // (0.2.5) hyperlinks of cells; null = none
   | { kind: 'note'; sheet: number; author: string; cells: [r: number, c: number, text: string | null][] } // (0.2.5) notes of cells; null = none
   | { kind: 'rules'; sheet: number; site: 'cf' | 'dv'; edits: RuleEdit[] } // (0.2.5) conditional formats / data validations
   | { kind: 'names'; texts: [index: number, text: string][] } // (0.2.5) new texts of defined names, by their place in the workbook
@@ -4325,6 +4328,8 @@ interface WorkbookExtras {
   bytes?: Uint8Array;
   /** (v0.2.2) Structure protection and defined names from workbook.xml (absent: not readable, sheet operations fail closed). */
   workbookFacts?: WorkbookXmlFacts;
+  /** (0.2.5) See hasLinkedFormulas. */
+  linkedFormulas?: boolean;
 }
 
 const workbookExtras = new WeakMap<object, WorkbookExtras>();
@@ -4417,7 +4422,7 @@ export async function loadWorkbook(data: Uint8Array, options?: LoadOptions): Pro
     // best effort only: the workbook itself loaded
   }
   const arrayFormulas = captured.arrays ? arrayFormulasById(captured.arrays, dynamicArrayCells) : undefined;
-  workbookExtras.set(workbook, { ...buildExtras(styles, captured.styles), externalBooks, arrayFormulas, threadedNotes, workbookFacts, bytes: data });
+  workbookExtras.set(workbook, { ...buildExtras(styles, captured.styles), externalBooks, arrayFormulas, threadedNotes, workbookFacts, bytes: data, linkedFormulas: captured.linkedFormulas });
   return workbook;
 }
 
@@ -4480,6 +4485,7 @@ interface CapturedLoad {
   arraysParsedBefore: number;
   /** Each worksheet's array-formula cells (only collected when the file has some). */
   arrays?: { sheet: { id?: number }; cells: XCellLoadModel[] }[];
+  linkedFormulas?: boolean;
 }
 
 /** Array formulas (<f t="array">) parsed so far by any load (see patchCellParser). */
@@ -4553,6 +4559,14 @@ function collectArrayFormulas(model: XLoadModel): NonNullable<CapturedLoad['arra
     if (cells.length && sheet) out.push({ sheet, cells });
   }
   return out;
+}
+
+/** Is there a formula cell with a link? (ExcelJS drops its formula.) */
+function hasLinkedFormulas(model: XLoadModel): boolean {
+  return (model.worksheets ?? []).some((sheet) => {
+    const linked = new Set((sheet?.hyperlinks ?? []).map((link) => link.address));
+    return linked.size > 0 && (sheet.rows ?? []).some((row) => row?.cells?.some((cell) => cell?.type === VT.Formula && linked.has(cell.address)));
+  });
 }
 
 /** Captured array-formula cells -> ArrayFormulaInfo per worksheet id; `cm` in `dynamicCells` = dynamic array. */
@@ -4815,6 +4829,7 @@ function hookReconcile(workbook: ExcelJS.Workbook, captured: CapturedLoad): () =
       captured.styles = model.styles;
       captured.comments = sheetComments(model);
       injectInternalHyperlinks(model);
+      captured.linkedFormulas = hasLinkedFormulas(model);
       if (arrayFormulasParsed !== captured.arraysParsedBefore) captured.arrays = collectArrayFormulas(model);
     } catch {
       // best effort only: never break loading
@@ -5880,7 +5895,7 @@ export class WorkbookModel implements GridSource {
           value = { t: 'e', v: String((m.value as { error?: unknown } | undefined)?.error ?? '#VALUE!') };
           break;
         case VT.Hyperlink:
-          value = typeof m.text === 'string' ? { t: 's', v: m.text } : typeof m.text === 'number' ? { t: 'n', v: m.text } : undefined;
+          value = this.resultValue(m.text) ?? (isRichTextValue(m.text) ? { t: 's', v: richTextPlain(m.text) } : undefined);
           break;
         case VT.Formula: {
           value = this.resultValue(m.result);
@@ -6287,6 +6302,11 @@ export class WorkbookModel implements GridSource {
   /** Workbook facts from workbook.xml (structure protection, defined names); undefined = unknown (fail closed). */
   workbookFacts(): WorkbookXmlFacts | undefined {
     return workbookExtras.get(this.workbook)?.workbookFacts;
+  }
+
+  /** (0.2.5) A loaded cell has a formula and a link: the model knows only its link and value. */
+  hasLinkedFormulas(): boolean {
+    return !!workbookExtras.get(this.workbook)?.linkedFormulas;
   }
 
   /** The file's tab order has sheets that are not worksheets (chart or dialog sheets): positions of the tabs differ from ours. */
@@ -6899,7 +6919,7 @@ export class WorkbookModel implements GridSource {
     const ctx = this.ctxOf(id);
     if (!st || !ctx || (st.override && !isStyleOnly(st.override))) return false;
     const cell = st.rowId < NEW_ROW_BASE && st.colId < NEW_COL_BASE ? ctx.ws._rows[st.rowId]?._cells[st.colId] : undefined;
-    return cell?._value.type === VT.RichText;
+    return cell?._value.type === VT.RichText || (cell?._value.type === VT.Hyperlink && isRichTextValue(cell._value.model.text));
   }
 
   /**
@@ -9953,6 +9973,8 @@ function loadedTables(ws: XWorksheet): LoadedTable[] {
   }
   return out;
 }
+
+const isRichTextValue = (value: unknown): boolean => Array.isArray((value as { richText?: unknown } | null | undefined)?.richText);
 
 /** Plain text of an ExcelJS rich-text value. */
 function richTextPlain(value: unknown): string {
@@ -13467,6 +13489,7 @@ function planMove(m: WorkbookModel, i: Extract<EditIntent, { kind: 'moveCells' }
   if (gate) return { blocked: gate };
   const extension = m.structureFacts?.positionContent.get(sheetId)?.filter((x) => !/^(?:page breaks|custom views)$/.test(x));
   if (extension?.length) return refuse('unsupported', `This sheet has ${listText(extension)} that FileStudio cannot move. Moving cells is blocked.`);
+  if (m.hasLinkedFormulas()) return refuse('unsupported', 'This workbook has a formula in a cell with a link, which FileStudio cannot read. Move the cells in Excel.');
   const meta = m.sheetMeta(sheetId) as SheetMeta;
   const ob = m.objectsOf(sheetId);
   const touchesMove = (g: Range): boolean => overlaps(g, from) || overlaps(g, to);
@@ -13549,7 +13572,7 @@ function planMove(m: WorkbookModel, i: Extract<EditIntent, { kind: 'moveCells' }
   const order = (n: number, back: boolean): number[] => Array.from({ length: n + 1 }, (_, k) => (back ? n - k : k));
   const written: [number, number, CellPatch][] = [];
   const emptied: [number, number, CellPatch][] = [];
-  const links: [number, number, string | null][] = [];
+  const links: LinkPatch[] = [];
   const notes: [number, number, string | null][] = [];
   const protectedSheet = m.sheetProtected(sheetId);
   const check = (r: number, c: number, st: CellState): void => {
@@ -13580,7 +13603,7 @@ function planMove(m: WorkbookModel, i: Extract<EditIntent, { kind: 'moveCells' }
         }
       }
       const link = m.linkAt(sheetId, sr, sc);
-      if (link !== undefined || m.linkAt(sheetId, r, c) !== undefined) links.push([r, c, link ?? null]);
+      if (link !== undefined || m.linkAt(sheetId, r, c) !== undefined) links.push([r, c, link ?? null, [sr, sc]]);
       if (link !== undefined && left) links.push([sr, sc, null]);
       const note = m.noteAt(sheetId, sr, sc);
       if (note || m.noteAt(sheetId, r, c)) notes.push([r, c, note?.text ?? null]);
@@ -13723,6 +13746,15 @@ function rebaseTexts(texts: readonly string[], ranges: readonly Range[], next: r
   return out.some(isShiftBlock) ? undefined : (out as { text: string }[]).map((x) => x.text);
 }
 
+/** Excel says that a file is damaged when a formula of a rule has an array constant or joins ranges (A1,B2 / A1:B2 B1:B3 / A1:INDEX(…)). */
+function ruleFormulaProblem(file: string): string | undefined {
+  type Node = { type?: string; operator?: string; arguments?: Node[] };
+  const refused = ({ type, operator = '', arguments: parts = [] }: Node): boolean =>
+    type === 'ArrayExpression' || (type === 'BinaryExpression' && [',', ' ', ':'].includes(operator)) || parts.some(refused);
+  const ast = fxParseAst(fxTokenizeRaw(file, { mergeRefs: true, negativeNumbers: true, allowTernary: false, r1c1: false })) as Node;
+  return refused(ast) ? 'A rule cannot have a list such as {1,2} or joined ranges such as (A1,B2) in its formula: Excel does not take them.' : undefined;
+}
+
 /** A rule as it was typed -> as the file has it; a text = why it is not valid. */
 function validationSpec(m: WorkbookModel, x: ValidationInput): DvSpec | string {
   const typed = x.type in VALIDATION_TYPES;
@@ -13743,6 +13775,8 @@ function validationSpec(m: WorkbookModel, x: ValidationInput): DvSpec | string {
       if (!check.ok) return check.reason === 'invalid' ? check.message : check.block.message;
       const g = x.type === 'list' ? decodeRange(splitSheetRef(check.file).ref) : undefined;
       if (g && g.r1 > g.r0 && g.c1 > g.c0) return 'The range of a list has one column or one row.';
+      const problem = ruleFormulaProblem(check.file);
+      if (problem) return problem;
       formulae.push(check.file);
     } else if (x.type === 'list') {
       const list = text.split(',').map((item) => item.trim()).filter(Boolean).join(',');
@@ -13828,6 +13862,8 @@ function condFormatSpec(m: WorkbookModel, x: CondFormatInput): CfSpec | string {
         if (v.kind === 'formula') {
           const check = checkFormulaInput(v.body, m.sheetNames());
           if (!check.ok) return check.reason === 'invalid' ? check.message : check.block.message;
+          const problem = ruleFormulaProblem(check.file);
+          if (problem) return problem;
           formulae.push(check.file);
         } else if (v.kind === 'number') formulae.push(String(v.value));
         else if (v.kind === 'boolean') formulae.push(String(v.value).toUpperCase());
@@ -21335,14 +21371,16 @@ export const XLSX_EDIT_GROWS_TOO_LARGE_TEXT =
  */
 export function editGrowsTooLarge(m: WorkbookModel, plan: Edit): string | undefined {
   const sheet = plan.sheetId === null ? undefined : m.sheetMeta(plan.sheetId);
-  if (!sheet || !plan.range || plan.kind === 'clear') return undefined;
+  const moves = plan.kind === 'moveCells';
+  // (A conditional format of whole columns uses no cells.)
+  if (!sheet || (!plan.range && !moves) || plan.kind === 'clear' || plan.kind === 'condFormat') return undefined;
   if (plan.sheetId !== null && m.isLazy(plan.sheetId)) return undefined; // a big sheet: the byte rule (editGrowsBytesTooLarge) applies
-  let { r1, c1 } = plan.range;
-  if (plan.kind === 'style') {
+  let { r1, c1 } = plan.range ?? { r1: 0, c1: 0 };
+  if (plan.kind === 'style' || moves) {
     // The range of a whole row / column reaches to the end of the sheet, but only its cells and formatted rows count as used.
     r1 = c1 = 0;
     for (const op of plan.after.ops) {
-      if (op.kind === 'cells') for (const [r, c] of op.cells) [r1, c1] = [Math.max(r1, r), Math.max(c1, c)];
+      if (op.kind === 'cells' && op.sheet === sheetNumber(plan.sheetId as SheetId)) for (const [r, c] of op.cells) [r1, c1] = [Math.max(r1, r), Math.max(c1, c)];
       else if (op.kind === 'rowProps') r1 = Math.max(r1, op.rows[op.rows.length - 1]);
     }
   }
@@ -23386,9 +23424,12 @@ class StylesPatch {
     }
     if (!this.sec.dxfs && this.added.dxfs.length) {
       const masked = maskXmlMarkup(text, true, this.where);
-      const after = new RegExp(`<${regexEscape(P)}(?:tableStyles|colors|extLst)(?=[\\s/>])|</${regexEscape(P)}styleSheet`).exec(masked);
-      if (!after) throw new PatchError(`${this.where} is damaged`);
-      text = text.slice(0, after.index) + `<${P}dxfs count="${this.added.dxfs.length}">${this.added.dxfs.join('')}</${P}dxfs>` + text.slice(after.index);
+      const root = new RegExp(`<${regexEscape(P)}styleSheet\\b[^>]*>`).exec(masked);
+      const end = masked.lastIndexOf(`</${P}styleSheet`);
+      if (!root || end < 0) throw new PatchError(`${this.where} is damaged`);
+      // (An element before it can have an extLst of its own.)
+      const at = xmlTopElements(masked, root.index + root[0].length, end, this.where).find((k) => ['tableStyles', 'colors', 'extLst'].includes(k.local))?.start ?? end;
+      text = text.slice(0, at) + `<${P}dxfs count="${this.added.dxfs.length}">${this.added.dxfs.join('')}</${P}dxfs>` + text.slice(at);
     }
     return text;
   }
@@ -23594,6 +23635,40 @@ function rangeWithout(g: Range, r: number, c: number): Range[] {
   return [{ ...g, r1: r - 1 }, { ...g, r0: r + 1 }, { r0: r, r1: r, c0: g.c0, c1: c - 1 }, { r0: r, r1: r, c0: c + 1, c1: g.c1 }].filter((x) => x.r0 <= x.r1 && x.c0 <= x.c1);
 }
 
+/** Things over cells; the ones of one cell are found by its key (a cut can change thousands). */
+class CellItems<T extends { range: Range }> {
+  readonly all = new Set<T>();
+  private readonly single = new Map<number, T[]>();
+  private readonly wide = new Set<T>();
+
+  constructor(items: readonly T[]) {
+    for (const x of items) this.add(x);
+  }
+
+  add(x: T): void {
+    const { r0, r1, c0, c1 } = x.range;
+    this.all.add(x);
+    const key = r0 * MAX_COLS + c0;
+    if (r0 !== r1 || c0 !== c1) this.wide.add(x);
+    else this.single.set(key, [...(this.single.get(key) ?? []), x]);
+  }
+
+  at(r: number, c: number): T[] {
+    return [...[...this.wide].filter(({ range: g }) => r >= g.r0 && r <= g.r1 && c >= g.c0 && c <= g.c1), ...(this.single.get(r * MAX_COLS + c) ?? [])];
+  }
+
+  /** Takes the items at a cell out. */
+  take(r: number, c: number): T[] {
+    const out = this.at(r, c);
+    this.single.delete(r * MAX_COLS + c);
+    for (const x of out) {
+      this.all.delete(x);
+      this.wide.delete(x);
+    }
+    return out;
+  }
+}
+
 /** A link target as the file has it: '#…' is a location, 'address#part' is split (as Excel does). */
 function splitLink(target: string): { url?: string; location?: string } {
   const at = target.indexOf('#');
@@ -23606,32 +23681,32 @@ function splitLink(target: string): { url?: string; location?: string } {
  * relationships; `rels` undefined = the sheet has none yet). A link over a range keeps its other cells. `hasR`: the sheet
  * declares the prefix r.
  */
-function patchLinksXml(tail: string, P: string, hasR: boolean, cells: readonly [r: number, c: number, target: string | null][], rels: string | undefined, where: string): { tail: string; rels?: string } {
+function patchLinksXml(tail: string, P: string, hasR: boolean, cells: readonly LinkPatch[], rels: string | undefined, where: string): { tail: string; rels?: string } {
   const masked = maskXmlMarkup(tail, true, where);
   const end = masked.lastIndexOf(`</${P}worksheet`);
   if (end < 0) throw new PatchError(`${where} is damaged (no </worksheet>)`);
   const kids = xmlTopElements(masked, 0, end, where);
   const el = kids.find((k) => k.local === 'hyperlinks');
-  let items = (el ? parseXmlElement(masked.slice(el.start, el.end), where).children : []).map((child) => {
+  const links = new CellItems((el ? parseXmlElement(masked.slice(el.start, el.end), where).children : []).map((child) => {
     const range = decodeRange(xmlAttrText(parseXmlAttrs(child.open), 'ref') ?? '');
     if (child.local !== 'hyperlink' || !range) throw new PatchError(`${where} has a hyperlink with a range that is not valid`);
     return { range, xml: child.xml };
-  });
+  }));
   const list = parseRels(rels ?? '');
   const idOf = (xml: string): string | undefined => [...parseXmlAttrs(xml.slice(0, startTagEnd(xml) + 1))].find(([name]) => /:id$/.test(name))?.[1].value;
-  const old = new Set(items.map((x) => idOf(x.xml)));
+  const old = new Set([...links.all].map((x) => idOf(x.xml)));
   let next = rels;
-  for (const [r, c, target] of cells) {
+  for (const [r, c, target, from] of cells) {
     let tip: string | undefined; // Excel keeps the ScreenTip of a changed link
-    items = items.flatMap((x) => {
-      const g = x.range;
-      if (r < g.r0 || r > g.r1 || c < g.c0 || c > g.c1) return [x];
-      tip ??= xmlAttrText(parseXmlAttrs(x.xml.slice(0, startTagEnd(x.xml) + 1)), 'tooltip');
-      return rangeWithout(g, r, c).map((range) => ({ range, xml: withStartTag(x.xml, (a) => {
-        setXmlAttr(a, 'ref', a1Range(range));
-        for (const name of [...a.keys()]) if (/:uid$/.test(name)) a.delete(name);
-      }) }));
-    });
+    for (const x of links.at(...(from ?? [r, c]))) tip ??= xmlAttrText(parseXmlAttrs(x.xml.slice(0, startTagEnd(x.xml) + 1)), 'tooltip');
+    for (const x of links.take(r, c)) {
+      for (const range of rangeWithout(x.range, r, c)) {
+        links.add({ range, xml: withStartTag(x.xml, (a) => {
+          setXmlAttr(a, 'ref', a1Range(range));
+          for (const name of [...a.keys()]) if (/:uid$/.test(name)) a.delete(name);
+        }) });
+      }
+    }
     if (target === null) continue;
     const { url, location } = splitLink(target);
     let id = '';
@@ -23653,8 +23728,9 @@ function patchLinksXml(tail: string, P: string, hasR: boolean, cells: readonly [
       }
     }
     const rAttr = id ? `${hasR ? '' : ` xmlns:r="${RELATIONSHIPS_NS}"`} r:id="${id}"` : '';
-    items.push({ range: { r0: r, r1: r, c0: c, c1: c }, xml: `<${P}hyperlink ref="${a1Cell({ r, c })}"${rAttr}${location === undefined ? '' : ` location="${xmlEscapeAttr(location)}"`}${tip === undefined ? '' : ` tooltip="${xmlEscapeAttr(tip)}"`}/>` });
+    links.add({ range: { r0: r, r1: r, c0: c, c1: c }, xml: `<${P}hyperlink ref="${a1Cell({ r, c })}"${rAttr}${location === undefined ? '' : ` location="${xmlEscapeAttr(location)}"`}${tip === undefined ? '' : ` tooltip="${xmlEscapeAttr(tip)}"`}/>` });
   }
+  const items = [...links.all];
   // The address of a removed link leaves the file too.
   const used = new Set(items.map((x) => idOf(x.xml)));
   for (const rel of list) {
@@ -23677,18 +23753,17 @@ interface SheetLink {
 }
 
 /** The links after a link op (V3: from the links read, independent of patchLinksXml). */
-function linksAfter(links: readonly SheetLink[], cells: readonly [r: number, c: number, target: string | null][]): SheetLink[] {
-  let out = [...links];
+function linksAfter(links: readonly SheetLink[], cells: readonly LinkPatch[]): SheetLink[] {
+  const placed = links.map((link) => ({ link, range: decodeRange(link.ref) }));
+  const items = new CellItems(placed.filter((x): x is { link: SheetLink; range: Range } => !!x.range));
   for (const [r, c, target] of cells) {
-    out = out.flatMap((l) => {
-      const g = decodeRange(l.ref);
-      return !g || r < g.r0 || r > g.r1 || c < g.c0 || c > g.c1 ? [l] : rangeWithout(g, r, c).map((x) => ({ ...l, ref: a1Range(x) }));
-    });
+    for (const x of items.take(r, c)) for (const range of rangeWithout(x.range, r, c)) items.add({ range, link: { ...x.link, ref: a1Range(range) } });
     if (target === null) continue;
     const { url, location } = splitLink(target);
-    out.push({ ref: a1Range({ r0: r, r1: r, c0: c, c1: c }), location, target: url });
+    const range = { r0: r, r1: r, c0: c, c1: c };
+    items.add({ range, link: { ref: a1Range(range), location, target: url } });
   }
-  return out;
+  return [...placed.filter((x) => !x.range), ...items.all].map((x) => x.link);
 }
 
 const linkKey = (links: readonly SheetLink[]): string => JSON.stringify(links.map((l) => JSON.stringify([l.ref, l.location ?? null, l.target ?? null])).sort());
@@ -23739,6 +23814,16 @@ function noteTextXml(old: string | undefined, P: string, text: string, where: st
   return `<${P}text>${out}</${P}text>`;
 }
 
+/** What happens to the note of each cell, by address; `fresh`: the old one was taken away before. */
+function lastNotes(cells: readonly [r: number, c: number, text: string | null][]): Map<string, { r: number; c: number; text: string | null; fresh: boolean }> {
+  const out = new Map<string, { r: number; c: number; text: string | null; fresh: boolean }>();
+  for (const [r, c, text] of cells) {
+    const ref = a1Cell({ r, c });
+    out.set(ref, { r, c, text, fresh: text === null || !!out.get(ref)?.fresh });
+  }
+  return out;
+}
+
 /** The comments part after a note op (undefined = the sheet has none yet). */
 function patchCommentsXml(xml: string | undefined, author: string, cells: readonly [r: number, c: number, text: string | null][], where: string): string {
   let out = xml ?? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors></authors><commentList></commentList></comments>`;
@@ -23754,26 +23839,28 @@ function patchCommentsXml(xml: string | undefined, author: string, cells: readon
     if (at < 0) throw new PatchError(`${where} is damaged`);
     out = out.slice(0, at) + item + out.slice(at);
   };
-  for (const [r, c, text] of cells) {
-    const ref = a1Cell({ r, c });
-    let done = false;
-    out = out.replace(COMMENT_RE, (el: string) => {
-      if (xmlAttrText(parseXmlAttrs(el.slice(0, startTagEnd(el) + 1)), 'ref')?.toUpperCase() !== ref) return el;
-      if (text === null || done) return '';
-      done = true;
-      const body = new RegExp(`<${regexEscape(P)}text\\b[^>]*?(?:/>|>[\\s\\S]*?</${regexEscape(P)}text>)`);
-      if (!body.test(el)) throw new PatchError(`${where}: the note of ${ref} has no text`);
-      return el.replace(body, (t) => noteTextXml(t, P, text, where));
-    });
-    if (text === null || done) continue;
-    const authors = [...out.matchAll(new RegExp(`<${regexEscape(P)}author\\b[^>]*?(?:/>|>([\\s\\S]*?)</${regexEscape(P)}author>)`, 'g'))].map((m) => decodeXstring(xmlUnescape(m[1] ?? '')));
-    let id = authors.indexOf(author);
-    if (id < 0) {
-      id = authors.length;
-      append('authors', `<${P}author>${escapeXstring(author, where)}</${P}author>`);
-    }
-    append('commentList', `<${P}comment ref="${ref}" authorId="${id}" shapeId="0">${noteTextXml(undefined, P, text, where)}</${P}comment>`);
+  const edits = lastNotes(cells);
+  const done = new Set<string>();
+  const body = new RegExp(`<${regexEscape(P)}text\\b[^>]*?(?:/>|>[\\s\\S]*?</${regexEscape(P)}text>)`);
+  out = out.replace(COMMENT_RE, (el: string) => {
+    const ref = xmlAttrText(parseXmlAttrs(el.slice(0, startTagEnd(el) + 1)), 'ref')?.toUpperCase() ?? '';
+    const edit = edits.get(ref);
+    if (!edit) return el;
+    const { text } = edit;
+    if (text === null || edit.fresh || done.has(ref)) return '';
+    done.add(ref);
+    if (!body.test(el)) throw new PatchError(`${where}: the note of ${ref} has no text`);
+    return el.replace(body, (t) => noteTextXml(t, P, text, where));
+  });
+  const added = [...edits].filter(([ref, { text }]) => text !== null && !done.has(ref));
+  if (!added.length) return out;
+  const authors = [...out.matchAll(new RegExp(`<${regexEscape(P)}author\\b[^>]*?(?:/>|>([\\s\\S]*?)</${regexEscape(P)}author>)`, 'g'))].map((m) => decodeXstring(xmlUnescape(m[1] ?? '')));
+  let id = authors.indexOf(author);
+  if (id < 0) {
+    id = authors.length;
+    append('authors', `<${P}author>${escapeXstring(author, where)}</${P}author>`);
   }
+  append('commentList', added.map(([ref, { text }]) => `<${P}comment ref="${ref}" authorId="${id}" shapeId="0">${noteTextXml(undefined, P, text as string, where)}</${P}comment>`).join(''));
   return out;
 }
 
@@ -23783,35 +23870,51 @@ function patchNoteShapes(vml: string | undefined, block: number, cells: readonly
     `<o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="${block}"/></o:shapelayout></xml>`;
   const root = /<xml\b[^>]*>/.exec(out)?.[0];
   if (!root || root.endsWith('/>') || !/xmlns:v\s*=/.test(root) || !/xmlns:o\s*=/.test(root) || !/xmlns:x\s*=/.test(root)) throw new PatchError(`${where} has a drawing FileStudio does not understand`);
-  for (const [r, c, text] of cells) {
-    let found = false;
-    out = out.replace(NOTE_SHAPE_RE, (shape: string) => {
-      const at = noteShapeCell(shape);
-      if (at?.r !== r || at.c !== c) return shape;
-      found = true;
-      return text === null ? '' : shape;
-    });
-    if (text === null || found) continue;
-    const ids = [...out.matchAll(/_x0000_s(\d+)/g)].map((m) => Number(m[1]));
-    const id = Math.max(block * 1024, ...ids) + 1;
-    const type = /<v:shapetype\b[^>]*\bid\s*=\s*["']_x0000_t202["']/.test(out) ? '' :
+  const edits = lastNotes(cells);
+  const found = new Set<string>();
+  out = out.replace(NOTE_SHAPE_RE, (shape: string) => {
+    const at = noteShapeCell(shape);
+    const ref = at && a1Cell(at);
+    const edit = ref && edits.get(ref);
+    if (!edit) return shape;
+    if (edit.text === null || edit.fresh) return '';
+    found.add(ref);
+    return shape;
+  });
+  let id = block * 1024;
+  for (const m of out.matchAll(/_x0000_s(\d+)/g)) id = Math.max(id, Number(m[1]));
+  let shapes = '';
+  for (const [ref, { r, c, text }] of edits) {
+    if (text === null || found.has(ref)) continue;
+    id++;
+    const type = shapes || /<v:shapetype\b[^>]*\bid\s*=\s*["']_x0000_t202["']/.test(out) ? '' :
       '<v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe"><v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>';
     // Beside the cell and a row higher, as Excel places it; as high as the text needs.
     const lines = text.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(line.length / 24)), 0);
     const rows = Math.min(20, Math.max(4, lines));
     const left = c + 3 < MAX_COLS ? c + 1 : c - 3;
     const top = Math.max(0, Math.min(r - 1, MAX_ROWS - 1 - rows));
-    const shape = `${type}<v:shape id="_x0000_s${id}" type="#_x0000_t202" style='position:absolute;margin-left:60pt;margin-top:2pt;width:108pt;height:${rows * 15}pt;z-index:1;visibility:hidden' fillcolor="#ffffe1" o:insetmode="auto">` +
+    shapes += `${type}<v:shape id="_x0000_s${id}" type="#_x0000_t202" style='position:absolute;margin-left:60pt;margin-top:2pt;width:108pt;height:${rows * 15}pt;z-index:1;visibility:hidden' fillcolor="#ffffe1" o:insetmode="auto">` +
       '<v:fill color2="#ffffe1"/><v:shadow on="t" color="black" obscured="t"/><v:path o:connecttype="none"/><v:textbox style=\'mso-direction-alt:auto\'><div style=\'text-align:left\'></div></v:textbox>' +
       `<x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/><x:Anchor>${left}, 15, ${top}, 10, ${left + 2}, 15, ${top + rows}, 4</x:Anchor><x:AutoFill>False</x:AutoFill><x:Row>${r}</x:Row><x:Column>${c}</x:Column></x:ClientData></v:shape>`;
-    const end = out.lastIndexOf('</xml>');
-    if (end < 0) throw new PatchError(`${where} is damaged`);
-    out = out.slice(0, end) + shape + out.slice(end);
   }
-  return out;
+  if (!shapes) return out;
+  const end = out.lastIndexOf('</xml>');
+  if (end < 0) throw new PatchError(`${where} is damaged`);
+  return out.slice(0, end) + shapes + out.slice(end);
 }
 
 const AFTER_LEGACY_DRAWING = ['legacyDrawingHF', 'drawingHF', 'picture', 'oleObjects', 'controls', 'webPublishItems', 'tableParts', 'extLst'];
+
+/** The relationship of the drawing of the notes. (That of header and footer pictures has the same type: legacyDrawingHF.) */
+function legacyDrawingId(tail: string, P: string, where: string): string | undefined {
+  let id: string | undefined;
+  editTopElements(tail, P, false, where, (local, xml) => {
+    if (local === 'legacyDrawing') id = [...parseXmlAttrs(xml.slice(0, startTagEnd(xml) + 1))].find(([name]) => /:id$/.test(name))?.[1].value;
+    return undefined;
+  });
+  return id;
+}
 
 /** A sheet tail that names the drawing of its notes. */
 function addLegacyDrawing(tail: string, P: string, hasR: boolean, relId: string, where: string): string {
@@ -23844,13 +23947,8 @@ interface SheetNote {
 
 /** The notes after a note op (V3: independent of patchCommentsXml). */
 function notesAfter(notes: readonly SheetNote[], cells: readonly [r: number, c: number, text: string | null][]): SheetNote[] {
-  let out = [...notes];
-  for (const [r, c, text] of cells) {
-    const ref = a1Cell({ r, c });
-    out = out.filter((n) => n.ref !== ref);
-    if (text !== null) out.push({ ref, text });
-  }
-  return out;
+  const now = new Map(cells.map(([r, c, text]) => [a1Cell({ r, c }), text]));
+  return [...notes.filter((n) => !now.has(n.ref)), ...[...now].flatMap(([ref, text]) => (text === null ? [] : [{ ref, text }]))];
 }
 
 const noteKey = (notes: readonly SheetNote[]): string => JSON.stringify(notes.map((n) => JSON.stringify([n.ref, n.text])).sort());
@@ -24046,7 +24144,10 @@ function patchExtRules(ext: string, parts: ReadonlyMap<string, string | null>, l
     const change = rules.map((xml) => parts.get(xmlAttrText(parseXmlAttrs(xml.slice(0, startTagEnd(xml) + 1)), 'id') ?? ''));
     const body = lower ? all.replace(new RegExp(`<${regexEscape(X)}cfRule\\b[^>]*>`, 'g'), (tag: string) => withStartTag(tag, (a) => a.has('priority') && setXmlAttr(a, 'priority', String(Number(xmlAttrText(a, 'priority')) + lower)))) : all;
     if (change.every((x) => x === undefined)) return body;
-    if (rules.length > 1) throw new PatchError('the sheet has Excel 2010 formats that share their cells; FileStudio cannot change one of them');
+    if (rules.length > 1 && !change.every((x) => x === null)) {
+      if (change.some((x) => x)) throw new PatchError('the sheet has Excel 2010 formats that share their cells; FileStudio cannot change one of them');
+      return rules.reduce((left, xml, k) => (change[k] === null ? left.replace(xml, () => '') : left), all);
+    }
     const sqref = change[0];
     return sqref ? body.replace(/(<([\w.-]+:)sqref>)[\s\S]*?(<\/\2sqref>)/, (_: string, open: string, _x: string, close: string) => open + sqref + close) : '';
   });
@@ -26850,7 +26951,7 @@ interface SheetOps {
   tabColors: (string | null)[];
   /** The last one wins. */
   pane?: Extract<PackageOp, { kind: 'pane' }>;
-  links: [r: number, c: number, target: string | null][];
+  links: LinkPatch[];
   notes: Extract<PackageOp, { kind: 'note' }>[];
   rules: Extract<PackageOp, { kind: 'rules' }>[];
   /** tabSelected on (true) or off (false) after a sheet was hidden. */
@@ -27225,8 +27326,9 @@ async function buildPatchStage(
     if (w.notes.length) {
       const list = parseRels(rels ?? '');
       const cells = w.notes.flatMap((op) => op.cells);
+      const drawing = legacyDrawingId(tail ?? partSliceText(buf, sheetTailStart(L), buf.length, L.where), L.P, L.where);
       const partOf = (type: string): string | undefined => {
-        const rel = list.find((x) => !x.external && x.type === type);
+        const rel = list.find((x) => !x.external && x.type === type && (type !== VML_REL_TYPE || x.id === drawing));
         const part = rel && entryNameOf(zip, resolvePartTarget(sheet.part, rel.target));
         if (rel && !part) throw new PatchError(`the notes of the sheet "${where}" are damaged`);
         return part;
@@ -27255,7 +27357,7 @@ async function buildPatchStage(
           tail = addLegacyDrawing(tail ?? partSliceText(buf, sheetTailStart(L), buf.length, L.where), L.P, hasR, added.id, L.where);
         }
       };
-      await write(COMMENTS_REL_TYPE, '', 'comments#.xml', (old, part) => w.notes.reduce<string | undefined>((xml, op) => patchCommentsXml(xml, op.author, op.cells, part), old) as string);
+      await write(COMMENTS_REL_TYPE, '', 'comments#.xml', (old, part) => patchCommentsXml(old, w.notes[w.notes.length - 1].author, cells, part));
       await write(VML_REL_TYPE, 'drawings/', 'vmlDrawing#.vml', (old, part, no) => patchNoteShapes(old, no, cells, part));
     }
     if (rels !== undefined && rels !== relsBefore) {
@@ -27474,11 +27576,11 @@ function verifySheetEdges(baseBuf: Buffer, LB: SheetXmlLayout, newBuf: Buffer, L
 }
 
 /** The notes of a sheet with the XML of each, and the shapes of its drawing part ('' = not a note). */
-async function noteParts(zip: ZipPackage, part: string, cache: ReadonlyMap<string, Buffer> | undefined, onYield?: SaveYieldHook): Promise<{ notes: SheetNote[]; comments: [string, string][]; shapes: [string, string][] }> {
+async function noteParts(zip: ZipPackage, part: string, drawing: string | undefined, cache: ReadonlyMap<string, Buffer> | undefined, onYield?: SaveYieldHook): Promise<{ notes: SheetNote[]; comments: [string, string][]; shapes: [string, string][] }> {
   const read = async (name: string | undefined): Promise<string | undefined> => (name === undefined ? undefined : cache?.get(name)?.toString('utf8') ?? (await readPartText(zip, name, onYield)));
   const rels = parseRels((await read(entryNameOf(zip, relsPartOf(part)))) ?? '');
   const text = async (type: string): Promise<string> => {
-    const rel = rels.find((x) => !x.external && x.type === type);
+    const rel = rels.find((x) => !x.external && x.type === type && (type !== VML_REL_TYPE || x.id === drawing));
     return (rel && (await read(entryNameOf(zip, resolvePartTarget(part, rel.target))))) ?? '';
   };
   const comments = await text(COMMENTS_REL_TYPE);
@@ -27543,7 +27645,7 @@ async function verifyStructure(
       if (JSON.stringify(expected) !== JSON.stringify(texts(pkg.wbXml, pkg.wbPath))) fail(`${pkg.wbPath}: the defined names are not the expected ones`);
     }
     // Per sheet: the expected merges, tab colour, row heights and column widths.
-    const sheets = new Map<number, { merges: Extract<PackageOp, { kind: 'merge' | 'unmerge' }>[]; tab?: { argb: string | null }; rows: Map<number, number | null>; grown: Set<number>; cols: Map<number, number | null>; touched: Set<number>; hiddenRows: Map<number, boolean>; hiddenCols: Map<number, boolean>; pane?: Extract<PackageOp, { kind: 'pane' }>; links: [r: number, c: number, target: string | null][]; notes: [r: number, c: number, text: string | null][]; rules: Extract<PackageOp, { kind: 'rules' }>[] }>();
+    const sheets = new Map<number, { merges: Extract<PackageOp, { kind: 'merge' | 'unmerge' }>[]; tab?: { argb: string | null }; rows: Map<number, number | null>; grown: Set<number>; cols: Map<number, number | null>; touched: Set<number>; hiddenRows: Map<number, boolean>; hiddenCols: Map<number, boolean>; pane?: Extract<PackageOp, { kind: 'pane' }>; links: LinkPatch[]; notes: [r: number, c: number, text: string | null][]; rules: Extract<PackageOp, { kind: 'rules' }>[] }>();
     const of = (id: number) => {
       let w = sheets.get(id);
       if (!w) sheets.set(id, (w = { merges: [], rows: new Map(), grown: new Set(), cols: new Map(), touched: new Set(), hiddenRows: new Map(), hiddenCols: new Map(), links: [], notes: [], rules: [] }));
@@ -27626,14 +27728,15 @@ async function verifyStructure(
         if (!sameRules(want.cf, now.cf) || !sameRules(want.dv, now.dv) || want.ext !== now.ext) fail(`${where}: the conditional formats or data validations are not the expected ones`);
       }
       if (w.notes.length) {
-        const before = oldEntry ? await noteParts(baseZip, oldEntry.name, undefined, onYield) : undefined;
-        const now = await noteParts(zip, entry.name, cache, onYield);
+        const before = oldEntry && oldBuf && oldL ? await noteParts(baseZip, oldEntry.name, legacyDrawingId(partSliceText(oldBuf, sheetTailStart(oldL), oldBuf.length, where), oldL.P, where), undefined, onYield) : undefined;
+        const now = await noteParts(zip, entry.name, legacyDrawingId(partSliceText(buf, sheetTailStart(L), buf.length, where), L.P, where), cache, onYield);
         if (noteKey(now.notes) !== noteKey(notesAfter(before?.notes ?? [], w.notes))) fail(`${where}: the notes are not the expected ones`);
         const touched = new Set(w.notes.map(([r, c]) => a1Cell({ r, c })));
         const kept = (list: readonly [string, string][] | undefined): string => JSON.stringify((list ?? []).filter(([ref]) => !touched.has(ref)));
         if (kept(now.comments) !== kept(before?.comments) || kept(now.shapes) !== kept(before?.shapes)) fail(`${where}: a note no edit changes is different`);
         const boxes = new Set(now.shapes.map(([ref]) => ref));
-        if (w.notes.some(([r, c]) => boxes.has(a1Cell({ r, c })) !== now.notes.some((n) => n.ref === a1Cell({ r, c })))) fail(`${where}: a note has no box, or a box has no note`);
+        const noted = new Set(now.notes.map((n) => n.ref));
+        if ([...touched].some((ref) => boxes.has(ref) !== noted.has(ref))) fail(`${where}: a note has no box, or a box has no note`);
         if (now.notes.length && !/<(?:[\w.-]+:)?legacyDrawing(?=[\s/>])/.test(maskXmlMarkup(partSliceText(buf, sheetTailStart(L), buf.length, where), true, where))) fail(`${where}: the notes have no drawing`);
       }
       if (w.pane) {

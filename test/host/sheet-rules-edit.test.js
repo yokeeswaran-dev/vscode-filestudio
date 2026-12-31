@@ -526,3 +526,96 @@ test('conditional format: what is refused, with the reason', async () => {
   });
   await no(p, format([rg(0, 0)], { type: 'dataBar', colors: ['FF638EC6'] }), /protected/);
 });
+
+// ===== review of the cut and the rules =====
+
+const linksIn = (html) => ({ [S1]: (xml) => xml.replace(/<hyperlinks>[\s\S]*<\/hyperlinks>/, '').replace('<pageMargins', `<hyperlinks>${html}</hyperlinks><pageMargins`) });
+
+test('cut: a cell with a link keeps its value of every type, its format and its ScreenTip', async () => {
+  const o = await openBook((ws) => {
+    ws.getCell('A1').value = 5;
+    ws.getCell('A2').value = new Date(Date.UTC(2026, 4, 5));
+    ws.getCell('A3').value = true;
+    ws.getCell('A4').value = { error: '#N/A' };
+    ws.getCell('A5').value = 'text';
+    ws.getCell('D5').value = 'old';
+  }, linksIn([1, 2, 3, 4, 5].map((r) => `<hyperlink ref="A${r}" location="Data!B${r}" tooltip="tip ${r}"/>`).join('') + '<hyperlink ref="D5" location="Data!C1" tooltip="old tip"/>'));
+  await ok(o, cut(rg(0, 0, 4, 0), 0, 3));
+  assert.deepEqual([0, 1, 2, 3, 4].map((r) => [at(o, r, 0), at(o, r, 3)]), [[undefined, 5], [undefined, 46147], [undefined, true], [undefined, '#N/A'], [undefined, 'text']]);
+  await save(o);
+  const xml = await part(o);
+  assert.match(xml, /<c r="D2" s="\d+"><v>46147<\/v><\/c>/);
+  assert.match(xml, /<c r="D3" t="b"><v>1<\/v><\/c>/);
+  assert.match(xml, /<c r="D4" t="e"><v>#N\/A<\/v><\/c>/);
+  assert.doesNotMatch(xml, /<c r="A\d"[^>]*><v>/);
+  const tips = [...xml.matchAll(/<hyperlink ref="([^"]*)" location="([^"]*)" tooltip="([^"]*)"\/>/g)].map((m) => m.slice(1)).sort();
+  assert.deepEqual(tips, [1, 2, 3, 4, 5].map((r) => [`D${r}`, `Data!B${r}`, `tip ${r}`]));
+});
+
+test('cut: rich text with a link and a workbook with a formula in a link cell are refused', async () => {
+  const rich = await openBook((ws) => {
+    ws.getCell('A1').value = { richText: [{ text: 'a' }, { text: 'b', font: { bold: true } }] };
+  }, linksIn('<hyperlink ref="A1" location="Data!B1"/>'));
+  await no(rich, cut(rg(0, 0), 5, 5), /mixed formatting/);
+  const o = await openBook((ws) => {
+    ws.addRow([1, { formula: 'A1+1', result: 2 }, 3]);
+  }, linksIn('<hyperlink ref="B1" location="Data!C1"/>'));
+  await no(o, cut(rg(0, 1), 5, 5), /formula in a cell with a link/);
+  await no(o, cut(rg(0, 0), 5, 5), /formula in a cell with a link/); // B1 uses A1
+});
+
+test('cut: to a far place it follows the size rule of the other edits', async () => {
+  const o = await openBook((ws) => ws.addRow([1, 2]));
+  await no(o, cut(rg(0, 0), 1048575, 16383), /too large/);
+  await ok(o, cut(rg(0, 0), 5000, 3));
+});
+
+test('conditional format: a rule on whole columns is made, changed and deleted', async () => {
+  const o = await openBook((ws) => ws.addRow([1, 2]));
+  const all = [rg(0, 0, 1048575, 0)];
+  await ok(o, format(all, { type: 'duplicateValues', look: RED }));
+  await ok(o, format(all, { type: 'uniqueValues', look: RED }, 0));
+  await save(o);
+  assert.match(await part(o), /<conditionalFormatting sqref="A1:A1048576"><cfRule type="uniqueValues"/);
+  await ok(o, format([], null, 0));
+  assert.deepEqual(formatsOf(o), []);
+});
+
+test('conditional format: one of two Excel 2010 bars on the same cells is deleted, the other one stays whole', async () => {
+  const X = 'http://schemas.microsoft.com/office/spreadsheetml/2009/9/main';
+  const guid = (k) => `{00000000-0000-0000-0000-00000000000${k}}`;
+  const bar = (k) => `<cfRule type="dataBar" priority="${k}"><dataBar><cfvo type="min"/><cfvo type="max"/><color rgb="FF638EC6"/></dataBar><extLst><ext xmlns:x14="${X}" uri="{B025F937-C7B1-47D3-B67F-A62EFF666E3E}"><x14:id>${guid(k)}</x14:id></ext></extLst></cfRule>`;
+  const more = (k) => `<x14:cfRule type="dataBar" id="${guid(k)}"><x14:dataBar minLength="0" maxLength="100"><x14:cfvo type="min"/><x14:cfvo type="max"/></x14:dataBar></x14:cfRule>`;
+  const o = await openBook((ws) => { for (let k = 1; k <= 5; k++) ws.addRow([k]); }, {
+    [S1]: (xml) => xml.replace('</sheetData>', `</sheetData><conditionalFormatting sqref="A1:A5">${bar(1)}${bar(2)}</conditionalFormatting>`)
+      .replace('</worksheet>', `<extLst><ext xmlns:x14="${X}" uri="{78C0D931-6437-407d-A8EE-F0AAD7539E65}"><x14:conditionalFormattings><x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">${more(1)}${more(2)}<xm:sqref>A1:A5</xm:sqref></x14:conditionalFormatting></x14:conditionalFormattings></ext></extLst></worksheet>`),
+  });
+  await ok(o, format([], null, 0));
+  await save(o);
+  let xml = await part(o);
+  assert.ok(!xml.includes(guid(1)));
+  assert.ok(xml.includes(bar(2)) && xml.includes(`${more(2)}<xm:sqref>A1:A5</xm:sqref>`));
+  await ok(o, format([], null, 1));
+  await save(o);
+  xml = await part(o);
+  assert.doesNotMatch(xml, /cfRule|extLst/);
+});
+
+test('conditional format: a styles part without dxfs gets them in their place, not in the extension of a cell style', async () => {
+  const o = await openBook((ws) => ws.addRow([1]), {
+    'xl/styles.xml': (xml) => xml.replace(/<dxfs[\s\S]*?(?:\/>|<\/dxfs>)/, '').replace(/<cellStyles[\s\S]*?<\/cellStyles>/, '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"><extLst><ext uri="{x}"/></extLst></cellStyle></cellStyles>'),
+  });
+  await ok(o, format([rg(0, 0)], { type: 'duplicateValues', look: RED }));
+  await save(o);
+  assert.match(await part(o, 'xl/styles.xml'), /<\/cellStyles><dxfs count="1"><dxf>/);
+});
+
+test('rules: a formula that Excel does not take in a rule is refused (it calls such a file damaged)', async () => {
+  const o = await openBook((ws) => ws.addRow([1]));
+  for (const f of ['=SUM({1,2,3})', '=SUM((A1,B2))', '=SUM(A1:B2 B1:B3)', '=SUM(A1:INDEX(A:A,3))']) {
+    await no(o, format([rg(0, 0)], { type: 'cellIs', operator: 'equal', values: [f], look: RED }), /Excel does not take/);
+    await no(o, validate([rg(0, 0)], rule('custom', [`${f}>0`])), /Excel does not take/);
+  }
+  await no(o, validate([rg(0, 0)], rule('list', ['=A1,B2'])), /Excel does not take/);
+  await ok(o, validate([rg(0, 0)], rule('custom', ['=AND( A1 > 1 , SUM(B1:B3, -C1) < 5%)'])));
+});
