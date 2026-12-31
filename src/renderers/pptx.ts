@@ -1995,6 +1995,12 @@ async function patchMarkup(zip: JSZip, data: ArrayBuffer): Promise<ArrayBuffer> 
     : { theme: readTheme(''), clrMap: {}, placeholders: [], titleStyle: '', bodyStyle: '', otherStyle: '' };
   const defaultStyle = /<p:defaultTextStyle>([\s\S]*?)<\/p:defaultTextStyle>/.exec(await read('ppt/presentation.xml'))?.[1] ?? '';
   let changed = false;
+  if (!zip.file('ppt/tableStyles.xml')) {
+    // pptxtojson fails on every table with a style when this part is missing or has another name.
+    const other = await relTarget('ppt/presentation.xml', 'tableStyles');
+    zip.file('ppt/tableStyles.xml', (other && (await read(other))) || `<a:tblStyleLst xmlns:a="${PML_NAMESPACES.a}"></a:tblStyleLst>`);
+    changed = true;
+  }
   for (const name of names) {
     let markup: PartMarkup;
     if (/^ppt\/slides\/slide\d+\.xml$/i.test(name)) {
@@ -4601,13 +4607,16 @@ function withChartTitle(model: ChartModel, text: string | null): string {
   const rich = path(old, 'c:tx', 'c:rich');
   const p = kid(rich, 'a:p');
   const run = p && [...walkNodes(p)].find((n) => n.name === 'a:rPr');
-  const pPr = src(xml, kid(p, 'a:pPr')) || '<a:pPr><a:defRPr/></a:pPr>';
+  // An automatic title has its look in c:txPr.
+  const look = kid(old, 'c:txPr');
+  const pPr = src(xml, kid(p, 'a:pPr') ?? path(look, 'a:p', 'a:pPr')) || '<a:pPr><a:defRPr/></a:pPr>';
   const para = `<a:p>${pPr}<a:r>${src(xml, run) || '<a:rPr lang="en-US"/>'}<a:t>${escText(text)}</a:t></a:r></a:p>`;
   if (rich && p) {
     const all = rich.kids.filter((k) => k.name === 'a:p');
     edits.push({ start: p.start, end: all[all.length - 1].end, text: para });
   } else {
-    const tx = `<c:tx><c:rich><a:bodyPr/><a:lstStyle/>${para}</c:rich></c:tx>`;
+    const tx = `<c:tx><c:rich>${src(xml, kid(look, 'a:bodyPr')) || '<a:bodyPr/>'}<a:lstStyle/>${para}</c:rich></c:tx>`;
+    if (look) edits.push({ start: look.start, end: look.end, text: '' });
     const oldTx = kid(old, 'c:tx');
     if (oldTx) edits.push({ start: oldTx.start, end: oldTx.end, text: tx });
     else if (old) edits.push(insertInto(xml, old, tx, old.kids[0]));

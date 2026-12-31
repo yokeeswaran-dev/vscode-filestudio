@@ -953,6 +953,27 @@ test('type and title of a chart (S12): every type is written, drawn and can be c
   await d.roundTrip();
 });
 
+test('a chart as PowerPoint writes it (S12): an automatic title keeps its look, ids of series and points stay', async () => {
+  const uid = (n) => `<c:extLst><c:ext uri="{C3380CC4-5D6E-409C-BE32-E72D297353CC}" xmlns:c16="http://schemas.microsoft.com/office/drawing/2014/chart"><c16:uniqueId val="{0000000${n}-93AA-4F2B-9D3C-1B7C6E7A8F01}"/></c:ext></c:extLst>`;
+  const look = '<c:txPr><a:bodyPr rot="0" anchor="ctr"/><a:lstStyle/><a:p><a:pPr><a:defRPr sz="1862" b="1"/></a:pPr><a:endParaRPr lang="en-US"/></a:p></c:txPr>';
+  const { d, view, change } = await charts({
+    table: true,
+    zip: async (zip) => {
+      let n = 0;
+      const xml = await zip.file('ppt/charts/chart1.xml').async('string');
+      zip.file('ppt/charts/chart1.xml', xml.replace(/<c:title>[\s\S]*?<\/c:title>/, `<c:title><c:overlay val="0"/>${look}</c:title>`).replace(/<\/c:ser>/g, () => `${uid(n++)}</c:ser>`));
+    },
+  });
+  const { data } = await view();
+  await change({ title: 'Own title', data: { ...data, series: [...data.series, { name: 'New', values: [1, 2, 3, 4] }] } });
+  const xml = await d.part('ppt/charts/chart1.xml');
+  const title = /<c:title>[\s\S]*?<\/c:title>/.exec(xml)[0];
+  assert.match(title, /<c:rich><a:bodyPr rot="0" anchor="ctr"\/><a:lstStyle\/><a:p><a:pPr><a:defRPr sz="1862" b="1"\/><\/a:pPr><a:r>.*<a:t>Own title<\/a:t>/);
+  assert.doesNotMatch(title, /c:txPr/);
+  assert.deepEqual([...xml.matchAll(/uniqueId val="\{(\d+)-/g)].map((m) => m[1]), ['00000000', '00000001'], 'the new series has no id of another one');
+  await d.roundTrip();
+});
+
 test('charts that cannot be changed safely are locked with a reason (S12)', async () => {
   const chart1 = (f) => async (zip) => zip.file('ppt/charts/chart1.xml', f(await zip.file('ppt/charts/chart1.xml').async('string')));
   const cases = [
@@ -992,6 +1013,29 @@ test('charts that cannot be changed safely are locked with a reason (S12)', asyn
   const other = (await d.shapes(slide)).find((s) => s.kind !== 'chart');
   await assert.rejects(change({ title: 'x' }, other.id), refused(/not a chart/));
   assert.deepEqual((await d.build()).parts, { changed: [], added: [], removed: [] });
+});
+
+test('a deck without a table style part opens, also with a table that names a style; a part with another name is used', async () => {
+  const without = (rename) => patched(async (zip, change) => {
+    await change('ppt/slides/slide5.xml', (x) => x.replace(/<a:tblPr([^>]*)\/>/, `<a:tblPr$1><a:tableStyleId>${ID}</a:tableStyleId></a:tblPr>`));
+    if (rename === null) return;
+    const styles = await zip.file('ppt/tableStyles.xml').async('string');
+    zip.remove('ppt/tableStyles.xml');
+    if (rename) {
+      zip.file('ppt/tableStyles7.xml', styles);
+      await change('[Content_Types].xml', (x) => x.replace('/ppt/tableStyles.xml', '/ppt/tableStyles7.xml'));
+      await change('ppt/_rels/presentation.xml.rels', (x) => x.replace('tableStyles.xml', 'tableStyles7.xml'));
+    } else {
+      await change('[Content_Types].xml', (x) => x.replace(/<Override PartName="\/ppt\/tableStyles\.xml"[^>]*>/, ''));
+      await change('ppt/_rels/presentation.xml.rels', (x) => x.replace(/<Relationship [^>]*tableStyles\.xml[^>]*>/, ''));
+    }
+  });
+  const ID = '{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}';
+  const table = async (bytes) => JSON.stringify((await renderPptx(bytes)).getSlide(4).elements.find((e) => e.type === 'table'), (key, value) => (key === 'order' ? undefined : value));
+  assert.ok(await table(await without(false)));
+  assert.deepEqual(await table(await without(true)), await table(await without(null)));
+  const d = await deck(await without(false));
+  assert.ok((await d.engine.read({ kind: 'slide', slide: 'ppt/slides/slide5.xml' })).slide.elements.some((e) => e.type === 'table'));
 });
 
 test('split a cell into two rows or columns: the others of the row and column span over both', async () => {
