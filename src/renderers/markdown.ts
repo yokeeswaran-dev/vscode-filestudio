@@ -1961,17 +1961,18 @@ export function planMdTidyTable(text: string, line: number, eol: string): MdTool
     const start = starts[from + k];
     const raw = text.slice(start, starts[from + k + 1] ?? text.length).replace(/[\r\n]+$/, '');
     // what is before the table: the space or `>` of a list or quote around it, and the mark of the list item on the first line
-    const lead = (k === 0 && table.level > 0 ? /^[ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]+)*/ : table.level > 0 ? /^[ \t>]*/ : /^[ \t]*/).exec(raw)?.[0] ?? '';
+    const lead = (k === 0 && table.level > 0 ? /^[ \t]*(?:>[ \t]*|(?:[-*+]|\d{1,9}[.)])[ \t]+)*/ : table.level > 0 ? /^[ \t>]*/ : /^[ \t]*/).exec(raw)?.[0] ?? '';
     return { start, raw, lead, cells: mdTableCells(raw.slice(lead.length)) };
   });
   const aligns = lines[1].cells.map((cell) => (cell.startsWith(':') ? 1 : 0) + (cell.endsWith(':') ? 2 : 0));
   const count = aligns.length;
-  const widths = aligns.map((_, c) =>
-    Math.max(3, ...lines.map(({ cells }, k) => (k === 1 ? 0 : mdTextWidth(cells[c] ?? ''))).filter((width) => width <= MD_TABLE_PAD_MAX)),
+  // Straight as Edit writes it (`-` for a narrow column, the odd space of a centred cell on the left): else Edit would show the table as source.
+  const widths = aligns.map((align, c) =>
+    Math.max([1, 2, 2, 3][align], ...lines.map(({ cells }, k) => (k === 1 ? 0 : mdTextWidth(cells[c] ?? ''))).filter((width) => width <= MD_TABLE_PAD_MAX)),
   );
   const pad = (cell: string, c: number): string => {
     const room = Math.max(0, widths[c] - mdTextWidth(cell));
-    const left = aligns[c] === 2 ? room : aligns[c] === 3 ? room >> 1 : 0;
+    const left = aligns[c] === 2 ? room : aligns[c] === 3 ? (room + 1) >> 1 : 0;
     return ' '.repeat(left) + cell + ' '.repeat(room - left);
   };
   const edits: MdTextEdit[] = [];
@@ -1979,7 +1980,8 @@ export function planMdTidyTable(text: string, line: number, eol: string): MdTool
     const row = Array.from({ length: Math.max(count, cells.length) }, (_, c) => {
       if (c >= count) return cells[c]; // more cells than columns: not shown, but the text stays
       if (k !== 1) return pad(cells[c] ?? '', c);
-      return (aligns[c] & 1 ? ':' : '-') + '-'.repeat(widths[c] - 2) + (aligns[c] & 2 ? ':' : '-');
+      const [before, after] = [aligns[c] & 1, aligns[c] >> 1];
+      return ':'.repeat(before) + '-'.repeat(widths[c] - before - after) + ':'.repeat(after);
     });
     const next = `${lead}| ${row.join(' | ')} |`;
     if (next !== raw) edits.push({ start, end: start + raw.length, oldText: raw, text: next });

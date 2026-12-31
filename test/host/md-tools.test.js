@@ -67,10 +67,10 @@ test('mdTool toc: one WorkspaceEdit, the update with the new text, then the answ
 });
 
 test('mdTool tidyTable: only the changed lines; a refusal changes nothing', async () => {
-  const opened = await openMd('tool-tidy/a.md', '| a   | b   |\n| --- | --- |\n|1|2|\n\nx\n');
+  const opened = await openMd('tool-tidy/a.md', '| a | b |\n| - | - |\n|1|2|\n\nx\n');
   assert.match((await tool(opened, 'tidyTable', 4)).text, /cursor in a table/);
   assert.equal((await tool(opened, 'tidyTable', 2)).text, 'Tidied the table.');
-  assert.deepEqual(callsOf('applyEdit')[0][1], [[2, 0, 2, 5, '| 1   | 2   |']]);
+  assert.deepEqual(callsOf('applyEdit')[0][1], [[2, 0, 2, 5, '| 1 | 2 |']]);
 });
 
 test('mdTool: refused with the kill switch', async () => {
@@ -145,6 +145,49 @@ test('addPicture: the dialog; cancelled = no text; a picture from another place 
   assert.equal(linked.link.src, 'img/b.png');
   assert.match(linked.text, /Added a link/);
   assert.deepEqual(fs.readdirSync(opened.dir).sort(), ['a.md', 'far away.png', 'img']);
+});
+
+test('addPicture: two at once in a virtual file system get two names', async () => {
+  const opened = await openMd('pic-virtual/a.md', 'x\n');
+  const { fs: real } = vscode.workspace;
+  const files = new Map();
+  opened.document.uri = opened.uri.with({ scheme: 'memfs' });
+  vscode.workspace.fs = {
+    ...real,
+    stat: async (uri) => {
+      await tick(5);
+      if (!files.has(uri.path)) throw new Error('not found');
+      return { size: 1 };
+    },
+    writeFile: async (uri, bytes) => {
+      await tick(5);
+      files.set(uri.path, Buffer.from(bytes));
+    },
+  };
+  try {
+    opened.panel.posted.length = 0;
+    for (const bytes of [PNG, Buffer.concat([PNG, Buffer.from('2')])]) opened.panel.send({ type: 'addPicture', name: 'image.png', data: bytes.toString('base64') });
+    const answers = () => opened.panel.posted.filter((m) => m.type === 'mdPicture');
+    await waitFor(() => answers().length === 2, 3000, 'two answers');
+    assert.deepEqual(answers().map((m) => m.link?.src), ['image.png', 'image-1.png']);
+    assert.deepEqual([...files.values()].map((b) => b.length), [PNG.length, PNG.length + 1]);
+  } finally {
+    vscode.workspace.fs = real;
+  }
+});
+
+test('addPicture: the file was closed while the dialog was open: no picture is written', async () => {
+  const opened = await openMd('pic-closed/a.md', 'x\n');
+  const outside = path.join(tmp, 'late.png');
+  fs.writeFileSync(outside, PNG);
+  let choose;
+  pick = () => new Promise((resolve) => (choose = () => resolve([vscode.Uri.file(outside)])));
+  opened.panel.send({ type: 'addPicture' });
+  await waitFor(() => choose, 3000, 'the dialog');
+  opened.panel.dispose();
+  choose();
+  await tick(100);
+  assert.deepEqual(fs.readdirSync(opened.dir), ['a.md']);
 });
 
 test('addPicture: a picture in the same workspace folder is linked with ../, not copied', async () => {

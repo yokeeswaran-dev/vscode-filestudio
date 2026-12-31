@@ -7657,6 +7657,9 @@ function mdPictureAddress(relative: string, ascii: boolean): string {
   return relative.replace(unsafe, (ch) => [...Buffer.from(ch)].map((b) => `%${b.toString(16).toUpperCase().padStart(2, '0')}`).join(''));
 }
 
+/** Pictures are written one after another: a virtual file system cannot "create only when new", so two at once could take the same name. */
+const pictureQueue = new SerialQueue();
+
 /** Writes a new file in the folder; a name that is taken gets a number. Never replaces a file, also when two are written at once. */
 async function writeNewPicture(folder: vscode.Uri, base: string, ext: string, bytes: Uint8Array): Promise<vscode.Uri> {
   for (let n = 0; n < 1000; n++) {
@@ -7746,7 +7749,7 @@ async function addMdPicture(
       .replace(/^[. ]+|[. ]+$/g, '')
       .replace(/^(?:con|prn|aux|nul|com\d|lpt\d)(?=\.|$)/i, '$&-');
     const ext = extensions.find((e) => e === parts[2]?.toLowerCase()) ?? extensions[0];
-    const saved = path.posix.basename((await writeNewPicture(folder, base || 'image', ext, bytes)).path);
+    const saved = path.posix.basename((await pictureQueue.run(() => writeNewPicture(folder, base || 'image', ext, bytes))).path);
     relative = saved;
     text = `Picture saved as “${saved}” beside this file. Undo removes the link, not the file.`;
   }
@@ -8340,6 +8343,7 @@ class MarkdownView {
     const document = this.document;
     try {
       const refused = async (): Promise<string | undefined> => {
+        if (this.session.isDisposed) return 'The file was closed.'; // no page to put the link in: no picture file either
         if (document.uri.scheme === 'untitled') return 'Save this file first: the picture is put in the same folder.';
         if (!vscode.workspace.isTrusted) return 'Pictures cannot be added in Restricted Mode. Trust this workspace first.';
         const gate = await checkEditable('markdown', document.uri, { fidelity: this.docState.fidelity }, document);

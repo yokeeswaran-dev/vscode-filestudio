@@ -1786,7 +1786,8 @@ function onInvalidate(msg) {
   if (!G) return;
   // (0.2.2) This panel's own structural edit: what the user typed or asked for meanwhile stays (EDITING: own moves).
   const own = msg.meta && msg.editId !== undefined && ownMove?.editId === msg.editId ? ownMove.intent : null;
-  if (!own) dropDoneText();
+  // CSV has no own moves: the redraw after this panel's own edit has the version of its answer, and what was done stays said.
+  if (!own && (G.kind === 'sheet' || msg.version !== G.version)) dropDoneText();
   // A tab with the mouse button down is drawn again below, so the browser sends no click for it: the click is done at the end.
   const pressed = msg.meta && tabDrag && !tabDrag.moved ? tabDrag.id : undefined;
   const waits = pressed === undefined && newSheetWaits();
@@ -7186,7 +7187,7 @@ function pumpSendQueue() {
 /** Kinds after which the host sends this panel its own `invalidate`. @type {ReadonlySet<EditKind>} */
 const MOVE_KINDS = new Set(/** @type {EditKind[]} */ (['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove']));
 /** Kinds with cell positions: a queued one that points at the old drawing is dropped (setCells: moved). @type {ReadonlySet<EditKind>} */
-const POSITION_KINDS = new Set(/** @type {EditKind[]} */ (['clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'style', 'merge', 'unmerge', 'resize', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link']));
+const POSITION_KINDS = new Set(/** @type {EditKind[]} */ (['clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'style', 'merge', 'unmerge', 'resize', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'csvTool']));
 
 /** The accepted structural edit whose `invalidate` comes next. @type {{ editId: number, intent: EditIntent } | null} */
 let ownMove = null;
@@ -7215,6 +7216,18 @@ function movedCell(move, r, c) {
       return c < move.at ? { r, c } : c < move.at + move.count ? null : { r, c: c - move.count };
     case 'sort':
       return r >= move.range.r0 + (move.header ? 1 : 0) && r <= move.range.r1 && c >= move.range.c0 && c <= move.range.c1 ? null : { r, c };
+    case 'csvTool': {
+      const { op } = move;
+      const row = op.t === 'moveRows' || op.t === 'dupRows';
+      if (!row && op.t !== 'moveCols' && op.t !== 'dupCols') return null; // removed rows, split, join: not known here
+      const i = row ? r : c;
+      const to = 'to' in op ? op.to : op.at;
+      let next = i;
+      if (to === op.at) next = i >= op.at + op.count ? i + op.count : i;
+      else if (i >= op.at && i < op.at + op.count) next = i + to - op.at;
+      else if (i >= Math.min(op.at, to) && i < Math.max(op.at, to) + op.count) next = i + (to > op.at ? -op.count : op.count);
+      return row ? { r: next, c } : { r, c: next };
+    }
     default:
       return { r, c };
   }
@@ -7237,11 +7250,12 @@ function movedIntent(it, move) {
 /** The structural edit `editId` was accepted: the queued edits that point at the old drawing follow it. @param {number} editId @param {EditIntent} move */
 function moveQueuedEdits(editId, move) {
   const g = G;
-  if (!g || g.kind !== 'sheet' || !MOVE_KINDS.has(move.kind)) return;
-  ownMove = { editId, intent: move };
+  const csv = move.kind === 'csvTool'; // its queued edits were all made on the old drawing: the selection moves only now
+  if (!g || (!csv && (g.kind !== 'sheet' || !MOVE_KINDS.has(move.kind)))) return;
+  if (!csv) ownMove = { editId, intent: move };
   let lost = 0;
   g.sendQueue = g.sendQueue.filter((msg) => {
-    if (msg.type !== 'edit' || !drawnEdits.has(msg.editId)) return true;
+    if (msg.type !== 'edit' || !(csv || drawnEdits.has(msg.editId))) return true;
     const next = movedIntent(msg.intent, move);
     if (next) {
       msg.intent = next;
@@ -7423,7 +7437,7 @@ function onEditResult(msg) {
     else if (it.kind === 'csvTool') csvToolDone(it.op, msg.done);
     else if (it.kind === 'replaceAll') setStatusMessage(replaceAllDoneText(msg.editId, msg.replaced), 'info');
     else if (toolDoneText(it)) setStatusMessage(toolDoneText(it), 'info');
-    moveQueuedEdits(msg.editId, it);
+    if (it.kind !== 'csvTool' || (it.op.t !== 'text' && msg.version !== sent.baseVersion)) moveQueuedEdits(msg.editId, it);
     findDataChanged();
   } else {
     dropIntentOverlay(sent.intent);
@@ -23910,10 +23924,13 @@ function mdToolsToggle() {
   const anchor = /** @type {HTMLElement} */ (frame.toolsBtn.offsetParent ? frame.toolsBtn : frame.app.querySelector('.md-toolbar .fv-more'));
   const text = mdState.mode === 'text';
   const inTable = !text && !!mdwTableAt();
+  // A table that Edit shows as source has no cells to work on; a tidy one has.
+  const parent = text ? null : mdwView()?.state.selection.$head.parent;
+  const tidy = text || (parent?.type.name === 'fs_raw' && parent.attrs.kind === 'table');
   /** @type {(UiMenuItem | null)[]} */
   const items = [
     { icon: MD_FRAME_ICONS.picture, label: 'Picture from file…', run: () => mdPictureAsk({ type: 'addPicture' }) },
-    text
+    tidy
       ? { icon: MD_FRAME_ICONS.table, label: 'Tidy this table', title: 'Makes the columns of the table at the cursor straight. The content stays.', run: () => void mdToolRun('tidyTable') }
       : { icon: MD_FRAME_ICONS.table, label: 'Table', sub: true, disabled: !inTable, title: inTable ? undefined : 'Put the cursor in a table first.', run: () => mdwTableMenu(anchor) },
     { icon: MD_FRAME_ICONS.toc, label: `${/^<!--[ \t]*toc[ \t]*-->/im.test(mdState.source) ? 'Update' : 'Insert'} table of contents`, title: 'A list with a link to every heading, in the file', run: () => void mdToolRun('toc') },

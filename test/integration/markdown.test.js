@@ -111,7 +111,7 @@ suite('Markdown Edit mode host (real VS Code)', () => {
     try {
       await t.post(uri.toString(), { type: 'setMode', mode: 'wysiwyg' });
       await h.focusTab(h.findTab(uri));
-      const tidy = text.replace('|a|b|\r\n|-|-|\r\n|1|2|', '| a   | b   |\r\n| --- | --- |\r\n| 1   | 2   |');
+      const tidy = text.replace('|a|b|\r\n|-|-|\r\n|1|2|', '| a | b |\r\n| - | - |\r\n| 1 | 2 |');
       await t.post(uri.toString(), { type: 'mdTool', op: 'tidyTable', line: 2 });
       assert.equal(document.getText(), tidy);
       await t.post(uri.toString(), { type: 'mdTool', op: 'toc', line: 0 });

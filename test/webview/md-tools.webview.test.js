@@ -170,7 +170,7 @@ H.suite('markdown: Tools (0.2.5)', ({ test }) => {
       await v.page.keyboard.type('0');
       await tools(v);
       await choose(v, 'Tidy this table');
-      const tidy = '# T\n\n| a   | b    |\n| --- | ---- |\n| 10  | long |\n\n## One\n';
+      const tidy = '# T\n\n| a  | b    |\n| -- | ---- |\n| 10 | long |\n\n## One\n';
       await isText(v, host, tidy);
       assert.equal(await v.eval(() => window.__fsTestHooks.mdt.view.state.doc.toString()), tidy);
       assert.equal(await status(v), 'Tidied the table.');
@@ -183,6 +183,19 @@ H.suite('markdown: Tools (0.2.5)', ({ test }) => {
       await choose(v, 'Insert table of contents');
       await until(v, () => host.text.includes('<!-- toc -->\n\n- [One](#one)'), () => host.text);
       assert.equal(await v.eval(() => window.__fsTestHooks.mdt.view.state.doc.toString()), host.text);
+    });
+  });
+
+  test('Edit: a table shown as source can be tidied; then its cells can be changed', async (h) => {
+    await open(h, '# T\n\n|a|b|\n|-|:-:|\n|1|long|\n', 'wysiwyg', async (v, host) => {
+      await caret(v, '|1');
+      await tools(v);
+      assert.deepEqual(await labels(v), ['Picture from file…', 'Tidy this table', 'Insert table of contents']);
+      await choose(v, 'Tidy this table');
+      await isText(v, host, '# T\n\n| a |   b  |\n| - | :--: |\n| 1 | long |\n');
+      await caret(v, '1');
+      await table(v, 'Insert row below');
+      await isGrid(v, host, [['a', 'b:center'], ['1', 'long:center'], ['', ':center']]);
     });
   });
 

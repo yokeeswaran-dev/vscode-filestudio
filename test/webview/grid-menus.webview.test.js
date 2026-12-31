@@ -910,6 +910,55 @@ H.suite('csv: Rows, Columns and Change text menus (0.2.5)', ({ test }) => {
     });
   });
 
+  /** Like the real host: the answer, then the redraw with the same version. `host.gate` keeps the answers back. */
+  const redrawHost = () => {
+    const host = csvEditHost(TOOL_KINDS);
+    const { receive } = host;
+    let meta;
+    host.receive = async (msg) => {
+      const out = await receive(msg);
+      if (msg.type === 'ready') meta = JSON.stringify(out[0].meta);
+      if (msg.type !== 'edit') return out;
+      const { version } = host;
+      await host.gate;
+      return msg.intent.kind === 'csvTool' ? [{ ...out[0], version, done: 'Done.' }, { type: 'invalidate', meta: JSON.parse(meta), version, editState: host.editState }] : out;
+    };
+    return host;
+  };
+
+  test('T5 what was done stays in the status line after the redraw', (h) => {
+    const host = redrawHost();
+    return h.use(host, {}, async (view) => {
+      await rightClick(H.grid(view), 'row', '3');
+      await pick(view, 'Rows', 'Move 1 row down');
+      assert.equal(await status(view), 'Done.');
+    });
+  });
+
+  for (const [name, item, cells] of [
+    ['a move', ['Rows', 'Move 1 row down'], [[3, 0, '12']]],
+    ['a move of columns', ['Columns', 'Move 1 column right'], [[2, 1, '12']]],
+    ['a duplicate', ['Rows', 'Duplicate 1 row'], [[2, 0, '12']]],
+    ['Remove duplicates', ['Rows', 'Remove duplicate rows…'], null],
+  ]) {
+    test(`T6 text typed before the answer to ${name} goes to its cell, or it is said that it was not kept`, (h) => {
+      const host = redrawHost();
+      return h.use(host, {}, async (view) => {
+        let open;
+        host.gate = new Promise((resolve) => (open = resolve));
+        await rightClick(H.grid(view), 'cell', 2, 0);
+        await pick(view, ...item);
+        await view.page.keyboard.type('12');
+        await view.page.keyboard.press('Enter');
+        open();
+        await view.settle();
+        await view.after(200);
+        assert.deepEqual(host.edits.slice(1).map((e) => e.intent.cells), cells ? [cells] : []);
+        if (!cells) assert.match(await status(view), /that change was not applied/);
+      });
+    });
+  }
+
   test('T4 space-separated: the column tools are off and say why; a host without csvTool shows none', async (h) => {
     await h.use(csvEditHost({ ...TOOL_KINDS, delimited: { format: 'ssv', delimiter: ' ' } }), {}, async (view) => {
       const g = H.grid(view);

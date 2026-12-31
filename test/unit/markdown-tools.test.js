@@ -91,22 +91,27 @@ test('tidy: straight columns, alignment kept, only changed lines are written', (
 });
 
 test('tidy: an escaped line stays, short rows are filled, cells too many stay', () => {
-  assert.equal(tidy('| a\\|b | c |\n|---|---|\n| 1 |\n| 1 | 2 | extra |\n', 0), '| a\\|b | c   |\n| ---- | --- |\n| 1    |     |\n| 1    | 2   | extra |\n');
+  assert.equal(tidy('| a\\|b | c |\n|---|---|\n| 1 |\n| 1 | 2 | extra |\n', 0), '| a\\|b | c |\n| ---- | - |\n| 1    |   |\n| 1    | 2 | extra |\n');
 });
 
 test('tidy: Chinese letters and emoji take two places', () => {
-  assert.equal(tidy('|日本|b|\n|-|-|\n|a|👍🏽|\n', 0), '| 日本 | b   |\n| ---- | --- |\n| a    | 👍🏽  |\n');
+  assert.equal(tidy('|日本|b|\n|-|-|\n|a|👍🏽|\n', 0), '| 日本 | b  |\n| ---- | -- |\n| a    | 👍🏽 |\n');
 });
 
 test('tidy: a very long cell does not widen the other rows', () => {
   const long = 'x'.repeat(200);
-  assert.equal(tidy(`|a|\n|-|\n|${long}|\n|b|\n`, 0), `| a   |\n| --- |\n| ${long} |\n| b   |\n`);
+  assert.equal(tidy(`|a|\n|-|\n|${long}|\n|b|\n`, 0), `| a |\n| - |\n| ${long} |\n| b |\n`);
 });
 
 test('tidy: a table in a list or quote keeps what is before it; CRLF and BOM stay', () => {
-  assert.equal(tidy('- |a|b|\n  |-|-|\n  |1|2|\n', 2), '- | a   | b   |\n  | --- | --- |\n  | 1   | 2   |\n');
-  assert.equal(tidy('> |a|b|\n> |-|-|\n> |1|2|\n', 0), '> | a   | b   |\n> | --- | --- |\n> | 1   | 2   |\n');
-  assert.equal(tidy('\ufeff|a|\r\n|-|\r\n|1|\r\n', 0, '\r\n'), '\ufeff| a   |\r\n| --- |\r\n| 1   |\r\n');
+  assert.equal(tidy('- |a|b|\n  |-|-|\n  |1|2|\n', 2), '- | a | b |\n  | - | - |\n  | 1 | 2 |\n');
+  assert.equal(tidy('> |a|b|\n> |-|-|\n> |1|2|\n', 0), '> | a | b |\n> | - | - |\n> | 1 | 2 |\n');
+  assert.equal(tidy('\ufeff|a|\r\n|-|\r\n|1|\r\n', 0, '\r\n'), '\ufeff| a |\r\n| - |\r\n| 1 |\r\n');
+});
+
+test('tidy: a table in a quote without a space after the >', () => {
+  const text = '>|a|b|\n>|-|-|\n>|1|long|\n';
+  assert.equal(tidy(text, 2), '>| a | b    |\n>| - | ---- |\n>| 1 | long |\n');
 });
 
 test('tidy: refuses outside a table and in a code block', () => {
