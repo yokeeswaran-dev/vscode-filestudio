@@ -39868,8 +39868,12 @@ function pteOnKeyDown(e) {
     return done();
   }
   // The text opens in a moment: the keys are not for the object or the slides any more.
-  if (pte.typed !== null && !['Control', 'Shift', 'Alt', 'Meta', 'Escape'].includes(e.key)) {
-    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) pte.typed += e.key;
+  if (pte.typed !== null && !['Control', 'Shift', 'Alt', 'Meta'].includes(e.key) && (e.key !== 'Escape' || pte.typed)) {
+    if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.key === 'Backspace') pte.typed = pte.typed.replace(/[^\t\x01\x1b]$/u, '');
+      else if (e.key === 'Tab') pte.typed += pteTable() ? (e.shiftKey ? '\x01' : '\t') : '';
+      else pte.typed += e.key.length === 1 ? e.key : ({ Enter: e.shiftKey ? '\v' : '\n', Escape: '\x1b' }[e.key] ?? '');
+    }
     return done();
   }
   if (pte.crop && (target === dom.stage || target === document.body) && !['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) {
@@ -41465,9 +41469,17 @@ async function pteOpenText(shape, o) {
     const [from, to] = o.range ? o.range.map((x) => text.position(x)) : o.all ? [1, doc.content.size - 1] : [hit?.pos ?? doc.content.size - 1, undefined];
     view.dispatch(view.state.tr.setSelection(lib.TextSelection.create(doc, clamp(from, 1, doc.content.size - 1), to)).setMeta('host', true));
     pteFocusText(view);
-    if (pte.typed) text.insert(pte.typed);
+    // Tab (\t, back \x01) and Escape (\x1b) that came before the text was open follow the letters before them.
+    const at = pte.typed.search(/[\t\x01\x1b]/);
+    const [now, key, later] = at < 0 ? [pte.typed, '', ''] : [pte.typed.slice(0, at), pte.typed[at], pte.typed.slice(at + 1)];
+    if (now) text.insert(now);
     pteDrawSelection();
     pteUpdateBar();
+    if (key === '\x1b') pteCloseText();
+    else if (key) {
+      pteNextCell(key === '\t' ? 1 : -1);
+      if (pte.openToken !== token && pte.typed !== null) pte.typed += later;
+    }
   } catch (err) {
     if (token === pte.openToken) pteFlash(err instanceof Error ? err.message : String(err));
   } finally {

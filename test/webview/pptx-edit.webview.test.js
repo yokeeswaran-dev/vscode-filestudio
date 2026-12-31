@@ -153,6 +153,26 @@ H.suite('pptx editor: new objects (S8-S12)', ({ test }) => {
       assert.equal(host.done.length, steps);
     }));
 
+  test('table: letters, Tab, Backspace, Enter and Escape typed before a cell is open keep their order', (h) =>
+    edit(h, {}, async (v) => {
+      await tool(v, 'shapes');
+      await choose(v, 'Table…');
+      await press(v, 'Enter');
+      await calm(v);
+      await press(v, 'Enter');
+      await calm(v);
+      // All keys in one task: no cell can open between them.
+      await v.eval(() => {
+        const key = (key, shiftKey = false) => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true }));
+        key('Tab');
+        for (const k of ['o', 'n', 'x', 'Backspace', 'e', 'Tab', 't', 'w', 'o', 'Enter', '2', 'Tab', 'Tab', 'e', 'n', 'd', 'Escape']) key(k);
+      });
+      await calm(v);
+      await calm(v);
+      assert.deepEqual(await v.eval(() => [...document.querySelectorAll('.pptx-stage .pptx-table td')].slice(0, 6).map((x) => x.innerText.trim())), ['', 'one', 'two\n\n2', '', 'end', '']);
+      assert.equal(await v.eval(() => !!document.querySelector('.pptx-stage .pptx-editor[contenteditable]')), false);
+    }));
+
   test('look: a shape of "More shapes", its transparency, dashes and shadow; arrow heads only for lines', (h) =>
     edit(h, { slide: 3 }, async (v, host) => {
       const items = () => v.eval(() => [...document.querySelectorAll('.pptx-menu .fv-menu-label')].map((x) => x.textContent));
