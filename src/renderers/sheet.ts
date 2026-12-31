@@ -595,6 +595,28 @@ interface XSheetFormatParser {
   parseOpen(node: { name: string; attributes?: Record<string, string | undefined> }): boolean;
 }
 const SheetFormatXform = require('exceljs/lib/xlsx/xform/sheet/sheet-format-properties-xform') as { prototype: XSheetFormatParser } | undefined;
+/** (0.2.5) The base of every ExcelJS parser, and those of elements and parts that patchPrefixes and oddNameParts need (internal modules). */
+interface XPartParser {
+  parse(events: AsyncIterable<XSaxEvent[]>): Promise<unknown>;
+  parseStream(chunks: Iterable<string>): Promise<unknown>;
+}
+interface XSaxEvent {
+  eventType: string;
+  value: { name: string; attributes?: Record<string, string | undefined> };
+}
+interface XElementParser {
+  prototype: { parseOpen(node: XSaxEvent['value']): boolean };
+}
+const BaseXform = require('exceljs/lib/xlsx/xform/base-xform') as { prototype: XPartParser };
+const CommentsXform = require('exceljs/lib/xlsx/xform/comment/comments-xform') as new () => XPartParser;
+const VmlNotesXform = require('exceljs/lib/xlsx/xform/comment/vml-notes-xform') as new () => XPartParser;
+const TableXform = require('exceljs/lib/xlsx/xform/table/table-xform') as new () => XPartParser;
+const LINKED_ELEMENTS = [
+  require('exceljs/lib/xlsx/xform/sheet/drawing-xform') as XElementParser,
+  require('exceljs/lib/xlsx/xform/sheet/table-part-xform') as XElementParser,
+  require('exceljs/lib/xlsx/xform/sheet/hyperlink-xform') as XElementParser,
+  require('exceljs/lib/xlsx/xform/sheet/picture-xform') as XElementParser,
+];
 const CommentXform = require('exceljs/lib/xlsx/xform/comment/comment-xform') as { prototype: XCommentParser } | undefined;
 const TextXform = require('exceljs/lib/xlsx/xform/strings/text-xform') as (new () => XParser) | undefined;
 
@@ -4341,10 +4363,15 @@ const workbookExtras = new WeakMap<object, WorkbookExtras>();
 /** Shape of the intermediate model handed to XLSX#reconcile (xlsx/xlsx.js). */
 interface XLoadModel {
   styles?: unknown;
-  worksheets?: { id?: number; sheetNo?: string | number; hyperlinks?: XHyperlinkModel[]; rows?: { number?: number; cells?: XCellLoadModel[] }[]; cols?: { max?: number }[]; mergeCells?: string[] }[];
+  worksheets?: { id?: number; sheetNo?: string | number; hyperlinks?: XHyperlinkModel[]; rows?: { number?: number; cells?: XCellLoadModel[] }[]; cols?: { max?: number }[]; mergeCells?: string[]; drawing?: { rId?: string }; tables?: { rId?: string }[] }[];
   worksheetRels?: Record<string, XRelationship[] | undefined>;
   /** Parsed comments parts by relationship target ('../comments1.xml'). */
   comments?: Record<string, { comments?: XCommentModel[] } | undefined>;
+  /** Parsed tables and note shapes by relationship target, like `comments`; drawings and their relationships by part name ('drawing1'). */
+  tables?: Record<string, object | undefined>;
+  vmlDrawings?: Record<string, { comments?: unknown[] } | undefined>;
+  drawings?: Record<string, { anchors?: { picture?: { rId?: string } }[] } | undefined>;
+  drawingRels?: Record<string, XRelationship[] | undefined>;
 }
 
 interface XCommentModel {
@@ -4403,10 +4430,11 @@ export async function loadWorkbook(data: Uint8Array, options?: LoadOptions): Pro
   patchCellParser();
   patchDisplayFixes();
   patchCfParser();
+  patchPrefixes();
   const rawParts = readRawParts(buffer, options?.folder);
   const workbook = new ExcelJS.Workbook();
   (workbook as unknown as { _definedNames: LoadedNames })._definedNames = new LoadedNames();
-  const captured: CapturedLoad = { arraysParsedBefore: arrayFormulasParsed };
+  const captured: CapturedLoad = { arraysParsedBefore: arrayFormulasParsed, oddParts: await oddNameParts(buffer) };
   const restore = hookReconcile(workbook, captured);
   loadingWorkbooks.add(workbook);
   try {
@@ -4487,6 +4515,7 @@ interface CapturedLoad {
   comments?: { sheet: { id?: number }; comments: XCommentModel[] }[];
   /** arrayFormulasParsed when this load started (unchanged at reconcile: the file has no array formula). */
   arraysParsedBefore: number;
+  oddParts: OddParts;
   /** Each worksheet's array-formula cells (only collected when the file has some). */
   arrays?: { sheet: { id?: number }; cells: XCellLoadModel[] }[];
   linkedFormulas?: boolean;
@@ -4821,14 +4850,18 @@ function patchSheetNameCheck(): void {
 
 /** Wraps XLSX#reconcile on this workbook's XLSX instance; returns the undo. */
 function hookReconcile(workbook: ExcelJS.Workbook, captured: CapturedLoad): () => void {
-  const xlsx = workbook.xlsx as unknown as { reconcile?: (model: XLoadModel, options: unknown) => void };
+  const xlsx = workbook.xlsx as unknown as { reconcile?: (model: XLoadModel, options: unknown) => void; _processDrawingEntry?: (...args: unknown[]) => Promise<void> };
   const original = xlsx.reconcile;
   if (typeof original !== 'function') {
     return () => undefined;
   }
   const ownProperty = Object.prototype.hasOwnProperty.call(xlsx, 'reconcile');
+  // A drawing that is not valid XML: loadDrawings finds that too, and the sheet is shown without its objects.
+  const readDrawing = xlsx._processDrawingEntry;
+  if (typeof readDrawing === 'function') xlsx._processDrawingEntry = (...args) => readDrawing.apply(xlsx, args).catch(() => undefined);
   xlsx.reconcile = function reconcileWithSideChannel(this: unknown, model: XLoadModel, options: unknown): void {
     checkSheetSizes(model);
+    completeLoadModel(model, captured.oddParts);
     try {
       captured.styles = model.styles;
       captured.comments = sheetComments(model);
@@ -4847,6 +4880,143 @@ function hookReconcile(workbook: ExcelJS.Workbook, captured: CapturedLoad): () =
       delete xlsx.reconcile; // back to the prototype method
     }
   };
+}
+
+/** The namespace prefixes ExcelJS looks for ('' = none): it compares names as Excel writes them, not namespaces. */
+const USUAL_PREFIXES: ReadonlyMap<string, string> = new Map([
+  ['http://schemas.openxmlformats.org/spreadsheetml/2006/main', ''],
+  ['http://schemas.openxmlformats.org/package/2006/relationships', ''],
+  ['http://schemas.openxmlformats.org/officeDocument/2006/extended-properties', ''],
+  ['http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes', 'vt'],
+  ['http://schemas.openxmlformats.org/package/2006/metadata/core-properties', 'cp'],
+  ['http://purl.org/dc/elements/1.1/', 'dc'],
+  ['http://purl.org/dc/terms/', 'dcterms'],
+  ['http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'r'],
+  ['http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing', 'xdr'],
+  ['http://schemas.openxmlformats.org/drawingml/2006/main', 'a'],
+  ['http://schemas.microsoft.com/office/spreadsheetml/2009/9/main', 'x14'],
+  ['http://schemas.microsoft.com/office/excel/2006/main', 'xm'],
+]);
+
+/** The prefixes that `attributes` declare, each with the usual one of its namespace (undefined = a namespace ExcelJS does not read). */
+function declaredPrefixes(attributes: Record<string, string | undefined> | undefined): [prefix: string, usual: string | undefined][] {
+  const out: [string, string | undefined][] = [];
+  for (const [k, uri] of Object.entries(attributes ?? {})) if (k === 'xmlns' || k.startsWith('xmlns:')) out.push([k.slice(6), USUAL_PREFIXES.get(uri ?? '')]);
+  return out;
+}
+
+/** The events of one part with the usual prefixes. Only a drawing and a part whose root declares another prefix are renamed. */
+async function* usualNames(events: AsyncIterable<XSaxEvent[]>): AsyncGenerator<XSaxEvent[]> {
+  let rename: boolean | undefined;
+  const open: { name: string; scope: ReadonlyMap<string, string | undefined> }[] = [];
+  for await (const list of events) {
+    if (rename === undefined) {
+      const root = list.find((e) => e.eventType === 'opentag')?.value;
+      if (root) rename = /(?:^|:)wsDr$/.test(root.name) || declaredPrefixes(root.attributes).some(([prefix, usual]) => usual !== undefined && usual !== prefix);
+    }
+    if (!rename) {
+      yield list;
+      continue;
+    }
+    // The tag object of an end tag is the one of its start tag: renamed copies, never the object itself.
+    yield list.map((e) => {
+      if (e.eventType === 'closetag') return { eventType: e.eventType, value: { name: open.pop()?.name ?? e.value.name } };
+      if (e.eventType !== 'opentag') return e;
+      const declared = declaredPrefixes(e.value.attributes);
+      const outer = open[open.length - 1]?.scope ?? new Map<string, string | undefined>();
+      const scope = declared.length ? new Map([...outer, ...declared]) : outer;
+      const usualName = (name: string, element: boolean): string => {
+        const at = name.indexOf(':');
+        const usual = at < 0 && !element ? undefined : scope.get(name.slice(0, Math.max(0, at)));
+        return usual === undefined ? name : `${usual}${usual && ':'}${name.slice(at + 1)}`;
+      };
+      const name = usualName(e.value.name, true);
+      open.push({ name, scope });
+      const attributes = Object.fromEntries(Object.entries(e.value.attributes ?? {}).map(([k, v]) => [usualName(k, false), v]));
+      return { eventType: e.eventType, value: { ...e.value, name, attributes } };
+    });
+  }
+}
+
+let prefixesPatched = false;
+
+/**
+ * (0.2.5) ExcelJS finds nothing in a part with other namespace prefixes than Excel's, and the load failed on that: the drawings of
+ * openpyxl have none (<wsDr xmlns="...">), the Open XML SDK writes <x:worksheet>. Its parsers are wrapped once, for good.
+ */
+function patchPrefixes(): void {
+  if (prefixesPatched) return;
+  prefixesPatched = true;
+  const { parse } = BaseXform.prototype;
+  BaseXform.prototype.parse = function parseUsualNames(this: XPartParser, events): Promise<unknown> {
+    return parse.call(this, usualNames(events));
+  };
+  // A prefix declared on the element itself (<drawing xmlns:ns0="..." ns0:id="rId1"/>): usualNames looks at the root only.
+  for (const { prototype } of LINKED_ELEMENTS) {
+    const { parseOpen } = prototype;
+    prototype.parseOpen = function parseOpenAnyPrefix(this: unknown, node): boolean {
+      const a = node.attributes;
+      const key = a && a['r:id'] === undefined ? Object.keys(a).find((k) => k.endsWith(':id')) : undefined;
+      return parseOpen.call(this, a && key ? { ...node, attributes: { ...a, 'r:id': a[key] } } : node);
+    };
+  }
+}
+
+type OddParts = Required<Pick<XLoadModel, 'comments' | 'tables' | 'vmlDrawings'>>;
+
+/** (0.2.5) Notes and tables in parts that ExcelJS skips because of their name (openpyxl: xl/comments/comment1.xml), by relationship target. */
+async function oddNameParts(buffer: Uint8Array): Promise<OddParts> {
+  const out: OddParts = { comments: {}, tables: {}, vmlDrawings: {} };
+  try {
+    const zip = parseZip(buffer);
+    for (const { name } of zip.entries) {
+      const kind =
+        /^xl\/(.+\/)?comments?\d*\.xml$/i.test(name) && !/xl\/comments\d+[.]xml/.test(name) ? 'comments'
+        : /^xl\/tables?\/[^/]+\.xml$/i.test(name) && !/xl\/tables\/table\d+[.]xml/.test(name) ? 'tables'
+        : /^xl\/.+\.vml$/i.test(name) && !/xl\/drawings\/vmlDrawing\d+[.]vml/.test(name) ? 'vmlDrawings'
+        : undefined;
+      if (!kind) continue;
+      try {
+        const parser = new { comments: CommentsXform, tables: TableXform, vmlDrawings: VmlNotesXform }[kind]();
+        (out[kind] as Record<string, unknown>)[`../${name.slice(3)}`] = await parser.parseStream([(await readPartText(zip, name)) ?? '']);
+      } catch {
+        // completeLoadModel leaves it out
+      }
+    }
+  } catch {
+    // ExcelJS reports a broken package itself
+  }
+  return out;
+}
+
+/**
+ * (0.2.5) What ExcelJS' reconcile takes for granted, else it fails the whole workbook: every relationship of a sheet or drawing leads to a
+ * part it has read, with a target like '../tables/table1.xml' (openpyxl writes '/xl/tables/table1.xml'). What is not there is left out.
+ */
+function completeLoadModel(model: XLoadModel, odd: OddParts): void {
+  const comments = (model.comments = { ...odd.comments, ...model.comments });
+  const vml = (model.vmlDrawings = { ...odd.vmlDrawings, ...model.vmlDrawings });
+  const tables = (model.tables = Object.fromEntries(Object.entries({ ...odd.tables, ...model.tables }).filter(([, t]) => t)));
+  const drawings = (model.drawings ??= {});
+  for (const name of Object.keys(drawings)) {
+    const { anchors } = (drawings[name] ??= { anchors: [] });
+    const rels = model.drawingRels?.[name];
+    for (const a of anchors ?? []) if (a.picture?.rId && rels && !rels.some((r) => r.Id === a.picture?.rId)) delete a.picture;
+  }
+  for (const sheet of model.worksheets ?? []) {
+    const rels = model.worksheetRels?.[String(sheet.sheetNo)] ?? [];
+    for (const rel of rels) {
+      if (rel.TargetMode === 'External' || (rel.Type !== COMMENTS_REL_TYPE && rel.Type !== VML_REL_TYPE && !rel.Type?.endsWith('/table'))) continue;
+      const part = resolvePartTarget('xl/worksheets/sheet.xml', rel.Target ?? '');
+      if (part.startsWith('xl/')) rel.Target = `../${part.slice(3)}`;
+      if (rel.Type === COMMENTS_REL_TYPE && !comments[rel.Target]?.comments) comments[rel.Target] = { comments: [] };
+      if (rel.Type === VML_REL_TYPE && !vml[rel.Target]?.comments) vml[rel.Target] = { comments: [] };
+    }
+    const target = (id: string | undefined): string => rels.find((r) => r.Id === id)?.Target ?? '';
+    sheet.tables = sheet.tables?.filter((t) => tables[target(t.rId)]);
+    const drawing = target(sheet.drawing?.rId);
+    if (!drawing || !drawings[/\/drawings\/([a-zA-Z0-9]+)[.][a-zA-Z]{3,4}$/.exec(drawing)?.[1] ?? '']) delete sheet.drawing;
+  }
 }
 
 /**

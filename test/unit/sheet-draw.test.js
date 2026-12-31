@@ -53,7 +53,7 @@ const range = { r0: 0, c0: 0, r1: 4, c1: 3 };
 /** The parts the edits wrote name the real namespaces (Excel refuses the file otherwise). */
 async function checkNamespaces(bytes) {
   const zip = await JSZip.loadAsync(bytes);
-  for (const name of Object.keys(zip.files).filter((n) => /worksheets\/sheet|drawing|chart/.test(n) && !n.endsWith('/'))) {
+  for (const name of Object.keys(zip.files).filter((n) => /worksheets\/sheet|drawing|chart/.test(n) && !/(\/|\.vml)$/.test(n))) {
     for (const [, uri] of (await zip.file(name).async('string')).matchAll(/xmlns(?::\w+)?="([^"]*)"/g)) assert.match(uri, /^http:\/\/schemas\./, name);
   }
 }
@@ -496,3 +496,111 @@ test('an object only the drawing part knows (a linked picture, a diagram) blocks
     assert.deepEqual((await save(g)).model.drawingsOf('s1').map((it) => it.anchor.from.r), [21, 3]);
   }
 });
+
+// ----- files of other programs: no prefixes, other prefixes, other part names -----
+
+const { openpyxlBook, withPrefix, renamed } = require('../openpyxl-fixture');
+const text = async (bytes, name) => (await JSZip.loadAsync(bytes)).file(name).async('string');
+const DRAWING = 'xl/drawings/drawing1.xml';
+/** Cells, formats, columns, tables and notes of the first sheet: the same for every way of writing the file. */
+const content = ({ model: m }) => {
+  const { rows, styles } = m.getRows(0, 0, 10);
+  const { images, ...sheet } = m.getMeta().sheets[0];
+  return JSON.parse(JSON.stringify({ rows, styles, sheet, tables: m.objectsOf('s1').tables }));
+};
+/** An edit of the cells and of every object: saved, read back; an untouched drawing keeps its bytes. */
+async function editAll(bytes) {
+  const f = await open(bytes);
+  run(f, { kind: 'setCells', sheetId: 's1', cells: [[2, 1, '99']] });
+  const cells = await save(f);
+  assert.equal(cells.model.cellState('s1', 2, 1).value.v, 99);
+  assert.equal(await text(cells.bytes, DRAWING), await text(bytes, DRAWING), 'the drawing is not written again');
+  assert.deepEqual(seen(cells), seen(f));
+  for (const v of views(f)) {
+    const g = await open(bytes);
+    const other = seen(g).filter((x) => x.name !== v.name);
+    draw(g, { t: 'place', key: v.key, place: place(20, 2, 26, 5) });
+    draw(g, { t: 'alt', key: v.key, text: 'described' });
+    if (v.kind === 'chart') draw(g, { t: 'chart', key: v.key, title: 'Sales', chart: 'line' });
+    draw(g, { t: 'addPicture', mime: 'image/png', data: PNG, name: 'new', place: place(30, 1, 33, 4) });
+    const h = await save(g);
+    assert.deepEqual(seen(h), seen(g));
+    assert.equal(views(h).length, views(f).length + 1);
+    draw(h, { t: 'delete', key: v.key });
+    assert.deepEqual(seen(await save(h)).slice(0, -1), other);
+  }
+}
+
+for (const anchor of ['oneCell', 'twoCell', 'absolute']) {
+  for (const kinds of [['picture'], ['chart'], ['picture', 'chart']]) {
+    test(`a file as openpyxl writes it opens and is edited: ${kinds.join(' and ')}, ${anchor}`, async () => {
+      const bytes = await openpyxlBook({ objects: kinds.map((k) => [k, anchor]) });
+      const f = await open(bytes);
+      assert.deepEqual(f.model.drawingsOf('s1').map((it) => [it.kind, it.anchor.kind]), kinds.map((k) => [k, anchor]));
+      for (const v of views(f)) {
+        if (v.kind === 'chart') assert.deepEqual(v.chart.data.map((s) => [s.key, ...s.values.map((x) => x.y)]), [['North', 10, 11, 12], ['South', 20, 21, 22]]);
+        else assert.match(await S.pictureUri(bytes, f.model.drawingsOf('s1')[0].picture), /^data:image\/png;base64,iVBOR/);
+      }
+      // The first message to the grid has the picture too (its place decides how many rows there are).
+      assert.equal(f.model.getMeta().sheets[0].images.length, anchor !== 'absolute' && kinds.includes('picture') ? 1 : 0);
+      if (anchor !== 'absolute') {
+        run(f, { kind: 'insertRows', sheetId: 's1', at: 0, count: 2 });
+        const g = await save(f);
+        assert.equal(views(g)[0].from.r, 3);
+        assert.deepEqual(seen(g), seen(f));
+      }
+      await editAll(bytes);
+    });
+  }
+}
+
+const both = [['picture', 'oneCell'], ['chart', 'twoCell']];
+for (const [name, edit] of Object.entries({
+  'drawing ns0': { [DRAWING]: withPrefix('ns0') },
+  'drawing xdr, a as ns1, r as ns2, c as ns3': { [DRAWING]: (x) => renamed('c', 'ns3')(renamed('r', 'ns2')(renamed('a', 'ns1')(withPrefix('xdr')(x)))) },
+  'drawing with a namespace declared where it is used': { [DRAWING]: (x) => x.replace(/ xmlns:a="[^"]*"/, '').replace(/<a:(blip|stretch|prstGeom|graphic)(?=[ >])/g, '<a:$1 xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"') },
+  'chart ns0': { 'xl/charts/chart2.xml': (x) => renamed('a', 'ns1')(withPrefix('ns0')(x)) },
+  'r of the sheet as ns0': { 'xl/worksheets/sheet1.xml': renamed('r', 'ns0') },
+  'sheet x': { 'xl/worksheets/sheet1.xml': withPrefix('x') },
+  'all parts x': Object.fromEntries(['xl/worksheets/sheet1.xml', 'xl/sharedStrings.xml', 'xl/styles.xml', 'xl/workbook.xml', 'xl/tables/table1.xml', 'xl/comments/comment1.xml'].map((n) => [n, withPrefix('x')])),
+  'notes x': { 'xl/comments/comment1.xml': withPrefix('x') },
+  'relationships p, properties ap': { 'xl/worksheets/_rels/sheet1.xml.rels': withPrefix('p'), 'xl/_rels/workbook.xml.rels': withPrefix('p'), 'docProps/app.xml': withPrefix('ap') },
+})) {
+  test(`other prefixes: ${name}`, async () => {
+    const usual = await open(await openpyxlBook({ objects: both, table: true, note: 'Checked' }));
+    const bytes = await openpyxlBook({ objects: both, table: true, note: 'Checked', edit });
+    const f = await open(bytes);
+    assert.deepEqual(seen(f), seen(usual));
+    assert.deepEqual(content(f), content(usual));
+    await editAll(bytes);
+  });
+}
+
+test('the notes and the table of an openpyxl file are read (absolute targets, xl/comments/comment1.xml), and the note is edited', async () => {
+  const bytes = await openpyxlBook({ note: 'Checked', table: true });
+  const f = await open(bytes);
+  assert.deepEqual(f.model.objectsOf('s1').tables.map((t) => [t.name, t.range]), [['Months', { r0: 0, c0: 0, r1: 3, c1: 2 }]]);
+  assert.match(JSON.stringify(content(f).rows), /Checked/);
+  run(f, { kind: 'note', sheetId: 's1', r: 1, c: 1, text: 'Looks good' });
+  const g = await save(f);
+  assert.match(JSON.stringify(content(g).rows), /Looks good/);
+  assert.doesNotMatch(JSON.stringify(content(g).rows), /Checked/);
+});
+
+for (const [name, edit, unreadable] of [
+  ['damaged XML', { [DRAWING]: (x) => x.replace('</wsDr>', '') }, true],
+  ['another root', { [DRAWING]: (x) => x.replace(/wsDr/g, 'other') }, true],
+  ['a picture without its relationship', { 'xl/drawings/_rels/drawing1.xml.rels': (x) => x.replace('Id="rId1"', 'Id="rId7"') }, false],
+  ['a drawing element without its relationship', { 'xl/worksheets/sheet1.xml': (x) => x.replace('r:id="rId1"', 'r:id="rId7"') }, false],
+]) {
+  test(`a drawing that cannot be read does not stop the workbook: ${name}`, async () => {
+    const bytes = await openpyxlBook({ objects: both, edit });
+    const f = await open(bytes);
+    assert.equal(content(f).rows.length, 4);
+    if (unreadable) assert.match(blocked(f, { kind: 'drawing', sheetId: 's1', op: { t: 'addPicture', mime: 'image/png', data: PNG, name: '', place: place(1, 1, 3, 3) } }), /cannot read the pictures and charts of this sheet/);
+    run(f, { kind: 'setCells', sheetId: 's1', cells: [[2, 1, '99']] });
+    const g = await save(f);
+    assert.equal(g.model.cellState('s1', 2, 1).value.v, 99);
+    assert.equal(await text(g.bytes, DRAWING), await text(bytes, DRAWING), 'the drawing is kept');
+  });
+}

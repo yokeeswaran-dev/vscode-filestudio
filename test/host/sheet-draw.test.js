@@ -195,3 +195,30 @@ test('inserted rows and a chart: undo past a save, save again; revert shows the 
   });
   assert.deepEqual(seen(back), [1, 'Data!A1:B4']);
 });
+
+for (const [name, prefix] of [['openpyxl (no prefix)', undefined], ['another prefix', 'ns0']]) {
+  test(`a file of another program opens, shows its picture and chart, and is saved: ${name}`, async () => {
+    const { openpyxlBook, withPrefix } = require('../openpyxl-fixture');
+    const DRAWING = 'xl/drawings/drawing1.xml';
+    const text = async (bytes) => (await JSZip.loadAsync(bytes)).file(DRAWING).async('string');
+    const bytes = Buffer.from(await openpyxlBook({ objects: [['picture', 'oneCell'], ['chart', 'oneCell']], table: true, note: 'Checked', edit: prefix ? { [DRAWING]: withPrefix(prefix) } : {} }));
+    const o = await openBook(bytes);
+    const msg = await next(o.panel, () => rows(o.panel));
+    assert.deepEqual(msg.items.map((x) => [x.kind, x.from.r, x.from.c]), [['picture', 1, 4], ['chart', 9, 4]]);
+    assert.deepEqual(Object.values(msg.media), [0]);
+    assert.match(lastOf(o.panel, 'init').meta.sheets[0].images[0].src, /^data:image\/png;base64,iVBOR/);
+    host.createTestApi().answer('editAnyway', 'Edit anyway'); // asked for every file with a chart
+    o.panel.send({ type: 'editAnyway' });
+    await waitFor(() => lastOf(o.panel, 'editState')?.state.editable, 5000, 'editable');
+    const typed = await next(o.panel, () => edit(o, null, { kind: 'setCells', sheetId: 's1', cells: [[1, 1, '77']] }));
+    assert.equal(typed.items[1].chart.data[0].values[0].y, 77);
+    await o.provider.saveCustomDocument(o.doc, token);
+    assert.equal(await text(fs.readFileSync(o.uri.fsPath)), await text(bytes), 'only a cell changed: the drawing keeps its bytes');
+    const moved = await next(o.panel, () => edit(o, { t: 'place', key: msg.items[1].key, place: place(20, 0, 30, 5) }));
+    await o.provider.saveCustomDocument(o.doc, token);
+    const again = await openBook(fs.readFileSync(o.uri.fsPath));
+    const saved = await next(again.panel, () => rows(again.panel));
+    assert.deepEqual(saved.items.map((x) => [x.from, x.ext]), moved.items.map((x) => [x.from, x.ext]));
+    assert.equal(saved.items[1].from.r, 20);
+  });
+}

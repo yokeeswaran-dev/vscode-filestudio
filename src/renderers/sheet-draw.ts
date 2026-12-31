@@ -1382,6 +1382,7 @@ export async function buildDrawingStage(base: Uint8Array, ops: readonly DrawingO
     const root = parseTree(xml, part);
     if (op.t === 'add') {
       const { picture } = op;
+      if (/^[acr]:$/.test(root.prefix)) throw new PatchError(`${part} uses the prefix ${root.prefix} in another way`); // itemXml declares these
       const to = picture ? p.free((k) => `${dir}media/image${k}.${picture.mime.slice(6)}`) : p.free((k) => `${dir}charts/chart${k}.xml`);
       p.set(to, picture ? Buffer.from(picture.data, 'base64') : (op.chart ?? ''));
       await p.addType(to, picture ? picture.mime : CT_CHART, !!picture);
@@ -1406,7 +1407,8 @@ export async function buildDrawingStage(base: Uint8Array, ops: readonly DrawingO
     } else if (op.t === 'place') {
       const places = n.kids.filter((k) => ['from', 'to', 'pos', 'ext'].includes(k.local));
       if (ANCHOR_KINDS[n.local] !== op.anchor.kind || places.length !== 2) throw new PatchError(`${part} has an anchor that is not valid`);
-      p.set(part, splice(xml, [[places[0].start, places[1].end, placeXml(root.prefix, op.anchor)]]));
+      if (places.some((k) => /\sxmlns/.test(xml.slice(k.start, k.open)))) throw new PatchError(`${part} has an anchor with a namespace of its own`);
+      p.set(part, splice(xml, [[places[0].start, places[1].end, placeXml(places[0].prefix, op.anchor)]]));
     } else if (op.t === 'alt') {
       const props = graphicOf(n).props;
       if (!props) throw new PatchError(`${part} has an object without properties`);

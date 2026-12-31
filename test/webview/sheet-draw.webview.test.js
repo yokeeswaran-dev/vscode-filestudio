@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
 const H = require('./harness');
+const { openpyxlBook } = require('../openpyxl-fixture');
 
 const KINDS = [
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize',
@@ -28,6 +29,7 @@ function drawHost(build, opts = {}) {
   const load = () => (loading ||= (async () => {
     let bytes;
     if (typeof build === 'string') bytes = new Uint8Array(fs.readFileSync(build));
+    else if (build instanceof Promise) bytes = await build;
     else {
       const wb = new ExcelJS.Workbook();
       build(wb.addWorksheet('Data'), wb);
@@ -483,6 +485,26 @@ H.suite('sheet: pictures and charts', ({ test }) => {
       await drop();
       assert.equal(host.edits.length, 1);
       near((await shown(view))[0].left, p0.left + 80);
+    });
+  });
+
+  test('D12 the picture and the chart of a file as openpyxl writes it (no prefixes) are shown on their cells and can be moved', (h) => {
+    const host = drawHost(openpyxlBook({ objects: [['picture', 'oneCell'], ['chart', 'oneCell']] }));
+    return h.use(host, {}, async (view) => {
+      await chartDrawn(view, /North/);
+      const g = H.grid(view);
+      const [pic, chart] = await shown(view);
+      assert.deepEqual([pic.alt, pic.ok, chart.chart, chart.ok], ['Picture', true, true, true]);
+      near(pic.w, 200);
+      near(chart.h, 100);
+      for (const [o, r] of [[pic, 1], [chart, 9]]) {
+        const cell = await g.cellXY(r, 4);
+        assert.ok(cell.x > o.left && cell.y > o.top && cell.y - o.top < 20, `the object starts in E${r + 1}`);
+      }
+      const from = { x: pic.left + 20, y: pic.top + 30 };
+      await (await drag(view, from, { x: from.x + 70, y: from.y }))();
+      near((await shown(view))[0].left, pic.left + 70);
+      assert.equal(host.edits.length, 1);
     });
   });
 });
