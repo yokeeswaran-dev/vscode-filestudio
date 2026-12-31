@@ -104,11 +104,12 @@ test('priorities: fonts, borders, number formats and stop-if-true merge as in Ex
   assert.equal(show(b, 3).style.border.bottom.color, '#00FF00');
 });
 
-test('formulas.xlsx: rules with a formula are painted as in Excel (results, functions, arrays, names, other sheets, thresholds, averages)', async () => {
+test('formulas.xlsx: rules with a formula are painted as in Excel (results, functions, arrays, names, other sheets, thresholds, averages)', async (t) => {
   // Not drawn on purpose: cells hidden by a filter count (SUBTOTAL), references made while it runs, functions that are not known,
   // a percentile that is a formula, ROW() as a threshold, and cells on the very edge of a standard deviation.
   const notDrawn = new Set(['row', 'SUBTOTAL(9,$A$2:$A2)>100', 'OFFSET($A2,1,0)>10', 'INDIRECT("A"&ROW())>10', 'CELL("row",$A2)=5', 'percent formula', 'percentile cell', 'icon percentile', 'q stdDev="1"', 'q stdDev="1" equalAverage="1"', '1 stdDev="1"', '1 stdDev="2"', '1 aboveAverage="0" stdDev="1"', '1 stdDev="1" equalAverage="1"']);
   const model = await load('formulas.xlsx');
+  t.mock.method(performance, 'now', () => 0); // the colours are checked here: on a busy PC the time limit for slow rules must not end it
   const want = JSON.parse(fs.readFileSync(path.join(DIR, 'formulas.json'), 'utf8'));
   const colors = { '-': '', R: '#FF0000', G: '#00FF00', B: '#0000FF' };
   const { sheets } = model.getMeta();
