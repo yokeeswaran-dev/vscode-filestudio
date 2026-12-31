@@ -75,6 +75,23 @@ test('a cell draft typed while a save runs keeps its B5 mark: draftPending stays
   assert.ok(events.slice(early).every((e) => !isStep(e)), 'no undo step for a draft');
 });
 
+test('a cell draft typed while a save runs and the next one waits (Auto Save) keeps its mark', async () => {
+  const { uri, doc, events } = await open();
+  await api.pushPackageOps(uri.toString(), [A1('x')]);
+  let second;
+  host.sheetSaveHooks.afterVerify = () => {
+    delete host.sheetSaveHooks.afterVerify;
+    second = doc.save(token);
+    doc.markDraftTyped();
+  };
+  await doc.save(token);
+  await second;
+  assert.equal(doc.draftPending, true);
+  const early = events.length;
+  await tick(400);
+  assert.ok(events.length > early, 'the tab is marked after the saves');
+});
+
 test('Save As: the "Saving" notice names the target file, not the source', async () => {
   host.savingNotice.afterMs = 0;
   const { uri, doc } = await open('source.xlsx');

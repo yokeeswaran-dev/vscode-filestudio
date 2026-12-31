@@ -4079,7 +4079,7 @@ export class SheetDocument implements vscode.CustomDocument {
   }
 
   private markSaved(): void {
-    this.draftPending = this.draftTypedInSave;
+    this.draftPending ||= this.draftTypedInSave;
     this.draftTypedInSave = false;
     this.savedStateId = this.stateId;
     this.divergedFromDisk = false;
@@ -9009,7 +9009,7 @@ export class EngineDocument<T extends FileOutcome> implements vscode.CustomDocum
   }
 
   private markSaved(): void {
-    this.draftPending = this.draftTypedInSave;
+    this.draftPending ||= this.draftTypedInSave;
     this.draftTypedInSave = false;
     this.savedStateId = this.stateId;
     this.divergedFromDisk = false;

@@ -485,6 +485,24 @@ test('a letter typed after the editor sent its text, before the file is written,
   await waitFor(() => file.marks.length >= 3); // the text, and the mark after the save
 });
 
+test('a letter typed while a save writes and the next one waits (Auto Save) keeps the tab marked', async () => {
+  const file = await editing('docx');
+  await edit(file, 'First part');
+  let write;
+  host.sheetSaveHooks.fs = { ...fsp, copyFile: async (...a) => { await new Promise((resolve) => (write = resolve)); return fsp.copyFile(...a); } };
+  const first = file.provider.saveCustomDocument(file.doc, { ...token });
+  await waitFor(() => write);
+  const second = file.provider.saveCustomDocument(file.doc, token);
+  file.panel.send({ type: 'draftTyped' });
+  await tick();
+  write();
+  await Promise.all([first, second]);
+  assert.equal(await hasText('docx', disk(file), 'First part'), true);
+  assert.equal(file.doc.draftPending, true, 'no save has asked the editor for the letter');
+  const { length } = file.marks;
+  await waitFor(() => file.marks.length > length);
+});
+
 test('no dirty mark is sent while a revert runs (VS Code shows the tab clean as soon as it asks for one)', async () => {
   const file = await editing('docx');
   await edit(file, 'Saved');
