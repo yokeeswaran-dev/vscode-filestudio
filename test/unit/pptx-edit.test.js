@@ -416,14 +416,14 @@ test('objects: a placeholder that takes its place from the layout can be moved; 
   await d.roundTrip();
 });
 
-test('groups: the group moves with its children, a child alone is refused but its text can be edited', async () => {
+test('groups: the group moves with its children, a child alone cannot be deleted but its text can be edited', async () => {
   const d = await deck();
   for (const slide of d.slides) {
     const shapes = await d.shapes(slide);
     const child = shapes.find((s) => s.parent && s.text);
     if (!child) continue;
     const group = shapes.find((s) => s.id === child.parent);
-    await assert.rejects(d.op({ kind: 'geometry', slide, items: [{ shape: child.id, x: 1 }] }), refused(/group/));
+    await assert.rejects(d.op({ kind: 'geometry', slide, items: [{ shape: child.id, x: 1 }, { shape: group.id, x: 1 }] }), refused(/items/, 'invalid'));
     await assert.rejects(d.op({ kind: 'shapeDelete', slide, shapes: [child.id] }), refused(/group/));
     await d.op({ kind: 'text', slide, shape: child.id, from: [0, 0], to: [0, 0], text: 'Hi ' });
     await d.op({ kind: 'geometry', slide, items: [{ shape: group.id, w: group.w * 2, h: group.h * 2 }] });
@@ -569,6 +569,344 @@ test('merged cells are not torn apart', async () => {
   assert.deepEqual([(await d.shapes(slide)).find((s) => s.id === shape).rows, (await d.shapes(slide)).find((s) => s.id === shape).columns], [5, 4]);
   const xml = await d.part(slide);
   assert.equal((xml.match(/gridSpan="2"/g) ?? []).length, 2, 'the new row under the first one has the same merged cells');
+  await d.roundTrip();
+});
+
+const TABLE = (rows, columns, cell) => {
+  const text = (r, c) => {
+    const [attrs, t, props = '<a:tcPr/>'] = cell(r, c);
+    return `<a:tc${attrs}><a:txBody><a:bodyPr/><a:lstStyle/>${t.split('\n').map((x) => (x ? `<a:p><a:r><a:rPr b="1"/><a:t>${x}</a:t></a:r></a:p>` : '<a:p/>')).join('')}</a:txBody>${props}</a:tc>`;
+  };
+  const list = (n, f) => Array.from({ length: n }, (_v, i) => f(i)).join('');
+  return `<a:tbl><a:tblPr/><a:tblGrid>${list(columns, (c) => `<a:gridCol w="${(c + 1) * 100001}"><a:extLst><a:ext uri="{9D8B030D-6E8A-4147-A177-3AD203B41FA5}"><a16:colId xmlns:a16="http://schemas.microsoft.com/office/drawing/2014/main" val="${c + 7}"/></a:ext></a:extLst></a:gridCol>`)}</a:tblGrid>${list(rows, (r) => `<a:tr h="100001">${list(columns, (c) => text(r, c))}</a:tr>`)}</a:tbl>`;
+};
+/** slide 5 with another table; `grid()`: the span attributes of every cell ('2x1' = rows x columns, 'h' / 'v' = covered). */
+async function tableDeck(tbl) {
+  const d = await deck(await patched((_zip, change) => change('ppt/slides/slide5.xml', (xml) => xml.replace(/<a:tbl>[\s\S]*?<\/a:tbl>/, tbl))));
+  const slide = d.slides[4];
+  const shape = (await d.shapes(slide)).find((s) => s.kind === 'table').id;
+  const grid = async () =>
+    [...(await d.part(slide)).matchAll(/<a:tr [^>]*>[\s\S]*?<\/a:tr>/g)].map((row) =>
+      [...row[0].matchAll(/<a:tc( [^>]*)?>/g)].map(([, a = '']) => {
+        const n = (name) => /="(\d+)"/.exec(new RegExp(`${name}="\\d+"`).exec(a)?.[0] ?? '')?.[1] ?? '1';
+        return `${/hMerge="1"/.test(a) ? 'h' : ''}${/vMerge="1"/.test(a) ? 'v' : ''}${n('rowSpan')}x${n('gridSpan')}`;
+      }).join(' '),
+    );
+  return Object.assign(d, { target: { slide, shape }, cell: (r, c) => d.plain(slide, shape, [r, c]), grid });
+}
+
+test('merge cells: no text is lost, a merged cell that is touched goes in as a whole; split gives the cells back', async () => {
+  const d = await tableDeck(TABLE(3, 4, (r, c) => ['', r === 1 && c === 1 ? '' : `${r}${c}${r === 0 && c === 0 ? '\nmore' : ''}`]));
+  const { target } = d;
+  await d.op({ kind: 'tableMerge', ...target, range: [0, 0, 1, 1] });
+  assert.deepEqual(await d.grid(), ['2x2 h2x1 1x1 1x1', 'v1x2 hv1x1 1x1 1x1', '1x1 1x1 1x1 1x1']);
+  assert.equal(await d.cell(0, 0), '00\nmore\n01\n10');
+  assert.ok((await d.text(target.slide, target.shape, [0, 0])).every((p) => p.runs[0].bold), 'every piece keeps its format');
+  // Touches the merged cell: 3 rows x 3 columns.
+  await d.op({ kind: 'tableMerge', ...target, range: [1, 1, 2, 2] });
+  assert.deepEqual(await d.grid(), ['3x3 h3x1 h3x1 1x1', 'v1x3 hv1x1 hv1x1 1x1', 'v1x3 hv1x1 hv1x1 1x1']);
+  assert.equal(await d.cell(0, 0), '00\nmore\n01\n10\n02\n12\n20\n21\n22');
+  assert.equal(await d.op({ kind: 'tableMerge', ...target, range: [0, 0, 1, 1] }), null, 'one cell already');
+  await assert.rejects(d.op({ kind: 'tableMerge', ...target, range: [0, 3, 0, 3] }), refused(/two or more/));
+  await assert.rejects(d.op({ kind: 'tableMerge', ...target, range: [0, 3, 9, 3] }), refused(/does not exist/));
+  await assert.rejects(d.op({ kind: 'tableMerge', ...target, range: [1, 1, 0, 1] }), refused(/range/, 'invalid'));
+  await assert.rejects(d.op({ kind: 'tableSplit', ...target, cell: [1, 1], into: 'rows' }), refused(/covered/));
+  const drawn = (await d.engine.read({ kind: 'slide', slide: target.slide })).slide.elements.find((el) => el.id === target.shape);
+  assert.deepEqual([drawn.data[0][0].rowSpan, drawn.data[0][0].colSpan], [3, 3]);
+  await d.op({ kind: 'tableSplit', ...target, cell: [0, 0], into: 'rows' });
+  assert.deepEqual(await d.grid(), Array(3).fill('1x1 1x1 1x1 1x1'));
+  assert.equal(await d.cell(0, 0), '00\nmore\n01\n10\n02\n12\n20\n21\n22');
+  assert.equal(await d.cell(2, 2), '');
+  await d.roundTrip();
+});
+
+test('text under a merged cell of the file stays where it is, and the outer lines of the last cells go on', async () => {
+  const line = (side, color) => `<a:${side} w="12700"><a:solidFill><a:srgbClr val="${color}"/></a:solidFill></a:${side}>`;
+  const cells = [[' gridSpan="2"', 'a'], [' hMerge="1"', 'hidden'], ['', 'c', `<a:tcPr>${line('lnL', '00AA00')}${line('lnR', 'FF0000')}</a:tcPr>`]];
+  const d = await tableDeck(TABLE(2, 3, (r, c) => (r ? ['', 'x', `<a:tcPr anchor="b">${line('lnB', '0000FF')}<a:noFill/></a:tcPr>`] : cells[c])));
+  await d.op({ kind: 'tableMerge', ...d.target, range: [0, 0, 0, 2] });
+  assert.equal(await d.cell(0, 0), 'a\nc');
+  let xml = await d.part(d.target.slide);
+  assert.ok(xml.includes('<a:t>hidden</a:t>'));
+  assert.ok(new RegExp(`<a:tc gridSpan="3">.*?<a:tcPr>${line('lnR', 'FF0000')}</a:tcPr></a:tc>`).test(xml), xml.slice(xml.indexOf('<a:tr'), xml.indexOf('<a:tr') + 900));
+  await d.op({ kind: 'cellStyle', ...d.target, range: [0, 0, 0, 0], fill: 'accent2', anchor: 'middle' });
+  xml = await d.part(d.target.slide);
+  assert.equal((xml.match(/<a:tcPr anchor="ctr">/g) ?? []).length, 3, 'all cells under the merged one');
+  await d.op({ kind: 'cellStyle', ...d.target, range: [1, 1, 1, 2], fill: 'FFEE00' });
+  xml = await d.part(d.target.slide);
+  assert.equal(xml.split(`<a:tcPr anchor="b">${line('lnB', '0000FF')}<a:solidFill><a:srgbClr val="FFEE00"/></a:solidFill></a:tcPr>`).length, 3);
+  await d.op({ kind: 'cellStyle', ...d.target, range: [1, 1, 1, 1], fill: null });
+  const { data } = (await d.engine.read({ kind: 'slide', slide: d.target.slide })).slide.elements.find((el) => el.id === d.target.shape);
+  assert.match(data[1][2].fillColor, /^#ffee00/i);
+  assert.doesNotMatch(data[1][1].fillColor ?? '', /^#ffee00/i);
+  assert.equal(data[0][0].vAlign, 'mid');
+  await d.roundTrip();
+});
+
+test('split a cell into two rows or columns: the others of the row and column span over both', async () => {
+  const d = await tableDeck(TABLE(3, 3, (r, c) => [r === 0 && c < 2 ? [' gridSpan="2"', ' hMerge="1"'][c] : c === 2 && r > 0 ? [' rowSpan="2"', ' vMerge="1"'][r - 1] : '', `${r}${c}`]));
+  const { target } = d;
+  await d.op({ kind: 'tableSplit', ...target, cell: [1, 1], into: 'columns' });
+  assert.deepEqual(await d.grid(), ['1x3 h1x1 h1x1 1x1', '1x1 1x1 1x1 2x1', '1x1 1x2 h1x1 v1x1']);
+  await d.op({ kind: 'tableSplit', ...target, cell: [1, 2], into: 'rows' });
+  assert.deepEqual(await d.grid(), ['1x3 h1x1 h1x1 1x1', '2x1 2x1 1x1 3x1', 'v1x1 v1x1 1x1 v1x1', '1x1 1x2 h1x1 v1x1']);
+  assert.deepEqual([await d.cell(1, 1), await d.cell(1, 2), await d.cell(2, 2), await d.cell(1, 3)], ['11', '', '', '12']);
+  const xml = await d.part(target.slide);
+  assert.deepEqual([...xml.matchAll(/<a:gridCol w="(\d+)"/g)].map((m) => Number(m[1])), [100001, 100001, 100001, 300003]);
+  assert.deepEqual([...xml.matchAll(/<a:tr h="(\d+)"/g)].map((m) => Number(m[1])), [100001, 50001, 50000, 100001]);
+  const ids = [...xml.matchAll(/colId [^>]*val="(\d+)"/g)].map((m) => m[1]);
+  assert.equal(new Set(ids).size, 4);
+  await d.op({ kind: 'tableInsert', ...target, what: 'row', at: 0 });
+  await d.roundTrip();
+});
+
+// ----- groups -----
+
+const nearly = (a, b, by = 0.01) => assert.ok(Math.abs(a - b) <= by, `${a} is about ${b}`);
+const sameBox = (a, b, by) => {
+  for (const k of ['x', 'y', 'w', 'h']) nearly(a[k], b[k], by);
+  nearly(((a.rot - b.rot + 540) % 360) - 180, 0);
+  assert.deepEqual([a.flipH, a.flipV], [b.flipH, b.flipV]);
+};
+
+test('group and ungroup: nothing moves, the ids stay, the order is the one of the top object', async () => {
+  const d = await deck();
+  const slide = d.slides[0];
+  const made = [];
+  for (const [type, x, y] of [['rect', 100, 100], ['ellipse', 300, 150], ['arrow', 50, 400], ['text', 500, 300]]) made.push(...(await d.op({ kind: 'shapeInsert', slide, type, x, y, w: 100, h: 50, text: 'g' })).select.shapes);
+  await d.op({ kind: 'geometry', slide, items: [{ shape: made[0], rot: 30 }, { shape: made[1], rot: 90, flipH: true }] });
+  const before = new Map((await d.shapes(slide)).map((s) => [s.id, s]));
+  const [group] = (await d.op({ kind: 'shapeGroup', slide, shapes: [made[2], made[0], made[1]] })).select.shapes;
+  let now = await d.shapes(slide);
+  assert.deepEqual(now.slice(-5).map((s) => [s.id, s.parent]), [[group, undefined], [made[0], group], [made[1], group], [made[2], group], [made[3], undefined]]);
+  for (const id of made) sameBox(now.find((s) => s.id === id), before.get(id));
+  const box = now.find((s) => s.id === group);
+  nearly(box.x, 50);
+  nearly(box.x + box.w, 375);
+  // The group is turned, mirrored and made larger; ungrouping keeps every object at its place.
+  await d.op({ kind: 'geometry', slide, items: [{ shape: group, rot: 40, flipV: true, w: box.w * 1.5, h: box.h * 1.5 }] });
+  const turnedBoxes = new Map((await d.shapes(slide)).map((s) => [s.id, s]));
+  const free = (await d.op({ kind: 'shapeUngroup', slide, shapes: [group] })).select.shapes;
+  assert.deepEqual(free, made.slice(0, 3));
+  now = await d.shapes(slide);
+  assert.ok(now.every((s) => !s.parent && s.id !== group));
+  for (const id of free) sameBox(now.find((s) => s.id === id), turnedBoxes.get(id));
+  nearly(now.find((s) => s.id === made[0]).rot, 10);
+  await assert.rejects(d.op({ kind: 'shapeUngroup', slide, shapes: [made[0]] }), refused(/Only a group/));
+  await assert.rejects(d.op({ kind: 'shapeGroup', slide, shapes: [made[0]] }), refused(/two or more/));
+  const title = now.find((s) => s.placeholder).id;
+  await assert.rejects(d.op({ kind: 'shapeGroup', slide, shapes: [made[0], title] }), refused(/layout/));
+  await d.roundTrip();
+});
+
+test('an object in a group is moved, sized and turned on the slide; the groups around it fit again, the others stay', async () => {
+  const d = await deck();
+  const slide = d.slides[0];
+  const made = [];
+  for (const [x, y] of [[100, 100], [300, 150], [500, 300], [600, 60]]) made.push(...(await d.op({ kind: 'shapeInsert', slide, type: 'rect', x, y, w: 80, h: 40 })).select.shapes);
+  const [inner] = (await d.op({ kind: 'shapeGroup', slide, shapes: made.slice(0, 2) })).select.shapes;
+  let all = await d.shapes(slide);
+  await d.op({ kind: 'geometry', slide, items: [{ shape: inner, rot: 25, flipH: true, w: all.find((s) => s.id === inner).w * 2, h: all.find((s) => s.id === inner).h * 2 }] });
+  const [outer] = (await d.op({ kind: 'shapeGroup', slide, shapes: [inner, made[2], made[3]] })).select.shapes;
+  await d.op({ kind: 'geometry', slide, items: [{ shape: outer, rot: 310 }] });
+  const before = new Map((await d.shapes(slide)).map((s) => [s.id, s]));
+  assert.ok(before.get(made[0]).move && !before.get(made[0]).arrange);
+  const old = before.get(made[0]);
+  const next = { x: old.x - 420, y: old.y + 33, w: 100, h: 90, rot: (old.rot + 50) % 360 };
+  const change = await d.op({ kind: 'geometry', slide, items: [{ shape: made[0], ...next }] });
+  assert.deepEqual(change.select.shapes, [made[0]]);
+  all = new Map((await d.shapes(slide)).map((s) => [s.id, s]));
+  sameBox(all.get(made[0]), { ...old, ...next });
+  for (const id of made.slice(1)) sameBox(all.get(id), before.get(id));
+  assert.notEqual(all.get(outer).w, before.get(outer).w);
+  // The outer group is as large as what is in it.
+  const xml = await d.part(slide);
+  assert.ok(/<a:chExt cx="[1-9]/.test(xml));
+  assert.equal(await d.op({ kind: 'geometry', slide, items: [{ shape: made[0], x: next.x, y: next.y }] }), null, 'the same place is no change');
+  // What is drawn (the children of a group are drawn in its space) has the size of the object.
+  const drawn = (await d.engine.read({ kind: 'slide', slide })).slide.elements.find((el) => el.id === outer);
+  const child = drawn.elements.find((el) => el.id === made[2]);
+  nearly(child.width, 80, 0.1);
+  await d.roundTrip();
+});
+
+test('what a group would lose is refused: animation, effect, locks, tables', async () => {
+  const d = await deck(await patched((_zip, change) => change('ppt/slides/slide4.xml', (xml) => xml.replace('</p:sld>', '<p:timing><p:tnLst><p:par><p:cTn id="1"><p:childTnLst><p:set><p:cBhvr><p:cTn id="2"/><p:tgtEl><p:spTgt spid="10"/></p:tgtEl></p:cBhvr></p:set></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing></p:sld>').replace(/(<p:cNvPr id="11"[^>]*\/>)/, '$1'))));
+  const slide = d.slides[3];
+  const shapes = await d.shapes(slide);
+  const group = shapes.find((s) => s.kind === 'group');
+  assert.equal(group.id, '10');
+  await assert.rejects(d.op({ kind: 'shapeUngroup', slide, shapes: ['10'] }), refused(/animation/));
+  const picture = shapes.find((s) => s.kind === 'picture').id;
+  await assert.rejects(d.op({ kind: 'shapeGroup', slide, shapes: ['10', picture] }), refused(/animation/));
+  const e = await deck(await patched((_zip, change) => change('ppt/slides/slide4.xml', (xml) => xml.replace(/(<p:grpSpPr>\s*<a:xfrm>\s*<a:off x="[1-9][\s\S]*?<\/a:xfrm>)/, '$1<a:effectLst><a:glow rad="1"/></a:effectLst>'))));
+  await assert.rejects(e.op({ kind: 'shapeUngroup', slide, shapes: ['10'] }), refused(/effect/));
+  const table = (await d.shapes(d.slides[4])).find((s) => s.kind === 'table').id;
+  const [box] = (await d.op({ kind: 'shapeInsert', slide: d.slides[4], type: 'rect', x: 1, y: 1, w: 9, h: 9 })).select.shapes;
+  await assert.rejects(d.op({ kind: 'shapeGroup', slide: d.slides[4], shapes: [table, box] }), refused(/table/));
+});
+
+// ----- copy to another slide -----
+
+const copy = (d, slide, shapes, clip = 'c1') => d.engine.read({ kind: 'copy', slide, shapes, clip });
+
+test('paste on another slide: pictures are shared, a chart gets its own parts, all ids are free', async () => {
+  const d = await deck();
+  const [first, , , pictures] = d.slides;
+  const chartSlide = await (async () => {
+    for (const s of d.slides) if ((await d.shapes(s)).some((x) => x.kind === 'chart')) return s;
+    return null;
+  })();
+  assert.ok(chartSlide);
+  const old = await d.shapes(first);
+  const from = await d.shapes(pictures);
+  const [picture, group] = [from.find((s) => s.kind === 'picture'), from.find((s) => s.kind === 'group')];
+  assert.deepEqual(await copy(d, pictures, [picture.id, group.id]), { count: 2 });
+  const change = await d.op({ kind: 'shapePaste', slide: first, clip: 'c1', dx: 0, dy: 0 });
+  assert.deepEqual([change.select.slide, change.select.shapes.length, change.touched], [first, 2, [first]]);
+  let now = await d.shapes(first);
+  assert.equal(new Set(now.map((s) => s.id)).size, now.length);
+  const pasted = now.find((s) => s.kind === 'picture');
+  sameBox(pasted, picture);
+  assert.equal(now.length, old.length + 1 + 1 + from.filter((s) => s.parent).length);
+  let built = await d.build();
+  assert.deepEqual(built.parts.added, [], 'the picture is not stored twice');
+  const drawn = (await d.engine.read({ kind: 'slide', slide: first })).slide.elements.find((el) => el.id === pasted.id);
+  assert.match(drawn.base64, /^data:image/);
+  const chart = (await d.shapes(chartSlide)).find((s) => s.kind === 'chart');
+  await copy(d, chartSlide, [chart.id], 'c2');
+  await d.op({ kind: 'shapePaste', slide: first, clip: 'c2', dx: 3, dy: 4 });
+  built = await d.build();
+  assert.ok(built.parts.added.some((n) => /charts\/chart\d+\.xml$/.test(n)) , JSON.stringify(built.parts.added));
+  now = await d.shapes(first);
+  nearly(now.find((s) => s.kind === 'chart').x, chart.x + 3);
+  await assert.rejects(d.op({ kind: 'shapePaste', slide: first, clip: 'c1', dx: 0, dy: 0 }), refused(/Copy them again/));
+  await d.roundTrip();
+});
+
+test('cut and paste: the objects come back with their picture and chart, also after the slide they were on is gone', async () => {
+  const d = await deck();
+  const [first, , , pictures] = d.slides;
+  let chartSlide;
+  for (const s of d.slides) if ((await d.shapes(s)).some((x) => x.kind === 'chart')) chartSlide ??= s;
+  const picture = (await d.op({ kind: 'pictureInsert', slide: pictures, data: PNG, x: 5, y: 6, w: 40, h: 30, alt: 'cut' })).select.shapes[0];
+  await copy(d, pictures, [picture]);
+  await d.op({ kind: 'shapeDelete', slide: pictures, shapes: [picture] });
+  assert.deepEqual((await d.build()).parts.added, []);
+  await d.op({ kind: 'shapePaste', slide: first, clip: 'c1', dx: 0, dy: 0 });
+  await d.op({ kind: 'shapePaste', slide: first, clip: 'c1', dx: 14, dy: 14 });
+  assert.equal((await d.build()).parts.added.length, 1, 'one picture for both');
+  const chart = (await d.shapes(chartSlide)).find((s) => s.kind === 'chart').id;
+  await copy(d, chartSlide, [chart], 'c2');
+  await d.op({ kind: 'slideDelete', slides: [chartSlide] });
+  await d.op({ kind: 'shapePaste', slide: first, clip: 'c2', dx: 0, dy: 0 });
+  const el = (await d.engine.read({ kind: 'slide', slide: first })).slide.elements.find((x) => x.type === 'chart');
+  assert.ok(el.data.length > 0);
+  await d.roundTrip();
+});
+
+test('links on a pasted object: web address, slide, a slide that is gone; a line leaves the object it was attached to', async () => {
+  const RELS = 'ppt/slides/_rels/slide3.xml.rels';
+  const T = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const bytes = await patched(async (_zip, change) => {
+    await change(RELS, (xml) => xml.replace('</Relationships>', `<Relationship Id="rId71" Type="${T}/hyperlink" Target="https://example.com/?a=1&amp;b=2" TargetMode="External"/><Relationship Id="rId72" Type="${T}/slide" Target="slide2.xml"/></Relationships>`));
+    await change('ppt/slides/slide3.xml', (xml) =>
+      xml
+        .replace('<p:sld ', '<p:sld xmlns:zz="urn:zz" ')
+        .replace(/<\/p:spTree>/, `${[['801', 'rId71', ''], ['802', 'rId72', ' action="ppaction://hlinksldjump"']].map(([id, r, a]) => `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="L${id}"><a:hlinkClick r:id="${r}"${a}/><a:extLst><a:ext uri="{X}"><zz:own v="1"/></a:ext></a:extLst></p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="1" y="1"/><a:ext cx="99999" cy="99999"/></a:xfrm></p:spPr></p:sp>`).join('')}<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="803" name="C"/><p:cNvCxnSpPr><a:stCxn id="801" idx="1"/><a:endCxn id="10" idx="2"/></p:cNvCxnSpPr><p:nvPr/></p:nvCxnSpPr><p:spPr><a:xfrm><a:off x="1" y="1"/><a:ext cx="99999" cy="99999"/></a:xfrm></p:spPr></p:cxnSp></p:spTree>`));
+  });
+  const d = await deck(bytes);
+  const [first, second, third] = d.slides;
+  await copy(d, third, ['801', '802', '803']);
+  const ids = (await d.op({ kind: 'shapePaste', slide: first, clip: 'c1', dx: 0, dy: 0 })).select.shapes;
+  let xml = await d.part(first);
+  assert.equal(xml.includes(`<a:stCxn id="${ids[0]}" idx="1"/></p:cNvCxnSpPr>`), true, 'one end follows the copy, the other is free');
+  assert.equal((xml.match(/<p:sp xmlns:zz="urn:zz">/g) ?? []).length, 2);
+  const rels = await d.part('ppt/slides/_rels/slide1.xml.rels');
+  assert.match(rels, /Target="https:\/\/example\.com\/\?a=1&amp;b=2" TargetMode="External"/);
+  assert.match(rels, /relationships\/slide" Target="slide2\.xml"/);
+  await d.op({ kind: 'slideDelete', slides: [second] });
+  const [, dead] = (await d.op({ kind: 'shapePaste', slide: first, clip: 'c1', dx: 9, dy: 9 })).select.shapes;
+  xml = await d.part(first);
+  assert.match(xml, new RegExp(`<p:cNvPr id="${dead}"[^>]*><a:hlinkClick r:id="" action="ppaction://noaction"/>`));
+  await d.roundTrip();
+});
+
+test('a placeholder on a slide with another layout becomes an object of its own that looks the same', async () => {
+  const d = await deck();
+  const [first, second, third] = d.slides;
+  const body = (await d.shapes(second)).find((s) => s.text && s.placeholder && s.placeholder !== 'title');
+  const old = await d.text(second, body.id);
+  await copy(d, second, [body.id]);
+  const [id] = (await d.op({ kind: 'shapePaste', slide: first, clip: 'c1', dx: 0, dy: 0 })).select.shapes;
+  const now = (await d.shapes(first)).find((s) => s.id === id);
+  assert.equal(now.placeholder, undefined);
+  sameBox(now, body);
+  const look = (list) => list.map((p) => [p.text, p.level, p.bullet, p.align, p.runs.map((r) => [r.text, r.size, r.font, r.color, r.bold])]);
+  assert.deepEqual(look(await d.text(first, id)), look(old));
+  const el = async (slide, shape) => (await d.engine.read({ kind: 'slide', slide })).slide.elements.find((x) => x.id === shape && !x.layout);
+  assert.equal((await el(first, id)).vAlign, (await el(second, body.id)).vAlign);
+  // The same layout: the title is taken there, so the copy is an object too; on a slide without one it stays a title.
+  const title = (await d.shapes(second)).find((s) => s.placeholder === 'title');
+  await copy(d, second, [title.id]);
+  const same = d.engine.model().slides.filter((s) => s.id !== second && s.layout === d.engine.model().slides[1].layout).map((s) => s.id)[0] ?? (await d.op({ kind: 'slideAdd', after: second, layout: d.engine.model().slides[1].layout })).select.slide;
+  const [taken] = (await d.op({ kind: 'shapePaste', slide: same, clip: 'c1', dx: 0, dy: 0 })).select.shapes;
+  assert.equal((await d.shapes(same)).find((s) => s.id === taken).placeholder, undefined);
+  await d.op({ kind: 'shapeDelete', slide: same, shapes: (await d.shapes(same)).filter((s) => s.placeholder === 'title').map((s) => s.id) });
+  const [kept] = (await d.op({ kind: 'shapePaste', slide: same, clip: 'c1', dx: 0, dy: 0 })).select.shapes;
+  assert.equal((await d.shapes(same)).find((s) => s.id === kept).placeholder, 'title');
+  assert.ok(third);
+  await d.roundTrip();
+});
+
+// ----- text position, crop -----
+
+test('the text of a shape stands at the top, in the middle or at the bottom', async () => {
+  const d = await deck();
+  const slide = d.slides[0];
+  const [title] = await d.shapes(slide);
+  const [box, line] = [...(await d.op({ kind: 'shapeInsert', slide, type: 'rect', x: 1, y: 1, w: 90, h: 90, text: 'x' })).select.shapes, ...(await d.op({ kind: 'shapeInsert', slide, type: 'line', x: 1, y: 1, w: 90, h: 90 })).select.shapes];
+  await d.op({ kind: 'textAnchor', slide, shapes: [title.id, box], anchor: 'bottom' });
+  const el = async (id) => (await d.engine.read({ kind: 'slide', slide })).slide.elements.find((x) => x.id === id && !x.layout);
+  assert.deepEqual([(await el(title.id)).vAlign, (await el(box)).vAlign], ['down', 'down']);
+  assert.equal(await d.op({ kind: 'textAnchor', slide, shapes: [box], anchor: 'bottom' }), null);
+  await d.op({ kind: 'textAnchor', slide, shapes: [box], anchor: 'top' });
+  assert.equal((await el(box)).vAlign, 'up');
+  await assert.rejects(d.op({ kind: 'textAnchor', slide, shapes: [line], anchor: 'top' }), refused(/no text/));
+  await d.roundTrip();
+});
+
+test('crop: what stays of the picture does not move or change its size, also turned and mirrored', async () => {
+  const d = await deck();
+  const slide = d.slides[0];
+  const [id] = (await d.op({ kind: 'pictureInsert', slide, data: PNG, x: 100, y: 100, w: 200, h: 100 })).select.shapes;
+  const shape = async () => (await d.shapes(slide)).find((s) => s.id === id);
+  assert.deepEqual((await shape()).crop, { l: 0, t: 0, r: 0, b: 0 });
+  await d.op({ kind: 'pictureCrop', slide, shape: id, crop: { l: 0.25, b: 0.5 } });
+  let now = await shape();
+  assert.deepEqual([now.x, now.y, now.w, now.h, now.crop], [150, 100, 150, 50, { l: 0.25, t: 0, r: 0, b: 0.5 }]);
+  assert.match(await d.part(slide), /<a:blip r:embed="[^"]+"\/><a:srcRect l="25000" b="50000"\/><a:stretch>/);
+  assert.equal(await d.op({ kind: 'pictureCrop', slide, shape: id, crop: { l: 0.25 } }), null);
+  await d.op({ kind: 'pictureCrop', slide, shape: id, crop: null });
+  now = await shape();
+  assert.deepEqual([now.x, now.y, now.w, now.h], [100, 100, 200, 100]);
+  assert.equal((await d.part(slide)).includes('srcRect l'), false);
+  // Mirrored: the left side of the picture is on the right.
+  await d.op({ kind: 'geometry', slide, items: [{ shape: id, flipH: true }] });
+  await d.op({ kind: 'pictureCrop', slide, shape: id, crop: { l: 0.25 } });
+  now = await shape();
+  assert.deepEqual([now.x, now.w], [100, 150]);
+  await d.op({ kind: 'pictureCrop', slide, shape: id, crop: null });
+  // Turned by 90 degrees: the top of the picture is on the right.
+  await d.op({ kind: 'geometry', slide, items: [{ shape: id, flipH: false, rot: 90 }] });
+  await d.op({ kind: 'pictureCrop', slide, shape: id, crop: { t: 0.5 } });
+  now = await shape();
+  nearly(now.x + now.w / 2, 175);
+  nearly(now.y + now.h / 2, 150);
+  await assert.rejects(d.op({ kind: 'pictureCrop', slide, shape: id, crop: { t: 0.6, b: 0.6 } }), refused(/Nothing of the picture/));
+  await assert.rejects(d.op({ kind: 'pictureCrop', slide, shape: id, crop: { t: 1 } }), refused(/\(t\)/, 'invalid'));
+  const [title] = await d.shapes(slide);
+  await assert.rejects(d.op({ kind: 'pictureCrop', slide, shape: title.id, crop: { t: 0.1 } }), refused(/not a picture/));
   await d.roundTrip();
 });
 
@@ -779,7 +1117,7 @@ test('random edits: every state can be saved and read back, undo of everything g
       const slide = pick(slides);
       const shapes = await d.shapes(slide);
       const top = shapes.filter((s) => !s.parent).map((s) => s.id);
-      const kind = pick(['text', 'text', 'text', 'format', 'paragraph', 'notes', 'slideAdd', 'slideDuplicate', 'slideDelete', 'slideMove', 'geometry', 'shapeDelete', 'shapeDuplicate', 'shapeOrder', 'shapeInsert', 'pictureInsert', 'shapeStyle', 'tableInsert', 'replaceAll']);
+      const kind = pick(['text', 'text', 'text', 'format', 'paragraph', 'notes', 'slideAdd', 'slideDuplicate', 'slideDelete', 'slideMove', 'geometry', 'shapeDelete', 'shapeDuplicate', 'shapeOrder', 'shapeInsert', 'pictureInsert', 'shapeStyle', 'tableInsert', 'replaceAll', 'tableMerge', 'tableSplit', 'cellStyle', 'textAnchor', 'shapePaste', 'shapePaste', 'shapeGroup', 'shapeUngroup', 'childMove', 'pictureCrop']);
       let op = { kind, slide };
       if (['text', 'format', 'paragraph'].includes(kind)) {
         const shape = pick(shapes.filter((s) => s.text));
@@ -803,6 +1141,20 @@ test('random edits: every state can be saved and read back, undo of everything g
       else if (kind === 'shapeInsert') Object.assign(op, { type: pick(['text', 'ellipse', 'arrow']), x: 1, y: 2, w: 30, h: 40, text: 'n' });
       else if (kind === 'pictureInsert') Object.assign(op, { data: PNG, x: 1, y: 2, w: 30, h: 40 });
       else if (kind === 'replaceAll') op = { kind, query: { text: pick(['e', 'the']) }, text: pick(['E', '']) };
+      else if (['tableMerge', 'cellStyle'].includes(kind)) Object.assign(op, { shape: shapes.find((s) => s.kind === 'table')?.id ?? '', range: [random(2), random(2), 1 + random(3), 1 + random(3)], ...(kind === 'cellStyle' ? { fill: 'accent3' } : {}) });
+      else if (kind === 'tableSplit') Object.assign(op, { shape: shapes.find((s) => s.kind === 'table')?.id ?? '', cell: [random(4), random(4)], into: pick(['rows', 'columns']) });
+      else if (kind === 'textAnchor') Object.assign(op, { shapes: [pick(shapes)?.id ?? ''], anchor: pick(['top', 'middle', 'bottom']) });
+      else if (kind === 'shapePaste') {
+        const other = pick(slides);
+        const free = (await d.shapes(other)).filter((s) => !s.parent).map((s) => s.id);
+        const got = free.length ? await copy(d, other, [pick(free), pick(free)], 'z').catch((err) => assert.equal(err.name, 'EngineRefusal')) : undefined;
+        if (!got) continue;
+        if (random(2)) await d.op({ kind: 'slideDuplicate', slides: [other] });
+        Object.assign(op, { clip: 'z', dx: random(20), dy: 0 });
+      } else if (kind === 'shapeGroup') Object.assign(op, { shapes: [pick(top) ?? '', pick(top) ?? '', pick(top) ?? ''] });
+      else if (kind === 'shapeUngroup') Object.assign(op, { shapes: [shapes.find((s) => s.kind === 'group' && !s.parent)?.id ?? ''] });
+      else if (kind === 'childMove') op = { kind: 'geometry', slide, items: [{ shape: shapes.find((s) => s.parent)?.id ?? '', x: random(400), rot: random(360) }] };
+      else if (kind === 'pictureCrop') Object.assign(op, { shape: shapes.find((s) => s.kind === 'picture')?.id ?? '', crop: pick([null, { l: random(9) / 20, b: 0.1 }]) });
       else if (kind === 'tableInsert') Object.assign(op, { shape: shapes.find((s) => s.kind === 'table')?.id ?? '', what: pick(['row', 'column']), at: 1 });
       else Object.assign(op, { shapes: [pick(top) ?? ''], ...(kind === 'shapeDuplicate' ? { dx: 5, dy: 5 } : {}), ...(kind === 'shapeStyle' ? { line: 'FF0000' } : {}) });
       try {

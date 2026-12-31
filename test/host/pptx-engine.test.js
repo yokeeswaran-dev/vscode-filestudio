@@ -83,6 +83,39 @@ test('edit, save, open again: only the touched parts of the file differ, the .ba
   a.close();
 });
 
+test('copy to another slide, group, cells, text place, crop: saved, open again; undo of all gives the old parts', async () => {
+  const S = (i) => `ppt/slides/slide${i}.xml`;
+  const a = await open(SAMPLE);
+  await a.start();
+  assert.deepEqual((await a.read({ kind: 'copy', slide: S(4), shapes: ['20'], clip: 'c1' })).result, { count: 1 });
+  for (const op of [
+    { kind: 'shapeDelete', slide: S(4), shapes: ['20'] }, // cut: the copy is still there
+    { kind: 'shapePaste', slide: SLIDE, clip: 'c1', dx: 0, dy: 0 },
+    { kind: 'shapeGroup', slide: S(3), shapes: ['10', '11'] },
+    { kind: 'tableMerge', slide: S(5), shape: '10', range: [1, 0, 1, 1] },
+    { kind: 'cellStyle', slide: S(5), shape: '10', range: [2, 0, 2, 1], fill: 'FF0000', anchor: 'bottom' },
+    { kind: 'textAnchor', slide: S(3), shapes: ['12'], anchor: 'top' },
+    { kind: 'pictureCrop', slide: S(4), shape: '21', crop: { l: 0.25 } },
+  ]) assert.equal((await a.edit(op)).accepted, true, JSON.stringify(op));
+  const refused = await a.edit({ kind: 'shapePaste', slide: SLIDE, clip: 'other', dx: 0, dy: 0 });
+  assert.equal(refused.accepted, false);
+  await a.save();
+
+  const b = await openUri(a.uri);
+  await b.start();
+  const shapes = async (i) => (await b.read({ kind: 'slide', slide: S(i) })).result.shapes;
+  assert.equal((await shapes(1)).filter((x) => x.kind === 'picture').length, 1);
+  assert.deepEqual((await shapes(4)).filter((x) => x.kind === 'picture').map((x) => [x.id, x.crop.l]), [['21', 0.25]]);
+  const group = (await shapes(3)).find((x) => x.kind === 'group');
+  assert.deepEqual((await shapes(3)).filter((x) => x.parent === group.id).map((x) => x.id), ['10', '11']);
+  b.close();
+
+  assert.equal(a.edits.length, 7);
+  for (const e of a.edits.reverse()) await e.undo();
+  assert.deepEqual(await parts(await a.save()), await parts(SAMPLE));
+  a.close();
+});
+
 test('a file with a signature or a macro is only viewed, with the reason', async () => {
   const zip = await JSZip.loadAsync(SAMPLE);
   zip.file('_xmlsignatures/origin.sigs', '');

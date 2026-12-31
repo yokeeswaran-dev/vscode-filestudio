@@ -768,3 +768,329 @@ H.suite('pptx editor: small panels, slow host, other slides', ({ test }) => {
       }));
   }
 });
+
+/** 'copy' or 'cut' where the focus is; `pasteCopied` pastes what it put in the clipboard. */
+const copyKey = async (v, type) => {
+  await v.eval((type) => {
+    window.__clip = new DataTransfer();
+    document.activeElement.dispatchEvent(new ClipboardEvent(type, { clipboardData: window.__clip, bubbles: true, cancelable: true }));
+  }, type);
+  await v.settle();
+};
+const pasteCopied = async (v) => {
+  await v.eval(() => document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: window.__clip, bubbles: true, cancelable: true })));
+  await calm(v);
+};
+const flash = (v) => v.eval(() => { const el = document.querySelector('.pptx-flash'); return el.hidden ? '' : el.innerText; });
+const live = (v) => v.eval(() => [...document.querySelectorAll('[aria-live]')].map((x) => x.textContent).join(' | '));
+const menu = (v) => v.eval(() => [...document.querySelectorAll('.pptx-menu [role^="menuitem"]')].map((x) => (x.getAttribute('aria-label') || x.textContent).trim()));
+const middle = (v, sel) => v.eval((sel) => { const r = document.querySelector(sel).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; }, sel);
+const shiftClick = async (v, id, cell) => {
+  const r = await place(v, id, cell);
+  await v.page.keyboard.down('Shift');
+  await v.page.mouse.click(r.cx, r.cy);
+  await v.page.keyboard.up('Shift');
+  await v.settle();
+};
+
+H.suite('pptx editor: copy to other slides, groups, cells, crop (S1 - S6)', ({ test }) => {
+  test('copy, cut and paste on another slide: a picture and a group; one step each; saved', (h) =>
+    edit(h, { slide: 4 }, async (v, host) => {
+      await click(v, '20');
+      await shiftClick(v, '12');
+      await copyKey(v, 'copy');
+      assert.match(await live(v), /2 objects copied/);
+      await pasteCopied(v);
+      let file = await saved(host);
+      const twin = (await file.shapes(S(4))).filter((x) => x.kind === 'picture').at(-1);
+      near(twin.x, 494, 0.01);
+      await press(v, 'Control+z');
+      await calm(v);
+      await go(v, 2);
+      await pasteCopied(v);
+      await pasteCopied(v);
+      file = await saved(host);
+      const pics = (await file.shapes(S(2))).filter((x) => x.kind === 'picture');
+      assert.deepEqual(pics.map((x) => [x.x, x.y]), [[480, 130], [494, 144]]);
+      assert.equal((await file.shapes(S(2))).filter((x) => x.kind === 'group').length, 2);
+      assert.equal((await selected(v)).length, 2, 'the pasted objects are selected');
+      assert.deepEqual(await v.eval(() => [...document.querySelectorAll('.pptx-frame image')].map((x) => /^(data|blob):/.test(x.getAttribute('href') ?? x.getAttribute('xlink:href')))), [true, true], 'the pictures are shown');
+      // Cut: gone here, at the same place there; undo gives it back.
+      const steps = host.done.length;
+      await copyKey(v, 'cut');
+      await calm(v);
+      assert.equal(host.done.length, steps + 1);
+      assert.equal((await (await saved(host)).shapes(S(2))).filter((x) => x.kind === 'picture').length, 1);
+      await go(v, 1);
+      await pasteCopied(v);
+      file = await saved(host);
+      assert.deepEqual((await file.shapes(S(1))).filter((x) => x.kind === 'picture').map((x) => x.x), [494]);
+      await press(v, 'Control+z');
+      await press(v, 'Control+z');
+      await calm(v);
+      file = await saved(host);
+      assert.equal((await file.shapes(S(1))).length, 2);
+      assert.equal((await file.shapes(S(2))).filter((x) => x.kind === 'picture').length, 2);
+    }));
+
+  test('group and ungroup with the keys; an object in a group is moved, sized and reached with the keyboard', (h) =>
+    edit(h, { slide: 3 }, async (v, host) => {
+      const k = await px(v);
+      await click(v, '10');
+      await shiftClick(v, '33');
+      await press(v, 'Control+g');
+      await calm(v);
+      const [group] = await selected(v);
+      let file = await saved(host);
+      assert.equal((await file.shape(S(3), group)).kind, 'group');
+      const before = await place(v, '33');
+      await press(v, 'Enter');
+      assert.deepEqual(await selected(v), ['10'], 'Enter goes into the group');
+      await press(v, 'Tab');
+      assert.deepEqual(await selected(v), ['33']);
+      assert.match(await live(v), /2 of 2 in the group/);
+      await press(v, 'ArrowRight');
+      await press(v, 'ArrowRight');
+      await v.frames(2);
+      near((await place(v, '33')).x, before.x + 10 * k, 1);
+      await calm(v);
+      near((await place(v, '33')).x, before.x + 10 * k, 1);
+      file = await saved(host);
+      near((await file.shape(S(3), '33')).x, 502, 0.01);
+      near((await file.shape(S(3), group)).x, 60, 0.6);
+      const at = await place(v, '10');
+      await click(v, '10');
+      await drag(v, { x: at.cx, y: at.cy }, { x: at.cx + 40 * k, y: at.cy + 20 * k }, ['Alt']);
+      const quick = await place(v, '10');
+      await calm(v);
+      const drawn = await place(v, '10');
+      near(quick.x, drawn.x, 1);
+      near(quick.y, drawn.y, 1);
+      near((await (await saved(host)).shape(S(3), '10')).x, 100, 1.5);
+      const corner = await middle(v, '.pptx-sel [data-hx="1"][data-hy="1"]');
+      await drag(v, corner, { x: corner.x + 24 * k, y: corner.y + 12 * k }, ['Alt']);
+      await calm(v);
+      near((await (await saved(host)).shape(S(3), '10')).w, 144, 2);
+      await press(v, 'Escape');
+      assert.deepEqual(await selected(v), [group]);
+      await press(v, 'Control+Shift+g');
+      await calm(v);
+      assert.deepEqual((await selected(v)).sort(), ['10', '33']);
+      file = await saved(host);
+      assert.equal((await file.shapes(S(3))).some((x) => x.kind === 'group'), false);
+      near((await file.shape(S(3), '33')).rot, 30, 0.01);
+      const steps = host.done.length;
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.equal(host.undone.length, 1);
+      assert.equal(host.done.length, steps - 1);
+      assert.equal((await (await saved(host)).shape(S(3), '33')).parent, group);
+    }));
+
+  test('same size as the first selected object', (h) =>
+    edit(h, { slide: 4 }, async (v, host) => {
+      await click(v, '20');
+      await shiftClick(v, '23');
+      await tool(v, 'arrange');
+      await choose(v, 'Same width and height');
+      await calm(v);
+      const info = await (await saved(host)).shape(S(4), '23');
+      assert.deepEqual([info.w, info.h, info.x], [240, 160, 480]);
+      assert.equal(host.done.length, 1);
+    }));
+
+  test('table cells: select with the mouse and the keys, merge keeps all text, colour, vertical place, split', (h) =>
+    edit(h, { slide: 5 }, async (v, host) => {
+      const first = await saved(host);
+      const [a, b] = [await first.text(S(5), '10', [2, 0]), await first.text(S(5), '10', [2, 1])];
+      await click(v, '10', '2,0');
+      await shiftClick(v, '10', '2,1');
+      assert.equal(await v.eval(() => document.querySelectorAll('.pptx-sel-cells').length), 1);
+      const [c1, c2, mark] = [await place(v, '10', '2,0'), await place(v, '10', '2,1'), await v.eval(() => document.querySelector('.pptx-sel-cells').getBoundingClientRect().width)];
+      near(mark, c1.w + c2.w, 3);
+      await tool(v, 'fill');
+      await choose(v, 'Green');
+      await tool(v, 'align');
+      await choose(v, 'Bottom');
+      await calm(v);
+      await tool(v, 'table');
+      await choose(v, 'Merge cells');
+      await calm(v);
+      let file = await saved(host);
+      const merged = await file.text(S(5), '10', [2, 0]);
+      assert.ok(merged.includes(a) && merged.includes(b), merged);
+      assert.equal((await file.xml(S(5))).split('gridSpan="2"').length, 3);
+      assert.equal(await v.eval(() => document.querySelector('.pptx-frame [data-cell="2,0"]').colSpan), 2);
+      assert.equal(host.done.length, 3);
+      await tool(v, 'align');
+      assert.equal(await v.eval(() => [...document.querySelectorAll('.pptx-menu [aria-checked="true"]')].some((x) => x.textContent.includes('Bottom'))), true);
+      await press(v, 'Escape');
+      await click(v, '10', '2,0');
+      await tool(v, 'table');
+      await choose(v, 'Split the merged cell');
+      await calm(v);
+      file = await saved(host);
+      assert.equal((await file.xml(S(5))).split('gridSpan="2"').length, 2);
+      assert.equal(await file.text(S(5), '10', [2, 0]), merged, 'no text is lost');
+      // The keyboard
+      await click(v, '10', '3,1');
+      await v.page.focus('.pptx-stage');
+      await press(v, 'Alt+Shift+ArrowDown');
+      await press(v, 'Alt+Shift+ArrowRight');
+      assert.match(await live(v), /2 rows and 2 columns of cells/);
+      await tool(v, 'fill');
+      await choose(v, 'No fill');
+      await calm(v);
+      assert.deepEqual(host.ops().at(-1), { kind: 'cellStyle', slide: S(5), shape: '10', range: [3, 1, 4, 2], fill: 'none' });
+      await click(v, '10', '5,2');
+      await tool(v, 'table');
+      assert.ok((await menu(v)).some((x) => x.startsWith('Merge with the cell below')));
+      await choose(v, 'Split into two columns');
+      await calm(v);
+      assert.equal((await (await saved(host)).shape(S(5), '10')).columns, 5);
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.equal((await (await saved(host)).shape(S(5), '10')).columns, 4);
+    }));
+
+  test('colour of a cell while its text is open: the typed text stays, typing goes on; Shift+F10 and a narrow panel', (h) =>
+    edit(h, { slide: 5, width: 420 }, async (v, host) => {
+      const fromMore = async (label, item) => {
+        await v.page.click('.pptx-tools > .fv-more');
+        await v.eval((label) => [...document.querySelectorAll('.fv-menu .fv-menu-item')].find((x) => x.textContent.startsWith(label)).click(), label);
+        await v.frames(2);
+        const r = await v.eval(() => { const b = document.querySelector('.pptx-menu').getBoundingClientRect(); return [b.left >= 0, b.right <= innerWidth, b.bottom <= innerHeight]; });
+        assert.deepEqual(r, [true, true, true]);
+        await choose(v, item);
+      };
+      await open(v, '10', '3,1');
+      await v.page.keyboard.type('AB');
+      await fromMore('Fill', 'Yellow');
+      await calm(v);
+      await v.page.keyboard.type('CD');
+      await calm(v);
+      const file = await saved(host);
+      assert.match(await file.text(S(5), '10', [3, 1]), /ABCD/);
+      assert.equal(host.ops().find((x) => x.kind === 'cellStyle').range.join(), '3,1,3,1');
+      await press(v, 'Escape');
+      await press(v, 'Shift+F10');
+      await v.frames(2);
+      assert.ok((await menu(v)).some((x) => x.startsWith('Split into two rows')), String(await menu(v)));
+      await choose(v, 'Split into two rows');
+      await calm(v);
+      assert.equal((await (await saved(host)).shape(S(5), '10')).rows, 8);
+    }));
+
+  test('text at the top, middle, bottom of an object; superscript and subscript', (h) =>
+    edit(h, { slide: 3 }, async (v, host) => {
+      await click(v, '10');
+      await tool(v, 'align');
+      await choose(v, 'Top');
+      await calm(v);
+      assert.match(await (await saved(host)).xml(S(3)), /anchor="t"/);
+      await open(v, '10');
+      await v.page.keyboard.type('m2');
+      await press(v, 'Shift+ArrowLeft');
+      await press(v, 'Control+.');
+      await calm(v);
+      const script = async () => (await (await saved(host)).paragraphs(S(3), '10')).at(-1).runs.at(-1);
+      let run = await script();
+      assert.deepEqual([run.text, run.script], ['2', 1]);
+      await press(v, 'Control+,');
+      await calm(v);
+      run = await script();
+      assert.deepEqual([run.text, run.script], ['2', -1]);
+      await tool(v, 'size');
+      assert.equal(await v.eval(() => [...document.querySelectorAll('.pptx-menu [aria-checked="true"]')].some((x) => x.textContent.includes('Subscript'))), true);
+      await choose(v, 'Subscript');
+      await calm(v);
+      assert.ok(!(await script()).script);
+    }));
+
+  test('crop: with the mouse, with the keyboard, Escape, the whole picture again; a turned picture', (h) =>
+    edit(h, { slide: 4 }, async (v, host) => {
+      const k = await px(v);
+      const crop = async (id) => (await (await saved(host)).shape(S(4), id)).crop;
+      const start = async (id) => {
+        await click(v, id);
+        await tool(v, 'arrange');
+        await choose(v, 'Crop');
+        await v.page.waitForSelector('.pptx-crop-frame');
+      };
+      await start('20');
+      const at = await middle(v, '.pptx-crop-frame [data-hx="-1"][data-hy="0"]');
+      await drag(v, at, { x: at.x + 60 * k, y: at.y });
+      near((await v.eval(() => document.querySelector('.pptx-crop-frame').getBoundingClientRect().width)) / k, 180, 1.5);
+      await press(v, 'Enter');
+      await calm(v);
+      near((await crop('20')).l, 0.25, 0.01);
+      let info = await (await saved(host)).shape(S(4), '20');
+      near(info.x, 540, 2);
+      near(info.w, 180, 2);
+      assert.equal(host.done.length, 1);
+      // Keys: Escape sends nothing, Enter does.
+      await start('20');
+      await press(v, 'Tab');
+      await press(v, 'ArrowDown');
+      assert.match(await live(v), /Top side, 3 percent cut off/);
+      await press(v, 'Escape');
+      await calm(v);
+      assert.equal(host.done.length, 1);
+      assert.deepEqual(await selected(v), ['20']);
+      await start('20');
+      for (const key of ['Tab', 'Tab', 'ArrowLeft', 'ArrowLeft', 'Control+ArrowLeft', 'Enter']) await press(v, key);
+      await calm(v);
+      near((await crop('20')).r, 11 / 240, 0.001);
+      await tool(v, 'arrange');
+      await choose(v, 'Show the whole picture');
+      await calm(v);
+      info = await (await saved(host)).shape(S(4), '20');
+      assert.deepEqual(info.crop, { l: 0, t: 0, r: 0, b: 0 });
+      near(info.x, 480, 0.1);
+      near(info.w, 240, 0.1);
+      // Turned: the edge that stays is still at its place. Another slide applies the crop.
+      const was = await place(v, '21');
+      await start('21');
+      const mid = await middle(v, '.pptx-crop-view');
+      near(mid.x, was.cx, 1);
+      near(mid.y, was.cy, 1);
+      const h1 = await middle(v, '.pptx-crop-frame [data-hx="1"][data-hy="0"]');
+      const a = (15 * Math.PI) / 180;
+      await drag(v, h1, { x: h1.x - 24 * k * Math.cos(a), y: h1.y - 24 * k * Math.sin(a) });
+      await go(v, 5);
+      await calm(v);
+      near((await crop('21')).r, 0.25, 0.01);
+      assert.equal(await v.eval(() => !!document.querySelector('.pptx-crop')), false);
+    }));
+
+  test('saving while cropping includes the crop; a crop is not lost by a click beside the picture', (h) =>
+    edit(h, { slide: 4 }, async (v, host) => {
+      await click(v, '20');
+      await tool(v, 'arrange');
+      await choose(v, 'Crop');
+      await press(v, 'ArrowRight');
+      await press(v, 'Control+s');
+      await calm(v);
+      near((await (await saved(host)).shape(S(4), '20')).crop.l, 5 / 240, 0.001);
+      await tool(v, 'arrange');
+      await choose(v, 'Crop');
+      await press(v, 'ArrowRight');
+      const away = await place(v, '16');
+      await v.page.mouse.click(away.cx, away.cy);
+      await calm(v);
+      near((await (await saved(host)).shape(S(4), '20')).crop.l, 10 / 240, 0.001);
+    }));
+
+  test('what cannot be done says why: objects inside a group are not copied, one object is no group', (h) =>
+    edit(h, { slide: 4 }, async (v, host) => {
+      await click(v, '12');
+      await press(v, 'Enter');
+      await copyKey(v, 'copy');
+      assert.notEqual(await flash(v), '');
+      await click(v, '20');
+      await press(v, 'Control+g');
+      assert.match(await flash(v), /two or more/);
+      await calm(v);
+      assert.equal(host.done.length, 0);
+    }));
+});

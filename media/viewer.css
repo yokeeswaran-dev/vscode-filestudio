@@ -7864,6 +7864,51 @@ body[data-kind='pptx'] {
   outline-offset: 2px;
 }
 
+/* The cells of a table that a merge, a split or a colour is for. */
+.pptx-sel-cells {
+  outline: 2px solid var(--pptx-mark);
+  outline-offset: -1px;
+  background: color-mix(in srgb, var(--pptx-mark) 12%, transparent);
+}
+
+/* ----- PPTX: cropping a picture ----- */
+.pptx-crop-view,
+.pptx-crop-view > img,
+.pptx-crop-rest,
+.pptx-crop-frame {
+  position: absolute;
+  box-sizing: border-box;
+}
+
+.pptx-crop-view {
+  inset: 0;
+  overflow: hidden;
+}
+
+.pptx-crop-view > img {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+}
+
+.pptx-crop-rest {
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.6);
+}
+
+.pptx-crop-frame {
+  outline: 2px solid var(--pptx-mark);
+  box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.75);
+}
+
+.pptx-crop-frame .pptx-handle {
+  border-radius: 2px;
+}
+
+/* The side the arrow keys move. */
+.pptx-crop-frame .pptx-handle-on {
+  background: var(--pptx-mark);
+}
+
 .pptx-handle,
 .pptx-rotate {
   position: absolute;

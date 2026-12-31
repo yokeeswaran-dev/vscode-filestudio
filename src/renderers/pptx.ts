@@ -2151,6 +2151,19 @@ export interface PptxGeometry {
 
 export type PptxNewShape = 'text' | 'rect' | 'roundRect' | 'ellipse' | 'line' | 'arrow';
 
+export type PptxAnchor = 'top' | 'middle' | 'bottom';
+
+/** Cells of a table: first row, first column, last row, last column. A merged cell that is touched counts as a whole. */
+export type PptxCellRange = [number, number, number, number];
+
+/** What is cut off a picture on each side, as a part of its own size (0.25 = a quarter). */
+export interface PptxCrop {
+  l: number;
+  t: number;
+  r: number;
+  b: number;
+}
+
 /** `was`: the whole text the positions belong to. When the text is another one by now (undo, another panel), they move with it. */
 interface PptxBasedOn {
   was?: string;
@@ -2188,6 +2201,20 @@ export type PptxEditOp =
   /** Inserts one row / column before the index `at` (at = count: at the end), or deletes `count` from `at`. */
   | { kind: 'tableInsert'; slide: string; shape: string; what: 'row' | 'column'; at: number }
   | { kind: 'tableDelete'; slide: string; shape: string; what: 'row' | 'column'; at: number; count: number }
+  /** One cell of all the cells; their texts are put together in it. */
+  | { kind: 'tableMerge'; slide: string; shape: string; range: PptxCellRange }
+  /** A merged cell becomes the cells it was made of (`into` does not matter); another cell becomes two. */
+  | { kind: 'tableSplit'; slide: string; shape: string; cell: [number, number]; into: 'rows' | 'columns' }
+  /** fill: 'none' = no fill, null = back to the table style. */
+  | { kind: 'cellStyle'; slide: string; shape: string; range: PptxCellRange; fill?: PptxColor | null; anchor?: PptxAnchor }
+  /** Where the text stands in its shape. */
+  | { kind: 'textAnchor'; slide: string; shapes: string[]; anchor: PptxAnchor }
+  /** The objects that were copied with the read {kind:'copy', clip}; dx, dy: points beside the old place. */
+  | { kind: 'shapePaste'; slide: string; clip: string; dx: number; dy: number }
+  | { kind: 'shapeGroup'; slide: string; shapes: string[] }
+  | { kind: 'shapeUngroup'; slide: string; shapes: string[] }
+  /** The picture keeps its size and place, only its edges move. A missing side stays; null = the whole picture. */
+  | { kind: 'pictureCrop'; slide: string; shape: string; crop: Partial<PptxCrop> | null }
   /** Every match in the deck in one step. */
   | { kind: 'replaceAll'; query: PptxFindQuery; text: string };
 
@@ -2251,7 +2278,7 @@ export interface PptxShapeInfo {
   alt: string;
   /** Placeholder type ('title', 'body', 'obj', 'pic', …). */
   placeholder?: string;
-  /** Points, not rotated; missing in a group or when the file gives none. */
+  /** Points on the slide (also in a group), not rotated; missing when the file gives none. */
   x?: number;
   y?: number;
   w?: number;
@@ -2263,6 +2290,8 @@ export interface PptxShapeInfo {
   text: boolean;
   /** move, resize, rotate, delete, duplicate, order. */
   arrange: boolean;
+  /** An object in a group: move, resize, rotate. */
+  move?: boolean;
   /** fill and line. */
   style: boolean;
   rows?: number;
@@ -2271,6 +2300,8 @@ export interface PptxShapeInfo {
   fill?: PptxColor;
   line?: PptxColor;
   lineWidth?: number;
+  /** A picture that can be cropped: what is cut off now. */
+  crop?: PptxCrop;
   /** Why something is locked (text for the user). */
   locked?: string;
 }
@@ -2502,6 +2533,8 @@ const RPR_ORDER = ['a:ln', ...FILLS, 'a:effectLst', 'a:effectDag', 'a:highlight'
 const BULLET_KIDS = ['a:buClrTx', 'a:buClr', 'a:buSzTx', 'a:buSzPct', 'a:buSzPts', 'a:buFontTx', 'a:buFont', 'a:buNone', 'a:buAutoNum', 'a:buChar', 'a:buBlip'];
 const PPR_ORDER = ['a:lnSpc', 'a:spcBef', 'a:spcAft', ...BULLET_KIDS, 'a:tabLst', 'a:defRPr', 'a:extLst'];
 const SPPR_ORDER = ['a:xfrm', 'a:custGeom', 'a:prstGeom', ...FILLS, 'a:ln', 'a:effectLst', 'a:effectDag', 'a:scene3d', 'a:sp3d', 'a:extLst'];
+const TCPR_ORDER = ['a:lnL', 'a:lnR', 'a:lnT', 'a:lnB', 'a:lnTlToBr', 'a:lnBlToTr', 'a:cell3D', ...FILLS, 'a:headers', 'a:extLst'];
+const BODYPR_ORDER = ['a:prstTxWarp', 'a:noAutofit', 'a:normAutofit', 'a:spAutoFit', 'a:scene3d', 'a:sp3d', 'a:flatTx', 'a:extLst'];
 const LN_ORDER = [...FILLS, 'a:prstDash', 'a:custDash', 'a:round', 'a:bevel', 'a:miter', 'a:headEnd', 'a:tailEnd', 'a:extLst'];
 
 const colorXml = (color: PptxColor): string => (/^[0-9A-F]{6}$/i.test(color) ? `<a:srgbClr val="${color.toUpperCase()}"/>` : `<a:schemeClr val="${color}"/>`);
@@ -2665,15 +2698,15 @@ class DeckParts {
     return rel && this.has(rel.target) ? this.realName(rel.target) : undefined;
   }
 
-  /** Adds a relationship and returns its id. */
-  addRel(part: string, type: string, target: string): string {
+  /** Adds a relationship and returns its id. `external`: the target is an address, not a part. */
+  addRel(part: string, type: string, target: string, external = false): string {
     const name = relsOf(part);
     const xml = this.text(name) ?? `${XML_HEAD}<Relationships xmlns="${PACKAGE_RELS_NS}"></Relationships>`;
     const root = parseXmlTree(xml);
     let n = 0;
     for (const m of xml.matchAll(/\bId\s*=\s*["']rId(\d{1,9})["']/g)) n = Math.max(n, Number(m[1]));
     const id = `rId${n + 1}`;
-    const rel = `<Relationship Id="${id}" Type="${type.includes(':') ? type : `${REL_NS}/${type}`}" Target="${escAttr(relativeTarget(part, target))}"/>`;
+    const rel = `<Relationship Id="${id}" Type="${type.includes(':') ? type : `${REL_NS}/${type}`}" Target="${escAttr(external ? target : relativeTarget(part, target))}"${external ? ' TargetMode="External"' : ''}/>`;
     this.set(name, splice(xml, [insertInto(xml, root, rel)]));
     return id;
   }
@@ -2753,27 +2786,39 @@ class DeckParts {
   /**
    * Copies a part for a second owner, with the parts below it (a chart with its workbook). Pictures and media, layouts,
    * masters, themes and other slides are shared, as PowerPoint does. `owner`: old -> new name of the parts above.
+   * `from`: the package the part is read from (an earlier state of this one: what was copied before).
    */
-  async copyPart(name: string, owner = new Map<string, string>()): Promise<string> {
+  async copyPart(name: string, owner = new Map<string, string>(), from: DeckParts = this): Promise<string> {
     const known = owner.get(name.toLowerCase());
     if (known) return known;
     const copy = this.freshName(name);
     owner.set(name.toLowerCase(), copy);
-    const text = isTextPart(name) ? this.text(name) : undefined;
-    const data = text ?? (await this.bytes(name));
+    const text = isTextPart(name) ? from.text(name) : undefined;
+    const data = text ?? (await from.bytes(name));
     if (data === undefined) throw new Error(`the part ${name} is missing`);
-    this.add(copy, data, this.contentType(name) ?? 'application/octet-stream');
-    await this.copyRels(name, copy, owner);
+    this.add(copy, data, from.contentType(name) ?? 'application/octet-stream');
+    await this.copyRels(name, copy, owner, from);
     return copy;
   }
 
-  private async copyRels(from: string, to: string, owner: Map<string, string>): Promise<void> {
-    const xml = this.text(relsOf(from));
+  /** The part `name` of an earlier state for one more owner: the same part when it is still here, else a copy (`made`: the ones there are). */
+  async sharePart(name: string, from: DeckParts, made: Map<string, string>): Promise<string> {
+    const key = name.toLowerCase();
+    if (this.has(name) && from.over.get(key)?.data === this.over.get(key)?.data) return this.realName(name);
+    const known = made.get(key);
+    if (known && this.has(known)) return known;
+    const copy = await this.copyPart(from.realName(name), new Map(), from);
+    made.set(key, copy);
+    return copy;
+  }
+
+  private async copyRels(from: string, to: string, owner: Map<string, string>, source: DeckParts): Promise<void> {
+    const xml = source.text(relsOf(from));
     if (xml === undefined) return;
     const edits: Splice[] = [];
     for (const node of parseXmlTree(xml).kids) {
       const rel = readRels(from, src(xml, node))[0];
-      if (!rel || rel.external || !this.has(rel.target)) continue;
+      if (!rel || rel.external || !source.has(rel.target)) continue;
       const retarget = (target: string): void => {
         edits.push({ start: node.start, end: node.openEnd, text: withAttrs(xml.slice(node.start, node.openEnd), { Target: relativeTarget(to, target) }) });
       };
@@ -2783,7 +2828,9 @@ class DeckParts {
       } else if (rel.type === 'comments') {
         edits.push({ start: node.start, end: node.end, text: '' });
       } else if (!SHARED_RELS.has(rel.type)) {
-        retarget(await this.copyPart(this.realName(rel.target), owner));
+        retarget(await this.copyPart(source.realName(rel.target), owner, source));
+      } else if (source !== this) {
+        retarget(await this.sharePart(rel.target, source, owner));
       }
     }
     // Same folder, so the kept relative targets stay right.
@@ -3479,6 +3526,171 @@ function writeBox(xml: string, node: XNode, box: Box): Splice[] {
   return [insertInto(xml, spPr, withAttrs('<a:xfrm>', flags) + off + ext + '</a:xfrm>', spPr.kids[0])];
 }
 
+/** How a group puts its children on the slide (or into the group around it): scaled and mirrored about its middle, then turned. */
+interface GroupSpace {
+  /** Middle of the group, outside and in the space of its children. */
+  x: number;
+  y: number;
+  cx: number;
+  cy: number;
+  sx: number;
+  sy: number;
+  rot: number;
+  flipH: boolean;
+  flipV: boolean;
+}
+
+function groupSpace(xml: string, node: XNode): GroupSpace | undefined {
+  const xfrm = xfrmOf(node);
+  const box = readBox(xml, xfrm);
+  if (!box) return undefined;
+  const off = attrsAt(xml, kid(xfrm, 'a:chOff'));
+  const ext = attrsAt(xml, kid(xfrm, 'a:chExt'));
+  const child = { x: Number(off.x ?? box.x), y: Number(off.y ?? box.y), w: Number(ext.cx ?? box.w), h: Number(ext.cy ?? box.h) };
+  if (!Object.values(child).every(Number.isFinite)) return undefined;
+  return {
+    x: box.x + box.w / 2,
+    y: box.y + box.h / 2,
+    cx: child.x + child.w / 2,
+    cy: child.y + child.h / 2,
+    sx: child.w > 0 && box.w > 0 ? box.w / child.w : 1,
+    sy: child.h > 0 && box.h > 0 ? box.h / child.h : 1,
+    rot: box.rot,
+    flipH: box.flipH,
+    flipV: box.flipV,
+  };
+}
+
+const FULL_TURN = 21600000;
+const turned = (rot: number): number => ((rot % FULL_TURN) + FULL_TURN) % FULL_TURN;
+/** An object that lies on its side (45 to 135 degrees): its width runs along the height of the group. */
+const liesOnSide = (rot: number): boolean => {
+  const a = turned(rot) % (FULL_TURN / 2);
+  return a >= FULL_TURN / 8 && a < (FULL_TURN * 3) / 8;
+};
+const rotated = (x: number, y: number, rot: number): [number, number] => {
+  const a = (rot / 60000) * (Math.PI / 180);
+  return [x * Math.cos(a) - y * Math.sin(a), x * Math.sin(a) + y * Math.cos(a)];
+};
+
+/** The box of a child as it is outside of its group. */
+function outOfGroup(g: GroupSpace, b: Box): Box {
+  const [kx, ky] = liesOnSide(b.rot) ? [g.sy, g.sx] : [g.sx, g.sy];
+  const [w, h] = [b.w * kx, b.h * ky];
+  const [x, y] = rotated((b.x + b.w / 2 - g.cx) * g.sx * (g.flipH ? -1 : 1), (b.y + b.h / 2 - g.cy) * g.sy * (g.flipV ? -1 : 1), g.rot);
+  return { x: g.x + x - w / 2, y: g.y + y - h / 2, w, h, rot: turned(g.rot + (g.flipH !== g.flipV ? -b.rot : b.rot)), flipH: b.flipH !== g.flipH, flipV: b.flipV !== g.flipV };
+}
+
+/** The other way round. */
+function intoGroup(g: GroupSpace, b: Box): Box {
+  const rot = turned((b.rot - g.rot) * (g.flipH !== g.flipV ? -1 : 1));
+  const [kx, ky] = liesOnSide(rot) ? [g.sy, g.sx] : [g.sx, g.sy];
+  const [w, h] = [b.w / kx, b.h / ky];
+  const [x, y] = rotated(b.x + b.w / 2 - g.x, b.y + b.h / 2 - g.y, -g.rot);
+  return { x: g.cx + (x * (g.flipH ? -1 : 1)) / g.sx - w / 2, y: g.cy + (y * (g.flipV ? -1 : 1)) / g.sy - h / 2, w, h, rot, flipH: b.flipH !== g.flipH, flipV: b.flipV !== g.flipV };
+}
+
+/** The spaces of the groups around a shape, the inner one first; undefined when one has no place in the file. */
+function spacesOf(xml: string, shape: ShapeEntry): GroupSpace[] | undefined {
+  const out: GroupSpace[] = [];
+  for (let p = shape.parent; p; p = p.parent) {
+    const space = groupSpace(xml, p.node);
+    if (!space) return undefined;
+    out.push(space);
+  }
+  return out;
+}
+
+/** The upright box around turned boxes, in whole EMU and never flat (a group of size 0 cannot be drawn). */
+function boundsOf(boxes: readonly Box[]): { x: number; y: number; w: number; h: number } {
+  const sides = boxes.map((b) => {
+    const a = (b.rot / 60000) * (Math.PI / 180);
+    const w = Math.abs(b.w * Math.cos(a)) + Math.abs(b.h * Math.sin(a));
+    const h = Math.abs(b.w * Math.sin(a)) + Math.abs(b.h * Math.cos(a));
+    return { l: b.x + b.w / 2 - w / 2, t: b.y + b.h / 2 - h / 2, r: b.x + b.w / 2 + w / 2, b: b.y + b.h / 2 + h / 2 };
+  });
+  const x = Math.round(Math.min(...sides.map((s) => s.l)));
+  const y = Math.round(Math.min(...sides.map((s) => s.t)));
+  return { x, y, w: Math.max(1, Math.round(Math.max(...sides.map((s) => s.r))) - x), h: Math.max(1, Math.round(Math.max(...sides.map((s) => s.b))) - y) };
+}
+
+/** Writes boxes (each in the space it lies in) and fits the groups around them to their children again, as PowerPoint does. */
+function placeShapes(shapes: SlideShapes, boxes: ReadonlyMap<ShapeEntry, Box>): Splice[] {
+  const { xml, list } = shapes;
+  const edits: Splice[] = [];
+  const groups = new Set<ShapeEntry>();
+  for (const [shape, box] of boxes) {
+    edits.push(...writeBox(xml, shape.node, box));
+    for (let p = shape.parent; p; p = p.parent) groups.add(p);
+  }
+  const now = new Map(boxes);
+  // The inner groups first (they start later).
+  for (const g of [...groups].sort((a, b) => b.node.start - a.node.start)) {
+    const space = groupSpace(xml, g.node);
+    const children = list.filter((s) => s.parent === g).map((s) => now.get(s) ?? readBox(xml, xfrmOf(s.node)));
+    if (!space || children.some((b) => b === undefined)) continue; // its own box still puts the children where they are
+    const inner = boundsOf(children as Box[]);
+    const outer = outOfGroup(space, { ...inner, rot: 0, flipH: false, flipV: false });
+    now.set(g, outer);
+    const xfrm = xfrmOf(g.node)!;
+    const el = new XEl(src(xml, xfrm)).remove('a:off', 'a:ext', 'a:chOff', 'a:chExt');
+    el.kids.unshift(
+      { name: 'a:off', xml: `<a:off x="${Math.round(outer.x)}" y="${Math.round(outer.y)}"/>` },
+      { name: 'a:ext', xml: `<a:ext cx="${Math.max(1, Math.round(outer.w))}" cy="${Math.max(1, Math.round(outer.h))}"/>` },
+      { name: 'a:chOff', xml: `<a:chOff x="${inner.x}" y="${inner.y}"/>` },
+      { name: 'a:chExt', xml: `<a:chExt cx="${inner.w}" cy="${inner.h}"/>` },
+    );
+    edits.push({ start: xfrm.start, end: xfrm.end, text: el.toString() });
+  }
+  return edits;
+}
+
+/** Declarations (xmlns:…) a piece of XML needs when it moves from inside `node`'s parents to inside `place` of another XML. */
+function lostNamespaces(xml: string, node: XNode, placeXml: string, place: XNode): Record<string, string> {
+  const binding = (text: string, from: XNode | undefined, prefix: string): string | undefined => {
+    for (let n = from; n; n = n.parent) {
+      const uri = attrsAt(text, n)[`xmlns:${prefix}`];
+      if (uri !== undefined) return uri;
+    }
+    return undefined;
+  };
+  const own = attrsAt(xml, node);
+  const out: Record<string, string> = {};
+  for (const prefix of new Set([...src(xml, node).matchAll(/[<\s]([A-Za-z_][\w.\-]*):[A-Za-z_]/g)].map((m) => m[1]))) {
+    if (prefix === 'xmlns' || prefix === 'xml' || own[`xmlns:${prefix}`] !== undefined) continue;
+    const uri = binding(xml, node.parent, prefix);
+    if (uri !== undefined && uri !== binding(placeXml, place, prefix)) out[`xmlns:${prefix}`] = uri;
+  }
+  return out;
+}
+
+/** `el` gets the attributes it lacks, and for each group of children the ones of `base` when it has none of the group. */
+function inheritInto(el: XEl, base: string, groups: ReadonlyArray<readonly string[]>, order: readonly string[]): void {
+  const from = new XEl(base);
+  const own = attrsOf(el.open);
+  el.attrs(Object.fromEntries(Object.entries(attrsOf(from.open)).filter(([name]) => own[name] === undefined && !name.startsWith('xmlns'))));
+  for (const names of groups) {
+    const more = el.get(...names) ? undefined : from.get(...names);
+    if (more) el.add(more, order);
+  }
+}
+const SPPR_GROUPS = [['a:custGeom', 'a:prstGeom'], ['a:ln'], ['a:effectLst', 'a:effectDag'], ['a:scene3d'], ['a:sp3d']];
+const BODYPR_GROUPS = [['a:prstTxWarp'], ['a:noAutofit', 'a:normAutofit', 'a:spAutoFit'], ['a:scene3d'], ['a:sp3d', 'a:flatTx']];
+const PPR_GROUPS = [['a:lnSpc'], ['a:spcBef'], ['a:spcAft'], ['a:buClrTx', 'a:buClr'], ['a:buSzTx', 'a:buSzPct', 'a:buSzPts'], ['a:buFontTx', 'a:buFont'], ['a:buNone', 'a:buAutoNum', 'a:buChar', 'a:buBlip'], ['a:tabLst']];
+const RPR_GROUPS = [['a:ln'], FILLS, ['a:effectLst', 'a:effectDag'], ['a:highlight'], ['a:uLnTx', 'a:uLn'], ['a:uFillTx', 'a:uFill'], ['a:latin'], ['a:ea'], ['a:cs'], ['a:sym']];
+
+/** One a:lvlNpPr that says what a chain of them says, the first one first. */
+function mergedLevel(chain: readonly string[]): string {
+  const el = new XEl(chain[0]);
+  const run = new XEl('<a:defRPr/>');
+  for (const level of chain) {
+    inheritInto(el, level, PPR_GROUPS, PPR_ORDER);
+    const def = new XEl(level).get('a:defRPr');
+    if (def) inheritInto(run, def, RPR_GROUPS, RPR_ORDER);
+  }
+  return el.remove('a:defRPr').add(run.toString(), PPR_ORDER).toString();
+}
+
 const LOCK_NAMES = ['a:spLocks', 'a:cxnSpLocks', 'a:picLocks', 'a:graphicFrameLocks', 'a:grpSpLocks'];
 function shapeLocks(xml: string, node: XNode): Record<string, string> {
   const props = kid(node, NV_NAMES[node.name] ?? '')?.kids.find((k) => k.name.startsWith('p:cNv') && k.name !== 'p:cNvPr');
@@ -3548,6 +3760,10 @@ function removeAnimations(xml: string, root: XNode, match: (spTgt: XNode) => boo
   }
   return out;
 }
+
+/** Is one of the shapes animated? */
+const isAnimated = (xml: string, root: XNode, ids: ReadonlySet<string>): boolean =>
+  [...walkNodes(root)].some((n) => n.name === 'p:timing' && [...walkNodes(n)].some((t) => ids.has(attrsAt(xml, t).spid ?? '')));
 
 // ----- new shapes -----
 
@@ -3783,8 +3999,11 @@ const PPTX_OPS: ReadonlyArray<PptxEditOp['kind']> = [
   'text', 'format', 'paragraph', 'notes',
   'slideAdd', 'slideDuplicate', 'slideDelete', 'slideMove', 'slideHide', 'slideBackground',
   'geometry', 'shapeDelete', 'shapeDuplicate', 'shapeOrder', 'shapeInsert', 'pictureInsert', 'pictureReplace', 'altText', 'shapeStyle',
-  'tableInsert', 'tableDelete', 'replaceAll',
+  'tableInsert', 'tableDelete', 'tableMerge', 'tableSplit', 'cellStyle', 'textAnchor', 'shapePaste', 'shapeGroup', 'shapeUngroup', 'pictureCrop', 'replaceAll',
 ];
+const ANCHORS = { top: 't', middle: 'ctr', bottom: 'b' } as const;
+/** The least part of a picture that stays when it is cropped. */
+const MIN_CROP = 0.01;
 
 function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
   const o = new OpReader(raw);
@@ -3798,6 +4017,14 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
     return text;
   };
   const was = (): string | undefined => o.opt('was', () => o.text('was'));
+  const range = (): PptxCellRange => {
+    const [r1, c1, r2, c2] = o.list('range', 4, (n) => {
+      if (!Number.isInteger(n) || (n as number) < 0) throw invalid('range');
+      return n as number;
+    });
+    if (c2 === undefined || r2 < r1 || c2 < c1) throw invalid('range');
+    return [r1, c1, r2, c2];
+  };
   switch (kind) {
     case 'text':
       return defined({ kind, ...parseTarget(o), was: was(), from: o.pos('from'), to: o.pos('to'), text: noObject(o.text('text')), style: o.opt('style', () => parseTextStyle(o.object('style'))) });
@@ -3874,6 +4101,34 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
       return { kind, slide: slide(), shape: o.string('shape', 16), what: o.choice('what', ['row', 'column']), at: o.number('at', 0, 10_000, true) };
     case 'tableDelete':
       return { kind, slide: slide(), shape: o.string('shape', 16), what: o.choice('what', ['row', 'column']), at: o.number('at', 0, 10_000, true), count: o.number('count', 1, 10_000, true) };
+    case 'tableMerge':
+      return { kind, slide: slide(), shape: o.string('shape', 16), range: range() };
+    case 'tableSplit':
+      return { kind, slide: slide(), shape: o.string('shape', 16), cell: o.pos('cell'), into: o.choice('into', ['rows', 'columns']) };
+    case 'cellStyle':
+      return defined({
+        kind,
+        slide: slide(),
+        shape: o.string('shape', 16),
+        range: range(),
+        fill: o.nullable('fill', () => o.color('fill', 'none')),
+        anchor: o.opt('anchor', () => o.choice('anchor', ['top', 'middle', 'bottom'])),
+      });
+    case 'textAnchor':
+      return { kind, slide: slide(), shapes: o.strings('shapes'), anchor: o.choice('anchor', ['top', 'middle', 'bottom']) };
+    case 'shapePaste':
+      return { kind, slide: slide(), clip: o.string('clip', 64), dx: point('dx'), dy: point('dy') };
+    case 'shapeGroup':
+    case 'shapeUngroup':
+      return { kind, slide: slide(), shapes: o.strings('shapes') };
+    case 'pictureCrop': {
+      const crop = o.nullable('crop', () => {
+        const c = o.object('crop');
+        const side = (name: string): number | undefined => c.opt(name, () => c.number(name, 0, 1 - MIN_CROP));
+        return defined({ l: side('l'), t: side('t'), r: side('r'), b: side('b') });
+      });
+      return { kind, slide: slide(), shape: o.string('shape', 16), crop: crop ?? null };
+    }
     case 'replaceAll':
       return { kind, query: parseFindQuery(o.object('query')), text: noObject(o.text('text')).replace(/\n/g, '\v') };
   }
@@ -3897,13 +4152,17 @@ interface NewSelection {
 
 const SLIDE_GONE = 'This slide is not in the presentation any more. Nothing was changed.';
 const SHAPE_GONE = 'This object is not on the slide any more. Nothing was changed.';
-const IN_GROUP = 'This object is part of a group. Move, copy or delete the whole group instead.';
+const IN_GROUP = 'This object is part of a group. Copy, delete or order the whole group instead, or ungroup it.';
+const CLIP_GONE = 'The copied objects are not there any more. Copy them again: objects can be pasted only in the presentation they were copied from, while it is open.';
+const NOT_COPIED = 'FileStudio keeps this object as it is. It cannot be copied here.';
 
 class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   readonly ops = PPTX_OPS;
   private readonly outlineCache = new Map<string, { xml: string; notes: string; info: { title: string; hidden: boolean; hasNotes: boolean; locked?: string } }>();
   private readonly masterCache = new Map<string, { xml: string; info: MasterInfo; fonts: { major: string; minor: string } }>();
   private lastSlides = '';
+  /** What was copied last: the presentation as it was then, so a cut object can still be pasted. `shared`: its pictures that were put back. */
+  private clip?: { id: string; parts: DeckParts; slide: string; shapes: string[]; shared: Map<string, string> };
   /** The file as it was opened. */
   private readonly original: DeckParts;
 
@@ -3981,7 +4240,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
 
   async read(raw: Record<string, unknown>): Promise<unknown> {
     const o = new OpReader(raw);
-    switch (o.choice('kind', ['slide', 'text', 'notes', 'find'])) {
+    switch (o.choice('kind', ['slide', 'text', 'notes', 'find', 'copy'])) {
       case 'slide':
         return this.slideView(o.string('slide'), new Set(o.has('known') ? o.strings('known') : []));
       case 'text': {
@@ -3993,6 +4252,8 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
         return { text: this.notesPlain(o.string('slide')) };
       case 'find':
         return this.find(parseFindQuery(o.object('query')));
+      case 'copy':
+        return this.copyToClip(o.string('slide'), o.strings('shapes'), o.string('clip', 64));
     }
   }
 
@@ -4100,8 +4361,8 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     return made;
   }
 
-  private textContext(target: PptxTextTarget, shape: ShapeEntry, xml: string, body: XNode): TextContext {
-    const layoutPart = this.parts.relTarget(target.slide, 'slideLayout');
+  private textContext(target: PptxTextTarget, shape: ShapeEntry, xml: string, body: XNode, parts = this.parts): TextContext {
+    const layoutPart = parts.relTarget(target.slide, 'slideLayout');
     const masterPart = (layoutPart && this.parts.relTarget(layoutPart, 'slideMaster')) || this.masters()[0];
     const master = masterPart ? this.master(masterPart) : { info: { theme: readTheme(''), clrMap: {}, placeholders: [], titleStyle: '', bodyStyle: '', otherStyle: '' }, fonts: { major: '', minor: '' } };
     const markup: PartMarkup = {
@@ -4238,8 +4499,13 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
         const width = Number(attrsAt(xml, ln).w);
         Object.assign(info, defined({ fill: color(spPr), line: color(ln), lineWidth: width > 0 ? width / EMU_PER_PT : undefined }));
       }
-      const box = s.parent ? undefined : this.boxOf(slide, xml, node);
+      const crop = node.name === 'p:pic' ? cropOf(xml, node) : undefined;
+      if (crop) info.crop = crop;
+      const spaces = spacesOf(xml, s);
+      const own = this.boxOf(slide, xml, node);
+      const box = own && spaces?.reduce((b, g) => outOfGroup(g, b), own);
       if (box) {
+        if (s.parent && node.name !== 'mc:AlternateContent') info.move = true;
         const pt = (v: number): number => Math.round((v / EMU_PER_PT) * 1000) / 1000;
         Object.assign(info, { x: pt(box.x), y: pt(box.y), w: pt(box.w), h: pt(box.h), rot: box.rot / 60000, flipH: box.flipH, flipV: box.flipV });
       }
@@ -4248,12 +4514,21 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   }
 
   /** The box of a shape: its own, else the one of its placeholder in the layout or master. */
-  private boxOf(slide: string, xml: string, node: XNode): Box | undefined {
+  private boxOf(slide: string, xml: string, node: XNode, parts = this.parts): Box | undefined {
     const own = readBox(xml, xfrmOf(node));
+    if (own) return own;
+    for (const base of this.placeholderBases(slide, xml, node, parts)) {
+      const box = readBox(base.xml, xfrmOf(base.node));
+      if (box) return box;
+    }
+    return undefined;
+  }
+
+  /** The placeholders of the layout and of the master a placeholder takes its look from. */
+  private placeholderBases(slide: string, xml: string, node: XNode, parts = this.parts): Array<{ node: XNode; xml: string }> {
     const ph = placeholderOf(node);
-    if (own || !ph) return own;
-    const layout = this.parts.relTarget(slide, 'slideLayout');
-    if (!layout) return undefined;
+    const layout = ph && parts.relTarget(slide, 'slideLayout');
+    if (!layout) return [];
     const { type, idx } = attrsAt(xml, ph);
     const find = (part: string, t: string | undefined, i: string | undefined): { node: XNode; xml: string; type?: string } | undefined => {
       let tree: XNode;
@@ -4271,12 +4546,10 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       return hit && { node: hit.n, xml: text, type: hit.a.type };
     };
     const inLayout = find(layout, type, idx);
-    const box = inLayout && readBox(inLayout.xml, xfrmOf(inLayout.node));
-    if (box) return box;
     const master = this.parts.relTarget(layout, 'slideMaster');
     const t = type ?? inLayout?.type ?? 'obj';
-    const inMaster = master && find(master, MASTER_TYPE[t] ?? t, undefined);
-    return inMaster ? readBox(inMaster.xml, xfrmOf(inMaster.node)) : undefined;
+    const inMaster = master ? find(master, MASTER_TYPE[t] ?? t, undefined) : undefined;
+    return [inLayout, inMaster].flatMap((base) => base ?? []);
   }
 
   // ----- changing -----
@@ -4401,6 +4674,31 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       case 'tableDelete':
         this.editTable(op);
         return { label: op.kind === 'tableInsert' ? `Insert Table ${op.what === 'row' ? 'Row' : 'Column'}` : `Delete Table ${op.what === 'row' ? 'Rows' : 'Columns'}`, select: { slide: op.slide, shapes: [op.shape] } };
+      case 'tableMerge':
+        this.mergeCells(op);
+        return { label: 'Merge Cells', select: { slide: op.slide, shapes: [op.shape] } };
+      case 'tableSplit':
+        this.splitCell(op);
+        return { label: 'Split Cell', select: { slide: op.slide, shapes: [op.shape] } };
+      case 'cellStyle':
+        this.styleCells(op);
+        return { label: 'Format Cells', select: { slide: op.slide, shapes: [op.shape] } };
+      case 'textAnchor':
+        this.anchorText(op);
+        return { label: 'Text Position', select: { slide: op.slide, shapes: op.shapes } };
+      case 'shapePaste': {
+        const { clip } = this;
+        if (clip?.id !== op.clip) throw blocked(CLIP_GONE);
+        this.edit(op.slide);
+        return { label: 'Paste Object', select: { slide: op.slide, shapes: await this.copyShapes(clip.parts, clip.slide, clip.shapes, op, clip.shared) } };
+      }
+      case 'shapeGroup':
+        return { label: 'Group Objects', select: { slide: op.slide, shapes: [this.groupShapes(op.slide, op.shapes)] } };
+      case 'shapeUngroup':
+        return { label: 'Ungroup Objects', select: { slide: op.slide, shapes: this.ungroupShapes(op.slide, op.shapes) } };
+      case 'pictureCrop':
+        this.cropPicture(op);
+        return { label: 'Crop Picture', select: { slide: op.slide, shapes: [op.shape] } };
       case 'replaceAll':
         this.replaceAll(op.query, op.text);
         return { label: 'Replace All' };
@@ -4801,12 +5099,17 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     const shapes = this.edit(op.slide);
     const { xml } = shapes;
     const edits: Splice[] = [];
-    this.topShapes(shapes, op.items.map((i) => i.shape));
+    const picked = new Set(op.items.map((i) => this.shape(shapes, i.shape)));
+    for (const shape of picked) for (let p = shape.parent; p; p = p.parent) if (picked.has(p)) throw invalid('items');
+    const boxes = new Map<ShapeEntry, Box>();
     for (const item of op.items) {
-      const { node } = shapes.byId.get(item.shape)!;
+      const shape = shapes.byId.get(item.shape)!;
+      const { node } = shape;
       if (node.name === 'mc:AlternateContent') throw blocked('FileStudio keeps this object as it is. It cannot be moved here.');
-      const old = this.boxOf(op.slide, xml, node);
-      if (!old) throw blocked('This object has no position in the file. It cannot be moved here.');
+      const spaces = spacesOf(xml, shape);
+      const own = this.boxOf(op.slide, xml, node);
+      const old = own && spaces?.reduce((b, g) => outOfGroup(g, b), own);
+      if (!own || !old || !spaces) throw blocked('This object has no position in the file. It cannot be moved here.');
       const emu = (v: number | undefined, was: number): number => (v === undefined || Math.abs(v * EMU_PER_PT - was) < 7 ? was : Math.round(v * EMU_PER_PT));
       const rot = item.rot === undefined ? old.rot : ((Math.round(item.rot * 60000) % 21600000) + 21600000) % 21600000;
       const box: Box = { x: emu(item.x, old.x), y: emu(item.y, old.y), w: emu(item.w, old.w), h: emu(item.h, old.h), rot, flipH: item.flipH ?? old.flipH, flipV: item.flipV ?? old.flipV };
@@ -4814,10 +5117,11 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       const locks = shapeLocks(xml, node);
       const moved = box.x !== old.x || box.y !== old.y;
       const sized = box.w !== old.w || box.h !== old.h;
-      const turned = box.rot !== old.rot;
-      if ((moved && isSet(locks.noMove)) || (sized && isSet(locks.noResize)) || (turned && isSet(locks.noRot))) throw blocked('This object is locked in the presentation.');
+      const isTurned = box.rot !== old.rot;
+      if ((moved && isSet(locks.noMove)) || (sized && isSet(locks.noResize)) || (isTurned && isSet(locks.noRot))) throw blocked('This object is locked in the presentation.');
+      const inner = [...spaces].reverse().reduce((b, g) => intoGroup(g, b), box);
       const table = tableOf(node);
-      if (node.name === 'p:graphicFrame' && (turned || box.flipH !== old.flipH || box.flipV !== old.flipV)) throw blocked('A table or chart cannot be turned.');
+      if (node.name === 'p:graphicFrame' && (isTurned || box.flipH !== old.flipH || box.flipV !== old.flipV)) throw blocked('A table or chart cannot be turned.');
       if (table && sized) {
         // Column widths and row heights are the real size of a table.
         const scale = (nodes: XNode[], attr: string, to: number): void => {
@@ -4833,13 +5137,77 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
             used = end;
           });
         };
-        if (box.w !== old.w) scale(kid(table, 'a:tblGrid')?.kids.filter((k) => k.name === 'a:gridCol') ?? [], 'w', box.w);
-        if (box.h !== old.h) scale(table.kids.filter((k) => k.name === 'a:tr'), 'h', box.h);
+        if (box.w !== old.w) scale(kid(table, 'a:tblGrid')?.kids.filter((k) => k.name === 'a:gridCol') ?? [], 'w', inner.w);
+        if (box.h !== old.h) scale(table.kids.filter((k) => k.name === 'a:tr'), 'h', inner.h);
       }
       if (node.name === 'p:grpSp' && sized && (box.w === 0 || box.h === 0)) throw blocked('A group needs a width and a height.');
-      edits.push(...writeBox(xml, node, box));
+      boxes.set(shape, inner);
     }
-    this.parts.set(op.slide, splice(xml, edits));
+    this.parts.set(op.slide, splice(xml, [...edits, ...placeShapes(shapes, boxes)]));
+  }
+
+  private groupShapes(slide: string, ids: readonly string[]): string {
+    const shapes = this.edit(slide);
+    const { xml, root } = shapes;
+    const picked = this.topShapes(shapes, ids);
+    if (picked.length < 2) throw blocked('Select two or more objects to put them into a group.');
+    const boxes = picked.map(({ node }) => {
+      if (placeholderOf(node)) throw blocked('A title or another field of the slide layout cannot be in a group.');
+      if (tableOf(node)) throw blocked('A table cannot be in a group.');
+      if (isSet(shapeLocks(xml, node).noGrp)) throw blocked('This object is locked against grouping in the presentation.');
+      const box = node.name === 'mc:AlternateContent' ? undefined : readBox(xml, xfrmOf(node));
+      if (!box) throw blocked('FileStudio keeps this object as it is. It cannot be put into a group here.');
+      return box;
+    });
+    if (isAnimated(xml, root, new Set(picked.map((s) => s.id)))) throw blocked('One of these objects has an animation. In a group it would lose it, so FileStudio does not group it.');
+    const id = String(shapes.maxId + 1);
+    const { x, y, w, h } = boundsOf(boxes);
+    const group =
+      `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="${id}" name="Group ${shapes.maxId}"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/>` +
+      `<a:chOff x="${x}" y="${y}"/><a:chExt cx="${w}" cy="${h}"/></a:xfrm></p:grpSpPr>${picked.map((s) => src(xml, s.node)).join('')}</p:grpSp>`;
+    // At the place of the top one, as in PowerPoint.
+    this.parts.set(slide, splice(xml, picked.map(({ node }, i) => ({ start: node.start, end: node.end, text: i === picked.length - 1 ? group : '' }))));
+    return id;
+  }
+
+  private ungroupShapes(slide: string, ids: readonly string[]): string[] {
+    const shapes = this.edit(slide);
+    const { xml, root, spTree } = shapes;
+    const picked = this.topShapes(shapes, ids);
+    if (picked.some((s) => s.node.name !== 'p:grpSp')) throw blocked('Only a group can be ungrouped.');
+    if (isAnimated(xml, root, new Set(ids))) throw blocked('This group has an animation that would be lost, so FileStudio does not ungroup it.');
+    const out: string[] = [];
+    const edits = picked.map((group): Splice => {
+      const { node } = group;
+      if (isSet(shapeLocks(xml, node).noUngrp)) throw blocked('This group is locked in the presentation.');
+      const props = kid(node, 'p:grpSpPr');
+      if (props?.kids.some((k) => (/^a:effect(?:Lst|Dag)$/.test(k.name) && k.kids.length > 0) || k.name === 'a:scene3d')) throw blocked('This group has an effect (such as a shadow) that would be lost, so FileStudio does not ungroup it.');
+      const space = groupSpace(xml, node);
+      const fill = props?.kids.find((k) => FILLS.includes(k.name));
+      const children = shapes.list.filter((s) => s.parent === group);
+      const text = children.map((s) => {
+        const own = s.node.name === 'mc:AlternateContent' ? undefined : readBox(xml, xfrmOf(s.node));
+        if (!own || !space) throw blocked('This group has an object FileStudio keeps as it is. It cannot be ungrouped here.');
+        const box = outOfGroup(space, own);
+        if (s.node.name === 'p:graphicFrame' && (box.rot !== 0 || box.flipH || box.flipV)) throw blocked('A chart in this group is turned or mirrored with the group. It cannot be ungrouped here.');
+        const same = (Object.keys(box) as Array<keyof Box>).every((k) => (typeof box[k] === 'number' ? Math.round(box[k]) : box[k]) === own[k]);
+        const changes = same ? [] : writeBox(xml, s.node, box);
+        // "As the group": the fill of the group, now its own.
+        for (const n of walkNodes(s.node)) {
+          if (n.name !== 'a:grpFill' || !(n.parent === spPrOf(s.node))) continue;
+          if (fill && !['a:solidFill', 'a:noFill'].includes(fill.name)) throw blocked('An object of this group shows a part of the fill of the group. It cannot be ungrouped here.');
+          changes.push({ start: n.start, end: n.end, text: src(xml, fill) || '<a:noFill/>' });
+        }
+        const more = lostNamespaces(xml, s.node, xml, spTree);
+        if (Object.keys(more).length > 0) changes.push({ start: s.node.start, end: s.node.openEnd, text: withAttrs(xml.slice(s.node.start, s.node.openEnd), more) });
+        out.push(s.id);
+        return splice(src(xml, s.node), changes.map((c) => ({ start: c.start - s.node.start, end: c.end - s.node.start, text: c.text })));
+      });
+      return { start: node.start, end: node.end, text: text.join('') };
+    });
+    this.parts.set(slide, splice(xml, edits));
+    this.pruneRels(slide, xml);
+    return out;
   }
 
   private deleteShapes(slide: string, ids: readonly string[]): void {
@@ -4865,11 +5233,38 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     this.pruneRels(slide, xml);
   }
 
-  private async duplicateShapes(op: Extract<PptxEditOp, { kind: 'shapeDuplicate' }>): Promise<string[]> {
-    const shapes = this.edit(op.slide);
-    const { xml, spTree } = shapes;
-    const picked = this.topShapes(shapes, op.shapes);
-    let nextId = shapes.maxId;
+  private duplicateShapes(op: Extract<PptxEditOp, { kind: 'shapeDuplicate' }>): Promise<string[]> {
+    this.edit(op.slide);
+    return this.copyShapes(this.parts, op.slide, op.shapes, op, new Map());
+  }
+
+  /** Keeps the objects for 'shapePaste', with the presentation as it is now; refuses what cannot be copied. */
+  private copyToClip(slide: string, ids: string[], id: string): { count: number } {
+    this.slide(slide);
+    const lock = this.slideLock(slide);
+    if (lock) throw blocked(lock);
+    const parts = new DeckParts(this.parts.zip, this.parts.baseTexts);
+    parts.reset(this.parts.over);
+    const { xml, idFixes } = this.shapes(slide);
+    if (idFixes.length > 0) parts.set(slide, splice(xml, idFixes));
+    const shapes = readShapes(parts.text(slide)!, parts.tree(slide));
+    const picked = this.topShapes(shapes, ids);
+    for (const { node } of picked) if (!canCopy(node)) throw blocked(NOT_COPIED);
+    this.clip = { id, parts, slide, shapes: picked.map((s) => s.id), shared: new Map() };
+    return { count: picked.length };
+  }
+
+  /**
+   * Copies objects of the slide `source` to op.slide (ready for a change). `from`: the package they are read from, this one or an
+   * earlier state of it. `shared`: pictures of the earlier state that were put back already.
+   */
+  private async copyShapes(from: DeckParts, source: string, shapeIds: readonly string[], op: { slide: string; dx: number; dy: number }, shared: Map<string, string>): Promise<string[]> {
+    const own = from === this.parts;
+    const target = this.shapes(op.slide);
+    const shapes = own ? target : readShapes(from.text(source)!, from.tree(source));
+    const { xml } = shapes;
+    const picked = this.topShapes(shapes, shapeIds);
+    let nextId = target.maxId;
     const ids = new Map<string, string>();
     const newId = (old: string): string => {
       let id = ids.get(old);
@@ -4878,14 +5273,19 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     };
     const all = picked.map((s) => [...walkNodes(s.node)]);
     for (const node of all.flat()) if (node.name.endsWith(':cNvPr') && attrsAt(xml, node).id !== '0') newId(attrsAt(xml, node).id ?? '');
-    const rels = this.parts.rels(op.slide);
-    const copiedRels = new Map<string, string>();
+    const rels = from.rels(source);
+    // A placeholder stays one on a slide with the same layout where its place is free.
+    const phKey = (text: string, node: XNode): string => {
+      const { type = 'obj', idx = '' } = attrsAt(text, placeholderOf(node));
+      return `${/^(?:title|ctrTitle)$/.test(type) ? 'title' : type} ${idx}`;
+    };
+    const sameLayout = from.relTarget(source, 'slideLayout') === this.parts.relTarget(op.slide, 'slideLayout');
+    const taken = new Set(target.list.filter((s) => placeholderOf(s.node)).map((s) => phKey(target.xml, s.node)));
+    const copiedRels = new Map<string, string | null>();
     const copies: string[] = [];
     const result: string[] = [];
     for (const [i, s] of picked.entries()) {
-      if (s.node.name === 'mc:AlternateContent' || all[i].some((n) => n.name === 'p:oleObj' || n.name === 'p:control' || n.name.endsWith(':relIds'))) {
-        throw blocked('FileStudio keeps this object as it is. It cannot be copied here.');
-      }
+      if (!canCopy(s.node)) throw blocked(NOT_COPIED);
       const raw = src(xml, s.node);
       const edits: Splice[] = [];
       const put = (node: XNode, set: Record<string, string | null>): void => {
@@ -4895,31 +5295,103 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
         const a = attrsAt(xml, node);
         const set: Record<string, string | null> = {};
         if (node.name.endsWith(':cNvPr') && a.id !== '0') set.id = newId(a.id ?? '');
-        if ((node.name === 'a:stCxn' || node.name === 'a:endCxn') && ids.has(a.id)) set.id = ids.get(a.id)!;
-        if (node.name.endsWith(':creationId') && /^\{[0-9A-F-]{36}\}$/i.test(a.id ?? '')) set.id = otherGuid(a.id, String(nextId + i));
+        if (node.name === 'a:stCxn' || node.name === 'a:endCxn') {
+          if (ids.has(a.id)) set.id = ids.get(a.id)!;
+          else if (!own) {
+            // The object this end was attached to was not copied: the line keeps its place.
+            edits.push({ start: node.start - s.node.start, end: node.end - s.node.start, text: '' });
+            continue;
+          }
+        }
+        if (node.name.endsWith(':creationId') && /^\{[0-9A-F-]{36}\}$/i.test(a.id ?? '')) set.id = otherGuid(a.id, own ? String(nextId + i) : `${op.slide} ${nextId + i}`);
+        if (node === s.node && !own) Object.assign(set, lostNamespaces(xml, node, target.xml, target.spTree));
         for (const [name, value] of Object.entries(a)) {
           const rel = /^\w+:/.test(name) && !name.startsWith('xmlns:') ? rels.find((r) => r.id === value) : undefined;
-          if (!rel || rel.external || SHARED_RELS.has(rel.type) || !this.parts.has(rel.target)) continue;
-          // A chart gets its own copy.
-          let rid = copiedRels.get(`${i} ${value}`);
-          if (!rid) {
-            const type = attrsOf(this.text(relsOf(op.slide)).match(new RegExp(`<[^<>]*\\sId=["']${regexText(value)}["'][^<>]*>`))?.[0] ?? '').Type ?? rel.type;
-            rid = this.parts.addRel(op.slide, type, await this.parts.copyPart(this.parts.realName(rel.target)));
-            copiedRels.set(`${i} ${value}`, rid);
+          if (!rel) {
+            if (!own && name.startsWith('r:') && value) throw blocked('This object leads to a part that is not in the presentation. It cannot be copied.');
+            continue;
           }
-          set[name] = rid;
+          const isShared = rel.external || SHARED_RELS.has(rel.type);
+          if (own && (isShared || !from.has(rel.target))) continue;
+          // A chart gets its own copy.
+          const key = isShared ? value : `${i} ${value}`;
+          let rid = copiedRels.get(key);
+          if (rid === undefined) {
+            const type = attrsOf(from.text(relsOf(source))!.match(new RegExp(`<[^<>]*\\sId=["']${regexText(value)}["'][^<>]*>`))?.[0] ?? '').Type ?? rel.type;
+            if (rel.external) rid = this.parts.addRel(op.slide, type, rel.target, true);
+            else if (rel.type === 'slide' && !this.parts.has(rel.target)) rid = null;
+            else if (!from.has(rel.target)) throw blocked('This object leads to a part that is not in the presentation. It cannot be copied.');
+            else if (!isShared) rid = this.parts.addRel(op.slide, type, await this.parts.copyPart(from.realName(rel.target), new Map(), from));
+            else {
+              const part = rel.type === 'slide' ? this.parts.realName(rel.target) : await this.parts.sharePart(rel.target, from, shared);
+              const there = this.parts.rels(op.slide).find((r) => !r.external && r.type === rel.type && r.target.toLowerCase() === part.toLowerCase());
+              rid = there?.id ?? this.parts.addRel(op.slide, type, part);
+            }
+            copiedRels.set(key, rid);
+          }
+          if (rid === null) {
+            // A link to a slide that was deleted since then.
+            if (!/^a:hlink/.test(node.name)) throw blocked(NOT_COPIED);
+            Object.assign(set, { [name]: '', action: 'ppaction://noaction' });
+          } else set[name] = rid;
         }
         if (Object.keys(set).length > 0) put(node, set);
       }
-      const copy = splice(raw, edits);
-      const node = parseXmlTree(copy);
-      const box = this.boxOf(op.slide, copy, node);
+      let copy = splice(raw, edits);
+      let node = parseXmlTree(copy);
+      const box = this.boxOf(source, copy, node, from);
+      if (placeholderOf(node) && source !== op.slide) {
+        const key = phKey(copy, node);
+        if (!sameLayout || taken.has(key)) {
+          copy = this.withoutPlaceholder(from, source, s, xml, copy);
+          node = parseXmlTree(copy);
+        }
+        taken.add(key);
+      }
       const at = box && { ...box, x: box.x + Math.round(op.dx * EMU_PER_PT), y: box.y + Math.round(op.dy * EMU_PER_PT) };
       copies.push(at ? splice(copy, writeBox(copy, node, at)) : copy);
       result.push(newId(attrsAt(xml, s.cNvPr).id ?? ''));
     }
-    this.parts.set(op.slide, splice(xml, [insertInto(xml, spTree, copies.join(''), kid(spTree, 'p:extLst'))]));
+    this.parts.set(op.slide, splice(target.xml, [insertInto(target.xml, target.spTree, copies.join(''), kid(target.spTree, 'p:extLst'))]));
     return result;
+  }
+
+  /**
+   * A copied placeholder (`copy`) as an object of its own that looks the same: what it takes from the layout and master of its
+   * slide is written into it. (Its place is written by the caller.)
+   */
+  private withoutPlaceholder(from: DeckParts, slide: string, shape: ShapeEntry, xml: string, copy: string): string {
+    const node = parseXmlTree(copy);
+    const ph = placeholderOf(node)!;
+    const edits: Splice[] = [{ start: ph.start, end: ph.end, text: '' }];
+    for (const n of walkNodes(kid(node, NV_NAMES[node.name])!)) {
+      if (LOCK_NAMES.includes(n.name)) edits.push({ start: n.start, end: n.openEnd, text: withAttrs(copy.slice(n.start, n.openEnd), { noGrp: null }) });
+    }
+    const spPr = kid(node, 'p:spPr');
+    if (spPr) {
+      const bases = this.placeholderBases(slide, xml, shape.node, from);
+      const look = new XEl(src(copy, spPr));
+      const groups = node.name === 'p:sp' ? [...SPPR_GROUPS, FILLS] : SPPR_GROUPS;
+      for (const base of bases) inheritInto(look, src(base.xml, kid(base.node, 'p:spPr')) || '<p:spPr/>', groups, SPPR_ORDER);
+      if (!look.get('a:custGeom', 'a:prstGeom')) look.add('<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>', SPPR_ORDER);
+      edits.push({ start: spPr.start, end: spPr.end, text: look.toString() });
+      const body = kid(node, 'p:txBody');
+      const bodyPr = kid(body, 'a:bodyPr');
+      const oldBody = kid(shape.node, 'p:txBody');
+      if (body && bodyPr && oldBody) {
+        const box = new XEl(src(copy, bodyPr));
+        for (const base of bases) inheritInto(box, src(base.xml, path(base.node, 'p:txBody', 'a:bodyPr')) || '<a:bodyPr/>', BODYPR_GROUPS, BODYPR_ORDER);
+        const { chain } = this.textContext({ slide, shape: shape.id }, shape, xml, oldBody, from);
+        const levels = Array.from({ length: 9 }, (_v, lvl) => chain(lvl)).map((list) => (list.length > 0 ? mergedLevel(list) : '')).join('');
+        const styles = `<a:lstStyle>${levels}</a:lstStyle>`;
+        const old = kid(body, 'a:lstStyle');
+        edits.push({ start: bodyPr.start, end: bodyPr.end, text: box.toString() + (old ? '' : styles) });
+        if (old) edits.push({ start: old.start, end: old.end, text: styles });
+      }
+      const own = new Set([...copy.matchAll(/\sr:\w+="([^"]+)"/g)].map((m) => m[1]));
+      if (edits.some((e) => [...e.text.matchAll(/\sr:\w+="([^"]+)"/g)].some((m) => !own.has(m[1])))) throw blocked('This object takes a picture from its slide layout. It cannot be copied to this slide.');
+    }
+    return splice(copy, edits);
   }
 
   private orderShapes(op: Extract<PptxEditOp, { kind: 'shapeOrder' }>): void {
@@ -5018,7 +5490,204 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     this.pruneRels(slide, xml);
   }
 
+  private cropPicture(op: Extract<PptxEditOp, { kind: 'pictureCrop' }>): void {
+    const shapes = this.edit(op.slide);
+    const { xml } = shapes;
+    const shape = this.shape(shapes, op.shape);
+    const { node } = shape;
+    const old = node.name === 'p:pic' ? cropOf(xml, node) : undefined;
+    const box = this.boxOf(op.slide, xml, node);
+    if (!old || !box || box.w <= 0 || box.h <= 0) throw blocked('This object is not a picture that can be cropped.');
+    const crop: PptxCrop = op.crop ? { ...old, ...op.crop } : { l: 0, t: 0, r: 0, b: 0 };
+    if (crop.l + crop.r > 1 - MIN_CROP + 1e-9 || crop.t + crop.b > 1 - MIN_CROP + 1e-9) throw blocked('Nothing of the picture would be left.');
+    // The whole picture in the size it is shown in; what is seen of it stays where it is.
+    const [w, h] = [box.w / (1 - old.l - old.r), box.h / (1 - old.t - old.b)];
+    const next = { ...box, w: Math.max(1, w * (1 - crop.l - crop.r)), h: Math.max(1, h * (1 - crop.t - crop.b)) };
+    const [dx, dy] = rotated(((crop.l - old.l - (crop.r - old.r)) / 2) * w * (box.flipH ? -1 : 1), ((crop.t - old.t - (crop.b - old.b)) / 2) * h * (box.flipV ? -1 : 1), box.rot);
+    next.x = box.x + box.w / 2 + dx - next.w / 2;
+    next.y = box.y + box.h / 2 + dy - next.h / 2;
+    const part = (v: number): number | null => Math.round(v * 100000) || null;
+    const sides = { l: part(crop.l), t: part(crop.t), r: part(crop.r), b: part(crop.b) };
+    const was = { l: part(old.l), t: part(old.t), r: part(old.r), b: part(old.b) };
+    if ((['l', 't', 'r', 'b'] as const).every((k) => sides[k] === was[k])) return;
+    const fill = kid(node, 'p:blipFill')!;
+    const rect = kid(fill, 'a:srcRect');
+    const text = Object.values(sides).some((v) => v !== null) ? withAttrs('<a:srcRect/>', sides) : '';
+    const edit = rect ? { start: rect.start, end: rect.end, text } : { start: kid(fill, 'a:blip')!.end, end: kid(fill, 'a:blip')!.end, text };
+    this.parts.set(op.slide, splice(xml, [edit, ...placeShapes(shapes, new Map([[shape, next]]))]));
+  }
+
+  private anchorText(op: Extract<PptxEditOp, { kind: 'textAnchor' }>): void {
+    const shapes = this.edit(op.slide);
+    const { xml } = shapes;
+    const anchor = ANCHORS[op.anchor];
+    const edits = op.shapes.map((id): Splice => {
+      const { node } = this.shape(shapes, id);
+      if (node.name !== 'p:sp') throw blocked('This object has no text whose place can be changed.');
+      const body = kid(node, 'p:txBody');
+      if (!body) return insertInto(xml, node, EMPTY_SHAPE_TEXT.replace('anchor="ctr"', `anchor="${anchor}"`), kid(node, 'p:extLst'));
+      const bodyPr = kid(body, 'a:bodyPr');
+      if (!bodyPr) return insertInto(xml, body, `<a:bodyPr anchor="${anchor}"/>`, body.kids[0]);
+      return { start: bodyPr.start, end: bodyPr.openEnd, text: withAttrs(xml.slice(bodyPr.start, bodyPr.openEnd), { anchor }) };
+    });
+    this.parts.set(op.slide, splice(xml, edits));
+  }
+
   // ----- tables -----
+
+  /** A table whose rows all have as many cells as it has columns. */
+  private regularTable(slide: string, id: string): { shapes: SlideShapes; xml: string; node: XNode; grid: XNode; rows: XNode[]; cols: XNode[]; cells: XNode[][] } {
+    const shapes = this.edit(slide);
+    const { node } = this.shape(shapes, id);
+    const table = tableOf(node);
+    const grid = kid(table, 'a:tblGrid');
+    if (!table || !grid) throw blocked('This object is not a table.');
+    const rows = table.kids.filter((k) => k.name === 'a:tr');
+    const cols = grid.kids.filter((k) => k.name === 'a:gridCol');
+    const cells = rows.map((r) => r.kids.filter((k) => k.name === 'a:tc'));
+    if (cells.some((r) => r.length !== cols.length)) throw blocked('This table is not regular. FileStudio does not change its cells.');
+    return { shapes, xml: shapes.xml, node, grid, rows, cols, cells };
+  }
+
+  /** The range with every merged cell it touches as a whole. */
+  private wholeCells(xml: string, cells: readonly XNode[][], range: PptxCellRange): PptxCellRange {
+    let [r1, c1, r2, c2] = range;
+    if (r2 >= cells.length || c2 >= cells[0].length) throw blocked('This table cell does not exist any more. Nothing was changed.');
+    for (let grown = true; grown; ) {
+      grown = false;
+      cells.forEach((row, r) => row.forEach((c, col) => {
+        const a = attrsAt(xml, c);
+        const [rows, columns] = [Number(a.rowSpan) || 1, Number(a.gridSpan) || 1];
+        if ((rows < 2 && columns < 2) || isSet(a.hMerge) || isSet(a.vMerge)) return;
+        const [rEnd, cEnd] = [Math.min(cells.length, r + rows) - 1, Math.min(row.length, col + columns) - 1];
+        if (r > r2 || rEnd < r1 || col > c2 || cEnd < c1 || (r >= r1 && rEnd <= r2 && col >= c1 && cEnd <= c2)) return;
+        [r1, c1, r2, c2] = [Math.min(r1, r), Math.min(c1, col), Math.max(r2, rEnd), Math.max(c2, cEnd)];
+        grown = true;
+      }));
+    }
+    return [r1, c1, r2, c2];
+  }
+
+  private mergeCells(op: Extract<PptxEditOp, { kind: 'tableMerge' }>): void {
+    const { xml, cells } = this.regularTable(op.slide, op.shape);
+    const [r1, c1, r2, c2] = this.wholeCells(xml, cells, op.range);
+    if (r1 === r2 && c1 === c2) throw blocked('Select two or more cells to merge them.');
+    const [rows, columns] = [r2 - r1 + 1, c2 - c1 + 1];
+    const first = attrsAt(xml, cells[r1][c1]);
+    if (isSet(first.hMerge) || isSet(first.vMerge)) throw blocked('This table is not regular. FileStudio does not change its cells.');
+    if ((Number(first.rowSpan) || 1) === rows && (Number(first.gridSpan) || 1) === columns) return; // it is one cell already
+    const paragraphs: string[] = [];
+    const edits: Splice[] = [];
+    for (let r = r1; r <= r2; r++) {
+      for (let c = c1; c <= c2; c++) {
+        const cell = cells[r][c];
+        const a = attrsAt(xml, cell);
+        const open = withAttrs(`${openTagBody(xml.slice(cell.start, cell.openEnd))}>`, {
+          rowSpan: r === r1 && rows > 1 ? rows : null,
+          gridSpan: c === c1 && columns > 1 ? columns : null,
+          hMerge: c > c1 ? 1 : null,
+          vMerge: r > r1 ? 1 : null,
+        });
+        // (Text that was hidden under a merged cell before stays there.)
+        const covered = isSet(a.hMerge) || isSet(a.vMerge);
+        const body = kid(cell, 'a:txBody');
+        const nodes = covered ? [] : (body?.kids.filter((k) => k.name === 'a:p') ?? []);
+        const hasText = nodes.some((p) => readPara(xml, p).pieces.length > 0);
+        if (hasText) paragraphs.push(...nodes.map((p) => src(xml, p)));
+        if (r === r1 && c === c1) continue;
+        const inner = xml.slice(cell.openEnd, cell.closeStart);
+        edits.push({ start: cell.start, end: cell.end, text: hasText ? this.emptyCell(xml, cell, open) : `${open}${inner}</a:tc>` });
+      }
+    }
+    const top = cells[r1][c1];
+    const body = kid(top, 'a:txBody');
+    const text = body && paragraphs.length === 0
+      ? src(xml, body)
+      : `<a:txBody>${src(xml, kid(body, 'a:bodyPr')) || '<a:bodyPr/>'}${src(xml, kid(body, 'a:lstStyle'))}${paragraphs.join('') || '<a:p/>'}</a:txBody>`;
+    // Its right and lower edges are the ones of the last cells.
+    const props = new XEl(src(xml, kid(top, 'a:tcPr')) || '<a:tcPr/>');
+    for (const [name, last] of [['a:lnR', cells[r1][c2]], ['a:lnB', cells[r2][c1]]] as const) {
+      const line = src(xml, path(last, 'a:tcPr', name));
+      if (line) props.remove(name).add(line, TCPR_ORDER);
+    }
+    const open = withAttrs(`${openTagBody(xml.slice(top.start, top.openEnd))}>`, { rowSpan: rows > 1 ? rows : null, gridSpan: columns > 1 ? columns : null });
+    edits.push({ start: top.start, end: top.end, text: `${open}${text}${props}${src(xml, kid(top, 'a:extLst'))}</a:tc>` });
+    this.parts.set(op.slide, splice(xml, edits));
+    this.pruneRels(op.slide, xml);
+  }
+
+  private splitCell(op: Extract<PptxEditOp, { kind: 'tableSplit' }>): void {
+    const { xml, rows, cols, cells } = this.regularTable(op.slide, op.shape);
+    const [r, c] = op.cell;
+    const cell = cells[r]?.[c];
+    if (!cell) throw blocked('This table cell does not exist any more. Nothing was changed.');
+    const a = attrsAt(xml, cell);
+    if (isSet(a.hMerge) || isSet(a.vMerge)) throw blocked('This cell is covered by a merged cell. Split the merged cell instead.');
+    const tag = (n: XNode, set: Record<string, string | number | null>): Splice => ({ start: n.start, end: n.openEnd, text: withAttrs(xml.slice(n.start, n.openEnd), set) });
+    const [height, width] = [Number(a.rowSpan) || 1, Number(a.gridSpan) || 1];
+    const edits: Splice[] = [];
+    if (height > 1 || width > 1) {
+      for (const row of cells.slice(r, r + height)) for (const n of row.slice(c, c + width)) edits.push(tag(n, { rowSpan: null, gridSpan: null, hMerge: null, vMerge: null }));
+      this.parts.set(op.slide, splice(xml, edits));
+      return;
+    }
+    // One more column (row); the cells of the other rows (columns) become merged cells over both.
+    const byRow = op.into === 'rows';
+    const line = byRow ? rows[r] : cols[c];
+    const sizeAttr = byRow ? 'h' : 'w';
+    const size = Number(attrsAt(xml, line)[sizeAttr]) || 0;
+    if (size < 2) throw blocked('This cell is too small to be split.');
+    const [cover, span, otherCover, otherSpan] = byRow ? ['vMerge', 'rowSpan', 'hMerge', 'gridSpan'] : ['hMerge', 'gridSpan', 'vMerge', 'rowSpan'];
+    const second = (own: XNode, other: number): string => {
+      if (own === cell) return this.emptyCell(xml, cell, `${openTagBody(xml.slice(cell.start, cell.openEnd))}>`);
+      let at = byRow ? r : c;
+      const origin = (): XNode => (byRow ? cells[at][other] : cells[other][at]);
+      while (at > 0 && isSet(attrsAt(xml, origin())[cover])) at--;
+      const first = origin();
+      const b = attrsAt(xml, first);
+      edits.push(tag(first, { [span]: (Number(b[span]) || 1) + 1 }));
+      return this.emptyCell(xml, own, withAttrs('<a:tc>', { [cover]: 1, [otherCover]: isSet(b[otherCover]) ? 1 : null, [otherSpan]: Number(b[otherSpan]) > 1 ? b[otherSpan] : null }));
+    };
+    if (byRow) {
+      const inner = cells[r].map((n, i) => second(n, i)).join('');
+      edits.push(tag(line, { h: Math.ceil(size / 2) }));
+      edits.push({ start: line.end, end: line.end, text: `${withAttrs(xml.slice(line.start, line.openEnd), { h: Math.floor(size / 2) })}${inner}${this.freshTableIds(xml, src(xml, kid(line, 'a:extLst')))}</a:tr>` });
+    } else {
+      const column = src(xml, line);
+      edits.push(tag(line, { w: Math.ceil(size / 2) }));
+      edits.push({ start: line.end, end: line.end, text: this.freshTableIds(xml, withAttrs(xml.slice(line.start, line.openEnd), { w: Math.floor(size / 2) }) + column.slice(line.openEnd - line.start)) });
+      cells.forEach((row, i) => edits.push({ start: row[c].end, end: row[c].end, text: second(row[c], i) }));
+    }
+    this.parts.set(op.slide, splice(xml, edits));
+  }
+
+  private styleCells(op: Extract<PptxEditOp, { kind: 'cellStyle' }>): void {
+    const { xml, cells } = this.regularTable(op.slide, op.shape);
+    const [r1, c1, r2, c2] = this.wholeCells(xml, cells, op.range);
+    const edits: Splice[] = [];
+    for (const cell of cells.slice(r1, r2 + 1).flatMap((row) => row.slice(c1, c2 + 1))) {
+      const old = kid(cell, 'a:tcPr');
+      const el = new XEl(src(xml, old) || '<a:tcPr/>');
+      if (op.fill !== undefined) {
+        el.remove(...FILLS);
+        if (op.fill !== null) el.add(op.fill === 'none' ? '<a:noFill/>' : solidFill(op.fill), TCPR_ORDER);
+      }
+      if (op.anchor !== undefined) el.attrs({ anchor: ANCHORS[op.anchor] });
+      edits.push(old ? { start: old.start, end: old.end, text: el.toString() } : insertInto(xml, cell, el.toString(), kid(cell, 'a:extLst')));
+    }
+    this.parts.set(op.slide, splice(xml, edits));
+    this.pruneRels(op.slide, xml);
+  }
+
+  /** A cell without text that looks like `c`. */
+  private emptyCell(xml: string, c: XNode, open: string): string {
+    const body = kid(c, 'a:txBody');
+    const first = kid(body, 'a:p');
+    const p = first ? readPara(xml, first) : { open: '<a:p>', pPr: '', pieces: [], end: '', text: '' };
+    const end = p.end || asEnd(p.pieces.find((x) => x.type === 'text')?.rPr ?? '');
+    const text = `<a:txBody>${src(xml, kid(body, 'a:bodyPr')) || '<a:bodyPr/>'}${src(xml, kid(body, 'a:lstStyle'))}${paraXml({ open: '<a:p>', pPr: p.pPr, pieces: [], end })}</a:txBody>`;
+    return `${open}${text}${src(xml, kid(c, 'a:tcPr'))}</a:tc>`;
+  }
 
   private editTable(op: Extract<PptxEditOp, { kind: 'tableInsert' | 'tableDelete' }>): void {
     const shapes = this.edit(op.slide);
@@ -5043,15 +5712,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       if (op.at > lines.length || lines.length === 0) throw invalid('at');
       if (op.at < lines.length && lineCells(op.at).some((c) => isSet(attrsAt(xml, c)[cover]))) throw blocked(merged);
       const model = op.at > 0 ? op.at - 1 : 0;
-      const emptyCell = (c: XNode): string => {
-        const body = kid(c, 'a:txBody');
-        const first = kid(body, 'a:p');
-        const p = first ? readPara(xml, first) : { open: '<a:p>', pPr: '', pieces: [], end: '', text: '' };
-        const end = p.end || asEnd(p.pieces.find((x) => x.type === 'text')?.rPr ?? '');
-        const text = `<a:txBody>${src(xml, kid(body, 'a:bodyPr')) || '<a:bodyPr/>'}${src(xml, kid(body, 'a:lstStyle'))}${paraXml({ open: '<a:p>', pPr: p.pPr, pieces: [], end })}</a:txBody>`;
-        const open = withAttrs(`${openTagBody(xml.slice(c.start, c.openEnd))}>`, { [cover]: null, [span]: null, id: null });
-        return `${open}${text}${src(xml, kid(c, 'a:tcPr'))}</a:tc>`;
-      };
+      const emptyCell = (c: XNode): string => this.emptyCell(xml, c, withAttrs(`${openTagBody(xml.slice(c.start, c.openEnd))}>`, { [cover]: null, [span]: null, id: null }));
       const line = lines[model];
       const own = (raw: string): string => this.freshTableIds(xml, raw);
       const at = (list: XNode[], owner: XNode): number => (op.at < list.length ? list[op.at].start : (list[list.length - 1]?.end ?? owner.openEnd));
@@ -5216,6 +5877,21 @@ function findPattern(query: PptxFindQuery): RegExp {
 }
 
 const isMedia = (node: XNode): boolean => (path(node, 'p:nvPicPr', 'p:nvPr')?.kids ?? []).some((k) => /^a:(?:videoFile|audioFile|wavAudioFile|audioCd|quickTimeFile)$/.test(k.name));
+
+/** Objects with parts or numbers of their own that FileStudio does not know well enough to copy. */
+const canCopy = (node: XNode): boolean =>
+  node.name !== 'mc:AlternateContent' && ![...walkNodes(node)].some((n) => n.name === 'p:oleObj' || n.name === 'p:control' || n.name.endsWith(':relIds'));
+
+/** What is cut off a picture (p:pic); undefined when it cannot be cropped here. */
+function cropOf(xml: string, node: XNode): PptxCrop | undefined {
+  const fill = kid(node, 'p:blipFill');
+  const stretch = kid(fill, 'a:stretch');
+  if (!fill || !kid(fill, 'a:blip') || !stretch || Object.keys(attrsAt(xml, kid(stretch, 'a:fillRect'))).length > 0) return undefined;
+  if (isMedia(node) || isSet(shapeLocks(xml, node).noCrop)) return undefined;
+  const a = attrsAt(xml, kid(fill, 'a:srcRect'));
+  const [l, t, r, b] = [a.l, a.t, a.r, a.b].map((v) => (Number(v) || 0) / 100000);
+  return l + r < 1 && t + b < 1 ? { l, t, r, b } : undefined;
+}
 
 /** Another number / GUID for a copy: from the old one, so the same edit always writes the same bytes. */
 function otherNumber(old: string, salt: string): number {

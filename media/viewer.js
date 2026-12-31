@@ -30924,6 +30924,7 @@ function pptxWireEvents(dom) {
   listen(dom.thumbs, 'pointerdown', pteOnThumbDown);
   listen(dom.body, 'contextmenu', pteOnContextMenu);
   listen(document, 'copy', pteOnCopy);
+  listen(document, 'cut', pteOnCopy);
   listen(document, 'paste', pteOnPaste);
   wireSidePanel(dom.thumbs, dom.thumbsBtn, dom.main, pptxShowThumbs, () => pptxState.thumbsOpen);
   let thumbFrame = 0;
@@ -33444,6 +33445,9 @@ function pptxSvg(tag, attrs, ...children) {
 /** @typedef {import('../src/renderers/pptx').PptxNewShape} PptxNewShape */
 /** @typedef {import('../src/renderers/pptx').PptxGeometry} PptxGeometry */
 /** @typedef {import('../src/renderers/pptx').PptxFindMatch} PptxFindMatch */
+/** @typedef {import('../src/renderers/pptx').PptxCrop} PptxCrop */
+/** @typedef {import('../src/renderers/pptx').PptxAnchor} PptxAnchor */
+/** @typedef {import('../src/renderers/pptx').PptxCellRange} PptxCellRange */
 /** @typedef {{ x: number, y: number, w: number, h: number, rot: number, flipH: boolean, flipV: boolean }} PteBox points, not rotated */
 /** The format of a piece of text. @typedef {Omit<PptxTextRun, 'text' | 'type'> & { look?: string }} PteRun look: CSS the slide draws besides it */
 /** @typedef {{ runs: PteRun[], paras: { align: string, level: number, bullet: import('../src/renderers/pptx').PptxBullet }[] }} PteFormat */
@@ -33452,6 +33456,7 @@ function pptxSvg(tag, attrs, ...children) {
  * @typedef {{ label: string, run: () => void, icon?: string, swatch?: string, hint?: string, checked?: boolean, disabled?: boolean, font?: string }} PteMenuItem
  */
 /** @typedef {{ el: HTMLElement, back: HTMLElement | null, owner: HTMLElement | null }} PteMenu */
+/** `box`: the picture as it was; `side`: the one the arrow keys move. @typedef {{ id: string, box: PteBox, was: PptxCrop, now: PptxCrop, side: number }} PteCrop */
 
 /** A pause in typing after which the text goes to the host (one undo step). */
 const PTE_TYPE_MS = 450;
@@ -33518,6 +33523,13 @@ const PTE_ICONS = (() => {
     table: svg('M2.500 3h11v10h-11zM2.500 6.300h11M2.500 9.700h11M6.200 3v10M9.800 3v10'),
     find: svg('M7 2.500a4.500 4.500 0 1 1 0 9 4.500 4.500 0 0 1 0-9zM10.300 10.300 14 14'),
     slide: svg('M2.500 3.500h11a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1zM5.500 14.500h5'),
+    group: svg('M4 4h5v4.500H4zM7.500 8.500V12H12V6.500H9', '<path d="M1.800 3.500V1.800h1.700M12.500 1.800h1.700v1.700M14.200 12.500v1.700h-1.700M3.500 14.200H1.800v-1.700" fill="none" stroke="currentColor" stroke-width="1.500"/>'),
+    ungroup: svg('M2.500 2.500h5.500V7H2.500zM8 9h5.500v4.500H8z'),
+    sameSize: svg('M2 5h4.500v6H2zM9.500 5H14v6H9.500zM2 2.500h4.500M9.500 2.500H14'),
+    crop: svg('M4.500 1.500v10h10M1.500 4.500h10v10'),
+    merge: svg('M2 3.500h12v9H2zM4 8h3M9 8h3M5.800 6.500 7.300 8 5.800 9.500M10.200 6.500 8.700 8l1.500 1.500'),
+    splitColumns: svg('M2 3.500h12v9H2zM8 3.500v9'),
+    splitRows: svg('M2 3.500h12v9H2zM2 8h12'),
     replace: svg('M2.500 5.500h8.500M8.500 3 11 5.500 8.500 8M13.500 10.500H5M7.500 8 5 10.500 7.500 13'),
   };
 })();
@@ -33544,6 +33556,12 @@ const pte = {
   slideSel: new Set(),
   /** The table cell that was clicked last. @type {[number, number] | null} */
   cell: null,
+  /** The other corner of the selected cells (Shift+click); valid while `from` is the clicked cell. @type {{ from: [number, number], to: [number, number] } | null} */
+  cellTo: null,
+  /** The picture that is being cropped. @type {PteCrop | null} */
+  crop: null,
+  /** How often the copied objects were pasted, by slide: every copy stands a little beside the last one. */
+  pasted: { clip: '', times: /** @type {Map<string, number>} */ (new Map()) },
   /** What to select when the slide arrives. @type {{ slide: string, shapes: string[], edit?: boolean } | null} */
   want: null,
   /** Runs once when the slide on screen was read again. @type {(() => void) | null} */
@@ -33705,6 +33723,7 @@ function pteFlush() {
   pte.text?.flush();
   pte.notes?.flush();
   pteSendNudge();
+  pteCropEnd(true);
 }
 
 /** @param {'undo' | 'redo'} id */
@@ -33747,6 +33766,7 @@ function pteOnModel(msg) {
   if (again) {
     // The page showed a state the host refused, or the file changed on disk.
     pteDropText();
+    pte.crop = null;
     pte.pending.clear();
   } else {
     pte.ids = s.deck.slides.map((x) => x.part ?? '');
@@ -33795,6 +33815,7 @@ function pteClose() {
   pteFindClose(false);
   pte.dragEnd?.();
   pte.on = false;
+  pte.crop = null;
   pte.sel = [];
   pte.slideSel.clear();
   pte.insert = null;
@@ -33836,7 +33857,7 @@ function pteDispose() {
   clearTimeout(pte.flashTimer);
   clearTimeout(pte.redrawTimer);
   clearTimeout(pte.nudge?.timer);
-  Object.assign(pte, { on: false, starting: false, changed: false, model: null, ids: [], sel: [], cell: null, want: null, notes: null, format: null, insert: null, nudge: null, dragEnd: null, afterSlide: null });
+  Object.assign(pte, { on: false, starting: false, changed: false, model: null, ids: [], sel: [], cell: null, crop: null, want: null, notes: null, format: null, insert: null, nudge: null, dragEnd: null, afterSlide: null });
   pte.shapes.clear();
   pte.slideSel.clear();
   pte.pending.clear();
@@ -34028,6 +34049,7 @@ function pteAfterRender(other) {
   }
   const known = pte.sel.filter((id) => pteInfo(id));
   if (pte.shapes.has(pteSlide()) && known.length !== pte.sel.length) pte.sel = known;
+  if (pte.crop && !pteCropFits(pte.crop)) pte.crop = null; // the picture was changed (undo, another panel)
   pteDrawSelection();
   void pteReadFormat();
 }
@@ -34056,9 +34078,13 @@ function pteBounds(b) {
   return { l: cx - w / 2, t: cy - hgt / 2, r: cx + w / 2, b: cy + hgt / 2 };
 }
 
+/** Can be moved, sized and turned: an object of the slide, or one in a group. @param {PptxShapeInfo} info */
+const pteMovable = (info) => (info.arrange || !!info.move) && info.x !== undefined;
+
 /** @param {string[]} ids @param {boolean} [announce] */
 function pteSelect(ids, announce = false) {
   if (!pteSame(ids, pte.sel)) {
+    pteCropEnd(true);
     pte.sel = ids;
     pte.cell = null;
     pte.format = null;
@@ -34072,8 +34098,8 @@ function pteSelect(ids, announce = false) {
 
 /** @param {PptxShapeInfo} info */
 function pteName(info) {
-  const i = pteInfos().filter((x) => !x.parent).indexOf(info);
-  return `${info.alt || info.name || 'Object'}, ${PTE_KINDS[info.kind]}${i >= 0 ? `, ${i + 1} of ${pteInfos().filter((x) => !x.parent).length}` : ''}${info.locked ? `. ${info.locked}` : ''}`;
+  const all = pteInfos().filter((x) => x.parent === info.parent);
+  return `${info.alt || info.name || 'Object'}, ${PTE_KINDS[info.kind]}, ${all.indexOf(info) + 1} of ${all.length}${info.parent ? ' in the group' : ''}${info.locked ? `. ${info.locked}` : ''}`;
 }
 
 /** Frames and handles over the slide. @param {Map<string, PteBox>} [moved] boxes of a drag that is not done yet */
@@ -34084,10 +34110,16 @@ function pteDrawSelection(moved) {
   const typing = !!pte.text;
   /** @type {HTMLElement[]} */
   const parts = [];
+  if (pte.crop) {
+    pteDrawCrop(pte.crop);
+    return;
+  }
+  const cells = moved || typing ? null : pteCellBox();
+  if (cells) parts.push(h('div', { class: 'pptx-sel-cells', style: { left: `${cells.x}px`, top: `${cells.y}px`, width: `${cells.w}px`, height: `${cells.h}px` } }));
   for (const info of pteSelected()) {
     const box = moved?.get(info.id) ?? pte.nudge?.items.get(info.id) ?? pteBox(info);
     if (!box) continue;
-    const single = pte.sel.length === 1 && info.arrange && !typing && info.x !== undefined;
+    const single = pte.sel.length === 1 && pteMovable(info) && !typing;
     const frame = h('div', { class: `pptx-sel${typing ? ' pptx-sel-text' : ''}${info.arrange ? '' : ' pptx-sel-inner'}`, dataset: { id: info.id } });
     Object.assign(frame.style, { left: `${box.x * k}px`, top: `${box.y * k}px`, width: `${box.w * k}px`, height: `${box.h * k}px`, transform: box.rot ? `rotate(${box.rot}deg)` : '' });
     if (single && info.kind === 'line' && !box.rot) {
@@ -34132,6 +34164,44 @@ function pteHit(x, y) {
   return first;
 }
 
+/** The selected cells of the table; null = none is clicked. @returns {PptxCellRange | null} */
+function pteCells() {
+  const info = pteTable();
+  if (!info || pte.sel.length !== 1 || !pte.cell) return null;
+  const [r, c] = pte.cell;
+  if (r >= (info.rows ?? 0) || c >= (info.columns ?? 0)) return null;
+  const to = pte.cellTo?.from === pte.cell ? pte.cellTo.to : pte.cell;
+  const [r2, c2] = [Math.min(to[0], (info.rows ?? 1) - 1), Math.min(to[1], (info.columns ?? 1) - 1)];
+  return [Math.min(r, r2), Math.min(c, c2), Math.max(r, r2), Math.max(c, c2)];
+}
+
+/** Where the selected cells are drawn, in pixels of the frame. */
+function pteCellBox() {
+  const range = pteCells();
+  const node = range && pteNode(pte.sel[0]);
+  const frame = pptxState.dom?.frame;
+  if (!node || !frame) return null;
+  const o = frame.getBoundingClientRect();
+  const boxes = /** @type {HTMLElement[]} */ ([...node.querySelectorAll('[data-cell]')]).filter((td) => {
+    const [r, c] = String(td.dataset.cell).split(',').map(Number);
+    return r >= range[0] && c >= range[1] && r <= range[2] && c <= range[3];
+  }).map((td) => td.getBoundingClientRect());
+  if (!boxes.length) return null;
+  const x = Math.min(...boxes.map((b) => b.left));
+  const y = Math.min(...boxes.map((b) => b.top));
+  return { x: x - o.left, y: y - o.top, w: Math.max(...boxes.map((b) => b.right)) - x, h: Math.max(...boxes.map((b) => b.bottom)) - y };
+}
+
+/** Selects the cells from the clicked one to this one. @param {[number, number]} to */
+function pteCellsTo(to) {
+  if (!pte.cell) return;
+  pte.cellTo = { from: pte.cell, to };
+  pteDrawSelection();
+  pteUpdateBar();
+  const [r1, c1, r2, c2] = /** @type {PptxCellRange} */ (pteCells());
+  if (pptxState.dom) pptxState.dom.live.textContent = `${r2 - r1 + 1} rows and ${c2 - c1 + 1} columns of cells selected.`;
+}
+
 /** @param {number} x @param {number} y @returns {[number, number] | null} the table cell under a point */
 function pteCellAt(x, y) {
   for (const at of document.elementsFromPoint(x, y)) {
@@ -34161,6 +34231,13 @@ function pteOnPointerDown(e) {
   }
   if ((e.ctrlKey || e.metaKey) && target.closest('a, [data-pptx-link]')) return; // follows the link (click)
   e.preventDefault();
+  if (pte.crop) {
+    const handle = target.closest('.pptx-crop-frame .pptx-handle');
+    if (handle instanceof HTMLElement) pteDragCrop(e, pte.crop, handle);
+    else pteCropEnd(true);
+    stage.focus({ preventScroll: true });
+    return;
+  }
   pteCloseText();
   pteSendNudge();
   stage.focus({ preventScroll: true });
@@ -34178,6 +34255,11 @@ function pteOnPointerDown(e) {
     pteDragMarquee(e, many ? pte.sel : []);
     return;
   }
+  const cellTo = e.shiftKey && pte.cell && pte.sel.length === 1 && pte.sel[0] === hit.id ? pteCellAt(e.clientX, e.clientY) : null;
+  if (cellTo) {
+    pteCellsTo(cellTo);
+    return;
+  }
   const inGroup = hit.inner !== hit.id && (pte.sel.includes(hit.id) || pte.sel.some((id) => pteInfo(id)?.parent));
   const id = inGroup && !many ? hit.inner : hit.id;
   const was = pte.sel.length === 1 && pte.sel[0] === id;
@@ -34191,6 +34273,7 @@ function pteOnPointerDown(e) {
     else if (was && pteInfo(id)?.text) void pteOpenText(id, { cell: cell ?? undefined, x: e.clientX, y: e.clientY });
     else pteSelect([id]);
     if (cell) pte.cell = cell;
+    pteDrawSelection();
     pteUpdateBar();
   });
 }
@@ -34279,6 +34362,16 @@ function pteShowBox(id, box, was) {
   const node = pteNode(id);
   if (!node) return;
   const el = pteEl(id);
+  const group = pteInfo(pteInfo(id)?.parent ?? '');
+  if (group) {
+    // Drawn in its group: pushed from its place until the host has the new one.
+    const around = pteBox(group)?.rot ?? 0;
+    const a = (-around * Math.PI) / 180;
+    const dx = box.x + box.w / 2 - was.x - was.w / 2;
+    const dy = box.y + box.h / 2 - was.y - was.h / 2;
+    node.style.transform = `translate(${pptxR(dx * Math.cos(a) - dy * Math.sin(a))}pt, ${pptxR(dx * Math.sin(a) + dy * Math.cos(a))}pt) rotate(${pptxR(box.rot - around)}deg) scale(${box.w / (was.w || 1)}, ${box.h / (was.h || 1)})`;
+    return;
+  }
   const turn = box.rot ? `rotate(${box.rot}deg) ` : '';
   if (box.w === was.w && box.h === was.h && box.flipH === was.flipH && box.flipV === was.flipV) {
     node.style.left = `${pptxR(box.x)}pt`;
@@ -34307,6 +34400,8 @@ function pteShowBox(id, box, was) {
 function pteForget(id) {
   const dom = pptxState.dom;
   if (dom) dom.nodes = dom.nodes.filter(([el]) => String(el.id) !== id);
+  const parent = pteInfo(id)?.parent;
+  if (parent) pteForget(parent);
 }
 
 /** Keeps new boxes until the slide is read again. @param {Map<string, PteBox>} boxes */
@@ -34320,7 +34415,7 @@ function pteKeepBoxes(boxes) {
 
 /** @param {PointerEvent} e @param {() => void} click */
 function pteDragMove(e, click) {
-  const items = pteSelected().filter((x) => x.arrange && x.x !== undefined).map((info) => ({ id: info.id, box: /** @type {PteBox} */ (pteBox(info)) }));
+  const items = pteSelected().filter(pteMovable).map((info) => ({ id: info.id, box: /** @type {PteBox} */ (pteBox(info)) }));
   const lines = pteSnapLines(pte.sel);
   /** @type {Map<string, PteBox>} */
   let boxes = new Map();
@@ -34357,7 +34452,8 @@ function pteDragMove(e, click) {
       if (ev?.ctrlKey || ev?.metaKey) {
         for (const { id, box } of items) pteShowBox(id, box, box);
         pteDrawSelection();
-        void pteEdit({ kind: 'shapeDuplicate', slide, shapes: items.map((x) => x.id), dx: way.dx, dy: way.dy });
+        const shapes = pteArrangeable();
+        if (shapes.length) void pteEdit({ kind: 'shapeDuplicate', slide, shapes, dx: way.dx, dy: way.dy });
         return;
       }
       pteKeepBoxes(boxes);
@@ -34594,17 +34690,24 @@ function pteOnKeyDown(e) {
     if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) pte.typed += e.key;
     return done();
   }
+  if (pte.crop && (target === dom.stage || target === document.body) && !['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) {
+    pteCropKey(e, pte.crop);
+    return done();
+  }
   if (pteShortcut(e)) return done();
   if (dom.thumbs.contains(target)) return pteThumbKey(e) && done();
   if (target !== dom.stage && target !== document.body) return false;
   const mod = IS_MAC ? e.metaKey : e.ctrlKey;
-  const items = pteSelected().filter((x) => x.arrange);
+  const items = pteSelected().filter(pteMovable);
 
   if (e.key === 'Tab' && !mod && !e.altKey) {
     // Through the objects; behind the last one the focus goes on to the next control.
-    const all = pteInfos().filter((x) => !x.parent);
-    const at = all.findIndex((x) => x.id === pte.sel[pte.sel.length - 1]);
-    const to = at < 0 ? (e.shiftKey ? -1 : 0) : at + (e.shiftKey ? -1 : 1);
+    const last = pte.sel[pte.sel.length - 1];
+    const parent = pteInfo(last ?? '')?.parent;
+    const all = pteInfos().filter((x) => x.parent === parent);
+    const at = all.findIndex((x) => x.id === last);
+    let to = at < 0 ? (e.shiftKey ? -1 : 0) : at + (e.shiftKey ? -1 : 1);
+    if (parent) to = (to + all.length) % all.length; // Escape goes out of the group
     if (!all[to]) {
       pteSelect([]);
       return false;
@@ -34630,7 +34733,9 @@ function pteOnKeyDown(e) {
     return done();
   }
   if ((e.key === 'Enter' || e.key === 'F2') && !mod && !e.altKey) {
-    if (pte.sel.length === 1) void pteOpenText(pte.sel[0], { cell: pte.cell ?? undefined });
+    const inside = pte.sel.length === 1 && pteInfo(pte.sel[0])?.kind === 'group' ? pteInfos().find((x) => x.parent === pte.sel[0]) : undefined;
+    if (inside) pteSelect([inside.id], true);
+    else if (pte.sel.length === 1) void pteOpenText(pte.sel[0], { cell: pte.cell ?? undefined });
     return done();
   }
   if ((e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) && !mod) {
@@ -34639,6 +34744,12 @@ function pteOnKeyDown(e) {
     return done();
   }
   const arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (arrow && e.altKey && e.shiftKey && !mod && pteCells() && pte.cell) {
+    const info = /** @type {PptxShapeInfo} */ (pteTable());
+    const from = pte.cellTo?.from === pte.cell ? pte.cellTo.to : pte.cell;
+    pteCellsTo([clamp(from[0] + arrow[1], 0, (info.rows ?? 1) - 1), clamp(from[1] + arrow[0], 0, (info.columns ?? 1) - 1)]);
+    return done();
+  }
   if (arrow && !e.metaKey && items.length) {
     if (e.altKey && arrow[0]) pteNudge(items, (b) => ({ ...b, rot: (b.rot + arrow[0] * 15 + 360) % 360 }));
     else if (e.altKey) return false;
@@ -34669,11 +34780,13 @@ function pteShortcut(e) {
     if ((key === 'f' || key === 'h') && !e.shiftKey) return () => pteFindOpen();
     if (key === 'm' && !e.shiftKey) return () => pteSlideAdd();
     if (key === 'd' && !e.shiftKey && !pte.text && pte.sel.length) return () => pteDuplicate();
+    if (key === 'g' && !pte.text && pte.sel.length) return () => (e.shiftKey ? pteUngroup() : pteGroup());
     if (e.shiftKey && !pte.text && pte.sel.length && (e.code === 'BracketRight' || e.code === 'BracketLeft')) return () => pteOrder(e.code === 'BracketRight' ? 'front' : 'back');
     if (!text) return null;
     if (e.shiftKey) return key === '>' || e.code === 'Period' ? () => pteStepSize(1) : key === '<' || e.code === 'Comma' ? () => pteStepSize(-1) : null;
     const toggle = /** @type {Record<string, 'bold' | 'italic' | 'underline'>} */ ({ b: 'bold', i: 'italic', u: 'underline' })[key];
     if (toggle) return () => pteToggle(toggle);
+    if (key === '.' || key === ',') return () => pteScript(key === '.' ? 1 : -1);
     const align = /** @type {Record<string, 'left' | 'center' | 'right' | 'justify'>} */ ({ l: 'left', e: 'center', r: 'right', j: 'justify' })[key];
     if (align) return () => pteApplyParagraph({ align });
     return null;
@@ -34779,8 +34892,49 @@ function pteDistribute(axis) {
   void pteEdit({ kind: 'geometry', slide: pteSlide(), items: moved });
 }
 
+/** @param {'w' | 'h' | 'both'} what the size of the object that was selected first, for all */
+function pteSameSize(what) {
+  pteFlush();
+  const items = pteSelectedInOrder().filter((x) => x.arrange && x.x !== undefined && x.kind !== 'line');
+  if (items.length < 2) return void pteFlash('Select two or more objects first (Shift+click). Lines have no size of their own.');
+  const { w = 0, h: hgt = 0 } = items[0];
+  void pteEdit({ kind: 'geometry', slide: pteSlide(), items: items.slice(1).map((x) => ({ shape: x.id, ...(what !== 'h' ? { w } : {}), ...(what !== 'w' ? { h: hgt } : {}) })) });
+}
+
+/** The selected objects, the one that was selected first at the start. */
+const pteSelectedInOrder = () => pte.sel.flatMap((id) => pteInfo(id) ?? []);
+
+function pteGroup() {
+  const shapes = pteArrangeable();
+  if (shapes.length === 1) pteFlash('Select two or more objects first (Shift+click).');
+  else if (shapes.length) void pteEdit({ kind: 'shapeGroup', slide: pteSlide(), shapes });
+}
+
+function pteUngroup() {
+  const shapes = pteSelected().filter((x) => x.kind === 'group' && x.arrange).map((x) => x.id);
+  if (!shapes.length) return pteFlash('Select a group first.');
+  void pteEdit({ kind: 'shapeUngroup', slide: pteSlide(), shapes });
+}
+
+/** Superscript, subscript, or back to normal. @param {1 | -1} script */
+function pteScript(script) {
+  const runs = pteFormat()?.runs ?? [];
+  pteApplyStyle({ script: runs.length > 0 && runs.every((f) => f.script === script) ? 0 : script });
+}
+
+/** Where the text stands in the selected objects or cells. @param {PptxAnchor} anchor */
+function pteAnchor(anchor) {
+  const cells = pteCells();
+  if (cells) return void pteEdit({ kind: 'cellStyle', slide: pteSlide(), shape: pte.sel[0], range: cells, anchor });
+  const shapes = pteSelected().filter((x) => x.kind === 'shape' && x.text).map((x) => x.id);
+  if (!shapes.length) return void pteNoTarget();
+  void pteEdit({ kind: 'textAnchor', slide: pteSlide(), shapes, anchor });
+}
+
 /** @param {{ fill?: string | null, line?: string | null, lineWidth?: number }} style */
 function pteStyleShapes(style) {
+  const cells = 'fill' in style ? pteCells() : null;
+  if (cells) return void pteEdit({ kind: 'cellStyle', slide: pteSlide(), shape: pte.sel[0], range: cells, fill: style.fill });
   let list = pteSelected().filter((x) => x.style);
   if ('fill' in style) list = list.filter((x) => x.kind === 'shape');
   if (!list.length) return void pteFlash('fill' in style ? 'Select a shape or a text box first.' : 'Select a shape, line or picture first.');
@@ -34809,6 +34963,33 @@ function pteTableDelete(what) {
   if (!info) return;
   if (!pte.cell) return pteFlash(`Click a cell of the ${what} first.`);
   void pteTableEdit({ kind: 'tableDelete', slide: pteSlide(), shape: info.id, what, at: pte.cell[what === 'row' ? 0 : 1], count: 1 });
+}
+
+/** @param {-1 | 0 | 1} right @param {-1 | 0 | 1} down with the cell on that side; without: the selected cells */
+function pteMergeCells(right = 0, down = 0) {
+  const info = pteTable();
+  const range = pteCells();
+  if (!info || !range) return pteFlash('Click a cell first. Shift+click another one to select all cells between them.');
+  const cell = pteCellData();
+  if (right) range[3] = range[1] + (cell?.colSpan || 1);
+  if (down) range[2] = range[0] + (cell?.rowSpan || 1);
+  void pteTableEdit({ kind: 'tableMerge', slide: pteSlide(), shape: info.id, range }).then((change) => {
+    if (change) pte.cellTo = null;
+  });
+}
+
+/** @param {'rows' | 'columns'} into */
+function pteSplitCell(into) {
+  const info = pteTable();
+  const range = pteCells();
+  if (!info || !range) return pteFlash('Click a cell first.');
+  void pteTableEdit({ kind: 'tableSplit', slide: pteSlide(), shape: info.id, cell: [range[0], range[1]], into });
+}
+
+/** The first of the selected cells as it is drawn. @returns {any} */
+function pteCellData() {
+  const range = pteCells();
+  return range && pteEl(pte.sel[0])?.data?.[range[0]]?.[range[1]];
 }
 
 /** @param {PptxEditOp} op */
@@ -35002,14 +35183,35 @@ function ptePickPicture(replace) {
 
 const PTE_CLIP = 'application/x-filestudio-pptx';
 
-/** @param {ClipboardEvent} e */
+/** Copy and cut. The host keeps the objects (read 'copy'), the clipboard only says which: they can be pasted on every slide. @param {ClipboardEvent} e */
 function pteOnCopy(e) {
   if (!pte.on || !e.clipboardData || pteInField(e.target) || !pte.sel.length) return;
-  const shapes = pteSelected().filter((x) => x.arrange).map((x) => x.id);
-  if (!shapes.length) return;
   e.preventDefault();
-  e.clipboardData.setData(PTE_CLIP, JSON.stringify({ slide: pteSlide(), shapes }));
+  const shapes = pteArrangeable();
+  if (!shapes.length) return;
+  const slide = pteSlide();
+  const cut = e.type === 'cut';
+  const clip = Array.from(crypto.getRandomValues(new Uint32Array(3)), (n) => n.toString(36)).join('');
+  e.clipboardData.setData(PTE_CLIP, JSON.stringify({ clip }));
   e.clipboardData.setData('text/plain', shapes.map((id) => pteNode(id)?.innerText.trim() ?? '').filter(Boolean).join('\n'));
+  pteFlush();
+  pte.pasted = { clip, times: new Map(cut ? [] : [[slide, 1]]) };
+  void pteRead({ kind: 'copy', slide, shapes, clip }).then(
+    () => {
+      if (cut) void pteEdit({ kind: 'shapeDelete', slide, shapes });
+      else if (pptxState.dom) pptxState.dom.live.textContent = shapes.length > 1 ? `${shapes.length} objects copied.` : 'Object copied.';
+    },
+    (err) => pteFlash(errorDetail(err)),
+  );
+}
+
+/** @param {string} clip */
+function ptePasteShapes(clip) {
+  const slide = pteSlide();
+  if (pte.pasted.clip !== clip) pte.pasted = { clip, times: new Map() };
+  const times = pte.pasted.times.get(slide) ?? 0;
+  pte.pasted.times.set(slide, times + 1);
+  void pteEdit({ kind: 'shapePaste', slide, clip, dx: 14 * times, dy: 14 * times });
 }
 
 /** @param {ClipboardEvent} e */
@@ -35021,15 +35223,146 @@ function pteOnPaste(e) {
   const text = dt.getData('text/plain').replace(/\r\n?/g, '\n').trim();
   e.preventDefault();
   if (own) {
-    const { slide, shapes } = JSON.parse(own);
-    if (slide === pteSlide() && Array.isArray(shapes) && shapes.every((id) => pteInfo(String(id)))) void pteEdit({ kind: 'shapeDuplicate', slide, shapes: shapes.map(String), dx: 14, dy: 14 });
-    else pteFlash('Objects can be pasted on their own slide only. To use them on another slide, duplicate the slide.');
+    pteCloseText();
+    ptePasteShapes(String(JSON.parse(own).clip));
   } else if (picture) void pteAddPicture(picture);
   else if (text) {
     const deck = /** @type {PptxDeckMeta} */ (pptxState.deck);
     const lines = pteClean(text);
     void pteEdit({ kind: 'shapeInsert', slide: pteSlide(), type: 'text', x: deck.width * 0.2, y: deck.height * 0.35, w: deck.width * 0.6, h: Math.min(deck.height * 0.5, 24 * lines.split('\n').length + 12), text: lines });
   }
+}
+
+// ----- editing: cropping a picture -----
+
+/** The sides in the order of Tab, as they are seen on the (not turned) picture. */
+const PTE_SIDES = /** @type {const} */ ([['Left', -1, 0], ['Top', 0, -1], ['Right', 1, 0], ['Bottom', 0, 1]]);
+
+/** The side of the picture in the file that is seen at hx / hy. @param {PteBox} box @param {number} hx @param {number} hy @returns {keyof PptxCrop} */
+const pteCropSide = (box, hx, hy) => (hx ? ((hx < 0) !== box.flipH ? 'l' : 'r') : (hy < 0) !== box.flipV ? 't' : 'b');
+
+/** The whole picture in the size it is shown in (points). @param {PteCrop} crop */
+const pteCropWhole = ({ box, was }) => ({ w: box.w / (1 - was.l - was.r), h: box.h / (1 - was.t - was.b) });
+
+/** Is the picture still the one the cropping began with? @param {PteCrop} crop */
+function pteCropFits(crop) {
+  const info = pteInfo(crop.id);
+  return !!info?.crop && pteSame(info.crop, crop.was) && pteSame(pteBox(info), crop.box);
+}
+
+function pteCropStart() {
+  pteCloseText();
+  pteFlush();
+  const info = pteSelected()[0];
+  const box = info && pteBox(info);
+  if (!info?.crop || !box || pte.sel.length !== 1) return pteFlash('Select one picture first.');
+  pte.crop = { id: info.id, box, was: info.crop, now: { ...info.crop }, side: 0 };
+  pteDrawSelection();
+  pptxState.dom?.stage.focus({ preventScroll: true });
+  pteFlash('Drag the edges of the picture. Or Tab chooses a side and the arrow keys move it. Enter crops, Escape goes back.');
+}
+
+/** @param {boolean} apply */
+function pteCropEnd(apply) {
+  const { crop } = pte;
+  if (!crop) return;
+  pte.crop = null;
+  if (pptxState.dom) pptxState.dom.flash.hidden = true;
+  /** @type {Partial<PptxCrop>} */
+  const sides = {};
+  for (const k of /** @type {const} */ (['l', 't', 'r', 'b'])) if (Math.abs(crop.now[k] - crop.was[k]) > 1e-5) sides[k] = Math.max(0, crop.now[k]);
+  if (apply && Object.keys(sides).length) void pteSend({ kind: 'pictureCrop', slide: pteSlide(), shape: crop.id, crop: sides });
+  pteDrawSelection();
+}
+
+/** Moves one side. @param {PteCrop} crop @param {keyof PptxCrop} side @param {number} value */
+function pteCropSet(crop, side, value) {
+  const other = crop.now[/** @type {const} */ ({ l: 'r', r: 'l', t: 'b', b: 't' })[side]];
+  const whole = pteCropWhole(crop);
+  const least = Math.min(0.5, Math.max(0.011, 6 / (side === 'l' || side === 'r' ? whole.w : whole.h)));
+  if (pteSame(crop.now, crop.was)) post({ type: 'draftTyped' });
+  crop.now[side] = clamp(value, Math.min(0, crop.was[side]), Math.max(crop.was[side], 1 - other - least));
+}
+
+/** The whole picture, dark where it is cut off, with the frame of what stays. @param {PteCrop} crop */
+function pteDrawCrop(crop) {
+  const dom = /** @type {PptxDom} */ (pptxState.dom);
+  const { box, was, now } = crop;
+  const k = ptePx();
+  const { w, h: hgt } = pteCropWhole(crop);
+  const a = (box.rot * Math.PI) / 180;
+  const mx = (((was.r - was.l) * w) / 2) * (box.flipH ? -1 : 1);
+  const my = (((was.b - was.t) * hgt) / 2) * (box.flipV ? -1 : 1);
+  const cx = box.x + box.w / 2 + mx * Math.cos(a) - my * Math.sin(a);
+  const cy = box.y + box.h / 2 + mx * Math.sin(a) + my * Math.cos(a);
+  const pc = (/** @type {number} */ v) => `${v * 100}%`;
+  const sides = { left: pc(now[pteCropSide(box, -1, 0)]), right: pc(now[pteCropSide(box, 1, 0)]), top: pc(now[pteCropSide(box, 0, -1)]), bottom: pc(now[pteCropSide(box, 0, 1)]) };
+  const src = pptxImageUri(pteEl(crop.id)?.base64);
+  const flip = box.flipH || box.flipV ? `scale(${box.flipH ? -1 : 1}, ${box.flipV ? -1 : 1})` : '';
+  const frame = h('div', { class: 'pptx-crop-frame', style: sides });
+  for (const [hx, hy] of [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]]) {
+    const cursors = ['ns-resize', 'nesw-resize', 'ew-resize', 'nwse-resize'];
+    const turn = (((Math.atan2(hx, -hy) * 180) / Math.PI + box.rot) % 180) + 180;
+    const [, sx, sy] = PTE_SIDES[crop.side];
+    frame.append(h('span', { class: `pptx-handle${hx === sx && hy === sy ? ' pptx-handle-on' : ''}`, dataset: { hx: String(hx), hy: String(hy) }, style: { left: pc((hx + 1) / 2), top: pc((hy + 1) / 2), cursor: cursors[Math.round(turn / 45) % 4] } }));
+  }
+  dom.overlay.replaceChildren(
+    h(
+      'div',
+      { class: 'pptx-crop', style: { left: `${(cx - w / 2) * k}px`, top: `${(cy - hgt / 2) * k}px`, width: `${w * k}px`, height: `${hgt * k}px`, transform: box.rot ? `rotate(${box.rot}deg)` : '' } },
+      h('div', { class: 'pptx-crop-view' }, src ? h('img', { src, alt: '', draggable: 'false', style: { transform: flip } }) : null, h('div', { class: 'pptx-crop-rest', style: sides })),
+      frame,
+    ),
+  );
+}
+
+/** @param {PointerEvent} e @param {PteCrop} crop @param {HTMLElement} handle */
+function pteDragCrop(e, crop, handle) {
+  const { box } = crop;
+  const from = { ...crop.now };
+  const whole = pteCropWhole(crop);
+  const [hx, hy] = [Number(handle.dataset.hx), Number(handle.dataset.hy)];
+  const a = (-box.rot * Math.PI) / 180;
+  crop.side = PTE_SIDES.findIndex(([, x, y]) => (hx ? x === hx : y === hy));
+  pteDrag(
+    e,
+    (dx, dy) => {
+      if (pte.crop !== crop) return;
+      const x = (dx * Math.cos(a) - dy * Math.sin(a)) * (box.flipH ? -1 : 1);
+      const y = (dx * Math.sin(a) + dy * Math.cos(a)) * (box.flipV ? -1 : 1);
+      for (const side of [...(hx ? [pteCropSide(box, hx, 0)] : []), ...(hy ? [pteCropSide(box, 0, hy)] : [])]) {
+        const way = side === 'l' ? x / whole.w : side === 'r' ? -x / whole.w : side === 't' ? y / whole.h : -y / whole.h;
+        pteCropSet(crop, side, from[side] + way);
+      }
+      pteDrawSelection();
+    },
+    (_moved, ev) => {
+      if (!ev) crop.now = from; // Escape: the way back
+      pteDrawSelection();
+    },
+  );
+}
+
+/** @param {KeyboardEvent} e @param {PteCrop} crop */
+function pteCropKey(e, crop) {
+  const say = () => {
+    const [name, hx, hy] = PTE_SIDES[crop.side];
+    if (pptxState.dom) pptxState.dom.live.textContent = `${name} side, ${Math.round(crop.now[pteCropSide(crop.box, hx, hy)] * 100)} percent cut off.`;
+  };
+  if (e.key === 'Enter' || e.key === 'Escape') return pteCropEnd(e.key === 'Enter');
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') return pteCropEnd(false); // nothing was sent yet
+  if (e.key === 'Tab') {
+    crop.side = (crop.side + (e.shiftKey ? 3 : 1)) % 4;
+  } else {
+    const [, hx, hy] = PTE_SIDES[crop.side];
+    const dir = { ArrowLeft: hx && -1, ArrowRight: hx && 1, ArrowUp: hy && -1, ArrowDown: hy && 1 }[e.key];
+    if (!dir) return;
+    const side = pteCropSide(crop.box, hx, hy);
+    const whole = pteCropWhole(crop);
+    pteCropSet(crop, side, crop.now[side] - (dir * (hx + hy) * (e.ctrlKey ? 1 : 5)) / (hx ? whole.w : whole.h));
+  }
+  pteDrawSelection();
+  say();
 }
 
 /** @param {EventTarget | null} target */
@@ -35638,6 +35971,7 @@ function pteLeaveSlide(index) {
     else pteDropText();
   }
   if (id === pteSlide()) return;
+  pteCropEnd(true);
   pteSendNudge();
   pte.openToken++;
   pte.typed = null;
@@ -35852,7 +36186,7 @@ function pteBuildTools() {
     group(
       'shape',
       'Object',
-      menuTool('fill', 'Fill colour', TOOL_ICONS.fill, () => pteColorMenu('No fill', pteShown('fill'), (fill) => pteStyleShapes({ fill: fill ?? 'none' }))),
+      menuTool('fill', 'Fill colour', TOOL_ICONS.fill, pteFillMenu),
       menuTool('line', 'Line', PTE_ICONS.lineColor, pteLineMenu),
       menuTool('arrange', 'Arrange', PTE_ICONS.arrange, () => pteShapeMenu()),
     ),
@@ -35890,6 +36224,9 @@ function pteShown(key) {
   return color && list.every((x) => x[key] === color) ? pte.model?.themeColors[color] ?? color : undefined;
 }
 
+/** RRGGBB of the first selected cell. @returns {string | undefined} */
+const pteCellFill = () => /^#([0-9a-f]{6})/i.exec(String(pteCellData()?.fillColor ?? ''))?.[1].toUpperCase();
+
 /** Shows what the host and the selection allow. */
 function pteUpdateBar() {
   const dom = pptxState.dom;
@@ -35917,7 +36254,7 @@ function pteUpdateBar() {
   };
   enable(['textBox', 'shapes', 'picture'], !locked);
   enable(['font', 'size', 'bold', 'italic', 'underline', 'strike', 'color', 'highlight', 'clear', 'align', 'bullets', 'outdent', 'indent', 'spacing'], text);
-  enable(['fill'], items.some((x) => x.style && x.kind === 'shape'));
+  enable(['fill'], items.some((x) => x.style && x.kind === 'shape') || !!pteCells());
   enable(['line'], items.some((x) => x.style));
   enable(['arrange'], items.length > 0);
   groups.table.hidden = !items.some((x) => x.kind === 'table');
@@ -35932,7 +36269,7 @@ function pteUpdateBar() {
   const ink = (/** @type {string} */ key, /** @type {unknown} */ color) => buttons[key].style.setProperty('--fv-tb-ink', color && color !== 'none' ? `#${color}` : 'transparent');
   ink('color', text ? one('color') : '');
   ink('highlight', text ? one('highlight') : '');
-  ink('fill', pteShown('fill'));
+  ink('fill', pteCells() ? pteCellFill() : pteShown('fill'));
   const align = text ? format?.paras[0]?.align : 'left';
   const glyph = align === 'center' ? TOOL_ICONS.alignCenter : align === 'right' ? TOOL_ICONS.alignRight : TOOL_ICONS.alignLeft;
   if (buttons.align.dataset.align !== align) {
@@ -36090,7 +36427,7 @@ const pteFontMenu = () => {
 };
 
 const pteSizeMenu = () => {
-  const current = pteFormat()?.runs[0]?.size;
+  const { size: current, script } = pteFormat()?.runs[0] ?? {};
   const mod = IS_MAC ? 'Cmd' : 'Ctrl';
   return [
     { label: 'Larger', hint: `${mod}+Shift+>`, run: () => pteStepSize(1) },
@@ -36105,6 +36442,9 @@ const pteSizeMenu = () => {
       },
     },
     null,
+    { label: 'Superscript', hint: `${mod}+.`, checked: script === 1, run: () => pteScript(1) },
+    { label: 'Subscript', hint: `${mod}+,`, checked: script === -1, run: () => pteScript(-1) },
+    null,
     ...PTE_SIZES.map((size) => ({ label: String(size), checked: size === current, run: () => pteApplyStyle({ size }) })),
   ];
 };
@@ -36117,9 +36457,12 @@ const pteHighlightMenu = () => {
 const pteAlignMenu = () => {
   const mod = IS_MAC ? 'Cmd' : 'Ctrl';
   const current = pteFormat()?.paras[0]?.align;
-  return /** @type {const} */ ([['left', 'Left', TOOL_ICONS.alignLeft, 'L'], ['center', 'Centre', TOOL_ICONS.alignCenter, 'E'], ['right', 'Right', TOOL_ICONS.alignRight, 'R'], ['justify', 'Justify', PTE_ICONS.spacing, 'J']]).map(([align, label, glyph, key]) => ({
+  const at = pteCells() ? pteCellData()?.vAlign : pte.sel.length ? pteEl(pte.sel[0])?.vAlign : undefined;
+  const upright = /** @type {const} */ ([['top', 'Top', TOOL_ICONS.alignTop, 'up'], ['middle', 'Middle', TOOL_ICONS.alignMiddle, 'mid'], ['bottom', 'Bottom', TOOL_ICONS.alignBottom, 'down']]).map(([anchor, label, glyph, name]) => ({ label, icon: glyph, checked: at === name, run: () => pteAnchor(anchor) }));
+  const across = /** @type {const} */ ([['left', 'Left', TOOL_ICONS.alignLeft, 'L'], ['center', 'Centre', TOOL_ICONS.alignCenter, 'E'], ['right', 'Right', TOOL_ICONS.alignRight, 'R'], ['justify', 'Justify', PTE_ICONS.spacing, 'J']]).map(([align, label, glyph, key]) => ({
     label, icon: align === 'justify' ? '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.5 3.5h11M2.5 6.5h11M2.5 9.5h11M2.5 12.5h11" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>' : glyph, hint: `${mod}+${key}`, checked: align === current, run: () => pteApplyParagraph({ align }),
   }));
+  return [...across, 'Text in the object', ...upright];
 };
 
 const pteBulletMenu = () => {
@@ -36153,6 +36496,14 @@ const pteInsertMenu = () => [
   { label: 'Picture…', icon: PTE_ICONS.picture, run: () => ptePickPicture() },
 ];
 
+const pteFillMenu = () => {
+  const cells = !!pteCells();
+  return [
+    ...(cells ? [{ label: 'As in the table style', run: () => pteStyleShapes({ fill: null }) }] : []),
+    ...pteColorMenu('No fill', cells ? pteCellFill() : pteShown('fill'), (fill) => pteStyleShapes({ fill: fill ?? 'none' })),
+  ];
+};
+
 const pteLineMenu = () => {
   const width = pteSelected().find((x) => x.style)?.lineWidth;
   return [
@@ -36173,6 +36524,8 @@ const pteShapeMenu = () => {
   const list = [
     ...(single?.text ? [{ label: 'Edit text', icon: PTE_ICONS.textBox, hint: 'Enter', run: () => void pteOpenText(single.id, { cell: pte.cell ?? undefined }) }] : []),
     ...(single?.kind === 'picture' ? [{ label: 'Replace picture…', icon: PTE_ICONS.replace, run: () => ptePickPicture(true) }] : []),
+    ...(single?.crop ? [{ label: 'Crop', icon: PTE_ICONS.crop, run: pteCropStart }] : []),
+    ...(single?.crop && Object.values(single.crop).some((v) => v !== 0) ? [{ label: 'Show the whole picture', run: () => void pteEdit({ kind: 'pictureCrop', slide: pteSlide(), shape: single.id, crop: null }) }] : []),
     ...(single ? [{ label: 'Alternative text…', icon: PTE_ICONS.altText, run: () => void pteAltText() }] : []),
   ];
   if (single?.kind === 'table') list.push(null, ...pteTableMenu());
@@ -36180,6 +36533,8 @@ const pteShapeMenu = () => {
   return [
     ...list,
     ...(list.length ? [null] : []),
+    ...(many ? [{ label: 'Group', icon: PTE_ICONS.group, hint: `${mod}+G`, run: () => pteGroup() }] : []),
+    ...(items.some((x) => x.kind === 'group' && x.arrange) ? [{ label: 'Ungroup', icon: PTE_ICONS.ungroup, hint: `${mod}+Shift+G`, run: () => pteUngroup() }] : []),
     { label: 'Bring to front', icon: PTE_ICONS.front, hint: `${mod}+Shift+]`, run: () => pteOrder('front') },
     { label: 'Bring forward', run: () => pteOrder('forward') },
     { label: 'Send backward', run: () => pteOrder('backward') },
@@ -36192,6 +36547,7 @@ const pteShapeMenu = () => {
     { label: 'Middle', icon: TOOL_ICONS.alignMiddle, run: () => pteArrange((b, a) => ({ y: (a.t + a.b) / 2 - b.h / 2 })) },
     { label: 'Bottom', icon: TOOL_ICONS.alignBottom, run: () => pteArrange((b, a) => ({ y: b.y + a.b - c(b).b })) },
     ...(items.length > 2 ? [{ label: 'Distribute across', icon: PTE_ICONS.distribute, run: () => pteDistribute('x') }, { label: 'Distribute down', run: () => pteDistribute('y') }] : []),
+    ...(many ? ['Size of the first selected object', { label: 'Same width', icon: PTE_ICONS.sameSize, run: () => pteSameSize('w') }, { label: 'Same height', run: () => pteSameSize('h') }, { label: 'Same width and height', run: () => pteSameSize('both') }] : []),
     'Turn',
     { label: 'Turn right 90°', icon: PTE_ICONS.rotate, run: () => pteArrange((b) => ({ rot: (b.rot + 90) % 360 })) },
     { label: 'Turn left 90°', run: () => pteArrange((b) => ({ rot: (b.rot + 270) % 360 })) },
@@ -36203,8 +36559,35 @@ const pteShapeMenu = () => {
   ];
 };
 
-/** @returns {PteMenuItem[]} */
+/** @returns {(PteMenuItem | null | string)[]} */
 const pteTableMenu = () => [
+  ...pteTableRowMenu(),
+  null,
+  ...pteCellMenu(),
+];
+
+/** @returns {PteMenuItem[]} */
+function pteCellMenu() {
+  const info = pteTable();
+  const range = pteCells();
+  if (!info || !range) return [{ label: 'Merge cells', icon: PTE_ICONS.merge, hint: 'Click a cell first', disabled: true, run: () => {} }];
+  const { rowSpan = 1, colSpan = 1 } = pteCellData() ?? {};
+  const [r1, c1, r2, c2] = range;
+  if (r2 - r1 >= rowSpan || c2 - c1 >= colSpan) return [{ label: 'Merge cells', icon: PTE_ICONS.merge, run: () => pteMergeCells() }];
+  const more = [
+    ...(c1 + colSpan < (info.columns ?? 0) ? [{ label: 'Merge with the cell on the right', icon: PTE_ICONS.merge, run: () => pteMergeCells(1, 0) }] : []),
+    ...(r1 + rowSpan < (info.rows ?? 0) ? [{ label: 'Merge with the cell below', run: () => pteMergeCells(0, 1) }] : []),
+  ];
+  if (rowSpan > 1 || colSpan > 1) return [...more, { label: 'Split the merged cell', icon: PTE_ICONS.splitColumns, run: () => pteSplitCell('columns') }];
+  return [
+    ...more,
+    { label: 'Split into two columns', icon: PTE_ICONS.splitColumns, run: () => pteSplitCell('columns') },
+    { label: 'Split into two rows', icon: PTE_ICONS.splitRows, run: () => pteSplitCell('rows') },
+  ];
+}
+
+/** @returns {PteMenuItem[]} */
+const pteTableRowMenu = () => [
   { label: 'Row above', icon: TOOL_ICONS.rowAdd, run: () => pteTableInsert('row', 0) },
   { label: 'Row below', icon: TOOL_ICONS.rowAddBelow, run: () => pteTableInsert('row', 1) },
   { label: 'Column on the left', icon: TOOL_ICONS.colAdd, run: () => pteTableInsert('column', 0) },
@@ -36261,7 +36644,14 @@ function pteOnContextMenu(e) {
     return;
   }
   if (!pte.sel.includes(hit.id) && !pte.sel.includes(hit.inner)) pteSelect([hit.id]);
-  if (pteInfo(hit.id)?.kind === 'table') pte.cell = pteCellAt(e.clientX, e.clientY) ?? pte.cell;
+  if (pteInfo(hit.id)?.kind === 'table') {
+    const cell = pteCellAt(e.clientX, e.clientY);
+    const range = pteCells();
+    // In the selected cells the menu is for all of them.
+    if (cell && !(range && cell[0] >= range[0] && cell[0] <= range[2] && cell[1] >= range[1] && cell[1] <= range[3])) pte.cell = cell;
+    pteDrawSelection();
+    pteUpdateBar();
+  }
   pteMenu(pteShapeMenu(), { label: 'Object', x: e.clientX, y: e.clientY });
 }
 

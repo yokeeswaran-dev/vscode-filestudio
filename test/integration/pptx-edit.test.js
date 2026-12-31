@@ -103,6 +103,48 @@ suite('PowerPoint editor (0.2.5, real VS Code)', () => {
     await h.waitFor(() => v.eval(() => !!document.querySelector('.pptx-frame [data-shape="2"]')), { message: 'the title to be back' });
   });
 
+  test('Ctrl+X on one slide, Ctrl+V on another; Ctrl+G and Ctrl+Shift+G are for the objects, not for VS Code', async () => {
+    const v = await show('zz-clip.pptx');
+    const { uri } = v;
+    await v.mode('edit');
+    const pick = async (id) => {
+      await h.waitFor(async () => {
+        await v.clickAt(await v.middle(id));
+        return v.eval((id) => !!document.querySelector(`.pptx-overlay .pptx-sel[data-id="${id}"]`), id);
+      }, { message: 'the object to be selected' });
+    };
+    const slideNo = async (n) => {
+      await v.clickAt(await v.eval((n) => {
+        const r = document.querySelectorAll('.pptx-thumb')[n - 1].getBoundingClientRect();
+        return { cx: r.x + r.width / 2, cy: r.y + r.height / 2 };
+      }, n));
+      await h.waitFor(() => v.eval((n) => document.querySelector('.pptx-page-input').value === String(n), n), { message: `slide ${n}` });
+      await h.waitFor(() => v.eval((n) => new RegExp(['Bullets', 'Preset'][n - 2]).test(document.querySelector('.pptx-frame').textContent), n), { message: `slide ${n} to be drawn` });
+    };
+    await pick('3');
+    await v.press('Control+x');
+    await h.waitFor(() => v.eval(() => !document.querySelector('.pptx-frame [data-shape="3"]')), { message: 'the subtitle to be cut' });
+    await slideNo(2);
+    const count = () => v.eval(() => document.querySelectorAll('.pptx-overlay .pptx-sel').length);
+    await v.press('Control+v');
+    await h.waitFor(async () => (await count()) === 1, { message: 'the pasted subtitle' });
+    await v.press('Control+c');
+    await v.press('Control+v');
+    await h.waitFor(() => v.eval(() => document.querySelectorAll('.pptx-frame [data-shape]').length === 4), { message: 'the second copy' });
+    await h.save();
+    const slide = async (n) => (await JSZip.loadAsync(h.readBytes(uri))).file(`ppt/slides/slide${n}.xml`).async('string');
+    await h.waitFor(async () => (await slide(2)).split('<p:sp>').length === 5 && (await slide(1)).split('<p:sp>').length === 2, { message: 'the saved slides' });
+    await slideNo(3);
+    await pick('2');
+    await v.press('Delete');
+    await v.press('Control+a');
+    await h.waitFor(async () => (await count()) === 19, { message: 'all shapes of slide 3' });
+    await v.press('Control+g');
+    await h.waitFor(async () => (await count()) === 1, { message: 'the group' });
+    await v.press('Control+Shift+g');
+    await h.waitFor(async () => (await count()) === 19, { message: 'the shapes again' });
+  });
+
   test('looking at a presentation in Edit writes nothing', async () => {
     const v = await show('zz-look.pptx');
     const { uri } = v;
