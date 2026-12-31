@@ -859,6 +859,65 @@ test('a placeholder on a slide with another layout becomes an object of its own 
   await d.roundTrip();
 });
 
+const NEW_RECT = (id, x, inside = '') =>
+  `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="R${id}">${inside}</p:cNvPr><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="${x}" y="1000000"/><a:ext cx="500000" cy="400000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp>`;
+const NEW_GROUP = (inside, link = '') =>
+  `<p:grpSp><p:nvGrpSpPr><p:cNvPr id="800" name="G">${link}</p:cNvPr><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="1000000" y="1000000"/><a:ext cx="2500000" cy="400000"/><a:chOff x="1000000" y="1000000"/><a:chExt cx="2500000" cy="400000"/></a:xfrm></p:grpSpPr>${inside}</p:grpSp>`;
+/** sample.pptx with `xml` as the last objects of slide 1. */
+const withObjects = (xml, more = (s) => s) => patched((_zip, change) => change('ppt/slides/slide1.xml', (s) => more(s.replace('</p:spTree>', () => `${xml}</p:spTree>`))));
+
+test('a copy never gets the creation id of another copy, also when the number of a deleted copy is used again', async () => {
+  const id = (n) => `<a:extLst><a:ext uri="{FF2B5EF4-FFF2-40B4-BE49-F238E27FC236}"><a16:creationId xmlns:a16="http://schemas.microsoft.com/office/drawing/2014/main" id="{${n}AAAAAAA-1111-2222-3333-444444444444}"/></a:ext></a:extLst>`;
+  const bytes = await withObjects(NEW_RECT(700, 1000000, id(1)) + NEW_RECT(701, 3000000, id(2)));
+  for (const clip of [false, true]) {
+    const d = await deck(bytes);
+    const slide = d.slides[0];
+    const twice = async (shapes) => {
+      if (!clip) return (await d.op({ kind: 'shapeDuplicate', slide, shapes, dx: 9, dy: 9 })).select.shapes;
+      await d.engine.read({ kind: 'copy', slide, shapes, clip: 'x' });
+      return (await d.op({ kind: 'shapePaste', slide, clip: 'x', dx: 9, dy: 9 })).select.shapes;
+    };
+    const [, second] = await twice(['700', '701']);
+    await d.op({ kind: 'shapeDelete', slide, shapes: [second] });
+    await twice(['700']);
+    const ids = [...(await d.part(slide)).matchAll(/creationId [^>]*id="([^"]+)"/g)].map((m) => m[1]);
+    assert.equal(ids.length, 4);
+    assert.equal(new Set(ids).size, 4, ids.join());
+    await d.roundTrip();
+  }
+});
+
+test('ungroup is refused when the group has a link or an object of an unknown kind: they would be lost', async () => {
+  for (const [xml, re] of [
+    [NEW_GROUP(NEW_RECT(801, 1000000) + NEW_RECT(802, 3000000), '<a:hlinkClick r:id="" action="ppaction://hlinkshowjump?jump=nextslide"/>'), /link/],
+    [NEW_GROUP(`${NEW_RECT(801, 1000000)}<p:contentPart r:id=""/>${NEW_RECT(802, 3000000)}`), /keeps as it is/],
+  ]) {
+    const d = await deck(await withObjects(xml));
+    await assert.rejects(d.op({ kind: 'shapeUngroup', slide: d.slides[0], shapes: ['800'] }), refused(re));
+  }
+});
+
+test('a pasted object brings the prefixes that only mc:Choice Requires names', async () => {
+  const either = `<mc:AlternateContent><mc:Choice Requires="p14">${NEW_RECT(802, 3000000)}</mc:Choice><mc:Fallback>${NEW_RECT(802, 3000000)}</mc:Fallback></mc:AlternateContent>`;
+  const d = await deck(await withObjects(NEW_GROUP(NEW_RECT(801, 1000000) + either), (s) => s.replace('<p:sld ', '<p:sld xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main" ')));
+  await d.engine.read({ kind: 'copy', slide: d.slides[0], shapes: ['800'], clip: 'x' });
+  await d.op({ kind: 'shapePaste', slide: d.slides[1], clip: 'x', dx: 0, dy: 0 });
+  assert.match(await d.part(d.slides[1]), /<p:grpSp [^>]*xmlns:p14="http:\/\/schemas\.microsoft\.com\/office\/powerpoint\/2010\/main"/);
+  await d.roundTrip();
+});
+
+test('split: the new cell does not have the id of the old one', async () => {
+  const slide = 'ppt/slides/slide5.xml';
+  const d = await deck(await patched((_zip, change) => change(slide, (xml) => xml.replace(/<a:tr\b[\s\S]*?<\/a:tr>/g, (row) => row.replace('<a:tc>', '<a:tc id="c1">')))));
+  const table = (await d.shapes(slide)).find((s) => s.kind === 'table').id;
+  const count = async () => (await d.part(slide)).split('id="c1"').length;
+  const before = await count();
+  await d.op({ kind: 'tableSplit', slide, shape: table, cell: [3, 0], into: 'columns' });
+  await d.op({ kind: 'tableSplit', slide, shape: table, cell: [4, 0], into: 'rows' });
+  assert.equal(await count(), before);
+  await d.roundTrip();
+});
+
 // ----- text position, crop -----
 
 test('the text of a shape stands at the top, in the middle or at the bottom', async () => {

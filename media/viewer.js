@@ -26166,7 +26166,9 @@ function dxCase(mode) {
     const text = ps.map((p) => dxText(p).slice(dxIdOf(p) === sel.from.p ? sel.from.o : 0, dxIdOf(p) === sel.to.p ? sel.to.o : undefined)).join('\n');
     if (!ps.length) return dxSay(DX_ONE_PART);
     if (!/\p{L}/u.test(text)) return dxSay('Select the text first, then change its case.');
-    await dxStep({ kind: 'case', ...dxEnds(sel), mode: mode ?? (text === text.toLowerCase() ? 'title' : text === text.toUpperCase() ? 'lower' : 'upper') });
+    // (a letter like "ß" has no capital of the same length: it stays)
+    const upper = [...text].every((c) => c === c.toUpperCase() || c.toUpperCase().length !== c.length);
+    await dxStep({ kind: 'case', ...dxEnds(sel), mode: mode ?? (text === text.toLowerCase() ? 'title' : upper ? 'lower' : 'upper') });
   });
 }
 
@@ -28849,8 +28851,7 @@ function peRead(pe, query) {
  */
 function peApply(pe, change, show) {
   if (change.pages) {
-    const old = new Map(pe.pages.map((p) => [p.id, p]));
-    for (const p of change.pages) if (p.numbers !== old.get(p.id)?.numbers || p.watermark !== old.get(p.id)?.watermark) pe.retext.add(p.id);
+    for (const { id } of change.contents) pe.retext.add(id); // (also the same number at another place)
     pe.pages = change.pages;
   }
   for (const content of change.contents) {
@@ -28880,6 +28881,12 @@ function peReplaceModel(pe, msg) {
   const otherFile = model.file.id !== pe.file.id;
   if (otherFile) pe.base = null;
   const other = pe.contents;
+  // Numbers and watermarks are not in the contents: a file that is read again can have others.
+  for (const p of [...pe.pages, ...model.pages]) {
+    if (p.numbers === undefined && p.watermark === undefined) continue;
+    pe.stale.add(p.id);
+    pe.retext.add(p.id);
+  }
   Object.assign(pe, { version: msg.version, file: model.file, pages: model.pages, formLocked: model.formLocked, pagesLocked: model.pagesLocked, calculated: model.calculated ?? [], contents: new Map(model.contents.map((c) => [c.id, c])) });
   if (otherFile) pe.shownKey = '';
   for (const id of new Set([...other.keys(), ...pe.contents.keys()])) if (JSON.stringify(other.get(id)) !== JSON.stringify(pe.contents.get(id))) pe.stale.add(id);
@@ -29058,12 +29065,14 @@ function peRefresh(pe) {
       const { result, version } = await peRead(pe, { kind: 'file' });
       const { pages } = pe; // the state of the answer: the host sends every change before it
       const touched = new Set(pe.stale);
+      const retext = new Set(pe.retext);
       pe.stale.clear();
+      pe.retext.clear();
       const base = await peBase(pe);
       const same = peKey(pages) === pe.shownKey;
       const doc = await peOpenBytes(pe, base, result.tail, !same);
       if (pe.closed) return peDestroyDoc(pe.view, doc);
-      if (same) await peSwapPages(pe, doc, touched);
+      if (same) await peSwapPages(pe, doc, touched, retext);
       else await peSwapDocument(pe, doc, pages);
       peClearGhosts(pe, version);
       for (const el of pe.layer.querySelectorAll('.pe-pending')) if (Number(/** @type {HTMLElement} */ (el).dataset.version) <= version) el.classList.remove('pe-pending');
@@ -29095,8 +29104,8 @@ async function peDrawn(pe, only = () => true) {
   }
 }
 
-/** Same pages, other comments: only the touched pages are drawn again; the old picture stays until then. @param {PdfEditor} pe @param {any} doc @param {Set<string>} touched */
-async function peSwapPages(pe, doc, touched) {
+/** Same pages, other comments: only the touched pages are drawn again; the old picture stays until then. @param {PdfEditor} pe @param {any} doc @param {Set<string>} touched @param {Set<string>} retext */
+async function peSwapPages(pe, doc, touched, retext) {
   const { view } = pe;
   const { viewer } = view;
   const views = /** @type {any[]} */ (viewer._pages);
@@ -29108,9 +29117,10 @@ async function peSwapPages(pe, doc, touched) {
   for (const pv of views) {
     const ready = pv.renderingState === 3 && view.settled.get(pv) === pv.canvas;
     pv.pdfPage = fresh.get(pv) ?? null; // null: pdf.js asks for it when it draws the page
-    if (pv.renderingState !== 0 && (touched.has(pe.shown[pv.id - 1]) || !ready || !pv.pdfPage)) pv.reset({ keepTextLayer: ready && !!pv.pdfPage && !pe.retext.has(pe.shown[pv.id - 1]), keepCanvasWrapper: true });
+    const newText = retext.has(pe.shown[pv.id - 1]);
+    if (newText) pv._accessibilityManager = null; // it keeps places in the old text, which can be longer: pdf.js fails on them
+    if (pv.renderingState !== 0 && (touched.has(pe.shown[pv.id - 1]) || !ready || !pv.pdfPage)) pv.reset({ keepTextLayer: ready && !!pv.pdfPage && !newText, keepCanvasWrapper: true });
   }
-  pe.retext.clear();
   viewer.update();
   await peDrawn(pe, (n) => touched.has(pe.shown[n - 1]));
   peRetire(pe, [old]);
@@ -29698,8 +29708,9 @@ function peNudge(pe, dx, dy, size) {
   const same = pe.draft && /** @type {any} */ (pe.draft).nudge === (size ? 'size' : 'move') ? /** @type {any} */ (pe.draft) : null;
   if (!same) peCommit(pe);
   const state = same ?? { nudge: size ? 'size' : 'move', x: 0, y: 0, ghosts: boxes.map((box) => peCrop(pe, page, box)), timer: 0 };
-  state.x = clamp(state.x + dx, -Math.min(...boxes.map((b) => (size ? b[2] - 8 : b[0]))), w - Math.max(...boxes.map((b) => b[0] + b[2])));
-  state.y = clamp(state.y + dy, -Math.min(...boxes.map((b) => (size ? b[3] - 8 : b[1]))), hh - Math.max(...boxes.map((b) => b[1] + b[3])));
+  // (the box of a line can stand a little over the edge of the page)
+  state.x = clamp(state.x + dx, Math.min(0, -Math.min(...boxes.map((b) => (size ? b[2] - 8 : b[0])))), Math.max(0, w - Math.max(...boxes.map((b) => b[0] + b[2]))));
+  state.y = clamp(state.y + dy, Math.min(0, -Math.min(...boxes.map((b) => (size ? b[3] - 8 : b[1])))), Math.max(0, hh - Math.max(...boxes.map((b) => b[1] + b[3]))));
   const { annot } = found[0];
   const sized = () => (annot.type === 'text' ? /** @type {PeBox} */ ([boxes[0][0], boxes[0][1], boxes[0][2] + state.x, boxes[0][3]]) : peResized(boxes[0], 'se', state.x, state.y, !peFree(annot), [w, hh]));
   if (!same) pageEl.append(...state.ghosts);
@@ -35254,6 +35265,15 @@ function pteAfterRender(other) {
     }
     dom.slideEl.append(box);
   }
+  if (pte.crop && !pteCropFits(pte.crop)) pte.crop = null; // the picture was changed (undo, another panel)
+  if (pte.cell && pte.sel.length === 1) {
+    // A merge can have covered the clicked cell: then it is the merged cell.
+    const data = pteEl(pte.sel[0])?.data;
+    let [r, c] = pte.cell;
+    while (data?.[r]?.[c]?.vMerge) r--;
+    while (data?.[r]?.[c]?.hMerge) c--;
+    if (r !== pte.cell[0] || c !== pte.cell[1]) pte.cell = [r, c];
+  }
   const want = pte.want;
   if (want && want.slide === pteSlide() && !s.stale.has(s.current)) {
     pte.want = null;
@@ -35263,7 +35283,6 @@ function pteAfterRender(other) {
   }
   const known = pte.sel.filter((id) => pteInfo(id));
   if (pte.shapes.has(pteSlide()) && known.length !== pte.sel.length) pte.sel = known;
-  if (pte.crop && !pteCropFits(pte.crop)) pte.crop = null; // the picture was changed (undo, another panel)
   pteDrawSelection();
   void pteReadFormat();
 }
@@ -35905,6 +35924,8 @@ function pteOnKeyDown(e) {
     return done();
   }
   if (pte.crop && (target === dom.stage || target === document.body) && !['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) {
+    // (Ctrl+S, F1, …: VS Code gets only the keys that are not stopped here.)
+    if (((e.ctrlKey || e.metaKey) && !/^(?:z|Arrow\w+)$/i.test(e.key)) || /^F\d+$/.test(e.key)) return false;
     pteCropKey(e, pte.crop);
     return done();
   }

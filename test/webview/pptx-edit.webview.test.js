@@ -1081,6 +1081,55 @@ H.suite('pptx editor: copy to other slides, groups, cells, crop (S1 - S6)', ({ t
       near((await (await saved(host)).shape(S(4), '20')).crop.l, 10 / 240, 0.001);
     }));
 
+  test('cells merged from the last one to the first one: the merged cell is the selected one, also after undo and redo', (h) =>
+    edit(h, { slide: 5 }, async (v, host) => {
+      await click(v, '10', '4,2');
+      await shiftClick(v, '10', '3,1');
+      await tool(v, 'table');
+      await choose(v, 'Merge cells');
+      await calm(v);
+      assert.equal(await v.eval(() => document.querySelectorAll('.pptx-sel-cells').length), 1);
+      await press(v, 'Control+z');
+      await calm(v);
+      await press(v, 'Control+y');
+      await calm(v);
+      await v.page.keyboard.type('Zz');
+      await calm(v);
+      assert.match(await (await saved(host)).text(S(5), '10', [3, 1]), /Zz$/);
+      await press(v, 'Escape');
+      await tool(v, 'table');
+      await choose(v, 'Split the merged cell');
+      await calm(v);
+      assert.equal((await (await saved(host)).xml(S(5))).split('gridSpan="2"').length, 2);
+    }));
+
+  test('while cropping: the keys of VS Code (Ctrl+S) still reach it; an undo from outside ends the cropping', (h) =>
+    edit(h, { slide: 4 }, async (v, host) => {
+      const start = async () => {
+        await tool(v, 'arrange');
+        await choose(v, 'Crop');
+        await v.page.waitForSelector('.pptx-crop-frame');
+      };
+      await click(v, '20');
+      await start();
+      await press(v, 'ArrowRight');
+      await press(v, 'Enter');
+      await calm(v);
+      await start();
+      await v.eval(() => {
+        window.reached = [];
+        window.addEventListener('keydown', (e) => window.reached.push(e.key));
+      });
+      await press(v, 'Control+s');
+      await press(v, 'F1');
+      await press(v, 'ArrowRight');
+      assert.deepEqual(await v.eval(() => window.reached.filter((k) => k !== 'Control')), ['s', 'F1']);
+      await host.undo(); // the Edit menu of VS Code
+      await calm(v);
+      assert.equal(await v.eval(() => !!document.querySelector('.pptx-crop')), false, 'the picture is another one now');
+      assert.equal(host.done.length, 0);
+    }));
+
   test('what cannot be done says why: objects inside a group are not copied, one object is no group', (h) =>
     edit(h, { slide: 4 }, async (v, host) => {
       await click(v, '12');

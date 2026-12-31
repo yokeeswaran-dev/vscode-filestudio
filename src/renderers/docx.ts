@@ -1551,6 +1551,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   private noteNo = new Map<string, string>();
   private noteText = new Map<string, string>();
   private commentText: Omit<DocxComment, 'p'>[] = [];
+  /** Comments on the text of a footnote or endnote, a part that is only read here. */
+  private readonly noteComments = new Set<string>();
   /** Why the comments cannot be changed. */
   private commentLock = '';
   private nextId = 1;
@@ -1564,7 +1566,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   /** The picture that was copied or cut last, with the relationships it uses. */
   private clip?: { no: number; node: XEl; path: string; rels: Map<string, { type: string; target: string; external: boolean }> };
   /** The format that was copied last. `pPr` counts only with `para`. */
-  private brush?: { no: number; look: RunLook; pr: XEl[]; para: boolean; pPr: XEl[] };
+  private brush?: { no: number; look: RunLook; pr: XEl[]; para: boolean; pPr: XEl[]; uses: string[] };
 
   private constructor(
     private readonly base: Uint8Array,
@@ -1700,6 +1702,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       const entry = path ? this.zip.get(path) : undefined;
       if (!entry) continue;
       const text = await this.readText(path!, entry);
+      for (const [, id] of text.matchAll(/<w:commentReference\s[^>]*?w:id="([^"]*)"/g)) this.noteComments.add(id);
       for (const n of kids(parseX(text).k.find(isEl), item)) this.noteText.set(`${type.slice(0, -1)}:${attr(n, 'w:id')}`, plainText(n).trim());
     }
     const comments = await load('comments');
@@ -2675,19 +2678,29 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     }
     const pr = run ? run.pr : this.markFormat(info);
     const link = /^(followed)?hyperlink$/i.test(this.styles.byId.get(wval(pr, 'w:rStyle') ?? '')?.name ?? '');
+    const para = !one || from.o === to.o || (from.o === 0 && to.o === end.len);
     this.brush = {
       no: (this.brush?.no ?? 0) + 1,
       look: this.runLook(info, { o: '', pr }),
       pr: kids(pr).filter((k) => PAINT_RUN.has(k.n) && !(link && k.n === 'w:rStyle')),
-      para: !one || from.o === to.o || (from.o === 0 && to.o === end.len),
+      para,
       pPr: kids(info.pPr).filter((k) => P_ORDER.includes(k.n) && !PARA_OWN.has(k.n)),
+      uses: this.sharedIds(link ? undefined : pr, para ? info.pPr : undefined),
     };
     return this.brush.no;
   }
 
+  /** The styles and the list that these properties name and the document has. */
+  private sharedIds(pr: XEl | undefined, pPr: XEl | undefined): string[] {
+    const [run, para, num] = [wval(pr, 'w:rStyle'), wval(pPr, 'w:pStyle'), wval(kid(pPr, 'w:numPr'), 'w:numId')];
+    return [...[run, para].filter((id) => id !== undefined && this.styles.byId.has(id)).map((id) => `style ${id}`), ...(num !== undefined && this.lists.has(num) ? [`list ${num}`] : [])];
+  }
+
   private formatPaste(op: Extract<DocxOp, { kind: 'formatPaste' }>): void {
     const { brush } = this;
-    if (brush?.no !== op.brush) throw blocked('This format is not there any more. Copy it again.');
+    // (an undo can take away the style or the list that came after the copy was made)
+    const have = brush && this.sharedIds(mk('w:rPr', {}, brush.pr), mk('w:pPr', {}, brush.pPr));
+    if (brush?.no !== op.brush || !brush.uses.every((x) => have!.includes(x))) throw blocked('This format is not there any more. Copy it again.');
     const several = op.from.p !== op.to.p;
     for (const { ref, info: old, a, b } of this.inRange(op.from, op.to)) {
       let info = old;
@@ -2728,10 +2741,18 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     return out.k.length ? out : undefined;
   }
 
+  /** Is the text at an offset Turkish or Azerbaijani? There "i" and "\u0131" are two letters. */
+  private isTurkic(info: ParaInfo, at: number): boolean {
+    let o = 0;
+    const seg = info.segs.find((s) => (o += segLen(s)) > at && s.t !== undefined && s.r);
+    const base = kid(kid(kid(this.rootFor('styles').root, 'w:docDefaults'), 'w:rPrDefault'), 'w:rPr');
+    return /^(tr|az)\b/i.test(attr(kid(seg?.r?.pr, 'w:lang') ?? kid(base, 'w:lang'), 'w:val') ?? '');
+  }
+
   private changeCase(op: Extract<DocxOp, { kind: 'case' }>): void {
     for (const { ref, info, a, b } of this.inRange(op.from, op.to)) {
       const text = segsText(info.segs);
-      const now = caseOf(text, a, b, op.mode);
+      const now = caseOf(text, a, b, op.mode, this.isTurkic(info, a));
       if (now === text) continue;
       let o = 0;
       const segs = info.segs.map((s): Seg => {
@@ -3618,7 +3639,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     // An id that no comment and no left-over mark has.
     let id = 0;
     for (const m of (xmlOf(this.box(this.stories[0])) + xmlOf(rootOf(this.xml.get(path)!))).matchAll(/<w:comment(?:RangeStart|RangeEnd|Reference)?\s[^>]*?w:id="(\d{1,9})"/g)) id = Math.max(id, Number(m[1]) + 1);
-    const initials = op.author.split(/\s+/).map((w) => Array.from(w)[0] ?? '').join('').slice(0, 4).toUpperCase();
+    const initials = op.author.split(/\s+/).map((w) => Array.from(w)[0] ?? '').slice(0, 4).join('').toUpperCase();
     // (Word writes the time of the clock on the wall, with a Z)
     const now = new Date();
     const date = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().replace(/\.\d+Z$/, 'Z');
@@ -3706,6 +3727,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       size = ids.size;
       for (const c of this.commentText) if (c.replyTo !== undefined && ids.has(c.replyTo)) ids.add(c.id);
     }
+    if ([...ids].some((x) => this.noteComments.has(x))) throw blocked('This comment is in a footnote or endnote. Delete it in Word.');
     const root = this.commentRoot('comments')!;
     const paraIds = new Set<string>();
     for (const c of kids(root, 'w:comment')) {
@@ -4216,12 +4238,13 @@ const PAINT_RUN = new Set(R_ORDER.filter((n) => !/^w:(noProof|snapToGrid|vanish|
 const PARA_OWN = new Set(['w:framePr', 'w:pageBreakBefore', 'w:divId', 'w:cnfStyle', 'w:rPr', 'w:sectPr', 'w:pPrChange']);
 
 /** The text with the letters from a to b in another case. The length never changes: "\u00df" stays, because "SS" are two letters. */
-function caseOf(text: string, a: number, b: number, to: DocxCase): string {
+function caseOf(text: string, a: number, b: number, to: DocxCase, turkic = false): string {
+  const change = (s: string, up: boolean): string => (up ? s.toLocaleUpperCase(turkic ? 'tr' : 'en') : s.toLocaleLowerCase(turkic ? 'tr' : 'en'));
   const cased = (s: string, up: boolean): string => {
-    const full = up ? s.toUpperCase() : s.toLowerCase();
+    const full = change(s, up);
     if (full.length === s.length) return full;
     return Array.from(s, (c) => {
-      const x = up ? c.toUpperCase() : c.toLowerCase();
+      const x = change(c, up);
       return x.length === c.length ? x : c;
     }).join('');
   };

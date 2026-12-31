@@ -3656,7 +3656,11 @@ function lostNamespaces(xml: string, node: XNode, placeXml: string, place: XNode
   };
   const own = attrsAt(xml, node);
   const out: Record<string, string> = {};
-  for (const prefix of new Set([...src(xml, node).matchAll(/[<\s]([A-Za-z_][\w.\-]*):[A-Za-z_]/g)].map((m) => m[1]))) {
+  const text = src(xml, node);
+  const names = [...text.matchAll(/[<\s]([A-Za-z_][\w.\-]*):[A-Za-z_]/g)].map((m) => m[1]);
+  // mc:Choice Requires="p14 a14": prefixes too, and PowerPoint does not open a file where one is not declared.
+  for (const m of text.matchAll(/\sRequires\s*=\s*["']([^"']*)["']/g)) names.push(...m[1].split(/\s+/).filter(Boolean));
+  for (const prefix of new Set(names)) {
     if (prefix === 'xmlns' || prefix === 'xml' || own[`xmlns:${prefix}`] !== undefined) continue;
     const uri = binding(xml, node.parent, prefix);
     if (uri !== undefined && uri !== binding(placeXml, place, prefix)) out[`xmlns:${prefix}`] = uri;
@@ -5182,6 +5186,8 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       if (isSet(shapeLocks(xml, node).noUngrp)) throw blocked('This group is locked in the presentation.');
       const props = kid(node, 'p:grpSpPr');
       if (props?.kids.some((k) => (/^a:effect(?:Lst|Dag)$/.test(k.name) && k.kids.length > 0) || k.name === 'a:scene3d')) throw blocked('This group has an effect (such as a shadow) that would be lost, so FileStudio does not ungroup it.');
+      if (group.cNvPr?.kids.some((k) => /^a:hlink/.test(k.name))) throw blocked('This group has a link that would be lost, so FileStudio does not ungroup it.');
+      if (node.kids.some((k) => !isDrawable(k) && !['p:nvGrpSpPr', 'p:grpSpPr', 'p:extLst'].includes(k.name))) throw blocked('This group has an object FileStudio keeps as it is. It cannot be ungrouped here.');
       const space = groupSpace(xml, node);
       const fill = props?.kids.find((k) => FILLS.includes(k.name));
       const children = shapes.list.filter((s) => s.parent === group);
@@ -5303,7 +5309,11 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
             continue;
           }
         }
-        if (node.name.endsWith(':creationId') && /^\{[0-9A-F-]{36}\}$/i.test(a.id ?? '')) set.id = otherGuid(a.id, own ? String(nextId + i) : `${op.slide} ${nextId + i}`);
+        if (node.name.endsWith(':creationId') && /^\{[0-9A-F-]{36}\}$/i.test(a.id ?? '')) {
+          set.id = otherGuid(a.id, own ? String(nextId + i) : `${op.slide} ${nextId + i}`);
+          // The number of a deleted copy is used again: another copy can have this one already.
+          while (target.xml.includes(set.id)) set.id = otherGuid(set.id, 'again');
+        }
         if (node === s.node && !own) Object.assign(set, lostNamespaces(xml, node, target.xml, target.spTree));
         for (const [name, value] of Object.entries(a)) {
           const rel = /^\w+:/.test(name) && !name.startsWith('xmlns:') ? rels.find((r) => r.id === value) : undefined;
@@ -5639,7 +5649,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     if (size < 2) throw blocked('This cell is too small to be split.');
     const [cover, span, otherCover, otherSpan] = byRow ? ['vMerge', 'rowSpan', 'hMerge', 'gridSpan'] : ['hMerge', 'gridSpan', 'vMerge', 'rowSpan'];
     const second = (own: XNode, other: number): string => {
-      if (own === cell) return this.emptyCell(xml, cell, `${openTagBody(xml.slice(cell.start, cell.openEnd))}>`);
+      if (own === cell) return this.emptyCell(xml, cell, withAttrs(`${openTagBody(xml.slice(cell.start, cell.openEnd))}>`, { id: null }));
       let at = byRow ? r : c;
       const origin = (): XNode => (byRow ? cells[at][other] : cells[other][at]);
       while (at > 0 && isSet(attrsAt(xml, origin())[cover])) at--;

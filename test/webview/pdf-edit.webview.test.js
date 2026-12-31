@@ -284,6 +284,16 @@ H.suite('pdf editing', ({ test }) => {
     await undoAll(view, host, before);
   }));
 
+  test('F10 a line from edge to edge goes only where the arrow key points', edited('edge.pdf', {}, async (view, host) => {
+    await choose(view, 'Add shape', 'Line');
+    await drag(view, [0, 300], [612, 300]);
+    await sent(view, 1);
+    const [line] = newOnes(host);
+    await press(view, 'Shift+ArrowDown');
+    await sent(view, 2);
+    near(newOnes(host)[0].points, line.points.map((v, i) => (i % 2 ? v - 10 : v)), 0.01);
+  }));
+
   test('F11 stamps: ready, own text with the date, other letters; colour and text changed later', edited('stamps.pdf', {}, async (view, host) => {
     const before = await host.bytes();
     await choose(view, 'Add stamp', 'Approved');
@@ -390,6 +400,44 @@ H.suite('pdf editing', ({ test }) => {
     assert.deepEqual(host.refused, []);
     await reopened(host);
     await undoAll(view, host, before);
+  }));
+
+  test('F13 the text of the page follows: numbers moved to the top, numbers that come while the page is drawn, a file that is read again', edited('numbers2.pdf', {}, async (view, host) => {
+    const op = (place) => ({ kind: 'addNumbers', pages: host.engine.model().pages.map((p) => p.id), format: 'Page 1 of 9', start: 1, place, size: 10, color: [0, 0, 0] });
+    /** Waits until the number stands there in the text of page 1: 0 = top, 1 = bottom, null = it is not there. */
+    const stands = (want) => view.page.waitForFunction((want) => {
+      const page = document.querySelector('.pdfViewer .page');
+      const span = [...page.querySelectorAll('.textLayer span:not(.markedContent)')].find((el) => el.textContent === 'Page 1 of 5');
+      if (!page.querySelector('.textLayer span')?.getBoundingClientRect().height) return false; // not laid out yet
+      return (span ? Math.round((span.getBoundingClientRect().top - page.getBoundingClientRect().top) / page.clientHeight) : null) === want;
+    }, { timeout: 5000, polling: 50 }, want);
+    const change = (step) => ({ type: 'engineChange', version: host.version, change: structuredClone(step), origin: 'edit' });
+    const apply = (o) => {
+      const step = host.engine.apply(host.engine.parse(o));
+      host.minBase = ++host.version;
+      return change(step.change);
+    };
+    // The numbers come after the answer for the drawing before them.
+    const receive = host.receive;
+    host.receive = async (msg) => {
+      const out = await receive(msg);
+      if (msg.type !== 'engineRead') return out;
+      host.receive = receive;
+      return [...out, apply(op('bottom-center'))];
+    };
+    await tool(view, 'Draw');
+    await drag(view, [300, 380], [420, 375]);
+    await sent(view, 1);
+    await stands(1);
+    await view.push(apply(op('top-center')));
+    await drawn(view);
+    await stands(0);
+    // Revert File: the same file, without the edits.
+    host.engine = null;
+    for (const m of await host.receive({ type: 'startEdit' })) await view.push({ ...m, version: (host.minBase = ++host.version) });
+    await drawn(view);
+    await stands(null);
+    assert.match(await view.eval(() => document.querySelector('.pdfViewer .page .textLayer').textContent), /needle/);
   }));
 
   test('F14 a link on selected text or in a box; to the web or a page; wrong addresses are not taken', edited('links.pdf', {}, async (view, host) => {

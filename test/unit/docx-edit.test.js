@@ -901,6 +901,38 @@ test('change case: same length, words, sentences, locked content stays', async (
   assert.equal(await s.do({ kind: 'case', from: all.from, to: { p: x.id, o: 1 }, mode: 'lower' }), null);
 });
 
+test('format painter: a style or a list that was undone after the copy is not pasted', async () => {
+  for (const op of [{ kind: 'para', set: { style: 'title' } }, { kind: 'list', list: 'bullet' }]) {
+    const s = session(await open({ bare: true, body: p(t('One')) + p(t('Two')) }));
+    await s.do({ ...op, ps: [paras(s.engine)[0].id] });
+    const brush = await s.engine.read({ kind: 'formatCopy', ...at(s.engine, 'One') });
+    const step = await s.undo();
+    await assert.rejects(s.do({ kind: 'formatPaste', brush, ...at(s.engine, 'Two') }), { code: 'blocked' });
+    await s.redo(step);
+    await s.do({ kind: 'formatPaste', brush, ...at(s.engine, 'Two') });
+    await save(s.engine);
+  }
+});
+
+test('change case: Turkish has an i with and without a dot', async () => {
+  const s = session(await open({ body: p(t('istanbul \u0131l\u0131k', '<w:lang w:val="tr-TR"/>')) + p(t('istanbul', '<w:lang w:val="en-US"/>')) }));
+  const as = async (mode, i = 0) => {
+    const x = paras(s.engine)[i];
+    await s.do({ kind: 'case', from: { p: x.id, o: 0 }, to: { p: x.id, o: x.n }, mode });
+    return s.texts()[i];
+  };
+  assert.equal(await as('upper'), '\u0130STANBUL ILIK');
+  assert.equal(await as('lower'), 'istanbul \u0131l\u0131k');
+  assert.equal(await as('title'), '\u0130stanbul Il\u0131k');
+  assert.equal(await as('upper', 1), 'ISTANBUL');
+});
+
+test('comments: a name with emoji can be saved', async () => {
+  const s = session(await open());
+  await s.do({ kind: 'commentAdd', ...at(s.engine, 'Plain'), text: 'x', author: 'A \ud83d\ude00 \ud83d\ude00 b c' });
+  assert.match(await s.xml('word/comments.xml'), /w:initials="A\ud83d\ude00\ud83d\ude00B"/);
+});
+
 const NS15 = 'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml" xmlns:w16cid="http://schemas.microsoft.com/office/word/2016/wordml/cid"';
 /** Comment 1 with the answer 2, and comment 3, with the parts that newer Word versions keep beside them. */
 async function threads(o = {}) {
@@ -982,6 +1014,10 @@ test('comments: what cannot be changed', async () => {
   await s.do(type(at(s.engine, 'about').to, 'x'));
   await assert.rejects(s.do({ kind: 'commentDelete', id: '3' }), { code: 'blocked' });
   await assert.rejects(s.do({ kind: 'commentAdd', ...at(s.engine, 'that'), text: 'x', author: 'A' }), { code: 'blocked' });
+  // A comment on the text of a footnote: its mark could not be taken out.
+  const note = (id, type, inner) => `<w:footnote ${type && `w:type="${type}" `}w:id="${id}">${p(inner)}</w:footnote>`;
+  s = session(await open({ parts: { 'word/footnotes.xml': `${HEAD}<w:footnotes ${NS}>${note(0, 'separator', '<w:r><w:separator/></w:r>')}${note(1, 'continuationSeparator', '<w:r><w:continuationSeparator/></w:r>')}${note(2, '', `<w:commentRangeStart w:id="7"/>${t('note')}<w:commentRangeEnd w:id="7"/><w:r><w:commentReference w:id="7"/></w:r>`)}</w:footnotes>` } }));
+  await assert.rejects(s.do({ kind: 'commentDelete', id: '7' }), { code: 'blocked' });
   // Word has no comments in headers.
   s = session(await open());
   const head = s.engine.model().parts.find((x) => x.kind === 'header').part;

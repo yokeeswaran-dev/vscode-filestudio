@@ -795,6 +795,16 @@ test('numbers stand right on a page with a crop box, large units, content that l
   assert.deepEqual(engine.model().pages.map((p) => p.numbers).filter(Boolean), []);
 });
 
+test('content that ends in a comment or a picture without a line end: the number after it is still drawn', async () => {
+  for (const text of ['q 5 0 0 5 0 0 cm % a comment', 'q 9 0 0 9 0 0 cm BI /W 4 /H 1 /BPC 8 /CS /G ID \x01\x02\x03\x04 EI']) {
+    const base = F.write(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>', '<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>', { dict: '', data: Buffer.from(text, 'latin1') }]);
+    const engine = await open(base);
+    run(engine, { kind: 'addNumbers', pages: ['3R'], format: '1', start: 7, place: 'bottom-left', size: 12, color: red });
+    const [number] = await pageText(await save(engine, base), 1);
+    assert.deepEqual([number?.text, ...(number?.at ?? [])], ['7', 28, 28], text);
+  }
+});
+
 test('a page whose content closes more than it opened, or that cannot be read, gets nothing over it', async () => {
   for (const content of [{ dict: '', data: Buffer.from('q Q Q 2 0 0 2 0 0 cm') }, { dict: '/Filter /ASCII85Decode', data: Buffer.from('87cUR~>') }, { dict: '/Filter /FlateDecode', data: Buffer.from('nothing') }]) {
     const base = F.write(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 300] >>', '<< /Type /Page /Parent 2 0 R >>', '<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>', content]);

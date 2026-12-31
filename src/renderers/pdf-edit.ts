@@ -2935,7 +2935,7 @@ function setMarks(change: Change, mark: PdfPageMark, chosen: ReadonlySet<number>
         if (!(err instanceof Damaged)) throw err;
       }
       if (!open) return blocked(`FileStudio cannot read the content of page ${i + 1} safely, so it puts nothing over it. Choose other pages.`);
-      ends.set(key, `${'EMC '.repeat(open.parts)}${'Q '.repeat(open.states + 1)}`);
+      ends.set(key, `\n${'EMC '.repeat(open.parts)}${'Q '.repeat(open.states + 1)}`);
     }
     return [{ page, base, end: ends.get(key), others: all.filter((item) => partOf(item) !== undefined) }];
   });
@@ -2950,7 +2950,7 @@ function setMarks(change: Change, mark: PdfPageMark, chosen: ReadonlySet<number>
     const made = chosen.has(page.num) ? draw(page, index++) : null;
     const placed = (['watermark', 'numbers'] as const).flatMap((kind): Obj[] =>
       kind !== mark ? others.filter((item) => partOf(item) === MARK_NAMES[kind]) : made ? [stream(MARK_NAMES[mark], made.content)] : []);
-    const contents: Obj[] = placed.length && base.length ? [stream('Start', 'q'), ...base, stream('End', end!), ...placed] : [...base, ...placed];
+    const contents: Obj[] = placed.length && base.length ? [stream('Start', 'q\n'), ...base, stream('End', end!), ...placed] : [...base, ...placed];
     const resources = view.dict(view.pageValue(page, 'Resources')) ?? dict({});
     const drawings = (view.dict(resources.raw('XObject')) ?? dict({})).with({ [MARK_NAMES[mark]]: made?.look });
     change.edit(page.num, { Contents: contents.length > 1 ? contents : contents[0], Resources: resources.with({ XObject: drawings.map.size ? drawings : undefined }) });

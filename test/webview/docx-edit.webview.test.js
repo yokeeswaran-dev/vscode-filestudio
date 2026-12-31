@@ -766,6 +766,14 @@ H.suite('Word editor', ({ test }) => {
         assert.equal((await lines(v))[0], `Alpha ${want} gamma`);
         assert.equal(await v.page.evaluate(() => getSelection().toString()), want);
       }
+      // ("\u00df" has no capital letter here: the keys still go round)
+      await v.page.keyboard.type('stra\u00dfe');
+      await calm(v);
+      for (const want of ['Stra\u00dfe', 'STRA\u00dfE', 'stra\u00dfe']) {
+        await press(v, 'Shift+F3');
+        await calm(v);
+        assert.equal((await lines(v))[0], `Alpha ${want} gamma`);
+      }
       // Without a selection: the word, or the sentence; at the caret: the text typed next.
       await caret(v, 'Second', { end: true });
       await tool(v, 'More text formats');
