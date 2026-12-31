@@ -36,6 +36,27 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Drop-down lists:** a cell with a list (data validation) has an arrow button. Click it, or press Alt+Down, and choose
   a value. The list follows the cells it is read from, also after Replace All. The list only helps
   you type: other values are not refused.
+- **Fill:** drag the corner of the selection, or press Ctrl+D (down) or Ctrl+R (right). Numbers and dates go on as a series, and
+  formulas adjust. It works in CSV files too.
+- **Font and font size**, strikethrough (Ctrl+5) and a **format painter** that copies the look of cells to other cells.
+- **Paste values only** (Ctrl+Shift+V) and **AutoSum** (the button or Alt+=).
+- **Freeze and unfreeze panes**, and hide or unhide rows and columns.
+- **Links:** add, change or remove the link of a cell (Ctrl+K).
+
+#### CSV, TSV and other text tables
+
+- Duplicate rows and columns, or move them, from the right-click menu.
+- **Remove duplicate rows.** FileStudio tells you how many before it removes them.
+- Trim spaces, or change the selected cells to UPPER CASE or lower case.
+- Split a column at a separator, or join columns into one.
+
+#### Markdown (`.md`)
+
+- **Tools** menu in Edit and Text edit. **Insert a picture** from a file or paste it: a new picture is saved beside your document
+  and linked. Undo takes away the link, not the picture file.
+- Edit: add, move, align and delete the rows and columns of a table from the menu.
+- Insert a **table of contents** with links to your headings, and update it with one click.
+- Text edit: **tidy the table** at the cursor, so that its columns line up.
 
 #### Word (`.docx`)
 
@@ -52,9 +73,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Ctrl+F in the Preview** opens Edit with the find bar.
 - The Preview is a simple reading view: colours, sizes, alignment, headers and footers are shown in Edit. FileStudio says so when
   you go back to the Preview after a change.
+- **Merge and split table cells** (all text is kept), cell colours and borders.
+- **Superscript** (Ctrl+.), **subscript** (Ctrl+,), **format painter** (Ctrl+Alt+C, Ctrl+Alt+V) and **change case** (Shift+F3).
 - **Links, page breaks, horizontal lines, headers and footers.** The toolbar shows the **number of words**.
-- **Comments** are shown in a panel. **Tracked changes** are shown, and you can accept or reject one or all of them.
-- Not possible yet: text in text boxes, content controls, footnotes and comments; merge or split table cells; crop or move a
+- **Comments:** add (Ctrl+Alt+M), change and delete them. They are shown in a panel. **Tracked changes** are shown, and you can accept or reject one or all of them.
+- Not possible yet: text in text boxes, content controls and footnotes; answers to comments; crop or move a
   picture freely. FileStudio keeps these parts as they are. Files with a password, a digital signature, macros or edit
   protection stay view-only.
 - New settings **FileStudio > Docx: Editing** (`fileStudio.docx.editing`) and **FileStudio > Docx: Backup On Save**
@@ -71,6 +94,10 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Add** text boxes (font, size, colour, alignment, bold with Ctrl+B, italic with Ctrl+I), drawings, pictures, notes and a **signature** that you
   draw, type or take from a picture. The signature is a picture, not a digital signature.
 - **Change, move, resize or delete** what you added, also after you closed the file, and most comments of other programs.
+- **Shapes** (rectangle, ellipse, line, arrow) and **stamps** (Approved, Draft, Confidential, the date or your own text).
+- **Links** to a web address, an e-mail address or a page of the PDF.
+- **Page numbers and a text watermark** on all or some pages. You can change or remove them later.
+- Add a **blank page** or **duplicate** pages.
 - **Pages:** turn, move and delete pages, insert pages from another PDF, and save some pages as a new PDF. The content of a
   deleted page is not shown any more, but it stays inside the file; FileStudio says so before it deletes.
 - The printed text of a PDF cannot be changed. Signed, encrypted and damaged files stay view-only, with the reason. See
@@ -94,9 +121,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   keep its place, or write its alternative text.
 - **Find and replace** in all slides, tables and notes. **Replace all** is one undo step. Ctrl+F in the Preview opens Edit with
   the find bar.
-- **Tables:** add and delete rows and columns.
-- Not possible yet: move an object inside a group, change SmartArt, charts, equations, fields, animations, layouts and
-  masters, merge or split table cells, and paste an object on another slide. FileStudio keeps these parts as they are. Text
+- **Copy or cut objects and paste them on another slide** of the same file, with their pictures.
+- **Group and ungroup** (Ctrl+G, Ctrl+Shift+G), and move or resize one object inside a group.
+- Make objects the **same size** as the first one you selected. Put text at the **top, middle or bottom** of a shape. Superscript
+  and subscript.
+- **Crop a picture** with the mouse or the keyboard, and show the whole picture again at any time.
+- **Tables:** add and delete rows and columns, merge and split cells (all text is kept), and colour cells.
+- Not possible yet: change SmartArt, charts, equations, fields, animations, layouts
+  and masters, and paste an object into another file. FileStudio keeps these parts as they are. Text
   that does not fit its box is not made smaller automatically: PowerPoint does it when you edit the text there. Files
   with a password, a digital signature or macros stay view-only.
 - New settings **FileStudio > Pptx: Editing** (`fileStudio.pptx.editing`) and **FileStudio > Pptx: Backup On Save**
@@ -119,6 +151,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 #### Spreadsheets (`.xlsx`)
 
+- Auto Save: letters that you typed while two saves were running could stay out of the file, although the tab looked saved. This
+  was also possible in 0.2.4.
 - Insert or delete rows or columns: a cell reference used as a limit of a colour scale, data bar or icon set (for example
   `$D$5`) now moves with its cell. Before, Excel used the wrong cell for the colours after a save.
 

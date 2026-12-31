@@ -41,11 +41,13 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 ## 🆕 What's new in 0.2.5
 
 **All formats can be edited now.**
-- **Word:** type on the page, change formats, lists, tables, pictures and links, find and replace.
-- **PowerPoint:** type on the slide, move and add objects and slides, write speaker notes.
-- **PDF:** fill in forms, highlight, add text, drawings, notes and your signature, turn, move and delete pages.
-- **Excel:** formulas calculate after an edit, conditional colours, data bars and icons are shown, and cells with a list have a
-  drop-down button.
+- **Word:** type on the page, change formats, lists, tables, pictures and links, merge table cells, write comments, find and
+  replace.
+- **PowerPoint:** type on the slide, move, group and copy objects between slides, crop pictures, add slides, write speaker notes.
+- **PDF:** fill in forms, highlight, add text, shapes, stamps, links, page numbers and your signature, turn, move and copy pages.
+- **Excel:** formulas calculate after an edit, fill by dragging, format painter, AutoSum, freeze panes, conditional colours and
+  drop-down lists.
+- **CSV and Markdown:** move, copy, split and join columns, remove duplicate rows; insert pictures and a table of contents.
 - **Safe:** only what you edit changes in the file. The new file is checked before it is written, and the first save keeps a copy
   of the original (`.bak`; not for CSV and Markdown, which are text files).
 
@@ -69,10 +71,13 @@ The [changelog](CHANGELOG.md) has all changes.
 - **Conditional formats:** colours, colour scales, data bars and icon sets are shown and follow your edits, also rules with
   your own formula (`=$B2>$D$1`). Some kinds of rules are not shown yet (see **Known limitations**).
 - **Drop-down lists:** click the arrow beside a cell with a list, or press Alt+Down, and choose a value.
+- **Fill:** drag the corner of the selection, or press Ctrl+D or Ctrl+R. Numbers and dates go on as a series, and formulas adjust.
+- **AutoSum** (Alt+=), **paste values only** (Ctrl+Shift+V) and **links** in cells (Ctrl+K).
+- **Freeze panes**, and hide or unhide rows and columns.
 
 ![The same workbook in a dark theme: the selected totals are formulas, and the status bar shows their sum](assets/screenshots/spreadsheet-dark.png)
 
-- **Formatting toolbar:** bold, italic, underline, font and fill colour (40 colours, and those of the sheets you opened), borders
+- **Formatting toolbar:** font and size, bold, italic, underline, strikethrough, **format painter**, font and fill colour (40 colours, and those of the sheets you opened), borders
   (also **Outside borders**), alignment, wrap text, number formats, merge and unmerge. Right-click for **Clear formats** and
   **Clear all**. In a narrow panel, the tools that do not fit are in the **More tools** menu (`…`).
 - **Row height and column width:** drag a header border, or double-click it to fit the text. You can also right-click a
@@ -99,6 +104,8 @@ The [changelog](CHANGELOG.md) has all changes.
 - **Edit in the grid:** type, F2 or double-click, Delete, paste a block (one undo step), and **right-click** a cell, row
   or column header to insert or delete rows and columns, clear, or sort (row 1 is the header and stays on top).
   **Find and Replace** with Ctrl+F / Ctrl+H.
+- **More tools in the right-click menu:** fill, duplicate and move rows and columns, remove duplicate rows (FileStudio says how many
+  first), trim spaces, UPPER or lower case, split a column, join columns.
 - **Only what you edit changes in the file:** other lines, quotes, line endings and the BOM stay as they are. What you
   type is saved as text (`=1+1` stays text). Files over 50 MB, files with a wrong encoding and files that VS Code would
   save differently stay in the text editor (a file with mixed line endings asks first: **Edit anyway**). Columns of a
@@ -108,14 +115,15 @@ The [changelog](CHANGELOG.md) has all changes.
 The toolbar has two modes: **Preview** (clean reading view with headings, lists, **tables, images** and links) and **Edit**.
 
 - **Text:** type, delete, copy, cut and paste (as text), also with an input method (for example Tamil or Japanese) and emoji.
-- **Text format:** bold, italic, underline, strikethrough, font colour, highlight, size, font, and **Clear format**.
+- **Text format:** bold, italic, underline, strikethrough, superscript, subscript, font colour, highlight, size, font,
+  **format painter**, **change case** and **Clear format**.
 - **Paragraphs:** styles (Normal, Title, Quote, headings and the styles of the file), alignment, indent and spacing.
 - **Lists** with bullets or numbers. Tab and Shift+Tab change the level.
 - **Insert:** tables, pictures, links, a page break, a horizontal line, a header or a footer. In a table you can add and delete
-  rows and columns. Click a picture to change its size, its description or the picture itself, or to move it with cut and paste.
+  rows and columns, **merge and split cells**, and set cell colours and borders. Click a picture to change its size, its description or the picture itself, or to move it with cut and paste.
 - **Find and Replace** (Ctrl+F, Ctrl+H), with match case and whole word. It works in Edit: in the Preview, the keys open Edit first.
 - **Number of words** in the toolbar.
-- **Comments** are shown in a panel. **Tracked changes** are shown, and you can accept or reject them.
+- **Comments:** add, change and delete them; the panel shows them all. **Tracked changes** are shown, and you can accept or reject them.
 - **Only what you edit changes in the file.** Everything else stays as it was, and the first save keeps a copy as `<name>.docx.bak`.
 
 ### 📕 PDF viewer, forms and comments
@@ -123,8 +131,9 @@ The toolbar has two modes: **Preview** (clean reading view with headings, lists,
   and fit are in the **More** menu (`…`).
 - Selectable, copyable text and clickable links.
 - **Edit** (the switch at the top left): fill in **forms** · **highlight**, underline or strike through text · add **text**,
-  drawings, pictures, notes and your **signature** · change, move or delete them later, also after you closed the file.
-- **Pages:** turn, move and delete pages, insert pages from another PDF, and save some pages as a new PDF.
+  drawings, **shapes** and arrows, **stamps**, **links**, pictures, notes and your **signature** · change, move or delete them later, also after you closed the file.
+- **Pages:** turn, move, copy and delete pages, insert blank pages or pages from another PDF, and save some pages as a new PDF. Add
+  **page numbers** or a text **watermark**, and take them away later.
 - Undo and redo for all of it. Your changes are added at the end of the file; the old content is not written again.
 - The printed text of a PDF cannot be changed (see **Known limitations**).
 
@@ -138,10 +147,11 @@ The toolbar has two modes: **Preview** and **Edit**.
   font, size, colour, highlight, alignment, bullets, numbers, level and line spacing.
 - **Slides:** add (with a layout of the file), duplicate, delete and hide slides. Drag a thumbnail to move a slide. Change the
   background colour. Click the notes to edit them.
-- **Objects:** select, move, resize, turn, align, duplicate and delete. Lines show when an object is in line with others.
-- **Insert** text boxes, shapes, lines and pictures. Change the fill, the line and the order. Replace a picture, or write its
+- **Objects:** select, move, resize, turn, align, **group**, duplicate and delete. **Copy** them to another slide, or give them the
+  same size. Lines show when an object is in line with others.
+- **Insert** text boxes, shapes, lines and pictures. Change the fill, the line and the order. Replace or **crop** a picture, or write its
   alternative text.
-- **Tables:** add and delete rows and columns.
+- **Tables:** add and delete rows and columns, **merge and split cells**, and colour them.
 - **Find and replace** (Ctrl+F) in all slides and notes. It works in Edit: in the Preview, the keys open Edit first.
 - **Only what you edit changes in the file.** Everything else stays as it was, and the first save keeps a copy as `<name>.pptx.bak`.
 
@@ -189,6 +199,8 @@ The toolbar has three modes: **Preview**, **Edit** and **Text edit**. The readin
 - **Move a part:** drag the handle beside a block. A frame shows what moves: a heading moves with its whole section, a list item
   with its sub-items. A line shows where it will land. Where it cannot go, there is no line and nothing changes.
 - A click on the handle of a heading selects its whole section, so you can copy, cut or delete it.
+- **Tools** menu: insert a **picture** from a file (or paste it), change **tables** (rows, columns, alignment), and insert or update a
+  **table of contents**. A new picture is saved beside your document.
 - Only the parts you change are written back. Line endings, spaces and everything you did not touch stay as they were.
 - **Tab** stays in the editor. Press **Esc** (or **Shift+Tab**) to move the focus out of it.
 
@@ -196,6 +208,7 @@ The toolbar has three modes: **Preview**, **Edit** and **Text edit**. The readin
 - The Markdown source with colours, line numbers and wrapped lines.
 - Enter goes on with a list, Tab and Shift+Tab move a list item in or out. **Esc** and then **Tab** leaves the text.
 - **Find and Replace** (Ctrl+F, Ctrl+H), and more than one cursor (Alt+click).
+- **Tools** menu: picture, table of contents, and **Tidy table**, which lines up the columns of the table at the cursor.
 - **More** (`…`) > **Open in VS Code text editor** shows the file in VS Code's own editor in this tab. To come back in the same mode
   and at the same place, press **Ctrl+Shift+V** (**Cmd+Shift+V** on macOS) or click **Back to Preview** / **Back to Edit** /
   **Back to Text edit** in the status bar.
@@ -227,7 +240,9 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | Enter / Tab / Esc | Finish and go down / finish and go right / cancel |
 | Delete | Clear the cells |
 | Ctrl+C, Ctrl+V | Copy, paste |
-| Ctrl+B, Ctrl+I, Ctrl+U | Bold, italic, underline (`.xlsx`) |
+| Ctrl+B, Ctrl+I, Ctrl+U, Ctrl+5 | Bold, italic, underline, strikethrough (`.xlsx`) |
+| Ctrl+D, Ctrl+R | Fill down, fill right |
+| Ctrl+Shift+V, Alt+=, Ctrl+K | Paste values, AutoSum, link (`.xlsx`) |
 | Ctrl+F, Ctrl+H, F3 | Find, replace, next match |
 | Alt+Down | Column filter (`.xlsx`) |
 | Ctrl+G | Go to a cell |
@@ -256,6 +271,10 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | --- | --- |
 | Ctrl+B, Ctrl+I, Ctrl+U, Ctrl+Shift+X | Bold, italic, underline, strikethrough |
 | Ctrl+Space | Clear the format of the selected text |
+| Ctrl+., Ctrl+, | Superscript, subscript |
+| Ctrl+Alt+C, Ctrl+Alt+V | Copy a format, paste it |
+| Shift+F3 | Change case |
+| Ctrl+Alt+M | New comment |
 | Ctrl+Alt+1 to 6, Ctrl+Alt+0 | Heading 1 to 6, normal text |
 | Ctrl+L, Ctrl+E, Ctrl+R, Ctrl+J | Align left, centre, right, justify |
 | Ctrl+Shift+7, Ctrl+Shift+8 | List with numbers, list with bullets |
@@ -274,6 +293,7 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | Page Up / Page Down | PDF: one screen up / down. PowerPoint: previous / next slide |
 | Home / End | Start / end |
 | V, H, U, K, T, D, N, P, S | PDF, in Edit: select, highlight, underline, strike through, text, draw, note, picture, signature |
+| R, E, L, A, M, W | PDF, in Edit: rectangle, ellipse, line, arrow, stamp, link |
 | Arrows, Ctrl+Arrows | PDF, in Edit: move the selected comment, change its size (with Shift: bigger steps) |
 | Ctrl+B, Ctrl+I | PDF, in a text box: bold, italic |
 | Enter, Delete | PDF, in Edit: open the text of the selected comment, delete it |
@@ -291,6 +311,9 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | Shift+arrow keys | Change the size |
 | Alt+Left, Alt+Right | Turn by 15 degrees |
 | Ctrl+D, Delete | Duplicate / delete the object, or the slide when the thumbnails have the focus |
+| Ctrl+C, Ctrl+X, Ctrl+V | Copy, cut, paste objects, also on another slide |
+| Ctrl+G, Ctrl+Shift+G | Group, ungroup |
+| Ctrl+., Ctrl+, | Superscript, subscript |
 | Ctrl+Shift+], Ctrl+Shift+[ | To the front / to the back |
 | Ctrl+M | New slide |
 | Alt+Up, Alt+Down | Move the slide (in the thumbnails) |
@@ -472,7 +495,11 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   Replace All are not available for very large sheets, and Find stops there after 10 seconds with a message.
 - Replace All in `.xlsx` is refused if the searched sheets contain dates or times or have more than 500,000 cells, or if a
   match has mixed formatting.
-- FileStudio cannot hide or unhide rows and columns in `.xlsx`. Fit to text works for one row or column at a time.
+- In `.xlsx`, Fit to text works for one row or column at a time.
+- **Fill** does not copy conditional formats, drop-down rules or links, and is refused for merged cells, array formulas, protected
+  sheets and rows that a filter hides. In CSV files, dates with slashes, times and decimal commas are copied, not counted up.
+- In `.xlsx`, a link cannot be set on a formula cell or on a very large sheet, and only web and mail addresses and places in the
+  workbook are allowed. The format painter works on one sheet and does not copy merged cells.
 - In `.xlsx`, a formula or `TRUE` / `FALSE` that you type in a cell with a link is saved correctly, but FileStudio shows
   the cell empty when you open the file again. Excel shows it.
 - New rows and columns are inserted without formatting (Excel copies the format of the row above or column to the left).
@@ -505,21 +532,23 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   kept after you close the tab.
 - **White page** is for `.xlsx` files in dark themes. It is not there in light and high contrast themes or for text tables.
 - **Outside borders** need selected cells, not whole rows or columns.
+- In CSV files, **Remove duplicate rows** compares whole rows of the whole file, also row 1.
+- In Markdown, undo takes away the link of a new picture, but the picture file stays in your folder.
 - Charts and pivot tables in `.xlsx`, and video and animations in `.pptx`, are not shown yet.
 - In `.pptx` files, FileStudio keeps these parts but cannot change them: SmartArt, charts, equations, fields (for example the
-  date), video, sound, animations, and the layouts and masters. An object inside a group can get other text and colours, but only
-  the whole group can be moved. A copied object can be pasted on its own slide only.
+  date), video, sound, animations, and the layouts and masters. Copy and paste work inside one file,
+  not for SmartArt and embedded objects. Titles, tables and animated objects cannot be grouped.
 - In `.pptx` files, text that does not fit its box is not made smaller while you type, also in a box that is set to
   *Shrink text on overflow*. PowerPoint does it when you edit the text there.
-- New pictures in `.pptx` files are saved as PNG, JPEG or GIF. Table cells cannot be merged or split.
+- New pictures in `.pptx` files are saved as PNG, JPEG or GIF.
 - The text on a slide can break its lines a little differently than in PowerPoint, because the fonts are drawn by VS Code.
 - A presentation with a password, a digital signature or macros (`.pptm`, `.ppsm`, `.potm`) is view-only.
 - `.docx` shows the content, not the exact Word page layout: there are no pages. In a narrow panel, a table with many columns can
   break long words. The Preview is a simple reading view: it does not show text colours, fonts, sizes, alignment, headers and
   footers. Edit shows them.
 - In `.docx` files, FileStudio keeps these parts but cannot change them: text boxes, shapes, charts, equations, content controls,
-  fields (for example page numbers), footnotes, comments and the table of contents (update it in Word). Table cells cannot be
-  merged or split, and pictures cannot be cropped or moved freely on the page.
+  fields (for example page numbers), footnotes and the table of contents (update it in Word). Pictures cannot be cropped or moved
+  freely on the page. Comments cannot be answered, and cell colours and borders show in Edit only.
 - In `.docx` files, a picture that you delete or replace is not shown any more, but its data can stay inside the file. Do not use
   this to remove a secret picture. The colours, bold text and other formats of a table style are not shown.
 - In `.docx` files, paste gives text without format, and your own edits are not tracked, also when Track Changes is on in the file.
@@ -535,6 +564,7 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   - Text in other scripts than Latin (for example Tamil) is kept as text for the next edit, but it lies on the page as a
     picture: you cannot select or find it there.
   - The signature is a picture, not a digital signature.
+  - A stamp or watermark does not protect the file. Page numbers do not change when you move pages later: add them again.
 
 See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) for more, or to report a bug.
 
@@ -551,8 +581,7 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
 - **0.2.4:** Text edit in the same tab, moving blocks and sections, and Find and zoom in all Markdown modes.
 - **0.2.5:** edit Word and PowerPoint files, forms, comments and pages in PDF files, and formulas that calculate, conditional
   formats and drop-down lists in `.xlsx`.
-- **Later (planned, no date):** add comments to Word files.
-- **After that (planned, no date):** track your own changes in Word files.
+- **Later (planned, no date):** track your own changes in Word files.
 - **Not planned:** page setup, slide masters and animations, and the printed text of a PDF. Use Word, PowerPoint or a PDF editor
   for that.
 - **Safety first:** FileStudio changes only the parts of a file that you edit, checks the new file before it saves,
