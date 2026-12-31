@@ -27594,7 +27594,7 @@ function dxOnCopy(e) {
 
 /** @typedef {import('../src/renderers/docx').DocxPastePara} DocxPastePara */
 /** @typedef {import('../src/renderers/docx').DocxPasteBlock} DocxPasteBlock */
-/** @typedef {{ format: DocxFormat, url?: string, pre?: boolean, style?: string, align?: DocxPastePara['align'], list?: { kind: 'bullet' | 'number', level: number }, item?: { list?: DocxPastePara['list'] } }} DxPasteLook */
+/** @typedef {{ format: DocxFormat, url?: string, pre?: boolean, unseen?: boolean, flat?: boolean, style?: string, align?: DocxPastePara['align'], list?: { kind: 'bullet' | 'number', level: number }, item?: { list?: DocxPastePara['list'] } }} DxPasteLook */
 
 const DX_PASTE_BLOCKS = new Set('ADDRESS ARTICLE ASIDE BLOCKQUOTE BODY CAPTION CENTER DD DETAILS DIV DL DT FIGCAPTION FIGURE FOOTER H1 H2 H3 H4 H5 H6 HEADER HR LI MAIN NAV OL P PRE SECTION SUMMARY TABLE TBODY TD TFOOT TH THEAD TR UL'.split(' '));
 const DX_URL_RE = /^(https?:\/\/[^/]|mailto:[^@]+@|tel:\+?\d|ftp:\/\/[^/])/i;
@@ -27639,6 +27639,9 @@ function dxPasteRead(html, plain) {
     if (tag === 'SUP' || tag === 'SUB') format.vert = tag === 'SUP' ? 'super' : 'sub';
     if (tag === 'MARK') format.highlight = 'yellow';
     if (tag === 'PRE' || /^(pre|break-spaces)/.test(css.whiteSpace)) next.pre = true;
+    // Text that its page hides: nobody sees that it was copied. (A visible part can stand in a hidden one.)
+    if (css.visibility) next.unseen = css.visibility !== 'visible';
+    if (css.fontSize) next.flat = parseFloat(css.fontSize) === 0;
     if (css.fontWeight) set('bold', css.fontWeight === 'bold' || css.fontWeight === 'bolder' || Number(css.fontWeight) >= 600);
     if (css.fontStyle) set('italic', /^(italic|oblique)/.test(css.fontStyle));
     const line = css.textDecorationLine || css.textDecoration;
@@ -27700,6 +27703,7 @@ function dxPasteRead(html, plain) {
       return { runs: [], ...(look.style ? { style: look.style } : {}), ...(look.align ? { align: look.align } : {}), ...(list ? { list } : {}) };
     };
     const add = (/** @type {string} */ text, /** @type {DxPasteLook} */ look) => {
+      if (look.unseen || look.flat) return;
       if (!look.pre) {
         text = text.replace(/[ \t\r\n]+/g, ' ');
         if (/^$|[ \v]$/.test(cur?.runs[cur.runs.length - 1]?.text ?? '')) text = text.replace(/^ /, '');
@@ -27723,7 +27727,7 @@ function dxPasteRead(html, plain) {
       const el = /** @type {HTMLElement} */ (node);
       const raw = el.getAttribute('style') ?? '';
       if (el.tagName === 'IMG' || el.tagName === 'SVG' || el.tagName === 'svg') return void (pictures = true);
-      if (/^(HEAD|TITLE|BUTTON|SELECT|TEXTAREA|MATH|TEMPLATE)$/i.test(el.tagName) || el.style?.display === 'none' || DX_WORD_SKIP_RE.test(raw)) return;
+      if (/^(HEAD|TITLE|BUTTON|SELECT|TEXTAREA|MATH|TEMPLATE)$/i.test(el.tagName) || el.hidden || el.style?.display === 'none' || el.style?.opacity === '0' || DX_WORD_SKIP_RE.test(raw)) return;
       if (el.tagName === 'BR') return el.className === 'Apple-interchange-newline' ? undefined : add('\v', { ...look, pre: true });
       const next = lookOf(el, look);
       if (!DX_PASTE_BLOCKS.has(el.tagName)) return el.childNodes.forEach((k) => walk(k, next));
@@ -27774,7 +27778,10 @@ function dxPasteRead(html, plain) {
   if (!own && / $/.test(plain) && last && 'runs' in last && last.runs.length) last.runs.push({ text: ' ' });
   // More than the engine takes: the text only.
   const cells = blocks.flatMap((b) => ('rows' in b ? b.rows.map((r) => r.cells.length) : []));
-  const big = blocks.length > 5000 || blocks.some((b) => 'rows' in b && b.rows.length > 500) || cells.some((n) => n > 63) || cells.reduce((a, n) => a + n, 0) > 10000;
+  const paras = blocks.flatMap((b) => ('rows' in b ? b.rows.flatMap((r) => r.cells.flatMap((c) => c.paras)) : [b]));
+  /** Values in it, as the host counts them (ENGINE_LIMITS in engine.ts). @param {unknown} v @returns {number} */
+  const count = (v) => (typeof v === 'object' && v ? Object.values(v).reduce((n, x) => n + count(x), 1) : 1);
+  const big = paras.some((p) => p.runs.length > 10000) || count(blocks) > 199000 || JSON.stringify(blocks).length > 4e6 || blocks.length > 5000 || blocks.some((b) => 'rows' in b && b.rows.length > 500) || cells.some((n) => n > 63) || cells.reduce((a, n) => a + n, 0) > 10000;
   return rich && !big ? { blocks, pictures } : null;
 }
 

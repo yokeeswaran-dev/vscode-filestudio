@@ -1003,6 +1003,7 @@ function textNodes(text: string): XNode[] {
 
 const sameRunLook = (a: Run, b: Run): boolean => a === b || ((a.fresh || b.fresh) === true && runKey(a) === runKey(b));
 const runKey = (r: Run): string => (r.pr ? xmlOf(...r.pr.k) : '');
+const isLink = (w: Wrap): boolean => w.el.n === 'w:hyperlink';
 const sameWraps = (a: Wrap[], b: Wrap[]): boolean => a.length === b.length && a.every((w, i) => w === b[i]);
 
 /** Turns pieces back into the children of a paragraph (without w:pPr). Untouched pieces are written as they were. */
@@ -1647,6 +1648,10 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   private author = 'Author';
   /** The highest id of a tracked change, a comment or a bookmark; 0 = not looked up yet. */
   private lastRev = 0;
+  /** The highest number of an id, per part of relations. */
+  private readonly lastRel = new Map<string, number>();
+  /** The relations by id, per part of relations: a document can have thousands of links. */
+  private readonly relIds = new Map<string, Map<string, XEl>>();
 
   private constructor(
     private readonly base: Uint8Array,
@@ -1820,8 +1825,15 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     return part ? kids(rootOf(part), 'Relationship') : [];
   }
 
+  private relMap(path: string): Map<string, XEl> {
+    const relsPath = relsPathOf(path);
+    let ids = this.relIds.get(relsPath);
+    if (!ids) this.relIds.set(relsPath, (ids = new Map(this.rels(path).map((r) => [attr(r, 'Id') ?? '', r]))));
+    return ids;
+  }
+
   private relTarget(path: string, id: string | undefined): { target: string; external: boolean } | undefined {
-    const rel = id === undefined ? undefined : this.rels(path).find((r) => attr(r, 'Id') === id);
+    const rel = id === undefined ? undefined : this.relMap(path).get(id);
     if (!rel) return undefined;
     const target = attr(rel, 'Target') ?? '';
     const external = attr(rel, 'TargetMode') === 'External';
@@ -1855,11 +1867,22 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const list = kids(this.commentRoot('comments'), 'w:comment');
     const byPara = new Map(list.map((c) => [paraIdOf(c), attr(c, 'w:id') ?? '']));
     const more = kids(this.commentRoot('commentsExtended'));
-    const parents = new Map(more.map((e) => [localAttr(e, 'paraId'), byPara.get(localAttr(e, 'paraIdParent') ?? '')]));
+    const up = new Map(more.map((e) => [localAttr(e, 'paraId'), localAttr(e, 'paraIdParent')]));
+    /** The comment that starts the thread: other programs also answer an answer. */
+    const parentOf = (paraId: string | undefined): string | undefined => {
+      let top = up.get(paraId);
+      const seen = new Set([paraId]);
+      for (let next = up.get(top); next && byPara.has(next); next = up.get(top)) {
+        if (seen.has(top)) return undefined; // (they answer each other)
+        seen.add(top);
+        top = next;
+      }
+      return top && byPara.get(top);
+    };
     const done = new Set(more.filter((e) => /^(1|true|on)$/.test(localAttr(e, 'done') ?? '')).map((e) => localAttr(e, 'paraId')));
     this.commentText = list.map((c) => {
       const lines = paraLines(c);
-      const replyTo = parents.get(paraIdOf(c));
+      const replyTo = parentOf(paraIdOf(c));
       return { id: attr(c, 'w:id') ?? '', author: attr(c, 'w:author') ?? '', date: attr(c, 'w:date') ?? '', text: lines ? lines.join('\n') : plainText(c).trim(), ...(replyTo ? { replyTo } : {}), ...(paraIdOf(c) && done.has(paraIdOf(c)) ? { done: true as const } : {}), ...(lines ? {} : { fixed: true as const }) };
     });
   }
@@ -1930,11 +1953,12 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     this.patches.push({ part, el, at, del, ins });
     this.touched.add(part);
     this.texts.delete(part);
+    this.relIds.delete(part);
   }
 
   private patchBack(p: Patch, forward: boolean): void {
     if ('added' in p) {
-      for (const map of [this.xml, this.bin] as Map<string, unknown>[]) map.delete(p.added);
+      for (const map of [this.xml, this.bin, this.relIds] as Map<string, unknown>[]) map.delete(p.added);
       if (forward && p.xml) this.xml.set(p.added, p.xml);
       if (forward && p.bin) this.bin.set(p.added, p.bin);
       return;
@@ -1944,6 +1968,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     p.el.k.splice(p.at, out.length, ...back);
     this.touched.add(p.part);
     this.texts.delete(p.part);
+    this.relIds.delete(p.part);
   }
 
   private addPart(name: string, content: { xml: string } | { bin: Uint8Array }): void {
@@ -1978,8 +2003,9 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       this.addPart(relsPath, { xml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<Relationships xmlns="${REL_NS}"></Relationships>` });
       this.addType('Default', 'rels', 'application/vnd.openxmlformats-package.relationships+xml');
     }
-    let n = 0;
-    for (const r of this.rels(path)) n = Math.max(n, int(/^rId(\d{1,9})$/i.exec(attr(r, 'Id') ?? '')?.[1]) ?? 0);
+    let n = this.lastRel.get(relsPath) ?? 0;
+    if (!n) for (const r of this.rels(path)) n = Math.max(n, int(/^rId(\d{1,9})$/i.exec(attr(r, 'Id') ?? '')?.[1]) ?? 0);
+    this.lastRel.set(relsPath, n + 1);
     const id = `rId${n + 1}`;
     this.addToRoot(relsPath, mk('Relationship', { Id: id, Type: type.includes(':') ? type : `${R_NS}/${type}`, Target: target, ...(external ? { TargetMode: 'External' } : {}) }));
     return id;
@@ -2298,7 +2324,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
 
   private paraHtml(ref: Ref): string {
     const info = this.info(ref.el);
-    const key = `${ref.label ?? ''}|${ref.lock ? 1 : 0}|${ref.story.part}|${info.notes.map((n) => `${this.noteNo.get(n)} ${this.noteText.get(n)}`).join()}|${info.segs.some((s) => s.w.length || s.obj?.kind === 'image') ? this.rels(ref.story.path).length : ''}`;
+    const key = `${ref.label ?? ''}|${ref.lock ? 1 : 0}|${ref.story.part}|${info.notes.map((n) => `${this.noteNo.get(n)} ${this.noteText.get(n)}`).join()}|${info.segs.some((s) => s.w.length || s.obj?.kind === 'image') ? this.relMap(ref.story.path).size : ''}`;
     const cached = this.htmls.get(ref.el);
     if (cached?.key === key) return cached.html;
     const style = info.styleId === undefined ? undefined : this.styles.byId.get(info.styleId);
@@ -2782,11 +2808,11 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       let x = 0;
       for (const cell of row.cells) {
         while (grid[y][x]) x++;
+        if (x + (cell.cols ?? 1) > 63) throw blocked('A Word table can have 63 columns at most.');
         for (let r = y; r < Math.min(rows.length, y + (cell.rows ?? 1)); r++) for (let c = x; c < x + (cell.cols ?? 1); c++) grid[r][c] ??= { cell, x, y };
       }
     });
     const cols = Math.max(...grid.map((r) => r.length));
-    if (cols > 63) throw blocked('A Word table can have 63 columns at most.');
     const style = this.ensureStyle('Table Grid', 'table');
     const para = (): XEl => this.newPara(undefined, this.track ? this.freshProps(undefined) : undefined, []);
     const trs = grid.map((row, y) => {
@@ -2858,19 +2884,28 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         }
       }
     }
+    let linkStyle: string | undefined;
+    if (items.some(({ block }) => block.runs.some((r) => r.url && r.text))) {
+      linkStyle = this.ensureStyle('Hyperlink', 'character');
+      this.reindex();
+    }
+    // All runs of a paragraph in one pass: coloured code is one paragraph with thousands of them.
     for (const { p, block, at } of items) {
-      let o = at;
-      const inTable = this.inStyledTable(this.para({ p, o: 0 }).ref);
-      for (const { text, format } of block.runs) {
-        const { ref, info } = this.para({ p, o: 0 });
-        if (format && text) this.changeRuns(ref, info, o, o + text.length, false, (pr, _link, t) => formatRun(pr, format, this.styles.under(info.styleId, this.charStyle(pr)), t, inTable));
-        o += text.length;
+      if (!block.runs.some((r) => r.text && (r.format || r.url))) continue;
+      const { ref, info } = this.para({ p, o: 0 });
+      const inTable = this.inStyledTable(ref);
+      const [out, , after] = this.cut(info.segs, at, at);
+      let rest = after;
+      for (const { text, format, url } of block.runs) {
+        if (!text) continue;
+        const [lead, piece, right] = this.cut(rest, 0, text.length);
+        let mid = piece;
+        if (format) mid = this.newRuns(mid, (pr, _link, t) => formatRun(pr, format, this.styles.under(info.styleId, this.charStyle(pr)), t, inTable));
+        if (url) mid = this.linkSegs(mid, this.linkWrap(ref.story, url), linkStyle);
+        out.push(...lead, ...mid);
+        rest = right;
       }
-      o = at;
-      for (const { text, url } of block.runs) {
-        if (url && text) this.link({ kind: 'link', from: { p, o }, to: { p, o: o + text.length }, url });
-        o += text.length;
-      }
+      this.setPara(ref, info.pPr, [...out, ...rest]);
     }
   }
 
@@ -2934,13 +2969,12 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     }
   }
 
-  /** Gives the runs between two offsets of a paragraph other properties. */
-  private changeRuns(ref: Ref, info: ParaInfo, a: number, b: number, several: boolean, change: (pr: XEl | undefined, inLink: boolean, text: string) => XEl | undefined): void {
-    const [left, mid, right] = this.cut(info.segs, a, b);
+  /** The pieces with other properties of their runs. */
+  private newRuns(mid: readonly Seg[], change: (pr: XEl | undefined, inLink: boolean, text: string) => XEl | undefined): Seg[] {
     const texts = new Map<Run, string>();
     for (const s of mid) if (s.r && s.t) texts.set(s.r, (texts.get(s.r) ?? '') + s.t);
     const runs = new Map<Run, Run>();
-    const next = mid.map((s): Seg => {
+    return mid.map((s): Seg => {
       if (!s.r || s.inner || (s.obj && s.obj.kind !== 'symbol') || (!s.obj && s.t === undefined)) return s;
       let r = runs.get(s.r);
       if (!r) {
@@ -2950,6 +2984,12 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       }
       return { ...s, r };
     });
+  }
+
+  /** Gives the runs between two offsets of a paragraph other properties. */
+  private changeRuns(ref: Ref, info: ParaInfo, a: number, b: number, several: boolean, change: (pr: XEl | undefined, inLink: boolean, text: string) => XEl | undefined): void {
+    const [left, mid, right] = this.cut(info.segs, a, b);
+    const next = this.newRuns(mid, change);
     // The paragraph mark too when the whole paragraph is selected (typing into an empty one, the number of a list item).
     let pPr = info.pPr;
     if (a === 0 && b === info.len && (!info.tracked || this.track) && (several || !info.len)) {
@@ -2957,7 +2997,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       if (this.track) mark = this.trackRun(kid(pPr, 'w:rPr'), mark);
       pPr = this.pProp(pPr, 'w:rPr', mark ? { ...mark, n: 'w:rPr' } : null);
     }
-    if (runs.size || pPr !== info.pPr) this.setPara(ref, pPr, [...left, ...next, ...right]);
+    if (next.some((s, i) => s !== mid[i]) || pPr !== info.pPr) this.setPara(ref, pPr, [...left, ...next, ...right]);
   }
 
   /** Keeps the format at the start of a range for 'formatPaste'; the format of the paragraph too, when a whole one or nothing is selected. */
@@ -3833,9 +3873,33 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     this.setPara(ref, info.pPr, info.segs.map((s, i) => (i === index ? { ...s, n: [drawing] } : s)));
   }
 
+  private linkWrap(story: Story, url: string): Wrap {
+    const attrs: Record<string, string> = url.startsWith('#') ? { 'w:anchor': url.slice(1) } : { ...this.rNs(story.path), 'r:id': this.addRel(story.path, 'hyperlink', url, true) };
+    return { el: mk('w:hyperlink', { ...attrs, 'w:history': 1 }), head: [] };
+  }
+
+  /** The pieces in this link, or (without one) in no link. */
+  private linkSegs(mid: readonly Seg[], link: Wrap | undefined, styleId: string | undefined): Seg[] {
+    const wrap = link ? [link] : [];
+    const runs = new Map<Run, Run>();
+    return mid.map((s): Seg => {
+      const inner = s.inner?.map((x) => ({ ...x, w: [...wrap, ...x.w.filter((w) => !isLink(w))] }));
+      const w = [...wrap, ...s.w.filter((x) => !isLink(x))];
+      if (!s.r || s.t === undefined) return { ...s, w, ...(inner ? { inner } : {}) };
+      let r = runs.get(s.r);
+      if (!r) {
+        const was = this.styles.byId.get(wval(s.r.pr, 'w:rStyle') ?? '')?.name ?? '';
+        let pr = s.r.pr;
+        if (styleId !== undefined) pr = setProp(pr ?? mk('w:rPr'), R_ORDER, 'w:rStyle', mk('w:rStyle', { 'w:val': styleId }));
+        else if (pr && /^(followed)?hyperlink$/i.test(was)) pr = setProp(pr, R_ORDER, 'w:rStyle', null);
+        runs.set(s.r, (r = { o: s.r.o, pr: pr?.k.length ? pr : undefined, fresh: true }));
+      }
+      return { ...s, w, r };
+    });
+  }
+
   private link(op: Extract<DocxOp, { kind: 'link' }>): DocxPos | undefined {
     let { from, to } = op;
-    const isLink = (w: Wrap): boolean => w.el.n === 'w:hyperlink';
     if (from.p === to.p && from.o === to.o) {
       // The whole link around the caret.
       const { info } = this.editable(from);
@@ -3887,31 +3951,13 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const known = this.styles.byName('Hyperlink', 'character');
     const styleId = op.url === null ? undefined : this.ensureStyle('Hyperlink', 'character');
     if (styleId !== undefined && !known) this.reindex();
-    let attrs: Record<string, string> | undefined;
+    let link: Wrap | undefined;
     for (const { ref, info: at, a, b } of this.inRange(from, to)) {
       const [left, mid, right] = this.cut(at.segs, a, b);
       if (!mid.some(segLen)) continue;
-      let wrap: Wrap[] = [];
-      if (op.url !== null) {
-        attrs ??= op.url.startsWith('#') ? { 'w:anchor': op.url.slice(1) } : { ...this.rNs(ref.story.path), 'r:id': this.addRel(ref.story.path, 'hyperlink', op.url, true) };
-        wrap = [{ el: mk('w:hyperlink', { ...attrs, 'w:history': 1 }), head: [] }];
-      }
-      const runs = new Map<Run, Run>();
-      const next = mid.map((s): Seg => {
-        const inner = s.inner?.map((x) => ({ ...x, w: [...wrap, ...x.w.filter((w) => !isLink(w))] }));
-        const w = [...wrap, ...s.w.filter((x) => !isLink(x))];
-        if (!s.r || s.t === undefined) return { ...s, w, ...(inner ? { inner } : {}) };
-        let r = runs.get(s.r);
-        if (!r) {
-          const was = this.styles.byId.get(wval(s.r.pr, 'w:rStyle') ?? '')?.name ?? '';
-          let pr = s.r.pr;
-          if (styleId !== undefined) pr = setProp(pr ?? mk('w:rPr'), R_ORDER, 'w:rStyle', mk('w:rStyle', { 'w:val': styleId }));
-          else if (pr && /^(followed)?hyperlink$/i.test(was)) pr = setProp(pr, R_ORDER, 'w:rStyle', null);
-          runs.set(s.r, (r = { o: s.r.o, pr: pr?.k.length ? pr : undefined, fresh: true }));
-        }
-        return { ...s, w, r };
-      });
-      this.setPara(ref, at.pPr, [...left, ...next, ...right]);
+      // (one relation for all, but an element of its own in each paragraph)
+      if (op.url !== null) link = link ? { ...link, el: { ...link.el } } : this.linkWrap(ref.story, op.url);
+      this.setPara(ref, at.pPr, [...left, ...this.linkSegs(mid, link, styleId), ...right]);
     }
     return to;
   }
@@ -4638,7 +4684,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const flush = (): void => {
       if (!group.length) return;
       const bare = group.map((s): Seg => ({ ...s, w: NO_WRAP, ...(s.inner ? { inner: s.inner.map((x) => ({ ...x, w: NO_WRAP })) } : {}) }));
-      out.push({ w: group[0].w, n: [mk('w:del', this.rev(), writeSegs(bare).map(toDeleted))], obj: { kind: 'revision', free: false, text: group.map((s) => s.t ?? s.obj!.text).join(''), info: 'del' } });
+      out.push({ w: group[0].w, n: [mk('w:del', this.rev(), writeSegs(bare).flatMap(noSimpleField).map(toDeleted))], obj: { kind: 'revision', free: false, text: group.map((s) => s.t ?? s.obj!.text).join(''), info: 'del' } });
       group = [];
     };
     for (const s of gone) {
@@ -5512,6 +5558,13 @@ const rowMark = (tr: XEl): XEl | undefined => kids(kid(tr, 'w:trPr')).filter((k)
 
 /** What w:pPrChange keeps: the properties without the paragraph mark and the section. */
 const ownProps = (pPr: XEl | undefined): XEl[] => kids(pPr).filter((k) => !/^w:(rPr|sectPr|pPrChange)$/.test(k.n));
+
+/** w:del cannot hold a w:fldSimple: the same field in runs. */
+function noSimpleField(node: XNode): XNode[] {
+  if (!isEl(node) || node.n !== 'w:fldSimple') return [node];
+  const pr = kid(findEl(node, (e) => e.n === 'w:r'), 'w:rPr');
+  return fieldRuns((attr(node, 'w:instr') ?? '').trim(), plainText(node)).map((k) => mk('w:r', {}, [...(pr ? [pr] : []), k]));
+}
 
 /** Run content as it stands in w:del. (A text box in a picture keeps its text.) */
 function toDeleted(node: XNode): XNode {

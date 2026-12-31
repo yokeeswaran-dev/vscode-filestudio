@@ -1722,6 +1722,58 @@ test('contents: a table of Word keeps its options, looks and page numbers; the e
   await assert.rejects(async () => on.do({ kind: 'contents', what: 'insert', at: { p: bodyId(on, 0), o: 0 } }), /Track changes/);
 });
 
+test('paste with format: thousands of formatted pieces and links in one paragraph, and a table that is too wide, are quick', async () => {
+  const s = session(await open(plain('a')));
+  const [{ id }] = paras(s.engine);
+  const at = { p: id, o: 1 };
+  const runs = Array.from({ length: 10_000 }, (_, i) => ({ text: `w${i} `, ...(i % 2 ? { format: { bold: true } } : i % 4 ? { url: `https://example.com/${i}` } : {}) }));
+  const start = Date.now();
+  await s.do({ kind: 'paste', from: at, to: at, blocks: [{ runs }] });
+  const xml = await s.xml();
+  assert.equal(xml.split('<w:hyperlink ').length - 1, 2500);
+  assert.equal(xml.split('<w:b/>').length - 1, 5000);
+  assert.equal(s.texts()[0], `a${runs.map((r) => r.text).join('')}`);
+  const ids = [...(await s.xml('word/_rels/document.xml.rels')).matchAll(/ Id="([^"]*)"/g)].map((m) => m[1]);
+  assert.equal(new Set(ids).size, ids.length);
+  // (the grid had a place for every column and row of it before it was refused)
+  const wide = { rows: Array.from({ length: 150 }, () => ({ cells: Array.from({ length: 63 }, () => ({ paras: [], cols: 63, rows: 500 })) })) };
+  await assert.rejects(async () => s.do({ kind: 'paste', from: at, to: at, blocks: [wide] }), /63 columns/);
+  assert.ok(Date.now() - start < 30_000, `${Date.now() - start} ms`);
+  while (s.steps.length) await s.undo();
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+});
+
+test('fields: a simple field deleted with Track changes stands in runs, as w:del needs it', async () => {
+  const s = await tracked(plain(p(`${t('Page ')}<w:fldSimple w:instr=" PAGE ">${t('3', '<w:b/>')}</w:fldSimple>${t(' end')}`)));
+  await s.do({ kind: 'fieldDelete', at: { p: paras(s.engine)[0].id, o: 5 } });
+  const del = /<w:del .*?<\/w:del>/s.exec(await s.xml())[0];
+  assert.doesNotMatch(del, /fldSimple|<w:t[ >]|<w:instrText/);
+  assert.match(del, /<w:rPr><w:b\/><\/w:rPr><w:delInstrText[^>]*> PAGE <\/w:delInstrText>.*<w:delText[^>]*>3<\/w:delText>/s);
+  assert.deepEqual((await settled(s.engine, 'accept')).texts(), ['Page  end']);
+  assert.match(await (await settled(s.engine, 'reject')).xml(), /<w:instrText[^>]*> PAGE <\/w:instrText>/);
+});
+
+test('comments: an answer to an answer (from another program) belongs to the thread', async () => {
+  const W14 = 'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"';
+  const list = [['1', '0000000A', ''], ['2', '0000000B', '0000000A'], ['3', '0000000C', '0000000B'], ['4', '0000000D', '0000000E'], ['5', '0000000E', '0000000D']];
+  const mark = (id) => `<w:commentRangeStart w:id="${id}"/>${t(`x${id}`)}<w:commentRangeEnd w:id="${id}"/><w:r><w:commentReference w:id="${id}"/></w:r>`;
+  const base = await makeDocx({
+    body: p(list.map(([id]) => mark(id)).join('')),
+    parts: {
+      'word/comments.xml': `${HEAD}<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" ${W14}>${list.map(([id, para]) => `<w:comment w:id="${id}" w:author="A"><w:p w14:paraId="${para}">${t(`C${id}`)}</w:p></w:comment>`).join('')}</w:comments>`,
+      'word/commentsExtended.xml': `${HEAD}<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">${list.map(([, para, up]) => `<w15:commentEx w15:paraId="${para}"${up && ` w15:paraIdParent="${up}"`} w15:done="0"/>`).join('')}</w15:commentsEx>`,
+    },
+  });
+  const zip = await JSZip.loadAsync(base);
+  const rels = await zip.file('word/_rels/document.xml.rels').async('string');
+  zip.file('word/_rels/document.xml.rels', rels.replace('</Relationships>', '<Relationship Id="rIdMore" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/></Relationships>'));
+  const s = session(await open(await zip.generateAsync({ type: 'uint8array' })));
+  // (4 and 5 answer each other: both are shown)
+  assert.deepEqual(s.view.comments.map((c) => [c.id, c.replyTo]), [['1', undefined], ['2', '1'], ['3', '1'], ['4', undefined], ['5', undefined]]);
+  await s.do({ kind: 'commentDone', id: '3', done: true });
+  assert.deepEqual(s.view.comments.map((c) => Boolean(c.done)), [true, true, true, false, false]);
+});
+
 test('track fuzz: accept all is the edit, reject all is the document before', async () => {
   const runs = Number(process.env.FS_DOCX_FUZZ ?? 16);
   const seed0 = Number(process.env.FS_DOCX_SEED ?? 1);

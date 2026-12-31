@@ -286,6 +286,34 @@ H.suite('Word editor', ({ test }) => {
     });
   });
 
+  test('an input method with Track changes: at the caret, over a selection and behind deleted text', async (h) => {
+    await edit(h, THREE, { slow: 40 }, async (v, host) => {
+      const cdp = await v.page.createCDPSession();
+      const compose = async (steps, done) => {
+        for (const text of steps) await cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+        await cdp.send('Input.insertText', { text: done });
+      };
+      await caret(v, 'Alpha', { end: true });
+      await press(v, 'Control+Shift+e');
+      await calm(v);
+      await compose(['த', 'தமி'], 'தமிழ்');
+      await compose(['க'], 'கா');
+      await press(v, 'Backspace');
+      await calm(v);
+      assert.equal((await lines(v))[0], 'Alphaதமிழ்க beta gamma');
+      await caret(v, 'beta', { all: true });
+      await compose(['に', 'にほ'], '日本');
+      await compose(['ご'], '語');
+      await calm(v);
+      assert.equal((await lines(v))[0], 'Alphaதமிழ்க 日本語beta gamma');
+      assert.equal(await before$(v), 'Alphaதமிழ்க 日本語');
+      const now = await xml(host);
+      assert.match(now, /<w:ins [^>]*><w:r><w:t>தமிழ்க<\/w:t><\/w:r><\/w:ins>/);
+      assert.match(now, /<w:ins [^>]*><w:r><w:t>日本語<\/w:t><\/w:r><\/w:ins><w:del [^>]*><w:r><w:delText>beta<\/w:delText>/);
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
   test('an input method that starts the next letter at once (Korean), also while the host is slow', async (h) => {
     await edit(h, THREE, { slow: 60 }, async (v, host) => {
       const cdp = await v.page.createCDPSession();
@@ -382,6 +410,25 @@ H.suite('Word editor', ({ test }) => {
       await press(v, 'Control+z');
       await calm(v);
       assert.deepEqual(await lines(v), ['Alpha beta gamma', 'Second line', '', 'Third']);
+    });
+  });
+
+  test('paste from a web page: hidden text stays out; coloured code with too many pieces comes as text', async (h) => {
+    await edit(h, THREE, {}, async (v, host) => {
+      await caret(v, 'Third', { end: true });
+      await paste(v, { 'text/plain': 'x', 'text/html': '<b>seen</b><i style="visibility:hidden">h1 <span style="visibility:visible">back</span></i><i style="font-size:0">h2<span style="font-size:12px"> big</span></i><i style="opacity:0">h3</i><i hidden>h4</i><i style="display:none">h5</i>' });
+      await calm(v);
+      assert.equal((await lines(v)).at(-1), 'Thirdseenback big');
+      const code = Array.from({ length: 6000 }, (_, i) => `<span style="color:#c00000">k${i}</span> `).join('');
+      await paste(v, { 'text/plain': ' the code', 'text/html': `<pre>${code}</pre>` });
+      await calm(v);
+      assert.equal((await lines(v)).at(-1), 'Thirdseenback big the code');
+      // More values than the host takes in one edit.
+      const many = `<p>${Array.from({ length: 24 }, (_, i) => `<b>b${i}</b> `).join('')}</p>`.repeat(1500);
+      await paste(v, { 'text/plain': ' and more', 'text/html': many });
+      await calm(v);
+      assert.equal((await lines(v)).at(-1), 'Thirdseenback big the code and more');
+      assert.deepEqual(host.refused, []);
     });
   });
 
