@@ -451,3 +451,142 @@ test('link: a merged area, a new sheet, a prefix-free sheet; what is refused', a
     assert.equal(host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 1, intent: { ...link(0, 0, 'https://a.example'), ...bad } }, 'sheet').ok, false, JSON.stringify(bad).slice(0, 40));
   }
 });
+
+// ===== note =====
+
+const note = (r, c, text) => ({ kind: 'note', sheetId: 's1', r, c, text });
+const noteAt = (o, r, c) => o.doc.model.getRows(0, r, r + 1).rows.find((x) => x.r === r)?.cells.find((x) => x.c === c)?.note;
+/** The notes in the comments part `no` of the saved file: {address: text}. */
+const fileNotes = async (o, no = 1) => {
+  const xml = await part(o, `xl/comments${no}.xml`);
+  return Object.fromEntries([...xml.matchAll(/<comment ref="([^"]*)"[\s\S]*?<\/comment>/g)].map((m) => [m[1], [...m[0].matchAll(/<t(?: [^>]*)?>([\s\S]*?)<\/t>/g)].map((x) => x[1]).join('')]));
+};
+const reopen = async (uri) => {
+  const provider = new host.SheetEditorProvider(extensionUri);
+  const doc = provider.openCustomDocument(uri, {}, token);
+  const panel = T.createPanel();
+  provider.resolveCustomEditor(doc, panel, token);
+  panel.send({ type: 'ready' });
+  await waitFor(() => doc.model, 5000, 'model');
+  return { uri, provider, doc, panel };
+};
+
+test('note: a sheet without notes gets them: add, change, delete, undo, redo, save and open again', async () => {
+  const o = await openBook((ws) => {
+    ws.addRow(['a', 1]);
+    ws.addRow([{ formula: 'B1*2', result: 2 }]);
+  });
+  for (const i of [note(0, 0, 'First\r\nline 2 <b> & "x"'), note(1, 0, 'On a formula'), note(9, 5, ' spaces _x0041_ '), note(0, 1, 'gone')]) {
+    const res = await send(o, i);
+    assert.equal(res.accepted, true, res.reason);
+  }
+  assert.equal(noteAt(o, 0, 0), 'First\nline 2 <b> & "x"');
+  assert.equal(noteAt(o, 9, 5), ' spaces _x0041_ ', 'an empty cell far below');
+  assert.equal(at(o, 1, 0), '=B1*2');
+  assert.equal((await send(o, note(0, 1, null))).accepted, true);
+  assert.equal(noteAt(o, 0, 1), undefined);
+  assert.equal((await send(o, note(0, 0, 'Second'))).accepted, true);
+  assert.equal(o.events.length, 6);
+  await o.events[5].undo();
+  assert.equal(noteAt(o, 0, 0), 'First\nline 2 <b> & "x"');
+  await o.events[4].undo();
+  assert.equal(noteAt(o, 0, 1), 'gone');
+  await o.events[4].redo();
+  await o.events[5].redo();
+  await saved(o);
+  assert.deepEqual(await fileNotes(o), { A1: 'Second', A2: 'On a formula', F10: ' spaces _x005F_x0041_ ' });
+  assert.match(await part(o, SHEET1), /<legacyDrawing r:id="rId2"\/>/);
+  assert.match(await part(o, '[Content_Types].xml'), /<Default Extension="vml" [^>]*vmlDrawing"\/>.*<Override PartName="\/xl\/comments1.xml" [^>]*comments\+xml"\/>/s);
+  assert.equal((await part(o, 'xl/drawings/vmlDrawing1.vml')).match(/<x:ClientData ObjectType="Note">/g).length, 3);
+  const b = await reopen(o.uri);
+  assert.equal(noteAt(b, 0, 0), 'Second');
+  // The saved file again: the parts are changed, not made.
+  const c = { ...b, events: [] };
+  for (const i of [note(0, 0, null), note(1, 0, null), note(9, 5, 'last'), note(3, 3, 'new')]) assert.equal((await send(c, i)).accepted, true);
+  await saved(c);
+  assert.deepEqual(await fileNotes(c), { D4: 'new', F10: 'last' });
+  for (const i of [note(9, 5, null), note(3, 3, null)]) assert.equal((await send(c, i)).accepted, true);
+  await saved(c);
+  assert.deepEqual(await fileNotes(c), {});
+  assert.doesNotMatch(await part(c, 'xl/drawings/vmlDrawing1.vml'), /ObjectType="Note"/);
+});
+
+test('note: Excel notes keep their author line and box, the other notes stay as they are; undo after a save', async () => {
+  const o = await openBook((ws) => {
+    ws.getCell('A1').value = 1;
+    ws.getCell('A1').note = { texts: [{ font: { bold: true, size: 9 }, text: 'Ann:' }, { font: { size: 9 }, text: '\nold' }], margins: { insetmode: 'custom', inset: [0.1, 0.1, 0.1, 0.1] } };
+    ws.getCell('B2').note = 'keep me';
+  });
+  const before = await part(o, 'xl/comments1.xml');
+  const box = await part(o, 'xl/drawings/vmlDrawing1.vml');
+  assert.equal((await send(o, note(0, 0, 'Ann:\nnew text'))).accepted, true);
+  await saved(o);
+  const after = await part(o, 'xl/comments1.xml');
+  assert.equal(await part(o, 'xl/drawings/vmlDrawing1.vml'), box);
+  assert.match(after, /<b\/>.*Ann:<\/t><\/r><r>.*\nnew text<\/t>/s);
+  const keep = (xml) => /<comment ref="B2"[\s\S]*?<\/comment>/.exec(xml)[0];
+  assert.equal(keep(after), keep(before));
+  await o.events[0].undo();
+  assert.equal(noteAt(o, 0, 0), 'Ann:\nold');
+  await saved(o);
+  assert.deepEqual(await fileNotes(o), { A1: 'Ann:\nold', B2: 'keep me' });
+});
+
+test('note: follows its cell through inserted rows and a sort; two sheets; a sheet with a link and a table of its own parts', async () => {
+  const o = await openBook((ws, wb) => {
+    for (const v of ['c', 'a', 'b']) ws.addRow([v]);
+    ws.getCell('C21').value = { text: 'x', hyperlink: 'https://x.example' };
+    ws.addTable({ name: 'T', ref: 'E21', headerRow: true, columns: [{ name: 'h' }], rows: [[1]] });
+    wb.addWorksheet('Two').getCell('A1').value = 1;
+  });
+  assert.equal((await send(o, note(0, 0, 'of c'))).accepted, true);
+  assert.equal((await send(o, { ...note(0, 0, 'second sheet'), sheetId: 's2' })).accepted, true);
+  assert.equal((await send(o, link(2, 0, 'https://b.example'))).accepted, true);
+  let r = await send(o, { kind: 'insertRows', sheetId: 's1', at: 0, count: 2 });
+  assert.equal(r.accepted, true, r.reason);
+  assert.equal((await send(o, note(3, 0, 'of a'))).accepted, true);
+  r = await send(o, { kind: 'sort', sheetId: 's1', range: rg(2, 0, 4, 0), key: 0, desc: false, header: false });
+  assert.equal(r.accepted, true, r.reason);
+  assert.deepEqual([2, 3, 4].map((k) => [at(o, k, 0), noteAt(o, k, 0)]), [['a', 'of a'], ['b', undefined], ['c', 'of c']]);
+  r = await send(o, { kind: 'deleteRows', sheetId: 's1', at: 4, count: 1 });
+  assert.match(r.reason, /Row 5 has notes\. Delete it first\./);
+  assert.equal((await send(o, { kind: 'sheetDuplicate', sheetId: 's2' })).accepted, false, 'the copy would lose the notes');
+  assert.equal((await send(o, note(4, 0, null))).accepted, true);
+  r = await send(o, { kind: 'deleteRows', sheetId: 's1', at: 4, count: 1 });
+  assert.equal(r.accepted, true, r.reason);
+  await saved(o);
+  assert.deepEqual(await fileNotes(o), { A3: 'of a' });
+  assert.deepEqual(await fileNotes(o, 2), { A1: 'second sheet' });
+  while (o.events.length) await o.events.pop().undo();
+  assert.equal(noteAt(o, 0, 0), undefined);
+  await saved(o);
+  assert.equal(await JSZip.loadAsync(fs.readFileSync(o.uri.fsPath)).then((z) => z.file('xl/comments1.xml')), null, 'the file as it was');
+});
+
+test('note: a merged area, a new sheet, a sheet without the r prefix; what is refused', async () => {
+  const o = await openBook((ws) => {
+    ws.addRow(['m']);
+    ws.mergeCells('A1:B2');
+  }, (xml) => xml.replace(/ xmlns:r="[^"]*"/, ''));
+  assert.equal((await send(o, note(1, 1, 'of the area'))).accepted, true);
+  assert.equal(noteAt(o, 0, 0), 'of the area');
+  assert.equal((await send(o, { kind: 'sheetAdd', index: 1, name: 'New' })).accepted, true);
+  const last = await send(o, { ...note(0, 16383, 'the last column'), sheetId: 's2' });
+  assert.equal(last.accepted, true, last.reason);
+  const wb = await saved(o);
+  assert.equal(wb.getWorksheet('Data').getCell('A1').note.texts[0].text, 'of the area');
+  assert.deepEqual(await fileNotes(o, 2), { XFD1: 'the last column' });
+  const before = o.events.length;
+  assert.equal((await send(o, note(0, 0, 'of the area'))).accepted, true);
+  assert.equal((await send(o, note(5, 5, null))).accepted, true);
+  assert.equal(o.events.length, before, 'nothing changed: nothing to undo');
+  for (const text of ['', ' \n ', 'a\u0001b', 'a\ud800b']) assert.equal((await send(o, note(5, 5, text))).accepted, false, JSON.stringify(text));
+  for (const bad of [{ text: 5 }, { text: undefined }, { r: -1 }, { c: 16384 }, { text: 'x'.repeat(32768) }]) {
+    assert.equal(host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 1, intent: { ...note(0, 0, 'x'), ...bad } }, 'sheet').ok, false, JSON.stringify(bad).slice(0, 40));
+  }
+  const p = await openBook((ws) => {
+    ws.addRow(['p']);
+    ws.protect('x', {});
+  });
+  assert.match((await send(p, note(0, 0, 'x'))).reason, /protected/);
+});

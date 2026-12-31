@@ -165,6 +165,10 @@ const KINDS = [
   ['freeze', [{ kind: 'freeze', sheetId: 's1', rows: 1, cols: 1 }], [], (wb) => assert.equal(wb.getWorksheet('Data').views[0].topLeftCell, 'B2')],
   ['hideLines', [{ kind: 'hideLines', sheetId: 's1', axis: 'row', lines: [[1, 2]], hidden: true }], [], (wb) => assert.equal(wb.getWorksheet('Data').getRow(3).hidden, true)],
   ['link', [{ kind: 'link', sheetId: 's1', r: 0, c: 2, target: 'https://example.com' }], [], (wb) => assert.equal(wb.getWorksheet('Data').getCell('C1').hyperlink, 'https://example.com')],
+  ['note', [{ kind: 'note', sheetId: 's1', r: 0, c: 0, text: 'a note' }], [], (wb) => assert.equal(wb.getWorksheet('Data').getCell('A1').note.texts[0].text, 'a note')],
+  ['validation', [{ kind: 'validation', sheetId: 's1', ranges: [{ r0: 0, c0: 0, r1: 3, c1: 0 }], rule: { type: 'list', values: ['a,b'], blank: true } }], [], (wb) => assert.deepEqual(wb.getWorksheet('Data').getCell('A2').dataValidation.formulae, ['"a,b"'])],
+  ['condFormat', [{ kind: 'condFormat', sheetId: 's1', at: -1, ranges: [{ r0: 0, c0: 0, r1: 3, c1: 0 }], rule: { type: 'dataBar', colors: ['FF638EC6'] } }], [], (wb) => assert.equal(wb.getWorksheet('Data').conditionalFormattings.at(-1).rules[0].type, 'dataBar')],
+  ['moveCells', [{ kind: 'moveCells', sheetId: 's1', from: { r0: 0, c0: 0, r1: 0, c1: 0 }, r: 20, c: 5 }], [], (wb) => assert.equal(wb.getWorksheet('Data').getCell('A1').value, null)],
 ];
 
 suite('xlsx structure edits (P4 S4)', () => {

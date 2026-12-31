@@ -273,7 +273,7 @@ test('blocks: off the end of the sheet, array cut, table crossing, uneven condit
 
 test('blocks: notes and pictures on deleted rows, one-cell pictures, filtered columns, protected sheet', async () => {
   const { model } = await builtModel(objectsBook);
-  let b = blocked(model, ins('deleteRows', 's1', 2), 'unsupported', /^Row 3 has notes\. Delete it in Excel\.$/);
+  let b = blocked(model, ins('deleteRows', 's1', 2), 'unsupported', /^Row 3 has notes\. Delete it first\.$/);
   assert.deepEqual(b.where, ['Data!A3']);
   blocked(model, ins('deleteRows', 's1', 5), 'unsupported', /^A picture is placed on row 6\./);
   // filter columns: unknown = every column of the filter range may have a filter (fail closed)

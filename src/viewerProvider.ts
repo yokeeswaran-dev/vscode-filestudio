@@ -11,7 +11,7 @@
 import type { CalcMarks, CellExpectation, CellStyle, PackageOp, Range, RowData, SaveReport, SelectionStats, WorkbookMeta } from './renderers/sheet';
 import type { TaskMarker, TocEntry } from './renderers/markdown';
 import type { PptxDeckMeta, PptxSlide, PptxSourceView } from './renderers/pptx';
-import type { BorderSide, Edit, EditIntent, EditKind, FindQuery, RowsChange, SheetId, SheetMeta, StyleDelta } from './renderers/sheet';
+import type { BorderSide, CondFormatInput, Edit, EditIntent, EditKind, FindQuery, RowsChange, SheetId, SheetMeta, StyleDelta, ValidationInput } from './renderers/sheet';
 import type { MdBlock, MdTextEdit } from './renderers/markdown';
 
 import { execFile } from 'child_process';
@@ -180,6 +180,7 @@ export type AskId =
   | 'bakFailed'
   | 'diskChangedOnSave'
   | 'mergeClears'
+  | 'validation'
   | 'dedupe'
   | 'sheetDelete'
   | 'fidelity'
@@ -963,6 +964,50 @@ function editRanges(value: unknown, kind: ViewKind | undefined): Range[] {
   return Array.from(value, (item) => editRange(item, kind)); // (Array.from visits holes; map would skip them)
 }
 
+/** The rule of a conditional format; its values are checked by the planner. */
+function editCondFormat(value: unknown, budget: EditTextBudget): CondFormatInput {
+  if (!isRecord(value)) badEdit();
+  const out: CondFormatInput = {
+    type: editEnum(value.type, ['cellIs', 'containsText', 'notContainsText', 'beginsWith', 'endsWith', 'duplicateValues', 'uniqueValues', 'top10', 'aboveAverage', 'timePeriod', 'colorScale', 'dataBar', 'iconSet'] as const),
+  };
+  if (value.look !== undefined) {
+    if (!isRecord(value.look)) badEdit();
+    const { fill, color, bold, italic } = value.look;
+    out.look = { ...(fill === undefined ? {} : { fill: editArgb(fill) }), ...(color === undefined ? {} : { color: editArgb(color) }), ...(bold !== undefined && editBool(bold) ? { bold: true } : {}), ...(italic !== undefined && editBool(italic) ? { italic: true } : {}) };
+  }
+  for (const key of ['operator', 'period', 'icons'] as const) if (value[key] !== undefined) out[key] = editText(value[key], 40, budget, '40 characters');
+  if (value.text !== undefined) out.text = editText(value.text, 1000, budget, '1,000 characters in a rule');
+  if (value.values !== undefined) {
+    if (!Array.isArray(value.values) || value.values.length > 2) badEdit();
+    out.values = Array.from(value.values, (x) => editText(x, 8192, budget, '8,192 characters in a formula'));
+  }
+  if (value.colors !== undefined) {
+    if (!Array.isArray(value.colors) || value.colors.length > 3) badEdit();
+    out.colors = Array.from(value.colors, editArgb);
+  }
+  if (value.rank !== undefined) out.rank = editIndex(value.rank, 1_000_000);
+  for (const key of ['percent', 'bottom', 'below', 'reverse'] as const) if (value[key] !== undefined && editBool(value[key])) out[key] = true;
+  return out;
+}
+
+/** The rule of a data validation; its values are checked by the planner, which says what is wrong with them. */
+function editValidation(value: unknown, budget: EditTextBudget): ValidationInput {
+  if (!isRecord(value) || !Array.isArray(value.values) || value.values.length > 2) badEdit();
+  const message = (part: unknown): { title: string; text: string } => {
+    if (!isRecord(part)) badEdit();
+    return { title: editText(part.title, 255, budget, '32 characters in a title'), text: editText(part.text, 4096, budget, '255 characters in a message') };
+  };
+  return {
+    type: editEnum(value.type, ['none', 'list', 'whole', 'decimal', 'date', 'time', 'textLength', 'custom'] as const),
+    ...(value.operator === undefined ? {} : { operator: editEnum(value.operator, ['between', 'notBetween', 'equal', 'notEqual', 'greaterThan', 'lessThan', 'greaterThanOrEqual', 'lessThanOrEqual'] as const) }),
+    values: Array.from(value.values, (x) => editText(x, 8192, budget, '8,192 characters in a formula')),
+    blank: editBool(value.blank),
+    ...(value.noButton === undefined || !editBool(value.noButton) ? {} : { noButton: true as const }),
+    ...(value.error === undefined ? {} : { error: { style: editEnum((value.error as { style?: unknown } | null)?.style, ['stop', 'warning', 'information'] as const), ...message(value.error) } }),
+    ...(value.prompt === undefined ? {} : { prompt: message(value.prompt) }),
+  };
+}
+
 /**
  * FindQuery shape. `compileRegex`: a regular expression must compile (with the 'u' flag, else without it) — for replaceAll; a `find`
  * with a bad pattern is passed on, so its handler can answer `findResult.error` (a read is never left unanswered).
@@ -1119,7 +1164,7 @@ function editMdBlocks(value: unknown): [number, number][] {
 /** Intent kinds each view can send (a message for another document kind is `invalid`). Views not listed: none. */
 const SHEET_INTENTS: ReadonlySet<string> = new Set([
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
-  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'drawing',
+  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'drawing',
 ]);
 const CSV_INTENTS: ReadonlySet<string> = new Set(['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'csvTool']);
 /** Characters of the separator of Split column / Join columns. */
@@ -1273,6 +1318,20 @@ function editIntentOf(value: unknown, kind: ViewKind | undefined, budget: EditTe
         target: value.target === null ? null : editText(value.target, 4096, budget, '4,096 characters in a link'),
         ...(value.text === undefined ? {} : { text: editText(value.text, EDIT_LIMITS.xlsxValueChars, budget, '32,767 characters in one cell') }),
       };
+    case 'note':
+      return {
+        kind: 'note', sheetId: editSheetId(value.sheetId, kind), r: editIndex(value.r, maxRow), c: editIndex(value.c, maxCol),
+        text: value.text === null ? null : editText(value.text, EDIT_LIMITS.xlsxValueChars, budget, '32,767 characters in one note'),
+      };
+    case 'validation':
+      return { kind: 'validation', sheetId: editSheetId(value.sheetId, kind), ranges: editRanges(value.ranges, kind), rule: value.rule === null ? null : editValidation(value.rule, budget) };
+    case 'condFormat':
+      return {
+        kind: 'condFormat', sheetId: editSheetId(value.sheetId, kind), at: value.at === -1 ? -1 : editIndex(value.at, 1_000_000),
+        ranges: value.rule === null ? [] : editRanges(value.ranges, kind), rule: value.rule === null ? null : editCondFormat(value.rule, budget),
+      };
+    case 'moveCells':
+      return { kind: 'moveCells', sheetId: editSheetId(value.sheetId, kind), from: editRange(value.from, kind), r: editIndex(value.r, maxRow), c: editIndex(value.c, maxCol) };
     case 'drawing':
       return { kind: 'drawing', sheetId: editSheetId(value.sheetId, kind), op: editDrawing(value.op, kind, budget) };
     case 'sheetAdd': {
@@ -3623,7 +3682,7 @@ export interface JournalEdit {
 /** The intents the xlsx editor implements (P2: cells; P4 S4: structure, sort, formatting, merge, sheet operations, Replace All). */
 const XLSX_EDIT_KINDS: readonly EditKind[] = [
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
-  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'drawing',
+  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'drawing',
 ];
 
 /** The kinds offered now (host tests narrow them through sheetEditHooks.kinds to prove the host's own kind check). */
@@ -4770,7 +4829,7 @@ function formatBoxes(intent: EditIntent): Range[] | undefined {
   }
   if (intent.kind === 'fill') return [intent.to];
   if (intent.kind === 'formatPaint') return [intent.from, intent.to];
-  if (intent.kind === 'link') return [{ r0: intent.r, r1: intent.r, c0: intent.c, c1: intent.c }];
+  if (intent.kind === 'link' || intent.kind === 'note') return [{ r0: intent.r, r1: intent.r, c0: intent.c, c1: intent.c }];
   if (intent.kind === 'autoSum') {
     const g = intent.range;
     // One row can take the sum of the numbers above it; the sums of several rows can go below them.
@@ -4950,10 +5009,10 @@ function displayExpectations(model: WorkbookModel, plan: Edit): CellExpectation[
 
 /** Kinds that move cells or sheets: every panel gets `invalidate {meta, version}` (contract §5.1). */
 const INVALIDATE_KINDS: ReadonlySet<EditKind> = new Set<EditKind>([
-  'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove',
+  'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'moveCells',
 ]);
 /** Kinds that change a sheet's meta in place (sizes, tab colour, hidden, merges): `patch {sheets}` (contract §5.1). */
-const SHEETS_PATCH_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['resize', 'tabColor', 'sheetHide', 'merge', 'unmerge', 'freeze', 'hideLines']);
+const SHEETS_PATCH_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['resize', 'tabColor', 'sheetHide', 'merge', 'unmerge', 'freeze', 'hideLines', 'validation', 'condFormat']);
 
 /** A display change, with how the other panels follow it (S4). */
 type SheetChange = RowsChange & { invalidate?: boolean };
@@ -4982,6 +5041,10 @@ const EDIT_CANCELLED_TEXT = 'Cancelled. Nothing was changed.';
 async function confirmSheetEdit(model: WorkbookModel, plan: Edit): Promise<boolean> {
   if (plan.confirm === 'mergeClears') {
     return (await ask('mergeClears', 'Merging keeps only the upper-left value. The other values are removed.', { modal: true }, 'Merge')) === 'Merge';
+  }
+  if (plan.confirm === 'validation' && plan.question) {
+    const { title, text } = plan.question;
+    return (await ask('validation', title || text, { modal: true, detail: `${title ? `${text}\n\n` : ''}Keep this value?` }, 'Keep')) === 'Keep';
   }
   if (plan.confirm === 'sheetDelete') {
     const name = plan.sheetId ? model.sheetNames()[model.sheetIndexOf(plan.sheetId)] : undefined;

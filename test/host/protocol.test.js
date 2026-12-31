@@ -318,7 +318,7 @@ test('an outline style intent keeps its flag; anything but true is left out', ()
 test('xlsx editing is on (P2, P4 S4); an intent the host does not offer is answered blocked, a malformed one invalid', async () => {
   const sheet = await openSheet('view-only.xlsx');
   assert.equal(sheet.init.readOnly, false);
-  assert.deepEqual(sheet.init.editState, { editable: true, kinds: ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'drawing'] });
+  assert.deepEqual(sheet.init.editState, { editable: true, kinds: ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'drawing'] });
   assert.equal(sheet.init.version, 0);
   sheet.panel.posted.length = 0;
   host.sheetEditHooks.kinds = ['setCells'];

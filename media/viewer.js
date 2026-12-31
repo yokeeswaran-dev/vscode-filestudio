@@ -67,6 +67,9 @@ import DOMPurify from 'dompurify';
 /** @typedef {import('../src/renderers/sheet').SheetId} SheetId */
 /** @typedef {import('../src/renderers/sheet').CfPaint} CfPaint */
 /** @typedef {import('../src/renderers/sheet').EditIntent} EditIntent */
+/** @typedef {import('../src/renderers/sheet').ValidationInput} ValidationInput */
+/** @typedef {import('../src/renderers/sheet').CondFormatInput} CondFormatInput */
+/** @typedef {import('../src/renderers/sheet').CondFormatRule} CondFormatRule */
 /** @typedef {import('../src/renderers/sheet').EditKind} EditKind */
 /** @typedef {import('../src/renderers/sheet').CsvToolOp} CsvToolOp */
 /** @typedef {import('../src/renderers/sheet').FindQuery} FindQuery */
@@ -889,6 +892,7 @@ const NO_CELLS = [];
  * @property {HTMLElement} emptyHint        what to do in an empty sheet (RENDER)
  * @property {HTMLButtonElement} tabList    lists all sheets when the tabs do not fit (SHEET TABS)
  * @property {HTMLElement} tooltip
+ * @property {HTMLElement} cellMessage  the input message of the active cell (data validation)
  * @property {HTMLElement} ariaRow    screen-reader structure of the grid: role=row holding the active cell
  * @property {HTMLElement} ariaCell   role=gridcell, the scroller's aria-activedescendant
  * @property {HTMLElement} ariaDesc   description of the active cell (note, link target)
@@ -921,7 +925,8 @@ const NO_CELLS = [];
  * @property {number} layoutVersion
  * @property {number} viewW
  * @property {number} viewH
- * @property {{ view: SheetView, ranges: Range[] } | null} [copied]  the ranges copied last: a dashed border until Escape or an edit
+ * @property {string} [messageOff]  the cell ("sheet:r:c") whose input message Escape closed
+ * @property {{ view: SheetView, ranges: Range[], cut?: boolean } | null} [copied]  the ranges copied (cut) last: a dashed border until Escape or an edit
  * @property {any} saved               persisted view state
  * @property {GridDom} dom
  * @property {boolean} wired            the grid's events are wired (first mountGrid)
@@ -1164,6 +1169,7 @@ function buildGridDom(msg) {
     emptyHint: h('div', { class: 'fv-empty-hint', hidden: true }),
     tabList: tabs.listBtn,
     tooltip: h('div', { class: 'fv-tooltip', role: 'tooltip', hidden: true }),
+    cellMessage: h('div', { class: 'fv-tooltip fv-cell-message', role: 'status', 'aria-live': 'polite', hidden: true }),
     ariaRow,
     ariaCell,
     ariaDesc: h('div', { class: 'fv-sr-only', id: 'fv-grid-desc' }),
@@ -1185,7 +1191,7 @@ function buildGridApp(msg, dom) {
   const parts = [];
   const text = gridBannerText(msg.banner, msg.editState?.canEditAnyway);
   if (text) parts.push(buildGridBanner(text, dom, msg.editState?.canEditAnyway ? { label: 'Edit anyway', onClick: () => post({ type: 'editAnyway' }) } : null));
-  parts.push(dom.toolbar, dom.formulaBar, h('div', { class: 'fv-grid-host' }, dom.scroller, dom.emptyHint), dom.tabBar, dom.statusBar, dom.tooltip, dom.ariaDesc);
+  parts.push(dom.toolbar, dom.formulaBar, h('div', { class: 'fv-grid-host' }, dom.scroller, dom.emptyHint), dom.tabBar, dom.statusBar, dom.tooltip, dom.cellMessage, dom.ariaDesc);
   return parts;
 }
 
@@ -2398,6 +2404,7 @@ function renderFrame() {
   try {
     render();
     updateEmptyHint();
+    updateCellMessage(activeView());
   } catch (err) {
     logError('Grid render failed', err);
   }
@@ -5324,11 +5331,19 @@ function onGridKeyDown(e) {
         setStatusMessage('Fill cancelled.', 'info');
       }
       hoverReset();
+      if (!G.dom.cellMessage.hidden) {
+        G.messageOff = `${view.index}:${view.sel.active.r}:${view.sel.active.c}`;
+        scheduleRender();
+      }
       markCopied(null);
       closeMenu();
       return;
     case 'F2': {
       // Excel's F2 edits the active cell in place, caret at the end of the text (a read-only grid: the read-only box).
+      if (shift && !ctrl && !e.altKey && hasEditKind('note')) {
+        openNoteDialog(view);
+        break;
+      }
       if (ctrl || shift || e.altKey) return;
       const m = masterOf(view, view.sel.active.r, view.sel.active.c);
       openCellBox(view, m.r, m.c, { mode: 'edit', caretAtEnd: true });
@@ -5362,8 +5377,9 @@ function onGridKeyDown(e) {
       if (ctrl && !e.altKey && k === 'a') selectRegionOrAll(view);
       else if (ctrl && !e.altKey && !shift && k === 'c') copySelectionFromKeyboard();
       else if (ctrl && !e.altKey && !shift && k === 'x' && isCellEditable()) {
-        // Cut is not in 0.2.0 (D-044): nothing is removed, and the key does not reach VS Code's own cut.
-        setStatusMessage('Cut is not available; use Copy and Delete.', 'info');
+        // The key never reaches VS Code's own cut.
+        if (hasEditKind('moveCells')) copySelectionFromKeyboard(true);
+        else setStatusMessage('Cut is not available; use Copy and Delete.', 'info');
         e.preventDefault();
         e.stopPropagation();
         return;
@@ -6126,21 +6142,29 @@ function clipboardKey(text) {
   return text.replace(/\r\n?/g, '\n').replace(/\n$/, '');
 }
 
-/** The dashed border around the copied cells (null: takes it away). @param {{ view: SheetView, ranges: Range[] } | null} plan */
+/** The dashed border around the copied cells (null: takes it away; a cut is over). @param {{ view: SheetView, ranges: Range[], cut?: boolean } | null} plan */
 function markCopied(plan) {
   if (!G || (!plan && !G.copied)) return;
   G.copied = plan;
   G.selVersion++;
   scheduleRender();
+  if (plan?.cut) setStatusMessage(`Cut ${plan.ranges.map(rangeName).join()}. Select the new place and paste. Escape cancels.`, 'info', 0);
 }
 
-function copySelectionFromKeyboard() {
+/** @param {boolean} [cut] the next paste on this sheet moves the cells (moveCut) */
+function copySelectionFromKeyboard(cut = false) {
   if (!G) return;
-  const plan = planCopy(activeView());
+  const view = activeView();
+  if (cut && view.sel.ranges.length > 1) {
+    setStatusMessage('Cut works on one range of cells. Select one range.', 'warn');
+    return;
+  }
+  const plan = planCopy(view);
   if (typeof plan === 'string') {
     setStatusMessage(plan, 'warn');
     return;
   }
+  plan.cut = cut;
   const payload = buildCopyPayload(plan.view, plan.ranges, plan.mode, (r) => getRow(plan.view.index, r));
   if (!payload) {
     copyAsync(plan);
@@ -6217,7 +6241,7 @@ function onCopyEvent(e) {
 /**
  * Validates the selection for copying (Excel rules for multiple ranges).
  * @param {SheetView} view
- * @returns {{ view: SheetView, ranges: Range[], mode: CopyMode, cells: number } | string}
+ * @returns {{ view: SheetView, ranges: Range[], mode: CopyMode, cells: number, cut?: boolean } | string}
  */
 function planCopy(view) {
   const sm = view.meta;
@@ -7252,9 +7276,9 @@ function pumpSendQueue() {
 // with a message.
 
 /** Kinds after which the host sends this panel its own `invalidate`. @type {ReadonlySet<EditKind>} */
-const MOVE_KINDS = new Set(/** @type {EditKind[]} */ (['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove']));
+const MOVE_KINDS = new Set(/** @type {EditKind[]} */ (['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'moveCells']));
 /** Kinds with cell positions: a queued one that points at the old drawing is dropped (setCells: moved). @type {ReadonlySet<EditKind>} */
-const POSITION_KINDS = new Set(/** @type {EditKind[]} */ (['clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'style', 'merge', 'unmerge', 'resize', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'csvTool']));
+const POSITION_KINDS = new Set(/** @type {EditKind[]} */ (['clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'style', 'merge', 'unmerge', 'resize', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'csvTool']));
 
 /** The accepted structural edit whose `invalidate` comes next. @type {{ editId: number, intent: EditIntent } | null} */
 let ownMove = null;
@@ -7283,6 +7307,11 @@ function movedCell(move, r, c) {
       return c < move.at ? { r, c } : c < move.at + move.count ? null : { r, c: c - move.count };
     case 'sort':
       return r >= move.range.r0 + (move.header ? 1 : 0) && r <= move.range.r1 && c >= move.range.c0 && c <= move.range.c1 ? null : { r, c };
+    case 'moveCells': {
+      const { r0, c0, r1, c1 } = move.from;
+      if (r >= r0 && r <= r1 && c >= c0 && c <= c1) return { r: r + move.r - r0, c: c + move.c - c0 };
+      return r >= move.r && r <= move.r + r1 - r0 && c >= move.c && c <= move.c + c1 - c0 ? null : { r, c };
+    }
     case 'csvTool': {
       const { op } = move;
       const row = op.t === 'moveRows' || op.t === 'dupRows';
@@ -7514,6 +7543,8 @@ function onEditResult(msg) {
     setStatusMessage(text, 'warn', 0, title);
     reopenRejectedDraft(msg.editId);
     if (sent.intent.kind === 'sheetRename') reopenRefusedRename(sent.intent);
+    if (sent.intent.kind === 'validation' && msg.code === 'invalid' && !G?.cellBox && activeView().meta.id === sent.intent.sheetId) openValidationDialog(activeView(), sent.intent, text);
+    if (sent.intent.kind === 'condFormat' && sent.intent.rule && msg.code === 'invalid' && !G?.cellBox && activeView().meta.id === sent.intent.sheetId) openFormatDialog(activeView(), undefined, sent.intent, text);
   }
   // The host may have asked a question: when VS Code's dialog closes, the focus can stay outside this frame.
   if ((sent.intent.kind === 'merge' || sent.intent.kind === 'sheetDelete' || sent.intent.kind === 'csvTool') && !document.hasFocus() && (document.activeElement === g.dom.scroller || document.activeElement === document.body)) g.dom.scroller.focus({ preventScroll: true });
@@ -7757,7 +7788,7 @@ function editStartKey(e) {
 
 // ----- EDITING: lists of values -----
 // (0.2.5) List validations (SheetMeta.validations): a button beside the selected cell and Alt+Down open the list; choosing an
-// item enters it like typed text. Only a help for typing: other values are not refused.
+// item enters it like typed text. The host refuses a value that the rule does not allow.
 
 const LIST_BUTTON_W = 17;
 
@@ -8033,10 +8064,29 @@ function onGridPaste(e) {
 
 /** @param {DataTransfer} dt @param {boolean} [values] Paste values */
 function pasteData(dt, values = false) {
+  if (G?.copied?.cut && lastCopy && clipboardKey(dt.getData('text/plain')) === clipboardKey(lastCopy.text)) return moveCut(G.copied, values);
   const table = clipboardTable(dt, values);
   if (table === 'tooLarge') setStatusMessage(PASTE_TOO_LARGE, 'warn');
   else if (table && table.length > 0) pasteTable(activeView(), table, values);
   else setStatusMessage('There is no text or table to paste.', 'info'); // a picture, for example
+}
+
+/** Paste after Cut: the cells move to the top-left of the selection. @param {{ view: SheetView, ranges: Range[] }} cut @param {boolean} values */
+function moveCut(cut, values) {
+  const view = activeView();
+  const to = view.sel.ranges[view.sel.ranges.length - 1];
+  const from = cut.ranges[0];
+  if (view.meta.id === undefined || !to) return;
+  if (values) return setStatusMessage('Paste values works with copied cells. Cut cells move as they are: use Paste.', 'warn');
+  if (cut.view !== view) return setStatusMessage('Cut cells can move only on their own sheet. Copy them, and delete the old cells after that.', 'warn');
+  const block = { r0: to.r0, c0: to.c0, r1: to.r0 + from.r1 - from.r0, c1: to.c0 + from.c1 - from.c0 };
+  /** @type {EditIntent} */
+  const intent = { kind: 'moveCells', sheetId: view.meta.id, from, r: to.r0, c: to.c0 };
+  if (block.r1 >= view.maxR || block.c1 >= view.maxC) return setStatusMessage('This does not fit: it would go past the end of the sheet.', 'warn');
+  if (hitsFilterHidden(intent)) return;
+  if (sameRange(from, block)) return markCopied(null);
+  selectRange(view, block);
+  sendEdit(intent);
 }
 
 /** Paste from the cell menu: the same data as Ctrl+V, read through the clipboard API. @param {boolean} [values] Paste values */
@@ -8617,6 +8667,310 @@ function linkEntries(view) {
   ];
 }
 
+// ----- NOTE -----
+
+/** (0.2.5) Adds or changes the note of the active cell (Shift+F2). @param {SheetView} view */
+function openNoteDialog(view) {
+  if (!isCellEditable()) return sayReadOnly();
+  const sheetId = view.meta.id;
+  if (!hasEditKind('note') || sheetId === undefined) return;
+  const { r, c } = masterOf(view, view.sel.active.r, view.sel.active.c);
+  const old = cellAt(view, r, c)?.note ?? '';
+  openFieldDialog(
+    view,
+    old ? 'Edit note' : 'Add note',
+    [{ label: `Note of ${colName(c)}${r + 1}`, value: old, lines: 5 }],
+    ([text]) => {
+      if (!text) return old ? 'Type a text. To remove the note, use Delete note in the cell menu.' : 'Type a text.';
+      closeSizeDialog(true);
+      if (text !== old.trim()) sendEdit({ kind: 'note', sheetId, r, c, text });
+      return '';
+    },
+    `${old ? 'Edit note' : 'Add note'}: ${colName(c)}${r + 1}`,
+  );
+}
+
+/** (0.2.5) The note items of the cell menu. @param {SheetView} view @returns {UiMenuItem[]} */
+function noteEntries(view) {
+  const sheetId = view.meta.id;
+  if (sheetId === undefined || !hasEditKind('note')) return [];
+  const { r, c } = masterOf(view, view.sel.active.r, view.sel.active.c);
+  const old = cellAt(view, r, c)?.note;
+  return [
+    { icon: TOOL_ICONS.note, label: old ? 'Edit note…' : 'Add note…', hint: 'Shift+F2', run: () => openNoteDialog(view) },
+    ...(old ? [{ icon: TOOL_ICONS.noteDel, label: 'Delete note', run: () => sendEdit({ kind: 'note', sheetId, r, c, text: null }) }] : []),
+  ];
+}
+
+// ----- CELL RULES (0.2.5) -----
+// Data validation: a dialog for the selected cells, the input message beside the active cell. The host checks every value and rule.
+
+/** @type {[string, string][]} */
+const RULE_TYPES = [['none', 'Any value'], ['list', 'List of values'], ['whole', 'Whole number'], ['decimal', 'Number'], ['date', 'Date'], ['time', 'Time'], ['textLength', 'Text length'], ['custom', 'Formula']];
+/** @type {[string, string][]} */
+const RULE_OPERATORS = [
+  ['between', 'between'], ['notBetween', 'not between'], ['equal', 'equal to'], ['notEqual', 'not equal to'], ['greaterThan', 'greater than'], ['lessThan', 'less than'],
+  ['greaterThanOrEqual', 'greater than or equal to'], ['lessThanOrEqual', 'less than or equal to'],
+];
+/** @param {string} op */
+const needsTwo = (op) => op === 'between' || op === 'notBetween';
+
+/** The data validation of a cell. @param {SheetView} view @param {number} r @param {number} c */
+function validationAt(view, r, c) {
+  return view.meta.rules?.find((v) => v.ranges.some((g) => r >= g.r0 && r <= g.r1 && c >= g.c0 && c <= g.c1));
+}
+
+/** @param {Range[]} ranges @param {number} [most] */
+const rangeNames = (ranges, most = 3) => ranges.slice(0, most).map(rangeName).join(', ') + (ranges.length > most ? `, +${ranges.length - most} more` : '');
+
+/**
+ * The Data validation dialog for the selected cells. `again`: what was refused, and why.
+ * @param {SheetView} view @param {Extract<EditIntent, { kind: 'validation' }>} [again] @param {string} [why]
+ */
+function openValidationDialog(view, again, why) {
+  if (!isCellEditable()) return sayReadOnly();
+  const sheetId = view.meta.id;
+  if (sheetId === undefined || !hasEditKind('validation')) return;
+  const { active } = view.sel;
+  const old = validationAt(view, active.r, active.c);
+  const ranges = again?.ranges ?? toolRanges(view);
+  /** @type {ValidationInput} */
+  const now = again?.rule ?? old ?? { type: 'none', values: [], blank: true, error: { style: 'stop', title: '', text: '' } };
+  // Its own cells are chosen already, or the rule is another one for each cell: then nothing is asked.
+  const spread = !again && old && JSON.stringify(old.ranges) !== JSON.stringify(ranges);
+  const typed = (/** @type {string[]} */ v) => !['none', 'list', 'custom'].includes(v[0]);
+  const some = (/** @type {string[]} */ v) => v[0] !== 'none';
+  openFieldDialog(
+    view,
+    'Data validation',
+    [
+      { label: 'Allowed values', caption: 'Allowed values', value: now.type, options: RULE_TYPES },
+      { label: 'Comparison', value: now.operator ?? 'between', options: RULE_OPERATORS, show: typed },
+      {
+        label: 'Value',
+        value: now.values[0] ?? '',
+        caption: (v) => (v[0] === 'list' ? 'Values with commas, or a range such as =A1:A9' : v[0] === 'custom' ? 'Formula that is TRUE for allowed values' : needsTwo(v[1]) ? 'From' : v[0] === 'date' ? 'Date, such as 2026-12-31' : v[0] === 'time' ? 'Time, such as 08:30' : 'Value'),
+        show: some,
+      },
+      { label: 'To', caption: 'To', value: now.values[1] ?? '', show: (v) => typed(v) && needsTwo(v[1]) },
+      { label: 'An empty cell is allowed', value: now.blank ? '1' : '', check: true, show: some },
+      { label: 'Show the list button in the cell', value: now.noButton ? '' : '1', check: true, show: (v) => v[0] === 'list' },
+      { label: 'A wrong value', caption: 'A wrong value', value: now.error?.style ?? (old || again ? 'none' : 'stop'), options: [['stop', 'is refused'], ['warning', 'gives a warning'], ['information', 'gives an information'], ['none', 'is allowed']], show: some },
+      { label: 'Title of the error message', caption: 'Title of the error message', value: now.error?.title ?? '', show: (v) => some(v) && v[6] !== 'none' },
+      { label: 'Error message', caption: 'Error message', value: now.error?.text ?? '', lines: 2, show: (v) => some(v) && v[6] !== 'none' },
+      { label: 'Title of the input message', caption: 'Title of the input message (shown at the selected cell)', value: now.prompt?.title ?? '' },
+      { label: 'Input message', caption: 'Input message', value: now.prompt?.text ?? '', lines: 2 },
+      ...(spread && !old.relative ? [{ label: `Change all cells with this rule (${rangeNames(old.ranges)})`, value: '', check: true }] : []),
+    ],
+    (v) => {
+      const [type, operator, a, b, blank, button, style, title, text, promptTitle, prompt, all] = v;
+      /** @type {ValidationInput} */
+      const rule = {
+        type, blank: !!blank, values: type === 'none' ? [] : typed(v) && needsTwo(operator) ? [a, b] : [a],
+        ...(typed(v) ? { operator } : {}),
+        ...(type === 'list' && !button ? { noButton: true } : {}),
+        ...(style === 'none' || type === 'none' ? {} : { error: { style: /** @type {'stop' | 'warning' | 'information'} */ (style), title, text } }),
+        ...(promptTitle || prompt ? { prompt: { title: promptTitle, text: prompt } } : {}),
+      };
+      if (some(v) && (!a || (rule.values.length > 1 && !b))) return type === 'list' ? 'Type the values of the list.' : type === 'custom' ? 'Type a formula.' : 'Type the value to compare with.';
+      closeSizeDialog(true);
+      const grown = old && !again && (all || (spread && old.relative)) ? [...old.ranges, ...ranges] : ranges;
+      sendEdit({ kind: 'validation', sheetId, ranges: grown, rule: type === 'none' && !rule.prompt ? null : rule });
+      return '';
+    },
+    `Data validation: ${rangeNames(ranges)}`,
+    why ?? (spread && old.relative ? `The formula changes from cell to cell: all cells with this rule are changed (${rangeNames(old.ranges)}).` : ''),
+  );
+}
+
+/** @type {[string, string][]} */
+const FORMAT_TYPES = [
+  ['cellIs', 'Value'], ['containsText', 'Text contains'], ['notContainsText', 'Text does not contain'], ['beginsWith', 'Text begins with'], ['endsWith', 'Text ends with'],
+  ['timePeriod', 'Date'], ['duplicateValues', 'Duplicate values'], ['uniqueValues', 'Unique values'], ['top10', 'Top or bottom values'], ['aboveAverage', 'Above or below average'],
+  ['colorScale', 'Colour scale'], ['dataBar', 'Data bar'], ['iconSet', 'Icon set'],
+];
+/** @type {[string, string][]} */
+const FORMAT_PERIODS = [
+  ['yesterday', 'yesterday'], ['today', 'today'], ['tomorrow', 'tomorrow'], ['last7Days', 'in the last 7 days'], ['lastWeek', 'last week'], ['thisWeek', 'this week'],
+  ['nextWeek', 'next week'], ['lastMonth', 'last month'], ['thisMonth', 'this month'], ['nextMonth', 'next month'],
+];
+/** @type {[string, string][]} from the lowest to the highest value */
+const FORMAT_SCALES = [
+  ['FFF8696B FFFFEB84 FF63BE7B', 'red, yellow, green'], ['FF63BE7B FFFFEB84 FFF8696B', 'green, yellow, red'], ['FFF8696B FFFFFFFF FF5A8AC6', 'red, white, blue'], ['FF5A8AC6 FFFFFFFF FFF8696B', 'blue, white, red'],
+  ['FFFFFFFF FFF8696B', 'white, red'], ['FFFFFFFF FF63BE7B', 'white, green'], ['FFFFFFFF FF5A8AC6', 'white, blue'], ['FFFFEB84 FF63BE7B', 'yellow, green'],
+];
+/** @type {[string, string][]} */
+const FORMAT_BARS = [['FF638EC6', 'Blue'], ['FF63C384', 'Green'], ['FFFF555A', 'Red'], ['FFFFB628', 'Orange'], ['FF008AEF', 'Light blue'], ['FFD6007B', 'Purple']];
+/** @type {[string, string][]} */
+const FORMAT_ICONS = [
+  ['3Arrows', '3 arrows'], ['3ArrowsGray', '3 grey arrows'], ['3TrafficLights1', '3 traffic lights'], ['3TrafficLights2', '3 traffic lights with a frame'], ['3Signs', '3 signs'], ['3Symbols', '3 symbols in circles'],
+  ['3Symbols2', '3 symbols'], ['3Flags', '3 flags'], ['4Arrows', '4 arrows'], ['4ArrowsGray', '4 grey arrows'], ['4RedToBlack', '4 circles, red to black'], ['4Rating', '4 ratings'], ['4TrafficLights', '4 traffic lights'],
+  ['5Arrows', '5 arrows'], ['5ArrowsGray', '5 grey arrows'], ['5Rating', '5 ratings'], ['5Quarters', '5 quarters'],
+];
+/** @type {[string, string][]} fill and text colour */
+const FORMAT_LOOKS = [
+  ['FFFFC7CE FF9C0006', 'Light red with dark red text'], ['FFFFEB9C FF9C5700', 'Yellow with dark yellow text'], ['FFC6EFCE FF006100', 'Green with dark green text'], ['FFFFC7CE', 'Light red'], ['none FF9C0006', 'Dark red text'], ['own', 'Another format'],
+];
+
+/** @param {[string, string][]} list @param {string | undefined} value the first entry when it is not in the list @returns {[string, string][]} */
+const withOwn = (list, value) => (!value || list.some(([x]) => x === value) ? list : [[value, 'As it is now'], ...list]);
+
+/** What a rule says, in a few words. @param {CondFormatRule} rule */
+function formatRuleText({ type, input }) {
+  const name = FORMAT_TYPES.find(([x]) => x === type)?.[1] ?? (type === 'expression' ? 'Formula' : 'Rule of Excel');
+  if (!input) return name;
+  const [a = '', b = ''] = input.values ?? [];
+  if (type === 'cellIs') return `Value ${RULE_OPERATORS.find(([x]) => x === input.operator)?.[1] ?? ''} ${a}${b ? ` and ${b}` : ''}`;
+  if (input.text !== undefined) return `${name} “${input.text}”`;
+  if (type === 'timePeriod') return `Date ${FORMAT_PERIODS.find(([x]) => x === input.period)?.[1] ?? ''}`;
+  if (type === 'top10') return `${input.bottom ? 'Bottom' : 'Top'} ${input.rank}${input.percent ? ' %' : ''}`;
+  return type === 'aboveAverage' ? `${input.below ? 'Below' : 'Above'} average` : name;
+}
+
+/**
+ * The dialog of a conditional format: a new one for the selected cells, or `rule` changed. `again`: what was refused, and why.
+ * @param {SheetView} view @param {CondFormatRule} [rule] @param {Extract<EditIntent, { kind: 'condFormat' }>} [again] @param {string} [why]
+ */
+function openFormatDialog(view, rule, again, why) {
+  if (!isCellEditable()) return sayReadOnly();
+  const sheetId = view.meta.id;
+  if (sheetId === undefined || !hasEditKind('condFormat')) return;
+  const at = again?.at ?? rule?.at ?? -1;
+  const ranges = again?.ranges ?? rule?.ranges ?? toolRanges(view);
+  /** @type {CondFormatInput} */
+  const now = again?.rule ?? rule?.input ?? { type: 'cellIs', operator: 'greaterThan' };
+  const { look } = now;
+  const known = look && FORMAT_LOOKS.find(([x]) => x === `${look.fill ?? 'none'}${look.color ? ` ${look.color}` : ''}`)?.[0];
+  const own = look ? (look.bold || look.italic || !known ? 'own' : known) : at < 0 ? FORMAT_LOOKS[0][0] : 'keep';
+  const plain = (/** @type {string} */ type) => !['colorScale', 'dataBar', 'iconSet'].includes(type);
+  const isText = (/** @type {string} */ type) => /Text$|With$/.test(type);
+  const isOwn = (/** @type {string[]} */ v) => plain(v[0]) && v[14] === 'own';
+  /** @type {[string, string][]} */
+  const colors = [['', 'None'], ...TOOL_COLORS.map(([name, argb]) => /** @type {[string, string]} */ ([argb, name]))];
+  /** @param {string} caption @param {string} value @param {[string, string][]} options @param {(v: string[]) => boolean} show @returns {DialogField} */
+  const choice = (caption, value, options, show) => ({ label: caption, caption, value, options, show });
+  openFieldDialog(
+    view,
+    at < 0 ? 'Add conditional format' : 'Change conditional format',
+    [
+      { label: 'Rule', caption: 'Rule', value: now.type, options: FORMAT_TYPES },
+      { label: 'Comparison', value: now.operator ?? 'greaterThan', options: RULE_OPERATORS, show: (v) => v[0] === 'cellIs' },
+      { label: 'Value', value: now.text ?? now.values?.[0] ?? '', caption: (v) => (isText(v[0]) ? 'Text' : needsTwo(v[1]) ? 'From' : 'Value, or a formula such as =B1'), show: (v) => v[0] === 'cellIs' || isText(v[0]) },
+      { label: 'To', caption: 'To', value: now.values?.[1] ?? '', show: (v) => v[0] === 'cellIs' && needsTwo(v[1]) },
+      choice('Date', now.period ?? 'today', FORMAT_PERIODS, (v) => v[0] === 'timePeriod'),
+      choice('Which values', now.bottom ? 'bottom' : 'top', [['top', 'highest'], ['bottom', 'lowest']], (v) => v[0] === 'top10'),
+      { label: 'How many', caption: 'How many', value: String(now.rank ?? 10), numeric: true, show: (v) => v[0] === 'top10' },
+      { label: 'Percent of the values', value: now.percent ? '1' : '', check: true, show: (v) => v[0] === 'top10' },
+      choice('Which side', now.below ? 'below' : 'above', [['above', 'above average'], ['below', 'below average']], (v) => v[0] === 'aboveAverage'),
+      choice('Colours, lowest value first', now.type === 'colorScale' && now.colors ? now.colors.join(' ') : FORMAT_SCALES[0][0], withOwn(FORMAT_SCALES, now.type === 'colorScale' ? now.colors?.join(' ') : ''), (v) => v[0] === 'colorScale'),
+      choice('Bar colour', now.type === 'dataBar' && now.colors ? now.colors[0] : FORMAT_BARS[0][0], withOwn(FORMAT_BARS, now.type === 'dataBar' ? now.colors?.[0] : ''), (v) => v[0] === 'dataBar'),
+      choice('Icons', now.icons ?? '3Arrows', FORMAT_ICONS, (v) => v[0] === 'iconSet'),
+      { label: 'Reverse the order of the icons', value: now.reverse ? '1' : '', check: true, show: (v) => v[0] === 'iconSet' },
+      { label: 'Cells', caption: 'Cells', value: ranges.map(rangeName).join(', ') },
+      choice('Format', own, at < 0 ? FORMAT_LOOKS : [['keep', 'As it is now'], ...FORMAT_LOOKS], (v) => plain(v[0])),
+      choice('Fill colour', look?.fill ?? '', withOwn(colors, look?.fill), isOwn),
+      choice('Text colour', look?.color ?? '', withOwn(colors, look?.color), isOwn),
+      { label: 'Bold', value: look?.bold ? '1' : '', check: true, show: isOwn },
+      { label: 'Italic', value: look?.italic ? '1' : '', check: true, show: isOwn },
+    ],
+    (v) => {
+      const [type, operator, a, b, period, end, rank, percent, side, scale, bar, icons, reverse, cells, style, fill, color, bold, italic] = v;
+      const parsed = cells.split(/[,;\s]+/).filter(Boolean).map((x) => parseRangeRef(x, view));
+      if (!parsed.length || parsed.includes(null)) return 'Type the cells like A1:B9. Put commas between several ranges.';
+      if (type === 'cellIs' && (!a || (needsTwo(operator) && !b))) return 'Type the value to compare with.';
+      if (isText(type) && !a) return 'Type a text.';
+      if (type === 'top10' && !/^\d+$/.test(rank)) return 'Type a whole number.';
+      const [fill1, color1] = style.split(' ');
+      const own = style === 'own' ? { ...(fill ? { fill } : {}), ...(color ? { color } : {}), ...(bold ? { bold: true } : {}), ...(italic ? { italic: true } : {}) } : { ...(fill1 !== 'none' ? { fill: fill1 } : {}), ...(color1 ? { color: color1 } : {}) };
+      if (plain(type) && style !== 'keep' && !Object.keys(own).length) return 'Choose a colour or a text style.';
+      /** @type {CondFormatInput} */
+      const next = {
+        type: /** @type {CondFormatInput['type']} */ (type),
+        ...(type === 'cellIs' ? { operator, values: needsTwo(operator) ? [a, b] : [a] } : isText(type) ? { text: a } : {}),
+        ...(type === 'timePeriod' ? { period } : {}),
+        ...(type === 'top10' ? { rank: Number(rank), ...(percent ? { percent: true } : {}), ...(end === 'bottom' ? { bottom: true } : {}) } : {}),
+        ...(type === 'aboveAverage' && side === 'below' ? { below: true } : {}),
+        ...(type === 'colorScale' ? { colors: scale.split(' ') } : type === 'dataBar' ? { colors: [bar] } : {}),
+        ...(type === 'iconSet' ? { icons, ...(reverse ? { reverse: true } : {}) } : {}),
+        ...(plain(type) && style !== 'keep' ? { look: /** @type {CondFormatInput['look']} */ (own) } : {}),
+      };
+      closeSizeDialog(true);
+      sendEdit({ kind: 'condFormat', sheetId, at, ranges: /** @type {Range[]} */ (parsed), rule: next });
+      return '';
+    },
+    undefined,
+    why,
+  );
+}
+
+/** The list of the conditional formats of a sheet; each opens a menu of its own. @param {SheetView} view @returns {UiMenuItem[]} */
+function formatListEntries(view) {
+  const sheetId = /** @type {SheetId} */ (view.meta.id);
+  return (view.meta.formats ?? []).slice(0, 200).map((rule) => {
+    const cells = rangeNames(rule.ranges, 2);
+    const label = `${formatRuleText(rule)}: ${cells}`;
+    const { at } = rule;
+    const run = () =>
+      showMenu(
+        [
+          { icon: TOOL_ICONS.rename, label: 'Change…', disabled: at === undefined || !rule.input, title: at === undefined || !rule.input ? 'This rule was made in Excel with settings that FileStudio cannot write.' : undefined, run: () => openFormatDialog(view, rule) },
+          { icon: TOOL_ICONS.rule, label: 'Select the cells', run: () => setSelection(view, rule.ranges.map((g) => ({ ...g })), { r: rule.ranges[0].r0, c: rule.ranges[0].c0 }) },
+          { icon: TOOL_ICONS.clear, label: 'Delete', disabled: at === undefined, title: at === undefined ? 'Only Excel can change this rule.' : undefined, run: () => sendEdit({ kind: 'condFormat', sheetId, at: at ?? -1, ranges: [], rule: null }) },
+        ],
+        { label, title: label, cls: 'fv-ctx', ...menuCorner() },
+      );
+    return { dot: rule.color ?? '', label, sub: true, run };
+  });
+}
+
+/** Where a menu without a button of its own opens: the top left of the cells. */
+function menuCorner() {
+  const rect = /** @type {GridState} */ (G).dom.scroller.getBoundingClientRect();
+  return { x: rect.left + 48, y: rect.top + 28 };
+}
+
+/** The rule items of the cell menu and the toolbar. @param {SheetView} view @returns {UiMenuItem[]} */
+function ruleEntries(view) {
+  if (view.meta.id === undefined) return [];
+  const list = view.meta.formats?.length ?? 0;
+  return [
+    ...(hasEditKind('validation') ? [{ icon: TOOL_ICONS.rule, label: 'Data validation…', title: 'Which values the selected cells take.', run: () => openValidationDialog(view) }] : []),
+    ...(hasEditKind('condFormat') ? [{ icon: TOOL_ICONS.fill, label: 'Add conditional format…', title: 'A format that depends on the values of the selected cells.', run: () => openFormatDialog(view) }] : []),
+    ...(hasEditKind('condFormat') && list ? [{ icon: TOOL_ICONS.fill, label: `Conditional formats (${list})`, sub: true, run: () => showMenu(formatListEntries(view), { label: 'Conditional formats of this sheet', title: 'Conditional formats of this sheet', cls: 'fv-ctx', ...menuCorner() }) }] : []),
+  ];
+}
+
+/** The input message of the active cell, beside it. @param {SheetView} view */
+function updateCellMessage(view) {
+  const g = /** @type {GridState} */ (G);
+  const el = g.dom.cellMessage;
+  const L = view.L;
+  const { r, c } = view.sel.active;
+  const prompt = view.meta.rules && L ? validationAt(view, r, c)?.prompt : undefined;
+  const key = prompt ? `${view.index}:${r}:${c}` : '';
+  if (key !== g.messageOff) g.messageOff = '';
+  const area = prompt && cellArea(view, r, c);
+  const rect = g.dom.scroller.getBoundingClientRect();
+  const y0 = area && L ? rect.top + L.hdrH + L.rowTop[area.r0] - (r >= L.fr ? virtualScrollTop() : 0) : 0;
+  const y1 = area && L ? y0 + L.rowTop[Math.min(area.r1 + 1, L.nRows)] - L.rowTop[area.r0] : 0;
+  const sx = L && c >= L.fc ? g.dom.scroller.scrollLeft : 0;
+  const x0 = area && L ? L.hdrW + L.colLeft[area.c0] - sx : 0;
+  const x1 = area && L ? L.hdrW + L.colLeft[Math.min(area.c1 + 1, L.nCols)] - sx : 0;
+  // Not when the cell is scrolled away.
+  const shown = !!prompt && !!L && !g.messageOff && y1 > rect.top + L.hdrH && y0 < rect.top + g.viewH && x1 > L.hdrW && x0 < g.viewW;
+  if (el.hidden === shown) el.hidden = !shown;
+  if (!shown || !prompt) return;
+  const text = `${prompt.title}\n${prompt.text}`;
+  if (el.dataset.text !== text) {
+    el.dataset.text = text;
+    el.replaceChildren(...(prompt.title ? [h('strong', { class: 'fv-tip-note' }, prompt.title)] : []), ...(prompt.text ? [h('div', { class: 'fv-tip-note' }, prompt.text)] : []));
+  }
+  const [a, b] = [clientXOf(rect, x0), clientXOf(rect, x1)];
+  const below = y1 + 4 + el.offsetHeight <= window.innerHeight - 4;
+  el.style.left = `${clamp(Math.min(a, b), 4, Math.max(4, window.innerWidth - el.offsetWidth - 4))}px`;
+  el.style.top = `${below ? y1 + 4 : Math.max(4, y0 - el.offsetHeight - 4)}px`;
+}
+
 // ----- STRUCTURE MENUS -----
 // The row / column / cell context menu (contract §10; built for CSV in P3, reused by P4): insert and delete rows and
 // columns, clear contents, sort. It offers only the kinds in editState.kinds; the host still checks every edit and may
@@ -8686,6 +9040,7 @@ function structureEntries(view, scope, at = { x: 0, y: 0 }) {
   const run = (intent) => () => runStructureEdit(intent);
   const key = IS_MAC ? 'Cmd' : 'Ctrl';
   addGroup([
+    ...(isCellEditable() && hasEditKind('moveCells') ? [{ icon: TOOL_ICONS.cut, label: 'Cut', hint: `${key}+X`, title: 'The next paste moves the cells; formulas that use them follow.', run: () => copySelectionFromKeyboard(true) }] : []),
     { icon: TOOL_ICONS.duplicate, label: 'Copy', hint: `${key}+C`, run: () => copySelectionFromKeyboard() },
     ...(isCellEditable() ? [{ icon: TOOL_ICONS.paste, label: 'Paste', hint: `${key}+V`, run: () => void pasteFromMenu() }] : []),
     ...(isCellEditable() && G?.kind === 'sheet' ? [{ icon: TOOL_ICONS.pasteValues, label: 'Paste values', hint: `${key}+Shift+V`, title: 'The results without formulas; the cells keep their format.', run: () => void pasteFromMenu(true) }] : []),
@@ -8728,7 +9083,7 @@ function structureEntries(view, scope, at = { x: 0, y: 0 }) {
   if (hasEditKind('csvTool')) addGroup(csvToolEntries(view, scope, at));
   const xlsx = xlsxMenuEntries(view, scope);
   addGroup([...(canClear() ? [{ icon: TOOL_ICONS.clear, label: 'Clear contents', hint: 'Delete', run: () => runClear() }] : []), ...xlsx.clear]);
-  if (scope === 'cell') addGroup(linkEntries(view));
+  if (scope === 'cell') addGroup([...linkEntries(view), ...noteEntries(view), ...ruleEntries(view)]);
   if (scope === 'cell') addGroup(fillEntries(view));
   addGroup(xlsx.merge);
   addGroup(xlsx.size);
@@ -10232,9 +10587,10 @@ function hitsFilterHidden(intent) {
   if (intent.kind === 'clear' || intent.kind === 'style') rows = intent.ranges.map((rg) => [rg.r0, rg.r1]);
   else if (intent.kind === 'merge' || intent.kind === 'unmerge' || intent.kind === 'sort') rows = [[intent.range.r0, intent.range.r1]];
   else if (intent.kind === 'fill' || intent.kind === 'formatPaint') rows = [[intent.to.r0, intent.to.r1]];
+  else if (intent.kind === 'moveCells') rows = [[intent.from.r0, intent.from.r1], [intent.r, intent.r + intent.from.r1 - intent.from.r0]];
   else if (intent.kind === 'insertRows' || intent.kind === 'deleteRows') rows = [[intent.at, intent.at + intent.count - 1]];
   else if (intent.kind === 'hideLines' && intent.axis === 'row') rows = intent.lines;
-  else if (intent.kind === 'link') rows = [[intent.r, intent.r]];
+  else if (intent.kind === 'link' || intent.kind === 'note') rows = [[intent.r, intent.r]];
   else if (intent.kind === 'resize' && intent.axis === 'row') rows = intent.index.map((i) => [i, i]);
   else if (intent.kind === 'setCells' && G.kind === 'csv') {
     const set = new Set(intent.cells.map(([r]) => r));
@@ -10611,42 +10967,82 @@ function onColumnTexts(msg) {
   sendResize(view, req.axis, [msg.index], Math.min(size, req.axis === 'col' ? MAX_COL_PX : MAX_ROW_PX));
 }
 
+/**
+ * `lines`: a text of several lines (Ctrl+Enter = OK). `options`: a choice, `check`: a box to tick ('1' or ''). `show`: is the field
+ * needed with these values? A caption can depend on them too.
+ * @typedef {{ label: string, value: string, caption?: string | ((values: string[]) => string), numeric?: boolean, lines?: number, options?: [string, string][], check?: boolean, show?: (values: string[]) => boolean }} DialogField
+ */
+
 /** The open Column width / Row height box (Excel's Format > Column Width), or null. @type {HTMLElement | null} */
 let sizeDialog = null;
 
 /**
- * A small box with text fields at the top left of the grid (0.2.5: also font, font size and link). Enter / OK call `done`,
+ * A small box with fields at the top left of the grid (0.2.5: also font, font size, link and note). Enter / OK call `done`,
  * which answers why the values are not valid ('' = the box closes). Escape and Cancel close it.
- * @param {SheetView} view @param {string} name @param {{ label: string, value: string, caption?: string, numeric?: boolean }[]} fields
- * @param {(values: string[]) => string} done @param {string} [title]
+ * @param {SheetView} view @param {string} name @param {DialogField[]} fields
+ * @param {(values: string[]) => string} done @param {string} [title] @param {string} [say] a text under the fields, such as why it was refused
  */
-function openFieldDialog(view, name, fields, done, title = name) {
+function openFieldDialog(view, name, fields, done, title = name, say = '') {
   const g = G;
   const L = view.L;
   if (!g || !L) return;
   closeSizeDialog(false);
   closeMenu();
-  const inputs = fields.map((f) => /** @type {HTMLInputElement} */ (h('input', { class: 'fv-size-input fv-field', type: 'text', inputmode: f.numeric ? 'numeric' : null, value: f.value, 'aria-label': f.label, autocomplete: 'off', spellcheck: 'false' })));
-  const note = h('div', { class: 'fv-filter-note fv-size-note', role: 'status', 'aria-live': 'polite' });
-  const ok = () => {
-    const why = done(inputs.map((el) => el.value.trim()));
-    note.textContent = why;
-    if (why) inputs[0].select();
+  const inputs = fields.map((f) =>
+    f.options
+      ? /** @type {HTMLSelectElement} */ (h('select', { class: 'fv-size-input fv-field', 'aria-label': f.label }, f.options.map(([value, text]) => h('option', { value, selected: value === f.value }, text))))
+      : f.check
+      ? /** @type {HTMLInputElement} */ (h('input', { type: 'checkbox', checked: !!f.value }))
+      : f.lines
+      ? /** @type {HTMLTextAreaElement} */ (h('textarea', { class: 'fv-size-input fv-field fv-area', rows: f.lines, 'aria-label': f.label, spellcheck: 'false' }, f.value))
+      : /** @type {HTMLInputElement} */ (h('input', { class: 'fv-size-input fv-field', type: 'text', inputmode: f.numeric ? 'numeric' : null, value: f.value, 'aria-label': f.label, autocomplete: 'off', spellcheck: 'false' })),
+  );
+  const note = h('div', { class: 'fv-filter-note fv-size-note', role: 'status', 'aria-live': 'polite' }, say);
+  const values = () => inputs.map((el, i) => (fields[i].check ? (/** @type {HTMLInputElement} */ (el).checked ? '1' : '') : el.value.trim()));
+  /** @param {boolean} [text] the first field to type in, when there is one */
+  const pick = (text = false) => {
+    const shown = inputs.filter((el) => el.offsetParent);
+    const first = (text && shown.find((el) => !(el instanceof HTMLSelectElement) && el.type !== 'checkbox')) || shown[0];
+    first?.focus();
+    if (first && !(first instanceof HTMLSelectElement)) first.select();
   };
+  const ok = () => {
+    const why = done(values());
+    note.textContent = why;
+    if (why) pick(true);
+  };
+  const rows = inputs.map((input, i) => {
+    const { caption, label, check } = fields[i];
+    if (check) return [h('label', { class: 'fv-filter-item' }, input, h('span', { class: 'fv-filter-value' }, label))];
+    return caption ? [h('div', { class: 'fv-size-caption', 'aria-hidden': 'true' }), input] : [input];
+  });
+  const refresh = () => {
+    const now = values();
+    rows.forEach((row, i) => {
+      const { show, caption, label, check } = fields[i];
+      for (const part of row) part.hidden = !!show && !show(now);
+      if (!caption || check) return;
+      const text = typeof caption === 'function' ? caption(now) : caption;
+      row[0].textContent = text;
+      if (typeof caption === 'function') inputs[i].setAttribute('aria-label', text || label);
+    });
+    if (sizeDialog === el) place(); // it can be higher now
+  };
+  for (const input of inputs) input.addEventListener('change', refresh);
   /** @param {string} text @param {() => void} run @param {boolean} [primary] */
   const button = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
   const el = h(
     'div',
-    { class: 'fv-filter fv-size fv-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': name, tabindex: '-1', dir: L.rtl ? 'rtl' : 'ltr' },
+    { class: `fv-filter fv-size fv-dialog${fields.length > 4 ? ' fv-size-wide' : ''}`, role: 'dialog', 'aria-modal': 'true', 'aria-label': name, tabindex: '-1', dir: L.rtl ? 'rtl' : 'ltr' },
     h('div', { class: 'fv-filter-title fv-dialog-title', 'aria-hidden': 'true' }, title),
-    ...inputs.flatMap((input, i) => (fields[i].caption ? [h('div', { class: 'fv-size-caption', 'aria-hidden': 'true' }, fields[i].caption), input] : [input])),
+    ...rows.flat(),
     note,
     h('div', { class: 'fv-filter-buttons' }, button('OK', ok, true), button('Cancel', () => closeSizeDialog(true))),
   );
   el.addEventListener('keydown', (e) => {
     if (e.isComposing || trapTab(el, e)) return;
     if (e.key === 'Escape') closeSizeDialog(true);
-    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) ok();
+    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement) && !(e.target instanceof HTMLSelectElement) && (!(e.target instanceof HTMLTextAreaElement) || e.ctrlKey || e.metaKey)) ok();
     else return;
     e.preventDefault();
     e.stopPropagation();
@@ -10655,14 +11051,16 @@ function openFieldDialog(view, name, fields, done, title = name) {
     const to = /** @type {Node | null} */ (e.relatedTarget);
     if (sizeDialog === el && to && !el.contains(to)) closeSizeDialog(false);
   });
+  const place = () => {
+    const rect = g.dom.scroller.getBoundingClientRect();
+    const x = clientXOf(rect, L.hdrW + 8);
+    el.style.left = `${clamp(L.rtl ? x - el.offsetWidth : x, 4, Math.max(4, window.innerWidth - el.offsetWidth - 4))}px`;
+    el.style.top = `${clamp(rect.top + L.hdrH + 8, 4, Math.max(4, window.innerHeight - el.offsetHeight - 4))}px`;
+  };
   sizeDialog = el;
   root.appendChild(el);
-  const rect = g.dom.scroller.getBoundingClientRect();
-  const x = clientXOf(rect, L.hdrW + 8);
-  el.style.left = `${clamp(L.rtl ? x - el.offsetWidth : x, 4, Math.max(4, window.innerWidth - el.offsetWidth - 4))}px`;
-  el.style.top = `${clamp(rect.top + L.hdrH + 8, 4, Math.max(4, window.innerHeight - el.offsetHeight - 4))}px`;
-  inputs[0].focus();
-  inputs[0].select();
+  refresh();
+  pick(!!say);
 }
 
 /**
@@ -11499,6 +11897,8 @@ const TOOL_ICONS = (() => {
     freeze: svg('M2.5 2.5h11v11h-11zM2.5 6.5h11M6.5 2.5v11').replace('1.5"/>', '1.5"/><path d="M3 3h10v3.5H6.5V13H3z" fill="currentColor" opacity=".35"/>'),
     link: svg('M6.8 9.2a2.6 2.6 0 0 0 3.7 0l2.2-2.2A2.6 2.6 0 0 0 9 3.3l-.8.8M9.2 6.8a2.6 2.6 0 0 0-3.7 0L3.3 9A2.6 2.6 0 0 0 7 12.7l.8-.8'),
     unlink: svg('M7.5 11.9l-.5.5A2.6 2.6 0 0 1 3.3 8.7l.8-.8M8.5 4.1l.5-.5a2.6 2.6 0 0 1 3.7 3.7l-.8.8M3 3l10 10'),
+    note: svg('M2.5 3h11v7.5H8L5 13.5v-3H2.5zM5 5.8h6M5 7.9h4'),
+    noteDel: svg('M2.5 3h11v7.5H8L5 13.5v-3H2.5zM6.2 5l3.6 3.6M9.800 5l-3.6 3.6'),
     freezeRow: svg('M2.5 2.5h11v11h-11zM2.5 6.5h11').replace('1.5"/>', '1.5"/><path d="M3 3h10v3.5H3z" fill="currentColor" opacity=".35"/>'),
     freezeCol: svg('M2.5 2.5h11v11h-11zM6.5 2.5v11').replace('1.5"/>', '1.5"/><path d="M3 3h3.5v10H3z" fill="currentColor" opacity=".35"/>'),
     unfreeze: svg('M2.5 2.5h11v11h-11zM5.5 5.5l5 5M10.5 5.5l-5 5'),
@@ -11552,6 +11952,8 @@ const TOOL_ICONS = (() => {
     sortDown: svg('M4.5 3v10M2.3 10.8 4.5 13l2.2-2.2M9 3.5h5.5M9 8h4M9 12.5h2.5'),
     sheetAdd: svg('M8.5 13.5H4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1V8M12.5 10.5v4M10.5 12.5h4'),
     rename: svg('M10.5 3l2.5 2.5-7.5 7.5H3v-2.5zM8.8 4.7l2.5 2.5'),
+    rule: svg('M3 2.5h10a.5.5 0 0 1 .5.5v10a.5.5 0 0 1-.5.5H3a.5.5 0 0 1-.5-.5V3a.5.5 0 0 1 .5-.5zM5 8.2l2 2 4-4.4'),
+    cut: svg('M4 2.5l6.2 8.2M12 2.5L5.8 10.7M6.2 12a1.7 1.7 0 1 1-3.4 0 1.7 1.7 0 0 1 3.4 0zM13.2 12a1.7 1.7 0 1 1-3.4 0 1.7 1.7 0 0 1 3.4 0z'),
     duplicate: svg('M6.5 5.5h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1zM10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2'),
     trash: svg('M2.5 4.5h11M6 4.5v-2h4v2M4 4.5l.6 8a1 1 0 0 0 1 1h4.8a1 1 0 0 0 1-1l.6-8M6.8 7.3v3.4M9.2 7.3v3.4'),
     moveLeft: svg('M13 8H3M6.5 4.5 3 8l3.5 3.5'),
@@ -12417,6 +12819,7 @@ const TOOL_ITEMS = [
   { label: 'Fill', kind: 'fill', glyph: TOOL_ICONS.fillDown, menu: true, fold: 0, run: (v, b) => showMenu(fillEntries(v), { label: 'Fill', title: 'Fill', cls: 'fv-tb-menu', anchor: b }) },
   { label: 'Freeze panes', kind: 'freeze', glyph: TOOL_ICONS.freeze, menu: true, fold: 0, run: (v, b) => showMenu(freezeEntries(v), { label: 'Freeze panes', title: 'Freeze panes', cls: 'fv-tb-menu', anchor: b }) },
   { label: 'Link', keys: 'Ctrl+K', kind: 'link', glyph: TOOL_ICONS.link, fold: 0, run: (v) => openLinkDialog(v) },
+  { label: 'Cell rules', kind: 'validation', glyph: TOOL_ICONS.rule, menu: true, fold: 0, run: (v, b) => showMenu(ruleEntries(v), { label: 'Cell rules', title: 'Cell rules', cls: 'fv-tb-menu', anchor: b }) },
   { label: 'Insert picture or chart', kind: 'drawing', glyph: TOOL_ICONS.picture, menu: true, fold: 0, run: (v, b) => showMenu(insertEntries(v), { label: 'Insert picture or chart', title: 'Insert', cls: 'fv-tb-menu', anchor: b }) },
 ];
 
@@ -12695,6 +13098,12 @@ function toolDoneText(it) {
   switch (it.kind) {
     case 'fill':
       return `Filled ${rangeName(it.to)}.`;
+    case 'condFormat':
+      return it.rule ? 'Saved the conditional format.' : 'Deleted the conditional format.';
+    case 'validation':
+      return it.rule ? 'Saved the data validation.' : 'Removed the data validation.';
+    case 'moveCells':
+      return `Moved the cells to ${rangeName({ r0: it.r, c0: it.c, r1: it.r + it.from.r1 - it.from.r0, c1: it.c + it.from.c1 - it.from.c0 })}.`;
     case 'merge':
       return 'Merged the cells.';
     case 'unmerge':
@@ -12732,6 +13141,8 @@ function toolDoneText(it) {
     }
     case 'link':
       return it.target === null ? 'Removed the link.' : 'Changed the link.';
+    case 'note':
+      return it.text === null ? 'Deleted the note.' : 'Saved the note.';
     case 'formatPaint':
       return `Copied the format to ${rangeName(it.to)}.`;
     case 'style': {

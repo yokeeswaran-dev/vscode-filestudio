@@ -377,7 +377,7 @@ test('the edit options added later (fill, font, painter, sum, freeze, hide, link
   const wb = await runSaved(await bookBytes(), [
     { kind: 'fill', ...s, from: rg(0, 0), to: rg(0, 0, 6, 0), mode: 'series' }, { kind: 'style', ...s, ranges: [rg(0, 0)], delta: { fontName: 'Georgia', fontSize: 20 } }, 'save',
     { kind: 'formatPaint', ...s, from: rg(0, 0), to: rg(1, 0) }, { kind: 'autoSum', ...s, range: rg(7, 0) }, { kind: 'link', ...s, r: 9, c: 1, target: 'https://example.com' },
-    { kind: 'link', ...s, r: 10, c: 1, target: '#Data!A1' }, axis('insertRows', 's1', 0), { kind: 'freeze', ...s, rows: 1, cols: 0 }, { kind: 'hideLines', ...s, axis: 'row', lines: [[4, 5]], hidden: true },
+    { kind: 'link', ...s, r: 10, c: 1, target: '#Data!A1' }, { kind: 'note', ...s, r: 10, c: 2, text: 'n' }, axis('insertRows', 's1', 0), { kind: 'freeze', ...s, rows: 1, cols: 0 }, { kind: 'hideLines', ...s, axis: 'row', lines: [[4, 5]], hidden: true },
   ]);
   const ws = wb.worksheets[0];
   assert.deepEqual([ws.getCell('A3').font.name, ws.getCell('A9').value.formula, ws.getCell('B11').hyperlink, ws.views[0].ySplit, ws.getRow(6).hidden], ['Georgia', 'SUM(A2:A8)', 'https://example.com', 1, true]);

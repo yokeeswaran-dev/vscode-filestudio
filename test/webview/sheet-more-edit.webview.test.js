@@ -8,7 +8,7 @@ const H = require('./harness');
 
 const KINDS = [
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize',
-  'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link',
+  'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat',
 ];
 
 async function editBook(build) {
@@ -64,9 +64,11 @@ function moreHost(build, opts = {}) {
           const plan = S.planEdit(model, msg.intent);
           const answer = { type: 'editResult', editId: msg.editId, version: host.version };
           if ('noop' in plan) return [{ ...answer, accepted: true }];
-          if (!plan.after) return [{ ...answer, accepted: false, code: 'blocked', reason: plan.invalid ?? plan.blocked[0].message }];
+          if (!plan.after) return [{ ...answer, accepted: false, code: plan.invalid ? 'invalid' : 'blocked', reason: plan.invalid ?? plan.blocked[0].message }];
           plans.push(plan);
-          return [{ ...answer, accepted: true, ...host.change(model, S.applyEdit(model, plan)) }];
+          const change = S.applyEdit(model, plan);
+          if (plan.kind === 'moveCells') return [{ ...answer, accepted: true, version: ++host.version }, { type: 'invalidate', meta: model.getMeta(), version: host.version, editId: msg.editId }];
+          return [{ ...answer, accepted: true, ...host.change(model, change) }];
         }
         default:
           return [];
@@ -446,6 +448,341 @@ H.suite('sheet: more edit options', ({ test }) => {
       await ctrlK();
       assert.match(await status(view), /HYPERLINK/);
       assert.deepEqual(await labels(), []);
+    });
+  });
+
+  test('N1 note: Shift+F2 and the cell menu add, change and delete a note; Enter makes a new line, Ctrl+Enter saves', (h) => {
+    const host = moreHost((ws) => ws.addRow(['Site', 5]));
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      const box = () => view.eval(() => {
+        const e = document.querySelector('.fv-size textarea');
+        return e && { value: e.value, label: e.getAttribute('aria-label'), title: document.querySelector('.fv-size').getAttribute('aria-label'), focus: document.activeElement === e };
+      });
+      const save = async () => {
+        await p.keyboard.down('Control');
+        await p.keyboard.press('Enter');
+        await p.keyboard.up('Control');
+        await view.settle();
+      };
+      await g.goto('B1');
+      await g.press('F2', ['Shift']);
+      assert.deepEqual(await box(), { value: '', label: 'Note of B1', title: 'Add note', focus: true });
+      await save();
+      assert.match(await view.eval(() => document.querySelector('.fv-size-note').textContent), /Type a text/);
+      await p.keyboard.type('one');
+      await p.keyboard.press('Enter');
+      await p.keyboard.type('two');
+      await save();
+      assert.deepEqual(host.edits, [{ kind: 'note', sheetId: 's1', r: 0, c: 1, text: 'one\ntwo' }]);
+      assert.equal(await status(view), 'Saved the note.');
+      assert.equal(await view.eval(() => document.querySelectorAll('.fv-note').length), 1, 'the cell has the mark of a note');
+      assert.match(await view.eval(() => document.activeElement.className), /fv-scroller/, 'the focus is back in the grid');
+      await g.press('F10', ['Shift']);
+      await pick(view, 'Edit note…');
+      assert.equal((await box()).value, 'one\ntwo');
+      await p.keyboard.press('Escape');
+      assert.equal(await box(), null);
+      await g.press('F10', ['Shift']);
+      await pick(view, 'Delete note');
+      await view.settle();
+      assert.equal(host.edits.at(-1).text, null);
+      assert.equal(await status(view), 'Deleted the note.');
+      assert.equal(await view.eval(() => document.querySelectorAll('.fv-note').length), 0);
+      await view.push(await host.undo());
+      await view.settle();
+      assert.equal(await view.eval(() => document.querySelectorAll('.fv-note').length), 1);
+    });
+  });
+
+  test('N2 note: a read-only view has no note tools, and a narrow panel shows the whole box', (h) => {
+    const host = moreHost((ws) => ws.addRow(['x']), { editState: { editable: false, reason: 'locked' } });
+    return h.use(host, { width: 320, height: 300 }, async (view) => {
+      const g = H.grid(view);
+      await g.goto('A1');
+      await g.press('F2', ['Shift']);
+      assert.equal(await view.eval(() => document.querySelectorAll('.fv-size').length), 0);
+      await view.push({ type: 'editState', state: { editable: true, kinds: KINDS } });
+      await view.settle();
+      await g.press('F2', ['Shift']);
+      const r = await view.eval(() => {
+        const b = document.querySelector('.fv-size').getBoundingClientRect();
+        return [b.left >= 0, b.top >= 0, b.right <= window.innerWidth, b.bottom <= window.innerHeight];
+      });
+      assert.deepEqual(r, [true, true, true, true]);
+    });
+  });
+
+  /** The shown fields of the open dialog, by name. */
+  const dialog = (view) => view.eval(() => {
+    const el = document.querySelector('.fv-size');
+    if (!el) return null;
+    const out = {};
+    for (const e of el.querySelectorAll('input, select, textarea')) if (e.offsetParent) out[e.getAttribute('aria-label') ?? e.closest('label').textContent] = e.type === 'checkbox' ? e.checked : e.value;
+    return out;
+  });
+  const setField = (view, label, value) => view.eval((l, v) => {
+    const e = [...document.querySelectorAll('.fv-size :is(input, select, textarea)')].find((x) => x.offsetParent && (x.getAttribute('aria-label') ?? x.closest('label').textContent) === l);
+    if (!e) throw new Error(`no field ${l}`);
+    if (typeof v === 'boolean') e.checked = v;
+    else e.value = v;
+    e.dispatchEvent(new Event('change', { bubbles: true }));
+  }, label, value);
+  const okButton = (view) => view.eval(() => [...document.querySelectorAll('.fv-size .fv-btn')].find((b) => b.textContent === 'OK').click());
+
+  test('D1 data validation: the dialog makes, shows, changes and removes a rule; the input message is beside the cell', (h) => {
+    const host = moreHost((ws) => ws.addRow(['a', 'b']));
+    return h.use(host, { width: 1400 }, async (view) => {
+      const g = H.grid(view);
+      const message = () => view.eval(() => { const e = document.querySelector('.fv-cell-message'); return e.hidden ? null : e.innerText; });
+      await g.goto('A1:A3');
+      await click(view, 'Cell rules');
+      await pick(view, 'Data validation…');
+      assert.deepEqual(await dialog(view), { 'Allowed values': 'none', 'Title of the input message': '', 'Input message': '' });
+      await setField(view, 'Allowed values', 'whole');
+      assert.deepEqual(Object.keys(await dialog(view)), ['Allowed values', 'Comparison', 'From', 'To', 'An empty cell is allowed', 'A wrong value', 'Title of the error message', 'Error message', 'Title of the input message', 'Input message']);
+      await okButton(view);
+      assert.match(await view.eval(() => document.querySelector('.fv-size-note').textContent), /Type the value/);
+      await setField(view, 'From', '9');
+      await setField(view, 'To', '1');
+      await setField(view, 'Input message', 'One to nine');
+      await okButton(view);
+      await view.settle();
+      assert.match(await view.eval(() => document.querySelector('.fv-size-note').textContent), /must not be greater/, 'refused: the dialog is back with what was typed');
+      assert.equal((await dialog(view)).From, '9');
+      await setField(view, 'From', '1');
+      await setField(view, 'To', '9');
+      await okButton(view);
+      await view.settle();
+      assert.equal(await dialog(view), null);
+      assert.deepEqual(host.edits.at(-1), { kind: 'validation', sheetId: 's1', ranges: [{ r0: 0, c0: 0, r1: 2, c1: 0 }], rule: { type: 'whole', blank: true, values: ['1', '9'], operator: 'between', error: { style: 'stop', title: '', text: '' }, prompt: { title: '', text: 'One to nine' } } });
+      assert.equal(await message(), 'One to nine');
+      const box = await view.eval(() => [document.querySelector('.fv-cell-message').getBoundingClientRect().top, [...document.querySelectorAll('.fv-sel-active')].find((e) => e.offsetParent).getBoundingClientRect().bottom]);
+      assert.ok(box[0] >= box[1], 'the message is under the cell');
+      await g.press('Escape');
+      assert.equal(await message(), null);
+      await g.goto('B1');
+      await g.goto('A2');
+      assert.equal(await message(), 'One to nine');
+      await view.page.keyboard.type('12');
+      await view.page.keyboard.press('Enter');
+      await view.settle();
+      assert.match(await status(view), /Only a whole number between 1 and 9 can be here\./);
+      await view.page.keyboard.press('Escape');
+      await g.goto('A2');
+      await g.press('F10', ['Shift']);
+      await pick(view, 'Data validation…');
+      assert.deepEqual((await dialog(view))['Change all cells with this rule (A1:A3)'], false);
+      await setField(view, 'Change all cells with this rule (A1:A3)', true);
+      await setField(view, 'Allowed values', 'none');
+      await setField(view, 'Input message', '');
+      await okButton(view);
+      await view.settle();
+      assert.equal(host.edits.at(-1).rule, null);
+      assert.equal(await status(view), 'Removed the data validation.');
+      assert.equal(await message(), null);
+      await view.push(await host.undo());
+      await view.settle();
+      assert.equal(await message(), 'One to nine');
+    });
+  });
+
+  test('R1 conditional format: the dialog makes a rule, the grid shows it, the list changes and deletes it', (h) => {
+    const host = moreHost((ws) => {
+      for (let k = 1; k <= 5; k++) ws.addRow([k]);
+    });
+    return h.use(host, { width: 1400 }, async (view) => {
+      const g = H.grid(view);
+      const fill = (text) => view.eval((t) => getComputedStyle([...document.querySelectorAll('.fv-c')].find((e) => e.offsetParent && e.textContent === t)).backgroundColor, text);
+      await g.goto('A1:A5');
+      const plain = await fill('5');
+      await click(view, 'Cell rules');
+      await pick(view, 'Add conditional format…');
+      assert.deepEqual(await dialog(view), { Rule: 'cellIs', Comparison: 'greaterThan', 'Value, or a formula such as =B1': '', Cells: 'A1:A5', Format: 'FFFFC7CE FF9C0006' });
+      await okButton(view);
+      assert.match(await view.eval(() => document.querySelector('.fv-size-note').textContent), /Type the value/);
+      await setField(view, 'Value, or a formula such as =B1', '3');
+      await view.page.keyboard.press('Enter');
+      await view.settle();
+      assert.deepEqual(host.edits.at(-1), { kind: 'condFormat', sheetId: 's1', at: -1, ranges: [{ r0: 0, c0: 0, r1: 4, c1: 0 }], rule: { type: 'cellIs', operator: 'greaterThan', values: ['3'], look: { fill: 'FFFFC7CE', color: 'FF9C0006' } } });
+      assert.equal(await status(view), 'Saved the conditional format.');
+      assert.equal(await fill('5'), 'rgb(255, 199, 206)');
+      assert.equal(await fill('3'), plain);
+      const list = async (item) => {
+        await click(view, 'Cell rules');
+        await pick(view, 'Conditional formats (1)');
+        const label = await view.eval(() => document.querySelector('.fv-menu-item .fv-menu-label').textContent);
+        await pick(view, label);
+        await pick(view, item);
+        return label;
+      };
+      assert.equal(await list('Change…'), 'Value greater than 3: A1:A5');
+      assert.equal((await dialog(view)).Format, 'keep');
+      await setField(view, 'Comparison', 'lessThan');
+      await setField(view, 'Format', 'own');
+      await okButton(view);
+      assert.match(await view.eval(() => document.querySelector('.fv-size-note').textContent), /Choose a colour/);
+      await setField(view, 'Fill colour', 'FF00B050');
+      await setField(view, 'Bold', true);
+      await setField(view, 'Cells', 'A1:A2, A4');
+      await okButton(view);
+      await view.settle();
+      assert.deepEqual([host.edits.at(-1).at, host.edits.at(-1).ranges.length, host.edits.at(-1).rule.look], [0, 2, { fill: 'FF00B050', bold: true }]);
+      assert.deepEqual([await fill('1'), await fill('5')], ['rgb(0, 176, 80)', plain]);
+      assert.equal(await list('Delete'), 'Value less than 3: A1:A2, A4');
+      await view.settle();
+      assert.equal(await fill('1'), plain);
+      assert.equal(await status(view), 'Deleted the conditional format.');
+      await click(view, 'Cell rules');
+      assert.equal(await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].length), 2, 'no list without a rule');
+      await view.page.keyboard.press('Escape');
+      await view.push(await host.undo());
+      await view.settle();
+      assert.equal(await fill('1'), 'rgb(0, 176, 80)');
+    });
+  });
+
+  test('R2 conditional format: each kind shows its own fields; a refused rule comes back; a rule of Excel can only be deleted', (h) => {
+    const host = moreHost((ws) => {
+      ws.addRow([1]);
+      ws.addConditionalFormatting({ ref: 'A1:A3', rules: [{ type: 'expression', formulae: ['$A1>0'], priority: 1, style: { font: { bold: true } } }] });
+    });
+    return h.use(host, { width: 380, height: 500 }, async (view) => {
+      const g = H.grid(view);
+      await g.goto('A1:A3');
+      await g.press('F10', ['Shift']);
+      await pick(view, 'Add conditional format…');
+      const fields = { containsText: 'Text', timePeriod: 'Date', top10: 'How many', aboveAverage: 'Which side', colorScale: 'Colours, lowest value first', dataBar: 'Bar colour', iconSet: 'Icons', duplicateValues: 'Format' };
+      for (const [type, name] of Object.entries(fields)) {
+        await setField(view, 'Rule', type);
+        const shown = Object.keys(await dialog(view));
+        assert.ok(shown.includes(name), `${type}: ${shown}`);
+        assert.equal(shown.includes('Format'), !['colorScale', 'dataBar', 'iconSet'].includes(type), type);
+      }
+      await setField(view, 'Rule', 'top10');
+      await setField(view, 'How many', '5000');
+      await okButton(view);
+      await view.settle();
+      assert.match(await view.eval(() => document.querySelector('.fv-size-note').textContent), /from 1 to 1000/);
+      assert.equal((await dialog(view))['How many'], '5000');
+      await setField(view, 'Rule', 'iconSet');
+      await okButton(view);
+      await view.settle();
+      assert.deepEqual(host.edits.at(-1).rule, { type: 'iconSet', icons: '3Arrows' });
+      await g.press('F10', ['Shift']);
+      await pick(view, 'Conditional formats (2)');
+      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-menu-item .fv-menu-label')].map((e) => e.textContent)), ['Icon set: A1:A3', 'Formula: A1:A3']);
+      await pick(view, 'Formula: A1:A3');
+      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].map((e) => [e.querySelector('.fv-menu-label').textContent, e.getAttribute('aria-disabled') === 'true' || e.disabled === true])), [['Change…', true], ['Select the cells', false], ['Delete', false]]);
+      await pick(view, 'Delete');
+      await view.settle();
+      assert.deepEqual([host.edits.at(-1).at, host.edits.at(-1).rule], [0, null]);
+    });
+  });
+
+  test('D2 data validation: a list gives the button; a narrow and low panel shows the whole dialog; not in a read-only view', (h) => {
+    const host = moreHost((ws) => ws.addRow(['a']));
+    return h.use(host, { width: 320, height: 420 }, async (view) => {
+      const g = H.grid(view);
+      await g.goto('A1');
+      await g.press('F10', ['Shift']);
+      await pick(view, 'Data validation…');
+      await setField(view, 'Allowed values', 'list');
+      const r = await view.eval(() => {
+        const e = document.querySelector('.fv-size');
+        const b = e.getBoundingClientRect();
+        e.scrollTop = e.scrollHeight;
+        const last = [...e.querySelectorAll('.fv-btn')].at(-1).getBoundingClientRect();
+        return [b.left >= 0, b.top >= 0, b.right <= window.innerWidth, b.bottom <= window.innerHeight, last.bottom <= b.bottom, e.scrollWidth <= e.clientWidth];
+      });
+      assert.deepEqual(r, [true, true, true, true, true, true]);
+      await setField(view, 'Values with commas, or a range such as =A1:A9', 'red,green');
+      await okButton(view);
+      await view.settle();
+      assert.ok(await view.eval(() => [...document.querySelectorAll('.fv-list-btn')].some((e) => e.offsetParent)));
+      await view.push({ type: 'editState', state: { editable: false, reason: 'locked' } });
+      await g.press('F10', ['Shift']);
+      assert.equal(await view.eval(() => [...document.querySelectorAll('.fv-menu-item')].some((e) => /Data validation/.test(e.textContent))), false);
+    });
+  });
+
+  /** Ctrl+V with this text on the clipboard. */
+  const paste = (view, text) => view.eval((t) => {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', t);
+    document.querySelector('.fv-scroller').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, text);
+
+  test('C1 cut: Ctrl+X marks the cells, the next paste moves them and the formulas follow; Escape and an edit end the cut', (h) => {
+    const host = moreHost((ws, wb) => {
+      ws.addRow([1, { formula: 'A1*2', result: 2 }]);
+      ws.addRow([5]);
+      wb.addWorksheet('Two');
+    });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const marks = () => view.eval(() => [...document.querySelectorAll('.fv-sel-copy')].filter((e) => e.offsetParent).length);
+      await g.goto('A1:A2');
+      await g.press('x', ['Control']);
+      assert.equal(await status(view), 'Cut A1:A2. Select the new place and paste. Escape cancels.');
+      assert.ok(await marks());
+      assert.deepEqual(host.edits, [], 'nothing changes before the paste');
+      assert.deepEqual(await view.eval(() => window.__fwd.filter((k) => /Ctrl\+x/i.test(k))), []);
+      const text = await view.page.evaluate(() => navigator.clipboard.readText()).catch(() => '1\n5');
+      assert.equal(text.replace(/\r\n/g, '\n').trimEnd(), '1\n5');
+      await g.goto('D4');
+      await paste(view, '1\n5');
+      await view.settle();
+      assert.deepEqual(host.edits, [{ kind: 'moveCells', sheetId: 's1', from: { r0: 0, c0: 0, r1: 1, c1: 0 }, r: 3, c: 3 }]);
+      assert.deepEqual(await values(host, 0, 0, 1, 1), [[undefined, '=D4*2'], [undefined, undefined]]);
+      assert.equal(await g.nameBox(), 'D4:D5');
+      assert.equal(await status(view), 'Moved the cells to D4:D5.');
+      assert.equal(await marks(), 0);
+      // Escape ends the cut: the paste is a normal one.
+      await g.press('x', ['Control']);
+      await g.press('Escape');
+      await g.goto('F1');
+      await paste(view, '1\n5');
+      await view.settle();
+      assert.equal(host.edits.at(-1).kind, 'setCells');
+      // Another text on the clipboard, or an edit in between: also a normal paste.
+      await g.goto('D4');
+      await g.press('x', ['Control']);
+      await g.goto('G1');
+      await paste(view, 'other');
+      await view.settle();
+      assert.equal(host.edits.at(-1).kind, 'setCells');
+      assert.equal(await marks(), 0);
+      const n = host.edits.length;
+      await g.goto('D4');
+      await g.press('x', ['Control']);
+      await g.goto('XFD1048576');
+      await g.goto('B1');
+      await view.eval(() => document.querySelectorAll('.fv-tab')[1].click());
+      await view.settle();
+      await paste(view, '1');
+      assert.match(await status(view), /only on their own sheet/);
+      assert.equal(host.edits.length, n);
+    });
+  });
+
+  test('C2 cut from the cell menu; a refused move leaves the cells; no Cut in a read-only view', (h) => {
+    const host = moreHost((ws) => ws.addRow([1, 2, { formula: 'A1+B1', result: 3 }]));
+    return h.use(host, { width: 320 }, async (view) => {
+      const g = H.grid(view);
+      await g.goto('A1');
+      await g.press('F10', ['Shift']);
+      await pick(view, 'Cut');
+      assert.match(await status(view), /^Cut A1\./);
+      await g.goto('B1');
+      await paste(view, '1');
+      await view.settle();
+      assert.match(await status(view), /used by formulas/);
+      assert.deepEqual(await values(host, 0, 0, 0, 2), [[1, 2, '=A1+B1']]);
+      await view.push({ type: 'editState', state: { editable: false, reason: 'locked' } });
+      await g.press('F10', ['Shift']);
+      assert.equal(await view.eval(() => [...document.querySelectorAll('[role="menuitem"]')].some((e) => /^Cut/.test(e.textContent))), false);
     });
   });
 

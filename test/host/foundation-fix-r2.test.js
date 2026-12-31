@@ -34,6 +34,10 @@ const intents = (sheetId) => ({
   fill: { kind: 'fill', sheetId, from: { r0: 0, c0: 0, r1: 0, c1: 0 }, to: { r0: 0, c0: 0, r1: 1, c1: 0 }, mode: 'auto' },
   freeze: { kind: 'freeze', sheetId, rows: 1, cols: 0 },
   link: { kind: 'link', sheetId, r: 0, c: 0, target: null },
+  note: { kind: 'note', sheetId, r: 0, c: 0, text: null },
+  validation: { kind: 'validation', sheetId, ranges: [{ r0: 0, c0: 0, r1: 0, c1: 0 }], rule: null },
+  condFormat: { kind: 'condFormat', sheetId, at: 0, ranges: [], rule: null },
+  moveCells: { kind: 'moveCells', sheetId, from: { r0: 0, c0: 0, r1: 0, c1: 0 }, r: 5, c: 5 },
   mdText: { kind: 'mdText', edits: [{ start: 0, end: 0, oldText: '', text: 'x' }] },
 });
 
