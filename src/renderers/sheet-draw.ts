@@ -6,6 +6,7 @@ import {
   PatchError,
   SaveVerifyError,
   RELATIONSHIPS_NS,
+  chartPartsOf,
   decodeRange,
   entryNameOf,
   indexToCol,
@@ -1031,7 +1032,7 @@ export interface LoadedDrawings {
 export async function loadDrawings(base: Uint8Array, onYield?: SaveYieldHook): Promise<LoadedDrawings> {
   const out: LoadedDrawings = { sheets: new Map(), unreadable: new Set(), strayCharts: false };
   const zip = parseZip(base);
-  const stray = new Set(zip.entries.filter((e) => /^\/?xl\/(charts\/chart[^/]*\.xml$|chartsheets\/)/i.test(e.name)).map((e) => e.name));
+  const stray = new Set(await chartPartsOf(zip, onYield));
   out.strayCharts = stray.size > 0;
   if (!zip.entries.some((e) => /drawing/i.test(e.name))) return out;
   const pkg = await openXlsxPackage(zip, onYield);

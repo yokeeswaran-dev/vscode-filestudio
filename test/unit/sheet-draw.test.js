@@ -430,3 +430,69 @@ test('V3s: a chart reference or a place that did not follow is caught', async ()
     await assert.rejects(S.verifyXlsx(f.bytes, bad, f.ops, [], { deep: false }), /references of its charts|drawing anchors/);
   }
 });
+
+/** A saved workbook of charts() with chart1.xml under a name programs other than Excel can choose, and other changes. */
+async function renamedChart(extra = () => {}) {
+  const zip = await JSZip.loadAsync((await save(await charts())).bytes);
+  const xml = await zip.file('xl/charts/chart1.xml').async('string');
+  zip.remove('xl/charts/chart1.xml').file('xl/charts/graph1.xml', xml);
+  for (const part of ['[Content_Types].xml', 'xl/drawings/_rels/drawing1.xml.rels']) zip.file(part, (await zip.file(part).async('string')).replace('charts/chart1.xml', 'charts/graph1.xml'));
+  await extra(zip, async (part, edit) => zip.file(part, edit(await zip.file(part).async('string'))));
+  return open(new Uint8Array(await zip.generateAsync({ type: 'uint8array' })));
+}
+
+test('a chart part with another name than Excel gives it follows moved cells and renamed sheets too', async () => {
+  for (const intent of [line('insertRows', 0), { kind: 'sheetRename', sheetId: 's1', name: 'New' }]) {
+    const f = await renamedChart();
+    run(f, intent);
+    const g = await save(f);
+    assert.deepEqual([refs(g), refs(g, 's2')], [refs(f), refs(f, 's2')], intent.kind);
+    assert.notDeepEqual(refs(g), refs(await charts()), intent.kind);
+  }
+});
+
+test('a chart that cannot be read blocks moved cells whatever the name of its part', async () => {
+  const move = { kind: 'moveCells', sheetId: 's1', from: { r0: 0, c0: 0, r1: 1, c1: 1 }, r: 30, c: 0 };
+  const files = [
+    // In an AlternateContent: FileStudio does not read it (the chart of the other sheet is removed: no known chart is left).
+    (zip, edit) => edit('xl/drawings/drawing1.xml', (x) => x.replace('<xdr:graphicFrame', '<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="a"><xdr:graphicFrame').replace('</xdr:graphicFrame>', '</xdr:graphicFrame></mc:Choice></mc:AlternateContent>')),
+    // A new chart kind.
+    (zip, edit) => {
+      zip.file('xl/charts/other1.xml', '<cx:chartSpace xmlns:cx="http://schemas.microsoft.com/office/drawing/2014/chartex"/>');
+      return edit('[Content_Types].xml', (x) => x.replace('</Types>', '<Override PartName="/xl/charts/other1.xml" ContentType="application/vnd.ms-office.chartex+xml"/></Types>'));
+    },
+  ];
+  for (const [k, extra] of files.entries()) {
+    const f = await renamedChart(extra);
+    draw(f, { t: 'delete', key: views(f, 's2')[0].key }, 's2');
+    for (const intent of [line('insertRows', 0), { kind: 'sheetRename', sheetId: 's1', name: 'New' }, move]) assert.match(blocked(f, intent), /has charts that may use these cells/, `${k} ${intent.kind}`);
+    // The save refuses it on its own too.
+    if (k) await assert.rejects(S.buildXlsx(f.bytes, [{ kind: 'insertRows', sheet: 1, at: 0, count: 1 }]), /charts/);
+  }
+});
+
+test('a chart relationship with an encoded name, or one without its part, does not stop the save of moved cells', async () => {
+  for (const change of [(x) => x.replace('charts/chart1.xml', 'charts/%63hart1.xml'), (x) => x.replace('</Relationships>', '<Relationship Id="rId77" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart99.xml"/></Relationships>')]) {
+    const zip = await JSZip.loadAsync((await save(await charts())).bytes);
+    const part = 'xl/drawings/_rels/drawing1.xml.rels';
+    zip.file(part, change(await zip.file(part).async('string')));
+    const f = await open(new Uint8Array(await zip.generateAsync({ type: 'uint8array' })));
+    run(f, line('insertRows', 0));
+    assert.deepEqual(refs(await save(f)), refs(f));
+  }
+});
+
+test('an object only the drawing part knows (a linked picture, a diagram) blocks the rows under it in the edit, not in the save', async () => {
+  const f = await table();
+  draw(f, { t: 'addPicture', mime: 'image/png', data: PNG, name: '', place: place(20, 5, 24, 8) });
+  draw(f, { t: 'addChart', chart: 'line', range, place: place(2, 5, 14, 11) });
+  const bytes = (await save(f)).bytes;
+  for (const [change, word] of [[(x) => x.replace('r:embed', 'r:link'), 'picture'], [(x) => x.replace(/<xdr:pic>.*?<\/xdr:pic>/, '<xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="22" name="Diagram 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"/></a:graphic></xdr:graphicFrame>'), 'object']]) {
+    const zip = await JSZip.loadAsync(bytes);
+    zip.file('xl/drawings/drawing1.xml', change(await zip.file('xl/drawings/drawing1.xml').async('string')));
+    const g = await open(new Uint8Array(await zip.generateAsync({ type: 'uint8array' })));
+    assert.match(blocked(g, line('deleteRows', 18, 20)), new RegExp(`^An? ${word} is placed on rows 19-38\\.`));
+    run(g, line('insertRows', 0));
+    assert.deepEqual((await save(g)).model.drawingsOf('s1').map((it) => it.anchor.from.r), [21, 3]);
+  }
+});

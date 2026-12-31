@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
+const JSZip = require('jszip');
 
 const { T, host, extensionUri, token, writeTmp, lastOf, waitFor } = require('./load-host');
 
@@ -169,4 +170,28 @@ test('inserted rows move a chart and its data range; undo brings them back', asy
   assert.deepEqual(seen(moved), [3, 12, 'Data!A3:B6']);
   const back = await next(o.panel, () => o.events.at(-1).undo());
   assert.deepEqual(seen(back), [1, 10, 'Data!A1:B4']);
+});
+
+test('inserted rows and a chart: undo past a save, save again; revert shows the chart of the file', async () => {
+  const o = await openBook(await tableBytes());
+  const seen = (m) => [m.items[0].from.r, m.items[0].range];
+  const onDisk = async () => {
+    const zip = await JSZip.loadAsync(fs.readFileSync(o.uri.fsPath));
+    const text = (part) => zip.file(part).async('string');
+    return [Number(/<xdr:row>(\d+)/.exec(await text('xl/drawings/drawing1.xml'))[1]), /<c:val>.*?<c:f>([^<]*)/.exec(await text('xl/charts/chart1.xml'))[1]];
+  };
+  await next(o.panel, () => edit(o, { t: 'addChart', chart: 'column', range, place: place(1, 3, 10, 8) }).then(() => rows(o.panel)));
+  await o.provider.saveCustomDocument(o.doc, token);
+  await next(o.panel, () => edit(o, null, { kind: 'insertRows', sheetId: 's1', at: 0, count: 2 }));
+  await o.provider.saveCustomDocument(o.doc, token);
+  assert.deepEqual(await onDisk(), [3, 'Data!$B$4:$B$6']);
+  assert.deepEqual(seen(await next(o.panel, () => o.events.at(-1).undo())), [1, 'Data!A1:B4']);
+  await o.provider.saveCustomDocument(o.doc, token);
+  assert.deepEqual(await onDisk(), [1, 'Data!$B$2:$B$4']);
+  assert.deepEqual(seen(await next(o.panel, () => edit(o, null, { kind: 'insertRows', sheetId: 's1', at: 0, count: 1 }))), [2, 'Data!A2:B5']);
+  const back = await next(o.panel, async () => {
+    await o.provider.revertCustomDocument(o.doc, token);
+    rows(o.panel);
+  });
+  assert.deepEqual(seen(back), [1, 'Data!A1:B4']);
 });

@@ -12099,7 +12099,7 @@ function computeAxis(m: WorkbookModel, sheetId: SheetId, axis: 'row' | 'col', at
     if (a.to && n.to) moved.to = end(n.to);
     next.images.push({ ...img, anchor: moved });
   }
-  // The loop above has refused the pictures that cannot move; shapes are refused by the gate.
+  // Shapes are refused by the gate.
   const items = change.objects.find(([id, o]) => id === sheetId && o.drawings)?.[1].drawings ?? ob.drawings;
   if (items?.length) {
     next.drawings = items.map((it) => {
@@ -12112,6 +12112,10 @@ function computeAxis(m: WorkbookModel, sheetId: SheetId, axis: 'row' | 'col', at
         const sized = a.kind === 'twoCell' && a.to && (a.editAs === 'absolute' ? at <= (rows ? a.to.r : a.to.c) : a.editAs === 'oneCell' && insert && at > (rows ? a.from.r : a.from.c) && at <= (rows ? a.to.r : a.to.c));
         if (sized || (isShiftBlock(n) && n.block === 'anchor' && a.editAs === 'oneCell')) blocks.add('unsupported', `The chart “${it.name}” is set to keep its size when cells change. Make this change in Excel.`, order, cell);
         else if (isShiftBlock(n)) blocks.add(n.block === 'anchor' ? 'unsupported' : 'ref', n.block === 'anchor' ? `The chart “${it.name}” is placed on ${bandText(axis, at, count, true)}. Move or delete the chart first.` : PUSH_OFF_TEXT, order, cell);
+      } else if (a.from && isShiftBlock(n)) {
+        // Also what the loop above does not know (a linked picture, a diagram): the save would refuse it.
+        const word = it.kind === 'picture' ? 'picture' : 'object';
+        blocks.add(n.block === 'anchor' ? 'unsupported' : 'ref', n.block === 'anchor' ? `${word === 'picture' ? 'A' : 'An'} ${word} is placed on ${bandText(axis, at, count, true)}. Move or delete the ${word} first.` : PUSH_OFF_TEXT, [index, 4, a.from.r, a.from.c], `${q}!${indexToCol(a.from.c)}${a.from.r + 1}`);
       }
       return n === a || isShiftBlock(n) ? it : { ...it, anchor: { ...a, from: n.from, to: n.to } };
     });
@@ -21123,7 +21127,8 @@ async function scanLossyFeatures(data: Uint8Array): Promise<string[]> {
   const found = new Set<string>();
   const names = Object.keys(zip.files).filter((name) => !zip.files[name].dir);
   const has = (re: RegExp): boolean => names.some((name) => re.test(name.replace(/^\//, '')));
-  if (has(/^xl\/charts\/chart[^/]*\.xml$/i) || has(/^xl\/chartsheets\//i)) found.add(LOSSY.charts);
+  const types = (await zip.file('[Content_Types].xml')?.async('string')) ?? '';
+  if (has(/^xl\/charts\/chart[^/]*\.xml$/i) || has(/^xl\/chartsheets\//i) || CHART_TYPE_RE.test(types)) found.add(LOSSY.charts);
   // sheets that are not worksheets: ExcelJS loads neither, so they get no tab
   if (has(/^xl\/dialogsheets\//i)) found.add(LOSSY.dialogSheets);
   if (has(/^xl\/macrosheets\//i)) found.add(LOSSY.macroSheets);
@@ -25042,7 +25047,8 @@ const STRUCTURE_LOSSY_PARTS: readonly [RegExp, string][] = [
 ];
 
 /** The first such content of a package (its label), read by the save (buildStructureStage) and the planner's facts. */
-function structureLossyProblem(zip: ZipPackage): string | undefined {
+function structureLossyProblem(zip: ZipPackage, ctXml: string): string | undefined {
+  if (/\.(?:chartex|chartsheet)\+xml["']/i.test(ctXml)) return 'charts that FileStudio cannot read';
   for (const e of zip.entries) {
     const name = e.name.replace(/^\//, '');
     for (const [re, label] of STRUCTURE_LOSSY_PARTS) {
@@ -26119,16 +26125,27 @@ async function stageAxisOp(st: StructureStage, op: AxisPackageOp): Promise<void>
   rewriteDefinedNames(st, refOp);
 }
 
-const CHART_PART_RE = /^\/?xl\/charts\/chart[^/]*\.xml$/i;
+/** The content types of charts, new chart kinds and chart sheets. */
+const CHART_TYPE_RE = /\.(?:chart|chartex|chartsheet)\+xml["']/i;
+
+/** Every chart part and chart sheet of a package: by the names Excel gives them, and by content type (other programs choose the names). */
+async function chartPartsOf(zip: ZipPackage, onYield?: SaveYieldHook): Promise<string[]> {
+  const typed = new Set<string>();
+  for (const [tag] of ((await readPartText(zip, '[Content_Types].xml', onYield)) ?? '').matchAll(/<(?:[\w.-]+:)?Override\b[^>]*>/g)) {
+    const name = CHART_TYPE_RE.test(tag) ? entryNameOf(zip, resolvePartTarget('', xmlAttrText(parseXmlAttrs(tag), 'PartName') ?? '')) : undefined;
+    if (name) typed.add(name);
+  }
+  return zip.entries.map((e) => e.name).filter((n) => typed.has(n) || /^\/?xl\/(charts\/chart[^/]*\.xml$|chartsheets\/)/i.test(n));
+}
 
 /** The references of every chart after `refOp`; `skip`: parts that go with a deleted sheet. */
 async function rewriteCharts(st: StructureStage, refOp: RefOp, skip?: ReadonlySet<string>): Promise<void> {
-  for (const e of st.zip.entries) {
-    if (!CHART_PART_RE.test(e.name) || skip?.has(e.name)) continue;
-    const text = (await readPartText(st.zip, e.name, st.onYield)) ?? '';
-    const next = shiftChart(text, refOp, e.name);
-    if (isShiftBlock(next)) st.blocks.push(shiftError(next, `the chart ${e.name}`).message);
-    else if (next !== text) st.changes.set(e.name, [Buffer.from(next, 'utf8')]);
+  for (const name of await chartPartsOf(st.zip, st.onYield)) {
+    if (skip?.has(name)) continue;
+    const text = (await readPartText(st.zip, name, st.onYield)) ?? '';
+    const next = shiftChart(text, refOp, name);
+    if (isShiftBlock(next)) st.blocks.push(shiftError(next, `the chart ${name}`).message);
+    else if (next !== text) st.changes.set(name, [Buffer.from(next, 'utf8')]);
   }
 }
 
@@ -26562,7 +26579,7 @@ async function buildStructureStage(base: Uint8Array, op: PackageOp, onYield?: Sa
   const zip = parseZip(base);
   const pkg = await openXlsxPackage(zip, onYield);
   if (pkg.strict) throw new PatchError('it uses Strict Open XML');
-  const lossy = structureLossyProblem(zip);
+  const lossy = structureLossyProblem(zip, pkg.ctXml);
   if (lossy) throw new PatchError(`the workbook has ${lossy}; FileStudio cannot move their references yet`);
   const st: StructureStage = {
     zip, pkg, onYield, changes: new Map(), added: [], reserved, wbXml: pkg.wbXml, wbRelsXml: pkg.wbRelsXml, ctXml: pkg.ctXml, blocks: [],
@@ -26702,7 +26719,7 @@ export async function scanStructureFacts(
     if (found.size) positionContent.set(id, [...found]);
     if (filters) filterColumns.set(id, [...new Set(filters)].sort((a, b) => a - b));
   }
-  return { lossy: [...lossy], positionContent, filterColumns, largeSheets, workbookContent: structureLossyProblem(zip), sheetsWithRels, foreignRefs, pivotRanges, columnFormulas };
+  return { lossy: [...lossy], positionContent, filterColumns, largeSheets, workbookContent: structureLossyProblem(zip, pkg.ctXml), sheetsWithRels, foreignRefs, pivotRanges, columnFormulas };
 }
 
 // ===== XLSX SAVE =====
@@ -28453,7 +28470,8 @@ async function readReplayBook(zip: ZipPackage, pkg: XlsxPackage, cache: Readonly
         const drawing = resolvePartTarget(ref.part, rel.target);
         const chartRels = (await read(relsPartOf(drawing)))?.toString('utf8');
         for (const c of chartRels ? parseRels(chartRels) : []) {
-          if (!c.external && /\/chart$/.test(c.type)) sheet.charts.push(chartFormulas((await read(resolvePartTarget(drawing, c.target)))?.toString('utf8') ?? ''));
+          const part = !c.external && /\/chart$/.test(c.type) ? entryNameOf(zip, resolvePartTarget(drawing, c.target)) : undefined;
+          if (part) sheet.charts.push(chartFormulas((await read(part))?.toString('utf8') ?? ''));
         }
         continue;
       }
@@ -28843,7 +28861,7 @@ async function learnStructuralParts(zip: ZipPackage, pkg: XlsxPackage, ops: read
   }
   const app = await appPropsPath(zip, onYield);
   if (app) changed.add(app.toLowerCase());
-  for (const e of zip.entries) if (CHART_PART_RE.test(e.name)) changed.add(e.name.toLowerCase());
+  for (const name of await chartPartsOf(zip, onYield)) changed.add(name.toLowerCase());
   for (const op of ops) {
     if (op.kind !== 'sheetDelete') continue;
     const sheet = pkg.sheets.find((s) => s.sheetId === op.sheet);
@@ -30194,6 +30212,6 @@ export { chartRows, drawingRows, drawViews, loadDrawings, pictureUri, readChart,
 export type { ChartLegend, ChartType, DrawIntent, DrawItem, DrawPlace, DrawView } from './sheet-draw';
 // (0.2.5) For sheet-draw.ts, the part of this module that reads and writes pictures and charts.
 export {
-  RELATIONSHIPS_NS, decodeRange, entryNameOf, indexToCol, maskXmlMarkup, openXlsxPackage, parseRels, parseXmlAttrs, partSliceText, readPartText, relsPartOf, resolvePartTarget,
+  RELATIONSHIPS_NS, chartPartsOf, decodeRange, entryNameOf, indexToCol, maskXmlMarkup, openXlsxPackage, parseRels, parseXmlAttrs, partSliceText, readPartText, relsPartOf, resolvePartTarget,
   setXmlAttr, sheetLayout, sheetTailStart, startTagEnd, verifyXmlWellFormed, withStartTag, worksheetOf, xmlAttrText, xmlEscapeAttr, xmlEscapeText, xmlTopElements, xmlUnescape,
 };
