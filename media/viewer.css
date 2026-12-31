@@ -6186,6 +6186,39 @@ body:is(.vscode-dark, .vscode-high-contrast:not(.vscode-high-contrast-light)) .d
   background: color-mix(in srgb, var(--vscode-gitDecoration-deletedResourceForeground, #ad0707) 14%, var(--fs-paper));
   text-decoration: line-through;
 }
+.docx-edit .docx-page .docx-rev {
+  color: color-mix(in srgb, var(--vscode-gitDecoration-addedResourceForeground, #388a34) 75%, currentColor);
+  text-decoration: underline;
+}
+.docx-edit .docx-page .docx-rev-format {
+  text-decoration: underline dotted;
+}
+.docx-edit .docx-mark {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.docx-edit .docx-mark::before {
+  content: '\b6';
+  color: var(--vscode-gitDecoration-addedResourceForeground, #388a34);
+}
+.docx-edit .docx-mark[data-mark='del']::before {
+  color: var(--vscode-gitDecoration-deletedResourceForeground, #ad0707);
+  text-decoration: line-through;
+}
+.docx-edit [data-rev-para] {
+  box-shadow: -7px 0 0 -5px var(--vscode-gitDecoration-modifiedResourceForeground, #895503);
+}
+.docx-edit .docx-page [data-rev-row='ins'] > * {
+  background: color-mix(in srgb, var(--vscode-gitDecoration-addedResourceForeground, #388a34) 12%, var(--fs-paper));
+}
+.docx-edit .docx-page [data-rev-row='del'] > * {
+  background: color-mix(in srgb, var(--vscode-gitDecoration-deletedResourceForeground, #ad0707) 12%, var(--fs-paper));
+  text-decoration: line-through;
+}
+.docx-tracking del.docx-lock {
+  user-select: none; /* (the copied text is without it) */
+  -webkit-user-select: none;
+}
 .docx-edit .docx-hidden {
   text-decoration: underline dotted;
   opacity: 0.6;
@@ -6276,8 +6309,37 @@ body:is(.vscode-dark, .vscode-high-contrast:not(.vscode-high-contrast-light)) .d
   color: var(--fs-muted);
   font-size: 10pt;
 }
-.docx-edit .docx-page .docx-notes p {
-  margin-bottom: 2pt;
+.docx-edit .docx-note {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--fs-1);
+}
+.docx-edit .docx-note-text {
+  flex: 1;
+  min-width: 0;
+  padding: var(--fs-1);
+  border: 0;
+  border-radius: var(--fs-r-small);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.docx-edit .docx-note-text:hover {
+  background: var(--fs-mid);
+}
+.docx-edit .docx-note-text:focus-visible {
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
+}
+.docx-edit .docx-note-tools {
+  display: flex;
+}
+.docx-tools-off ~ .docx-body .docx-note-tools {
+  display: none;
 }
 .docx-hint {
   display: flex;
@@ -6426,6 +6488,9 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) ::highlight(docx-fin
 }
 .docx-comment-answer {
   margin-inline-start: var(--fs-4);
+}
+.docx-comment-done .docx-comment-text {
+  color: var(--fs-muted);
 }
 .docx-comment-text {
   white-space: pre-line;

@@ -1004,6 +1004,51 @@ test('comments: an answer and the parts of newer Word versions', async () => {
   assert.equal(s.view.comments.length, 3);
 });
 
+test('comments: reply in a document of an old Word, undo as one step, delete with its replies', async () => {
+  const s = session(await open());
+  await s.do({ kind: 'commentReply', id: '7', text: 'Yes,\ndone', author: 'Bob Ray' });
+  assert.deepEqual(s.view.comments.map((x) => [x.id, x.author, x.text, x.replyTo]), [['7', 'Ann', 'Please check', undefined], ['8', 'Bob Ray', 'Yes,\ndone', '7']]);
+  const files = await unzip((await save(s.engine)).bytes);
+  const doc = files['word/document.xml'].toString();
+  assert.deepEqual(marksOf(doc).filter((x) => /comment/.test(x)), ['7 commentRange Start', '8 commentRange Start', '7 commentRange End', '7 commentReference ', '8 commentRange End', '8 commentReference ']);
+  const ex = files['word/commentsExtended.xml'].toString();
+  const [, top, answer, parent] = /<w15:commentEx w15:paraId="(\w{8})" w15:done="0"\/><w15:commentEx w15:paraId="(\w{8})" w15:paraIdParent="(\w{8})" w15:done="0"\/>/.exec(ex);
+  assert.equal(parent, top);
+  assert.match(files['word/comments.xml'].toString(), new RegExp(`w14:paraId="${top}".*w14:paraId="${answer}"`));
+  assert.match(files['[Content_Types].xml'].toString(), /commentsExtended\+xml/);
+  assert.match(files['word/_rels/document.xml.rels'].toString(), /Type="http:\/\/schemas.microsoft.com\/office\/2011\/relationships\/commentsExtended"/);
+  await s.do({ kind: 'commentReply', id: '8', text: 'A reply to a reply stands in the same thread', author: 'Ann' });
+  assert.equal(s.view.comments[2].replyTo, '7');
+  assert.equal((await open(new Uint8Array((await save(s.engine)).bytes))).model().comments[2].replyTo, '7');
+  await s.do({ kind: 'commentDelete', id: '8' });
+  assert.deepEqual(s.view.comments.map((x) => x.id), ['7', '9']);
+  await s.do({ kind: 'commentDelete', id: '7' });
+  assert.equal(s.view.comments.length, 0);
+  while (s.steps.length) await s.undo();
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+});
+
+test('comments: resolve and open again, with the whole thread', async () => {
+  const s = session(await open(await threads()));
+  await s.do({ kind: 'commentDone', id: '2', done: true });
+  assert.deepEqual(s.view.comments.map((x) => x.done), [true, true, undefined]);
+  assert.equal((await s.xml('word/commentsExtended.xml')).match(/w15:done="1"/g).length, 2);
+  assert.equal((await open(new Uint8Array((await save(s.engine)).bytes))).model().comments[0].done, true);
+  assert.equal(await s.do({ kind: 'commentDone', id: '1', done: true }), null);
+  await s.do({ kind: 'commentDone', id: '1', done: false });
+  assert.deepEqual(s.view.comments.map((x) => x.done), [undefined, undefined, undefined]);
+  await s.do({ kind: 'commentReply', id: '1', text: 'More', author: 'Bob' });
+  assert.deepEqual(marksOf(await s.xml()).slice(0, 9), ['1 commentRange Start', '2 commentRange Start', '4 commentRange Start', '1 commentRange End', '1 commentReference ', '2 commentRange End', '2 commentReference ', '4 commentRange End', '4 commentReference ']);
+  const old = session(await open());
+  await old.do({ kind: 'commentDone', id: '7', done: true });
+  assert.equal(old.view.comments[0].done, true);
+  await assert.rejects(old.do({ kind: 'commentDone', id: '99', done: true }), { code: 'invalid' });
+  await assert.rejects(old.do({ kind: 'commentReply', id: '7', text: ' ', author: 'B' }), { code: 'invalid' });
+  assert.throws(() => old.engine.parse({ kind: 'commentDone', id: '7', done: 'yes' }), { code: 'invalid' });
+  const broken = session(await open(await threads({ broken: '<w15:commentsEx' })));
+  await assert.rejects(broken.do({ kind: 'commentReply', id: '1', text: 'x', author: 'A' }), { code: 'blocked' });
+});
+
 test('comments: what cannot be changed', async () => {
   let s = session(await open(await threads({ rich: field('DATE', t('today')) })));
   assert.equal(s.view.comments[2].fixed, true);
@@ -1103,6 +1148,7 @@ async function randomOp(engine, r) {
       { kind: 'formatPaste', brush: await engine.read({ kind: 'formatCopy', from, to }), from: { p: list[0].id, o: 0 }, to, ...(r.chance(0.5) ? { click: true } : {}) },
       { kind: 'commentAdd', from, to, text: r.pick(['Note', 'a\nb', '<&>']), author: 'Fuzz' },
       { kind: 'commentAdd', from, to, text: 'Other', author: 'Fuzz' },
+      ...(comments.length ? [{ kind: 'commentReply', id: r.pick(comments).id, text: 'Answer', author: 'Fuzz' }, { kind: 'commentDone', id: r.pick(comments).id, done: r.chance(0.6) }] : []),
       ...(own.length ? [{ kind: 'commentDelete', id: r.pick(own).id }, { kind: 'commentSet', id: r.pick(own).id, text: r.pick(['Note 2', 'b', 'a\nx\nb']) }] : []),
     ]);
   }
@@ -1115,8 +1161,20 @@ async function randomOp(engine, r) {
     case 9: return { kind: 'list', ps, list: r.pick(['bullet', 'number', 'none']), ...(r.chance(0.3) ? { start: r.pick(['new', 'continue']) } : {}) };
     case 10: return { kind: 'replaceAll', find: r.pick(['e', 'text', 'one', ' ']), replace: r.pick(['', 'E', 'long text']) };
     case 11: return tcs.length && r.chance(0.8) ? { kind: 'tableEdit', cell: r.pick(tcs), what: r.pick(['rowBefore', 'rowAfter', 'rowDelete', 'colBefore', 'colAfter', 'colDelete', 'tableDelete']) } : { kind: 'tableInsert', at: from, rows: 1 + r.int(3), cols: 1 + r.int(3) };
-    case 12: return { kind: 'pictureInsert', at: from, data: PNG, width: 10 + r.int(100) };
-    case 13: return { kind: 'link', from, to, url: r.pick([null, 'https://example.com/', '#between']) };
+    case 12: {
+      const notes = engine.model().notes.filter((n) => /^(A note|a\nb)/.test(n.text));
+      if (r.chance(0.4)) return r.pick([...['page', 'pages', 'date'].map((field) => ({ kind: 'fieldInsert', at: from, field })), { kind: 'fieldDelete', at: from }, { kind: 'contents', what: r.pick(['insert', 'update', 'delete']), at: from }]);
+      if (r.chance(0.5)) return r.pick([{ kind: 'noteAdd', at: from, note: r.pick(['footnote', 'endnote']), text: r.pick(['A note', 'a\nb']) }, ...(notes.length ? [{ kind: 'noteSet', id: r.pick(notes).id, text: 'A note 2' }, { kind: 'noteDelete', id: r.pick(notes).id }] : [])]);
+    }
+    // falls through
+    case -1: return { kind: 'pictureInsert', at: from, data: PNG, width: 10 + r.int(100) };
+    case 13: {
+      const para = () => ({ runs: [{ text: r.pick(['pasted', '', 'two\vlines']), ...(r.chance(0.5) ? { format: { bold: true, size: 9 } } : {}), ...(r.chance(0.2) ? { url: 'https://example.com/p' } : {}) }, { text: ' x' }], ...(r.chance(0.2) ? { style: 'heading2' } : {}), ...(r.chance(0.3) ? { list: { kind: r.pick(['bullet', 'number']), level: r.int(3), ...(r.chance(0.3) ? { first: true } : {}) } } : {}) });
+      const tbl = () => ({ rows: Array.from({ length: 1 + r.int(3) }, () => ({ cells: Array.from({ length: 1 + r.int(3) }, () => ({ paras: [para()], ...(r.chance(0.2) ? { cols: 2 } : {}), ...(r.chance(0.2) ? { rows: 2 } : {}) })) })) });
+      if (r.chance(0.5)) return { kind: 'paste', from, to: r.chance(0.5) ? from : to, blocks: Array.from({ length: 1 + r.int(4) }, () => (r.chance(0.2) ? tbl() : para())) };
+    }
+    // falls through
+    case -2: return { kind: 'link', from, to, url: r.pick([null, 'https://example.com/', '#between']) };
     case 14: return r.pick([{ kind: 'pageBreak', at: from }, { kind: 'line', at: from }]);
     default: return r.pick([{ kind: 'headerAdd', which: 'footer' }, { kind: 'headerAdd', which: 'header' }, { kind: 'revision', what: r.pick(['accept', 'reject']) }]);
   }
@@ -1144,12 +1202,23 @@ async function fuzz(base, seed, count, out) {
   const s = session(await open(base));
   const first = await s.xml();
   const ownIds = new Set(marksOf(first).filter((m) => m.includes('comment')).map((m) => m.split(' ')[0]));
-  const kept = (xml) => KEEP.map((k) => xml.split(k).length - (k === '<w:sectPr>' && !xml.includes(k) ? 0 : 1));
+  const newNotes = () => new Set(s.engine.model().notes.filter((n) => /^(A note|a\nb)/.test(n.text)).map((n) => n.id));
+  // Every second document gets and loses page numbers, dates and a table of contents: only its other fields are counted.
+  const fields = seed % 2 === 1;
+  const own = /<w:fldChar w:fldCharType="begin"[^>]*\/>(?=(?:(?!w:fldCharType)[\s\S])*?<w:instrText[^>]*>\s*(PAGE|NUMPAGES|DATE|TOC|PAGEREF)\b)/g;
+  const kept = (all) => KEEP.map((k) => {
+    const mine = newNotes();
+    if (fields && k === 'w:fldCharType="end"') return;
+    if (fields) all = all.replace(own, '').replace(/<w:sdt><w:sdtPr><w:id w:val="\d+"\/><w:docPartObj>/g, '');
+    const xml = all.replace(/<w:footnoteReference w:id="(\d+)"\/>/g, (m, id) => (mine.has(`footnote:${id}`) ? '' : m));
+    return xml.split(k).length - (k === '<w:sectPr>' && !xml.includes(k) ? 0 : 1);
+  });
   let done = 0;
   const log = [];
   try {
     for (let i = 0; i < count; i++) {
       const op = await randomOp(s.engine, r);
+      if (!fields && /^(field|contents)/.test(op.kind)) continue;
       log.push(op);
       let step = null;
       try {
@@ -1204,4 +1273,505 @@ test('fuzz: random edits, undo all, redo all', async () => {
   let done = 0;
   for (let i = 0; i < runs; i++) done += await fuzz(files[i % files.length], seed + i, 30, process.env.FS_DOCX_OUT);
   assert.ok(done > runs * 10, `${done} edits were made`);
+});
+
+// ----- track changes -----
+
+const { DOMParser } = require('@xmldom/xmldom');
+
+/** The body as a reader of the file sees it: per paragraph the format, the texts with their format, the links and pictures. */
+async function canon(engine) {
+  const xml = (await unzip((await save(engine)).bytes))['word/document.xml'].toString();
+  const dom = new DOMParser().parseFromString(xml, 'text/xml');
+  const out = [];
+  const els = (n) => Array.from(n.childNodes).filter((c) => c.nodeType === 1);
+  const flat = (n) => String(n).replace(/ xmlns:\w+="[^"]*"/g, '');
+  const para = (p) => {
+    const runs = [];
+    const add = (key, text) => (runs.length && runs[runs.length - 1][0] === key ? (runs[runs.length - 1][1] += text) : runs.push([key, text]));
+    let pPr = '';
+    const walk = (n, link) => {
+      for (const c of els(n)) {
+        if (c.nodeName === 'w:pPr') pPr = els(c).filter((x) => x.nodeName !== 'w:rPr').map(flat).sort().join('');
+        else if (c.nodeName === 'w:r') {
+          const pr = els(c).find((x) => x.nodeName === 'w:rPr');
+          const key = `${link}|${pr ? els(pr).map(flat).sort().join('') : ''}`;
+          for (const x of els(c)) if (!/^w:(rPr|commentReference|lastRenderedPageBreak)$/.test(x.nodeName)) add(key, x.nodeName === 'w:t' ? x.textContent : `[${flat(x)}]`);
+        } else if (/^w:(hyperlink|smartTag|sdt|sdtContent|ins|del)$/.test(c.nodeName)) walk(c, c.nodeName === 'w:hyperlink' ? flat(c).split('>')[0] : link);
+      }
+    };
+    walk(p, '');
+    out.push([pPr, ...runs.filter(([, x]) => x)]);
+  };
+  const blocks = (n) => {
+    for (const c of els(n)) {
+      if (c.nodeName === 'w:p') para(c);
+      else if (c.nodeName === 'w:tr') out.push('row'), blocks(c);
+      else if (c.nodeName !== 'w:sectPr') blocks(c);
+    }
+  };
+  blocks(dom.documentElement);
+  return out;
+}
+/** The text that stays when every change is accepted / rejected, one string per paragraph. */
+async function settled(engine, what) {
+  const copy = session(await open(new Uint8Array((await save(engine)).bytes)));
+  if (copy.view.revisions) await copy.do({ kind: 'revision', what });
+  assert.equal(copy.engine.model().revisions, 0, `nothing tracked is left after ${what}`);
+  return copy;
+}
+const tracked = async (o) => {
+  const s = session(await open(o));
+  await s.engine.read({ kind: 'author', name: 'Zoë & "Co"' });
+  s.view.author = 'Zoë & "Co"';
+  await s.do({ kind: 'track', on: true });
+  return s;
+};
+/** Accept all gives `now`, reject all gives the document before. */
+async function both(s, now, before) {
+  assert.deepEqual((await settled(s.engine, 'accept')).texts(), now, 'accept all');
+  assert.deepEqual((await settled(s.engine, 'reject')).texts(), before, 'reject all');
+}
+const plain = (...list) => ({ bare: true, body: list.map((x) => (x.startsWith('<') ? x : p(t(x)))).join('') });
+
+test('track: the switch is a step, stands in the settings, and is on again after opening', async () => {
+  const s = session(await open());
+  assert.equal(s.view.track, false);
+  await s.do({ kind: 'track', on: true });
+  assert.equal(s.view.track, true);
+  assert.match(await s.xml('word/settings.xml'), /<w:trackRevisions\/><w:footnotePr>/);
+  const again = await open(new Uint8Array((await save(s.engine)).bytes));
+  assert.equal(again.model().track, true);
+  await s.do({ kind: 'track', on: false });
+  assert.doesNotMatch(await s.xml('word/settings.xml'), /trackRevisions/);
+  await s.undo();
+  await s.undo();
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+  const bare = session(await open(plain('one')));
+  await bare.do({ kind: 'track', on: true });
+  assert.match(await bare.xml('word/settings.xml'), /<w:trackRevisions\/>/);
+});
+
+test('track: typed, deleted and replaced text; the author; own text goes without a trace', async () => {
+  const s = await tracked(plain('Hello big world'));
+  const [a] = paras(s.engine);
+  const pos = (o) => ({ p: a.id, o });
+  await s.do(type(pos(5), ' my'));
+  await s.do(type(pos(8), ' own'));
+  let xml = await s.xml();
+  assert.equal(xml.match(/<w:ins /g).length, 1, 'typing goes on in the same insertion');
+  assert.match(xml, /<w:ins w:id="\d+" w:author="Zoë &amp; &quot;Co&quot;" w:date="[\dT:-]+Z">/);
+  await s.do(type(pos(8), '', pos(12)));
+  assert.doesNotMatch(await s.xml(), /<w:del /, 'an own insertion leaves nothing');
+  await s.do(type(at(s.engine, 'big').from, 'small', at(s.engine, 'big').to));
+  xml = await s.xml();
+  assert.match(xml, /<w:delText[^>]*>big<\/w:delText>/);
+  assert.match(xml, />small<\/w:t><\/w:r><\/w:ins><w:del /, 'the new text stands before the deleted text');
+  await both(s, ['Hello my small world'], ['Hello big world']);
+  await s.do(type(pos(0), '', pos(paras(s.engine)[0].n)));
+  assert.equal(paras(s.engine)[0].n, 1, 'one deletion');
+  await both(s, [''], ['Hello big world']);
+  while (s.steps.length) await s.undo();
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+});
+
+test('track: Enter, joined paragraphs, several lines', async () => {
+  const s = await tracked(plain('one two', 'three', 'four'));
+  await s.do(type(at(s.engine, ' two').from, '\n'));
+  await both(s, ['one', ' two', 'three', 'four'], ['one two', 'three', 'four']);
+  await s.do(type(at(s.engine, 'one').to, '', at(s.engine, ' two').from));
+  assert.doesNotMatch(await s.xml(), /<w:(ins|del) /, 'the own Enter is gone again');
+  await s.do(type(at(s.engine, 'one two').to, '', at(s.engine, 'three').from));
+  assert.equal(paras(s.engine).length, 3, 'the deleted paragraph mark stays');
+  await both(s, ['one twothree', 'four'], ['one two', 'three', 'four']);
+  await s.do(type(at(s.engine, 'ree').from, 'A\nB\nC', at(s.engine, 'four').to));
+  await both(s, ['one twothA', 'B', 'C'], ['one two', 'three', 'four']);
+});
+
+test('track: Enter at the end of a heading, also of the last paragraph', async () => {
+  for (const more of ['', p(t('after'))]) {
+    const s = await tracked({ body: p(t('Head'), '<w:pStyle w:val="berschrift1"/>') + more });
+    const step = await s.do(type(at(s.engine, 'Head').to, '\n'));
+    await s.do(type(step.change.caret, 'text'));
+    const [accept, reject] = [await settled(s.engine, 'accept'), await settled(s.engine, 'reject')];
+    assert.deepEqual(accept.texts(), ['Head', 'text', ...(more ? ['after'] : [])]);
+    assert.match(paras(accept.engine)[0].attrs, /heading1/);
+    assert.match(paras(accept.engine)[1].attrs, /data-style="normal"/);
+    assert.deepEqual(reject.texts(), ['Head', ...(more ? ['after'] : [])]);
+    assert.match(paras(reject.engine)[0].attrs, /heading1/);
+  }
+});
+
+test('track: formats of text and of paragraphs, lists, case, replace all', async () => {
+  const s = await tracked(plain('one two one', 'item'));
+  const before = await canon(s.engine);
+  await s.do({ kind: 'format', ...at(s.engine, 'two'), set: { bold: true } });
+  assert.match(await s.xml(), /<w:b\/>(<w:bCs\/>)?<w:rPrChange [^>]*><w:rPr\/><\/w:rPrChange>/);
+  assert.match(paras(s.engine)[0].html, /data-rev="format"/);
+  await s.do({ kind: 'para', ps: [paras(s.engine)[0].id], set: { align: 'center' } });
+  await s.do({ kind: 'list', ps: [paras(s.engine)[1].id], list: 'bullet' });
+  assert.match(paras(s.engine)[1].attrs, /data-rev-para/);
+  await s.do({ kind: 'case', ...at(s.engine, 'item'), mode: 'upper' });
+  await s.do({ kind: 'replaceAll', find: 'one', replace: '1' });
+  const accept = await settled(s.engine, 'accept');
+  assert.deepEqual(accept.texts(), ['1 two 1', 'ITEM']);
+  assert.match(await accept.xml(), /<w:b\/>/);
+  assert.match(await accept.xml(), /<w:jc w:val="center"\/>/);
+  assert.match(await accept.xml(), /<w:numPr>/);
+  assert.deepEqual(await canon((await settled(s.engine, 'reject')).engine), before);
+  // Back by hand = no change.
+  await s.do({ kind: 'para', ps: [paras(s.engine)[0].id], set: { align: null } });
+  assert.doesNotMatch(paras(s.engine)[0].attrs, /data-rev-para/);
+});
+
+test('track: tables, links, pictures', async () => {
+  const s = await tracked({ body: p(t('start here')) + table([cell(p(t('a'))) + cell(p(t('b'))), cell(p(t('c'))) + cell(p(t('d')))], 2) + p(t('end')) });
+  const before = await canon(s.engine);
+  const tc = () => cells(s.engine);
+  await s.do({ kind: 'tableEdit', cell: tc()[0], what: 'rowAfter' });
+  await s.do({ kind: 'tableEdit', cell: tc()[4], what: 'rowDelete' });
+  assert.match(s.engine.model().parts[0].blocks[1].html, /data-rev-row="ins"[^]*data-rev-row="del"/);
+  await assert.rejects(s.do({ kind: 'tableEdit', cell: tc()[0], what: 'colAfter' }), { code: 'blocked' });
+  await s.do({ kind: 'link', ...at(s.engine, 'here'), url: 'https://example.com/' });
+  await s.do({ kind: 'pictureInsert', at: at(s.engine, 'end').to, data: PNG });
+  await s.do({ kind: 'tableInsert', at: at(s.engine, 'end').from, rows: 1, cols: 1 });
+  const accept = await settled(s.engine, 'accept');
+  assert.deepEqual(accept.texts(), ['start here', 'a', 'b', '', '', 'end\ufffc', '', '']);
+  assert.deepEqual(await canon((await settled(s.engine, 'reject')).engine), before);
+  await s.do({ kind: 'tableEdit', cell: tc()[0], what: 'tableDelete' });
+  assert.deepEqual((await settled(s.engine, 'accept')).texts(), ['start here', 'end\ufffc', '', '']);
+  assert.deepEqual(await canon((await settled(s.engine, 'reject')).engine), before);
+});
+
+test('track: one change at its place is accepted or rejected', async () => {
+  const s = await tracked(plain('one two three', 'four'));
+  await s.do(type(at(s.engine, 'two').from, 'NEW ', at(s.engine, 'two').from));
+  await s.do({ kind: 'format', ...at(s.engine, 'three'), set: { italic: true } });
+  await s.do(type(at(s.engine, 'two').from, '', at(s.engine, 'two').to));
+  await s.do(type(at(s.engine, 'four').to, '\n'));
+  const go = async (what, pos) => { await s.do({ kind: 'revision', what, at: pos }); };
+  await go('reject', at(s.engine, 'NEW').from);
+  assert.deepEqual(s.texts().slice(0, 1), ['one \ufffc three']);
+  await go('accept', at(s.engine, 'hree').from);
+  assert.match(await s.xml(), /<w:i\/>/);
+  assert.doesNotMatch(await s.xml(), /rPrChange/);
+  await go('reject', { p: paras(s.engine)[0].id, o: 4 });
+  assert.deepEqual(s.texts(), ['one two three', 'four', '']);
+  await go('reject', at(s.engine, 'four').to);
+  assert.deepEqual(s.texts(), ['one two three', 'four']);
+  assert.equal(s.engine.model().revisions, 0);
+  await assert.rejects(s.do({ kind: 'revision', what: 'accept', at: at(s.engine, 'one').from }), { code: 'invalid' });
+});
+
+test('track: switched off, a document with changes behaves as before', async () => {
+  const base = await makeDocx();
+  const e = await open(base);
+  assert.doesNotMatch(e.model().parts[0].blocks.map((b) => b.html).join(''), /data-rev|data-mark/);
+  const s = session(e);
+  await s.do(type(at(e, 'Plain').to, '!'));
+  assert.equal((await s.xml()).match(/<w:ins /g).length, 1);
+});
+
+test('notes: add, change and delete footnotes and endnotes; the numbers follow', async () => {
+  const s = session(await open());
+  assert.deepEqual(s.view.notes.map((n) => [n.id, n.n, n.text]), [['footnote:2', '1', 'The note.']]);
+  const step = await s.do({ kind: 'noteAdd', at: at(s.engine, 'Plain text').to, note: 'footnote', text: 'New <one>\nsecond line' });
+  assert.deepEqual(step.change.caret, { p: at(s.engine, 'Plain text').to.p, o: 11 });
+  assert.deepEqual(s.view.notes.map((n) => [n.id, n.n, n.text, n.p]), [['footnote:3', '1', 'New <one>\nsecond line', step.change.caret.p], ['footnote:2', '2', 'The note.', paras(s.engine)[2].id]]);
+  let xml = await s.xml('word/footnotes.xml');
+  assert.match(xml, /<w:footnote w:id="3"><w:p><w:pPr><w:pStyle w:val="FootnoteText"\/><\/w:pPr><w:r><w:rPr><w:rStyle w:val="FootnoteReference"\/><\/w:rPr><w:footnoteRef\/><\/w:r><w:r><w:t xml:space="preserve"> New &lt;one&gt;<\/w:t><\/w:r><\/w:p>/);
+  assert.match(await s.xml(), /Plain text<\/w:t><\/w:r><w:r><w:rPr><w:rStyle w:val="FootnoteReference"\/><\/w:rPr><w:footnoteReference w:id="3"\/><\/w:r>/);
+  assert.match(await s.xml('word/styles.xml'), /<w:name w:val="footnote text"\/>.*<w:name w:val="footnote reference"\/>/s);
+  await s.do({ kind: 'noteSet', id: 'footnote:3', text: 'New two' });
+  xml = await s.xml('word/footnotes.xml');
+  assert.match(xml, /<w:footnoteRef\/><\/w:r><w:r><w:t xml:space="preserve"> New two</);
+  assert.doesNotMatch(xml, /second line/);
+  await s.do({ kind: 'noteSet', id: 'footnote:2', text: 'The old note.' });
+  assert.equal(await s.do({ kind: 'noteSet', id: 'footnote:2', text: 'The old note.' }), null);
+  const files = await unzip((await save(s.engine)).bytes);
+  assert.ok(!files['word/endnotes.xml']);
+  await s.do({ kind: 'noteAdd', at: at(s.engine, 'Plain').from, note: 'endnote', text: 'End' });
+  const more = await unzip((await save(s.engine)).bytes);
+  assert.match(more['word/endnotes.xml'].toString(), /w:type="separator" w:id="-1".*w:type="continuationSeparator" w:id="0".*<w:endnote w:id="1">/);
+  assert.match(more['[Content_Types].xml'].toString(), /endnotes\+xml/);
+  assert.equal(s.view.notes.find((n) => n.kind === 'endnote').n, 'i');
+  await s.do({ kind: 'noteDelete', id: 'footnote:3' });
+  assert.doesNotMatch(await s.xml(), /footnoteReference w:id="3"/);
+  assert.doesNotMatch(await s.xml('word/footnotes.xml'), /w:id="3"/);
+  assert.deepEqual(s.view.notes.map((n) => n.id).sort(), ['endnote:1', 'footnote:2']);
+  while (s.steps.length) await s.undo();
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+});
+
+test('notes: in a document without any; what is refused', async () => {
+  const s = session(await open({ bare: true, body: p(t('only')) }));
+  const pos = { p: paras(s.engine)[0].id, o: 4 };
+  await s.do({ kind: 'noteAdd', at: pos, note: 'footnote', text: 'x' });
+  assert.equal((await open(new Uint8Array((await save(s.engine)).bytes))).model().notes[0].text, 'x');
+  await assert.rejects(s.do({ kind: 'noteAdd', at: pos, note: 'footnote', text: ' ' }), { code: 'invalid' });
+  await assert.rejects(s.do({ kind: 'noteDelete', id: 'footnote:9' }), { code: 'invalid' });
+  await assert.rejects(s.do({ kind: 'noteDelete', id: 'x' }), { code: 'invalid' });
+  assert.throws(() => s.engine.parse({ kind: 'noteAdd', at: pos, note: 'side', text: 'x' }), { code: 'invalid' });
+  const full = session(await open());
+  const head = full.engine.model().parts.find((x) => x.kind === 'header').part;
+  await assert.rejects(full.do({ kind: 'noteAdd', at: at(full.engine, 'Header', head).from, note: 'footnote', text: 'x' }), { code: 'blocked' });
+  // A note with a field or a comment.
+  const note = (id, type, inner) => `<w:footnote ${type && `w:type="${type}" `}w:id="${id}">${p(inner)}</w:footnote>`;
+  const rich = session(await open({ parts: { 'word/footnotes.xml': `${HEAD}<w:footnotes ${NS}>${note(0, 'separator', '<w:r><w:separator/></w:r>')}${note(2, '', `<w:r><w:footnoteRef/></w:r>${t(' see ')}${field('DATE', t('today'))}<w:r><w:commentReference w:id="7"/></w:r>`)}</w:footnotes>` } }));
+  assert.equal(rich.view.notes[0].fixed, true);
+  await assert.rejects(rich.do({ kind: 'noteSet', id: 'footnote:2', text: 'x' }), { code: 'blocked' });
+  await assert.rejects(rich.do({ kind: 'noteDelete', id: 'footnote:2' }), { code: 'blocked' });
+});
+
+test('notes: with Track changes the mark is the change; the text of a note is not', async () => {
+  const s = await tracked();
+  await s.do({ kind: 'noteAdd', at: at(s.engine, 'Plain').to, note: 'footnote', text: 'mine' });
+  assert.match(await s.xml(), /<w:ins [^>]*><w:r><w:rPr><w:rStyle w:val="FootnoteReference"\/><\/w:rPr><w:footnoteReference w:id="3"\/>/);
+  await assert.rejects(s.do({ kind: 'noteSet', id: 'footnote:2', text: 'x' }), { code: 'blocked' });
+  await s.do({ kind: 'noteDelete', id: 'footnote:2' });
+  assert.match(await s.xml(), /<w:del [^>]*><w:r><w:rPr>.{0,60}<\/w:rPr><w:footnoteReference w:id="2"\/>/);
+  assert.match(await s.xml('word/footnotes.xml'), /The note/);
+  const [yes, no] = [await settled(s.engine, 'accept'), await settled(s.engine, 'reject')];
+  assert.deepEqual(yes.view.notes.map((n) => n.id), ['footnote:3']);
+  assert.doesNotMatch(await yes.xml('word/footnotes.xml'), /The note/);
+  assert.deepEqual(no.view.notes.map((n) => n.id), ['footnote:2']);
+  assert.doesNotMatch(await no.xml('word/footnotes.xml'), /mine/);
+  await s.do({ kind: 'noteDelete', id: 'footnote:3' });
+  assert.doesNotMatch(await s.xml('word/footnotes.xml'), /mine/);
+});
+
+const run$ = (text, format, url) => ({ text, ...(format ? { format } : {}), ...(url ? { url } : {}) });
+const pasted = (...blocks) => blocks.map((b) => (typeof b === 'string' ? { runs: [run$(b)] } : b));
+const whole$ = (engine) => ({ from: { p: paras(engine)[0].id, o: 0 }, to: { p: paras(engine).at(-1).id, o: paras(engine).at(-1).n } });
+
+test('paste with format: words into a line keep their format, the line keeps its own', async () => {
+  const s = session(await open({ body: p(t('one three'), '<w:pStyle w:val="berschrift1"/>') + p(t('end')) }));
+  const pos = at(s.engine, 'three').from;
+  const step = await s.do({ kind: 'paste', from: pos, to: pos, blocks: [{ style: 'quote', align: 'center', runs: [run$('b', { bold: true, color: 'FF0000' }), run$('\nlink', undefined, 'https://example.com/x'), run$(' ')] }] });
+  assert.deepEqual(step.change.caret, { p: pos.p, o: pos.o + 7 });
+  assert.deepEqual(s.texts(), ['one b\vlink three', 'end']);
+  assert.match(paras(s.engine)[0].attrs, /heading1/);
+  assert.doesNotMatch(paras(s.engine)[0].attrs, /center/);
+  const xml = await s.xml();
+  assert.match(xml, /<w:color w:val="FF0000"\/><\/w:rPr><w:t>b</);
+  assert.match(xml, /<w:hyperlink r:id="\w+" w:history="1">/);
+  await s.undo();
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+});
+
+test('paste with format: headings, lists with levels, alignment; the text around it keeps its format', async () => {
+  const s = session(await open(plain('one two', 'end')));
+  const pos = at(s.engine, ' two').from;
+  await s.do({ kind: 'paste', from: pos, to: pos, blocks: pasted('A', { style: 'heading2', runs: [run$('Head')] }, { runs: [run$('mid')], align: 'right' },
+    { runs: [run$('x')], list: { kind: 'number', level: 0, first: true } }, { runs: [run$('y')], list: { kind: 'bullet', level: 1 } }, { runs: [run$('z')], list: { kind: 'number', level: 0 } },
+    { runs: [run$('new')], list: { kind: 'number', level: 0, first: true } }, 'B') });
+  assert.deepEqual(s.texts(), ['oneA', 'Head', 'mid', 'x', 'y', 'z', 'new', 'B two', 'end']);
+  const look = paras(s.engine).map((x) => [/data-style="(\w+)"/.exec(x.attrs)[1], /data-label="([^"]*)"/.exec(x.attrs)?.[1], /text-align:(\w+)/.exec(x.attrs)?.[1]]);
+  assert.deepEqual(look.map((x) => x[0]), ['normal', 'heading2', 'normal', 'ListParagraph', 'ListParagraph', 'ListParagraph', 'ListParagraph', 'normal', 'normal']);
+  assert.deepEqual([look[3][1], look[5][1], look[6][1]], ['1.', '2.', '1.']);
+  assert.match(paras(s.engine)[4].attrs, /data-list="bullet" data-level="1"/);
+  assert.equal(look[2][2], 'right');
+  await save(s.engine);
+  // Into a heading: normal text stays normal text.
+  const h = session(await open({ body: p(t('Head'), '<w:pStyle w:val="berschrift1"/>') + p('') }));
+  const end = at(h.engine, 'Head').to;
+  await h.do({ kind: 'paste', from: end, to: end, blocks: pasted('!', 'text') });
+  assert.deepEqual(paras(h.engine).map((x) => /data-style="(\w+)"/.exec(x.attrs)[1]), ['heading1', 'normal', 'normal']);
+});
+
+test('paste with format: tables with merged cells, alone, side by side and between text', async () => {
+  const s = session(await open(plain('one two')));
+  const c = (text, o) => ({ paras: text === null ? [] : [{ runs: [run$(text)] }], ...o });
+  const tbl = { rows: [{ cells: [c('A', { cols: 2 }), c('B', { rows: 2 })] }, { cells: [c('C'), { paras: [{ runs: [run$('D', { bold: true })], align: 'center' }, { runs: [run$('item')], list: { kind: 'bullet', level: 0, first: true } }] }] }] };
+  const pos = at(s.engine, ' two').from;
+  await s.do({ kind: 'paste', from: pos, to: pos, blocks: [tbl, tbl] });
+  assert.deepEqual(s.texts(), ['one', 'A', 'B', 'C', 'D', 'item', '', 'A', 'B', 'C', 'D', 'item', ' two']);
+  const html = s.engine.model().parts[0].blocks[1].html;
+  assert.match(html, /colspan="2"/);
+  assert.match(html, /rowspan="2"/);
+  assert.match(html, /<strong>D<\/strong>/);
+  assert.match(await s.xml(), /<w:gridSpan w:val="2"\/>.*<w:vMerge w:val="restart"\/>.*<w:vMerge\/>/s);
+  await s.undo();
+  await s.do({ kind: 'paste', ...whole$(s.engine), blocks: [tbl] });
+  assert.deepEqual(s.texts(), ['A', 'B', 'C', 'D', 'item', '']);
+  await save(s.engine);
+});
+
+test('paste with format: with Track changes everything is one insertion', async () => {
+  const s = await tracked({ body: p(t('one two')) + p(t('end')) });
+  const before = await canon(s.engine);
+  const { from, to } = at(s.engine, 'two');
+  await s.do({ kind: 'paste', from, to, blocks: pasted('A', { style: 'heading1', runs: [run$('H', { italic: true }), run$('l', undefined, 'https://example.com/')] }, { rows: [{ cells: [{ paras: pasted('c1') }, { paras: pasted('c2') }] }] }, { runs: [run$('li')], list: { kind: 'number', level: 0, first: true } }) });
+  const yes = await settled(s.engine, 'accept');
+  assert.deepEqual(yes.texts(), ['one A', 'Hl', 'c1', 'c2', 'li', 'end']);
+  assert.match(paras(yes.engine)[1].attrs, /heading1/);
+  assert.deepEqual(await canon((await settled(s.engine, 'reject')).engine), before);
+  while (s.steps.length) await s.undo();
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+});
+
+test('paste with format: a bad op is refused, protected text stays', async () => {
+  const s = session(await open());
+  const pos = at(s.engine, 'Plain').from;
+  for (const blocks of [[], 'x', [{}], [{ runs: [{ text: 5 }] }], [{ runs: [], style: 'evil' }], [{ runs: [{ text: 'x', url: 'javascript:alert(1)' }] }], [{ rows: [] }], [{ runs: [], list: { kind: 'x', level: 0 } }], [{ runs: [], list: { kind: 'bullet', level: 1.5 } }], [{ rows: [{ cells: [{ paras: [], cols: 99 }] }] }]]) assert.throws(() => s.engine.parse({ kind: 'paste', from: pos, to: pos, blocks }), { name: 'EngineRefusal' }, JSON.stringify(blocks));
+  const lock = at(s.engine, 'In a block').from;
+  await assert.rejects(s.do({ kind: 'paste', from: lock, to: lock, blocks: pasted('x') }), { code: 'blocked' });
+  await assert.rejects(s.do({ kind: 'paste', from: { p: paras(s.engine)[2].id, o: 0 }, to: { p: paras(s.engine)[2].id, o: paras(s.engine)[2].n }, blocks: pasted('x') }), { code: 'blocked' });
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+});
+
+/** The text without deletions (\n = a paragraph end), and how much of it stands before a place. */
+function live(engine, part, pos) {
+  let text = '';
+  let before;
+  for (const x of paras(engine, part)) {
+    const pieces = x.html.replace(/<del class="docx-lock"[^>]*>.*?<\/del>/g, '\ue000');
+    const shown = unhtml(pieces);
+    if (x.id === pos.p) before = text.length + shown.slice(0, pos.o).replace(/\ue000/g, '').length;
+    text += shown.replace(/\ue000/g, '') + (/data-mark="del"/.test(x.html) ? '' : '\n');
+  }
+  return { text, before };
+}
+
+const HEADS = () => ({ body: p(t('Title')) + p(t('One'), '<w:pStyle w:val="berschrift1"/>') + p(t('Text')) + p(`<w:bookmarkStart w:id="70" w:name="_Toc777"/>${t('Two')}<w:bookmarkEnd w:id="70"/>`, '<w:outlineLvl w:val="1"/>') + p('', '<w:pStyle w:val="berschrift1"/>') + p(t('End')) });
+const bodyId = (s, i) => paras(s.engine)[i].id;
+
+test('fields: page number, number of pages and date; deleted again; other fields stay', async () => {
+  const s = session(await open(plain('one two')));
+  await s.do({ kind: 'fieldInsert', at: { p: bodyId(s, 0), o: 3 }, field: 'page' });
+  await s.do({ kind: 'fieldInsert', at: { p: bodyId(s, 0), o: 8 }, field: 'pages' });
+  await s.do({ kind: 'fieldInsert', at: { p: bodyId(s, 0), o: 0 }, field: 'date' });
+  const xml = await s.xml();
+  assert.match(xml, /<w:r><w:fldChar w:fldCharType="begin"\/><\/w:r><w:r><w:instrText xml:space="preserve"> PAGE <\/w:instrText><\/w:r><w:r><w:fldChar w:fldCharType="separate"\/><\/w:r><w:r><w:t>1<\/w:t><\/w:r><w:r><w:fldChar w:fldCharType="end"\/><\/w:r>/);
+  assert.match(xml, / NUMPAGES .* DATE \\@ "d MMMM yyyy" |DATE \\@ "d MMMM yyyy" .* NUMPAGES /);
+  assert.equal((await session(await open(new Uint8Array((await save(s.engine)).bytes))).xml()).length, xml.length);
+  assert.match(s.view.parts[0].blocks[0].html, new RegExp(`data-simple="1"[^>]*>\\d+ \\S+ ${new Date().getFullYear()}<`));
+  await s.do({ kind: 'fieldDelete', at: { p: bodyId(s, 0), o: 0 } });
+  await s.do({ kind: 'fieldDelete', at: { p: bodyId(s, 0), o: 3 } });
+  await s.do({ kind: 'fieldDelete', at: { p: bodyId(s, 0), o: 7 } });
+  assert.doesNotMatch(await s.xml(), /fldChar/);
+  while (s.steps.length) await s.undo();
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+  await assert.rejects(async () => s.do({ kind: 'fieldDelete', at: { p: bodyId(s, 0), o: 0 } }), /Only page numbers/);
+  const link = session(await open({ body: p(field('REF there', t('x'))) }));
+  await assert.rejects(async () => link.do({ kind: 'fieldDelete', at: { p: bodyId(link, 0), o: 0 } }), /Only page numbers/);
+});
+
+test('fields: with Track changes they are an insertion and a deletion', async () => {
+  const s = await tracked(plain('one two', p(`${t('at ')}${field('PAGE', t('4'))}${t(' end')}`)));
+  await s.do({ kind: 'fieldInsert', at: { p: bodyId(s, 0), o: 3 }, field: 'page' });
+  await s.do({ kind: 'fieldDelete', at: { p: bodyId(s, 1), o: 3 } });
+  assert.match(await s.xml(), /<w:ins [^>]*>(<w:r>.{1,80}<\/w:r>){5}<\/w:ins>.*<w:delInstrText/);
+  await both(s, ['one\ufffc two', 'at  end'], ['one two', 'at \ufffc end']);
+  await s.do({ kind: 'fieldDelete', at: { p: bodyId(s, 0), o: 3 } });
+  assert.equal(s.view.revisions, 1, 'an own field goes without a trace');
+});
+
+test('contents: insert, update and delete; bookmarks, levels, page numbers', async () => {
+  const s = session(await open(HEADS()));
+  assert.equal(s.view.contents, false);
+  await s.do({ kind: 'contents', what: 'insert', at: { p: bodyId(s, 1), o: 0 } });
+  assert.equal(s.view.contents, true);
+  assert.deepEqual(s.texts().map((x) => x.replace(/\ufffc/g, '').trim()), ['Title', 'Contents', 'One', 'Two', '', 'One', 'Text', 'Two', '', 'End']);
+  let xml = await s.xml();
+  assert.match(xml, /<w:docPartGallery w:val="Table of Contents"\/>/);
+  assert.match(xml, /<w:fldChar w:fldCharType="begin" w:dirty="true"\/><\/w:r><w:r><w:instrText xml:space="preserve"> TOC \\o "1-3" \\h \\z \\u <\/w:instrText>/);
+  assert.match(xml, /<w:hyperlink w:anchor="_Toc200000001" w:history="1">.*PAGEREF _Toc200000001 \\h/);
+  assert.match(xml, /<w:hyperlink w:anchor="_Toc777"/);
+  assert.match(xml, /<w:bookmarkStart w:id="\d+" w:name="_Toc200000001"\/>/);
+  assert.match(await s.xml('word/styles.xml'), /<w:name w:val="toc 2"\/>.*<w:ind w:left="220"\/>/s);
+  await assert.rejects(async () => s.do({ kind: 'contents', what: 'insert', at: { p: bodyId(s, 0), o: 0 } }), /already/);
+  // A new heading, and one that changed.
+  const i = s.texts().indexOf('Text');
+  await s.do({ kind: 'para', ps: [bodyId(s, i)], set: { style: 'heading1' } });
+  await s.do({ kind: 'text', from: { p: bodyId(s, i), o: 4 }, to: { p: bodyId(s, i), o: 4 }, text: ' new' });
+  await s.do({ kind: 'contents', what: 'update', at: { p: bodyId(s, 0), o: 0 } });
+  assert.deepEqual(s.texts().slice(1, 7).map((x) => x.replace(/\ufffc/g, '').trim()), ['Contents', 'One', 'Text new', 'Two', '', 'One']);
+  assert.equal(await s.do({ kind: 'contents', what: 'update', at: { p: bodyId(s, 0), o: 0 } }), null, 'nothing to do');
+  await s.do({ kind: 'contents', what: 'delete', at: { p: bodyId(s, 0), o: 0 } });
+  assert.deepEqual(s.texts(), ['Title', 'One', 'Text new', 'Two', '', 'End']);
+  assert.equal(s.view.contents, false);
+  const steps = [];
+  while (s.steps.length) steps.unshift(await s.undo());
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+  for (const step of steps) await s.redo(step);
+  assert.deepEqual(s.view, structuredClone(s.engine.model()));
+});
+
+test('contents: a table of Word keeps its options, looks and page numbers; the end may stand in the last line', async () => {
+  const entry = (name, text, page, more = '') => p(`${more}<w:hyperlink w:anchor="${name}">${t(text)}<w:r><w:tab/></w:r>${field(`PAGEREF ${name} \\h`, t(page))}</w:hyperlink>`, '<w:pStyle w:val="Toc7"/><w:tabs><w:tab w:val="right" w:pos="5000"/></w:tabs>');
+  const start = (instr) => field(instr, '').replace('<w:r><w:fldChar w:fldCharType="end"/></w:r>', '');
+  const end = '<w:r><w:fldChar w:fldCharType="end"/></w:r>';
+  const head = (name, text) => p(`<w:bookmarkStart w:id="80" w:name="${name}"/>${t(text)}<w:bookmarkEnd w:id="80"/>`, '<w:pStyle w:val="berschrift1"/>');
+  const toc = (instr, last = p(end)) => entry('_Toc1', 'Old', '12', start(instr)) + last + head('_Toc1', 'Now') + p(t('x'));
+  const s = session(await open({ body: toc('TOC \\o "1-1" \\h') }));
+  await s.do({ kind: 'contents', what: 'update', at: { p: bodyId(s, 0), o: 0 } });
+  assert.match(await s.xml(), /TOC \\o "1-1" \\h .*Now.*PAGEREF _Toc1 \\h .*<w:t>12<\/w:t>/);
+  assert.equal(s.texts().length, 4);
+  const one = session(await open({ body: toc('TOC \\o', entry('_Toc2', 'Gone', '13').replace('</w:p>', `${end}</w:p>`)) }));
+  await one.do({ kind: 'contents', what: 'update', at: { p: bodyId(one, 0), o: 0 } });
+  assert.deepEqual([one.texts().length, (await one.xml()).includes('Gone')], [3, false]);
+  await one.do({ kind: 'contents', what: 'delete', at: { p: bodyId(one, 0), o: 0 } });
+  assert.deepEqual(one.texts(), ['Now', 'x']);
+  const odd = session(await open({ body: toc('TOC \\o "1-1" \\t "Mine;1"') }));
+  await assert.rejects(async () => odd.do({ kind: 'contents', what: 'update', at: { p: bodyId(odd, 0), o: 0 } }), /special options/);
+  const none = session(await open(plain('a')));
+  await assert.rejects(async () => none.do({ kind: 'contents', what: 'insert', at: { p: bodyId(none, 0), o: 0 } }), /no headings/);
+  await assert.rejects(async () => none.do({ kind: 'contents', what: 'update', at: { p: bodyId(none, 0), o: 0 } }), /no table of contents/);
+  const on = await tracked(HEADS());
+  await assert.rejects(async () => on.do({ kind: 'contents', what: 'insert', at: { p: bodyId(on, 0), o: 0 } }), /Track changes/);
+});
+
+test('track fuzz: accept all is the edit, reject all is the document before', async () => {
+  const runs = Number(process.env.FS_DOCX_FUZZ ?? 16);
+  const seed0 = Number(process.env.FS_DOCX_SEED ?? 1);
+  const files = [await makeDocx(), await makeDocx({ body: p(t('Head line'), '<w:pStyle w:val="berschrift1"/>') + p(`${t('Some ')}${t('bold', '<w:b/>')}${t(' text one ')}<w:hyperlink r:id="rIdLink">${t('a link')}</w:hyperlink>`) + li('Item one', 1) + li('Item two', 1) + p('') + table([cell(p(t('A1')) + p(t('A1 b'))) + cell(p(t('B1'))), cell(p(t('A2'))) + cell(p(''))], 2) + p(t('Middle text')) + p(t('last one'), '<w:jc w:val="center"/>') }), await makeDocx({ body: MARKS })];
+  let done = 0;
+  for (let i = 0; i < runs; i++) {
+    const seed = seed0 + i;
+    const base = files[seed % files.length];
+    const r = rng(seed);
+    const start = await settled(await open(base), 'reject');
+    const before = await canon(start.engine);
+    const s = await tracked(base);
+    const log = [];
+    try {
+      for (let k = 0; k < 25; k++) {
+        const op = await randomOp(s.engine, r);
+        if (/^revision|headerAdd$/.test(op.kind)) continue;
+        log.push(op);
+        const part = op.kind === 'text' && s.engine.model().parts.find((x) => paras(s.engine, x.part).some((y) => y.id === op.from.p)).part;
+        const was = part && [live(s.engine, part, op.from), live(s.engine, part, op.to)];
+        let step;
+        try {
+          step = await s.do(op);
+        } catch (err) {
+          if (err.name !== 'EngineRefusal') throw err;
+          continue;
+        }
+        if (step) done++;
+        assert.deepEqual(s.view, structuredClone(s.engine.model()), 'the page and the engine show the same');
+        for (const x of paras(s.engine)) assert.equal(x.text.length, x.n, 'offsets fit the shown text');
+        if (part && op.text !== '\n') assert.equal(live(s.engine, part, op.from).text, was[0].text.slice(0, was[0].before) + op.text + was[0].text.slice(was[1].before), 'the edit');
+        if (step && r.chance(0.1)) await s.redo(await s.undo());
+      }
+      const back = await canon((await settled(s.engine, 'reject')).engine);
+      assert.deepEqual(back, before, 'reject all');
+      if (!/data-rev-row="del"/.test(JSON.stringify(s.view.parts).replace(/\\"/g, '"'))) {
+        const want = live(s.engine, 'body', {}).text.replace(/\n$/, '').split('\n');
+        assert.deepEqual((await settled(s.engine, 'accept')).texts(), want, 'accept all');
+      }
+      if (process.env.FS_DOCX_OUT) {
+        const out = path.join(process.env.FS_DOCX_OUT, `track-${seed}`);
+        fs.writeFileSync(`${out}.docx`, (await save(s.engine)).bytes);
+        for (const what of ['accept', 'reject']) fs.writeFileSync(`${out}-${what}.docx`, (await save((await settled(s.engine, what)).engine)).bytes);
+      }
+      while (s.steps.length) await s.undo();
+      assert.equal((await save(s.engine)).parts.changed.length, 0);
+    } catch (err) {
+      err.message = `seed ${seed}, op ${log.length} ${JSON.stringify(log.at(-1), (k, v) => (v?.type === 'Buffer' ? '<png>' : v))}: ${err.message}`;
+      throw err;
+    }
+  }
+  assert.ok(done > runs * 8, `${done} edits were made`);
 });

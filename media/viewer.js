@@ -25705,6 +25705,14 @@ const DX_ICONS = (() => {
     footer: svg('M3.500 2.500h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1zM2.500 10h11'),
     find: svg('M10.200 10.200 13.500 13.500M11.500 7a4.500 4.500 0 1 1-9 0 4.500 4.500 0 0 1 9 0z'),
     comment: svg('M3.500 2.750h9a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H8l-3 2.500v-2.500H3.500a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1zM5.500 5.500h5M5.500 8h3'),
+    footnote: svg('M2.500 3h7M2.500 6h5M2.500 12.500h11', '<text x="10" y="9" font-size="7" font-weight="700" fill="currentColor" font-family="sans-serif">1</text>'),
+    endnote: svg('M2.500 3h7M2.500 6h5M2.500 12.500h11', '<text x="10.5" y="9" font-size="7" font-weight="700" fill="currentColor" font-family="sans-serif">i</text>'),
+    contents: svg('M2.500 3h11M4.500 6.300h6M4.500 9.700h6M2.500 13h8M13 6.300h.5M13 9.700h.5M13 13h.5'),
+    pageNo: svg('M4 1.750h8a1 1 0 0 1 1 1v10.500a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10.500a1 1 0 0 1 1-1z', '<text x="8" y="11" font-size="7" font-weight="700" text-anchor="middle" fill="currentColor" font-family="sans-serif">#</text>'),
+    date: svg('M3.500 3.500h9a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1zM2.500 6.500h11M5.500 2v2.500M10.500 2v2.500'),
+    reply: svg('M6.500 3.500 2.750 7.250 6.500 11M3 7.250h6a4.250 4.250 0 0 1 4.250 4.250v1'),
+    resolve: svg('M3 8.500 6.500 12 13 4.500'),
+    reopen: svg('M3.200 6.200a5 5 0 1 1-.2 3.300M3 2.750v3.500h3.500'),
     changes: svg('M10.300 2.700l3 3-6.500 6.500-3.500.5.500-3.500zM9 13.500h5'),
     size: svg('M2.500 6v-3.500H6M13.500 10v3.500H10M2.500 2.500l4 4M13.500 13.500l-4-4'),
     painter: svg('M3.500 2.500h8v3.500h-8zM11.500 4.250h2v3.500H8v2M7 9.750h2v4H7z'),
@@ -25765,6 +25773,8 @@ const dx = {
   look: null,
   /** @type {{ at: DocxPos, box: HTMLElement } | null} */
   picture: null,
+  /** Ctrl+Shift+V was pressed: the next paste is text only. */
+  plain: false,
   /** The picture that was copied or cut last. `mark`: its name in the clipboard; `no`: its number in the engine. @type {{ mark: string, no: number | null } | null} */
   clip: null,
   /** The copied format: its number in the engine, and if the next click in the text gives it ('keep': every click until Escape). @type {{ no: number, on: '' | 'once' | 'keep' } | null} */
@@ -26030,6 +26040,8 @@ function dxOnModel(msg) {
     dxOpenEditor();
     dxSay('');
   }
+  const name = first && getStateKey(DOCX_STATE_AUTHOR_KEY);
+  if (name) void dxRead({ kind: 'author', name });
   const { view } = /** @type {NonNullable<typeof dx.ed>} */ (dx.ed);
   const { scrollTop } = view;
   const focused = view.contains(document.activeElement);
@@ -26234,7 +26246,7 @@ function dxSettled() {
 function dxStep(op) {
   if (!dxCanEdit()) return Promise.resolve(false);
   dxSend();
-  dxPost(op, !['format', 'para', 'list', 'pictureSet', 'cellShade', 'cellBorders', 'formatPaste', 'case', 'commentAdd', 'commentSet', 'commentDelete'].includes(op.kind)); // these keep the selection
+  dxPost(op, !['track', 'format', 'para', 'list', 'pictureSet', 'cellShade', 'cellBorders', 'formatPaste', 'case', 'commentAdd', 'commentSet', 'commentDelete', 'commentReply', 'commentDone', 'noteSet'].includes(op.kind)); // these keep the selection
   return dxSettled();
 }
 
@@ -26351,7 +26363,7 @@ function dxShowParts(parts) {
 function dxElements(html) {
   const box = document.createElement('div');
   box.innerHTML = sanitize(html, DOCX_SANITIZE_OPTIONS);
-  for (const el of /** @type {NodeListOf<HTMLElement>} */ (box.querySelectorAll('[data-len], [data-locked]'))) el.contentEditable = 'false';
+  for (const el of /** @type {NodeListOf<HTMLElement>} */ (box.querySelectorAll('[data-len], [data-locked], [data-mark]'))) el.contentEditable = 'false';
   // The colours of the file, readable on the paper of the theme (viewer.css).
   for (const el of /** @type {NodeListOf<HTMLElement>} */ (box.querySelectorAll('[style*="color"]'))) {
     const { color } = el.style;
@@ -26441,10 +26453,26 @@ function dxShowExtras(extras) {
   const { ed, frame } = dx;
   if (!ed || !frame) return;
   dx.model = /** @type {DocxModel} */ ({ .../** @type {DocxModel} */ (dx.model), ...extras });
-  const { notes, comments } = extras;
+  const { notes } = extras;
+  // Each thread together: a new answer is the last one in the file.
+  const comments = extras.comments.filter((c) => !c.replyTo).flatMap((c) => [c, ...extras.comments.filter((a) => a.replyTo === c.id)]);
+  frame.app.classList.toggle('docx-tracking', extras.track);
   ed.page.querySelector('.docx-notes')?.replaceChildren(
     ...(notes.length
-      ? [h('div', { class: 'docx-zone-name' }, 'Notes (change them in Word)'), ...notes.map((n) => h('p', null, h('sup', null, n.n), ` ${n.text}`))]
+      ? [
+          h('div', { class: 'docx-zone-name' }, 'Notes'),
+          ...notes.map((n) => {
+            const what = `${n.kind} ${n.n}`;
+            const tool = (/** @type {string} */ label, /** @type {string} */ glyph, /** @type {() => void} */ run) =>
+              h('button', { class: 'fv-icon-btn', type: 'button', title: label, 'aria-label': `${label} ${what}`, onclick: run }, icon(glyph));
+            return h(
+              'div',
+              { class: 'docx-note', dataset: { note: n.id } },
+              h('button', { class: 'docx-note-text', type: 'button', title: 'Go to the text', onclick: () => dxGoTo(n.p) }, h('sup', null, n.n), ` ${n.text}`),
+              h('span', { class: 'docx-note-tools' }, tool('Change', TOOL_ICONS.rename, () => dxNoteChange(n)), tool('Delete', TOOL_ICONS.trash, () => dxNoteDelete(n.id))),
+            );
+          }),
+        ]
       : []),
   );
   frame.side.replaceChildren(
@@ -26457,22 +26485,24 @@ function dxShowExtras(extras) {
         h('button', { class: 'fv-icon-btn', type: 'button', title: off || label, 'aria-label': `${label} of ${who}`, 'aria-disabled': off ? 'true' : null, onclick: () => (off ? dxSay(off) : run()) }, icon(glyph));
       return h(
         'div',
-        { class: c.replyTo ? 'docx-comment-card docx-comment-answer' : 'docx-comment-card', dataset: { id: c.id } },
+        { class: `docx-comment-card${c.replyTo ? ' docx-comment-answer' : ''}${c.done ? ' docx-comment-done' : ''}`, dataset: { id: c.id } },
         h(
           'button',
           { class: 'docx-comment', type: 'button', title: c.p === undefined ? 'The text of this comment is not in the document any more' : 'Go to the text', onclick: () => c.p !== undefined && dxGoTo(c.p) },
-          h('span', { class: 'docx-comment-who' }, h('strong', null, who), when ? h('span', null, when) : null),
+          h('span', { class: 'docx-comment-who' }, h('strong', null, who), when ? h('span', null, when) : null, c.done && !c.replyTo ? h('span', null, 'Resolved') : null),
           h('span', { class: 'docx-comment-text' }, c.text),
         ),
         h(
           'div',
           { class: 'docx-comment-tools' },
+          c.replyTo ? null : tool('Reply to the comment', DX_ICONS.reply, () => dxCommentReply(c)),
+          c.replyTo ? null : c.done ? tool('Open the comment again', DX_ICONS.reopen, () => dxCommentDone(c.id, false)) : tool('Resolve the comment', DX_ICONS.resolve, () => dxCommentDone(c.id, true)),
           tool('Change the comment', TOOL_ICONS.rename, () => dxCommentChange(c), c.fixed ? 'This comment holds more than text (for example a picture). Change it in Word.' : ''),
           tool('Delete the comment', TOOL_ICONS.trash, () => dxCommentDelete(c.id)),
         ),
       );
     }),
-    h('p', { class: 'docx-side-note' }, 'Add one with Insert, Comment. To answer a comment, use Word.'),
+    h('p', { class: 'docx-side-note' }, 'Add one with Insert, Comment.'),
   );
   if (!comments.length) frame.side.hidden = true;
   dxShowLook();
@@ -26684,11 +26714,14 @@ const DX_LOCKED_TEXT = 'This part of the document is kept as it is: FileStudio c
 /** @param {string} text */
 const dxClean = (text) => text.replace(/\r\n?|\u2029|\f/g, '\n').replace(/\u2028/g, '\v').replace(DX_NOT_XML_RE, '').replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '');
 
-/** Is there a locked piece in this part of a paragraph? @param {Element} p @param {number} from @param {number} to */
+/** Text that is marked as deleted. @param {Node} node */
+const dxIsDeleted = (node) => node instanceof HTMLElement && node.tagName === 'DEL' && node.dataset.lock === 'revision';
+
+/** Is there a locked piece in this part of a paragraph? (With Track changes, deleted text can stand in it: it stays.) @param {Element} p @param {number} from @param {number} to */
 function dxHasLock(p, from, to) {
   let o = 0;
   return dxLeaves(p).some((l) => {
-    const hit = l.kind === 'obj' && o >= from && o < to && /** @type {HTMLElement} */ (l.node).dataset.lock !== undefined;
+    const hit = l.kind === 'obj' && o >= from && o < to && /** @type {HTMLElement} */ (l.node).dataset.lock !== undefined && !(dx.model?.track && dxIsDeleted(l.node));
     o += l.len;
     return hit;
   });
@@ -26707,8 +26740,15 @@ function dxReplace(text, at) {
   const p = dxPara(from.p);
   const end = dxPara(to.p);
   if (!p || !end) return;
+  const alone = !text && p === end && to.o === from.o + 1 && !p.closest('[data-locked]');
+  const note = alone && dxNoteAt(p, from.o);
+  if (note) return dxStep({ kind: 'noteDelete', id: note.id });
+  if (alone && dxFieldAt(p, from.o)) return dxStep({ kind: 'fieldDelete', at: from });
   if (p.closest('[data-locked]') || end.closest('[data-locked]') || (p === end && dxHasLock(p, from.o, to.o))) return dxSay(DX_LOCKED_TEXT);
-  if (p === end && !dx.next && text.length < DX_LONG_PASTE && !/[\n\v]/.test(text)) return dxType(p, from.o, to.o, text);
+  // With Track changes, text of the document that goes becomes one place: only the answer of the host knows it.
+  const { typed } = dx;
+  const mine = !dx.model?.track || dxSamePos(from, to) || (typed?.p === from.p && typed.from === typed.to && from.o >= typed.from && to.o <= typed.from + typed.text.length);
+  if (p === end && mine && !dx.next && text.length < DX_LONG_PASTE && !/[\n\v]/.test(text)) return dxType(p, from.o, to.o, text);
   const format = text !== '\n' && dx.next?.set;
   if (format) dx.next = null;
   return dxStep({ kind: 'text', from, to, text, ...(format && text ? { format } : {}) }).then((ok) => {
@@ -26753,7 +26793,7 @@ function dxPut(p, from, to, text) {
     range.setStart(...a);
     range.setEnd(...b);
     range.deleteContents();
-    for (const el of p.querySelectorAll('a, strong, em, u, s, sup, sub, mark, span:not([data-len])')) if (!el.firstChild) el.remove();
+    for (const el of p.querySelectorAll('a, ins, strong, em, u, s, sup, sub, mark, span:not([data-len], [data-mark])')) if (!el.firstChild) el.remove();
   }
   if (text) {
     // Before the text of a link starts and after it ends, new text is not part of the link.
@@ -26801,9 +26841,16 @@ function dxOnDelete(e, r) {
     return dxReplace('', other ? dxTight(sel) : sel);
   }
   const back = !/Forward/.test(e.inputType);
-  const { p: id, o } = sel.from;
+  const { p: id } = sel.from;
+  let { o } = sel.from;
   const p = dxPara(id);
   if (!p) return;
+  if (dx.model?.track) {
+    // The caret steps over text that is deleted already.
+    const gone = dxLeaves(p).flatMap((l) => Array.from({ length: l.len }, () => dxIsDeleted(l.node)));
+    while (gone[back ? o - 1 : o]) o += back ? -1 : 1;
+    if (o !== sel.from.o) r = undefined;
+  }
   if (!r && /Word/.test(e.inputType)) {
     const text = dxText(p);
     const n = ((back ? DX_WORD_BEFORE_RE.exec(text.slice(0, o)) : DX_WORD_AFTER_RE.exec(text.slice(o)))?.[0] ?? '').length;
@@ -26817,6 +26864,13 @@ function dxOnDelete(e, r) {
   }
   if (back ? o > 0 : o < dxLen(p)) {
     const n = dxLetter(dxText(p), o, back);
+    // A note or a field is more than one letter: the first press selects it.
+    const at = back ? o - 1 : o;
+    const field = dxFieldAt(p, at);
+    if (field || dxNoteAt(p, at)) {
+      dxSelect({ from: { p: id, o: at }, to: { p: id, o: at + 1 } });
+      return dxSay(`Press the key again to delete the ${field ? 'field' : 'note'}.`);
+    }
     return dxReplace('', back ? { from: { p: id, o: o - n }, to: { p: id, o } } : { from: { p: id, o }, to: { p: id, o: o + n } });
   }
   if (back && p.dataset.list) return dxStep({ kind: 'list', ps: [id], list: 'none' });
@@ -26825,6 +26879,10 @@ function dxOnDelete(e, r) {
   if (beside.tagName === 'TABLE') return dxSay(back ? 'Before this text is a table. To delete it: click into it, then Table, Delete table.' : 'After this text is a table. To delete it: click into it, then Table, Delete table.');
   if (beside.dataset.n === undefined) return;
   const [first, second] = back ? [beside, p] : [p, beside];
+  if (first.querySelector(':scope > [data-mark="del"]')) {
+    const to = back ? { p: dxIdOf(first), o: dxLen(first) } : { p: dxIdOf(second), o: 0 };
+    return dxSelect({ from: to, to });
+  }
   return dxReplace('', { from: { p: dxIdOf(first), o: dxLen(first) }, to: { p: dxIdOf(second), o: 0 } });
 }
 
@@ -27023,6 +27081,8 @@ function dxOnKey(e) {
   else if (mod && e.altKey && !e.shiftKey && key === 'c') run = () => dxBrush('');
   else if (mod && e.altKey && !e.shiftKey && key === 'v') run = () => (dx.brush ? dxBrushPaint() : dxSay('Copy a format first: put the cursor into the text that has it and press Ctrl+Alt+C.'));
   else if (mod && e.altKey && !e.shiftKey && key === 'm') run = () => dxCommentAdd();
+  else if (mod && e.altKey && !e.shiftKey && (key === 'f' || key === 'd')) run = () => dxNoteAdd(key === 'f' ? 'footnote' : 'endnote');
+  else if (ctrl && e.shiftKey && key === 'e') run = () => dxTrack();
   else if (ctrl && !e.shiftKey && align) run = () => dxSetPara({ align });
   else if (ctrl && !e.shiftKey && key === 'k') run = () => dxLinkDialog();
   else if (ctrl && e.shiftKey && digit === '7') run = () => dxList('number');
@@ -27034,6 +27094,7 @@ function dxOnKey(e) {
   else if (e.key === 'Escape' && !mod && !e.altKey) run = () => (dx.brush?.on ? dxBrushOff() : dx.picture ? dxPictureOff() : dx.frame?.radios.edit.focus());
   else if (e.key === 'F10' && e.altKey) run = () => /** @type {HTMLElement | null} */ (dx.frame?.tools.querySelector('button[tabindex="0"]'))?.focus();
   else if (e.key === 'Enter' && dx.picture && !mod) run = () => dxPictureDialog();
+  dx.plain = ctrl && e.shiftKey && key === 'v';
   if (!run) {
     // In a locked block the browser does nothing for these keys.
     const at = document.getSelection()?.anchorNode;
@@ -27082,12 +27143,20 @@ function dxOnCopy(e) {
   const sel = dxSelection();
   const cut = e.type === 'cut';
   const box = document.createElement('div');
-  box.append(s.getRangeAt(0).cloneContents());
-  box.querySelectorAll('br[data-fill]').forEach((el) => el.remove());
+  const range = s.getRangeAt(0);
+  box.append(range.cloneContents());
+  // (a part of a bold word: the format around it is not in the range)
+  const { commonAncestorContainer: top } = range;
+  for (let el = top instanceof Element ? top : top.parentElement; el?.parentElement?.closest('[data-n]'); el = el.parentElement) {
+    const around = /** @type {Element} */ (el.cloneNode(false));
+    around.append(...box.childNodes);
+    box.append(around);
+  }
+  box.querySelectorAll('br[data-fill], [data-mark], del[data-lock="revision"], [data-lock="note"]').forEach((el) => el.remove());
   for (const el of box.querySelectorAll('*')) {
     const ink = /** @type {HTMLElement} */ (el).style?.getPropertyValue('--docx-ink');
     if (ink) /** @type {HTMLElement} */ (el).style.color = ink;
-    for (const { name } of [...el.attributes]) if (/^(data-|class|contenteditable|draggable|title)/.test(name) || (name === 'src' && el.getAttribute('src')?.startsWith('blob:'))) el.removeAttribute(name);
+    for (const { name } of [...el.attributes]) if (/^(data-(?!(style|list|level)$)|class|contenteditable|draggable|title)/.test(name) || (name === 'src' && el.getAttribute('src')?.startsWith('blob:'))) el.removeAttribute(name);
   }
   const picture = box.querySelector('img');
   const alone = picture && sel && sel.from.p === sel.to.p && sel.to.o === sel.from.o + 1;
@@ -27108,11 +27177,197 @@ function dxOnCopy(e) {
     });
   }
   e.clipboardData.setData('text/plain', s.toString());
-  e.clipboardData.setData('text/html', box.innerHTML);
+  e.clipboardData.setData('text/html', DX_COPY_MARK + box.innerHTML);
   if (cut && !alone) dxDo(() => dxReplace(''));
 }
 
-/** Paste: text only (it takes the format of the place), or a picture. @param {ClipboardEvent} e */
+/** @typedef {import('../src/renderers/docx').DocxPastePara} DocxPastePara */
+/** @typedef {import('../src/renderers/docx').DocxPasteBlock} DocxPasteBlock */
+/** @typedef {{ format: DocxFormat, url?: string, pre?: boolean, style?: string, align?: DocxPastePara['align'], list?: { kind: 'bullet' | 'number', level: number }, item?: { list?: DocxPastePara['list'] } }} DxPasteLook */
+
+const DX_PASTE_BLOCKS = new Set('ADDRESS ARTICLE ASIDE BLOCKQUOTE BODY CAPTION CENTER DD DETAILS DIV DL DT FIGCAPTION FIGURE FOOTER H1 H2 H3 H4 H5 H6 HEADER HR LI MAIN NAV OL P PRE SECTION SUMMARY TABLE TBODY TD TFOOT TH THEAD TR UL'.split(' '));
+const DX_URL_RE = /^(https?:\/\/[^/]|mailto:[^@]+@|tel:\+?\d|ftp:\/\/[^/])/i;
+/** What Word adds to copied text: the mark of a list item, hidden text, notes and comments. */
+const DX_WORD_SKIP_RE = /mso-list:\s*ignore|mso-hide:\s*all|mso-element:\s*(footnote|endnote|comment)-list|mso-(footnote|endnote)-id|mso-special-character:\s*comment/i;
+/** Marks the HTML that this editor copied: its fonts, sizes and colours are meant. */
+const DX_COPY_MARK = '<!--filestudio-word-->';
+const DX_PASTE_CHARS = 8 * 1024 * 1024;
+
+/**
+ * Copied HTML as text with formats for the engine. It is sanitised, read in a document that loads nothing, and only what is listed here
+ * goes on. null: nothing in it is more than plain text. A web page gives its headings, lists, tables, links, emphasis and clear colours,
+ * but not its fonts and sizes.
+ * @param {string} html @param {string} plain the same as text @returns {{ blocks: DocxPasteBlock[], pictures: boolean } | null}
+ */
+function dxPasteRead(html, plain) {
+  if (!html || html.length > DX_PASTE_CHARS) return null;
+  const own = html.includes(DX_COPY_MARK);
+  const trusted = own || /urn:schemas-microsoft-com:office|\bmso-|class=["']?Mso/i.test(html);
+  const body = new DOMParser().parseFromString(sanitize(html, DOCX_SANITIZE_OPTIONS), 'text/html').body;
+  let pictures = false;
+  let lastList = '';
+  const paint = /** @type {CanvasRenderingContext2D} */ (document.createElement('canvas').getContext('2d'));
+  /** #rrggbb of a colour of any form, '' for none. @param {string} css */
+  const hexOf = (css) => {
+    if (!css || /text$|^canvas|currentcolor/i.test(css)) return '';
+    paint.fillStyle = '#010203';
+    paint.fillStyle = css;
+    return /^#(?!010203)[0-9a-f]{6}$/.test(paint.fillStyle) ? paint.fillStyle : '';
+  };
+
+  /** What an element changes. @param {HTMLElement} el @param {DxPasteLook} look @returns {DxPasteLook} */
+  const lookOf = (el, look) => {
+    const { tagName: tag, style: css } = el;
+    const next = { ...look, format: { ...look.format } };
+    const { format } = next;
+    const set = (/** @type {'bold' | 'italic' | 'underline' | 'strike'} */ key, /** @type {boolean} */ on) => (on ? (format[key] = true) : delete format[key]);
+    if (/^(B|STRONG|TH)$/.test(tag)) set('bold', true);
+    if (/^(I|EM)$/.test(tag)) set('italic', true);
+    if (tag === 'U') set('underline', true);
+    if (/^(S|STRIKE)$/.test(tag)) set('strike', true);
+    if (tag === 'SUP' || tag === 'SUB') format.vert = tag === 'SUP' ? 'super' : 'sub';
+    if (tag === 'MARK') format.highlight = 'yellow';
+    if (tag === 'PRE' || /^(pre|break-spaces)/.test(css.whiteSpace)) next.pre = true;
+    if (css.fontWeight) set('bold', css.fontWeight === 'bold' || css.fontWeight === 'bolder' || Number(css.fontWeight) >= 600);
+    if (css.fontStyle) set('italic', /^(italic|oblique)/.test(css.fontStyle));
+    const line = css.textDecorationLine || css.textDecoration;
+    if (/underline/.test(line)) set('underline', true);
+    if (/line-through/.test(line)) set('strike', true);
+    if (css.verticalAlign === 'super' || css.verticalAlign === 'sub') format.vert = css.verticalAlign;
+    const vivid = (/** @type {string} */ hex) => {
+      const rgb = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+      return Math.max(...rgb) - Math.min(...rgb) >= 80;
+    };
+    const behind = hexOf(css.backgroundColor);
+    const back = (trusted || vivid(behind)) && DX_HIGHLIGHTS.find(([, , hex]) => hex.toLowerCase() === behind)?.[0];
+    if (back && !DX_PASTE_BLOCKS.has(tag)) format.highlight = back;
+    const color = hexOf(css.color || (tag === 'FONT' ? (el.getAttribute('color') ?? '') : ''));
+    if (color) {
+      if (trusted ? color !== '#000000' : vivid(color)) format.color = color.slice(1).toUpperCase();
+      else delete format.color;
+    }
+    if (trusted) {
+      const size = /^([\d.]+)(pt|px)$/.exec(css.fontSize);
+      const pt = size ? Math.round(Number(size[1]) * (size[2] === 'px' ? 0.75 : 1) * 2) / 2 : 0;
+      if (pt >= 1 && pt <= 400) format.size = pt;
+      const font = css.fontFamily.split(',')[0].trim().replace(/^["']|["']$/g, '');
+      if (/^[^\x00-\x1f;<>"]{1,64}$/.test(font) && !/^(serif|sans-serif|monospace|cursive|fantasy|system-ui|inherit|initial|unset|var\(.*)$/i.test(font)) format.font = font;
+    }
+    if (tag === 'A') {
+      const href = (el.getAttribute('href') ?? '').trim();
+      if (DX_URL_RE.test(href) && href.length <= 2000 && !/[\x00-\x20"<>\\^`{|}]/.test(href)) next.url = href;
+    }
+    const align = css.textAlign || (DX_PASTE_BLOCKS.has(tag) ? (el.getAttribute('align') ?? '').toLowerCase() : '');
+    if (/^(center|right|justify)$/.test(align)) next.align = /** @type {any} */ (align);
+    else if (align) delete next.align;
+    if (/^H[1-6]$/.test(tag)) next.style = `heading${tag[1]}`;
+    else if (tag === 'BLOCKQUOTE') next.style = 'quote';
+    else if (/\bMsoTitle\b/.test(el.className)) next.style = 'title';
+    else if (/\bMsoSubtitle\b/.test(el.className)) next.style = 'subtitle';
+    else if (own && /^(heading[1-6]|title|subtitle|quote)$/.test(el.dataset.style ?? '')) next.style = el.dataset.style;
+    return next;
+  };
+
+  /** The blocks in an element. `deep`: in a cell, where a table gives its lines only. @param {Element} root @param {DxPasteLook} start @param {boolean} deep */
+  const read = (root, start, deep) => {
+    /** @type {DocxPasteBlock[]} */
+    const out = [];
+    /** @type {DocxPastePara | null} */
+    let cur = null;
+    const flush = () => {
+      if (!cur) return;
+      const { runs } = cur;
+      const last = runs[runs.length - 1];
+      if (last && !own) last.text = last.text.replace(/[ \v]$/, '');
+      if (!own && runs.every((r) => /^[\s\u00a0]*$/.test(r.text) && !r.text.includes('\t'))) runs.length = 0; // (an empty line of Word holds a hard space)
+      out.push({ ...cur, runs: runs.filter((r) => r.text) });
+      cur = null;
+    };
+    const begin = (/** @type {DxPasteLook} */ look) => {
+      const list = look.item?.list;
+      delete look.item?.list; // only the first paragraph of an item has its number
+      return { runs: [], ...(look.style ? { style: look.style } : {}), ...(look.align ? { align: look.align } : {}), ...(list ? { list } : {}) };
+    };
+    const add = (/** @type {string} */ text, /** @type {DxPasteLook} */ look) => {
+      if (!look.pre) {
+        text = text.replace(/[ \t\r\n]+/g, ' ');
+        if (/^$|[ \v]$/.test(cur?.runs[cur.runs.length - 1]?.text ?? '')) text = text.replace(/^ /, '');
+      }
+      if (!text) return;
+      cur ??= begin(look);
+      /** @type {DocxFormat} */
+      const format = { ...look.format };
+      if (look.url) {
+        delete format.color; // the look of a link comes from its style
+        delete format.underline;
+      }
+      const run = { text, ...(Object.keys(format).length ? { format } : {}), ...(look.url ? { url: look.url } : {}) };
+      const last = cur.runs[cur.runs.length - 1];
+      if (last && JSON.stringify({ ...last, text: '' }) === JSON.stringify({ ...run, text: '' })) last.text += text;
+      else cur.runs.push(run);
+    };
+    const walk = (/** @type {Node} */ node, /** @type {DxPasteLook} */ look) => {
+      if (node instanceof Text || node.nodeType === Node.TEXT_NODE) return add(dxClean(node.nodeValue ?? '').replace(/\n/g, look.pre ? '\v' : ' '), look);
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const el = /** @type {HTMLElement} */ (node);
+      const raw = el.getAttribute('style') ?? '';
+      if (el.tagName === 'IMG' || el.tagName === 'SVG' || el.tagName === 'svg') return void (pictures = true);
+      if (/^(HEAD|TITLE|BUTTON|SELECT|TEXTAREA|MATH|TEMPLATE)$/i.test(el.tagName) || el.style?.display === 'none' || DX_WORD_SKIP_RE.test(raw)) return;
+      if (el.tagName === 'BR') return el.className === 'Apple-interchange-newline' ? undefined : add('\v', { ...look, pre: true });
+      const next = lookOf(el, look);
+      if (!DX_PASTE_BLOCKS.has(el.tagName)) return el.childNodes.forEach((k) => walk(k, next));
+      flush();
+      if (el.tagName === 'TABLE' && !deep) {
+        const rows = [...(/** @type {HTMLTableElement} */ (el).rows)].map((row) => ({
+          cells: [...row.cells].map((cell) => {
+            const paras = /** @type {DocxPastePara[]} */ (read(cell, lookOf(cell, lookOf(row, next)), true));
+            return { paras, ...(cell.colSpan > 1 ? { cols: Math.min(63, cell.colSpan) } : {}), ...(cell.rowSpan > 1 ? { rows: Math.min(500, cell.rowSpan) } : {}) };
+          }),
+        }));
+        const cells = rows.flatMap((r) => r.cells);
+        if (cells.length > 1) out.push({ rows });
+        else out.push(...cells.flatMap((c) => c.paras)); // one cell: the frame of a web page or mail
+        return;
+      }
+      if (el.tagName === 'UL' || el.tagName === 'OL') {
+        const level = look.list ? Math.min(8, look.list.level + 1) : 0;
+        if (!level) lastList = '';
+        next.list = { kind: el.tagName === 'UL' ? 'bullet' : 'number', level };
+      }
+      const word = /mso-list:\s*l\d+\s+level(\d)\s+lfo(\d+)/i.exec(raw);
+      if (word) {
+        const mark = [...el.querySelectorAll('[style]')].find((x) => /mso-list:\s*ignore/i.test(x.getAttribute('style') ?? ''))?.textContent?.replace(/[\s\u00a0]/g, '') ?? '';
+        next.item = { list: { kind: /\d|^\(?[a-z]{1,5}[.)]/i.test(mark) ? 'number' : 'bullet', level: Math.min(8, Number(word[1]) - 1), ...(lastList === word[2] ? {} : { first: true }) } };
+        lastList = word[2];
+      } else if (el.tagName === 'LI' && look.list) {
+        next.item = { list: { ...look.list, ...(lastList === 'li' ? {} : { first: true }) } };
+        lastList = 'li';
+      } else if (own && (el.dataset.list === 'bullet' || el.dataset.list === 'number')) {
+        next.item = { list: { kind: el.dataset.list, level: Math.min(8, Number(el.dataset.level) || 0), ...(lastList === 'own' ? {} : { first: true }) } };
+        lastList = 'own';
+      } else if (own && el.tagName === 'P') lastList = '';
+      el.childNodes.forEach((k) => walk(k, next));
+      if (own && el.tagName === 'P') cur ??= begin(next); // an empty line
+      flush();
+    };
+    root.childNodes.forEach((k) => walk(k, start));
+    flush();
+    return out;
+  };
+
+  const blocks = read(body, { format: {}, pre: own }, false);
+  const rich = blocks.some((b) => 'rows' in b || b.style || b.align || b.list || b.runs.some((r) => r.format || r.url));
+  // HTML drops the spaces at both ends of the copied words; the plain text has them.
+  const [first, last] = [blocks[0], blocks[blocks.length - 1]];
+  if (!own && /^ /.test(plain) && first && 'runs' in first && first.runs.length) first.runs.unshift({ text: ' ' });
+  if (!own && / $/.test(plain) && last && 'runs' in last && last.runs.length) last.runs.push({ text: ' ' });
+  // More than the engine takes: the text only.
+  const cells = blocks.flatMap((b) => ('rows' in b ? b.rows.map((r) => r.cells.length) : []));
+  const big = blocks.length > 5000 || blocks.some((b) => 'rows' in b && b.rows.length > 500) || cells.some((n) => n > 63) || cells.reduce((a, n) => a + n, 0) > 10000;
+  return rich && !big ? { blocks, pictures } : null;
+}
+
+/** Paste: text with its format, the text only (Ctrl+Shift+V: it takes the format of the place), or a picture. @param {ClipboardEvent} e */
 function dxOnPaste(e) {
   e.preventDefault();
   e.stopPropagation();
@@ -27120,8 +27375,19 @@ function dxOnPaste(e) {
   if (!data) return;
   const text = dxClean(data.getData('text/plain')).replace(/([^\n])\n$/, '$1');
   const file = [...data.files].find((f) => f.type.startsWith('image/'));
-  const { clip } = dx;
-  if (text) dxDo(() => dxReplace(text));
+  const { clip, plain } = dx;
+  dx.plain = false;
+  // (code copied in VS Code has colours that are not meant)
+  const got = plain || data.types.includes('vscode-editor-data') ? null : dxPasteRead(data.getData('text/html'), text);
+  if (got && !(clip && data.getData('text/html').includes(clip.mark))) {
+    dxWith(({ from, to }) => {
+      const p = dxPara(from.p);
+      if (!dxCanEdit() || !p) return;
+      if (p.closest('[data-locked]') || dxPara(to.p)?.closest('[data-locked]') || (from.p === to.p && dxHasLock(p, from.o, to.o))) return dxSay(DX_LOCKED_TEXT);
+      dxSay(got.pictures ? 'Pasted without the pictures. Copy a picture alone to paste it.' : 'Pasted with its format. Ctrl+Shift+V pastes the text only.', got.pictures ? 9000 : undefined);
+      return { kind: 'paste', from, to, blocks: got.blocks };
+    });
+  } else if (text) dxDo(() => dxReplace(text));
   else if (clip && data.getData('text/html').includes(clip.mark)) {
     dxAt((at) => {
       if (clip.no !== null) return { kind: 'picturePaste', at, clip: clip.no };
@@ -27163,6 +27429,10 @@ function dxOnClick(e) {
   const p = sel && dxPara(sel.from.p);
   if (p) dxSelect(!sel.to.o && p.closest('td, th') !== dxPara(sel.to.p)?.closest('td, th') ? { from: sel.from, to: { p: sel.from.p, o: dxLen(p) } } : sel);
   const piece = target?.closest('[data-len]');
+  const para = piece?.closest('[data-n]');
+  const at = e.detail === 2 && para && piece ? dxPosOf(piece, 0) : null;
+  const note = at && para && dxNoteAt(para, at.o);
+  if (note && dxCanEdit()) return dxNoteChange(note);
   if (piece && dxCanEdit()) {
     // A locked piece, a page break: select it, so that Delete and the Changes menu know it.
     const at = dxPosOf(piece.parentNode, [.../** @type {Node} */ (piece.parentNode).childNodes].indexOf(/** @type {ChildNode} */ (piece)));
@@ -27205,7 +27475,7 @@ function dxToolList() {
       { name: 'Table', cls: 'docx-tool-text', menu: true, text: () => 'Table', shown: () => !!dxCell(), run: dxTableMenu },
     ],
     [
-      { name: 'Tracked changes', cls: 'docx-tool-text', menu: true, text: () => `Changes (${dx.model?.revisions ?? 0})`, shown: () => !!dx.model?.revisions, fold: 9, run: dxChangesMenu },
+      { name: 'Tracked changes', cls: 'docx-tool-text', menu: true, text: () => (dx.model?.revisions ? `Changes (${dx.model.revisions})` : 'Changes'), on: () => !!dx.model?.track, fold: 9, run: dxChangesMenu },
       { name: 'Comments', cls: 'docx-tool-text', text: () => `Comments (${dx.model?.comments.length ?? 0})`, shown: () => !!dx.model?.comments.length, fold: 9, on: () => !dx.frame?.side.hidden, run: () => dxShowComments(!!dx.frame?.side.hidden) },
     ],
   ];
@@ -27237,7 +27507,7 @@ function dxBuildTools() {
             'aria-haspopup': tool.menu ? 'menu' : null,
             'aria-expanded': tool.menu ? 'false' : null,
           },
-          tool.glyph ? icon(tool.glyph) : h('span', { class: 'docx-tool-label' }, tool.cls === 'docx-tool-text' ? tool.name : null),
+          tool.glyph ? icon(tool.glyph) : h('span', { class: 'docx-tool-label' }, tool.cls === 'docx-tool-text' ? tool.text?.(/** @type {any} */ (null)) : null),
           tool.menu ? icon(TOOL_ICONS.caret, 'fv-icon fv-tb-caret') : null,
         )
       );
@@ -27664,6 +27934,18 @@ function dxInsertMenu(btn) {
     { icon: DX_ICONS.picture, label: 'Picture…', run: () => dxPickPicture((file) => void dxInsertPicture(file)) },
     { icon: DX_ICONS.link, label: 'Link…', hint: 'Ctrl+K', run: () => dxLinkDialog() },
     { icon: DX_ICONS.comment, label: 'Comment…', hint: 'Ctrl+Alt+M', run: () => dxCommentAdd() },
+    { icon: DX_ICONS.footnote, label: 'Footnote…', hint: 'Ctrl+Alt+F', run: () => dxNoteAdd('footnote') },
+    { icon: DX_ICONS.endnote, label: 'Endnote…', hint: 'Ctrl+Alt+D', run: () => dxNoteAdd('endnote') },
+    null,
+    ...(dx.model?.contents
+      ? [
+          { icon: DX_ICONS.contents, label: 'Update table of contents', run: () => dxContents('update') },
+          { icon: DX_ICONS.clear, label: 'Delete table of contents', run: () => dxContents('delete') },
+        ]
+      : [{ icon: DX_ICONS.contents, label: 'Table of contents', run: () => dxContents('insert') }]),
+    { icon: DX_ICONS.pageNo, label: 'Page number', run: () => dxAt((at) => ({ kind: 'fieldInsert', at, field: 'page' })) },
+    { icon: DX_ICONS.pageNo, label: 'Number of pages', run: () => dxAt((at) => ({ kind: 'fieldInsert', at, field: 'pages' })) },
+    { icon: DX_ICONS.date, label: 'Date of today', title: 'Word shows the date of the day on which the file is open', run: () => dxAt((at) => ({ kind: 'fieldInsert', at, field: 'date' })) },
     null,
     { icon: DX_ICONS.pageBreak, label: 'Page break', hint: 'Ctrl+Enter', run: () => dxAt((at) => ({ kind: 'pageBreak', at })) },
     { icon: DX_ICONS.line, label: 'Horizontal line', run: () => dxAt((at) => ({ kind: 'line', at })) },
@@ -27671,6 +27953,16 @@ function dxInsertMenu(btn) {
     zone('header'),
     zone('footer'),
   ]);
+}
+
+/** The table of contents, from the headings of the document. @param {'insert' | 'update' | 'delete'} what */
+function dxContents(what) {
+  dxDo(async () => {
+    await dxSettled();
+    const at = dxSelection()?.to;
+    if (!at || !(await dxStep({ kind: 'contents', what, at }))) return;
+    dxSay(what === 'delete' ? 'The table of contents is deleted.' : 'The table of contents shows the headings of now. Word counts the page numbers when it opens the file.', 9000);
+  });
 }
 
 /** Rows and columns: point at the size in a small grid, or type it. */
@@ -27835,24 +28127,73 @@ function dxBordersMenu(btn) {
   ]);
 }
 
+/** The switch: from now on every edit is marked as a change (or not any more). */
+function dxTrack() {
+  dxDo(async () => {
+    const on = !dx.model?.track;
+    if (await dxStep({ kind: 'track', on })) dxSay(on ? 'Track changes is on: your edits are marked. Accept or reject them in the menu Changes.' : 'Track changes is off: your edits are not marked. The marked changes stay.');
+  });
+}
+
+/** @param {string} name for new comments and for tracked changes */
+function dxSetAuthor(name) {
+  setStateKey(DOCX_STATE_AUTHOR_KEY, name);
+  void dxRead({ kind: 'author', name });
+}
+
+/** The change that "Next change" went to last. @type {HTMLElement | null} */
+let dxChangeEl = null;
+
+/** The place of a change for the engine. @param {HTMLElement} el @returns {DocxPos | null} */
+function dxChangeAt(el) {
+  const p = /** @type {HTMLElement | null} */ (el.matches('tr') ? el.querySelector('[data-n]') : el.closest('[data-n]'));
+  if (!p) return null;
+  return el.dataset.mark ? { p: dxIdOf(p), o: dxLen(p) } : el === p || el.matches('tr') ? { p: dxIdOf(p), o: 0 } : dxPosOf(el, 0);
+}
+
+/** The change at the selection: a locked piece, else (with the switch on) text, a paragraph or a row. @param {DxSel} sel @param {HTMLElement[]} chips */
+function dxChangeHere(sel, chips) {
+  const pieces = chips.filter((el) => el.dataset.lock).map(dxChangeAt);
+  const piece = pieces.find((at) => at && dxSamePos(at, sel.from)) ?? pieces.find((at) => at && at.p === sel.from.p && at.o >= sel.from.o - 1 && at.o <= sel.to.o);
+  const p = dxPara(sel.from.p);
+  if (!p || !dx.model?.track) return piece;
+  const text = chips.some((el) => {
+    const at = el.dataset.rev && p.contains(el) ? dxPosOf(el, 0) : null;
+    return at && at.o <= sel.from.o && sel.from.o <= at.o + dxLen(el);
+  });
+  if (text) return sel.from;
+  if (piece) return piece;
+  const mark = sel.from.o === dxLen(p) && p.querySelector(':scope > [data-mark]');
+  return mark || p.dataset.revPara || p.closest('tr[data-rev-row]') ? sel.from : undefined;
+}
+
 /** @param {HTMLElement} btn */
 function dxChangesMenu(btn) {
   const sel = dxSelection();
-  const chips = /** @type {HTMLElement[]} */ ([...(dx.ed?.page.querySelectorAll('[data-lock="revision"]') ?? [])]);
-  const posOf = (/** @type {HTMLElement} */ el) => dxPosOf(el, 0);
-  const here = sel && chips.map(posOf).find((at) => at && at.p === sel.from.p && at.o >= sel.from.o - 1 && at.o <= sel.to.o);
+  const chips = /** @type {HTMLElement[]} */ ([...(dx.ed?.page.querySelectorAll('[data-lock="revision"], [data-rev], [data-mark], [data-rev-para], [data-rev-row]') ?? [])]);
+  const here = sel && dxChangeHere(sel, chips);
   const one = (/** @type {'accept' | 'reject'} */ what) => ({ label: what === 'accept' ? 'Accept this change' : 'Reject this change', disabled: !here, title: here ? undefined : 'Click a change in the text first.', run: () => dxDo(() => here && dxStep({ kind: 'revision', what, at: here })) });
-  const all = (/** @type {'accept' | 'reject'} */ what) => ({ label: what === 'accept' ? 'Accept all changes' : 'Reject all changes', run: () => dxDo(() => dxStep({ kind: 'revision', what })) });
+  const all = (/** @type {'accept' | 'reject'} */ what) => ({ label: what === 'accept' ? 'Accept all changes' : 'Reject all changes', disabled: !dx.model?.revisions, run: () => dxDo(() => dxStep({ kind: 'revision', what })) });
   dxMenu(btn, 'Tracked changes', [
+    { icon: DX_ICONS.changes, label: 'Track changes', hint: 'Ctrl+Shift+E', toggle: !!dx.model?.track, run: dxTrack },
+    {
+      label: 'Your name…',
+      run: () =>
+        dxDialog('Your name', [{ key: 'author', label: 'Name for your changes and comments', value: String(getStateKey(DOCX_STATE_AUTHOR_KEY) ?? dx.model?.author ?? '') }], 'Use this name', ({ author }) => (author ? (dxSetAuthor(author), '') : 'Type your name: readers see who made the change.')),
+    },
+    null,
     {
       label: 'Next change',
       disabled: !chips.length,
       run: () => {
         const now = document.getSelection()?.focusNode;
-        const el = chips.find((c) => now && c !== now && !c.contains(now) && now.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING) ?? chips[0];
-        const at = posOf(el);
+        const last = dxChangeEl ? chips.indexOf(dxChangeEl) : -1;
+        const seen = last >= 0 && sel ? dxChangeAt(chips[last]) : null;
+        const el = seen && sel && dxSamePos(seen, sel.from) ? (chips[last + 1] ?? chips[0]) : (chips.find((c) => now && c !== now && !c.contains(now) && now.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING) ?? chips[0]);
+        const at = dxChangeAt(el);
+        dxChangeEl = el;
         el.scrollIntoView({ block: 'center' });
-        if (at) dxSelect({ from: at, to: { p: at.p, o: at.o + 1 } });
+        if (at) dxSelect({ from: at, to: { p: at.p, o: at.o + (el.dataset.lock ? 1 : el.dataset.rev ? dxLen(el) : 0) } });
       },
     },
     null,
@@ -27934,6 +28275,8 @@ function dxDialog(title, fields, button, ok, extra, other) {
 // ----- comments -----
 
 const DX_NO_COMMENT = 'Type the text of the comment.';
+const DX_NO_AUTHOR = 'Type your name: readers see who wrote the comment.';
+const dxAuthorField = () => ({ key: 'author', label: 'Your name (saved with the comment)', value: String(getStateKey(DOCX_STATE_AUTHOR_KEY) ?? dx.model?.author ?? '') });
 
 /** A new comment on the selection, else on the word at the caret. */
 function dxCommentAdd() {
@@ -27949,14 +28292,14 @@ function dxCommentAdd() {
       'New comment',
       [
         { key: 'text', label: 'Comment', value: '', lines: 4 },
-        { key: 'author', label: 'Your name (saved with the comment)', value: String(getStateKey(DOCX_STATE_AUTHOR_KEY) ?? dx.model?.author ?? '') },
+        dxAuthorField(),
       ],
       'Add',
       (v, changed) => {
         const text = dxClean(v.text);
         if (!text) return DX_NO_COMMENT;
-        if (!v.author) return 'Type your name: readers see who wrote the comment.';
-        if (changed.has('author')) setStateKey(DOCX_STATE_AUTHOR_KEY, v.author);
+        if (!v.author) return DX_NO_AUTHOR;
+        if (changed.has('author')) dxSetAuthor(v.author);
         dxDo(async () => {
           if (!(await dxStep({ kind: 'commentAdd', ...dxEnds(sel), text, author: v.author })) || !dx.frame) return;
           if (!sideFloats()) dx.frame.side.hidden = false;
@@ -27966,6 +28309,31 @@ function dxCommentAdd() {
         return '';
       },
     );
+  });
+}
+
+/** @param {DocxModel['comments'][number]} c */
+function dxCommentReply(c) {
+  dxDialog('Reply', [{ key: 'text', label: `Answer to ${c.author || 'Unknown'}`, value: '', lines: 4 }, dxAuthorField()], 'Reply', (v, changed) => {
+    const text = dxClean(v.text);
+    if (!text) return DX_NO_COMMENT;
+    if (!v.author) return DX_NO_AUTHOR;
+    if (changed.has('author')) dxSetAuthor(v.author);
+    dxDo(async () => {
+      if (!(await dxStep({ kind: 'commentReply', id: c.id, text, author: v.author }))) return;
+      dxCommentFocus((dx.model?.comments ?? []).filter((a) => a.replyTo === c.id).pop()?.id ?? c.id);
+      dxSay('Reply added.');
+    });
+    return '';
+  });
+}
+
+/** With its answers, as in Word. @param {string} id @param {boolean} done */
+function dxCommentDone(id, done) {
+  dxDo(async () => {
+    if (!(await dxStep({ kind: 'commentDone', id, done }))) return;
+    dxCommentFocus(id);
+    dxSay(done ? 'Comment resolved. It stays in the document.' : 'Comment is open again.');
   });
 }
 
@@ -27996,6 +28364,68 @@ function dxCommentDelete(id) {
 /** @param {string} id */
 function dxCommentFocus(id) {
   /** @type {HTMLElement | null | undefined} */ (dx.frame?.side.querySelector(`[data-id="${CSS.escape(id)}"] .docx-comment`))?.focus();
+}
+
+// ----- footnotes and endnotes -----
+
+/** The locked piece at a place. @param {Element} p @param {number} o */
+function dxLockAt(p, o) {
+  let at = 0;
+  for (const { node, len } of dxLeaves(p)) {
+    if (at === o) return node instanceof HTMLElement ? node : undefined;
+    at += len;
+  }
+  return undefined;
+}
+
+/** The note whose mark stands at a place. @param {Element} p @param {number} o */
+function dxNoteAt(p, o) {
+  const node = dxLockAt(p, o);
+  return node?.dataset.lock === 'note' ? dx.model?.notes.find((n) => `[${n.n}]` === node.textContent) : undefined;
+}
+
+/** Is it a page number or a date? @param {Element} p @param {number} o */
+const dxFieldAt = (p, o) => Boolean(dxLockAt(p, o)?.dataset.simple);
+
+const DX_NO_NOTE = 'Type the text of the note.';
+
+/** @param {'footnote' | 'endnote'} note */
+function dxNoteAdd(note) {
+  dxDo(async () => {
+    await dxSettled();
+    const at = dxSelection()?.to;
+    const p = at && dxPara(at.p);
+    if (!at || !p || !dxCanEdit()) return;
+    if (p.closest('.docx-zone')) return dxSay('Word has no notes in headers and footers. Put the cursor into the text of the document.');
+    if (p.closest('[data-locked]')) return dxSay(DX_LOCKED_TEXT);
+    dxDialog(note === 'footnote' ? 'New footnote' : 'New endnote', [{ key: 'text', label: 'Text of the note', value: '', lines: 4 }], 'Add', (v) => {
+      const text = dxClean(v.text);
+      if (!text) return DX_NO_NOTE;
+      dxDo(() => dxStep({ kind: 'noteAdd', at, note, text }));
+      return '';
+    }, note === 'footnote' ? 'Word shows it at the bottom of the page.' : 'Word shows it at the end of the document.');
+  });
+}
+
+/** @param {DocxModel['notes'][number]} n */
+function dxNoteChange(n) {
+  if (n.fixed) return dxSay('This note holds more than text (for example a picture or a link). Change it in Word.');
+  if (dx.model?.track) return dxSay('FileStudio cannot mark a change in a note. Switch Track changes off first (menu Changes).');
+  dxDialog(`Change ${n.kind} ${n.n}`, [{ key: 'text', label: 'Text of the note', value: n.text.replace(/\v/g, '\n'), lines: 6 }], 'Change', (v, changed) => {
+    const text = dxClean(v.text);
+    if (!text) return DX_NO_NOTE;
+    if (changed.size) dxDo(() => dxStep({ kind: 'noteSet', id: n.id, text }));
+    return '';
+  }, undefined, { label: 'Delete the note', run: () => dxNoteDelete(n.id) });
+}
+
+/** @param {string} id */
+function dxNoteDelete(id) {
+  dxDo(async () => {
+    if (!(await dxStep({ kind: 'noteDelete', id }))) return;
+    dxFocus();
+    dxSay(dx.model?.track ? 'The note is marked as deleted.' : 'Note deleted. Undo brings it back.');
+  });
 }
 
 /** Add, change or remove a link. */

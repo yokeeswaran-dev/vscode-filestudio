@@ -8,7 +8,7 @@ const { docxEditHost } = require('./docx-host');
 const X = require('../docx-fixtures');
 const JSZip = require('jszip');
 
-const { p, t } = X;
+const { p, t, li, cell, table } = X;
 const EVERYTHING = () => X.makeDocx();
 const THREE = () => X.makeDocx({ body: p(t('Alpha beta gamma')) + p(t('Second line')) + p(t('Third')) });
 const EDITOR = '.docx-edit-page .docx-part[data-kind="body"]';
@@ -325,16 +325,181 @@ H.suite('Word editor', ({ test }) => {
     });
   });
 
-  test('paste is text only: tabs, lines and no HTML; cut and copy give the text', async (h) => {
+  /** `keys`: Ctrl+Shift+V comes first. */
+  const paste = (v, data, keys = false) =>
+    v.page.evaluate(
+      (data, keys) => {
+        const dt = new DataTransfer();
+        for (const [type, text] of Object.entries(data)) dt.setData(type, text);
+        const to = document.activeElement;
+        if (keys) to.dispatchEvent(new KeyboardEvent('keydown', { key: 'V', code: 'KeyV', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+        to.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      },
+      data,
+      keys,
+    );
+  const pasteOp = (host) => host.ops.findLast((op) => op.kind === 'paste');
+
+  test('paste from a web page: clean, with headings, lists, tables, links, emphasis and clear colours', async (h) => {
     await edit(h, THREE, {}, async (v, host) => {
-      const paste = (data) =>
-        v.page.evaluate((data) => {
+      const asked = [];
+      v.page.on('request', (r) => asked.push(r.url()));
+      await caret(v, 'line', { end: true });
+      await press(v, 'Enter');
+      await calm(v);
+      await paste(v, {
+        'text/plain': 'x',
+        'text/html': `<meta charset="utf-8"><style>p{color:red}</style><script>window.bad = 1</script>
+          <h2 style="color: rgb(20, 20, 20); font-family: Arial; font-size: 30px">Head <b onclick="bad=1">line</b></h2>
+          <p style="text-align:center">One   <strong>bold</strong> <em>slanted</em> <u>under</u>
+            <span style="color: rgb(200, 0, 0); font-size: 8px">red</span> <a href="https://example.com/a?b=1">good</a> <a href="javascript:alert(1)">bad</a>
+            <img src="https://example.com/spy.png" onerror="window.bad = 1"><svg onload="window.bad = 1"></svg> H<sub>2</sub>O</p>
+          <ul><li>First</li><li><p>Second</p><ol><li>Inner</li></ol></li></ul>
+          <table><tr><th>A</th><th>B</th></tr><tr><td colspan="2">wide</td></tr></table>
+          <pre>a  b\n c</pre><br class="Apple-interchange-newline">`,
+      });
+      await calm(v);
+      assert.deepEqual(host.refused, []);
+      assert.deepEqual(pasteOp(host).blocks, [
+        { runs: [{ text: 'Head ' }, { text: 'line', format: { bold: true } }], style: 'heading2' },
+        {
+          runs: [{ text: 'One ' }, { text: 'bold', format: { bold: true } }, { text: ' ' }, { text: 'slanted', format: { italic: true } }, { text: ' ' }, { text: 'under', format: { underline: true } }, { text: ' ' }, { text: 'red', format: { color: 'C80000' } }, { text: ' ' }, { text: 'good', url: 'https://example.com/a?b=1' }, { text: ' bad H' }, { text: '2', format: { vert: 'sub' } }, { text: 'O' }],
+          align: 'center',
+        },
+        { runs: [{ text: 'First' }], list: { kind: 'bullet', level: 0, first: true } },
+        { runs: [{ text: 'Second' }], list: { kind: 'bullet', level: 0 } },
+        { runs: [{ text: 'Inner' }], list: { kind: 'number', level: 1 } },
+        { rows: [{ cells: ['A', 'B'].map((text) => ({ paras: [{ runs: [{ text, format: { bold: true } }] }] })) }, { cells: [{ paras: [{ runs: [{ text: 'wide' }] }], cols: 2 }] }] },
+        { runs: [{ text: 'a  b\v c' }] },
+      ]);
+      assert.deepEqual((await lines(v)).slice(0, 7), ['Alpha beta gamma', 'Second line', 'Head line', 'One bold slanted under red good bad H2O', 'First', 'Second', 'Inner']);
+      assert.equal(await v.page.evaluate(() => window.bad), undefined);
+      assert.deepEqual(asked, [], 'nothing is loaded');
+      assert.match(await v.page.$eval('.docx-say, [role="status"]', (el) => el.closest('body').textContent), /without the pictures/);
+      await v.page.keyboard.type('!');
+      await calm(v);
+      await press(v, 'Control+z');
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.deepEqual(await lines(v), ['Alpha beta gamma', 'Second line', '', 'Third']);
+    });
+  });
+
+  test('paste from Word: lists, title, colours, sizes and hidden parts; Ctrl+Shift+V gives the text only', async (h) => {
+    await edit(h, THREE, {}, async (v, host) => {
+      const item = (text, mark, level) =>
+        `<p class=MsoListParagraph style='margin-left:.5in;mso-list:l0 level${level} lfo1'><![if !supportLists]><span style='font-family:Symbol;mso-list:Ignore'>${mark}<span style='font:7.0pt "Times New Roman"'>&nbsp;&nbsp;&nbsp;</span></span><![endif]>${text}<o:p></o:p></p>`;
+      const html = `<html xmlns:o="urn:schemas-microsoft-com:office:office"><body><!--StartFragment--><p class=MsoTitle>Big<o:p></o:p></p>
+        <p class=MsoNormal><span style='font-size:18.0pt;font-family:"Georgia",serif;color:#7030A0;background:yellow'>Purple\ntext</span><a style='mso-footnote-id:ftn1' href="#_ftn1"><span>[1]</span></a><o:p></o:p></p>
+        <p class=MsoNormal><o:p>&nbsp;</o:p></p>${item('Dot', '·', 1)}${item('Inner', '1.', 2)}${item('Dot two', '·', 1)}
+        <div style='mso-element:footnote-list'><p>The note</p></div><!--EndFragment--></body></html>`;
+      await caret(v, 'Third', { end: true });
+      await press(v, 'Enter');
+      await calm(v);
+      await paste(v, { 'text/plain': 'x', 'text/html': html });
+      await calm(v);
+      assert.deepEqual(pasteOp(host).blocks, [
+        { runs: [{ text: 'Big' }], style: 'title' },
+        { runs: [{ text: 'Purple text', format: { highlight: 'yellow', color: '7030A0', size: 18, font: 'Georgia' } }] },
+        { runs: [] },
+        { runs: [{ text: 'Dot' }], list: { kind: 'bullet', level: 0, first: true } },
+        { runs: [{ text: 'Inner' }], list: { kind: 'number', level: 1 } },
+        { runs: [{ text: 'Dot two' }], list: { kind: 'bullet', level: 0 } },
+      ]);
+      assert.deepEqual((await lines(v)).slice(3), ['Big', 'Purple text', '', 'Dot', 'Inner', 'Dot two']);
+      const count = host.ops.filter((op) => op.kind === 'paste').length;
+      await paste(v, { 'text/plain': ' plain', 'text/html': '<b>bold</b>' }, true);
+      await calm(v);
+      await paste(v, { 'text/plain': ' code', 'text/html': '<b>bold</b>', 'vscode-editor-data': '{}' });
+      await calm(v);
+      assert.equal((await lines(v)).at(-1), 'Dot two plain code');
+      assert.equal(host.ops.filter((op) => op.kind === 'paste').length, count, 'text only');
+      await paste(v, { 'text/plain': ' bold ', 'text/html': '<span> </span><b>bold</b> ' });
+      await calm(v);
+      assert.match(await xml(host), /<w:b\/><w:bCs\/><\/w:rPr><w:t[^>]*>bold/);
+      assert.equal((await lines(v)).at(-1), 'Dot two plain code bold ', 'the spaces at both ends stay');
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('copy and paste in the editor keeps formats, styles, lists and tables', async (h) => {
+    const body = p(t('Head'), '<w:pStyle w:val="berschrift1"/>') + p(`${t('Two  ')}${t('bold words', '<w:b/>')}`) + li('Item', 1) + li('Inner', 1, 1) + p('') + table([cell(p(t('A1'))) + cell(p(t('B1')))], 2) + p(t('End'));
+    await edit(h, () => X.makeDocx({ body }), {}, async (v, host) => {
+      const copy = () =>
+        v.page.evaluate(() => {
           const dt = new DataTransfer();
-          for (const [type, text] of Object.entries(data)) dt.setData(type, text);
-          document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
-        }, data);
+          document.activeElement.dispatchEvent(new ClipboardEvent('copy', { clipboardData: dt, bubbles: true, cancelable: true }));
+          return Object.fromEntries(['text/plain', 'text/html'].map((x) => [x, dt.getData(x)]));
+        });
+      await caret(v, 'bold', { all: true });
+      const word = await copy();
+      await caret(v, 'End', { end: true });
+      await paste(v, word);
+      await calm(v);
+      assert.deepEqual(pasteOp(host).blocks, [{ runs: [{ text: 'bold', format: { bold: true } }] }]);
+      assert.equal((await lines(v)).at(-1), 'Endbold');
+      await press(v, 'Control+a');
+      const all = await copy();
+      await caret(v, 'End', { end: true });
+      await press(v, 'End');
+      await press(v, 'Enter');
+      await calm(v);
+      await paste(v, all);
+      await calm(v);
+      const [head, two, item, inner, empty, grid, end] = pasteOp(host).blocks;
+      assert.equal(head.style, 'heading1');
+      assert.deepEqual(two.runs, [{ text: 'Two  ' }, { text: 'bold words', format: { bold: true } }]);
+      assert.deepEqual([item.list, inner.list.level, empty.runs, grid.rows[0].cells.length], [{ kind: item.list.kind, level: 0, first: true }, 1, [], 2]);
+      assert.equal(end.runs.map((r) => r.text).join(''), 'Endbold');
+      const now = await lines(v);
+      const half = now.length / 2;
+      assert.deepEqual(now.slice(half), now.slice(0, half));
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('fields: page number and date from the menu, Backspace selects and deletes; table of contents: insert, update, delete', async (h) => {
+    const body = p(t('First line')) + p(t('Head one'), '<w:pStyle w:val="berschrift1"/>') + p(t('Some text'));
+    await edit(h, () => X.makeDocx({ body }), {}, async (v, host) => {
+      const insert = async (name) => {
+        await tool(v, 'Insert');
+        await item(v, name);
+        await calm(v);
+      };
+      await caret(v, 'Some text', { end: true });
+      await insert('Page number');
+      await v.page.keyboard.type(' of ');
+      await insert('Number of pages');
+      await insert('Date of today');
+      assert.equal((await lines(v)).at(-1), `Some text1 of 1${await v.page.$eval(`${EDITOR} [data-n]:last-child [data-simple]:last-child`, (el) => el.textContent)}`);
+      assert.match(await xml(host), / PAGE .* NUMPAGES .* DATE /);
+      await press(v, 'Backspace');
+      await calm(v);
+      assert.match(await status(v), /Press the key again to delete the field/);
+      assert.match(await xml(host), / DATE /);
+      await press(v, 'Backspace');
+      await calm(v);
+      assert.doesNotMatch(await xml(host), / DATE /);
+      await caret(v, 'First', {});
+      await insert('Table of contents');
+      assert.deepEqual(await lines(v), ['Contents', 'Head one\t', '', 'First line', 'Head one', 'Some text1 of 1']);
+      await caret(v, 'Some text', {});
+
+      await insert('Update table of contents');
+      assert.match(await status(v), /headings of now/);
+      await insert('Delete table of contents');
+      assert.deepEqual(await lines(v), ['First line', 'Head one', 'Some text1 of 1']);
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.equal((await lines(v))[0], 'Contents');
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('paste of the text only: tabs, lines and no HTML; cut and copy give the text', async (h) => {
+    await edit(h, THREE, {}, async (v, host) => {
       await caret(v, 'beta', { all: true });
-      await paste({ 'text/plain': 'one\ttwo\r\nthree & <four>', 'text/html': '<b onclick="x">HTML</b><img src=x onerror=alert(1)>' });
+      await paste(v, { 'text/plain': 'one\ttwo\r\nthree & <four>', 'text/html': '<b onclick="x">HTML</b><img src=x onerror=alert(1)>' }, true);
       await calm(v);
       assert.deepEqual(await lines(v), ['Alpha one\ttwo', 'three & <four> gamma', 'Second line', 'Third']);
       assert.match(await xml(host), /<w:tab\/>/);
@@ -909,6 +1074,89 @@ H.suite('Word editor', ({ test }) => {
     });
   });
 
+  test('comments: reply, resolve and open again; the thread stays together', async (h) => {
+    await edit(h, EVERYTHING, {}, async (v, host) => {
+      await tool(v, 'Comments');
+      const card = (n, label) => v.page.evaluate((n, label) => {
+        const btn = [...document.querySelectorAll('.docx-comment-card')[n].querySelectorAll('button')].find((b) => b.getAttribute('aria-label')?.startsWith(label));
+        btn?.click();
+        return !!btn;
+      }, n, label);
+      await card(0, 'Reply');
+      await v.page.waitForSelector('.docx-dialog textarea');
+      await v.page.keyboard.type('Looks good');
+      await press(v, 'Control+Enter');
+      await calm(v);
+      assert.deepEqual([last(host).kind, last(host).id, last(host).text], ['commentReply', '7', 'Looks good']);
+      assert.equal(await v.page.$eval('.docx-comment-answer', (el) => el.contains(document.activeElement)), true);
+      assert.equal(await card(1, 'Reply'), false);
+      await card(0, 'Resolve');
+      await calm(v);
+      assert.equal(await v.page.$$eval('.docx-comment-done', (list) => list.length), 2);
+      assert.match(await v.page.$eval('.docx-comment-card', (el) => el.textContent), /Resolved/);
+      await shot(v, 'comment-thread');
+      await card(0, 'Open');
+      await calm(v);
+      assert.equal(await v.page.$('.docx-comment-done'), null);
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.equal(await v.page.$$eval('.docx-comment-done', (list) => list.length), 2);
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('notes: add with the menu and the keys, change, delete with the keyboard and in the list', async (h) => {
+    await edit(h, EVERYTHING, {}, async (v, host) => {
+      await caret(v, 'Plain', { end: true });
+      await press(v, 'Control+Alt+f');
+      await v.page.waitForSelector('.docx-dialog textarea');
+      await v.page.keyboard.type('My note');
+      await shot(v, 'note-dialog');
+      await press(v, 'Control+Enter');
+      await calm(v);
+      assert.deepEqual([last(host).kind, last(host).note, last(host).text], ['noteAdd', 'footnote', 'My note']);
+      assert.equal(await before$(v), 'Plain[1]');
+      const notes = () => v.page.$$eval('.docx-note-text', (all) => all.map((el) => el.textContent));
+      assert.deepEqual(await notes(), ['1 My note', '2 The note.']);
+      await tool(v, 'Insert');
+      await item(v, 'Endnote');
+      await v.page.waitForSelector('.docx-dialog textarea');
+      await v.page.keyboard.type('Last');
+      await press(v, 'Control+Enter');
+      await calm(v);
+      assert.deepEqual(await notes(), ['1 My note', 'i Last', '2 The note.']);
+      // A double click on the mark opens the note.
+      await v.page.evaluate(() => {
+        const el = [...document.querySelectorAll('.docx-edit-page [data-lock="note"]')].find((x) => x.textContent === '[1]');
+        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 2 }));
+      });
+      await v.page.waitForSelector('.docx-dialog textarea');
+      await v.page.keyboard.type('!');
+      await press(v, 'Control+Enter');
+      await calm(v);
+      assert.equal((await notes())[0], '1 My note!');
+      await v.page.$eval('.docx-notes', (el) => el.scrollIntoView());
+      await shot(v, 'notes');
+      // Backspace: the first press selects the note, the second deletes it.
+      await caret(v, ' text with ', {});
+      const count = host.ops.length;
+      await press(v, 'Backspace');
+      await calm(v);
+      assert.equal(host.ops.length, count);
+      assert.match(await status(v), /again to delete/);
+      await press(v, 'Backspace');
+      await calm(v);
+      assert.deepEqual([last(host).kind, last(host).id], ['noteDelete', 'endnote:1']);
+      await v.page.evaluate(() => document.querySelector('.docx-note [aria-label^="Delete"]').click());
+      await calm(v);
+      assert.deepEqual(await notes(), ['1 The note.']);
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.deepEqual(await notes(), ['1 My note!', '2 The note.']);
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
   test('a comment where Word has none is refused before anything is typed', async (h) => {
     await edit(h, EVERYTHING, {}, async (v, host) => {
       for (const [text, want] of [['Header, page', /headers and footers/], ['In a block control', /kept as it is/]]) {
@@ -970,6 +1218,113 @@ H.suite('Word editor', ({ test }) => {
       assert.doesNotMatch(doc, /<w:(ins|del|rPrChange) /);
       assert.match(doc, />new</);
       assert.doesNotMatch(doc, /old /);
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('track changes: switch, typing, Backspace over deleted text, replace, joined paragraphs, format', async (h) => {
+    await edit(h, THREE, {}, async (v, host) => {
+      await caret(v, 'Alpha', { end: true });
+      await press(v, 'Control+Shift+e');
+      await calm(v);
+      assert.match(await status(v), /Track changes is on/);
+      assert.equal(await v.page.$eval('.docx-app', (el) => el.classList.contains('docx-tracking')), true);
+      // Backspace: each letter is marked and the caret steps before it.
+      for (let i = 0; i < 3; i++) await press(v, 'Backspace');
+      await calm(v);
+      assert.equal(await v.page.$eval(`${EDITOR} del`, (el) => el.textContent), 'pha');
+      assert.equal(await before$(v), 'Al');
+      await v.page.keyboard.type('LL');
+      await press(v, 'Backspace');
+      await calm(v);
+      assert.equal(await v.page.$eval(`${EDITOR} ins`, (el) => el.textContent), 'L');
+      // Delete steps over the deleted text.
+      await press(v, 'Delete');
+      await press(v, 'Delete');
+      await calm(v);
+      assert.equal(await v.page.$eval(`${EDITOR} del`, (el) => el.textContent), 'pha b');
+      await caret(v, 'gamma', { all: true });
+      await v.page.keyboard.type('GAMMA');
+      await calm(v);
+      assert.equal((await lines(v))[0], 'AlLpha beta GAMMAgamma');
+      assert.equal(await before$(v), 'AlLpha beta GAMMA');
+      // The end of the paragraph: marked, both stay on the page; a second time the caret only goes there.
+      await caret(v, 'Second', {});
+      await press(v, 'Backspace');
+      await calm(v);
+      assert.equal((await lines(v)).length, 3);
+      assert.equal(await v.page.$$eval(`${EDITOR} [data-mark="del"]`, (list) => list.length), 1);
+      await caret(v, 'Second', {});
+      const ops = host.ops.length;
+      await press(v, 'Backspace');
+      await calm(v);
+      assert.equal(host.ops.length, ops);
+      assert.equal(await before$(v), (await lines(v))[0]);
+      await caret(v, 'Third', { all: true });
+      await press(v, 'Control+b');
+      await calm(v);
+      assert.equal(await v.page.$eval(`${EDITOR} [data-rev="format"]`, (el) => el.textContent), 'Third');
+      assert.deepEqual(host.refused, []);
+      await tool(v, 'Changes (');
+      await item(v, 'Accept all');
+      await calm(v);
+      assert.deepEqual(await lines(v), ['AlLeta GAMMASecond line', 'Third']);
+      // Off again: nothing is marked.
+      await press(v, 'Control+Shift+e');
+      await calm(v);
+      await caret(v, 'Third', { end: true });
+      await v.page.keyboard.type('!');
+      await calm(v);
+      assert.doesNotMatch(await xml(host), /<w:(ins|del) /);
+    });
+  });
+
+  test('track changes: the menu finds each change and accepts or rejects it; the name; copy without deleted text', async (h) => {
+    await edit(h, THREE, {}, async (v, host) => {
+      await tool(v, 'Changes');
+      await item(v, 'Your name');
+      await v.page.$eval('.docx-dialog input', (el) => { el.value = 'Mia'; });
+      await press(v, 'Enter');
+      await tool(v, 'Changes');
+      await item(v, 'Track changes');
+      await calm(v);
+      await caret(v, 'beta', { all: true });
+      await v.page.keyboard.type('B');
+      await calm(v);
+      await caret(v, 'Second', { end: true });
+      await press(v, 'Enter');
+      await calm(v);
+      assert.match(await xml(host), /w:author="Mia"/);
+      assert.match(await v.page.$eval(`${EDITOR} ins`, (el) => el.title), /Inserted by Mia/);
+      const copied = await v.page.evaluate((sel) => {
+        const p = document.querySelector(`${sel} [data-n]`);
+        getSelection().setBaseAndExtent(p.firstChild, 0, p.lastChild, p.lastChild.textContent.length);
+        const data = new DataTransfer();
+        p.dispatchEvent(new ClipboardEvent('copy', { clipboardData: data, bubbles: true, cancelable: true }));
+        return [data.getData('text/plain'), data.getData('text/html')];
+      }, EDITOR);
+      assert.equal(copied[0], 'Alpha B gamma');
+      assert.doesNotMatch(copied[1], /beta/);
+      await caret(v, 'Alpha', {});
+      await tool(v, 'Changes (');
+      await item(v, 'Next change');
+      await tool(v, 'Changes (');
+      await item(v, 'Accept this');
+      await calm(v);
+      assert.equal(await v.page.$$eval(`${EDITOR} ins`, (list) => list.length), 0);
+      await tool(v, 'Changes (');
+      await item(v, 'Next change');
+      await tool(v, 'Changes (');
+      await item(v, 'Reject this');
+      await calm(v);
+      assert.equal((await lines(v))[0], 'Alpha Bbeta gamma');
+      await tool(v, 'Changes (');
+      await item(v, 'Next change');
+      await tool(v, 'Changes (');
+      await item(v, 'Reject this');
+      await calm(v);
+      assert.deepEqual(await lines(v), ['Alpha Bbeta gamma', 'Second line', 'Third']);
+      assert.equal(await v.page.$eval('.docx-tools [title="Tracked changes"]', (el) => el.textContent), 'Changes');
       assert.deepEqual(host.refused, []);
     });
   });

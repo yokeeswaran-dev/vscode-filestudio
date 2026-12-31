@@ -294,6 +294,7 @@ export async function renderDocx(data: Uint8Array): Promise<DocxResult> {
 // Address: { p, o } = paragraph id (never changes while the file is open) and offset. One text character, tab ('\t'), line
 // break ('\v'), picture or locked piece counts 1; bookmarks and comment marks count 0 and are never lost.
 
+import { randomInt } from 'node:crypto';
 import { userInfo } from 'node:os';
 import { SaxesParser } from 'saxes';
 import { EngineRefusal, type EditEngine, type EngineBuild, type EngineContext, type EngineRunOptions, type EngineSnapshot, type EngineStep } from './engine';
@@ -362,6 +363,21 @@ export type DocxOp =
   | { kind: 'commentSet'; id: string; text: string }
   /** With the answers to it. */
   | { kind: 'commentDelete'; id: string }
+  /** An answer in the thread of a comment. */
+  | { kind: 'commentReply'; id: string; text: string; author: string }
+  /** Resolves a thread, or opens it again. */
+  | { kind: 'commentDone'; id: string; done: boolean }
+  | { kind: 'noteAdd'; at: DocxPos; note: 'footnote' | 'endnote'; text: string }
+  /** `id` as in DocxNote. */
+  | { kind: 'noteSet'; id: string; text: string }
+  | { kind: 'noteDelete'; id: string }
+  /** A field that Word keeps up to date: the page number, the number of pages, the date of today. */
+  | { kind: 'fieldInsert'; at: DocxPos; field: DocxFieldName }
+  | { kind: 'fieldDelete'; at: DocxPos }
+  /** The table of contents. `at` counts for insert, and for delete when there are several. */
+  | { kind: 'contents'; what: 'insert' | 'update' | 'delete'; at: DocxPos }
+  /** Text with its formats, lists and tables in the place of the selection. */
+  | { kind: 'paste'; from: DocxPos; to: DocxPos; blocks: DocxPasteBlock[] }
   /** Size in points; without it the picture's own size, at most the text width. */
   | { kind: 'pictureInsert'; at: DocxPos; data: Uint8Array; alt?: string; width?: number; height?: number }
   | { kind: 'pictureSet'; at: DocxPos; data?: Uint8Array; alt?: string; width?: number; height?: number }
@@ -374,7 +390,9 @@ export type DocxOp =
   | { kind: 'line'; at: DocxPos }
   | { kind: 'headerAdd'; which: 'header' | 'footer' }
   /** One tracked insertion / deletion (`at`), or all of the document. */
-  | { kind: 'revision'; what: 'accept' | 'reject'; at?: DocxPos };
+  | { kind: 'revision'; what: 'accept' | 'reject'; at?: DocxPos }
+  /** The switch of Word itself, saved in the document: with it the edits are marked as changes. */
+  | { kind: 'track'; on: boolean };
 
 /** A paragraph or a table. The page must pass `html` through its sanitizer. */
 export interface DocxBlock {
@@ -391,10 +409,37 @@ export interface DocxPart {
   blocks: DocxBlock[];
 }
 
+export interface DocxPastePara {
+  /** A line break is \v; `url` makes the text a link. */
+  runs: { text: string; format?: DocxFormat; url?: string }[];
+  style?: string;
+  align?: 'left' | 'center' | 'right' | 'justify';
+  /** `first`: a new list starts here. */
+  list?: { kind: 'bullet' | 'number'; level: number; first?: true };
+}
+
+/** `cols` / `rows`: how many of them the cell covers. */
+export interface DocxPasteCell {
+  paras: DocxPastePara[];
+  cols?: number;
+  rows?: number;
+}
+
+export type DocxPasteBlock = DocxPastePara | { rows: { cells: DocxPasteCell[] }[] };
+
+export type DocxFieldName = 'page' | 'pages' | 'date';
+
+type NoteKind = 'footnote' | 'endnote';
+
 export interface DocxNote {
+  id: string;
   n: string;
   kind: 'footnote' | 'endnote';
   text: string;
+  /** The paragraph with its mark. */
+  p: number;
+  /** It holds more than text: its text cannot be changed here. */
+  fixed?: true;
 }
 
 export interface DocxComment {
@@ -406,6 +451,8 @@ export interface DocxComment {
   p?: number;
   /** It answers this comment. */
   replyTo?: string;
+  /** It is marked as resolved. */
+  done?: true;
   /** It holds more than text (a picture, a mention): its text cannot be changed here. */
   fixed?: true;
 }
@@ -415,6 +462,10 @@ export interface DocxExtras {
   comments: DocxComment[];
   /** Tracked changes in the document. */
   revisions: number;
+  /** Track changes is on: edits are marked as changes. */
+  track: boolean;
+  /** The document has a table of contents. */
+  contents: boolean;
   canAdd: ('header' | 'footer')[];
   /** Paragraph styles for the style list: `key` goes into DocxParaFormat.style. */
   styles: { key: string; name: string }[];
@@ -484,6 +535,8 @@ type XNode = XEl | string;
 
 const W_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
 const R_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const W14_NS = 'http://schemas.microsoft.com/office/word/2010/wordml';
+const W15_NS = 'http://schemas.microsoft.com/office/word/2012/wordml';
 const REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships';
 const CT_NS = 'http://schemas.openxmlformats.org/package/2006/content-types';
 const MAX_XML_DEPTH = 200;
@@ -715,6 +768,8 @@ interface ObjInfo {
   text: string;
   /** field: target of a HYPERLINK field; revision: 'ins' | 'del' | 'format'; note: 'footnote:3'. */
   info?: string;
+  /** A field that can be deleted here. */
+  simple?: boolean;
 }
 
 /** A piece of a paragraph. `t` = editable text (n missing: written new), `obj` = one locked position, neither = an invisible mark. */
@@ -809,13 +864,13 @@ function graphicInfo(el: XEl): ObjInfo {
   return { kind: 'shape', free: false, text: plainText(el) };
 }
 
-/** Splits a paragraph into pieces. */
-function readSegs(p: XEl): Seg[] {
+/** Splits a paragraph into pieces. `track`: inserted text and text with a changed format is normal text, only deleted text is one locked position. */
+function readSegs(p: XEl, track = false): Seg[] {
   const out: Seg[] = [];
   const run = (el: XEl, w: Wrap[]): void => {
     const pr = kid(el, 'w:rPr');
     const r: Run = { o: el.c ? el.o : el.o.replace(/\s*\/>$/, '>'), pr };
-    if (kid(pr, 'w:rPrChange')) {
+    if (kid(pr, 'w:rPrChange') && !track) {
       out.push({ w, r, n: el.k.filter((k) => k !== pr), obj: { kind: 'revision', free: false, text: plainText(el), info: 'format' } });
       return;
     }
@@ -856,14 +911,15 @@ function readSegs(p: XEl): Seg[] {
       else if (k.n === 'w:r') run(k, w);
       else if (k.n === 'w:hyperlink' || k.n === 'w:smartTag' || k.n === 'w:customXml') {
         walk(k.k, [...w, { el: k, head: k.k.filter((x) => isEl(x) && /Pr$/.test(x.n) && k.n !== 'w:hyperlink') }]);
-      } else if (MARKS.has(k.n)) out.push({ w, n: [k] });
+      } else if (track && k.n === 'w:ins') walk(k.k, [...w, { el: k, head: [] }]);
+      else if (MARKS.has(k.n)) out.push({ w, n: [k] });
       else {
         const seg: Seg = { w, n: [k] };
         out.push(seg);
         if (k.n === 'w:ins' || k.n === 'w:moveTo') seg.obj = { kind: 'revision', free: false, text: plainText(k), info: 'ins' };
         else if (k.n === 'w:del' || k.n === 'w:moveFrom') seg.obj = { kind: 'revision', free: false, text: plainText(k), info: 'del' };
         else if (k.n === 'w:sdt') seg.obj = { kind: 'control', free: false, text: plainText(k) };
-        else if (k.n === 'w:fldSimple') seg.obj = { kind: 'field', free: false, text: plainText(k), info: fieldLink(attr(k, 'w:instr') ?? '') };
+        else if (k.n === 'w:fldSimple') seg.obj = { kind: 'field', free: false, text: plainText(k), info: fieldLink(attr(k, 'w:instr') ?? ''), simple: SIMPLE_FIELD_RE.test(attr(k, 'w:instr') ?? '') };
         else if (k.n === 'm:oMath' || k.n === 'm:oMathPara') seg.obj = { kind: 'equation', free: false, text: plainText(k) };
         else seg.obj = { kind: 'other', free: false, text: plainText(k) };
       }
@@ -873,6 +929,8 @@ function readSegs(p: XEl): Seg[] {
   return joinFields(out);
 }
 
+/** Fields that are only a value of the document or the day. */
+const SIMPLE_FIELD_RE = /^\s*(PAGE|NUMPAGES|SECTIONPAGES|SECTION|DATE|TIME)(\s|$)/i;
 const fieldLink = (instr: string): string | undefined => /^\s*HYPERLINK\s+(?:\\l\s+"([^"]*)"|"([^"]*)")/i.exec(instr)?.slice(1).map((s, i) => s && (i ? s : `#${s}`)).find(Boolean) || undefined;
 
 const fieldChar = (s: Seg): string | undefined => {
@@ -904,7 +962,9 @@ function joinFields(list: Seg[]): Seg[] {
     }
     if (end === list.length) return list; // it ends in another paragraph: the whole paragraph is locked (fieldBalance)
     const inner = list.slice(i, end + 1);
-    out.push({ w: [], inner, obj: { kind: 'field', free: false, text: text.replace(/\v/g, ' '), info: fieldLink(instr) } });
+    // (with Track changes a field can stand in one insertion)
+    const w = inner[0].w.filter((x) => x.el.n === 'w:ins' && inner.every((s) => s.w.includes(x)));
+    out.push({ w, inner, obj: { kind: 'field', free: false, text: text.replace(/\v/g, ' '), info: fieldLink(instr), simple: SIMPLE_FIELD_RE.test(instr) } });
     i = end;
   }
   return out;
@@ -1051,6 +1111,7 @@ interface DocStyle {
   basedOn?: string;
   next?: string;
   hidden: boolean;
+  outline?: string;
   run: RunLook;
   para: ParaLook;
   /** A table style: its lines. */
@@ -1165,6 +1226,7 @@ class DocStyles {
         basedOn: wval(s, 'w:basedOn'),
         next: wval(s, 'w:next'),
         hidden: Boolean(onOff(kid(s, 'w:hidden')) || onOff(kid(s, 'w:semiHidden'))),
+        outline: wval(kid(s, 'w:pPr'), 'w:outlineLvl'),
         run: readRunLook(kid(s, 'w:rPr'), fonts),
         para: readParaLook(kid(s, 'w:pPr')),
         ...(attr(s, 'w:type') === 'table' ? { lines: kid(kid(s, 'w:tblPr'), 'w:tblBorders'), partLines: kids(s, 'w:tblStylePr').some((x) => findEl(x, (e) => e.n === 'w:tcBorders' || e.n === 'w:tblBorders')) } : {}),
@@ -1370,6 +1432,7 @@ const majorFonts = '<w:rFonts w:asciiTheme="majorHAnsi" w:eastAsiaTheme="majorEa
 
 /** Word's own styles, added to a document that does not have them. `normal` is the id of its default paragraph style. */
 function builtInStyle(name: string, id: string, normal: string | undefined, theme: boolean): XEl {
+  const toc = /^toc (\d)$/.exec(name);
   const base = normal ? `<w:basedOn w:val="${escAttr(normal)}"/>` : '';
   const next = normal ? `<w:next w:val="${escAttr(normal)}"/>` : '';
   const major = theme ? majorFonts : '';
@@ -1383,13 +1446,22 @@ function builtInStyle(name: string, id: string, normal: string | undefined, them
         `<w:rPr>${major}${h[1] === '4' || h[1] === '6' ? '<w:i/><w:iCs/>' : ''}<w:color w:val="0F4761"/><w:sz w:val="${size}"/><w:szCs w:val="${size}"/></w:rPr>`,
     );
   }
+  if (toc) return style('paragraph', `${base}${next}<w:autoRedefine/><w:uiPriority w:val="39"/><w:unhideWhenUsed/><w:pPr><w:spacing w:after="100"/><w:ind w:left="${(Number(toc[1]) - 1) * 220}"/></w:pPr>`);
   switch (name) {
+    case 'TOC Heading': // (`normal` is the style Heading 1 here)
+      return style('paragraph', `${base}<w:uiPriority w:val="39"/><w:unhideWhenUsed/><w:qFormat/><w:pPr><w:numPr><w:numId w:val="0"/></w:numPr><w:outlineLvl w:val="9"/></w:pPr>`);
     case 'Title':
       return style('paragraph', `${base}${next}<w:uiPriority w:val="10"/><w:qFormat/><w:pPr><w:spacing w:after="80" w:line="240" w:lineRule="auto"/><w:contextualSpacing/></w:pPr><w:rPr>${major}<w:spacing w:val="-10"/><w:kern w:val="28"/><w:sz w:val="56"/><w:szCs w:val="56"/></w:rPr>`);
     case 'Subtitle':
       return style('paragraph', `${base}${next}<w:uiPriority w:val="11"/><w:qFormat/><w:rPr>${major}<w:color w:val="595959"/><w:spacing w:val="15"/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr>`);
     case 'Quote':
       return style('paragraph', `${base}${next}<w:uiPriority w:val="29"/><w:qFormat/><w:pPr><w:spacing w:before="160"/><w:jc w:val="center"/></w:pPr><w:rPr><w:i/><w:iCs/><w:color w:val="404040"/></w:rPr>`);
+    case 'footnote text':
+    case 'endnote text':
+      return style('paragraph', `${base}<w:uiPriority w:val="99"/><w:semiHidden/><w:unhideWhenUsed/><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>`);
+    case 'footnote reference':
+    case 'endnote reference':
+      return style('character', '<w:uiPriority w:val="99"/><w:semiHidden/><w:unhideWhenUsed/><w:rPr><w:vertAlign w:val="superscript"/></w:rPr>');
     case 'List Paragraph':
       return style('paragraph', `${base}<w:uiPriority w:val="34"/><w:qFormat/><w:pPr><w:ind w:left="720"/><w:contextualSpacing/></w:pPr>`);
     case 'Hyperlink':
@@ -1533,7 +1605,7 @@ function rootOf(part: XmlPart): XEl {
 const esc = (text: string): string => text.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 
 class DocxEngine implements EditEngine<DocxOp, DocxChange> {
-  readonly ops = ['text', 'format', 'para', 'list', 'replaceAll', 'tableInsert', 'tableEdit', 'cellMerge', 'cellSplit', 'cellShade', 'cellBorders', 'pictureInsert', 'pictureSet', 'pictureDelete', 'picturePaste', 'link', 'pageBreak', 'line', 'headerAdd', 'revision', 'formatPaste', 'case', 'commentAdd', 'commentSet', 'commentDelete'];
+  readonly ops = ['text', 'format', 'para', 'list', 'replaceAll', 'tableInsert', 'tableEdit', 'cellMerge', 'cellSplit', 'cellShade', 'cellBorders', 'pictureInsert', 'pictureSet', 'pictureDelete', 'picturePaste', 'link', 'pageBreak', 'line', 'headerAdd', 'revision', 'formatPaste', 'case', 'commentAdd', 'commentSet', 'commentDelete', 'commentReply', 'commentDone', 'noteAdd', 'noteSet', 'noteDelete', 'fieldInsert', 'fieldDelete', 'contents', 'paste', 'track'];
   private readonly xml = new Map<string, XmlPart>();
   private readonly bin = new Map<string, Uint8Array>();
   private readonly texts = new Map<string, string>();
@@ -1550,6 +1622,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   private tops: Ref[][] = [];
   private noteNo = new Map<string, string>();
   private noteText = new Map<string, string>();
+  /** Notes with more than text in them. */
+  private readonly noteFixed = new Set<string>();
   private commentText: Omit<DocxComment, 'p'>[] = [];
   /** Comments on the text of a footnote or endnote, a part that is only read here. */
   private readonly noteComments = new Set<string>();
@@ -1567,6 +1641,12 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   private clip?: { no: number; node: XEl; path: string; rels: Map<string, { type: string; target: string; external: boolean }> };
   /** The format that was copied last. `pPr` counts only with `para`. */
   private brush?: { no: number; look: RunLook; pr: XEl[]; para: boolean; pPr: XEl[]; uses: string[] };
+  /** Track changes is on. */
+  private track = false;
+  /** The name in new tracked changes. */
+  private author = 'Author';
+  /** The highest id of a tracked change, a comment or a bookmark; 0 = not looked up yet. */
+  private lastRev = 0;
 
   private constructor(
     private readonly base: Uint8Array,
@@ -1678,7 +1758,13 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     if ((lock && onOff(withAttrs(lock, { 'w:val': attr(lock, 'w:enforcement') ?? '0' }))) || attr(kid(settings, 'w:writeProtection'), 'w:hash') || attr(kid(settings, 'w:writeProtection'), 'w:hashValue')) {
       throw blocked('This document is protected against changes, so it is view-only. The protection can be removed in Word.');
     }
-    if (onOff(kid(settings, 'w:trackRevisions'))) this.hints.push('Track Changes is on in this document, but FileStudio does not track its own edits.');
+    try {
+      this.author = userInfo().username.replace(XML_BAD_CHARS_RE, '').trim() || 'Author';
+    } catch {
+      // (no user name on this system)
+    }
+    this.track = this.isTracked();
+    if (this.track) this.hints.push('Track changes is on in this document: your edits are marked as changes. The switch is in the menu Changes.');
     const styles = await load('styles');
     if (styles && attr(styles, 'xmlns:w') !== W_NS) throw new Error('its XML uses unusual names');
     const numbering = await load('numbering');
@@ -1703,8 +1789,13 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       if (!entry) continue;
       const text = await this.readText(path!, entry);
       for (const [, id] of text.matchAll(/<w:commentReference\s[^>]*?w:id="([^"]*)"/g)) this.noteComments.add(id);
-      for (const n of kids(parseX(text).k.find(isEl), item)) this.noteText.set(`${type.slice(0, -1)}:${attr(n, 'w:id')}`, plainText(n).trim());
+      const part: XmlPart = { base: text, doc: parseX(text) };
+      const root = part.doc.k.find(isEl);
+      for (const n of kids(root, item)) this.noteText.set(`${type.slice(0, -1)}:${attr(n, 'w:id')}`, plainText(n).trim());
+      // (else the notes are shown, but cannot be changed)
+      if (xmlOf(part.doc) === text && root?.n === `w:${type}` && attr(root, 'xmlns:w') === W_NS) this.xml.set(path!, part);
     }
+    this.readNotes();
     const comments = await load('comments');
     if (comments && (comments.n !== 'w:comments' || attr(comments, 'xmlns:w') !== W_NS)) this.commentLock = 'The comments of this document use unusual names, so they cannot be changed here.';
     try {
@@ -1742,7 +1833,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     return story.kind === 'body' ? kid(root, 'w:body')! : root;
   }
 
-  private rootFor(name: 'styles' | 'numbering'): { path?: string; root?: XEl } {
+  private rootFor(name: 'styles' | 'numbering' | 'settings'): { path?: string; root?: XEl } {
     const rel = this.rels(this.main).find((x) => attr(x, 'Type') === `${R_NS}/${name}`);
     const path = rel && resolveTarget(this.main, attr(rel, 'Target') ?? '');
     const part = path === undefined ? undefined : this.xml.get(path);
@@ -1763,12 +1854,38 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   private readComments(): void {
     const list = kids(this.commentRoot('comments'), 'w:comment');
     const byPara = new Map(list.map((c) => [paraIdOf(c), attr(c, 'w:id') ?? '']));
-    const parents = new Map(kids(this.commentRoot('commentsExtended')).map((e) => [localAttr(e, 'paraId'), byPara.get(localAttr(e, 'paraIdParent') ?? '')]));
+    const more = kids(this.commentRoot('commentsExtended'));
+    const parents = new Map(more.map((e) => [localAttr(e, 'paraId'), byPara.get(localAttr(e, 'paraIdParent') ?? '')]));
+    const done = new Set(more.filter((e) => /^(1|true|on)$/.test(localAttr(e, 'done') ?? '')).map((e) => localAttr(e, 'paraId')));
     this.commentText = list.map((c) => {
-      const lines = commentLines(c);
+      const lines = paraLines(c);
       const replyTo = parents.get(paraIdOf(c));
-      return { id: attr(c, 'w:id') ?? '', author: attr(c, 'w:author') ?? '', date: attr(c, 'w:date') ?? '', text: lines ? lines.join('\n') : plainText(c).trim(), ...(replyTo ? { replyTo } : {}), ...(lines ? {} : { fixed: true as const }) };
+      return { id: attr(c, 'w:id') ?? '', author: attr(c, 'w:author') ?? '', date: attr(c, 'w:date') ?? '', text: lines ? lines.join('\n') : plainText(c).trim(), ...(replyTo ? { replyTo } : {}), ...(paraIdOf(c) && done.has(paraIdOf(c)) ? { done: true as const } : {}), ...(lines ? {} : { fixed: true as const }) };
     });
+  }
+
+  private notePart(kind: NoteKind): string | undefined {
+    const rel = this.rels(this.main).find((x) => attr(x, 'Type') === `${R_NS}/${kind}s`);
+    return rel && resolveTarget(this.main, attr(rel, 'Target') ?? '');
+  }
+
+  private noteRoot(kind: NoteKind): XEl | undefined {
+    const part = this.xml.get(this.notePart(kind) ?? '');
+    return part && rootOf(part);
+  }
+
+  private readNotes(): void {
+    for (const kind of ['footnote', 'endnote'] as const) {
+      const root = this.noteRoot(kind);
+      if (!root) continue;
+      for (const n of kids(root, `w:${kind}`)) {
+        const key = `${kind}:${attr(n, 'w:id')}`;
+        const lines = paraLines(n);
+        this.noteText.set(key, lines ? lines.join('\n').trim() : plainText(n).trim());
+        if (lines) this.noteFixed.delete(key);
+        else this.noteFixed.add(key);
+      }
+    }
   }
 
   /** The section properties in document order (the last one belongs to the end of the body). */
@@ -1864,7 +1981,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     let n = 0;
     for (const r of this.rels(path)) n = Math.max(n, int(/^rId(\d{1,9})$/i.exec(attr(r, 'Id') ?? '')?.[1]) ?? 0);
     const id = `rId${n + 1}`;
-    this.addToRoot(relsPath, mk('Relationship', { Id: id, Type: `${R_NS}/${type}`, Target: target, ...(external ? { TargetMode: 'External' } : {}) }));
+    this.addToRoot(relsPath, mk('Relationship', { Id: id, Type: type.includes(':') ? type : `${R_NS}/${type}`, Target: target, ...(external ? { TargetMode: 'External' } : {}) }));
     return id;
   }
 
@@ -1888,7 +2005,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   private ensureStyle(name: string, type = 'paragraph'): string {
     const have = this.styles.byName(name, type);
     if (have) return have.id;
-    let id = name.replace(/ /g, '').replace(/^h/, 'H');
+    const under = name === 'TOC Heading' ? this.ensureStyle('heading 1') : this.styles.defaultPara?.id;
+    let id = name.replace(/(^| )(\w)/g, (_, _space, c: string) => c.toUpperCase());
     while (this.styles.byId.has(id)) id += '1';
     let { path } = this.rootFor('styles');
     if (!path || !this.xml.has(path)) {
@@ -1897,7 +2015,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       this.addRel(this.main, 'styles', 'styles.xml');
       this.addType('Override', `/${path}`, 'application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml');
     }
-    this.addToRoot(path, builtInStyle(name, id, this.styles.defaultPara?.id, Boolean(this.fonts.major)));
+    this.addToRoot(path, builtInStyle(name, id, under, Boolean(this.fonts.major)));
     this.readShared();
     return id;
   }
@@ -1926,7 +2044,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const cached = this.infos.get(p);
     if (cached) return cached;
     const pPr = kid(p, 'w:pPr');
-    const segs = readSegs(p);
+    const segs = readSegs(p, this.track);
     const styleId = wval(pPr, 'w:pStyle');
     const known = styleId !== undefined && this.styles.byId.get(styleId)?.type === 'paragraph' ? styleId : this.styles.defaultPara?.id;
     const under = this.styles.look(known).para;
@@ -1943,8 +2061,17 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const notes: string[] = [];
     const comments: string[] = [];
     let revisions = 0;
+    const seen = new Set<XEl | Run>();
+    const count = (el: XEl | Run): void => {
+      if (!seen.has(el)) revisions++;
+      seen.add(el);
+    };
     const scan = (list: readonly Seg[]): void => {
       for (const s of list) {
+        if (this.track) {
+          for (const w of s.w) if (w.el.n === 'w:ins') count(w.el);
+          if (s.r && kid(s.r.pr, 'w:rPrChange')) count(s.r);
+        }
         if (s.inner) scan(s.inner);
         else if (s.obj?.kind === 'note') notes.push(s.obj.info!);
         else if (s.obj?.kind === 'revision') revisions++;
@@ -2086,10 +2213,11 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         return `<sup class="docx-lock" data-len="1" data-lock="note" title="${esc(this.noteText.get(o.info!) ?? '')}">[${this.noteNo.get(o.info!) ?? '?'}]</sup>`;
       case 'revision':
         if (o.info === 'ins') return `<ins class="docx-lock" data-len="1" data-lock="revision" title="Inserted text (tracked change)">${text}</ins>`;
-        if (o.info === 'del') return `<del class="docx-lock" data-len="1" data-lock="revision" title="Deleted text (tracked change)">${text}</del>`;
+        if (o.info === 'del') return `<del class="docx-lock" data-len="1" data-lock="revision" title="${this.track && isEl(s.n?.[0]) ? esc(revTitle('Deleted', s.n[0])) : 'Deleted text (tracked change)'}">${text}</del>`;
         return chip('revision', text, 'Changed format (tracked change)');
       case 'field':
-        return o.info ? `<a class="docx-lock" data-len="1" data-lock="field" href="${esc(o.info)}">${text || '&#8203;'}</a>` : chip('field', text || '&#8203;');
+        if (o.info) return `<a class="docx-lock" data-len="1" data-lock="field" href="${esc(o.info)}">${text || '&#8203;'}</a>`;
+        return o.simple ? `<span class="docx-lock" data-len="1" data-lock="field" data-simple="1" title="Field: Word keeps it up to date">${text || '&#8203;'}</span>` : chip('field', text || '&#8203;');
       default:
         return chip(o.kind, text || ({ shape: 'Shape', chart: 'Chart', smartArt: 'SmartArt', object: 'Embedded object', equation: 'Equation', control: 'Content control' } as Record<string, string>)[o.kind] || '&#8203;');
     }
@@ -2115,6 +2243,12 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         z = `</${tag}>${z}`;
       };
       if (link !== undefined) wrap('a', ` href="${esc(link)}"`);
+      if (this.track) {
+        const ins = s.w.find((w) => w.el.n === 'w:ins');
+        if (ins) wrap('ins', ` class="docx-rev" data-rev="ins" title="${esc(revTitle('Inserted', ins.el))}"`);
+        const format = s.obj ? undefined : kid(s.r?.pr, 'w:rPrChange');
+        if (format) wrap('span', ` class="docx-rev-format" data-rev="format" title="${esc(revTitle('Format changed', format))}"`);
+      }
       if (s.r && (s.t !== undefined || s.obj?.kind === 'symbol')) {
         const look = this.runLook(info, s.r);
         const css: string[] = [];
@@ -2164,7 +2298,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
 
   private paraHtml(ref: Ref): string {
     const info = this.info(ref.el);
-    const key = `${ref.label ?? ''}|${ref.lock ? 1 : 0}|${ref.story.part}|${info.notes.map((n) => this.noteNo.get(n)).join()}|${info.segs.some((s) => s.w.length || s.obj?.kind === 'image') ? this.rels(ref.story.path).length : ''}`;
+    const key = `${ref.label ?? ''}|${ref.lock ? 1 : 0}|${ref.story.part}|${info.notes.map((n) => `${this.noteNo.get(n)} ${this.noteText.get(n)}`).join()}|${info.segs.some((s) => s.w.length || s.obj?.kind === 'image') ? this.rels(ref.story.path).length : ''}`;
     const cached = this.htmls.get(ref.el);
     if (cached?.key === key) return cached.html;
     const style = info.styleId === undefined ? undefined : this.styles.byId.get(info.styleId);
@@ -2194,7 +2328,15 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     if (ref.lock) data.push('data-locked="1"');
     if (info.comments.length) data.push(`data-comments="${esc(info.comments.join(' '))}"`);
     if (look.bidi) data.push('dir="rtl"');
-    const html = `<${tag} ${data.join(' ')}${classes.length ? ` class="${classes.join(' ')}"` : ''}${css.length ? ` style="${css.join(';')}"` : ''}>${this.inlineHtml(ref, info)}${!info.len || info.segs.filter(segLen).pop()?.t?.endsWith('\v') ? '<br data-fill="1">' : ''}</${tag}>`;
+    let mark = '';
+    if (this.track && info.tracked) {
+      const change = kid(info.pPr, 'w:pPrChange');
+      if (change) data.push('data-rev-para="1"');
+      const own = kids(kid(info.pPr, 'w:rPr')).filter((k) => /^w:(ins|del|moveFrom|moveTo)$/.test(k.n)).pop();
+      const gone = own && /^w:(del|moveFrom)$/.test(own.n);
+      if (own) mark = `<span class="docx-mark" data-mark="${gone ? 'del' : 'ins'}" title="${esc(revTitle(gone ? 'Deleted end of the paragraph' : 'New paragraph', own))}"></span>`;
+    }
+    const html = `<${tag} ${data.join(' ')}${classes.length ? ` class="${classes.join(' ')}"` : ''}${css.length ? ` style="${css.join(';')}"` : ''}>${this.inlineHtml(ref, info)}${mark}${!info.len || info.segs.filter(segLen).pop()?.t?.endsWith('\v') ? '<br data-fill="1">' : ''}</${tag}>`;
     this.htmls.set(ref.el, { key, html });
     return html;
   }
@@ -2209,7 +2351,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     out.push('<tbody>');
     ref.sub.forEach((row, y) => {
       const head = onOff(kid(kid(row.el, 'w:trPr'), 'w:tblHeader'));
-      out.push(`<tr data-b="${row.el.id}">`);
+      const rev = this.track ? rowMark(row.el) : undefined;
+      out.push(`<tr data-b="${row.el.id}"${rev ? ` data-rev-row="${rev.n === 'w:del' ? 'del' : 'ins'}" title="${esc(revTitle(rev.n === 'w:del' ? 'Deleted row' : 'Inserted row', rev))}"` : ''}>`);
       for (const cell of row.sub) {
         const at = grid.rows[y].find((c) => c.tc === cell.el)!;
         if (at.merge === 'more') continue;
@@ -2259,14 +2402,20 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   }
 
   private extras(): DocxExtras {
-    const notes = [...this.noteNo].map(([key, n]): DocxNote => ({ n, kind: key.startsWith('foot') ? 'footnote' : 'endnote', text: this.noteText.get(key) ?? '' }));
     const where = new Map<string, number>();
+    const marks = new Map<string, number>();
     let revisions = 0;
     for (const ref of this.paras) {
       const info = this.info(ref.el);
+      for (const n of info.notes) if (!marks.has(n)) marks.set(n, ref.el.id!);
       revisions += info.revisions;
       for (const c of info.comments) where.set(c, ref.el.id!);
     }
+    const notes = [...this.noteNo].map(([id, n]): DocxNote => {
+      const kind = id.startsWith('foot') ? 'footnote' : 'endnote';
+      return { id, n, kind, text: this.noteText.get(id) ?? '', p: marks.get(id)!, ...(this.noteFixed.has(id) || !this.noteRoot(kind) ? { fixed: true as const } : {}) };
+    });
+    if (this.track) for (const ref of this.refs.values()) if (ref.kind === 'tr' && rowMark(ref.el)) revisions++;
     const styles = Object.keys(STYLE_KEYS).map((key) => ({ key, name: STYLE_KEYS[key].replace(/^h/, 'H') }));
     const own = [...this.styles.byId.values()].filter((s) => s.type === 'paragraph' && !s.hidden && !s.isDefault && !keyOfStyle(s.name)).map((s) => ({ key: s.id, name: s.name }));
     return {
@@ -2274,6 +2423,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       notes,
       comments: this.commentText.map((c) => (where.has(c.id) ? { ...c, p: where.get(c.id) } : c)),
       revisions,
+      track: this.track,
+      contents: this.contentsOf().length > 0,
       canAdd: (['header', 'footer'] as const).filter((k) => !this.sections().some((s) => kids(s, `w:${k}Reference`).some((r) => (attr(r, 'w:type') ?? 'default') === 'default'))),
     };
   }
@@ -2283,20 +2434,18 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   }
 
   model(): DocxModel {
-    let author = '';
-    try {
-      author = userInfo().username.replace(XML_BAD_CHARS_RE, '');
-    } catch {
-      // (no user name on this system)
-    }
-    return { parts: this.allParts(), hints: this.hints, textWidth: this.textWidth(), author, ...this.extras() };
+    return { parts: this.allParts(), hints: this.hints, textWidth: this.textWidth(), author: this.author, ...this.extras() };
   }
 
   /** Reads the changed tree again and says what the webviews have to replace. */
   private refresh(patches: readonly Patch[], caret: DocxPos | undefined): DocxChange {
     const shared = [this.rootFor('styles').root, this.rootFor('numbering').root];
     if (patches.some((p) => ('added' in p ? /(styles|numbering)\.xml$/.test(p.added) : shared.includes(p.el) || p.el.n === ''))) this.readShared();
-    if (patches.some((p) => 'added' in p || (p.part !== this.main && !this.stories.some((s) => s.path === p.part)))) this.readComments();
+    if (patches.some((p) => 'added' in p || (p.part !== this.main && !this.stories.some((s) => s.path === p.part)))) {
+      this.readComments();
+      this.readNotes();
+    }
+    this.readTrack();
     this.readStories();
     this.reindex();
     const old = this.shown;
@@ -2377,6 +2526,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     if (!patches.length) return;
     for (const p of [...patches].reverse()) this.patchBack(p, false);
     this.readComments();
+    this.readNotes();
+    this.track = this.isTracked();
     this.readShared();
     this.readStories();
     this.reindex();
@@ -2411,6 +2562,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
 
   /** Writes a paragraph again with other content / properties. It keeps its id. */
   private setPara(ref: Ref, pPr: XEl | undefined, segs: readonly Seg[]): void {
+    if (this.track) pPr = this.trackProps(kid(ref.el, 'w:pPr'), pPr);
     this.replaceBlock(ref, [withKids(ref.el, [...(pPr ? [pPr] : []), ...writeSegs(segs)])]);
   }
 
@@ -2445,7 +2597,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
 
   /** Checks that pieces may go; returns the invisible marks that must stay. */
   private drop(segs: readonly Seg[]): Seg[] {
-    for (const s of segs) if (s.obj && !s.obj.free) throw blocked(`The selection contains ${LOCK_NAME[s.obj.kind]} that FileStudio keeps as it is. Select the text before or after it.`);
+    for (const s of segs) if (s.obj && !s.obj.free && !(this.track && s.obj.info === 'del')) throw blocked(`The selection contains ${LOCK_NAME[s.obj.kind]} that FileStudio keeps as it is. Select the text before or after it.`);
     return segs.filter((s) => !segLen(s) && s.n?.some((n) => isEl(n) && n.n !== 'w:lastRenderedPageBreak' && n.n !== 'w:proofErr'));
   }
 
@@ -2457,7 +2609,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       if (ref.kind === 'p') {
         const info = this.info(ref.el);
         if (info.sect) throw blocked('The selection contains a section break. It holds the page settings, so FileStudio keeps it.');
-        if (info.tracked) throw blocked('The selection contains a tracked change. Accept or reject it first.');
+        if (info.tracked && !this.track) throw blocked('The selection contains a tracked change. Accept or reject it first.');
         if (info.comments.length) throw blocked('The selection contains a comment that FileStudio keeps as it is.');
         for (const s of this.drop(info.segs)) {
           for (const n of s.n ?? []) {
@@ -2491,6 +2643,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       r = { o: '<w:r>', pr, fresh: true };
     }
     if (format) r = { o: '<w:r>', pr: formatRun(r.pr, format, this.styles.under(info.styleId, this.charStyle(r.pr)), text, inTable), fresh: true };
+    if (this.track) return this.newTracked({ w, r, t: text }, base, left, right);
     return { w, r, t: text };
   }
 
@@ -2510,14 +2663,16 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
 
   // ----- edits: text -----
 
-  private replaceText(from: DocxPos, to: DocxPos, text: string, format?: DocxFormat): DocxPos | undefined {
+  /** `raw`: a paste, where one line end is not the Enter key. */
+  private replaceText(from: DocxPos, to: DocxPos, text: string, format?: DocxFormat, raw = false): DocxPos | undefined {
+    if (this.track) return this.replaceTracked(from, to, text, format, raw);
     const a = this.editable(from);
     const b = this.editable(to);
     if (b.ref.at < a.ref.at || (a.ref === b.ref && to.o < from.o)) throw invalid();
     const lines = text.split('\n');
     if (lines.length > MAX_NEW_PARAS) throw blocked(`This text has more than ${MAX_NEW_PARAS.toLocaleString('en-US')} paragraphs. Paste it in smaller pieces.`);
     const same = a.ref.el === b.ref.el;
-    if (same && from.o === to.o && text === '\n' && this.enter(a.ref, a.info, from.o)) return this.enterCaret;
+    if (same && from.o === to.o && text === '\n' && !raw && this.enter(a.ref, a.info, from.o)) return this.enterCaret;
     if ((!same || lines.length > 1) && (a.info.tracked || b.info.tracked)) throw blocked('This paragraph has a tracked change. Accept or reject it first.');
 
     let left: Seg[];
@@ -2589,12 +2744,142 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     return { p: last.id!, o: lastText.length };
   }
 
+  // ----- edits: paste with format -----
+
+  private paste(op: Extract<DocxOp, { kind: 'paste' }>): DocxPos | undefined {
+    const { ref } = this.editable(op.from);
+    const end = this.editable(op.to);
+    const joined = op.from.o > 0;
+    const goesOn = op.to.o < end.info.len;
+    // Every table stands in the place of an empty line; text lines stay before, between and after tables.
+    const list: (DocxPasteBlock | undefined)[] = [];
+    op.blocks.forEach((b, i) => {
+      if ('rows' in b && (i ? 'rows' in op.blocks[i - 1] : joined)) list.push(undefined);
+      list.push(b);
+    });
+    if ('rows' in op.blocks[op.blocks.length - 1]) list.push(undefined);
+    const lineOf = (b: DocxPasteBlock | undefined): string => (b && !('rows' in b) ? b.runs.map((r) => r.text).join('') : '');
+    const caret = this.replaceText(op.from, op.to, list.map(lineOf).join('\n'), undefined, true)!;
+    this.reindex();
+    const { box } = ref;
+    const els = box.k.slice(0, box.k.findIndex((k) => isEl(k) && k.id === caret.p) + 1).filter((k): k is XEl => isEl(k) && k.n === 'w:p').slice(-list.length);
+    const items: { p: number; block: DocxPastePara; at: number; whole: boolean }[] = [];
+    list.forEach((b, i) => {
+      const el = els[i];
+      if (b && 'rows' in b) this.pasteTable(ref, el, b.rows, items);
+      else if (b) items.push({ p: this.idOf(el), block: b, at: i ? 0 : op.from.o, whole: (i > 0 || !joined) && (i < list.length - 1 || !goesOn) });
+    });
+    this.reindex();
+    this.pasteFormats(items);
+    return caret;
+  }
+
+  /** The table takes the place of an empty paragraph; `items` gets its paragraphs. */
+  private pasteTable(ref: Ref, line: XEl, rows: readonly { cells: DocxPasteCell[] }[], items: { p: number; block: DocxPastePara; at: number; whole: boolean }[]): void {
+    // The grid: which cell covers each place.
+    const grid: { cell: DocxPasteCell; x: number; y: number }[][] = rows.map(() => []);
+    rows.forEach((row, y) => {
+      let x = 0;
+      for (const cell of row.cells) {
+        while (grid[y][x]) x++;
+        for (let r = y; r < Math.min(rows.length, y + (cell.rows ?? 1)); r++) for (let c = x; c < x + (cell.cols ?? 1); c++) grid[r][c] ??= { cell, x, y };
+      }
+    });
+    const cols = Math.max(...grid.map((r) => r.length));
+    if (cols > 63) throw blocked('A Word table can have 63 columns at most.');
+    const style = this.ensureStyle('Table Grid', 'table');
+    const para = (): XEl => this.newPara(undefined, this.track ? this.freshProps(undefined) : undefined, []);
+    const trs = grid.map((row, y) => {
+      const cells: XEl[] = [];
+      for (let x = 0; x < cols; ) {
+        const at = row[x];
+        let span = 1;
+        while (at && x + span < cols && row[x + span]?.cell === at.cell) span++;
+        const tall = at && rows.length > at.y + 1 && (at.cell.rows ?? 1) > 1;
+        const tcPr = mk('w:tcPr', {}, [
+          mk('w:tcW', { 'w:w': Math.floor((5000 * span) / cols), 'w:type': 'pct' }),
+          ...(span > 1 ? [mk('w:gridSpan', { 'w:val': span })] : []),
+          ...(tall ? [mk('w:vMerge', at.y === y ? { 'w:val': 'restart' } : {})] : []),
+        ]);
+        const paras = at && at.y === y ? at.cell.paras : [];
+        const ps = paras.map((block) => {
+          const text = block.runs.map((r) => r.text).join('');
+          const p = this.newPara(undefined, this.track ? this.freshProps(undefined) : undefined, text ? [this.track ? this.ownSeg({ w: NO_WRAP, r: { o: '<w:r>' }, t: text }) : { w: NO_WRAP, r: { o: '<w:r>' }, t: text }] : []);
+          items.push({ p: p.id!, block, at: 0, whole: true });
+          return p;
+        });
+        cells.push(mk('w:tc', {}, [tcPr, ...(ps.length ? ps : [para()])]));
+        x += span;
+      }
+      return mk('w:tr', {}, [...(this.track ? [mk('w:trPr', {}, [mk('w:ins', this.rev())])] : []), ...cells]);
+    });
+    const width = Math.floor((this.textWidth() * 20) / cols);
+    const tbl = mk('w:tbl', {}, [
+      mk('w:tblPr', {}, [mk('w:tblStyle', { 'w:val': style }), mk('w:tblW', { 'w:w': 5000, 'w:type': 'pct' }), mk('w:tblLook', { 'w:val': '04A0' })]),
+      mk('w:tblGrid', {}, Array.from({ length: cols }, () => mk('w:gridCol', { 'w:w': width }))),
+      ...trs,
+    ]);
+    const { box } = ref;
+    const at = box.k.indexOf(line);
+    this.keepMark(box, at);
+    // Bookmarks and comments that start or end in the empty paragraph go to the next one.
+    const marks = line.k.filter((k) => !(isEl(k) && k.n === 'w:pPr'));
+    if (marks.some(isEl)) {
+      const i = box.k.findIndex((k, n) => n > at && isEl(k) && k.n === 'w:p');
+      const next = box.k[i] as XEl;
+      const pPr = kid(next, 'w:pPr');
+      this.splice(ref.story.path, box, i, 1, withKids(next, [...(pPr ? [pPr] : []), ...marks, ...next.k.filter((k) => k !== pPr)]));
+    }
+    this.splice(ref.story.path, box, at, 1, tbl);
+  }
+
+  /** Styles, lists and text formats of pasted paragraphs. `whole`: nothing of the old text is in the paragraph. */
+  private pasteFormats(items: readonly { p: number; block: DocxPastePara; at: number; whole: boolean }[]): void {
+    for (const { p, block, whole } of items) {
+      if (!whole) continue;
+      const { info } = this.para({ p, o: 0 });
+      const plain = !block.list && (info.numId !== undefined || /^(heading\d|title|subtitle|quote)$/.test(this.styleKey(info.styleId)));
+      const style = block.style ?? (plain || (block.list && info.numId === undefined) ? 'normal' : undefined);
+      const set: DocxParaFormat = { ...(style === undefined || style === this.styleKey(info.styleId) && info.numId === undefined ? {} : { style }), ...(block.align ? { align: block.align } : {}) };
+      if (Object.keys(set).length) this.paraFormat([p], set);
+    }
+    // Lists: bullets and numbers of one list have their own numbering, as in Word.
+    for (let i = 0; i < items.length; ) {
+      const run = [];
+      for (; i < items.length && items[i].block.list && (!run.length || !items[i].block.list!.first); i++) if (items[i].whole) run.push(items[i]);
+      if (!run.length) i++;
+      for (const kind of ['bullet', 'number'] as const) {
+        const ps = run.filter((x) => x.block.list!.kind === kind);
+        if (!ps.length) continue;
+        this.list({ kind: 'list', ps: ps.map((x) => x.p), list: kind, ...(kind === 'number' ? { start: 'new' as const } : {}) });
+        for (const { p, block } of ps) {
+          const { ref, info } = this.para({ p, o: 0 });
+          if (info.lvl !== block.list!.level) this.setLevel(ref, info, block.list!.level);
+        }
+      }
+    }
+    for (const { p, block, at } of items) {
+      let o = at;
+      const inTable = this.inStyledTable(this.para({ p, o: 0 }).ref);
+      for (const { text, format } of block.runs) {
+        const { ref, info } = this.para({ p, o: 0 });
+        if (format && text) this.changeRuns(ref, info, o, o + text.length, false, (pr, _link, t) => formatRun(pr, format, this.styles.under(info.styleId, this.charStyle(pr)), t, inTable));
+        o += text.length;
+      }
+      o = at;
+      for (const { text, url } of block.runs) {
+        if (url && text) this.link({ kind: 'link', from: { p, o }, to: { p, o: o + text.length }, url });
+        o += text.length;
+      }
+    }
+  }
+
   private enterCaret: DocxPos | undefined;
 
   /** Enter in an empty list item leaves the list (one level per key); at the end of a heading the next paragraph is normal text. */
   private enter(ref: Ref, info: ParaInfo, o: number): boolean {
     this.enterCaret = undefined;
-    if (!info.len && info.numId !== undefined && !info.tracked) {
+    if (!info.len && info.numId !== undefined && (!info.tracked || this.track)) {
       this.enterCaret = { p: ref.el.id!, o: 0 };
       if (info.lvl > 0) this.setLevel(ref, info, info.lvl - 1);
       else this.setPara(ref, this.withoutList(info), info.segs);
@@ -2602,10 +2887,19 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     }
     const style = info.styleId === undefined ? undefined : this.styles.byId.get(info.styleId);
     const next = style?.next === undefined ? undefined : this.styles.byId.get(style.next);
-    if (o !== info.len || !o || !next || next === style || next.type !== 'paragraph' || info.tracked || info.numId !== undefined || info.sect) return false;
-    const pPr = next.isDefault ? undefined : mk('w:pPr', {}, [mk('w:pStyle', { 'w:val': next.id })]);
+    if (o !== info.len || !o || !next || next === style || next.type !== 'paragraph' || (info.tracked && !this.track) || info.numId !== undefined || info.sect) return false;
+    let pPr = next.isDefault ? undefined : mk('w:pPr', {}, [mk('w:pStyle', { 'w:val': next.id })]);
+    const at = ref.box.k.indexOf(ref.el);
+    if (this.track) {
+      // Without a paragraph after it the new one gets the old paragraph mark, with the old format as its change: a reject must find both.
+      const last = !ref.box.k.slice(at + 1).some((n) => isEl(n) && n.n === 'w:p');
+      const mark = kids(kid(info.pPr, 'w:rPr')).filter((k) => /^w:(ins|del)$/.test(k.n));
+      pPr = last ? this.trackProps(info.pPr, pPr) : this.freshProps(pPr);
+      if (last && mark.length) pPr = this.pProp(pPr, 'w:rPr', mk('w:rPr', {}, mark));
+      if (last) this.setBlockProps(ref, this.freshProps(info.pPr));
+    }
     const el = this.newPara(ref.el, pPr, []);
-    this.splice(ref.story.path, ref.box, ref.box.k.indexOf(ref.el) + 1, 0, el);
+    this.splice(ref.story.path, ref.box, at + 1, 0, el);
     this.enterCaret = { p: el.id!, o: 0 };
     return true;
   }
@@ -2649,13 +2943,18 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const next = mid.map((s): Seg => {
       if (!s.r || s.inner || (s.obj && s.obj.kind !== 'symbol') || (!s.obj && s.t === undefined)) return s;
       let r = runs.get(s.r);
-      if (!r) runs.set(s.r, (r = { o: s.r.o, pr: change(s.r.pr, s.w.some((x) => x.el.n === 'w:hyperlink'), texts.get(s.r) ?? ''), fresh: true }));
+      if (!r) {
+        let pr = change(s.r.pr, s.w.some((x) => x.el.n === 'w:hyperlink'), texts.get(s.r) ?? '');
+        if (this.track && !this.isOwn(s)) pr = this.trackRun(s.r.pr, pr);
+        runs.set(s.r, (r = { o: s.r.o, pr, fresh: true }));
+      }
       return { ...s, r };
     });
     // The paragraph mark too when the whole paragraph is selected (typing into an empty one, the number of a list item).
     let pPr = info.pPr;
-    if (a === 0 && b === info.len && !info.tracked && (several || !info.len)) {
-      const mark = change(kid(pPr, 'w:rPr'), false, segsText(mid));
+    if (a === 0 && b === info.len && (!info.tracked || this.track) && (several || !info.len)) {
+      let mark = change(kid(pPr, 'w:rPr'), false, segsText(mid));
+      if (this.track) mark = this.trackRun(kid(pPr, 'w:rPr'), mark);
       pPr = this.pProp(pPr, 'w:rPr', mark ? { ...mark, n: 'w:rPr' } : null);
     }
     if (runs.size || pPr !== info.pPr) this.setPara(ref, pPr, [...left, ...next, ...right]);
@@ -2705,7 +3004,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     for (const { ref, info: old, a, b } of this.inRange(op.from, op.to)) {
       let info = old;
       if (brush.para && (op.click || several || (a === 0 && b === info.len))) {
-        if (info.tracked) throw blocked('This paragraph has a tracked change. Accept or reject it first.');
+        if (info.tracked && !this.track) throw blocked('This paragraph has a tracked change. Accept or reject it first.');
         let pPr: XEl = withKids(info.pPr ?? mk('w:pPr'), (info.pPr?.k ?? []).filter((k) => isEl(k) && (PARA_OWN.has(k.n) || !P_ORDER.includes(k.n))));
         for (const k of brush.pPr) pPr = setProp(pPr, P_ORDER, k.n, k);
         this.setPara(ref, pPr.k.length ? pPr : undefined, info.segs);
@@ -2755,6 +3054,17 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       const now = caseOf(text, a, b, op.mode, this.isTurkic(info, a));
       if (now === text) continue;
       let o = 0;
+      if (this.track) {
+        const [left, mid, right] = this.cut(info.segs, a, b);
+        o = a;
+        const next = mid.flatMap((s): Seg[] => {
+          const t = now.slice(o, (o += segLen(s)));
+          if (s.t === undefined || !s.r || t === s.t) return [s];
+          return this.isOwn(s) ? [{ w: s.w, r: s.r, t }] : [this.ownSeg({ w: s.w, r: s.r, t }), ...this.deleted([s])];
+        });
+        this.setPara(ref, info.pPr, this.joinDeleted([...left, ...next, ...right]));
+        continue;
+      }
       const segs = info.segs.map((s): Seg => {
         const t = now.slice(o, (o += segLen(s)));
         return s.t === undefined || !s.r || t === s.t ? s : { w: s.w, r: s.r, t };
@@ -2767,7 +3077,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const all = [...new Set(ps)].map((p) => this.para({ p, o: 0 })).sort((x, y) => x.ref.at - y.ref.at);
     const free = all.filter((x) => !x.ref.lock);
     if (!free.length) throw blocked(LOCKED_BLOCK);
-    if (free.some((x) => x.info.tracked)) throw blocked('This paragraph has a tracked change. Accept or reject it first.');
+    if (!this.track && free.some((x) => x.info.tracked)) throw blocked('This paragraph has a tracked change. Accept or reject it first.');
     return free;
   }
 
@@ -2931,14 +3241,15 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
           while (n < segs.length && !segLen(segs[n])) n++;
           keep(this.newText(info, prev ? [prev] : [], n < segs.length ? [segs[n]] : [], mid.find((s) => s.t !== undefined && s.r), op.replace));
         }
-        out.push(...this.drop(mid));
-        grown += op.replace.length - (to - from);
+        const gone = this.track ? this.deleted(mid) : this.drop(mid);
+        out.push(...gone);
+        grown += op.replace.length - (to - from) + segsLen(gone);
         if (!caret || caret.p === ref.el.id) caret = { p: ref.el.id!, o: to + grown };
       }
       while (i < segs.length) keep(take(Infinity));
-      this.setPara(ref, info.pPr, out);
+      this.setPara(ref, info.pPr, this.track ? this.joinDeleted(out) : out);
     }
-    return caret;
+    return this.track ? undefined : caret;
   }
 
   // ----- edits: tables -----
@@ -2947,9 +3258,10 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const { ref, info } = this.editable(op.at);
     const style = this.ensureStyle('Table Grid', 'table');
     const width = Math.floor((this.textWidth() * 20) / op.cols);
-    const cell = (): XEl => mk('w:tc', {}, [mk('w:tcPr', {}, [mk('w:tcW', { 'w:w': Math.floor(5000 / op.cols), 'w:type': 'pct' })]), this.newPara(undefined, undefined, [])]);
+    const cell = (): XEl => mk('w:tc', {}, [mk('w:tcPr', {}, [mk('w:tcW', { 'w:w': Math.floor(5000 / op.cols), 'w:type': 'pct' })]), this.newPara(undefined, this.track ? this.freshProps(undefined) : undefined, [])]);
     const cols = Array.from({ length: op.cols }, () => mk('w:gridCol', { 'w:w': width }));
-    const rows = Array.from({ length: op.rows }, () => mk('w:tr', {}, Array.from({ length: op.cols }, cell)));
+    const rowPr = this.track ? [mk('w:trPr', {}, [mk('w:ins', this.rev())])] : [];
+    const rows = Array.from({ length: op.rows }, () => mk('w:tr', {}, [...rowPr, ...Array.from({ length: op.cols }, cell)]));
     const tbl = mk('w:tbl', {}, [
       mk('w:tblPr', {}, [mk('w:tblStyle', { 'w:val': style }), mk('w:tblW', { 'w:w': 5000, 'w:type': 'pct' }), mk('w:tblLook', { 'w:val': '04A0' })]),
       mk('w:tblGrid', {}, cols),
@@ -2959,17 +3271,35 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     return { p: (kid(kid(rows[0], 'w:tc'), 'w:p') as XEl).id!, o: 0 };
   }
 
+  /** A deleted paragraph mark cannot join two texts over a new block at `at`: it stays. */
+  private keepMark(box: XEl, at: number): boolean {
+    const prev = this.track ? box.k.slice(0, at).reverse().find((n): n is XEl => isEl(n) && !MARKS.has(n.n)) : undefined;
+    const mark = kid(kid(prev, 'w:pPr'), 'w:rPr');
+    if (prev?.n !== 'w:p' || !kid(mark, 'w:del')) return false;
+    this.setBlockProps(this.refs.get(prev.id!)!, this.pProp(kid(prev, 'w:pPr'), 'w:rPr', withKids(mark!, mark!.k.filter((k) => !(isEl(k) && k.n === 'w:del')))));
+    return true;
+  }
+
   /** Puts a block after a paragraph (before it when it is empty); a paragraph always follows. */
   private insertBlock(ref: Ref, info: ParaInfo, block: XEl): void {
     const box = ref.box;
     const at = box.k.indexOf(ref.el);
-    if (!info.len && info.numId === undefined) {
+    const above = !info.len && info.numId === undefined;
+    if (this.keepMark(box, above ? at : at + 1)) info = this.info(ref.el);
+    if (above) {
       this.splice(ref.story.path, box, at, 0, block);
       return;
     }
     const after = box.k.slice(at + 1).find((n) => isEl(n) && !MARKS.has(n.n));
     const last = !isEl(after) || (after.n !== 'w:p' && after.n !== 'w:sdt');
-    this.splice(ref.story.path, box, at + 1, 0, block, ...(last || (block.n === 'w:tbl' && after.n === 'w:tbl') ? [this.newPara(undefined, undefined, [])] : []));
+    const more = last || (block.n === 'w:tbl' && after.n === 'w:tbl');
+    if (this.track && more) {
+      // The paragraph after the block gets the old paragraph mark: rejected, nothing is left over.
+      this.setBlockProps(ref, this.freshProps(info.pPr));
+      this.splice(ref.story.path, box, at + 1, 0, block, this.newPara(undefined, info.pPr, []));
+      return;
+    }
+    this.splice(ref.story.path, box, at + 1, 0, block, ...(more ? [this.newPara(undefined, undefined, [])] : []));
   }
 
   private tableEdit(op: Extract<DocxOp, { kind: 'tableEdit' }>): DocxPos | undefined {
@@ -2980,6 +3310,17 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const path = cell.story.path;
     const tbl = table.el;
     if (table.lock || cell.lock) throw blocked(LOCKED_BLOCK);
+    if (this.track && /^col/.test(op.what)) throw blocked(NOT_TRACKED);
+    if (this.track && (op.what === 'tableDelete' || op.what === 'rowDelete')) {
+      const rows = op.what === 'tableDelete' ? table.sub : [row];
+      const own = rows.every((r) => this.isOwnMark(rowMark(r.el)));
+      if (own && rows.length === table.sub.length) return this.removeTable(table);
+      if (!own) {
+        for (const r of rows) if (r.box !== tbl || r.lock) throw blocked(LOCKED_BLOCK);
+        for (const r of rows) this.trackRowDelete(path, r);
+        return undefined;
+      }
+    }
     if (op.what === 'tableDelete') return this.removeTable(table);
     this.assertCells(table);
     const grid = readGrid(table.sub.map((r) => r.el), tbl);
@@ -3002,6 +3343,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       });
       let trPr = kid(row.el, 'w:trPr');
       if (trPr) for (const n of ['w:tblHeader', 'w:cnfStyle']) trPr = setProp(trPr, TR_ORDER, n, null);
+      if (this.track) trPr = setProp(setProp(trPr ?? mk('w:trPr'), TR_ORDER, 'w:del', null), TR_ORDER, 'w:ins', mk('w:ins', this.rev()));
       const ex = kid(row.el, 'w:tblPrEx');
       const tr = mk('w:tr', {}, [...(ex ? [ex] : []), ...(trPr?.k.length ? [trPr] : []), ...cells]);
       const at = next < table.sub.length ? tbl.k.indexOf(table.sub[next].el) : tbl.k.indexOf(table.sub[table.sub.length - 1].el) + 1;
@@ -3088,7 +3430,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const tbl = table.el;
     if (table.lock) throw blocked(LOCKED_BLOCK);
     if (table.sub.some((r) => r.box !== tbl || r.lock || r.sub.some((c) => c.box !== r.el || c.lock))) throw blocked('This table has content controls around rows or cells, so its rows, columns and cells cannot be changed here.');
-    if (table.sub.some((r) => kids(kid(r.el, 'w:trPr')).some((k) => TRACK_RE.test(k.n)) || r.sub.some((c) => kids(kid(c.el, 'w:tcPr')).some((k) => TRACK_RE.test(k.n) || k.n === 'w:hMerge'))) || kid(kid(tbl, 'w:tblPr'), 'w:tblPrChange') || kid(kid(tbl, 'w:tblGrid'), 'w:tblGridChange')) {
+    if (table.sub.some((r) => kids(kid(r.el, 'w:trPr')).some((k) => TRACK_RE.test(k.n) && !(this.track && /^w:(ins|del)$/.test(k.n))) || r.sub.some((c) => kids(kid(c.el, 'w:tcPr')).some((k) => TRACK_RE.test(k.n) || k.n === 'w:hMerge'))) || kid(kid(tbl, 'w:tblPr'), 'w:tblPrChange') || kid(kid(tbl, 'w:tblGrid'), 'w:tblGridChange')) {
       throw blocked('This table has tracked changes or an old kind of merged cells, so its rows, columns and cells cannot be changed here.');
     }
   }
@@ -3099,7 +3441,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     let pPr = p && this.info(p).pPr;
     if (pPr) pPr = this.pProp(this.pProp(this.pProp(pPr, 'w:sectPr', null), 'w:numPr', null), 'w:pPrChange', null);
     const run = p && this.info(p).segs.find((s) => s.t !== undefined && s.r)?.r;
-    return mk('w:tc', {}, [...(tcPr ? [tcPr] : []), this.newPara(undefined, this.withMark(pPr, run?.pr), [])]);
+    pPr = this.withMark(pPr, run?.pr);
+    return mk('w:tc', {}, [...(tcPr ? [tcPr] : []), this.newPara(undefined, this.track ? this.freshProps(pPr) : pPr, [])]);
   }
 
   /** The width and the span of a cell on the columns of the table. */
@@ -3360,7 +3703,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   private insertSeg(pos: DocxPos, seg: Seg): void {
     const { ref, info } = this.editable(pos);
     const [left, , right] = this.cut(info.segs, pos.o, pos.o);
-    this.setPara(ref, info.pPr, [...left, seg, ...right]);
+    this.setPara(ref, info.pPr, [...left, this.track ? this.ownSeg(seg, left, right) : seg, ...right]);
   }
 
   /** Stores the picture and returns its relationship id. The same bytes are stored once. */
@@ -3468,6 +3811,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   private pictureSet(op: Extract<DocxOp, { kind: 'pictureSet' }>): void {
     const { ref, info, index, seg } = this.pictureAt(op.at);
     if (seg.obj!.info === 'old') throw blocked('This picture has an old format (VML). It can be deleted or replaced by a new picture, but not changed.');
+    if (this.track && op.data) throw blocked(NOT_TRACKED);
     const old = this.pictureInfo(ref.story, seg.n![0]);
     let [width, height] = [old.width ?? 100, old.height ?? 100];
     let embed: string | undefined;
@@ -3515,8 +3859,21 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         [from, to] = [{ p: from.p, o: a }, { p: from.p, o: b }];
       } else if (op.url === null) return undefined;
     }
-    const { info } = this.editable(from);
-    const text = op.text;
+    let { info } = this.editable(from);
+    let text = op.text;
+    if (this.track && (from.p !== to.p || from.o !== to.o)) {
+      // Existing text becomes a link as Word tracks it: the old text deleted, the same text with the link inserted.
+      const mid = from.p === to.p ? this.cut(info.segs, from.o, to.o)[1].filter(segLen) : [];
+      const own = mid.length > 0 && mid.every((s) => this.isOwn(s));
+      if (!own) {
+        if (!mid.length || mid.some((s) => s.t === undefined || s.w.some(isLink))) throw blocked(NOT_TRACKED);
+        text ??= segsText(mid);
+        this.replaceText(from, to, text);
+        this.reindex();
+        to = { p: from.p, o: from.o + text.length };
+        info = this.editable(from).info;
+      }
+    }
     if (text !== undefined && from.p === to.p && segsText(this.cut(info.segs, from.o, to.o)[1]) !== text) {
       if (!text) throw invalid();
       this.replaceText(from, to, text);
@@ -3527,8 +3884,9 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       this.reindex();
       to = { p: from.p, o: from.o + op.url!.length };
     }
+    const known = this.styles.byName('Hyperlink', 'character');
     const styleId = op.url === null ? undefined : this.ensureStyle('Hyperlink', 'character');
-    if (styleId !== undefined) this.reindex();
+    if (styleId !== undefined && !known) this.reindex();
     let attrs: Record<string, string> | undefined;
     for (const { ref, info: at, a, b } of this.inRange(from, to)) {
       const [left, mid, right] = this.cut(at.segs, a, b);
@@ -3570,7 +3928,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   private line(at: DocxPos): DocxPos {
     const { ref, info } = this.editable(at);
     const pPr = mk('w:pPr', {}, [mk('w:pBdr', {}, [mk('w:bottom', { 'w:val': 'single', 'w:sz': 6, 'w:space': 1, 'w:color': 'auto' })])]);
-    const rule = this.newPara(undefined, pPr, []);
+    const rule = this.newPara(undefined, this.track ? this.freshProps(pPr) : pPr, []);
     if (!info.len && info.numId === undefined) {
       this.splice(ref.story.path, ref.box, ref.box.k.indexOf(ref.el), 0, rule);
       return { p: at.p, o: 0 };
@@ -3628,29 +3986,12 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const [a, b] = [this.editable(op.from), this.editable(op.to)];
     if (a.ref.story.kind !== 'body') throw blocked('Word has no comments in headers and footers. Select text of the document.');
     if (a.ref.story !== b.ref.story || b.ref.at < a.ref.at || (a.ref === b.ref && op.to.o < op.from.o)) throw invalid();
-    let path = this.commentPart('comments');
-    if (!path || !this.xml.has(path)) {
-      const known = path;
-      for (let n = 0; !path || this.hasPart(path); n++) path = this.beside(`comments${n || ''}.xml`);
-      this.addPart(path, { xml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<w:comments xmlns:w="${W_NS}"></w:comments>` });
-      if (path !== known) this.addRel(this.main, 'comments', path.slice(path.lastIndexOf('/') + 1));
-      this.addType('Override', `/${path}`, 'application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml');
-    }
-    // An id that no comment and no left-over mark has.
-    let id = 0;
-    for (const m of (xmlOf(this.box(this.stories[0])) + xmlOf(rootOf(this.xml.get(path)!))).matchAll(/<w:comment(?:RangeStart|RangeEnd|Reference)?\s[^>]*?w:id="(\d{1,9})"/g)) id = Math.max(id, Number(m[1]) + 1);
-    const initials = op.author.split(/\s+/).map((w) => Array.from(w)[0] ?? '').slice(0, 4).join('').toUpperCase();
-    // (Word writes the time of the clock on the wall, with a Z)
-    const now = new Date();
-    const date = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().replace(/\.\d+Z$/, 'Z');
-    const comment = mk('w:comment', { 'w:id': id, 'w:author': op.author, 'w:date': date, 'w:initials': initials }, op.text.split('\n').map((text, i) => this.commentPara(text, i === 0)));
-    this.addToRoot(path, comment);
-    const mark = (n: string): XEl => mk(n, { 'w:id': id });
-    const style = this.styles.byName('annotation reference', 'character');
-    const start = (l: Seg[], r: Seg[]): Seg => ({ w: sharedWraps(l, r), n: [mark('w:commentRangeStart')] });
+    const id = attr(this.commentNew(op.author, op.text), 'w:id')!;
+    const start = (l: Seg[], r: Seg[]): Seg => ({ w: sharedWraps(l, r), n: [mk('w:commentRangeStart', { 'w:id': id })] });
     const end = (l: Seg[], r: Seg[]): Seg[] => {
       const w = sharedWraps(l, r);
-      return [{ w, n: [mark('w:commentRangeEnd')] }, { w, r: { o: '<w:r>', ...(style ? { pr: mk('w:rPr', {}, [mk('w:rStyle', { 'w:val': style.id })]) } : {}) }, n: [mark('w:commentReference')] }];
+      const ref = this.commentRef(id);
+      return [{ w, n: [mk('w:commentRangeEnd', { 'w:id': id })] }, { w, r: { o: '<w:r>', pr: kid(ref, 'w:rPr') }, n: [kid(ref, 'w:commentReference')!] }];
     };
     if (a.ref === b.ref) {
       const [left, mid, right] = this.cut(a.info.segs, op.from.o, op.to.o);
@@ -3663,6 +4004,118 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     this.setPara(b.ref, b.info.pPr, [...before, ...inside, ...end([...before, ...inside], right), ...right]);
   }
 
+  /** The run that shows where a comment is. */
+  private commentRef(id: string): XEl {
+    const style = this.styles.byName('annotation reference', 'character');
+    return mk('w:r', {}, [...(style ? [mk('w:rPr', {}, [mk('w:rStyle', { 'w:val': style.id })])] : []), mk('w:commentReference', { 'w:id': id })]);
+  }
+
+  /** Stores a new comment without a place in the text. */
+  private commentNew(author: string, text: string): XEl {
+    let path = this.commentPart('comments');
+    if (!path || !this.xml.has(path)) {
+      const known = path;
+      for (let n = 0; !path || this.hasPart(path); n++) path = this.beside(`comments${n || ''}.xml`);
+      this.addPart(path, { xml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<w:comments xmlns:w="${W_NS}"></w:comments>` });
+      if (path !== known) this.addRel(this.main, 'comments', path.slice(path.lastIndexOf('/') + 1));
+      this.addType('Override', `/${path}`, 'application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml');
+    }
+    // An id that no comment and no left-over mark has.
+    let id = 0;
+    for (const m of (xmlOf(this.box(this.stories[0])) + xmlOf(rootOf(this.xml.get(path)!))).matchAll(/<w:comment(?:RangeStart|RangeEnd|Reference)?\s[^>]*?w:id="(\d{1,9})"/g)) id = Math.max(id, Number(m[1]) + 1);
+    const initials = author.split(/\s+/).map((w) => Array.from(w)[0] ?? '').slice(0, 4).join('').toUpperCase();
+    const date = wordNow();
+    this.addToRoot(path, mk('w:comment', { 'w:id': id, 'w:author': author, 'w:date': date, 'w:initials': initials }, text.split('\n').map((line, i) => this.commentPara(line, i === 0))));
+    return this.commentAt(String(id));
+  }
+
+  /** The comment that starts the thread. */
+  private threadOf(id: string): XEl {
+    const up = this.commentText.find((c) => c.id === id)?.replyTo;
+    return this.commentAt(up ?? id);
+  }
+
+  /** The entry of a comment in commentsExtended: which comment it answers, and if it is resolved. Without one it gets one. */
+  private commentEx(id: string, parent?: string): XEl {
+    const comments = this.commentPart('comments')!;
+    let paraId = paraIdOf(this.commentAt(id));
+    if (!paraId) {
+      const comment = this.commentAt(id);
+      const p = kids(comment, 'w:p').pop();
+      if (!p) throw blocked('This comment has an unusual form, so it cannot be answered here. Use Word.');
+      const used = new Set(this.commentText.map((c) => paraIdOf(this.commentAt(c.id))));
+      const taken = (x: string): boolean => used.has(x) || this.stories.some((s) => xmlOf(this.box(s)).includes(`"${x}"`));
+      do paraId = randomInt(1, 0x7fffffff).toString(16).toUpperCase().padStart(8, '0');
+      while (taken(paraId));
+      const ns: Record<string, string> = attr(rootOf(this.xml.get(comments)!), 'xmlns:w14') ? {} : { 'xmlns:w14': W14_NS };
+      this.splice(comments, comment, comment.k.indexOf(p), 1, withAttrs(p, { ...ns, 'w14:paraId': paraId }));
+    }
+    let path = this.commentPart('commentsExtended');
+    if (!path || !this.xml.has(path)) {
+      const known = path;
+      for (let n = 0; !path || this.hasPart(path); n++) path = this.beside(`commentsExtended${n || ''}.xml`);
+      this.addPart(path, { xml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<w15:commentsEx xmlns:w15="${W15_NS}"></w15:commentsEx>` });
+      if (path !== known) this.addRel(this.main, 'http://schemas.microsoft.com/office/2011/relationships/commentsExtended', path.slice(path.lastIndexOf('/') + 1));
+      this.addType('Override', `/${path}`, 'application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml');
+    }
+    const find = (): XEl | undefined => kids(this.commentRoot('commentsExtended')).find((e) => localAttr(e, 'paraId') === paraId);
+    if (!find()) {
+      const ns = this.commentRoot('commentsExtended')!.n.replace(/:?commentsEx$/, '');
+      if (!ns) throw blocked('The answers of the comments in this document use unusual names, so they cannot be changed here.');
+      this.addToRoot(path, mk(`${ns}:commentEx`, { [`${ns}:paraId`]: paraId, ...(parent === undefined ? {} : { [`${ns}:paraIdParent`]: parent }), [`${ns}:done`]: 0 }));
+    }
+    return find()!;
+  }
+
+  private assertInText(id: string): void {
+    if (this.noteComments.has(id)) throw blocked('This comment is in a footnote or endnote. Answer it in Word.');
+  }
+
+  private commentReply(op: Extract<DocxOp, { kind: 'commentReply' }>): void {
+    this.assertComments();
+    const top = attr(this.threadOf(op.id), 'w:id')!;
+    this.assertInText(top);
+    // The answer has the place of the thread: behind the marks of its last comment.
+    const marks = (n: string): Set<string> => new Set(Array.from(xmlOf(this.box(this.stories[0])).matchAll(new RegExp(`<w:comment${n}\\s[^>]*?w:id="(\\d+)"`, 'g')), (m) => m[1]));
+    const [starts, ends, refs] = [marks('RangeStart'), marks('RangeEnd'), marks('Reference')];
+    const last = [top, ...this.commentText.filter((c) => c.replyTo === top).map((c) => c.id)].filter((x) => refs.has(x)).pop();
+    if (last === undefined) throw blocked('The text of this comment is not in the document any more, so it cannot be answered.');
+    const id = attr(this.commentNew(op.author, op.text), 'w:id')!;
+    this.commentEx(id, localAttr(this.commentEx(top), 'paraId'));
+    const ranged = starts.has(last) && ends.has(last);
+    const add = (el: XEl): XEl => {
+      let changed = false;
+      const k = el.k.flatMap((node): XNode[] => {
+        if (!isEl(node)) return [node];
+        const mine = attr(node, 'w:id') === last;
+        if (ranged && mine && node.n === 'w:commentRangeStart') {
+          changed = true;
+          return [node, mk('w:commentRangeStart', { 'w:id': id })];
+        }
+        if (node.n === 'w:r' && kids(node, 'w:commentReference').some((x) => attr(x, 'w:id') === last)) {
+          changed = true;
+          return [node, ...(ranged ? [mk('w:commentRangeEnd', { 'w:id': id })] : []), this.commentRef(id)];
+        }
+        const next = add(node);
+        changed ||= next !== node;
+        return [next];
+      });
+      return changed ? { ...el, k } : el;
+    };
+    this.eachBlock((node) => add(withKids(mk('x'), [node])).k);
+  }
+
+  private commentDone(op: Extract<DocxOp, { kind: 'commentDone' }>): void {
+    this.assertComments();
+    const top = attr(this.threadOf(op.id), 'w:id')!;
+    for (const id of [top, ...this.commentText.filter((c) => c.replyTo === top).map((c) => c.id)]) {
+      const ex = this.commentEx(id);
+      const root = this.commentRoot('commentsExtended')!;
+      const name = `${ex.n.split(':')[0]}:done`;
+      if ((attr(ex, name) === '1') !== op.done) this.splice(this.commentPart('commentsExtended')!, root, root.k.indexOf(ex), 1, withAttrs(ex, { [name]: op.done ? '1' : '0' }));
+    }
+  }
+
   private commentPara(text: string, first: boolean): XEl {
     const style = this.styles.byName('annotation text');
     const mark = this.styles.byName('annotation reference', 'character');
@@ -3672,14 +4125,16 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     ]);
   }
 
-  /** Only the lines that differ change, and in them only the letters that differ: the rest keeps its format. */
   private commentSet(op: Extract<DocxOp, { kind: 'commentSet' }>): void {
     const comment = this.commentAt(op.id);
-    const path = this.commentPart('comments')!;
-    const old = commentLines(comment);
+    const old = paraLines(comment);
     if (!old) throw blocked('This comment holds more than text (for example a picture). Change it in Word.');
     if (op.text === old.join('\n').replace(/\v/g, '\n')) return;
-    const lines = op.text.split('\n');
+    this.setLines(this.commentPart('comments')!, comment, old, op.text.split('\n'), 'w:annotationRef', (text) => this.commentPara(text, false));
+  }
+
+  /** Only the lines that differ change, and in them only the letters that differ: the rest keeps its format. `mark`: stands in the first line. */
+  private setLines(path: string, comment: XEl, old: readonly string[], lines: readonly string[], mark: string, newLine: (text: string) => XEl): void {
     const ps = kids(comment, 'w:p');
     let head = 0;
     while (head < Math.min(old.length, lines.length) - 1 && old[head] === lines[head]) head++;
@@ -3689,10 +4144,9 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     // The last paragraph keeps its id: the answers point to it. New lines come before it.
     const next = now.map((text, i) => {
       const p = i === now.length - 1 ? was[was.length - 1] : i < was.length - 1 ? was[i] : undefined;
-      return p ? this.retext(p, text) : this.commentPara(text, false);
+      return p ? this.retext(p, text) : newLine(text);
     });
-    // The mark of the comment stands in the first paragraph.
-    const isRef = (k: XNode): boolean => isEl(k) && k.n === 'w:r' && Boolean(kid(k, 'w:annotationRef')) && kids(k).every((x) => x.n === 'w:rPr' || x.n === 'w:annotationRef');
+    const isRef = (k: XNode): boolean => isEl(k) && k.n === 'w:r' && Boolean(kid(k, mark)) && kids(k).every((x) => x.n === 'w:rPr' || x.n === mark);
     const ref = head ? undefined : was[0].k.find(isRef);
     if (ref && !next[0].k.some(isRef)) {
       const at = next[0].k.findIndex((k) => isEl(k) && k.n === 'w:pPr') + 1;
@@ -3744,23 +4198,686 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         this.splice(this.commentPart(name)!, list!, list!.k.indexOf(e), 1);
       }
     }
-    const strip = (path: string, box: XEl): void => {
+    this.eachBlock((node) => withoutComments(withKids(mk('x'), [node]), ids).k);
+  }
+
+  /** Changes the marks of comments: `change` gets every paragraph and every mark between blocks. */
+  private eachBlock(change: (node: XEl) => XNode[]): void {
+    const walk = (path: string, box: XEl): void => {
       for (const node of [...box.k]) {
         if (!isEl(node)) continue;
         if (node.n !== 'w:p' && !COMMENT_MARK_RE.test(node.n)) {
-          strip(path, node);
+          walk(path, node);
           continue;
         }
-        const next = withoutComments(withKids(mk('x'), [node]), ids).k;
-        if (next[0] !== node) this.splice(path, box, box.k.indexOf(node), 1, ...next);
+        const next = change(node);
+        if (next[0] !== node || next.length > 1) this.splice(path, box, box.k.indexOf(node), 1, ...next);
       }
     };
-    for (const story of this.stories) strip(story.path, this.box(story));
+    for (const story of this.stories) walk(story.path, this.box(story));
+  }
+
+  // ----- edits: footnotes and endnotes -----
+
+  /** A run that shows the number of a note, in the text or in the note itself. */
+  private noteRun(kind: NoteKind, inner: XEl): XEl {
+    return mk('w:r', {}, [mk('w:rPr', {}, [mk('w:rStyle', { 'w:val': this.ensureStyle(`${kind} reference`, 'character') })]), inner]);
+  }
+
+  private notePara(kind: NoteKind, text: string, first: boolean): XEl {
+    const style = this.ensureStyle(`${kind} text`);
+    return this.newPara(undefined, mk('w:pPr', {}, [mk('w:pStyle', { 'w:val': style })]), [
+      ...(first ? [{ w: NO_WRAP, n: [this.noteRun(kind, mk(`w:${kind}Ref`))] }] : []),
+      ...(text ? [{ w: NO_WRAP, r: { o: '<w:r>' }, t: text }] : []),
+    ]);
+  }
+
+  private noteAt(id: string): { kind: NoteKind; path: string; el: XEl } {
+    const [kind, no] = id.split(':') as [NoteKind, string];
+    const known = this.noteNo.has(id);
+    if (!known) throw invalid('This note is not in the document any more. Nothing was changed.');
+    const el = kids(this.noteRoot(kind), `w:${kind}`).find((n) => attr(n, 'w:id') === no);
+    if (!el) throw blocked('The notes of this document have an unusual form, so they cannot be changed here.');
+    return { kind, path: this.notePart(kind)!, el };
+  }
+
+  private noteAdd(op: Extract<DocxOp, { kind: 'noteAdd' }>): DocxPos {
+    const { ref, info } = this.editable(op.at);
+    const kind = op.note;
+    if (ref.story.kind !== 'body') throw blocked('Word has no notes in headers and footers. Put the cursor into the text of the document.');
+    let path = this.notePart(kind);
+    if (!path || !this.xml.has(path)) {
+      if (path && this.hasPart(path)) throw blocked('The notes of this document have an unusual form, so they cannot be changed here.');
+      const known = path;
+      for (let n = 0; !path || this.hasPart(path); n++) path = this.beside(`${kind}s${n || ''}.xml`);
+      const line = (type: string, id: number): string => `<w:${kind} w:type="${type}" w:id="${id}"><w:p><w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:${type}/></w:r></w:p></w:${kind}>`;
+      this.addPart(path, { xml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<w:${kind}s xmlns:w="${W_NS}">${line('separator', -1)}${line('continuationSeparator', 0)}</w:${kind}s>` });
+      if (path !== known) this.addRel(this.main, `${kind}s`, path.slice(path.lastIndexOf('/') + 1));
+      this.addType('Override', `/${path}`, `application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}s+xml`);
+    }
+    // An id that no note and no left-over mark has.
+    let id = 1;
+    for (const m of (xmlOf(this.box(this.stories[0])) + xmlOf(rootOf(this.xml.get(path)!))).matchAll(new RegExp(`<w:${kind}(?:Reference)?\\s[^>]*?w:id="(\\d{1,9})"`, 'g'))) id = Math.max(id, Number(m[1]) + 1);
+    this.addToRoot(path, mk(`w:${kind}`, { 'w:id': id }, op.text.split('\n').map((text, i) => this.notePara(kind, i ? text : ` ${text}`, i === 0))));
+    const [left, , right] = this.cut(info.segs, op.at.o, op.at.o);
+    const run = this.noteRun(kind, mk(`w:${kind}Reference`, { 'w:id': id }));
+    this.insertSeg(op.at, { w: sharedWraps(left, right), r: { o: '<w:r>', pr: kid(run, 'w:rPr') }, n: [kid(run, `w:${kind}Reference`)!], obj: { kind: 'note', free: false, text: '', info: `${kind}:${id}` } });
+    return { p: op.at.p, o: op.at.o + 1 };
+  }
+
+  private noteSet(op: Extract<DocxOp, { kind: 'noteSet' }>): void {
+    if (this.track) throw blocked(NOT_TRACKED);
+    const { kind, path, el } = this.noteAt(op.id);
+    const old = paraLines(el);
+    if (!old) throw blocked('This note holds more than text (for example a picture or a link). Change it in Word.');
+    if (op.text === old.join('\n').trim().replace(/\v/g, '\n')) return;
+    // (between the number and the text stands a space)
+    const lead = /^\s*/.exec(old[0])![0];
+    this.setLines(path, el, old, op.text.split('\n').map((text, i) => (i ? text : lead + text)), `w:${kind}Ref`, (text) => this.notePara(kind, text, false));
+  }
+
+  private noteDelete(id: string): DocxPos | undefined {
+    const { el } = this.noteAt(id);
+    if (findEl(el, (e) => e.n === 'w:commentReference')) throw blocked('This note has a comment. Delete it in Word.');
+    let caret: DocxPos | undefined;
+    const isIt = (s: Seg): boolean => s.obj?.kind === 'note' && s.obj.info === id;
+    for (const ref of this.paras) {
+      const { segs, pPr } = this.info(ref.el);
+      const at = segs.findIndex(isIt);
+      if (at < 0) continue;
+      if (ref.lock) throw blocked(ref.lock);
+      caret ??= { p: ref.el.id!, o: segsLen(segs.slice(0, at)) };
+      this.setPara(ref, pPr, this.track ? this.joinDeleted(segs.flatMap((s) => (isIt(s) ? this.deleted([s], true) : [s]))) : segs.filter((s) => !isIt(s)));
+    }
+    this.dropNotes([id]);
+    return caret;
+  }
+
+  /** The marks of notes in the text, also in tracked changes. */
+  private noteMarks(): Set<string> {
+    return new Set(Array.from(xmlOf(this.box(this.stories[0])).matchAll(/<w:(foot|end)noteReference\s[^>]*?w:id="(-?\d+)"/g), (m) => `${m[1]}note:${m[2]}`));
+  }
+
+  /** The notes whose mark went away go too. */
+  private dropNotes(ids: Iterable<string>): void {
+    const left = this.noteMarks();
+    for (const id of ids) {
+      const [kind, no] = id.split(':') as [NoteKind, string];
+      const root = this.noteRoot(kind);
+      const el = kids(root, `w:${kind}`).find((n) => attr(n, 'w:id') === no);
+      if (root && el && !left.has(id) && !findEl(el, (e) => e.n === 'w:commentReference')) this.splice(this.notePart(kind)!, root, root.k.indexOf(el), 1);
+    }
+  }
+
+  // ----- edits: fields and the table of contents -----
+
+  private fieldInsert(op: Extract<DocxOp, { kind: 'fieldInsert' }>): DocxPos {
+    const { info } = this.editable(op.at);
+    const [left, , right] = this.cut(info.segs, op.at.o, op.at.o);
+    const near = [...left].reverse().find((s) => s.r && s.t) ?? right.find((s) => s.r && s.t);
+    const pr = near?.r!.pr && setProp(near.r!.pr, R_ORDER, 'w:rPrChange', null);
+    const r: Run = { o: '<w:r>', pr: pr?.k.length ? pr : undefined };
+    const now = new Date();
+    const text = op.field === 'date' ? `${now.getDate()} ${now.toLocaleDateString(this.language(), { month: 'long' })} ${now.getFullYear()}` : String(op.field === 'pages' ? (this.pages()?.count ?? 1) : 1);
+    const w = sharedWraps(left, right);
+    const inner = fieldRuns({ page: 'PAGE', pages: 'NUMPAGES', date: 'DATE \\@ "d MMMM yyyy"' }[op.field], text).map((n): Seg => ({ w, r: { ...r }, n: [n] }));
+    this.insertSeg(op.at, { w, inner, obj: { kind: 'field', free: false, text } });
+    return { p: op.at.p, o: op.at.o + 1 };
+  }
+
+  private fieldDelete(at: DocxPos): DocxPos {
+    const { ref, info } = this.editable(at);
+    const [left, [seg], right] = this.cut(info.segs, at.o, Math.min(at.o + 1, info.len));
+    if (!seg?.obj?.simple) throw blocked('Only page numbers and dates can be deleted here. Delete other fields in Word.');
+    this.setPara(ref, info.pPr, this.track ? this.joinDeleted([...left, ...this.deleted([seg], true), ...right]) : [...left, ...right]);
+    return at;
+  }
+
+  /** The language of the document, for the name of a month. */
+  private language(): string {
+    const rPr = kid(kid(kid(this.rootFor('styles').root, 'w:docDefaults'), 'w:rPrDefault'), 'w:rPr');
+    try {
+      return Intl.DateTimeFormat.supportedLocalesOf(attr(kid(rPr, 'w:lang'), 'w:val') ?? 'en-GB')[0] ?? 'en-GB';
+    } catch {
+      return 'en-GB';
+    }
+  }
+
+  /** The pages as Word counted them when it saved the file; undefined when the file does not say it. */
+  private pages(): { count: number; of: Map<XEl, number> } | undefined {
+    const of = new Map<XEl, number>();
+    let count = 1;
+    const walk = (el: XEl, p: XEl | undefined): void => {
+      for (const k of kids(el)) {
+        if (k.n === 'w:lastRenderedPageBreak') count++;
+        else if (k.n === 'w:t' && p && !of.has(p)) of.set(p, count);
+        if (k.n !== 'w:drawing' && k.n !== 'w:pict' && k.n !== 'mc:AlternateContent') walk(k, k.n === 'w:p' ? k : p);
+      }
+    };
+    walk(this.box(this.stories[0]), undefined);
+    return count > 1 && !this.sections().some((s) => attr(kid(s, 'w:pgNumType'), 'w:start') !== undefined) ? { count, of } : undefined;
+  }
+
+  /** The fields TOC of the body: from the paragraph where one begins to the paragraph where it ends. */
+  private contentsOf(): Contents[] {
+    const out: Contents[] = [];
+    const open: { from: Ref; begin: XEl; instr: string; done: boolean; many: boolean }[] = [];
+    for (const ref of this.paras) {
+      if (ref.story.kind !== 'body') break;
+      const { field, segs } = this.info(ref.el);
+      if (!open.length && !field[1] && !segs.some((s) => s.inner && !s.obj!.simple)) continue;
+      const walk = (el: XEl, run: XEl): void => {
+        for (const k of kids(el)) {
+          const at = open[open.length - 1];
+          const type = k.n === 'w:fldChar' ? attr(k, 'w:fldCharType') : undefined;
+          if (type === 'begin') {
+            if (at && !at.done) at.many = true;
+            open.push({ from: ref, begin: run, instr: '', done: false, many: false });
+          } else if (type === 'separate' && at) at.done = true;
+          else if (type === 'end' && at) {
+            open.pop();
+            // (`\\c` and `\\a`: a table of figures)
+            if (/^\s*TOC(\s|$)/i.test(at.instr) && !/\\[ac]/i.test(at.instr)) out.push({ from: at.from, to: ref, begin: at.begin, end: run, instr: at.instr, odd: at.many });
+          } else if (k.n === 'w:instrText' && at && !at.done) at.instr += k.k.map((x) => (typeof x === 'string' ? unescXml(x) : '')).join('');
+          else if (k.n !== 'w:drawing' && k.n !== 'w:pict' && k.n !== 'mc:AlternateContent') walk(k, k.n === 'w:r' ? k : run);
+        }
+      };
+      walk(ref.el, ref.el);
+    }
+    return out;
+  }
+
+  private contents(op: Extract<DocxOp, { kind: 'contents' }>): DocxPos | undefined {
+    const all = this.contentsOf();
+    if (op.what === 'insert') {
+      if (all.length) throw blocked('This document has a table of contents already. Use Update table of contents.');
+      const { ref, info } = this.editable(op.at);
+      if (ref.story.kind !== 'body') throw blocked('A table of contents stands in the text of the document, not in a header or footer.');
+      const entries = this.contentsLines(' TOC \\o "1-3" \\h \\z \\u ', [], new Map());
+      const text = (s: string): Seg => ({ w: NO_WRAP, r: { o: '<w:r>' }, t: s });
+      const title = this.newPara(undefined, mk('w:pPr', {}, [mk('w:pStyle', { 'w:val': this.ensureStyle('TOC Heading') })]), [text('Contents')]);
+      const end = this.newPara(undefined, undefined, []);
+      const sdt = mk('w:sdt', {}, [
+        mk('w:sdtPr', {}, [mk('w:id', { 'w:val': 1_000_000 + this.newId() }), mk('w:docPartObj', {}, [mk('w:docPartGallery', { 'w:val': CONTENTS_GALLERY }), mk('w:docPartUnique')])]),
+        mk('w:sdtContent', {}, [title, ...entries, withKids(end, [mk('w:r', {}, [mk('w:fldChar', { 'w:fldCharType': 'end' })])])]),
+      ]);
+      // At the start of a line it stands before it.
+      if (!op.at.o && info.len) this.splice(ref.story.path, ref.box, ref.box.k.indexOf(ref.el), 0, sdt);
+      else this.insertBlock(ref, info, sdt);
+      return op.at;
+    }
+    if (!all.length) throw blocked('This document has no table of contents.');
+    if (op.what === 'update') {
+      for (const c of all) this.contentsUpdate(c, all);
+      return undefined;
+    }
+    const at = this.paras.findIndex((r) => r.el.id === op.at.p);
+    const it = all.length === 1 ? all[0] : all.find((c) => at >= this.paras.indexOf(c.from) && at <= this.paras.indexOf(c.to));
+    if (!it) throw blocked('This document has more than one table of contents. Put the cursor into the one that you want to delete.');
+    this.contentsDelete(it);
+    return undefined;
+  }
+
+  /** The parts of a table of contents; refused when it holds more than entries. */
+  private contentsParts({ from, to, begin, end, odd }: Contents): { at: number; count: number; before: XNode[]; after: XNode[]; marks: XNode[]; entry: boolean } {
+    const unusual = (): EngineRefusal => blocked('This table of contents has an unusual form. Update or delete it in Word.');
+    const { box } = from;
+    const at = box.k.indexOf(from.el);
+    const list = box.k.slice(at, box.k.indexOf(to.el) + 1);
+    const [b, e] = [from.el.k.indexOf(begin), to.el.k.indexOf(end)];
+    if (odd || to.box !== box || b < 0 || e < 0 || fieldTypes(end).pop() !== 'end' || !isEl(end.k[end.k.length - 1])) throw unusual();
+    if (list.some((n) => isEl(n) && n.n !== 'w:p' && !MARKS.has(n.n)) || list.some((n) => n !== to.el && kid(kid(n as XEl, 'w:pPr'), 'w:sectPr'))) throw unusual();
+    const text = xmlOf(...list);
+    if (/<w:(ins|del|moveFrom|moveTo|pPrChange|rPrChange)[\s>/]/.test(text)) throw blocked('This table of contents has tracked changes. Accept or reject them first.');
+    if (/<w:(commentReference|footnoteReference|endnoteReference)[\s/>]/.test(text)) throw blocked('This table of contents has a comment or a note. Change it in Word.');
+    const no = (k: XNode): boolean => !(isEl(k) && k.n === 'w:pPr');
+    const before = from.el.k.slice(0, b).filter(no);
+    if (before.some((k) => isEl(k) && !MARKS.has(k.n))) throw unusual();
+    const after = to.el.k.slice(e + 1);
+    const rest = from === to ? from.el.k.slice(b, e) : [...from.el.k.slice(b), ...list.slice(1, -1), ...to.el.k.slice(0, e).filter(no)];
+    const entry = from !== to && Boolean(plainText(mk('x', {}, to.el.k.slice(0, e).filter(no))));
+    return { at, count: list.length, before, after, marks: halfMarks(mk('x', {}, rest)), entry };
+  }
+
+  private contentsUpdate(it: Contents, all: readonly Contents[]): void {
+    const { before, after, marks, entry } = this.contentsParts(it);
+    const { box } = it.from;
+    const old = box.k.slice(box.k.indexOf(it.from.el), box.k.indexOf(it.to.el) + 1).filter((n): n is XEl => isEl(n) && n.n === 'w:p');
+    // The page numbers that Word wrote, and the look of every level.
+    const known = new Map<string, string>();
+    const looks = new Map<string, XEl>();
+    for (const p of old) {
+      const pPr = kid(p, 'w:pPr');
+      const style = wval(pPr, 'w:pStyle');
+      if (style && !looks.has(style) && p !== it.to.el) looks.set(style, setProp(setProp(pPr!, P_ORDER, 'w:sectPr', null), P_ORDER, 'w:rPr', null));
+      const page = [...xmlOf(p).matchAll(/PAGEREF\s+(_Toc\d+)[\s\S]*?"separate"[\s\S]*?<w:t[^>]*>([^<]{1,20})<\/w:t>/g)];
+      for (const [, name, no] of page) known.set(name, no);
+    }
+    const lines = this.contentsLines(it.instr, all, known, looks);
+    const at = box.k.indexOf(it.from.el); // (a new bookmark in a heading does not move it)
+    const count = box.k.indexOf(it.to.el) + 1 - at;
+    const [first] = lines;
+    lines[0] = withKids(first, [first.k[0], ...before, ...marks, ...first.k.slice(1)]);
+    const end = mk('w:r', {}, [mk('w:fldChar', { 'w:fldCharType': 'end' })]);
+    const pPr = kid(it.to.el, 'w:pPr');
+    if ((entry || it.from === it.to) && !after.some((k) => isEl(k) && !MARKS.has(k.n)) && !kid(pPr, 'w:sectPr')) {
+      const last = lines[lines.length - 1];
+      lines[lines.length - 1] = withKids(last, [...last.k, end, ...after]);
+    } else lines.push(withKids(it.to.el, [...(pPr ? [pPr] : []), end, ...after]));
+    this.splice(it.from.story.path, box, at, count, ...lines);
+  }
+
+  private contentsDelete(it: Contents): void {
+    const { at, count, before, after, marks } = this.contentsParts(it);
+    const { path } = it.from.story;
+    // The block that Word makes: the title goes too.
+    const up = pathTo(this.box(this.stories[0]), it.from.el);
+    const i = up.findIndex((e) => e.n === 'w:sdt' && attr(findEl(kid(e, 'w:sdtPr') ?? e, (x) => x.n === 'w:docPartGallery'), 'w:val') === CONTENTS_GALLERY);
+    if (i > 0) {
+      const [box, sdt] = [up[i - 1], up[i]];
+      const place = box.k.indexOf(sdt);
+      const next = box.k.slice(place + 1).find(isEl);
+      if (/<w:(sectPr|commentReference|footnoteReference|endnoteReference|ins|del)[\s/>]/.test(xmlOf(sdt))) throw blocked('This table of contents holds more than its lines. Delete it in Word.');
+      this.splice(path, box, place, 1, ...halfMarks(sdt), ...(next?.n === 'w:p' ? [] : [this.newPara(undefined, undefined, [])]));
+      return;
+    }
+    const { box } = it.from;
+    const pPr = kid(it.to.el, 'w:pPr');
+    const stays = [...before, ...marks, ...after];
+    const last = !box.k.some((k, n) => isEl(k) && k.n === 'w:p' && (n < at || n >= at + count));
+    const keep = last || kid(pPr, 'w:sectPr') || stays.some(isEl);
+    this.splice(path, box, at, count, ...(keep ? [withKids(it.to.el, [...(pPr ? [pPr] : []), ...stays])] : []));
+  }
+
+  /** The lines of a table of contents for the headings of now; the field begins in the first one and is not closed. */
+  private contentsLines(instr: string, all: readonly Contents[], known: ReadonlyMap<string, string>, looks: ReadonlyMap<string, XEl> = new Map()): XEl[] {
+    const flags = new Map(Array.from(instr.matchAll(/\\([^\s"])(?:\s*("[^"]*"|[^\s\\"]+))?/g), (m) => [m[1].toLowerCase(), (m[2] ?? '').replace(/"/g, '')]));
+    if ([...flags.keys()].some((f) => !'ohzuwx*'.includes(f))) throw blocked('This table of contents has special options that FileStudio does not know. Update it in Word.');
+    const [from, to] = (/^\d-\d$/.test(flags.get('o') ?? '') ? flags.get('o')! : flags.has('o') ? '1-9' : '1-0').split('-').map(Number);
+    const outline = flags.has('u') ? (flags.has('o') ? [from, to] : [1, 9]) : [1, 0];
+    const inside = (i: number): boolean => all.some((c) => i >= this.paras.indexOf(c.from) && i <= this.paras.indexOf(c.to));
+    const heads: { ref: Ref; level: number; label: string; text: string }[] = [];
+    this.paras.forEach((ref, i) => {
+      if (ref.story.kind !== 'body' || inside(i)) return;
+      const { styleId, segs, numId } = this.info(ref.el);
+      const byName = Number(/^heading ([1-9])$/i.exec(this.styles.byId.get(styleId ?? '')?.name ?? '')?.[1] ?? 0);
+      const byOutline = this.outlineOf(ref.el, styleId);
+      const level = byName >= from && byName <= to ? byName : byOutline >= outline[0] && byOutline <= outline[1] ? byOutline : 0;
+      const text = segs.map((s) => s.t ?? (s.obj?.info === 'del' || s.obj?.kind === 'note' ? '' : (s.obj?.text ?? ''))).join('').replace(/\s+/g, ' ').trim();
+      if (level && text) heads.push({ ref, level, text, label: numId !== undefined && /[\p{L}\p{N}]/u.test(ref.label ?? '') ? ref.label! : '' });
+    });
+    if (!heads.length) throw blocked('There are no headings for a table of contents. Give your headings the style Heading 1, 2 or 3 first.');
+    const pages = this.pages();
+    const names = new Set(Array.from(this.stories.map((s) => xmlOf(this.box(s))).join('').matchAll(/<w:bookmarkStart\s[^>]*?w:name="([^"]*)"/g), (m) => m[1]));
+    const run = (...k: XNode[]): XEl => mk('w:r', {}, [mk('w:rPr', {}, [mk('w:noProof')]), ...k]);
+    let free = 200_000_000;
+    return heads.map(({ ref, level, label, text }, i) => {
+      let name = attr(findEl(ref.el, (e) => e.n === 'w:bookmarkStart' && /^_Toc\d+$/.test(attr(e, 'w:name') ?? '')), 'w:name');
+      const page = known.get(name ?? '') ?? pages?.of.get(ref.el) ?? '';
+      if (!name) {
+        do name = `_Toc${++free}`;
+        while (names.has(name));
+        const id = this.newId();
+        const pPr = kid(ref.el, 'w:pPr');
+        this.replaceBlock(ref, [withKids(ref.el, [...(pPr ? [pPr] : []), mk('w:bookmarkStart', { 'w:id': id, 'w:name': name }), ...ref.el.k.filter((k) => k !== pPr), mk('w:bookmarkEnd', { 'w:id': id })])]);
+      }
+      const style = this.ensureStyle(`toc ${level}`);
+      const tab = (val: string, pos: number, dots = false): XEl => mk('w:tab', { 'w:val': val, ...(dots ? { 'w:leader': 'dot' } : {}), 'w:pos': pos });
+      const pPr = looks.get(style) ?? mk('w:pPr', {}, [mk('w:pStyle', { 'w:val': style }), mk('w:tabs', {}, [...(label ? [tab('left', 480 * level)] : []), tab('right', Math.round(this.textWidth() * 20), true)])]);
+      const line = [...(label ? textNodes(`${label}\t`) : []), ...textNodes(`${text}\t`)].map((n) => run(n));
+      line.push(...fieldRuns(`PAGEREF ${name} \\h`, String(page)).map((n) => run(n)));
+      const whole = flags.has('h') ? [mk('w:hyperlink', { 'w:anchor': name, 'w:history': 1 }, line)] : line;
+      const el = this.newPara(undefined, pPr, []);
+      const begin = i ? [] : fieldRuns(instr.trim(), '', true).slice(0, 3).map((n) => mk('w:r', {}, [n]));
+      return withKids(el, [pPr, ...begin, ...whole]);
+    });
+  }
+
+  /** The outline level (1–9) of a paragraph, from itself or its style; 0 = body text. */
+  private outlineOf(p: XEl, styleId: string | undefined): number {
+    const seen = new Set<string>();
+    let level = wval(kid(p, 'w:pPr'), 'w:outlineLvl');
+    for (let id = styleId; level === undefined && id && !seen.has(id); id = this.styles.byId.get(id)?.basedOn) {
+      seen.add(id);
+      level = this.styles.byId.get(id)?.outline;
+    }
+    const n = int(level) ?? 9;
+    return n >= 0 && n < 9 ? n + 1 : 0;
+  }
+
+  // ----- edits: track changes -----
+  // The switch is the setting of Word in the document (w:trackRevisions). With it, inserted text stands in w:ins, deleted text stays in
+  // w:del as one locked position, and the old format is kept in the ...Change elements. New text comes BEFORE the text it replaces, so
+  // that a place in it is the same on the page and here.
+
+  private isTracked(): boolean {
+    return onOff(kid(this.rootFor('settings').root, 'w:trackRevisions')) === true;
+  }
+
+  private readTrack(): void {
+    const on = this.isTracked();
+    if (on === this.track) return;
+    this.track = on;
+    this.infos = new WeakMap();
+    this.htmls = new WeakMap();
+  }
+
+  private setTrack(on: boolean): void {
+    let { path, root } = this.rootFor('settings');
+    if (!path || !root) {
+      if (!on) return;
+      path = this.beside('settings.xml');
+      if (this.hasPart(path)) throw blocked('The settings of this document cannot be read, so Track changes cannot be switched on here.');
+      this.addPart(path, { xml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<w:settings xmlns:w="${W_NS}"></w:settings>` });
+      this.addRel(this.main, 'settings', 'settings.xml');
+      this.addType('Override', `/${path}`, 'application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml');
+      root = rootOf(this.xml.get(path)!);
+    }
+    if (root.n !== 'w:settings' || attr(root, 'xmlns:w') !== W_NS) throw blocked('The settings of this document use unusual names, so Track changes cannot be switched here.');
+    const old = kid(root, 'w:trackRevisions');
+    if (old) this.splice(path, root, root.k.indexOf(old), 1, ...(on ? [mk('w:trackRevisions')] : []));
+    else if (on) {
+      if (!root.c) return this.addToRoot(path, mk('w:trackRevisions'));
+      const at = root.k.reduce<number>((n, k, i) => (isEl(k) && BEFORE_TRACK.has(k.n) ? i + 1 : n), 0);
+      this.splice(path, root, at, 0, mk('w:trackRevisions'));
+    }
+  }
+
+  /** The attributes of a new tracked change. */
+  /** A new id for a change or a bookmark. */
+  private newId(): number {
+    if (!this.lastRev) for (const s of this.stories) for (const m of xmlOf(this.box(s)).matchAll(/\sw:id="(\d{1,9})"/g)) this.lastRev = Math.max(this.lastRev, Number(m[1]));
+    return ++this.lastRev;
+  }
+
+  private rev(): Record<string, string | number> {
+    return { 'w:id': this.newId(), 'w:author': this.author, 'w:date': wordNow() };
+  }
+
+  private isOwnMark(el: XEl | undefined): boolean {
+    return el?.n === 'w:ins' && attr(el, 'w:author') === this.author;
+  }
+
+  /** Is this text an insertion of this user? Then it can go without a trace. */
+  private isOwn(s: Seg): boolean {
+    return s.w.some((w) => this.isOwnMark(w.el));
+  }
+
+  private paraMark(pPr: XEl | undefined, kind: 'w:ins' | 'w:del'): XEl | undefined {
+    return kid(kid(pPr, 'w:rPr'), kind);
+  }
+
+  /** Puts a piece into an insertion of this user: the one beside it, else a new one. */
+  private ownSeg(seg: Seg, left: readonly Seg[] = [], right: readonly Seg[] = []): Seg {
+    const out = seg.w.filter((w) => w.el.n !== 'w:ins');
+    const near = [[...left].reverse().find(segLen), right.find(segLen)].map((s) => s?.w).find((w) => w?.length === out.length + 1 && this.isOwnMark(w[out.length].el) && out.every((x, i) => x === w[i]));
+    const w = near ?? [...out, { el: mk('w:ins', this.rev()), head: [] }];
+    return { ...seg, w, ...(seg.inner ? { inner: seg.inner.map((x) => ({ ...x, w })) } : {}) };
+  }
+
+  /** New text: in an insertion, without the format change of its neighbour. */
+  private newTracked(seg: Seg, base: Seg | undefined, left: readonly Seg[], right: readonly Seg[]): Seg {
+    let r = seg.r!;
+    if (!base) {
+      // Only deleted text around it: its format goes on.
+      const gone = [...[...left].reverse(), ...right].find((s) => s.obj?.info === 'del')?.n?.[0];
+      const pr = isEl(gone) ? kid(findEl(gone, (e) => e.n === 'w:r'), 'w:rPr') : undefined;
+      if (pr && !r.pr) r = { o: '<w:r>', pr, fresh: true };
+    }
+    if (kid(r.pr, 'w:rPrChange')) {
+      const pr = setProp(r.pr!, R_ORDER, 'w:rPrChange', null);
+      r = { o: '<w:r>', pr: pr.k.length ? pr : undefined, fresh: true };
+    }
+    return this.ownSeg({ ...seg, r }, left, right);
+  }
+
+  /** The pieces as deleted text. An own insertion goes away; marks stay in their place. */
+  private deleted(gone: readonly Seg[], free = false): Seg[] {
+    const out: Seg[] = [];
+    let group: Seg[] = [];
+    const flush = (): void => {
+      if (!group.length) return;
+      const bare = group.map((s): Seg => ({ ...s, w: NO_WRAP, ...(s.inner ? { inner: s.inner.map((x) => ({ ...x, w: NO_WRAP })) } : {}) }));
+      out.push({ w: group[0].w, n: [mk('w:del', this.rev(), writeSegs(bare).map(toDeleted))], obj: { kind: 'revision', free: false, text: group.map((s) => s.t ?? s.obj!.text).join(''), info: 'del' } });
+      group = [];
+    };
+    for (const s of gone) {
+      if (!segLen(s)) {
+        const keep = s.n?.some((n) => isEl(n) && n.n !== 'w:lastRenderedPageBreak' && n.n !== 'w:proofErr');
+        if (!keep) continue;
+        flush();
+        out.push(s);
+      } else if (s.obj?.kind === 'revision' && s.obj.info === 'del') {
+        flush();
+        out.push(s);
+      } else if (s.obj && !s.obj.free && !free) this.drop([s]);
+      else if (!this.isOwn(s)) {
+        if (group.length && !sameWraps(group[0].w, s.w)) flush();
+        group.push(s);
+      }
+    }
+    flush();
+    return out;
+  }
+
+  /** Deletions of this user that stand side by side are one. */
+  private joinDeleted(segs: readonly Seg[]): Seg[] {
+    const own = (s: Seg | undefined): XEl | undefined => {
+      const el = s?.obj?.info === 'del' ? s.n?.[0] : undefined;
+      return isEl(el) && el.n === 'w:del' && attr(el, 'w:author') === this.author ? el : undefined;
+    };
+    const out: Seg[] = [];
+    for (const s of segs) {
+      const last = out[out.length - 1];
+      const [a, b] = [own(last), own(s)];
+      if (a && b && sameWraps(last.w, s.w)) out[out.length - 1] = { ...last, n: [withKids(a, [...a.k, ...b.k])], obj: { ...last.obj!, text: last.obj!.text + s.obj!.text } };
+      else out.push(s);
+    }
+    return out;
+  }
+
+  /** Run properties after a change, with the old ones in w:rPrChange. */
+  private trackRun(before: XEl | undefined, after: XEl | undefined): XEl | undefined {
+    const own = (pr: XEl | undefined): XEl[] => kids(pr).filter((k) => !/^w:(ins|del|moveFrom|moveTo|rPrChange)$/.test(k.n));
+    if (xmlOf(...own(before)) === xmlOf(...own(after))) return before;
+    const change = kid(before, 'w:rPrChange');
+    const same = change && xmlOf(...own(kid(change, 'w:rPr'))) === xmlOf(...own(after));
+    const k = [...kids(before).filter((x) => /^w:(ins|del|moveFrom|moveTo)$/.test(x.n)), ...own(after), ...(same ? [] : [change ?? mk('w:rPrChange', this.rev(), [mk('w:rPr', {}, own(before))])])];
+    return k.length ? withKids(before ?? mk('w:rPr'), k) : undefined;
+  }
+
+  /** Paragraph properties after a change, with the old ones in w:pPrChange. A paragraph that this user inserted has no old ones. */
+  private trackProps(before: XEl | undefined, after: XEl | undefined): XEl | undefined {
+    const [was, now] = [ownProps(before), ownProps(after)];
+    if (xmlOf(...was) === xmlOf(...now) || this.isOwnMark(this.paraMark(before, 'w:ins'))) return after;
+    const change = kid(before, 'w:pPrChange');
+    if (change && xmlOf(...ownProps(kid(change, 'w:pPr'))) === xmlOf(...now)) return this.pProp(after, 'w:pPrChange', null);
+    return this.pProp(after, 'w:pPrChange', change ?? mk('w:pPrChange', this.rev(), [mk('w:pPr', {}, was)]));
+  }
+
+  /** The properties of a new paragraph: its mark is an insertion. */
+  private freshProps(pPr: XEl | undefined): XEl {
+    const mark = kids(kid(pPr, 'w:rPr')).filter((k) => !/^w:(ins|del|moveFrom|moveTo|rPrChange)$/.test(k.n));
+    const own = this.pProp(this.pProp(pPr, 'w:pPrChange', null), 'w:sectPr', null);
+    return this.pProp(own, 'w:rPr', mk('w:rPr', {}, [mk('w:ins', this.rev()), ...mark]))!;
+  }
+
+  private setBlockProps(ref: Ref, pPr: XEl | undefined): void {
+    this.replaceBlock(ref, [withKids(ref.el, [...(pPr ? [pPr] : []), ...ref.el.k.filter((k) => !(isEl(k) && k.n === 'w:pPr'))])]);
+  }
+
+  private trackRowDelete(path: string, row: Ref): void {
+    const mark = rowMark(row.el);
+    if (mark?.n === 'w:del') return;
+    if (this.isOwnMark(mark)) {
+      this.splice(path, row.box, row.box.k.indexOf(row.el), 1);
+      return;
+    }
+    const old = kid(row.el, 'w:trPr');
+    const next = setProp(old ?? mk('w:trPr'), TR_ORDER, 'w:del', mk('w:del', this.rev()));
+    const at = old ? row.el.k.indexOf(old) : row.el.k.findIndex((k) => isEl(k) && k.n !== 'w:tblPrEx');
+    this.splice(path, row.el, at, old ? 1 : 0, next);
+  }
+
+  /** `replaceText` with the switch on: deleted text and deleted paragraph marks stay, marked as deleted. */
+  private replaceTracked(from: DocxPos, to: DocxPos, text: string, format?: DocxFormat, raw = false): DocxPos | undefined {
+    const a = this.editable(from);
+    const b = this.editable(to);
+    if (b.ref.at < a.ref.at || (a.ref === b.ref && to.o < from.o)) throw invalid();
+    const lines = text.split('\n');
+    if (lines.length > MAX_NEW_PARAS) throw blocked(`This text has more than ${MAX_NEW_PARAS.toLocaleString('en-US')} paragraphs. Paste it in smaller pieces.`);
+    const same = a.ref === b.ref;
+    if (same && from.o === to.o && text === '\n' && !raw && this.enter(a.ref, a.info, from.o)) return this.enterCaret;
+    const { box } = a.ref;
+    if (box !== b.ref.box) throw blocked('The selection starts and ends in different table cells or parts of the document. Select text inside one of them.');
+    const [at, end] = [box.k.indexOf(a.ref.el), box.k.indexOf(b.ref.el)];
+
+    type Item = { el: XEl; pPr?: XEl; segs: Seg[] };
+    const out: XNode[] = [];
+    const write = (x: Item): void => {
+      out.push(withKids(x.el, [...(x.pPr ? [x.pPr] : []), ...writeSegs(this.joinDeleted(x.segs))]));
+    };
+    const [left, gone, rest] = this.cut(a.info.segs, from.o, same ? to.o : a.info.len);
+    const dead = this.deleted(gone);
+    const like = gone.find((s) => s.t !== undefined && s.r);
+    const inTable = this.inStyledTable(a.ref);
+    const seg = (t: string, l: readonly Seg[], r: readonly Seg[]): Seg[] => (t ? [this.newText(a.info, l, r, like, t, format, inTable)] : []);
+    let cur: Item;
+    let caret: DocxPos;
+    if (lines.length === 1) {
+      cur = { el: a.ref.el, pPr: a.info.pPr, segs: [...left, ...seg(text, left, [...dead, ...rest]), ...dead, ...rest] };
+      caret = { p: from.p, o: from.o + text.length };
+    } else {
+      write({ el: a.ref.el, pPr: this.freshProps(a.info.pPr), segs: [...left, ...seg(lines[0], left, [])] });
+      const run = this.newText(a.info, left, [...dead, ...rest], like, lines.slice(1).join('') || 'x', format, inTable).r!;
+      const later = this.pProp(a.info.pPr, 'w:pageBreakBefore', null);
+      const line = (t: string): Seg[] => (t ? [this.ownSeg({ w: NO_WRAP, r: run, t })] : []);
+      for (const t of lines.slice(1, -1)) write({ el: this.newPara(a.ref.el, undefined, []), pPr: this.freshProps(later), segs: line(t) });
+      const last = lines[lines.length - 1];
+      cur = { el: this.newPara(a.ref.el, undefined, []), pPr: this.trackProps(a.info.pPr, later), segs: [...line(last), ...dead, ...rest] };
+      caret = { p: cur.el.id!, o: last.length };
+    }
+    // The other paragraphs of the selection.
+    for (let i = at + 1, loose: XNode[] = []; i <= end; i++) {
+      const node = box.k[i];
+      if (!isEl(node) || MARKS.has(node.n)) {
+        loose.push(node);
+        continue;
+      }
+      const ref = node.id === undefined ? undefined : this.refs.get(node.id);
+      if (ref?.kind === 'tbl') throw blocked('The selection contains a table. With Track changes on, delete the table with Table, Delete table, and the text around it alone.');
+      if (ref?.kind !== 'p' || ref.lock) throw blocked(ref?.lock ?? LOCKED_BLOCK);
+      const info = this.info(node);
+      if (kid(cur.pPr, 'w:sectPr')) throw blocked('The selection contains a section break. It holds the page settings, so FileStudio keeps it.');
+      const [lead, mid, tail] = i === end ? this.cut(info.segs, 0, to.o) : [[], info.segs, []];
+      const next: Item = { el: node, pPr: info.pPr, segs: [...lead, ...this.deleted(mid), ...tail] };
+      const marks = loose.map((n): Seg => ({ w: NO_WRAP, n: [n] }));
+      if (this.isOwnMark(this.paraMark(cur.pPr, 'w:ins'))) {
+        // An own paragraph mark goes away: the two are one again, with the format that a split had changed.
+        const old = kid(kid(next.pPr, 'w:pPrChange'), 'w:pPr');
+        const back = old && xmlOf(...ownProps(old)) === xmlOf(...ownProps(cur.pPr));
+        cur = { el: cur.el, pPr: back ? settleProps(next.pPr!, false) : next.pPr, segs: [...cur.segs, ...marks, ...next.segs] };
+      } else if (this.isOwnMark(this.paraMark(next.pPr, 'w:ins')) && next.segs.every((s) => !segLen(s) || this.isOwn(s))) {
+        cur = { el: cur.el, pPr: cur.pPr, segs: [...cur.segs, ...marks, ...next.segs] };
+      } else {
+        if (!this.paraMark(cur.pPr, 'w:del')) {
+          const mark = kid(cur.pPr, 'w:rPr');
+          const ins = kids(mark).filter((k) => k.n === 'w:ins');
+          cur.pPr = this.pProp(cur.pPr, 'w:rPr', withKids(mark ?? mk('w:rPr'), [...ins, mk('w:del', this.rev()), ...kids(mark).filter((k) => k.n !== 'w:ins')]));
+        }
+        write(cur);
+        out.push(...loose);
+        cur = next;
+      }
+      loose = [];
+    }
+    write(cur);
+    this.splice(a.ref.story.path, box, at, end - at + 1, ...out);
+    return caret;
+  }
+
+
+  /** One change at a place, with the switch on: inserted text, a changed format, a paragraph mark, a row. */
+  private revisionAt(at: DocxPos, accept: boolean): DocxPos {
+    const { ref, info } = this.editable(at);
+    let o = 0;
+    let hit: Seg | undefined;
+    for (const s of info.segs) {
+      const len = segLen(s);
+      const change = s.w.some((w) => w.el.n === 'w:ins') || kid(s.r?.pr, 'w:rPrChange');
+      if (len && change && o <= at.o && at.o <= o + len && (!hit || at.o < o + len)) hit = s;
+      o += len;
+    }
+    const path = ref.story.path;
+    if (hit) {
+      const ins = hit.w.find((w) => w.el.n === 'w:ins')?.el;
+      let el: XEl;
+      if (ins) {
+        const swap = (e: XEl): XEl =>
+          withKids(e, e.k.flatMap((k) => {
+            if (k === ins) return accept ? ins.k : marksIn(ins);
+            const next = isEl(k) && /^w:(hyperlink|smartTag|customXml)$/.test(k.n) ? swap(k) : k;
+            return isEl(next) && next.n === 'w:hyperlink' && !next.k.some(isEl) ? [] : [next];
+          }));
+        el = swap(ref.el);
+      } else {
+        const r: Run = { o: hit.r!.o, pr: settleProps(hit.r!.pr!, accept) };
+        el = withKids(ref.el, [...(info.pPr ? [info.pPr] : []), ...writeSegs(info.segs.map((s) => (s.r === hit!.r ? { ...s, r } : s)))]);
+      }
+      this.checkFields(ref.el, el);
+      this.replaceBlock(ref, [el]);
+      return { p: at.p, o: Math.min(at.o, segsLen(readSegs(el, true))) };
+    }
+    const mark = kids(kid(info.pPr, 'w:rPr')).filter((k) => k.n === 'w:ins' || k.n === 'w:del').pop();
+    if (mark && at.o === info.len) {
+      if ((mark.n === 'w:ins') === accept) {
+        const rPr = kid(info.pPr, 'w:rPr')!;
+        const k = rPr.k.filter((x) => x !== mark);
+        this.setBlockProps(ref, this.pProp(info.pPr, 'w:rPr', k.length ? withKids(rPr, k) : null));
+        return at;
+      }
+      // The mark goes away: the text goes on in the next paragraph.
+      const from = ref.box.k.indexOf(ref.el);
+      const to = ref.box.k.findIndex((k, i) => i > from && isEl(k) && !MARKS.has(k.n));
+      const next = ref.box.k[to];
+      if (!isEl(next) || next.n !== 'w:p' || this.refs.get(this.idOf(next))?.lock) throw blocked('After this paragraph comes no other text. Use "Accept all" or "Reject all".');
+      const pPr = kid(next, 'w:pPr');
+      const el = withKids(ref.el, [...(pPr ? [pPr] : []), ...ref.el.k.filter((k) => k !== info.pPr), ...ref.box.k.slice(from + 1, to), ...next.k.filter((k) => k !== pPr)]);
+      this.splice(path, ref.box, from, to - from + 1, el);
+      return at;
+    }
+    if (kid(info.pPr, 'w:pPrChange')) {
+      this.setBlockProps(ref, settleProps(info.pPr!, accept));
+      return at;
+    }
+    for (let up = ref.up; up; up = up.up) {
+      const row = up.kind === 'tr' ? rowMark(up.el) : undefined;
+      if (!row) continue;
+      if ((row.n === 'w:ins') !== accept) {
+        const table = up.up!;
+        if (table.sub.length === 1) return this.removeTable(table) ?? at;
+        this.assertRemovable(up.sub.flatMap((c) => c.sub));
+        this.splice(path, up.box, up.box.k.indexOf(up.el), 1);
+        const near = (table.sub[table.sub.indexOf(up) + 1] ?? table.sub[table.sub.indexOf(up) - 1]).sub[0]?.sub[0]?.el;
+        return near ? { p: this.idOf(near), o: 0 } : at;
+      }
+      const trPr = kid(up.el, 'w:trPr')!;
+      this.splice(path, up.el, up.el.k.indexOf(trPr), 1, withKids(trPr, trPr.k.filter((k) => k !== row)));
+      return at;
+    }
+    throw invalid('There is no tracked change at this place any more. Nothing was changed.');
   }
 
   // ----- edits: tracked changes -----
 
   private revision(op: Extract<DocxOp, { kind: 'revision' }>): DocxPos | undefined {
+    const notes = this.noteMarks();
+    const caret = this.settleOp(op);
+    this.dropNotes(notes);
+    return caret;
+  }
+
+  private settleOp(op: Extract<DocxOp, { kind: 'revision' }>): DocxPos | undefined {
     const accept = op.what === 'accept';
     if (op.at) {
       const { ref, info } = this.editable(op.at);
@@ -3771,6 +4888,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         return false;
       });
       const seg = info.segs[index];
+      if (!seg && this.track) return this.revisionAt(op.at, accept);
       if (!seg) throw invalid('There is no tracked change at this place any more. Nothing was changed.');
       const node = seg.n?.[0];
       if (seg.obj!.info !== 'format' && isEl(node) && node.n.startsWith('w:move')) throw blocked('A moved text has two places. Use "Accept all" or "Reject all".');
@@ -3781,6 +4899,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       return op.at;
     }
     if (this.paras.some((r) => r.lock && this.info(r.el).revisions)) throw blocked('Some tracked changes are inside a content control or another protected part. Accept or reject them in Word.');
+    const refs = (): Set<string> => new Set(Array.from(xmlOf(this.box(this.stories[0])).matchAll(/<w:commentReference\s[^>]*?w:id="(\d+)"/g), (m) => m[1]));
+    const before = refs();
     for (const story of this.stories) {
       const box = this.box(story);
       const next = settleBlocks(box.k, accept, (a, b) => this.checkFields(a, b));
@@ -3789,6 +4909,9 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         this.splice(story.path, box, 0, box.k.length, ...next);
       }
     }
+    // The comments of a row or table that went away go with it.
+    const after = refs();
+    for (const id of before) if (!after.has(id) && kids(this.commentRoot('comments'), 'w:comment').some((c) => attr(c, 'w:id') === id)) this.commentDelete(id);
     return undefined;
   }
 
@@ -3799,11 +4922,14 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   // ----- edits: entry points -----
 
   apply(op: DocxOp): Promise<EngineStep<DocxChange> | null> {
+    if (this.track && NOT_TRACKED_OPS.has(op.kind)) return Promise.reject(blocked(NOT_TRACKED));
     switch (op.kind) {
       case 'text': {
         const label = !op.text ? 'Delete' : op.text === '\n' ? 'New Paragraph' : 'Typing';
         return this.run(label, op.to, () => this.replaceText(op.from, op.to, op.text, op.format));
       }
+      case 'paste':
+        return this.run('Paste', op.to, () => this.paste(op));
       case 'format':
         return this.run('Format', undefined, () => this.format(op)); // (no caret for these: the page keeps its selection, also after an undo)
       case 'para':
@@ -3834,6 +4960,22 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         return this.run('Change Comment', undefined, () => this.commentSet(op));
       case 'commentDelete':
         return this.run('Delete Comment', undefined, () => this.commentDelete(op.id));
+      case 'commentReply':
+        return this.run('Reply to Comment', undefined, () => this.commentReply(op));
+      case 'commentDone':
+        return this.run(op.done ? 'Resolve Comment' : 'Reopen Comment', undefined, () => this.commentDone(op));
+      case 'noteAdd':
+        return this.run(op.note === 'footnote' ? 'Insert Footnote' : 'Insert Endnote', op.at, () => this.noteAdd(op));
+      case 'noteSet':
+        return this.run('Change Note', undefined, () => this.noteSet(op));
+      case 'noteDelete':
+        return this.run('Delete Note', undefined, () => this.noteDelete(op.id));
+      case 'fieldInsert':
+        return this.run(op.field === 'date' ? 'Insert Date' : 'Insert Page Number', op.at, () => this.fieldInsert(op));
+      case 'fieldDelete':
+        return this.run('Delete Field', { p: op.at.p, o: op.at.o + 1 }, () => this.fieldDelete(op.at));
+      case 'contents':
+        return this.run({ insert: 'Insert Table of Contents', update: 'Update Table of Contents', delete: 'Delete Table of Contents' }[op.what], op.at, () => this.contents(op));
       case 'pictureInsert':
         return this.run('Insert Picture', op.at, () => this.pictureInsert(op));
       case 'picturePaste':
@@ -3855,6 +4997,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         return this.run(op.which === 'header' ? 'Add Header' : 'Add Footer', undefined, () => this.headerAdd(op.which));
       case 'revision':
         return this.run(op.what === 'accept' ? 'Accept Change' : 'Reject Change', op.at, () => this.revision(op));
+      case 'track':
+        return this.run(op.on ? 'Track Changes On' : 'Track Changes Off', undefined, () => this.setTrack(op.on));
     }
   }
 
@@ -3871,6 +5015,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
    * { kind: 'image', path } (data-img) -> { type, data } or null
    * { kind: 'pictureCopy', at } -> the number for 'picturePaste', or null
    * { kind: 'formatCopy', from, to } -> the number for 'formatPaste'
+   * { kind: 'author', name } -> true; the name in the next tracked changes
    */
   async read(query: Record<string, unknown>): Promise<unknown> {
     switch (query.kind) {
@@ -3888,6 +5033,9 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         return this.pictureCopy(readPos(query.at));
       case 'formatCopy':
         return this.formatCopy(readPos(query.from), readPos(query.to));
+      case 'author':
+        this.author = cleanText(query.name, 255).replace(/\s+/g, ' ').trim() || 'Author';
+        return true;
       default:
         throw invalid();
     }
@@ -4268,8 +5416,8 @@ const localAttr = (el: XEl | undefined, name: string): string | undefined => (el
 /** A comment is known by the id of its last paragraph. */
 const paraIdOf = (comment: XEl): string | undefined => localAttr(kids(comment, 'w:p').pop(), 'paraId');
 
-/** The text of each paragraph; undefined when there is more than text. */
-function commentLines(comment: XEl): string[] | undefined {
+/** The text of each paragraph of a comment or note; undefined when there is more than text. */
+function paraLines(comment: XEl): string[] | undefined {
   const ps = kids(comment);
   if (!ps.length || ps.some((p) => p.n !== 'w:p')) return undefined;
   const list = ps.map((p) => readSegs(p));
@@ -4307,6 +5455,70 @@ function fitPicture(w: number, h: number, width: number | undefined, height: num
   if (width !== undefined) return [width, (h * width) / w];
   if (height !== undefined) return [(w * height) / h, height];
   return w > max ? [max, (h * max) / w] : [w, h];
+}
+
+// ----- helpers: fields and the table of contents -----
+
+const CONTENTS_GALLERY = 'Table of Contents';
+
+/** A field TOC: `begin` and `end` are the children of the paragraphs that hold its marks. `odd`: a field stands in its instruction. */
+interface Contents {
+  from: Ref;
+  to: Ref;
+  begin: XEl;
+  end: XEl;
+  instr: string;
+  odd: boolean;
+}
+
+/** The contents of the runs of a field. `dirty`: Word counts it again when it opens the file. */
+function fieldRuns(instr: string, text: string, dirty = false): XEl[] {
+  const char = (type: string): XEl => mk('w:fldChar', { 'w:fldCharType': type, ...(dirty && type === 'begin' ? { 'w:dirty': 'true' } : {}) });
+  return [char('begin'), mk('w:instrText', { 'xml:space': 'preserve' }, [escText(` ${instr} `)]), char('separate'), ...(text ? [mk('w:t', {}, [escText(text)])] : []), char('end')];
+}
+
+const fieldTypes = (run: XEl): (string | undefined)[] => kids(run, 'w:fldChar').map((k) => attr(k, 'w:fldCharType'));
+
+/** The elements from `root` down to `el`. */
+function pathTo(root: XEl, el: XEl): XEl[] {
+  if (root === el) return [root];
+  for (const k of kids(root)) {
+    const rest = pathTo(k, el);
+    if (rest.length) return [root, ...rest];
+  }
+  return [];
+}
+
+// ----- helpers: track changes -----
+
+const NOT_TRACKED = 'FileStudio cannot mark this as a change. Switch Track changes off first (menu Changes), then do it.';
+const NOT_TRACKED_OPS = new Set<DocxOp['kind']>(['cellMerge', 'cellSplit', 'cellShade', 'cellBorders', 'contents']);
+/** The settings that stand before w:trackRevisions. */
+const BEFORE_TRACK = new Set('writeProtection view zoom removePersonalInformation removeDateAndTime doNotDisplayPageBoundaries displayBackgroundShape printPostScriptOverText printFractionalCharacterWidth printFormsData embedTrueTypeFonts embedSystemFonts saveSubsetFonts saveFormsData mirrorMargins alignBordersAndEdges bordersDoNotSurroundHeader bordersDoNotSurroundFooter gutterAtTop hideSpellingErrors hideGrammaticalErrors activeWritingStyle proofState formsDesign attachedTemplate linkStyles stylePaneFormatFilter stylePaneSortMethod documentType mailMerge revisionView'.split(' ').map((n) => `w:${n}`));
+
+/** The time of the clock on the wall with a Z, as Word writes it. */
+function wordNow(): string {
+  const now = new Date();
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().replace(/\.\d+Z$/, 'Z');
+}
+
+function revTitle(what: string, el: XEl): string {
+  const [who, when] = [attr(el, 'w:author') ?? '', (attr(el, 'w:date') ?? '').replace('T', ' ').replace(/(:\d\d)?(\.\d+)?Z?$/, '')];
+  return `${what}${who ? ` by ${who}` : ''}${when ? `, ${when}` : ''}`;
+}
+
+/** The insertion or deletion of a table row. */
+const rowMark = (tr: XEl): XEl | undefined => kids(kid(tr, 'w:trPr')).filter((k) => k.n === 'w:ins' || k.n === 'w:del').pop();
+
+/** What w:pPrChange keeps: the properties without the paragraph mark and the section. */
+const ownProps = (pPr: XEl | undefined): XEl[] => kids(pPr).filter((k) => !/^w:(rPr|sectPr|pPrChange)$/.test(k.n));
+
+/** Run content as it stands in w:del. (A text box in a picture keeps its text.) */
+function toDeleted(node: XNode): XNode {
+  if (!isEl(node) || /^(w:(drawing|pict|object)|mc:AlternateContent)$/.test(node.n)) return node;
+  const other = node.n === 'w:t' ? 'w:delText' : node.n === 'w:instrText' ? 'w:delInstrText' : undefined;
+  if (other) return { ...node, n: other, o: node.o.replace(node.n, other), c: node.c && `</${other}>` };
+  return { ...node, k: node.k.map(toDeleted), id: undefined };
 }
 
 /** Accepts or rejects the change of a w:rPr / w:pPr. */
@@ -4347,6 +5559,7 @@ function settle(node: XNode, accept: boolean): XNode[] {
     default: {
       if (TRACK_RE.test(node.n)) throw blocked('This document has a kind of tracked change that FileStudio cannot accept or reject. Use Word for it.');
       const k = all(node);
+      if (node.n === 'w:hyperlink' && kids(node).length && !k.some(isEl)) return []; // a link that was inserted
       return k.length === node.k.length && k.every((x, i) => x === node.k[i]) ? [node] : [withKids(node, k)];
     }
   }
@@ -4359,6 +5572,13 @@ function marksIn(el: XEl): XNode[] {
     if (k.n === 'w:r' && kid(k, 'w:commentReference')) return [withKids(k, k.k.filter((x) => isEl(x) && (x.n === 'w:rPr' || x.n === 'w:commentReference')))];
     return marksIn(k);
   });
+}
+
+/** Bookmarks, comments and permissions with only one end in a row or table that goes away. */
+function halfMarks(el: XEl): XNode[] {
+  const all = marksIn(el).filter((k): k is XEl => isEl(k) && /^w:(bookmark|commentRange|perm)(Start|End)$/.test(k.n));
+  const key = (k: XEl): string => k.n.replace(/(Start|End)$/, '') + attr(k, 'w:id');
+  return all.filter((k) => all.filter((x) => key(x) === key(k)).length === 1);
 }
 
 /** Accepts or rejects the changes in a list of blocks, with removed paragraph marks and table rows. */
@@ -4395,6 +5615,11 @@ function settleBlocks(blocks: readonly XNode[], accept: boolean, check: (before:
       out.push(next);
       continue;
     }
+    // (a table that goes away completely does not stop the text before it)
+    if (node.n === 'w:tbl' && kids(node, 'w:tr').length && kids(node).every((r) => !/^w:(sdt|customXml)$/.test(r.n) && (r.n !== 'w:tr' || kids(kid(r, 'w:trPr')).some((x) => x.n === (accept ? 'w:del' : 'w:ins'))))) {
+      out.push(...halfMarks(node));
+      continue;
+    }
     if (carry.some((k) => isEl(k)) && node.n !== 'w:sectPr' && !MARKS.has(node.n)) throw blocked('A removed paragraph mark stands before a table or another special block. Accept or reject the changes in Word.');
     if (node.n === 'w:tbl') {
       const k = node.k.flatMap((r): XNode[] => {
@@ -4404,7 +5629,7 @@ function settleBlocks(blocks: readonly XNode[], accept: boolean, check: (before:
           return [r];
         }
         const trPr = kid(r, 'w:trPr');
-        if (kids(trPr).some((x) => x.n === (accept ? 'w:del' : 'w:ins'))) return [];
+        if (kids(trPr).some((x) => x.n === (accept ? 'w:del' : 'w:ins'))) return halfMarks(r);
         if (kids(trPr).some((x) => x.n === 'w:trPrChange') || kid(kid(r, 'w:tblPrEx'), 'w:tblPrExChange')) throw blocked('This document has tracked changes of a table format. Use Word for them.');
         const rk = r.k.map((x) => {
           if (x === trPr && trPr) {
@@ -4487,6 +5712,33 @@ function readFormat(v: unknown): DocxFormat {
   return out;
 }
 
+function readPaste(v: unknown): DocxPasteBlock[] {
+  const list = <T>(x: unknown, max: number, read: (item: Record<string, unknown>) => T): T[] => {
+    if (!Array.isArray(x) || x.length > max) throw invalid('This text is too large. Paste it in smaller pieces.');
+    return x.map((item) => read(isObj(item) ? item : {}));
+  };
+  const para = (b: Record<string, unknown>): DocxPastePara => ({
+    runs: list(b.runs, 10_000, (r) => ({ text: cleanText(r.text).replace(/\n/g, '\v'), ...(r.format === undefined ? {} : { format: readFormat(r.format) }), ...(r.url === undefined ? {} : { url: readUrl(r.url) ?? undefined }) })),
+    ...(b.style === undefined ? {} : { style: oneOf(b.style, Object.keys(STYLE_KEYS)) }),
+    ...(b.align === undefined ? {} : { align: oneOf(b.align, ['left', 'center', 'right', 'justify'] as const) }),
+    ...(isObj(b.list) ? { list: { kind: oneOf(b.list.kind, ['bullet', 'number'] as const), level: whole(b.list.level, 0, 8), ...(b.list.first === true ? { first: true as const } : {}) } } : {}),
+  });
+  const cell = (c: Record<string, unknown>): DocxPasteCell => ({
+    paras: list(c.paras, 10_000, para),
+    ...(c.cols === undefined ? {} : { cols: whole(c.cols, 1, 63) }),
+    ...(c.rows === undefined ? {} : { rows: whole(c.rows, 1, 500) }),
+  });
+  const blocks = list(v, MAX_NEW_PARAS, (b): DocxPasteBlock => (b.rows === undefined ? para(b) : { rows: list(b.rows, 500, (r) => ({ cells: list(r.cells, 63, cell) })) }));
+  if (!blocks.length || blocks.some((b) => 'rows' in b && !b.rows.some((r) => r.cells.length))) throw invalid();
+  return blocks;
+}
+
+function whole(v: unknown, min: number, max: number): number {
+  const n = numberIn(v, min, max);
+  if (!Number.isInteger(n)) throw invalid();
+  return n;
+}
+
 function readParas(v: unknown): number[] {
   if (!Array.isArray(v) || !v.length || v.length > 100_000 || !v.every((n) => Number.isSafeInteger(n))) throw invalid();
   return v as number[];
@@ -4565,12 +5817,35 @@ function parseDocxOp(raw: Record<string, unknown>): DocxOp {
     case 'case':
       return { kind: 'case', from: readPos(raw.from), to: readPos(raw.to), mode: oneOf(raw.mode, ['upper', 'lower', 'sentence', 'title', 'toggle'] as const) };
     case 'commentAdd':
+    case 'commentReply':
     case 'commentSet': {
       const text = cleanText(raw.text, 100_000).trim();
       if (!text) throw invalid('Type the text of the comment.');
       if (raw.kind === 'commentSet') return { kind: 'commentSet', id: cleanText(raw.id, 20), text };
-      return { kind: 'commentAdd', from: readPos(raw.from), to: readPos(raw.to), text, author: cleanText(raw.author, 255).replace(/\s+/g, ' ').trim() || 'Author' };
+      const author = cleanText(raw.author, 255).replace(/\s+/g, ' ').trim() || 'Author';
+      if (raw.kind === 'commentReply') return { kind: 'commentReply', id: cleanText(raw.id, 20), text, author };
+      return { kind: 'commentAdd', from: readPos(raw.from), to: readPos(raw.to), text, author };
     }
+    case 'paste':
+      return { kind: 'paste', from: readPos(raw.from), to: readPos(raw.to), blocks: readPaste(raw.blocks) };
+    case 'noteAdd':
+    case 'noteSet': {
+      const text = cleanText(raw.text, 100_000).trim();
+      if (!text) throw invalid('Type the text of the note.');
+      if (raw.kind === 'noteSet') return { kind: 'noteSet', id: cleanText(raw.id, 30), text };
+      return { kind: 'noteAdd', at: readPos(raw.at), note: oneOf(raw.note, ['footnote', 'endnote'] as const), text };
+    }
+    case 'fieldInsert':
+      return { kind: 'fieldInsert', at: readPos(raw.at), field: oneOf(raw.field, ['page', 'pages', 'date'] as const) };
+    case 'fieldDelete':
+      return { kind: 'fieldDelete', at: readPos(raw.at) };
+    case 'contents':
+      return { kind: 'contents', what: oneOf(raw.what, ['insert', 'update', 'delete'] as const), at: readPos(raw.at) };
+    case 'noteDelete':
+      return { kind: 'noteDelete', id: cleanText(raw.id, 30) };
+    case 'commentDone':
+      if (typeof raw.done !== 'boolean') throw invalid();
+      return { kind: 'commentDone', id: cleanText(raw.id, 20), done: raw.done };
     case 'commentDelete':
       return { kind: 'commentDelete', id: cleanText(raw.id, 20) };
     case 'pictureInsert':
@@ -4590,6 +5865,9 @@ function parseDocxOp(raw: Record<string, unknown>): DocxOp {
       return { kind: 'link', from: readPos(raw.from), to: readPos(raw.to), url: readUrl(raw.url), ...(raw.text === undefined ? {} : { text: cleanText(raw.text, 10_000).replace(/[\n\v]/g, ' ') }) };
     case 'headerAdd':
       return { kind: 'headerAdd', which: oneOf(raw.which, ['header', 'footer'] as const) };
+    case 'track':
+      if (typeof raw.on !== 'boolean') throw invalid();
+      return { kind: 'track', on: raw.on };
     case 'revision':
       return { kind: 'revision', what: oneOf(raw.what, ['accept', 'reject'] as const), ...(raw.at === undefined ? {} : { at: readPos(raw.at) }) };
     default:
