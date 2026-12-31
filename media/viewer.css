@@ -6743,7 +6743,7 @@ body.vscode-high-contrast-light #app.pdf-app {
 .pe-fields {
   display: contents;
 }
-.pdf-app:is([data-tool='text'], [data-tool='ink'], [data-tool='note'], [data-tool='rect'], [data-tool='ellipse'], [data-tool='line'], [data-tool='arrow'], [data-tool='link']) .pe-page {
+.pdf-app:is([data-tool='text'], [data-tool='ink'], [data-tool='note'], [data-tool='rect'], [data-tool='ellipse'], [data-tool='line'], [data-tool='arrow'], [data-tool='link'], [data-tool='crop'], [data-tool^='field-']) .pe-page {
   pointer-events: auto;
   cursor: crosshair;
   touch-action: none;
@@ -6769,20 +6769,20 @@ body.vscode-high-contrast-light #app.pdf-app {
   border-radius: 2px;
   outline: none;
 }
-.pdf-app[data-tool='select'] .pe-annot:not(.pe-mark) {
+.pdf-app:is([data-tool='select'], [data-tool='fields']) .pe-annot:not(.pe-mark) {
   pointer-events: auto;
   cursor: pointer;
 }
-.pdf-app[data-tool='select'] .pe-moves {
+.pdf-app:is([data-tool='select'], [data-tool='fields']) .pe-moves {
   cursor: move;
   touch-action: none;
 }
-.pdf-app[data-tool='select'] .pe-annot:not(.pe-mark):hover {
+.pdf-app:is([data-tool='select'], [data-tool='fields']) .pe-annot:not(.pe-mark):hover {
   outline: 1px solid rgb(0 95 184 / 55%);
   outline-offset: 2px;
 }
 .pe-annot[aria-pressed='true'],
-.pdf-app[data-tool='select'] .pe-annot[aria-pressed='true']:hover {
+.pdf-app:is([data-tool='select'], [data-tool='fields']) .pe-annot[aria-pressed='true']:hover {
   outline: 2px solid #005fb8;
   outline-offset: 2px;
 }
@@ -6805,7 +6805,7 @@ body.vscode-high-contrast-light #app.pdf-app {
   pointer-events: auto;
 }
 /* A link has no look of its own: here it shows where it is. */
-.pe-annot-link:not([aria-pressed='true'], :focus-visible) {
+:is(.pe-annot-link, .pe-annot-field):not([aria-pressed='true'], :focus-visible) {
   outline: 1px dashed #005fb8;
 }
 .pe-handle {
@@ -7113,6 +7113,166 @@ select.pe-input {
   flex: 1 1 160px;
 }
 
+.pe-crop {
+  grid-template-columns: max-content 1fr max-content 1fr;
+}
+.pe-crop > :last-child {
+  grid-column: 2 / -1;
+}
+.pe-files {
+  max-height: 240px;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.pe-file-row {
+  display: flex;
+  align-items: center;
+  gap: var(--fs-1);
+}
+.pe-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ----- PDF: EDITING, BOOKMARKS ----- */
+.pe-marks {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--fs-page);
+}
+.pe-marks > .pe-pages-count:empty {
+  display: none;
+}
+.pdf-outline-row.pe-mark-on {
+  background: var(--fs-mid);
+}
+.pe-mark-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  margin-inline-end: 3px;
+  padding: 0 var(--fs-1);
+}
+
+/* ----- PDF: EDITING, COMMENTS PANEL ----- */
+.pe-comments {
+  width: 296px;
+}
+.pe-comments-bar {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--fs-1);
+  padding: var(--fs-2) var(--fs-2) 0;
+  background: var(--fs-page);
+}
+.pe-comments-bar > * {
+  min-width: 0;
+  width: 100%;
+}
+.pe-comments-search {
+  grid-column: 1 / -1;
+}
+.pe-comments-list {
+  padding: 0 var(--fs-2) var(--fs-4);
+}
+.pe-comments-page {
+  margin: var(--fs-2) var(--fs-1) var(--fs-1);
+  color: var(--fs-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+.pe-comment {
+  margin-bottom: var(--fs-1);
+  padding: var(--fs-1);
+  border: 1px solid var(--fs-line);
+  border-radius: var(--fs-r-control);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 70px;
+}
+.pe-comment-on {
+  border-color: var(--fs-accent);
+  background: var(--fs-soft);
+}
+.pe-comment-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.pe-comment-head > .fv-icon {
+  flex: none;
+  margin-inline: var(--fs-1);
+}
+.pe-comment-about {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fs-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pe-comment-about b {
+  color: var(--fs-ink);
+}
+.pe-comment-answer {
+  margin-inline-start: var(--fs-2);
+  padding-inline-start: var(--fs-1);
+  border-inline-start: 2px solid var(--fs-line);
+}
+.pe-comment-text {
+  display: block;
+  width: 100%;
+  max-height: 12em;
+  overflow: auto;
+  padding: 2px var(--fs-1);
+  border: 0;
+  border-radius: var(--fs-r-small);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: 1.45;
+  text-align: start;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+button.pe-comment-text {
+  cursor: pointer;
+}
+button.pe-comment-text:focus-visible {
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
+}
+.pe-comment-write {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fs-1);
+  padding: var(--fs-1);
+}
+.pe-comment-name {
+  display: flex;
+  align-items: center;
+  gap: var(--fs-2);
+  color: var(--fs-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.pe-comment-name > .fv-field {
+  flex: 1;
+  min-width: 0;
+}
+.pe-comments-more {
+  width: 100%;
+}
+
 /* ----- PDF: EDITING, PAGES PANEL ----- */
 .pe-pages {
   width: 256px;
@@ -7121,6 +7281,8 @@ select.pe-input {
   position: sticky;
   top: 0;
   z-index: 1;
+}
+:is(.pe-pages-bar, .pe-marks-bar) {
   display: flex;
   flex-wrap: wrap;
   gap: 2px;
@@ -7220,6 +7382,10 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .pe-locked:not(:focu
 }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .pe-thumb-item:hover {
   outline: 1px dashed var(--fs-accent);
+  outline-offset: -1px;
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.pdf-outline-row.pe-mark-on, .pe-comment-on) {
+  outline: 1px solid var(--fs-accent);
   outline-offset: -1px;
 }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .pdf-outline-row:hover {

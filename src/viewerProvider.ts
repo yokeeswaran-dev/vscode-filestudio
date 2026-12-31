@@ -532,7 +532,9 @@ export type WebviewMessage =
   /** (0.2.5) docx, pptx, pdf: a question to the engine that changes nothing (answered with `engineReadResult`). */
   | { type: 'engineRead'; reqId: number; query: Record<string, unknown> }
   /** (0.2.5) pdf: save these pages (ids of the edit model) as a new PDF. The host asks where. */
-  | { type: 'extractPages'; pages: string[] };
+  | { type: 'extractPages'; pages: string[] }
+  /** (0.2.5) pdf: save each part as a new PDF. The host asks for the folder and makes the names. */
+  | { type: 'splitPages'; parts: { pages: string[]; title?: string }[] };
 
 // ===== IMPLEMENTATION =====
 
@@ -1394,8 +1396,13 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
     }
     case 'extractPages': {
       const { pages } = raw;
-      const valid = kind === 'pdf' && Array.isArray(pages) && pages.length > 0 && pages.length <= 20_000 && pages.every((id) => typeof id === 'string' && id.length <= 16);
-      return valid ? { type: 'extractPages', pages: [...pages] as string[] } : undefined;
+      return kind === 'pdf' && isPageList(pages) ? { type: 'extractPages', pages: [...pages] } : undefined;
+    }
+    case 'splitPages': {
+      const { parts } = raw;
+      if (kind !== 'pdf' || !Array.isArray(parts) || !parts.length || parts.length > 500) return undefined;
+      const valid = parts.every((part) => isPageList(part?.pages) && (part.title === undefined || (typeof part.title === 'string' && part.title.length <= 1000)));
+      return valid ? { type: 'splitPages', parts: parts.map(({ pages, title }) => ({ pages: [...pages], ...(title === undefined ? {} : { title }) })) } : undefined;
     }
     case 'setMode': {
       if (raw.mode === 'preview' || raw.mode === 'wysiwyg') return { type: 'setMode', mode: raw.mode };
@@ -9578,6 +9585,16 @@ async function loadPdfFile(uri: vscode.Uri, bytes?: CurrentBytes): Promise<PdfOu
   }
 }
 
+/** Ids of pages from the edit model of a PDF. */
+const isPageList = (pages: unknown): pages is string[] => Array.isArray(pages) && pages.length > 0 && pages.length <= 20_000 && pages.every((id) => typeof id === 'string' && id.length <= 16);
+
+/** A title of the file as a part of a file name: no path, nothing Windows does not take. */
+const fileNamePart = (title: string | undefined): string => {
+  const text = (title ?? '').replace(/[\x00-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const short = Array.from(text).slice(0, 60).join('').replace(/[. ]+$/, '');
+  return short ? ` ${short}` : '';
+};
+
 /**
  * PDF view. The host checks the header; pdf.js loads and renders the file in the webview, from its webview
  * URI for local files (the file's folder is a resource root of that panel), otherwise from the bytes sent in init.
@@ -9602,6 +9619,7 @@ export class PdfViewerProvider extends EngineEditorProvider<PdfOutcome> {
     const session: ViewerSession = new ViewerSession(panel, document.uri, 'pdf', async (msg) => {
       if (msg.type === 'ready') await sendContent();
       else if (msg.type === 'extractPages') await this.extractPages(document, msg.pages);
+      else if (msg.type === 'splitPages') await this.splitPages(document, msg.parts);
       else await handleCommonMessage(session, msg, { allowLocal: true });
     });
     const sendContent = this.connect(document, session, (outcome, editState) => {
@@ -9642,6 +9660,39 @@ export class PdfViewerProvider extends EngineEditorProvider<PdfOutcome> {
     } catch (err) {
       if (!isEngineRefusal(err)) logError(`[pdf] Could not save pages of ${document.fileName}`, err);
       void vscode.window.showErrorMessage(`FileStudio did not save the pages: ${errorMessageOf(err)}`);
+    }
+  }
+
+  /** Writes parts of the PDF, as they are now, as new files into a folder the user picks. A file that is there already is never replaced. */
+  private async splitPages(document: EngineDocument<PdfOutcome>, parts: { pages: string[]; title?: string }[]): Promise<void> {
+    let done = 0;
+    try {
+      const { dir, name } = path.posix.parse(document.uri.path);
+      const [folder] = (await vscode.window.showOpenDialog({ canSelectFiles: false, canSelectFolders: true, defaultUri: document.uri.with({ path: dir, query: '', fragment: '' }), openLabel: 'Save Here', title: `Choose the folder for ${parts.length === 1 ? 'the new file' : `${parts.length} new files`}` })) ?? [];
+      if (!folder) return;
+      const digits = Math.max(2, String(parts.length).length);
+      const targets = parts.map(({ title }, i) => vscode.Uri.joinPath(folder, `${name}-${String(i + 1).padStart(digits, '0')}${fileNamePart(title)}.pdf`));
+      const isThere = (target: vscode.Uri): Promise<boolean> => Promise.resolve(vscode.workspace.fs.stat(target)).then(() => true, () => false);
+      for (const target of targets) if (await isThere(target)) throw new EngineRefusal('blocked', `${path.posix.basename(target.path)} is in this folder already. Choose another folder.`);
+      await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Splitting the PDF', cancellable: true }, async (progress, token) => {
+        // (edits wait: all files are parts of the same version)
+        await document.queue.run(async () => {
+          for (const [i, { pages }] of parts.entries()) {
+            if (token.isCancellationRequested) return;
+            if (!document.engine?.read) throw new EngineRefusal('blocked', EDIT_TEXT.notAvailable);
+            const { data } = (await document.engine.read({ kind: 'extract', pages })) as { data: Uint8Array };
+            if (await isThere(targets[i])) throw new EngineRefusal('blocked', `${path.posix.basename(targets[i].path)} is in this folder already.`);
+            await vscode.workspace.fs.writeFile(targets[i], data);
+            done++;
+            progress.report({ message: `${done} of ${parts.length}`, increment: 100 / parts.length });
+          }
+        });
+      });
+      const text = `Saved ${done === 1 ? '1 file' : `${done} files`} in ${path.posix.basename(folder.path) || folder.fsPath}.`;
+      void vscode.window.showInformationMessage(done < parts.length ? `Stopped. ${text}` : text);
+    } catch (err) {
+      if (!isEngineRefusal(err)) logError(`[pdf] Could not split ${document.fileName}`, err);
+      void vscode.window.showErrorMessage(`FileStudio did not split the PDF${done ? ` completely (${done} of ${parts.length} files are saved)` : ''}: ${errorMessageOf(err)}`);
     }
   }
 }

@@ -8,6 +8,7 @@
 // Not in pdf.ts: that file is part of the webview bundle, and this one needs node:zlib.
 
 import { createHash } from 'node:crypto';
+import { userInfo } from 'node:os';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { type EditEngine, type EngineBuild, type EngineContext, EngineRefusal, type EngineRunOptions, type EngineSnapshot, type EngineStep } from './engine';
 import { CP1252, PDF_TEXT_LINE, pdfLinkAddress } from './pdf';
@@ -899,10 +900,12 @@ export interface PdfPageInfo {
   /** The page number and the watermark FileStudio put on the page. */
   numbers?: string;
   watermark?: string;
+  /** The crop box hides a part of the page. */
+  cropped?: true;
 }
 
 export type PdfShape = 'rect' | 'ellipse' | 'line' | 'arrow';
-export type PdfAnnotType = 'highlight' | 'underline' | 'strikeout' | 'squiggly' | 'text' | 'ink' | 'image' | 'note' | PdfShape | 'stamp' | 'link' | 'other';
+export type PdfAnnotType = 'highlight' | 'underline' | 'strikeout' | 'squiggly' | 'text' | 'ink' | 'image' | 'note' | PdfShape | 'stamp' | 'link' | 'field' | 'other'; // ('field': only in the page, a form field while the form is made)
 export type PdfAnnotAction = 'move' | 'resize' | 'style' | 'text' | 'link' | 'delete';
 
 export interface PdfAnnotInfo {
@@ -941,6 +944,12 @@ export interface PdfAnnotInfo {
   rotate?: number;
   /** The id of the comment this one answers. */
   replyTo?: string;
+  /** It is a part of the comment `replyTo` (/RT /Group), not an answer to it. */
+  grouped?: true;
+  /** The mark another program put on a comment ('Accepted', 'Completed'): such an answer has no text of its own. */
+  state?: string;
+  /** A kind that cannot have answers. */
+  noReply?: true;
   /** The file hides it from the reader. */
   hidden?: boolean;
   /** Made by FileStudio (also in an earlier session): everything can be changed. */
@@ -977,6 +986,8 @@ export interface PdfFieldInfo {
   required?: boolean;
   /** The form has a script for this field (check, format, calculate). FileStudio does not run it. */
   script?: boolean;
+  /** Made by FileStudio: it can be moved, changed and deleted. */
+  own?: true;
   /** The boxes of the field on the page it is listed for. `state`: the value a check box or radio button stands for; `blank`: a dropdown whose value the file has no picture of (pdf.js leaves it empty). */
   boxes: { id: string; page: string; rect: PdfRect; state?: string; blank?: true }[];
 }
@@ -988,12 +999,32 @@ export interface PdfPageContent {
   fields: PdfFieldInfo[];
 }
 
+/** One bookmark; the list has them in their order, `level` 0 = the top. */
+export interface PdfBookmark {
+  id: string;
+  title: string;
+  level: number;
+  /** The page it goes to and the place there as pdf.js takes it ('XYZ', x, y, zoom); or an address. None: its page is gone, or it does something else. */
+  to?: string;
+  view?: (string | number | null)[];
+  href?: string;
+  /** The file shows it with its sub-bookmarks folded. */
+  closed?: true;
+  bold?: true;
+  italic?: true;
+}
+
 export interface PdfEditModel {
   /** The bytes the changes stand on (`id` = SHA-256): a page that has other bytes asks for them (read 'base'). */
   file: { size: number; id: string };
   pages: PdfPageInfo[];
   /** Pages with something to edit; a page that is not listed has none. */
   contents: PdfPageContent[];
+  bookmarks: PdfBookmark[];
+  /** Why the bookmarks cannot be changed. */
+  bookmarksLocked?: string;
+  /** The user's name on this computer, for answers to comments. */
+  author: string;
   /** Names of the form fields a script of the form calculates. FileStudio does not run scripts: they keep their old value. */
   calculated?: string[];
   /** Why the form / the pages cannot be changed. */
@@ -1004,6 +1035,8 @@ export interface PdfEditModel {
 export interface PdfChange {
   /** The new list, when pages were added, removed, moved or turned. */
   pages?: PdfPageInfo[];
+  /** The new list, when bookmarks or pages changed. */
+  bookmarks?: PdfBookmark[];
   /** The full new content of every page the action touched. */
   contents: PdfPageContent[];
 }
@@ -1025,6 +1058,19 @@ export interface PdfTextStyle {
   bold?: boolean;
   italic?: boolean;
   align?: 'left' | 'center' | 'right';
+}
+
+/** A field FileStudio can make. A signature field is only a place for a signature of another program. */
+export type PdfNewField = 'text' | 'check' | 'combo' | 'signature';
+interface PdfFieldLook {
+  label?: string;
+  required?: boolean;
+  /** text */
+  multiline?: boolean;
+  /** text, combo: size of the letters, 0 = as large as fits. */
+  size?: number;
+  /** combo */
+  options?: string[];
 }
 
 export type PdfOp =
@@ -1060,7 +1106,29 @@ export type PdfOp =
   /** Both replace what FileStudio put there before, on every page. */
   | { kind: 'addNumbers'; pages: string[]; format: PdfNumberFormat; start: number; place: PdfNumberPlace; size: number; color: PdfColor }
   | { kind: 'addWatermark'; pages: string[]; text: string; color: PdfColor; opacity: number; diagonal: boolean; scale: number; picture?: PdfTextPicture }
-  | { kind: 'removeMarks'; what: PdfPageMark };
+  | { kind: 'removeMarks'; what: PdfPageMark }
+  /** `at`: the top left corner of the view, in points of the PDF. `parent` null = the top level; `before` null = the end. */
+  | { kind: 'addBookmark'; title: string; page: string; at: [number, number]; parent: string | null; before: string | null }
+  | { kind: 'changeBookmark'; id: string; title?: string; page?: string; at?: [number, number] }
+  | { kind: 'moveBookmark'; id: string; parent: string | null; before: string | null }
+  /** With the bookmarks below it. */
+  | { kind: 'deleteBookmark'; id: string }
+  | ({ kind: 'addReply'; id: string; text: string } & PdfStamp)
+  /** All pages of PDFs, and pictures as pages. `size`: the page for a picture in points, null = as large as the picture. `bookmarks`: one for each file, with the bookmarks it has below. */
+  | { kind: 'insertFiles'; files: PdfNewFile[]; before: string | null; size: [number, number] | null; margin: number; bookmarks: boolean }
+  /** `margins`: what goes away at the left, top, right and bottom, as the reader sees the page. */
+  | { kind: 'cropPages'; pages: string[]; margins: [number, number, number, number] }
+  | { kind: 'uncropPages'; pages: string[] }
+  | ({ kind: 'addField'; page: string; type: PdfNewField; rect: PdfRect; name: string; rotate?: number } & PdfFieldLook)
+  | ({ kind: 'changeField'; id: string; name?: string; rect?: PdfRect; picture?: PdfTextPicture } & PdfFieldLook)
+  | { kind: 'moveFields'; ids: string[]; dx: number; dy: number }
+  | { kind: 'deleteFields'; ids: string[] };
+
+export interface PdfNewFile {
+  type: 'pdf' | 'picture';
+  name: string;
+  data: Uint8Array;
+}
 
 export type PdfPageMark = 'numbers' | 'watermark';
 const NUMBER_FORMATS = ['1', '1 / 9', 'Page 1', 'Page 1 of 9'] as const;
@@ -1071,13 +1139,16 @@ export type PdfNumberPlace = (typeof NUMBER_PLACES)[number];
 export const PDF_OPS = [
   'setField', 'addMarkup', 'addText', 'addInk', 'addImage', 'addNote', 'changeAnnot', 'moveAnnots', 'deleteAnnots', 'rotatePages', 'deletePages', 'movePages', 'insertPages',
   'addShape', 'addStamp', 'addLink', 'addPage', 'duplicatePages', 'addNumbers', 'addWatermark', 'removeMarks',
+  'addBookmark', 'changeBookmark', 'moveBookmark', 'deleteBookmark', 'addReply', 'insertFiles', 'cropPages', 'uncropPages', 'addField', 'changeField', 'moveFields', 'deleteFields',
 ] as const;
 
 const LABELS: Record<PdfOp['kind'], string> = {
   setField: 'Fill In Form', addMarkup: 'Mark Text', addText: 'Add Text', addInk: 'Draw', addImage: 'Add Picture', addNote: 'Add Note', changeAnnot: 'Change Comment',
   moveAnnots: 'Move', deleteAnnots: 'Delete Comment', rotatePages: 'Rotate Pages', deletePages: 'Delete Pages', movePages: 'Move Pages', insertPages: 'Insert Pages',
   addShape: 'Add Shape', addStamp: 'Add Stamp', addLink: 'Add Link', addPage: 'Add Blank Page', duplicatePages: 'Duplicate Pages', addNumbers: 'Add Page Numbers', addWatermark: 'Add Watermark',
-  removeMarks: 'Remove Page Numbers or Watermark',
+  removeMarks: 'Remove Page Numbers or Watermark', addBookmark: 'Add Bookmark', changeBookmark: 'Change Bookmark', moveBookmark: 'Move Bookmark', deleteBookmark: 'Delete Bookmark',
+  addReply: 'Answer Comment', insertFiles: 'Insert Files', cropPages: 'Crop Pages', uncropPages: 'Show Whole Pages', addField: 'Add Form Field', changeField: 'Change Form Field',
+  moveFields: 'Move Form Field', deleteFields: 'Delete Form Field',
 };
 
 // ===== THE DOCUMENT: FILE + NEW OBJECTS =====
@@ -1202,6 +1273,11 @@ class View {
   }
 }
 
+const isCropped = (view: View, page: PageNode): boolean => {
+  const [box, media] = [view.pageBox(page), view.rect(view.pageValue(page, 'MediaBox'))];
+  return !!media && box.some((v, i) => Math.abs(v - media[i]) > 0.01);
+};
+
 type Labels = Map<number, { style?: string; prefix: string; value: number }>;
 
 /** The page labels by page (object number), or null when the file has none. */
@@ -1260,7 +1336,7 @@ function pageInfos(view: View): PdfPageInfo[] {
     const [numbers, watermark] = [markText(view, page, 'numbers'), markText(view, page, 'watermark')];
     return {
       id: view.id(page.num), box: view.pageBox(page), rotate: view.pageRotate(page), ...(label ? { label: labelText(label) } : {}),
-      ...(numbers === undefined ? {} : { numbers }), ...(watermark === undefined ? {} : { watermark }),
+      ...(numbers === undefined ? {} : { numbers }), ...(watermark === undefined ? {} : { watermark }), ...(isCropped(view, page) ? { cropped: true as const } : {}),
     };
   });
 }
@@ -1318,6 +1394,9 @@ function ownType(view: View, a: Dict, subtype: string): PdfAnnotType | undefined
   return subtype === 'Link' ? 'link' : undefined;
 }
 
+/** Kinds that are not "markup": only these cannot have answers. */
+const NO_REPLY = ['Link', 'Movie', 'Screen', 'RichMedia', '3D'];
+
 /** One annotation for the page, or null for a kind that is not a comment (links of others, form fields, the window of a comment). */
 function readAnnot(view: View, id: number): PdfAnnotInfo | null {
   const a = view.dict(view.object(id));
@@ -1352,7 +1431,12 @@ function readAnnot(view: View, id: number): PdfAnnotInfo | null {
   if (a.has('T')) info.author = decodeText(view.at(a, 'T'));
   if (a.has('M')) info.modified = decodeText(view.at(a, 'M'));
   const reply = a.raw('IRT');
-  if (reply instanceof Ref) info.replyTo = view.id(reply.num);
+  if (reply instanceof Ref) {
+    info.replyTo = view.id(reply.num);
+    if (isName(view.at(a, 'RT'), 'Group')) info.grouped = true;
+    if (a.has('StateModel')) info.state = decodeText(view.at(a, 'State'));
+  }
+  if (NO_REPLY.includes(subtype.name)) info.noReply = true;
   if (MARKUP.includes(type)) {
     const quads = view.numbers(a.raw('QuadPoints'));
     if (quads && quads.length % 8 === 0) info.quads = quads;
@@ -1516,10 +1600,15 @@ function readField(view: View, { num: num_, widgets }: Field, pageOf: Map<number
   if (type === 'combo' && flags & CHOICE_EDIT) info.custom = true;
   if (flags & FIELD_REQUIRED) info.required = true;
   if (fieldValue(view, num_, 'AA') instanceof Dict) info.script = true;
+  if (isOwnField(view, { num: num_, widgets })) info.own = true;
   const locked = whyLocked(view, num_, type, flags, value, widgets);
   if (locked) info.locked = locked;
   return info;
 }
+
+/** FileStudio makes fields of one box, and gives the box a name like its comments. */
+const isOwnField = (view: View, { num: num_, widgets }: Field): boolean =>
+  widgets.length === 1 && widgets[0] === num_ && decodeText(view.at(view.dict(view.object(num_)), 'NM')).startsWith(OWN);
 
 /** The fields that take their value from a script: the form's list of them (/CO), and those with a "calculate" action. */
 function calculated(view: View): string[] {
@@ -1597,6 +1686,7 @@ class Change {
   /** Pages (object numbers) whose content the page has to draw again. */
   readonly touched = new Set<number>();
   pagesChanged = false;
+  bookmarksChanged = false;
   private current: View | undefined;
 
   constructor(
@@ -2212,7 +2302,7 @@ function setField(change: Change, op: PdfOp & { kind: 'setField' }): void {
 const pdfDate = (ms: number): Str => new Str(`D:${new Date(ms).toISOString().replace(/[-:T]/g, '').slice(0, 14)}Z`);
 
 /** Puts a new annotation on a page, over the others. */
-function addAnnot(change: Change, page: PageNode, entries: Record<string, Obj | undefined>, look: Stream | null, stamp: PdfStamp, flags = 4): void {
+function addAnnot(change: Change, page: PageNode, entries: Record<string, Obj | undefined>, look: Stream | null, stamp: PdfStamp, flags = 4): Ref {
   const ap = look ? dict({ N: change.add(look) }) : undefined;
   const id = Math.max(change.next, change.file.highest + 1);
   const date = stamp.date === undefined ? undefined : pdfDate(stamp.date);
@@ -2230,6 +2320,7 @@ function addAnnot(change: Change, page: PageNode, entries: Record<string, Obj | 
     }),
   );
   setAnnots(change, page.num, [...change.view.list(change.view.dict(change.view.object(page.num))?.raw('Annots')), ref]);
+  return ref;
 }
 
 /** The list always goes into the page itself: a list object of its own could belong to two pages. */
@@ -2297,6 +2388,22 @@ function addNote(change: Change, op: PdfOp & { kind: 'addNote' }): void {
   checkOnPage(change.view, page, rect);
   // Flags: print; keeps its size and stands upright when the page is zoomed or turned.
   addAnnot(change, page, { Subtype: name('Text'), Rect: roundAll(rect), Name: name('Comment'), C: color, Contents: encodeText(splitText(op.text)) }, noteLook(color), op, 4 | 8 | 16);
+}
+
+/** An answer hangs on the first comment, also when it answers another answer. As in Acrobat it has no icon on the page (the hidden flag). */
+function addReply(change: Change, op: PdfOp & { kind: 'addReply' }): void {
+  if (!op.text.trim()) return;
+  const { view } = change;
+  let first = annotOf(view, op.id);
+  const { page } = first;
+  if (first.info.noReply) blocked('This cannot have an answer.');
+  const list = new Set(view.annots(page.num));
+  for (let i = 0; i < MAX_DEPTH; i++) {
+    const to = first.dict.raw('IRT');
+    if (!(to instanceof Ref) || first.info.grouped || !list.has(to.num) || !readAnnot(view, to.num)) break;
+    first = annotOf(view, view.id(to.num));
+  }
+  addAnnot(change, page, { Subtype: name('Text'), Rect: first.info.rect, IRT: view.ref(first.num), RT: name('R'), Name: name('Comment'), Contents: encodeText(splitText(op.text)) }, null, op, 2 | 4 | 8 | 16);
 }
 
 function addShape(change: Change, op: PdfOp & { kind: 'addShape' }): void {
@@ -2773,16 +2880,21 @@ function catalogWith(view: View | null, root: Dict, from: View, copied: Copied, 
   return set;
 }
 
-function insertPages(change: Change, op: PdfOp & { kind: 'insertPages' }): void {
-  checkPages(change.view);
-  let from: View;
+/** Opens a PDF whose pages go into this one. The same files are refused as for editing. */
+function openOther(data: Uint8Array, title: string): View {
   try {
-    from = openView(op.data);
+    const view = openView(data);
+    checkPages(view);
+    return view;
   } catch (err) {
-    if (err instanceof EngineRefusal) return blocked(err instanceof Damaged ? 'The other PDF has errors in its structure. Its pages cannot be inserted.' : `The other PDF: ${err.message}`);
+    if (err instanceof EngineRefusal) return blocked(err instanceof Damaged ? `${title} has errors in its structure. Its pages cannot be inserted.` : `${title}: ${err.message}`);
     throw err;
   }
-  checkPages(from);
+}
+
+function insertPages(change: Change, op: PdfOp & { kind: 'insertPages' }): void {
+  checkPages(change.view);
+  const from = openOther(op.data, 'The other PDF');
   const all = from.pages();
   const pages = (op.take ?? all.map((_, i) => i)).map((i) => all[i] ?? invalid('The other PDF does not have this page.'));
   if (!pages.length) return;
@@ -2814,6 +2926,64 @@ function placeCopies(change: Change, from: View, copied: Copied, sink: Sink, tar
   for (const ref of copied.pages) change.touched.add(ref.num);
 }
 
+/** The longest side of a page that gets the size of its picture: a photo has more pixels than any page has points. */
+const MAX_PICTURE_PAGE = 1191; // A3
+
+/** A page with one picture on it, as large as fits and in the middle. */
+function picturePage(change: Change, data: Uint8Array, size: [number, number] | null, margin: number): Ref {
+  const picture = addPicture(change, data);
+  const [w, h] = picture.turn > 4 ? [picture.height, picture.width] : [picture.width, picture.height];
+  let k = Math.min(0.75, (MAX_PICTURE_PAGE - margin * 2) / Math.max(w, h));
+  let page = [w, h].map((v) => Math.max(3, v * k) + margin * 2);
+  if (size) {
+    // The paper is turned for a wide picture. A small picture is not blown up more than twice.
+    page = w > h === size[0] > size[1] || w === h ? size : [size[1], size[0]];
+    k = Math.min((page[0] - margin * 2) / w, (page[1] - margin * 2) / h, 1.5);
+  }
+  const [width, height] = [w * k, h * k];
+  const content = `q ${num(width)} 0 0 ${num(height)} ${num((page[0] - width) / 2)} ${num((page[1] - height) / 2)} cm ${EXIF_MATRIX[picture.turn]} cm /Im0 Do Q`;
+  return change.add(dict({ Type: name('Page'), MediaBox: [0, 0, ...roundAll(page)], Resources: dict({ XObject: dict({ Im0: picture.ref }) }), Contents: change.add(makeStream({}, content)) }));
+}
+
+function insertFiles(change: Change, op: PdfOp & { kind: 'insertFiles' }): void {
+  checkPages(change.view);
+  const before = op.before === null ? null : pageOf(change.view, op.before);
+  const marks: Mark[] = [];
+  for (const file of op.files) {
+    let first: Ref;
+    let kids: Mark[] = [];
+    if (file.type === 'picture') {
+      try {
+        first = picturePage(change, file.data, op.size, op.margin);
+      } catch (err) {
+        if (err instanceof EngineRefusal) return invalid(`“${file.name}”: ${err.message}`);
+        throw err;
+      }
+      const page = { num: first.num, parent: -1, inherited: {} };
+      keepLabels(change, () => putIn(change, [page], before && pageOf(change.view, op.before!)));
+      change.touched.add(first.num);
+    } else {
+      const from = openOther(file.data, `“${file.name}”`);
+      const sink: Sink = { reserve: () => change.add(null), fill: (ref, value) => change.set(ref.num, value) };
+      const pages = from.pages();
+      const copied = copyPages(from, pages, sink);
+      placeCopies(change, from, copied, sink, op.before);
+      [first] = copied.pages;
+      if (op.bookmarks) kids = copyMarks(change, from, new Map(pages.map((page, i) => [page.num, copied.pages[i]])));
+    }
+    if (!op.bookmarks) continue;
+    const title = file.name.replace(/\.[^.]*$/, '').trim() || file.name;
+    marks.push(newMark(change, { Title: encodeText(title), Dest: [first, name('Fit')] }, kids));
+  }
+  if (!marks.length) return;
+  // In front of the first bookmark of a page after the new ones.
+  const order = new Map(change.view.pages().map((page, i) => [change.view.id(page.num), i]));
+  const next = before && order.get(op.before!)!;
+  const infos = next === null ? [] : readBookmarks(change.view).filter((mark) => mark.level === 0);
+  const at = infos.findIndex((mark) => mark.to !== undefined && order.get(mark.to)! >= next!);
+  editMarks(change, (top) => void top.splice(at < 0 ? top.length : at, 0, ...marks));
+}
+
 function duplicatePages(change: Change, ids: string[]): void {
   const { view } = change;
   checkPages(view);
@@ -2836,9 +3006,45 @@ function addPage(change: Change, like: string, before: string | null): void {
   checkPages(view);
   const model = pageOf(view, like);
   const unit = userUnit(view, model);
-  const page = change.add(dict({ Type: name('Page'), MediaBox: [0, 0, ...upright(view.pageBox(model), view.pageRotate(model))], Resources: dict({}), UserUnit: unit === 1 ? undefined : unit }));
+  const page = change.add(dict({ Type: name('Page'), MediaBox: [0, 0, ...roundAll(upright(view.pageBox(model), view.pageRotate(model)))], Resources: dict({}), UserUnit: unit === 1 ? undefined : unit }));
   keepLabels(change, () => putIn(change, [{ num: page.num, parent: -1, inherited: {} }], before === null ? null : pageOf(change.view, before)));
   change.touched.add(page.num);
+}
+
+// ----- crop -----
+
+/** Smaller than this nothing on a page can be read or clicked. */
+const MIN_PAGE = 20;
+
+/** Only the crop box changes: what lies outside is hidden, not removed. */
+function cropPages(change: Change, ids: string[], [left, top, right, bottom]: number[]): void {
+  checkPages(change.view);
+  if (!left && !top && !right && !bottom) return;
+  const { view } = change;
+  const order = view.pages();
+  for (const page of pagesOf(view, ids)) {
+    const angle = view.pageRotate(page);
+    const [x1, y1, x2, y2] = view.pageBox(page);
+    // The sides of the reader as those of the PDF: left, bottom, right, top.
+    const cut = angle === 90 ? [top, left, bottom, right] : angle === 180 ? [right, top, left, bottom] : angle === 270 ? [bottom, right, top, left] : [left, bottom, right, top];
+    const box = [x1 + cut[0], y1 + cut[1], x2 - cut[2], y2 - cut[3]];
+    if (box[2] - box[0] < MIN_PAGE || box[3] - box[1] < MIN_PAGE) blocked(`Page ${order.findIndex((p) => p.num === page.num) + 1} would be too small. Choose smaller margins or other pages.`);
+    change.edit(page.num, { CropBox: roundAll(box) });
+    change.touched.add(page.num);
+  }
+  change.pagesChanged = true;
+}
+
+function uncropPages(change: Change, ids: string[]): void {
+  const { view } = change;
+  checkPages(view);
+  for (const page of pagesOf(view, ids)) {
+    if (!isCropped(view, page)) continue;
+    // (a crop box from the page tree would come back)
+    change.edit(page.num, { CropBox: page.inherited.CropBox === undefined ? undefined : view.pageValue(page, 'MediaBox') });
+    change.touched.add(page.num);
+    change.pagesChanged = true;
+  }
 }
 
 // ----- page numbers and watermark -----
@@ -3068,11 +3274,377 @@ function extractPages(view: View, ids: string[]): Uint8Array {
   return plainBytes(Buffer.concat([head, body]));
 }
 
+// ===== OPS: BOOKMARKS =====
+
+const MAX_MARKS = 50_000;
+const BAD_MARKS = 'The bookmarks of this PDF have errors. FileStudio does not change them.';
+
+/** A bookmark in the tree of the file. */
+interface Mark {
+  num: number;
+  dict: Dict;
+  kids: Mark[];
+}
+
+/** The tree of bookmarks. Throws Damaged when its links do not fit together. */
+function readMarks(view: View): Mark[] {
+  const seen = new Set<number>();
+  const level = (parent: Dict | null, depth: number): Mark[] => {
+    const out: Mark[] = [];
+    for (let at = parent?.raw('First'); at !== undefined && view.value(at) !== null; ) {
+      const node = view.dict(at);
+      if (!(at instanceof Ref) || !node || seen.has(at.num) || seen.size >= MAX_MARKS || depth > MAX_DEPTH) throw new Damaged('wrong bookmarks');
+      seen.add(at.num);
+      out.push({ num: at.num, dict: node, kids: level(node, depth + 1) });
+      at = node.raw('Next');
+    }
+    return out;
+  };
+  return level(view.dict(view.root().dict.raw('Outlines')), 0);
+}
+
+const isClosed = (view: View, mark: Mark): boolean => view.number(mark.dict.raw('Count'), 0) < 0;
+
+/** Finds explicit destinations; the names of the file are read once, for all bookmarks. */
+function destinations(view: View): (value: Obj) => Obj[] | null {
+  let names: Map<string, Obj> | undefined;
+  return (value) => {
+    let found = view.value(value);
+    if (found instanceof Str) {
+      if (!names) {
+        const all = (names = new Map<string, Obj>());
+        const seen = new Set<Dict>();
+        const walk = (node: Dict | null, depth: number): void => {
+          if (!node || depth > MAX_DEPTH || seen.has(node)) return;
+          seen.add(node);
+          const list = view.list(node.raw('Names'));
+          for (let i = 0; i + 1 < list.length; i += 2) {
+            const key = view.value(list[i]);
+            if (key instanceof Str && !all.has(key.bytes)) all.set(key.bytes, list[i + 1]);
+          }
+          for (const kid of view.list(node.raw('Kids'))) walk(view.dict(kid), depth + 1);
+        };
+        walk(view.dict(view.dict(view.root().dict.raw('Names'))?.raw('Dests')), 0);
+      }
+      found = view.value(names.get(found.bytes));
+    } else if (found instanceof Name) found = view.at(view.dict(view.root().dict.raw('Dests')), found.name);
+    if (found instanceof Dict) found = view.at(found, 'D');
+    return Array.isArray(found) ? found : null;
+  };
+}
+
+/** Where a bookmark goes: the page (object number) and the place on it, or an address. */
+function markTarget(view: View, mark: Dict, find: (value: Obj) => Obj[] | null, pages: PageNode[]): { page?: number; place?: Obj[]; href?: string } {
+  const action = view.dict(mark.raw('A'));
+  const raw = mark.raw('Dest') ?? (isName(view.at(action, 'S'), 'GoTo') ? action!.raw('D') : undefined);
+  if (raw === undefined) {
+    const uri = isName(view.at(action, 'S'), 'URI') ? view.at(action, 'URI') : null;
+    return uri instanceof Str ? { href: uri.bytes } : {};
+  }
+  const [page, ...place] = find(raw) ?? [];
+  const target = page instanceof Ref ? page.num : typeof page === 'number' ? pages[page]?.num : undefined; // (some programs write the place of the page)
+  return target === undefined ? {} : { page: target, place: place.slice(0, 5).map((v) => view.value(v)) };
+}
+
+function readBookmarks(view: View): PdfBookmark[] {
+  const out: PdfBookmark[] = [];
+  const pages = view.pages();
+  const known = new Set(pages.map((page) => page.num));
+  const find = destinations(view);
+  const walk = (marks: Mark[], level: number): void => {
+    for (const mark of marks) {
+      const { page, place, href } = markTarget(view, mark.dict, find, pages);
+      const flags = view.number(mark.dict.raw('F'), 0);
+      out.push({
+        id: view.id(mark.num), title: decodeText(view.at(mark.dict, 'Title')).replace(/[\0\r\n]+/g, ' '), level,
+        ...(page !== undefined && known.has(page) ? { to: view.id(page), view: place!.map((v) => (v instanceof Name ? v.name : typeof v === 'number' ? v : null)) } : {}),
+        ...(href === undefined ? {} : { href }),
+        ...(mark.kids.length && isClosed(view, mark) ? { closed: true as const } : {}), ...(flags & 2 ? { bold: true as const } : {}), ...(flags & 1 ? { italic: true as const } : {}),
+      });
+      walk(mark.kids, level + 1);
+    }
+  };
+  walk(readMarks(view), 0);
+  return out;
+}
+
+/** The bookmarks for the page; those of a file with errors in them are only shown by pdf.js. */
+function bookmarkModel(view: View): Pick<PdfEditModel, 'bookmarks' | 'bookmarksLocked'> {
+  try {
+    return { bookmarks: readBookmarks(view) };
+  } catch (err) {
+    if (!(err instanceof Damaged)) throw err;
+    return { bookmarks: [], bookmarksLocked: BAD_MARKS };
+  }
+}
+
+/** What ties every bookmark (and the root) to the others. */
+function markLinks(view: View, top: Mark[], root: number): Map<number, Record<string, Obj | undefined>> {
+  const out = new Map<number, Record<string, Obj | undefined>>();
+  const ref = (mark: Mark | undefined): Obj | undefined => mark && view.ref(mark.num);
+  /** The number of bookmarks that show when the one above is open. */
+  const walk = (marks: Mark[], parent: number): number =>
+    marks.reduce((sum, mark, i) => {
+      const below = walk(mark.kids, mark.num);
+      const closed = isClosed(view, mark);
+      out.set(mark.num, { Parent: view.ref(parent), Prev: ref(marks[i - 1]), Next: ref(marks[i + 1]), First: ref(mark.kids[0]), Last: ref(mark.kids.at(-1)), Count: mark.kids.length ? (closed ? -below : below) : undefined });
+      return sum + 1 + (closed ? 0 : below);
+    }, 0);
+  const count = walk(top, root);
+  out.set(root, { First: ref(top[0]), Last: ref(top.at(-1)), Count: count || undefined });
+  return out;
+}
+
+/** Changes the tree with `work`, then writes only the bookmarks whose links are other ones now. */
+function editMarks(change: Change, work: (top: Mark[]) => void): void {
+  let top: Mark[];
+  try {
+    top = readMarks(change.view);
+  } catch (err) {
+    return err instanceof Damaged ? blocked(BAD_MARKS) : (() => { throw err; })();
+  }
+  const { num: catalog, dict: root } = change.view.root();
+  const raw = root.raw('Outlines');
+  let list = raw instanceof Ref && change.view.dict(raw) ? raw : null;
+  if (!list) {
+    list = change.add((change.view.dict(raw) ?? dict({ Type: name('Outlines') })).with({}));
+    change.edit(catalog, { Outlines: list });
+  }
+  const before = markLinks(change.view, top, list.num);
+  work(top);
+  const text = (links: Record<string, Obj | undefined> | undefined): string => (links ? source(dict(links)) : '');
+  for (const [id, links] of markLinks(change.view, top, list.num)) if (text(links) !== text(before.get(id))) change.edit(id, links);
+  change.bookmarksChanged = true;
+}
+
+function newMark(change: Change, entries: Record<string, Obj | undefined>, kids: Mark[] = []): Mark {
+  const value = dict(entries);
+  return { num: change.add(value).num, dict: value, kids };
+}
+
+/** The list a bookmark stands in, and its place there. */
+function findMark(view: View, top: Mark[], id: string): { list: Mark[]; at: number; mark: Mark } {
+  const num_ = idNumber(view, id);
+  const search = (list: Mark[]): { list: Mark[]; at: number; mark: Mark } | undefined => {
+    for (const [at, mark] of list.entries()) {
+      const found = mark.num === num_ ? { list, at, mark } : search(mark.kids);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  return search(top) ?? invalid(CHANGED_SINCE);
+}
+
+function putMark(view: View, top: Mark[], mark: Mark, parent: string | null, before: string | null): void {
+  const list = parent === null ? top : findMark(view, top, parent).mark.kids;
+  const at = before === null ? list.length : list.findIndex((other) => view.id(other.num) === before);
+  if (at < 0) invalid(CHANGED_SINCE);
+  list.splice(at, 0, mark);
+}
+
+/** The place of a page the view shows at its top left corner. */
+const markDest = (view: View, page: string, at: [number, number]): Obj[] => [view.ref(pageOf(view, page).num), name('XYZ'), at[0], at[1], null];
+
+function addBookmark(change: Change, op: PdfOp & { kind: 'addBookmark' }): void {
+  const entries = { Title: encodeText(op.title), Dest: markDest(change.view, op.page, op.at) };
+  editMarks(change, (top) => putMark(change.view, top, newMark(change, entries), op.parent, op.before));
+}
+
+function changeBookmark(change: Change, op: PdfOp & { kind: 'changeBookmark' }): void {
+  const { view } = change;
+  const { bookmarks, bookmarksLocked } = bookmarkModel(view);
+  if (bookmarksLocked) blocked(bookmarksLocked);
+  const old = bookmarks.find((mark) => mark.id === op.id) ?? invalid(CHANGED_SINCE);
+  const set: Record<string, Obj | undefined> = {};
+  if (op.title !== undefined && op.title !== old.title) set.Title = encodeText(op.title);
+  if (op.page !== undefined && op.at) Object.assign(set, { Dest: markDest(view, op.page, op.at), A: undefined });
+  if (!Object.keys(set).length) return;
+  change.edit(idNumber(view, op.id), set);
+  change.bookmarksChanged = true;
+}
+
+function moveBookmark(change: Change, op: PdfOp & { kind: 'moveBookmark' }): void {
+  const { view } = change;
+  if (op.before === op.id) return;
+  editMarks(change, (top) => {
+    const { list, at, mark } = findMark(view, top, op.id);
+    if (op.parent !== null && [mark.num, ...allMarks(mark.kids)].includes(idNumber(view, op.parent))) invalid('A bookmark cannot go below itself.');
+    list.splice(at, 1);
+    putMark(view, top, mark, op.parent, op.before);
+  });
+}
+const allMarks = (marks: Mark[]): number[] => marks.flatMap((mark) => [mark.num, ...allMarks(mark.kids)]);
+
+/** The bookmarks of another file whose pages are here now. Actions other than a jump or an address stay behind. */
+function copyMarks(change: Change, from: View, pages: ReadonlyMap<number, Ref>): Mark[] {
+  let top: Mark[];
+  try {
+    top = readMarks(from);
+  } catch (err) {
+    if (err instanceof Damaged) return [];
+    throw err;
+  }
+  const order = from.pages();
+  const find = destinations(from);
+  const copy = (marks: Mark[]): Mark[] =>
+    marks.map((mark) => {
+      const { page, place, href } = markTarget(from, mark.dict, find, order);
+      const to = page === undefined ? undefined : pages.get(page);
+      const color = from.numbers(mark.dict.raw('C'));
+      const kids = copy(mark.kids);
+      return newMark(change, {
+        Title: encodeText(decodeText(from.at(mark.dict, 'Title'))), F: from.number(mark.dict.raw('F'), 0) || undefined, C: color ?? undefined, Count: kids.length && isClosed(from, mark) ? -1 : undefined,
+        Dest: to && [to, ...place!.map((v) => (v instanceof Name || typeof v === 'number' ? v : null))], A: href === undefined ? undefined : dict({ S: name('URI'), URI: new Str(href) }),
+      }, kids);
+    });
+  return copy(top);
+}
+
+// ===== OPS: MAKING FORM FIELDS =====
+
+const FIELD_NAMES: Record<PdfNewField, string> = { text: 'Tx', check: 'Btn', combo: 'Ch', signature: 'Sig' };
+
+/** The names of all fields. A new name has no dot: it stands for a group of fields. */
+function checkFieldName(view: View, wanted: string): void {
+  const known = new Set(view.list(view.dict(view.root().dict.raw('AcroForm'))?.raw('Fields')).map((ref) => decodeText(view.at(view.dict(ref), 'T'))));
+  for (const content of readContents(view)) for (const field of content.fields) known.add(field.name);
+  if (known.has(wanted)) invalid(`There is a field with the name “${wanted}” already.`);
+}
+
+const optionList = (options: string[]): Obj[] => options.map(encodeText);
+const fieldDA = (size: number): Str => new Str(`/Helv ${num(size)} Tf 0 g`);
+
+function addField(change: Change, op: PdfOp & { kind: 'addField' }): void {
+  const { view } = change;
+  if (xfaReason(view)) blocked(xfaReason(view)!);
+  const page = pageOf(view, op.page);
+  checkOnPage(view, page, op.rect);
+  checkFieldName(view, op.name);
+  if (op.type === 'combo' && !op.options?.length) invalid('A dropdown needs at least one entry.');
+  const flags = (op.required ? FIELD_REQUIRED : 0) | (op.type === 'combo' ? CHOICE_COMBO : 0) | (op.type === 'text' && op.multiline ? TEXT_MULTILINE : 0);
+  const typed = op.type === 'text' || op.type === 'combo';
+  const ref = addAnnot(change, page, {
+    Subtype: name('Widget'), FT: name(FIELD_NAMES[op.type]), Ff: flags || undefined, T: encodeText(op.name), TU: op.label ? encodeText(op.label) : undefined, Rect: roundAll(op.rect),
+    MK: dict({ R: op.rotate || undefined, ...(op.type === 'signature' ? {} : { BC: [0.4, 0.4, 0.4] }), ...(op.type === 'check' ? { CA: new Str('4') } : {}) }),
+    BS: dict({ W: 1, S: name('S') }), DA: typed ? fieldDA(op.size ?? 11) : op.type === 'check' ? new Str('/ZaDb 0 Tf 0 g') : undefined,
+    Opt: op.type === 'combo' ? optionList(op.options!) : undefined, ...(op.type === 'check' ? { V: name('Off'), AS: name('Off') } : {}),
+  }, null, {});
+  const root = change.view.root();
+  const form = view.dict(root.dict.raw('AcroForm')) ?? dict({});
+  const resources = view.dict(form.raw('DR')) ?? dict({});
+  const fonts = view.dict(resources.raw('Font')) ?? dict({});
+  const more: Record<string, Obj> = {};
+  if (typed && !fonts.has('Helv')) more.Helv = standardFont('Helv').font;
+  if (op.type === 'check' && !fonts.has('ZaDb')) more.ZaDb = dict({ Type: name('Font'), Subtype: name('Type1'), BaseFont: name('ZapfDingbats') });
+  change.edit(root.num, { AcroForm: form.with({ Fields: [...view.list(form.raw('Fields')), ref], ...(form.has('DA') ? {} : { DA: fieldDA(0) }), DR: resources.with({ Font: fonts.with(more) }) }) });
+  drawField(change, ref.num);
+}
+
+/** The look of a field FileStudio made, from its own values. */
+function drawField(change: Change, id: number, picture?: PdfTextPicture): void {
+  const { view } = change;
+  const field = { num: id, widgets: [id] };
+  const { type, flags } = fieldType(view, id);
+  const box = view.dict(view.object(id))!;
+  const angle = view.number(view.dict(box.raw('MK'))?.raw('R'), 0);
+  const [width, height] = upright(view.rect(box.raw('Rect'))!, angle);
+  if (type === 'text' || type === 'combo') {
+    change.edit(id, { AP: undefined }); // (or the old frame would stay)
+    const drawn = picture && { ref: addPicture(change, picture.data).ref, width: picture.width, height: picture.height };
+    return fieldLook(change, field, id, readField(change.view, field, new Map()), flags, drawn ?? null);
+  }
+  const look = (content: string, resources: Record<string, Obj | undefined> = {}): Ref => change.add(drawing(content, [0, 0, width, height], resources, rotation(angle)));
+  if (type === 'check') {
+    const frame = boxLook(view, box, width, height).content;
+    const side = Math.min(width, height);
+    const at = (x: number, y: number): string => `${num(width / 2 + (x - 0.5) * side)} ${num(height / 2 + (y - 0.5) * side)}`;
+    const tick = `q 0 0 0 RG ${num(side / 9)} w 1 J 1 j ${at(0.24, 0.5)} m ${at(0.43, 0.28)} l ${at(0.77, 0.74)} l S Q`;
+    change.edit(id, { AP: dict({ N: dict({ Yes: look(`${frame}${tick}`), Off: look(frame) }) }) });
+    return;
+  }
+  // The place for a signature: a frame, a line to write on, and what it is for.
+  const words = width >= 60 && height >= 24 ? `\nBT 0.4 0.4 0.4 rg /Helv 7 Tf 6 5 Td (Signature) Tj ET q 0.4 0.4 0.4 RG 0.7 w 6 14 m ${num(width - 6)} 14 l S Q` : '';
+  change.edit(id, { AP: dict({ N: look(`q 0.4 0.4 0.4 RG 0.7 w [3 2] 0 d 0.35 0.35 ${num(width - 0.7)} ${num(height - 0.7)} re S Q${words}`, { Font: dict({ Helv: standardFont('Helv').font }) }) }) });
+}
+
+/** A field that FileStudio made, with its page. */
+function ownField(view: View, id: string): { num: number; page: PageNode; info: PdfFieldInfo; dict: Dict } {
+  const num_ = idNumber(view, id);
+  const page = view.pages().find((p) => view.annots(p.num).includes(num_)) ?? invalid(CHANGED_SINCE);
+  const field = isName(view.at(view.dict(view.object(num_)), 'Subtype'), 'Widget') ? fieldOf(view, num_) : null;
+  if (!field) return invalid(CHANGED_SINCE);
+  if (!isOwnField(view, field)) blocked('This field was made by another program. FileStudio can fill it in, but not move, change or delete it.');
+  return { num: num_, page, info: readField(view, field, new Map([[num_, page.num]])), dict: view.dict(view.object(num_))! };
+}
+
+function changeField(change: Change, op: PdfOp & { kind: 'changeField' }): void {
+  const { view } = change;
+  const { num: id, page, info, dict: old } = ownField(view, op.id);
+  const set: Record<string, Obj | undefined> = {};
+  if (op.name !== undefined && op.name !== info.name) {
+    checkFieldName(view, op.name);
+    set.T = encodeText(op.name);
+  }
+  if (op.label !== undefined && op.label !== (info.label ?? '')) set.TU = op.label ? encodeText(op.label) : undefined;
+  let { flags } = fieldType(view, id);
+  if (op.required !== undefined) flags = op.required ? flags | FIELD_REQUIRED : flags & ~FIELD_REQUIRED;
+  let draw = false;
+  const typed = info.type === 'text' || info.type === 'combo';
+  if (info.type === 'text' && op.multiline !== undefined && op.multiline !== !!info.multiline) {
+    if (!op.multiline && info.value.includes('\n')) invalid('The field has a text of several lines. Shorten the text first.');
+    flags ^= TEXT_MULTILINE;
+    draw = true;
+  }
+  if (flags !== view.number(old.raw('Ff'), 0)) set.Ff = flags || undefined;
+  if (typed && op.size !== undefined && op.size !== info.size) {
+    set.DA = fieldDA(op.size);
+    draw = true;
+  }
+  if (info.type === 'combo' && op.options && JSON.stringify(op.options) !== JSON.stringify(info.options!.map((o) => o.value))) {
+    if (!op.options.length) invalid('A dropdown needs at least one entry.');
+    Object.assign(set, { Opt: optionList(op.options), I: undefined });
+    if (info.value && !op.options.includes(info.value)) set.V = undefined;
+    draw = true;
+  }
+  if (op.rect && op.rect.some((v, i) => v !== info.boxes[0].rect[i])) {
+    checkOnPage(view, page, op.rect);
+    set.Rect = roundAll(op.rect);
+    draw = true;
+  }
+  if (!Object.keys(set).length) return;
+  change.edit(id, set);
+  if (draw) drawField(change, id, op.picture);
+  change.touched.add(page.num);
+}
+
+function moveFields(change: Change, ids: string[], dx: number, dy: number): void {
+  if (!dx && !dy) return;
+  for (const id of ids) {
+    const { num: num_, page, info } = ownField(change.view, id);
+    const rect = info.boxes[0].rect.map((v, i) => round(v + (i % 2 ? dy : dx))) as PdfRect;
+    checkOnPage(change.view, page, rect);
+    change.edit(num_, { Rect: rect });
+    change.touched.add(page.num);
+  }
+}
+
+function deleteFields(change: Change, ids: string[]): void {
+  for (const id of ids) {
+    const { view } = change;
+    const { num: num_, page } = ownField(view, id);
+    const without = (list: Obj | undefined): Obj[] => view.list(list).filter((item) => !(item instanceof Ref && item.num === num_));
+    setAnnots(change, page.num, without(view.dict(view.object(page.num))?.raw('Annots')));
+    const root = change.view.root();
+    const form = view.dict(root.dict.raw('AcroForm'));
+    if (form) change.edit(root.num, { AcroForm: form.with({ Fields: without(form.raw('Fields')) }) });
+  }
+}
+
 const plainBytes = (buf: Buffer): Uint8Array => new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 
 // ===== CHECKING AN OP =====
 
-const LIMIT = { ids: 20_000, points: 150_000, text: 100_000, author: 200, stamp: 300 };
+const LIMIT = { ids: 20_000, points: 150_000, text: 100_000, author: 200, stamp: 300, title: 1000, files: 200, options: 1000 };
 
 type Raw = Record<string, unknown>;
 const oneOf = <T extends string | number>(value: unknown, ...allowed: T[]): T => (allowed.includes(value as T) ? (value as T) : invalid());
@@ -3131,6 +3703,21 @@ function checkStampText(text: string): string {
   if (text.length > LIMIT.stamp || text.split('\n').length > 4) return invalid(`A stamp has at most 4 lines and ${LIMIT.stamp} characters.`);
   return text;
 }
+
+const pairOf = (v: unknown): [number, number] => (Array.isArray(v) && v.length === 2 ? [place(v[0]), place(v[1])] : invalid());
+const idOrNull = (v: unknown): string | null => (v === null ? null : idText(v));
+const titleOf = (v: unknown): string => textOf(v, LIMIT.title).replace(/\s+/g, ' ').trim() || invalid('A bookmark needs a title.');
+function newName(v: unknown): string {
+  const text = textOf(v, 200).trim();
+  if (!text || /[.\x00-\x1f]/.test(text)) return invalid('A field needs a name without a dot.');
+  return text;
+}
+const optionsOf = (v: unknown): string[] => {
+  if (!Array.isArray(v) || v.length > LIMIT.options) return invalid();
+  const list = v.map((item) => textOf(item, 500).replace(/\s+/g, ' ').trim());
+  return list.includes('') || new Set(list).size !== list.length ? invalid('Every entry of a dropdown needs a text of its own.') : list;
+};
+const FIELD_LOOK = { label: (v: unknown) => textOf(v, 1000).trim(), required: flag, multiline: flag, size: (v: unknown) => numberIn(v, 0, 144), options: optionsOf };
 
 function parseOp(raw: Raw): PdfOp {
   const kind = oneOf(raw.kind, ...PDF_OPS);
@@ -3199,6 +3786,39 @@ function parseOp(raw: Raw): PdfOp {
     }
     case 'removeMarks':
       return { kind, what: oneOf<PdfPageMark>(raw.what, 'numbers', 'watermark') };
+    case 'addBookmark':
+      return { kind, title: titleOf(raw.title), page: idText(raw.page), at: pairOf(raw.at), parent: idOrNull(raw.parent), before: idOrNull(raw.before) };
+    case 'changeBookmark':
+      if ((raw.page === undefined) !== (raw.at === undefined)) return invalid();
+      return { kind, id: idText(raw.id), ...optional(raw, { title: titleOf, page: idText, at: pairOf }) };
+    case 'moveBookmark':
+      return { kind, id: idText(raw.id), parent: idOrNull(raw.parent), before: idOrNull(raw.before) };
+    case 'deleteBookmark':
+      return { kind, id: idText(raw.id) };
+    case 'addReply':
+      return { kind, id: idText(raw.id), text: noteText(raw.text), ...optional(raw, STAMP) };
+    case 'insertFiles': {
+      if (!Array.isArray(raw.files) || !raw.files.length || raw.files.length > LIMIT.files) return invalid();
+      const files = raw.files.map((file: Raw | null) => ({ type: oneOf<PdfNewFile['type']>(file?.type, 'pdf', 'picture'), name: textOf(file?.name, 300).replace(/\s+/g, ' ').trim() || invalid(), data: bytesOf(file?.data) }));
+      const size = raw.size === null ? null : pairOf(raw.size);
+      const margin = numberIn(raw.margin, 0, 200);
+      if (size?.some((v) => v < MIN_PAGE + margin * 2 || v > 14_400)) return invalid('The margin is too large for this page.');
+      return { kind, files, before: idOrNull(raw.before), size, margin, bookmarks: flag(raw.bookmarks) };
+    }
+    case 'cropPages': {
+      const margins = pointsOf(raw.margins);
+      return margins.some((v) => v < 0) ? invalid() : { kind, pages: idList(raw.pages), margins: margins as [number, number, number, number] };
+    }
+    case 'uncropPages':
+      return { kind, pages: idList(raw.pages) };
+    case 'addField':
+      return { kind, page: idText(raw.page), type: oneOf<PdfNewField>(raw.type, 'text', 'check', 'combo', 'signature'), rect: rectOf(raw.rect), name: newName(raw.name), ...optional(raw, { ...FIELD_LOOK, rotate: angleOf }) };
+    case 'changeField':
+      return { kind, id: idText(raw.id), ...optional(raw, { ...FIELD_LOOK, name: newName, rect: rectOf, picture: pictureOf }) };
+    case 'moveFields':
+      return { kind, ids: idList(raw.ids), dx: place(raw.dx), dy: place(raw.dy) };
+    case 'deleteFields':
+      return { kind, ids: idList(raw.ids) };
   }
 }
 
@@ -3225,6 +3845,21 @@ function runOp(change: Change, op: PdfOp): void {
     case 'addNumbers': return addNumbers(change, op);
     case 'addWatermark': return addWatermark(change, op);
     case 'removeMarks': return setMarks(change, op.what, new Set(), () => invalid());
+    case 'addBookmark': return addBookmark(change, op);
+    case 'changeBookmark': return changeBookmark(change, op);
+    case 'moveBookmark': return moveBookmark(change, op);
+    case 'deleteBookmark': return editMarks(change, (top) => {
+      const { list, at } = findMark(change.view, top, op.id);
+      list.splice(at, 1);
+    });
+    case 'addReply': return addReply(change, op);
+    case 'insertFiles': return insertFiles(change, op);
+    case 'cropPages': return cropPages(change, op.pages, op.margins);
+    case 'uncropPages': return uncropPages(change, op.pages);
+    case 'addField': return addField(change, op);
+    case 'changeField': return changeField(change, op);
+    case 'moveFields': return moveFields(change, [...new Set(op.ids)], op.dx, op.dy);
+    case 'deleteFields': return deleteFields(change, [...new Set(op.ids)]);
   }
 }
 
@@ -3361,6 +3996,7 @@ function checkBuilt(view: View, bytes: Uint8Array, onYield?: () => void): void {
   if (JSON.stringify(pageInfos(after)) !== JSON.stringify(pageInfos(view))) fail('its pages');
   onYield?.();
   if (JSON.stringify(readContents(after)) !== JSON.stringify(readContents(view))) fail('its comments or form');
+  if (JSON.stringify(bookmarkModel(after)) !== JSON.stringify(bookmarkModel(view))) fail('its bookmarks');
 }
 
 // ===== ENGINE =====
@@ -3370,6 +4006,15 @@ interface StepData {
   after: Map<number, Obj>;
   touched: number[];
   pagesChanged: boolean;
+  bookmarksChanged: boolean;
+}
+
+function userName(): string {
+  try {
+    return userInfo().username.slice(0, LIMIT.author);
+  } catch {
+    return ''; // (a system without a name for the user)
+  }
 }
 
 class PdfEngine implements EditEngine<PdfOp, PdfChange> {
@@ -3382,6 +4027,7 @@ class PdfEngine implements EditEngine<PdfOp, PdfChange> {
   constructor(base: View) {
     this.file = base.file;
     this.next = base.file.next;
+    bookmarkModel(base); // (a broken reference in them must be known before new objects get their numbers)
   }
 
   parse(raw: Record<string, unknown>): PdfOp {
@@ -3392,12 +4038,12 @@ class PdfEngine implements EditEngine<PdfOp, PdfChange> {
     const change = new Change(this.file, this.objects, this.next);
     try {
       runOp(change, op);
-      if (!change.before.size || !(change.touched.size || change.pagesChanged)) {
+      if (!change.before.size || !(change.touched.size || change.pagesChanged || change.bookmarksChanged)) {
         restore(this.objects, change.before);
         return null;
       }
       const after = new Map([...change.before.keys()].map((id) => [id, this.objects.get(id)!]));
-      const data: StepData = { before: change.before, after, touched: [...change.touched], pagesChanged: change.pagesChanged };
+      const data: StepData = { before: change.before, after, touched: [...change.touched], pagesChanged: change.pagesChanged, bookmarksChanged: change.bookmarksChanged };
       const step = { label: LABELS[op.kind], change: this.change(data), undo: data };
       this.next = change.next; // numbers are not used twice, also not after an undo
       return step;
@@ -3423,9 +4069,9 @@ class PdfEngine implements EditEngine<PdfOp, PdfChange> {
     return new View(this.file, this.objects);
   }
 
-  private change({ touched, pagesChanged }: StepData): PdfChange {
+  private change({ touched, pagesChanged, bookmarksChanged }: StepData): PdfChange {
     const view = this.view();
-    return { ...(pagesChanged ? { pages: pageInfos(view) } : {}), contents: readContents(view, new Set(touched)) };
+    return { ...(pagesChanged ? { pages: pageInfos(view) } : {}), ...(pagesChanged || bookmarksChanged ? { bookmarks: bookmarkModel(view).bookmarks } : {}), contents: readContents(view, new Set(touched)) };
   }
 
   model(): PdfEditModel {
@@ -3433,7 +4079,7 @@ class PdfEngine implements EditEngine<PdfOp, PdfChange> {
     const xfa = xfaReason(view);
     const sums = calculated(view);
     this.id ??= createHash('sha256').update(this.file.buf).digest('hex');
-    return { file: { size: this.file.buf.length, id: this.id }, pages: pageInfos(view), contents: readContents(view), ...(sums.length ? { calculated: sums } : {}), ...(xfa ? { formLocked: xfa, pagesLocked: xfa } : {}) };
+    return { file: { size: this.file.buf.length, id: this.id }, pages: pageInfos(view), contents: readContents(view), ...bookmarkModel(view), author: userName(), ...(sums.length ? { calculated: sums } : {}), ...(xfa ? { formLocked: xfa, pagesLocked: xfa } : {}) };
   }
 
   /**

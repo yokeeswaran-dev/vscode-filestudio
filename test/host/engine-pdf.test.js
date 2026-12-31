@@ -128,6 +128,74 @@ test('save pages as a new PDF: as they are now; not over the open file; messages
   assert.equal(Buffer.compare(file.disk(), base), 0);
 });
 
+test('split: every part is a new file of the same version; nothing is replaced; wrong messages do nothing', async () => {
+  const base = F.rich();
+  const file = await editing(base, { connected: true });
+  const pages = file.model.model.pages.map((p) => p.id);
+  await file.edit({ kind: 'addText', page: pages[1], rect: [50, 50, 200, 70], text: 'on page 2', color: [1, 0, 0] });
+  const folder = path.join(path.dirname(file.uri.fsPath), 'out');
+  fs.mkdirSync(folder);
+  let asked = 0;
+  const old = vscode.window.showOpenDialog;
+  vscode.window.showOpenDialog = async (options) => {
+    asked++;
+    assert.equal(options.canSelectFolders, true);
+    return [vscode.Uri.file(folder)];
+  };
+  try {
+    for (const parts of [undefined, [], [{}], [{ pages: [] }], [{ pages: [1] }], [{ pages, title: 5 }], [null], Array(501).fill({ pages })]) file.panel.send({ type: 'splitPages', parts });
+    const parts = [{ pages: pages.slice(0, 2), title: '..\\..\\a/b: "c"?  \u202e.' }, { pages: pages.slice(2) }];
+    file.panel.send({ type: 'splitPages', parts });
+    await waitFor(() => T.calls.some((c) => /Saved 2 files/.test(JSON.stringify(c))), 5000, 'the message');
+    assert.equal(asked, 1);
+    assert.deepEqual(fs.readdirSync(folder).sort(), ['file-01 .. .. a b c.pdf', 'file-02.pdf']);
+    const model = async (name) => (await openPdfEngine(fs.readFileSync(path.join(folder, name)), { fileName: 'x', log() {} })).model();
+    assert.equal((await model('file-02.pdf')).pages.length, 3);
+    assert.ok((await model('file-01 .. .. a b c.pdf')).contents.some((c) => c.annots.some((a) => a.text === 'on page 2')));
+    // The second name is taken: nothing is written.
+    fs.rmSync(path.join(folder, 'file-01 .. .. a b c.pdf'));
+    const was = fs.readFileSync(path.join(folder, 'file-02.pdf'));
+    file.panel.send({ type: 'splitPages', parts });
+    await waitFor(() => T.calls.some((c) => /file-02\.pdf is in this folder already/.test(JSON.stringify(c))), 5000, 'the reason');
+    assert.deepEqual(fs.readdirSync(folder), ['file-02.pdf']);
+    assert.equal(Buffer.compare(fs.readFileSync(path.join(folder, 'file-02.pdf')), was), 0);
+    assert.equal(Buffer.compare(file.disk(), base), 0);
+  } finally {
+    vscode.window.showOpenDialog = old;
+  }
+});
+
+test('bookmarks, answers, merged files, crop and new fields: saved, undone', async () => {
+  const base = F.rich();
+  const file = await editing(base);
+  const pages = file.model.model.pages.map((p) => p.id);
+  const note = file.model.model.contents[1].annots.find((a) => a.type === 'note');
+  const ops = [
+    { kind: 'addBookmark', title: 'Here', page: pages[2], at: [0, 200], parent: null, before: null },
+    { kind: 'addReply', id: note.id, text: 'Yes', author: 'Boss' },
+    { kind: 'insertFiles', files: [{ type: 'pdf', name: 'plain.pdf', data: new Uint8Array(F.plain()) }], before: null, size: null, margin: 0, bookmarks: true },
+    { kind: 'cropPages', pages: [pages[0]], margins: [10, 10, 10, 10] },
+    { kind: 'addField', page: pages[0], type: 'combo', rect: [300, 100, 400, 120], name: 'new', options: ['a', 'b'] },
+  ];
+  for (const op of ops) {
+    const answer = await file.edit(op);
+    assert.equal(answer.accepted, true, answer.reason);
+  }
+  const bad = await file.edit({ kind: 'insertFiles', files: [{ type: 'pdf', name: 'bad.pdf', data: new Uint8Array(30) }], before: null, size: null, margin: 0, bookmarks: true });
+  assert.equal(bad.accepted, false);
+  assert.match(bad.reason, /bad\.pdf/);
+  await file.provider.saveCustomDocument(file.doc, token);
+  const model = (await openPdfEngine(file.disk(), { fileName: 'x', log() {} })).model();
+  assert.deepEqual(model.bookmarks.map((b) => b.title), ['First part', 'Last part', 'Here', 'plain']);
+  assert.equal(model.pages.length, 6);
+  assert.ok(model.pages[0].cropped);
+  assert.ok(model.contents[0].fields.some((f) => f.name === 'new' && f.own));
+  assert.ok(model.contents[1].annots.some((a) => a.replyTo === note.id));
+  for (const step of [...file.steps].reverse()) await step.undo();
+  await file.provider.saveCustomDocument(file.doc, token);
+  assert.equal(Buffer.compare(file.disk(), base), 0);
+});
+
 test('shapes, a stamp, a link, new pages, numbers and a watermark: saved, in a backup, undone; an address that is not allowed is refused', async () => {
   const base = F.rich();
   const file = await editing(base, { connected: true });

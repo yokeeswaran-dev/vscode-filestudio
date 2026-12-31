@@ -69,6 +69,7 @@ async function reopened(host) {
   assert.equal(m.error, undefined, JSON.stringify(m.error));
   const old = host.engine.model();
   assert.deepEqual(m.model.pages, old.pages);
+  assert.deepEqual(m.model.bookmarks, old.bookmarks);
   const clean = (model) => model.contents.filter((c) => c.annots.length || c.fields.length).sort((a, b) => (a.id < b.id ? -1 : 1));
   assert.deepEqual(JSON.parse(JSON.stringify(clean(m.model))), JSON.parse(JSON.stringify(clean(old))));
   return bytes;
@@ -86,13 +87,15 @@ const pixel = (view, x, y, w = 2, hh = 2) =>
     return sum.map((v) => Math.round(v / (d.length / 4)));
   }, [x, y, w, hh]);
 /** Presses something that asks for a file, and gives it one. */
-const giveFile = async (view, name, bytes, act) => {
+const giveFile = async (view, name, bytes, act) => giveFiles(view, [[name, bytes]], act);
+const giveFiles = async (view, files, act, then) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fs-pdf-'));
   try {
-    fs.writeFileSync(path.join(dir, name), bytes);
+    for (const [name, bytes] of files) fs.writeFileSync(path.join(dir, name), bytes);
     const [chooser] = await Promise.all([view.page.waitForFileChooser(), act()]);
-    await chooser.accept([path.join(dir, name)]);
+    await chooser.accept(files.map(([name]) => path.join(dir, name)));
     await view.settle();
+    await then?.(); // (what still reads the files)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1173,6 +1176,378 @@ H.suite('pdf editing', ({ test }) => {
     assert.ok(Math.abs(r[0] - p[0]) < 6 && Math.abs(r[1] + r[3] / 2 - p[1]) < 8, `${r} at ${p}`);
     assert.ok(r[2] > r[3], 'the text lies as the reader sees it');
     await reopened(host);
+  }));
+
+  // ----- F15 to F19 -----
+  const text = (view, sel) => view.eval((sel) => document.querySelector(sel)?.textContent ?? null, sel);
+  /** The bookmarks as the panel shows them, with their level. */
+  const shownMarks = (view) => view.eval(() => [...document.querySelectorAll('.pdf-outline-link')].map((a) => { let n = -1; for (let e = a; e; e = e.parentElement) if (e.matches('.pdf-outline-list')) n++; return `${'-'.repeat(n)}${a.textContent}`; }));
+  const markTool = async (view, label) => {
+    await view.page.click(`.pe-marks [aria-label^="${label}"]`);
+    await view.settle();
+  };
+  const mark = async (view, title) => view.eval((title) => [...document.querySelectorAll('.pdf-outline-link')].find((a) => a.textContent === title).focus(), title);
+
+  test('F15 bookmarks: add, rename, move, set the place, delete; reopen; undo; Preview shows them', edited('marks.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    const page = view.page;
+    await page.click('.pdf-toolbar [aria-label="Outline"]');
+    assert.deepEqual(await shownMarks(view), ['First part', 'Last part']);
+    await mark(view, 'First part');
+    await markTool(view, 'Add a bookmark');
+    assert.equal(await view.eval(() => document.activeElement.value), 'Page 1');
+    await page.keyboard.type('Neu ä');
+    await press(view, 'Enter');
+    await drawn(view);
+    assert.deepEqual(await shownMarks(view), ['First part', 'Neu ä', 'Last part']);
+    assert.equal(await view.eval(() => document.activeElement.textContent), 'Neu ä');
+    await press(view, 'Alt+ArrowRight');
+    await drawn(view);
+    assert.deepEqual(await shownMarks(view), ['First part', '-Neu ä', 'Last part']);
+    await press(view, 'F2');
+    await page.keyboard.type('Second');
+    await press(view, 'Escape');
+    assert.deepEqual(await shownMarks(view), ['First part', '-Neu ä', 'Last part'], 'Escape keeps the title');
+    await press(view, 'F2');
+    await page.keyboard.type('Second');
+    await press(view, 'Enter');
+    await drawn(view);
+    await press(view, 'Alt+ArrowLeft');
+    await drawn(view);
+    await press(view, 'Alt+ArrowDown');
+    await drawn(view);
+    assert.deepEqual(await shownMarks(view), ['First part', 'Last part', 'Second']);
+    await press(view, 'Alt+ArrowUp');
+    await drawn(view);
+    assert.deepEqual(await shownMarks(view), ['First part', 'Second', 'Last part']);
+    assert.equal(await view.eval(() => document.activeElement.textContent), 'Second', 'the focus goes with it');
+    // To the place in view, and there with a click.
+    await view.eval(() => { const c = document.querySelector('.pdf-container'); c.scrollTop = c.querySelectorAll('.page')[2].offsetTop + 30; });
+    await view.settle();
+    await markTool(view, 'Let the bookmark go');
+    await drawn(view);
+    assert.equal(host.engine.model().bookmarks[1].to, host.engine.model().pages[2].id);
+    await view.eval(() => { document.querySelector('.pdf-container').scrollTop = 0; });
+    await view.settle();
+    await view.eval(() => [...document.querySelectorAll('.pdf-outline-link')].find((a) => a.textContent === 'Second').click());
+    await page.waitForFunction(() => { const c = document.querySelector('.pdf-container'); return Math.abs(c.scrollTop - c.querySelectorAll('.page')[2].offsetTop) < 60; }, { timeout: 5000 });
+    await reopened(host);
+    // A page is turned: the list stays, and its links find the pages.
+    await openPages(view);
+    await thumb(view, 1);
+    await pageTool(view, 'Turn right');
+    await drawn(view);
+    assert.equal(await view.eval(() => document.querySelector('.pe-pages').hidden), false, 'the panel with the pages stays open');
+    await page.click('.pdf-toolbar [aria-label="Outline"]');
+    await mark(view, 'Second');
+    await press(view, 'Delete');
+    await drawn(view);
+    assert.deepEqual(await shownMarks(view), ['First part', 'Last part']);
+    assert.equal(await view.eval(() => document.activeElement.textContent), 'Last part');
+    await page.keyboard.press('v');
+    assert.equal(host.ops.at(-1).kind, 'deleteBookmark', 'letters are not for the tools here');
+    await undoAll(view, host, before);
+  }));
+
+  test('F15 the first bookmark of a file, from selected text; it is there in the Preview', edited('first.pdf', {}, async (view, host) => {
+    await view.page.click('.pdf-toolbar [aria-label="Outline"]');
+    assert.match(await text(view, '.pe-marks'), /No bookmarks yet/);
+    await markTool(view, 'Add a bookmark');
+    await press(view, 'Enter');
+    await drawn(view);
+    assert.deepEqual(await shownMarks(view), ['Page 1']);
+    await reopened(host);
+    await view.page.click('.pdf-modes [data-label="Preview"]');
+    await view.page.waitForFunction(() => !document.querySelector('.pe-layer') && document.querySelector('.pdf-outline-link')?.textContent === 'Page 1', { timeout: 10000 });
+    assert.equal(await view.eval(() => !!document.querySelector('.pe-marks')), false);
+  }, () => F.plain()));
+
+  test('F15 a bookmark to a web page opens it; other addresses of the file do nothing', edited('web.pdf', {}, async (view) => {
+    await view.page.click('.pdf-toolbar [aria-label="Outline"]');
+    assert.deepEqual(await shownMarks(view), ['Web', 'Bad', 'Script']);
+    for (const title of ['Bad', 'Script', 'Web']) await view.eval((title) => [...document.querySelectorAll('.pdf-outline-link')].find((a) => a.textContent === title).click(), title);
+    await view.settle();
+    assert.deepEqual((await view.posted('openLink')).map((m) => m.href), ['https://example.com/x']);
+  }, () => F.write([
+    '<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>', '<< /First 5 0 R /Last 7 0 R /Count 3 >>',
+    '<< /Title (Web) /Parent 4 0 R /Next 6 0 R /A << /S /URI /URI (https://example.com/x) >> >>', '<< /Title (Bad) /Parent 4 0 R /Prev 5 0 R /Next 7 0 R /A << /S /URI /URI (command:workbench.action.quit) >> >>', '<< /Title (Script) /Parent 4 0 R /Prev 6 0 R /A << /S /URI /URI (javascript:alert\\(1\\)) >> >>',
+  ])));
+
+  const row = (host, id) => `.pe-comment-part[data-part="${id}"]`;
+  test('F16 comments: list, search, filter, jump, answer, change, delete; undo', edited('talk.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    const { page } = view;
+    await tool(view, 'Add note');
+    await click(view, 300, 300);
+    await page.keyboard.type('My question');
+    await page.click('.pe-note .fv-btn:not(.fv-btn-secondary)');
+    await drawn(view);
+    await tool(view, 'Comments');
+    assert.match(await text(view, '.pe-comments'), /3 comments/);
+    assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.pe-comments-page')].map((x) => x.textContent)), ['Page 1', 'Page 2']);
+    const old = annots(host).find((a) => a.text === 'An old note');
+    // Jump with the keyboard.
+    await page.focus(`[data-go="${old.id}"]`);
+    await press(view, 'Enter');
+    await view.settle();
+    await page.waitForFunction((id) => document.querySelector(`.pe-annot[data-id="${id}"]`)?.getAttribute('aria-pressed') === 'true', {}, old.id);
+    assert.equal(await view.eval((id) => { const r = document.querySelector(`.pe-annot[data-id="${id}"]`).getBoundingClientRect(); return r.top > 0 && r.bottom < innerHeight; }, old.id), true);
+    assert.equal(await view.eval(() => !!document.querySelector('.pe-comment-on')), true);
+    // Answer.
+    await page.click(`${row(host, old.id)} [data-do="reply"]`);
+    await fill(view, '.pe-comment-name input', 'Boss');
+    await page.focus('.pe-comment-write textarea');
+    await page.keyboard.type('I agree\nwith you');
+    await press(view, 'Control+Enter');
+    await drawn(view);
+    const answer = annots(host).find((a) => a.replyTo);
+    assert.deepEqual([answer.replyTo, answer.author, answer.text], [old.id, 'Boss', 'I agree\nwith you']);
+    assert.match(await text(view, row(host, answer.id)), /Boss.*I agree/s);
+    assert.equal(await view.eval((id) => !!document.querySelector(`.pe-annot[data-id="${id}"]`), answer.id), false, 'an answer is not on the page');
+    // Change the answer.
+    await page.click(`${row(host, answer.id)} [data-do="edit"]`);
+    await fill(view, '.pe-comment-write textarea', 'Done');
+    await press(view, 'Control+Enter');
+    await drawn(view);
+    assert.equal(annots(host).find((a) => a.id === answer.id).text, 'Done');
+    await reopened(host);
+    // Search and filters.
+    await fill(view, '.pe-comments-search', 'done');
+    assert.match(await text(view, '.pe-comments'), /1 of 3 comments/);
+    await view.eval(() => { const s = document.querySelector('.pe-comments-search'); s.value = ''; s.dispatchEvent(new Event('input')); });
+    await page.select('.pe-comments [aria-label="Kind"]', 'highlight');
+    assert.match(await text(view, '.pe-comments'), /1 of 3 comments/);
+    await page.select('.pe-comments [aria-label="Kind"]', '');
+    await page.select('.pe-comments [aria-label="Author"]', '=Boss');
+    assert.match(await text(view, '.pe-comments'), /1 of 3 comments/);
+    await page.select('.pe-comments [aria-label="Author"]', '');
+    // Delete the thread.
+    await page.click(`${row(host, old.id)} [data-do="delete"]`);
+    await drawn(view);
+    assert.equal(annots(host).some((a) => a.id === old.id || a.id === answer.id), false);
+    assert.match(await text(view, '.pe-comments'), /2 comments/);
+    await undoAll(view, host, before);
+  }));
+
+  test('F16 Auto Save while an answer is typed: the box stays open with its focus, the text is saved', edited('talk.pdf', {}, async (view, host) => {
+    await tool(view, 'Comments');
+    const old = annots(host).find((a) => a.text === 'An old note');
+    await view.page.click(`${row(host, old.id)} [data-do="reply"]`);
+    await view.page.keyboard.type('Half');
+    await view.push({ type: 'flushRequest', id: 7 });
+    await view.settle();
+    assert.equal(annots(host).find((a) => a.replyTo)?.text, 'Half');
+    await view.page.keyboard.type(' and whole');
+    await press(view, 'Control+Enter');
+    await drawn(view);
+    assert.deepEqual(annots(host).filter((a) => a.replyTo).map((a) => a.text), ['Half and whole']);
+  }));
+
+  test('F17 several files at once: order, a bookmark for each, a picture as a page; a refused file keeps the list', edited('merge.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    await openPages(view);
+    const signed = F.write(['<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /SigFlags 3 >> >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Annots [4 0 R] >>', '<< /Type /Annot /Subtype /Widget /FT /Sig /T (s) /Rect [0 0 1 1] /V << /Type /Sig /ByteRange [0 1 2 3] /Contents <00> >> >>']);
+    await giveFiles(view, [['one.pdf', F.plain()], ['photo.png', PNG], ['signed.pdf', signed]], () => pageTool(view, 'Insert pages'), async () => {
+    await view.page.waitForSelector('.pe-file-row');
+    const names = () => view.eval(() => [...document.querySelectorAll('.pe-file-name')].map((x) => x.textContent));
+    assert.deepEqual(await names(), ['one.pdf', 'photo.png', 'signed.pdf']);
+    await view.page.click('[aria-label="Move photo.png up"]');
+    await view.page.select('.pe-dialog [aria-label="Page of a picture"]', '595 842');
+    await okay(view);
+    await view.page.waitForFunction(() => /signed\.pdf/.test(document.querySelector('.pe-dialog-error')?.textContent ?? ''), { timeout: 10000 });
+    assert.equal(host.ops.length, 0);
+    assert.deepEqual(await names(), ['photo.png', 'one.pdf', 'signed.pdf']);
+    await view.page.click('[aria-label="Leave signed.pdf out"]');
+    await okay(view);
+    await view.page.waitForFunction(() => document.querySelectorAll('.pe-thumb-item').length === 7);
+    });
+    await drawn(view);
+    assert.equal(host.ops.length, 1, 'one step');
+    const model = host.engine.model();
+    assert.deepEqual(model.pages.slice(1, 3).map((p) => p.box), [[0, 0, 595, 842], [0, 0, 300, 400]]);
+    assert.deepEqual(model.bookmarks.map((b) => b.title), ['First part', 'photo', 'one', 'Last part']);
+    await reopened(host);
+    await undoAll(view, host, before);
+  }));
+
+  test('F17 split: every few pages, by numbers, by bookmarks; the host gets the parts', edited('split.pdf', {}, async (view, host) => {
+    const ids = host.engine.model().pages.map((p) => p.id);
+    await openPages(view);
+    const open = async () => {
+      await pageTool(view, 'More');
+      await view.eval(() => [...document.querySelectorAll('.pe-menu [role="menuitem"]')].find((b) => b.textContent.includes('Split')).click());
+      await view.page.waitForSelector('.pe-dialog');
+    };
+    await open();
+    await fill(view, '.pe-dialog [aria-label="Pages in each file"]', '2');
+    assert.match(await text(view, '.pe-dialog'), /3 new files/);
+    await okay(view);
+    await open();
+    await view.page.select('.pe-dialog [aria-label="Split"]', 'ranges');
+    await fill(view, '.pe-dialog [aria-label="Pages of the files"]', '1-9');
+    assert.equal(await view.eval(() => document.querySelector('.pe-dialog-buttons .fv-btn').disabled), true);
+    await fill(view, '.pe-dialog [aria-label="Pages of the files"]', '5, 1-3');
+    await okay(view);
+    await open();
+    await view.page.select('.pe-dialog [aria-label="Split"]', 'marks');
+    await okay(view);
+    await view.settle();
+    assert.deepEqual(host.split, [
+      [{ pages: ids.slice(0, 2) }, { pages: ids.slice(2, 4) }, { pages: ids.slice(4) }],
+      [{ pages: [ids[4]] }, { pages: ids.slice(0, 3) }],
+      [{ pages: ids.slice(0, 4), title: 'First part' }, { pages: ids.slice(4), title: 'Last part' }],
+    ]);
+    assert.equal(host.ops.length, 0);
+  }));
+
+  test('F18 crop: with a box on the page and with numbers; what is hidden is said; the whole page again; undo', edited('crop.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    await view.page.focus('.pdf-container');
+    await press(view, 'c');
+    await drag(view, [60, 760], [500, 400]);
+    await view.page.waitForSelector('.pe-dialog');
+    assert.match(await text(view, '.pe-dialog'), /only hides.*stays in the file/s);
+    await okay(view);
+    await view.page.waitForFunction(() => window.__posted.some((m) => m.type === 'edit'));
+    await drawn(view);
+    near(host.engine.model().pages[0].box, [60, 400, 500, 760]);
+    // The page is drawn cropped, and the overlay stands on it: a field in the cut part is gone, the others can be used.
+    const size = await view.eval(() => { const p = document.querySelector('.pdfViewer .page').getBoundingClientRect(); const o = document.querySelector('.pe-page').getBoundingClientRect(); return [p.width / p.height, o.width / o.height]; });
+    near(size, [440 / 360, 440 / 360], 0.05);
+    await view.page.click(`${field(host, 'agree').sel} input`);
+    await drawn(view);
+    assert.equal(field(host, 'agree').value, 'Yes');
+    await openPages(view);
+    await thumb(view, 1);
+    await pageTool(view, 'More');
+    await view.eval(() => [...document.querySelectorAll('.pe-menu [role="menuitem"]')].find((b) => b.textContent.includes('whole page')).click());
+    await drawn(view);
+    assert.deepEqual(host.engine.model().pages[0].box, [0, 0, 612, 792]);
+    await pageTool(view, 'More');
+    await view.eval(() => [...document.querySelectorAll('.pe-menu [role="menuitem"]')].find((b) => b.textContent.includes('Crop')).click());
+    await view.page.waitForSelector('.pe-dialog');
+    await fill(view, '.pe-dialog [aria-label="Top, millimetres"]', '25.4');
+    await fill(view, '.pe-dialog [aria-label="Pages"]', '1-2');
+    await okay(view);
+    await drawn(view);
+    near(host.engine.model().pages[1].box, [0, 0, 612, 720], 0.5);
+    await reopened(host);
+    await undoAll(view, host, before);
+  }));
+
+  test('F19 make fields: text, check box, dropdown, signature; fill in, move, resize, change, delete; undo', edited('make.pdf', {}, async (view, host) => {
+    const before = await host.bytes();
+    const { page } = view;
+    const own = () => host.engine.model().contents.flatMap((c) => c.fields).filter((f) => f.own);
+    await choose(view, 'Make form fields', 'Text field');
+    await drag(view, [300, 340], [460, 316]);
+    await page.waitForSelector('.pe-dialog');
+    await fill(view, '.pe-dialog [aria-label="Name"]', 'name');
+    await okay(view);
+    assert.match(await text(view, '.pe-dialog-error'), /already/);
+    await fill(view, '.pe-dialog [aria-label="Name"]', 'City');
+    await okay(view);
+    await sent(view, 1);
+    assert.deepEqual(own().map((f) => [f.name, f.type]), [['City', 'text']]);
+    near(own()[0].boxes[0].rect, [300, 316, 460, 340]);
+    await page.waitForSelector('.pe-annot-field[aria-pressed="true"]');
+    // Move with the mouse and the keys.
+    await drag(view, [380, 328], [380, 278]);
+    await sent(view, 2);
+    near(own()[0].boxes[0].rect, [300, 266, 460, 290]);
+    await press(view, 'ArrowRight');
+    await sent(view, 3);
+    near(own()[0].boxes[0].rect, [301, 266, 461, 290], 1);
+    const handle = await view.eval(() => { const r = document.querySelector('.pe-handle-se').getBoundingClientRect(); return [r.left + 5, r.top + 5]; });
+    await page.mouse.move(...handle);
+    await page.mouse.down();
+    await page.mouse.move(handle[0] + 40, handle[1] + 10, { steps: 4 });
+    await page.mouse.up();
+    await sent(view, 4);
+    assert.ok(own()[0].boxes[0].rect[2] > 480);
+    // The other kinds: a click, and without a mouse.
+    await choose(view, 'Make form fields', 'Check box');
+    await click(view, 300, 220);
+    await page.waitForSelector('.pe-dialog');
+    await okay(view);
+    await sent(view, 5);
+    await choose(view, 'Make form fields', 'Dropdown');
+    await click(view, 380, 180);
+    await page.waitForSelector('.pe-dialog');
+    await okay(view);
+    assert.match(await text(view, '.pe-dialog-error'), /at least one/);
+    await page.focus('.pe-dialog textarea');
+    await page.keyboard.type('Tea');
+    await press(view, 'Enter');
+    await page.keyboard.type('Coffee');
+    await okay(view);
+    await sent(view, 6);
+    await choose(view, 'Make form fields', 'signature');
+    await page.focus('.pdf-container');
+    await press(view, 'Enter');
+    await page.waitForSelector('.pe-dialog');
+    assert.match(await text(view, '.pe-dialog'), /cannot sign/);
+    await okay(view);
+    await sent(view, 7);
+    assert.deepEqual(own().map((f) => f.type), ['text', 'check', 'combo', 'signature']);
+    // Fill them in.
+    await page.focus('.pdf-container');
+    await press(view, 'Escape');
+    assert.equal(await view.eval(() => document.querySelectorAll('.pe-annot-field').length), 0);
+    await page.click(`${field(host, 'City').sel} input`);
+    await page.keyboard.type('சென்னை');
+    await press(view, 'Tab');
+    await sent(view, 8);
+    await page.click(`${field(host, 'Check 1').sel} input`);
+    await page.select(`${field(host, 'Choice 1').sel} select`, 'Coffee');
+    await sent(view, 10);
+    assert.deepEqual(own().map((f) => f.value).slice(0, 3), ['சென்னை', 'Yes', 'Coffee']);
+    await reopened(host);
+    // Change: only fields made here are offered.
+    await choose(view, 'Make form fields', 'Move or change');
+    assert.equal(await view.eval(() => document.querySelectorAll('.pe-annot-field').length), 4);
+    await page.focus(`.pe-annot[data-id="${own()[0].id}"]`);
+    await press(view, 'Enter');
+    await press(view, 'Enter');
+    await page.waitForSelector('.pe-dialog');
+    await fill(view, '.pe-dialog [aria-label="Name"]', 'Town');
+    await page.click('.pe-dialog .pe-check:last-child input');
+    await okay(view);
+    await sent(view, 11);
+    assert.deepEqual([own()[0].name, own()[0].multiline, own()[0].value], ['Town', true, 'சென்னை']);
+    await page.focus('.pdf-container');
+    await press(view, 'Delete');
+    await sent(view, 12);
+    assert.equal(own().length, 3);
+    await reopened(host);
+    await undoAll(view, host, before);
+  }));
+
+  test('F15 to F19 fit in a narrow window; every button has a name and a tooltip', edited('narrow.pdf', { width: 360, height: 700 }, async (view, host) => {
+    const wide = () => view.eval(() => [...document.querySelectorAll('.pe-dialog, .pe-dialog *, .pe-comments:not([hidden]) *, .pdf-sidebar:not([hidden]) *')].filter((el) => { const r = el.getBoundingClientRect(); return r.width && (r.left < -0.5 || r.right > innerWidth + 0.5); }).length);
+    for (const item of ['Text field', 'Dropdown', 'signature']) {
+      await choose(view, 'Make form fields', item);
+      await view.page.focus('.pdf-container');
+      await press(view, 'Enter');
+      await view.page.waitForSelector('.pe-dialog');
+      assert.equal(await wide(), 0, item);
+      await press(view, 'Escape');
+    }
+    await view.page.focus('.pdf-container');
+    await press(view, 'Escape');
+    await press(view, 'c');
+    await view.page.focus('.pdf-container');
+    await press(view, 'Enter');
+    await view.page.waitForSelector('.pe-dialog');
+    assert.equal(await wide(), 0, 'crop');
+    await press(view, 'Escape');
+    await tool(view, 'Comments');
+    assert.equal(await wide(), 0, 'comments');
+    await view.eval(() => document.querySelector('.pdf-toolbar [aria-label="Outline"]').click());
+    assert.equal(await view.eval(() => document.querySelector('.pe-comments').hidden), true, 'one panel at a time');
+    assert.equal(await wide(), 0, 'bookmarks');
+    assert.equal(await view.eval(() => [...document.querySelectorAll('.pe-tools button, .pe-marks button, .pe-comments button')].filter((b) => !b.getAttribute('aria-label') || (!b.title && !b.dataset.go)).length), 0);
+    assert.equal(host.ops.length, 0);
   }));
 
   test('back to Preview: the page shows the changes, at the same place', edited('back.pdf', {}, async (view, host) => {

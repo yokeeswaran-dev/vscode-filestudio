@@ -151,6 +151,70 @@ suite('pdf editing', () => {
     assert.equal(Buffer.compare(fs.readFileSync(file), saved), 0);
   });
 
+  test('bookmarks with their keys, an answer, a cropped page, a new field; save; undo of VS Code', async () => {
+    const { uri, file, t, drawn, bytes } = await open('pdf-part4.pdf');
+    const marks = () => t.eval(() => [...document.querySelectorAll('.pdf-outline-link')].map((a) => a.textContent));
+    await t.click('.pdf-toolbar button', 'Outline');
+    await t.eval(() => document.querySelector('.pdf-outline-link').focus());
+    await t.click('.pe-marks button', 'Add a bookmark for this place');
+    await t.type('Mine');
+    await t.press('Enter');
+    await h.waitFor(async () => (await marks()).join() === 'First part,Mine,Last part', { message: 'the bookmark' });
+    await t.press('Alt+ArrowDown');
+    await h.waitFor(async () => (await marks()).join() === 'First part,Last part,Mine', { message: 'Alt+Down' });
+    await t.press('Alt+ArrowRight');
+    await h.waitFor(() => t.eval(() => !!document.querySelector('.pdf-outline-list .pdf-outline-list')), { message: 'Alt+Right' });
+    await t.press('F2');
+    await t.type('Ours');
+    await t.press('Enter');
+    await h.waitFor(async () => (await marks()).join() === 'First part,Last part,Ours', { message: 'F2' });
+    await t.click('.pe-tools button', 'Comments');
+    await t.click('.pe-comment [data-do="reply"]', 'Answer');
+    await t.type('I see');
+    await t.press('Control+Enter');
+    await h.waitFor(() => t.eval(() => /I see/.test(document.querySelector('.pe-comment-answer')?.textContent ?? '')), { message: 'the answer' });
+    await t.click('.pe-tools button', 'Make form fields');
+    await t.click('.pe-menu [role^="menuitem"]', 'Check box');
+    await t.clickAt(await t.eval(() => {
+      const r = document.querySelector('.pe-page').getBoundingClientRect();
+      return { cx: r.left + 0.8 * r.width, cy: r.top + 0.2 * r.width };
+    }));
+    await t.need('box', '.pe-dialog');
+    await t.press('Enter');
+    await t.need('box', '.pe-annot-field');
+    await drawn();
+    await t.press('Escape');
+    await t.press('Escape');
+    await t.press('c');
+    await t.press('Enter');
+    await t.need('box', '.pe-dialog');
+    await t.type('10');
+    await t.press('Enter');
+    await h.waitFor(() => t.eval(() => !document.querySelector('.pe-dialog')), { message: 'the crop' });
+    await drawn();
+    await h.save();
+    await h.waitFor(() => !h.isDirty(uri), { message: 'the save' });
+    const lib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const task = lib.getDocument({ data: new Uint8Array(fs.readFileSync(file)), verbosity: 0, stopAtErrors: true });
+    const doc = await task.promise;
+    try {
+      const outline = await doc.getOutline();
+      assert.deepEqual(outline.map((o) => [o.title, o.items.map((i) => i.title)]), [['First part', []], ['Last part', ['Ours']]]);
+      const page = await doc.getPage(1);
+      assert.ok(Math.abs(page.view[0] - 28.35) < 0.1, String(page.view));
+      assert.ok((await page.getAnnotations()).some((a) => a.fieldName === 'Check 1' && a.checkBox));
+      const all = (await Promise.all([1, 2].map(async (n) => (await doc.getPage(n)).getAnnotations({ intent: 'any' })))).flat();
+      assert.equal(all.find((a) => a.inReplyTo)?.contentsObj.str, 'I see');
+    } finally {
+      await task.destroy();
+    }
+    for (let i = 0; i < 7; i++) await h.undo(); // add, down, right, rename, answer, field, crop
+    await h.save();
+    await h.waitFor(() => fs.readFileSync(file).length === bytes.length, { message: 'undo of everything' });
+    assert.equal(Buffer.compare(fs.readFileSync(file), bytes), 0);
+    assert.deepEqual(await t.eval(() => window.__csp), []);
+  });
+
   test('arrow, stamp, link, a copy of a page, page numbers: save; undo of VS Code', async () => {
     const { uri, file, t, drawn } = await open('pdf-more.pdf');
     const at = (x, y) => t.eval((x, y) => {

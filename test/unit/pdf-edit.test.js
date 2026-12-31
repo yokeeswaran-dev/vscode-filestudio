@@ -816,3 +816,234 @@ test('a page whose content closes more than it opened, or that cannot be read, g
     assert.ok(run(engine, { ...op, pages: [a] }));
   }
 });
+
+// ----- bookmarks, answers, files, crop, making fields -----
+
+/** The bookmarks as pdf.js reads them: [title, bold, page index, place, children]. */
+const outline = (bytes) =>
+  seen(bytes, async (doc) => {
+    const walk = async (items) => {
+      const out = [];
+      for (const item of items ?? []) {
+        const dest = typeof item.dest === 'string' ? await doc.getDestination(item.dest) : item.dest;
+        out.push([item.title, item.bold, dest ? await doc.getPageIndex(dest[0]) : (item.url ?? null), dest ? dest.slice(2) : null, await walk(item.items)]);
+      }
+      return out;
+    };
+    return walk(await doc.getOutline());
+  });
+const names = (list) => list.map(([title, , , , kids]) => (kids.length ? [title, names(kids)] : title));
+
+test('bookmarks: read, add, rename, move, point to another place, delete; one step each', async () => {
+  const base = F.rich();
+  const engine = await open(base);
+  const model = engine.model();
+  const [first, last] = model.bookmarks;
+  assert.deepEqual(model.bookmarks, [
+    { id: '6R', title: 'First part', level: 0, to: model.pages[0].id, view: ['Fit'] },
+    { id: '7R', title: 'Last part', level: 0, to: model.pages[4].id, view: ['XYZ', 0, 700, 0] },
+  ]);
+  const add = run(engine, { kind: 'addBookmark', title: ' Ünder (1)\n ', page: model.pages[1].id, at: [10, 500], parent: first.id, before: null });
+  const mine = add.change.bookmarks[1];
+  assert.deepEqual([mine.title, mine.level, mine.to, mine.view], ['Ünder (1)', 1, model.pages[1].id, ['XYZ', 10, 500, null]]);
+  run(engine, { kind: 'changeBookmark', id: last.id, title: '最後' });
+  assert.deepEqual(await outline(await save(engine, base)), [['First part', false, 0, [], [['Ünder (1)', false, 1, [10, 500, null], []]]], ['最後', false, 4, [0, 700, 0], []]]);
+  run(engine, { kind: 'moveBookmark', id: last.id, parent: mine.id, before: null });
+  assert.deepEqual(names(await outline(await save(engine, base))), [['First part', [['Ünder (1)', ['最後']]]]]);
+  assert.throws(() => run(engine, { kind: 'moveBookmark', id: first.id, parent: last.id, before: null }), /below itself/);
+  assert.throws(() => run(engine, { kind: 'moveBookmark', id: first.id, parent: first.id, before: null }), /below itself/);
+  assert.equal(run(engine, { kind: 'moveBookmark', id: mine.id, parent: first.id, before: mine.id }), null);
+  run(engine, { kind: 'moveBookmark', id: mine.id, parent: null, before: first.id });
+  run(engine, { kind: 'changeBookmark', id: mine.id, page: model.pages[2].id, at: [0, 300] });
+  assert.deepEqual(names(await outline(await save(engine, base))), [['Ünder (1)', ['最後']], 'First part']);
+  const step = run(engine, { kind: 'deleteBookmark', id: mine.id });
+  assert.deepEqual(step.change.bookmarks.map((b) => b.title), ['First part']);
+  assert.deepEqual(step.change.contents, []);
+  const bytes = await save(engine, base);
+  assert.deepEqual(names(await outline(bytes)), ['First part']);
+  run(engine, { kind: 'deleteBookmark', id: first.id });
+  assert.deepEqual(await outline(await save(engine, base)), []);
+  engine.undo(step);
+  // A page that is gone: its bookmark stays and says so.
+  const again = await open(bytes);
+  const gone = run(again, { kind: 'deletePages', pages: [model.pages[0].id] });
+  assert.equal(gone.change.bookmarks[0].to, undefined);
+});
+
+test('bookmarks: the first one of a file without any; closed ones stay closed; wrong ops', async () => {
+  const base = F.plain();
+  const engine = await open(base);
+  const page = engine.model().pages[0].id;
+  const add = (title, parent = null) => run(engine, { kind: 'addBookmark', title, page, at: [0, 400], parent, before: null }).change.bookmarks.find((b) => b.title === title).id;
+  const a = add('A');
+  add('B', a);
+  assert.deepEqual(names(await outline(await save(engine, base))), [['A', ['B']]]);
+  for (const op of [
+    { kind: 'addBookmark', title: ' ', page, at: [0, 0], parent: null, before: null }, { kind: 'addBookmark', title: 'x', page, at: [0, Infinity], parent: null, before: null },
+    { kind: 'addBookmark', title: 'x', page: '99R', at: [0, 0], parent: null, before: null }, { kind: 'addBookmark', title: 'x', page, at: [0, 0], parent: '99R', before: null },
+    { kind: 'changeBookmark', id: a, page }, { kind: 'deleteBookmark', id: page }, { kind: 'moveBookmark', id: a, parent: null }, { kind: 'addBookmark', title: 'x'.repeat(1001), page, at: [0, 0], parent: null, before: null },
+  ]) assert.throws(() => run(engine, op), { name: 'EngineRefusal' });
+
+  // Counts of closed bookmarks: negative = the number that would show.
+  const list = ['<< /Type /Catalog /Pages 2 0 R /Outlines 4 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>', '<< /First 5 0 R /Last 5 0 R /Count 1 >>', '<< /Title (Top) /Parent 4 0 R /First 6 0 R /Last 6 0 R /Count -1 /F 2 /A << /S /URI /URI (https://example.com/) >> >>', '<< /Title (Low) /Parent 5 0 R /Dest [0 /Fit] >>'];
+  const closed = await open(F.write(list));
+  assert.deepEqual(closed.model().bookmarks, [{ id: '5R', title: 'Top', level: 0, href: 'https://example.com/', closed: true, bold: true }, { id: '6R', title: 'Low', level: 1, to: '3R', view: ['Fit'] }]);
+  run(closed, { kind: 'addBookmark', title: 'New', page: '3R', at: [0, 9], parent: '5R', before: '6R' });
+  const text = Buffer.from(await save(closed, F.write(list))).toString('latin1');
+  assert.match(text, /5 0 obj[^>]*\/Count -2/);
+  assert.equal(closed.model().bookmarks[0].closed, true);
+
+  // Bookmarks that go in a circle: not changed, everything else can be.
+  const ring = F.write([...list.slice(0, 5), '<< /Title (Low) /Parent 5 0 R /Next 5 0 R >>']);
+  const locked = await open(ring);
+  assert.match(locked.model().bookmarksLocked, /errors/);
+  assert.throws(() => run(locked, { kind: 'deleteBookmark', id: '6R' }), (err) => err.code === 'blocked');
+  assert.ok(run(locked, { kind: 'rotatePages', pages: ['3R'], by: 90 }));
+  await save(locked, ring);
+});
+
+test('answers to comments: in the thread, hidden on the page as in Acrobat, changed and deleted', async () => {
+  const base = F.rich();
+  const engine = await open(base);
+  const [, two] = engine.model().contents;
+  const note = two.annots.find((a) => a.type === 'note');
+  const link = run(engine, { kind: 'addLink', page: two.id, rect: [10, 10, 60, 20], href: 'https://example.com/' }).change.contents[0].annots.at(-1);
+  const step = run(engine, { kind: 'addReply', id: note.id, text: 'Yes', author: 'Boss', date: 1e12 });
+  const reply = step.change.contents[0].annots.at(-1);
+  assert.deepEqual([reply.type, reply.text, reply.replyTo, reply.author, reply.hidden], ['note', 'Yes', note.id, 'Boss', true]);
+  const second = run(engine, { kind: 'addReply', id: reply.id, text: 'Good', author: 'A' }).change.contents[0].annots.at(-1);
+  assert.equal(second.replyTo, note.id, 'an answer to an answer hangs on the first comment');
+  assert.throws(() => run(engine, { kind: 'addReply', id: link.id, text: 'x' }), /cannot have an answer/);
+  assert.equal(run(engine, { kind: 'addReply', id: note.id, text: '  ' }), null);
+  run(engine, { kind: 'changeAnnot', id: reply.id, text: 'Yes, please' });
+  const bytes = await save(engine, base);
+  const found = await seen(bytes, async (doc) => (await doc.getPage(2)).getAnnotations({ intent: 'any' }));
+  assert.deepEqual(found.filter((a) => a.inReplyTo).map((a) => [a.contentsObj.str, a.inReplyTo, a.replyType, a.titleObj.str]), [['Yes, please', note.id, 'R', 'Boss'], ['Good', note.id, 'R', 'A']]);
+  const gone = run(engine, { kind: 'deleteAnnots', ids: [note.id] });
+  assert.equal(gone.change.contents[0].annots.some((a) => a.replyTo), false, 'the answers go with their comment');
+});
+
+test('several files as pages in one step: PDFs with their bookmarks, pictures, bookmarks for each file', async () => {
+  const base = F.rich({ pages: 3 });
+  const engine = await open(base);
+  const ids = engine.model().pages.map((p) => p.id);
+  const pdf = (bytes, name) => ({ type: 'pdf', name, data: new Uint8Array(bytes) });
+  const step = run(engine, { kind: 'insertFiles', files: [pdf(F.rich({ layout: 'stream', pages: 3 }), 'other.pdf'), { type: 'picture', name: 'wide.png', data: png(200, 100) }, pdf(F.plain(), 'plain.pdf')], before: ids[1], size: null, margin: 0, bookmarks: true });
+  assert.equal(step.change.pages.length, 8);
+  assert.deepEqual(step.change.pages.map((p) => p.box.slice(2)), [[612, 792], [612, 792], [612, 792], [400, 300], [150, 75], [300, 400], [612, 792], [400, 300]]);
+  const bytes = await save(engine, base);
+  const marks = await outline(bytes);
+  assert.deepEqual(names(marks), ['First part', ['other', ['First part', 'Last part']], 'wide', 'plain', 'Last part']);
+  assert.deepEqual(marks.map((m) => m[2]), [0, 1, 4, 5, 7]);
+  assert.deepEqual(marks[1][4].map((m) => [m[2], m[3]]), [[1, []], [3, [0, 700, 0]]]);
+  assert.ok((await drawn(bytes, 5)) > 3);
+  engine.undo(step);
+  assert.equal(engine.model().pages.length, 3);
+  const fitted = run(engine, { kind: 'insertFiles', files: [{ type: 'picture', name: 'wide.png', data: png(2000, 100) }], before: null, size: [595, 842], margin: 36, bookmarks: false });
+  assert.deepEqual(fitted.change.pages.at(-1).box, [0, 0, 842, 595]);
+  assert.equal(fitted.change.bookmarks.length, 2);
+  // A picture with more pixels than a page has points does not make a huge page.
+  assert.deepEqual(run(engine, { kind: 'insertFiles', files: [{ type: 'picture', name: 'l.png', data: png(3000, 30) }], before: null, size: null, margin: 0, bookmarks: false }).change.pages.at(-1).box.slice(2), [1191, 11.91]);
+});
+
+test('a merge with a file that is signed, encrypted, damaged or no PDF is refused whole, with its name', async () => {
+  const engine = await open(F.rich());
+  const before = JSON.stringify(engine.model());
+  const good = { type: 'pdf', name: 'good.pdf', data: new Uint8Array(F.plain()) };
+  const signed = F.write(['<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /SigFlags 3 >> >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>', '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Annots [4 0 R] >>', '<< /Type /Annot /Subtype /Widget /FT /Sig /T (s) /Rect [0 0 1 1] /V << /Type /Sig /Filter /X /ByteRange [0 1 2 3] /Contents <00> >> >>']);
+  for (const [name, data] of [['signed.pdf', signed], ['locked.pdf', F.plain({ trailer: '/Encrypt << /Filter /Standard >>' })], ['cut.pdf', F.rich().subarray(0, 900)], ['text.pdf', Buffer.from('hello')]]) {
+    assert.throws(() => run(engine, { kind: 'insertFiles', files: [good, { type: 'pdf', name, data: new Uint8Array(data) }], before: null, size: null, margin: 0, bookmarks: true }), (err) => err.code === 'blocked' && err.message.includes(name));
+  }
+  assert.throws(() => run(engine, { kind: 'insertFiles', files: [good, { type: 'picture', name: 'bad.png', data: new Uint8Array(20) }], before: null, size: null, margin: 0, bookmarks: true }), /bad\.png/);
+  assert.equal(JSON.stringify(engine.model()), before);
+});
+
+test('crop: as the reader sees the page, turned pages too; hidden, not removed; taken away again', async () => {
+  const base = F.rich();
+  const engine = await open(base);
+  const [one, , , turned] = engine.model().pages;
+  const step = run(engine, { kind: 'cropPages', pages: [one.id, turned.id], margins: [10, 20, 30, 40] });
+  assert.deepEqual([step.change.pages[0].box, step.change.pages[0].cropped], [[10, 40, 582, 772], true]);
+  // Turned by 90: the reader's left side is the bottom of the paper.
+  assert.deepEqual(step.change.pages[3].box, [20, 10, 572, 762]);
+  assert.equal(step.change.pages[1].cropped, undefined);
+  const bytes = await save(engine, base);
+  await seen(bytes, async (doc) => {
+    assert.deepEqual((await doc.getPage(1)).view, [10, 40, 582, 772]);
+    assert.equal((await (await doc.getPage(1)).getTextContent()).items[0].str, 'Page 1 needle', 'the text is still in the file');
+  });
+  run(engine, { kind: 'cropPages', pages: [one.id], margins: [5, 0, 0, 0] });
+  assert.deepEqual(engine.model().pages[0].box, [15, 40, 582, 772]);
+  assert.throws(() => run(engine, { kind: 'cropPages', pages: [one.id], margins: [300, 0, 300, 0] }), /too small/);
+  assert.throws(() => run(engine, { kind: 'cropPages', pages: [one.id], margins: [-1, 0, 0, 0] }), { name: 'EngineRefusal' });
+  assert.equal(run(engine, { kind: 'cropPages', pages: [one.id], margins: [0, 0, 0, 0] }), null);
+  run(engine, { kind: 'uncropPages', pages: engine.model().pages.map((p) => p.id) });
+  assert.ok(engine.model().pages.every((p) => !p.cropped));
+  assert.deepEqual(engine.model().pages[0].box, [0, 0, 612, 792]);
+  assert.equal(run(engine, { kind: 'uncropPages', pages: [one.id] }), null);
+  // A crop box that comes from the page tree.
+  const tree = F.write(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 /CropBox [50 50 200 200] >>', '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>']);
+  const other = await open(tree);
+  assert.equal(other.model().pages[0].cropped, true);
+  run(other, { kind: 'uncropPages', pages: ['3R'] });
+  assert.deepEqual((await seen(await save(other, tree), async (doc) => (await doc.getPage(1)).view)), [0, 0, 300, 300]);
+});
+
+for (const [title, make] of [['with a form', () => F.rich()], ['without a form', () => F.plain()]]) {
+  test(`making form fields in a file ${title}: text, check box, dropdown, signature place; filled in, changed, moved, deleted`, async () => {
+    const base = make();
+    let engine = await open(base);
+    const page = engine.model().pages[0].id;
+    const old = engine.model().contents[0]?.fields.length ?? 0;
+    const add = (type, y, more = {}) => run(engine, { kind: 'addField', page, type, rect: [50, y, 200, y + 24], name: `my ${type}`, ...more }).change.contents[0].fields.at(-1);
+    const text = add('text', 300, { label: 'Your name', required: true });
+    const check = run(engine, { kind: 'addField', page, type: 'check', rect: [50, 250, 64, 264], name: 'my check' }).change.contents[0].fields.at(-1);
+    const combo = add('combo', 200, { options: ['Tea', 'Coffee'], size: 0 });
+    const sign = add('signature', 100);
+    assert.deepEqual([text, check, combo, sign].map((f) => [f.type, f.own, f.locked]), [['text', true, undefined], ['check', true, undefined], ['combo', true, undefined], ['signature', true, sign.locked]]);
+    assert.deepEqual([text.required, text.label, combo.options.map((o) => o.value)], [true, 'Your name', ['Tea', 'Coffee']]);
+    run(engine, { kind: 'setField', id: text.id, value: 'Asha' });
+    run(engine, { kind: 'setField', id: check.boxes[0].id, value: true });
+    run(engine, { kind: 'setField', id: combo.id, value: 'Coffee' });
+    let bytes = await save(engine, base);
+    const seenFields = (await annots(bytes)).filter((a) => a.fieldName?.startsWith('my '));
+    assert.deepEqual(seenFields.map((a) => [a.fieldName, a.fieldType, a.fieldValue]), [['my text', 'Tx', 'Asha'], ['my check', 'Btn', 'Yes'], ['my combo', 'Ch', ['Coffee']], ['my signature', 'Sig', null]]);
+    assert.ok((await drawn(bytes)) > 10);
+    assert.doesNotMatch(Buffer.from(bytes.subarray(base.length)).toString('latin1'), /NeedAppearances|SigFlags/);
+
+    // The file is opened again: the fields are still ours.
+    engine = await open(bytes);
+    const fields = engine.model().contents[0].fields;
+    assert.deepEqual(fields.filter((f) => f.own).map((f) => f.name), ['my text', 'my check', 'my combo', 'my signature']);
+    for (const op of [{ name: 'my check' }, { name: 'a.b' }, { name: '' }]) assert.throws(() => run(engine, { kind: 'changeField', id: text.id, ...op }), { name: 'EngineRefusal' });
+    if (old) {
+      const other = fields.find((f) => !f.own);
+      assert.throws(() => run(engine, { kind: 'deleteFields', ids: [other.id] }), /another program/);
+      assert.throws(() => run(engine, { kind: 'moveFields', ids: [other.id], dx: 1, dy: 1 }), /another program/);
+      assert.throws(() => run(engine, { kind: 'addField', page, type: 'text', rect: [0, 0, 50, 20], name: 'name' }), /already/);
+    }
+    run(engine, { kind: 'changeField', id: text.id, name: 'new name', label: '', required: false, multiline: true, size: 9, rect: [60, 300, 260, 360] });
+    run(engine, { kind: 'changeField', id: combo.id, options: ['Tea', 'Water'] });
+    run(engine, { kind: 'changeField', id: check.id, rect: [50, 250, 80, 280] });
+    run(engine, { kind: 'moveFields', ids: [text.id, sign.id], dx: 5, dy: -5 });
+    const now = Object.fromEntries(engine.model().contents[0].fields.map((f) => [f.id, f]));
+    assert.deepEqual([now[text.id].name, now[text.id].label, now[text.id].required, now[text.id].multiline, now[text.id].value, now[text.id].boxes[0].rect], ['new name', undefined, undefined, true, 'Asha', [65, 295, 265, 355]]);
+    assert.deepEqual([now[combo.id].value, now[combo.id].options.length, now[check.id].value], ['', 2, 'Yes']);
+    const again = await save(engine, bytes);
+    assert.ok((await drawn(again)) > 8);
+    const step = run(engine, { kind: 'deleteFields', ids: [text.id, check.id, combo.id, sign.id] });
+    assert.equal(step.change.contents[0].fields.length, old);
+    const left = await save(engine, bytes);
+    const boxes = async (file) => (await annots(file)).filter((a) => a.fieldType).map((a) => a.id);
+    assert.deepEqual(await boxes(left), await boxes(base), 'only the boxes of the original file are left');
+  });
+}
+
+test('making form fields: what is not possible says why', async () => {
+  const engine = await open(F.plain());
+  const page = engine.model().pages[0].id;
+  const op = { kind: 'addField', page, type: 'text', rect: [10, 10, 100, 30], name: 'a' };
+  for (const more of [{ type: 'button' }, { rect: [900, 900, 950, 950] }, { name: 'x'.repeat(201) }, { type: 'combo' }, { type: 'combo', options: ['a', 'a'] }, { type: 'combo', options: [''] }, { size: 999 }]) assert.throws(() => run(engine, { ...op, ...more }), { name: 'EngineRefusal' });
+  run(engine, op);
+  assert.throws(() => run(engine, op), /already/);
+});

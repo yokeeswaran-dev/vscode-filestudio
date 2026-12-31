@@ -34,7 +34,9 @@ function randomOp(rnd, model, other) {
   const fields = model.contents.flatMap((c) => c.fields);
   const annot = pick(all);
   const text = pick(WORDS);
-  switch (Math.floor(rnd() * 21)) {
+  const mark = pick(model.bookmarks);
+  const own = pick(fields.filter((f) => f.own));
+  switch (Math.floor(rnd() * 30)) {
     case 0:
     case 1: {
       const f = pick(fields);
@@ -82,6 +84,23 @@ function randomOp(rnd, model, other) {
       return pages.length ? { kind: 'addWatermark', pages, text: pick(['DRAFT', 'été (1)']), color, opacity: 0.2, diagonal: rnd() < 0.5, scale: between(0.2, 1) } : null;
     case 20:
       return rnd() < 0.5 ? { kind: 'removeMarks', what: pick(['numbers', 'watermark']) } : null;
+    case 21:
+      return { kind: 'addBookmark', title: pick(WORDS), page: page.id, at: [x, y], parent: rnd() < 0.5 ? null : (mark?.id ?? null), before: null };
+    case 22:
+      return mark && { kind: 'moveBookmark', id: mark.id, parent: rnd() < 0.4 ? null : pick(model.bookmarks).id, before: rnd() < 0.5 ? null : pick(model.bookmarks).id };
+    case 23:
+      return mark && (rnd() < 0.3 ? { kind: 'deleteBookmark', id: mark.id } : { kind: 'changeBookmark', id: mark.id, title: text, ...(rnd() < 0.5 ? { page: page.id, at: [x, y] } : {}) });
+    case 24:
+      return annot && { kind: 'addReply', id: annot.id, text, author: 'you' };
+    case 25:
+      return pages.length ? (rnd() < 0.7 ? { kind: 'cropPages', pages, margins: [between(0, 80), between(0, 80), between(0, 80), between(0, 80)] } : { kind: 'uncropPages', pages }) : null;
+    case 26:
+    case 27:
+      return { kind: 'addField', page: page.id, type: pick(['text', 'check', 'combo', 'signature']), rect: [x, y, x + between(8, 150), y + between(8, 50)], name: `f${Math.floor(rnd() * 1e6)}`, options: ['a', 'b (c)'], multiline: rnd() < 0.5, rotate: page.rotate, size: pick([0, 9]) };
+    case 28:
+      return own && pick([{ kind: 'moveFields', ids: [own.id], dx: between(-60, 60), dy: between(-60, 60) }, { kind: 'deleteFields', ids: [own.id] }, { kind: 'changeField', id: own.id, name: `g${Math.floor(rnd() * 1e6)}`, required: rnd() < 0.5, options: ['x', 'a'], multiline: rnd() < 0.5, rect: [x, y, x + 40, y + 20] }]);
+    case 29:
+      return model.pages.length < 30 ? { kind: 'insertFiles', files: [{ type: 'pdf', name: 'o.pdf', data: other }, ...(rnd() < 0.5 ? [{ type: 'pdf', name: 'p.pdf', data: new Uint8Array(F.plain()) }] : [])], before: rnd() < 0.3 ? null : page.id, size: null, margin: 0, bookmarks: rnd() < 0.7 } : null;
     default:
       return rnd() < 0.5 && model.pages.length < 30 ? { kind: 'insertPages', data: other, take: rnd() < 0.5 ? undefined : [Math.floor(rnd() * 3)], before: rnd() < 0.3 ? null : page.id } : null;
   }
@@ -142,11 +161,13 @@ async function round(base, seed, other) {
     const doc = await task.promise;
     assert.equal(doc.numPages, model.pages.length);
     assert.deepEqual((await doc.getPageLabels()) ?? [], model.pages.flatMap((p) => p.label ?? []));
+    const titles = (items) => (items ?? []).flatMap((item) => [item.title, ...titles(item.items)]);
+    assert.deepEqual(titles(await doc.getOutline()), model.bookmarks.map((b) => b.title));
     for (const [n, info] of model.pages.entries()) {
       const page = await doc.getPage(n + 1);
       assert.equal(`${page.ref.num}R`, info.id);
       assert.deepEqual([page.rotate, page.view], [info.rotate, info.box]);
-      const annots = await page.getAnnotations();
+      const annots = await page.getAnnotations({ intent: 'any' }); // (answers have the hidden flag)
       const content = model.contents.find((c) => c.id === info.id);
       const ids = annots.map((a) => a.id);
       for (const a of content?.annots ?? []) {
