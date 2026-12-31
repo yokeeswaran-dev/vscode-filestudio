@@ -358,6 +358,8 @@ export type EditIntent =
   | { kind: 'insertRows' | 'deleteRows' | 'insertCols' | 'deleteCols'; sheetId: SheetId; at: number; count: number }
   | { kind: 'sort'; sheetId: SheetId; range: Range; key: number; desc: boolean; header: boolean } // key = absolute column
   | { kind: 'replaceAll'; query: FindQuery; replace: string } // scope inside the query
+  // ---- csv only (0.2.5) ----
+  | { kind: 'csvTool'; sheetId: SheetId; op: CsvToolOp }
   // ---- xlsx only (P4) ----
   /** `outline`: the border sides of `delta` go on the outer edge of each range only (Excel's Outside Borders). */
   | { kind: 'style'; sheetId: SheetId; ranges: Range[]; delta: StyleDelta; outline?: boolean }
@@ -392,6 +394,17 @@ export type EditIntent =
   | { kind: 'docxEdit' | 'pptxEdit' | 'pdfEdit'; op: Record<string, unknown> };
 
 export type EditKind = EditIntent['kind'];
+
+/** (0.2.5) What `csvTool` does. `to` = the index of the first moved row / column after the move. */
+export type CsvToolOp =
+  | { t: 'dupRows' | 'dupCols'; at: number; count: number }
+  | { t: 'moveRows' | 'moveCols'; at: number; count: number; to: number }
+  /** Whole records that read the same as an earlier one; blank records stay. */
+  | { t: 'dedupe' }
+  | { t: 'text'; ranges: Range[]; how: 'trim' | 'upper' | 'lower' }
+  | { t: 'splitCol'; col: number; sep: string }
+  /** Empty values are left out, so no separator is doubled. */
+  | { t: 'joinCols'; at: number; count: number; sep: string };
 
 export interface FindQuery {
   /** csv: always 'csv'. */
@@ -19117,8 +19130,8 @@ function planCsvSetCells(
   return joinCsvEdits(text, mergeTouchingEdits(edits));
 }
 
-/** Clear contents: existing non-empty fields inside the ranges become ''. Rows / columns past the data are no-ops. */
-function planCsvClear(text: string, idx: CsvIndex, policy: CsvQuotePolicy, ranges: readonly Range[]): CsvTextEdit[] {
+/** Clear contents: existing non-empty fields inside the ranges become '' (or `change(value)`). Rows / columns past the data are no-ops. */
+function planCsvClear(text: string, idx: CsvIndex, policy: CsvQuotePolicy, ranges: readonly Range[], change: (v: string) => string = () => ''): CsvTextEdit[] {
   const rects = ranges.map((g) => ({
     r0: Math.min(csvIndexArg(g.r0), csvIndexArg(g.r1)),
     r1: Math.max(g.r0, g.r1),
@@ -19144,7 +19157,11 @@ function planCsvClear(text: string, idx: CsvIndex, policy: CsvQuotePolicy, range
       for (const g of rects) {
         if (r < g.r0 || r > g.r1) continue;
         const hi = Math.min(g.c1, fields.length - 1);
-        for (let c = g.c0; c <= hi; c++) if (decodeCsvField(text, fields[c]) !== '') (vals ??= new Map()).set(c, '');
+        for (let c = g.c0; c <= hi; c++) {
+          const v = decodeCsvField(text, fields[c]);
+          const next = change(v);
+          if (next !== v) (vals ??= new Map()).set(c, next);
+        }
       }
       const e = vals && csvRecordEdit(text, idx, policy, r, fields, vals);
       if (e) edits.push(e);
@@ -19442,6 +19459,131 @@ function planCsvReplaceAll(text: string, idx: CsvIndex, policy: CsvQuotePolicy, 
   return joinCsvEdits(text, edits);
 }
 
+// ----- csvTool (0.2.5): duplicate, move, remove duplicates, change text, split, join -----
+
+/** Most columns one split may add (a wrong separator in a long text would make thousands). */
+const CSV_SPLIT_MAX_COLUMNS = 1000;
+const CSV_SPACE_TOOL_TEXT = 'Columns cannot be moved, duplicated, split or joined in a space-separated file.';
+
+/** Rows that read the same as an earlier row (empty fields at the end do not count; blank rows are left alone). */
+export function csvDuplicateRows(text: string, idx: CsvIndex): number[] {
+  const seen = new Set<string>();
+  const out: number[] = [];
+  for (let r = 0; r < idx.count; r++) {
+    const row = decodeCsvRecord(text, idx, r);
+    while (row.length && row[row.length - 1] === '') row.pop();
+    if (!row.length) continue;
+    const key = JSON.stringify(row);
+    if (seen.has(key)) out.push(r);
+    else seen.add(key);
+  }
+  return out;
+}
+
+/** Columns [lo, hi) of every record become its columns `mid` (old indexes), as raw text, so each value keeps its quotes. */
+function csvArrangeCols(text: string, idx: CsvIndex, policy: CsvQuotePolicy, lo: number, hi: number, mid: readonly number[]): CsvTextEdit[] {
+  csvCheckGrowth(text.length, Math.max(0, mid.length - (hi - lo)) * Math.max(idx.count, 1));
+  return csvPerRecord(text, idx, (r) => {
+    const fields = csvFieldSpans(text, idx, r);
+    const n = fields.length;
+    if (n <= lo || csvBlankFields(text, fields)) return null;
+    const parts = mid.map((c) => (c < n ? text.slice(fields[c].s, fields[c].e) : undefined));
+    // a short record stays short: only a gap before a moved value is filled
+    if (n <= hi) while (parts.length && parts[parts.length - 1] === undefined) parts.pop();
+    const out = parts.map((p, k) => p ?? encodeCsvField('', lo + k, policy)).join(idx.delimiter);
+    return text.slice(idx.start[r], fields[lo].s) + out + text.slice(fields[Math.min(n, hi) - 1].e, idx.contentEnd[r]);
+  });
+}
+
+function planCsvTool(text: string, idx: CsvIndex, policy: CsvQuotePolicy, eol: string, op: CsvToolOp): CsvTextEdit[] {
+  if (idx.collapse && (op.t === 'dupCols' || op.t === 'moveCols' || op.t === 'splitCol' || op.t === 'joinCols')) throw new CsvEditBlocked('spaceColumns', CSV_SPACE_TOOL_TEXT);
+  const span = (from: number, count: number): number[] => Array.from({ length: count }, (_, k) => from + k);
+  switch (op.t) {
+    case 'dupRows': {
+      const last = Math.min(idx.count, op.at + op.count) - 1;
+      if (last < op.at) return [];
+      const at = idx.end[last];
+      const open = last === idx.count - 1 && !idx.trailingNewline;
+      const raw = text.slice(idx.start[op.at], at);
+      return [{ start: at, end: at, text: open ? eol + raw : raw }];
+    }
+    case 'moveRows': {
+      const lo = Math.min(op.at, op.to);
+      const hi = Math.max(op.at, op.to) + op.count;
+      if (hi > idx.count) throw new Error('These rows cannot be moved below the last row.');
+      if (op.at === op.to) return [];
+      const block = span(op.at, op.count);
+      const order = op.to < op.at ? [...block, ...span(lo, op.at - lo)] : [...span(op.at + op.count, op.to - op.at), ...block];
+      const parts = order.map((r) => text.slice(idx.start[r], idx.contentEnd[r]));
+      let joined = parts.join(eol);
+      if (hi === idx.count && !idx.trailingNewline && parts[parts.length - 1] === '') joined += eol; // see planCsvSort
+      const e = trimEdit(text, idx.start[lo], idx.contentEnd[hi - 1], joined);
+      return e ? [e] : [];
+    }
+    case 'dupCols':
+    case 'moveCols': {
+      const to = op.t === 'moveCols' ? op.to : op.at;
+      const lo = Math.min(op.at, to);
+      const hi = Math.max(op.at, to) + op.count;
+      if (hi + op.count > CSV_MAX_COLUMNS) throw csvTooLarge();
+      const block = span(op.at, op.count);
+      if (op.t === 'dupCols') return csvArrangeCols(text, idx, policy, lo, hi, [...block, ...block]);
+      return csvArrangeCols(text, idx, policy, lo, hi, to < op.at ? [...block, ...span(to, op.at - to)] : [...span(op.at + op.count, to - op.at), ...block]);
+    }
+    case 'dedupe': {
+      const edits: CsvTextEdit[] = [];
+      const rows = csvDuplicateRows(text, idx);
+      for (let k = 0; k < rows.length; ) {
+        let n = 1;
+        while (rows[k + n] === rows[k] + n) n++;
+        edits.push(...planCsvDeleteRows(idx, rows[k], n));
+        k += n;
+      }
+      return joinCsvEdits(text, mergeTouchingEdits(edits));
+    }
+    case 'text': {
+      const { how } = op;
+      return planCsvClear(text, idx, policy, op.ranges, (v) => (how === 'trim' ? v.trim() : how === 'upper' ? v.toUpperCase() : v.toLowerCase()));
+    }
+    case 'splitCol': {
+      if (op.sep === '') throw new Error('CSV edit: no separator');
+      const { col, sep } = op;
+      let width = 1;
+      for (let r = 0; r < idx.count; r++) {
+        const fields = csvFieldSpans(text, idx, r);
+        if (fields.length > col) width = Math.max(width, decodeCsvField(text, fields[col]).split(sep).length);
+      }
+      if (width === 1) return [];
+      if (width > CSV_SPLIT_MAX_COLUMNS || col + width > CSV_MAX_COLUMNS) {
+        throw new CsvEditBlocked('tooLarge', `This separator would make ${width.toLocaleString('en-US')} columns (at most ${CSV_SPLIT_MAX_COLUMNS.toLocaleString('en-US')}). Use a different one.`);
+      }
+      csvCheckGrowth(text.length, (width - 1) * idx.count);
+      return csvPerRecord(text, idx, (r) => {
+        const fields = csvFieldSpans(text, idx, r);
+        if (fields.length <= col || csvBlankFields(text, fields)) return null;
+        const f = fields[col];
+        const parts = decodeCsvField(text, f).split(sep);
+        // every record that has the column gets all new columns, so the columns after it stay in line
+        const out = span(0, width).map((k) => (k === 0 && parts.length === 1 ? text.slice(f.s, f.e) : encodeCsvField(parts[k] ?? '', col + k, policy)));
+        return text.slice(idx.start[r], f.s) + out.join(idx.delimiter) + text.slice(f.e, idx.contentEnd[r]);
+      });
+    }
+    case 'joinCols': {
+      if (op.count < 2) return [];
+      const sep = csvEolValue(op.sep, eol);
+      return csvPerRecord(text, idx, (r) => {
+        const fields = csvFieldSpans(text, idx, r);
+        if (fields.length <= op.at + 1) return null;
+        const first = fields[op.at];
+        const cells = fields.slice(op.at, op.at + op.count).map((f) => decodeCsvField(text, f));
+        const joined = cells.filter((v) => v !== '').join(sep);
+        const out = joined === cells[0] ? text.slice(first.s, first.e) : encodeCsvField(joined, op.at, policy);
+        return text.slice(idx.start[r], first.s) + out + text.slice(fields[op.at + cells.length - 1].e, idx.contentEnd[r]);
+      });
+    }
+  }
+}
+
 /** The first characters (at least `limit`, when the text is that long) of the text after `edits` (sorted, not overlapping). */
 function csvResultHead(text: string, edits: readonly CsvTextEdit[], limit: number): string {
   let out = '';
@@ -19504,6 +19646,9 @@ export function planCsvEdit(text: string, idx: CsvIndex, policy: CsvQuotePolicy,
       break;
     case 'replaceAll':
       edits = planCsvReplaceAll(text, idx, policy, eol, i.query, i.replace);
+      break;
+    case 'csvTool':
+      edits = planCsvTool(text, idx, policy, eol, i.op);
       break;
     default:
       throw new Error(`CSV edit: '${i.kind}' is not available for delimited text`);

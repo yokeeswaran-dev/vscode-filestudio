@@ -11,7 +11,7 @@ const { connection } = require('./webview-driver');
 
 const CSV = 'fileStudio.csv';
 const CHECKING = 'Checking the file…';
-const KINDS = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill'];
+const KINDS = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'csvTool'];
 
 /** Settings this suite changes (Global), put back after every test. */
 const TOUCHED = [
@@ -147,6 +147,39 @@ suite('CSV editing (P3)', () => {
     assert.equal(h.readBytes('zz-edit.csv').toString(), 'name,qty\nx,7\n"p,q",2\n');
     await h.waitForLogQuiet({ min: 300 });
     h.assertNoLogProblems(h.logSince(mark), 'edit, undo, redo, save');
+  });
+
+  test('csvTool (0.2.5): move a row, split a column, trim: one undo step each; the saved bytes keep CRLF and quotes', async () => {
+    const first = 'n,v\r\n"a-b", 1 \r\nc-d,2\r\n';
+    const uri = make('zz-tool.csv', first);
+    await open('zz-tool.csv');
+    const tool = async (op, text) => {
+      const result = await edit(uri, { kind: 'csvTool', sheetId: 'csv', op });
+      assert.equal(result.accepted, true, result.reason);
+      assert.equal(textOf(uri), text);
+    };
+    const moved = 'n,v\r\nc-d,2\r\n"a-b", 1 \r\n';
+    await tool({ t: 'moveRows', at: 1, count: 1, to: 2 }, moved);
+    await h.undo();
+    await h.waitFor(() => textOf(uri) === first, { message: 'undo of the move' });
+    await h.redo();
+    await h.waitFor(() => textOf(uri) === moved, { message: 'redo of the move' });
+    await tool({ t: 'text', ranges: [{ r0: 0, c0: 1, r1: 2, c1: 1 }], how: 'trim' }, moved.replace(' 1 ', '1'));
+    const before = textOf(uri);
+    const split = await edit(uri, { kind: 'csvTool', sheetId: 'csv', op: { t: 'splitCol', col: 0, sep: '-' } });
+    assert.equal(split.accepted, true, split.reason);
+    const after = textOf(uri);
+    assert.notEqual(after, before);
+    await h.undo();
+    await h.waitFor(() => textOf(uri) === before, { message: 'undo of the split' });
+    await h.redo();
+    await h.waitFor(() => textOf(uri) === after, { message: 'redo of the split' });
+    await h.save();
+    await h.waitFor(() => !h.isDirty(uri), { message: 'the file to be saved' });
+    await h.closeAll();
+    assert.equal(h.readBytes('zz-tool.csv').toString(), after);
+    await open('zz-tool.csv');
+    assert.equal(textOf(uri), after);
   });
 
   for (const how of ['command', 'message']) {

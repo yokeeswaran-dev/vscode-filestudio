@@ -68,6 +68,7 @@ import DOMPurify from 'dompurify';
 /** @typedef {import('../src/renderers/sheet').CfPaint} CfPaint */
 /** @typedef {import('../src/renderers/sheet').EditIntent} EditIntent */
 /** @typedef {import('../src/renderers/sheet').EditKind} EditKind */
+/** @typedef {import('../src/renderers/sheet').CsvToolOp} CsvToolOp */
 /** @typedef {import('../src/renderers/sheet').FindQuery} FindQuery */
 /** @typedef {import('../src/renderers/sheet').StyleDelta} StyleDelta */
 /** @typedef {import('../src/renderers/sheet').BorderSide} BorderSide */
@@ -152,6 +153,12 @@ function dispatch(msg) {
       break;
     case 'toggleTaskResult':
       if (acceptsViewMessage(msg.type, ['markdown'])) mdOnToggleResult(msg);
+      break;
+    case 'mdToolResult':
+      if (acceptsViewMessage(msg.type, ['markdown'])) mdOnToolResult(msg.text);
+      break;
+    case 'mdPicture':
+      if (acceptsViewMessage(msg.type, ['markdown'])) mdOnPicture(msg);
       break;
     case 'scrollToFragment':
       if (acceptsViewMessage(msg.type, ['markdown', 'docx'])) mdOnScrollToFragment(msg);
@@ -7411,6 +7418,7 @@ function onEditResult(msg) {
     if (it.kind === 'clear') setStatusMessage(it.what === 'formats' ? 'Cleared the formats.' : it.what === 'all' ? 'Cleared the contents and the formats.' : 'Cleared.', 'info');
     else if (it.kind === 'setCells' && it.cells.length > 1) setStatusMessage(`Changed ${formatCount(it.cells.length)} cells.`, 'info');
     else if (STRUCTURE_DONE[it.kind]) setStatusMessage(structureDoneText(it), 'info');
+    else if (it.kind === 'csvTool') csvToolDone(it.op, msg.done);
     else if (it.kind === 'replaceAll') setStatusMessage(replaceAllDoneText(msg.editId, msg.replaced), 'info');
     else if (toolDoneText(it)) setStatusMessage(toolDoneText(it), 'info');
     moveQueuedEdits(msg.editId, it);
@@ -7424,7 +7432,7 @@ function onEditResult(msg) {
     if (sent.intent.kind === 'sheetRename') reopenRefusedRename(sent.intent);
   }
   // The host may have asked a question: when VS Code's dialog closes, the focus can stay outside this frame.
-  if ((sent.intent.kind === 'merge' || sent.intent.kind === 'sheetDelete') && !document.hasFocus() && (document.activeElement === g.dom.scroller || document.activeElement === document.body)) g.dom.scroller.focus({ preventScroll: true });
+  if ((sent.intent.kind === 'merge' || sent.intent.kind === 'sheetDelete' || sent.intent.kind === 'csvTool') && !document.hasFocus() && (document.activeElement === g.dom.scroller || document.activeElement === document.body)) g.dom.scroller.focus({ preventScroll: true });
   if (waits) keepNewSheet();
   scheduleRender();
   updateFormulaBar();
@@ -8532,10 +8540,10 @@ function structureDoneText(it) {
 /**
  * The menu items for a click on a row header, a column header or a cell. Groups are separated by `null`.
  * Counts follow the last selected range; a range past the used area changes nothing there, so its items are disabled.
- * @param {SheetView} view @param {'row' | 'col' | 'cell'} scope
+ * @param {SheetView} view @param {'row' | 'col' | 'cell'} scope @param {{ x: number, y: number }} [at] the place of the menu, for the menus it opens
  * @returns {(UiMenuItem | null)[]}
  */
-function structureEntries(view, scope) {
+function structureEntries(view, scope, at = { x: 0, y: 0 }) {
   const rng = view.sel.ranges[view.sel.ranges.length - 1];
   const sheetId = view.meta.id;
   if (!rng || sheetId === undefined) return [];
@@ -8598,6 +8606,7 @@ function structureEntries(view, scope) {
     del.push({ icon: TOOL_ICONS.colDel, label: `Delete ${countOf(Math.max(1, cols), 'column')}`, disabled: cols < 1 || spaceCols, title: spaceCols ? noSpace : undefined, run: run({ kind: 'deleteCols', sheetId, at: rng.c0, count: Math.max(1, cols) }) });
   }
   addGroup(del);
+  if (hasEditKind('csvTool')) addGroup(csvToolEntries(view, scope, at));
   const xlsx = xlsxMenuEntries(view, scope);
   addGroup([...(canClear() ? [{ icon: TOOL_ICONS.clear, label: 'Clear contents', hint: 'Delete', run: () => runClear() }] : []), ...xlsx.clear]);
   if (scope === 'cell') addGroup(linkEntries(view));
@@ -8606,6 +8615,148 @@ function structureEntries(view, scope) {
   addGroup(xlsx.size);
   if (scope !== 'row') addGroup([...sortEntries(view), ...xlsx.filter]);
   return out.length > clip ? out : []; // Copy alone: VS Code's own menu has it
+}
+
+/**
+ * (0.2.5) CSV: Rows, Columns and Change text, each a menu of its own at the same place.
+ * @param {SheetView} view @param {'row' | 'col' | 'cell'} scope @param {{ x: number, y: number }} at @returns {UiMenuItem[]}
+ */
+function csvToolEntries(view, scope, at) {
+  const sheetId = /** @type {SheetId} */ (view.meta.id);
+  const rg = view.sel.ranges[view.sel.ranges.length - 1];
+  const { rowCount, colCount } = view.meta;
+  const rows = Math.min(rg.r1, rowCount - 1) - rg.r0 + 1;
+  const cols = Math.min(rg.c1, colCount - 1) - rg.c0 + 1;
+  const spaceCols = G?.delimited?.delimiter === ' ';
+  /** @param {CsvToolOp} op */
+  const send = (op) => runStructureEdit({ kind: 'csvTool', sheetId, op });
+  /** @param {string} glyph @param {string} label @param {boolean} on @param {() => void} run @param {string} [title] @returns {UiMenuItem} */
+  const item = (glyph, label, on, run, title) => ({ icon: glyph, label, disabled: !on, title, run });
+  /** @param {string} glyph @param {string} label @param {UiMenuItem[]} items @returns {UiMenuItem} */
+  const sub = (glyph, label, items) => ({ icon: glyph, label, sub: true, run: () => showMenu(items, { label, cls: 'fv-ctx', ...at, back: null }) });
+  /** @type {UiMenuItem[]} */
+  const out = [];
+  if (scope !== 'col') {
+    const n = Math.max(1, rows);
+    const block = { at: rg.r0, count: n };
+    out.push(
+      sub(TOOL_ICONS.rowAddBelow, 'Rows', [
+        item(TOOL_ICONS.duplicate, `Duplicate ${countOf(n, 'row')}`, rows > 0, () => send({ t: 'dupRows', ...block })),
+        item(CSV_ICONS.up, `Move ${countOf(n, 'row')} up`, rows > 0 && rg.r0 > 0, () => send({ t: 'moveRows', ...block, to: rg.r0 - 1 })),
+        item(CSV_ICONS.down, `Move ${countOf(n, 'row')} down`, rows > 0 && rg.r0 + n < rowCount, () => send({ t: 'moveRows', ...block, to: rg.r0 + 1 })),
+        item(TOOL_ICONS.rowDel, 'Remove duplicate rows…', rowCount > 1, () => send({ t: 'dedupe' }), 'Finds rows with the same values as an earlier row in the whole file, and says how many before it removes them.'),
+      ]),
+    );
+  }
+  if (scope !== 'row') {
+    const n = Math.max(1, cols);
+    const block = { at: rg.c0, count: n };
+    const ok = cols > 0 && !spaceCols;
+    const why = spaceCols ? 'Not available: this file is split on runs of spaces, so its columns cannot be changed safely.' : undefined;
+    out.push(
+      sub(TOOL_ICONS.colAddRight, 'Columns', [
+        item(TOOL_ICONS.duplicate, `Duplicate ${countOf(n, 'column')}`, ok, () => send({ t: 'dupCols', ...block }), why),
+        item(TOOL_ICONS.moveLeft, `Move ${countOf(n, 'column')} left`, ok && rg.c0 > 0, () => send({ t: 'moveCols', ...block, to: rg.c0 - 1 }), why),
+        item(TOOL_ICONS.moveRight, `Move ${countOf(n, 'column')} right`, ok && rg.c0 + n < colCount, () => send({ t: 'moveCols', ...block, to: rg.c0 + 1 }), why),
+        item(TOOL_ICONS.unmerge, `Split column ${colName(rg.c0)}…`, ok && n === 1, () => openSeparatorDialog(view, rg.c0, 1, (sep) => send({ t: 'splitCol', col: rg.c0, sep })), why ?? (n > 1 ? 'Select one column.' : undefined)),
+        item(TOOL_ICONS.merge, n > 1 ? `Join columns ${colName(rg.c0)} to ${colName(rg.c0 + n - 1)}…` : 'Join columns…', ok && n > 1, () => openSeparatorDialog(view, rg.c0, n, (sep) => send({ t: 'joinCols', ...block, sep })), why ?? (n < 2 ? 'Select two or more columns next to each other.' : undefined)),
+      ]),
+    );
+  }
+  /** @param {'trim' | 'upper' | 'lower'} how */
+  const text = (how) => () => (view.sel.ranges.length > 1000 ? setStatusMessage('This change is too large (max 1,000 ranges).', 'warn') : send({ t: 'text', ranges: toolRanges(view), how }));
+  out.push(
+    sub(CSV_ICONS.text, 'Change text', [
+      item(TOOL_ICONS.fitWidth, 'Trim spaces', true, text('trim'), 'Removes the spaces at the start and end of the selected cells.'),
+      item(CSV_ICONS.upper, 'UPPER CASE', true, text('upper')),
+      item(CSV_ICONS.lower, 'lower case', true, text('lower')),
+    ]),
+  );
+  return out;
+}
+
+const CSV_ICONS = (() => {
+  /** @param {string} d */
+  const svg = (d) => `<svg viewBox="0 0 16 16" width="16" height="16"><path d="${d}" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>`;
+  return {
+    up: svg('M8 13V3M4.5 6.5 8 3l3.5 3.5'),
+    down: svg('M8 3v10M4.5 9.5 8 13l3.5-3.5'),
+    text: svg('M1.5 12.5 5 3.5l3.5 9M2.6 9.5h4.8M14 7v5.5M14 9.8a2.3 2.3 0 1 1-4.6 0 2.3 2.3 0 0 1 4.6 0z'),
+    upper: svg('M1 12.5l3.2-9 3.2 9M2.1 9.5h4.2M8.6 12.5l3.2-9 3.2 9M9.7 9.5h4.2'),
+    lower: svg('M6.5 6.5v6M6.5 9.5a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0zM14 6.5v6M14 9.5a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0z'),
+  };
+})();
+
+/** A csvTool was applied: the selection goes with the moved rows / columns (or to the copy). @param {CsvToolOp} op @param {string} [text] */
+function csvToolDone(op, text) {
+  const view = activeView();
+  const rg = view.sel.ranges[view.sel.ranges.length - 1];
+  const by = op.t === 'moveRows' || op.t === 'moveCols' ? op.to - op.at : op.t === 'dupRows' || op.t === 'dupCols' ? op.count : 0;
+  if (by && rg) {
+    const row = op.t === 'moveRows' || op.t === 'dupRows';
+    if ('at' in op && (row ? rg.r0 : rg.c0) === op.at) selectRange(view, row ? { ...rg, r0: rg.r0 + by, r1: Math.min(rg.r1 + by, view.maxR - 1) } : { ...rg, c0: rg.c0 + by, c1: Math.min(rg.c1 + by, view.maxC - 1) });
+  }
+  if (text) setStatusMessage(text, 'info');
+}
+
+/**
+ * The separator for Split column (`count` 1) and Join columns; the box is the one of Column width (sizeDialog).
+ * @param {SheetView} view @param {number} col @param {number} count @param {(sep: string) => void} run
+ */
+function openSeparatorDialog(view, col, count, run) {
+  const g = G;
+  const L = view.L;
+  if (!g || !L) return;
+  closeSizeDialog(false);
+  closeMenu();
+  const split = count === 1;
+  const title = split ? `Split column ${colName(col)}` : `Join columns ${colName(col)} to ${colName(col + count - 1)}`;
+  const cell = cellAt(view, view.sel.active.r, col);
+  const sample = cell ? String(cell.w ?? cell.v ?? '') : '';
+  const guess = split ? [', ', ',', ';', '|', ' - ', ' ', '-', '/', '_'].find((s) => sample.includes(s)) ?? ',' : ' ';
+  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-size-input fv-field', type: 'text', maxlength: '100', value: guess, 'aria-label': 'Separator', autocomplete: 'off', spellcheck: 'false' }));
+  const note = h('div', { class: 'fv-filter-note fv-size-note', role: 'status', 'aria-live': 'polite' });
+  // a space in the box cannot be seen, so the text names it
+  const say = () => {
+    const v = input.value;
+    const name = v.replace(/ {2,}/g, (s) => `[${s.length} spaces]`).replace(/ /g, '[space]').replace(/\t/g, '[tab]');
+    note.textContent = v === '' ? (split ? 'Type the text between the parts.' : 'The values are joined with nothing between them.') : split ? `Splits at every ${name}. The parts go into new columns on the right.` : `Puts ${name} between the values. Empty cells are left out.`;
+  };
+  say();
+  input.addEventListener('input', say);
+  const ok = () => {
+    if (split && input.value === '') return input.focus();
+    closeSizeDialog(true);
+    run(input.value);
+  };
+  const el = h(
+    'div',
+    { class: 'fv-filter fv-size fv-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1', dir: L.rtl ? 'rtl' : 'ltr' },
+    h('div', { class: 'fv-filter-title fv-dialog-title', 'aria-hidden': 'true' }, `${title}: separator`),
+    input,
+    note,
+    h('div', { class: 'fv-filter-buttons' }, h('button', { class: 'fv-btn', type: 'button', onclick: ok }, split ? 'Split' : 'Join'), h('button', { class: 'fv-btn fv-btn-secondary', type: 'button', onclick: () => closeSizeDialog(true) }, 'Cancel')),
+  );
+  el.addEventListener('keydown', (e) => {
+    if (e.isComposing || trapTab(el, e)) return;
+    if (e.key === 'Escape') closeSizeDialog(true);
+    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) ok();
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  el.addEventListener('focusout', (e) => {
+    const to = /** @type {Node | null} */ (e.relatedTarget);
+    if (sizeDialog === el && to && !el.contains(to)) closeSizeDialog(false);
+  });
+  sizeDialog = el;
+  root.appendChild(el);
+  const rect = g.dom.scroller.getBoundingClientRect();
+  const x = clientXOf(rect, L.hdrW + 8);
+  el.style.left = `${clamp(L.rtl ? x - el.offsetWidth : x, 4, Math.max(4, window.innerWidth - el.offsetWidth - 4))}px`;
+  el.style.top = `${clamp(rect.top + L.hdrH + 8, 4, Math.max(4, window.innerHeight - el.offsetHeight - 4))}px`;
+  input.focus();
+  input.select();
 }
 
 /** Sort by the column of the active cell. @param {SheetView} view @param {string} [hint] @returns {UiMenuItem[]} */
@@ -8776,7 +8927,7 @@ function openContextMenuAtActive(view) {
 function openStructureMenu(view, scope, x, y) {
   const g = G;
   if (!g) return false;
-  const entries = structureEntries(view, scope);
+  const entries = structureEntries(view, scope, { x, y });
   if (entries.length === 0) return false;
   const label = scope === 'row' ? 'Row' : scope === 'col' ? 'Column' : 'Cell';
   showMenu(entries, { label: `${label} menu`, cls: 'fv-ctx', x, y });
@@ -16443,6 +16594,7 @@ function mdFail(err, message, canReopenAsText) {
  * @property {HTMLElement} viewTools  Back (only in the Preview), find (not in Edit) and zoom
  * @property {HTMLElement} say  (0.2.4) polite live region that no eye sees, for every mode
  * @property {HTMLButtonElement} insertBtn  (0.2.3) "Insert" (Edit only)
+ * @property {HTMLButtonElement} toolsBtn  (0.2.5) "Tools" (Edit and Text edit)
  * @property {HTMLElement} widthBtn  (0.2.3) "Full width"
  * @property {HTMLButtonElement} anyway  "Edit anyway" (hidden unless the host offers it)
  * @property {HTMLElement} wysiwyg  `.md-wysiwyg`: the editor's holder (hidden unless the mode is WYSIWYG)
@@ -16466,6 +16618,9 @@ const MD_FRAME_ICONS = {
   reset: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M2.75 2.75v3.5h3.500M3.1 6.250a5.250 5.250 0 1 1-.3 2.750" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   width: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.75 2.5v11M14.25 2.5v11M4.25 8h7.5M6.5 5.75 4.25 8l2.25 2.250M9.500 5.750 11.750 8 9.500 10.250" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   insert: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.75" y="1.75" width="12.5" height="12.5" rx="3" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 5v6M5 8h6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  tools: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.75 4.5h6M11.250 4.500h3M1.750 11.500h3M8.250 11.500h6" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="9.500" cy="4.500" r="1.750" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="6.500" cy="11.500" r="1.750" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  picture: '<svg viewBox="0 0 16 16" width="16" height="16"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.500" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="m2 11 3.500-3.500 2.750 2.750L10.500 8 14 11.500" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="10.750" cy="5.750" r="1" fill="currentColor"/></svg>',
+  table: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.750 2.750h12.500v10.500H1.750zM1.750 6.250h12.500M1.750 9.750h12.500M6 6.250v7M10 6.250v7" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   fold: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4.75 2 8 5.25 11.25 2M4.75 14 8 10.75 11.25 14" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   unfold: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M4.75 5 8 1.75 11.25 5M4.75 11 8 14.25 11.25 11" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
   matchCase: '<svg viewBox="0 0 16 16" width="16" height="16"><path d="M1.5 12 4.75 4 8 12M2.600 9.400h4.300M14 7.500V12" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="11.750" cy="9.750" r="2.250" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
@@ -16602,8 +16757,11 @@ function mdBuildFrame(view) {
   const insertBtn = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'md-insert-btn fv-btn fv-btn-secondary fv-overflow', type: 'button', hidden: true, 'aria-label': 'Insert', title: 'Insert a heading, list, table or code here. Or type / in an empty line.', onclick: mdwInsert }, icon(MD_FRAME_ICONS.insert), h('span', {}, 'Insert'))
   );
+  const toolsBtn = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'md-tools-btn fv-btn fv-btn-secondary fv-overflow', type: 'button', hidden: true, 'aria-label': 'Tools', 'aria-haspopup': 'menu', 'aria-expanded': 'false', title: 'Picture, table and table of contents', onclick: () => mdToolsToggle() }, icon(MD_FRAME_ICONS.tools), h('span', {}, 'Tools'))
+  );
   /** @type {HTMLElement} */
-  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, status, anyway, mdWords.bar, insertBtn, viewTools, widthBtn, vscodeBtn, buildMoreButton(() => toolbar));
+  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, status, anyway, mdWords.bar, insertBtn, toolsBtn, viewTools, widthBtn, vscodeBtn, buildMoreButton(() => toolbar));
   const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true }, ...mdTocParts());
   const wysiwyg = h('div', { class: 'md-wysiwyg', hidden: true });
   const text = h('div', { class: 'md-text', hidden: true });
@@ -16613,7 +16771,8 @@ function mdBuildFrame(view) {
   // In a narrow panel the contents lie over the page: a click on the page closes them.
   body.addEventListener('pointerdown', ({ target }) => target instanceof Node && !toc.contains(target) && !grip.contains(target) && mdTocFloats() && mdTocShow(false));
   const app = h('div', { class: 'md-app', dataset: { mode: mdState.mode } }, toolbar, body, say);
-  mdFrame = { app, body, toc, tocBtn, say, radios: /** @type {Record<MdMode, HTMLButtonElement>} */ (radios), status, viewTools, insertBtn, widthBtn, anyway, wysiwyg, text };
+  mdFrame = { app, body, toc, tocBtn, say, radios: /** @type {Record<MdMode, HTMLButtonElement>} */ (radios), status, viewTools, insertBtn, toolsBtn, widthBtn, anyway, wysiwyg, text };
+  mdToolsInit();
   mdToolbarWatch(toolbar, group);
   return app;
 }
@@ -16687,6 +16846,8 @@ function mdFrameRefresh() {
   mdJumpsShow();
   frame.insertBtn.hidden = mdState.mode !== 'wysiwyg';
   frame.insertBtn.disabled = !mdw.ready || availability.state !== 'ok';
+  frame.toolsBtn.hidden = mdState.mode === 'preview';
+  frame.toolsBtn.disabled = !mdToolsReady();
   const es = mdx.editState;
   const offer = es && es.code === 'fidelity' && es.canEditAnyway && mdState.mode !== 'preview' ? es.canEditAnyway : null;
   frame.anyway.hidden = !offer;
@@ -18991,14 +19152,14 @@ function mdwPlugins(mw, hooks) {
           transformPastedHTML: (/** @type {string} */ html) => sanitize(html),
           handlePaste: (/** @type {any} */ _view, /** @type {ClipboardEvent} */ event) => {
             if (event.clipboardData && event.clipboardData.files && event.clipboardData.files.length > 0) {
-              hooks.onRefuse('Pasting files is not supported here; add the image as a Markdown link.');
+              hooks.onRefuse(MD_WYSIWYG_IMAGE_REFUSED);
               return true;
             }
             return false;
           },
           handleDrop: (/** @type {any} */ _view, /** @type {DragEvent} */ event) => {
             if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length > 0) {
-              hooks.onRefuse('Dropping files is not supported here; add the image as a Markdown link.');
+              hooks.onRefuse('Dropping files is not supported here. To add a picture, use “Tools”, “Picture from file…”.');
               return true;
             }
             return false;
@@ -19485,7 +19646,7 @@ mdw.loading = true;
 try {
   const tr = view.state.tr.replaceWith(0, view.state.doc.content.size, all).setMeta('addToHistory', false);
   // In the same transaction: a new list item keeps the selection it is made with and sets it again a frame later (list-item-block of Milkdown).
-  tr.setSelection(mw.proseState.TextSelection.near(tr.doc.resolve(Math.min(caret, tr.doc.content.size))));
+  tr.setSelection(mw.proseState.TextSelection.near(tr.doc.resolve(mdwCaretPos(tr.doc, caret))));
   view.dispatch(tr);
 } finally {
   mdw.loading = false;
@@ -21012,7 +21173,7 @@ const MD_WYSIWYG_ANSWER_MS = 15_000;
 const MD_WYSIWYG_LOAD_FAILED = 'Edit mode could not be loaded.';
 const MD_WYSIWYG_CHANGED = 'Edit mode cannot open this file without changing it. Use Text edit.';
 const MD_WYSIWYG_FILE_CHANGED = 'The file changed; your last change was not applied.';
-const MD_WYSIWYG_IMAGE_REFUSED = 'Pasting files is not supported here; add the image as a Markdown link.';
+const MD_WYSIWYG_IMAGE_REFUSED = 'This cannot be pasted here. To add a picture, use “Tools”, “Picture from file…”.';
 
 const mdw = {
   /** @type {MdwModules | null} */
@@ -21243,6 +21404,8 @@ async function mdwCreate(mw, frame, session) {
   listen(holder, 'keydown', mdwOnKeyDown, true);
   listen(holder, 'keydown', mdwOnEscape, true);
   listen(holder, 'beforeinput', mdwOnBeforeInput, true);
+  // Before the paste handlers of the editor: they refuse every file.
+  listen(holder, 'paste', (/** @type {ClipboardEvent} */ e) => mdPastePicture(e) && e.stopPropagation(), true);
   listen(holder, 'compositionstart', () => (mdw.composing = true), true);
   listen(holder, 'compositionend', () => {
     mdw.composing = false;
@@ -21349,10 +21512,9 @@ function mdwAcceptLoad(mw, editor, view, model, before) {
   mdw.caret = null;
   mdw.moved = false;
   mdw.joined = false;
-  const size = view.state.doc.content.size;
   try {
     const { TextSelection } = mw.proseState;
-    view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(Math.min(before, size)))).setMeta('addToHistory', false));
+    view.dispatch(view.state.tr.setSelection(TextSelection.near(view.state.doc.resolve(mdwCaretPos(view.state.doc, before)))).setMeta('addToHistory', false));
   } catch {
     // the caret goes to the start: no harm
   }
@@ -21606,7 +21768,7 @@ function mdwOnUpdateNow() {
   const moved = typed && model && !mdw.readonly && !mdw.moved && pending.length > 0 ? mdwRebaseEdits(model.source, mdState.source, pending) : null;
   if (typed && !moved) mdFlash(MD_WYSIWYG_FILE_CHANGED);
   window.clearTimeout(mdw.timer);
-  const caret = model && !typed ? mdwStepCaret(model.source, mdState.source) : null;
+  const caret = model && !typed ? (mdwStepCaret(model.source, mdState.source) ?? mdwToolCaret(model.source, mdState.source)) : null;
   mdwReloadFromSource(caret);
   mdwApplyReadonly();
   if (caret !== null && mdw.ready) mdwPutCaret(caret);
@@ -21645,12 +21807,15 @@ function mdwSelectRange(range) {
   view.focus();
 }
 
+/** A place for the caret in a document that was read again; below 0 = counted from its end (mdwToolCaret). @param {any} doc @param {number} caret */
+const mdwCaretPos = (doc, caret) => clamp(caret < 0 ? doc.content.size + caret : caret, 0, doc.content.size);
+
 /** @param {number} pos */
 function mdwPutCaret(pos) {
   const view = mdwView();
   if (!view || !mdw.mw) return;
   const { tr, doc } = view.state;
-  tr.setSelection(mdw.mw.proseState.TextSelection.near(doc.resolve(Math.min(pos, doc.content.size)))).setMeta('addToHistory', false);
+  tr.setSelection(mdw.mw.proseState.TextSelection.near(doc.resolve(mdwCaretPos(doc, pos)))).setMeta('addToHistory', false);
   view.dispatch(view.hasFocus() ? tr.scrollIntoView() : tr);
 }
 
@@ -22364,6 +22529,7 @@ function mdtCreate(cm, frame) {
           return [];
         }),
         EditorView.updateListener.of(mdtOnViewUpdate),
+        EditorView.domEventHandlers({ paste: (e, v) => !v.state.readOnly && mdPastePicture(e) }),
         EditorView.contentAttributes.of({ 'aria-label': `${mdState.fileName || 'Markdown'} source`, 'aria-description': 'Press Escape, then Tab to leave the text.' }),
       ],
     }),
@@ -23657,6 +23823,279 @@ function mdwCaretBack() {
   const view = editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
   if (pos === null || !mdwInView(view, pos)) return;
   view.dispatch(view.state.tr.setSelection(mw.proseState.TextSelection.near(view.state.doc.resolve(pos))).setMeta('addToHistory', false));
+}
+
+// ----- MARKDOWN: TOOLS (0.2.5) -----
+// The "Tools" menu of Edit and Text edit: a picture, the table at the caret, the table of contents. The host writes the
+// picture file, the table of contents and the tidy table; the table tools of Edit are transactions of the editor.
+
+/** Largest picture the host takes (MD_PICTURE_MAX_BYTES). */
+const MD_PICTURE_MAX = 20 * 1024 * 1024;
+
+/** A tool that is running: the host has not answered yet. */
+let mdToolWaits = false;
+
+function mdToolsInit() {
+  mdToolWaits = false;
+  docMenus = { menu: null, scroller: { focus: mdToolsFocus }, say: (text) => mdFlash(text, true) };
+  listen(window, 'pointerdown', (/** @type {PointerEvent} */ e) => {
+    if (docMenus?.menu && !docMenus.menu.contains(/** @type {Node} */ (e.target)) && !isMenuOwner(e.target)) closeMenu();
+  }, true);
+  onDispose(() => {
+    closeMenu();
+    docMenus = null;
+  });
+}
+
+function mdToolsFocus() {
+  if (mdState.mode === 'text') mdt.view?.focus();
+  else mdwView()?.focus();
+}
+
+function mdToolsReady() {
+  return mdState.mode === 'text' ? mdt.ready && mdTextAvailability().state === 'ok' : mdState.mode === 'wysiwyg' && mdw.ready && !mdw.readonly && mdWysiwygAvailability().state === 'ok';
+}
+
+function mdToolsToggle() {
+  const frame = mdFrame;
+  if (!frame || !mdToolsReady()) return;
+  if (docMenus?.menu && toolMenuClosed.owner === frame.toolsBtn) return closeMenu();
+  // In a narrow panel the button is an entry of "More": the menu opens there.
+  const anchor = /** @type {HTMLElement} */ (frame.toolsBtn.offsetParent ? frame.toolsBtn : frame.app.querySelector('.md-toolbar .fv-more'));
+  const text = mdState.mode === 'text';
+  const inTable = !text && !!mdwTableAt();
+  /** @type {(UiMenuItem | null)[]} */
+  const items = [
+    { icon: MD_FRAME_ICONS.picture, label: 'Picture from file…', run: () => mdPictureAsk({ type: 'addPicture' }) },
+    text
+      ? { icon: MD_FRAME_ICONS.table, label: 'Tidy this table', title: 'Makes the columns of the table at the cursor straight. The content stays.', run: () => void mdToolRun('tidyTable') }
+      : { icon: MD_FRAME_ICONS.table, label: 'Table', sub: true, disabled: !inTable, title: inTable ? undefined : 'Put the cursor in a table first.', run: () => mdwTableMenu(anchor) },
+    { icon: MD_FRAME_ICONS.toc, label: `${/^<!--[ \t]*toc[ \t]*-->/im.test(mdState.source) ? 'Update' : 'Insert'} table of contents`, title: 'A list with a link to every heading, in the file', run: () => void mdToolRun('toc') },
+  ];
+  showMenu(items, { label: 'Tools', cls: 'md-tools-menu', anchor });
+}
+
+/** Everything typed is in the file (false: a message says why not). */
+async function mdToolsFlush() {
+  if (mdState.mode === 'text') return mdtFlush();
+  const { refused } = mdw;
+  await mdwFlush();
+  return mdw.refused === refused && mdToolsReady();
+}
+
+/** @param {'toc' | 'tidyTable'} op */
+async function mdToolRun(op) {
+  if (mdToolWaits || !(await mdToolsFlush())) return;
+  const { mode } = mdState;
+  const spot = mode === 'text' ? mdtPlace().caret : mdwToolSpot();
+  mdToolWaits = true;
+  post({ type: 'mdTool', op, line: spot?.line ?? 0 });
+}
+
+/** The place of the caret in the file; in an empty line that is not in the file: the text before it. */
+function mdwToolSpot() {
+  const view = mdwView();
+  if (!view) return null;
+  const { $head } = view.state.selection;
+  let spot = mdwSpotOf($head.pos);
+  for (let i = $head.index(0) - 1; !spot && i >= 0; i--) spot = mdwSpotOf($head.posAtIndex(i + 1, 0) - 1);
+  return spot;
+}
+
+/** @param {string} text */
+function mdOnToolResult(text) {
+  mdToolWaits = false;
+  mdFlash(text);
+}
+
+/**
+ * A tool wrote above the caret: the caret stays in its text: its distance from the end of the document, as a number below 0. Null for other changes.
+ * @param {string} from the text before @param {string} to the text now
+ */
+function mdwToolCaret(from, to) {
+  const view = mdToolWaits ? mdwView() : null;
+  const spot = view && mdwToolSpot();
+  if (!view || !spot) return null;
+  const caret = mdwOffsetOfLine(from, spot.line) + spot.ch;
+  const above = to.endsWith(from.slice(caret)) && (spot.ch === 0 || !to.startsWith(from.slice(0, caret)));
+  return (above && view.state.selection.head - view.state.doc.content.size) || null;
+}
+
+// ----- pictures -----
+
+/** @param {Extract<WebviewMessage, { type: 'addPicture' }>} msg */
+function mdPictureAsk(msg) {
+  mdFlash('Adding the picture…', true);
+  post(msg);
+}
+
+/** A pasted picture (a file, no text beside it) goes to the host, which writes it beside the document. @param {ClipboardEvent} event */
+function mdPastePicture(event) {
+  const data = event.clipboardData;
+  const file = data && !data.types.includes('text/plain') ? [...data.files].find((f) => f.type.startsWith('image/')) : null;
+  if (!file || !mdToolsReady()) return false;
+  event.preventDefault();
+  if (file.size > MD_PICTURE_MAX) {
+    mdFlash('The picture is larger than 20 MB. Nothing was added.');
+    return true;
+  }
+  const reader = new FileReader();
+  reader.onload = () => mdPictureAsk({ type: 'addPicture', name: file.name, data: String(reader.result).replace(/^[^,]*,/, '') });
+  reader.onerror = () => mdFlash('The picture could not be read.');
+  reader.readAsDataURL(file);
+  return true;
+}
+
+/** The picture is there: its link goes to the caret. @param {Extract<HostMessage, { type: 'mdPicture' }>} msg */
+function mdOnPicture({ link, text }) {
+  if (!link) return mdFlash(text);
+  if (!mdToolsReady()) return mdFlash(`${text} The link was not added: ${link.markdown}`);
+  const { view: source } = mdt;
+  if (mdState.mode === 'text' && source) {
+    const { to } = source.state.selection.main;
+    source.dispatch({ changes: { from: to, insert: link.markdown }, selection: { anchor: to + link.markdown.length }, scrollIntoView: true, userEvent: 'input.paste' });
+    source.focus();
+    return mdFlash(text);
+  }
+  const view = mdwView();
+  if (!view || !mdw.mw) return;
+  const { tr, schema, selection: { $to } } = view.state;
+  const { TextSelection } = mdw.mw.proseState;
+  const image = schema.nodes.image.create({ src: link.src, alt: link.alt });
+  if ($to.parent.inlineContent && $to.parent.canReplaceWith($to.index(), $to.index(), image.type)) tr.insert($to.pos, image).setSelection(TextSelection.create(tr.doc, $to.pos + 1));
+  else {
+    const at = $to.depth ? $to.after(1) : $to.pos;
+    tr.insert(at, schema.nodes.paragraph.create(null, image)).setSelection(TextSelection.create(tr.doc, at + 2));
+  }
+  view.dispatch(tr.scrollIntoView());
+  view.focus();
+  void mdwFlush();
+  mdFlash(text);
+}
+
+// ----- the table at the caret (Edit) -----
+
+/** @typedef {'rowAbove' | 'rowBelow' | 'colLeft' | 'colRight' | 'rowUp' | 'rowDown' | 'moveLeft' | 'moveRight' | 'left' | 'center' | 'right' | 'none' | 'delRow' | 'delCol' | 'delTable'} MdwTableOp */
+
+/** The table with the caret, and the cell (row 0 = the header). */
+function mdwTableAt() {
+  const view = mdwView();
+  if (!view) return null;
+  const { $from } = view.state.selection;
+  for (let d = $from.depth; d > 0; d--) {
+    const table = $from.node(d);
+    if (table.type.name !== 'table') continue;
+    const row = $from.index(d);
+    return { view, table, pos: $from.before(d), row, col: $from.index(d + 1), offset: $from.depth > d + 2 ? $from.parentOffset : 0, rows: table.childCount, cols: table.child(row).childCount };
+  }
+  return null;
+}
+
+/** @param {HTMLElement} anchor */
+function mdwTableMenu(anchor) {
+  const at = mdwTableAt();
+  if (!at) return;
+  const { row, col, rows, cols } = at;
+  const align = at.table.child(0).maybeChild(col)?.attrs.alignment ?? 'none';
+  /** @param {string} label @param {MdwTableOp} op @param {string} [svg] @param {string | false} [why] why it cannot be done */
+  const item = (label, op, svg, why) => ({ icon: svg, label, disabled: !!why, title: why || undefined, run: () => mdwTableRun(op) });
+  const { alignLeft, alignCenter, alignRight, clear } = TOOL_ICONS;
+  const aligns = /** @type {[string, MdwTableOp, string][]} */ ([['Left', 'left', alignLeft], ['Center', 'center', alignCenter], ['Right', 'right', alignRight], ['None', 'none', clear]])
+    .map(([label, op, svg]) => ({ icon: svg, label, checked: align === op, run: () => mdwTableRun(op) }));
+  const headerRow = row === 0 && 'The header row stays at the top.';
+  showMenu(
+    [
+      item('Insert row above', 'rowAbove', TOOL_ICONS.rowAdd, headerRow),
+      item('Insert row below', 'rowBelow', TOOL_ICONS.rowAddBelow),
+      item('Insert column left', 'colLeft', TOOL_ICONS.colAdd),
+      item('Insert column right', 'colRight', TOOL_ICONS.colAddRight),
+      null,
+      item('Move row up', 'rowUp', CSV_ICONS.up, headerRow || (row === 1 && 'This is the first row.')),
+      item('Move row down', 'rowDown', CSV_ICONS.down, headerRow || (row === rows - 1 && 'This is the last row.')),
+      item('Move column left', 'moveLeft', TOOL_ICONS.moveLeft, col === 0 && 'This is the first column.'),
+      item('Move column right', 'moveRight', TOOL_ICONS.moveRight, col === cols - 1 && 'This is the last column.'),
+      null,
+      { icon: TOOL_ICONS.alignLeft, label: 'Align column', sub: true, run: () => showMenu(aligns, { label: 'Align column', cls: 'md-tools-menu', anchor }) },
+      null,
+      item('Delete row', 'delRow', TOOL_ICONS.rowDel, row === 0 ? 'The header row cannot be deleted.' : rows === 2 && 'A table needs one row below the header.'),
+      item('Delete column', 'delCol', TOOL_ICONS.colDel, cols === 1 && 'A table needs one column.'),
+      item('Delete table', 'delTable', TOOL_ICONS.trash),
+    ],
+    { label: 'Table', cls: 'md-tools-menu', anchor },
+  );
+}
+
+/** One change of the table as one transaction: cells that are not touched stay the same nodes, the caret goes with its cell. @param {MdwTableOp} op */
+function mdwTableRun(op) {
+  const at = mdwTableAt();
+  if (!at || !mdw.mw || !mdToolsReady()) return;
+  const { view, table, pos, cols } = at;
+  const { tr, schema } = view.state;
+  let { row, col, offset } = at;
+  /** @param {number} r @param {string | null} alignment */
+  const blank = (r, alignment) => schema.nodes[r ? 'table_cell' : 'table_header'].createAndFill({ alignment });
+  /** @type {any[][]} */
+  const grid = [];
+  table.forEach((/** @type {any} */ line, /** @type {number} */ _o, /** @type {number} */ r) => {
+    const cells = [];
+    for (let c = 0; c < Math.max(cols, line.childCount); c++) cells.push(line.maybeChild(c) ?? blank(r, null));
+    grid.push(cells);
+  });
+  const swapCols = (/** @type {number} */ to) => {
+    for (const cells of grid) [cells[col], cells[to]] = [cells[to], cells[col]];
+    col = to;
+  };
+  const swapRows = (/** @type {number} */ to) => {
+    [grid[row], grid[to]] = [grid[to], grid[row]];
+    row = to;
+  };
+  let done = '';
+  if (op === 'delTable') {
+    tr.delete(pos, pos + table.nodeSize);
+    tr.setSelection(mdw.mw.proseState.TextSelection.near(tr.doc.resolve(Math.min(pos, tr.doc.content.size)), 1));
+    done = 'Table deleted.';
+  } else {
+    if (op === 'rowAbove' || op === 'rowBelow') {
+      row += op === 'rowBelow' ? 1 : 0;
+      grid.splice(row, 0, grid[0].map((cell) => blank(1, cell.attrs.alignment)));
+      offset = 0;
+      done = 'Row added.';
+    } else if (op === 'colLeft' || op === 'colRight') {
+      col += op === 'colRight' ? 1 : 0;
+      grid.forEach((cells, r) => cells.splice(col, 0, blank(r, null)));
+      offset = 0;
+      done = 'Column added.';
+    } else if (op === 'rowUp' || op === 'rowDown') {
+      swapRows(row + (op === 'rowUp' ? -1 : 1));
+      done = `Row moved ${op === 'rowUp' ? 'up' : 'down'}.`;
+    } else if (op === 'moveLeft' || op === 'moveRight') {
+      swapCols(col + (op === 'moveLeft' ? -1 : 1));
+      done = `Column moved ${op === 'moveLeft' ? 'left' : 'right'}.`;
+    } else if (op === 'delRow') {
+      grid.splice(row, 1);
+      row = Math.min(row, grid.length - 1);
+      offset = 0;
+      done = 'Row deleted.';
+    } else if (op === 'delCol') {
+      for (const cells of grid) cells.splice(col, 1);
+      col = Math.min(col, grid[0].length - 1);
+      offset = 0;
+      done = 'Column deleted.';
+    } else {
+      const alignment = op === 'none' ? null : op;
+      for (const cells of grid) cells[col] = cells[col].type.create({ ...cells[col].attrs, alignment }, cells[col].content, cells[col].marks);
+      done = op === 'none' ? 'Alignment removed.' : `Column aligned ${op}.`;
+    }
+    const lines = grid.map((cells, r) => schema.nodes[r ? 'table_row' : 'table_header_row'].create(null, cells));
+    tr.replaceWith(pos, pos + table.nodeSize, table.type.create(table.attrs, lines, table.marks));
+    let start = pos + 2;
+    for (let r = 0; r < row; r++) start += lines[r].nodeSize;
+    for (let c = 0; c < col; c++) start += grid[row][c].nodeSize;
+    tr.setSelection(mdw.mw.proseState.TextSelection.near(tr.doc.resolve(start + 2 + Math.min(offset, grid[row][col].content.size - 2))));
+  }
+  view.dispatch(tr.scrollIntoView());
+  view.focus();
+  void mdwMoveSent(done);
 }
 
 // ===== DOCX =====

@@ -1,0 +1,159 @@
+// Host tests for the Markdown tools of 0.2.5: `mdTool` (table of contents, tidy a table) and `addPicture`.
+// The host code runs against test/host/fake-vscode.js. Run with `npm test`.
+'use strict';
+const { test, beforeEach } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const { vscode, T, host, extensionUri, token, tick, writeTmp, lastOf, callsOf, waitFor, tmp } = require('./load-host');
+
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+const JPG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+
+/** @type {(options: any) => any} */
+let pick;
+beforeEach(() => {
+  T.reset();
+  vscode.workspace.isTrusted = true;
+  pick = () => undefined;
+  vscode.window.showOpenDialog = async (options) => pick(options);
+});
+
+async function openMd(name, text, encoding = 'utf8') {
+  fs.rmSync(path.dirname(path.join(tmp, name)) === tmp ? path.join(tmp, name) : path.dirname(path.join(tmp, name)), { recursive: true, force: true });
+  const uri = writeTmp(name, text);
+  const document = new T.FakeTextDocument(uri, text);
+  document.encoding = encoding;
+  T.textDocuments.set(uri.toString(), document);
+  const panel = T.createPanel();
+  new host.TextViewerProvider(extensionUri, 'markdown').resolveCustomTextEditor(document, panel, token);
+  panel.send({ type: 'ready' });
+  await waitFor(() => [...panel.posted].reverse().find((m) => (m.editState ?? m.state)?.kinds?.includes('mdText') || (m.editState && !m.editState.editable)), 3000, 'the save check');
+  return { uri, document, panel, dir: path.dirname(uri.fsPath) };
+}
+
+async function ask(opened, msg, type) {
+  opened.panel.posted.length = 0;
+  opened.panel.send(msg);
+  return waitFor(() => lastOf(opened.panel, type), 3000, type);
+}
+const tool = (opened, op, line) => ask(opened, { type: 'mdTool', op, line }, 'mdToolResult');
+const picture = (opened, extra = {}) => ask(opened, { type: 'addPicture', ...extra }, 'mdPicture');
+const paste = (opened, name = 'image.png', bytes = PNG) => picture(opened, { name, data: bytes.toString('base64') });
+
+test('messages: only for Markdown, only known tools, a size limit', () => {
+  const parse = host.parseWebviewMessage;
+  assert.deepEqual(parse({ type: 'mdTool', op: 'toc', line: 3, x: 1 }, 'markdown'), { type: 'mdTool', op: 'toc', line: 3 });
+  for (const bad of [{ op: 'x', line: 1 }, { op: 'toc', line: -1 }, { op: 'toc' }]) assert.equal(parse({ type: 'mdTool', ...bad }, 'markdown'), undefined);
+  assert.equal(parse({ type: 'mdTool', op: 'toc', line: 3 }, 'csv'), undefined);
+  assert.equal(parse({ type: 'addPicture' }, 'docx'), undefined);
+  assert.deepEqual(parse({ type: 'addPicture' }, 'markdown'), { type: 'addPicture' });
+  assert.equal(parse({ type: 'addPicture', data: 5 }, 'markdown'), undefined);
+  assert.equal(parse({ type: 'addPicture', data: 'A'.repeat(28 * 1024 * 1024) }, 'markdown'), undefined);
+});
+
+// ----- table of contents, tidy a table -----
+
+test('mdTool toc: one WorkspaceEdit, the update with the new text, then the answer; again: up to date, no edit', async () => {
+  const opened = await openMd('tool-toc/a.md', '# T\r\n\r\n## One\r\n');
+  const result = await tool(opened, 'toc', 0);
+  assert.match(result.text, /^Added the table of contents/);
+  assert.equal(opened.document.getText(), '# T\r\n\r\n<!-- toc -->\r\n\r\n- [One](#one)\r\n\r\n<!-- tocstop -->\r\n\r\n## One\r\n');
+  assert.equal(callsOf('applyEdit').length, 1);
+  assert.equal(lastOf(opened.panel, 'markdownUpdate').source, opened.document.getText());
+  assert.equal((await tool(opened, 'toc', 0)).text, 'The table of contents is up to date.');
+  assert.equal(callsOf('applyEdit').length, 1);
+});
+
+test('mdTool tidyTable: only the changed lines; a refusal changes nothing', async () => {
+  const opened = await openMd('tool-tidy/a.md', '| a   | b   |\n| --- | --- |\n|1|2|\n\nx\n');
+  assert.match((await tool(opened, 'tidyTable', 4)).text, /cursor in a table/);
+  assert.equal((await tool(opened, 'tidyTable', 2)).text, 'Tidied the table.');
+  assert.deepEqual(callsOf('applyEdit')[0][1], [[2, 0, 2, 5, '| 1   | 2   |']]);
+});
+
+test('mdTool: refused with the kill switch', async () => {
+  const opened = await openMd('tool-off/a.md', '## One\n');
+  T.config.set('fileStudio.editing.enabled', false);
+  assert.match((await tool(opened, 'toc', 0)).text, /turned off/);
+  assert.deepEqual(callsOf('applyEdit'), []);
+});
+
+// ----- pictures -----
+
+test('addPicture: a pasted picture is written beside the document; the next one gets a new name; nothing is replaced', async () => {
+  const opened = await openMd('pic-paste/a.md', 'x\n');
+  const first = await paste(opened);
+  assert.deepEqual(first.link, { src: 'image.png', alt: 'image', markdown: '![image](image.png)' });
+  assert.match(first.text, /“image\.png”.*Undo removes the link, not the file/);
+  fs.writeFileSync(path.join(opened.dir, 'image-1.png'), 'KEEP');
+  const [b, c] = [await paste(opened), await paste(opened)];
+  assert.deepEqual([b.link.src, c.link.src], ['image-2.png', 'image-3.png']);
+  assert.equal(fs.readFileSync(path.join(opened.dir, 'image-1.png'), 'utf8'), 'KEEP');
+  assert.deepEqual(fs.readFileSync(path.join(opened.dir, 'image-3.png')), PNG);
+  assert.deepEqual(callsOf('applyEdit'), [], 'the page inserts the link');
+});
+
+test('addPicture: the type comes from the bytes; the name is made safe and stays in the folder', async () => {
+  const opened = await openMd('pic-name/a.md', 'x\n');
+  assert.equal((await paste(opened, 'photo.png', JPG)).link.src, 'photo.jpg');
+  assert.equal((await paste(opened, 'photo2.JPEG', JPG)).link.src, 'photo2.jpeg');
+  assert.equal((await paste(opened, '../../evil.png')).link.src, '-..-evil.png');
+  assert.equal((await paste(opened, 'CON.png')).link.src, 'CON-.png');
+  assert.equal((await paste(opened, '')).link.src, 'image.png');
+  const odd = (await paste(opened, 'My (new) [pic] #1 *a* தமிழ்.png')).link;
+  assert.equal(odd.src, 'My%20%28new%29%20%5Bpic%5D%20%231%20-a-%20தமிழ்.png');
+  assert.equal(odd.markdown, `![My (new) \\[pic\\] #1 \\*a\\* தமிழ்](${odd.src})`);
+  assert.equal(fs.readdirSync(opened.dir).length, 7);
+  const { renderMarkdown } = require('../.out/markdown.js');
+  assert.match(renderMarkdown(odd.markdown).html, /<img[^>]*alt="My \(new\) \[pic\] #1 \*a\* தமிழ்"/);
+});
+
+test('addPicture: not a picture, too large, untrusted, untitled, read-only: refused, nothing is written', async () => {
+  const opened = await openMd('pic-no/a.md', 'x\n');
+  const files = () => fs.readdirSync(opened.dir);
+  const svg = await paste(opened, 'x.png', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'));
+  assert.match(svg.text, /not a PNG/);
+  assert.equal(svg.link, undefined);
+  fs.writeFileSync(path.join(tmp, 'huge.png'), Buffer.concat([PNG, Buffer.alloc(20 * 1024 * 1024)]));
+  pick = () => [vscode.Uri.file(path.join(tmp, 'huge.png'))];
+  assert.match((await picture(opened)).text, /larger than 20 MB/);
+  vscode.workspace.isTrusted = false;
+  assert.match((await paste(opened)).text, /Restricted Mode/);
+  vscode.workspace.isTrusted = true;
+  T.config.set('files.readonlyInclude', { '**/pic-no/**': true });
+  assert.match((await paste(opened)).text, /read-only/);
+  T.config.delete('files.readonlyInclude');
+  opened.document.uri = opened.uri.with({ scheme: 'untitled' });
+  assert.match((await paste(opened)).text, /Save this file first/);
+  assert.deepEqual(files(), ['a.md']);
+});
+
+test('addPicture: the dialog; cancelled = no text; a picture from another place is copied, one below the document is linked', async () => {
+  const opened = await openMd('pic-pick/a.md', 'x\n');
+  assert.deepEqual(await picture(opened), { type: 'mdPicture', text: '' });
+  const outside = path.join(tmp, 'far away.png');
+  fs.writeFileSync(outside, PNG);
+  pick = () => [vscode.Uri.file(outside)];
+  assert.equal((await picture(opened)).link.src, 'far%20away.png');
+  assert.ok(fs.existsSync(path.join(opened.dir, 'far away.png')));
+  fs.mkdirSync(path.join(opened.dir, 'img'));
+  fs.writeFileSync(path.join(opened.dir, 'img', 'b.png'), PNG);
+  pick = () => [vscode.Uri.file(path.join(opened.dir, 'img', 'b.png'))];
+  const linked = await picture(opened);
+  assert.equal(linked.link.src, 'img/b.png');
+  assert.match(linked.text, /Added a link/);
+  assert.deepEqual(fs.readdirSync(opened.dir).sort(), ['a.md', 'far away.png', 'img']);
+});
+
+test('addPicture: a picture in the same workspace folder is linked with ../, not copied', async () => {
+  const opened = await openMd('pic-ws/docs/a.md', 'x\n');
+  const root = path.dirname(opened.dir);
+  T.workspaceFolders.push({ uri: vscode.Uri.file(root), name: 'ws', index: 0 });
+  fs.mkdirSync(path.join(root, 'assets'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'assets', 'b c.png'), PNG);
+  pick = () => [vscode.Uri.file(path.join(root, 'assets', 'b c.png'))];
+  assert.equal((await picture(opened)).link.src, '../assets/b%20c.png');
+  assert.deepEqual(fs.readdirSync(opened.dir), ['a.md']);
+});

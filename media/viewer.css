@@ -4112,16 +4112,16 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   align-items: center;
   gap: var(--fs-1);
 }
-.md-insert-btn {
+:is(.md-insert-btn, .md-tools-btn) {
   gap: 7px;
   padding-inline: 10px 12px;
 }
 /* Find and the zoom are here too now: only the icon, until they go to the "More" menu. */
 @media (min-width: 601px) and (max-width: 720px) {
-  .md-insert-btn {
+  :is(.md-insert-btn, .md-tools-btn) {
     padding-inline: 7px;
   }
-  .md-insert-btn > span:not(.fv-icon) {
+  :is(.md-insert-btn, .md-tools-btn) > span:not(.fv-icon) {
     display: none;
   }
 }

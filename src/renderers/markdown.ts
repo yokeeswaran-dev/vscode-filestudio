@@ -1837,6 +1837,160 @@ export function verifyMdEdit(oldText: string, edits: MdTextEdit[], newText: stri
   return { ok: bad.length === 0, bad };
 }
 
+// ----- tools that change the source (0.2.5): table of contents, tidy a table -----
+
+/** What a tool wants to change (`edits` empty = the text is that way already), or why it cannot (`reason`). */
+export type MdToolResult = { edits: MdTextEdit[]; done: string } | { reason: string };
+
+const MD_TOC_START_RE = /^<!--[ \t]*toc[ \t]*-->$/i;
+const MD_TOC_STOP_RE = /^<!--[ \t]*(?:tocstop|\/toc)[ \t]*-->$/i;
+
+/** Heading text as the text of a Markdown link: every character shows as itself. */
+export function mdLinkText(text: string): string {
+  return text
+    .replace(/[\\`*[\]<~$]/g, '\\$&')
+    .replace(/(?<![\p{L}\p{N}])_|_(?![\p{L}\p{N}])/gu, '\\_')
+    .replace(/&(?=#?\w+;)/g, '\\&')
+    .replace(/:(?=[\w+-]+:)/g, '\\:');
+}
+
+/** The whole lines of text[start, end) that `next` changes (line break `eol`). */
+function mdLineEdit(text: string, start: number, end: number, next: string, eol: string): MdTextEdit[] {
+  const old = text.slice(start, end);
+  if (old === next) return [];
+  const a = old.split(eol);
+  const b = next.split(eol);
+  let p = 0;
+  while (p < Math.min(a.length, b.length) - 1 && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < Math.min(a.length, b.length) - p - 1 && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  const from = start + a.slice(0, p).reduce((n, line) => n + line.length + eol.length, 0);
+  const oldText = a.slice(p, a.length - s).join(eol);
+  return [{ start: from, end: from + oldText.length, oldText, text: b.slice(p, b.length - s).join(eol) }];
+}
+
+/**
+ * The table of contents between `<!-- toc -->` and `<!-- tocstop -->` (the marks other tools use too) is written again, or a new
+ * one goes in at `line`: below a heading there, else above the block there, never above the front matter. One link per heading,
+ * without the title (the only heading of level 1).
+ */
+export function planMdToc(text: string, line: number, eol: string): MdToolResult {
+  const { blocks, env } = mdParse(text);
+  const titles = env.toc.filter((entry) => entry.level === 1);
+  const entries = env.toc.filter((entry) => entry.text !== '' && !(titles.length === 1 && entry === titles[0]));
+  if (!entries.length) return { reason: 'There are no headings for a table of contents.' };
+  const textOf = (b: MdBlock): string => text.slice(b.start, b.end).trim();
+  const mark = (re: RegExp, from = 0): number => blocks.findIndex((b, i) => i >= from && b.kind === 'html_block' && re.test(textOf(b)));
+  const first = mark(MD_TOC_START_RE);
+  const stop = first < 0 ? -1 : mark(MD_TOC_STOP_RE, first + 1);
+  if (first >= 0 && stop < 0) return { reason: 'The table of contents has no end: put <!-- tocstop --> on a line below it. Nothing was changed.' };
+  const inside = blocks.slice(first + 1, Math.max(stop, first + 1));
+  if (inside.length > 1 || (inside.length === 1 && !/^(bullet|ordered)_list$/.test(inside[0].kind))) {
+    return { reason: 'There is other text between <!-- toc --> and <!-- tocstop -->. It would be lost, so nothing was changed.' };
+  }
+  const bullet = (inside.length && /^[ \t]*([-*+])/.exec(textOf(inside[0]))?.[1]) || '-';
+  /** Levels above the entry: a level that is left out (## then ####) is one step. */
+  const open: number[] = [];
+  const list = entries
+    .map((entry) => {
+      while (open.length && open[open.length - 1] >= entry.level) open.pop();
+      open.push(entry.level);
+      return `${'  '.repeat(open.length - 1)}${bullet} [${mdLinkText(entry.text)}](#${entry.slug})`;
+    })
+    .join(eol);
+  let edits: MdTextEdit[];
+  if (first >= 0) {
+    edits = inside.length
+      ? mdLineEdit(text, inside[0].start, inside[0].end, list, eol)
+      : [{ start: blocks[first].end, end: blocks[stop].start, oldText: text.slice(blocks[first].end, blocks[stop].start), text: eol + eol + list + eol + eol }];
+  } else {
+    const toc = ['<!-- toc -->', '', list, '', '<!-- tocstop -->'].join(eol);
+    const next = blocks.findIndex((b) => b.endLine >= line);
+    const at = next < 0 ? blocks.length - 1 : next;
+    const block = blocks[at];
+    const below = next < 0 || block.kind === 'heading' || block.kind === 'front_matter';
+    const pos = below ? block.end : block.start;
+    const gap = (from: number, to: number): string => {
+      const breaks = text.slice(from, to).split(eol).length - 1;
+      return eol.repeat(Math.max(0, 2 - breaks));
+    };
+    const insert = below
+      ? eol + eol + toc + (blocks[at + 1] ? gap(block.end, blocks[at + 1].start) : '')
+      : (at > 0 ? gap(blocks[at - 1].end, block.start) : '') + toc + eol + eol;
+    edits = [{ start: pos, end: pos, oldText: '', text: insert }];
+  }
+  if (edits.length) {
+    const next = applyMdTextEdits(text, edits);
+    if (!verifyMdEdit(text, edits, next).ok || markdownHeadings(next).map((entry) => entry.slug).join('\n') !== env.toc.map((entry) => entry.slug).join('\n')) {
+      return { reason: 'The table of contents cannot go here without changing the text around it. Put the cursor in another place.' };
+    }
+  }
+  return { edits, done: first < 0 ? 'Added the table of contents. Use the same command to update it.' : edits.length ? 'Updated the table of contents.' : 'The table of contents is up to date.' };
+}
+
+/** A column is padded up to this width; a longer cell sticks out instead of widening every row. */
+const MD_TABLE_PAD_MAX = 60;
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const WIDE_RE = /^(?:\p{Emoji_Presentation}|.\uFE0F|[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}])/u;
+
+/** How many places the text takes in a font where every letter is as wide (Chinese and emoji: two). */
+function mdTextWidth(text: string): number {
+  if (/^[\x20-\x7e]*$/.test(text)) return text.length;
+  let width = 0;
+  for (const { segment } of graphemes.segment(text)) width += WIDE_RE.test(segment) ? 2 : 1;
+  return width;
+}
+
+/** The cells of a table line as markdown-it splits them: at every `|` without a `\` right before it. */
+function mdTableCells(line: string): string[] {
+  const cells = line.trim().split(/(?<!\\)\|/);
+  if (cells[0] === '') cells.shift();
+  if (cells.length && cells[cells.length - 1] === '') cells.pop();
+  return cells.map((cell) => cell.trim());
+}
+
+/** Writes the table at `line` with straight columns. The text of the cells stays; the page must look the same after it. */
+export function planMdTidyTable(text: string, line: number, eol: string): MdToolResult {
+  const { tokens } = mdParse(text);
+  const table = tokens.find((t) => t.type === 'table_open' && t.map && t.map[0] <= line && line < t.map[1]);
+  if (!table?.map) return { reason: 'Put the cursor in a table first.' };
+  const bom = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  const starts = mdLineStarts(text.slice(bom)).map((at) => at + bom);
+  const [from, to] = table.map;
+  const lines = Array.from({ length: to - from }, (_, k) => {
+    const start = starts[from + k];
+    const raw = text.slice(start, starts[from + k + 1] ?? text.length).replace(/[\r\n]+$/, '');
+    // what is before the table: the space or `>` of a list or quote around it, and the mark of the list item on the first line
+    const lead = (k === 0 && table.level > 0 ? /^[ \t]*(?:(?:>|[-*+]|\d{1,9}[.)])[ \t]+)*/ : table.level > 0 ? /^[ \t>]*/ : /^[ \t]*/).exec(raw)?.[0] ?? '';
+    return { start, raw, lead, cells: mdTableCells(raw.slice(lead.length)) };
+  });
+  const aligns = lines[1].cells.map((cell) => (cell.startsWith(':') ? 1 : 0) + (cell.endsWith(':') ? 2 : 0));
+  const count = aligns.length;
+  const widths = aligns.map((_, c) =>
+    Math.max(3, ...lines.map(({ cells }, k) => (k === 1 ? 0 : mdTextWidth(cells[c] ?? ''))).filter((width) => width <= MD_TABLE_PAD_MAX)),
+  );
+  const pad = (cell: string, c: number): string => {
+    const room = Math.max(0, widths[c] - mdTextWidth(cell));
+    const left = aligns[c] === 2 ? room : aligns[c] === 3 ? room >> 1 : 0;
+    return ' '.repeat(left) + cell + ' '.repeat(room - left);
+  };
+  const edits: MdTextEdit[] = [];
+  lines.forEach(({ start, raw, lead, cells }, k) => {
+    const row = Array.from({ length: Math.max(count, cells.length) }, (_, c) => {
+      if (c >= count) return cells[c]; // more cells than columns: not shown, but the text stays
+      if (k !== 1) return pad(cells[c] ?? '', c);
+      return (aligns[c] & 1 ? ':' : '-') + '-'.repeat(widths[c] - 2) + (aligns[c] & 2 ? ':' : '-');
+    });
+    const next = `${lead}| ${row.join(' | ')} |`;
+    if (next !== raw) edits.push({ start, end: start + raw.length, oldText: raw, text: next });
+  });
+  if (edits.length) {
+    const next = applyMdTextEdits(text, edits);
+    if (!verifyMdEdit(text, edits, next).ok || renderMarkdown(next).html !== renderMarkdown(text).html) return { reason: 'This table cannot be tidied without changing it. Nothing was changed.' };
+  }
+  return { edits, done: edits.length ? 'Tidied the table.' : 'The table is tidy already.' };
+}
+
 // ===== PUBLIC API =====
 
 /** Largest slice of the source echoed back in the error block. */

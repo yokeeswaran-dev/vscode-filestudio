@@ -808,3 +808,119 @@ H.suite('csv: structure menus, find bar and paste (P3 WP4)', ({ test }) => {
     });
   });
 });
+
+H.suite('csv: Rows, Columns and Change text menus (0.2.5)', ({ test }) => {
+  const TOOL_KINDS = { editState: { editable: true, kinds: [...ALL_KINDS, 'csvTool'] } };
+  const lastOp = (host) => host.edits[host.edits.length - 1]?.intent;
+  const pick = async (view, ...names) => {
+    for (const name of names) {
+      await view.eval((n) => [...document.querySelectorAll('.fv-ctx .fv-menu-item')].find((e) => e.querySelector('.fv-menu-label').textContent === n).click(), name);
+      await view.settle();
+    }
+  };
+
+  test('T1 mouse: move a row, its selection goes with it; the first row cannot go up', (h) => {
+    const host = csvEditHost(TOOL_KINDS);
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await rightClick(g, 'row', '3');
+      assert.deepEqual((await labels(view)).filter((l) => /^(Rows|Columns|Change text)$/.test(l)), ['Rows', 'Change text']);
+      await pick(view, 'Rows');
+      assert.deepEqual(await labels(view), ['Duplicate 1 row', 'Move 1 row up', 'Move 1 row down', 'Remove duplicate rows…']);
+      await pick(view, 'Move 1 row down');
+      assert.deepEqual(lastOp(host), { kind: 'csvTool', sheetId: 'csv', op: { t: 'moveRows', at: 2, count: 1, to: 3 } });
+      await rightClick(g, 'row', '4');
+      await pick(view, 'Rows', 'Duplicate 1 row');
+      assert.deepEqual(lastOp(host).op, { t: 'dupRows', at: 3, count: 1 }, 'row 4 is selected after the move');
+      await rightClick(g, 'row', '1');
+      await pick(view, 'Rows');
+      assert.equal((await menuItems(view)).find((i) => i.label === 'Move 1 row up').disabled, true);
+    });
+  });
+
+  test('T2 keyboard only: Shift+F10, letters and Right open the menus, Escape goes back to the grid', (h) => {
+    const host = csvEditHost(TOOL_KINDS);
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('C2');
+      const open = async () => {
+        await p.keyboard.down('Shift');
+        await p.keyboard.press('F10');
+        await p.keyboard.up('Shift');
+        await view.settle();
+      };
+      await open();
+      await p.keyboard.type('ch');
+      await p.keyboard.press('ArrowRight');
+      await view.settle();
+      assert.equal(await view.eval(() => document.activeElement.textContent), 'Trim spaces');
+      await p.keyboard.press('ArrowDown');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.deepEqual(lastOp(host).op, { t: 'text', ranges: [{ r0: 1, c0: 2, r1: 1, c1: 2 }], how: 'upper' });
+      await open();
+      await p.keyboard.type('col');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      await p.keyboard.press('Escape');
+      await view.settle();
+      assert.equal(await hasMenu(view), false);
+      assert.equal(await view.eval(() => document.activeElement.classList.contains('fv-scroller') || document.activeElement.getAttribute('role') === 'grid'), true);
+    });
+  });
+
+  test('T3 split and join ask for the separator; Escape sends nothing; it fits a narrow panel', (h) => {
+    const host = csvEditHost({ ...TOOL_KINDS, text: 'name,b,c\nAnn Lee,3,red\n' });
+    return h.use(host, { width: 300, height: 400, theme: 'hc' }, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('A2');
+      await rightClick(g, 'cell', 1, 0);
+      await pick(view, 'Columns');
+      assert.equal((await menuItems(view)).find((i) => i.label.startsWith('Join')).disabled, true, 'one column: nothing to join');
+      await pick(view, 'Split column A…');
+      const box = () => view.eval(() => {
+        const d = document.querySelector('[role="dialog"].fv-size');
+        if (!d) return null;
+        const r = d.getBoundingClientRect();
+        return { label: d.getAttribute('aria-label'), value: d.querySelector('input').value, note: d.querySelector('[role="status"]').textContent, fits: r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight };
+      });
+      assert.deepEqual(await box(), { label: 'Split column A', value: ' ', note: 'Splits at every [space]. The parts go into new columns on the right.', fits: true });
+      await p.keyboard.press('Escape');
+      await view.settle();
+      assert.equal(await box(), null);
+      assert.equal(host.edits.length, 0);
+      await rightClick(g, 'cell', 1, 0);
+      await pick(view, 'Columns', 'Split column A…');
+      await p.keyboard.type('-');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.deepEqual(lastOp(host).op, { t: 'splitCol', col: 0, sep: '-' });
+      await g.goto('A2');
+      await p.keyboard.down('Shift');
+      await p.keyboard.press('ArrowRight');
+      await p.keyboard.up('Shift');
+      await view.settle();
+      await rightClick(g, 'cell', 1, 0);
+      await pick(view, 'Columns', 'Join columns A to B…');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.deepEqual(lastOp(host).op, { t: 'joinCols', at: 0, count: 2, sep: ' ' });
+    });
+  });
+
+  test('T4 space-separated: the column tools are off and say why; a host without csvTool shows none', async (h) => {
+    await h.use(csvEditHost({ ...TOOL_KINDS, delimited: { format: 'ssv', delimiter: ' ' } }), {}, async (view) => {
+      const g = H.grid(view);
+      await rightClick(g, 'cell', 1, 1);
+      await pick(view, 'Columns');
+      assert.ok((await menuItems(view)).every((i) => i.disabled));
+    });
+    await h.use(csvEditHost(), {}, async (view) => {
+      const g = H.grid(view);
+      await rightClick(g, 'cell', 1, 1);
+      assert.ok(!(await labels(view)).includes('Columns'));
+    });
+  });
+});

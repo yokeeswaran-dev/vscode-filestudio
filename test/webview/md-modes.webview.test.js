@@ -634,11 +634,11 @@ H.suite('markdown modes (P6)', ({ test }) => {
       assert.equal(await view.eval(() => window.__pwned), undefined);
       await view.eval(() => {
         const dt = new DataTransfer();
-        dt.items.add(new File(['x'], 'a.png', { type: 'image/png' }));
+        dt.items.add(new File(['x'], 'a.pdf', { type: 'application/pdf' }));
         document.querySelector('.md-wysiwyg .ProseMirror').dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
       });
       await view.after(100);
-      assert.match(await status(view), /Pasting files is not supported here; add the image as a Markdown link\./);
+      assert.match(await status(view), /This cannot be pasted here\. To add a picture, use “Tools”/);
     });
   });
 

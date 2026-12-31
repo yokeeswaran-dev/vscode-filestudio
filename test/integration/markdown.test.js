@@ -103,6 +103,43 @@ suite('Markdown Edit mode host (real VS Code)', () => {
     }
   });
 
+  test('Tools (0.2.5): table of contents, tidy a table, a pasted picture: one undo step each, saved, the picture is a new file', async () => {
+    const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const text = '# T\r\n\r\n|a|b|\r\n|-|-|\r\n|1|2|\r\n\r\n## One\r\n';
+    const { uri, document, t } = await openCopy('zz-tools.md', Buffer.from(text));
+    const pictures = [];
+    try {
+      await t.post(uri.toString(), { type: 'setMode', mode: 'wysiwyg' });
+      await h.focusTab(h.findTab(uri));
+      const tidy = text.replace('|a|b|\r\n|-|-|\r\n|1|2|', '| a   | b   |\r\n| --- | --- |\r\n| 1   | 2   |');
+      await t.post(uri.toString(), { type: 'mdTool', op: 'tidyTable', line: 2 });
+      assert.equal(document.getText(), tidy);
+      await t.post(uri.toString(), { type: 'mdTool', op: 'toc', line: 0 });
+      assert.equal(document.getText(), tidy.replace('# T\r\n', '# T\r\n\r\n<!-- toc -->\r\n\r\n- [One](#one)\r\n\r\n<!-- tocstop -->\r\n'));
+      const done = document.getText();
+      await t.post(uri.toString(), { type: 'command', id: 'undo' });
+      await h.waitFor(() => document.getText() === tidy, { message: 'undo of the table of contents' });
+      await t.post(uri.toString(), { type: 'command', id: 'undo' });
+      await h.waitFor(() => document.getText() === text && !document.isDirty, { message: 'undo of the tidy table' });
+      await t.post(uri.toString(), { type: 'command', id: 'redo' });
+      await h.waitFor(() => document.getText() === tidy, { message: 'redo of the tidy table' });
+      await t.post(uri.toString(), { type: 'command', id: 'redo' });
+      await h.waitFor(() => document.getText() === done, { message: 'redo of the table of contents' });
+      for (const name of ['zz-pasted.png', 'zz-pasted-1.png']) {
+        const answer = (await t.post(uri.toString(), { type: 'addPicture', name: 'zz-pasted.png', data: png })).find((m) => m.type === 'mdPicture');
+        assert.equal(answer?.link?.src, name, JSON.stringify(answer));
+        pictures.push(name);
+        assert.ok(h.readBytes(name).equals(Buffer.from(png, 'base64')));
+      }
+      await t.post(uri.toString(), { type: 'command', id: 'save' });
+      await h.waitFor(() => h.readBytes(uri).toString() === done, { message: 'the saved file' });
+    } finally {
+      await h.closeAll();
+      h.deleteFile(uri);
+      for (const name of pictures) h.deleteFile(name);
+    }
+  });
+
   test('a stale edit and an edit that would change another block are refused; nothing changes', async () => {
     const { uri, document, t } = await openCopy('zz-refuse.md', Buffer.from('Intro.\n\nA paragraph\n- item\n'));
     try {

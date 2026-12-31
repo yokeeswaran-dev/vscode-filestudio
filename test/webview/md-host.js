@@ -23,6 +23,8 @@ function mdHost(fileName, text, opts = {}) {
     refused: [],
     flushed: [],
     anyway: 0,
+    tools: [],
+    pictures: [],
     undoStack: [],
     redoStack: [],
     modes: [],
@@ -93,6 +95,20 @@ function mdHost(fileName, text, opts = {}) {
         }
         return [];
       }
+      case 'mdTool': {
+        // (0.2.5) the real planner; like the host: the update first, then the answer
+        const plan = (msg.op === 'toc' ? M.planMdToc : M.planMdTidyTable)(host.text, msg.line, host.eol);
+        host.tools.push([msg.op, msg.line]);
+        if (plan.reason || !plan.edits.length) return [{ type: 'mdToolResult', text: plan.reason ?? plan.done }];
+        host.undoStack.push(host.text);
+        host.redoStack.length = 0;
+        host.text = M.applyMdTextEdits(host.text, plan.edits);
+        host.version++;
+        return [host.update(), { type: 'mdToolResult', text: plan.done }];
+      }
+      case 'addPicture':
+        host.pictures.push(msg);
+        return [{ type: 'mdPicture', ...opts.picture }];
       case 'edit': {
         const reject = (code, reason) => {
           host.refused.push({ code, reason, editId: msg.editId });

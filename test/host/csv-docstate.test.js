@@ -92,7 +92,7 @@ test('init carries the version, the pinned delimiter, id "csv" and an editable s
   assert.equal(init.readOnly, !init.editState.editable, 'readOnly stays the opposite of editState.editable');
   const state = stateOf(opened);
   assert.equal(state.editable, true);
-  assert.deepEqual(state.kinds, ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill']);
+  assert.deepEqual(state.kinds, ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'csvTool']);
   const { msg } = await rowsOf(panel);
   assert.equal(msg.version, 1, 'rows carry the host version');
   assert.equal(msg.sheetId, 'csv');
@@ -528,4 +528,50 @@ test('R2 a character the file encoding cannot hold is refused (it would be saved
   assert.equal(opened.document.getText(), 'name,city\nAnna,Zürich\n');
   const ok = await edit(opened.panel, init.version, setCells([1, 0, 'Émile']));
   assert.equal(ok.accepted, true, 'a value the encoding holds is fine');
+});
+
+// ===== CSV TOOLS (0.2.5) =====
+
+const tool = (op) => ({ kind: 'csvTool', sheetId: 'csv', op });
+
+test('csvTool: one WorkspaceEdit, the new text, a status text; a text change sends a patch, a move an invalidate', async () => {
+  const { panel, document, init } = await openReady('tools.csv', 'n,q\n b ,1\na,2\n');
+  const trimmed = await edit(panel, init.version, tool({ t: 'text', ranges: [{ r0: 0, c0: 0, r1: 9, c1: 1 }], how: 'trim' }));
+  assert.equal(trimmed.accepted, true, trimmed.reason);
+  assert.equal(trimmed.patches.length, 1);
+  assert.match(trimmed.done, /Removed the spaces/);
+  assert.equal(document.getText(), 'n,q\nb,1\na,2\n');
+  const moved = await edit(panel, trimmed.version, tool({ t: 'moveRows', at: 2, count: 1, to: 1 }));
+  assert.equal(moved.done, 'Moved 1 row up.');
+  assert.ok(lastOf(panel, 'invalidate'));
+  assert.equal(document.getText(), 'n,q\na,2\nb,1\n');
+  const none = await edit(panel, moved.version, tool({ t: 'splitCol', col: 0, sep: '|' }));
+  assert.equal(none.version, moved.version, 'nothing to split: the document is not touched');
+  assert.match(none.done, /Nothing was changed/);
+});
+
+test('csvTool dedupe asks with the number of rows; Cancel changes nothing', async () => {
+  const api = host.createTestApi();
+  const { panel, document, init } = await openReady('dups.csv', 'n\na\na\na\n');
+  const cancelled = await edit(panel, init.version, tool({ t: 'dedupe' }));
+  assert.equal(cancelled.accepted, true);
+  assert.match(cancelled.done, /Cancelled/);
+  assert.equal(document.getText(), 'n\na\na\na\n');
+  api.answer('dedupe', 'Remove');
+  const done = await edit(panel, cancelled.version, tool({ t: 'dedupe' }));
+  assert.equal(done.done, 'Removed 2 duplicate rows.');
+  assert.equal(document.getText(), 'n\na\n');
+  const none = await edit(panel, done.version, tool({ t: 'dedupe' }));
+  assert.match(none.done, /no duplicate rows/);
+});
+
+test('csvTool: bad messages are invalid and change nothing', async () => {
+  const { panel, document, init } = await openReady('bad.csv', 'a,b\n1,2\n');
+  for (const op of [null, { t: 'x' }, { t: 'dupRows', at: -1, count: 1 }, { t: 'dupRows', at: 0, count: 0 }, { t: 'moveRows', at: 0, count: 1 }, { t: 'moveRows', at: 0, count: 1, to: 9 },
+    { t: 'text', ranges: [], how: 'trim' }, { t: 'text', ranges: [{ r0: 0, c0: 0, r1: 0, c1: 0 }], how: 'title' }, { t: 'splitCol', col: 0, sep: '' }, { t: 'splitCol', col: 0, sep: 'x'.repeat(101) }, { t: 'joinCols', at: 0, count: 2, sep: '\n' }]) {
+    const res = await edit(panel, init.version, tool(op));
+    assert.equal(res.accepted, false, JSON.stringify(op));
+    assert.equal(res.code, 'invalid', JSON.stringify(op));
+  }
+  assert.equal(document.getText(), 'a,b\n1,2\n');
 });

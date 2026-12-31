@@ -29,6 +29,7 @@ import {
   lazyPartsOf,
   CsvEditBlocked,
   CsvGridModel,
+  csvDuplicateRows,
   csvFindPattern,
   xlsxFindPattern,
   csvQuotePolicy,
@@ -67,6 +68,7 @@ import {
   type CsvIndex,
   type CsvModel,
   type CsvQuotePolicy,
+  type CsvToolOp,
   type CsvTextEdit,
   type GridSource,
   type PlanResult,
@@ -74,7 +76,7 @@ import {
 } from './renderers/sheet';
 // (v0.2.2 S4) xlsx structure edits: the host offers the P4 kinds, reads the structure facts and warms the planner.
 import { currentExpectations, ModelCalc, prepareStructureEdits, scanStructureFacts, withResultExpectations, XLSX_EDIT_LIMITS, XLSX_LAZY_EDIT_BYTES } from './renderers/sheet';
-import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_WEIGHT_LIMIT, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
+import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_WEIGHT_LIMIT, mdLinkText, planMdTidyTable, planMdToc, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
 import { openDocxEngine, renderDocx, type DocxResult } from './renderers/docx';
 import { checkPdf, PDF_HEADER_SEARCH_BYTES } from './renderers/pdf';
 import { openPptxEngine, renderPptx, type PptxDocument as PptxDeck } from './renderers/pptx';
@@ -175,6 +177,7 @@ export type AskId =
   | 'bakFailed'
   | 'diskChangedOnSave'
   | 'mergeClears'
+  | 'dedupe'
   | 'sheetDelete'
   | 'fidelity'
   | 'ownerFile'
@@ -377,6 +380,8 @@ export type HostMessage =
       /** (P2, additive) Meta of the sheets whose used range changed (replaces them by id, like `patch.sheets`). */
       sheets?: SheetMeta[];
       select?: { sheetId: SheetId; range: Range };
+      /** (0.2.5) csvTool: what was done, for the status line. */
+      done?: string;
       /** (0.2.2, additive) xlsx Replace All: how many cells it changed. */
       replaced?: number;
       /** (0.2.5) docx, pptx, pdf: what the engine changed (absent: nothing). */
@@ -445,6 +450,10 @@ export type HostMessage =
   | { type: 'engineChange'; version: number; change: unknown; origin: 'edit' | 'undo' | 'redo' }
   /** (0.2.5) Answer to `engineRead`. */
   | { type: 'engineReadResult'; reqId: number; version: number; result?: unknown; error?: string }
+  /** (0.2.5) Answer to `mdTool`: what happened, or why nothing did. The new text comes as a `markdownUpdate`. */
+  | { type: 'mdToolResult'; text: string }
+  /** (0.2.5) Answer to `addPicture`: the link to put at the caret (`markdown`: the same as source), or only `text` (refused; '' = cancelled). */
+  | { type: 'mdPicture'; text: string; link?: { src: string; alt: string; markdown: string } }
   /** (0.2.2 M6) Only to the tab of one Mermaid diagram (openDiagramTab): the diagram to show, instead of an `init`. */
   | { type: 'diagram'; fileName: string; index: number; source: string };
 
@@ -511,6 +520,10 @@ export type WebviewMessage =
   | { type: 'flushed'; id: number; ok?: false }
   /** (0.2.1 D5) Save a Mermaid diagram as an image: `data` is the SVG text, or the PNG bytes as base64. The host asks where. */
   | { type: 'saveDiagram'; format: 'svg' | 'png'; name: string; data: string }
+  /** (0.2.5) Edit / Text edit: write or update the table of contents, or tidy the table, at `line` (0-based). After a flush; answered with `mdToolResult`. */
+  | { type: 'mdTool'; op: 'toc' | 'tidyTable'; line: number }
+  /** (0.2.5) Edit / Text edit: a picture for the document. With `data` (base64): a pasted one; without: the host shows the open dialog. Answered with `mdPicture`. */
+  | { type: 'addPicture'; name?: string; data?: string }
   /** (0.2.2 M6) Show a Mermaid diagram in its own tab: its number in the document (1 = the first) and its source. */
   | { type: 'openDiagram'; index: number; source: string }
   /** (0.2.5) docx, pptx, pdf: the Edit switch (answered with `editModel`), and back to the Preview (an `init` follows when it is out of date). */
@@ -763,6 +776,8 @@ const MAX_STATS_RANGES = 1_024;
 const MAX_HREF_LENGTH = 8_192;
 /** (0.2.1 D5) Largest diagram image the webview may send to be saved (the SVG text, or the PNG as base64). */
 const MAX_DIAGRAM_IMAGE_LENGTH = 32 * 1024 * 1024;
+/** (0.2.5) Largest picture that is put beside a Markdown file. */
+const MD_PICTURE_MAX_BYTES = 20 * 1024 * 1024;
 /** (0.2.2 M6) Longest diagram source for the diagram tab (Mermaid itself draws at most 50,000 characters). */
 const MAX_DIAGRAM_SOURCE_LENGTH = 200_000;
 const MAX_LOG_LENGTH = 10_000;
@@ -1030,7 +1045,9 @@ const SHEET_INTENTS: ReadonlySet<string> = new Set([
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
   'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link',
 ]);
-const CSV_INTENTS: ReadonlySet<string> = new Set(['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill']);
+const CSV_INTENTS: ReadonlySet<string> = new Set(['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'csvTool']);
+/** Characters of the separator of Split column / Join columns. */
+const CSV_SEPARATOR_CHARS = 100;
 const MD_INTENTS: ReadonlySet<string> = new Set(['mdText']);
 /** (0.2.5) The formats with an edit engine: one intent each, `<format>Edit`. */
 function isEngineFormat(kind: ViewKind | undefined): kind is EngineFormat {
@@ -1041,6 +1058,35 @@ function intentAllowedIn(kind: ViewKind | undefined, intent: string): boolean {
   if (isEngineFormat(kind)) return intent === `${kind}Edit`;
   const allowed = kind === 'sheet' ? SHEET_INTENTS : kind === 'csv' ? CSV_INTENTS : kind === 'markdown' ? MD_INTENTS : undefined;
   return allowed?.has(intent) ?? false;
+}
+
+/** (0.2.5) The op of a csvTool intent. */
+function editCsvTool(value: unknown, budget: EditTextBudget): CsvToolOp {
+  if (!isRecord(value)) badEdit();
+  const at = (): number => editIndex(value.at, MAX_INDEX);
+  const count = (): number => editIndex(value.count, MAX_INDEX) || badEdit();
+  const sep = (empty: boolean): string => {
+    const text = editText(value.sep, CSV_SEPARATOR_CHARS, budget, '100 characters in a separator');
+    return (text === '' && !empty) || /[\r\n]/.test(text) ? badEdit() : text;
+  };
+  switch (value.t) {
+    case 'dupRows':
+    case 'dupCols':
+      return { t: value.t, at: at(), count: count() };
+    case 'moveRows':
+    case 'moveCols':
+      return { t: value.t, at: at(), count: count(), to: editIndex(value.to, MAX_INDEX) };
+    case 'dedupe':
+      return { t: 'dedupe' };
+    case 'text':
+      return { t: 'text', ranges: editRanges(value.ranges, 'csv'), how: editEnum(value.how, ['trim', 'upper', 'lower'] as const) };
+    case 'splitCol':
+      return { t: 'splitCol', col: editIndex(value.col, MAX_INDEX), sep: sep(false) };
+    case 'joinCols':
+      return { t: 'joinCols', at: at(), count: count(), sep: sep(true) };
+    default:
+      return badEdit();
+  }
 }
 
 /** One EditIntent (contract §2.2) with every §2.7 limit; throws EditShapeError. */
@@ -1160,6 +1206,8 @@ function editIntentOf(value: unknown, kind: ViewKind | undefined, budget: EditTe
       return { kind: 'sheetHide', sheetId: editSheetId(value.sheetId, kind), hidden: editBool(value.hidden) };
     case 'tabColor':
       return { kind: 'tabColor', sheetId: editSheetId(value.sheetId, kind), argb: value.argb === null ? null : editArgb(value.argb) };
+    case 'csvTool':
+      return { kind: 'csvTool', sheetId: editSheetId(value.sheetId, kind), op: editCsvTool(value.op, budget) };
     case 'mdText':
       return { kind: 'mdText', edits: editMdTextEdits(value.edits, budget), ...(value.raw === true ? { raw: true } : {}), ...(value.blocks === undefined ? {} : { blocks: editMdBlocks(value.blocks) }) };
     case 'docxEdit':
@@ -1379,6 +1427,16 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
         raw.data.length > 0 &&
         raw.data.length <= MAX_DIAGRAM_IMAGE_LENGTH
         ? { type: 'saveDiagram', format: raw.format, name: raw.name.slice(0, 200), data: raw.data }
+        : undefined;
+    case 'mdTool': {
+      const line = toIndex(raw.line, MAX_INDEX);
+      return kind === 'markdown' && (raw.op === 'toc' || raw.op === 'tidyTable') && line !== undefined ? { type: 'mdTool', op: raw.op, line } : undefined;
+    }
+    case 'addPicture':
+      if (kind !== 'markdown') return undefined;
+      if (raw.data === undefined) return { type: 'addPicture' };
+      return typeof raw.data === 'string' && raw.data.length <= Math.ceil(MD_PICTURE_MAX_BYTES / 3) * 4
+        ? { type: 'addPicture', name: typeof raw.name === 'string' ? raw.name.slice(0, 200) : '', data: raw.data }
         : undefined;
     case 'openDiagram': {
       const index = toIndex(raw.index, MAX_INDEX);
@@ -6127,7 +6185,7 @@ export async function changeDelimiter(uri: vscode.Uri): Promise<void> {
 // ----- CSV DOCUMENT STATE (v0.2.0, P3; contract §8) -----
 
 /** The edit kinds a delimited-text document supports (contract §8.2). The grid offers exactly these. */
-const CSV_EDIT_KINDS: EditKind[] = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill'];
+const CSV_EDIT_KINDS: EditKind[] = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'csvTool'];
 /** A `findResult` lists at most this many matches (`truncated` says there were more). */
 const CSV_FIND_MAX_MATCHES = 10_000;
 /** Find stops after this long and answers with the matches found so far (contract §8.4). */
@@ -6173,6 +6231,30 @@ function spliceCsvText(text: string, edits: readonly CsvTextEdit[]): string {
   }
   parts.push(text.slice(at));
   return parts.join('');
+}
+
+/** (0.2.5) The status text of a finished csvTool. `changed` = it wrote something; `removed` = how many rows are gone. */
+function csvToolDoneText(op: CsvToolOp, changed: boolean, removed = 0): string {
+  const n = (count: number, word: string): string => `${count.toLocaleString('en-US')} ${word}${count === 1 ? '' : 's'}`;
+  switch (op.t) {
+    case 'dupRows':
+      return `Duplicated ${n(op.count, 'row')}.`;
+    case 'dupCols':
+      return `Duplicated ${n(op.count, 'column')}.`;
+    case 'moveRows':
+      return `Moved ${n(op.count, 'row')} ${op.to < op.at ? 'up' : 'down'}.`;
+    case 'moveCols':
+      return `Moved ${n(op.count, 'column')} ${op.to < op.at ? 'left' : 'right'}.`;
+    case 'dedupe':
+      return changed ? `Removed ${n(removed, 'duplicate row')}.` : 'There are no duplicate rows.';
+    case 'text':
+      if (!changed) return op.how === 'trim' ? 'There are no spaces to remove in the selected cells.' : 'The selected cells are in this case already.';
+      return op.how === 'trim' ? 'Removed the spaces at the start and end of the selected cells.' : `Changed the selected cells to ${op.how === 'upper' ? 'upper' : 'lower'} case.`;
+    case 'splitCol':
+      return changed ? 'Split the column.' : 'No cell of this column has this separator. Nothing was changed.';
+    case 'joinCols':
+      return changed ? `Joined ${n(op.count, 'column')}.` : 'There is nothing to join in these columns.';
+  }
 }
 
 /** True when two decoded records have the same fields. */
@@ -6481,10 +6563,27 @@ class CsvDocState {
       if (gate.code === 'disabled' || gate.code === 'readOnly') void this.gate?.refresh(); // the panels follow the setting
       return;
     }
+    if (msg.intent.kind === 'csvTool' && msg.intent.op.t === 'dedupe' && !(await this.confirmDedupe(view, msg))) return;
     const heavy = this.wholeFileTitle(msg.intent);
     if (heavy === undefined) await this.planAndApply(view, msg);
     else await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: heavy }, () => this.planAndApply(view, msg));
     if (msg.then === 'save' && view.lastAccepted === msg.editId) await this.save(`edit ${msg.editId}`);
+  }
+
+  /** (0.2.5) Says how many rows Remove duplicate rows deletes and asks. False = answered already (none, or cancelled). */
+  private async confirmDedupe(view: CsvView, msg: MessageOf<'edit'>): Promise<boolean> {
+    const index = this.index;
+    if (!index || index.unclosedQuoteRecord >= 0 || msg.baseVersion !== this.version) return true; // planAndApply refuses it with the reason
+    const count = csvDuplicateRows(this.readText(), index).length;
+    if (count === 0) {
+      view.accepted(msg.editId, this.version, [], csvToolDoneText({ t: 'dedupe' }, false));
+      return false;
+    }
+    const rows = count === 1 ? '1 duplicate row' : `${count.toLocaleString('en-US')} duplicate rows`;
+    const answer = await ask('dedupe', `Remove ${rows}?`, { modal: true, detail: 'A row is a duplicate when all its values are the same as in an earlier row. The first one stays. You can undo this.' }, 'Remove');
+    if (answer === 'Remove') return true;
+    view.accepted(msg.editId, this.version, [], 'Cancelled. Nothing was changed.');
+    return false;
   }
 
   private async save(why: string): Promise<void> {
@@ -6514,6 +6613,8 @@ class CsvDocState {
         for (const r of i.ranges) area += (r.r1 - r.r0 + 1) * (r.c1 - r.c0 + 1);
         return area > CSV_LIGHT_MAX_EDITS ? `Clearing ${n(area)} cells…` : undefined;
       }
+      case 'csvTool':
+        return i.op.t === 'dupRows' || i.op.t === 'moveRows' ? undefined : `Updating ${n(rows)} rows…`;
       default:
         return undefined;
     }
@@ -6522,10 +6623,11 @@ class CsvDocState {
   /** The records an intent writes into, for the guard (at most ~2,000 of them; a sample for big ranges). */
   private targetRecords(i: EditIntent, count: number): number[] {
     const set = new Set<number>();
+    const ranges = i.kind === 'clear' ? i.ranges : i.kind === 'csvTool' && i.op.t === 'text' ? i.op.ranges : undefined;
     if (i.kind === 'setCells') {
       for (const [r] of i.cells) if (r < count) set.add(r);
-    } else if (i.kind === 'clear') {
-      for (const range of i.ranges) {
+    } else if (ranges) {
+      for (const range of ranges) {
         for (let r = range.r0; r <= Math.min(range.r1, count - 1) && set.size < CSV_LIGHT_MAX_EDITS; r++) set.add(r);
         if (range.r1 >= count - 1 && count > 0) set.add(count - 1);
       }
@@ -6593,7 +6695,7 @@ class CsvDocState {
       return reject('internal', EDIT_TEXT.internal);
     }
     if (edits.length === 0) {
-      view.accepted(msg.editId, this.version, []); // nothing to write (a no-op edit, e.g. '' into a cell that does not exist)
+      view.accepted(msg.editId, this.version, [], intent.kind === 'csvTool' ? csvToolDoneText(intent.op, false) : undefined); // nothing to write (a no-op edit, e.g. '' into a cell that does not exist)
       return;
     }
     const we = new vscode.WorkspaceEdit();
@@ -6634,7 +6736,8 @@ class CsvDocState {
   /** The document now holds our edit: bring the index and the model up to date and tell every panel. */
   private afterOwnEdit(view: CsvView, msg: MessageOf<'edit'>, text: string, oldIndex: CsvIndex, edits: CsvTextEdit[]): void {
     const document = this.document;
-    const light = (msg.intent.kind === 'setCells' || msg.intent.kind === 'clear') && this.tryLightUpdate(view, msg, text, oldIndex, edits);
+    const { intent } = msg;
+    const light = (intent.kind === 'setCells' || intent.kind === 'clear' || (intent.kind === 'csvTool' && intent.op.t === 'text')) && this.tryLightUpdate(view, msg, text, oldIndex, edits);
     if (light) return;
     // Structural kinds, sort, Replace All, big edits: read the text again and rebuild everything.
     this.text = document.getText();
@@ -6643,7 +6746,7 @@ class CsvDocState {
     this.dirty = true;
     this.ensureIndexed();
     void this.gate?.refresh();
-    view.accepted(msg.editId, this.version, undefined);
+    view.accepted(msg.editId, this.version, undefined, intent.kind === 'csvTool' ? csvToolDoneText(intent.op, true, oldIndex.count - (this.index?.count ?? 0)) : undefined);
     for (const v of [...this.views]) v.refresh(false, v === view);
   }
 
@@ -6713,7 +6816,7 @@ class CsvDocState {
     this.index = newIndex;
     this.version++;
     const patch: RowsPatch = { sheetId: 'csv', start: lo, end: hi + 1, ...model.getRows(0, lo, hi + 1) };
-    view.accepted(msg.editId, this.version, [patch]);
+    view.accepted(msg.editId, this.version, [patch], msg.intent.kind === 'csvTool' ? csvToolDoneText(msg.intent.op, true) : undefined);
     if (dimsChanged) view.session.post({ type: 'patch', version: this.version, patches: [], sheets: [sheet] });
     for (const other of this.views) {
       if (other === view) continue;
@@ -6942,9 +7045,9 @@ class CsvView {
   }
 
   /** Answers an accepted edit (exactly one per edit). `patches` undefined = the whole view follows (`invalidate`). */
-  accepted(editId: number, version: number, patches: RowsPatch[] | undefined): void {
+  accepted(editId: number, version: number, patches: RowsPatch[] | undefined, done?: string): void {
     this.lastAccepted = editId;
-    this.session.post({ type: 'editResult', editId, accepted: true, version, ...(patches ? { patches } : {}) });
+    this.session.post({ type: 'editResult', editId, accepted: true, version, ...(patches ? { patches } : {}), ...(done ? { done } : {}) });
   }
 
   /**
@@ -7536,6 +7639,126 @@ async function saveDiagramImage(documentUri: vscode.Uri, msg: MessageOf<'saveDia
   }
 }
 
+// ----- markdown: add a picture (0.2.5) -----
+
+/** The file extensions of a picture by its first bytes (the first one is for a new file); undefined = not a picture Markdown shows everywhere. */
+function pictureExtensions(bytes: Uint8Array): string[] | undefined {
+  const head = Buffer.from(bytes.subarray(0, 12)).toString('latin1');
+  if (head.startsWith('\x89PNG\r\n\x1a\n')) return ['png'];
+  if (head.startsWith('\xff\xd8\xff')) return ['jpg', 'jpeg', 'jpe', 'jfif'];
+  if (/^GIF8[79]a/.test(head)) return ['gif'];
+  if (/^RIFF[^]{4}WEBP$/.test(head)) return ['webp'];
+  return undefined;
+}
+
+/** A path as the address of a Markdown link: letters and digits stay, everything with a meaning in a link, in Markdown or in HTML is encoded. */
+function mdPictureAddress(relative: string, ascii: boolean): string {
+  const unsafe = ascii ? /[^\w.~/-]/gu : /[^\p{L}\p{M}\p{N}_.~/-]/gu;
+  return relative.replace(unsafe, (ch) => [...Buffer.from(ch)].map((b) => `%${b.toString(16).toUpperCase().padStart(2, '0')}`).join(''));
+}
+
+/** Writes a new file in the folder; a name that is taken gets a number. Never replaces a file, also when two are written at once. */
+async function writeNewPicture(folder: vscode.Uri, base: string, ext: string, bytes: Uint8Array): Promise<vscode.Uri> {
+  for (let n = 0; n < 1000; n++) {
+    const target = vscode.Uri.joinPath(folder, `${base}${n ? `-${n}` : ''}.${ext}`);
+    if (target.scheme !== 'file') {
+      const taken = await vscode.workspace.fs.stat(target).then(
+        () => true,
+        () => false,
+      );
+      if (taken) continue;
+      await vscode.workspace.fs.writeFile(target, bytes);
+      return target;
+    }
+    let file;
+    try {
+      file = await openFileHandle(target.fsPath, 'wx');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue;
+      throw err;
+    }
+    try {
+      await file.writeFile(bytes);
+      await file.close();
+    } catch (err) {
+      await file.close().catch(() => {});
+      await fsp.unlink(target.fsPath).catch(() => {}); // the half written file is ours
+      throw err;
+    }
+    return target;
+  }
+  throw new Error('there are too many pictures with this name in the folder');
+}
+
+/** The pasted or picked picture as a link. A picked file that is in the workspace folder of the document, or below its own folder, is linked where it is. */
+async function addMdPicture(
+  document: vscode.TextDocument,
+  msg: MessageOf<'addPicture'>,
+  refused: () => Promise<string | undefined>,
+): Promise<Omit<Extract<HostMessage, { type: 'mdPicture' }>, 'type'>> {
+  const reason = await refused();
+  if (reason) return { text: reason };
+  const folder = vscode.Uri.joinPath(document.uri.with({ query: '', fragment: '' }), '..');
+  const tooLarge = `The picture is larger than ${MD_PICTURE_MAX_BYTES / 1024 / 1024} MB. Nothing was added.`;
+  let bytes: Uint8Array;
+  let name = msg.name ?? '';
+  let picked: vscode.Uri | undefined;
+  if (msg.data === undefined) {
+    picked = (
+      await vscode.window.showOpenDialog({
+        defaultUri: folder,
+        canSelectMany: false,
+        filters: { Pictures: ['png', 'jpg', 'jpeg', 'gif', 'webp'] },
+        openLabel: 'Insert picture',
+        title: 'Insert a picture',
+      })
+    )?.[0];
+    if (!picked) return { text: '' };
+    if ((await vscode.workspace.fs.stat(picked)).size > MD_PICTURE_MAX_BYTES) return { text: tooLarge };
+    bytes = await vscode.workspace.fs.readFile(picked);
+    name = path.posix.basename(picked.path);
+  } else bytes = Buffer.from(msg.data, 'base64');
+  if (bytes.length > MD_PICTURE_MAX_BYTES) return { text: tooLarge };
+  const extensions = pictureExtensions(bytes);
+  if (!extensions) return { text: 'This is not a PNG, JPEG, GIF or WebP picture. Nothing was added.' };
+  const again = picked && (await refused()); // the dialog may have been open for a long time
+  if (again) return { text: again };
+
+  const relativeTo = (uri: vscode.Uri): string | undefined => {
+    if (uri.scheme !== folder.scheme || uri.authority !== folder.authority) return undefined;
+    if (uri.scheme !== 'file') return path.posix.relative(folder.path, uri.path);
+    const relative = path.relative(folder.fsPath, uri.fsPath);
+    return path.isAbsolute(relative) ? undefined : relative.split(path.sep).join('/');
+  };
+  const home = vscode.workspace.getWorkspaceFolder(document.uri);
+  const near = picked && relativeTo(picked);
+  const linked = near && (!near.startsWith('../') || (home && home === vscode.workspace.getWorkspaceFolder(picked!)));
+  const parts = /^(.*?)(?:\.([^.]*))?$/s.exec(name)!;
+  let relative: string;
+  let text: string;
+  if (linked) {
+    relative = near;
+    text = `Added a link to “${name}”.`;
+  } else {
+    const base = parts[1]
+      .replace(/[\\/:*?"<>|\p{C}]+/gu, '-')
+      .slice(0, 100)
+      .replace(/^[. ]+|[. ]+$/g, '')
+      .replace(/^(?:con|prn|aux|nul|com\d|lpt\d)(?=\.|$)/i, '$&-');
+    const ext = extensions.find((e) => e === parts[2]?.toLowerCase()) ?? extensions[0];
+    const saved = path.posix.basename((await writeNewPicture(folder, base || 'image', ext, bytes)).path);
+    relative = saved;
+    text = `Picture saved as “${saved}” beside this file. Undo removes the link, not the file.`;
+  }
+  const make = (ascii: boolean): { src: string; alt: string; markdown: string } => {
+    const src = mdPictureAddress(relative, ascii);
+    const alt = parts[1].replace(ascii ? /[^\x20-\x7b\x7d\x7e]+/g : /[|\p{C}]+/gu, ' ').trim() || 'image';
+    return { src, alt, markdown: `![${mdLinkText(alt)}](${src})` };
+  };
+  const link = make(false);
+  return { text, link: (await unencodableText(document, [{ text: link.markdown }])) ? make(true) : link };
+}
+
 /**
  * The open diagram tabs, by document and diagram number. `source` is what the tab shows: a snapshot. An edit of the
  * Markdown text does not change it, and it stays open when the Markdown tab closes; "Open in a new tab" on the same
@@ -7705,6 +7928,13 @@ class MarkdownView {
         return;
       case 'saveDiagram':
         return saveDiagramImage(this.document.uri, msg);
+      case 'mdTool':
+        return this.gate.doc.queue.run(() => this.runTool(msg)).catch((err) => {
+          logError(`[markdown] Could not run "${msg.op}" on ${this.session.fileName}`, err);
+          this.session.post({ type: 'mdToolResult', text: EDIT_TEXT.internal }); // the page waits for an answer
+        });
+      case 'addPicture':
+        return this.addPicture(msg);
       case 'openDiagram':
         return openDiagramTab(this.extensionUri, this.document.uri, msg, this.session.panel.viewColumn);
       case 'reloadPage':
@@ -8070,6 +8300,56 @@ class MarkdownView {
       await this.document.save();
     } catch (err) {
       logError(`[markdown] Could not save ${this.session.fileName} after the edit`, err);
+    }
+  }
+
+  // ----- tools and pictures (0.2.5) -----
+
+  /** Table of contents / tidy a table: one WorkspaceEdit made here. For the page it is a change from outside, so it comes as an update. */
+  private async runTool(msg: MessageOf<'mdTool'>): Promise<void> {
+    const document = this.document;
+    const answer = (text: string): void => this.session.post({ type: 'mdToolResult', text });
+    while (this.docState.recheck) await this.docState.recheck.done;
+    const gate = await checkEditable('markdown', document.uri, { fidelity: this.docState.fidelity }, document);
+    if (!gate.ok) return answer(gate.reason);
+    const { version } = document;
+    const plan = (msg.op === 'toc' ? planMdToc : planMdTidyTable)(document.getText(), msg.line, document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n');
+    if ('reason' in plan) return answer(plan.reason);
+    if (!plan.edits.length) return answer(plan.done);
+    const lost = await unencodableText(document, plan.edits);
+    if (lost) return answer(lost.reason);
+    if (document.version !== version) return answer(EDIT_TEXT.stale);
+    const edit = new vscode.WorkspaceEdit();
+    for (const e of plan.edits) edit.replace(document.uri, new vscode.Range(document.positionAt(e.start), document.positionAt(e.end)), e.text);
+    let applied = false;
+    try {
+      applied = await vscode.workspace.applyEdit(edit);
+    } catch (err) {
+      logError(`[markdown] Could not run "${msg.op}" on ${this.session.fileName}`, err);
+    }
+    if (applied) {
+      this.rerender.cancel();
+      this.sendText.cancel();
+      this.pushUpdate();
+    }
+    answer(applied ? plan.done : EDIT_TEXT.failed);
+  }
+
+  /** The picture file is written here, never by the page; the page then puts the link at the caret (a normal edit: gate, undo). */
+  private async addPicture(msg: MessageOf<'addPicture'>): Promise<void> {
+    const document = this.document;
+    try {
+      const refused = async (): Promise<string | undefined> => {
+        if (document.uri.scheme === 'untitled') return 'Save this file first: the picture is put in the same folder.';
+        if (!vscode.workspace.isTrusted) return 'Pictures cannot be added in Restricted Mode. Trust this workspace first.';
+        const gate = await checkEditable('markdown', document.uri, { fidelity: this.docState.fidelity }, document);
+        return gate.ok ? undefined : gate.reason;
+      };
+      const done = await addMdPicture(document, msg, refused);
+      this.session.post({ type: 'mdPicture', ...done });
+    } catch (err) {
+      logError(`[markdown] Could not add a picture to ${this.session.fileName}`, err);
+      this.session.post({ type: 'mdPicture', text: `The picture could not be added: ${errorMessageOf(err)}` });
     }
   }
 
