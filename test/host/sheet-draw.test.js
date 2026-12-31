@@ -125,6 +125,19 @@ test('rows inserted before the objects were shown move the picture too', async (
   assert.deepEqual([msg.items[0].from.r, msg.items[0].to.r], [7, 11]);
 });
 
+test('a picture used many times is read from the file once', async () => {
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Data');
+  const image = wb.addImage({ base64: PNG, extension: 'png' });
+  for (let i = 0; i < 20; i++) ws.addImage(image, { tl: { col: 1, row: i * 3 }, br: { col: 2, row: i * 3 + 2 } });
+  const o = await openBook(Buffer.from(await wb.xlsx.writeBuffer()));
+  let reads = 0;
+  const read = o.doc.pictureUri.bind(o.doc);
+  o.doc.pictureUri = (p) => (reads++, read(p));
+  const msg = await next(o.panel, () => rows(o.panel));
+  assert.deepEqual([msg.items.length, reads], [20, 1]);
+});
+
 test('every message is checked: type, size, range, text', () => {
   const ok = (op) => host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 0, intent: { kind: 'drawing', sheetId: 's1', op } }, 'sheet');
   const good = [
@@ -140,7 +153,7 @@ test('every message is checked: type, size, range, text', () => {
     null, 'delete', {}, { t: 'x', key: 'n1' }, { t: 'delete' }, { t: 'delete', key: '../x' }, { t: 'delete', key: 's1' },
     { ...good[0], mime: 'image/svg+xml' }, { ...good[0], data: '' }, { ...good[0], data: 'abc' }, { ...good[0], data: 'ab"=' }, { ...good[0], name: 'a\u0001' }, { ...good[0], name: 5 },
     { ...good[0], data: 'A'.repeat(14_000_000) }, { ...good[0], place: undefined }, { ...good[0], place: { ...place(0, 0, 1, 1), w: 0 } }, { ...good[0], place: { ...place(0, 0, 1, 1), x: NaN } },
-    { ...good[0], place: place(0, 0, 1_048_576, 1) }, { ...good[0], place: place(0, 0, 1, 16_384) }, { ...good[0], place: place(-1, 0, 1, 1) }, { ...good[0], place: { ...place(0, 0, 1, 1), h: Infinity } },
+    { ...good[0], place: place(0, 0, 1_048_576, 1) }, { ...good[0], place: place(0, 0, 1, 16_384) }, { ...good[0], place: place(-1, 0, 1, 1) }, { ...good[0], place: place(5, 0, 1, 1) }, { ...good[0], place: place(0, 5, 1, 1) }, { ...good[0], place: { ...place(0, 0, 1, 1), h: Infinity } },
     { ...good[1], chart: 'radar' }, { ...good[1], range: { r0: 0 } }, { ...good[4], text: 'x'.repeat(2001) }, { ...good[4], text: '\ud800' },
     { ...good[5], title: 7 }, { ...good[5], legend: 'x' }, { ...good[5], range: 'x'.repeat(1001) }, { ...good[5], chart: null },
   ];

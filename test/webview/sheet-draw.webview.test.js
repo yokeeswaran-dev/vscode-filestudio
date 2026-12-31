@@ -446,4 +446,43 @@ H.suite('sheet: pictures and charts', ({ test }) => {
       assert.equal((await frame(view)).handles, 8);
     });
   });
+
+  test('D10 Ctrl+Z right after an arrow key takes back that move, not the edit before it', (h) => {
+    const host = drawHost(table, { ops: [PIC] });
+    const sent = [];
+    const receive = host.receive;
+    host.receive = (msg) => {
+      if (msg.type === 'edit' || msg.type === 'command') sent.push(msg.type === 'edit' ? msg.intent.op.t : msg.id);
+      return receive(msg);
+    };
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await view.page.waitForSelector('.fv-img');
+      await g.goto('A1');
+      await g.press('5', ['Control', 'Alt']);
+      await view.eval(() => {
+        const sc = document.querySelector('.fv-scroller');
+        for (const init of [{ key: 'ArrowRight' }, { key: 'z', ctrlKey: true }]) sc.dispatchEvent(new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true }));
+      });
+      await view.after(700);
+      await view.settle();
+      assert.deepEqual(sent, ['place', 'undo']);
+    });
+  });
+
+  test('D11 objects that come while one is dragged do not end the drag', (h) => {
+    const host = drawHost(table, { ops: [PIC] });
+    return h.use(host, {}, async (view) => {
+      await view.page.waitForSelector('.fv-img');
+      const p0 = (await shown(view))[0];
+      const from = { x: p0.left + 20, y: p0.top + 20 };
+      const drop = await drag(view, from, { x: from.x + 80, y: from.y });
+      await view.push(await host.drawings('s1'));
+      await view.settle();
+      near((await shown(view))[0].left, p0.left + 80);
+      await drop();
+      assert.equal(host.edits.length, 1);
+      near((await shown(view))[0].left, p0.left + 80);
+    });
+  });
 });

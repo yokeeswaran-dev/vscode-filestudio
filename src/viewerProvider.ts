@@ -1066,7 +1066,9 @@ function editPlace(value: unknown, kind: ViewKind | undefined): DrawPlace {
   const { maxRow, maxCol } = gridBounds(kind);
   const px = (v: unknown, min: number): number => (typeof v === 'number' && v >= min && v <= 100_000_000 ? v : badEdit());
   const end = (v: unknown): DrawPlace['from'] => (isRecord(v) ? { r: editIndex(v.r, maxRow), c: editIndex(v.c, maxCol), dx: px(v.dx, 0), dy: px(v.dy, 0) } : badEdit());
-  return { from: end(value.from), to: end(value.to), x: px(value.x, 0), y: px(value.y, 0), w: px(value.w, 1), h: px(value.h, 1) };
+  const [from, to] = [end(value.from), end(value.to)];
+  if (to.r < from.r || to.c < from.c) badEdit(); // Excel cannot open a file with such an anchor
+  return { from, to, x: px(value.x, 0), y: px(value.y, 0), w: px(value.w, 1), h: px(value.h, 1) };
 }
 
 /** Text of a drawing: one kind of line end, no other control character. */
@@ -5936,7 +5938,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         const images = model.getMeta().sheets.find((s) => s.id === sheetId)?.images ?? [];
         const media: Record<string, string | number> = {};
         for (const view of views) {
-          const picture = view.src !== undefined && !has.media.has(view.src) && items.find((it) => it.key === view.key)?.picture;
+          const picture = view.src !== undefined && !has.media.has(view.src) && !(view.src in media) && items.find((it) => it.key === view.key)?.picture;
           const uri = picture && (await document.pictureUri(picture));
           if (!uri) continue;
           const same = images.findIndex((x) => x.src === uri);

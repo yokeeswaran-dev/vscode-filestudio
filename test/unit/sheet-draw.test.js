@@ -279,6 +279,42 @@ test('a picture on a new sheet; a sheet with a picture is deleted with its parts
   assert.match(blocked(h, { kind: 'sheetDuplicate', sheetId: id }), /pictures cannot be duplicated/);
 });
 
+test('a sheet whose inserted picture was deleted again is not duplicated (its drawing stays in the file)', async () => {
+  const f = await table();
+  const add = draw(f, { t: 'addPicture', mime: 'image/png', data: PNG, name: '', place: place(1, 5, 6, 8) });
+  const del = draw(f, { t: 'delete', key: views(f)[0].key });
+  assert.match(blocked(f, { kind: 'sheetDuplicate', sheetId: 's1' }), /pictures cannot be duplicated/);
+  S.invertEdit(f.model, del);
+  S.invertEdit(f.model, add);
+  run(f, { kind: 'insertRows', sheetId: 's1', at: 0, count: 1 });
+  assert.ok(S.planEdit(f.model, { kind: 'sheetDuplicate', sheetId: 's1' }).after);
+});
+
+test('two sheets with one drawing: the objects are not edited, so the other sheet keeps them', async () => {
+  const f = await table();
+  for (const id of ['s1', 's2']) draw(f, { t: 'addPicture', mime: 'image/png', data: PNG, name: id, place: place(1, 5, 6, 8) }, id);
+  const zip = await JSZip.loadAsync((await save(f)).bytes);
+  const rels = 'xl/worksheets/_rels/sheet2.xml.rels';
+  zip.file(rels, (await zip.file(rels).async('string')).replace('drawing2.xml', 'drawing1.xml'));
+  const g = await open(new Uint8Array(await zip.generateAsync({ type: 'uint8array' })));
+  for (const sheetId of ['s1', 's2']) assert.match(blocked(g, { kind: 'drawing', sheetId, op: { t: 'delete', key: `${sheetId}-0` } }), /cannot read/);
+});
+
+test('an automatic title: the name of the only series, or of the first series of a pie (as Excel shows it)', async () => {
+  for (const [chart, c1, title, wanted] of [['line', 1, '', 'North'], ['pie', 3, '', 'North'], ['line', 3, '', undefined], ['pie', 3, '<c:title><c:overlay val="0"/></c:title>', 'North'], ['doughnut', 3, '<c:title><c:overlay val="0"/></c:title>', 'Chart Title']]) {
+    const f = await table();
+    draw(f, { t: 'addChart', chart, range: { ...range, c1 }, place: place(6, 0, 20, 6) });
+    const zip = await JSZip.loadAsync((await save(f)).bytes);
+    const xml = await zip.file('xl/charts/chart1.xml').async('string');
+    zip.file('xl/charts/chart1.xml', xml.replace(/<c:title>.*?<\/c:title>/, '').replace(/<c:autoTitleDeleted[^>]*>/, `${title}<c:autoTitleDeleted val="0"/>`));
+    const g = await open(new Uint8Array(await zip.generateAsync({ type: 'uint8array' })));
+    assert.equal(views(g)[0].chart.title, wanted, `${chart} ${c1}`);
+    if (!wanted) continue;
+    draw(g, { t: 'chart', key: views(g)[0].key, title: '' });
+    assert.equal(views(await save(g))[0].chart.title, undefined);
+  }
+});
+
 test('the check of a save finds a wrong drawing', async () => {
   const f = await open(OBJECTS);
   const [pic] = views(f);

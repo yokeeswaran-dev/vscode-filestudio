@@ -11534,7 +11534,7 @@ function computeAxis(m: WorkbookModel, sheetId: SheetId, axis: 'row' | 'col', at
     next.images.push({ ...img, anchor: moved });
   }
   // The loop above has refused what cannot move; a chart or shape is refused by the gate.
-  if (ob.drawings) {
+  if (ob.drawings?.length) {
     next.drawings = ob.drawings.map((it) => {
       const n = it.anchor.from ? shiftAnchor(it.anchor, aop) : it.anchor;
       return n === it.anchor || isShiftBlock(n) ? it : { ...it, anchor: { ...it.anchor, from: n.from, to: n.to } };
@@ -12026,7 +12026,8 @@ function planSheetDuplicate(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sh
   if (m.sheetMeta(sheetId)?.state === 'hidden') return { blocked: [{ code: 'unsupported', message: 'This sheet is hidden. Unhide it first.', where: [q] }] };
   const ob = m.objectsOf(sheetId);
   if (ob.tables.length) return { blocked: [{ code: 'unsupported', message: 'Sheets with tables or charts cannot be duplicated in FileStudio yet.', where: ob.tables.map((t) => `${q}!${rangeText(t.range)}`).slice(0, 12) }] };
-  if (ob.images.length || ob.drawings?.length) return { blocked: [{ code: 'unsupported', message: 'Sheets with pictures cannot be duplicated in FileStudio yet.', where: [q] }] };
+  // Also after its last picture was deleted: the drawing part stays in the file.
+  if (ob.images.length || ob.drawings?.length || m.viewOf(sheetId)?.objects.drawings) return { blocked: [{ code: 'unsupported', message: 'Sheets with pictures cannot be duplicated in FileStudio yet.', where: [q] }] };
   if (m.structureFacts?.sheetsWithRels?.has(sheetId) || m.viewOf(sheetId)?.links?.size) return { blocked: [{ code: 'unsupported', message: 'Sheets with links, notes, drawings or printer settings cannot be duplicated in FileStudio yet.', where: [q] }] };
   const own = (m.definedNamesNow() ?? []).filter((n) => n.local !== undefined && m.sheetIdOfLocal(n.local) === sheetId);
   if (own.length) return { blocked: [{ code: 'unsupported', message: 'This sheet has names of its own (such as a print area). Duplicate it in Excel.', where: own.map((n) => n.name).slice(0, 12) }] };

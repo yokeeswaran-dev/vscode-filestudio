@@ -11784,7 +11784,6 @@ function onDrawings(msg) {
     view.L = null;
     return;
   }
-  if (g.drag?.object) g.drag = null;
   const L = view.L;
   if (!L) return;
   if (msg.items.some((d) => (d.to ?? d.from ?? { r: 0 }).r >= L.nRows || (d.to ?? d.from ?? { c: 0 }).c >= L.nCols)) {
@@ -11794,6 +11793,7 @@ function onDrawings(msg) {
     setVirtualScroll(view, top, left);
     g.selVersion++;
   } else view.images = computeImageRects(view, L);
+  if (g.drag?.object) dragUpdate(); // the object stays under the mouse
   const added = drawings.inserting && msg.items.length > old.size ? msg.items[msg.items.length - 1] : undefined;
   if (added) {
     drawings.inserting = false;
@@ -12116,6 +12116,7 @@ function objectKeyDown(e) {
   const im = selectedObject();
   const L = view.L;
   if (!im || !L || !G) return false;
+  if (ctrl && /^[zys]$/i.test(e.key)) sendNudge.flush(); // undo and save count the move that still waits
   if (e.key === 'Escape') {
     if (G.drag?.object) cancelObjectDrag(view);
     else {

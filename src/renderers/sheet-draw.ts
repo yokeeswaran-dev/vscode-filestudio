@@ -376,6 +376,8 @@ export function readChart(xml: string, where = 'the chart'): ChartInfo {
   };
   const second = series.find((s) => s.secondary);
   const title = flag(xml, chart, 'autoTitleDeleted') ? undefined : kid(chart, 'title');
+  // No title element: Excel still shows the name of the only series (of the first one in a pie) unless it was deleted.
+  const auto = !title && !!kid(chart, 'autoTitleDeleted') && !flag(xml, chart, 'autoTitleDeleted') && (series.length === 1 || type === 'pie') && !!series[0]?.name;
   const tx = kid(title, 'tx');
   const rich = kid(tx, 'rich');
   const legend = kid(chart, 'legend');
@@ -387,7 +389,7 @@ export function readChart(xml: string, where = 'the chart'): ChartInfo {
     barDir,
     hole: val(xml, first, 'holeSize'),
     marker: first?.local === 'lineChart' && flag(xml, first, 'marker') && !kidsOf(first, 'ser').every((s) => val(xml, kid(s, 'marker'), 'symbol') === 'none'),
-    title: title ? (rich ? richText(xml, rich) : [...(readRef(xml, tx)?.points.values() ?? [])].join(' ')).trim() : undefined,
+    title: title ? (rich ? richText(xml, rich) : [...(readRef(xml, tx)?.points.values() ?? [])].join(' ')).trim() : auto ? '' : undefined,
     titleSize: sizeOf(xml, title),
     legend: legend ? ((val(xml, legend, 'legendPos') ?? 'r') as ChartInfo['legend']) : 'none',
     axisFormat: axisFormat(first, series[0]),
@@ -562,7 +564,7 @@ export function chartElement(m: WorkbookModel, info: ChartInfo): Record<string, 
     valueFormat2: info.axisFormat2,
     dataLabels: series.map((s, i) => s.labels && { ...s.labels, format: s.labels.format ?? values[i]?.format }),
   };
-  if (info.title !== undefined) el.title = info.title || (series.length === 1 && names[0]) || 'Chart Title';
+  if (info.title !== undefined) el.title = info.title || ((series.length === 1 || info.type === 'pie') && names[0]) || 'Chart Title';
   if (info.plot === 'scatterChart' || info.plot === 'bubbleChart') {
     const xs = series.map((s, i) => {
       const x = livePoints(m, s.cat, info.showHidden)?.points;
@@ -999,11 +1001,20 @@ export async function loadDrawings(base: Uint8Array, onYield?: SaveYieldHook): P
   const zip = parseZip(base);
   if (!zip.entries.some((e) => /drawing/i.test(e.name))) return out;
   const pkg = await openXlsxPackage(zip, onYield);
+  const users = new Map<string, SheetId>();
   for (const sheet of pkg.sheets) {
     if (!sheet.part) continue;
     const id: SheetId = `s${sheet.sheetId}`;
     try {
       const d = await drawingOf(zip, sheet.part, onYield);
+      const other = d && users.get(d.part);
+      if (other) {
+        // Two sheets with one drawing: an edit on one would also change the other.
+        out.unreadable.add(other).add(id);
+        out.sheets.delete(other);
+        continue;
+      }
+      if (d) users.set(d.part, id);
       if (d) out.sheets.set(id, (await readItems(zip, d, id, onYield)).map(({ raw: _raw, ...it }) => it));
     } catch (err) {
       if (!(err instanceof PatchError)) throw err;
