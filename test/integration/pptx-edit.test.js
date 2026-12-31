@@ -91,11 +91,11 @@ suite('PowerPoint editor (0.2.5, real VS Code)', () => {
     await v.openText('2');
     await v.press('End');
     await v.type('23');
-    await h.save();
+    await v.press('Control+s');
     await h.waitFor(async () => />FileStudio Sample Presentation23</.test(await xml(uri)), { message: 'the typed text in the file' });
     await v.press('Escape');
     await v.press('ArrowRight');
-    await h.save();
+    await v.press('Control+s');
     await h.waitFor(async () => /<p:ph type="ctrTitle"\/><\/p:nvPr><\/p:nvSpPr><p:spPr><a:xfrm>/.test(await xml(uri)), { message: 'the moved title in the file' });
     await v.press('Delete');
     await h.waitFor(async () => !(await v.eval(() => !!document.querySelector('.pptx-frame [data-shape="2"]'))), { message: 'the title to be gone' });
