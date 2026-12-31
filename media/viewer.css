@@ -4247,7 +4247,7 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
 .md-toolbar > .fv-more {
   display: inline-flex;
 }
-.md-toolbar > :is(.md-export-btn, .md-vscode-btn) {
+.md-toolbar > :is(.md-links-btn, .md-export-btn, .md-vscode-btn) {
   display: none;
 }
 .md-view-tools {
@@ -4375,6 +4375,92 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
 }
 .md-body > .md-top-btn:hover {
   background: color-mix(in srgb, var(--fs-ink) 7%, var(--fs-float));
+}
+
+/* ----- MARKDOWN: BOXES (broken links, front matter) ----- */
+.md-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fs-2);
+  width: 400px;
+  max-height: calc(100% - 2 * var(--fs-2));
+  padding: var(--fs-3) var(--fs-4);
+}
+.md-box > :not(.md-box-list, .md-front-rows) {
+  flex: none;
+}
+.md-box > .fv-btn {
+  align-self: flex-start;
+}
+.md-box-text {
+  margin: 0;
+  color: var(--fs-muted);
+}
+.md-box-text:empty {
+  display: none;
+}
+.md-box-problem {
+  color: var(--vscode-errorForeground, var(--fs-ink));
+}
+.md-box-list,
+.md-front-rows {
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.md-broken {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: 6px var(--fs-2);
+  border: 0;
+  border-radius: var(--fs-r-control);
+  background: none;
+  color: var(--fs-ink);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.md-broken:hover {
+  background: color-mix(in srgb, var(--fs-ink) 7%, transparent);
+}
+.md-broken:focus-visible {
+  outline: 2px solid var(--vscode-focusBorder);
+  outline-offset: -2px;
+}
+.md-broken-href {
+  overflow-wrap: anywhere;
+}
+.md-broken-why {
+  color: var(--fs-muted);
+  font-size: 12px;
+}
+.md-front-rows {
+  display: flex;
+  flex-direction: column;
+  gap: var(--fs-1);
+  padding: 2px;
+}
+.md-front-row {
+  display: grid;
+  grid-template-columns: minmax(70px, 120px) 1fr auto;
+  align-items: center;
+  gap: var(--fs-2);
+}
+.md-front-row > .fv-field {
+  min-width: 0;
+  width: 100%;
+}
+.md-front-row > [type='checkbox'] {
+  justify-self: start;
+}
+.md-front-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ----- MARKDOWN: FIND ----- */
@@ -5308,7 +5394,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .md-wysiwyg .milkdow
     display: block;
     overflow: visible;
   }
-  .md-app :is(.md-toolbar, .md-toc, .md-toc-grip, .md-find, .md-find-marks, .md-top-btn, .md-top-mark, .md-head-link, .md-code-tools, .md-diagram-tools, .md-diagram-resize) {
+  .md-app :is(.md-toolbar, .md-toc, .md-toc-grip, .md-box, .md-find, .md-find-marks, .md-top-btn, .md-top-mark, .md-head-link, .md-code-tools, .md-diagram-tools, .md-diagram-resize) {
     display: none;
   }
   .md-app .md-page {

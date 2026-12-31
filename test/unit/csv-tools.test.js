@@ -125,3 +125,27 @@ test('300,000 rows: every tool stays fast', () => {
   const ms = performance.now() - t0;
   assert.ok(ms < 8000, `${ms.toFixed(0)} ms`);
 });
+
+test('number the rows: a new first column; the header, blank lines, quotes and a file without a header', () => {
+  assert.equal(out('n,q\r\na,1\r\n\r\n"b\r\nb",2\r\n', { t: 'number', header: true }, { eol: '\r\n' }), 'No.,n,q\r\n1,a,1\r\n\r\n2,"b\r\nb",2\r\n');
+  assert.equal(out('a;1\nb', { t: 'number', header: false }, { delimiter: ';' }), '1;a;1\n2;b');
+  assert.deepEqual(run('\n\n', { t: 'number', header: true }).edits, []);
+  assert.throws(() => run('a  b\n', { t: 'number', header: true }, { delimiter: ' ', collapse: true }), blocked('spaceColumns'));
+});
+
+test('fill empty cells: with the value above, never from row 1; short rows are made longer, blank lines stay', () => {
+  const all = [{ r0: 0, c0: 0, r1: 99, c1: 99 }];
+  const fill = (text, ranges = all, value, opts) => out(text, { t: 'text', ranges, how: 'fill', ...(value === undefined ? {} : { value }) }, opts);
+  assert.equal(fill('h,k\n,1\na,\n,"2, 3"\n\nb\n,\n'), 'h,k\n,1\na,1\na,"2, 3"\n\nb,"2, 3"\nb,"2, 3"\n');
+  assert.equal(fill('h,k\na,1\n,\n,\n', [{ r0: 2, c0: 0, r1: 2, c1: 0 }]), 'h,k\na,1\na,\n,\n', 'the value above the selection');
+  assert.equal(fill('h,k\n,\n', [{ r0: 1, c0: 0, r1: 1, c1: 1 }]), 'h,k\n,\n');
+  assert.equal(fill('h\na\n\n\nb\n'), 'h\na\na\na\nb\n', 'one column: a blank line is an empty cell');
+  assert.equal(fill('h,k\n,1\nb\n\n', all, 'x, y'), 'h,k\n"x, y",1\nb,"x, y"\n\n');
+  assert.equal(fill('h,k\r\n,1\r\n', all, 'x\ny', { eol: '\r\n' }), 'h,k\r\n"x\r\ny",1\r\n');
+  assert.deepEqual(run('h,k\n1,2\n', { t: 'text', ranges: all, how: 'fill', value: 'x' }).edits, []);
+});
+
+test('fill empty cells: a result that is too large is refused before it is built', () => {
+  const text = `${'a,'.repeat(200)}a\n`.repeat(1) + `${','.repeat(200)}\n`.repeat(3000);
+  assert.throws(() => run(text, { t: 'text', ranges: [{ r0: 0, c0: 0, r1: 9999, c1: 999 }], how: 'fill', value: 'x'.repeat(1000) }), blocked('tooLarge'));
+});

@@ -458,6 +458,10 @@ export type CsvToolOp =
   /** Whole records that read the same as an earlier one; blank records stay. */
   | { t: 'dedupe' }
   | { t: 'text'; ranges: Range[]; how: 'trim' | 'upper' | 'lower' }
+  /** Empty cells get `value`; without it the value above them (row 1 is the header: never copied down). */
+  | { t: 'text'; ranges: Range[]; how: 'fill'; value?: string }
+  /** A new first column with 1, 2, 3; blank records get none. */
+  | { t: 'number'; header: boolean }
   | { t: 'splitCol'; col: number; sep: string }
   /** Empty values are left out, so no separator is doubled. */
   | { t: 'joinCols'; at: number; count: number; sep: string }
@@ -20758,8 +20762,39 @@ function csvArrangeCols(text: string, idx: CsvIndex, policy: CsvQuotePolicy, lo:
   });
 }
 
+function planCsvFillEmpty(text: string, idx: CsvIndex, policy: CsvQuotePolicy, ranges: readonly Range[], value: string | undefined): CsvTextEdit[] {
+  if (value === '') return [];
+  let width = 0;
+  const rows: string[][] = [];
+  for (let r = 0; r < idx.count; r++) width = Math.max(width, rows[rows.push(decodeCsvRecord(text, idx, r)) - 1].length);
+  const vals = new Map<number, Map<number, string>>();
+  let size = text.length;
+  for (const g of ranges) {
+    for (let c = g.c0; c <= Math.min(g.c1, width - 1); c++) {
+      let above = '';
+      for (let r = g.r0 - 1; value === undefined && r > 0 && !above; r--) above = rows[r][c] ?? '';
+      for (let r = g.r0; r <= Math.min(g.r1, idx.count - 1); r++) {
+        const now = rows[r][c] ?? '';
+        if (now) above = r ? now : '';
+        const next = value ?? above;
+        if (now || !next || (width > 1 && rows[r].length === 1 && rows[r][0] === '')) continue; // a blank line is no row
+        if ((size += next.length) > CSV_EDIT_MAX_CHARS) throw csvTooLarge();
+        let row = vals.get(r);
+        if (!row) vals.set(r, (row = new Map()));
+        row.set(c, next);
+      }
+    }
+  }
+  const edits: CsvTextEdit[] = [];
+  for (const [r, row] of [...vals].sort((a, b) => a[0] - b[0])) {
+    const e = csvRecordEdit(text, idx, policy, r, csvFieldSpans(text, idx, r), row);
+    if (e) edits.push(e);
+  }
+  return joinCsvEdits(text, edits);
+}
+
 function planCsvTool(text: string, idx: CsvIndex, policy: CsvQuotePolicy, eol: string, op: CsvToolOp): CsvTextEdit[] {
-  if (idx.collapse && (op.t === 'dupCols' || op.t === 'moveCols' || op.t === 'splitCol' || op.t === 'joinCols')) throw new CsvEditBlocked('spaceColumns', CSV_SPACE_TOOL_TEXT);
+  if (idx.collapse && (op.t === 'dupCols' || op.t === 'moveCols' || op.t === 'splitCol' || op.t === 'joinCols' || op.t === 'number')) throw new CsvEditBlocked('spaceColumns', CSV_SPACE_TOOL_TEXT);
   const span = (from: number, count: number): number[] => Array.from({ length: count }, (_, k) => from + k);
   switch (op.t) {
     case 'dupRows': {
@@ -20808,7 +20843,16 @@ function planCsvTool(text: string, idx: CsvIndex, policy: CsvQuotePolicy, eol: s
       if (!op.keys.length) return [];
       return csvSortRecords(text, idx, eol, op.header ? 1 : 0, idx.count - 1, op.keys);
     }
+    case 'number': {
+      let n = 0;
+      return csvPerRecord(text, idx, (r) => {
+        const fields = csvFieldSpans(text, idx, r);
+        if (csvBlankFields(text, fields)) return null;
+        return encodeCsvField(op.header && r === 0 ? 'No.' : String(++n), 0, policy) + idx.delimiter + text.slice(idx.start[r], idx.contentEnd[r]);
+      });
+    }
     case 'text': {
+      if (op.how === 'fill') return planCsvFillEmpty(text, idx, policy, op.ranges, op.value === undefined ? undefined : csvEolValue(op.value, eol));
       const { how } = op;
       return planCsvClear(text, idx, policy, op.ranges, (v) => (how === 'trim' ? v.trim() : how === 'upper' ? v.toUpperCase() : v.toLowerCase()));
     }

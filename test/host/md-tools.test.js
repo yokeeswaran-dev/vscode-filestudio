@@ -206,6 +206,50 @@ test('addPicture: a picture in the same workspace folder is linked with ../, not
   assert.deepEqual(fs.readdirSync(opened.dir), ['a.md']);
 });
 
+// ----- links, front matter -----
+
+test('messages: links and front matter are checked', () => {
+  const parse = host.parseWebviewMessage;
+  for (const type of ['mdCheckLinks', 'mdFront']) assert.deepEqual([parse({ type, x: 1 }, 'markdown'), parse({ type }, 'csv')], [{ type }, undefined]);
+  const save = (extra, kind = 'markdown') => parse({ type: 'mdFrontSave', version: 1, changes: [{ name: 'a', value: null, x: 1 }], ...extra }, kind);
+  assert.deepEqual(save({}), { type: 'mdFrontSave', version: 1, changes: [{ name: 'a', value: null }] });
+  assert.equal(save({}, 'csv'), undefined);
+  for (const bad of [{ version: -1 }, { changes: 'x' }, { changes: [null] }, { changes: [{ name: '', value: 'a' }] }, { changes: [{ name: 'a' }] }, { changes: [{ name: 'a', value: 'x'.repeat(10_001) }] }, { changes: new Array(501).fill({ name: 'a', value: '1' }) }]) assert.equal(save(bad), undefined, JSON.stringify(bad).slice(0, 60));
+});
+
+test('mdCheckLinks: files, headings here and in another file; the web and other computers are not asked', async () => {
+  const opened = await openMd('links/a.md', '# One\n\n[1](#one) [2](#no) [3](b.md#two) [4](b.md#no) [5](no%20file.md) ![6](p.png) ![7](no.png) [8](https://example.invalid) [9](//example.invalid/x) <a href="file://example.invalid/share/x.md">10</a> [11](command:x) [12](.) <a href="b.md?x">13</a>\n');
+  fs.writeFileSync(path.join(opened.dir, 'b.md'), '# Two\n');
+  fs.writeFileSync(path.join(opened.dir, 'p.png'), PNG);
+  const real = vscode.workspace.fs;
+  const asked = [];
+  vscode.workspace.fs = { ...real, stat: (uri) => (asked.push(uri.authority), real.stat(uri)), readFile: (uri) => real.readFile(uri) };
+  try {
+    const r = await ask(opened, { type: 'mdCheckLinks' }, 'mdLinkReport');
+    assert.deepEqual(r.broken.map((b) => `${b.line} ${b.href} ${b.why}`), ['2 #no This file has no such heading.', '2 b.md#no That file has no such heading.', '2 no file.md There is no such file.', '2 no.png There is no such file.']);
+    assert.deepEqual([r.web, asked.filter(Boolean)], [2, []]);
+    assert.equal(r.checked + r.web + r.skipped, 13);
+  } finally {
+    vscode.workspace.fs = real;
+  }
+});
+
+test('mdFrontSave: one edit; an old version and a file that cannot be edited are refused', async () => {
+  const opened = await openMd('front/a.md', '---\ntitle: a\n---\n\n# T\n');
+  const { version, fields } = await ask(opened, { type: 'mdFront' }, 'mdFrontFields');
+  assert.deepEqual(fields, [{ name: 'title', value: 'a', kind: 'text' }]);
+  const save = (v, value) => ask(opened, { type: 'mdFrontSave', version: v, changes: [{ name: 'title', value }] }, 'mdToolResult');
+  assert.deepEqual([(await save(version, 'b')).text, callsOf('applyEdit').length], ['Front matter changed.', 1]);
+  assert.equal(opened.document.getText(), '---\ntitle: b\n---\n\n# T\n');
+  assert.equal((await save(version, 'c')).refused, true);
+  assert.equal(callsOf('applyEdit').length, 1);
+  const ansi = await openMd('front/b.md', '---\ntitle: a\n---\n', 'windows1252');
+  const now = await ask(ansi, { type: 'mdFront' }, 'mdFrontFields');
+  const lost = await ask(ansi, { type: 'mdFrontSave', version: now.version, changes: [{ name: 'title', value: '\u0ba4' }] }, 'mdToolResult');
+  assert.equal(lost.refused, true);
+  assert.equal(ansi.document.getText(), '---\ntitle: a\n---\n');
+});
+
 // ===== SAVE AS HTML =====
 
 /** Opens a file whose page answers every export at once; `saved(n)` waits for the n-th file. */

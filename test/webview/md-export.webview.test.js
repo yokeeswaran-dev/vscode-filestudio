@@ -4,8 +4,9 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { vscode, T, host: code, extensionUri, token, tick, writeTmp, tmp, callsOf, waitFor } = require('../host/load-host');
+const { vscode, T, writeTmp, tmp, callsOf, waitFor } = require('../host/load-host');
 const H = require('./harness');
+const { realHost } = require('./md-real-host');
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
 const TEXT = `# Title *one*
@@ -34,30 +35,6 @@ graph what is this
 
 ## The end
 `;
-
-function realHost(name, text) {
-  const uri = writeTmp(name, text);
-  const document = new T.FakeTextDocument(uri, text);
-  T.textDocuments.set(uri.toString(), document);
-  const panel = T.createPanel();
-  new code.TextViewerProvider(extensionUri, 'markdown').resolveCustomTextEditor(document, panel, token);
-  let at = 0;
-  return {
-    kind: 'markdown', fileName: name, log: [], sent: [], document, panel,
-    async receive(msg) {
-      if (msg.type === 'log') return void this.log.push(msg) ?? [];
-      this.sent.push(msg);
-      panel.send(msg);
-      for (let quiet = 0, seen = panel.posted.length; quiet < 6; quiet++) {
-        await tick(10);
-        if (panel.posted.length !== seen) (seen = panel.posted.length), (quiet = 0);
-      }
-      const out = panel.posted.slice(at);
-      at = panel.posted.length;
-      return out;
-    },
-  };
-}
 
 H.suite('markdown: save as HTML (0.2.5)', ({ test }) => {
   test('E1 More > Save as HTML… writes one file: pictures and diagrams inside, no script, nothing loaded', (h) => {

@@ -66,7 +66,7 @@ H.suite('markdown: Tools (0.2.5)', ({ test }) => {
       await caret(v, 'end');
       await v.page.focus('.md-tools-btn');
       await v.page.keyboard.press('Enter');
-      assert.deepEqual(await labels(v), ['Picture from file…', '-Table', 'Insert table of contents']);
+      assert.deepEqual(await labels(v), ['Picture from file…', '-Table', 'Front matter…', 'Insert table of contents']);
       assert.equal(await v.eval(() => document.querySelector('.md-tools-btn').getAttribute('aria-expanded')), 'true');
       await v.page.keyboard.press('ArrowDown');
       await v.settle();
@@ -80,13 +80,13 @@ H.suite('markdown: Tools (0.2.5)', ({ test }) => {
       await v.page.keyboard.press('ArrowRight');
       assert.deepEqual(await labels(v), [
         'Insert row above', 'Insert row below', 'Insert column left', 'Insert column right', 'Move row up', '-Move row down', '-Move column left', 'Move column right',
-        'Align column', 'Delete row', 'Delete column', 'Delete table',
+        'Sort rows A to Z', 'Sort rows Z to A', 'Align column', 'Delete row', 'Delete column', 'Delete table',
       ]);
       await v.page.keyboard.press('Escape');
       await v.page.click('.md-mode-btn[data-mode="text"]');
       await v.page.waitForFunction(() => !document.querySelector('.md-text').hidden && !document.querySelector('.md-tools-btn').disabled, { timeout: 20000, polling: 30 });
       await tools(v);
-      assert.deepEqual(await labels(v), ['Picture from file…', 'Tidy this table', 'Insert table of contents']);
+      assert.deepEqual(await labels(v), ['Picture from file…', 'Tidy this table', 'Front matter…', 'Insert table of contents']);
       await v.page.keyboard.press('Escape');
       await v.page.click('.md-mode-btn[data-mode="preview"]');
       await v.settle();
@@ -190,7 +190,7 @@ H.suite('markdown: Tools (0.2.5)', ({ test }) => {
     await open(h, '# T\n\n|a|b|\n|-|:-:|\n|1|long|\n', 'wysiwyg', async (v, host) => {
       await caret(v, '|1');
       await tools(v);
-      assert.deepEqual(await labels(v), ['Picture from file…', 'Tidy this table', 'Insert table of contents']);
+      assert.deepEqual(await labels(v), ['Picture from file…', 'Tidy this table', 'Front matter…', 'Insert table of contents']);
       await choose(v, 'Tidy this table');
       await isText(v, host, '# T\n\n| a |   b  |\n| - | :--: |\n| 1 | long |\n');
       await caret(v, '1');

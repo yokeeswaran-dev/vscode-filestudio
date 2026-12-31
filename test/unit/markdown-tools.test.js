@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { planMdFootnote, planMdToc, planMdTidyTable, applyMdTextEdits, renderMarkdown } = require('../.out/markdown.js');
+const { planMdFootnote, planMdToc, planMdTidyTable, planMdFrontMatter, markdownFrontMatter, markdownLinks, markdownAnchors, applyMdTextEdits, renderMarkdown } = require('../.out/markdown.js');
 
 const lines = (...l) => l.join('\n');
 const run = (plan, src, line, eol = '\n') => {
@@ -130,4 +130,51 @@ test('footnote: the next free number at the place, its text at the end of the fi
   assert.equal(note('One[^2] two\r\n\r\n[^2]: b\r\n', 0, 11, '\r\n'), 'One[^2] two[^3]\r\n\r\n[^2]: b\r\n\r\n[^3]: Text\r\n');
   assert.equal(note('| a |\n| - |\n| b |\n', 2, 3), '| a |\n| - |\n| b[^1] |\n\n[^1]: Text\n');
   for (const [src, line, ch] of [['```\ncode\n```\n', 1, 2], ['a `code` b\n', 0, 5], ['a\n\n```\nopen', 0, 1], ['<p>a</p>\n', 0, 4], ['', 0, 0], ['a\n\n\n', 2, 0], ['a \\', 0, 3]]) assert.match(note(src, line, ch), /^(A footnote cannot|Put the cursor)/, src);
+});
+
+// ----- links -----
+
+test('links: Markdown, references, HTML and lists with their line; not in code or a comment', () => {
+  const src = lines('# A', '', '[a](x.md) and', '![p](p.png "t") [r][ref]', '', '<img src="h.png"> <a href=\'u.md#a&amp;b\'>u</a>', '', '- x', '- [l](l.md)', '', '`[no](no.md)`', '', '<!-- <a href="no.md"> -->', '', '```', '[no](no.md)', '```', '', '<div>', '<img alt="a > b"', '  src=raw.png>', '</div>', '', '[ref]: ref.md', '');
+  assert.deepEqual(markdownLinks(src).map((l) => `${l.line} ${l.href}${l.picture ? ' picture' : ''}`), ['2 x.md', '3 p.png picture', '3 ref.md', '5 h.png picture', '5 u.md#a&b', '8 l.md', '19 raw.png picture']);
+  assert.deepEqual([...markdownAnchors('# A b\n\n## A b\n\n<a id="Own"></a>\n\n<h2 name=x>y</h2>\n')].sort(), ['a-b', 'a-b-1', 'own', 'x']);
+});
+
+test('links: many open tags do not make it slow', () => {
+  const t0 = Date.now();
+  markdownLinks(`<div>\n${'<a "'.repeat(50_000)}\n</div>\n`);
+  markdownAnchors(`<div>\n${'<a '.repeat(100_000)}\n</div>\n`);
+  assert.ok(Date.now() - t0 < 3000, `${Date.now() - t0} ms`);
+});
+
+// ----- front matter -----
+
+const front = (src, changes, eol = '\n') => {
+  const r = planMdFrontMatter(src, changes, eol);
+  return r.reason ?? applyMdTextEdits(src, r.edits);
+};
+
+test('front matter: the fields of the form', () => {
+  assert.deepEqual(markdownFrontMatter('---\na: 1 # c\nb: false\nc: [x, "y"]\nd:\n  - p\ne: >\n  long\nf:\n  g: 1\n---\n').fields.map((f) => `${f.name} ${f.kind} ${f.locked ? 'locked' : f.value}`), ['a text 1', 'b flag false', 'c list x, y', 'd list p', 'e text locked', 'f text locked']);
+  assert.deepEqual(markdownFrontMatter('# T\n'), { fields: [] });
+  assert.match(markdownFrontMatter('---\na: 1\na: 2\n---\n').reason, /not a plain list/);
+});
+
+test('front matter: only the changed line changes; quotes, comments and the list style stay; values are quoted when YAML needs it', () => {
+  const src = "---\r\na: 'it''s' # c\r\nb: x\r\ntags: [p, q]\r\n---\r\n\r\ntext\r\n";
+  assert.equal(front(src, [{ name: 'a', value: "that's" }], '\r\n'), src.replace("'it''s'", "'that''s'"));
+  for (const [value, yaml] of [['a: b', '"a: b"'], ['# x', '"# x"'], ['say "hi"', 'say "hi"'], ['"q" \\', '"\\"q\\" \\\\"'], ['- x', '"- x"'], ['', ''], ['2026-01-01', '2026-01-01'], ['@me', '"@me"']]) {
+    const out = front(src, [{ name: 'b', value }], '\r\n');
+    assert.equal(out, src.replace('b: x', `b:${yaml && ' '}${yaml}`), value);
+    assert.equal(markdownFrontMatter(out).fields[1].value, value);
+  }
+  assert.equal(front(src, [{ name: 'tags', value: 'q, r s' }], '\r\n'), src.replace('[p, q]', '[q, r s]'));
+  assert.equal(front(src, [{ name: 'b', value: null }, { name: 'new', value: 'n' }], '\r\n'), src.replace('b: x\r\n', '').replace('[p, q]\r\n', '[p, q]\r\nnew: n\r\n'));
+});
+
+test('front matter: made when there is none; a second name, a bad name and two lines are refused; no change writes nothing', () => {
+  assert.equal(front('# T\n', [{ name: 'tags', value: 'a, b' }]), '---\ntags: [a, b]\n---\n\n# T\n');
+  assert.equal(front('', [{ name: 'title', value: 'x' }]).startsWith('---\ntitle: x\n---\n'), true);
+  for (const changes of [[{ name: 'a', value: '1' }, { name: 'a', value: '2' }], [{ name: 'a: b', value: '1' }], [{ name: '- a', value: '1' }], [{ name: 'a', value: '1\n2' }]]) assert.ok(planMdFrontMatter('# T\n', changes, '\n').reason, JSON.stringify(changes));
+  assert.deepEqual(planMdFrontMatter('---\na: 1\n---\n', [{ name: 'a', value: '1' }], '\n').edits, []);
 });

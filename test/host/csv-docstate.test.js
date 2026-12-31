@@ -565,10 +565,21 @@ test('csvTool dedupe asks with the number of rows; Cancel changes nothing', asyn
   assert.match(none.done, /no duplicate rows/);
 });
 
+test('csvTool: number the rows and fill the empty cells', async () => {
+  const { panel, document, init } = await openReady('fill.csv', 'n,q\na,1\n,2\n');
+  const above = await edit(panel, init.version, tool({ t: 'text', ranges: [{ r0: 0, c0: 0, r1: 9, c1: 1 }], how: 'fill' }));
+  assert.deepEqual([above.accepted, above.done, above.patches.length], [true, 'Filled the empty cells.', 1]);
+  const none = await edit(panel, above.version, tool({ t: 'text', ranges: [{ r0: 0, c0: 0, r1: 9, c1: 1 }], how: 'fill', value: 'x' }));
+  assert.equal(none.done, 'There are no empty cells in the selection.');
+  const numbered = await edit(panel, none.version, tool({ t: 'number', header: true }));
+  assert.equal(numbered.done, 'Numbered the rows in a new first column.');
+  assert.equal(document.getText(), 'No.,n,q\n1,a,1\n2,a,2\n');
+});
+
 test('csvTool: bad messages are invalid and change nothing', async () => {
   const { panel, document, init } = await openReady('bad.csv', 'a,b\n1,2\n');
   for (const op of [null, { t: 'x' }, { t: 'dupRows', at: -1, count: 1 }, { t: 'dupRows', at: 0, count: 0 }, { t: 'moveRows', at: 0, count: 1 }, { t: 'moveRows', at: 0, count: 1, to: 9 },
-    { t: 'text', ranges: [], how: 'trim' }, { t: 'text', ranges: [{ r0: 0, c0: 0, r1: 0, c1: 0 }], how: 'title' }, { t: 'splitCol', col: 0, sep: '' }, { t: 'splitCol', col: 0, sep: 'x'.repeat(101) }, { t: 'joinCols', at: 0, count: 2, sep: '\n' }]) {
+    { t: 'text', ranges: [], how: 'trim' }, { t: 'text', ranges: [{ r0: 0, c0: 0, r1: 0, c1: 0 }], how: 'title' }, { t: 'text', ranges: [{ r0: 0, c0: 0, r1: 0, c1: 0 }], how: 'fill', value: 5 }, { t: 'number' }, { t: 'splitCol', col: 0, sep: '' }, { t: 'splitCol', col: 0, sep: 'x'.repeat(101) }, { t: 'joinCols', at: 0, count: 2, sep: '\n' }]) {
     const res = await edit(panel, init.version, tool(op));
     assert.equal(res.accepted, false, JSON.stringify(op));
     assert.equal(res.code, 'invalid', JSON.stringify(op));

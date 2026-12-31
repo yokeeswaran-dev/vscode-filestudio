@@ -41,6 +41,7 @@ import '@milkdown/crepe/theme/frame.css';
 // @ts-ignore -- side-effect CSS import: esbuild adds the pdf.js viewer styles (page, text and annotation layers) to dist/viewer.css.
 import 'pdfjs-dist/web/pdf_viewer.css';
 import { describePdfFailure, missingPdfEngineFeatures, PDF_ENGINE_UNSUPPORTED, PDF_TEXT_LINE, pdfLinkAddress, pdfPlainText } from '../src/renderers/pdf';
+import { mdRow } from '../src/renderers/md-cell';
 import DOMPurify from 'dompurify';
 
 /** @typedef {import('../src/renderers/sheet').Range} Range */
@@ -158,10 +159,16 @@ function dispatch(msg) {
       if (acceptsViewMessage(msg.type, ['markdown'])) mdOnToggleResult(msg);
       break;
     case 'mdToolResult':
-      if (acceptsViewMessage(msg.type, ['markdown'])) mdOnToolResult(msg.text);
+      if (acceptsViewMessage(msg.type, ['markdown'])) mdOnToolResult(msg);
       break;
     case 'mdPicture':
       if (acceptsViewMessage(msg.type, ['markdown'])) mdOnPicture(msg);
+      break;
+    case 'mdLinkReport':
+      if (acceptsViewMessage(msg.type, ['markdown'])) mdOnLinkReport(msg);
+      break;
+    case 'mdFrontFields':
+      if (acceptsViewMessage(msg.type, ['markdown'])) mdOnFrontFields(msg);
       break;
     case 'mdExportRender':
       if (acceptsViewMessage(msg.type, ['markdown'])) void mdOnExport(msg);
@@ -9119,6 +9126,7 @@ function csvToolEntries(view, scope, at) {
         item(TOOL_ICONS.duplicate, `Duplicate ${countOf(n, 'row')}`, rows > 0, () => send({ t: 'dupRows', ...block })),
         item(CSV_ICONS.up, `Move ${countOf(n, 'row')} up`, rows > 0 && rg.r0 > 0, () => send({ t: 'moveRows', ...block, to: rg.r0 - 1 })),
         item(CSV_ICONS.down, `Move ${countOf(n, 'row')} down`, rows > 0 && rg.r0 + n < rowCount, () => send({ t: 'moveRows', ...block, to: rg.r0 + 1 })),
+        item(TOOL_ICONS.rowAddBelow, 'Number the rows…', !spaceCols, () => openNumberDialog(view, (header) => send({ t: 'number', header })), spaceCols ? 'Not available: this file is split on runs of spaces, so its columns cannot be changed safely.' : 'Adds a first column with 1, 2, 3.'),
         item(TOOL_ICONS.rowDel, 'Remove duplicate rows…', rowCount > 1, () => send({ t: 'dedupe' }), 'Finds rows with the same values as an earlier row in the whole file, and says how many before it removes them.'),
       ]),
     );
@@ -9138,13 +9146,19 @@ function csvToolEntries(view, scope, at) {
       ]),
     );
   }
+  /** @param {{ how: 'trim' | 'upper' | 'lower' } | { how: 'fill', value?: string }} how */
+  const change = (how) => (view.sel.ranges.length > 1000 ? setStatusMessage('This change is too large (max 1,000 ranges).', 'warn') : send({ t: 'text', ranges: toolRanges(view), ...how }));
   /** @param {'trim' | 'upper' | 'lower'} how */
-  const text = (how) => () => (view.sel.ranges.length > 1000 ? setStatusMessage('This change is too large (max 1,000 ranges).', 'warn') : send({ t: 'text', ranges: toolRanges(view), how }));
+  const text = (how) => () => change({ how });
   out.push(
     sub(CSV_ICONS.text, 'Change text', [
       item(TOOL_ICONS.fitWidth, 'Trim spaces', true, text('trim'), 'Removes the spaces at the start and end of the selected cells.'),
       item(CSV_ICONS.upper, 'UPPER CASE', true, text('upper')),
       item(CSV_ICONS.lower, 'lower case', true, text('lower')),
+    ]),
+    sub(TOOL_ICONS.fillDown, 'Fill empty cells', [
+      item(TOOL_ICONS.fillDown, 'With the value above', true, () => change({ how: 'fill' }), 'Each empty cell of the selection gets the value above it. Row 1, the header, is not copied down.'),
+      item(CSV_ICONS.text, 'With a text…', true, () => openFillDialog(view, (value) => change({ how: 'fill', value }))),
     ]),
   );
   return out;
@@ -9327,6 +9341,30 @@ function openSortDialog(view) {
   );
   if (!el) return;
   /** @type {HTMLElement} */ (levels.querySelector('select')).focus();
+}
+
+/** @param {SheetView} view @param {(header: boolean) => void} run */
+function openNumberDialog(view, run) {
+  const header = /** @type {HTMLInputElement} */ (h('input', { type: 'checkbox' }));
+  header.checked = true;
+  const ok = () => {
+    closeSizeDialog(true);
+    run(header.checked);
+  };
+  const el = openGridDialog(view, 'Number the rows', [h('label', { class: 'fv-filter-item' }, header, h('span', { class: 'fv-filter-value' }, 'Row 1 is the header'))], [h('button', { class: 'fv-btn', type: 'button', onclick: ok }, 'Add numbers'), h('button', { class: 'fv-btn fv-btn-secondary', type: 'button', onclick: () => closeSizeDialog(true) }, 'Cancel')], ok);
+  if (el) header.focus();
+}
+
+/** @param {SheetView} view @param {(value: string) => void} run */
+function openFillDialog(view, run) {
+  const input = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-size-input fv-field', type: 'text', maxlength: '1000', 'aria-label': 'Text for the empty cells', autocomplete: 'off', spellcheck: 'false' }));
+  const ok = () => {
+    if (input.value === '') return input.focus();
+    closeSizeDialog(true);
+    run(input.value);
+  };
+  const el = openGridDialog(view, 'Fill empty cells with', [input], [h('button', { class: 'fv-btn', type: 'button', onclick: ok }, 'Fill'), h('button', { class: 'fv-btn fv-btn-secondary', type: 'button', onclick: () => closeSizeDialog(true) }, 'Cancel')], ok);
+  if (el) input.focus();
 }
 
 /** The open box of facts: its request and where the answer goes. @type {{ reqId: number, body: HTMLElement } | null} */
@@ -18156,6 +18194,7 @@ function mdBuildFrame(view) {
   // Never in the bar itself (viewer.css): an entry of More at every width.
   const vscodeBtn = h('button', { class: 'md-vscode-btn', type: 'button', title: MD_VSCODE_TITLE, onclick: () => post({ type: 'setMode', mode: 'vscode', line: mdTopLine() }) }, 'Open in VS Code text editor');
   const exportBtn = h('button', { class: 'md-export-btn', type: 'button', title: 'Save a copy as one HTML file with its pictures inside', onclick: () => post({ type: 'mdExport' }) }, 'Save as HTML…');
+  const linksBtn = h('button', { class: 'md-links-btn', type: 'button', title: 'Look whether the files and headings that links and pictures name are there', onclick: () => post({ type: 'mdCheckLinks' }) }, 'Check links and pictures');
   const tocBtn = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'fv-icon-btn md-toc-btn', type: 'button', title: 'Table of contents', 'aria-label': 'Table of contents', 'aria-pressed': 'false', 'aria-controls': 'md-toc', onclick: () => mdTocToggle() }, icon(MD_FRAME_ICONS.toc))
   );
@@ -18173,7 +18212,7 @@ function mdBuildFrame(view) {
     h('button', { class: 'md-tools-btn fv-btn fv-btn-secondary fv-overflow', type: 'button', hidden: true, 'aria-label': 'Tools', 'aria-haspopup': 'menu', 'aria-expanded': 'false', title: 'Picture, table and table of contents', onclick: () => mdToolsToggle() }, icon(MD_FRAME_ICONS.tools), h('span', {}, 'Tools'))
   );
   /** @type {HTMLElement} */
-  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, status, anyway, mdWords.bar, insertBtn, toolsBtn, viewTools, widthBtn, exportBtn, vscodeBtn, buildMoreButton(() => toolbar));
+  const toolbar = h('div', { class: 'md-toolbar fv-bar', role: 'toolbar', 'aria-label': 'Markdown toolbar' }, tocBtn, group, status, anyway, mdWords.bar, insertBtn, toolsBtn, viewTools, widthBtn, linksBtn, exportBtn, vscodeBtn, buildMoreButton(() => toolbar));
   const toc = h('nav', { class: 'md-toc', id: 'md-toc', 'aria-label': 'Table of contents', hidden: true }, ...mdTocParts());
   const wysiwyg = h('div', { class: 'md-wysiwyg', hidden: true });
   const text = h('div', { class: 'md-text', hidden: true });
@@ -18386,6 +18425,7 @@ function mdSwitchMode(mode, how = {}) {
 /** The panel is in `mode` from now on. @param {MdMode} mode */
 function mdModeIs(mode) {
   mdFindClose();
+  mdBoxClose(false);
   mdWaiting(false);
   setStateKey(MD_STATE_MODE_KEY, mode);
   mdState.mode = mode;
@@ -18573,6 +18613,7 @@ function mdFrameDispose() {
   mdFrame = null;
   mdJumps.back = [];
   mdJumps.forward = [];
+  mdBoxClose(false);
   mdFindReset();
   mdWordsDispose();
   mdTocDispose();
@@ -23092,7 +23133,7 @@ async function mdwCreate(mw, frame, session) {
   listen(holder, 'keydown', mdwOnEscape, true);
   listen(holder, 'beforeinput', mdwOnBeforeInput, true);
   // Before the paste handlers of the editor: they refuse every file.
-  listen(holder, 'paste', (/** @type {ClipboardEvent} */ e) => mdPastePicture(e) && e.stopPropagation(), true);
+  listen(holder, 'paste', (/** @type {ClipboardEvent} */ e) => (mdPastePicture(e) || mdPasteCells(e)) && e.stopPropagation(), true);
   listen(holder, 'compositionstart', () => (mdw.composing = true), true);
   listen(holder, 'compositionend', () => {
     mdw.composing = false;
@@ -24216,7 +24257,7 @@ function mdtCreate(cm, frame) {
           return [];
         }),
         EditorView.updateListener.of(mdtOnViewUpdate),
-        EditorView.domEventHandlers({ paste: (e, v) => !v.state.readOnly && mdPastePicture(e) }),
+        EditorView.domEventHandlers({ paste: (e, v) => !v.state.readOnly && (mdPastePicture(e) || mdPasteCells(e)) }),
         EditorView.contentAttributes.of({ 'aria-label': `${mdState.fileName || 'Markdown'} source`, 'aria-description': 'Press Escape, then Tab to leave the text.' }),
       ],
     }),
@@ -25560,6 +25601,7 @@ function mdToolsToggle() {
     tidy
       ? { icon: MD_FRAME_ICONS.table, label: 'Tidy this table', title: 'Makes the columns of the table at the cursor straight. The content stays.', run: () => void mdToolRun('tidyTable') }
       : { icon: MD_FRAME_ICONS.table, label: 'Table', sub: true, disabled: !inTable, title: inTable ? undefined : 'Put the cursor in a table first.', run: () => mdwTableMenu(anchor) },
+    { icon: MDW_INSERT_ICONS.callout, label: 'Front matter…', title: 'The names and values at the top of the file (title, tags) as a form', run: () => void mdToolsFlush().then((ok) => ok && post({ type: 'mdFront' })) },
     { icon: MD_FRAME_ICONS.toc, label: `${/^<!--[ \t]*toc[ \t]*-->/im.test(mdState.source) ? 'Update' : 'Insert'} table of contents`, title: 'A list with a link to every heading, in the file', run: () => void mdToolRun('toc') },
   ];
   showMenu(items, { label: 'Tools', cls: 'md-tools-menu', anchor });
@@ -25592,11 +25634,153 @@ function mdwToolSpot() {
   return spot;
 }
 
-/** @param {string} text */
-function mdOnToolResult(text) {
+/** @param {Extract<HostMessage, { type: 'mdToolResult' }>} msg */
+function mdOnToolResult({ text, refused }) {
   if (mdToolWaits === 'footnote' && mdState.mode === 'wysiwyg' && /^Footnote \d/.test(text)) mdwFootnoteText();
   mdToolWaits = false;
+  if (mdBox.save && refused) return mdBox.save(text);
+  if (mdBox.save) mdBoxClose();
   mdFlash(text);
+}
+
+// ----- boxes over the page: broken links, front matter -----
+
+const mdBox = {
+  /** @type {HTMLElement | null} */
+  el: null,
+  /** The front matter form waits for the host: takes the reason of a refusal. @type {((why: string) => void) | null} */
+  save: null,
+};
+
+/** @param {string} title @param {any[]} content @param {any[]} buttons */
+function mdBoxOpen(title, content, buttons) {
+  mdBoxClose(false);
+  mdFindClose();
+  if (!mdFrame) return null;
+  const el = h('div', { class: 'md-box fv-float fv-dialog', role: 'dialog', 'aria-label': title, tabindex: '-1' }, h('div', { class: 'fv-dialog-title', 'aria-hidden': 'true' }, title), ...content, h('div', { class: 'fv-filter-buttons' }, ...buttons));
+  el.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zya]$/i.test(e.key)) return e.stopPropagation(); // as in the find bar
+    if (e.key !== 'Escape' || e.isComposing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    mdBoxClose();
+  });
+  mdBox.el = el;
+  mdFrame.body.append(el);
+  return el;
+}
+
+/** @param {boolean} [focusBack] */
+function mdBoxClose(focusBack = true) {
+  const { el } = mdBox;
+  mdBox.el = mdBox.save = null;
+  const focused = el?.contains(document.activeElement);
+  el?.remove();
+  if (!focused || !focusBack) return;
+  if (mdState.mode === 'text') mdt.view?.focus();
+  else if (mdState.mode === 'wysiwyg') mdwView()?.focus();
+  else mdState.view?.focus({ preventScroll: true });
+}
+
+/** @param {string} text @param {() => void} run @param {boolean} [primary] */
+const mdBoxButton = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
+
+/** The line of a broken link, in the mode on screen. @param {number} line */
+function mdLineGo(line) {
+  const { article, view, mode } = mdState;
+  if (mode === 'text') mdtGoToLine(line);
+  else if (mode === 'wysiwyg') {
+    mdwScrollToLine(line);
+    mdwCaretToLine(line, null);
+  } else if (article && view) mdJump(() => {
+    mdFinishDeferredBlocks();
+    mdRestoreScroll(view, article, { line, offset: 0, top: 0 });
+  });
+}
+
+/** @param {Extract<HostMessage, { type: 'mdLinkReport' }>} msg */
+function mdOnLinkReport({ broken, checked, web, skipped, problem }) {
+  const many = (/** @type {number} */ n, /** @type {string} */ what) => `${n} ${what}${n === 1 ? '' : 's'}`;
+  const said = [
+    problem ?? (!checked && !broken.length ? 'There is no link to a file or a heading.' : broken.length ? `${many(broken.length, 'broken link')} of ${checked}.` : checked === 1 ? 'The link is right.' : `All ${checked} links are right.`),
+    web ? `${many(web, 'web link')} not checked: FileStudio does not go online.` : '',
+    skipped ? `${many(skipped, 'other link')} not checked.` : '',
+  ].filter(Boolean).join(' ');
+  const list = h('ul', { class: 'md-box-list' }, broken.map(({ line, href, picture, why }) =>
+    h('li', null, h('button', { class: 'md-broken', type: 'button', title: `Go to line ${line + 1}`, onclick: () => mdLineGo(line) }, h('span', { class: 'md-broken-href' }, href), h('span', { class: 'md-broken-why' }, `Line ${line + 1}, ${picture ? 'picture' : 'link'}: ${why}`))),
+  ));
+  const el = mdBoxOpen('Links and pictures', [h('p', { class: 'md-box-text', role: 'status' }, said), broken.length ? list : null], [mdBoxButton('Check again', () => post({ type: 'mdCheckLinks' })), mdBoxButton('Close', () => mdBoxClose(), true)]);
+  /** @type {HTMLElement | null | undefined} */ (el?.querySelector('.md-broken') ?? el?.querySelector('.fv-filter-buttons .fv-btn:last-child'))?.focus({ preventScroll: true });
+}
+
+/** The front matter as a form. @param {Extract<HostMessage, { type: 'mdFrontFields' }>} msg */
+function mdOnFrontFields({ version, fields, reason }) {
+  if (reason) return mdFlash(reason);
+  if (!mdToolsReady()) return;
+  /** @type {Set<string>} */
+  const removed = new Set();
+  const rows = h('div', { class: 'md-front-rows' });
+  const problem = h('p', { class: 'md-box-text md-box-problem', role: 'alert' });
+  const input = (/** @type {string} */ label, /** @type {string} */ value, /** @type {Record<string, any>} */ more = {}) =>
+    /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'text', 'aria-label': label, value, autocomplete: 'off', spellcheck: 'false', ...more }));
+  /** @param {any} name @param {HTMLInputElement} value @param {string} label @param {() => void} drop */
+  const add = (name, value, label, drop) => {
+    const row = h('div', { class: 'md-front-row' }, name, value, h('button', { class: 'fv-icon-btn', type: 'button', title: `Remove ${label}`, 'aria-label': `Remove ${label}`, onclick: () => {
+      const next = /** @type {HTMLElement | null | undefined} */ ((row.nextElementSibling ?? row.previousElementSibling)?.querySelector('input'));
+      drop();
+      row.remove();
+      (next ?? more).focus();
+    } }, icon(ICONS.close)));
+    rows.append(row);
+  };
+  const shown = fields.map(({ name, value, kind, locked }) => {
+    const field = kind === 'flag' ? input(name, '', { type: 'checkbox', class: '', value: undefined }) : input(name, value.split('\n')[0], { disabled: locked, title: locked ? 'More than one line: change it in the text.' : kind === 'list' ? 'Separate the items with commas.' : undefined });
+    if (kind === 'flag') field.checked = value === 'true';
+    add(h('span', { class: 'md-front-name', title: name }, name), field, name, () => removed.add(name));
+    return { name, value, kind, locked, field };
+  });
+  /** @type {{ name: HTMLInputElement, value: HTMLInputElement }[]} */
+  const fresh = [];
+  const addNew = (name = '') => {
+    const one = { name: input('Name of the new field', name, { placeholder: 'Name' }), value: input('Value of the new field', '', { placeholder: 'Value' }) };
+    fresh.push(one);
+    add(one.name, one.value, 'the new field', () => fresh.splice(fresh.indexOf(one), 1));
+    return one;
+  };
+  const more = mdBoxButton('Add a field', () => addNew().name.focus());
+  const save = () => {
+    /** @type {{ name: string, value: string | null }[]} */
+    const changes = [...removed].map((name) => ({ name, value: null }));
+    for (const { name, value, kind, locked, field } of shown) {
+      const now = kind === 'flag' ? String(field.checked) : field.value;
+      if (!locked && !removed.has(name) && now !== value) changes.push({ name, value: now });
+    }
+    for (const { name, value } of fresh) {
+      if (!name.value.trim() && !value.value.trim()) continue;
+      const taken = !name.value.trim() ? 'Give the new field a name.' : shown.some((f) => f.name === name.value.trim()) ? `"${name.value.trim()}" is there already.` : '';
+      if (taken) {
+        problem.textContent = taken;
+        return name.focus();
+      }
+      changes.push({ name: name.value.trim(), value: value.value.trim() });
+    }
+    if (!changes.length) return mdBoxClose();
+    if (mdToolWaits) return;
+    mdToolWaits = true;
+    mdBox.save = (why) => {
+      mdBox.save = null;
+      problem.textContent = why;
+    };
+    post({ type: 'mdFrontSave', version, changes });
+  };
+  const el = mdBoxOpen('Front matter', [rows, more, problem], [mdBoxButton('Cancel', () => mdBoxClose()), mdBoxButton('Save', save, true)]);
+  el?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || !(e.target instanceof HTMLInputElement)) return;
+    e.preventDefault();
+    save();
+  });
+  const first = shown.find((f) => !f.locked)?.field ?? addNew(fields.length ? '' : 'title')[fields.length ? 'name' : 'value'];
+  first.focus();
 }
 
 /**
@@ -25637,6 +25821,88 @@ function mdPastePicture(event) {
   return true;
 }
 
+/** The cells of a copied table, when the clipboard is one table and nothing else (Excel, Sheets, Calc). @param {string} html @returns {string[][] | null} */
+function mdCopiedCells(html) {
+  if (!/<table/i.test(html)) return null;
+  const { body, head } = new DOMParser().parseFromString(html, 'text/html'); // inert: runs and loads nothing
+  const table = body.querySelector('table');
+  const words = (/** @type {Element} */ el) => (el.textContent ?? '').replace(/\s+/g, '');
+  if (!table || body.querySelectorAll('table').length > 1 || words(body) !== words(table)) return null;
+  const sheet = /office:excel|google-sheets|LibreOffice/i.test(html.slice(0, 4000) + head.innerHTML.slice(0, 2000));
+  if (!sheet && table.querySelector('a, img, b, strong, i, em, code, ul, ol')) return null; // a web table: the editor keeps its marks
+  /** @type {string[][]} */
+  const rows = [];
+  [...table.rows].filter((row) => row.style.display !== 'none').forEach((row, r) => {
+    const cells = (rows[r] ??= []);
+    let c = 0;
+    for (const cell of row.cells) {
+      while (cells[c] !== undefined) c++;
+      cell.querySelectorAll('br').forEach((br) => br.replaceWith('\u2028'));
+      const text = (cell.textContent ?? '').replace(/[^\S\u2028]+/g, ' ').replace(/ ?\u2028 ?/g, '\n').trim();
+      // A merged cell: its text once, the places it covers stay empty.
+      for (let y = 0; y < Math.min(cell.rowSpan || 1, table.rows.length - r); y++) for (let x = 0; x < Math.min(cell.colSpan, 1000); x++) (rows[r + y] ??= [])[c + x] = x || y ? '' : text;
+    }
+  });
+  while (rows.length && !rows[rows.length - 1].some(Boolean)) rows.pop();
+  const cols = Math.max(0, ...rows.map((row) => row.length));
+  return rows.length * cols > 1 ? rows.map((row) => Array.from({ length: cols }, (_, c) => row[c] ?? '')) : null;
+}
+
+/** Cells copied in a spreadsheet become a table at the caret; in code and in a table they stay text. @param {ClipboardEvent} event */
+function mdPasteCells(event) {
+  const html = event.clipboardData?.getData('text/html');
+  if (!html || !mdToolsReady()) return false;
+  const { cm, view: source } = mdt;
+  const view = mdwView();
+  const text = mdState.mode === 'text';
+  if (text) {
+    if (!cm || !source) return false;
+    const { state } = source;
+    const { from } = state.selection.main;
+    for (let at = (cm.ensureSyntaxTree(state, from, 100) ?? cm.syntaxTree(state)).resolveInner(from, -1); at.parent; at = at.parent) if (/Code|Table|HTML|Comment|FrontMatter/.test(at.name)) return false;
+  } else {
+    if (!view || (event.target instanceof Element && event.target.closest('.cm-editor'))) return false; // a code block has its own editor
+    const { $from } = view.state.selection;
+    for (let d = $from.depth; d > 0; d--) if (/^(code_block|fs_raw|table)/.test($from.node(d).type.name)) return false;
+  }
+  const rows = html.length > 20_000_000 ? [] : mdCopiedCells(html);
+  if (!rows) return false;
+  event.preventDefault();
+  const cells = rows.length * (rows[0]?.length ?? 0);
+  if (!cells || cells > MD_PASTE_CELLS) {
+    mdFlash(`These are more than ${MD_PASTE_CELLS.toLocaleString('en')} cells. Nothing was pasted.`);
+    return true;
+  }
+  const lines = [mdRow(rows[0]), `|${' --- |'.repeat(rows[0].length)}`, ...rows.slice(1).map(mdRow)];
+  if (text && source) {
+    const { doc, selection: { main: { from, to } } } = source.state;
+    const first = doc.lineAt(from);
+    const last = doc.lineAt(to);
+    const gap = (/** @type {string} */ beside, /** @type {string | null} */ next) => (beside.trim() ? '\n\n' : next?.trim() ? '\n' : '');
+    const before = gap(first.text.slice(0, from - first.from), first.number > 1 ? doc.line(first.number - 1).text : null);
+    const after = gap(last.text.slice(to - last.from), last.number < doc.lines ? doc.line(last.number + 1).text : null);
+    const insert = source.state.toText(before + lines.join('\n') + after);
+    source.dispatch({ changes: { from, to, insert }, selection: { anchor: from + insert.length - after.length }, scrollIntoView: true, userEvent: 'input.paste' });
+  } else mdwPasteTable(view, lines.join('\n'));
+  mdFlash(`Table pasted: ${rows.length} × ${rows[0].length} cells.`);
+  return true;
+}
+const MD_PASTE_CELLS = 5000;
+
+/** @param {any} view @param {string} markdown */
+function mdwPasteTable(view, markdown) {
+  const { mw, editor } = mdw;
+  if (!mw || !editor) return;
+  const table = editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.parserCtx)(markdown)).firstChild;
+  const tr = view.state.tr.deleteSelection();
+  const { $from } = tr.selection;
+  const empty = $from.depth === 1 && $from.parent.type.name === 'paragraph' && !$from.parent.content.size;
+  const at = empty ? $from.before(1) : $from.depth ? $from.after(1) : $from.pos;
+  tr.replaceWith(at, empty ? $from.after(1) : at, table);
+  tr.setSelection(mw.proseState.TextSelection.near(tr.doc.resolve(at + 1)));
+  view.dispatch(tr.scrollIntoView());
+}
+
 /** The picture is there: its link goes to the caret. @param {Extract<HostMessage, { type: 'mdPicture' }>} msg */
 function mdOnPicture({ link, text }) {
   if (!link) return mdFlash(text);
@@ -25666,7 +25932,7 @@ function mdOnPicture({ link, text }) {
 
 // ----- the table at the caret (Edit) -----
 
-/** @typedef {'rowAbove' | 'rowBelow' | 'colLeft' | 'colRight' | 'rowUp' | 'rowDown' | 'moveLeft' | 'moveRight' | 'left' | 'center' | 'right' | 'none' | 'delRow' | 'delCol' | 'delTable'} MdwTableOp */
+/** @typedef {'sortUp' | 'sortDown' | 'rowAbove' | 'rowBelow' | 'colLeft' | 'colRight' | 'rowUp' | 'rowDown' | 'moveLeft' | 'moveRight' | 'left' | 'center' | 'right' | 'none' | 'delRow' | 'delCol' | 'delTable'} MdwTableOp */
 
 /** The table with the caret, and the cell (row 0 = the header). */
 function mdwTableAt() {
@@ -25706,6 +25972,9 @@ function mdwTableMenu(anchor) {
       item('Move column left', 'moveLeft', TOOL_ICONS.moveLeft, col === 0 && 'This is the first column.'),
       item('Move column right', 'moveRight', TOOL_ICONS.moveRight, col === cols - 1 && 'This is the last column.'),
       null,
+      item('Sort rows A to Z', 'sortUp', TOOL_ICONS.sortUp, rows < 3 && 'There is only one row to sort.'),
+      item('Sort rows Z to A', 'sortDown', TOOL_ICONS.sortDown, rows < 3 && 'There is only one row to sort.'),
+      null,
       { icon: TOOL_ICONS.alignLeft, label: 'Align column', sub: true, run: () => showMenu(aligns, { label: 'Align column', cls: 'md-tools-menu', anchor }) },
       null,
       item('Delete row', 'delRow', TOOL_ICONS.rowDel, row === 0 ? 'The header row cannot be deleted.' : rows === 2 && 'A table needs one row below the header.'),
@@ -25714,6 +25983,18 @@ function mdwTableMenu(anchor) {
     ],
     { label: 'Table', cls: 'md-tools-menu', anchor },
   );
+}
+
+/** The rows in the order of a column: as numbers when it has only numbers, blank cells last. @param {any[][]} rows @param {number} col @param {boolean} down */
+function mdwSortRows(rows, col, down) {
+  const keys = rows.map((cells) => cells[col].textContent.trim());
+  const number = (/** @type {string} */ text) => (/^[-+]?(\d+|\d{1,3}(,\d{3})+)(\.\d+)?%?$/.test(text) ? parseFloat(text.replace(/,/g, '')) : NaN);
+  const numbers = keys.every((key) => !key || !Number.isNaN(number(key)));
+  const { compare } = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  return rows
+    .map((cells, i) => ({ cells, key: keys[i] }))
+    .sort((a, b) => (!a.key || !b.key ? Number(!a.key) - Number(!b.key) : (numbers ? number(a.key) - number(b.key) : compare(a.key, b.key)) * (down ? -1 : 1)))
+    .map(({ cells }) => cells);
 }
 
 /** One change of the table as one transaction: cells that are not touched stay the same nodes, the caret goes with its cell. @param {MdwTableOp} op */
@@ -25762,6 +26043,13 @@ function mdwTableRun(op) {
     } else if (op === 'moveLeft' || op === 'moveRight') {
       swapCols(col + (op === 'moveLeft' ? -1 : 1));
       done = `Column moved ${op === 'moveLeft' ? 'left' : 'right'}.`;
+    } else if (op === 'sortUp' || op === 'sortDown') {
+      const here = grid[row];
+      const sorted = mdwSortRows(grid.slice(1), col, op === 'sortDown');
+      if (sorted.every((cells, r) => cells === grid[r + 1])) return mdFlash('The rows are in this order already.');
+      grid.splice(1, grid.length - 1, ...sorted);
+      row = grid.indexOf(here);
+      done = `Rows sorted by column ${col + 1}.`;
     } else if (op === 'delRow') {
       grid.splice(row, 1);
       row = Math.min(row, grid.length - 1);

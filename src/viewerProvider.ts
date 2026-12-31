@@ -77,7 +77,7 @@ import {
 // (v0.2.2 S4) xlsx structure edits: the host offers the P4 kinds, reads the structure facts and warms the planner.
 import { CHART_LEGENDS, CHART_TYPES, chartRows, drawingRows, drawViews, loadDrawings, MAX_PICTURE_CHARS, PICTURE_MIMES, pictureUri, type DrawIntent, type DrawPlace, type DrawView } from './renderers/sheet';
 import { currentExpectations, ModelCalc, prepareStructureEdits, scanStructureFacts, withResultExpectations, XLSX_EDIT_LIMITS, XLSX_LAZY_EDIT_BYTES } from './renderers/sheet';
-import { applyMdTextEdits, markdownBlocks, markdownHeadings, markdownWeight, MD_WEIGHT_LIMIT, mdLinkText, planMdFootnote, planMdTidyTable, planMdToc, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
+import { applyMdTextEdits, markdownAnchors, markdownBlocks, markdownFrontMatter, markdownHeadings, markdownLinks, type MdFrontChange, type MdFrontField, planMdFrontMatter, markdownWeight, MD_WEIGHT_LIMIT, mdLinkText, planMdFootnote, planMdTidyTable, planMdToc, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
 import { openDocxEngine, renderDocx, type DocxResult } from './renderers/docx';
 import { checkPdf, PDF_HEADER_SEARCH_BYTES } from './renderers/pdf';
 import { openPptxEngine, renderPptx, type PptxDocument as PptxDeck } from './renderers/pptx';
@@ -466,7 +466,11 @@ export type HostMessage =
   /** (0.2.5) pptx: answer to `pickSlides`: the slides of the chosen file, or why they cannot be used. Nothing comes when no file was chosen. */
   | { type: 'slideSource'; name: string; source?: PptxSourceView; error?: string }
   /** (0.2.5) Answer to `mdTool`: what happened, or why nothing did. The new text comes as a `markdownUpdate`. */
-  | { type: 'mdToolResult'; text: string }
+  | { type: 'mdToolResult'; text: string; refused?: boolean }
+  /** (0.2.5) Answer to `mdFront`: the fields of the front matter for the form, or why there is no form. */
+  | { type: 'mdFrontFields'; version: number; fields: MdFrontField[]; reason?: string }
+  /** (0.2.5) Answer to `mdCheckLinks`: what leads nowhere. `web`: links to web pages, `skipped`: other places that were not looked at. */
+  | { type: 'mdLinkReport'; broken: { line: number; href: string; picture: boolean; why: string }[]; checked: number; web: number; skipped: number; problem?: string }
   /** (0.2.5) The document as HTML with numbered pictures: the page cleans it, draws its diagrams and answers with `mdExported`. */
   | { type: 'mdExportRender'; id: number; html: string }
   /** (0.2.5) Answer to `addPicture`: the link to put at the caret (`markdown`: the same as source), or only `text` (refused; '' = cancelled). */
@@ -545,6 +549,11 @@ export type WebviewMessage =
   | { type: 'mdTool'; op: 'toc' | 'tidyTable' | 'footnote'; line: number; ch?: number }
   /** (0.2.5) Save as HTML: the host shows the save dialog, then asks the page with `mdExportRender`. */
   | { type: 'mdExport' }
+  /** (0.2.5) Looks whether the files and headings that the links and pictures name are there. Answered with `mdLinkReport`. */
+  | { type: 'mdCheckLinks' }
+  /** (0.2.5) The front matter as a form: ask for its fields, write the changed ones (answered with `mdToolResult`). */
+  | { type: 'mdFront' }
+  | { type: 'mdFrontSave'; version: number; changes: MdFrontChange[] }
   | { type: 'mdExported'; id: number; html: string }
   /** (0.2.5) Edit / Text edit: a picture for the document. With `data` (base64): a pasted one; without: the host shows the open dialog. Answered with `mdPicture`. */
   | { type: 'addPicture'; name?: string; data?: string }
@@ -1205,7 +1214,13 @@ function editCsvTool(value: unknown, budget: EditTextBudget): CsvToolOp {
     case 'dedupe':
       return { t: 'dedupe' };
     case 'text':
+      if (value.how === 'fill') {
+        const fill = value.value === undefined ? undefined : editText(value.value, EDIT_LIMITS.findChars, budget, '1,000 characters to fill in');
+        return { t: 'text', ranges: editRanges(value.ranges, 'csv'), how: 'fill', ...(fill === undefined ? {} : { value: fill }) };
+      }
       return { t: 'text', ranges: editRanges(value.ranges, 'csv'), how: editEnum(value.how, ['trim', 'upper', 'lower'] as const) };
+    case 'number':
+      return { t: 'number', header: editBool(value.header) };
     case 'sort': {
       if (!Array.isArray(value.keys) || value.keys.length === 0 || value.keys.length > CSV_SORT_KEYS) badEdit();
       const keys = value.keys.map((k: unknown) => (isRecord(k) ? { col: editIndex(k.col, MAX_INDEX), desc: editBool(k.desc) } : badEdit()));
@@ -1609,7 +1624,20 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
       return raw.op === 'toc' || raw.op === 'tidyTable' ? { type: 'mdTool', op: raw.op, line } : undefined;
     }
     case 'mdExport':
-      return kind === 'markdown' ? { type: 'mdExport' } : undefined;
+    case 'mdCheckLinks':
+    case 'mdFront':
+      return kind === 'markdown' ? { type: raw.type } : undefined;
+    case 'mdFrontSave': {
+      const version = toIndex(raw.version, MAX_INDEX);
+      if (kind !== 'markdown' || version === undefined || !Array.isArray(raw.changes) || raw.changes.length > 500) return undefined;
+      const changes: MdFrontChange[] = [];
+      for (const c of raw.changes as { name?: unknown; value?: unknown }[]) {
+        if (!c || typeof c.name !== 'string' || !c.name || c.name.length > 200) return undefined;
+        if (c.value !== null && (typeof c.value !== 'string' || c.value.length > 10_000)) return undefined;
+        changes.push({ name: c.name, value: c.value });
+      }
+      return { type: 'mdFrontSave', version, changes };
+    }
     case 'mdExported': {
       const id = toIndex(raw.id, MAX_INDEX);
       return kind === 'markdown' && id !== undefined && typeof raw.html === 'string' && raw.html.length <= MD_EXPORT_MAX_CHARS ? { type: 'mdExported', id, html: raw.html } : undefined;
@@ -6541,7 +6569,10 @@ function csvToolDoneText(op: CsvToolOp, changed: boolean, removed = 0): string {
       return `Moved ${n(op.count, 'column')} ${op.to < op.at ? 'left' : 'right'}.`;
     case 'dedupe':
       return changed ? `Removed ${n(removed, 'duplicate row')}.` : 'There are no duplicate rows.';
+    case 'number':
+      return changed ? 'Numbered the rows in a new first column.' : 'There are no rows to number.';
     case 'text':
+      if (op.how === 'fill') return changed ? 'Filled the empty cells.' : op.value === undefined ? 'No empty cell of the selection has a value above it. Row 1 is not copied down.' : 'There are no empty cells in the selection.';
       if (!changed) return op.how === 'trim' ? 'There are no spaces to remove in the selected cells.' : 'The selected cells are in this case already.';
       return op.how === 'trim' ? 'Removed the spaces at the start and end of the selected cells.' : `Changed the selected cells to ${op.how === 'upper' ? 'upper' : 'lower'} case.`;
     case 'sort':
@@ -7662,6 +7693,87 @@ async function openMarkdownInPreview(target: vscode.Uri, fragment: string): Prom
   if (fragment) shown.post(link.message);
 }
 
+// ----- markdown: check links (0.2.5) -----
+
+type LinkReport = Extract<HostMessage, { type: 'mdLinkReport' }>;
+const MD_LINKS_MAX = 5000;
+const MD_LINKS_SHOWN = 500;
+/** A linked Markdown file above this size is not read: only the file itself is looked for. */
+const MD_LINKS_FILE_BYTES = 2 * 1024 * 1024;
+
+/** Looks for the files and headings that the links and pictures of a document name. No web address and no other computer is asked. */
+async function mdCheckLinks(document: vscode.TextDocument): Promise<Omit<LinkReport, 'type'>> {
+  const all = markdownLinks(document.getText());
+  const report = { broken: [] as LinkReport['broken'], checked: 0, web: 0, skipped: Math.max(0, all.length - MD_LINKS_MAX) };
+  const own = markdownAnchors(document.getText());
+  const files = new Map<string, Promise<string | undefined>>();
+  const anchors = new Map<string, Promise<Set<string> | undefined>>();
+  const missing = async (uri: vscode.Uri): Promise<string | undefined> => {
+    try {
+      await vscode.workspace.fs.stat(uri);
+      return undefined;
+    } catch (err) {
+      return isFileNotFound(err) ? 'There is no such file.' : undefined; // not allowed to look: not a broken link
+    }
+  };
+  const anchorsOf = async (uri: vscode.Uri): Promise<Set<string> | undefined> => {
+    const open = vscode.workspace.textDocuments.find((d) => sameUri(d.uri, uri));
+    if (open) return markdownAnchors(open.getText());
+    if ((await vscode.workspace.fs.stat(uri)).size > MD_LINKS_FILE_BYTES) return undefined;
+    return markdownAnchors(new TextDecoder().decode(await vscode.workspace.fs.readFile(uri)));
+  };
+  const once = <T>(map: Map<string, Promise<T>>, uri: vscode.Uri, run: (uri: vscode.Uri) => Promise<T>): Promise<T> => {
+    const key = uri.toString();
+    const kept = map.get(key) ?? run(uri);
+    map.set(key, kept);
+    return kept;
+  };
+  const leads = (names: Set<string>, fragment: string): boolean => {
+    const name = fragment.replace(/^user-content-/i, '').toLowerCase();
+    return !name || name === 'top' || names.has(name) || selectionFromFragment(fragment) !== undefined;
+  };
+  const check = async ({ href, picture }: (typeof all)[number]): Promise<string | undefined | 'web' | 'skipped'> => {
+    const scheme = linkScheme(href);
+    if (href.startsWith('//') || /^(https?|mailto|tel|ftp)$/.test(scheme ?? '')) return 'web';
+    if (scheme === 'data' && picture) return undefined;
+    if (scheme !== undefined && scheme !== 'file') return 'skipped';
+    if (href.startsWith('#')) return leads(own, safeDecode(href.slice(1))) ? undefined : 'This file has no such heading.';
+    let target: vscode.Uri | undefined;
+    let fragment = safeDecode(/#(.*)$/s.exec(href)?.[1] ?? '');
+    if (scheme === 'file') {
+      try {
+        const uri = fileLinkUri(href);
+        fragment = uri.fragment;
+        target = uri.with({ query: '', fragment: '' });
+      } catch {
+        return 'This is not a file address.';
+      }
+    } else {
+      const { path: rawPath } = splitHref(href);
+      if (!rawPath) return undefined;
+      target = resolveLocalPath(rawPath, document.uri);
+    }
+    // Asking for a file of another computer would send it the name of the user.
+    if (!target || (target.authority && target.authority !== document.uri.authority) || target.path.startsWith('//')) return 'skipped';
+    const why = await once(files, target, missing);
+    if (why || !fragment || picture || viewKindForUri(target) !== 'markdown') return why;
+    const names = await once(anchors, target, anchorsOf).catch(() => undefined);
+    return !names || leads(names, fragment) ? undefined : 'That file has no such heading.';
+  };
+  const links = all.slice(0, MD_LINKS_MAX);
+  for (let i = 0; i < links.length; i += 20) {
+    const part = links.slice(i, i + 20);
+    (await Promise.all(part.map(check))).forEach((answer, k) => {
+      if (answer === 'web' || answer === 'skipped') return void report[answer]++;
+      report.checked++;
+      if (answer) report.broken.push({ line: part[k].line, href: safeDecode(part[k].href).slice(0, 300), picture: part[k].picture, why: answer });
+    });
+  }
+  report.broken.sort((a, b) => a.line - b.line);
+  report.broken.length = Math.min(report.broken.length, MD_LINKS_SHOWN);
+  return report;
+}
+
 // ----- markdown: the way back from Text edit (0.2.2) -----
 
 /** Where a Markdown file was left with Text edit. In memory only: never written to disk or globalState. */
@@ -8333,12 +8445,20 @@ class MarkdownView {
       case 'saveDiagram':
         return saveDiagramImage(this.document.uri, msg);
       case 'mdTool':
+      case 'mdFrontSave':
         return this.gate.doc.queue.run(() => this.runTool(msg)).catch((err) => {
-          logError(`[markdown] Could not run "${msg.op}" on ${this.session.fileName}`, err);
-          this.session.post({ type: 'mdToolResult', text: EDIT_TEXT.internal }); // the page waits for an answer
+          logError(`[markdown] Could not run "${msg.type === 'mdTool' ? msg.op : 'front matter'}" on ${this.session.fileName}`, err);
+          this.session.post({ type: 'mdToolResult', text: EDIT_TEXT.internal, refused: true }); // the page waits for an answer
         });
       case 'mdExport':
         return this.exportHtml();
+      case 'mdCheckLinks':
+        return this.checkLinks();
+      case 'mdFront': {
+        const front = markdownFrontMatter(this.document.getText());
+        this.session.post({ type: 'mdFrontFields', version: this.document.version, fields: [], ...front });
+        return;
+      }
       case 'mdExported':
         if (this.exporting?.id === msg.id) this.exporting.done(msg.html);
         return;
@@ -8715,34 +8835,47 @@ class MarkdownView {
   // ----- tools and pictures (0.2.5) -----
 
   /** Table of contents / tidy a table: one WorkspaceEdit made here. For the page it is a change from outside, so it comes as an update. */
-  private async runTool(msg: MessageOf<'mdTool'>): Promise<void> {
+  private async runTool(msg: MessageOf<'mdTool' | 'mdFrontSave'>): Promise<void> {
     const document = this.document;
-    const answer = (text: string): void => this.session.post({ type: 'mdToolResult', text });
+    const answer = (text: string, refused?: true): void => this.session.post({ type: 'mdToolResult', text, refused });
     while (this.docState.recheck) await this.docState.recheck.done;
     const gate = await checkEditable('markdown', document.uri, { fidelity: this.docState.fidelity }, document);
-    if (!gate.ok) return answer(gate.reason);
+    if (!gate.ok) return answer(gate.reason, true);
     const { version } = document;
     const eol = document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
-    const plan = msg.op === 'footnote' ? planMdFootnote(document.getText(), msg.line, msg.ch ?? 0, eol) : (msg.op === 'toc' ? planMdToc : planMdTidyTable)(document.getText(), msg.line, eol);
-    if ('reason' in plan) return answer(plan.reason);
+    if (msg.type === 'mdFrontSave' && msg.version !== version) return answer(EDIT_TEXT.stale, true);
+    const plan = msg.type === 'mdFrontSave' ? planMdFrontMatter(document.getText(), msg.changes, eol) : msg.op === 'footnote' ? planMdFootnote(document.getText(), msg.line, msg.ch ?? 0, eol) : (msg.op === 'toc' ? planMdToc : planMdTidyTable)(document.getText(), msg.line, eol);
+    if ('reason' in plan) return answer(plan.reason, true);
     if (!plan.edits.length) return answer(plan.done);
     const lost = await unencodableText(document, plan.edits);
-    if (lost) return answer(lost.reason);
-    if (document.version !== version) return answer(EDIT_TEXT.stale);
+    if (lost) return answer(lost.reason, true);
+    if (document.version !== version) return answer(EDIT_TEXT.stale, true);
     const edit = new vscode.WorkspaceEdit();
     for (const e of plan.edits) edit.replace(document.uri, new vscode.Range(document.positionAt(e.start), document.positionAt(e.end)), e.text);
     let applied = false;
     try {
       applied = await vscode.workspace.applyEdit(edit);
     } catch (err) {
-      logError(`[markdown] Could not run "${msg.op}" on ${this.session.fileName}`, err);
+      logError(`[markdown] Could not run "${msg.type === 'mdTool' ? msg.op : 'front matter'}" on ${this.session.fileName}`, err);
     }
     if (applied) {
       this.rerender.cancel();
       this.sendText.cancel();
       this.pushUpdate();
     }
-    answer(applied ? plan.done : EDIT_TEXT.failed);
+    if (applied) answer(plan.done);
+    else answer(EDIT_TEXT.failed, true);
+  }
+
+  private async checkLinks(): Promise<void> {
+    try {
+      const flushed = !this.mayHoldTyping() || (await this.requestFlush());
+      const report = flushed ? await mdCheckLinks(this.document) : { broken: [], checked: 0, web: 0, skipped: 0, problem: 'Your last typing is not in the file yet. Try again.' };
+      this.session.post({ type: 'mdLinkReport', ...report });
+    } catch (err) {
+      logError(`[markdown] Could not check the links of ${this.session.fileName}`, err);
+      this.session.post({ type: 'mdLinkReport', broken: [], checked: 0, web: 0, skipped: 0, problem: EDIT_TEXT.internal });
+    }
   }
 
   /** The document as one HTML file: cleaned and drawn by the page (DOMPurify, Mermaid), checked again and completed here. */

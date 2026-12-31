@@ -826,7 +826,7 @@ H.suite('csv: Rows, Columns and Change text menus (0.2.5)', ({ test }) => {
       await rightClick(g, 'row', '3');
       assert.deepEqual((await labels(view)).filter((l) => /^(Rows|Columns|Change text)$/.test(l)), ['Rows', 'Change text']);
       await pick(view, 'Rows');
-      assert.deepEqual(await labels(view), ['Duplicate 1 row', 'Move 1 row up', 'Move 1 row down', 'Remove duplicate rows…']);
+      assert.deepEqual(await labels(view), ['Duplicate 1 row', 'Move 1 row up', 'Move 1 row down', 'Number the rows…', 'Remove duplicate rows…']);
       await pick(view, 'Move 1 row down');
       assert.deepEqual(lastOp(host), { kind: 'csvTool', sheetId: 'csv', op: { t: 'moveRows', at: 2, count: 1, to: 3 } });
       await rightClick(g, 'row', '4');

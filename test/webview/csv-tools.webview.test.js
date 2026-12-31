@@ -192,6 +192,53 @@ H.suite('csv: filter, sort by several columns, facts, save a copy (0.2.5)', ({ t
     });
   });
 
+  test('V9 number the rows and fill empty cells, from the menus to the text', (h) => {
+    const host = realHost('name,qty\npear,3\n,4\nfig,\n');
+    const isText = async (view, want) => {
+      for (let i = 0; i < 100 && host.document.getText() !== want; i++) await view.after(30);
+      assert.equal(host.document.getText(), want);
+      await view.settle();
+    };
+    return h.use(host, {}, async (view) => {
+      await rightClick(view, 2, 0);
+      await pick(view, 'Fill empty cells', 'With the value above');
+      await isText(view, 'name,qty\npear,3\npear,4\nfig,\n');
+      assert.equal(await status(view), 'Filled the empty cells.');
+      await rightClick(view, 3, 1);
+      await pick(view, 'Fill empty cells', 'With a text…');
+      const seen = await box(view);
+      assert.deepEqual([seen.label, seen.fits, seen.focus], ['Fill empty cells with', true, true]);
+      await view.page.keyboard.type('none, yet');
+      await view.page.keyboard.press('Enter');
+      await isText(view, 'name,qty\npear,3\npear,4\nfig,"none, yet"\n');
+      await rightClick(view, 1, 0);
+      await pick(view, 'Rows', 'Number the rows…');
+      assert.deepEqual((await box(view)).label, 'Number the rows');
+      await view.page.keyboard.press('Enter');
+      await isText(view, 'No.,name,qty\n1,pear,3\n2,pear,4\n3,fig,"none, yet"\n');
+      assert.equal(await status(view), 'Numbered the rows in a new first column.');
+    });
+  });
+
+  test('V10 find by regular expression: matches; a pattern that could run for ever is refused at once', (h) => {
+    const host = realHost(`code\nAB-12\nab-7\n${'a'.repeat(40)}b\n`);
+    const said = (view, want) => view.page.waitForFunction((want) => { const count = document.querySelector('.fv-find-count'); return new RegExp(want).test(`${count.textContent}: ${count.title}`); }, { timeout: 5000, polling: 30 }, want);
+    return h.use(host, {}, async (view) => {
+      await H.grid(view).ready();
+      await view.eval(() => document.querySelector('.fv-scroller').focus());
+      await view.page.keyboard.down('Control');
+      await view.page.keyboard.press('f');
+      await view.page.keyboard.up('Control');
+      await view.eval(() => document.querySelector('.fv-find [aria-label="Use regular expression"]').click());
+      await view.eval(() => document.querySelector('.fv-find input').focus());
+      await view.page.keyboard.type('^ab-\\d+$');
+      await said(view, '^(1 of )?2\\b');
+      await view.eval(() => document.querySelector('.fv-find input').select());
+      await view.page.keyboard.type('(a+)+$');
+      await said(view, '^Invalid: .*could take too long');
+    });
+  });
+
   test('V6 a filtered range: copy and the status bar leave the hidden rows out; Remove duplicate rows is not sent', (h) => {
     const host = realHost();
     return h.use(host, {}, async (view) => {

@@ -1,6 +1,7 @@
 // (0.2.5) What a delimited-text view offers besides edits: the column filter, the facts of a column, and the table as an
 // Excel workbook, JSON or a Markdown table. Pure functions over the parsed records; nothing here changes the file.
 import JSZip from 'jszip';
+import { mdRow } from './md-cell';
 import { csvNumber } from './sheet';
 
 export type CsvExportFormat = 'xlsx' | 'json' | 'md';
@@ -309,22 +310,12 @@ class Chunks {
   }
 }
 
-/** A value as the text of a Markdown table cell: it reads the same, whatever marks it holds. */
-function mdCell(v: string): string {
-  let t = v.trim().replace(/[\\`*[\]<>|~]/g, '\\$&');
-  t = t.replace(/(^|[^\p{L}\p{N}])_|_(?=$|[^\p{L}\p{N}])/gu, '$1\\_');
-  t = t.replace(/&(?=#?\w+;)/g, '\\&');
-  if (t.split('$').length > 2) t = t.replace(/\$/g, '\\$');
-  return t.replace(/\r\n?|\n/g, '<br>');
-}
-
 /** A GitHub table; columns of numbers are aligned right. */
 async function toMarkdown(rows: readonly (readonly string[])[], rowCount: number, delimiter: string, pause: Pause): Promise<Uint8Array> {
   const { numeric } = await csvColumns(rows, rowCount, delimiter, pause);
   const w = new Chunks();
   const line = (row: readonly string[]): void => {
-    for (let c = 0; c < numeric.length; c++) w.add(`| ${mdCell(row[c] ?? '')} `);
-    w.add('|\n');
+    w.add(mdRow(Array.from(numeric, (_, c) => row[c] ?? '')) + '\n');
   };
   line(rows[0] ?? ['']);
   w.add(`${numeric.map((yes) => (yes ? '| ---: ' : '| --- ')).join('')}|\n`);

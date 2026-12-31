@@ -613,6 +613,10 @@ type FrontMatterValue =
 interface FrontMatterEntry {
   key: string;
   value: FrontMatterValue;
+  /** Its lines in the block (0 = the line after `---`; `end` is the line after it), and what stands behind the colon. */
+  line: number;
+  end: number;
+  source: string;
 }
 
 /** `key: value` at column 0 (key may be quoted); value separated by whitespace or end of line. */
@@ -748,6 +752,7 @@ function parseFrontMatter(body: string): FrontMatterEntry[] | null {
     const key = unquoteYaml(m[1]);
     const inline = stripYamlComment(m[2] ?? '');
     const block: string[] = [];
+    const at = i;
     i++;
     while (i < lines.length) {
       const next = lines[i];
@@ -759,7 +764,7 @@ function parseFrontMatter(body: string): FrontMatterEntry[] | null {
       }
     }
     while (block.length && !block[block.length - 1].trim()) block.pop();
-    entries.push({ key, value: interpretYamlValue(inline, block) });
+    entries.push({ key, value: interpretYamlValue(inline, block), line: at, end: at + 1 + block.length, source: m[2] ?? '' });
   }
   return entries;
 }
@@ -1926,6 +1931,179 @@ export function planMdToc(text: string, line: number, eol: string): MdToolResult
     }
   }
   return { edits, done: first < 0 ? 'Added the table of contents. Use the same command to update it.' : edits.length ? 'Updated the table of contents.' : 'The table of contents is up to date.' };
+}
+
+export interface MdLinkRef {
+  href: string;
+  /** 0-based source line. */
+  line: number;
+  picture: boolean;
+}
+
+/** (0.2.5) The links and pictures of a document, also those in HTML tags, in the order of the source. */
+export function markdownLinks(text: string): MdLinkRef[] {
+  const links: MdLinkRef[] = [];
+  let line = 0;
+  const html = (source: string, from: number): void => {
+    for (const m of source.replace(/<!--[\s\S]*?(?:-->|$)/g, (c) => c.replace(/[^\n]/g, ' ')).matchAll(/<(a|img)\b((?:[^<>"']|"[^"]*"|'[^']*'){0,1000})>/gi)) {
+      const picture = m[1].toLowerCase() === 'img';
+      const value = new RegExp(`(?:^|\\s)${picture ? 'src' : 'href'}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i').exec(m[2]);
+      const href = (value?.[1] ?? value?.[2] ?? value?.[3] ?? '').trim().replace(/&amp;/g, '&');
+      if (href) links.push({ href, line: from + source.slice(0, m.index).split('\n').length - 1, picture });
+    }
+  };
+  for (const token of mdParse(text).tokens) {
+    if (token.map) line = token.map[0];
+    if (token.type === 'html_block') html(token.content, line);
+    let at = line;
+    for (const child of token.children ?? []) {
+      if (child.type === 'softbreak' || child.type === 'hardbreak') at++;
+      else if (child.type === 'html_inline') {
+        html(child.content, at);
+        at += child.content.split('\n').length - 1;
+      } else if (child.type === 'link_open' || child.type === 'image') {
+        const picture = child.type === 'image';
+        const href = String(child.attrGet(picture ? 'src' : 'href') ?? '');
+        if (href) links.push({ href, line: at, picture });
+      }
+    }
+  }
+  return links;
+}
+
+/** (0.2.5) What `#…` in a link to this document can name, in small letters: the headings, and the ids and names in HTML. */
+export function markdownAnchors(text: string): Set<string> {
+  const { env, tokens } = mdParse(text);
+  const names = new Set(env.toc.map((entry) => entry.slug.toLowerCase()));
+  for (const token of tokens) {
+    for (const part of [token, ...(token.children ?? [])]) {
+      if (part.type !== 'html_block' && part.type !== 'html_inline') continue;
+      for (const m of part.content.matchAll(/<[a-z][^<>]*?\s(?:id|name)\s*=\s*["']?([^"'\s>]+)/gi)) names.add(m[1].toLowerCase());
+    }
+  }
+  return names;
+}
+
+// ----- front matter as a form (0.2.5) -----
+
+export interface MdFrontField {
+  name: string;
+  /** The items of a list are separated by commas. */
+  value: string;
+  kind: 'text' | 'flag' | 'list';
+  /** More than the form can show (several lines, a list in a list): it stays as it is. */
+  locked?: boolean;
+}
+
+/** One field: its new value, or null to take it out. A name that is not there yet is added at the end. */
+export interface MdFrontChange {
+  name: string;
+  value: string | null;
+}
+
+const MD_FRONT_NAME_RE = /^[\p{L}_][\p{L}\p{N}_.-]*(?: [\p{L}\p{N}_.-]+)*$/u;
+/** New fields with these names are lists, as every site generator reads them. */
+const MD_FRONT_LISTS = /^(tags|categories|keywords|aliases|authors)$/i;
+
+function mdFrontEntries(text: string): { entries: FrontMatterEntry[] | null; exists: boolean } {
+  const token = mdParse(text).tokens[0];
+  if (token?.type !== 'front_matter') return { entries: [], exists: false };
+  return { entries: (token.meta as { entries: FrontMatterEntry[] | null }).entries, exists: true };
+}
+
+function mdFrontFieldOf({ key, value, line, end, source }: FrontMatterEntry): MdFrontField {
+  const field = (kind: MdFrontField['kind'], shown: string, locked: boolean): MdFrontField => ({ name: key, value: shown, kind, ...(locked ? { locked } : {}) });
+  if (value.kind === 'raw') return field('text', value.text, true);
+  if (value.kind === 'list') {
+    const comments = end - line - 1 !== (source ? 0 : value.items.length) || source !== stripYamlComment(source);
+    return field('list', value.items.join(', '), comments || value.items.some((item) => !item.trim() || /[,\n]/.test(item)));
+  }
+  return field(/^(true|false)$/.test(source) ? 'flag' : 'text', value.text, end - line > 1 || /^[|>]/.test(source) || /[\n\r]/.test(value.text));
+}
+
+/** The fields of the front matter; `reason`: why the form cannot show it. No front matter: no fields. */
+export function markdownFrontMatter(text: string): { fields: MdFrontField[] } | { reason: string } {
+  const { entries } = mdFrontEntries(text);
+  if (!entries || new Set(entries.map((e) => e.key)).size !== entries.length) return { reason: 'This front matter is not a plain list of names and values. Change it in the text.' };
+  return { fields: entries.map(mdFrontFieldOf) };
+}
+
+/** A value as YAML: as it is typed where YAML reads it so, else in quotes. `like`: the old value, whose quotes stay. */
+function mdYamlScalar(value: string, like = '', inList = false): string {
+  if (like[0] === "'") return `'${value.replace(/'/g, "''")}'`;
+  const plain = value === value.trim() && !/^(?:[[\]{}#&*!|>'"%@`,]|[-?:](?:\s|$))|:(?:\s|$)|\s#/.test(value) && !(inList && /[,[\]{}]/.test(value));
+  return like[0] === '"' || !plain || (inList && !value) ? `"${value.replace(/["\\]/g, '\\$&')}"` : value;
+}
+
+/** Writes the fields that changed; every other line of the front matter stays. */
+export function planMdFrontMatter(text: string, changes: MdFrontChange[], eol: string): MdToolResult {
+  const { entries, exists } = mdFrontEntries(text);
+  const now = markdownFrontMatter(text);
+  if ('reason' in now || !entries) return { reason: 'reason' in now ? now.reason : '' };
+  const listOf = (value: string): string[] => value.split(',').map((item) => item.trim()).filter(Boolean);
+  const starts = mdLineStarts(text);
+  const at = (line: number): number => starts[line + 1] ?? text.length;
+  const edits: MdTextEdit[] = [];
+  const replace = (start: number, end: number, next: string): void => {
+    if (text.slice(start, end) !== next) edits.push({ start, end, oldText: text.slice(start, end), text: next });
+  };
+  const added: string[] = [];
+  const seen = new Set<string>();
+  for (const { name, value } of changes) {
+    if (seen.has(name)) return { reason: `The name "${name}" is there twice.` };
+    seen.add(name);
+    if (value !== null && /[\r\n\u2028\u2029\0]/.test(value)) return { reason: 'A value has to be one line.' };
+    const i = entries.findIndex((entry) => entry.key === name);
+    if (i < 0) {
+      if (value === null) continue;
+      if (!MD_FRONT_NAME_RE.test(name)) return { reason: `"${name}" cannot be a name. Use letters, digits, - and _.` };
+      const shown = MD_FRONT_LISTS.test(name) ? `[${listOf(value).map((item) => mdYamlScalar(item, '', true)).join(', ')}]` : mdYamlScalar(value);
+      added.push(`${name}:${shown && ' '}${shown}`);
+      continue;
+    }
+    const entry = entries[i];
+    const field = now.fields[i];
+    if (value === null) {
+      replace(at(entry.line), at(entry.end), '');
+      continue;
+    }
+    if (field.locked || value === field.value) continue;
+    const line = text.slice(at(entry.line), at(entry.line + 1)).replace(/[\r\n]+$/, '');
+    const head = line.slice(0, line.trimEnd().length - entry.source.length).trimEnd();
+    if (entry.value.kind === 'list') {
+      const items = listOf(value);
+      const old = entry.value.items;
+      if (!entry.source && items.length) {
+        const first = text.slice(at(entry.line + 1), at(entry.line + 2));
+        const mark = /^[ \t]*-[ \t]+/.exec(first)?.[0] ?? '- ';
+        const lines = old.map((_, k) => text.slice(at(entry.line + 1 + k), at(entry.line + 2 + k)));
+        replace(at(entry.line + 1), at(entry.end), items.map((item) => lines[old.indexOf(item)] ?? mark + mdYamlScalar(item) + eol).join(''));
+      } else replace(at(entry.line), at(entry.end), `${head} [${items.map((item) => mdYamlScalar(item, '', true)).join(', ')}]${eol}`);
+      continue;
+    }
+    const was = stripYamlComment(entry.source);
+    const next = mdYamlScalar(value, was);
+    replace(at(entry.line), at(entry.line) + line.length, `${head}${next && ' '}${next}${entry.source.slice(was.length)}`);
+  }
+  if (added.length && exists) {
+    const end = entries.length ? at(entries[entries.length - 1].end) : at(0);
+    const last = edits.find((e) => e.end === end);
+    const lines = added.map((line) => line + eol).join('');
+    if (last) last.text += lines;
+    else edits.push({ start: end, end, oldText: '', text: lines });
+  } else if (added.length) edits.push({ start: 0, end: 0, oldText: '', text: ['---', ...added, '---', '', ''].join(eol) });
+  if (!edits.length) return { edits, done: 'Nothing was changed.' };
+  edits.sort((a, b) => a.start - b.start);
+  // Read again: the form must now show exactly what was asked for, and the text below must not have moved into it.
+  const next = applyMdTextEdits(text, edits);
+  const after = markdownFrontMatter(next);
+  const shows = (name: string): string | undefined => ('fields' in after ? after.fields.find((f) => f.name === name)?.value : undefined);
+  const right = changes.every(({ name, value }) => {
+    const list = MD_FRONT_LISTS.test(name) || now.fields.find((f) => f.name === name)?.kind === 'list';
+    return value === null ? shows(name) === undefined : shows(name) === (list && !now.fields.find((f) => f.name === name)?.locked ? listOf(value).join(', ') : value);
+  });
+  if (!right || !verifyMdEdit(text, edits, next).ok) return { reason: 'This cannot be written into the front matter safely. Change it in the text.' };
+  return { edits, done: exists ? 'Front matter changed.' : 'Front matter added.' };
 }
 
 /** (0.2.5) A footnote: its number at `ch` of `line`, and its text ("Text", to type over) at the end of the file. */
