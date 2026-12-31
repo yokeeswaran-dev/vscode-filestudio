@@ -1249,6 +1249,36 @@ H.suite('pdf editing', ({ test }) => {
     await undoAll(view, host, before);
   }));
 
+  test('F15 while a title is typed: Auto Save, a redrawn page and the arrow keys leave the field alone', edited('typed.pdf', {}, async (view, host) => {
+    const { page } = view;
+    const field = () => view.eval(() => { const i = document.querySelector('.pe-mark-input'); return i && [i.value, i.selectionStart, document.activeElement === i]; });
+    await page.click('.pdf-toolbar [aria-label="Outline"]');
+    await mark(view, 'Last part');
+    await press(view, 'F2');
+    await page.keyboard.type('Chap');
+    await view.push({ type: 'flushRequest', id: 8 });
+    await view.settle();
+    assert.deepEqual([host.flushed.at(-1), await field()], [8, ['Chap', 4, true]]);
+    for (const key of ['ArrowLeft', 'Home', 'ArrowRight', 'ArrowUp', 'End']) await press(view, key);
+    assert.deepEqual(await field(), ['Chap', 4, true]);
+    // An undo or an edit of another tab comes in, then the pages are drawn again.
+    await view.push({ type: 'engineChange', version: ++host.version, change: structuredClone(host.engine.apply(host.engine.parse({ kind: 'rotatePages', pages: [host.engine.model().pages[0].id], by: 90 })).change), origin: 'edit' });
+    await drawn(view);
+    assert.deepEqual(await field(), ['Chap', 4, true]);
+    await press(view, 'Backspace');
+    await page.keyboard.type('pter');
+    assert.equal(host.ops.length, 0, 'nothing is sent before the end');
+    await press(view, 'Enter');
+    await drawn(view);
+    assert.deepEqual(await shownMarks(view), ['First part', 'Chapter']);
+    assert.equal(await view.eval(() => document.activeElement.textContent), 'Chapter');
+    // A new one, taken back.
+    await markTool(view, 'Add a bookmark');
+    await press(view, 'Escape');
+    assert.deepEqual([await field(), await shownMarks(view), host.ops.length], [null, ['First part', 'Chapter'], 1]);
+    assert.equal(await view.eval(() => document.activeElement.textContent), 'Chapter');
+  }));
+
   test('F15 the first bookmark of a file, from selected text; it is there in the Preview', edited('first.pdf', {}, async (view, host) => {
     await view.page.click('.pdf-toolbar [aria-label="Outline"]');
     assert.match(await text(view, '.pe-marks'), /No bookmarks yet/);
@@ -1434,6 +1464,18 @@ H.suite('pdf editing', ({ test }) => {
     await reopened(host);
     await undoAll(view, host, before);
   }));
+
+  test('F18 crop: a page with large units keeps what the box holds, and the margins are millimetres of the paper', edited('large.pdf', {}, async (view, host) => {
+    await view.page.focus('.pdf-container');
+    await press(view, 'c');
+    await drag(view, [61.2, 712.8], [550.8, 79.2]); // a tenth from each side
+    await view.page.waitForSelector('.pe-dialog');
+    assert.equal(await view.eval(() => document.querySelector('.pe-dialog [aria-label="Left, millimetres"]').value), '21.2');
+    await okay(view);
+    await sent(view, 1);
+    near(host.engine.model().pages[0].box, [30, 40, 270, 360]);
+    await reopened(host);
+  }, () => F.plain({ page: '/UserUnit 2' })));
 
   test('F19 make fields: text, check box, dropdown, signature; fill in, move, resize, change, delete; undo', edited('make.pdf', {}, async (view, host) => {
     const before = await host.bytes();

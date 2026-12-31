@@ -902,6 +902,17 @@ test('bookmarks: the first one of a file without any; closed ones stay closed; w
   await save(locked, ring);
 });
 
+test('bookmarks: more levels than can be read again are refused, the others stay', async () => {
+  const base = F.plain();
+  const engine = await open(base);
+  let parent = null;
+  const add = () => run(engine, { kind: 'addBookmark', title: 'x', page: '3R', at: [0, 0], parent, before: null }).change.bookmarks.at(-1).id;
+  assert.throws(() => { for (let i = 0; i < 200; i++) parent = add(); }, /too many bookmarks/);
+  const { bookmarks, bookmarksLocked } = engine.model();
+  assert.deepEqual([bookmarks.length, bookmarksLocked], [101, undefined]);
+  await save(engine, base);
+});
+
 test('answers to comments: in the thread, hidden on the page as in Acrobat, changed and deleted', async () => {
   const base = F.rich();
   const engine = await open(base);
@@ -981,6 +992,10 @@ test('crop: as the reader sees the page, turned pages too; hidden, not removed; 
   assert.ok(engine.model().pages.every((p) => !p.cropped));
   assert.deepEqual(engine.model().pages[0].box, [0, 0, 612, 792]);
   assert.equal(run(engine, { kind: 'uncropPages', pages: [one.id] }), null);
+  // Large units: the margins are points of the paper, not of the page.
+  const large = await open(F.plain({ page: '/UserUnit 2' }));
+  assert.equal(large.model().pages[0].unit, 2);
+  assert.deepEqual(run(large, { kind: 'cropPages', pages: ['3R'], margins: [20, 40, 0, 0] }).change.pages[0].box, [10, 0, 300, 380]);
   // A crop box that comes from the page tree.
   const tree = F.write(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 /CropBox [50 50 200 200] >>', '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>']);
   const other = await open(tree);
@@ -1038,6 +1053,22 @@ for (const [title, make] of [['with a form', () => F.rich()], ['without a form',
     assert.deepEqual(await boxes(left), await boxes(base), 'only the boxes of the original file are left');
   });
 }
+
+test('a page is deleted: the name of a field FileStudio made on it is free again; undo brings the field back', async () => {
+  const base = F.rich();
+  const engine = await open(base);
+  const [one, two] = engine.model().pages.map((p) => p.id);
+  const add = (page) => run(engine, { kind: 'addField', page, type: 'text', rect: [10, 10, 100, 30], name: 'Text 1' });
+  add(two);
+  const before = JSON.stringify(engine.model());
+  const gone = run(engine, { kind: 'deletePages', pages: [two] });
+  const again = add(one);
+  assert.deepEqual((await annots(await save(engine, base))).filter((a) => a.fieldName === 'Text 1').length, 1);
+  engine.undo(again);
+  engine.undo(gone);
+  assert.equal(JSON.stringify(engine.model()), before);
+  assert.throws(() => add(one), /already/);
+});
 
 test('making form fields: what is not possible says why', async () => {
   const engine = await open(F.plain());

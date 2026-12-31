@@ -29573,7 +29573,7 @@ function pdfBuildOutlineList(view, items, depth) {
  * @param {KeyboardEvent} e
  */
 function pdfOnOutlineKeyDown(e) {
-  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return;
+  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing || pdfIsTextField(e.target)) return;
   const outline = e.currentTarget instanceof HTMLElement ? e.currentTarget : null;
   const li = e.target instanceof HTMLElement ? e.target.closest('.pdf-outline-item') : null;
   if (!outline || !li) return;
@@ -31438,7 +31438,7 @@ function peAddShape(pe, page, type, points) {
     if (type === 'link') return peAskLink(pe, page, peRectOf(page, box));
     if (type !== 'crop') return peAskField(pe, page, peRectOf(page, box), /** @type {PdfNewField} */ (type.slice(6)));
     const [w, hh] = peSize(page);
-    return peCropDialog(pe, [page.id], [box[0], box[1], w - box[0] - box[2], hh - box[1] - box[3]].map((v) => Math.max(0, v)));
+    return peCropDialog(pe, [page.id], [box[0], box[1], w - box[0] - box[2], hh - box[1] - box[3]].map((v) => Math.max(0, v) * (page.unit ?? 1)));
   }
   const { color, fill, width, opacity } = pe.styles[type];
   if (type === 'rect' || type === 'ellipse') {
@@ -33151,6 +33151,7 @@ function peShowMarks(pe) {
   const { outline, outlineBtn } = pe.view.dom;
   outlineBtn.disabled = false;
   outlineBtn.title = 'Outline (add, move and delete bookmarks)';
+  if (outline.querySelector('.pe-mark-input')) return; // a title is typed: the list is made again at its end
   const open = new Map([...outline.querySelectorAll('.pdf-outline-item')].map((li) => [/** @type {HTMLElement | null} */ (li.querySelector('.pdf-outline-link'))?.dataset.id, li.querySelector(':scope > .pdf-outline-row > .pdf-outline-toggle')?.getAttribute('aria-expanded')]));
   /** @type {any[]} */
   const top = [];
@@ -33218,13 +33219,14 @@ function peEditMark(pe, id) {
     link.after(input);
   }
   const done = () => {
-    row?.remove();
-    if (!row) input.remove();
-    if (link) link.hidden = false;
+    input.remove();
+    peShowMarks(pe);
   };
   /** @type {any} */
   const draft = {
     flushed: true, // Ctrl+Z belongs to the letters
+    // (a save leaves the title open: its next letters, or Backspace, must not reach the bookmark. It is sent at its end)
+    flush: async () => document.hidden && peCommit(pe),
     commit: () => {
       const inside = document.activeElement === input;
       const title = input.value.replace(/\s+/g, ' ').trim();
@@ -33250,7 +33252,7 @@ function peEditMark(pe, id) {
     if (e.key === 'Enter') return peCommit(pe);
     pe.draft = null;
     done();
-    (link ?? pe.view.dom.container).focus({ preventScroll: true });
+    (peMarkLink(pe, id ?? pe.mark) ?? pe.view.dom.container).focus({ preventScroll: true });
   });
   input.focus();
   input.select();

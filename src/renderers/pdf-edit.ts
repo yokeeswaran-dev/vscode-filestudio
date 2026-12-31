@@ -902,6 +902,8 @@ export interface PdfPageInfo {
   watermark?: string;
   /** The crop box hides a part of the page. */
   cropped?: true;
+  /** /UserUnit: the points of one unit of the boxes, when it is not 1. */
+  unit?: number;
 }
 
 export type PdfShape = 'rect' | 'ellipse' | 'line' | 'arrow';
@@ -1116,7 +1118,7 @@ export type PdfOp =
   | ({ kind: 'addReply'; id: string; text: string } & PdfStamp)
   /** All pages of PDFs, and pictures as pages. `size`: the page for a picture in points, null = as large as the picture. `bookmarks`: one for each file, with the bookmarks it has below. */
   | { kind: 'insertFiles'; files: PdfNewFile[]; before: string | null; size: [number, number] | null; margin: number; bookmarks: boolean }
-  /** `margins`: what goes away at the left, top, right and bottom, as the reader sees the page. */
+  /** `margins`: what goes away at the left, top, right and bottom, as the reader sees the page, in points of the paper (1/72 inch). */
   | { kind: 'cropPages'; pages: string[]; margins: [number, number, number, number] }
   | { kind: 'uncropPages'; pages: string[] }
   | ({ kind: 'addField'; page: string; type: PdfNewField; rect: PdfRect; name: string; rotate?: number } & PdfFieldLook)
@@ -1336,7 +1338,7 @@ function pageInfos(view: View): PdfPageInfo[] {
     const [numbers, watermark] = [markText(view, page, 'numbers'), markText(view, page, 'watermark')];
     return {
       id: view.id(page.num), box: view.pageBox(page), rotate: view.pageRotate(page), ...(label ? { label: labelText(label) } : {}),
-      ...(numbers === undefined ? {} : { numbers }), ...(watermark === undefined ? {} : { watermark }), ...(isCropped(view, page) ? { cropped: true as const } : {}),
+      ...(numbers === undefined ? {} : { numbers }), ...(watermark === undefined ? {} : { watermark }), ...(isCropped(view, page) ? { cropped: true as const } : {}), ...(userUnit(view, page) === 1 ? {} : { unit: userUnit(view, page) }),
     };
   });
 }
@@ -2681,7 +2683,15 @@ function deletePages(change: Change, ids: string[]): void {
   checkPages(change.view);
   const gone = pagesOf(change.view, ids);
   if (gone.length >= change.view.pages().length) blocked('A PDF needs at least one page.');
+  const boxes = new Set(gone.flatMap((page) => change.view.annots(page.num)));
   keepLabels(change, () => takeOut(change, gone));
+  // The fields FileStudio made there leave the form, so that their names are free again.
+  const { view } = change;
+  const { num: root, dict: catalog } = view.root();
+  const form = view.dict(catalog.raw('AcroForm'));
+  const fields = view.list(form?.raw('Fields'));
+  const left = fields.filter((ref) => !(ref instanceof Ref && boxes.has(ref.num) && isOwnField(view, { num: ref.num, widgets: [ref.num] })));
+  if (left.length < fields.length) change.edit(root, { AcroForm: form!.with({ Fields: left }) });
 }
 
 function movePages(change: Change, ids: string[], before: string | null): void {
@@ -3027,7 +3037,8 @@ function cropPages(change: Change, ids: string[], [left, top, right, bottom]: nu
     const [x1, y1, x2, y2] = view.pageBox(page);
     // The sides of the reader as those of the PDF: left, bottom, right, top.
     const cut = angle === 90 ? [top, left, bottom, right] : angle === 180 ? [right, top, left, bottom] : angle === 270 ? [bottom, right, top, left] : [left, bottom, right, top];
-    const box = [x1 + cut[0], y1 + cut[1], x2 - cut[2], y2 - cut[3]];
+    const unit = userUnit(view, page);
+    const box = [x1 + cut[0] / unit, y1 + cut[1] / unit, x2 - cut[2] / unit, y2 - cut[3] / unit];
     if (box[2] - box[0] < MIN_PAGE || box[3] - box[1] < MIN_PAGE) blocked(`Page ${order.findIndex((p) => p.num === page.num) + 1} would be too small. Choose smaller margins or other pages.`);
     change.edit(page.num, { CropBox: roundAll(box) });
     change.touched.add(page.num);
@@ -3414,6 +3425,12 @@ function editMarks(change: Change, work: (top: Mark[]) => void): void {
   work(top);
   const text = (links: Record<string, Obj | undefined> | undefined): string => (links ? source(dict(links)) : '');
   for (const [id, links] of markLinks(change.view, top, list.num)) if (text(links) !== text(before.get(id))) change.edit(id, links);
+  try {
+    readMarks(change.view);
+  } catch (err) {
+    if (err instanceof Damaged) invalid('This makes too many bookmarks, or too many levels of them. Nothing was changed.');
+    throw err;
+  }
   change.bookmarksChanged = true;
 }
 
