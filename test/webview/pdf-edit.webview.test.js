@@ -695,6 +695,17 @@ H.suite('pdf editing', ({ test }) => {
     await view.page.waitForFunction(() => !document.querySelector('.pdf-findbar [aria-label="Mark all matches"]'));
   }, () => Buffer.from(F.rich().toString('latin1').replace('/MediaBox [0 0 400 300]', '/CropBox [9 90 400 300]'), 'latin1')));
 
+  test('F23 mark all matches on a page with large units: the marks stand on the words', edited('findunit.pdf', {}, async (view, host) => {
+    await view.page.focus('.pdf-container');
+    await press(view, 'Control+f');
+    await view.page.type('.pdf-find-input', 'needle');
+    await view.page.click('.pdf-findbar [aria-label="Mark all matches"]');
+    await sent(view, 1);
+    const marks = host.engine.model().contents.flatMap((c) => c.annots.filter((a) => a.own));
+    assert.equal(marks.length, 5);
+    near(marks[2].rect, [134, 196, 188, 215], 4);
+  }, () => Buffer.from(F.rich().toString('latin1').replace('/MediaBox [0 0 400 300]', '/UserUnit 2'.padEnd(23)), 'latin1')));
+
   test('F24 flatten: every kind of comment and the form look exactly the same afterwards, on turned and cropped pages too; one undo', edited('flat.pdf', {}, async (view, host) => {
     const { page } = view;
     const before = await host.bytes();
@@ -1660,6 +1671,18 @@ H.suite('pdf editing', ({ test }) => {
     await open();
     assert.deepEqual(await values(), ['', '', '', '']);
   }));
+
+  test('F22 document properties: a value of several lines stays as it is when another one is changed', edited('lines.pdf', {}, async (view, host) => {
+    await openPages(view);
+    await pageTool(view, 'More');
+    await view.eval(() => [...document.querySelectorAll('.pe-menu [role="menuitem"]')].find((b) => b.textContent.includes('properties')).click());
+    await view.page.waitForSelector('.pe-dialog');
+    await fill(view, '.pe-dialog [aria-label="Title"]', 'New');
+    await okay(view);
+    await sent(view, 1);
+    assert.deepEqual(host.ops, [{ kind: 'setProperties', title: 'New' }]);
+    assert.equal(host.engine.model().properties.subject, 'one\ntwo');
+  }, () => F.write(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R 7 0 R 8 0 R] /Count 5 /MediaBox [0 0 300 400] >>', '<< /Title (Old) /Subject (one\\ntwo) >>', ...Array(5).fill('<< /Type /Page /Parent 2 0 R >>')], { trailer: '/Info 3 0 R' })));
 
   test('F18 crop: with a box on the page and with numbers; what is hidden is said; the whole page again; undo', edited('crop.pdf', {}, async (view, host) => {
     const before = await host.bytes();

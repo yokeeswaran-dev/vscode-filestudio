@@ -370,6 +370,9 @@ class PdfFile {
       else if (prev !== undefined) throw new Damaged('wrong /Prev');
     }
     this.trailer = sections[0].trailer;
+    eachRef(this.trailer, (ref) => {
+      if (ref.num > this.highest && ref.num <= MAX_OBJECTS) this.highest = ref.num;
+    });
     this.usesStream = sections[0].stream;
     this.encrypted = sections.some((section) => section.trailer.has('Encrypt'));
     const size = this.trailer.raw('Size');
@@ -3350,11 +3353,17 @@ function flatten(change: Change, op: PdfOp & { kind: 'flatten' }): void {
   view.pages().forEach((page, i) => {
     const list: { look: Ref; at: number[] }[] = [];
     const left: PdfRect[] = [];
-    for (const id of view.annots(page.num)) {
-      const a = id === null ? null : view.dict(view.object(id));
+    for (const item of view.list(view.dict(view.object(page.num))?.raw('Annots'))) {
+      const a = view.dict(item);
       const rect = view.rect(a?.raw('Rect'));
-      if (id === null || !a || !rect || isHidden(view, id)) continue;
+      if (!a || !rect || view.number(a.raw('F'), 0) & 34) continue; // (hidden, as in isHidden)
       const field = isName(view.at(a, 'Subtype'), 'Widget');
+      if (!(item instanceof Ref)) {
+        if (field && op.fields) return blocked(`Page ${i + 1} has a form field in a form FileStudio does not know. It cannot flatten it.`);
+        if (lookOf(view, a) || !['Link', 'Popup'].some((kind) => isName(view.at(a, 'Subtype'), kind))) left.push(rect);
+        continue;
+      }
+      const id = item.num;
       const info = field ? null : readAnnot(view, id);
       const goes = field ? op.fields : op.comments && !!info?.own && !info.replyTo && info.type !== 'note' && info.type !== 'link';
       const look = lookOf(view, a);
@@ -3364,9 +3373,12 @@ function flatten(change: Change, op: PdfOp & { kind: 'flatten' }): void {
       }
       if (info) comments.push(info.id);
       if (!look) {
-        const node = field ? fieldOf(view, id) : null;
-        const { name: title, value } = node ? readField(view, node, new Map()) : { name: '', value: '' };
-        if (value) return blocked(`The field “${title}” on page ${i + 1} has a value, but the file has no picture of it. Fill the field in again, then flatten.`);
+        if (!field) return blocked(`A comment on page ${i + 1} has no picture in the file, so it would be lost. Change its colour or its size, then flatten.`);
+        if (isName(view.at(a, 'AS'), 'Off') && view.at(view.dict(a.raw('AP')), 'N') instanceof Dict) continue; // (a box that is off often has no picture)
+        const node = fieldOf(view, id);
+        const value = node ? fieldValue(view, node.num, 'V') : null;
+        const empty = value === null || isName(value, 'Off') || (value instanceof Str && !decodeText(value)) || (Array.isArray(value) && !value.length);
+        if (node && !empty) return blocked(`The field “${fieldName(view, node.num)}” on page ${i + 1} has a value, but the file has no picture of it. Fill the field in again, then flatten.`);
         continue;
       }
       if (a.has('OC')) return blocked(`Page ${i + 1} has a field or comment on a layer that can be switched off. FileStudio cannot flatten it.`);
@@ -3843,7 +3855,7 @@ const XMP_NAMES: Record<keyof PdfProperties, [space: string, name: string]> = { 
 
 const xmlText = (text: string): string => text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const plainXml = (xml: string): string =>
-  xml.replace(/<[^>]*>/g, '').replace(/&(?:#(\d{1,7})|#x([\da-f]{1,6})|(lt|gt|amp|quot|apos));/gi, (all, dec, hex, word) => {
+  xml.replace(/<[^<>]*>/g, '').replace(/&(?:#(\d{1,7})|#x([\da-f]{1,6})|(lt|gt|amp|quot|apos));/gi, (all, dec, hex, word) => {
     const code = dec ? Number(dec) : hex ? parseInt(hex, 16) : { lt: 60, gt: 62, amp: 38, quot: 34, apos: 39 }[String(word).toLowerCase()];
     return code && code <= 0x10ffff ? String.fromCodePoint(code) : all;
   }).trim();
@@ -3918,7 +3930,8 @@ function changeXmp(text: string, values: Partial<PdfProperties>): string {
   let out = text;
   const drop = (space: string, local: string): void => {
     for (const prefix of prefixesOf(text, space)) {
-      for (const { from, to } of elementsOf(out, `${prefix}:${local}`).reverse()) out = out.slice(0, from) + out.slice(to);
+      const found = elementsOf(out, `${prefix}:${local}`);
+      out = [...found, { from: out.length }].map(({ from }, i) => out.slice(found[i - 1]?.to ?? 0, from)).join('');
       out = out.replace(/<[\w.:-]+\s(?:[^<>"']|"[^"<]*"|'[^'<]*')*>/g, (tag) => tag.replace(attributeOf(`${prefix}:${local}`), ''));
     }
   };

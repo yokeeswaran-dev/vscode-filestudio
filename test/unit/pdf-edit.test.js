@@ -1292,3 +1292,116 @@ test('making form fields: what is not possible says why', async () => {
   run(engine, op);
   assert.throws(() => run(engine, op), /already/);
 });
+
+// ----- review of flatten and properties -----
+
+/** One page with a form. `kids`: the annotations, from object 5 on; object 4 is an empty drawing. */
+const formFile = (annots, objects) => F.write([
+  `<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [${objects.map((_, i) => `${i + 5} 0 R`).join(' ')}] /DA (/Helv 0 Tf 0 g) >> >>`,
+  '<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300] >>',
+  `<< /Type /Page /Parent 2 0 R /Annots [${annots}] >>`,
+  { dict: '/Type /XObject /Subtype /Form /BBox [0 0 10 10]', data: Buffer.from('0 0 10 10 re f') },
+  ...objects,
+]);
+
+/** The form is not flattened and nothing changes. */
+const notFlattened = async (base, text) => {
+  const engine = await open(base);
+  assert.throws(() => run(engine, { kind: 'flatten', comments: false, fields: true }), (err) => err.code === 'blocked' && text.test(err.message));
+  assert.equal(Buffer.compare(Buffer.from((await engine.snapshot().build(RUN)).bytes), base), 0);
+};
+
+test('flatten: a chosen list entry without a picture is not lost silently', async () => {
+  await notFlattened(formFile('5 0 R', ['<< /Type /Annot /Subtype /Widget /FT /Ch /T (langs) /Rect [10 10 90 60] /Opt [(Tamil) (Hindi)] /V [(Tamil)] >>']), /“langs” on page 1 has a value/);
+});
+
+test('flatten: a box that stands directly in the page is not lost silently', async () => {
+  const direct = '<< /Type /Annot /Subtype /Widget /Parent 5 0 R /Rect [10 10 90 30] /AP << /N 4 0 R >> >>';
+  await notFlattened(formFile(direct, ['<< /FT /Tx /T (name) /V (Asha) >>']), /Page 1 has a form field/);
+});
+
+test('flatten: a comment of FileStudio whose picture another program took out is not lost silently', async () => {
+  const base = formFile('5 0 R', ['<< /Type /Annot /Subtype /Square /Rect [10 10 90 60] /C [1 0 0] /NM (filestudio-1) /F 4 >>']);
+  const engine = await open(base);
+  assert.throws(() => run(engine, { kind: 'flatten', comments: true, fields: false }), /comment on page 1 has no picture/);
+  const [{ annots: [mark] }] = engine.model().contents;
+  run(engine, { kind: 'changeAnnot', id: mark.id, color: [0, 0, 1] });
+  run(engine, { kind: 'flatten', comments: true, fields: false });
+  await save(engine, base);
+});
+
+test('flatten: a radio button or check box that is off and has no picture for it is just empty', async () => {
+  const button = (on, as, x) => `<< /Type /Annot /Subtype /Widget /Parent 5 0 R /Rect [${x} 10 ${x + 10} 20] /AS /${as} /AP << /N << /${on} 4 0 R >> >> >>`;
+  const base = formFile('6 0 R 7 0 R', ['<< /FT /Btn /Ff 49152 /T (choice) /V /a /Kids [6 0 R 7 0 R] >>', button('a', 'a', 10), button('b', 'Off', 30)]);
+  const engine = await open(base);
+  run(engine, { kind: 'flatten', comments: false, fields: true });
+  const bytes = await save(engine, base);
+  assert.deepEqual(await annots(bytes), []);
+  const forms = await seen(bytes, async (doc, lib) => (await (await doc.getPage(1)).getOperatorList()).fnArray.filter((fn) => fn === lib.OPS.paintFormXObjectBegin).length);
+  assert.equal(forms, 1, 'only the chosen one is drawn');
+});
+
+test('a missing info dictionary with the next free number: a new object does not become the properties of the document', async () => {
+  const base = F.write(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300] >>', '<< /Type /Page /Parent 2 0 R >>'], { trailer: '/Info 5 0 R' });
+  const engine = await open(base);
+  const page = engine.model().pages[0].id;
+  for (const title of ['One', 'Two']) run(engine, { kind: 'addBookmark', title, page, at: [0, 300], parent: null, before: null });
+  assert.equal(engine.model().properties.title, '');
+  assert.equal((await about(await save(engine, base))).info[0], undefined);
+});
+
+test('a description full of brackets or titles takes no time', async () => {
+  const dc = 'xmlns:dc="http://purl.org/dc/elements/1.1/"';
+  for (const xml of [
+    packet(`<rdf:Description ${dc}><dc:title>${'<'.repeat(400_000)}</dc:title></rdf:Description>`),
+    packet(`<rdf:Description ${dc} dc:title="${'<'.repeat(400_000)}"/>`),
+    packet(`<rdf:Description ${dc}>${'<dc:title/>'.repeat(300_000)}</rdf:Description>`),
+  ]) {
+    const engine = await open(xmpFile(xml));
+    const start = performance.now();
+    engine.model();
+    const read = performance.now() - start;
+    try {
+      run(engine, { kind: 'setProperties', title: 'a' });
+    } catch (err) {
+      assert.equal(err.code, 'blocked');
+    }
+    const all = performance.now() - start;
+    assert.ok(all < 3000, `${xml.length}: ${read} ms, ${all} ms`);
+  }
+});
+
+test('flatten 2,000 marks on 200 pages in one step', async () => {
+  const base = F.rich({ pages: 200 });
+  const engine = await open(base);
+  const { pages } = engine.model();
+  const parts = Array.from({ length: 2000 }, (_, i) => ({ page: pages[3 + (i % 20)].id, quads: [72, 700 - (i % 97), 160, 700 - (i % 97), 72, 690 - (i % 97), 160, 690 - (i % 97)] }));
+  const [first, ...more] = parts;
+  run(engine, { kind: 'addMarkup', style: 'highlight', ...first, more, color: red });
+  const start = performance.now();
+  run(engine, { kind: 'flatten', comments: true, fields: false });
+  const time = performance.now() - start;
+  await save(engine, base);
+  assert.ok(time < 5000, `${time} ms`);
+});
+
+test('pages that share content, resources and drawings: header and flatten on one page leave the other as it is', async () => {
+  const base = F.write([
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 300] /Resources 6 0 R >>',
+    '<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>',
+    '<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>',
+    { dict: '', data: Buffer.from('q BT /F1 12 Tf 10 100 Td (Shared) Tj ET /X Do') },
+    '<< /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /XObject 7 0 R >>',
+    '<< /X 8 0 R >>',
+    { dict: '/Type /XObject /Subtype /Form /BBox [0 0 10 10]', data: Buffer.from('0 0 10 10 re f') },
+  ]);
+  const engine = await open(base);
+  const [one] = engine.model().pages.map((p) => p.id);
+  run(engine, { kind: 'addText', page: one, rect: [100, 200, 200, 230], text: 'Flat', color: red });
+  run(engine, { kind: 'flatten', comments: true, fields: false });
+  run(engine, { kind: 'addHeader', pages: [one], where: 'header', texts: ['', 'Head', ''], size: 10, color: red });
+  const bytes = await save(engine, base);
+  assert.deepEqual((await pageText(bytes, 1)).map((t) => t.text), ['Shared', 'Head', 'Flat']);
+  assert.deepEqual((await pageText(bytes, 2)).map((t) => t.text), ['Shared']);
+});

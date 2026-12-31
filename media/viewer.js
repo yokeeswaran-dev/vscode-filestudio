@@ -32078,7 +32078,8 @@ async function peMatchQuads(pe, doc, index, starts, lengths, box) {
   const viewport = page.getViewport({ scale: 2 });
   const container = h('div', { class: 'textLayer' });
   box.replaceChildren(container);
-  Object.assign(box.style, { width: `${viewport.width}px`, height: `${viewport.height}px` });
+  // (the text layer does not know /UserUnit, the viewport has it in its size)
+  Object.assign(box.style, { width: `${viewport.width / viewport.userUnit}px`, height: `${viewport.height / viewport.userUnit}px` });
   for (const [key, value] of [['--total-scale-factor', '2'], ['--scale-round-x', '1px'], ['--scale-round-y', '1px']]) box.style.setProperty(key, value);
   const layer = new (/** @type {any} */ (pe.view.lib).TextLayer)({ textContentSource: await page.getTextContent({ disableNormalization: true }), container, viewport });
   await layer.render();
@@ -33940,8 +33941,9 @@ function pePropertiesDialog(pe, send) {
   const old = pe.properties;
   const rows = /** @type {const} */ ([['title', 'Title'], ['author', 'Author'], ['subject', 'Subject'], ['keywords', 'Keywords']]).map(([key, label]) => (
     { key, label, input: /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'text', maxlength: '5000', autocomplete: 'off', 'aria-label': label, value: old[key] })) }));
+  const shown = rows.map(({ input }) => input.value); // (without the line ends the old value can have)
   const ok = h('button', { class: 'fv-btn', type: 'button', onclick: () => {
-    const changed = rows.filter(({ key, input }) => input.value.trim() !== old[key]).map(({ key, input }) => [key, input.value.trim()]);
+    const changed = rows.filter(({ input }, i) => input.value !== shown[i]).map(({ key, input }) => [key, input.value.trim()]);
     peCloseFloat();
     if (changed.length) send({ kind: 'setProperties', ...Object.fromEntries(changed) });
   } }, 'Apply');
