@@ -9,6 +9,7 @@ const ANSWERS = {
   ready: (msg, m) => m.type === 'init' || m.type === 'error',
   startEdit: (msg, m) => m.type === 'editModel',
   edit: (msg, m) => m.type === 'editResult' && m.editId === msg.editId,
+  pickSlides: (msg, m) => m.type === 'slideSource',
   engineRead: (msg, m) => m.type === 'engineReadResult' && m.reqId === msg.reqId,
   getSlide: (msg, m) => (m.type === 'slide' || m.type === 'slideError') && m.reqId === msg.reqId,
 };

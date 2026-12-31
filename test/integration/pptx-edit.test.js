@@ -145,6 +145,28 @@ suite('PowerPoint editor (0.2.5, real VS Code)', () => {
     await h.waitFor(async () => (await count()) === 19, { message: 'the shapes again' });
   });
 
+  test('the slide show fills the window in Zen Mode, keys go through it, Escape gives the window back', async () => {
+    const v = await show('zz-show.pptx');
+    const { uri } = v;
+    const width = () => v.eval(() => innerWidth);
+    const before = await width();
+    await v.clickAt(await v.middle('2'));
+    await v.press('F5');
+    const count = (want) => h.waitFor(() => v.eval((want) => (document.querySelector('.pptx-show-count')?.textContent ?? '') === want, want), { message: `the show at "${want}"` });
+    await count('1 / 8');
+    await h.waitFor(async () => (await width()) > before, { message: 'Zen Mode to give more room' });
+    // (VS Code takes the focus for a moment while it changes the window.)
+    await h.waitFor(() => v.eval(() => document.hasFocus() && !!document.activeElement?.closest('.pptx-show')), { message: 'the show to have the keys' });
+    await v.press('ArrowRight');
+    await count('2 / 8');
+    await v.press('End');
+    await count('8 / 8');
+    await v.press('Escape');
+    await count('');
+    await h.waitFor(async () => (await width()) === before, { message: 'the window to be as before' });
+    assert.equal(h.isDirty(uri), false);
+  });
+
   test('looking at a presentation in Edit writes nothing', async () => {
     const v = await show('zz-look.pptx');
     const { uri } = v;

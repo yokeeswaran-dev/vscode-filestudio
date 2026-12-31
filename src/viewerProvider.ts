@@ -10,7 +10,7 @@
 
 import type { CalcMarks, CellExpectation, CellStyle, PackageOp, Range, RowData, SaveReport, SelectionStats, WorkbookMeta } from './renderers/sheet';
 import type { TaskMarker, TocEntry } from './renderers/markdown';
-import type { PptxDeckMeta, PptxSlide } from './renderers/pptx';
+import type { PptxDeckMeta, PptxSlide, PptxSourceView } from './renderers/pptx';
 import type { BorderSide, Edit, EditIntent, EditKind, FindQuery, RowsChange, SheetId, SheetMeta, StyleDelta } from './renderers/sheet';
 import type { MdBlock, MdTextEdit } from './renderers/markdown';
 
@@ -462,6 +462,8 @@ export type HostMessage =
   | { type: 'engineChange'; version: number; change: unknown; origin: 'edit' | 'undo' | 'redo' }
   /** (0.2.5) Answer to `engineRead`. */
   | { type: 'engineReadResult'; reqId: number; version: number; result?: unknown; error?: string }
+  /** (0.2.5) pptx: answer to `pickSlides`: the slides of the chosen file, or why they cannot be used. Nothing comes when no file was chosen. */
+  | { type: 'slideSource'; name: string; source?: PptxSourceView; error?: string }
   /** (0.2.5) Answer to `mdTool`: what happened, or why nothing did. The new text comes as a `markdownUpdate`. */
   | { type: 'mdToolResult'; text: string }
   /** (0.2.5) The document as HTML with numbered pictures: the page cleans it, draws its diagrams and answers with `mdExported`. */
@@ -554,6 +556,10 @@ export type WebviewMessage =
   | { type: 'engineRead'; reqId: number; query: Record<string, unknown> }
   /** (0.2.5) pdf: save these pages (ids of the edit model) as a new PDF. The host asks where. */
   | { type: 'extractPages'; pages: string[] }
+  /** (0.2.5) pptx: asks for another presentation to take slides from (`slideSource`). */
+  | { type: 'pickSlides' }
+  /** (0.2.5) pptx: the slide show starts or ends. A page cannot fill the screen itself: the host takes VS Code's Zen Mode for it. */
+  | { type: 'present'; on: boolean }
   /** (0.2.5) pdf: save each part as a new PDF. The host asks for the folder and makes the names. */
   | { type: 'splitPages'; parts: { pages: string[]; title?: string }[] };
 
@@ -1486,6 +1492,10 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
       const valid = parts.every((part) => isPageList(part?.pages) && (part.title === undefined || (typeof part.title === 'string' && part.title.length <= 1000)));
       return valid ? { type: 'splitPages', parts: parts.map(({ pages, title }) => ({ pages: [...pages], ...(title === undefined ? {} : { title }) })) } : undefined;
     }
+    case 'pickSlides':
+      return kind === 'pptx' ? { type: 'pickSlides' } : undefined;
+    case 'present':
+      return kind === 'pptx' && typeof raw.on === 'boolean' ? { type: 'present', on: raw.on } : undefined;
     case 'setMode': {
       if (raw.mode === 'preview' || raw.mode === 'wysiwyg') return { type: 'setMode', mode: raw.mode };
       if (raw.mode !== 'text' && raw.mode !== 'vscode') return undefined;
@@ -10079,6 +10089,8 @@ export class PdfViewerProvider extends EngineEditorProvider<PdfOutcome> {
 
 // ===== PPTX =====
 
+const SLIDE_SOURCE_MAX_BYTES = 200 * 1024 * 1024;
+
 type PptxOutcome = { ok: true; deck: PptxDeck } | { ok: false; error: unknown };
 
 /** Parses the deck once (renderPptx throws readable messages, keeping the library's error as `cause`). */
@@ -10104,6 +10116,55 @@ export class PptxViewerProvider extends EngineEditorProvider<PptxOutcome> {
   static readonly viewType = VIEW_TYPES.pptx;
   protected readonly format = 'pptx';
   protected readonly loadFile = loadPptxFile;
+  /** The panel whose slide show has VS Code in Zen Mode. */
+  private presenting: vscode.WebviewPanel | undefined;
+
+  private sources = 0;
+
+  /** The user chooses another presentation; its slides are shown to be chosen from. The file is only read. */
+  private async pickSlides(document: EngineDocument<PptxOutcome>, session: ViewerSession): Promise<void> {
+    if (!document.engine?.read) return;
+    let name = '';
+    try {
+      const [picked] =
+        (await vscode.window.showOpenDialog({
+          defaultUri: vscode.Uri.joinPath(document.uri.with({ query: '', fragment: '' }), '..'),
+          canSelectMany: false,
+          filters: { Presentations: ['pptx', 'ppsx', 'potx', 'pptm'] },
+          openLabel: 'Show Slides',
+          title: 'Insert slides from another presentation',
+        })) ?? [];
+      if (!picked) return;
+      name = path.posix.basename(picked.path);
+      if ((await vscode.workspace.fs.stat(picked)).size > SLIDE_SOURCE_MAX_BYTES) throw new EngineRefusal('blocked', `The file is larger than ${SLIDE_SOURCE_MAX_BYTES / 1024 / 1024} MB.`);
+      const data = await vscode.workspace.fs.readFile(picked);
+      const id = `s${++this.sources}`;
+      const source = await document.queue.run(async () => {
+        if (!document.engine?.read) throw new EngineRefusal('blocked', EDIT_TEXT.notAvailable);
+        return (await document.engine.read({ kind: 'source', id, data })) as PptxSourceView;
+      });
+      session.post({ type: 'slideSource', name, source });
+    } catch (err) {
+      if (!isEngineRefusal(err)) logError(`[pptx] Could not read slides for ${document.fileName}`, err);
+      session.post({ type: 'slideSource', name, error: errorMessageOf(err) });
+    }
+  }
+
+  /** Zen Mode is the only full screen an extension can leave again without knowing how the window was before. */
+  private async present(panel: vscode.WebviewPanel, on: boolean): Promise<void> {
+    if (on === (this.presenting === panel)) return;
+    this.presenting = on ? panel : undefined;
+    try {
+      await vscode.commands.executeCommand('workbench.action.exitZenMode');
+      if (!on) return;
+      await vscode.commands.executeCommand('workbench.action.toggleZenMode');
+      // Zen Mode puts wide margins beside a single editor.
+      if (vscode.workspace.getConfiguration('zenMode').get('centerLayout') === true) await vscode.commands.executeCommand('workbench.action.toggleCenteredLayout');
+      if (this.presenting === panel) panel.reveal(undefined, false); // the keys go to the slides
+    } catch (err) {
+      logError('[pptx] Could not change the window for the slide show', err);
+    }
+  }
 
   resolveCustomEditor(
     document: EngineDocument<PptxOutcome>,
@@ -10155,10 +10216,17 @@ export class PptxViewerProvider extends EngineEditorProvider<PptxOutcome> {
         case 'getSlide':
           await sendSlide(msg);
           return;
+        case 'pickSlides':
+          await this.pickSlides(document, session);
+          return;
+        case 'present':
+          await this.present(panel, msg.on);
+          return;
         default:
           await handleCommonMessage(session, msg, { allowLocal: true });
       }
     });
+    session.onDispose({ dispose: () => void this.present(panel, false) });
     const sendContent = this.connect(document, session, (outcome, editState) => {
       if (!outcome.ok) {
         session.postError(`Could not open "${fileName}"`, outcome.error);

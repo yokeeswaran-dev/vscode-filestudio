@@ -6,7 +6,7 @@ const net = require('node:net');
 const { waitFor } = require('./helpers');
 
 /** Virtual key codes of the named keys the tests press. */
-const KEYS = { Enter: 13, Escape: 27, Tab: 9, Delete: 46, Backspace: 8, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35, F2: 113, F3: 114, F6: 117, F10: 121, ' ': 32 };
+const KEYS = { Enter: 13, Escape: 27, Tab: 9, Delete: 46, Backspace: 8, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Home: 36, End: 35, F2: 113, F3: 114, F5: 116, F6: 117, F10: 121, ' ': 32 };
 const MODS = { Alt: [1, 18], Control: [2, 17], Shift: [8, 16] };
 
 function connect(path) {

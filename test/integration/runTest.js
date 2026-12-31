@@ -42,6 +42,7 @@ const SETTINGS = {
   'window.restoreWindows': 'none',
   'chat.disableAIFeatures': true,
   'git.enabled': false,
+  'zenMode.fullScreen': false,
 };
 
 /** The download, with 5 tries: one short network problem of the build machine must not fail the run. */

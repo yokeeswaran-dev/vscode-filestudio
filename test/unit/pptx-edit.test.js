@@ -8,6 +8,7 @@ const JSZip = require('jszip');
 
 const { openPptxEngine, renderPptx } = require('../.out/pptx.js');
 const { parseZip } = require('../.out/sheet.js');
+const { chartDeck, chartBook } = require('../pptx-chart-fixture');
 
 const sample = (name) => new Uint8Array(fs.readFileSync(path.join(__dirname, '..', 'samples', name)));
 const RUN = { purpose: 'save', onYield() {} };
@@ -641,6 +642,356 @@ test('text under a merged cell of the file stays where it is, and the outer line
   assert.doesNotMatch(data[1][1].fillColor ?? '', /^#ffee00/i);
   assert.equal(data[0][0].vAlign, 'mid');
   await d.roundTrip();
+});
+
+test('insert a table (S8): drawn with its style, can be typed into, the style part is made once', async () => {
+  const noStyles = await patched(async (zip, change) => {
+    zip.remove('ppt/tableStyles.xml');
+    await change('[Content_Types].xml', (x) => x.replace(/<Override PartName="\/ppt\/tableStyles\.xml"[^>]*>/, ''));
+    await change('ppt/_rels/presentation.xml.rels', (x) => x.replace(/<Relationship [^>]*tableStyles\.xml[^>]*>/, ''));
+  });
+  for (const bytes of [sample('sample.pptx'), noStyles]) {
+    const d = await deck(bytes);
+    const slide = d.slides[1];
+    const change = await d.op({ kind: 'tableCreate', slide, rows: 4, columns: 3, x: 100, y: 90, w: 600, h: 120 });
+    const [id] = change.select.shapes;
+    const view = await d.engine.read({ kind: 'slide', slide });
+    const info = view.shapes.find((s) => s.id === id);
+    assert.deepEqual([info.kind, info.rows, info.columns, info.x, info.y, info.w, info.h], ['table', 4, 3, 100, 90, 600, 120]);
+    const drawn = view.slide.elements.find((el) => el.id === id);
+    assert.equal(drawn.data.length, 4);
+    assert.ok(drawn.data[0][0].fillColor && drawn.data[1][0].fillColor && drawn.data[0][0].fillColor !== drawn.data[1][0].fillColor, 'head row and bands have their colours');
+    await d.op({ kind: 'text', slide, shape: id, cell: [0, 1], from: [0, 0], to: [0, 0], text: 'Head' });
+    assert.equal(await d.plain(slide, id, [0, 1]), 'Head');
+    await d.op({ kind: 'tableInsert', slide, shape: id, what: 'row', at: 4 });
+    await d.op({ kind: 'tableCreate', slide: d.slides[2], rows: 1, columns: 1, x: 0, y: 0, w: 50, h: 20 });
+    const styles = await d.part('ppt/tableStyles.xml');
+    assert.equal(styles.match(/<a:tblStyle /g).length, 1);
+    assertOthersIdentical(bytes, await d.roundTrip());
+  }
+  const d = await deck();
+  for (const [rows, columns] of [[0, 1], [76, 1], [1, 2.5], ['3', 3]]) await assert.rejects(d.op({ kind: 'tableCreate', slide: d.slides[0], rows, columns, x: 0, y: 0, w: 10, h: 10 }), refused(/could not read/, 'invalid'));
+});
+
+test('links on text (S9): web, mail, slide and jump; the whole link at the caret; undo; nothing is left over', async () => {
+  const bytes = sample('sample.pptx');
+  const d = await deck(bytes);
+  const slide = d.slides[0];
+  const shape = '2';
+  const was = await d.plain(slide, shape);
+  const link = (from, to) => d.engine.read({ kind: 'link', slide, shape, from: [0, from], to: [0, to] });
+  assert.equal((await link(2, 2)).link, null);
+  const rels = async () => (await d.part('ppt/slides/_rels/slide1.xml.rels')).match(/<Relationship /g).length;
+  const before = await rels();
+  await d.op({ kind: 'link', slide, shape, was, from: [0, 2], to: [0, 6], link: { url: 'https://example.com/a b?x="1"&y=ü%' } });
+  const url = 'https://example.com/a%20b?x=%221%22&y=%C3%BC%25';
+  for (const at of [2, 4, 6]) assert.deepEqual(await link(at, at), { link: { url }, from: [0, 2], to: [0, 6] });
+  assert.deepEqual(await link(0, 3), { link: { url }, from: [0, 0], to: [0, 3] });
+  assert.equal(await d.plain(slide, shape), was);
+  const drawn = (await d.engine.read({ kind: 'slide', slide })).slide.elements.find((el) => el.id === shape);
+  assert.ok(drawn.content.includes('href="https://example.com/a%20b'), drawn.content);
+  // Another target for the same words: the old address is not left in the file.
+  await d.op({ kind: 'link', slide, shape, was, from: [0, 2], to: [0, 6], link: { slide: d.slides[3] } });
+  assert.deepEqual((await link(3, 3)).link, { slide: d.slides[3] });
+  assert.equal(await rels(), before + 1);
+  assert.match(await d.part('ppt/slides/slide1.xml'), /<a:hlinkClick r:id="rId\d+" action="ppaction:\/\/hlinksldjump"\/>/);
+  await d.op({ kind: 'link', slide, shape, was, from: [0, 2], to: [0, 6], link: { jump: 'last' } });
+  assert.deepEqual((await link(3, 3)).link, { jump: 'last' });
+  assert.equal(await rels(), before);
+  // Words that are not there yet; a mail address.
+  await d.op({ kind: 'link', slide, shape, was, from: [0, was.length], to: [0, was.length], text: 'Mail & me', link: { url: 'mailto:a@example.com' } });
+  assert.equal(await d.plain(slide, shape), `${was}Mail & me`);
+  assert.deepEqual((await link(was.length + 4, was.length + 4)).link, { url: 'mailto:a@example.com' });
+  await d.op({ kind: 'link', slide, shape, from: [0, 0], to: [0, was.length + 9], link: null });
+  assert.doesNotMatch(await d.part('ppt/slides/slide1.xml'), /hlinkClick/);
+  assert.equal(await rels(), before);
+  assertOthersIdentical(bytes, await d.roundTrip());
+});
+
+test('links on objects (S9), and addresses that are refused', async () => {
+  const bytes = sample('sample.pptx');
+  const d = await deck(bytes);
+  const slide = d.slides[2];
+  const [shape] = (await d.shapes(slide)).filter((s) => s.canLink && !s.link);
+  const link = async () => (await d.shapes(slide)).find((s) => s.id === shape.id).link;
+  const drawn = async () => (await d.engine.read({ kind: 'slide', slide })).slide.elements.find((el) => el.id === shape.id).link;
+  for (const [to, shown] of [[{ url: 'https://example.com/' }, /^https:/], [{ url: 'mailto:a@example.com' }, /^mailto:/], [{ slide: d.slides[0] }, /slide1\.xml$/], [{ jump: 'next' }, /jump=nextslide/]]) {
+    await d.op({ kind: 'link', slide, shape: shape.id, link: to });
+    assert.deepEqual(await link(), to);
+    assert.match(await drawn(), shown);
+  }
+  // The slide it leads to is deleted: no dead link is left.
+  await d.op({ kind: 'link', slide, shape: shape.id, link: { slide: d.slides[5] } });
+  await d.op({ kind: 'slideDelete', slides: [d.slides[5]] });
+  assert.deepEqual(await link(), { other: 'ppaction://noaction' });
+  await d.op({ kind: 'link', slide, shape: shape.id, link: null });
+  assert.equal(await link(), undefined);
+  assertOthersIdentical(bytes, await d.roundTrip());
+  const bad = (link, re = /not a web or mail address/) => assert.rejects(d.op({ kind: 'link', slide, shape: shape.id, link }), refused(re, 'invalid'));
+  for (const url of ['javascript:alert(1)', 'file:///c:/a.exe', 'command:x', 'example.com', 'https://', 'mailto:', `https://a.b/${'x'.repeat(1990)}`]) await bad({ url }, /address|could not read/);
+  await bad({ jump: 'macro' }, /could not read/);
+  await assert.rejects(d.op({ kind: 'link', slide, shape: shape.id, link: { slide: 'ppt/slides/slide99.xml' } }), refused(/not in the presentation/));
+  const table = byName(await d.shapes(d.slides[4]), /Table/);
+  await assert.rejects(d.op({ kind: 'link', slide: d.slides[4], shape: table.id, link: { jump: 'next' } }), refused(/cannot have a link/));
+});
+
+test('look of objects (S10): dashes, arrow heads, transparency and shadow are written, drawn and undone', async () => {
+  const bytes = sample('sample.pptx');
+  const d = await deck(bytes);
+  const slide = d.slides[2];
+  const add = async (type) => (await d.op({ kind: 'shapeInsert', slide, type, x: 50, y: 50, w: 120, h: 60 })).select.shapes[0];
+  const style = (shape, more) => d.op({ kind: 'shapeStyle', slide, shapes: [shape], ...more });
+  const drawn = async (id) => (await d.engine.read({ kind: 'slide', slide })).slide.elements.find((el) => el.id === id);
+  const info = async (id) => (await d.shapes(slide)).find((s) => s.id === id);
+  const rect = await add('rect');
+  // The colour of the theme style becomes the object's own, so that it can be transparent.
+  await style(rect, { transparency: 40, lineTransparency: 25, dash: 'dash', shadow: 'bottomRight' });
+  let el = await drawn(rect);
+  assert.match(el.fill.value, /^#[0-9a-f]{6}99$/i);
+  assert.match(el.borderColor, /^#[0-9a-f]{6}bf$/i);
+  assert.equal(el.borderStrokeDasharray, '5');
+  assert.ok(el.shadow.blur === 4 && el.shadow.h > 2);
+  assert.deepEqual((({ fill, transparency, lineTransparency, dash, shadow, ends }) => ({ fill, transparency, lineTransparency, dash, shadow, ends }))(await info(rect)), { fill: 'accent1', transparency: 40, lineTransparency: 25, dash: 'dash', shadow: 'bottomRight', ends: undefined });
+  // Another colour keeps the transparency.
+  await style(rect, { fill: 'FF0000' });
+  assert.equal((await drawn(rect)).fill.value.toLowerCase(), '#ff000099');
+  await style(rect, { transparency: 0, shadow: 'none', dash: 'solid' });
+  el = await drawn(rect);
+  assert.equal(el.fill.value.toLowerCase(), '#ff0000');
+  assert.equal(el.shadow, undefined);
+  await assert.rejects(style(rect, { tailEnd: 'arrow' }), refused(/Only a line/));
+  await style(rect, { fill: 'none' });
+  await assert.rejects(style(rect, { transparency: 50 }), refused(/no fill/));
+  const line = await add('line');
+  await style(line, { startEnd: 'oval', tailEnd: 'stealth' });
+  assert.deepEqual((await info(line)).ends, ['oval', 'stealth']);
+  el = await drawn(line);
+  assert.deepEqual([el.headEnd.type, el.tailEnd.type], ['oval', 'stealth']);
+  await assert.rejects(style(line, { transparency: 50 }), refused(/no fill/));
+  for (const bad of [{ dash: 'x' }, { transparency: 101 }, { shadow: 'big' }, { startEnd: 3 }]) await assert.rejects(style(line, bad), refused(/could not read/, 'invalid'));
+  // A picture is transparent too, with a shadow.
+  const pictures = d.slides[3];
+  const picture = (await d.shapes(pictures)).find((s) => s.kind === 'picture' && s.style);
+  await d.op({ kind: 'shapeStyle', slide: pictures, shapes: [picture.id], transparency: 60, shadow: 'bottom' });
+  el = (await d.engine.read({ kind: 'slide', slide: pictures })).slide.elements.find((x) => x.id === picture.id);
+  assert.equal(el.opacity, 0.4);
+  assert.ok(Math.abs(el.shadow.v - 3) < 0.01 && el.shadow.color === '#00000066');
+  assertOthersIdentical(bytes, await d.roundTrip());
+});
+
+test('more shapes (S10): each one is drawn with its own form', async () => {
+  const d = await deck();
+  const slide = d.slides[2];
+  const types = ['triangle', 'rtTriangle', 'diamond', 'parallelogram', 'trapezoid', 'pentagon', 'hexagon', 'octagon', 'plus', 'heart', 'cloud', 'star5', 'rightArrow', 'leftArrow', 'upArrow', 'downArrow', 'chevron', 'homePlate', 'wedgeRectCallout', 'wedgeRoundRectCallout', 'wedgeEllipseCallout'];
+  const lines = { doubleArrow: 'straightConnector1', elbow: 'bentConnector3', curve: 'curvedConnector3' };
+  const ids = {};
+  for (const type of [...types, ...Object.keys(lines)]) ids[type] = (await d.op({ kind: 'shapeInsert', slide, type, x: 50, y: 50, w: 120, h: 60 })).select.shapes[0];
+  const { elements } = (await d.engine.read({ kind: 'slide', slide })).slide;
+  const forms = new Set();
+  for (const [type, id] of Object.entries(ids)) {
+    const el = elements.find((x) => x.id === id);
+    assert.equal(el.shapType, lines[type] ?? type);
+    forms.add(el.path);
+  }
+  assert.ok(forms.size >= types.length, 'no form is the fallback of another');
+  const arrow = elements.find((x) => x.id === ids.doubleArrow);
+  assert.deepEqual([arrow.headEnd.type, arrow.tailEnd.type], ['triangle', 'triangle']);
+  await assert.rejects(d.op({ kind: 'shapeInsert', slide, type: 'constructor', x: 0, y: 0, w: 1, h: 1 }), refused(/could not read/, 'invalid'));
+  await d.roundTrip();
+});
+
+test('slides of another presentation (S11): with their look, or with the look of this one', async () => {
+  const bytes = sample('sample.pptx');
+  // The other file: another accent colour, a layout this one does not have, a link from slide 1 to slide 2.
+  const other = await patched(async (zip, change) => {
+    const themes = Object.keys(zip.files).filter((n) => /^ppt\/theme\/theme\d+\.xml$/.test(n));
+    for (const theme of themes) await change(theme, (x) => x.replace(/<a:accent1>[\s\S]*?<\/a:accent1>/, '<a:accent1><a:srgbClr val="123456"/></a:accent1>'));
+  });
+  const src = await deck(other);
+  await src.op({ kind: 'link', slide: src.slides[0], shape: '2', from: [0, 0], to: [0, 3], link: { slide: src.slides[1] } });
+  await src.op({ kind: 'link', slide: src.slides[2], shape: byName(await src.shapes(src.slides[2]), /Title/).id, from: [0, 0], to: [0, 3], link: { slide: src.slides[0] } });
+  const theirs = (await src.build()).bytes;
+  const plain = (elements) => JSON.stringify(elements, (key, value) => (['order', 'id', 'ref', 'link', 'content'].includes(key) ? undefined : value));
+  for (const keepLook of [true, false]) {
+    const d = await deck(bytes);
+    const source = await d.engine.read({ kind: 'source', id: 's1', data: theirs });
+    assert.equal(source.slides.length, 8);
+    assert.deepEqual([source.width, source.height], [d.engine.model().width, d.engine.model().height]);
+    const layouts = d.engine.model().layouts.length;
+    const picks = source.slides.map((s) => s.id);
+    const change = await d.op({ kind: 'slideImport', source: 's1', slides: [picks[5], picks[0], picks[2], picks[4]], after: d.slides[1], keepLook });
+    const now = d.engine.model().slides;
+    assert.equal(now.length, 12);
+    assert.equal(change.select.slide, now[2].id);
+    assert.deepEqual(now.slice(2, 6).map((s) => s.title), [0, 2, 4, 5].map((i) => source.slides[i].title), 'in the order of the other file');
+    assert.equal(d.engine.model().layouts.length, keepLook ? 2 * layouts : layouts);
+    assert.equal(change.layouts?.length, keepLook ? 2 * layouts : undefined);
+    for (const [i, k] of [0, 2, 4, 5].entries()) {
+      const mine = (await d.engine.read({ kind: 'slide', slide: now[2 + i].id })).slide;
+      const that = await d.engine.read({ kind: 'sourceSlide', source: 's1', slide: picks[k] });
+      if (keepLook) assert.equal(plain(mine.elements), plain(that.elements), `slide ${k + 1} looks the same`);
+      assert.equal((await d.engine.read({ kind: 'notes', slide: now[2 + i].id })).text, (await src.engine.read({ kind: 'notes', slide: src.slides[k] })).text);
+    }
+    // A link to a slide that came along leads to its copy; the other one leads nowhere.
+    const dead = await d.engine.read({ kind: 'link', slide: now[2].id, shape: '2', from: [0, 1], to: [0, 1] });
+    assert.deepEqual(dead.link, { other: 'ppaction://noaction' });
+    const title = byName(await d.shapes(now[3].id), /Title/).id;
+    assert.deepEqual((await d.engine.read({ kind: 'link', slide: now[3].id, shape: title, from: [0, 1], to: [0, 1] })).link, { slide: now[2].id });
+    // The second time the master is here already.
+    await d.op({ kind: 'slideImport', source: 's1', slides: [picks[3]], after: null, keepLook });
+    assert.equal(d.engine.model().layouts.length, keepLook ? 2 * layouts : layouts);
+    const built = await d.roundTrip();
+    assertOthersIdentical(bytes, built);
+    const whole = await renderPptx(built.bytes);
+    assert.equal(whole.meta.slideCount, 13);
+    const xml = await d.part('ppt/presentation.xml');
+    const zip = await JSZip.loadAsync(built.bytes);
+    const ids = [xml, ...(await Promise.all(Object.keys(zip.files).filter((n) => /^ppt\/slideMasters\/[^/]+\.xml$/.test(n)).map((n) => zip.file(n).async('string'))))].flatMap((x) => [...x.matchAll(/<p:sld(?:Master|Layout)Id\s[^>]*?\bid="(\d+)"/g)].map((m) => m[1]));
+    assert.equal(new Set(ids).size, ids.length, 'masters and layouts have numbers of their own');
+  }
+});
+
+test('slides of another presentation (S11): the same design is not copied again; media, protected files, wrong names', async () => {
+  const bytes = sample('sample.pptx');
+  const d = await deck(bytes);
+  const source = await d.engine.read({ kind: 'source', id: 's1', data: bytes });
+  assert.equal(source.slides.some((s) => s.own), false);
+  const layouts = d.engine.model().layouts.length;
+  await d.op({ kind: 'slideImport', source: 's1', slides: source.slides.map((s) => s.id), after: d.slides[7], keepLook: true });
+  assert.equal(d.engine.model().slides.length, 16);
+  assert.equal(d.engine.model().layouts.length, layouts);
+  assertOthersIdentical(bytes, await d.roundTrip());
+  // A file that is only viewed can still give its slides; a deck without table styles gets the ones the tables use.
+  const report = await d.engine.read({ kind: 'source', id: 's2', data: sample('Performance_Optimization_Report_v2.pptx') });
+  await d.op({ kind: 'slideImport', source: 's2', slides: report.slides.slice(0, 3).map((s) => s.id), after: null, keepLook: false });
+  assert.equal(d.engine.model().slides.length, 19);
+  await d.roundTrip();
+  const locked = await patched((_zip, change) => change('ppt/presentation.xml', (x) => x.replace('</p:presentation>', '<p:modifyVerifier/></p:presentation>')));
+  assert.equal((await d.engine.read({ kind: 'source', id: 's3', data: locked })).slides.length, 8);
+  await assert.rejects(d.op({ kind: 'slideImport', source: 's1', slides: ['ppt/slides/slide1.xml'], after: null, keepLook: true }), refused(/Choose it again/));
+  await assert.rejects(d.op({ kind: 'slideImport', source: 's3', slides: ['ppt/theme/theme1.xml'], after: null, keepLook: true }), refused(/could not read/, 'invalid'));
+  await assert.rejects(d.engine.read({ kind: 'source', id: 's4', data: new Uint8Array([1, 2, 3]) }), refused(/Slides of that file cannot be taken over/));
+});
+
+// ----- charts -----
+
+/** sample.pptx, slide 6 with the workbooks of its charts. */
+async function charts(o) {
+  const bytes = await chartDeck(o);
+  const d = await deck(bytes);
+  const slide = d.slides[5];
+  const [first, second] = (await d.shapes(slide)).filter((s) => s.kind === 'chart').map((s) => s.id);
+  const view = (shape = first) => d.engine.read({ kind: 'chart', slide, shape });
+  const change = (o, shape = first) => d.op({ kind: 'chartEdit', slide, shape, ...o });
+  const drawn = async (shape = first) => (await d.engine.read({ kind: 'slide', slide })).slide.elements.find((e) => e.id === shape);
+  return { d, bytes, slide, first, second, view, change, drawn };
+}
+
+test('numbers of a chart (S12): chart, workbook and table say the same after more and fewer rows and series', async () => {
+  for (const table of [false, true]) {
+    const { d, bytes, slide, first, view, change, drawn } = await charts({ table });
+    const old = await view();
+    assert.deepEqual(old, {
+      title: 'Units sold per quarter',
+      type: 'column',
+      data: { categories: ['Q1', 'Q2', 'Q3', 'Q4'], series: [{ name: '2023', values: [120, 135, 128, 150] }, { name: '2024', values: [132, 148, 141, 167] }] },
+    });
+    assert.equal(await change({ data: old.data }), null, 'the same numbers are no change');
+    const more = { categories: ['Q1', 'Q2 & <up>', 'Q3', 'Q4', 'Q5', 'Q6'], series: [{ name: '2023', values: [120, 1.5, null, 150, -7, 1e-7] }, { name: 'Plan "A"', values: [1, 2, 3, 4, 5, 6] }, { name: 'New', values: [6, 5, 4, 3, null, 1] }] };
+    const step = await change({ data: more });
+    assert.deepEqual(step.touched, [slide], 'the slide with the chart is drawn again');
+    assert.deepEqual((await view()).data, more);
+    let built = await d.roundTrip();
+    assertOthersIdentical(bytes, built);
+    assert.deepEqual([...built.parts.changed].sort(), ['ppt/charts/chart1.xml', 'ppt/embeddings/Microsoft_Excel_Sheet1.xlsx']);
+    let book = await chartBook(built.bytes);
+    assert.deepEqual(book.cells.map((r) => r.slice(1)), [['2023', 'Plan "A"', 'New'], [120, 1, 6], [1.5, 2, 5], [null, 3, 4], [150, 4, 3], [-7, 5], [1e-7, 6, 1]]);
+    assert.deepEqual(book.cells.slice(1).map((r) => r[0]), more.categories);
+    if (table) assert.equal(book.sheet.getTable('Table1').table.tableRef, 'A1:D7');
+    const xml = await d.part('ppt/charts/chart1.xml');
+    assert.deepEqual([...xml.matchAll(/<c:f>(.*?)<\/c:f>/g)].map((m) => m[1]).slice(-3), ['Sheet1!$D$1', 'Sheet1!$A$2:$A$7', 'Sheet1!$D$2:$D$7']);
+    assert.deepEqual([...xml.matchAll(/<c:(idx|order) val="(\d)"/g)].map((m) => m[2]).join(''), '001122');
+    assert.match(xml.slice(xml.lastIndexOf('<c:ser>')), /accent3/, 'a new series has its own colour');
+    assert.ok(await drawn());
+    // Fewer than at the start; the cells that are not used any more are empty.
+    const less = { categories: ['Only'], series: [{ name: 'One', values: [9] }] };
+    await change({ data: less });
+    built = await d.roundTrip();
+    book = await chartBook(built.bytes);
+    assert.deepEqual(book.cells.map((r) => r.slice(1).filter((x) => x !== null)), [['One'], [9], [], [], [], [], []].slice(0, book.cells.length));
+    if (table) assert.equal(book.sheet.getTable('Table1').table.tableRef, 'A1:B2');
+    const again = await deck(built.bytes);
+    assert.deepEqual((await again.engine.read({ kind: 'chart', slide, shape: first })).data, less, 'opened again');
+  }
+});
+
+test('type and title of a chart (S12): every type is written, drawn and can be changed again', async () => {
+  const { d, second, view, change, drawn } = await charts();
+  const plots = { columnStacked: 'barChart', bar: 'barChart', barStacked: 'barChart', line: 'lineChart', area: 'areaChart', areaStacked: 'areaChart', pie: 'pieChart', doughnut: 'doughnutChart', column: 'barChart' };
+  const { data } = await view();
+  for (const shape of [undefined, second]) {
+    for (const [type, plot] of Object.entries(plots)) {
+      await change({ type }, shape);
+      const now = await view(shape);
+      assert.equal(now.type, type);
+      if (!shape) assert.deepEqual(now.data, data);
+      assert.equal(now.dataLocked, undefined);
+      const xml = await d.part(`ppt/charts/chart${shape ? 2 : 1}.xml`);
+      assert.deepEqual([...xml.matchAll(/<c:(\w+Chart)>/g)].map((m) => m[1]), [plot]);
+      const round = type === 'pie' || type === 'doughnut';
+      assert.deepEqual([...xml.matchAll(/<c:(catAx|valAx)>[\s\S]*?<c:axPos val="(\w)"/g)].map((m) => m[1] + m[2]), round ? [] : /^bar/.test(type) ? ['catAxl', 'valAxb'] : ['catAxb', 'valAxl']);
+      assert.equal((await drawn(shape)).type, 'chart');
+    }
+  }
+  for (const title of ['Sales & <profit>', null, 'Back again']) {
+    await change({ title });
+    assert.equal((await view()).title, title);
+    const xml = await d.part('ppt/charts/chart1.xml');
+    assert.equal((xml.match(/<c:title>/g) ?? []).length, title === null ? 0 : 1);
+    assert.match(xml, new RegExp(`<c:autoTitleDeleted val="${title === null ? 1 : 0}"/>`));
+  }
+  await d.roundTrip();
+});
+
+test('charts that cannot be changed safely are locked with a reason (S12)', async () => {
+  const chart1 = (f) => async (zip) => zip.file('ppt/charts/chart1.xml', f(await zip.file('ppt/charts/chart1.xml').async('string')));
+  const cases = [
+    [{ book: (sheet) => (sheet.getCell('F9').value = { formula: 'SUM(B2:B5)', result: 533 }) }, /formulas/],
+    [{ book: (sheet) => sheet.mergeCells('F8:G9') }, /merged cells/],
+    [{ book: (sheet) => (sheet.getCell('B3').value = 999) }, /other numbers than its workbook/],
+    [{ zip: async (zip) => zip.remove('ppt/embeddings/Microsoft_Excel_Sheet1.xlsx') }, /no workbook/],
+    [{ zip: async (zip) => void zip.file('ppt/embeddings/Microsoft_Excel_Sheet1.xlsx', 'hello') }, /could not be read/],
+    [{ zip: chart1((x) => x.replace('Sheet1!$C$2:$C$5', 'Sheet1!$D$2:$D$5')) }, /usual places/],
+    [{ zip: chart1((x) => x.replace('<c:roundedCorners val="0"/>', '<c:roundedCorners val="0"/><c:pivotSource><c:name>x</c:name><c:fmtId val="0"/></c:pivotSource>')) }, /filters/, /pivot/],
+    [{ zip: chart1((x) => x.replace(/c:barChart/g, 'c:bar3DChart')) }, /only/, /keeps its type/],
+    [{ zip: async (zip) => zip.file('ppt/charts/_rels/chart2.xml.rels', await zip.file('ppt/charts/_rels/chart1.xml.rels').async('string')) }, /Several charts/],
+  ];
+  for (const [o, data, type] of cases) {
+    const { view, change } = await charts(o);
+    const now = await view();
+    assert.match(now.dataLocked, data);
+    if (type) assert.match(now.typeLocked, type);
+    else assert.equal(now.typeLocked, undefined);
+    await assert.rejects(change({ data: { categories: ['a'], series: [{ name: 'x', values: [1] }] } }), refused(data));
+    if (type) await assert.rejects(change({ type: 'line' }), refused(type));
+    else await change({ type: 'line' });
+    await change({ title: 'The title can always be changed' });
+    assert.equal((await view()).title, 'The title can always be changed');
+  }
+  // Other cells in the way, wrong names, wrong sizes.
+  const { d, slide, view, change } = await charts({ book: (sheet) => (sheet.getCell('D2').value = 'note') });
+  const { data } = await view();
+  const wider = { ...data, series: [...data.series, { name: 'New', values: [1, 2, 3, 4] }] };
+  await assert.rejects(change({ data: wider }), refused(/other cells/));
+  const bad = (data, re) => assert.rejects(change({ data }), refused(re, 'invalid'));
+  await bad({ ...data, series: [data.series[0], { ...data.series[0] }] }, /same name/);
+  await bad({ ...data, series: [{ name: ' ', values: [1, 2, 3, 4] }] }, /needs a name/);
+  await bad({ ...data, series: [{ name: 'a', values: [1] }] }, /./);
+  await bad({ ...data, series: [{ name: 'a', values: [1, 2, 3, 'x'] }] }, /./);
+  await bad({ categories: [], series: [] }, /./);
+  const other = (await d.shapes(slide)).find((s) => s.kind !== 'chart');
+  await assert.rejects(change({ title: 'x' }, other.id), refused(/not a chart/));
+  assert.deepEqual((await d.build()).parts, { changed: [], added: [], removed: [] });
 });
 
 test('split a cell into two rows or columns: the others of the row and column span over both', async () => {

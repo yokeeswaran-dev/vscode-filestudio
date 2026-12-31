@@ -42,7 +42,15 @@ import { parseZip, readEntry, writeZip, type ZipPackage } from './sheet';
  *    to top, with `isVertical`); table cells may have `margin: { t, r, b, l }` (points);
  *  - groups keep their child elements (recursively normalised the same way).
  */
-export type PptxElement = (PjElement | PptxMediaPlaceholder) & { layout?: boolean };
+export type PptxElement = (PjElement | PptxMediaPlaceholder) & { layout?: boolean } & Partial<PictureLook>;
+
+/** Look of a picture that pptxtojson drops. */
+interface PictureLook {
+  /** 0-1. */
+  opacity: number;
+  /** Points, as the shadow of a shape. */
+  shadow: { h: number; v: number; blur: number; color: string };
+}
 
 export interface PptxMediaPlaceholder {
   type: 'media';
@@ -449,6 +457,8 @@ interface SlidePart {
    * followed by the webview) or another slide's package part.
    */
   links?: Map<string, string>;
+  /** Transparency and shadow of pictures, by cNvPr id. */
+  pictureLooks?: Map<string, Partial<PictureLook>>;
   /** Frames pptxtojson draws nothing for (OLE objects, linked pictures), shown as a picture or a labelled box. */
   frames?: FramePlaceholder[];
 }
@@ -499,12 +509,35 @@ function shapeLinks(xml: string, rels: Relationship[]): Map<string, string> {
     const action = click.action ?? '';
     const rel = click['r:id'] ? rels.find((r) => r.id === click['r:id']) : undefined;
     if (/^ppaction:\/\/hlinkshowjump\?jump=\w+/i.test(action)) links.set(id, action);
-    else if (rel && !rel.external && rel.type === 'slide') links.set(id, rel.target);
+    else if (rel && (rel.external ? /^mailto:/i.test(rel.target) && !action : rel.type === 'slide')) links.set(id, rel.target);
   }
   return links;
 }
 
 /** Top-level nodes pptxtojson turns into elements. */
+/** The transparency and the outer shadow (in a plain colour) of the pictures of a slide. */
+function pictureLooks(xml: string): Map<string, Partial<PictureLook>> {
+  const looks = new Map<string, Partial<PictureLook>>();
+  if (!/<a:(?:alphaModFix|outerShdw)\b/.test(xml)) return looks;
+  for (const [pic] of xml.matchAll(/<p:pic\b[^>]*>[\s\S]*?<\/p:pic>/g)) {
+    const { id } = firstTagAttrs(pic, 'p:cNvPr');
+    const amount = Number(firstTagAttrs(pic, 'a:alphaModFix').amt);
+    const look: Partial<PictureLook> = {};
+    if (amount >= 0 && amount < 100000) look.opacity = amount / 100000;
+    const shadow = /<a:outerShdw\b[^>]*>[\s\S]*?<\/a:outerShdw>/.exec(pic)?.[0];
+    const color = shadow && (/<a:prstClr\s+val="black"/.test(shadow) ? '000000' : /<a:srgbClr\s+val="([0-9A-Fa-f]{6})"/.exec(shadow)?.[1]);
+    if (shadow && color) {
+      const a = firstTagAttrs(shadow, 'a:outerShdw');
+      const angle = ((Number(a.dir) || 0) / 60000 / 180) * Math.PI;
+      const distance = (Number(a.dist) || 0) / EMU_PER_PT;
+      const alpha = Number(firstTagAttrs(shadow, 'a:alpha').val ?? 100000) / 100000;
+      look.shadow = { h: distance * Math.cos(angle), v: distance * Math.sin(angle), blur: (Number(a.blurRad) || 0) / EMU_PER_PT, color: `#${color}${Math.round(clamp01(alpha) * 255).toString(16).padStart(2, '0')}` };
+    }
+    if (id && Object.keys(look).length > 0) looks.set(id, look);
+  }
+  return looks;
+}
+
 const DRAWABLE_NODES = new Set(['p:sp', 'p:cxnSp', 'p:pic', 'p:graphicFrame', 'p:grpSp', 'mc:AlternateContent']);
 
 /**
@@ -610,6 +643,7 @@ class OutlineReader {
       damaged,
       charts: await this.readCharts(xml, rels),
       links: shapeLinks(xml, rels),
+      pictureLooks: pictureLooks(xml),
       frames: await this.readFrames(xml, rels),
     };
   }
@@ -1122,7 +1156,7 @@ function normaliseElement(el: PjElement, ctx: NormaliseContext): PptxElement {
     }
     case 'image': {
       const picture = webPicture(el.base64, el.ref, ctx);
-      const image: PjImage = { ...el, base64: 'uri' in picture ? picture.uri : placeholderPicture(picture.reason, el.width, el.height) };
+      const image: PjImage & Partial<PictureLook> = { ...el, ...part?.pictureLooks?.get(id), base64: 'uri' in picture ? picture.uri : placeholderPicture(picture.reason, el.width, el.height) };
       dropKey(image, 'blob');
       return image;
     }
@@ -2149,7 +2183,43 @@ export interface PptxGeometry {
   flipV?: boolean;
 }
 
-export type PptxNewShape = 'text' | 'rect' | 'roundRect' | 'ellipse' | 'line' | 'arrow';
+/** 'text' or a preset shape of DrawingML; the lines have names of their own. */
+export type PptxNewShape =
+  | 'text' | 'rect' | 'roundRect' | 'ellipse' | 'triangle' | 'rtTriangle' | 'diamond' | 'parallelogram' | 'trapezoid' | 'pentagon' | 'hexagon' | 'octagon'
+  | 'plus' | 'heart' | 'cloud' | 'star5' | 'rightArrow' | 'leftArrow' | 'upArrow' | 'downArrow' | 'chevron' | 'homePlate'
+  | 'wedgeRectCallout' | 'wedgeRoundRectCallout' | 'wedgeEllipseCallout'
+  | 'line' | 'arrow' | 'doubleArrow' | 'elbow' | 'curve';
+
+/** DrawingML line patterns. */
+export type PptxDash = 'solid' | 'sysDot' | 'sysDash' | 'dash' | 'dashDot' | 'lgDash' | 'lgDashDotDot';
+export type PptxLineEnd = 'none' | 'triangle' | 'arrow' | 'stealth' | 'diamond' | 'oval';
+export type PptxShadow = 'none' | 'bottomRight' | 'bottom' | 'bottomLeft' | 'center';
+
+/** Where a link leads: a web or mail address, a slide of this presentation, or a step in the show. */
+export type PptxLink = { url: string } | { slide: string } | { jump: PptxJump };
+export type PptxJump = 'next' | 'previous' | 'first' | 'last' | 'end';
+/** `other`: a link of a kind FileStudio does not make (a file, a macro, …), as the file writes it. */
+export type PptxLinkInfo = PptxLink | { other: string };
+
+export type PptxChartType = 'column' | 'columnStacked' | 'bar' | 'barStacked' | 'line' | 'area' | 'areaStacked' | 'pie' | 'doughnut';
+
+export interface PptxChartData {
+  categories: string[];
+  /** One value per category; null = an empty cell. */
+  series: Array<{ name: string; values: Array<number | null> }>;
+}
+
+/** Answer of the read {kind:'chart', slide, shape}. */
+export interface PptxChartView {
+  /** null = no title. */
+  title: string | null;
+  /** null = a kind that is not in the list. */
+  type: PptxChartType | null;
+  data: PptxChartData;
+  /** Why the type or the data cannot be changed here. */
+  typeLocked?: string;
+  dataLocked?: string;
+}
 
 export type PptxAnchor = 'top' | 'middle' | 'bottom';
 
@@ -2176,11 +2246,18 @@ export type PptxEditOp =
   | ({ kind: 'format'; from?: PptxTextPos; to?: PptxTextPos; style: PptxTextStyle; clear?: boolean } & PptxTextTarget & PptxBasedOn)
   /** Paragraphs from..to (inclusive); without: all. */
   | ({ kind: 'paragraph'; from?: number; to?: number; style: PptxParagraphStyle } & PptxTextTarget & PptxBasedOn)
+  /** Without from / to: a link on the object itself. `text`: takes the place of from..to first. null = no link. */
+  | ({ kind: 'link'; from?: PptxTextPos; to?: PptxTextPos; text?: string; link: PptxLink | null } & PptxTextTarget & PptxBasedOn)
   /** The whole speaker notes as plain text ('\n' = paragraph, '\v' = line break; U+FFFC = a locked piece that must stay). */
   | ({ kind: 'notes'; slide: string; text: string } & PptxBasedOn)
   /** A new slide after `after` (null = first), with a layout of the deck (missing: a content layout like the slide before). */
   | { kind: 'slideAdd'; after: string | null; layout?: string }
   | { kind: 'slideDuplicate'; slides: string[] }
+  /**
+   * Slides of the presentation read last with {kind:'source', id}, after `after` (null = first). `keepLook`: with their own layout,
+   * master and theme; else with the layout of the same kind here (a slide without one keeps its look).
+   */
+  | { kind: 'slideImport'; source: string; slides: string[]; after: string | null; keepLook: boolean }
   | { kind: 'slideDelete'; slides: string[] }
   /** Moves the slides (kept in deck order) so that they stand before the slide `before` (null = at the end). */
   | { kind: 'slideMove'; slides: string[]; before: string | null }
@@ -2197,7 +2274,11 @@ export type PptxEditOp =
   | { kind: 'pictureReplace'; slide: string; shape: string; data: Uint8Array }
   | { kind: 'altText'; slide: string; shape: string; text: string }
   /** 'none' = no fill / no line; null = back to the inherited one; width in points. */
-  | { kind: 'shapeStyle'; slide: string; shapes: string[]; fill?: PptxColor | null; line?: PptxColor | null; lineWidth?: number }
+  | { kind: 'shapeStyle'; slide: string; shapes: string[]; fill?: PptxColor | null; line?: PptxColor | null; lineWidth?: number; dash?: PptxDash; startEnd?: PptxLineEnd; tailEnd?: PptxLineEnd; shadow?: PptxShadow;
+      /** Percent (0 = nothing shows through). `transparency`: of the fill, or of a picture. */
+      transparency?: number; lineTransparency?: number }
+  /** A new empty table in PowerPoint's usual style. */
+  | { kind: 'tableCreate'; slide: string; rows: number; columns: number; x: number; y: number; w: number; h: number }
   /** Inserts one row / column before the index `at` (at = count: at the end), or deletes `count` from `at`. */
   | { kind: 'tableInsert'; slide: string; shape: string; what: 'row' | 'column'; at: number }
   | { kind: 'tableDelete'; slide: string; shape: string; what: 'row' | 'column'; at: number; count: number }
@@ -2215,6 +2296,8 @@ export type PptxEditOp =
   | { kind: 'shapeUngroup'; slide: string; shapes: string[] }
   /** The picture keeps its size and place, only its edges move. A missing side stays; null = the whole picture. */
   | { kind: 'pictureCrop'; slide: string; shape: string; crop: Partial<PptxCrop> | null }
+  /** A chart: what is missing stays. title null = no title. */
+  | { kind: 'chartEdit'; slide: string; shape: string; title?: string | null; type?: PptxChartType; data?: PptxChartData }
   /** Every match in the deck in one step. */
   | { kind: 'replaceAll'; query: PptxFindQuery; text: string };
 
@@ -2258,7 +2341,19 @@ export interface PptxEditModel {
   fonts: string[];
 }
 
+/** Answer of the read {kind:'source', id, data}: another presentation, to take slides from. */
+export interface PptxSourceView {
+  id: string;
+  /** Points. */
+  width: number;
+  height: number;
+  /** `own`: this presentation has no layout for it, so it always keeps its look. */
+  slides: Array<{ id: string; title: string; hidden: boolean; own: boolean; locked?: string }>;
+}
+
 export interface PptxEditChange {
+  /** The layouts, when they changed. */
+  layouts?: PptxEditModel['layouts'];
   /** The whole slide list, when it (or a title, hidden or notes flag) changed. */
   slides?: PptxEditSlide[];
   /** Slides that look different now: read them again ({kind:'slide'}). */
@@ -2300,6 +2395,17 @@ export interface PptxShapeInfo {
   fill?: PptxColor;
   line?: PptxColor;
   lineWidth?: number;
+  dash?: string;
+  /** Arrow heads at the start and the end of a line; missing: it is not a line. */
+  ends?: [string, string];
+  /** Percent; missing: not known (taken from the theme). */
+  transparency?: number;
+  lineTransparency?: number;
+  /** 'other': a shadow FileStudio does not make. */
+  shadow?: PptxShadow | 'other';
+  /** The object can have a link (`link`: the one it has). */
+  canLink?: boolean;
+  link?: PptxLinkInfo;
   /** A picture that can be cropped: what is cut off now. */
   crop?: PptxCrop;
   /** Why something is locked (text for the user). */
@@ -2539,11 +2645,64 @@ const LN_ORDER = [...FILLS, 'a:prstDash', 'a:custDash', 'a:round', 'a:bevel', 'a
 
 const colorXml = (color: PptxColor): string => (/^[0-9A-F]{6}$/i.test(color) ? `<a:srgbClr val="${color.toUpperCase()}"/>` : `<a:schemeClr val="${color}"/>`);
 const solidFill = (color: PptxColor): string => `<a:solidFill>${colorXml(color)}</a:solidFill>`;
-/** The colour of a solidFill / highlight that is one plain colour (no tint, alpha, …). */
+/** The colour of a solidFill / highlight that is one plain colour (no tint, …; its transparency does not count). */
 const plainColor = (xml: string | undefined): PptxColor | undefined => {
-  const m = xml && /^<a:(?:solidFill|highlight)\s*>\s*<a:(?:srgbClr|schemeClr)\s+val="(\w+)"\s*(?:\/>|>\s*<\/a:\w+>)\s*<\/a:(?:solidFill|highlight)>$/.exec(xml);
+  const m = xml && /^<a:(?:solidFill|highlight)\s*>\s*<a:(?:srgbClr|schemeClr)\s+val="(\w+)"\s*(?:\/>|>\s*(?:<a:alpha\s+val="\d+"\s*\/>)?\s*<\/a:\w+>)\s*<\/a:(?:solidFill|highlight)>$/.exec(xml);
   return m ? m[1] : undefined;
 };
+
+// ----- lines, transparency, shadow -----
+
+/** The colours of a solidFill or gradFill element, with where they are. */
+const colorsOf = (fill: XNode): XNode[] => (fill.name === 'a:solidFill' ? fill.kids : (kid(fill, 'a:gsLst')?.kids ?? []).flatMap((gs) => gs.kids)).filter((k) => /^a:\w+Clr$/.test(k.name));
+
+/** `fill` (a:solidFill or a:gradFill) with all its colours that much transparent. */
+function withTransparency(fill: string, percent: number): string {
+  return splice(fill, colorsOf(parseXmlTree(fill)).map((node) => {
+    const el = new XEl(src(fill, node)).remove('a:alpha', 'a:alphaMod', 'a:alphaOff');
+    if (percent > 0) el.kids.push({ name: 'a:alpha', xml: `<a:alpha val="${Math.round((100 - percent) * 1000)}"/>` });
+    return { start: node.start, end: node.end, text: el.toString() };
+  }));
+}
+
+function transparencyOf(fill: string | undefined): number | undefined {
+  const color = fill && colorsOf(parseXmlTree(fill))[0];
+  if (!color) return undefined;
+  const alpha = kid(color, 'a:alpha');
+  return alpha ? Math.round(100 - Number(attrsAt(fill, alpha).val) / 1000) : 0;
+}
+
+const SHADOW_KINDS = ['a:innerShdw', 'a:outerShdw', 'a:prstShdw'];
+const EFFECT_ORDER = ['a:blur', 'a:fillOverlay', 'a:glow', ...SHADOW_KINDS, 'a:reflection', 'a:softEdge'];
+const SHADOWS: Record<Exclude<PptxShadow, 'none'>, string> = {
+  bottomRight: 'blurRad="50800" dist="38100" dir="2700000" algn="tl"',
+  bottom: 'blurRad="50800" dist="38100" dir="5400000" algn="t"',
+  bottomLeft: 'blurRad="50800" dist="38100" dir="8100000" algn="tr"',
+  center: 'blurRad="63500" sx="102000" sy="102000" algn="ctr"',
+};
+const shadowXml = (shadow: Exclude<PptxShadow, 'none'>): string => `<a:outerShdw ${SHADOWS[shadow]} rotWithShape="0"><a:prstClr val="black"><a:alpha val="40000"/></a:prstClr></a:outerShdw>`;
+const LINE_PRESETS = /^(?:line|straightConnector1|(?:bent|curved)Connector[2-5]|arc)$/;
+
+/** Dash, arrow heads, transparency and shadow of an object, for the menus. */
+function readLook(xml: string, node: XNode): Pick<PptxShapeInfo, 'dash' | 'ends' | 'transparency' | 'lineTransparency' | 'shadow'> {
+  const spPr = kid(node, 'p:spPr')!;
+  const ln = kid(spPr, 'a:ln');
+  const own = (owner: XNode | undefined): string | undefined => src(xml, kid(owner, 'a:solidFill') ?? kid(owner, 'a:gradFill')) || undefined;
+  const end = (name: string): string => attrsAt(xml, kid(ln, name)).type ?? 'none';
+  const effects = kid(spPr, 'a:effectLst');
+  const shadow = effects?.kids.find((k) => SHADOW_KINDS.includes(k.name));
+  const known = (Object.keys(SHADOWS) as Array<keyof typeof SHADOWS>).find((k) => shadow && src(xml, shadow) === shadowXml(k));
+  const alpha = Number(attrsAt(xml, path(node, 'p:blipFill', 'a:blip', 'a:alphaModFix')).amt ?? 100000);
+  return defined({
+    dash: kid(ln, 'a:custDash') ? 'custom' : attrsAt(xml, kid(ln, 'a:prstDash')).val ?? 'solid',
+    ends: isLine(xml, node) ? [end('a:headEnd'), end('a:tailEnd')] : undefined,
+    transparency: node.name === 'p:pic' ? Math.round(100 - alpha / 1000) : transparencyOf(own(spPr)),
+    lineTransparency: transparencyOf(own(ln)),
+    shadow: shadow ? known ?? 'other' : effects ? 'none' : undefined,
+  });
+}
+
+const isLine = (xml: string, node: XNode): boolean => node.name === 'p:cxnSp' || (node.name === 'p:sp' && LINE_PRESETS.test(attrsAt(xml, path(node, 'p:spPr', 'a:prstGeom')).prst ?? ''));
 
 // ----- the package while it is edited -----
 
@@ -2895,7 +3054,7 @@ function readRels(part: string, xml: string): Relationship[] {
 const deckDecoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /** Reads the package for editing; refuses what must stay view-only. */
-async function openDeckParts(data: Uint8Array, onYield?: () => void): Promise<DeckParts> {
+async function openDeckParts(data: Uint8Array, onYield?: () => void, onlyRead = false): Promise<DeckParts> {
   let zip: ZipPackage;
   try {
     zip = parseZip(data);
@@ -2903,8 +3062,8 @@ async function openDeckParts(data: Uint8Array, onYield?: () => void): Promise<De
     throw blocked(`This presentation cannot be edited: ${err instanceof Error ? err.message : String(err)}.`);
   }
   const names = zip.entries.map((e) => e.name.toLowerCase());
-  if (names.some((n) => n.startsWith('_xmlsignatures/'))) throw blocked('This presentation is digitally signed. An edit would break the signature, so it stays view-only.');
-  if (names.some((n) => n.endsWith('vbaproject.bin'))) throw blocked('This presentation has macros. It stays view-only.');
+  if (!onlyRead && names.some((n) => n.startsWith('_xmlsignatures/'))) throw blocked('This presentation is digitally signed. An edit would break the signature, so it stays view-only.');
+  if (!onlyRead && names.some((n) => n.endsWith('vbaproject.bin'))) throw blocked('This presentation has macros. It stays view-only.');
   const texts = new Map<string, string>();
   let total = 0;
   for (const entry of zip.entries) {
@@ -2932,6 +3091,7 @@ async function openDeckParts(data: Uint8Array, onYield?: () => void): Promise<De
   if (kid(parts.tree(PRESENTATION), 'p:sldIdLst')?.kids.length && deckSlides(parts).length === 0) {
     throw blocked('This presentation cannot be edited: FileStudio does not find its slides.');
   }
+  if (onlyRead) return parts;
   if (kid(parts.tree(PRESENTATION), 'p:modifyVerifier')) throw blocked('This presentation is protected with a password against changes. It stays view-only.');
   if (/macroEnabled/i.test(parts.contentType(PRESENTATION) ?? '')) throw blocked('This presentation has macros. It stays view-only.');
   return parts;
@@ -3233,6 +3393,11 @@ function applyTextStyle(rPr: string, style: PptxTextStyle, name: string, clear =
 
 /** A range of a text body with another format (a locked piece takes the format too: only its a:rPr changes). */
 function formatInBody(xml: string, body: XNode, from: PptxTextPos, to: PptxTextPos, style: PptxTextStyle, clear: boolean): Splice[] {
+  return changeRuns(xml, body, from, to, (rPr, name) => applyTextStyle(rPr, style, name, clear));
+}
+
+/** Writes the run properties of a range new: `change` gets the a:rPr or a:endParaRPr element. */
+function changeRuns(xml: string, body: XNode, from: PptxTextPos, to: PptxTextPos, change: (rPr: string, name: string) => string): Splice[] {
   const nodes = body.kids.filter((k) => k.name === 'a:p');
   if (to[0] < from[0] || (to[0] === from[0] && to[1] < from[1])) throw new EngineRefusal('invalid', 'The range is not valid.');
   const out: Splice[] = [];
@@ -3245,14 +3410,14 @@ function formatInBody(xml: string, body: XNode, from: PptxTextPos, to: PptxTextP
     const [mid, right] = cutPieces(rest, b - a);
     const styled = mid.map((piece): TextPiece => {
       if (piece.type === 'locked' && !/^<a:(?:fld|r)\b/.test(piece.xml)) return piece; // an equation
-      const rPr = applyTextStyle(piece.rPr || '<a:rPr/>', style, 'a:rPr', clear);
+      const rPr = change(piece.rPr || '<a:rPr/>', 'a:rPr');
       if (piece.type === 'text') return textRun(piece.text, rPr);
       const at = piece.rPr ? piece.xml.indexOf(piece.rPr) : piece.xml.indexOf('>') + 1;
       const xmlOut = !piece.rPr && /^[^>]*\/>$/.test(piece.xml) ? `${openTagBody(piece.xml)}>${rPr}</a:br>` : piece.xml.slice(0, at) + rPr + piece.xml.slice(at + piece.rPr.length);
       return { ...piece, rPr, xml: xmlOut };
     });
     // The end mark goes with the text when the range reaches it (always in an empty paragraph).
-    const end = b === p.text.length && (p.end || p.pieces.length === 0) ? applyTextStyle(p.end || '<a:endParaRPr/>', style, 'a:endParaRPr', clear) : p.end;
+    const end = b === p.text.length && (p.end || p.pieces.length === 0) ? change(p.end || '<a:endParaRPr/>', 'a:endParaRPr') : p.end;
     const text = paraXml({ ...p, pieces: joinPieces([...left, ...styled, ...right]), end });
     out.push({ start: nodes[i].start, end: nodes[i].end, text });
   }
@@ -3317,6 +3482,36 @@ function styleParagraphs(xml: string, body: XNode, first: number, last: number, 
     else if (pPr) out.push(insertInto(xml, node, pPr, node.kids[0]));
   }
   return out;
+}
+
+// ----- links -----
+
+const JUMPS: Record<PptxJump, string> = { next: 'nextslide', previous: 'previousslide', first: 'firstslide', last: 'lastslide', end: 'endshow' };
+
+/** The link of an a:hlinkClick element. */
+function readLink(tag: string, rels: readonly Relationship[]): PptxLinkInfo {
+  const a = attrsOf(tag);
+  const action = a.action ?? '';
+  const jump = /^ppaction:\/\/hlinkshowjump\?jump=(\w+)$/i.exec(action)?.[1].toLowerCase();
+  const known = (Object.keys(JUMPS) as PptxJump[]).find((k) => JUMPS[k] === jump);
+  if (known) return { jump: known };
+  const rel = a['r:id'] ? rels.find((r) => r.id === a['r:id']) : undefined;
+  if (rel && !rel.external && rel.type === 'slide') return { slide: rel.target };
+  if (rel?.external && !action && /^(?:https?|mailto):/i.test(rel.target)) return { url: rel.target };
+  return { other: rel?.target || action };
+}
+
+/** The address as it is written into the file (Office takes only a valid one); undefined = not a web or mail address. */
+function linkAddress(url: string): string | undefined {
+  let href: string;
+  try {
+    const parsed = new URL(url.trim());
+    if (!['http:', 'https:', 'mailto:'].includes(parsed.protocol) || (parsed.protocol === 'mailto:' && !/^[^@\s]+@[^@\s]+/.test(parsed.pathname))) return undefined;
+    href = parsed.href;
+  } catch {
+    return undefined;
+  }
+  return href.replace(/%(?![0-9A-Fa-f]{2})/g, '%25').replace(/[\s"<>\\^`{|}\x7f-\uffff]+/g, (c) => encodeURIComponent(c));
 }
 
 // ----- effective text format (for the toolbar and the text editor) -----
@@ -3771,7 +3966,15 @@ const isAnimated = (xml: string, root: XNode, ids: ReadonlySet<string>): boolean
 
 // ----- new shapes -----
 
-const SHAPE_NAMES: Record<PptxNewShape, string> = { text: 'TextBox', rect: 'Rectangle', roundRect: 'Rectangle: Rounded Corners', ellipse: 'Oval', line: 'Straight Connector', arrow: 'Straight Arrow Connector' };
+const SHAPE_NAMES: Record<PptxNewShape, string> = {
+  text: 'TextBox', rect: 'Rectangle', roundRect: 'Rectangle: Rounded Corners', ellipse: 'Oval', triangle: 'Isosceles Triangle', rtTriangle: 'Right Triangle',
+  diamond: 'Diamond', parallelogram: 'Parallelogram', trapezoid: 'Trapezoid', pentagon: 'Regular Pentagon', hexagon: 'Hexagon', octagon: 'Octagon', plus: 'Cross',
+  heart: 'Heart', cloud: 'Cloud', star5: 'Star: 5 Points', rightArrow: 'Arrow: Right', leftArrow: 'Arrow: Left', upArrow: 'Arrow: Up', downArrow: 'Arrow: Down',
+  chevron: 'Arrow: Chevron', homePlate: 'Arrow: Pentagon', wedgeRectCallout: 'Speech Bubble: Rectangle', wedgeRoundRectCallout: 'Speech Bubble: Rectangle with Corners Rounded',
+  wedgeEllipseCallout: 'Speech Bubble: Oval', line: 'Straight Connector', arrow: 'Straight Arrow Connector', doubleArrow: 'Straight Arrow Connector', elbow: 'Connector: Elbow', curve: 'Connector: Curved',
+};
+/** The new lines and their DrawingML presets. */
+const NEW_LINES: Partial<Record<PptxNewShape, string>> = { line: 'line', arrow: 'straightConnector1', doubleArrow: 'straightConnector1', elbow: 'bentConnector3', curve: 'curvedConnector3' };
 
 function newShapeXml(op: Extract<PptxEditOp, { kind: 'shapeInsert' }>, id: number): string {
   const name = `${SHAPE_NAMES[op.type]} ${id - 1}`;
@@ -3780,10 +3983,12 @@ function newShapeXml(op: Extract<PptxEditOp, { kind: 'shapeInsert' }>, id: numbe
   const style = (line: number, fill: number, font: string): string =>
     `<p:style><a:lnRef idx="${line}"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="${fill}"><a:schemeClr val="accent1"/></a:fillRef>` +
     `<a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="${font}"/></a:fontRef></p:style>`;
-  if (op.type === 'line' || op.type === 'arrow') {
+  const line = NEW_LINES[op.type];
+  if (line) {
+    const ends = `${op.type === 'doubleArrow' ? '<a:headEnd type="triangle"/>' : ''}${/arrow/i.test(op.type) ? '<a:tailEnd type="triangle"/>' : ''}`;
     return (
       `<p:cxnSp><p:nvCxnSpPr><p:cNvPr id="${id}" name="${name}"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>${xfrm}` +
-      `<a:prstGeom prst="${op.type === 'arrow' ? 'straightConnector1' : 'line'}"><a:avLst/></a:prstGeom><a:ln w="19050">${op.type === 'arrow' ? '<a:tailEnd type="triangle"/>' : ''}</a:ln></p:spPr>${style(1, 0, 'tx1')}</p:cxnSp>`
+      `<a:prstGeom prst="${line}"><a:avLst/></a:prstGeom><a:ln w="19050">${ends}</a:ln></p:spPr>${style(1, 0, 'tx1')}</p:cxnSp>`
     );
   }
   const box = op.type === 'text';
@@ -3993,6 +4198,16 @@ function parseTarget(o: OpReader): PptxTextTarget {
   return defined({ slide: o.string('slide'), shape: o.string('shape', 16), cell: o.opt('cell', () => o.pos('cell')) });
 }
 
+const MAX_LINK = 2000;
+
+function parseLink(o: OpReader): PptxLink {
+  if (o.has('slide')) return { slide: o.string('slide') };
+  if (o.has('jump')) return { jump: o.choice('jump', ['next', 'previous', 'first', 'last', 'end']) };
+  const url = linkAddress(o.text('url', MAX_LINK));
+  if (!url || url.length > 2 * MAX_LINK) throw new EngineRefusal('invalid', 'This is not a web or mail address. It must start with http://, https:// or mailto:.');
+  return { url };
+}
+
 function parseFindQuery(o: OpReader): PptxFindQuery {
   const text = o.text('text', 1000);
   if (!text || /[\n\v\uFFFC]/.test(text)) throw invalid('text');
@@ -4000,14 +4215,40 @@ function parseFindQuery(o: OpReader): PptxFindQuery {
 }
 
 const PPTX_OPS: ReadonlyArray<PptxEditOp['kind']> = [
-  'text', 'format', 'paragraph', 'notes',
-  'slideAdd', 'slideDuplicate', 'slideDelete', 'slideMove', 'slideHide', 'slideBackground',
+  'text', 'format', 'paragraph', 'link', 'notes',
+  'slideAdd', 'slideDuplicate', 'slideImport', 'slideDelete', 'slideMove', 'slideHide', 'slideBackground',
   'geometry', 'shapeDelete', 'shapeDuplicate', 'shapeOrder', 'shapeInsert', 'pictureInsert', 'pictureReplace', 'altText', 'shapeStyle',
-  'tableInsert', 'tableDelete', 'tableMerge', 'tableSplit', 'cellStyle', 'textAnchor', 'shapePaste', 'shapeGroup', 'shapeUngroup', 'pictureCrop', 'replaceAll',
+  'tableCreate', 'tableInsert', 'tableDelete', 'tableMerge', 'tableSplit', 'cellStyle', 'textAnchor', 'shapePaste', 'shapeGroup', 'shapeUngroup', 'pictureCrop', 'chartEdit', 'replaceAll',
 ];
 const ANCHORS = { top: 't', middle: 'ctr', bottom: 'b' } as const;
+const DASHES: readonly PptxDash[] = ['solid', 'sysDot', 'sysDash', 'dash', 'dashDot', 'lgDash', 'lgDashDotDot'];
+const LINE_ENDS: readonly PptxLineEnd[] = ['none', 'triangle', 'arrow', 'stealth', 'diamond', 'oval'];
+/** The most rows or columns of a new table (as in PowerPoint). */
+const MAX_TABLE_SIDE = 75;
 /** The least part of a picture that stays when it is cropped. */
 const MIN_CROP = 0.01;
+
+function parseChartData(o: OpReader): PptxChartData {
+  const line = (text: string): string => {
+    if (/[\n\v\t]/.test(text)) throw invalid('data');
+    return text.trim();
+  };
+  const categories = o.list('categories', MAX_CHART_ROWS, (item) => line(new OpReader({ item }).text('item', 1000)));
+  const series = o.list('series', MAX_CHART_SERIES, (item) => {
+    const s = new OpReader({ item }).object('item');
+    const values = s.list('values', MAX_CHART_ROWS, (v) => {
+      if (v !== null && (typeof v !== 'number' || !Number.isFinite(v))) throw invalid('values');
+      return v as number | null;
+    });
+    if (values.length !== categories.length) throw invalid('values');
+    return { name: line(s.text('name', 255)), values };
+  });
+  if (categories.length * series.length > MAX_CHART_CELLS) throw new EngineRefusal('invalid', `A chart can have ${MAX_CHART_CELLS} numbers here.`);
+  const names = new Set(series.map((s) => s.name.toLowerCase()));
+  if (names.has('')) throw new EngineRefusal('invalid', 'Every series needs a name.');
+  if (names.size !== series.length) throw new EngineRefusal('invalid', 'Two series have the same name. Give each one its own.');
+  return { categories, series };
+}
 
 function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
   const o = new OpReader(raw);
@@ -4038,10 +4279,19 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
       const index = (name: string): number | undefined => o.opt(name, () => o.number(name, 0, 1_000_000, true));
       return defined({ kind, ...parseTarget(o), was: was(), from: index('from'), to: index('to'), style: parseParagraphStyle(o.object('style')) });
     }
+    case 'link': {
+      const text = o.opt('text', () => noObject(o.text('text', 10_000)));
+      const [from, to] = [o.opt('from', () => o.pos('from')), o.opt('to', () => o.pos('to'))];
+      const link = o.nullable('link', () => parseLink(o.object('link'))) ?? null;
+      if (!from !== !to || (text !== undefined && (!from || !link || !text || /[\n\v]/.test(text)))) throw invalid('link');
+      return defined({ kind, ...parseTarget(o), was: was(), from, to, text, link });
+    }
     case 'notes':
       return defined({ kind, slide: slide(), text: o.text('text'), was: was() });
     case 'slideAdd':
       return defined({ kind, after: o.nullable('after', () => o.string('after')) ?? null, layout: o.opt('layout', () => o.string('layout')) });
+    case 'slideImport':
+      return { kind, source: o.string('source', 64), slides: o.strings('slides'), after: o.nullable('after', () => o.string('after')) ?? null, keepLook: o.bool('keepLook') };
     case 'slideDuplicate':
     case 'slideDelete':
       return { kind, slides: o.strings('slides') };
@@ -4080,7 +4330,7 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
       return defined({
         kind,
         slide: slide(),
-        type: o.choice('type', ['text', 'rect', 'roundRect', 'ellipse', 'line', 'arrow']),
+        type: o.choice('type', Object.keys(SHAPE_NAMES) as PptxNewShape[]),
         x: point('x'), y: point('y'), w: size('w'), h: size('h'),
         flipH: flag(o, 'flipH'),
         flipV: flag(o, 'flipV'),
@@ -4100,7 +4350,17 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
         fill: o.nullable('fill', () => o.color('fill', 'none')),
         line: o.nullable('line', () => o.color('line', 'none')),
         lineWidth: o.opt('lineWidth', () => o.number('lineWidth', 0, 1584)),
+        dash: o.opt('dash', () => o.choice('dash', DASHES)),
+        startEnd: o.opt('startEnd', () => o.choice('startEnd', LINE_ENDS)),
+        tailEnd: o.opt('tailEnd', () => o.choice('tailEnd', LINE_ENDS)),
+        shadow: o.opt('shadow', () => o.choice('shadow', ['none', 'bottomRight', 'bottom', 'bottomLeft', 'center'])),
+        transparency: o.opt('transparency', () => o.number('transparency', 0, 100)),
+        lineTransparency: o.opt('lineTransparency', () => o.number('lineTransparency', 0, 100)),
       });
+    case 'tableCreate': {
+      const count = (name: string): number => o.number(name, 1, MAX_TABLE_SIDE, true);
+      return { kind, slide: slide(), rows: count('rows'), columns: count('columns'), x: point('x'), y: point('y'), w: o.number('w', 1, MAX_POINTS), h: o.number('h', 1, MAX_POINTS) };
+    }
     case 'tableInsert':
       return { kind, slide: slide(), shape: o.string('shape', 16), what: o.choice('what', ['row', 'column']), at: o.number('at', 0, 10_000, true) };
     case 'tableDelete':
@@ -4133,9 +4393,532 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
       });
       return { kind, slide: slide(), shape: o.string('shape', 16), crop: crop ?? null };
     }
+    case 'chartEdit':
+      return defined({
+        kind,
+        slide: slide(),
+        shape: o.string('shape', 16),
+        title: o.nullable('title', () => o.text('title', 1000).replace(/[\n\v\t]+/g, ' ')),
+        type: o.opt('type', () => o.choice('type', Object.keys(CHART_TYPES) as PptxChartType[])),
+        data: o.opt('data', () => parseChartData(o.object('data'))),
+      });
     case 'replaceAll':
       return { kind, query: parseFindQuery(o.object('query')), text: noObject(o.text('text')).replace(/\n/g, '\v') };
   }
+}
+
+// ----- charts -----
+
+const CHART_NS = 'http://schemas.openxmlformats.org/drawingml/2006/chart';
+/** The kinds of charts that can be changed into each other: plot element, direction, grouping. */
+const CHART_TYPES: Record<PptxChartType, readonly [plot: string, grouping?: string, dir?: string]> = {
+  column: ['c:barChart', 'clustered', 'col'],
+  columnStacked: ['c:barChart', 'stacked', 'col'],
+  bar: ['c:barChart', 'clustered', 'bar'],
+  barStacked: ['c:barChart', 'stacked', 'bar'],
+  line: ['c:lineChart', 'standard'],
+  area: ['c:areaChart', 'standard'],
+  areaStacked: ['c:areaChart', 'stacked'],
+  pie: ['c:pieChart'],
+  doughnut: ['c:doughnutChart'],
+};
+const CHART_AXES = ['c:catAx', 'c:valAx', 'c:dateAx', 'c:serAx'];
+const SER_ORDER = ['c:idx', 'c:order', 'c:tx', 'c:spPr', 'c:invertIfNegative', 'c:pictureOptions', 'c:marker', 'c:explosion', 'c:dPt', 'c:dLbls', 'c:trendline', 'c:errBars', 'c:cat', 'c:val', 'c:smooth', 'c:shape', 'c:extLst'];
+const MAX_CHART_ROWS = 500;
+const MAX_CHART_SERIES = 50;
+const MAX_CHART_CELLS = 3000;
+const IN_POWERPOINT = 'Change the numbers in PowerPoint.';
+
+/** Cells of the workbook a chart takes something from. */
+interface ChartRef {
+  /** The sheet as the formula writes it, with '!'. */
+  prefix: string;
+  sheet: string;
+  c1: number;
+  r1: number;
+  c2: number;
+  r2: number;
+}
+
+interface ChartCache {
+  ref?: ChartRef;
+  numeric: boolean;
+  format?: string;
+  points: Map<number, string>;
+}
+
+interface ChartSeriesNode {
+  node: XNode;
+  name: ChartCache;
+  cat: ChartCache;
+  val: ChartCache;
+}
+
+interface ChartModel {
+  part: string;
+  xml: string;
+  root: XNode;
+  chart: XNode;
+  plotArea: XNode;
+  plots: XNode[];
+  series: ChartSeriesNode[];
+}
+
+const columnNumber = (letters: string): number => [...letters].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0);
+const columnLetters = (n: number): string => (n > 26 ? columnLetters(Math.floor((n - 1) / 26)) : '') + String.fromCharCode(65 + ((n - 1) % 26));
+const range = (c1: number, r1: number, c2: number, r2: number, fixed = '$'): string => {
+  const at = (c: number, r: number): string => `${fixed}${columnLetters(c)}${fixed}${r}`;
+  return c1 === c2 && r1 === r2 ? at(c1, r1) : `${at(c1, r1)}:${at(c2, r2)}`;
+};
+
+function readChartRef(formula: string): ChartRef | undefined {
+  const m = /^((?:'((?:[^']|'')+)'|([^'!:(),\s]+))!)\$?([A-Z]{1,3})\$?(\d{1,7})(?::\$?([A-Z]{1,3})\$?(\d{1,7}))?$/.exec(formula.trim());
+  if (!m) return undefined;
+  const [c1, r1] = [columnNumber(m[4]), Number(m[5])];
+  return { prefix: m[1], sheet: m[2] ? m[2].replace(/''/g, "'") : m[3], c1, r1, c2: m[6] ? columnNumber(m[6]) : c1, r2: m[7] ? Number(m[7]) : r1 };
+}
+
+/** c:tx, c:cat or c:val: where it comes from and what the chart shows. */
+function readChartCache(xml: string, node: XNode | undefined): ChartCache {
+  const ref = node?.kids.find((k) => k.name === 'c:strRef' || k.name === 'c:numRef');
+  const f = kid(ref, 'c:f');
+  const cache = ref?.kids.find((k) => k.name === 'c:strCache' || k.name === 'c:numCache');
+  const inner = (n: XNode | undefined): string => (n ? decodeXml(xml.slice(n.openEnd, n.closeStart)) : '');
+  const format = inner(kid(cache, 'c:formatCode'));
+  return {
+    ...(f ? { ref: readChartRef(inner(f)) } : {}),
+    numeric: ref?.name === 'c:numRef',
+    ...(format ? { format } : {}),
+    points: new Map((cache?.kids ?? []).filter((k) => k.name === 'c:pt').map((k) => [Number(attrsAt(xml, k).idx), inner(kid(k, 'c:v'))])),
+  };
+}
+
+function readChartModel(part: string, xml: string, root: XNode): ChartModel | undefined {
+  const chart = kid(root, 'c:chart');
+  const plotArea = kid(chart, 'c:plotArea');
+  if (root.name !== 'c:chartSpace' || attrsAt(xml, root)['xmlns:c'] !== CHART_NS || !chart || !plotArea) return undefined;
+  const plots = plotArea.kids.filter((k) => /^c:\w+Chart$/.test(k.name));
+  const series = plots.flatMap((p) => p.kids.filter((k) => k.name === 'c:ser')).map((node) => ({
+    node,
+    name: readChartCache(xml, kid(node, 'c:tx')),
+    cat: readChartCache(xml, kid(node, 'c:cat')),
+    val: readChartCache(xml, kid(node, 'c:val')),
+  }));
+  return { part, xml, root, chart, plotArea, plots, series };
+}
+
+const valueAt = (xml: string, node: XNode | undefined, name: string): string | undefined => attrsAt(xml, kid(node, name)).val;
+
+function chartType({ xml, plots }: ChartModel): PptxChartType | null {
+  if (plots.length !== 1) return null;
+  const [plot] = plots;
+  const grouping = valueAt(xml, plot, 'c:grouping') ?? (plot.name === 'c:barChart' ? 'clustered' : 'standard');
+  return (Object.keys(CHART_TYPES) as PptxChartType[]).find((type) => {
+    const [name, group, dir] = CHART_TYPES[type];
+    return name === plot.name && (!group || group === grouping) && (!dir || dir === (valueAt(xml, plot, 'c:barDir') ?? 'col'));
+  }) ?? null;
+}
+
+/** Why the kind of the chart cannot be changed without a loss. */
+function chartTypeLock({ xml, plots, series }: ChartModel): string | undefined {
+  if (plots.length !== 1) return 'This chart has more than one kind of chart in it. Its type stays.';
+  if (!Object.values(CHART_TYPES).some(([name]) => name === plots[0].name)) return 'This kind of chart (3D, scatter, radar, …) keeps its type here.';
+  if (kid(kid(plots[0].parent, 'c:dateAx'), 'c:axId')) return 'This chart has a date axis. Its type stays.';
+  if (series.some((s) => s.node.kids.some((k) => k.name === 'c:trendline' || k.name === 'c:errBars'))) return 'This chart has trend lines or error bars that would be lost. Its type stays.';
+  return /<c:pivotSource\b/.test(xml) ? 'This chart belongs to a pivot table. Its type stays.' : undefined;
+}
+
+/** The cells of a chart in the usual layout: names in the first row, categories in the first column, one column per series. */
+interface ChartArea {
+  prefix: string;
+  sheet: string;
+  /** The column of the categories and the row of the names. */
+  col: number;
+  row: number;
+  rows: number;
+  columns: number;
+}
+
+/** Refused with a reason when the numbers are not simple enough to be written back safely. */
+function chartArea(model: ChartModel): ChartArea {
+  const { xml, plots, series } = model;
+  const no = (reason: string): EngineRefusal => blocked(`${reason} ${IN_POWERPOINT}`);
+  if (plots.length !== 1 || !['c:barChart', 'c:lineChart', 'c:areaChart', 'c:pieChart', 'c:doughnutChart'].includes(plots[0].name)) throw no('FileStudio changes the numbers of column, bar, line, area, pie and doughnut charts only.');
+  if (/<c:(?:pivotSource|multiLvlStrRef|numLit|strLit|errBars)\b|<c15:(?:filtered\w+|datalabelsRange|fullRef)\b/.test(xml)) throw no('This chart has filters, category levels, error bars or labels from cells.');
+  if (series.length === 0) throw no('This chart has no numbers yet.');
+  const first = series[0];
+  const { ref } = first.val;
+  if (!ref || !first.cat.ref) throw no('The numbers of this chart are not in the usual places of its workbook.');
+  if (kid(plots[0].parent, 'c:dateAx') || (first.cat.numeric && first.cat.format && first.cat.format !== 'General')) throw no('The categories of this chart are dates or formatted numbers.');
+  const area: ChartArea = { prefix: ref.prefix, sheet: ref.sheet, col: ref.c1 - 1, row: ref.r1 - 1, rows: ref.r2 - ref.r1 + 1, columns: series.length };
+  const is = (r: ChartRef | undefined, c1: number, r1: number, r2: number): boolean => !!r && r.sheet === area.sheet && r.c1 === c1 && r.c2 === c1 && r.r1 === r1 && r.r2 === r2;
+  const usual = area.col >= 1 && area.row >= 1 && series.every((s, i) =>
+    is(s.name.ref, area.col + 1 + i, area.row, area.row) && is(s.val.ref, area.col + 1 + i, area.row + 1, area.row + area.rows) && is(s.cat.ref, area.col, area.row + 1, area.row + area.rows));
+  if (!usual) throw no('The numbers of this chart are not in the usual places of its workbook.');
+  if (area.rows > MAX_CHART_ROWS || area.columns > MAX_CHART_SERIES || area.rows * area.columns > MAX_CHART_CELLS) throw no('This chart has too many numbers to be changed here.');
+  return area;
+}
+
+function chartData({ series }: ChartModel): PptxChartData {
+  const points = (c: ChartCache): number => (c.ref ? Math.max(c.ref.r2 - c.ref.r1, c.ref.c2 - c.ref.c1) + 1 : 0);
+  const count = Math.min(MAX_CHART_ROWS, Math.max(0, ...series.map((s) => Math.max(points(s.val), points(s.cat)))));
+  const rows = [...Array(count).keys()];
+  return {
+    categories: rows.map((i) => series[0]?.cat.points.get(i) ?? ''),
+    series: series.slice(0, MAX_CHART_SERIES).map((s) => ({
+      name: s.name.points.get(0) ?? '',
+      values: rows.map((i) => {
+        const text = s.val.points.get(i);
+        const value = text === undefined || text.trim() === '' ? NaN : Number(text);
+        return Number.isFinite(value) ? value : null;
+      }),
+    })),
+  };
+}
+
+/** The text of the title; null = none, undefined = the automatic one. */
+function chartTitle({ xml, chart }: ChartModel): string | null | undefined {
+  const title = kid(chart, 'c:title');
+  if (!title) return null;
+  const tx = kid(title, 'c:tx');
+  if (!tx) return undefined;
+  const rich = kid(tx, 'c:rich');
+  return rich ? paragraphs(src(xml, rich)).join(' ') : readChartCache(xml, tx).points.get(0) ?? '';
+}
+
+function withChartTitle(model: ChartModel, text: string | null): string {
+  const { xml, chart } = model;
+  const old = kid(chart, 'c:title');
+  const edits: Splice[] = [];
+  const auto = kid(chart, 'c:autoTitleDeleted');
+  const flag = `<c:autoTitleDeleted val="${text === null ? 1 : 0}"/>`;
+  if (auto) edits.push({ start: auto.start, end: auto.end, text: flag });
+  else edits.push(insertInto(xml, chart, flag, chart.kids.find((k) => k !== old)));
+  if (text === null) {
+    if (old) edits.push({ start: old.start, end: old.end, text: '' });
+    return splice(xml, edits);
+  }
+  const rich = path(old, 'c:tx', 'c:rich');
+  const p = kid(rich, 'a:p');
+  const run = p && [...walkNodes(p)].find((n) => n.name === 'a:rPr');
+  const pPr = src(xml, kid(p, 'a:pPr')) || '<a:pPr><a:defRPr/></a:pPr>';
+  const para = `<a:p>${pPr}<a:r>${src(xml, run) || '<a:rPr lang="en-US"/>'}<a:t>${escText(text)}</a:t></a:r></a:p>`;
+  if (rich && p) {
+    const all = rich.kids.filter((k) => k.name === 'a:p');
+    edits.push({ start: p.start, end: all[all.length - 1].end, text: para });
+  } else {
+    const tx = `<c:tx><c:rich><a:bodyPr/><a:lstStyle/>${para}</c:rich></c:tx>`;
+    const oldTx = kid(old, 'c:tx');
+    if (oldTx) edits.push({ start: oldTx.start, end: oldTx.end, text: tx });
+    else if (old) edits.push(insertInto(xml, old, tx, old.kids[0]));
+    else edits.push({ start: chart.openEnd, end: chart.openEnd, text: `<c:title>${tx}<c:overlay val="0"/></c:title>` });
+  }
+  return splice(xml, edits.sort((a, b) => a.start - b.start));
+}
+
+/** The chart with other names, categories and numbers; the look of each series stays. */
+function withChartData(model: ChartModel, area: ChartArea, data: PptxChartData): string {
+  const { xml, series } = model;
+  const rows = data.categories.length;
+  const [top, bottom] = [area.row + 1, area.row + rows];
+  const points = (values: ReadonlyArray<string | number | null>): string =>
+    `<c:ptCount val="${values.length}"/>${values.map((v, i) => (v === null || v === '' ? '' : `<c:pt idx="${i}"><c:v>${escText(String(v))}</c:v></c:pt>`)).join('')}`;
+  const formula = (c: number, r1: number, r2: number): string => `<c:f>${escText(area.prefix + range(c, r1, c, r2))}</c:f>`;
+  const strings = (c: number, r1: number, r2: number, values: readonly string[]): string => `<c:strRef>${formula(c, r1, r2)}<c:strCache>${points(values)}</c:strCache></c:strRef>`;
+  const numbers = (c: number, values: ReadonlyArray<string | number | null>, format = 'General'): string =>
+    `<c:numRef>${formula(c, top, bottom)}<c:numCache><c:formatCode>${escText(format)}</c:formatCode>${points(values)}</c:numCache></c:numRef>`;
+  const areNumbers = series[0].cat.numeric && data.categories.every(isNumberText);
+  const cat = `<c:cat>${areNumbers ? numbers(area.col, data.categories.map(Number)) : strings(area.col, top, bottom, data.categories)}</c:cat>`;
+  const next = (name: string): number => Math.max(...series.map((s) => Number(valueAt(xml, s.node, name)) || 0));
+  const [idx, order] = [next('c:idx'), next('c:order')];
+  const out = data.series.map((s, i): string => {
+    const base = series[Math.min(i, series.length - 1)];
+    const added = i - series.length + 1;
+    const el = new XEl(src(xml, base.node));
+    if (added > 0) {
+      el.remove('c:extLst', 'c:dPt', 'c:idx', 'c:order');
+      const color = `<a:schemeClr val="accent${(i % 6) + 1}"/>`;
+      for (const k of el.kids) if (k.name === 'c:spPr' || k.name === 'c:marker') k.xml = k.xml.replace(/<a:(srgbClr|schemeClr)\b[^>]*?(?:\/>|>[\s\S]*?<\/a:\1>)/g, color);
+      el.add(`<c:idx val="${idx + added}"/>`, SER_ORDER).add(`<c:order val="${order + added}"/>`, SER_ORDER);
+    } else {
+      // Points that are not there any more.
+      const isGone = (text: string): boolean => Number(firstTagAttrs(text, 'c:idx').val) >= rows;
+      for (let k = el.kids.length - 1; k >= 0; k--) if (el.kids[k].name === 'c:dPt' && isGone(el.kids[k].xml)) el.kids.splice(k, 1);
+      const labels = el.kids.find((k) => k.name === 'c:dLbls');
+      if (labels) labels.xml = labels.xml.replace(/<c:dLbl>[\s\S]*?<\/c:dLbl>/g, (label) => (isGone(label) ? '' : label));
+    }
+    el.remove('c:tx', 'c:cat', 'c:val');
+    el.add(`<c:tx>${strings(area.col + 1 + i, area.row, area.row, [s.name])}</c:tx>`, SER_ORDER);
+    el.add(cat, SER_ORDER).add(`<c:val>${numbers(area.col + 1 + i, s.values, base.val.format)}</c:val>`, SER_ORDER);
+    return el.toString();
+  });
+  return splice(xml, [{ start: series[0].node.start, end: series[series.length - 1].node.end, text: out.join('') }]);
+}
+
+const isNumberText = (text: string): boolean => /^-?\d+(?:\.\d+)?$/.test(text);
+
+/** The colour a series is drawn in. */
+function seriesFill(xml: string, ser: XNode): string | undefined {
+  const spPr = kid(ser, 'c:spPr');
+  return src(xml, kid(spPr, 'a:solidFill') ?? path(spPr, 'a:ln', 'a:solidFill')) || undefined;
+}
+
+function withChartType(model: ChartModel, type: PptxChartType): string {
+  const { xml, plotArea, plots, series } = model;
+  const [plot] = plots;
+  const [name, grouping, dir] = CHART_TYPES[type];
+  const round = !grouping;
+  const wasRound = !plotArea.kids.some((k) => CHART_AXES.includes(k.name));
+  const labelsFor = (labels: string): string => {
+    // Text of labels in a slice is often white: next to a bar or line nobody would see it.
+    const text = wasRound && !round ? labels.replace(/<c:txPr>[\s\S]*?<\/c:txPr>/g, '') : labels;
+    const plain = text.replace(/<c:(?:dLblPos|leaderLines|showLeaderLines)\b[^>]*?(?:\/>|>[\s\S]*?<\/c:leaderLines>)/g, '');
+    if (round || !/<c:showPercent\s+val="1"/.test(plain)) return plain;
+    return plain.replace(/(<c:showPercent\s+val=)"1"/g, '$1"0"').replace(/(<c:showVal\s+val=)"0"/g, '$1"1"');
+  };
+  const same = plot.name === name;
+  const stacked = grouping === 'stacked';
+  const list = series.map(({ node }, i): string => {
+    const el = new XEl(src(xml, node));
+    if (same) {
+      // (Labels outside the end of a bar are not allowed in stacked bars.)
+      if (stacked) for (const k of el.kids) if (k.name === 'c:dLbls') k.xml = labelsFor(k.xml);
+      return el.toString();
+    }
+    const fill = (!wasRound && seriesFill(xml, node)) || solidFill(`accent${(i % 6) + 1}`);
+    el.remove('c:spPr', 'c:invertIfNegative', 'c:pictureOptions', 'c:marker', 'c:explosion', 'c:dPt', 'c:smooth', 'c:shape', 'c:extLst');
+    for (const k of el.kids) if (k.name === 'c:dLbls') k.xml = labelsFor(k.xml);
+    if (name === 'c:lineChart') {
+      el.add(`<c:spPr><a:ln w="28575" cap="rnd">${fill}<a:round/></a:ln></c:spPr>`, SER_ORDER).add('<c:marker><c:symbol val="none"/></c:marker>', SER_ORDER).add('<c:smooth val="0"/>', SER_ORDER);
+    } else if (!round) {
+      el.add(`<c:spPr>${fill}</c:spPr>`, SER_ORDER);
+      if (name === 'c:barChart') el.add('<c:invertIfNegative val="0"/>', SER_ORDER);
+    }
+    return el.toString();
+  });
+  const labels = kid(plot, 'c:dLbls');
+  const ids = plot.kids.filter((k) => k.name === 'c:axId').map((k) => attrsAt(xml, k).val);
+  const [catId, valId] = ids.length >= 2 ? ids : ['500000001', '500000002'];
+  const gap = valueAt(xml, plot, 'c:gapWidth') ?? '150';
+  const overlap = stacked ? '100' : valueAt(xml, plot, 'c:grouping') === 'clustered' ? valueAt(xml, plot, 'c:overlap') : undefined;
+  const made =
+    `<${name}>${dir ? `<c:barDir val="${dir}"/>` : ''}${grouping ? `<c:grouping val="${grouping}"/>` : ''}<c:varyColors val="${round ? 1 : 0}"/>${list.join('')}${labels ? labelsFor(src(xml, labels)) : ''}` +
+    (name === 'c:barChart' ? `<c:gapWidth val="${gap}"/>${overlap ? `<c:overlap val="${overlap}"/>` : ''}` : '') +
+    (name === 'c:lineChart' ? '<c:marker val="1"/>' : '') +
+    (round ? `<c:firstSliceAng val="0"/>${name === 'c:doughnutChart' ? '<c:holeSize val="50"/>' : ''}` : `<c:axId val="${catId}"/><c:axId val="${valId}"/>`) +
+    `</${name}>`;
+  const edits: Splice[] = [{ start: plot.start, end: plot.end, text: made }];
+  const flat = dir === 'bar';
+  const between = name === 'c:areaChart' ? 'midCat' : 'between';
+  const axes = plotArea.kids.filter((k) => CHART_AXES.includes(k.name));
+  if (round) edits.push(...axes.map((k) => ({ start: k.start, end: k.end, text: '' })));
+  else if (axes.length === 0) {
+    const axis = (kind: string, id: string, other: string, pos: string, more: string, rest: string): string =>
+      `<c:${kind}><c:axId val="${id}"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="${pos}"/>${more}<c:numFmt formatCode="General" sourceLinked="1"/>` +
+      `<c:majorTickMark val="none"/><c:minorTickMark val="none"/><c:tickLblPos val="nextTo"/><c:spPr><a:ln w="9525"><a:solidFill><a:srgbClr val="D9D9D9"/></a:solidFill></a:ln></c:spPr><c:crossAx val="${other}"/><c:crosses val="autoZero"/>${rest}</c:${kind}>`;
+    edits[0].text +=
+      axis('catAx', catId, valId, flat ? 'l' : 'b', '', '<c:auto val="1"/><c:lblAlgn val="ctr"/><c:lblOffset val="100"/><c:noMultiLvlLbl val="0"/>') +
+      axis('valAx', valId, catId, flat ? 'b' : 'l', '<c:majorGridlines><c:spPr><a:ln w="9525"><a:solidFill><a:srgbClr val="D9D9D9"/></a:solidFill></a:ln></c:spPr></c:majorGridlines>', `<c:crossBetween val="${between}"/>`);
+  } else {
+    const wasFlat = valueAt(xml, plot, 'c:barDir') === 'bar';
+    const turn: Record<string, string> = { l: 'b', b: 'l', r: 't', t: 'r' };
+    for (const ax of axes) {
+      const pos = kid(ax, 'c:axPos');
+      const old = attrsAt(xml, pos).val;
+      if (pos && flat !== wasFlat) edits.push({ start: pos.start, end: pos.end, text: `<c:axPos val="${turn[old] ?? old}"/>` });
+      const cross = kid(ax, 'c:crossBetween');
+      if (cross && !same) edits.push({ start: cross.start, end: cross.end, text: `<c:crossBetween val="${between}"/>` });
+    }
+  }
+  return splice(xml, edits);
+}
+
+// ----- the workbook of a chart -----
+
+interface ChartSheet {
+  zip: ZipPackage;
+  /** Part name of the sheet, its text and the shared strings. */
+  part: string;
+  xml: string;
+  root: XNode;
+  strings: string[];
+  table?: { part: string; xml: string; root: XNode };
+}
+
+type CellValue = string | number | null;
+
+const xlsxText = async (zip: ZipPackage, name: string): Promise<string | undefined> => {
+  const entry = zip.get(name);
+  return entry && deckDecoder.decode(await readEntry(zip, entry));
+};
+
+/** Text of a string item (a:si / is): its runs together, without the phonetic ones. */
+const itemText = (xml: string, node: XNode): string =>
+  node.kids.flatMap((k) => (k.name === 't' ? [k] : k.name === 'r' ? k.kids.filter((x) => x.name === 't') : [])).map((t) => decodeXml(xml.slice(t.openEnd, t.closeStart))).join('');
+
+async function openChartSheet(data: Uint8Array, area: ChartArea): Promise<ChartSheet> {
+  const no = (reason: string): EngineRefusal => blocked(`${reason} ${IN_POWERPOINT}`);
+  try {
+    const zip = parseZip(data);
+    if (zip.entries.some((e) => /^_xmlsignatures\/|vbaproject\.bin$/i.test(e.name))) throw no('The workbook of this chart has macros or a signature.');
+    const book = (await xlsxText(zip, 'xl/workbook.xml')) ?? '';
+    const rels = readRels('xl/workbook.xml', (await xlsxText(zip, 'xl/_rels/workbook.xml.rels')) ?? '');
+    const sheet = [...book.matchAll(/<sheet\s[^>]*>/g)].map((m) => attrsOf(m[0])).find((a) => a.name === area.sheet);
+    const part = sheet && rels.find((r) => r.id === sheet['r:id'] && r.type === 'worksheet')?.target;
+    const xml = part && (await xlsxText(zip, part));
+    if (!part || !xml) throw no('The sheet with the numbers is not in the workbook of this chart.');
+    const root = parseXmlTree(xml);
+    if (root.name !== 'worksheet' || !kid(root, 'sheetData')) throw no('The workbook of this chart is written in a way FileStudio does not change.');
+    for (const e of zip.entries) {
+      if (/^xl\/worksheets\/[^/]+\.xml$/i.test(e.name) && /<f[\s>/]/.test((await xlsxText(zip, e.name)) ?? '')) throw no('The workbook of this chart has formulas.');
+    }
+    if (kid(root, 'mergeCells')) throw no('The sheet with the numbers has merged cells.');
+    const shared = await xlsxText(zip, 'xl/sharedStrings.xml');
+    const strings = shared ? parseXmlTree(shared).kids.filter((k) => k.name === 'si').map((k) => itemText(shared, k)) : [];
+    const slash = part.lastIndexOf('/');
+    const tables = readRels(part, (await xlsxText(zip, `${part.slice(0, slash)}/_rels${part.slice(slash)}.rels`)) ?? '').filter((r) => r.type === 'table');
+    let table: ChartSheet['table'];
+    if (tables.length > 0) {
+      const tableXml = await xlsxText(zip, tables[0].target);
+      const tableRoot = tableXml ? parseXmlTree(tableXml) : undefined;
+      const a = attrsAt(tableXml ?? '', tableRoot);
+      if (tables.length > 1 || !tableXml || tableRoot?.name !== 'table' || a.ref !== range(area.col, area.row, area.col + area.columns, area.row + area.rows, '') || (a.headerRowCount ?? '1') !== '1' || Number(a.totalsRowCount) > 0) {
+        throw no('The table in the workbook of this chart has other cells than the chart.');
+      }
+      if (kid(tableRoot, 'sortState') || kid(tableRoot, 'autoFilter')?.kids.some((k) => k.kids.length > 0)) throw no('The table in the workbook of this chart is sorted or filtered.');
+      table = { part: tables[0].target, xml: tableXml, root: tableRoot };
+    }
+    return { zip, part, xml, root, strings, ...(table ? { table } : {}) };
+  } catch (err) {
+    if (err instanceof EngineRefusal) throw err;
+    throw no('The workbook of this chart could not be read.');
+  }
+}
+
+/** The cells of a sheet by row and column. */
+function chartCells({ xml, root, strings }: ChartSheet): { rows: Map<number, XNode>; cells: Map<string, XNode>; value(r: number, c: number): CellValue } {
+  const rows = new Map<number, XNode>();
+  const cells = new Map<string, XNode>();
+  for (const row of kid(root, 'sheetData')!.kids) {
+    const r = Number(attrsAt(xml, row).r);
+    if (!(r > 0)) throw blocked(`The workbook of this chart is written in a way FileStudio does not change. ${IN_POWERPOINT}`);
+    rows.set(r, row);
+    for (const cell of row.kids) {
+      const ref = attrsAt(xml, cell).r;
+      if (!ref) throw blocked(`The workbook of this chart is written in a way FileStudio does not change. ${IN_POWERPOINT}`);
+      cells.set(`${r} ${columnNumber(ref.replace(/\d+$/, ''))}`, cell);
+    }
+  }
+  return {
+    rows,
+    cells,
+    value: (r, c) => {
+      const cell = cells.get(`${r} ${c}`);
+      if (!cell) return null;
+      const v = kid(cell, 'v');
+      const text = v ? decodeXml(xml.slice(v.openEnd, v.closeStart)) : '';
+      const { t } = attrsAt(xml, cell);
+      if (t === 'inlineStr') return itemText(xml, kid(cell, 'is') ?? cell);
+      if (!v) return null;
+      return t === 's' ? strings[Number(text)] ?? '' : t && t !== 'n' ? text : Number(text);
+    },
+  };
+}
+
+const chartValues = (data: PptxChartData): CellValue[][] => [
+  [null, ...data.series.map((s) => s.name)],
+  ...data.categories.map((name, i): CellValue[] => [name || null, ...data.series.map((s) => s.values[i])]),
+];
+
+const sameCell = (a: CellValue, b: CellValue): boolean =>
+  a === b || (a ?? '') === (b ?? '') || (typeof a === 'number' && typeof b === 'number' ? Math.abs(a - b) <= Math.abs(a) * 1e-12 : typeof a !== typeof b && a !== null && b !== null && String(a) === String(b));
+
+/** The chart shows what is in the workbook: only then its numbers can be offered for a change. */
+function checkChartSheet(sheet: ChartSheet, area: ChartArea, data: PptxChartData): void {
+  const { value } = chartCells(sheet);
+  const differs = chartValues(data).some((row, i) => row.some((v, j) => (i > 0 || j > 0) && !sameCell(v, value(area.row + i, area.col + j))));
+  if (differs) throw blocked(`The chart shows other numbers than its workbook. ${IN_POWERPOINT}`);
+}
+
+/** The workbook with the new names, categories and numbers. */
+async function withSheetData(sheet: ChartSheet, area: ChartArea, data: PptxChartData): Promise<Uint8Array> {
+  const { xml, root } = sheet;
+  const { rows, cells, value } = chartCells(sheet);
+  const want = chartValues(data);
+  const height = Math.max(want.length, area.rows + 1);
+  const width = Math.max(want[0].length, area.columns + 1);
+  const edits: Splice[] = [];
+  const sheetData = kid(root, 'sheetData')!;
+  const styleOf = (r: number, c: number): string | undefined => {
+    const own = cells.get(`${r} ${c}`) ?? cells.get(`${Math.min(r, area.row + area.rows)} ${Math.min(c, area.col + area.columns)}`);
+    return own && attrsAt(xml, own).s;
+  };
+  for (let i = 0; i < height; i++) {
+    const r = area.row + i;
+    const row = rows.get(r);
+    const added: Array<{ c: number; text: string }> = [];
+    for (let j = i === 0 ? 1 : 0; j < width; j++) {
+      const c = area.col + j;
+      const cell = cells.get(`${r} ${c}`);
+      const now = value(r, c);
+      const next = want[i]?.[j] ?? null;
+      const isNew = i > area.rows || j > area.columns;
+      if (isNew && now !== null && now !== '') throw blocked(`The sheet of this chart has other cells where the new numbers would go. ${IN_POWERPOINT}`);
+      if (next === null ? now === null : now === next) continue;
+      const open = withAttrs('<c>', { r: `${columnLetters(c)}${r}`, s: styleOf(r, c), t: typeof next === 'string' ? 'inlineStr' : undefined });
+      const text = next === null ? `${open.slice(0, -1)}/>` : `${open}${typeof next === 'string' ? `<is><t xml:space="preserve">${escText(next)}</t></is>` : `<v>${next}</v>`}</c>`;
+      if (cell) edits.push({ start: cell.start, end: cell.end, text });
+      else if (next !== null) added.push({ c, text });
+    }
+    if (added.length === 0) continue;
+    if (!row) {
+      const before = [...rows].filter(([n]) => n > r).sort(([a], [b]) => a - b)[0]?.[1];
+      edits.push(insertInto(xml, sheetData, `<row r="${r}">${added.map((x) => x.text).join('')}</row>`, before));
+      continue;
+    }
+    const columnOf = (cell: XNode): number => columnNumber(attrsAt(xml, cell).r.replace(/\d+$/, ''));
+    if (isSelfClosed(row)) edits.push({ start: row.start, end: row.end, text: `${withAttrs(`${openTagBody(src(xml, row))}>`, { spans: null })}${added.map((x) => x.text).join('')}</row>` });
+    else {
+      edits.push({ start: row.start, end: row.openEnd, text: withAttrs(xml.slice(row.start, row.openEnd), { spans: null }) });
+      const places = new Map<XNode | undefined, string>();
+      for (const { c, text } of added) {
+        const before = row.kids.find((k) => columnOf(k) > c);
+        places.set(before, (places.get(before) ?? '') + text);
+      }
+      for (const [before, text] of places) edits.push(insertInto(xml, row, text, before));
+    }
+  }
+  const [right, bottom] = [area.col + want[0].length - 1, area.row + want.length - 1];
+  const dimension = kid(root, 'dimension');
+  const old = dimension && readChartRef(`x!${attrsAt(xml, dimension).ref}`);
+  if (dimension && old && (old.c2 < right || old.r2 < bottom)) {
+    edits.push({ start: dimension.start, end: dimension.openEnd, text: withAttrs(xml.slice(dimension.start, dimension.openEnd), { ref: range(old.c1, old.r1, Math.max(old.c2, right), Math.max(old.r2, bottom), '') }) });
+  }
+  const changes = new Map<string, readonly Uint8Array[]>();
+  if (edits.length > 0) changes.set(sheet.part, [Buffer.from(splice(xml, edits), 'utf8')]);
+  if (sheet.table) {
+    const { table } = sheet;
+    const ref = range(area.col, area.row, right, bottom, '');
+    const columns = kid(table.root, 'tableColumns')!;
+    const have = columns.kids.filter((k) => k.name === 'tableColumn');
+    const corner = attrsAt(table.xml, have[0]).name ?? '';
+    if (data.series.some((s) => s.name.toLowerCase() === corner.toLowerCase())) throw blocked(`The name "${corner}" is used for the categories already. Choose another name.`);
+    let id = Math.max(...have.map((k) => Number(attrsAt(table.xml, k).id) || 0));
+    const list = data.series.map((s, i) => {
+      const own = have[i + 1];
+      return own ? `${withAttrs(table.xml.slice(own.start, own.openEnd), { name: s.name })}${table.xml.slice(own.openEnd, own.end)}` : withAttrs('<tableColumn/>', { id: ++id, name: s.name });
+    });
+    const filter = kid(table.root, 'autoFilter');
+    const tableEdits: Splice[] = [
+      { start: table.root.start, end: table.root.openEnd, text: withAttrs(table.xml.slice(table.root.start, table.root.openEnd), { ref }) },
+      { start: columns.start, end: columns.end, text: `<tableColumns count="${list.length + 1}">${src(table.xml, have[0])}${list.join('')}</tableColumns>` },
+      ...(filter ? [{ start: filter.start, end: filter.openEnd, text: withAttrs(table.xml.slice(filter.start, filter.openEnd), { ref }) }] : []),
+      ...(filter?.kids ?? []).filter((k) => Number(attrsAt(table.xml, k).colId) > list.length).map((k) => ({ start: k.start, end: k.end, text: '' })),
+    ];
+    const next = splice(table.xml, tableEdits);
+    if (next !== table.xml) changes.set(table.part, [Buffer.from(next, 'utf8')]);
+  }
+  return changes.size > 0 ? (await writeZip(sheet.zip, changes)).bytes : sheet.zip.buf;
 }
 
 // ----- the engine -----
@@ -4167,6 +4950,8 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   private lastSlides = '';
   /** What was copied last: the presentation as it was then, so a cut object can still be pasted. `shared`: its pictures that were put back. */
   private clip?: { id: string; parts: DeckParts; slide: string; shapes: string[]; shared: Map<string, string> };
+  /** The presentation slides are taken from. */
+  private source?: { id: string; parts: DeckParts };
   /** The file as it was opened. */
   private readonly original: DeckParts;
 
@@ -4231,7 +5016,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       width: (Number(size.cx) || 9144000) / EMU_PER_PT,
       height: (Number(size.cy) || 6858000) / EMU_PER_PT,
       slides: this.slideList(),
-      layouts: this.layouts().map((l) => ({ id: l.part, name: l.name, type: l.type })),
+      layouts: this.layoutList(),
       themeColors: Object.fromEntries(
         info ? ['tx1', 'bg1', 'tx2', 'bg2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink'].flatMap((name) => {
           const hex = schemeColor(name, { master: info.info, defaultStyle: '' });
@@ -4242,9 +5027,13 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     };
   }
 
+  private layoutList(): PptxEditModel['layouts'] {
+    return this.layouts().map((l) => ({ id: l.part, name: l.name, type: l.type }));
+  }
+
   async read(raw: Record<string, unknown>): Promise<unknown> {
     const o = new OpReader(raw);
-    switch (o.choice('kind', ['slide', 'text', 'notes', 'find', 'copy'])) {
+    switch (o.choice('kind', ['slide', 'text', 'notes', 'find', 'copy', 'link', 'source', 'sourceSlide', 'chart'])) {
       case 'slide':
         return this.slideView(o.string('slide'), new Set(o.has('known') ? o.strings('known') : []));
       case 'text': {
@@ -4256,6 +5045,18 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
         return { text: this.notesPlain(o.string('slide')) };
       case 'find':
         return this.find(parseFindQuery(o.object('query')));
+      case 'link':
+        return this.linkAt(parseTarget(o), o.pos('from'), o.pos('to'));
+      case 'chart':
+        return this.chartView(o.string('slide'), o.string('shape', 16));
+      case 'source':
+        return this.openSource(o.string('id', 64), o.bytes('data'));
+      case 'sourceSlide': {
+        const { parts } = this.sourceOf(o.string('source', 64));
+        const slide = o.string('slide');
+        if (!deckSlides(parts).some((s) => s.part === slide)) throw blocked(SLIDE_GONE);
+        return (await renderPptx(await slidePackage(parts, slide))).getSlide(0);
+      }
       case 'copy':
         return this.copyToClip(o.string('slide'), o.strings('shapes'), o.string('clip', 64));
     }
@@ -4289,10 +5090,10 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     return slide;
   }
 
-  private slideLock(part: string): string | undefined {
-    const xml = this.parts.text(part);
+  private slideLock(part: string, parts = this.parts): string | undefined {
+    const xml = parts.text(part);
     try {
-      const root = xml === undefined ? undefined : this.parts.tree(part);
+      const root = xml === undefined ? undefined : parts.tree(part);
       if (root && isKnownPml(xml!, 'p:sld', root) && path(root, 'p:cSld', 'p:spTree')) return undefined;
     } catch {
       // damaged
@@ -4315,26 +5116,26 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     });
   }
 
-  private masters(): string[] {
-    const xml = this.text(PRESENTATION);
-    const rels = this.parts.rels(PRESENTATION);
-    return (kid(this.parts.tree(PRESENTATION), 'p:sldMasterIdLst')?.kids ?? []).flatMap((k) => {
+  private masters(parts = this.parts): string[] {
+    const xml = parts.text(PRESENTATION)!;
+    const rels = parts.rels(PRESENTATION);
+    return (kid(parts.tree(PRESENTATION), 'p:sldMasterIdLst')?.kids ?? []).flatMap((k) => {
       const rel = rels.find((r) => r.id === attrsAt(xml, k)['r:id'] && !r.external);
-      return rel && this.parts.has(rel.target) ? [this.parts.realName(rel.target)] : [];
+      return rel && parts.has(rel.target) ? [parts.realName(rel.target)] : [];
     });
   }
 
   /** Layouts of every master in their order. */
-  private layouts(): Array<{ part: string; name: string; type: string; master: string }> {
-    return this.masters().flatMap((master) => {
-      const xml = this.parts.text(master);
+  private layouts(parts = this.parts): Array<{ part: string; name: string; type: string; master: string }> {
+    return this.masters(parts).flatMap((master) => {
+      const xml = parts.text(master);
       if (!xml) return [];
-      const rels = this.parts.rels(master);
+      const rels = parts.rels(master);
       const list = /<p:sldLayoutIdLst\b[\s\S]*?<\/p:sldLayoutIdLst>/.exec(xml)?.[0] ?? '';
       return [...list.matchAll(/<p:sldLayoutId\s[^>]*>/g)].flatMap((m) => {
         const rel = rels.find((r) => r.id === attrsOf(m[0])['r:id'] && !r.external);
-        const part = rel && this.parts.has(rel.target) ? this.parts.realName(rel.target) : undefined;
-        const layout = part && this.parts.text(part);
+        const part = rel && parts.has(rel.target) ? parts.realName(rel.target) : undefined;
+        const layout = part && parts.text(part);
         if (!part || !layout) return [];
         return [{ part, master, name: firstTagAttrs(layout, 'p:cSld').name ?? '', type: firstTagAttrs(layout, 'p:sldLayout').type ?? 'cust' }];
       });
@@ -4461,6 +5262,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     const shapes = this.shapes(slide);
     const { xml } = shapes;
     const video = 'Video and sound are not edited here.';
+    let rels: Relationship[] | undefined;
     return shapes.list.map((s): PptxShapeInfo => {
       const { node } = s;
       const c = attrsAt(xml, s.cNvPr);
@@ -4501,7 +5303,12 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
         const color = (owner: XNode | undefined): PptxColor | undefined => (kid(owner, 'a:noFill') ? 'none' : plainColor(src(xml, kid(owner, 'a:solidFill'))));
         const ln = kid(spPr, 'a:ln');
         const width = Number(attrsAt(xml, ln).w);
-        Object.assign(info, defined({ fill: color(spPr), line: color(ln), lineWidth: width > 0 ? width / EMU_PER_PT : undefined }));
+        Object.assign(info, defined({ fill: color(spPr), line: color(ln), lineWidth: width > 0 ? width / EMU_PER_PT : undefined }), info.style ? readLook(xml, node) : {});
+      }
+      if (canLink(s)) {
+        info.canLink = true;
+        const click = kid(s.cNvPr, 'a:hlinkClick');
+        if (click) info.link = readLink(src(xml, click), (rels ??= this.parts.rels(slide)));
       }
       const crop = node.name === 'p:pic' ? cropOf(xml, node) : undefined;
       if (crop) info.crop = crop;
@@ -4618,6 +5425,9 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
         this.editText(op, (xml, body, ctx) => styleParagraphs(xml, body, from ?? 0, to ?? from ?? body.kids.filter((k) => k.name === 'a:p').length - 1, op.style, ctx().chain));
         return { label: 'Format Paragraph', select: { slide: op.slide, shapes: [op.shape] } };
       }
+      case 'link':
+        this.setLink(op);
+        return { label: op.link ? 'Link' : 'Remove Link', select: { slide: op.slide, shapes: [op.shape] } };
       case 'notes':
         this.setNotes(op.slide, op.was === undefined ? op.text : mergeText(op.was, this.notesPlain(op.slide), op.text));
         return { label: 'Edit Notes' };
@@ -4625,6 +5435,8 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
         return { label: 'Add Slide', select: { slide: this.addSlide(op.after, op.layout), shapes: [] } };
       case 'slideDuplicate':
         return { label: 'Duplicate Slide', select: { slide: await this.duplicateSlides(op.slides), shapes: [] } };
+      case 'slideImport':
+        return { label: 'Insert Slides', select: { slide: await this.importSlides(op), shapes: [] } };
       case 'slideDelete':
         this.deleteSlides(op.slides);
         return { label: 'Delete Slide' };
@@ -4674,6 +5486,8 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       case 'shapeStyle':
         this.styleShapes(op);
         return { label: 'Format Object', select: { slide: op.slide, shapes: op.shapes } };
+      case 'tableCreate':
+        return { label: 'Insert Table', select: { slide: op.slide, shapes: [this.createTable(op)] } };
       case 'tableInsert':
       case 'tableDelete':
         this.editTable(op);
@@ -4703,6 +5517,9 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       case 'pictureCrop':
         this.cropPicture(op);
         return { label: 'Crop Picture', select: { slide: op.slide, shapes: [op.shape] } };
+      case 'chartEdit':
+        await this.editChart(op);
+        return { label: 'Edit Chart', select: { slide: op.slide, shapes: [op.shape] } };
       case 'replaceAll':
         this.replaceAll(op.query, op.text);
         return { label: 'Replace All' };
@@ -4772,6 +5589,86 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     this.parts.set(target.slide, splice(xml, [...kept, ...removed]));
   }
 
+  /** The link at a place (then from..to is the whole link) or in a range of a text. */
+  private linkAt(target: PptxTextTarget, from: PptxTextPos, to: PptxTextPos): { link: PptxLinkInfo | null; from: PptxTextPos; to: PptxTextPos } {
+    const { xml, body } = this.textBody(target);
+    const nodes = body.kids.filter((k) => k.name === 'a:p');
+    const rels = this.parts.rels(target.slide);
+    const paras = new Map<number, TextPara>();
+    const para = (i: number): TextPara => paras.get(i) ?? paras.set(i, readPara(xml, nodes[i])).get(i)!;
+    for (const pos of [from, to]) checkPos(nodes, (i) => para(i).text, pos);
+    const clickOf = (piece: TextPiece): string => /<a:hlinkClick\b[^>]*>/.exec(piece.rPr)?.[0] ?? '';
+    const key = (piece: TextPiece): string => JSON.stringify(clickOf(piece) && readLink(clickOf(piece), rels));
+    const isCaret = from[0] === to[0] && from[1] === to[1];
+    for (let i = from[0]; i <= to[0]; i++) {
+      const { pieces, text } = para(i);
+      const [a, b] = [i === from[0] ? from[1] : 0, i === to[0] ? to[1] : text.length];
+      let pos = 0;
+      for (const [n, piece] of pieces.entries()) {
+        const end = pos + piece.text.length;
+        if (clickOf(piece) && (isCaret ? pos <= a && a <= end : pos < b && end > a)) {
+          const link = readLink(clickOf(piece), rels);
+          if (!isCaret) return { link, from, to };
+          let [first, last] = [n, n];
+          while (first > 0 && key(pieces[first - 1]) === key(piece)) first--;
+          while (last < pieces.length - 1 && key(pieces[last + 1]) === key(piece)) last++;
+          const start = paraText(pieces.slice(0, first)).length;
+          return { link, from: [i, start], to: [i, start + paraText(pieces.slice(first, last + 1)).length] };
+        }
+        pos = end;
+      }
+    }
+    return { link: null, from, to };
+  }
+
+  private setLink(op: Extract<PptxEditOp, { kind: 'link' }>): void {
+    if (op.link && 'slide' in op.link) this.slide(op.link.slide);
+    this.edit(op.slide);
+    /** The new element; its relationship is made with it. */
+    const make = (): string => {
+      const { link } = op;
+      if (!link) return '';
+      if ('jump' in link) return `<a:hlinkClick r:id="" action="ppaction://hlinkshowjump?jump=${JUMPS[link.jump]}"/>`;
+      if ('url' in link) return `<a:hlinkClick r:id="${this.parts.addRel(op.slide, 'hyperlink', link.url, true)}"/>`;
+      const { part } = this.slide(link.slide);
+      const there = this.parts.rels(op.slide).find((r) => !r.external && r.type === 'slide' && r.target.toLowerCase() === part.toLowerCase());
+      return `<a:hlinkClick r:id="${there?.id ?? this.parts.addRel(op.slide, 'slide', part)}" action="ppaction://hlinksldjump"/>`;
+    };
+    if (!op.from || !op.to) {
+      const shapes = this.shapes(op.slide);
+      const { xml } = shapes;
+      const shape = this.shape(shapes, op.shape);
+      if (!canLink(shape)) throw blocked('This object cannot have a link here.');
+      const cNvPr = shape.cNvPr!;
+      const old = cNvPr.kids.filter((k) => k.name === 'a:hlinkClick' || (!op.link && k.name === 'a:hlinkHover'));
+      if (!op.link && old.length === 0) return;
+      const edits: Splice[] = old.map((k) => ({ start: k.start, end: k.end, text: '' }));
+      const text = make();
+      if (!text) this.parts.set(op.slide, splice(xml, edits));
+      else {
+        const without = splice(xml, edits);
+        const now = this.shape(readShapes(without, parseXmlTree(without)), op.shape).cNvPr!;
+        this.parts.set(op.slide, splice(without, [insertInto(without, now, text, now.kids[0])]));
+      }
+      this.pruneRels(op.slide, xml);
+      return;
+    }
+    const places = this.placesNow(op, op.from, op.to, op.text === undefined);
+    const from = places[0][0];
+    let to = places[places.length - 1][1];
+    if (op.text !== undefined) {
+      const { text } = op;
+      this.editText(op, (xml, body) => replaceInBody(xml, body, from, to, text));
+      to = [from[0], from[1] + text.length];
+    } else if (from[0] === to[0] && from[1] === to[1]) throw blocked('Select the text for the link first.');
+    const click = make();
+    this.editText(op, (xml, body) => changeRuns(xml, body, from, to, (rPr, name) => {
+      if (name !== 'a:rPr') return rPr;
+      const el = new XEl(rPr).remove('a:hlinkClick');
+      return (click ? el.add(click, RPR_ORDER) : el.remove('a:hlinkMouseOver')).toString();
+    }));
+  }
+
   /** Removes the relationships of `part` that `before` used and nothing uses any more, and the parts only they led to. */
   private pruneRels(part: string, before: string): void {
     const now = this.text(part);
@@ -4791,9 +5688,9 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
 
   // ----- notes -----
 
-  private notesBody(part: string): { xml: string; body: XNode } | undefined {
-    const xml = this.text(part);
-    const tree = path(this.parts.tree(part), 'p:cSld', 'p:spTree');
+  private notesBody(part: string, parts = this.parts): { xml: string; body: XNode } | undefined {
+    const xml = parts.text(part)!;
+    const tree = path(parts.tree(part), 'p:cSld', 'p:spTree');
     for (const node of tree?.kids ?? []) {
       const ph = node.name === 'p:sp' ? placeholderOf(node) : undefined;
       const body = kid(node, 'p:txBody');
@@ -4802,17 +5699,17 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     return undefined;
   }
 
-  private notesPlain(slide: string): string {
-    this.slide(slide);
-    const part = this.parts.relTarget(slide, 'notesSlide');
-    if (!part || !this.notesEditable(part)) return part ? notesText(this.parts.text(part) ?? '') : '';
-    const found = this.notesBody(part);
+  private notesPlain(slide: string, parts = this.parts): string {
+    if (parts === this.parts) this.slide(slide);
+    const part = parts.relTarget(slide, 'notesSlide');
+    if (!part || !this.notesEditable(part, parts)) return part ? notesText(parts.text(part) ?? '') : '';
+    const found = this.notesBody(part, parts);
     return found ? found.body.kids.filter((k) => k.name === 'a:p').map((k) => readPara(found.xml, k).text).join('\n') : '';
   }
 
-  private notesEditable(part: string): boolean {
+  private notesEditable(part: string, parts = this.parts): boolean {
     try {
-      return isKnownPml(this.text(part), 'p:notes', this.parts.tree(part));
+      return isKnownPml(parts.text(part)!, 'p:notes', parts.tree(part));
     } catch {
       return false;
     }
@@ -5004,21 +5901,222 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       if (lock) throw blocked(lock);
       const copy = await this.parts.copyPart(part);
       // The copy has its own creation id, and no comments.
-      const xml = this.text(copy);
-      const edits: Splice[] = [];
-      for (const node of walkNodes(this.parts.tree(copy))) {
-        if (node.name.endsWith(':creationId') && /^\d+$/.test(attrsAt(xml, node).val ?? '')) {
-          edits.push({ start: node.start, end: node.openEnd, text: withAttrs(xml.slice(node.start, node.openEnd), { val: otherNumber(attrsAt(xml, node).val, copy) }) });
-        } else if (node.name.endsWith(':commentRel') && node.parent?.name.endsWith(':ext')) {
-          edits.push({ start: node.parent.start, end: node.parent.end, text: '' });
-        }
-      }
-      const next = splice(xml, edits).replace(/<p:extLst>\s*<\/p:extLst>/g, '');
-      if (next !== xml) this.parts.set(copy, next);
+      this.ownNumbers(copy);
       copies.push(copy);
     }
     this.insertSlides(copies, picked[picked.length - 1].part);
     return copies[0];
+  }
+
+  private ownNumbers(copy: string): void {
+    const xml = this.text(copy);
+    const edits: Splice[] = [];
+    for (const node of walkNodes(this.parts.tree(copy))) {
+      if (node.name.endsWith(':creationId') && /^\d+$/.test(attrsAt(xml, node).val ?? '')) {
+        edits.push({ start: node.start, end: node.openEnd, text: withAttrs(xml.slice(node.start, node.openEnd), { val: otherNumber(attrsAt(xml, node).val, copy) }) });
+      } else if (node.name.endsWith(':commentRel') && node.parent?.name.endsWith(':ext')) {
+        edits.push({ start: node.parent.start, end: node.parent.end, text: '' });
+      }
+    }
+    const next = splice(xml, edits).replace(/<p:extLst>\s*<\/p:extLst>/g, '');
+    if (next !== xml) this.parts.set(copy, next);
+  }
+
+  // ----- slides of another presentation -----
+
+  private sourceOf(id: string): { id: string; parts: DeckParts } {
+    if (this.source?.id !== id) throw blocked('The other presentation is not open any more. Choose it again.');
+    return this.source;
+  }
+
+  private async openSource(id: string, data: Uint8Array): Promise<PptxSourceView> {
+    let parts: DeckParts;
+    try {
+      parts = await openDeckParts(data, undefined, true);
+    } catch (err) {
+      if (err instanceof EngineRefusal) throw blocked(err.message.replace('This presentation cannot be edited', 'Slides of that file cannot be taken over'));
+      throw err;
+    }
+    this.source = { id, parts };
+    const xml = parts.text(PRESENTATION)!;
+    const size = attrsAt(xml, kid(parts.tree(PRESENTATION), 'p:sldSz'));
+    return {
+      id,
+      width: (Number(size.cx) || 9144000) / EMU_PER_PT,
+      height: (Number(size.cy) || 6858000) / EMU_PER_PT,
+      slides: deckSlides(parts).map(({ part }) => {
+        const slide = parts.text(part) ?? '';
+        const locked = this.slideLock(part, parts) ?? (cannotImport(slide) ? NOT_IMPORTED : undefined);
+        return { id: part, title: slideTitle(slide), hidden: isHiddenSlide(slide), own: !locked && !this.likeLayout(parts, part), ...(locked ? { locked } : {}) };
+      }),
+    };
+  }
+
+  /** The layout of this presentation that is of the same kind and has a place for every placeholder of the other slide. */
+  private likeLayout(from: DeckParts, slide: string): string | undefined {
+    const theirs = from.relTarget(slide, 'slideLayout');
+    const like = this.layouts(from).find((l) => l.part === theirs);
+    const main = this.masters()[0];
+    if (!like) return undefined;
+    const xml = from.text(slide)!;
+    const phs = [...walkNodes(from.tree(slide))].filter((n) => n.name === 'p:ph').map((n) => attrsAt(xml, n)).filter((a) => !['dt', 'ftr', 'sldNum', 'hdr'].includes(a.type));
+    const kind = (type = 'obj'): string => (/^(?:title|ctrTitle)$/.test(type) ? 'title' : type);
+    const fits = (part: string): boolean => {
+      const text = this.text(part);
+      const places = [...text.matchAll(/<p:ph\b[^>]*>/g)].map((m) => attrsOf(m[0]));
+      return phs.every((a) => places.some((b) => kind(a.type) === kind(b.type) && (a.idx === b.idx || kind(a.type) === 'title')));
+    };
+    const mine = this.layouts().filter((l) => l.master === main);
+    return [mine.filter((l) => l.name === like.name && l.type === like.type), mine.filter((l) => l.type === like.type && l.type !== 'cust'), mine.filter((l) => l.name === like.name)].flat().find((l) => fits(l.part))?.part;
+  }
+
+  private async importSlides(op: Extract<PptxEditOp, { kind: 'slideImport' }>): Promise<string> {
+    const { parts: from } = this.sourceOf(op.source);
+    if (op.after !== null) this.slide(op.after);
+    const picked = deckSlides(from).map((s) => s.part).filter((part) => op.slides.includes(part));
+    if (picked.length !== op.slides.length) throw invalid('slides');
+    /** Lower-case name there -> name here. */
+    const made = new Map<string, string>();
+    const copies: string[] = [];
+    // First the names, so that links between the slides lead to the copies.
+    for (const part of picked) {
+      const lock = this.slideLock(part, from);
+      if (lock) throw blocked(lock);
+      if (cannotImport(from.text(part)!)) throw blocked(NOT_IMPORTED);
+      const copy = this.parts.freshName('ppt/slides/slide1.xml');
+      this.parts.set(copy, from.text(part)!); // takes the name
+      made.set(part.toLowerCase(), copy);
+      copies.push(copy);
+    }
+    for (const [i, part] of picked.entries()) {
+      const theirs = from.relTarget(part, 'slideLayout');
+      if (!theirs) throw blocked('A slide of that file has no layout. It cannot be inserted here.');
+      const layouts = new Map(made);
+      const like = op.keepLook ? undefined : this.likeLayout(from, part);
+      if (like) layouts.set(theirs.toLowerCase(), like);
+      else if (!made.has(theirs.toLowerCase())) {
+        await this.importMaster(from, from.relTarget(theirs, 'slideMaster'), made);
+        for (const [key, value] of made) if (!layouts.has(key)) layouts.set(key, value);
+      }
+      await this.importPart(from, part, layouts, copies[i]);
+      for (const [key, value] of layouts) if (key !== theirs.toLowerCase()) made.set(key, value);
+      this.ownNumbers(copies[i]);
+    }
+    this.importTableStyles(from, copies);
+    this.insertSlides(copies, op.after);
+    for (const [i, part] of picked.entries()) {
+      const notes = this.notesPlain(part, from);
+      if (notes) this.setNotes(copies[i], notes.replaceAll(OBJECT_CHAR, ''));
+    }
+    return copies[0];
+  }
+
+  /**
+   * Copies a part of another presentation with everything below it. `made`: what is here already. Comments and the notes page stay
+   * behind (the notes come as text), and so does a link to a slide that does not come along.
+   */
+  private async importPart(from: DeckParts, name: string, made: Map<string, string>, as?: string): Promise<string> {
+    const key = name.toLowerCase();
+    const known = made.get(key);
+    if (known && !as) return known;
+    const copy = as ?? this.parts.freshName(name);
+    made.set(key, copy);
+    const real = from.realName(name);
+    const text = isTextPart(real) ? from.text(real) : undefined;
+    const data = text ?? (await from.bytes(real));
+    if (data === undefined) throw blocked(`A part of that file (${name}) is missing. The slide cannot be inserted.`);
+    this.parts.set(copy, null);
+    this.parts.add(copy, data, from.contentType(real) ?? 'application/octet-stream');
+    const relsXml = from.text(relsOf(real));
+    if (relsXml === undefined) return copy;
+    const edits: Splice[] = [];
+    const dead = new Set<string>();
+    for (const node of parseXmlTree(relsXml).kids) {
+      const [rel] = readRels(real, src(relsXml, node));
+      if (!rel || rel.external) continue;
+      const drop = ['comments', 'notesSlide'].includes(rel.type) || !from.has(rel.target) || (rel.type === 'slide' && !made.has(rel.target.toLowerCase()));
+      if (drop) {
+        if (rel.type === 'slide') dead.add(rel.id);
+        edits.push({ start: node.start, end: node.end, text: '' });
+      } else edits.push({ start: node.start, end: node.openEnd, text: withAttrs(relsXml.slice(node.start, node.openEnd), { Target: relativeTarget(copy, await this.importPart(from, rel.target, made)) }) });
+    }
+    this.parts.set(relsOf(copy), splice(relsXml, edits));
+    if (dead.size > 0) {
+      const xml = this.text(copy);
+      const links = [...walkNodes(this.parts.tree(copy))].filter((n) => dead.has(attrsAt(xml, n)['r:id'] ?? ''));
+      if (links.some((n) => !/^a:hlink/.test(n.name))) throw blocked(NOT_IMPORTED);
+      this.parts.set(copy, splice(xml, links.map((n) => ({ start: n.start, end: n.openEnd, text: withAttrs(xml.slice(n.start, n.openEnd), { 'r:id': '', action: 'ppaction://noaction' }) }))));
+    }
+    return copy;
+  }
+
+  /** A master with its theme and layouts: the same one when it is here already, else a copy at the end of the list. */
+  private async importMaster(from: DeckParts, master: string | undefined, made: Map<string, string>): Promise<void> {
+    if (!master) throw blocked('A slide of that file has no slide master. It cannot be inserted here.');
+    for (const mine of this.masters()) {
+      const same = await this.sameMaster(from, master, mine);
+      if (!same) continue;
+      for (const [theirs, own] of same) made.set(theirs.toLowerCase(), own);
+      return;
+    }
+    const copy = await this.importPart(from, master, made);
+    this.declarePrefixes(PRESENTATION);
+    // Masters and layouts share one row of numbers.
+    let id = 0x7fffffff;
+    for (const name of [PRESENTATION, ...this.masters()]) {
+      for (const m of this.text(name).matchAll(/<p:sld(?:Master|Layout)Id\s[^>]*?\bid="(\d+)"/g)) id = Math.max(id, Number(m[1]));
+    }
+    const own = id + 1;
+    if (own + 1000 > 0xffffffff) throw blocked('This presentation has no free number for a slide master.');
+    id = own;
+    this.parts.set(copy, this.text(copy).replace(/<p:sldLayoutId\s[^>]*>/g, (tag) => withAttrs(tag, { id: ++id })));
+    const rid = this.parts.addRel(PRESENTATION, 'slideMaster', copy);
+    const xml = this.text(PRESENTATION);
+    const root = this.parts.tree(PRESENTATION);
+    const entry = `<p:sldMasterId id="${own}" r:id="${rid}"/>`;
+    const list = kid(root, 'p:sldMasterIdLst');
+    this.parts.set(PRESENTATION, splice(xml, [list ? insertInto(xml, list, entry) : insertInto(xml, root, `<p:sldMasterIdLst>${entry}</p:sldMasterIdLst>`, root.kids[0])]));
+  }
+
+  /** The layouts there and here when both masters are the same with everything below them. */
+  private async sameMaster(from: DeckParts, theirs: string, mine: string): Promise<Array<[string, string]> | undefined> {
+    const pairs: Array<[string, string]> = [];
+    const seen = new Set<string>();
+    const same = async (a: string, b: string): Promise<boolean> => {
+      if (seen.has(a.toLowerCase())) return true;
+      seen.add(a.toLowerCase());
+      pairs.push([a, b]);
+      const plain = (xml: string): string => xml.replace(/<p:sldLayoutId\s[^>]*>/g, (tag) => withAttrs(tag, { id: null }));
+      const [x, y] = [from.text(a), this.parts.text(b)];
+      if (x === undefined || y === undefined) {
+        const [p, q] = [await from.bytes(a), await this.parts.bytes(b)];
+        if (!p || !q || Buffer.compare(p, q) !== 0) return false;
+      } else if (plain(x) !== plain(y)) return false;
+      const [r, s] = [from.rels(a), this.parts.rels(b)];
+      if (r.length !== s.length) return false;
+      for (const rel of r) {
+        const other = s.find((t) => t.id === rel.id);
+        if (!other || other.type !== rel.type || other.external !== rel.external) return false;
+        if (rel.external ? other.target !== rel.target : !(await same(rel.target, other.target))) return false;
+      }
+      return true;
+    };
+    return (await same(theirs, mine)) ? pairs : undefined;
+  }
+
+  /** Styles the copied tables use and this presentation does not describe. */
+  private importTableStyles(from: DeckParts, slides: readonly string[]): void {
+    const used = new Set(slides.flatMap((s) => [...this.text(s).matchAll(/<a:tableStyleId>([^<]+)</g)].map((m) => m[1].trim().toUpperCase())));
+    const theirs = from.relTarget(PRESENTATION, 'tableStyles');
+    const xml = theirs && from.text(theirs);
+    if (used.size === 0 || !theirs || !xml) return;
+    const mine = this.tableStyles();
+    const idOf = (text: string, node: XNode): string => (attrsAt(text, node).styleId ?? '').toUpperCase();
+    const own = this.text(mine);
+    const root = this.parts.tree(mine);
+    const have = new Set(root.kids.map((k) => idOf(own, k)));
+    const more = from.tree(theirs).kids.filter((k) => used.has(idOf(xml, k)) && !have.has(idOf(xml, k))).map((k) => src(xml, k)).join('');
+    if (more) this.parts.set(mine, splice(own, [insertInto(own, root, more)]));
   }
 
   private deleteSlides(ids: readonly string[]): void {
@@ -5436,16 +6534,44 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       const el = new XEl(src(xml, spPr));
       if (op.fill !== undefined) {
         if (node.name !== 'p:sp') throw blocked('A line or picture has no fill.');
+        const old = transparencyOf(el.get('a:solidFill', 'a:gradFill')) ?? 0;
         el.remove(...FILLS);
-        if (op.fill !== null) el.add(op.fill === 'none' ? '<a:noFill/>' : solidFill(op.fill), SPPR_ORDER);
+        if (op.fill !== null) el.add(op.fill === 'none' ? '<a:noFill/>' : withTransparency(solidFill(op.fill), old), SPPR_ORDER);
       }
-      if (op.line !== undefined || op.lineWidth !== undefined) {
+      if (op.transparency !== undefined) {
+        const blip = path(node, 'p:blipFill', 'a:blip');
+        if (blip) {
+          const picture = new XEl(src(xml, blip)).remove('a:alphaModFix');
+          if (op.transparency > 0) picture.kids.unshift({ name: 'a:alphaModFix', xml: `<a:alphaModFix amt="${Math.round((100 - op.transparency) * 1000)}"/>` });
+          edits.push({ start: blip.start, end: blip.end, text: picture.toString() });
+        } else if (node.name !== 'p:sp') throw blocked('A line has no fill. Change the transparency of the line instead.');
+        else {
+          const fill = this.themeFill(xml, node, el, 'a:fillRef');
+          el.remove(...FILLS).add(withTransparency(fill, op.transparency), SPPR_ORDER);
+        }
+      }
+      if (op.shadow !== undefined) {
+        if (el.get('a:effectDag')) throw blocked('This object has an effect that FileStudio cannot change.');
+        const effects = new XEl(el.get('a:effectLst') ?? '<a:effectLst/>').remove(...SHADOW_KINDS);
+        if (op.shadow !== 'none') effects.add(shadowXml(op.shadow), EFFECT_ORDER);
+        el.remove('a:effectLst').add(effects.toString(), SPPR_ORDER);
+      }
+      if ((op.startEnd !== undefined || op.tailEnd !== undefined) && !isLine(xml, node)) throw blocked('Only a line can have arrow heads.');
+      if ([op.line, op.lineWidth, op.dash, op.startEnd, op.tailEnd, op.lineTransparency].some((v) => v !== undefined)) {
         const ln = new XEl(el.get('a:ln') ?? '<a:ln/>');
         if (op.lineWidth !== undefined) ln.attrs({ w: Math.round(op.lineWidth * EMU_PER_PT) });
         if (op.line !== undefined) {
+          const old = transparencyOf(ln.get('a:solidFill', 'a:gradFill')) ?? 0;
           ln.remove(...FILLS);
-          if (op.line !== null) ln.add(op.line === 'none' ? '<a:noFill/>' : solidFill(op.line), LN_ORDER);
+          if (op.line !== null) ln.add(op.line === 'none' ? '<a:noFill/>' : withTransparency(solidFill(op.line), old), LN_ORDER);
         }
+        if (op.dash !== undefined) ln.remove('a:prstDash', 'a:custDash').add(`<a:prstDash val="${op.dash}"/>`, LN_ORDER);
+        for (const [name, type] of [['a:headEnd', op.startEnd], ['a:tailEnd', op.tailEnd]] as const) {
+          if (type === undefined) continue;
+          const end = new XEl(ln.get(name) ?? `<${name}/>`).attrs({ type });
+          ln.remove(name).add(end.toString(), LN_ORDER);
+        }
+        if (op.lineTransparency !== undefined) ln.add(withTransparency(this.themeFill(xml, node, ln, 'a:lnRef', true), op.lineTransparency), LN_ORDER);
         el.remove('a:ln');
         const text = ln.toString();
         if (text !== '<a:ln/>') el.add(text, SPPR_ORDER);
@@ -5454,6 +6580,21 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     }
     this.parts.set(op.slide, splice(xml, edits));
     this.pruneRels(op.slide, xml);
+  }
+
+  /** The own colour of a fill or line, else the one its theme style gives it, ready to be written into the object. `take`: out of `el`. */
+  private themeFill(xml: string, node: XNode, el: XEl, ref: 'a:fillRef' | 'a:lnRef', take = false): string {
+    const what = ref === 'a:lnRef' ? 'line' : 'fill';
+    const own = el.get('a:solidFill', 'a:gradFill');
+    if (take) el.remove('a:solidFill', 'a:gradFill');
+    if (own) return own;
+    if (el.get('a:noFill')) throw blocked(`This object has no ${what}. Choose a colour first.`);
+    const style = path(node, 'p:style', ref);
+    const color = style?.kids.find((k) => /^a:\w+Clr$/.test(k.name));
+    const index = Number(attrsAt(xml, style).idx);
+    // The first fill of a theme is its plain colour; the others are gradients.
+    if (el.get(...FILLS) || !color || !(ref === 'a:lnRef' ? index > 0 : index === 1)) throw blocked(`The ${what} of this object comes from the theme or is a picture or pattern. Choose a colour first.`);
+    return `<a:solidFill>${src(xml, color)}</a:solidFill>`;
   }
 
   private addPicture(slide: string, data: Uint8Array): { rid: string; width: number; height: number } {
@@ -5544,6 +6685,42 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   }
 
   // ----- tables -----
+
+  private createTable(op: Extract<PptxEditOp, { kind: 'tableCreate' }>): string {
+    const { xml, spTree, maxId } = this.edit(op.slide);
+    this.needTableStyle();
+    const id = maxId + 1;
+    const emu = (v: number): number => Math.round(v * EMU_PER_PT);
+    const [w, h] = [Math.max(1, Math.round(emu(op.w) / op.columns)), Math.max(1, Math.round(emu(op.h) / op.rows))];
+    const cell = '<a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody><a:tcPr/></a:tc>';
+    const frame =
+      `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="${id}" name="Table ${id - 1}"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>` +
+      `<p:xfrm><a:off x="${emu(op.x)}" y="${emu(op.y)}"/><a:ext cx="${w * op.columns}" cy="${h * op.rows}"/></p:xfrm>` +
+      `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1" bandRow="1"><a:tableStyleId>${TABLE_STYLE_ID}</a:tableStyleId></a:tblPr>` +
+      `<a:tblGrid>${`<a:gridCol w="${w}"/>`.repeat(op.columns)}</a:tblGrid>${`<a:tr h="${h}">${cell.repeat(op.columns)}</a:tr>`.repeat(op.rows)}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>`;
+    this.parts.set(op.slide, splice(xml, [insertInto(xml, spTree, frame, kid(spTree, 'p:extLst'))]));
+    return String(id);
+  }
+
+  /** The part with the table styles; made when there is none. */
+  private tableStyles(): string {
+    const part = this.parts.relTarget(PRESENTATION, 'tableStyles');
+    if (part) return part;
+    const usual = 'ppt/tableStyles.xml';
+    const made = this.parts.has(usual) ? this.parts.freshName(usual) : usual;
+    this.parts.add(made, `${XML_HEAD}<a:tblStyleLst xmlns:a="${PML_NAMESPACES.a}" def="${TABLE_STYLE_ID}"></a:tblStyleLst>`, `${PML_TYPE}tableStyles+xml`);
+    this.parts.addRel(PRESENTATION, 'tableStyles', made);
+    return made;
+  }
+
+  /** The style of new tables: PowerPoint knows it by its id, but the file should say how it looks for every other program. */
+  private needTableStyle(): void {
+    const part = this.tableStyles();
+    const xml = this.text(part);
+    const root = this.parts.tree(part);
+    if (root.name !== 'a:tblStyleLst' || root.kids.some((k) => attrsAt(xml, k).styleId?.toUpperCase() === TABLE_STYLE_ID)) return;
+    this.parts.set(part, splice(xml, [insertInto(xml, root, tableStyleXml())]));
+  }
 
   /** A table whose rows all have as many cells as it has columns. */
   private regularTable(slide: string, id: string): { shapes: SlideShapes; xml: string; node: XNode; grid: XNode; rows: XNode[]; cols: XNode[]; cells: XNode[][] } {
@@ -5832,6 +7009,83 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     }
   }
 
+  // ----- charts -----
+
+  private chart(slide: string, id: string): ChartModel {
+    this.slide(slide);
+    const lock = this.slideLock(slide);
+    if (lock) throw blocked(lock);
+    const shapes = this.shapes(slide);
+    const { node } = this.shape(shapes, id);
+    const rid = attrsAt(shapes.xml, path(node, 'a:graphic', 'a:graphicData', 'c:chart'))['r:id'];
+    const rel = rid && this.parts.rels(slide).find((r) => r.id === rid && !r.external);
+    const part = rel && this.parts.has(rel.target) ? this.parts.realName(rel.target) : undefined;
+    const xml = part && this.parts.text(part);
+    let model: ChartModel | undefined;
+    try {
+      model = part && xml ? readChartModel(part, xml, this.parts.tree(part)) : undefined;
+    } catch {
+      // damaged
+    }
+    if (!model) throw blocked('This object is not a chart that FileStudio can change.');
+    return model;
+  }
+
+  /** The workbook inside the presentation that belongs to a chart. */
+  private async chartSheet(model: ChartModel, area: ChartArea): Promise<{ part: string; sheet: ChartSheet }> {
+    const rid = attrsAt(model.xml, kid(model.root, 'c:externalData'))['r:id'];
+    const rel = this.parts.rels(model.part).find((r) => r.id === rid);
+    if (!rel || rel.external || !/\.xlsx$/i.test(rel.target) || !this.parts.has(rel.target)) throw blocked('This chart has no workbook inside the presentation, so its numbers cannot be changed.');
+    const part = this.parts.realName(rel.target);
+    const users = this.parts.names().filter((n) => /^ppt\/charts\/_rels\//i.test(n) && (this.parts.text(n) ?? '').includes(part.slice(part.lastIndexOf('/') + 1)));
+    if (users.length > 1) throw blocked(`Several charts use the same workbook. ${IN_POWERPOINT}`);
+    return { part, sheet: await openChartSheet((await this.parts.bytes(part))!, area) };
+  }
+
+  private async chartView(slide: string, id: string): Promise<PptxChartView> {
+    const model = this.chart(slide, id);
+    const data = chartData(model);
+    const typeLocked = chartTypeLock(model);
+    let dataLocked: string | undefined;
+    try {
+      const area = chartArea(model);
+      checkChartSheet((await this.chartSheet(model, area)).sheet, area, data);
+    } catch (err) {
+      if (!(err instanceof EngineRefusal)) throw err;
+      dataLocked = err.message;
+    }
+    const title = chartTitle(model);
+    return defined({ title: title === undefined ? (data.series.length === 1 ? data.series[0].name : '') : title, type: chartType(model), data, typeLocked, dataLocked });
+  }
+
+  private async editChart(op: Extract<PptxEditOp, { kind: 'chartEdit' }>): Promise<void> {
+    let model = this.chart(op.slide, op.shape);
+    const { part } = model;
+    const write = (xml: string): void => {
+      this.parts.set(part, xml);
+      model = readChartModel(part, xml, this.parts.tree(part))!;
+    };
+    if (op.data) {
+      const area = chartArea(model);
+      const { part: book, sheet } = await this.chartSheet(model, area);
+      checkChartSheet(sheet, area, chartData(model));
+      if (JSON.stringify(op.data) !== JSON.stringify(chartData(model))) {
+        const bytes = await withSheetData(sheet, area, op.data);
+        write(withChartData(model, area, op.data));
+        // The chart and the workbook say the same, read with the code that reads a file.
+        const next = chartArea(model);
+        checkChartSheet(await openChartSheet(bytes, next), next, op.data);
+        if (bytes !== sheet.zip.buf) this.parts.set(book, bytes);
+      }
+    }
+    if (op.type && op.type !== chartType(model)) {
+      const lock = chartTypeLock(model);
+      if (lock) throw blocked(lock);
+      write(withChartType(model, op.type));
+    }
+    if (op.title !== undefined && op.title !== chartTitle(model)) write(withChartTitle(model, op.title || null));
+  }
+
   // ----- after a change -----
 
   /** What verifyDeck would refuse is refused here: an edit that is accepted can also be saved. */
@@ -5854,13 +7108,15 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   private changeOf(undo: PptxUndo, direction: 'undo' | 'redo'): PptxEditChange {
     const names = new Set(undo.parts.map((p) => p.name.toLowerCase()));
     const deck = this.slides();
+    const charts = [...names].some((n) => n.startsWith('ppt/charts/'));
     const notesChanged = [...names].some((n) => n.startsWith('ppt/notesslides/'));
     const change: PptxEditChange = {
-      touched: deck.filter((s) => names.has(s.part.toLowerCase())).map((s) => s.part),
+      touched: deck.filter((s) => names.has(s.part.toLowerCase()) || (charts && this.parts.rels(s.part).some((r) => r.type === 'chart' && names.has(r.target.toLowerCase())))).map((s) => s.part),
       notes: notesChanged
         ? deck.filter((s) => names.has((this.parts.relTarget(s.part, 'notesSlide') ?? '').toLowerCase()) || names.has(relsOf(s.part).toLowerCase())).map((s) => s.part)
         : [],
     };
+    if ([...names].some((n) => n.startsWith('ppt/slidemasters/'))) change.layouts = this.layoutList();
     const slides = this.slideList();
     const text = JSON.stringify(slides);
     if (text !== this.lastSlides) {
@@ -5885,6 +7141,11 @@ function findPattern(query: PptxFindQuery): RegExp {
   const text = regexText(query.text);
   return new RegExp(query.wholeWord ? `(?<![\\p{L}\\p{N}_])${text}(?![\\p{L}\\p{N}_])` : text, query.matchCase ? 'gu' : 'giu');
 }
+
+const canLink = (s: ShapeEntry): boolean => !!s.cNvPr && ['p:sp', 'p:pic', 'p:cxnSp'].includes(s.node.name) && !isMedia(s.node);
+
+const NOT_IMPORTED = 'This slide shows a preview of other slides (Zoom) or has a control. It cannot be taken over.';
+const cannotImport = (xml: string): boolean => /<(?:\w+:)?(?:sldZm|sectionZm|summaryZm|control)\b/.test(xml);
 
 const isMedia = (node: XNode): boolean => (path(node, 'p:nvPicPr', 'p:nvPr')?.kids ?? []).some((k) => /^a:(?:videoFile|audioFile|wavAudioFile|audioCd|quickTimeFile)$/.test(k.name));
 
@@ -5915,6 +7176,22 @@ const otherGuid = (old: string, salt: string): string =>
 const GROUP_HEAD =
   '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>' +
   '<a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>';
+
+/** "Medium Style 2 - Accent 1", what PowerPoint gives a new table. */
+const TABLE_STYLE_ID = '{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}';
+function tableStyleXml(): string {
+  const fill = (color: string): string => `<a:fill><a:solidFill>${color}</a:solidFill></a:fill>`;
+  const side = (name: string, w = 12700): string => `<a:${name}><a:ln w="${w}" cmpd="sng"><a:solidFill><a:schemeClr val="lt1"/></a:solidFill></a:ln></a:${name}>`;
+  const accent = '<a:schemeClr val="accent1"/>';
+  const light = (tint: number): string => `<a:schemeClr val="accent1"><a:tint val="${tint}"/></a:schemeClr>`;
+  const font = (color: string, bold = ''): string => `<a:tcTxStyle${bold}><a:fontRef idx="minor"><a:prstClr val="black"/></a:fontRef><a:schemeClr val="${color}"/></a:tcTxStyle>`;
+  const head = (name: string, border = ''): string => `<a:${name}>${font('lt1', ' b="on"')}<a:tcStyle><a:tcBdr>${border}</a:tcBdr>${fill(accent)}</a:tcStyle></a:${name}>`;
+  const band = (name: string, on: boolean): string => `<a:${name}><a:tcStyle><a:tcBdr/>${on ? fill(light(40000)) : ''}</a:tcStyle></a:${name}>`;
+  return (
+    `<a:tblStyle styleId="${TABLE_STYLE_ID}" styleName="Medium Style 2 - Accent 1"><a:wholeTbl>${font('dk1')}<a:tcStyle><a:tcBdr>${['left', 'right', 'top', 'bottom', 'insideH', 'insideV'].map((n) => side(n)).join('')}</a:tcBdr>${fill(light(20000))}</a:tcStyle></a:wholeTbl>` +
+    `${band('band1H', true)}${band('band2H', false)}${band('band1V', true)}${band('band2V', false)}${head('lastCol')}${head('firstCol')}${head('lastRow', side('top', 38100))}${head('firstRow', side('bottom', 38100))}</a:tblStyle>`
+  );
+}
 
 const notesBodyShape = (id: number): string =>
   `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="Notes Placeholder ${id - 1}"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>` +

@@ -116,6 +116,76 @@ test('copy to another slide, group, cells, text place, crop: saved, open again; 
   a.close();
 });
 
+test('the slide show takes Zen Mode and always gives it back', async () => {
+  const ran = [];
+  const old = vscode.commands.executeCommand;
+  vscode.commands.executeCommand = async (id) => void ran.push(id.replace('workbench.action.', ''));
+  try {
+    const a = await open(SAMPLE);
+    const panel = [...a.doc.views][0].session.panel;
+    const send = async (on) => {
+      panel.send({ type: 'present', on });
+      await new Promise((r) => setTimeout(r, 20));
+    };
+    await send('yes');
+    await send(false);
+    assert.deepEqual(ran, [], 'nothing to do');
+    await send(true);
+    await send(true);
+    assert.deepEqual(ran.splice(0).filter((x) => x !== 'toggleCenteredLayout'), ['exitZenMode', 'toggleZenMode']);
+    await send(false);
+    assert.deepEqual(ran.splice(0), ['exitZenMode']);
+    await send(true);
+    ran.length = 0;
+    panel.dispose(); // the tab is closed in the show
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(ran, ['exitZenMode']);
+    a.close();
+  } finally {
+    vscode.commands.executeCommand = old;
+  }
+});
+
+test('slides from another file: only a small enough presentation comes from the dialog; its slides go in with one undo step', async () => {
+  const old = vscode.window.showOpenDialog;
+  let pick;
+  vscode.window.showOpenDialog = async () => pick;
+  try {
+    const a = await open(SAMPLE);
+    assert.equal((await a.start()).error, undefined);
+    const panel = [...a.doc.views][0].session.panel;
+    const choose = async (uri) => {
+      pick = uri && [uri];
+      const from = panel.posted.length;
+      panel.send({ type: 'pickSlides' });
+      if (uri) return waitFor(() => panel.posted.slice(from).find((m) => m.type === 'slideSource'), 15000, 'the slides');
+      await new Promise((r) => setTimeout(r, 50));
+      return panel.posted.slice(from).find((m) => m.type === 'slideSource');
+    };
+    const file = (name, bytes) => {
+      const p = path.join(tmp, name);
+      fs.writeFileSync(p, bytes);
+      return vscode.Uri.file(p);
+    };
+    assert.equal(await choose(undefined), undefined, 'nothing chosen, nothing happens');
+    assert.ok((await choose(file('bad.pptx', 'no zip'))).error);
+    const big = path.join(tmp, 'big.pptx');
+    fs.closeSync(fs.openSync(big, 'w'));
+    fs.truncateSync(big, 201 * 1024 * 1024);
+    assert.match((await choose(vscode.Uri.file(big))).error, /200 MB|too (?:big|large)/i);
+    fs.rmSync(big);
+    const { name, source } = await choose(file('other.pptx', SAMPLE));
+    assert.equal(name, 'other.pptx');
+    assert.equal(source.slides.length, 8);
+    const done = await a.edit({ kind: 'slideImport', source: source.id, slides: [source.slides[1].id], after: SLIDE, keepLook: true });
+    assert.equal(done.error, undefined);
+    assert.equal(a.edits.length, 1);
+    a.close();
+  } finally {
+    vscode.window.showOpenDialog = old;
+  }
+});
+
 test('a file with a signature or a macro is only viewed, with the reason', async () => {
   const zip = await JSZip.loadAsync(SAMPLE);
   zip.file('_xmlsignatures/origin.sigs', '');
