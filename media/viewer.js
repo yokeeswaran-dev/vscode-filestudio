@@ -37137,7 +37137,7 @@ async function pteOpenText(shape, o) {
     const hit = o.x !== undefined && o.y !== undefined ? view.posAtCoords({ left: o.x, top: o.y }) : null;
     const [from, to] = o.range ? o.range.map((x) => text.position(x)) : o.all ? [1, doc.content.size - 1] : [hit?.pos ?? doc.content.size - 1, undefined];
     view.dispatch(view.state.tr.setSelection(lib.TextSelection.create(doc, clamp(from, 1, doc.content.size - 1), to)).setMeta('host', true));
-    view.focus();
+    pteFocusText(view);
     if (pte.typed) text.insert(pte.typed);
     pteDrawSelection();
     pteUpdateBar();
@@ -37169,6 +37169,15 @@ function pteTextBody(shape, cell) {
   return body;
 }
 
+/**
+ * Focus without ProseMirror's rule for the first 200 ms, which moves a caret at the very start (Home) back to its old place.
+ * @param {any} view
+ */
+function pteFocusText(view) {
+  view.focus();
+  view.input.lastFocus = 0;
+}
+
 /** The slide was drawn again while a text is open: the editor goes into the new shape. */
 function pteMountText() {
   const { text } = pte;
@@ -37178,7 +37187,7 @@ function pteMountText() {
   if (!body) return; // the text is gone (refresh)
   const focused = view.hasFocus() || document.activeElement === document.body;
   body.replaceChildren(view.dom);
-  if (focused) view.focus();
+  if (focused) pteFocusText(view);
 }
 
 /** Ends the typing; the text stays on screen until the slide is drawn again. */

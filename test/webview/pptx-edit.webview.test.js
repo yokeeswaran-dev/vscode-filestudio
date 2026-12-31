@@ -74,7 +74,6 @@ const open = async (v, id, cell) => {
   await press(v, 'F2');
   await v.page.waitForSelector(`.pptx-frame [data-shape="${id}"] .pptx-editor`);
   await v.settle();
-  await v.after(250); // ProseMirror undoes a caret at the very start in the first 200 ms after the focus
 };
 /** The text the slide shows for a shape. */
 const shown = (v, id) => v.eval((id) => [...document.querySelectorAll(`.pptx-frame [data-shape="${id}"] p`)].map((p) => p.innerText.replace(/\u00a0/g, ' ').replace(/\n$/, '')), id);
@@ -696,6 +695,15 @@ H.suite('pptx editor: small panels, slow host, other slides', ({ test }) => {
       await calm(v);
       const box = (await (await saved(host)).shapes(S(3))).at(-1).id;
       assert.equal(await v.eval((id) => document.activeElement.closest('[data-shape]')?.dataset.shape === id, box), true, 'the new text box is open');
+    }));
+
+  test('Home right after the text opens or is drawn again: the letter lands at the start', (h) =>
+    edit(h, {}, async (v, host) => {
+      await open(v, '2');
+      await press(v, 'Home');
+      await v.page.keyboard.type('A');
+      await calm(v);
+      assert.equal(await (await saved(host)).text(S(1), '2'), 'AFileStudio Sample Presentation');
     }));
 
   test('undo while a text is open puts the caret behind the change; undo of a deleted slide shows it', (h) =>
