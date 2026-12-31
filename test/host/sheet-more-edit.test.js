@@ -387,6 +387,16 @@ test('link: change and remove; a link over a range keeps its other cells; unused
   assert.equal(o.events.length, before, 'no link: nothing to undo');
 });
 
+test('link: a changed link keeps its ScreenTip', async () => {
+  const o = await openBook((ws) => {
+    ws.getCell('A1').value = { text: 'one', hyperlink: 'https://one.example', tooltip: 'Tip & "more"' };
+  });
+  assert.equal((await send(o, link(0, 0, 'https://one.example', 'two'))).accepted, true);
+  assert.equal((await send(o, link(0, 0, 'https://two.example'))).accepted, true);
+  await saved(o);
+  assert.match((await elements(o))[0], /tooltip="Tip &amp; &quot;more&quot;"/);
+});
+
 test('link: follows its cell through inserted rows, a sort and an undo, before and after a save', async () => {
   const o = await openBook((ws) => {
     ws.addRow(['c']);

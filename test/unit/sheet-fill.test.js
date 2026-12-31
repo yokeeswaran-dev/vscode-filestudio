@@ -169,3 +169,17 @@ test('csvFillCells: numbers, dates, texts; what would count up wrongly is copied
   for (const s of ['1,5', '31/01/2026', '9:30']) assert.deepEqual(run([s], 1), [s]);
   assert.deepEqual(run(['Mon', ''], 3), ['Tue', '', 'Wed']);
 });
+
+test('fill: a very long source is read in line, without a stack overflow or quadratic time', () => {
+  const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  assert.equal(S.fillSeries(Array.from({ length: 300_000 }, (_, k) => ({ t: 'n', v: k })), 'auto')(300_000), 300_000);
+  const start = Date.now();
+  assert.equal(S.fillSeries(Array.from({ length: 100_000 }, (_, k) => ({ t: 's', v: days[k % 7] })), 'auto')(100_000), days[100_000 % 7]);
+  assert.ok(Date.now() - start < 5000, `${Date.now() - start} ms`); // was about 80 s
+});
+
+test('csvFillCells: a date with the name of its month and 1e5 are copied, other texts count up', () => {
+  const next = (text) => S.csvFillCells([[text], ['']], { from: rg(0, 0), to: rg(0, 0, 1, 0), mode: 'auto' })[0][2];
+  for (const text of ['30-Jan-2026', '30 January 2026', 'Jan 30, 2026', 'mar-26', '1e5', '1.5E+3']) assert.equal(next(text), text);
+  assert.deepEqual(['Marker 5', 'Jan', 'Q4', '007', 'line1e5'].map(next), ['Marker 6', 'Feb', 'Q1', '008', 'line1e6']);
+});

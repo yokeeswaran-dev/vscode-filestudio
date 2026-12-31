@@ -1431,6 +1431,7 @@ function activateSheet(index, force = false) {
   closeCellBox('sheetSwitch');
   hideTooltip();
   closeMenu();
+  if (G.drag?.fill) G.drag = null; // the ranges of a fill belong to the sheet it started on
   if (G.meta.sheets[index].state !== 'visible') G.revealed.add(index);
   G.sheet = index;
   const view = getView(index);
@@ -1813,6 +1814,7 @@ function onInvalidate(msg) {
     cancelTabTools(own ? msg.meta : undefined);
     cancelResize();
     painter = null;
+    if (G.drag?.fill) G.drag = null;
     G.dom.scroller.classList.remove('fv-painting');
     resetFilters();
     editRollback.clear();
@@ -4928,7 +4930,7 @@ function dragUpdate() {
   const vx = clamp(scrollerX(rect, d.x), min.x, Math.max(min.x, sc.clientWidth - 1));
   const vy = clamp(d.y - rect.top, min.y, Math.max(min.y, sc.clientHeight - 1));
   const hit = hitTest(vx, vy);
-  if (d.fill) fillDragTo(view, d.fill, hit);
+  if (d.fill) fillDragTo(view, d.fill, hit, vx, vy);
   else if (d.mode === 'rows' || d.mode === 'cols') {
     // Whole rows / columns from the drag anchor to the hovered header (updated only when it changes); merged cells do
     // not widen them (selectLines).
@@ -8217,6 +8219,9 @@ function fillHandle(view) {
   return rg && view.sel.ranges.length === 1 && isCellEditable() && hasEditKind('fill') && !isFullRows(view, rg) && !isFullCols(view, rg) ? rg : null;
 }
 
+/** The pointer is on the handle this near to the corner. */
+const FILL_HANDLE_PX = 5;
+
 /** Is a point (scroller coordinates) on the fill handle? @param {SheetView} view @param {number} vx @param {number} vy */
 function onFillHandle(view, vx, vy) {
   const L = view.L;
@@ -8225,7 +8230,7 @@ function onFillHandle(view, vx, vy) {
   const x = L.hdrW + L.colLeft[rg.c1 + 1] - (rg.c1 >= L.fc ? G.dom.scroller.scrollLeft : 0);
   const y = L.hdrH + L.rowTop[rg.r1 + 1] - (rg.r1 >= L.fr ? virtualScrollTop() : 0);
   const under = (rg.c1 >= L.fc && x < L.B - 1) || (rg.r1 >= L.fr && y < L.A - 1); // scrolled under the frozen cells
-  return !under && Math.abs(vx - x) <= 5 && Math.abs(vy - y) <= 5;
+  return !under && Math.abs(vx - x) <= FILL_HANDLE_PX && Math.abs(vy - y) <= FILL_HANDLE_PX;
 }
 
 /** @param {MouseEvent} e @param {SheetView} view @param {number} vx @param {number} vy @returns {boolean} true when the press starts a fill */
@@ -8239,19 +8244,30 @@ function fillMouseDown(e, view, vx, vy) {
   return true;
 }
 
-/** The pointer is over `hit`: the fill reaches it down, up, right or left, whichever is farther. @param {SheetView} view @param {{ from: Range, to: Range }} fill @param {Cell} hit */
-function fillDragTo(view, fill, hit) {
+/**
+ * The pointer (scroller coordinates) is over `hit`: the fill reaches it down, up, right or left, on the side where the pointer is
+ * farther from the source. The handle lies over the next row and column, so a few pixels are no drag.
+ * @param {SheetView} view @param {{ from: Range, to: Range }} fill @param {Cell} hit @param {number} vx @param {number} vy
+ */
+function fillDragTo(view, fill, hit, vx, vy) {
   const L = view.L;
   const { from } = fill;
   if (!G || !L) return;
-  const top = (/** @type {number} */ r) => L.rowTop[Math.min(r, L.nRows)];
-  const left = (/** @type {number} */ c) => L.colLeft[Math.min(c, L.nCols)];
-  const down = Math.max(0, top(hit.r + 1) - top(from.r1 + 1));
-  const up = Math.max(0, top(from.r0) - top(hit.r));
-  const right = Math.max(0, left(hit.c + 1) - left(from.c1 + 1));
-  const back = Math.max(0, left(from.c0) - left(hit.c));
+  const x = vx - L.hdrW;
+  const y = vy - L.hdrH;
+  const scrollX = G.dom.scroller.scrollLeft;
+  const scrollY = virtualScrollTop();
+  const down = y - L.rowTop[Math.min(from.r1 + 1, L.nRows)] + (from.r1 >= L.fr ? scrollY : 0);
+  const up = L.rowTop[Math.min(from.r0, L.nRows)] - (from.r0 >= L.fr ? scrollY : 0) - y;
+  const right = x - L.colLeft[Math.min(from.c1 + 1, L.nCols)] + (from.c1 >= L.fc ? scrollX : 0);
+  const back = L.colLeft[Math.min(from.c0, L.nCols)] - (from.c0 >= L.fc ? scrollX : 0) - x;
   const most = Math.max(down, up, right, back);
-  const to = !most ? from : most === down ? { ...from, r1: hit.r } : most === up ? { ...from, r0: hit.r } : most === right ? { ...from, c1: hit.c } : { ...from, c0: hit.c };
+  const to = { ...from };
+  if (most <= FILL_HANDLE_PX) { /* still on the handle, or inside the source */ }
+  else if (most === down) to.r1 = Math.max(from.r1, hit.r);
+  else if (most === up) to.r0 = Math.min(from.r0, hit.r);
+  else if (most === right) to.c1 = Math.max(from.c1, hit.c);
+  else to.c0 = Math.min(from.c0, hit.c);
   if (to.r0 === fill.to.r0 && to.r1 === fill.to.r1 && to.c0 === fill.to.c0 && to.c1 === fill.to.c1) return;
   fill.to = to;
   growLayout(view, to.r1, to.c1);
@@ -8266,13 +8282,12 @@ function fillDrop(view, fill) {
   scheduleRender();
   const { from, to, ctrl } = fill;
   if (to === from || (to.r0 === from.r0 && to.r1 === from.r1 && to.c0 === from.c0 && to.c1 === from.c1)) return;
-  sendFill(view, from, to, !ctrl ? 'auto' : isOneNumber(view, from) ? 'series' : 'copy');
+  sendFill(view, from, to, !ctrl ? 'auto' : isOneNumber(from, cellAt(view, from.r0, from.c0)) ? 'series' : 'copy');
 }
 
-/** One cell with a plain number: a fill copies it, a series counts it up. @param {SheetView} view @param {Range} rg */
-function isOneNumber(view, rg) {
+/** One cell with a plain number: a fill copies it, a series counts it up. @param {Range} rg @param {CellData | null | undefined} cell its first cell */
+function isOneNumber(rg, cell) {
   if (rg.r0 !== rg.r1 || rg.c0 !== rg.c1) return false;
-  const cell = cellAt(view, rg.r0, rg.c0);
   return !!cell && !cell.f && (cell.t === 'n' || (G?.kind === 'csv' && /^-?\d+(\.\d+)?$/.test(rawValue(cell))));
 }
 
@@ -8302,26 +8317,10 @@ function runFill(view, side, series = false) {
   if (!hasEditKind('fill')) return;
   const say = (/** @type {string} */ text) => setStatusMessage(text, 'info');
   if (view.sel.ranges.length > 1) return say('Select one range to fill.');
+  if (series) return void fillSeriesOn(view, side === 'down');
   const rg = view.sel.ranges[0];
   const down = side === 'down';
-  // Whole rows and columns are filled as far as the sheet is used.
-  const to = { ...rg, r1: isFullCols(view, rg) ? Math.max(rg.r0, view.meta.rowCount - 1) : rg.r1, c1: isFullRows(view, rg) ? Math.max(rg.c0, view.meta.colCount - 1) : rg.c1 };
-  if (series) {
-    const [first, last] = down ? [to.r0, to.r1] : [to.c0, to.c1];
-    let n = first;
-    const used = (/** @type {number} */ i) => {
-      const [a, b] = down ? [to.c0, Math.min(to.c1, view.meta.colCount - 1)] : [to.r0, Math.min(to.r1, view.meta.rowCount - 1)];
-      for (let k = a; k <= b; k++) {
-        const cell = down ? cellAt(view, i, k) : cellAt(view, k, i);
-        if (cell && (cell.f || rawValue(cell) !== '')) return true;
-      }
-      return false;
-    };
-    while (n <= last && used(n)) n++;
-    if (n === first || n > last) return say(`Select the first values and the empty cells ${down ? 'below' : 'to the right of'} them.`);
-    const from = down ? { ...to, r1: n - 1 } : { ...to, c1: n - 1 };
-    return sendFill(view, from, to, isOneNumber(view, from) ? 'series' : 'auto');
-  }
+  const to = usedLines(view, rg);
   if (down ? to.r0 === to.r1 : to.c0 === to.c1) {
     if ((down ? to.r0 : to.c0) === 0) return say(down ? 'There is no row above to copy from.' : 'There is no column on the left to copy from.');
     const id = view.meta.id;
@@ -8329,6 +8328,43 @@ function runFill(view, side, series = false) {
     return;
   }
   sendFill(view, down ? { ...to, r1: to.r0 } : { ...to, c1: to.c0 }, to, 'copy');
+}
+
+/** Whole rows and columns are filled as far as the sheet is used. @param {SheetView} view @param {Range} rg @returns {Range} */
+function usedLines(view, rg) {
+  return { ...rg, r1: isFullCols(view, rg) ? Math.max(rg.r0, view.meta.rowCount - 1) : rg.r1, c1: isFullRows(view, rg) ? Math.max(rg.c0, view.meta.colCount - 1) : rg.c1 };
+}
+
+/**
+ * The filled rows (columns) at the start of the selection go on into the empty rest. Rows that are not loaded are read first:
+ * a series that starts too early would overwrite them.
+ * @param {SheetView} view @param {boolean} down
+ */
+async function fillSeriesOn(view, down) {
+  const grid = G;
+  const selected = JSON.stringify(view.sel.ranges);
+  const to = usedLines(view, view.sel.ranges[0]);
+  const lastC = Math.min(to.c1, view.meta.colCount - 1);
+  /** @type {Map<number, RowData>} */
+  let rows = new Map();
+  try {
+    if (to.r0 < view.meta.rowCount && to.c0 <= lastC) rows = await fetchRows(view.index, to.r0, to.r1, { c0: to.c0, c1: lastC });
+  } catch (err) {
+    logError('Fill: the cells could not be read', err);
+    return setStatusMessage('The cells could not be read. Try again.', 'warn');
+  }
+  if (!grid || G !== grid || activeView() !== view || JSON.stringify(view.sel.ranges) !== selected || !isCellEditable()) return;
+  /** The first empty row (column) of the selection. */
+  let n = down ? to.r0 : to.c0;
+  const isUsed = (/** @type {CellData} */ cell) => cell.c >= to.c0 && cell.c <= to.c1 && (!!cell.f || rawValue(cell) !== '');
+  if (down) while (n <= to.r1 && rows.get(n)?.cells.some(isUsed)) n++;
+  else {
+    const used = new Set([...rows.values()].flatMap((row) => row.cells.filter(isUsed).map((cell) => cell.c)));
+    while (n <= to.c1 && used.has(n)) n++;
+  }
+  if (n === (down ? to.r0 : to.c0) || n > (down ? to.r1 : to.c1)) return setStatusMessage(`Select the first values and the empty cells ${down ? 'below' : 'to the right of'} them.`, 'info');
+  const from = down ? { ...to, r1: n - 1 } : { ...to, c1: n - 1 };
+  sendFill(view, from, to, isOneNumber(from, findCell(rows.get(from.r0)?.cells ?? NO_CELLS, from.c0)) ? 'series' : 'auto');
 }
 
 /** @param {SheetView} view @returns {UiMenuItem[]} the fill items of the cell menu and the toolbar */
@@ -8469,8 +8505,8 @@ function openLinkDialog(view) {
   const cell = cellAt(view, r, c);
   if (cell?.f) return setStatusMessage('This cell has a formula. Use the HYPERLINK function for a link.', 'info');
   const link = cell?.link ?? '';
-  // A number or date keeps its value, so only text can be changed here.
-  const old = !cell || cell.t === 'z' ? '' : cell.t === 's' ? String(cell.v) : undefined;
+  // A number or date keeps its value, so only text can be changed here (of one line: the field would drop the line breaks).
+  const old = !cell || cell.t === 'z' ? '' : cell.t === 's' && !/[\r\n]/.test(String(cell.v)) ? String(cell.v) : undefined;
   openFieldDialog(
     view,
     link ? 'Change link' : 'Add link',
@@ -10208,7 +10244,17 @@ function endResize(apply) {
 function sendResize(view, axis, indexes, px) {
   const sheetId = view.meta.id;
   if (sheetId === undefined || !hasEditKind('resize') || hitsFilterHidden({ kind: 'resize', sheetId, axis, index: indexes, size: px })) return;
-  if (px === 0 && hasEditKind('hideLines')) return sendEdit({ kind: 'hideLines', sheetId, axis, lines: indexes.map((i) => [i, i]), hidden: true }); // Excel: the size 0 hides
+  if (px === 0 && hasEditKind('hideLines')) {
+    // Excel: the size 0 hides. Neighbours are one entry: the host takes at most 1,000.
+    /** @type {[number, number][]} */
+    const lines = [];
+    for (const i of indexes) {
+      const last = lines[lines.length - 1];
+      if (last?.[1] === i - 1) last[1] = i;
+      else lines.push([i, i]);
+    }
+    return sendEdit({ kind: 'hideLines', sheetId, axis, lines, hidden: true });
+  }
   const sm = view.meta;
   const table = axis === 'col' ? sm.cols : sm.rows;
   /** @type {[string, () => void][]} */

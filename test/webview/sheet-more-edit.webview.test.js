@@ -448,4 +448,95 @@ H.suite('sheet: more edit options', ({ test }) => {
       assert.deepEqual(await labels(), []);
     });
   });
+
+  test('L2 link: a text with line breaks is not offered and stays as it is', (h) => {
+    const host = moreHost((ws) => ws.addRow(['one\ntwo']));
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('A1');
+      await g.press('k', ['Control']);
+      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-size input')].map((e) => e.getAttribute('aria-label'))), ['Address']);
+      await view.page.keyboard.type('https://a.example');
+      await view.page.keyboard.press('Enter');
+      await view.settle();
+      assert.deepEqual(host.edits, [{ kind: 'link', sheetId: 's1', r: 0, c: 0, target: 'https://a.example' }]);
+      assert.deepEqual(await values(host, 0, 0, 0, 0), [['one\ntwo']]);
+    });
+  });
+
+  test('F9 "Continue series down" reads the rows that are not loaded: none of them is overwritten', (h) => {
+    const host = moreHost((ws) => {
+      for (let r = 1; r <= 3000; r++) ws.addRow([r % 2 ? r : `x${r}`, r === 1 ? 5 : null]);
+    });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('A1:A3004');
+      await g.press('F10', ['Shift']);
+      await pick(view, 'Continue series down');
+      await view.page.waitForFunction(() => /Filled/.test(document.querySelector('.fv-status-msg')?.textContent || ''));
+      assert.deepEqual(host.edits[0].from, { r0: 0, c0: 0, r1: 2999, c1: 0 });
+      // the first cell is far above the window: one number still counts up
+      await g.goto('B1:B2000');
+      await g.press('F10', ['Shift']);
+      await pick(view, 'Continue series down');
+      await view.page.waitForFunction(() => /B1:B2000/.test(document.querySelector('.fv-status-msg')?.textContent || ''));
+      assert.deepEqual([host.edits[1].from, host.edits[1].mode], [{ r0: 0, c0: 1, r1: 0, c1: 1 }, 'series']);
+    });
+  });
+
+  test('F11 fill handle: a drag straight down or to the right goes that way, a click that shakes fills nothing', (h) => {
+    const host = moreHost((ws) => {
+      for (let r = 1; r <= 60; r++) ws.addRow([r, r * 2, r * 3]);
+      ws.views = [{ state: 'frozen', xSplit: 1, ySplit: 1 }];
+    });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const drag = async (range, dx, dy) => {
+        await g.goto(range);
+        const from = await handle(view);
+        await (await dragHandle(view, { x: from.x + dx, y: from.y + dy }))();
+        await view.settle();
+        return host.edits.at(-1)?.to;
+      };
+      assert.equal(await drag('B6:B7', 3, 3), undefined);
+      assert.deepEqual(await drag('B6:B7', 0, 45), { r0: 5, c0: 1, r1: 9, c1: 1 });
+      assert.deepEqual(await drag('B6:B7', 30, 2), { r0: 5, c0: 1, r1: 6, c1: 2 });
+      assert.deepEqual(await drag('A1', 0, 30), { r0: 0, c0: 0, r1: 2, c1: 0 }, 'from the frozen rows into the others');
+      await g.goto('C50');
+      assert.deepEqual(await drag('C40', -10, -60), { r0: 37, c0: 2, r1: 39, c1: 2 }, 'scrolled, up');
+    });
+  });
+
+  test('F10 fill handle: another sheet opened during the drag ends it', (h) => {
+    const host = moreHost((ws, wb) => {
+      ws.addRow([1]);
+      ws.addRow([2]);
+      wb.addWorksheet('Two').addRow(['x']);
+    });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('A1:A2');
+      const drop = await dragHandle(view, await g.cellXY(5, 0));
+      await g.press('PageDown', ['Control']);
+      await drop();
+      await view.settle();
+      assert.deepEqual(host.edits, []);
+    });
+  });
+
+  test('H9 the size 0 for more than 1,000 rows is one entry (the host takes at most 1,000)', (h) => {
+    const host = moreHost((ws) => {
+      for (let r = 1; r <= 1600; r++) ws.addRow([r]);
+    });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('A2:A1501');
+      await g.press('F10', ['Shift']);
+      await pick(view, 'Row height…');
+      await view.page.keyboard.type('0');
+      await view.page.keyboard.press('Enter');
+      await view.settle();
+      assert.deepEqual(host.edits, [{ kind: 'hideLines', sheetId: 's1', axis: 'row', lines: [[1, 1500]], hidden: true }]);
+    });
+  });
 });

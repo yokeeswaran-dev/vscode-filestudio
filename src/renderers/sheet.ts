@@ -12363,7 +12363,7 @@ function runSeries(ns: readonly number[], as: string, date1904: boolean): ((k: n
     if (months) return months;
   }
   // 15 digits, as Excel shows and stores them; what is left of two equal numbers is 0.
-  const size = Math.max(...ns.map(Math.abs));
+  const size = ns.reduce((a, n) => Math.max(a, Math.abs(n)), 0);
   const clean = (v: number): number => (Math.abs(v) < size * 1e-14 ? 0 : Number(v.toPrecision(15)));
   if (as === 'n' && ns.length > 2) {
     const mean = (ns.length - 1) / 2;
@@ -12389,7 +12389,10 @@ export function fillSeries(items: readonly FillItem[], mode: 'auto' | 'copy' | '
     const own = run.map(({ ways }) => ways.find((w) => w.key === keys[0]) as FillWay);
     const { cycle } = own[0];
     let ns = own.map((w) => w.n);
-    if (cycle) ns = ns.map((n, k) => (k ? ((((n - ns[k - 1]) % cycle) + cycle) % cycle) : n)).reduce<number[]>((out, d, k) => [...out, k ? out[k - 1] + d : d], []);
+    if (cycle) {
+      let sum = 0;
+      ns = own.map(({ n }, k) => (sum += k ? (((n - own[k - 1].n) % cycle) + cycle) % cycle : n));
+    }
     const series = runSeries(ns, own[0].text ? 'text' : keys[0], date1904);
     if (!series) return;
     // A text keeps the zeros of the widest number of its run.
@@ -12511,6 +12514,9 @@ function planFill(m: WorkbookModel, i: Extract<EditIntent, { kind: 'fill' }>): P
   return { id: 0, kind: 'fill', sheetId, range: boxOf([...planned.values(), ...separated.values()]), label: `Fill ${rangeText(to)}`, structural: false, after: { ops } };
 }
 
+/** A date with the name of its month (30-Jan-2026, March 5): its last number is a year or a day, which cannot count up alone. */
+const CSV_MONTH_DATE_RE = new RegExp(`^(\\d{1,2}[ -])?(${[...FILL_LISTS.month, ...FILL_LISTS.mon].join('|')})[ .,-]+\\d`, 'i');
+
 /** A fill in a delimited text, as the cells it writes. The cells are texts: a plain number and a date (2026-01-30) count up as in Excel. */
 export function csvFillCells(rows: readonly (readonly string[])[], i: Extract<EditIntent, { kind: 'fill' }>): [r: number, c: number, text: string][] {
   const { from, to, mode } = i;
@@ -12523,8 +12529,8 @@ export function csvFillCells(rows: readonly (readonly string[])[], i: Extract<Ed
     if (/^-?(0|[1-9]\d{0,14})(\.\d{1,14})?$/.test(s)) return { t: 'n', v: Number(s) };
     const date = isoDate(s);
     if (date !== undefined) return { t: 'n', v: date, as: 'date' };
-    // Other dates, times and numbers (1,5  30/01/2026  9:30) would count up wrongly as texts.
-    return /\d[.,:]\d+$/.test(s) || (/^[\d\s.,:/+-]+$/.test(s) && !/^\d+$/.test(s)) ? { t: 'copy' } : { t: 's', v: s };
+    // Other dates, times and numbers (1,5  30/01/2026  9:30  1e5) would count up wrongly as texts.
+    return CSV_MONTH_DATE_RE.test(s) || /^[+-]?[\d.]+e[+-]?\d+$/i.test(s) || /\d[.,:]\d+$/.test(s) || (/^[\d\s.,:/+-]+$/.test(s) && !/^\d+$/.test(s)) ? { t: 'copy' } : { t: 's', v: s };
   }), mode));
   const out: [number, number, string][] = [];
   const down = side === 'down' || side === 'up';
@@ -22367,9 +22373,11 @@ function patchLinksXml(tail: string, P: string, hasR: boolean, cells: readonly [
   const old = new Set(items.map((x) => idOf(x.xml)));
   let next = rels;
   for (const [r, c, target] of cells) {
+    let tip: string | undefined; // Excel keeps the ScreenTip of a changed link
     items = items.flatMap((x) => {
       const g = x.range;
       if (r < g.r0 || r > g.r1 || c < g.c0 || c > g.c1) return [x];
+      tip ??= xmlAttrText(parseXmlAttrs(x.xml.slice(0, startTagEnd(x.xml) + 1)), 'tooltip');
       return rangeWithout(g, r, c).map((range) => ({ range, xml: withStartTag(x.xml, (a) => {
         setXmlAttr(a, 'ref', a1Range(range));
         for (const name of [...a.keys()]) if (/:uid$/.test(name)) a.delete(name);
@@ -22396,7 +22404,7 @@ function patchLinksXml(tail: string, P: string, hasR: boolean, cells: readonly [
       }
     }
     const rAttr = id ? `${hasR ? '' : ` xmlns:r="${RELATIONSHIPS_NS}"`} r:id="${id}"` : '';
-    items.push({ range: { r0: r, r1: r, c0: c, c1: c }, xml: `<${P}hyperlink ref="${a1Cell({ r, c })}"${rAttr}${location === undefined ? '' : ` location="${xmlEscapeAttr(location)}"`}/>` });
+    items.push({ range: { r0: r, r1: r, c0: c, c1: c }, xml: `<${P}hyperlink ref="${a1Cell({ r, c })}"${rAttr}${location === undefined ? '' : ` location="${xmlEscapeAttr(location)}"`}${tip === undefined ? '' : ` tooltip="${xmlEscapeAttr(tip)}"`}/>` });
   }
   // The address of a removed link leaves the file too.
   const used = new Set(items.map((x) => idOf(x.xml)));
