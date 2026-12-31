@@ -9215,7 +9215,7 @@ function openFilter(view, c) {
  */
 function trapTab(el, e) {
   if (e.key !== 'Tab' || e.ctrlKey || e.altKey || e.metaKey) return false;
-  const list = /** @type {HTMLElement[]} */ ([...el.querySelectorAll('input, button')]).filter((x) => x.offsetParent !== null && !(/** @type {HTMLButtonElement} */ (x).disabled));
+  const list = /** @type {HTMLElement[]} */ ([...el.querySelectorAll('input, textarea, button')]).filter((x) => x.offsetParent !== null && !(/** @type {HTMLButtonElement} */ (x).disabled));
   const at = list.indexOf(/** @type {HTMLElement} */ (document.activeElement));
   if (!list.length || (e.shiftKey ? at > 0 : at >= 0 && at < list.length - 1)) return false;
   e.preventDefault();
@@ -23469,9 +23469,12 @@ function docxBuildWarnings(warnings) {
  * @property {number} [fold]  a panel too narrow: the lowest number goes into the More menu first (none = stays)
  * @property {boolean} [menu]
  * @property {(btn: HTMLElement) => void} run
+ * @property {() => void} [twice]  a double click, after the two clicks
  */
 
 const DOCX_STATE_MODE_KEY = 'docxMode';
+/** The name that the user gave for new comments. */
+const DOCX_STATE_AUTHOR_KEY = 'docxAuthor';
 /** Typed text is sent after this pause: one undo step for each burst. */
 const DX_FLUSH_MS = 500;
 /** … and at the end of a word when it is this long, so that a long text is not one undo step. */
@@ -23515,6 +23518,11 @@ const DX_ICONS = (() => {
     comment: svg('M3.500 2.750h9a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H8l-3 2.500v-2.500H3.500a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1zM5.500 5.500h5M5.500 8h3'),
     changes: svg('M10.300 2.700l3 3-6.500 6.500-3.500.5.500-3.500zM9 13.500h5'),
     size: svg('M2.500 6v-3.500H6M13.500 10v3.500H10M2.500 2.500l4 4M13.500 13.500l-4-4'),
+    painter: svg('M3.500 2.500h8v3.500h-8zM11.500 4.250h2v3.500H8v2M7 9.750h2v4H7z'),
+    letters: svg('M1.800 12.500 5 3.500l3.200 9M2.900 9.500h4.200M14 7.500v5M14 10a2.200 2.500 0 1 1-4.400 0 2.200 2.500 0 0 1 4.400 0z'),
+    superscript: svg('M2.500 5.500l6 7.500M8.500 5.500l-6 7.500M10.800 3.300c.2-1.900 3-1.700 2.700.1-.2 1-1.700 1.700-2.700 2.900h3'),
+    subscript: svg('M2.500 3l6 7.500M8.500 3l-6 7.500M10.800 10.800c.2-1.900 3-1.700 2.700.1-.2 1-1.700 1.700-2.700 2.900h3'),
+    borderInside: TOOL_ICONS.borderAll.replace('side" d="M2.5 2.5h11v11h-11z', 'side" d="'),
   };
 })();
 
@@ -23570,6 +23578,10 @@ const dx = {
   picture: null,
   /** The picture that was copied or cut last. `mark`: its name in the clipboard; `no`: its number in the engine. @type {{ mark: string, no: number | null } | null} */
   clip: null,
+  /** The copied format: its number in the engine, and if the next click in the text gives it ('keep': every click until Escape). @type {{ no: number, on: '' | 'once' | 'keep' } | null} */
+  brush: null,
+  /** The line of the Borders menu. @type {{ size: number, color: string | null }} */
+  pen: { size: 0.5, color: null },
   /** Pictures of the file by part name. `base`: from the file on disk, so an undo does not change them. @type {Map<string, { url: string, base: boolean }>} */
   images: new Map(),
   /** @type {Map<number, (result: any) => void>} */
@@ -23729,7 +23741,8 @@ function dxCloseEditor() {
   dx.images.clear();
   for (const done of dx.reads.values()) done(null);
   dx.reads.clear();
-  Object.assign(dx, { ed: null, model: null, inflight: [], held: [], lost: false, unsure: false, typed: null, mine: [], clip: null, queue: [], ime: null, sel: null, next: null, look: null, find: null, opening: false, findAfter: null });
+  dxBrushOff();
+  Object.assign(dx, { ed: null, model: null, inflight: [], held: [], lost: false, unsure: false, typed: null, mine: [], clip: null, brush: null, queue: [], ime: null, sel: null, next: null, look: null, find: null, opening: false, findAfter: null });
   dxImeOver();
   for (const done of dx.after.splice(0)) done(false);
 }
@@ -23792,6 +23805,7 @@ function dxReadOnly() {
     part.setAttribute('aria-readonly', String(!on));
   }
   dx.frame?.tools.classList.toggle('docx-tools-off', !on);
+  dx.frame?.side.classList.toggle('docx-tools-off', !on);
   if (!on) dxPictureOff();
 }
 
@@ -24031,7 +24045,7 @@ function dxSettled() {
 function dxStep(op) {
   if (!dxCanEdit()) return Promise.resolve(false);
   dxSend();
-  dxPost(op, !['format', 'para', 'list', 'pictureSet'].includes(op.kind)); // these keep the selection
+  dxPost(op, !['format', 'para', 'list', 'pictureSet', 'cellShade', 'cellBorders', 'formatPaste', 'case', 'commentAdd', 'commentSet', 'commentDelete'].includes(op.kind)); // these keep the selection
   return dxSettled();
 }
 
@@ -24097,6 +24111,7 @@ function dxOpenEditor() {
   page.addEventListener('paste', dxOnPaste);
   page.addEventListener('click', dxOnClick);
   page.addEventListener('auxclick', dxOnClick);
+  page.addEventListener('pointerdown', dxOnBrushDown);
   page.addEventListener('dragstart', (e) => e.preventDefault()); // text is not moved with the mouse
   page.addEventListener('dragover', dxOnDrag);
   page.addEventListener('drop', dxOnDrag);
@@ -24246,16 +24261,29 @@ function dxShowExtras(extras) {
   frame.side.replaceChildren(
     h('div', { class: 'docx-side-head' }, h('span', { class: 'fv-dialog-title' }, 'Comments'), h('button', { class: 'fv-icon-btn', type: 'button', title: 'Close', 'aria-label': 'Close the comments', onclick: () => dxShowComments(false) }, icon(ICONS.close))),
     ...comments.map((c) => {
-      const date = c.date ? new Date(c.date) : null;
+      const date = c.date ? new Date(c.date.replace(/Z$/, '')) : null; // (Word writes the local time with a Z)
       const when = date && !Number.isNaN(date.getTime()) ? date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+      const who = c.author || 'Unknown';
+      const tool = (/** @type {string} */ label, /** @type {string} */ glyph, /** @type {() => void} */ run, off = '') =>
+        h('button', { class: 'fv-icon-btn', type: 'button', title: off || label, 'aria-label': `${label} of ${who}`, 'aria-disabled': off ? 'true' : null, onclick: () => (off ? dxSay(off) : run()) }, icon(glyph));
       return h(
-        'button',
-        { class: 'docx-comment', type: 'button', title: c.p === undefined ? 'The text of this comment is not in the document any more' : 'Go to the text', onclick: () => c.p !== undefined && dxGoTo(c.p) },
-        h('span', { class: 'docx-comment-who' }, h('strong', null, c.author || 'Unknown'), when ? h('span', null, when) : null),
-        h('span', null, c.text),
+        'div',
+        { class: c.replyTo ? 'docx-comment-card docx-comment-answer' : 'docx-comment-card', dataset: { id: c.id } },
+        h(
+          'button',
+          { class: 'docx-comment', type: 'button', title: c.p === undefined ? 'The text of this comment is not in the document any more' : 'Go to the text', onclick: () => c.p !== undefined && dxGoTo(c.p) },
+          h('span', { class: 'docx-comment-who' }, h('strong', null, who), when ? h('span', null, when) : null),
+          h('span', { class: 'docx-comment-text' }, c.text),
+        ),
+        h(
+          'div',
+          { class: 'docx-comment-tools' },
+          tool('Change the comment', TOOL_ICONS.rename, () => dxCommentChange(c), c.fixed ? 'This comment holds more than text (for example a picture). Change it in Word.' : ''),
+          tool('Delete the comment', TOOL_ICONS.trash, () => dxCommentDelete(c.id)),
+        ),
       );
     }),
-    h('p', { class: 'docx-side-note' }, 'Comments are shown here. To add, answer or delete one, use Word.'),
+    h('p', { class: 'docx-side-note' }, 'Add one with Insert, Comment. To answer a comment, use Word.'),
   );
   if (!comments.length) frame.side.hidden = true;
   dxShowLook();
@@ -24801,6 +24829,11 @@ function dxOnKey(e) {
   let run = null;
   if (ctrl && !e.shiftKey && 'biu'.includes(key) && key.length === 1) run = () => dxToggle(key === 'b' ? 'bold' : key === 'i' ? 'italic' : 'underline');
   else if (ctrl && e.shiftKey && key === 'x') run = () => dxToggle('strike');
+  else if (ctrl && !e.shiftKey && (key === '.' || key === ',')) run = () => dxToggle(key === '.' ? 'super' : 'sub');
+  else if (e.key === 'F3' && e.shiftKey && !mod && !e.altKey) run = () => dxCase();
+  else if (mod && e.altKey && !e.shiftKey && key === 'c') run = () => dxBrush('');
+  else if (mod && e.altKey && !e.shiftKey && key === 'v') run = () => (dx.brush ? dxBrushPaint() : dxSay('Copy a format first: put the cursor into the text that has it and press Ctrl+Alt+C.'));
+  else if (mod && e.altKey && !e.shiftKey && key === 'm') run = () => dxCommentAdd();
   else if (ctrl && !e.shiftKey && align) run = () => dxSetPara({ align });
   else if (ctrl && !e.shiftKey && key === 'k') run = () => dxLinkDialog();
   else if (ctrl && e.shiftKey && digit === '7') run = () => dxList('number');
@@ -24809,7 +24842,7 @@ function dxOnKey(e) {
   else if (ctrl && !e.shiftKey && e.key === 'Enter') run = () => dxAt((at) => ({ kind: 'pageBreak', at }));
   else if (ctrl && !e.shiftKey && e.key === ' ') run = () => dxClearFormat();
   else if (e.key === 'Tab' && !mod && !e.altKey) run = dxTab(e.shiftKey);
-  else if (e.key === 'Escape' && !mod && !e.altKey) run = () => (dx.picture ? dxPictureOff() : dx.frame?.radios.edit.focus());
+  else if (e.key === 'Escape' && !mod && !e.altKey) run = () => (dx.brush?.on ? dxBrushOff() : dx.picture ? dxPictureOff() : dx.frame?.radios.edit.focus());
   else if (e.key === 'F10' && e.altKey) run = () => /** @type {HTMLElement | null} */ (dx.frame?.tools.querySelector('button[tabindex="0"]'))?.focus();
   else if (e.key === 'Enter' && dx.picture && !mod) run = () => dxPictureDialog();
   if (!run) {
@@ -24936,6 +24969,10 @@ function dxOnClick(e) {
     }
   }
   if (target instanceof HTMLImageElement && target.dataset.obj === 'image') return dxPictureOn(target);
+  // A triple click selects up to the start of the next cell: only this one is meant.
+  const sel = e.detail === 3 && dxSelection();
+  const p = sel && dxPara(sel.from.p);
+  if (p) dxSelect(!sel.to.o && p.closest('td, th') !== dxPara(sel.to.p)?.closest('td, th') ? { from: sel.from, to: { p: sel.from.p, o: dxLen(p) } } : sel);
   const piece = target?.closest('[data-len]');
   if (piece && dxCanEdit()) {
     // A locked piece, a page break: select it, so that Delete and the Changes menu know it.
@@ -24962,7 +24999,9 @@ function dxToolList() {
       { name: 'Strikethrough', keys: 'Ctrl+Shift+X', glyph: DX_ICONS.strike, fold: 1, on: (l) => l.strike === true, run: () => dxToggle('strike') },
       { name: 'Font colour', glyph: TOOL_ICONS.fontColor, menu: true, fold: 7, ink: (l) => (l.color ? `#${l.color}` : ''), run: dxColorMenu },
       { name: 'Highlight', glyph: DX_ICONS.highlight, menu: true, fold: 6, ink: (l) => DX_HIGHLIGHTS.find(([key]) => key === l.highlight)?.[2] ?? '', run: dxHighlightMenu },
+      { name: 'More text formats', glyph: DX_ICONS.letters, menu: true, fold: 1, run: dxTextMenu },
       { name: 'Clear format', keys: 'Ctrl+Space', glyph: DX_ICONS.clear, fold: 1, run: () => dxClearFormat() },
+      { name: 'Format painter', keys: 'Ctrl+Alt+C, Ctrl+Alt+V', glyph: DX_ICONS.painter, fold: 1, on: () => !!dx.brush?.on, run: () => (dx.brush?.on ? dxBrushOff() : dxBrush('once')), twice: () => dxBrush('keep') },
     ],
     [
       { name: 'Alignment', glyph: TOOL_ICONS.alignLeft, menu: true, fold: 3, run: dxAlignMenu },
@@ -25018,6 +25057,7 @@ function dxBuildTools() {
         if (tool.menu && docMenus?.menu && toolMenuClosed.owner === btn) return closeMenu();
         if (dxCanEdit() || tool.name === 'Comments') tool.run(btn);
       });
+      if (tool.twice) btn.addEventListener('dblclick', () => dxCanEdit() && tool.twice?.());
       dxToolButtons.push({ tool, btn });
       group.append(btn);
     }
@@ -25046,8 +25086,10 @@ function dxBuildTools() {
     const list = [...bar.querySelectorAll('button')].filter((b) => b.offsetParent);
     const at = list.indexOf(/** @type {HTMLButtonElement} */ (document.activeElement));
     const next = { ArrowRight: at + 1, ArrowLeft: at - 1 + list.length, Home: 0, End: list.length - 1 }[e.key];
-    if (e.key === 'Escape') dxFocus();
-    else if (e.key === 'ArrowDown' && list[at]?.hasAttribute('aria-haspopup')) list[at].click();
+    if (e.key === 'Escape') {
+      dxBrushOff();
+      dxFocus();
+    } else if (e.key === 'ArrowDown' && list[at]?.hasAttribute('aria-haspopup')) list[at].click();
     else if (next !== undefined && at >= 0) list[next % list.length].focus();
     else return;
     e.preventDefault();
@@ -25118,6 +25160,10 @@ const dxLookSoon = debounce(() => {
     if (!look || !dx.sel || !dxSamePos(dx.sel.from, sel.from) || !dxSamePos(dx.sel.to, sel.to)) return;
     dx.look = look;
     dxShowLook();
+    // Several cells: a frame shows which ones the Table menu changes.
+    const picked = look.cells?.ids.length > 1 ? new Set(look.cells.ids) : null;
+    dx.ed?.page.querySelectorAll('[data-dx-pick]').forEach((el) => el.removeAttribute('data-dx-pick'));
+    if (picked) dx.ed?.page.querySelectorAll('td, th').forEach((el) => picked.has(dxIdOf(el)) && el.setAttribute('data-dx-pick', ''));
   });
 }, 60);
 
@@ -25160,8 +25206,11 @@ function dxFormat(set) {
 
 const dxEnds = (/** @type {DxSel} */ { from, to }) => ({ from, to });
 
-/** @param {'bold' | 'italic' | 'underline' | 'strike'} what */
-function dxToggle(what) {
+/** @param {'bold' | 'italic' | 'underline' | 'strike' | 'super' | 'sub'} name */
+function dxToggle(name) {
+  const vert = name === 'super' || name === 'sub';
+  const what = vert ? 'vert' : name;
+  const on = vert ? name : true;
   dxDo(async () => {
     await dxSettled();
     const sel = dxSelection();
@@ -25169,9 +25218,10 @@ function dxToggle(what) {
     const look = await dxRead({ kind: 'state', ...dxEnds(dxTight(sel)) });
     if (!look) return;
     const now = dxSamePos(sel.from, sel.to) ? (dx.next?.set[what] ?? look[what]) : look[what];
-    if (!dxSamePos(sel.from, sel.to)) return dxStep({ kind: 'format', ...dxEnds(dxTight(sel)), set: { [what]: now !== true } });
+    const set = { [what]: now !== on ? on : vert ? null : false };
+    if (!dxSamePos(sel.from, sel.to)) return dxStep({ kind: 'format', ...dxEnds(dxTight(sel)), set });
     dx.look = look;
-    dx.next = { set: { ...dx.next?.set, [what]: now !== true }, at: sel.from };
+    dx.next = { set: { ...dx.next?.set, ...set }, at: sel.from };
     dxShowLook();
   });
 }
@@ -25181,6 +25231,92 @@ function dxClearFormat() {
     if (!dxSamePos(sel.from, sel.to)) return { kind: 'format', ...dxEnds(sel), clear: true };
     dx.next = null;
     dxSay('Select the text first, then choose Clear format.');
+  });
+}
+
+/** The word (or the sentence) around a caret; a selection stays as it is. @param {DxSel} sel @param {'word' | 'sentence'} [unit] @returns {DxSel} */
+function dxAround(sel, unit = 'word') {
+  const { p: id, o } = sel.from;
+  const p = dxPara(id);
+  if (!p || !dxSamePos(sel.from, sel.to)) return dxTight(sel);
+  const text = dxText(p);
+  const at = (/** @type {number} */ from, /** @type {number} */ to) => ({ from: { p: id, o: from }, to: { p: id, o: to } });
+  if (unit === 'word') return at(o - (/[\p{L}\p{M}\p{N}_'’]*$/u.exec(text.slice(0, o))?.[0].length ?? 0), o + (/^[\p{L}\p{M}\p{N}_'’]*/u.exec(text.slice(o))?.[0].length ?? 0));
+  for (const { index, segment } of new Intl.Segmenter(undefined, { granularity: 'sentence' }).segment(text)) if (o <= index + segment.length) return at(index, index + segment.length);
+  return at(0, text.length);
+}
+
+/** Without `mode`: the next one of lower case, Each Word, UPPER CASE. @param {Extract<DocxOp, { kind: 'case' }>['mode']} [mode] */
+function dxCase(mode) {
+  dxDo(async () => {
+    await dxSettled();
+    const got = dxSelection();
+    if (!got) return;
+    const sel = dxAround(got, mode === 'sentence' ? 'sentence' : 'word');
+    const ps = dxParas(sel);
+    const text = ps.map((p) => dxText(p).slice(dxIdOf(p) === sel.from.p ? sel.from.o : 0, dxIdOf(p) === sel.to.p ? sel.to.o : undefined)).join('\n');
+    if (!ps.length) return dxSay(DX_ONE_PART);
+    if (!/\p{L}/u.test(text)) return dxSay('Select the text first, then change its case.');
+    await dxStep({ kind: 'case', ...dxEnds(sel), mode: mode ?? (text === text.toLowerCase() ? 'title' : text === text.toUpperCase() ? 'lower' : 'upper') });
+  });
+}
+
+/** @param {HTMLElement} btn */
+function dxTextMenu(btn) {
+  const vert = dx.next?.set.vert !== undefined ? dx.next.set.vert : dx.look?.vert;
+  dxMenu(btn, 'More text formats', [
+    { icon: DX_ICONS.superscript, label: 'Superscript', hint: 'Ctrl+.', toggle: vert === 'super', run: () => dxToggle('super') },
+    { icon: DX_ICONS.subscript, label: 'Subscript', hint: 'Ctrl+,', toggle: vert === 'sub', run: () => dxToggle('sub') },
+    null,
+    'Change case (Shift+F3)',
+    { label: 'Sentence case', run: () => dxCase('sentence') },
+    { label: 'lower case', run: () => dxCase('lower') },
+    { label: 'UPPER CASE', run: () => dxCase('upper') },
+    { label: 'Each Word', run: () => dxCase('title') },
+    { label: 'sWITCH cASE', run: () => dxCase('toggle') },
+  ]);
+}
+
+// ----- format painter -----
+
+/** Copies the format at the selection. @param {'' | 'once' | 'keep'} on what the next click in the text does */
+function dxBrush(on) {
+  dxDo(async () => {
+    await dxSettled();
+    const sel = dxSelection();
+    const no = sel && (await dxRead({ kind: 'formatCopy', ...dxEnds(dxTight(sel)) }));
+    if (typeof no !== 'number') return;
+    dx.brush = { no, on };
+    dx.frame?.app.classList.toggle('docx-brush', on !== '');
+    dxShowLook();
+    dxSay(on === 'keep' ? 'Format copied. Select each text that must get it. Escape stops.' : on ? 'Format copied. Now select the text that must get it, or click a word. Escape stops.' : 'Format copied. Select other text and press Ctrl+Alt+V.', 9000);
+  });
+}
+
+function dxBrushOff() {
+  if (!dx.brush?.on) return;
+  dx.brush.on = '';
+  dx.frame?.app.classList.remove('docx-brush');
+  dxSay('');
+  dxShowLook();
+}
+
+/** The text that is selected with the mouse gets the format. @param {PointerEvent} e */
+function dxOnBrushDown(e) {
+  if (!dx.brush?.on || e.button !== 0) return;
+  // (after the browser has set the selection)
+  window.addEventListener('pointerup', () => window.setTimeout(() => dx.brush?.on && dxBrushPaint(), 0), { once: true });
+}
+
+function dxBrushPaint() {
+  dxDo(async () => {
+    await dxSettled();
+    const { brush } = dx;
+    const sel = dxSelection();
+    if (!brush || !sel) return;
+    const click = dxSamePos(sel.from, sel.to);
+    if (brush.on === 'once') dxBrushOff();
+    if (await dxStep({ kind: 'formatPaste', brush: brush.no, ...dxEnds(dxAround(sel)), ...(click ? { click } : {}) })) dxSay('Format pasted.');
   });
 }
 
@@ -25336,6 +25472,7 @@ function dxInsertMenu(btn) {
     { icon: DX_ICONS.table, label: 'Table…', run: dxTableDialog },
     { icon: DX_ICONS.picture, label: 'Picture…', run: () => dxPickPicture((file) => void dxInsertPicture(file)) },
     { icon: DX_ICONS.link, label: 'Link…', hint: 'Ctrl+K', run: () => dxLinkDialog() },
+    { icon: DX_ICONS.comment, label: 'Comment…', hint: 'Ctrl+Alt+M', run: () => dxCommentAdd() },
     null,
     { icon: DX_ICONS.pageBreak, label: 'Page break', hint: 'Ctrl+Enter', run: () => dxAt((at) => ({ kind: 'pageBreak', at })) },
     { icon: DX_ICONS.line, label: 'Horizontal line', run: () => dxAt((at) => ({ kind: 'line', at })) },
@@ -25395,6 +25532,9 @@ function dxTableMenu(btn) {
         return cell && { kind: 'tableEdit', cell: dxIdOf(cell), what };
       }),
   });
+  const cells = dx.look?.cells;
+  const one = cells?.ids.length === 1;
+  const merged = one && (cells.rows > 1 || cells.cols > 1);
   dxMenu(btn, 'Table', [
     item(TOOL_ICONS.rowAdd, 'Insert row above', 'rowBefore'),
     item(TOOL_ICONS.rowAddBelow, 'Insert row below', 'rowAfter'),
@@ -25404,6 +25544,103 @@ function dxTableMenu(btn) {
     item(TOOL_ICONS.rowDel, 'Delete row', 'rowDelete'),
     item(TOOL_ICONS.colDel, 'Delete column', 'colDelete'),
     item(TOOL_ICONS.trash, 'Delete table', 'tableDelete'),
+    null,
+    {
+      icon: TOOL_ICONS.merge,
+      label: 'Merge cells',
+      disabled: !cells || one,
+      title: !cells || one ? 'Select two or more cells first.' : undefined,
+      run: () =>
+        dxDo(async () => {
+          await dxSettled();
+          const sel = dxSelection();
+          if (sel && (await dxStep({ kind: 'cellMerge', ...dxEnds(sel) }))) dxSay('Cells merged. All of their text is kept.');
+        }),
+    },
+    { icon: TOOL_ICONS.unmerge, label: 'Split cell…', disabled: !one, title: one ? undefined : 'Click into one cell first.', run: () => dxSplitDialog(merged ? cells.rows : 1, merged ? cells.cols : 2) },
+    { icon: TOOL_ICONS.fill, label: 'Cell colour', sub: true, run: () => dxShadeMenu(btn) },
+    { icon: TOOL_ICONS.borders, label: 'Borders', sub: true, run: () => dxBordersMenu(btn) },
+    {
+      icon: DX_ICONS.table,
+      label: 'Select table',
+      run: () => {
+        const ps = dxCell()?.closest('table')?.querySelectorAll('[data-n]');
+        if (!ps?.length) return;
+        const last = ps[ps.length - 1];
+        dxSelect({ from: { p: dxIdOf(ps[0]), o: 0 }, to: { p: dxIdOf(last), o: dxLen(last) } });
+      },
+    },
+  ]);
+}
+
+/** @param {number} rows @param {number} cols what the fields start with */
+function dxSplitDialog(rows, cols) {
+  dxDialog(
+    'Split cell',
+    [
+      { key: 'cols', label: 'Columns', value: String(cols), number: true },
+      { key: 'rows', label: 'Rows', value: String(rows), number: true },
+    ],
+    'Split',
+    (v) => {
+      const [r, c] = [dxNumber(v.rows), dxNumber(v.cols)];
+      if (!Number.isInteger(r) || !Number.isInteger(c) || r < 1 || r > 100 || c < 1 || c > 63) return 'Type 1 to 63 columns and 1 to 100 rows.';
+      if (r * c === 1) return 'Type 2 or more columns or rows.';
+      dxWith((sel) => ({ kind: 'cellSplit', ...dxEnds(sel), rows: r, cols: c }));
+      return '';
+    },
+    'The text stays in the first cell.',
+  );
+}
+
+/** @param {HTMLElement} btn */
+function dxShadeMenu(btn) {
+  const used = [...(dx.ed?.page.querySelectorAll('.docx-fill') ?? [])].slice(0, 200).map((el) => dxHex(/** @type {HTMLElement} */ (el).style.backgroundColor));
+  const now = dx.look?.cells?.fill;
+  dxMenu(btn, 'Cell colour', colorItems('No colour', now ? `#${now}` : undefined, (argb) => dxWith((sel) => ({ kind: 'cellShade', ...dxEnds(sel), fill: argb ? argb.slice(2) : null })), used));
+}
+
+/** The width and the colour of the line stay chosen for the next time. @param {HTMLElement} btn */
+function dxBordersMenu(btn) {
+  const { pen } = dx;
+  /** @param {string} glyph @param {string} label @param {Extract<DocxOp, { kind: 'cellBorders' }>['sides']} sides */
+  const item = (glyph, label, sides, line = /** @type {typeof pen | null} */ (pen)) => ({ icon: glyph, label, run: () => dxWith((sel) => ({ kind: 'cellBorders', ...dxEnds(sel), sides, line: line && { ...line } })) });
+  const width = (/** @type {number} */ size, /** @type {string} */ label) => ({
+    label,
+    hint: `${size} pt`,
+    checked: pen.size === size,
+    run: () => {
+      pen.size = size;
+      dxBordersMenu(btn);
+    },
+  });
+  dxMenu(btn, 'Borders of the selected cells', [
+    item(TOOL_ICONS.borderAll, 'All borders', 'all'),
+    item(TOOL_ICONS.borderOutside, 'Outside borders', 'outside'),
+    item(DX_ICONS.borderInside, 'Inside borders', 'inside'),
+    item(TOOL_ICONS.borderTop, 'Top border', 'top'),
+    item(TOOL_ICONS.borderBottom, 'Bottom border', 'bottom'),
+    item(TOOL_ICONS.borderLeft, 'Left border', 'left'),
+    item(TOOL_ICONS.borderRight, 'Right border', 'right'),
+    item(TOOL_ICONS.borderNone, 'No borders', 'all', null),
+    null,
+    width(0.5, 'Thin line'),
+    width(1.5, 'Medium line'),
+    width(3, 'Thick line'),
+    {
+      label: 'Line colour',
+      dot: pen.color ? `#${pen.color}` : '',
+      sub: true,
+      run: () =>
+        dxMenu(
+          btn,
+          'Line colour',
+          colorItems('Automatic', pen.color ? `#${pen.color}` : undefined, (argb) => {
+            pen.color = argb ? argb.slice(2) : null;
+            dxBordersMenu(btn);
+          }, []),
+        ),
+    },
   ]);
 }
 
@@ -25441,7 +25678,7 @@ function dxChangesMenu(btn) {
 /**
  * A small dialog over the text. `ok` gets the values and the names of the changed fields; '' closes it, a text says what is wrong.
  * @param {string} title
- * @param {{ key: string, label: string, value: string, number?: boolean, hint?: string }[]} fields
+ * @param {{ key: string, label: string, value: string, number?: boolean, hint?: string, lines?: number }[]} fields  `lines`: a field for several lines, where Ctrl+Enter is OK
  * @param {string} button
  * @param {(values: Record<string, string>, changed: Set<string>) => string} ok
  * @param {string | HTMLElement[]} [extra]  a note, or more parts
@@ -25450,7 +25687,7 @@ function dxChangesMenu(btn) {
 function dxDialog(title, fields, button, ok, extra, other) {
   dx.dialog?.close();
   closeMenu();
-  const inputs = fields.map((f) => /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'text', value: f.value, placeholder: f.hint, inputmode: f.number ? 'decimal' : null, spellcheck: 'false', autocomplete: 'off' })));
+  const inputs = fields.map((f) => /** @type {HTMLInputElement} */ (f.lines ? Object.assign(h('textarea', { class: 'fv-field docx-lines', rows: f.lines }), { value: f.value }) : h('input', { class: 'fv-field', type: 'text', value: f.value, placeholder: f.hint, inputmode: f.number ? 'decimal' : null, spellcheck: 'false', autocomplete: 'off' })));
   const note = h('div', { class: 'docx-dialog-note', role: 'status', 'aria-live': 'polite' });
   const close = () => {
     if (dx.dialog?.el !== el) return;
@@ -25484,7 +25721,7 @@ function dxDialog(title, fields, button, ok, extra, other) {
   el.addEventListener('keydown', (e) => {
     if (e.isComposing || trapTab(el, e)) return;
     if (e.key === 'Escape') close();
-    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement)) done();
+    else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement) && (!(e.target instanceof HTMLTextAreaElement) || e.ctrlKey || e.metaKey)) done();
     else return;
     e.preventDefault();
     e.stopPropagation();
@@ -25498,8 +25735,76 @@ function dxDialog(title, fields, button, ok, extra, other) {
   dx.dialog = { el, close };
   root.append(el);
   (inputs[0] ?? el).focus();
-  inputs[0]?.select();
+  if (fields[0]?.lines) inputs[0].setSelectionRange(fields[0].value.length, fields[0].value.length);
+  else inputs[0]?.select();
   return { fields: inputs, ok: done };
+}
+
+// ----- comments -----
+
+const DX_NO_COMMENT = 'Type the text of the comment.';
+
+/** A new comment on the selection, else on the word at the caret. */
+function dxCommentAdd() {
+  dxDo(async () => {
+    await dxSettled();
+    const got = dxSelection();
+    if (!got || !dxCanEdit()) return;
+    const sel = dxBare(dxAround(got));
+    const ends = [dxPara(sel.from.p), dxPara(sel.to.p)];
+    if (ends.some((p) => p?.closest('.docx-zone'))) return dxSay('Word has no comments in headers and footers. Select text of the document.');
+    if (ends.some((p) => p?.closest('[data-locked]'))) return dxSay(DX_LOCKED_TEXT);
+    dxDialog(
+      'New comment',
+      [
+        { key: 'text', label: 'Comment', value: '', lines: 4 },
+        { key: 'author', label: 'Your name (saved with the comment)', value: String(getStateKey(DOCX_STATE_AUTHOR_KEY) ?? dx.model?.author ?? '') },
+      ],
+      'Add',
+      (v, changed) => {
+        const text = dxClean(v.text);
+        if (!text) return DX_NO_COMMENT;
+        if (!v.author) return 'Type your name: readers see who wrote the comment.';
+        if (changed.has('author')) setStateKey(DOCX_STATE_AUTHOR_KEY, v.author);
+        dxDo(async () => {
+          if (!(await dxStep({ kind: 'commentAdd', ...dxEnds(sel), text, author: v.author })) || !dx.frame) return;
+          if (!sideFloats()) dx.frame.side.hidden = false;
+          dxShowLook();
+          dxSay('Comment added.');
+        });
+        return '';
+      },
+    );
+  });
+}
+
+/** @param {DocxModel['comments'][number]} c */
+function dxCommentChange(c) {
+  dxDialog('Change the comment', [{ key: 'text', label: `Comment of ${c.author || 'Unknown'}`, value: c.text.replace(/\v/g, '\n'), lines: 6 }], 'Change', (v, changed) => {
+    const text = dxClean(v.text);
+    if (!text) return DX_NO_COMMENT;
+    if (changed.size) dxDo(async () => void ((await dxStep({ kind: 'commentSet', id: c.id, text })) && dxCommentFocus(c.id)));
+    return '';
+  });
+}
+
+/** With its answers, as in Word. @param {string} id */
+function dxCommentDelete(id) {
+  dxDo(async () => {
+    const list = dx.model?.comments ?? [];
+    const at = list.findIndex((c) => c.id === id);
+    if (!(await dxStep({ kind: 'commentDelete', id }))) return;
+    const left = dx.model?.comments ?? [];
+    const answers = list.length - left.length - 1;
+    dxSay(`Comment deleted${answers > 0 ? ` with ${answers} ${answers === 1 ? 'answer' : 'answers'}` : ''}. Undo brings it back.`);
+    if (left.length) dxCommentFocus(left[Math.min(at, left.length - 1)].id);
+    else dxFocus();
+  });
+}
+
+/** @param {string} id */
+function dxCommentFocus(id) {
+  /** @type {HTMLElement | null | undefined} */ (dx.frame?.side.querySelector(`[data-id="${CSS.escape(id)}"] .docx-comment`))?.focus();
 }
 
 /** Add, change or remove a link. */

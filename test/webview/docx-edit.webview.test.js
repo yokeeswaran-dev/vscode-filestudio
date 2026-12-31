@@ -658,6 +658,278 @@ H.suite('Word editor', ({ test }) => {
     });
   });
 
+  const GRID = () => X.makeDocx({ body: p(t('Above')) + X.table(['A', 'B', 'C'].map((r) => [1, 2, 3].map((c) => X.cell(p(t(`${r}${c}`)))).join('')), 3) + p(t('Below')) });
+  /** Set FS_SHOTS to a folder to look at the pages. */
+  const shot = (v, name) => (process.env.FS_SHOTS ? v.page.screenshot({ path: `${process.env.FS_SHOTS}/${name}.png` }) : undefined);
+  const picked = (v) => v.page.$$eval('[data-dx-pick]', (all) => all.map((el) => el.textContent));
+
+  test('merge and split cells: the frame shows the cells, all text stays, undo is one step', async (h) => {
+    await edit(h, GRID, {}, async (v, host) => {
+      await caret(v, 'A1', { to: 'B2' });
+      await calm(v);
+      assert.deepEqual(await picked(v), ['A1', 'A2', 'B1', 'B2']);
+      await shot(v, 'picked');
+      await tool(v, 'Table');
+      assert.equal(await v.page.$$eval('.fv-menu-item', (all) => all.find((el) => el.textContent.startsWith('Split cell')).getAttribute('aria-disabled')), 'true');
+      await item(v, 'Merge cells');
+      await calm(v);
+      assert.deepEqual(await v.page.$eval(`${EDITOR} td`, (el) => [el.colSpan, el.rowSpan, el.innerText.split(/\n+/)]), [2, 2, ['A1', 'A2', 'B1', 'B2']]);
+      assert.deepEqual(await picked(v), []);
+      assert.match(await status(v), /merged/);
+      assert.equal(host.ops.length, 1);
+      // The dialog starts with the parts that the merged cell has.
+      await tool(v, 'Table');
+      assert.equal(await v.page.$$eval('.fv-menu-item', (all) => all.find((el) => el.textContent.startsWith('Merge cells')).getAttribute('aria-disabled')), 'true');
+      await item(v, 'Split cell');
+      assert.deepEqual(await v.page.$$eval('.docx-dialog input', (all) => all.map((el) => el.value)), ['2', '2']);
+      await v.page.keyboard.press('Enter');
+      await calm(v);
+      assert.equal(await v.page.$$eval(`${EDITOR} td`, (all) => all.length), 9);
+      await press(v, 'Control+z');
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.deepEqual(await v.page.$$eval(`${EDITOR} td`, (all) => all.map((el) => el.textContent)), ['A1', 'A2', 'A3', 'B1', 'B2', 'B3', 'C1', 'C2', 'C3']);
+      await caret(v, 'C3');
+      await calm(v);
+      await tool(v, 'Table');
+      await item(v, 'Split cell');
+      await v.page.keyboard.type('1');
+      await v.page.keyboard.press('Enter');
+      assert.match(await v.page.$eval('.docx-dialog-bad', (el) => el.textContent), /2 or more/);
+      await v.page.keyboard.press('Backspace');
+      await v.page.keyboard.type('3');
+      await v.page.keyboard.press('Enter');
+      await calm(v);
+      assert.equal(await v.page.$$eval(`${EDITOR} tr:last-child td`, (all) => all.length), 5);
+      assert.equal(await before$(v), '');
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('cell colour and borders; the cells of a triple click; Select table', async (h) => {
+    await edit(h, GRID, {}, async (v, host) => {
+      const box = await v.page.$$eval(`${EDITOR} td p`, (all) => all.slice(0, 1).map((el) => { const r = el.getBoundingClientRect(); return [r.left + 6, r.top + r.height / 2]; })[0]);
+      await v.page.mouse.click(box[0], box[1], { count: 3 });
+      await calm(v);
+      await tool(v, 'Table');
+      await item(v, 'Cell colour');
+      await v.page.$eval('.fv-menu-item[aria-label="Dark blue"], .fv-swatch-grid .fv-menu-item', (el) => el.click());
+      await calm(v);
+      assert.equal(last(host).kind, 'cellShade');
+      assert.equal(last(host).from.p, last(host).to.p, 'only the cell of the triple click');
+      assert.equal(await v.page.$$eval('.docx-fill', (all) => all.length), 1);
+      await caret(v, 'A2', { to: 'C3' });
+      await calm(v);
+      await tool(v, 'Table');
+      await item(v, 'Borders');
+      await item(v, 'Thick line');
+      assert.equal(await v.page.$$eval('.fv-menu-item[aria-checked="true"]', (all) => all.map((el) => el.textContent).join()), 'Thick line3 pt');
+      await item(v, 'Line colour');
+      await item(v, 'Automatic');
+      await item(v, 'Outside borders');
+      await calm(v);
+      assert.deepEqual([last(host).sides, last(host).line], ['outside', { size: 3, color: null }]);
+      assert.equal(await v.page.$$eval(`${EDITOR} td`, (all) => getComputedStyle(all[1]).borderTopWidth), '4px');
+      await caret(v, 'C1');
+      await calm(v);
+      await tool(v, 'Table');
+      await item(v, 'Borders');
+      await item(v, 'No borders');
+      await calm(v);
+      assert.equal(await v.page.$$eval(`${EDITOR} td`, (all) => getComputedStyle(all[6]).borderLeftStyle), 'dotted');
+      await shot(v, 'borders');
+      await tool(v, 'Table');
+      await item(v, 'Select table');
+      await calm(v);
+      assert.equal((await picked(v)).length, 9);
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('superscript, subscript and case: keys and menu, the selection stays', async (h) => {
+    await edit(h, THREE, {}, async (v, host) => {
+      await caret(v, 'beta', { all: true });
+      await press(v, 'Control+.');
+      await calm(v);
+      assert.match(await v.page.$eval(`${EDITOR} p`, (el) => el.innerHTML), /<sup>beta<\/sup>/);
+      await press(v, 'Control+,');
+      await calm(v);
+      assert.match(await v.page.$eval(`${EDITOR} p`, (el) => el.innerHTML), /<sub>beta<\/sub>/);
+      await tool(v, 'More text formats');
+      assert.equal(await v.page.$$eval('.fv-menu-item[aria-checked="true"]', (all) => all.map((el) => el.querySelector('.fv-menu-label').textContent).join()), 'Subscript');
+      await item(v, 'Subscript');
+      await calm(v);
+      assert.doesNotMatch(await xml(host), /vertAlign/);
+      for (const want of ['Beta', 'BETA', 'beta']) {
+        await press(v, 'Shift+F3');
+        await calm(v);
+        assert.equal((await lines(v))[0], `Alpha ${want} gamma`);
+        assert.equal(await v.page.evaluate(() => getSelection().toString()), want);
+      }
+      // Without a selection: the word, or the sentence; at the caret: the text typed next.
+      await caret(v, 'Second', { end: true });
+      await tool(v, 'More text formats');
+      await item(v, 'UPPER CASE');
+      await calm(v);
+      assert.equal((await lines(v))[1], 'SECOND line');
+      await tool(v, 'More text formats');
+      await item(v, 'Sentence case');
+      await calm(v);
+      assert.equal((await lines(v))[1], 'Second line');
+      await press(v, 'Control+.');
+      await v.settle();
+      await v.page.keyboard.type('2');
+      await calm(v);
+      assert.match(await xml(host), /<w:vertAlign w:val="superscript"\/><\/w:rPr><w:t>2</);
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.equal((await lines(v))[1], 'Second line');
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('format painter: a click paints a word, a double click keeps it on, Escape and the keys', async (h) => {
+    const PAINT = () => X.makeDocx({ body: p(t('Model', '<w:b/><w:color w:val="C00000"/>'), '<w:jc w:val="center"/>') + p(t('First word here')) + p(t('Second')) + p(t('Third')) });
+    await edit(h, PAINT, {}, async (v, host) => {
+      const click = async (text, count = 1) => {
+        const at = await v.page.evaluate((text) => {
+          const walk = document.createTreeWalker(document.querySelector('.docx-edit-page'), NodeFilter.SHOW_TEXT);
+          for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+            if (!n.data.includes(text)) continue;
+            const r = document.createRange();
+            r.setStart(n, n.data.indexOf(text) + 1);
+            r.setEnd(n, n.data.indexOf(text) + 2);
+            const b = r.getBoundingClientRect();
+            return [b.left + 1, b.top + b.height / 2];
+          }
+        }, text);
+        await v.page.mouse.click(at[0], at[1], { count });
+        await calm(v);
+      };
+      const pressed = () => v.page.$eval('.docx-tools button[aria-label="Format painter"]', (b) => b.getAttribute('aria-pressed'));
+      const bold = () => v.page.$$eval(`${EDITOR} strong`, (all) => all.map((el) => el.textContent));
+      // Letters: only the letters.
+      await caret(v, 'Model', { all: true });
+      await caret(v, 'odel', { all: true });
+      await tool(v, 'Format painter');
+      await calm(v);
+      assert.equal(await pressed(), 'true');
+      assert.match(await status(v), /Format copied/);
+      await click('word');
+      assert.deepEqual(await bold(), ['Model', 'word']);
+      assert.equal(await pressed(), 'false');
+      assert.equal(await v.page.$$eval(`${EDITOR} p`, (all) => getComputedStyle(all[1]).textAlign !== 'center'), true);
+      // From a caret, with a double click: the paragraph too, as often as wanted.
+      await caret(v, 'Model', { end: true });
+      const btn = await v.page.$('.docx-tools button[aria-label="Format painter"]');
+      await btn.click({ count: 2 });
+      await calm(v);
+      assert.equal(await pressed(), 'true');
+      await click('Second');
+      await click('Third');
+      assert.equal(await pressed(), 'true');
+      assert.deepEqual(await bold(), ['Model', 'word', 'Second', 'Third']);
+      assert.equal(await v.page.$$eval(`${EDITOR} p`, (all) => getComputedStyle(all[2]).textAlign), 'center');
+      await v.page.keyboard.press('Escape');
+      await v.settle();
+      assert.equal(await pressed(), 'false');
+      assert.equal(host.ops.length, 3);
+      await click('here');
+      assert.equal(host.ops.length, 3);
+      // Keys.
+      await press(v, 'Control+Alt+c');
+      await calm(v);
+      await caret(v, 'Third', { all: true });
+      await press(v, 'Control+Alt+v');
+      await calm(v);
+      assert.deepEqual(await bold(), ['Model', 'word', 'Second']);
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('comments: add on a selection, change, delete, undo; the keyboard keeps its place', async (h) => {
+    await edit(h, THREE, {}, async (v, host) => {
+      await caret(v, 'beta', { all: true });
+      await press(v, 'Control+Alt+m');
+      await v.page.waitForSelector('.docx-dialog textarea');
+      await v.page.keyboard.press('Tab');
+      assert.ok(await v.page.evaluate(() => document.activeElement.value.length > 0), 'the name is there');
+      await v.page.keyboard.down('Control');
+      await v.page.keyboard.press('a');
+      await v.page.keyboard.up('Control');
+      await v.page.keyboard.type('Kim Lee');
+      await v.page.keyboard.press('Enter');
+      assert.match(await v.page.$eval('.docx-dialog-bad', (el) => el.textContent), /Type the text/);
+      await v.page.keyboard.type('Why?');
+      await v.page.keyboard.press('Enter');
+      await v.page.keyboard.type('Line two');
+      await shot(v, 'comment-dialog');
+      await press(v, 'Control+Enter');
+      await calm(v);
+      assert.deepEqual([last(host).kind, last(host).text, last(host).author], ['commentAdd', 'Why?\nLine two', 'Kim Lee']);
+      assert.match(await xml(host), /<w:commentRangeStart w:id="\d+"\/><w:r><w:t>beta<\/w:t><\/w:r><w:commentRangeEnd/);
+      assert.equal(await v.page.evaluate(() => getSelection().toString()), 'beta');
+      const cards = () => v.page.$$eval('.docx-comment-card', (all) => all.map((el) => el.querySelector('.docx-comment-text').textContent));
+      assert.ok((await cards()).includes('Why?\nLine two'));
+      await shot(v, 'comments');
+      // The name is known the next time; a word without a selection.
+      await caret(v, 'Third', { end: true });
+      await tool(v, 'Insert');
+      await item(v, 'Comment');
+      await v.page.waitForSelector('.docx-dialog textarea');
+      assert.equal(await v.page.$eval('.docx-dialog input', (el) => el.value), 'Kim Lee');
+      await v.page.keyboard.type('Next');
+      await press(v, 'Control+Enter');
+      await calm(v);
+      const n = (await cards()).length;
+      const press$ = (label) => v.page.$$eval('.docx-comment-card', (all, label) => [...all[all.length - 1].querySelectorAll('button')].find((b) => b.getAttribute('aria-label')?.startsWith(label)).click(), label);
+      await press$('Change');
+      await v.page.keyboard.type(' one');
+      await press(v, 'Control+Enter');
+      await calm(v);
+      assert.equal((await cards()).pop(), 'Next one');
+      assert.equal(await v.page.evaluate(() => document.activeElement.className), 'docx-comment');
+      await press$('Delete');
+      await calm(v);
+      assert.equal((await cards()).length, n - 1);
+      assert.match(await status(v), /Comment deleted/);
+      assert.equal(await v.page.evaluate(() => document.activeElement.className), 'docx-comment');
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.equal((await cards()).length, n);
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('a comment where Word has none is refused before anything is typed', async (h) => {
+    await edit(h, EVERYTHING, {}, async (v, host) => {
+      for (const [text, want] of [['Header, page', /headers and footers/], ['In a block control', /kept as it is/]]) {
+        await caret(v, text);
+        await press(v, 'Control+Alt+m');
+        await calm(v);
+        assert.match(await status(v), want);
+        assert.equal(await v.page.$('.docx-dialog'), null);
+      }
+      assert.equal(host.ops.length, 0);
+    });
+  });
+
+  for (const theme of ['dark', 'hc', 'hcl']) {
+    test(`cells with colours and lines can be read in the theme ${theme}`, async (h) => {
+      const body = p(t('Text')) + X.table([
+        X.cell(p(t('dark')), '<w:shd w:val="clear" w:color="auto" w:fill="1F3864"/>') + X.cell(p(t('light')), '<w:shd w:val="clear" w:color="auto" w:fill="FFF2CC"/>'),
+        X.cell(p(t('thick')), '<w:tcBorders><w:top w:val="single" w:sz="24" w:color="000000"/><w:left w:val="nil"/></w:tcBorders>') + X.cell(p(t('red')), '<w:tcBorders><w:bottom w:val="dashed" w:sz="12" w:color="C00000"/></w:tcBorders>'),
+      ], 2);
+      await edit(h, () => X.makeDocx({ body }), { theme }, async (v) => {
+        const [dark, light, page] = await v.page.$$eval(`${EDITOR} td`, (all) => [getComputedStyle(all[0].querySelector('p')).color, getComputedStyle(all[1].querySelector('p')).color, getComputedStyle(all[2]).borderTopColor !== 'rgb(0, 0, 0)' || !document.body.matches('.vscode-dark')]);
+        assert.deepEqual([dark, light, page], ['rgb(255, 255, 255)', 'rgb(0, 0, 0)', true]);
+        await caret(v, 'dark', { to: 'light' });
+        await calm(v);
+        await shot(v, `theme-${theme}`);
+      });
+    });
+  }
+
   test('page break, line, header and footer, comments and tracked changes', async (h) => {
     await edit(h, EVERYTHING, {}, async (v, host) => {
       await caret(v, 'Plain', { end: true });

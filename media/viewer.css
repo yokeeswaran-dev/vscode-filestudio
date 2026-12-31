@@ -5898,6 +5898,42 @@ body:is(.vscode-dark, .vscode-high-contrast:not(.vscode-high-contrast-light)) .d
   color: var(--docx-ink) !important;
 }
 
+/* A cell with a colour: black or white text on it, whatever the theme is. */
+.docx-edit .docx-page .docx-fill,
+.docx-edit .docx-page .docx-fill a {
+  color: black;
+}
+.docx-edit .docx-page .docx-fill-dark,
+.docx-edit .docx-page .docx-fill-dark a {
+  color: white;
+}
+.docx-edit .docx-page .docx-fill .docx-ink {
+  color: var(--docx-ink) !important;
+}
+.docx-edit .docx-page .docx-fill :is(.docx-lock, .doc-quote, .doc-code) {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  color: inherit;
+}
+/* A side without a line in the file: only a hint of it, so that the cells can be found. */
+.docx-edit .docx-page [data-none*='t'] {
+  border-top: 1px dotted var(--fs-edge);
+}
+.docx-edit .docx-page [data-none*='r'] {
+  border-right: 1px dotted var(--fs-edge);
+}
+.docx-edit .docx-page [data-none*='b'] {
+  border-bottom: 1px dotted var(--fs-edge);
+}
+.docx-edit .docx-page [data-none*='l'] {
+  border-left: 1px dotted var(--fs-edge);
+}
+.docx-edit .docx-page [data-dx-pick] {
+  outline: 2px solid var(--fs-accent);
+  outline-offset: -2px;
+}
+.docx-brush .docx-edit .docx-part {
+  cursor: cell;
+}
 .docx-edit .docx-page table {
   width: 100%;
   table-layout: auto;
@@ -6157,10 +6193,9 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) ::highlight(docx-fin
   flex-direction: column;
   gap: 2px;
   width: 100%;
-  margin-bottom: var(--fs-2);
   padding: var(--fs-2) var(--fs-3);
   box-sizing: border-box;
-  border: 1px solid var(--fs-line);
+  border: 0;
   border-radius: var(--fs-r-group);
   background: transparent;
   color: var(--fs-ink);
@@ -6176,6 +6211,25 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) ::highlight(docx-fin
 .docx-comment:focus-visible {
   outline: 2px solid var(--fs-ring);
   outline-offset: -2px;
+}
+.docx-comment-card {
+  margin-bottom: var(--fs-2);
+  border: 1px solid var(--fs-line);
+  border-radius: var(--fs-r-group);
+}
+.docx-comment-answer {
+  margin-inline-start: var(--fs-4);
+}
+.docx-comment-text {
+  white-space: pre-line;
+}
+.docx-comment-tools {
+  display: flex;
+  justify-content: flex-end;
+  padding: 0 var(--fs-1) var(--fs-1);
+}
+.docx-side.docx-tools-off .docx-comment-tools {
+  display: none;
 }
 .docx-comment-who {
   display: flex;
@@ -6222,6 +6276,12 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) ::highlight(docx-fin
 .docx-dialog-note {
   color: var(--fs-muted);
   line-height: 1.45;
+}
+.docx-lines {
+  height: auto;
+  padding-block: 6px;
+  line-height: 1.45;
+  resize: vertical;
 }
 .docx-dialog-note:empty {
   display: none;

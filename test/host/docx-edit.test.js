@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const JSZip = require('jszip');
 const { vscode, T, host, tmp, extensionUri, token, waitFor } = require('./load-host');
-const { makeDocx, p, t } = require('../docx-fixtures');
+const { makeDocx, p, t, cell, table } = require('../docx-fixtures');
 
 const open = [];
 afterEach(() => {
@@ -65,6 +65,39 @@ test('type, format, undo, redo, save and open again: the file holds the edit, th
   assert.deepEqual(fs.readFileSync(`${f.file}.bak`), bytes);
   const again = await openFile(fs.readFileSync(f.file));
   assert.match(again.init.html, /<strong>Hello<\/strong> big தமிழ் 🎉 world/);
+});
+
+test('cells, format painter, case and comments: one undo step each, saved and read again; undo of all gives the old file', async () => {
+  const bytes = Buffer.from(await makeDocx({ body: table([cell(p(t('One'))) + cell(p(t('Two')))], 2) + p(t('Model', '<w:b/>')) + p(t('plain text')) }));
+  const f = await openFile(bytes);
+  const { model } = await f.start();
+  assert.equal(typeof model.author, 'string');
+  const [one, two, bold, plain] = [...model.parts[0].blocks.map((b) => b.html).join('').matchAll(/<p[^>]*data-b="(\d+)"/g)].map((m) => Number(m[1]));
+  const all = (a, b, n) => ({ from: { p: a, o: 0 }, to: { p: b, o: n } });
+  f.panel.send({ type: 'engineRead', reqId: 5, query: { kind: 'formatCopy', ...all(bold, bold, 4) } });
+  const { result: brush } = await waitFor(() => f.panel.posted.find((m) => m.type === 'engineReadResult' && m.reqId === 5), 10000, 'the number of the format');
+  const ops = [
+    { kind: 'cellShade', ...all(one, two, 3), fill: 'FFF2CC' },
+    { kind: 'cellBorders', ...all(one, two, 3), sides: 'outside', line: { size: 1.5, color: null } },
+    { kind: 'cellMerge', ...all(one, two, 3) },
+    { kind: 'cellSplit', from: { p: one, o: 0 }, to: { p: one, o: 0 }, rows: 2, cols: 1 },
+    { kind: 'formatPaste', brush, ...all(plain, plain, 5) },
+    { kind: 'case', ...all(plain, plain, 5), mode: 'upper' },
+    { kind: 'commentAdd', ...all(plain, plain, 5), text: 'Look', author: 'Kim' },
+    { kind: 'commentSet', id: '8', text: 'Look here' },
+  ];
+  for (const op of ops) assert.deepEqual((await f.edit(op)).reason, undefined, op.kind);
+  assert.equal(f.edits.length, ops.length);
+  await f.provider.saveCustomDocument(f.doc, token);
+  const again = await openFile(fs.readFileSync(f.file));
+  const { model: now } = await again.start();
+  const html = now.parts[0].blocks.map((b) => b.html).join('');
+  assert.match(html, /<strong>PLAIN<\/strong>/);
+  assert.match(html, /background-color:#FFF2CC/);
+  assert.deepEqual(now.comments.map((c) => [c.author, c.text]), [['Ann', 'Please check'], ['Kim', 'Look here']]);
+  for (const e of [...f.edits].reverse()) await e.undo();
+  await f.provider.saveCustomDocument(f.doc, token);
+  assert.deepEqual(fs.readFileSync(f.file), bytes);
 });
 
 test('a refused op changes nothing; a file that cannot be edited stays a view with its reason', async () => {

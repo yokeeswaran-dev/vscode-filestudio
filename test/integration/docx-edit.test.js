@@ -89,6 +89,34 @@ suite('Word editor (0.2.5, real VS Code)', () => {
     await v.become(['Hello world again', 'New', 'Second line']);
   });
 
+  test('the keys of superscript, case, format painter and comment work in VS Code', async () => {
+    const uri = h.writeBytes('zz-keys.docx', Buffer.from(await makeDocx({ bare: true, body: p(t('Model', '<w:b/>')) + p(t('some word')) })));
+    files.push(uri);
+    const v = await show(uri);
+    await v.mode('edit');
+    await v.endOf(1);
+    await v.press('Control+Alt+c');
+    await v.endOf(2);
+    const html = (re) => h.waitFor(async () => re.test(await v.eval(() => document.querySelectorAll('.docx-edit-page [data-n]')[1].innerHTML)), { message: String(re) });
+    await v.press('Control+Alt+v');
+    await html(/some <strong>word<\/strong>/);
+    await v.press('Shift+F3');
+    await html(/<strong>Word<\/strong>/);
+    await v.press('Shift+Home');
+    await v.press('Control+.');
+    await html(/<sup>/);
+    await v.press('Control+,');
+    await html(/<sub>/);
+    await v.press('Control+Alt+m');
+    await h.waitFor(() => v.eval(() => document.activeElement?.tagName === 'TEXTAREA'), { message: 'the comment dialog' });
+    await v.type('Note');
+    await v.press('Control+Enter');
+    await h.waitFor(() => v.eval(() => document.querySelector('.docx-comment-text')?.textContent === 'Note'), { message: 'the comment' });
+    await v.press('Control+s');
+    await h.waitFor(() => !h.isDirty(uri), { message: 'the save' });
+    assert.match(await xml(uri), /<w:commentReference w:id="0"\/>/);
+  });
+
   test('a save right after the last letter holds it, and an undone letter is not in the file', async () => {
     const uri = h.writeBytes('zz-fast.docx', Buffer.from(await makeDocx({ body: p(t('One')) })));
     files.push(uri);

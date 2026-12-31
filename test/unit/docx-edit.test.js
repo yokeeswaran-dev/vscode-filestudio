@@ -685,6 +685,310 @@ test('the undo of a format has no caret: the page keeps its selection', async ()
   assert.deepEqual((await s.engine.undo(await s.engine.apply(s.engine.parse(type(to, 'x'))))).caret, to);
 });
 
+// ----- cells, format painter, case, comments -----
+
+/** The document with a table; `c` = the address in the paragraph with a text, `area` = from one text to another. */
+async function withTable(rows, cols, rest = p('')) {
+  const s = session(await open({ body: table(rows, cols) + rest }));
+  const c = (text) => at(s.engine, text).from;
+  return Object.assign(s, { c, area: (a, b = a) => ({ from: c(a), to: at(s.engine, b).to }), tbl: async () => (await s.xml()).match(/<w:tbl>.*<\/w:tbl>/s)[0] });
+}
+const letters = (from, rows, cols) => Array.from({ length: rows }, (_, y) => Array.from({ length: cols }, (_x, x) => cell(p(t(`${String.fromCharCode(from.charCodeAt(0) + x)}${y + 1}`)))).join(''));
+/** Every row covers the whole grid, every w:tc ends with a paragraph, every merged part has a start above it. */
+function checkTable(xml, cols) {
+  let above = [];
+  for (const [, row] of xml.matchAll(/<w:tr>(.*?)<\/w:tr>/gs)) {
+    const now = [];
+    let x = 0;
+    for (const [, tc] of row.matchAll(/<w:tc>(.*?)<\/w:tc>/gs)) {
+      const span = Number(/<w:gridSpan w:val="(\d+)"/.exec(tc)?.[1] ?? 1);
+      const merge = /<w:vMerge(?: w:val="(\w+)")?\/>/.exec(tc);
+      if (merge) now.push(`${x}+${span}`);
+      if (merge && merge[1] !== 'restart') assert.ok(above.includes(`${x}+${span}`), 'a merged part continues the cell above');
+      assert.match(tc, /<\/w:p>$|<w:p\/>$/);
+      x += span;
+    }
+    assert.equal(x, cols);
+    above = now;
+  }
+  assert.equal(xml.match(/<w:gridCol /g).length, cols);
+}
+
+test('merge cells: all content is kept, in reading order; undo gives the same file', async () => {
+  const s = await withTable(letters('A', 3, 3), 3);
+  assert.deepEqual((await s.engine.read({ kind: 'state', ...s.area('A1', 'B2') })).cells, { ids: [...cells(s.engine).slice(0, 2), ...cells(s.engine).slice(3, 5)], rows: 2, cols: 2, fill: '' });
+  const before = await s.xml();
+  const step = await s.do({ kind: 'cellMerge', ...s.area('A1', 'B2') });
+  assert.equal(step.label, 'Merge Cells');
+  assert.equal(step.change.caret.p, paras(s.engine)[0].id);
+  assert.deepEqual(s.texts(), ['A1', 'B1', 'A2', 'B2', 'C1', 'C2', 'A3', 'B3', 'C3', '']);
+  let xml = await s.tbl();
+  checkTable(xml, 3);
+  assert.match(xml, /<w:tcW w:w="4000" w:type="dxa"\/><w:gridSpan w:val="2"\/><w:vMerge w:val="restart"\/>/);
+  assert.match(s.engine.model().parts[0].blocks[0].html, /colspan="2" rowspan="2"|rowspan="2" colspan="2"/);
+  // A part of the block with a cell outside: the whole block grows.
+  await s.do({ kind: 'cellMerge', ...s.area('B1', 'C1') });
+  xml = await s.tbl();
+  checkTable(xml, 3);
+  assert.deepEqual(s.texts(), ['A1', 'B1', 'A2', 'B2', 'C1', 'C2', 'A3', 'B3', 'C3', '']);
+  await s.undo();
+  await s.undo();
+  assert.equal(await s.xml() ?? before, before);
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+  await assert.rejects(s.do({ kind: 'cellMerge', ...s.area('A1') }), { code: 'invalid' });
+});
+
+test('merge cells: empty cells give no empty lines, a nested table and hidden text of a merged part stay', async () => {
+  const rows = [cell(p('')) + cell(table([cell(p(t('inner')))], 1) + p('')) + cell(p(t('x')), '<w:vMerge w:val="restart"/>'), cell(p('')) + cell(p('')) + cell(p(t('hidden')), '<w:vMerge/>')];
+  const s = await withTable(rows, 3);
+  const [first] = paras(s.engine);
+  await s.do({ kind: 'cellMerge', from: { p: first.id, o: 0 }, to: at(s.engine, 'x').to });
+  const xml = await s.tbl();
+  assert.ok(xml.includes('hidden'));
+  assert.deepEqual(s.texts(), ['inner', '', 'x', 'hidden', '']);
+  await save(s.engine);
+});
+
+test('merge cells: refused when a field or a bookmark would break, and in tracked tables', async () => {
+  const begin = '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> TOC </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>';
+  const cases = [
+    [cell(p(t('A1') + begin)) + cell(p(t('B1') + '<w:r><w:fldChar w:fldCharType="end"/></w:r>'))],
+    [cell(p(t('A1'))) + cell(p(t('B1')), '<w:cellIns w:id="1" w:author="A" w:date="2026-01-01T00:00:00Z"/>')],
+    [cell(p('<w:bookmarkEnd w:id="5"/>')) + cell(p(t('B1')))],
+  ];
+  for (const rows of cases.slice(0, 2)) {
+    const s = await withTable(rows, 2);
+    await assert.rejects(s.do({ kind: 'cellMerge', from: { p: paras(s.engine)[0].id, o: 0 }, to: { p: paras(s.engine)[1].id, o: 1 } }), { code: 'blocked' });
+    assert.equal((await save(s.engine)).parts.changed.length, 0);
+  }
+  // A bookmark from A2 to B1: the order of its ends changes.
+  const s = await withTable([cell(p(t('A1'))) + cell(p(`<w:bookmarkStart w:id="5" w:name="x"/>${t('B1')}`)), cell(p(`${t('A2')}<w:bookmarkEnd w:id="5"/>`)) + cell(p(t('B2')))], 2);
+  await s.do({ kind: 'cellMerge', ...s.area('A1', 'B2') });
+  await save(s.engine);
+});
+
+test('split a cell: into columns and rows, more or fewer than the merged cell has', async () => {
+  const s = await withTable(letters('A', 2, 2), 2);
+  await s.do({ kind: 'cellSplit', ...s.area('A1'), rows: 2, cols: 3 });
+  checkTable(await s.tbl(), 4);
+  assert.equal((await s.tbl()).match(/<w:tr>/g).length, 3);
+  assert.deepEqual(s.texts(), ['A1', '', '', 'B1', '', '', '', 'A2', 'B2', '']);
+  assert.equal([...(await s.tbl()).matchAll(/<w:gridCol w:w="(\d+)"/g)].reduce((n, m) => n + Number(m[1]), 0), 4000);
+  await save(s.engine);
+  await s.undo();
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+
+  // A merged cell goes back into its parts.
+  await s.do({ kind: 'cellMerge', ...s.area('A1', 'B2') });
+  await s.do({ kind: 'cellSplit', ...s.area('A1'), rows: 2, cols: 2 });
+  checkTable(await s.tbl(), 2);
+  assert.ok(!/vMerge|gridSpan/.test(await s.tbl()));
+  assert.deepEqual(s.texts(), ['A1', 'B1', 'A2', 'B2', '', '', '', '']);
+  await s.undo();
+  await s.do({ kind: 'cellSplit', ...s.area('A1'), rows: 1, cols: 2 });
+  checkTable(await s.tbl(), 2);
+  assert.equal((await s.tbl()).match(/<w:vMerge w:val="restart"\/>/g).length, 2);
+  await s.undo();
+  await s.do({ kind: 'cellSplit', ...s.area('A1'), rows: 3, cols: 1 });
+  checkTable(await s.tbl(), 2);
+  assert.equal((await s.tbl()).match(/<w:tr>/g).length, 3);
+  await assert.rejects(s.do({ kind: 'cellSplit', ...s.area('A1'), rows: 1, cols: 1 }), { code: 'invalid' });
+  while (s.steps.length) await s.undo();
+  await assert.rejects(s.do({ kind: 'cellSplit', ...s.area('A1', 'B1'), rows: 1, cols: 2 }), { code: 'invalid' });
+});
+
+test('cell colour: set, shown, none; the order in w:tcPr', async () => {
+  const s = await withTable([cell(p(t('A1')), '<w:vAlign w:val="center"/>') + cell(p(t('B1')))], 2);
+  await s.do({ kind: 'cellShade', ...s.area('A1', 'B1'), fill: '#1f3864' });
+  assert.match(await s.tbl(), /<w:shd w:val="clear" w:color="auto" w:fill="1F3864"\/><w:vAlign/);
+  assert.match(s.engine.model().parts[0].blocks[0].html, /class="docx-fill docx-fill-dark"[^>]*background-color:#1F3864/);
+  assert.equal((await s.engine.read({ kind: 'state', ...s.area('A1') })).cells.fill, '1F3864');
+  await save(s.engine);
+  await s.do({ kind: 'cellShade', ...s.area('A1'), fill: null });
+  assert.equal((await s.engine.read({ kind: 'state', ...s.area('A1') })).cells.fill, '');
+  assert.equal((await s.engine.read({ kind: 'state', ...s.area('A1', 'B1') })).cells.fill, null);
+  assert.equal(await s.do({ kind: 'cellShade', ...s.area('A1'), fill: null }), null);
+});
+
+test('borders: both sides of a line, the order in w:tcBorders, none', async () => {
+  const s = await withTable(letters('A', 3, 3), 3);
+  const of = async (text) => {
+    const tc = (await s.tbl()).match(/<w:tc>.*?<\/w:tc>/gs).find((x) => x.includes(`>${text}<`));
+    return [...(/<w:tcBorders>(.*?)<\/w:tcBorders>/.exec(tc)?.[1] ?? '').matchAll(/<w:(\w+) w:val="(\w+)"/g)].map((m) => `${m[1]} ${m[2]}`).join();
+  };
+  await s.do({ kind: 'cellBorders', ...s.area('B2'), sides: 'outside', line: { size: 3, color: '#C00000' } });
+  assert.equal(await of('B2'), 'top single,left single,bottom single,right single');
+  assert.equal(await of('A2'), 'right single');
+  assert.equal(await of('B1'), 'bottom single');
+  assert.equal(await of('B3'), 'top single');
+  assert.equal(await of('C2'), 'left single');
+  assert.equal(await of('A1'), '');
+  assert.match(await s.tbl(), /<w:top w:val="single" w:sz="24" w:space="0" w:color="C00000"\/>/);
+  assert.match(s.engine.model().parts[0].blocks[0].html, /border-top-width:4px;border-top-color:#C00000/);
+  await save(s.engine);
+  await s.undo();
+  await s.do({ kind: 'cellBorders', ...s.area('A1', 'B2'), sides: 'inside', line: null });
+  assert.equal(await of('A1'), 'bottom nil,right nil');
+  assert.equal(await of('B2'), 'top nil,left nil');
+  assert.match(s.engine.model().parts[0].blocks[0].html, /data-none="rb"/);
+  await s.do({ kind: 'cellBorders', ...s.area('A1', 'C3'), sides: 'bottom', line: { size: 0.5, color: null } });
+  assert.equal(await of('C3'), 'bottom single');
+  assert.equal(await of('C2'), '');
+  await save(s.engine);
+});
+
+test('superscript of a style can be turned off', async () => {
+  const s = session(await open());
+  const { from, to } = at(s.engine, 'Plain');
+  await s.do({ kind: 'format', from, to, set: { vert: 'super' } });
+  assert.match(await s.xml(), /<w:vertAlign w:val="superscript"\/><\/w:rPr><w:t[^>]*>Plain/);
+  await s.do({ kind: 'format', from, to, set: { vert: 'sub' } });
+  assert.match(await s.xml(), /<w:vertAlign w:val="subscript"\/><\/w:rPr><w:t[^>]*>Plain/);
+  await s.do({ kind: 'format', from, to, set: { vert: null } });
+  assert.ok(!(await s.xml()).includes('subscript'));
+});
+
+test('format painter: letters, a whole paragraph, a link, an old copy', async () => {
+  const s = session(await open());
+  const copy = (r) => s.engine.read({ kind: 'formatCopy', from: r.from, to: r.to });
+  const look = (text, r = at(s.engine, text)) => s.engine.read({ kind: 'state', from: r.from, to: r.to });
+  // Letters: only the look of the letters.
+  let brush = await copy(at(s.engine, 'red 14pt'));
+  await s.do({ kind: 'formatPaste', brush, ...at(s.engine, 'commented') });
+  let now = await look('commented');
+  assert.deepEqual([now.size, now.color, now.bold], [14, 'FF0000', false]);
+  assert.equal(now.style, 'normal');
+  assert.match(await s.xml(), /<w:commentRangeStart w:id="7"\/><w:r><w:rPr><w:color w:val="FF0000"\/><w:sz w:val="28"\/>/);
+  // From a caret in a heading: the paragraph too, and a word painted from it alone gets the look of the heading.
+  const head = at(s.engine, 'heading').from;
+  brush = await copy({ from: head, to: head });
+  await s.do({ kind: 'formatPaste', brush, ...at(s.engine, 'Pretty') });
+  now = await look('Pretty');
+  assert.deepEqual([now.style, now.bold, now.size], ['normal', true, 16]);
+  await s.do({ kind: 'formatPaste', brush, ...at(s.engine, 'Pretty'), click: true });
+  now = await look('printed');
+  assert.deepEqual([now.style, now.bold, now.size], ['heading1', true, 16]);
+  // The section break and the text of the target stay.
+  await s.do({ kind: 'formatPaste', brush, ...at(s.engine, 'End of section one.') });
+  assert.equal(((await s.xml()).match(/<w:sectPr>/g) ?? []).length, 2);
+  // Bold of the heading is taken away by a plain copy.
+  brush = await copy(at(s.engine, 'words'));
+  await s.do({ kind: 'formatPaste', brush, ...at(s.engine, 'heading') });
+  now = await look('heading');
+  assert.deepEqual([now.style, now.bold, now.size, now.color], ['heading1', false, 11, '']);
+  await save(s.engine);
+  await assert.rejects(s.do({ kind: 'formatPaste', brush: brush - 1, ...at(s.engine, 'heading') }), { code: 'blocked' });
+  while (s.steps.length) await s.undo();
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+});
+
+test('change case: same length, words, sentences, locked content stays', async () => {
+  const s = session(await open({ body: p(t('hello WORLD. ') + t("it's stra\u00dfe 3rd", '<w:b/>') + field('PAGE', t('abc')) + t(' o\u2019neil e\u0301cole! end')) }));
+  const [x] = paras(s.engine);
+  const all = { from: { p: x.id, o: 0 }, to: { p: x.id, o: x.n } };
+  const as = async (mode, range = all) => {
+    await s.do({ kind: 'case', ...range, mode });
+    return s.texts()[0];
+  };
+  assert.equal(await as('upper'), "HELLO WORLD. IT'S STRA\u00dfE 3RD\ufffc O\u2019NEIL E\u0301COLE! END");
+  assert.equal(await as('lower'), "hello world. it's stra\u00dfe 3rd\ufffc o\u2019neil e\u0301cole! end");
+  assert.equal(await as('title'), "Hello World. It's Stra\u00dfe 3rd\ufffc O\u2019neil E\u0301cole! End");
+  assert.equal(await as('sentence'), "Hello world. It's stra\u00dfe 3rd\ufffc o\u2019neil e\u0301cole! End");
+  assert.equal(await as('toggle', { from: { p: x.id, o: 0 }, to: { p: x.id, o: 5 } }), "hELLO world. It's stra\u00dfe 3rd\ufffc o\u2019neil e\u0301cole! End");
+  const xml = await s.xml();
+  assert.ok(xml.includes('<w:t>abc</w:t>') || xml.includes('>abc<'));
+  assert.match(xml, /<w:rPr><w:b\/><\/w:rPr><w:t[^>]*>It's/);
+  assert.equal(await s.do({ kind: 'case', from: all.from, to: { p: x.id, o: 1 }, mode: 'lower' }), null);
+});
+
+const NS15 = 'xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml" xmlns:w16cid="http://schemas.microsoft.com/office/word/2016/wordml/cid"';
+/** Comment 1 with the answer 2, and comment 3, with the parts that newer Word versions keep beside them. */
+async function threads(o = {}) {
+  const base = await makeDocx();
+  const zip = await JSZip.loadAsync(base);
+  const text = (n) => zip.file(n).async('string');
+  const c = (id, para, inner) => `<w:comment w:id="${id}" w:author="Ann" w:date="2026-01-02T03:04:05Z" w:initials="A">${p(t(`First line ${id}`))}<w:p w14:paraId="${para}">${inner}</w:p></w:comment>`;
+  const mark = (id) => `<w:commentRangeStart w:id="${id}"/>`;
+  const end = (id) => `<w:commentRangeEnd w:id="${id}"/><w:r><w:commentReference w:id="${id}"/></w:r>`;
+  zip.file('word/document.xml', (await text('word/document.xml')).replace(/<w:body>.*<w:sectPr>/s, `<w:body>${p(mark(1) + mark(2) + t('about this') + end(1) + end(2) + t(' and '))}${mark(3)}${p(t('that') + end(3))}<w:sectPr>`));
+  zip.file('word/comments.xml', `${HEAD}<w:comments ${NS}>${c(1, '00000001', t('One'))}${c(2, '00000002', t('Two'))}${c(3, '00000003', o.rich ?? t('Three'))}</w:comments>`);
+  zip.file('word/commentsExtended.xml', o.broken ?? `${HEAD}<w15:commentsEx ${NS15}><w15:commentEx w15:paraId="00000001" w15:done="0"/><w15:commentEx w15:paraId="00000002" w15:paraIdParent="00000001" w15:done="0"/><w15:commentEx w15:paraId="00000003" w15:done="0"/></w15:commentsEx>`);
+  zip.file('word/commentsIds.xml', `${HEAD}<w16cid:commentsIds ${NS15}>${[1, 2, 3].map((n) => `<w16cid:commentId w16cid:paraId="0000000${n}" w16cid:durableId="1000000${n}"/>`).join('')}</w16cid:commentsIds>`);
+  zip.file('word/commentsExtensible.xml', `${HEAD}<w16cex:commentsExtensible xmlns:w16cex="http://schemas.microsoft.com/office/word/2018/wordml/cex">${[1, 2, 3].map((n) => `<w16cex:commentExtensible w16cex:durableId="1000000${n}" w16cex:dateUtc="2026-01-02T03:04:05Z"/>`).join('')}</w16cex:commentsExtensible>`);
+  const add = async (name, find, more) => zip.file(name, (await text(name)).replace(find, more + find));
+  await add('[Content_Types].xml', '</Types>', ['Extended', 'Ids', 'Extensible'].map((n) => `<Override PartName="/word/comments${n}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments${n}+xml"/>`).join(''));
+  await add('word/_rels/document.xml.rels', '</Relationships>', `<Relationship Id="rIdX1" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/><Relationship Id="rIdX2" Type="http://schemas.microsoft.com/office/2016/09/relationships/commentsIds" Target="commentsIds.xml"/><Relationship Id="rIdX3" Type="http://schemas.microsoft.com/office/2018/08/relationships/commentsExtensible" Target="commentsExtensible.xml"/>`);
+  return new Uint8Array(await zip.generateAsync({ type: 'uint8array' }));
+}
+
+test('comments: add in a document without any, change, delete, undo as one step', async () => {
+  const s = session(await open({ bare: true, body: p(t('One two')) + p(t('three')) }));
+  const step = await s.do({ kind: 'commentAdd', from: at(s.engine, 'two').from, to: at(s.engine, 'three').to, text: 'Why <this> & "that"?\nSecond line', author: 'Bo "B" Li' });
+  assert.equal(step.label, 'Add Comment');
+  const files = await unzip((await save(s.engine)).bytes);
+  const doc = files['word/document.xml'].toString();
+  assert.match(doc, /One <\/w:t><\/w:r><w:commentRangeStart w:id="0"\/>/);
+  assert.match(doc, /three<\/w:t><\/w:r><w:commentRangeEnd w:id="0"\/><w:r><w:commentReference w:id="0"\/><\/w:r>/);
+  assert.match(files['word/comments.xml'].toString(), /w:id="0" w:author="Bo &quot;B&quot; Li" w:date="\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ" w:initials="B&quot;L"/);
+  assert.match(files['[Content_Types].xml'].toString(), /PartName="\/word\/comments.xml"/);
+  assert.match(files['word/_rels/document.xml.rels'].toString(), /relationships\/comments" Target="comments.xml"/);
+  const [c] = s.view.comments;
+  assert.deepEqual([c.id, c.author, c.text, c.p], ['0', 'Bo "B" Li', 'Why <this> & "that"?\nSecond line', paras(s.engine)[1].id]);
+
+  await s.do({ kind: 'commentAdd', from: at(s.engine, 'One').from, to: at(s.engine, 'One').from, text: 'At a place', author: 'Bo' });
+  assert.deepEqual(s.view.comments.map((x) => x.id), ['0', '1']);
+  await s.do({ kind: 'commentSet', id: '0', text: 'Why this?\nNew\nSecond line' });
+  assert.equal(s.view.comments[0].text, 'Why this?\nNew\nSecond line');
+  await s.do({ kind: 'commentSet', id: '0', text: 'Only' });
+  assert.match(await s.xml('word/comments.xml'), /<w:comment w:id="0"[^>]*><w:p><w:r><w:annotationRef\/><\/w:r><w:r><w:t>Only<\/w:t><\/w:r><\/w:p><\/w:comment>/);
+  assert.equal(await s.do({ kind: 'commentSet', id: '0', text: 'Only' }), null);
+  await s.do({ kind: 'commentDelete', id: '0' });
+  assert.ok(!(await s.xml()).includes('w:id="0"'));
+  assert.equal(s.view.comments.length, 1);
+  while (s.steps.length) await s.undo();
+  assert.equal(s.view.comments.length, 0);
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+});
+
+test('comments: an answer and the parts of newer Word versions', async () => {
+  const s = session(await open(await threads()));
+  assert.deepEqual(s.view.comments.map((x) => x.replyTo), [undefined, '1', undefined]);
+  await s.do({ kind: 'commentSet', id: '1', text: 'First line 1\nNew middle\nChanged' });
+  let xml = await s.xml('word/comments.xml');
+  assert.match(xml, /New middle.*<w:p w14:paraId="00000001"><w:r><w:t[^>]*>Changed/);
+  assert.equal(s.view.comments[1].replyTo, '1');
+  await s.do({ kind: 'commentDelete', id: '1' });
+  const files = await unzip((await save(s.engine)).bytes);
+  for (const n of ['comments', 'commentsExtended', 'commentsIds', 'commentsExtensible']) {
+    xml = files[`word/${n}.xml`].toString();
+    assert.ok(!/[01]000000[12]"/.test(xml) && /[01]0000003"/.test(xml), n);
+  }
+  assert.deepEqual(marksOf(files['word/document.xml'].toString()), ['3 commentRange Start', '3 commentRange End', '3 commentReference ']);
+  await s.do({ kind: 'commentDelete', id: '3' });
+  assert.equal(marksOf(await s.xml()).length, 0);
+  assert.deepEqual(s.texts(), ['about this and ', 'that']);
+  await s.undo();
+  await s.undo();
+  assert.equal(s.view.comments.length, 3);
+});
+
+test('comments: what cannot be changed', async () => {
+  let s = session(await open(await threads({ rich: field('DATE', t('today')) })));
+  assert.equal(s.view.comments[2].fixed, true);
+  await assert.rejects(s.do({ kind: 'commentSet', id: '3', text: 'x' }), { code: 'blocked' });
+  await s.do({ kind: 'commentDelete', id: '3' });
+  // A damaged part beside the comments: the document can be edited, the comments not.
+  s = session(await open(await threads({ broken: '<w15:commentsEx' })));
+  await s.do(type(at(s.engine, 'about').to, 'x'));
+  await assert.rejects(s.do({ kind: 'commentDelete', id: '3' }), { code: 'blocked' });
+  await assert.rejects(s.do({ kind: 'commentAdd', ...at(s.engine, 'that'), text: 'x', author: 'A' }), { code: 'blocked' });
+  // Word has no comments in headers.
+  s = session(await open());
+  const head = s.engine.model().parts.find((x) => x.kind === 'header').part;
+  await assert.rejects(s.do({ kind: 'commentAdd', ...at(s.engine, 'Header', head), text: 'x', author: 'A' }), { code: 'blocked' });
+  await assert.rejects(s.do({ kind: 'commentAdd', ...at(s.engine, 'In a block control'), text: 'x', author: 'A' }), { code: 'blocked' });
+});
+
 test('bad ops are refused and change nothing', async () => {
   const s = session(await open());
   const id = paras(s.engine)[1].id;
@@ -695,6 +999,9 @@ test('bad ops are refused and change nothing', async () => {
     { kind: 'format', from: ok, to: ok, set: { size: 0 } }, { kind: 'format', from: ok, to: ok, set: { font: 'a"b' } }, { kind: 'para', ps: [], set: {} }, { kind: 'para', ps: [id], set: { style: 'nope' } },
     { kind: 'list', ps: [id], list: 'x' }, { kind: 'replaceAll', find: '', replace: 'x' }, { kind: 'tableInsert', at: ok, rows: 0, cols: 1 }, { kind: 'tableEdit', cell: id, what: 'rowAfter' },
     { kind: 'pictureSet', at: ok, width: 10 }, { kind: 'revision', what: 'accept', at: ok },
+    { kind: 'cellMerge', from: ok, to: ok }, { kind: 'cellSplit', from: ok, to: ok, rows: 0, cols: 2 }, { kind: 'cellSplit', from: ok, to: ok, rows: 1, cols: 64 }, { kind: 'cellShade', from: ok, to: ok, fill: 'red' },
+    { kind: 'cellBorders', from: ok, to: ok, sides: 'x', line: null }, { kind: 'cellBorders', from: ok, to: ok, sides: 'all', line: { size: 99, color: null } }, { kind: 'case', from: ok, to: ok, mode: 'x' },
+    { kind: 'formatPaste', from: ok, to: ok, brush: 'a' }, { kind: 'commentAdd', from: ok, to: ok, text: ' \n ', author: 'A' }, { kind: 'commentSet', id: '99', text: 'a' }, { kind: 'commentSet', id: '7', text: '' }, { kind: 'commentDelete', id: '99' },
   ]) await assert.rejects(async () => s.do(op), { name: 'EngineRefusal', code: 'invalid' }, JSON.stringify(op));
   // An offset inside an emoji.
   const emo = at(s.engine, '\ud83c\udf89');
@@ -728,7 +1035,7 @@ function rng(seed) {
   return { int: (n) => Math.floor(next() * n), pick: (list) => list[Math.floor(next() * list.length)], chance: (x) => next() < x };
 }
 
-function randomOp(engine, r) {
+async function randomOp(engine, r) {
   const parts = engine.model().parts;
   const list = paras(engine, r.pick(parts).part);
   const i = r.int(list.length);
@@ -740,6 +1047,29 @@ function randomOp(engine, r) {
   const ps = list.slice(i, i + 1 + r.int(3)).map((x) => x.id);
   const text = r.pick(['x', 'Hello ', ' & <b>', '\n', '\n', 'a\nb\n', '\t', 'one\vtwo', '\u05d0\u05d1', '\ud83d\ude00', ' ', '', '']);
   const tcs = cells(engine);
+  const inTables = [];
+  for (const x of list) if ((await engine.read({ kind: 'state', from: { p: x.id, o: 0 }, to: { p: x.id, o: 0 } })).cells) inTables.push(x);
+  if (inTables.length && r.chance(0.25)) {
+    const j = r.int(inTables.length);
+    const [c, d] = [inTables[j], inTables[Math.min(inTables.length - 1, j + r.int(5))]];
+    const area = { from: { p: c.id, o: 0 }, to: { p: d.id, o: d.n } };
+    return r.pick([
+      { kind: 'cellMerge', ...area }, { kind: 'cellMerge', ...area }, { kind: 'cellSplit', from: area.from, to: area.from, rows: 1 + r.int(3), cols: 1 + r.int(3) }, { kind: 'cellSplit', from: area.from, to: area.from, rows: 1 + r.int(3), cols: 1 + r.int(3) },
+      { kind: 'cellShade', ...area, fill: r.pick(['FFFF00', '000080', null]) },
+      { kind: 'cellBorders', ...area, sides: r.pick(['all', 'outside', 'inside', 'top', 'bottom', 'left', 'right']), line: r.pick([null, { size: 0.5, color: null }, { size: 3, color: 'C00000' }]) },
+    ]);
+  }
+  if (r.chance(0.2)) {
+    const { comments } = engine.model();
+    const own = comments.filter((c) => c.author === 'Fuzz');
+    return r.pick([
+      { kind: 'case', from, to, mode: r.pick(['upper', 'lower', 'sentence', 'title', 'toggle']) },
+      { kind: 'formatPaste', brush: await engine.read({ kind: 'formatCopy', from, to }), from: { p: list[0].id, o: 0 }, to, ...(r.chance(0.5) ? { click: true } : {}) },
+      { kind: 'commentAdd', from, to, text: r.pick(['Note', 'a\nb', '<&>']), author: 'Fuzz' },
+      { kind: 'commentAdd', from, to, text: 'Other', author: 'Fuzz' },
+      ...(own.length ? [{ kind: 'commentDelete', id: r.pick(own).id }, { kind: 'commentSet', id: r.pick(own).id, text: r.pick(['Note 2', 'b', 'a\nx\nb']) }] : []),
+    ]);
+  }
   switch (r.int(16)) {
     case 0: case 1: case 2: case 3: return { kind: 'text', from, to: r.chance(0.5) ? from : to, text, ...(r.chance(0.2) ? { format: { bold: r.chance(0.5), size: 9 } } : {}) };
     case 4: return { kind: 'text', from, to, text: '' };
@@ -777,12 +1107,13 @@ async function fuzz(base, seed, count, out) {
   const r = rng(seed);
   const s = session(await open(base));
   const first = await s.xml();
+  const ownIds = new Set(marksOf(first).filter((m) => m.includes('comment')).map((m) => m.split(' ')[0]));
   const kept = (xml) => KEEP.map((k) => xml.split(k).length - (k === '<w:sectPr>' && !xml.includes(k) ? 0 : 1));
   let done = 0;
   const log = [];
   try {
     for (let i = 0; i < count; i++) {
-      const op = randomOp(s.engine, r);
+      const op = await randomOp(s.engine, r);
       log.push(op);
       let step = null;
       try {
@@ -799,7 +1130,9 @@ async function fuzz(base, seed, count, out) {
       for (const x of paras(s.engine)) assert.equal(x.text.length, x.n, 'offsets fit the shown text');
     }
     const built = await save(s.engine);
-    const xml = (await unzip(built.bytes))[Object.keys(await unzip(built.bytes)).find((n) => /word\/document\.xml$/.test(n))].toString();
+    const all = (await unzip(built.bytes))[Object.keys(await unzip(built.bytes)).find((n) => /word\/document\.xml$/.test(n))].toString();
+    const added = new Set(s.view.comments.filter((c) => c.author === 'Fuzz').map((c) => c.id));
+    const xml = all.replace(/<w:comment(RangeStart|RangeEnd|Reference) w:id="(\d+)"\/>/g, (m, _, id) => (added.has(id) && !ownIds.has(id) ? '' : m)); // without the new comments
     assert.deepEqual(kept(xml).slice(0, 7), kept(first).slice(0, 7), 'protected content is complete');
     const open = new Set();
     for (const m of xml.matchAll(/<w:bookmark(Start|End) [^>]*?w:id="(\d+)"/g)) assert.ok(m[1] === 'Start' ? open.size < open.add(m[2]).size : open.delete(m[2]), `bookmark ${m[2]} is a pair`);

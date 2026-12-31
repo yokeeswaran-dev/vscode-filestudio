@@ -294,6 +294,7 @@ export async function renderDocx(data: Uint8Array): Promise<DocxResult> {
 // Address: { p, o } = paragraph id (never changes while the file is open) and offset. One text character, tab ('\t'), line
 // break ('\v'), picture or locked piece counts 1; bookmarks and comment marks count 0 and are never lost.
 
+import { userInfo } from 'node:os';
 import { SaxesParser } from 'saxes';
 import { EngineRefusal, type EditEngine, type EngineBuild, type EngineContext, type EngineRunOptions, type EngineSnapshot, type EngineStep } from './engine';
 import { parseZip, readEntry, writeZip, ZipError, type ZipEntry, type ZipPackage } from './sheet';
@@ -334,6 +335,10 @@ export interface DocxParaFormat {
   line?: number | null;
 }
 
+/** Which lines of the selected cells: `inside` = between them, `outside` = around them. */
+export type DocxSides = 'all' | 'outside' | 'inside' | 'top' | 'bottom' | 'left' | 'right';
+export type DocxCase = 'upper' | 'lower' | 'sentence' | 'title' | 'toggle';
+
 export type DocxOp =
   /** Replaces the range. '\n' starts a new paragraph, '\v' is a line break. The one op for typing, Enter, Backspace, delete, cut and paste. */
   | { kind: 'text'; from: DocxPos; to: DocxPos; text: string; format?: DocxFormat }
@@ -343,6 +348,20 @@ export type DocxOp =
   | { kind: 'replaceAll'; find: string; replace: string; matchCase?: boolean; wholeWord?: boolean }
   | { kind: 'tableInsert'; at: DocxPos; rows: number; cols: number }
   | { kind: 'tableEdit'; cell: number; what: 'rowBefore' | 'rowAfter' | 'rowDelete' | 'colBefore' | 'colAfter' | 'colDelete' | 'tableDelete' }
+  /** The cells of a selection (DocxState.cells) become one; the content of all of them is kept. */
+  | { kind: 'cellMerge'; from: DocxPos; to: DocxPos }
+  /** The one (merged) cell of the selection becomes `rows` x `cols` cells; its content stays in the first one. */
+  | { kind: 'cellSplit'; from: DocxPos; to: DocxPos; rows: number; cols: number }
+  | { kind: 'cellShade'; from: DocxPos; to: DocxPos; fill: string | null }
+  /** line null = no line; its size in points, colour null = automatic. */
+  | { kind: 'cellBorders'; from: DocxPos; to: DocxPos; sides: DocxSides; line: { size: number; color: string | null } | null }
+  /** The format that `read({ kind: 'formatCopy' })` took: `brush` is its answer. `click`: no range was selected, the paragraph gets the paragraph format. */
+  | { kind: 'formatPaste'; from: DocxPos; to: DocxPos; brush: number; click?: true }
+  | { kind: 'case'; from: DocxPos; to: DocxPos; mode: DocxCase }
+  | { kind: 'commentAdd'; from: DocxPos; to: DocxPos; text: string; author: string }
+  | { kind: 'commentSet'; id: string; text: string }
+  /** With the answers to it. */
+  | { kind: 'commentDelete'; id: string }
   /** Size in points; without it the picture's own size, at most the text width. */
   | { kind: 'pictureInsert'; at: DocxPos; data: Uint8Array; alt?: string; width?: number; height?: number }
   | { kind: 'pictureSet'; at: DocxPos; data?: Uint8Array; alt?: string; width?: number; height?: number }
@@ -385,6 +404,10 @@ export interface DocxComment {
   text: string;
   /** The paragraph it belongs to. */
   p?: number;
+  /** It answers this comment. */
+  replyTo?: string;
+  /** It holds more than text (a picture, a mention): its text cannot be changed here. */
+  fixed?: true;
 }
 
 export interface DocxExtras {
@@ -403,6 +426,8 @@ export interface DocxModel extends DocxExtras {
   hints: string[];
   /** Page text width in points. */
   textWidth: number;
+  /** The name for a new comment: the user of this computer. */
+  author: string;
 }
 
 export interface DocxChange {
@@ -441,6 +466,8 @@ export interface DocxState {
   before: number | null;
   after: number | null;
   line: number | null;
+  /** The table cells that the selection covers, always a full block. `rows` / `cols`: its size on the grid of the table. */
+  cells: { ids: number[]; rows: number; cols: number; fill: string | null } | null;
 }
 
 // ----- lossless xml -----
@@ -642,6 +669,8 @@ const R_ORDER = 'rStyle rFonts b bCs i iCs caps smallCaps strike dstrike outline
 const P_ORDER = 'pStyle keepNext keepLines pageBreakBefore framePr widowControl numPr suppressLineNumbers pBdr shd tabs suppressAutoHyphens kinsoku wordWrap overflowPunct topLinePunct autoSpaceDE autoSpaceDN bidi adjustRightInd snapToGrid spacing ind contextualSpacing mirrorIndents suppressOverlap jc textDirection textAlignment textboxTightWrap outlineLvl divId cnfStyle rPr sectPr pPrChange'.split(' ').map((n) => `w:${n}`);
 const TC_ORDER = 'cnfStyle tcW gridSpan hMerge vMerge tcBorders shd noWrap tcMar textDirection tcFitText vAlign hideMark'.split(' ').map((n) => `w:${n}`);
 const TR_ORDER = 'cnfStyle divId gridBefore gridAfter wBefore wAfter cantSplit trHeight tblHeader tblCellSpacing jc hidden ins del trPrChange'.split(' ').map((n) => `w:${n}`);
+
+const BORDER_ORDER = 'top start left bottom end right insideH insideV tl2br tr2bl'.split(' ').map((n) => `w:${n}`);
 
 /** Sets (or removes, null) one child of a property element at its place in `order`. */
 function setProp(pr: XEl, order: readonly string[], name: string, value: XEl | null): XEl {
@@ -1024,6 +1053,10 @@ interface DocStyle {
   hidden: boolean;
   run: RunLook;
   para: ParaLook;
+  /** A table style: its lines. */
+  lines?: XEl;
+  /** … and it has lines for single rows or columns, which are not read. */
+  partLines?: boolean;
 }
 
 const HIGHLIGHTS: Record<string, string> = {
@@ -1134,6 +1167,7 @@ class DocStyles {
         hidden: Boolean(onOff(kid(s, 'w:hidden')) || onOff(kid(s, 'w:semiHidden'))),
         run: readRunLook(kid(s, 'w:rPr'), fonts),
         para: readParaLook(kid(s, 'w:pPr')),
+        ...(attr(s, 'w:type') === 'table' ? { lines: kid(kid(s, 'w:tblPr'), 'w:tblBorders'), partLines: kids(s, 'w:tblStylePr').some((x) => findEl(x, (e) => e.n === 'w:tcBorders' || e.n === 'w:tblBorders')) } : {}),
       };
       this.byId.set(id, style);
       if (isDefault && style.type === 'paragraph') this.defaultPara = style;
@@ -1156,6 +1190,14 @@ class DocStyles {
     const want = name.toLowerCase();
     for (const s of this.byId.values()) if (s.type === type && s.name.toLowerCase() === want) return s;
     return undefined;
+  }
+
+  /** The lines of a table style, the ones of its base styles last; 'part': it has some that are not read. */
+  tableLines(id: string | undefined): XEl[] | 'part' {
+    const chain: DocStyle[] = [];
+    const first = id === undefined ? [...this.byId.values()].find((s) => s.type === 'table' && s.isDefault) : this.byId.get(id);
+    for (let s = first; s && !chain.includes(s); s = s.basedOn ? this.byId.get(s.basedOn) : undefined) chain.push(s);
+    return chain.some((s) => s.partLines) ? 'part' : chain.flatMap((s) => s.lines ?? []);
   }
 
   /** The look of a run before its direct formatting. */
@@ -1188,7 +1230,7 @@ function formatRun(pr: XEl | undefined, set: DocxFormat, under: RunLook, text: s
   if (set.color !== undefined) put('w:color', set.color === null ? null : mk('w:color', { 'w:val': set.color }));
   if (set.highlight !== undefined) put('w:highlight', set.highlight === null ? null : mk('w:highlight', { 'w:val': set.highlight }));
   if (set.size !== undefined) for (const n of ['w:sz', 'w:szCs']) put(n, set.size === null ? null : mk(n, { 'w:val': Math.round(set.size * 2) }));
-  if (set.vert !== undefined) put('w:vertAlign', set.vert ? mk('w:vertAlign', { 'w:val': `${set.vert}script` }) : null);
+  if (set.vert !== undefined) put('w:vertAlign', set.vert ? mk('w:vertAlign', { 'w:val': `${set.vert}script` }) : under.vert ? mk('w:vertAlign', { 'w:val': 'baseline' }) : null);
   if (set.font !== undefined) {
     const old = kid(out, 'w:rFonts') ?? mk('w:rFonts');
     const f = set.font;
@@ -1491,7 +1533,7 @@ function rootOf(part: XmlPart): XEl {
 const esc = (text: string): string => text.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 
 class DocxEngine implements EditEngine<DocxOp, DocxChange> {
-  readonly ops = ['text', 'format', 'para', 'list', 'replaceAll', 'tableInsert', 'tableEdit', 'pictureInsert', 'pictureSet', 'pictureDelete', 'picturePaste', 'link', 'pageBreak', 'line', 'headerAdd', 'revision'];
+  readonly ops = ['text', 'format', 'para', 'list', 'replaceAll', 'tableInsert', 'tableEdit', 'cellMerge', 'cellSplit', 'cellShade', 'cellBorders', 'pictureInsert', 'pictureSet', 'pictureDelete', 'picturePaste', 'link', 'pageBreak', 'line', 'headerAdd', 'revision', 'formatPaste', 'case', 'commentAdd', 'commentSet', 'commentDelete'];
   private readonly xml = new Map<string, XmlPart>();
   private readonly bin = new Map<string, Uint8Array>();
   private readonly texts = new Map<string, string>();
@@ -1509,6 +1551,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   private noteNo = new Map<string, string>();
   private noteText = new Map<string, string>();
   private commentText: Omit<DocxComment, 'p'>[] = [];
+  /** Why the comments cannot be changed. */
+  private commentLock = '';
   private nextId = 1;
   private patches: Patch[] = [];
   /** What the webviews show: own html of every paragraph, frame of every table, and the top-level ids per story. */
@@ -1519,6 +1563,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   private elements = 0;
   /** The picture that was copied or cut last, with the relationships it uses. */
   private clip?: { no: number; node: XEl; path: string; rels: Map<string, { type: string; target: string; external: boolean }> };
+  /** The format that was copied last. `pPr` counts only with `para`. */
+  private brush?: { no: number; look: RunLook; pr: XEl[]; para: boolean; pPr: XEl[] };
 
   private constructor(
     private readonly base: Uint8Array,
@@ -1656,9 +1702,17 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       const text = await this.readText(path!, entry);
       for (const n of kids(parseX(text).k.find(isEl), item)) this.noteText.set(`${type.slice(0, -1)}:${attr(n, 'w:id')}`, plainText(n).trim());
     }
-    for (const c of kids(await load('comments'), 'w:comment')) {
-      this.commentText.push({ id: attr(c, 'w:id') ?? '', author: attr(c, 'w:author') ?? '', date: attr(c, 'w:date') ?? '', text: plainText(c).trim() });
+    const comments = await load('comments');
+    if (comments && (comments.n !== 'w:comments' || attr(comments, 'xmlns:w') !== W_NS)) this.commentLock = 'The comments of this document use unusual names, so they cannot be changed here.';
+    try {
+      for (const name of COMMENT_PARTS) {
+        const path = this.commentPart(name);
+        if (path) await this.loadXml(path);
+      }
+    } catch {
+      this.commentLock = 'A part of the comments in this document cannot be read, so they cannot be changed here.';
     }
+    this.readComments();
     this.partNames = this.zip.entries.map((e) => e.name).join('\n').toLowerCase();
     this.readShared();
     this.reindex();
@@ -1690,6 +1744,28 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const path = rel && resolveTarget(this.main, attr(rel, 'Target') ?? '');
     const part = path === undefined ? undefined : this.xml.get(path);
     return { path, root: part && rootOf(part) };
+  }
+
+  /** The part with the comments, or one of the parts that Word keeps beside it (answers, ids). */
+  private commentPart(name: string): string | undefined {
+    const rel = this.rels(this.main).find((x) => attr(x, 'TargetMode') !== 'External' && attr(x, 'Type')?.endsWith(`/relationships/${name}`));
+    return rel && resolveTarget(this.main, attr(rel, 'Target') ?? '');
+  }
+
+  private commentRoot(name: string): XEl | undefined {
+    const part = this.xml.get(this.commentPart(name) ?? '');
+    return part && rootOf(part);
+  }
+
+  private readComments(): void {
+    const list = kids(this.commentRoot('comments'), 'w:comment');
+    const byPara = new Map(list.map((c) => [paraIdOf(c), attr(c, 'w:id') ?? '']));
+    const parents = new Map(kids(this.commentRoot('commentsExtended')).map((e) => [localAttr(e, 'paraId'), byPara.get(localAttr(e, 'paraIdParent') ?? '')]));
+    this.commentText = list.map((c) => {
+      const lines = commentLines(c);
+      const replyTo = parents.get(paraIdOf(c));
+      return { id: attr(c, 'w:id') ?? '', author: attr(c, 'w:author') ?? '', date: attr(c, 'w:date') ?? '', text: lines ? lines.join('\n') : plainText(c).trim(), ...(replyTo ? { replyTo } : {}), ...(lines ? {} : { fixed: true as const }) };
+    });
   }
 
   /** The section properties in document order (the last one belongs to the end of the body). */
@@ -2123,6 +2199,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   /** A table without its paragraphs: \0id\0 stands for each block in a cell. */
   private tableHtml(ref: Ref): string {
     const grid = readGrid(ref.sub.map((r) => r.el), ref.el);
+    const lines = this.tableLines(ref.el);
     const out: string[] = [`<table data-b="${ref.el.id}"${ref.lock ? ' data-locked="1"' : ''}>`];
     const total = grid.widths.reduce((n, w) => n + w, 0);
     if (total > 0 && grid.widths.every((w) => w > 0)) out.push('<colgroup>', ...grid.widths.map((w) => `<col style="width:${Math.round((w / total) * 1000) / 10}%">`), '</colgroup>');
@@ -2136,12 +2213,27 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         let rows = 1;
         if (at.merge === 'start') while (grid.rows[y + rows]?.some((c) => c.merge === 'more' && c.from === at.from)) rows++;
         const tag = head ? 'th' : 'td';
-        out.push(`<${tag} data-b="${cell.el.id}"${at.span > 1 ? ` colspan="${at.span}"` : ''}${rows > 1 ? ` rowspan="${rows}"` : ''}>`, ...cell.sub.map((b) => `\0${b.el.id}\0`), `</${tag}>`);
+        out.push(`<${tag} data-b="${cell.el.id}"${cellCss(grid, y, at, rows, lines)}${at.span > 1 ? ` colspan="${at.span}"` : ''}${rows > 1 ? ` rowspan="${rows}"` : ''}>`, ...cell.sub.map((b) => `\0${b.el.id}\0`), `</${tag}>`);
       }
       out.push('</tr>');
     });
     out.push('</tbody></table>');
     return out.join('');
+  }
+
+  /** The line on each side of a table, and between its cells: undefined = not known. */
+  private tableLines(tbl: XEl): (name: string) => XEl | null | undefined {
+    const pr = kid(tbl, 'w:tblPr');
+    const style = this.styles.tableLines(wval(pr, 'w:tblStyle'));
+    const own = kid(pr, 'w:tblBorders');
+    const all = [...(own ? [own] : []), ...(style === 'part' ? [] : style)];
+    return (name) => {
+      for (const el of all) {
+        const line = borderOf(el, name);
+        if (line) return line;
+      }
+      return style === 'part' ? undefined : null;
+    };
   }
 
   private render(): DocxEngine['shown'] {
@@ -2188,13 +2280,20 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   }
 
   model(): DocxModel {
-    return { parts: this.allParts(), hints: this.hints, textWidth: this.textWidth(), ...this.extras() };
+    let author = '';
+    try {
+      author = userInfo().username.replace(XML_BAD_CHARS_RE, '');
+    } catch {
+      // (no user name on this system)
+    }
+    return { parts: this.allParts(), hints: this.hints, textWidth: this.textWidth(), author, ...this.extras() };
   }
 
   /** Reads the changed tree again and says what the webviews have to replace. */
   private refresh(patches: readonly Patch[], caret: DocxPos | undefined): DocxChange {
     const shared = [this.rootFor('styles').root, this.rootFor('numbering').root];
     if (patches.some((p) => ('added' in p ? /(styles|numbering)\.xml$/.test(p.added) : shared.includes(p.el) || p.el.n === ''))) this.readShared();
+    if (patches.some((p) => 'added' in p || (p.part !== this.main && !this.stories.some((s) => s.path === p.part)))) this.readComments();
     this.readStories();
     this.reindex();
     const old = this.shown;
@@ -2274,6 +2373,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     this.patches = [];
     if (!patches.length) return;
     for (const p of [...patches].reverse()) this.patchBack(p, false);
+    this.readComments();
     this.readShared();
     this.readStories();
     this.reindex();
@@ -2533,25 +2633,112 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   private format(op: Extract<DocxOp, { kind: 'format' }>): void {
     for (const { ref, info, a, b } of this.inRange(op.from, op.to)) {
       const inTable = this.inStyledTable(ref);
-      const change = (pr: XEl | undefined, w: readonly Wrap[], text: string): XEl | undefined =>
-        op.clear ? clearRun(pr, w.some((x) => x.el.n === 'w:hyperlink')) : formatRun(pr, op.set!, this.styles.under(info.styleId, this.charStyle(pr)), text, inTable);
-      const [left, mid, right] = this.cut(info.segs, a, b);
-      const texts = new Map<Run, string>();
-      for (const s of mid) if (s.r && s.t) texts.set(s.r, (texts.get(s.r) ?? '') + s.t);
-      const runs = new Map<Run, Run>();
-      const next = mid.map((s): Seg => {
-        if (!s.r || s.inner || (s.obj && s.obj.kind !== 'symbol') || (!s.obj && s.t === undefined)) return s;
-        let r = runs.get(s.r);
-        if (!r) runs.set(s.r, (r = { o: s.r.o, pr: change(s.r.pr, s.w, texts.get(s.r) ?? ''), fresh: true }));
-        return { ...s, r };
-      });
-      // The paragraph mark too when the whole paragraph is selected (typing into an empty one, the number of a list item).
-      let pPr = info.pPr;
-      if (a === 0 && b === info.len && !info.tracked && (op.from.p !== op.to.p || !info.len)) {
-        const mark = change(kid(pPr, 'w:rPr'), [], segsText(mid));
-        pPr = this.pProp(pPr, 'w:rPr', mark ? { ...mark, n: 'w:rPr' } : null);
+      this.changeRuns(ref, info, a, b, op.from.p !== op.to.p, (pr, inLink, text) => (op.clear ? clearRun(pr, inLink) : formatRun(pr, op.set!, this.styles.under(info.styleId, this.charStyle(pr)), text, inTable)));
+    }
+  }
+
+  /** Gives the runs between two offsets of a paragraph other properties. */
+  private changeRuns(ref: Ref, info: ParaInfo, a: number, b: number, several: boolean, change: (pr: XEl | undefined, inLink: boolean, text: string) => XEl | undefined): void {
+    const [left, mid, right] = this.cut(info.segs, a, b);
+    const texts = new Map<Run, string>();
+    for (const s of mid) if (s.r && s.t) texts.set(s.r, (texts.get(s.r) ?? '') + s.t);
+    const runs = new Map<Run, Run>();
+    const next = mid.map((s): Seg => {
+      if (!s.r || s.inner || (s.obj && s.obj.kind !== 'symbol') || (!s.obj && s.t === undefined)) return s;
+      let r = runs.get(s.r);
+      if (!r) runs.set(s.r, (r = { o: s.r.o, pr: change(s.r.pr, s.w.some((x) => x.el.n === 'w:hyperlink'), texts.get(s.r) ?? ''), fresh: true }));
+      return { ...s, r };
+    });
+    // The paragraph mark too when the whole paragraph is selected (typing into an empty one, the number of a list item).
+    let pPr = info.pPr;
+    if (a === 0 && b === info.len && !info.tracked && (several || !info.len)) {
+      const mark = change(kid(pPr, 'w:rPr'), false, segsText(mid));
+      pPr = this.pProp(pPr, 'w:rPr', mark ? { ...mark, n: 'w:rPr' } : null);
+    }
+    if (runs.size || pPr !== info.pPr) this.setPara(ref, pPr, [...left, ...next, ...right]);
+  }
+
+  /** Keeps the format at the start of a range for 'formatPaste'; the format of the paragraph too, when a whole one or nothing is selected. */
+  private formatCopy(from: DocxPos, to: DocxPos): number {
+    const { info } = this.para(from);
+    const { info: end } = this.para(to);
+    const one = from.p === to.p;
+    const at = one && from.o === to.o ? Math.max(0, from.o - 1) : from.o;
+    let o = 0;
+    let run: Run | undefined;
+    for (const s of info.segs) {
+      if (s.t !== undefined && s.r && s.t) {
+        if (!run || o <= at) run = s.r;
+        if (o + s.t.length > at) break;
       }
-      if (runs.size || pPr !== info.pPr) this.setPara(ref, pPr, [...left, ...next, ...right]);
+      o += segLen(s);
+    }
+    const pr = run ? run.pr : this.markFormat(info);
+    const link = /^(followed)?hyperlink$/i.test(this.styles.byId.get(wval(pr, 'w:rStyle') ?? '')?.name ?? '');
+    this.brush = {
+      no: (this.brush?.no ?? 0) + 1,
+      look: this.runLook(info, { o: '', pr }),
+      pr: kids(pr).filter((k) => PAINT_RUN.has(k.n) && !(link && k.n === 'w:rStyle')),
+      para: !one || from.o === to.o || (from.o === 0 && to.o === end.len),
+      pPr: kids(info.pPr).filter((k) => P_ORDER.includes(k.n) && !PARA_OWN.has(k.n)),
+    };
+    return this.brush.no;
+  }
+
+  private formatPaste(op: Extract<DocxOp, { kind: 'formatPaste' }>): void {
+    const { brush } = this;
+    if (brush?.no !== op.brush) throw blocked('This format is not there any more. Copy it again.');
+    const several = op.from.p !== op.to.p;
+    for (const { ref, info: old, a, b } of this.inRange(op.from, op.to)) {
+      let info = old;
+      if (brush.para && (op.click || several || (a === 0 && b === info.len))) {
+        if (info.tracked) throw blocked('This paragraph has a tracked change. Accept or reject it first.');
+        let pPr: XEl = withKids(info.pPr ?? mk('w:pPr'), (info.pPr?.k ?? []).filter((k) => isEl(k) && (PARA_OWN.has(k.n) || !P_ORDER.includes(k.n))));
+        for (const k of brush.pPr) pPr = setProp(pPr, P_ORDER, k.n, k);
+        this.setPara(ref, pPr.k.length ? pPr : undefined, info.segs);
+        info = this.info(ref.el);
+      }
+      const inTable = this.inStyledTable(ref);
+      this.changeRuns(ref, info, a, b, several, (pr, inLink, text) => this.paint(brush, info, pr, inLink, text, inTable));
+    }
+  }
+
+  /** The run looks like the one of the brush: its direct format is copied, and what the styles of the two places give differently is written. */
+  private paint(brush: NonNullable<DocxEngine['brush']>, info: ParaInfo, pr: XEl | undefined, inLink: boolean, text: string, inTable: boolean): XEl | undefined {
+    let out = clearRun(pr, inLink) ?? mk('w:rPr');
+    for (const k of brush.pr) if (!inLink || !['w:rStyle', 'w:color', 'w:u'].includes(k.n)) out = setProp(out, R_ORDER, k.n, k);
+    const under = this.styles.under(info.styleId, this.charStyle(out));
+    const have: RunLook = { ...under, ...readRunLook(out, this.fonts) };
+    const want = brush.look;
+    const set: DocxFormat = {};
+    if (Boolean(want.b) !== Boolean(have.b)) set.bold = Boolean(want.b);
+    if (Boolean(want.i) !== Boolean(have.i)) set.italic = Boolean(want.i);
+    if (Boolean(want.strike) !== Boolean(have.strike)) set.strike = Boolean(want.strike);
+    if (!inLink && Boolean(want.u) !== Boolean(have.u)) set.underline = Boolean(want.u);
+    if ((want.size ?? 10) !== (have.size ?? 10)) set.size = want.size ?? 10;
+    if (want.font !== undefined && want.font !== have.font) set.font = want.font;
+    out = formatRun(out, set, under, text, inTable) ?? mk('w:rPr');
+    const put = (name: string, val: string): void => {
+      out = setProp(out, R_ORDER, name, mk(name, { 'w:val': val }));
+    };
+    if (!inLink && (want.color ?? '') !== (have.color ?? '')) put('w:color', want.color || 'auto');
+    if ((want.hl ?? '') !== (have.hl ?? '')) put('w:highlight', want.hl || 'none');
+    if ((want.vert ?? '') !== (have.vert ?? '')) put('w:vertAlign', want.vert ? `${want.vert}script` : 'baseline');
+    for (const key of ['caps', 'smallCaps'] as const) if (Boolean(want[key]) !== Boolean(have[key])) put(`w:${key}`, want[key] ? '1' : '0');
+    return out.k.length ? out : undefined;
+  }
+
+  private changeCase(op: Extract<DocxOp, { kind: 'case' }>): void {
+    for (const { ref, info, a, b } of this.inRange(op.from, op.to)) {
+      const text = segsText(info.segs);
+      const now = caseOf(text, a, b, op.mode);
+      if (now === text) continue;
+      let o = 0;
+      const segs = info.segs.map((s): Seg => {
+        const t = now.slice(o, (o += segLen(s)));
+        return s.t === undefined || !s.r || t === s.t ? s : { w: s.w, r: s.r, t };
+      });
+      this.setPara(ref, info.pPr, segs);
     }
   }
 
@@ -2773,10 +2960,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const tbl = table.el;
     if (table.lock || cell.lock) throw blocked(LOCKED_BLOCK);
     if (op.what === 'tableDelete') return this.removeTable(table);
-    if (table.sub.some((r) => r.box !== tbl || r.lock || r.sub.some((c) => c.box !== r.el || c.lock))) throw blocked('This table has content controls around rows or cells, so its rows and columns cannot be changed here.');
-    if (table.sub.some((r) => kids(kid(r.el, 'w:trPr')).some((k) => TRACK_RE.test(k.n)) || r.sub.some((c) => kids(kid(c.el, 'w:tcPr')).some((k) => TRACK_RE.test(k.n) || k.n === 'w:hMerge'))) || kid(kid(tbl, 'w:tblPr'), 'w:tblPrChange') || kid(kid(tbl, 'w:tblGrid'), 'w:tblGridChange')) {
-      throw blocked('This table has tracked changes or an old kind of merged cells, so its rows and columns cannot be changed here.');
-    }
+    this.assertCells(table);
     const grid = readGrid(table.sub.map((r) => r.el), tbl);
     const y = table.sub.indexOf(row);
     const here = grid.rows[y].find((c) => c.tc === cell.el)!;
@@ -2785,13 +2969,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       const p = c && kids(c.tc, 'w:p')[0];
       return p ? { p: this.idOf(p), o: 0 } : undefined;
     };
-    const blank = (from: XEl, tcPr: XEl | undefined): XEl => {
-      const p = kids(from, 'w:p')[0];
-      let pPr = p && this.info(p).pPr;
-      if (pPr) pPr = this.pProp(this.pProp(this.pProp(pPr, 'w:sectPr', null), 'w:numPr', null), 'w:pPrChange', null);
-      const run = p && this.info(p).segs.find((s) => s.t !== undefined && s.r)?.r;
-      return mk('w:tc', {}, [...(tcPr ? [tcPr] : []), this.newPara(undefined, this.withMark(pPr, run?.pr), [])]);
-    };
+    const blank = (from: XEl, tcPr: XEl | undefined): XEl => this.blankCell(from, tcPr);
 
     if (op.what === 'rowBefore' || op.what === 'rowAfter') {
       const next = op.what === 'rowBefore' ? y : y + 1;
@@ -2864,19 +3042,10 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       }
       if (!done && (grid.rows[i][grid.rows[i].length - 1]?.from ?? 0) + (grid.rows[i][grid.rows[i].length - 1]?.span ?? 0) === edge) cells.push(this.newCell(grid.rows[i][grid.rows[i].length - 1], edge, blank));
       const next = cells.map(({ tc, from, span, fresh }) => {
-        let tcPr = kid(tc, 'w:tcPr') ?? mk('w:tcPr');
-        const w = widths.slice(from, from + span).reduce((n, x) => n + x, 0);
-        const old = kid(tcPr, 'w:tcW');
-        const type = attr(old, 'w:type') ?? 'dxa';
-        if (w > 0 && old && (type === 'dxa' || type === 'pct')) {
-          const all = widths.reduce((n, x) => n + x, 0);
-          tcPr = setProp(tcPr, TC_ORDER, 'w:tcW', mk('w:tcW', type === 'dxa' ? { 'w:w': w, 'w:type': 'dxa' } : { 'w:w': Math.round((5000 * w) / all), 'w:type': 'pct' }));
-        }
-        tcPr = setProp(tcPr, TC_ORDER, 'w:gridSpan', span > 1 ? mk('w:gridSpan', { 'w:val': span }) : null);
+        const tcPr = this.sizeCell(kid(tc, 'w:tcPr') ?? mk('w:tcPr'), widths, from, span);
         const before = kid(tc, 'w:tcPr');
-        if (!fresh && before) this.splice(path, tc, tc.k.indexOf(before), 1, tcPr);
-        else if (!fresh && tcPr.k.length) this.splice(path, tc, 0, 0, tcPr);
-        else if (fresh) tc.k = [tcPr, ...tc.k.filter((k) => k !== before)];
+        if (!fresh) this.setTcPr(path, tc, tcPr);
+        else tc.k = [tcPr, ...tc.k.filter((k) => k !== before)];
         if (fresh && i === y) caret = { p: kids(tc, 'w:p')[0].id!, o: 0 };
         return tc;
       });
@@ -2891,6 +3060,258 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const newGrid = mk('w:tblGrid', {}, widths.map((w) => mk('w:gridCol', w ? { 'w:w': w } : {})));
     if (oldGrid) this.splice(path, tbl, tbl.k.indexOf(oldGrid), 1, newGrid);
     return caret ?? caretIn(row.el, Math.max(0, edge - 1));
+  }
+
+  /** Refuses a table whose cells cannot be changed safely. */
+  private assertCells(table: Ref): void {
+    const tbl = table.el;
+    if (table.lock) throw blocked(LOCKED_BLOCK);
+    if (table.sub.some((r) => r.box !== tbl || r.lock || r.sub.some((c) => c.box !== r.el || c.lock))) throw blocked('This table has content controls around rows or cells, so its rows, columns and cells cannot be changed here.');
+    if (table.sub.some((r) => kids(kid(r.el, 'w:trPr')).some((k) => TRACK_RE.test(k.n)) || r.sub.some((c) => kids(kid(c.el, 'w:tcPr')).some((k) => TRACK_RE.test(k.n) || k.n === 'w:hMerge'))) || kid(kid(tbl, 'w:tblPr'), 'w:tblPrChange') || kid(kid(tbl, 'w:tblGrid'), 'w:tblGridChange')) {
+      throw blocked('This table has tracked changes or an old kind of merged cells, so its rows, columns and cells cannot be changed here.');
+    }
+  }
+
+  /** An empty cell with the paragraph format of another one. */
+  private blankCell(from: XEl, tcPr: XEl | undefined): XEl {
+    const p = kids(from, 'w:p')[0];
+    let pPr = p && this.info(p).pPr;
+    if (pPr) pPr = this.pProp(this.pProp(this.pProp(pPr, 'w:sectPr', null), 'w:numPr', null), 'w:pPrChange', null);
+    const run = p && this.info(p).segs.find((s) => s.t !== undefined && s.r)?.r;
+    return mk('w:tc', {}, [...(tcPr ? [tcPr] : []), this.newPara(undefined, this.withMark(pPr, run?.pr), [])]);
+  }
+
+  /** The width and the span of a cell on the columns of the table. */
+  private sizeCell(tcPr: XEl, widths: readonly number[], from: number, span: number): XEl {
+    const w = widths.slice(from, from + span).reduce((n, x) => n + x, 0);
+    const old = kid(tcPr, 'w:tcW');
+    const type = attr(old, 'w:type') ?? 'dxa';
+    let out = tcPr;
+    if (w > 0 && old && (type === 'dxa' || type === 'pct')) {
+      const all = widths.reduce((n, x) => n + x, 0);
+      out = setProp(out, TC_ORDER, 'w:tcW', mk('w:tcW', type === 'dxa' ? { 'w:w': w, 'w:type': 'dxa' } : { 'w:w': Math.round((5000 * w) / all), 'w:type': 'pct' }));
+    }
+    return setProp(out, TC_ORDER, 'w:gridSpan', span > 1 ? mk('w:gridSpan', { 'w:val': span }) : null);
+  }
+
+  private setTcPr(path: string, tc: XEl, tcPr: XEl): void {
+    const before = kid(tc, 'w:tcPr');
+    if (before) this.splice(path, tc, tc.k.indexOf(before), 1, tcPr);
+    else if (tcPr.k.length) this.splice(path, tc, 0, 0, tcPr);
+  }
+
+  /** The block of cells that a selection covers, in the innermost table around both of its ends. It grows until it cuts no merged cell. */
+  private cellArea(from: DocxPos, to: DocxPos): CellArea | undefined {
+    const first = this.para(from).ref;
+    let last = this.para(to).ref;
+    if (last.at < first.at || first.story !== last.story) return undefined;
+    // Up to the start of a text in another cell (a triple click): nothing of that cell is selected.
+    if (!to.o && last.at > first.at && last.up !== first.up && this.info(last.el).len) last = this.paras[last.at - 1];
+    const cellsOver = (ref: Ref): Map<Ref, Ref> => {
+      const out = new Map<Ref, Ref>();
+      for (let up = ref.up; up; up = up.up) if (up.kind === 'tc') out.set(up.up!.up!, up);
+      return out;
+    };
+    const [a, b] = [cellsOver(first), cellsOver(last)];
+    const table = [...a.keys()].find((t) => b.has(t));
+    if (!table) return undefined;
+    const grid = readGrid(table.sub.map((r) => r.el), table.el);
+    const area: CellArea = { table, grid, y0: Infinity, y1: 0, x0: Infinity, x1: 0 };
+    const take = (y0: number, y1: number, x0: number, x1: number): void => {
+      area.y0 = Math.min(area.y0, y0);
+      area.y1 = Math.max(area.y1, y1);
+      area.x0 = Math.min(area.x0, x0);
+      area.x1 = Math.max(area.x1, x1);
+    };
+    for (const cell of [a.get(table)!, b.get(table)!]) {
+      const y = table.sub.indexOf(cell.up!);
+      const c = grid.rows[y].find((x) => x.tc === cell.el)!;
+      take(y, y, c.from, c.from + c.span - 1);
+    }
+    for (let size = -1; size !== (area.y1 - area.y0 + 1) * (area.x1 - area.x0 + 1); ) {
+      size = (area.y1 - area.y0 + 1) * (area.x1 - area.x0 + 1);
+      grid.rows.forEach((row, y) => {
+        for (const c of row) {
+          if (c.merge === 'more') continue;
+          const [bottom, right] = [y + rowsOf(grid, y, c) - 1, c.from + c.span - 1];
+          if (y <= area.y1 && bottom >= area.y0 && c.from <= area.x1 && right >= area.x0) take(y, bottom, c.from, right);
+        }
+      });
+    }
+    return area;
+  }
+
+  /** The cells of an op, checked. */
+  private cellsFor(op: { from: DocxPos; to: DocxPos }): CellArea {
+    const area = this.cellArea(op.from, op.to);
+    if (!area) throw invalid('Click into a table, or select cells of one table.');
+    this.assertCells(area.table);
+    return area;
+  }
+
+  /** The marks of a table must stay in order when content moves to another cell. */
+  private checkMoved(before: string, tbl: XEl): void {
+    try {
+      checkMarks(before, xmlOf(tbl), 'the table');
+    } catch {
+      throw blocked('A bookmark or a comment starts in one of these cells and ends in another one, so they cannot be merged here.');
+    }
+  }
+
+  private cellMerge(op: Extract<DocxOp, { kind: 'cellMerge' }>): DocxPos {
+    const { table, grid, y0, y1, x0, x1 } = this.cellsFor(op);
+    const tbl = table.el;
+    const { path } = table.story;
+    const rows = grid.rows.slice(y0, y1 + 1).map((row) => row.filter((c) => c.from >= x0 && c.from <= x1));
+    const all = rows.flat();
+    if (all.filter((c) => c.merge !== 'more').length < 2) throw invalid('Select two or more cells to merge.');
+    if (rows.some((row) => !row.length || row[0].from !== x0 || row[row.length - 1].from + row[row.length - 1].span !== x1 + 1)) throw blocked('The rows of this selection start or end at different places, so these cells cannot be merged.');
+    if (all.some((c) => fieldBalance(c.tc).some((n) => n !== 0))) throw blocked('A field (for example a table of contents) goes over several of these cells, so they cannot be merged here.');
+    const before = xmlOf(tbl);
+    const inside = (tc: XEl): XNode[] => tc.k.filter((k) => !(isEl(k) && k.n === 'w:tcPr'));
+    // An empty cell gives nothing; every other content moves into the first cell, row by row.
+    const empty = (tc: XEl): boolean => {
+      const list = inside(tc).filter((k) => isEl(k) || k.trim());
+      const p = list[0];
+      if (list.length !== 1 || !isEl(p) || p.n !== 'w:p') return false;
+      const info = this.info(p);
+      return !info.len && !info.tracked && !this.drop(info.segs).length;
+    };
+    const content = all.filter((c) => !empty(c.tc)).flatMap((c) => inside(c.tc));
+    let first: XEl | undefined;
+    rows.forEach((row, i) => {
+      const { tc } = row[0];
+      const end = row[row.length - 1].tc;
+      let tcPr = this.sizeCell(kid(tc, 'w:tcPr') ?? mk('w:tcPr'), grid.widths, x0, x1 - x0 + 1);
+      tcPr = setProp(tcPr, TC_ORDER, 'w:vMerge', y1 > y0 ? mk('w:vMerge', i ? {} : { 'w:val': 'restart' }) : null);
+      if (end !== tc) {
+        const right = borderOf(kid(kid(end, 'w:tcPr'), 'w:tcBorders'), 'right');
+        if (right || kid(tcPr, 'w:tcBorders')) tcPr = withLine(tcPr, 'right', right ?? null);
+      }
+      const next = withKids(tc, [tcPr, ...(i ? [this.newPara(undefined, undefined, [])] : content.length ? content : inside(tc))]);
+      first ??= next;
+      const tr = table.sub[y0 + i].el;
+      const [at, to] = [tr.k.indexOf(tc), tr.k.indexOf(end)];
+      this.splice(path, tr, at, to - at + 1, ...tr.k.slice(at, to + 1).filter((k) => isEl(k) && k.n !== 'w:tc'), next);
+    });
+    this.checkMoved(before, tbl);
+    return { p: this.idOf(findEl(first!, (e) => e.n === 'w:p')!), o: 0 };
+  }
+
+  private cellSplit(op: Extract<DocxOp, { kind: 'cellSplit' }>): DocxPos | undefined {
+    const { table, grid, y0, y1, x0, x1 } = this.cellsFor(op);
+    const tbl = table.el;
+    const { path } = table.story;
+    const [height, width] = [y1 - y0 + 1, x1 - x0 + 1];
+    const block = grid.rows.slice(y0, y1 + 1).map((row) => row.filter((c) => c.from >= x0 && c.from <= x1));
+    if (block[0].length !== 1 || rowsOf(grid, y0, block[0][0]) !== height) throw invalid('Click into one cell to split it.');
+    if (block.some((row) => row.length !== 1 || row[0].from !== x0 || row[0].span !== width)) throw blocked('The parts of this merged cell have different widths, so it cannot be split here.');
+    if (op.rows === 1 && op.cols === 1) throw invalid('Type 2 or more columns or rows.');
+    // `n` lines cut into `into` pieces (at least one piece each), or put together into `into` groups: the first line of each group.
+    const share = (n: number, into: number): number[] => Array.from({ length: n }, (_, i) => Math.floor(((i + 1) * into) / n) - Math.floor((i * into) / n));
+    const groups = (n: number, into: number): number[] => Array.from({ length: into }, (_, i) => Math.floor((i * n) / into));
+    const newCols = op.cols > width;
+    if (newCols && table.sub.some((r) => kids(kid(r.el, 'w:trPr')).some((k) => k.n === 'w:gridBefore' || k.n === 'w:gridAfter'))) throw blocked('The rows of this table start or end at different places, so new columns cannot be made here.');
+    if (grid.widths.length + op.cols - width > 63 && newCols) throw blocked('A Word table can have 63 columns at most.');
+    const colParts = grid.widths.map((_, x) => (newCols && x >= x0 && x <= x1 ? share(width, op.cols)[x - x0] : 1));
+    const widths = grid.widths.flatMap((w, x) => Array.from({ length: colParts[x] }, (_, i) => Math.floor(((i + 1) * w) / colParts[x]) - Math.floor((i * w) / colParts[x])));
+    const place = [0];
+    for (const n of colParts) place.push(place[place.length - 1] + n);
+    const colAt = newCols ? groups(op.cols, op.cols) : groups(width, op.cols);
+    const spanAt = (j: number): number => (colAt[j + 1] ?? (newCols ? op.cols : width)) - colAt[j];
+    const newRows = op.rows > height;
+    const rowParts = newRows ? share(height, op.rows) : Array.from({ length: height }, () => 1);
+    const rowAt = groups(height, newRows ? height : op.rows);
+
+    grid.rows.forEach((row, y) => {
+      const mine = y >= y0 && y <= y1;
+      if (!mine && !newCols) return;
+      const parts = mine ? rowParts[y - y0] : 1;
+      const made: XEl[][] = Array.from({ length: parts }, () => []);
+      const cell = (c: GridCell, q: number, j: number, from: number, span: number, vMerge: XEl | null | undefined): void => {
+        let tcPr = kid(c.tc, 'w:tcPr') ?? mk('w:tcPr');
+        if (vMerge !== undefined) tcPr = setProp(tcPr, TC_ORDER, 'w:vMerge', vMerge);
+        if (span !== c.span || newCols) tcPr = this.sizeCell(tcPr, widths, from, span);
+        if (q || j) made[q].push(this.blankCell(c.tc, tcPr));
+        else {
+          if (tcPr !== kid(c.tc, 'w:tcPr')) this.setTcPr(path, c.tc, tcPr);
+          made[q].push(c.tc);
+        }
+      };
+      const start = mk('w:vMerge', { 'w:val': 'restart' });
+      for (const c of row) {
+        for (let q = 0; q < parts; q++) {
+          if (!mine || c.from !== x0) {
+            const from = place[c.from];
+            cell(c, q, 0, from, (place[c.from + c.span] ?? from + c.span) - from, parts === 1 || (!q && c.merge === 'more') ? undefined : q ? mk('w:vMerge') : start);
+            continue;
+          }
+          const group = newRows ? -1 : rowAt.indexOf(y - y0);
+          const last = newRows || (group >= 0 && (rowAt[group + 1] ?? height) === y - y0 + 1);
+          for (let j = 0; j < op.cols; j++) cell(c, q, j, place[x0] + colAt[j], spanAt(j), last ? null : group >= 0 ? start : mk('w:vMerge'));
+        }
+      }
+      const tr = table.sub[y].el;
+      // The height of the row is shared too.
+      let trPr = kid(tr, 'w:trPr');
+      const size = kid(trPr, 'w:trHeight');
+      const high = int(attr(size, 'w:val'));
+      if (parts > 1 && trPr && size && high) {
+        const next = setProp(trPr, TR_ORDER, 'w:trHeight', withAttrs(size, { 'w:val': String(Math.max(1, Math.round(high / parts))) }));
+        this.splice(path, tr, tr.k.indexOf(trPr), 1, next);
+        trPr = next;
+      }
+      const at = tr.k.findIndex((k) => isEl(k) && k.n === 'w:tc');
+      const end = tr.k.length - [...tr.k].reverse().findIndex((k) => isEl(k) && k.n === 'w:tc');
+      this.splice(path, tr, at, end - at, ...tr.k.slice(at, end).filter((k) => isEl(k) && k.n !== 'w:tc'), ...made[0]);
+      if (parts === 1) return;
+      const ex = kid(tr, 'w:tblPrEx');
+      if (trPr) trPr = setProp(trPr, TR_ORDER, 'w:cnfStyle', null);
+      const more = made.slice(1).map((cells) => mk('w:tr', {}, [...(ex ? [ex] : []), ...(trPr?.k.length ? [trPr] : []), ...cells]));
+      this.splice(path, tbl, tbl.k.indexOf(tr) + 1, 0, ...more);
+    });
+    const oldGrid = kid(tbl, 'w:tblGrid');
+    if (newCols && oldGrid) this.splice(path, tbl, tbl.k.indexOf(oldGrid), 1, mk('w:tblGrid', {}, widths.map((w) => mk('w:gridCol', w ? { 'w:w': w } : {}))));
+    return op.from;
+  }
+
+  private cellShade(op: Extract<DocxOp, { kind: 'cellShade' }>): void {
+    const { table, grid, y0, y1, x0, x1 } = this.cellsFor(op);
+    // "No colour" must be written when the style of the table can have one.
+    const fill = op.fill ?? (wval(kid(table.el, 'w:tblPr'), 'w:tblStyle') ? 'auto' : null);
+    const shd = fill === null ? null : mk('w:shd', { 'w:val': 'clear', 'w:color': 'auto', 'w:fill': fill });
+    for (const c of grid.rows.slice(y0, y1 + 1).flat()) {
+      if (c.from < x0 || c.from > x1) continue;
+      this.setTcPr(table.story.path, c.tc, setProp(kid(c.tc, 'w:tcPr') ?? mk('w:tcPr'), TC_ORDER, 'w:shd', shd));
+    }
+  }
+
+  /** Every line belongs to the cells on both sides of it: Word shows it when one of them has it. */
+  private cellBorders(op: Extract<DocxOp, { kind: 'cellBorders' }>): void {
+    const { table, grid, y0, y1, x0, x1 } = this.cellsFor(op);
+    const { sides, line } = op;
+    const on = (side: DocxSides): boolean => sides === 'all' || sides === side || (sides === 'outside' && side !== 'inside');
+    /** The line before row / column `at` of the block. */
+    const wanted = (at: number, a: number, b: number, before: DocxSides, after: DocxSides): boolean => at >= a && at <= b + 1 && on(at === a ? before : at === b + 1 ? after : 'inside');
+    const made = (name: string): XEl => mk(`w:${name}`, line ? { 'w:val': 'single', 'w:sz': Math.round(line.size * 8), 'w:space': 0, 'w:color': line.color ?? 'auto' } : { 'w:val': 'nil' });
+    grid.rows.forEach((row, y) => {
+      if (y < y0 - 1 || y > y1 + 1) return;
+      for (const c of row) {
+        const old = kid(c.tc, 'w:tcPr') ?? mk('w:tcPr');
+        let tcPr = old;
+        const end = c.from + c.span;
+        if (c.from >= x0 && end <= x1 + 1) {
+          if (c.merge !== 'more' && wanted(y, y0, y1, 'top', 'bottom')) tcPr = withLine(tcPr, 'top', made('top'));
+          const goesOn = grid.rows[y + 1]?.some((d) => d.merge === 'more' && d.from === c.from);
+          if (!goesOn && wanted(y + 1, y0, y1, 'top', 'bottom')) tcPr = withLine(tcPr, 'bottom', made('bottom'));
+        }
+        if (y >= y0 && y <= y1) {
+          if (wanted(c.from, x0, x1, 'left', 'right')) tcPr = withLine(tcPr, 'left', made('left'));
+          if (wanted(end, x0, x1, 'left', 'right')) tcPr = withLine(tcPr, 'right', made('right'));
+        }
+        if (tcPr !== old) this.setTcPr(table.story.path, c.tc, tcPr);
+      }
+    });
   }
 
   private newCell(like: GridCell, from: number, blank: (from: XEl, tcPr: XEl | undefined) => XEl): { tc: XEl; from: number; span: number; fresh: boolean } {
@@ -3168,6 +3589,153 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     return { p: this.idOf(p), o: 0 };
   }
 
+  // ----- edits: comments -----
+
+  private assertComments(): void {
+    if (this.commentLock) throw blocked(this.commentLock);
+  }
+
+  private commentAt(id: string): XEl {
+    this.assertComments();
+    const hit = kids(this.commentRoot('comments'), 'w:comment').find((c) => attr(c, 'w:id') === id);
+    if (!hit) throw invalid('This comment is not in the document any more. Nothing was changed.');
+    return hit;
+  }
+
+  private commentAdd(op: Extract<DocxOp, { kind: 'commentAdd' }>): void {
+    this.assertComments();
+    const [a, b] = [this.editable(op.from), this.editable(op.to)];
+    if (a.ref.story.kind !== 'body') throw blocked('Word has no comments in headers and footers. Select text of the document.');
+    if (a.ref.story !== b.ref.story || b.ref.at < a.ref.at || (a.ref === b.ref && op.to.o < op.from.o)) throw invalid();
+    let path = this.commentPart('comments');
+    if (!path || !this.xml.has(path)) {
+      const known = path;
+      for (let n = 0; !path || this.hasPart(path); n++) path = this.beside(`comments${n || ''}.xml`);
+      this.addPart(path, { xml: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n<w:comments xmlns:w="${W_NS}"></w:comments>` });
+      if (path !== known) this.addRel(this.main, 'comments', path.slice(path.lastIndexOf('/') + 1));
+      this.addType('Override', `/${path}`, 'application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml');
+    }
+    // An id that no comment and no left-over mark has.
+    let id = 0;
+    for (const m of (xmlOf(this.box(this.stories[0])) + xmlOf(rootOf(this.xml.get(path)!))).matchAll(/<w:comment(?:RangeStart|RangeEnd|Reference)?\s[^>]*?w:id="(\d{1,9})"/g)) id = Math.max(id, Number(m[1]) + 1);
+    const initials = op.author.split(/\s+/).map((w) => Array.from(w)[0] ?? '').join('').slice(0, 4).toUpperCase();
+    // (Word writes the time of the clock on the wall, with a Z)
+    const now = new Date();
+    const date = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().replace(/\.\d+Z$/, 'Z');
+    const comment = mk('w:comment', { 'w:id': id, 'w:author': op.author, 'w:date': date, 'w:initials': initials }, op.text.split('\n').map((text, i) => this.commentPara(text, i === 0)));
+    this.addToRoot(path, comment);
+    const mark = (n: string): XEl => mk(n, { 'w:id': id });
+    const style = this.styles.byName('annotation reference', 'character');
+    const start = (l: Seg[], r: Seg[]): Seg => ({ w: sharedWraps(l, r), n: [mark('w:commentRangeStart')] });
+    const end = (l: Seg[], r: Seg[]): Seg[] => {
+      const w = sharedWraps(l, r);
+      return [{ w, n: [mark('w:commentRangeEnd')] }, { w, r: { o: '<w:r>', ...(style ? { pr: mk('w:rPr', {}, [mk('w:rStyle', { 'w:val': style.id })]) } : {}) }, n: [mark('w:commentReference')] }];
+    };
+    if (a.ref === b.ref) {
+      const [left, mid, right] = this.cut(a.info.segs, op.from.o, op.to.o);
+      this.setPara(a.ref, a.info.pPr, [...left, start(left, [...mid, ...right]), ...mid, ...end([...left, ...mid], right), ...right]);
+      return;
+    }
+    const [left, mid, rest] = this.cut(a.info.segs, op.from.o, a.info.len);
+    this.setPara(a.ref, a.info.pPr, [...left, start(left, [...mid, ...rest]), ...mid, ...rest]);
+    const [before, inside, right] = this.cut(b.info.segs, 0, op.to.o);
+    this.setPara(b.ref, b.info.pPr, [...before, ...inside, ...end([...before, ...inside], right), ...right]);
+  }
+
+  private commentPara(text: string, first: boolean): XEl {
+    const style = this.styles.byName('annotation text');
+    const mark = this.styles.byName('annotation reference', 'character');
+    return this.newPara(undefined, style && mk('w:pPr', {}, [mk('w:pStyle', { 'w:val': style.id })]), [
+      ...(first ? [{ w: NO_WRAP, r: { o: '<w:r>', ...(mark ? { pr: mk('w:rPr', {}, [mk('w:rStyle', { 'w:val': mark.id })]) } : {}) }, n: [mk('w:annotationRef')] }] : []),
+      ...(text ? [{ w: NO_WRAP, r: { o: '<w:r>' }, t: text }] : []),
+    ]);
+  }
+
+  /** Only the lines that differ change, and in them only the letters that differ: the rest keeps its format. */
+  private commentSet(op: Extract<DocxOp, { kind: 'commentSet' }>): void {
+    const comment = this.commentAt(op.id);
+    const path = this.commentPart('comments')!;
+    const old = commentLines(comment);
+    if (!old) throw blocked('This comment holds more than text (for example a picture). Change it in Word.');
+    if (op.text === old.join('\n').replace(/\v/g, '\n')) return;
+    const lines = op.text.split('\n');
+    const ps = kids(comment, 'w:p');
+    let head = 0;
+    while (head < Math.min(old.length, lines.length) - 1 && old[head] === lines[head]) head++;
+    let tail = 0;
+    while (tail < Math.min(old.length, lines.length) - 1 - head && old[old.length - 1 - tail] === lines[lines.length - 1 - tail]) tail++;
+    const [was, now] = [ps.slice(head, ps.length - tail), lines.slice(head, lines.length - tail)];
+    // The last paragraph keeps its id: the answers point to it. New lines come before it.
+    const next = now.map((text, i) => {
+      const p = i === now.length - 1 ? was[was.length - 1] : i < was.length - 1 ? was[i] : undefined;
+      return p ? this.retext(p, text) : this.commentPara(text, false);
+    });
+    // The mark of the comment stands in the first paragraph.
+    const isRef = (k: XNode): boolean => isEl(k) && k.n === 'w:r' && Boolean(kid(k, 'w:annotationRef')) && kids(k).every((x) => x.n === 'w:rPr' || x.n === 'w:annotationRef');
+    const ref = head ? undefined : was[0].k.find(isRef);
+    if (ref && !next[0].k.some(isRef)) {
+      const at = next[0].k.findIndex((k) => isEl(k) && k.n === 'w:pPr') + 1;
+      next.forEach((p, i) => (next[i] = withKids(p, i ? p.k.filter((k) => !isRef(k)) : [...p.k.slice(0, at), ref, ...p.k.slice(at)])));
+    }
+    const at = comment.k.indexOf(was[0]);
+    this.splice(path, comment, at, comment.k.indexOf(was[was.length - 1]) - at + 1, ...next);
+  }
+
+  /** A copy of a paragraph with another text. */
+  private retext(p: XEl, text: string): XEl {
+    const segs = readSegs(p);
+    const old = segsText(segs);
+    let a = 0;
+    while (a < Math.min(old.length, text.length) && old[a] === text[a]) a++;
+    if (/[\ud800-\udbff]/.test(old[a - 1] ?? '')) a--;
+    let b = 0;
+    while (b < Math.min(old.length, text.length) - a && old[old.length - 1 - b] === text[text.length - 1 - b]) b++;
+    if (/[\udc00-\udfff]/.test(old[old.length - b] ?? '')) b--;
+    const [left, gone, right] = this.cut(segs, a, old.length - b);
+    const added = text.slice(a, text.length - b);
+    const like = [...gone, ...[...left].reverse(), ...right].find((s) => s.t !== undefined && s.r);
+    const pPr = kid(p, 'w:pPr');
+    return withKids(p, [...(pPr ? [pPr] : []), ...writeSegs([...left, ...(added ? [{ w: sharedWraps(left, right), r: like?.r ?? { o: '<w:r>' }, t: added }] : []), ...this.drop(gone), ...right])]);
+  }
+
+  private commentDelete(id: string): void {
+    this.commentAt(id);
+    // The answers go with it.
+    const ids = new Set([id]);
+    for (let size = 0; size !== ids.size; ) {
+      size = ids.size;
+      for (const c of this.commentText) if (c.replyTo !== undefined && ids.has(c.replyTo)) ids.add(c.id);
+    }
+    const root = this.commentRoot('comments')!;
+    const paraIds = new Set<string>();
+    for (const c of kids(root, 'w:comment')) {
+      if (!ids.has(attr(c, 'w:id') ?? '')) continue;
+      for (const p of kids(c, 'w:p')) if (localAttr(p, 'paraId')) paraIds.add(localAttr(p, 'paraId')!);
+      this.splice(this.commentPart('comments')!, root, root.k.indexOf(c), 1);
+    }
+    const durable = new Set<string>();
+    for (const [name, key, dead] of [['commentsExtended', 'paraId', paraIds], ['commentsIds', 'paraId', paraIds], ['commentsExtensible', 'durableId', durable]] as const) {
+      const list = this.commentRoot(name);
+      for (const e of kids(list)) {
+        if (!dead.has(localAttr(e, key) ?? '')) continue;
+        if (name === 'commentsIds' && localAttr(e, 'durableId')) durable.add(localAttr(e, 'durableId')!);
+        this.splice(this.commentPart(name)!, list!, list!.k.indexOf(e), 1);
+      }
+    }
+    const strip = (path: string, box: XEl): void => {
+      for (const node of [...box.k]) {
+        if (!isEl(node)) continue;
+        if (node.n !== 'w:p' && !COMMENT_MARK_RE.test(node.n)) {
+          strip(path, node);
+          continue;
+        }
+        const next = withoutComments(withKids(mk('x'), [node]), ids).k;
+        if (next[0] !== node) this.splice(path, box, box.k.indexOf(node), 1, ...next);
+      }
+    };
+    for (const story of this.stories) strip(story.path, this.box(story));
+  }
+
   // ----- edits: tracked changes -----
 
   private revision(op: Extract<DocxOp, { kind: 'revision' }>): DocxPos | undefined {
@@ -3226,6 +3794,24 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         return this.run('Insert Table', op.at, () => this.tableInsert(op));
       case 'tableEdit':
         return this.run('Table', undefined, () => this.tableEdit(op));
+      case 'cellMerge':
+        return this.run('Merge Cells', op.from, () => this.cellMerge(op));
+      case 'cellSplit':
+        return this.run('Split Cell', op.from, () => this.cellSplit(op));
+      case 'cellShade':
+        return this.run('Cell Shade', undefined, () => this.cellShade(op));
+      case 'cellBorders':
+        return this.run('Borders', undefined, () => this.cellBorders(op));
+      case 'formatPaste':
+        return this.run('Paste Format', undefined, () => this.formatPaste(op));
+      case 'case':
+        return this.run('Change Case', undefined, () => this.changeCase(op));
+      case 'commentAdd':
+        return this.run('Add Comment', undefined, () => this.commentAdd(op));
+      case 'commentSet':
+        return this.run('Change Comment', undefined, () => this.commentSet(op));
+      case 'commentDelete':
+        return this.run('Delete Comment', undefined, () => this.commentDelete(op.id));
       case 'pictureInsert':
         return this.run('Insert Picture', op.at, () => this.pictureInsert(op));
       case 'picturePaste':
@@ -3262,6 +3848,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
    * { kind: 'count', from?, to? } -> { words, chars, charsNoSpaces, paragraphs } of the body or the range
    * { kind: 'image', path } (data-img) -> { type, data } or null
    * { kind: 'pictureCopy', at } -> the number for 'picturePaste', or null
+   * { kind: 'formatCopy', from, to } -> the number for 'formatPaste'
    */
   async read(query: Record<string, unknown>): Promise<unknown> {
     switch (query.kind) {
@@ -3277,6 +3864,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         return this.image(String(query.path));
       case 'pictureCopy':
         return this.pictureCopy(readPos(query.at));
+      case 'formatCopy':
+        return this.formatCopy(readPos(query.from), readPos(query.to));
       default:
         throw invalid();
     }
@@ -3349,7 +3938,17 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       before: one(paras, (x) => x.look.before ?? 0),
       after: one(paras, (x) => x.look.after ?? 0),
       line: one(paras, (x) => x.look.line ?? 1),
+      cells: this.cellState(from, to),
     };
+  }
+
+  private cellState(from: DocxPos, to: DocxPos): DocxState['cells'] {
+    const area = this.cellArea(from, to);
+    if (!area) return null;
+    const { grid, y0, y1, x0, x1 } = area;
+    const list = grid.rows.slice(y0, y1 + 1).flat().filter((c) => c.merge !== 'more' && c.from >= x0 && c.from <= x1);
+    const fills = list.map((c) => fillOf(c.tc));
+    return { ids: list.map((c) => this.idOf(c.tc)), rows: y1 - y0 + 1, cols: x1 - x0 + 1, fill: fills.every((f) => f === fills[0]) ? fills[0] : null };
   }
 
   private count(from?: DocxPos, to?: DocxPos): { words: number; chars: number; charsNoSpaces: number; paragraphs: number } {
@@ -3540,6 +4139,143 @@ function readGrid(rows: readonly XEl[], tbl?: XEl): { widths: number[]; rows: Gr
   const usual = widths.length ? Math.round(widths.reduce((n, w) => n + w, 0) / widths.length) : 0;
   while (widths.length < cols) widths.push(usual);
   return { widths, rows: out };
+}
+
+/** A block of table cells: rows y0..y1 and grid columns x0..x1. */
+interface CellArea {
+  table: Ref;
+  grid: ReturnType<typeof readGrid>;
+  y0: number;
+  y1: number;
+  x0: number;
+  x1: number;
+}
+
+/** How many rows a cell goes down. */
+function rowsOf(grid: ReturnType<typeof readGrid>, y: number, c: GridCell): number {
+  let rows = 1;
+  if (c.merge) while (grid.rows[y + rows]?.some((d) => d.merge === 'more' && d.from === c.from)) rows++;
+  return rows;
+}
+
+/** One line of w:tblBorders / w:tcBorders; "start" and "end" are the new names of "left" and "right". */
+function borderOf(el: XEl | undefined, name: string): XEl | undefined {
+  return kid(el, `w:${name}`) ?? (name === 'left' ? kid(el, 'w:start') : name === 'right' ? kid(el, 'w:end') : undefined);
+}
+
+/** Sets (null: removes) one line of a cell. */
+function withLine(tcPr: XEl, name: 'top' | 'bottom' | 'left' | 'right', line: XEl | null): XEl {
+  let all = kid(tcPr, 'w:tcBorders') ?? mk('w:tcBorders');
+  if (name === 'left' || name === 'right') all = setProp(all, BORDER_ORDER, name === 'left' ? 'w:start' : 'w:end', null);
+  // (the element of another cell can have the other name)
+  all = setProp(all, BORDER_ORDER, `w:${name}`, line && { ...line, n: `w:${name}`, o: line.o.replace(/^<[^\s/>]+/, `<w:${name}`), c: line.c && `</w:${name}>` });
+  return setProp(tcPr, TC_ORDER, 'w:tcBorders', all.k.length ? all : null);
+}
+
+/** The colour of a cell, '' = none. */
+function fillOf(tc: XEl): string {
+  const fill = attr(kid(kid(tc, 'w:tcPr'), 'w:shd'), 'w:fill') ?? '';
+  return /^[0-9a-f]{6}$/i.test(fill) ? fill.toUpperCase() : '';
+}
+
+const lightness = (hex: string): number => (parseInt(hex.slice(0, 2), 16) * 299 + parseInt(hex.slice(2, 4), 16) * 587 + parseInt(hex.slice(4, 6), 16) * 114) / 1000;
+
+/** Colour and lines of a cell as attributes. The page draws a thin line in its own colour where nothing is said; data-none: sides without a line. */
+function cellCss(grid: ReturnType<typeof readGrid>, y: number, c: GridCell, rows: number, table: (name: string) => XEl | null | undefined): string {
+  const css: string[] = [];
+  const fill = fillOf(c.tc);
+  if (fill) css.push(`background-color:#${fill}`);
+  const end = grid.rows[y + rows - 1].find((d) => d.from === c.from)!;
+  const outer = { top: y === 0, bottom: y + rows === grid.rows.length, left: c.from === 0, right: c.from + c.span >= grid.widths.length };
+  let none = '';
+  for (const side of ['top', 'right', 'bottom', 'left'] as const) {
+    const own = borderOf(kid(kid((side === 'bottom' ? end : c).tc, 'w:tcPr'), 'w:tcBorders'), side);
+    const line = own ?? table(outer[side] ? side : side === 'top' || side === 'bottom' ? 'insideH' : 'insideV');
+    if (line === undefined) continue;
+    const val = line ? (attr(line, 'w:val') ?? 'nil') : 'nil';
+    if (val === 'nil' || val === 'none') {
+      none += side[0];
+      continue;
+    }
+    const color = attr(line!, 'w:color') ?? '';
+    const px = val === 'double' ? 3 : Math.min(8, Math.max(1, Math.round((int(attr(line!, 'w:sz')) ?? 4) / 6)));
+    if (px > 1) css.push(`border-${side}-width:${px}px`);
+    if (/^(double|dotted|dash)/.test(val)) css.push(`border-${side}-style:${val === 'double' ? 'double' : val === 'dotted' ? 'dotted' : 'dashed'}`);
+    // (a black line follows the theme)
+    if (/^[0-9a-f]{6}$/i.test(color) && lightness(color) >= 48) css.push(`border-${side}-color:#${color.toUpperCase()}`);
+    else if (px > 1) css.push(`border-${side}-color:var(--fs-ink)`);
+  }
+  return `${fill ? ` class="${lightness(fill) < 128 ? 'docx-fill docx-fill-dark' : 'docx-fill'}"` : ''}${none ? ` data-none="${none}"` : ''}${css.length ? ` style="${css.join(';')}"` : ''}`;
+}
+
+// ----- helpers: format painter and case -----
+
+/** What the format painter takes from a run: everything but the language, hidden text and what belongs to the place. */
+const PAINT_RUN = new Set(R_ORDER.filter((n) => !/^w:(noProof|snapToGrid|vanish|webHidden|specVanish|fitText|rtl|cs|lang|eastAsianLayout|oMath)$/.test(n)));
+/** What a paragraph keeps when the format of another one is painted on it. */
+const PARA_OWN = new Set(['w:framePr', 'w:pageBreakBefore', 'w:divId', 'w:cnfStyle', 'w:rPr', 'w:sectPr', 'w:pPrChange']);
+
+/** The text with the letters from a to b in another case. The length never changes: "\u00df" stays, because "SS" are two letters. */
+function caseOf(text: string, a: number, b: number, to: DocxCase): string {
+  const cased = (s: string, up: boolean): string => {
+    const full = up ? s.toUpperCase() : s.toLowerCase();
+    if (full.length === s.length) return full;
+    return Array.from(s, (c) => {
+      const x = up ? c.toUpperCase() : c.toLowerCase();
+      return x.length === c.length ? x : c;
+    }).join('');
+  };
+  const part = text.slice(a, b);
+  const put = (s: string): string => text.slice(0, a) + s + text.slice(b);
+  if (to === 'upper' || to === 'lower') return put(cased(part, to === 'upper'));
+  if (to === 'toggle') return put(Array.from(part, (c) => cased(c, c === c.toLowerCase())).join(''));
+  const starts = to === 'title' ? /(?<![\p{L}\p{M}\p{N}]|\p{L}['\u2019])\p{L}/gu : /(?<=^[^\p{L}\p{N}]*|[.!?\u2026][^\p{L}\p{N}\s]*\s[^\p{L}\p{N}]*)\p{L}/gu;
+  return put(cased(part, false)).replace(starts, (c: string, at: number) => (at >= a && at < b ? cased(c, true) : c));
+}
+
+// ----- helpers: comments -----
+
+/** The comments, their answers, their ids and their dates. */
+const COMMENT_PARTS = ['comments', 'commentsExtended', 'commentsIds', 'commentsExtensible'];
+const COMMENT_MARK_RE = /^w:comment(RangeStart|RangeEnd|Reference)$/;
+
+/** An attribute with any prefix (w14:, w15:, w16cid:). */
+const localAttr = (el: XEl | undefined, name: string): string | undefined => (el ? new RegExp(`\\s[\\w.-]+:${name}\\s*=\\s*["']([^"']*)["']`).exec(el.o)?.[1] : undefined);
+
+/** A comment is known by the id of its last paragraph. */
+const paraIdOf = (comment: XEl): string | undefined => localAttr(kids(comment, 'w:p').pop(), 'paraId');
+
+/** The text of each paragraph; undefined when there is more than text. */
+function commentLines(comment: XEl): string[] | undefined {
+  const ps = kids(comment);
+  if (!ps.length || ps.some((p) => p.n !== 'w:p')) return undefined;
+  const list = ps.map((p) => readSegs(p));
+  return list.some((segs) => segs.some((s) => s.obj)) ? undefined : list.map(segsText);
+}
+
+/** The links around both neighbours of a place. */
+function sharedWraps(left: readonly Seg[], right: readonly Seg[]): Wrap[] {
+  const [prev, next] = [[...left].reverse().find(segLen), right.find(segLen)];
+  const out: Wrap[] = [];
+  if (prev && next && !prev.inner && !next.inner) for (let i = 0; i < prev.w.length && prev.w[i] === next.w[i]; i++) out.push(prev.w[i]);
+  return out;
+}
+
+/** The element without the marks of these comments (the same object when it has none). */
+function withoutComments(el: XEl, ids: ReadonlySet<string>): XEl {
+  let changed = false;
+  const k = el.k.flatMap((node): XNode[] => {
+    if (!isEl(node)) return [node];
+    if (COMMENT_MARK_RE.test(node.n) && ids.has(attr(node, 'w:id') ?? '')) {
+      changed = true;
+      return [];
+    }
+    const next = withoutComments(node, ids);
+    if (next === node) return [node];
+    changed = true;
+    return next.n === 'w:r' && !next.k.some((x) => isEl(x) && x.n !== 'w:rPr') ? [] : [next];
+  });
+  return changed ? { ...el, k } : el;
 }
 
 /** Size in points: one given side keeps the proportions; without any, at most `max` wide. */
@@ -3742,6 +4478,11 @@ function readUrl(v: unknown): string | null {
   return url;
 }
 
+function readColor(v: unknown): string | null {
+  if (v !== null && !(typeof v === 'string' && /^#?[0-9a-f]{6}$/i.test(v))) throw invalid();
+  return v === null ? null : v.replace('#', '').toUpperCase();
+}
+
 function parseDocxOp(raw: Record<string, unknown>): DocxOp {
   const flag = (key: string): object => (raw[key] === true ? { [key]: true } : {});
   const size = (): { width?: number; height?: number } => ({
@@ -3784,6 +4525,31 @@ function parseDocxOp(raw: Record<string, unknown>): DocxOp {
     case 'tableEdit':
       if (!Number.isSafeInteger(raw.cell)) throw invalid();
       return { kind: 'tableEdit', cell: raw.cell as number, what: oneOf(raw.what, ['rowBefore', 'rowAfter', 'rowDelete', 'colBefore', 'colAfter', 'colDelete', 'tableDelete'] as const) };
+    case 'cellMerge':
+      return { kind: 'cellMerge', from: readPos(raw.from), to: readPos(raw.to) };
+    case 'cellSplit':
+      return { kind: 'cellSplit', from: readPos(raw.from), to: readPos(raw.to), rows: Math.trunc(numberIn(raw.rows, 1, 100)), cols: Math.trunc(numberIn(raw.cols, 1, 63)) };
+    case 'cellShade':
+      return { kind: 'cellShade', from: readPos(raw.from), to: readPos(raw.to), fill: readColor(raw.fill) };
+    case 'cellBorders': {
+      if (raw.line !== null && !isObj(raw.line)) throw invalid();
+      const line = raw.line && { size: numberIn(raw.line.size, 0.25, 12), color: readColor(raw.line.color) };
+      return { kind: 'cellBorders', from: readPos(raw.from), to: readPos(raw.to), sides: oneOf(raw.sides, ['all', 'outside', 'inside', 'top', 'bottom', 'left', 'right'] as const), line };
+    }
+    case 'formatPaste':
+      if (!Number.isSafeInteger(raw.brush)) throw invalid();
+      return { kind: 'formatPaste', from: readPos(raw.from), to: readPos(raw.to), brush: raw.brush as number, ...(raw.click === true ? { click: true as const } : {}) };
+    case 'case':
+      return { kind: 'case', from: readPos(raw.from), to: readPos(raw.to), mode: oneOf(raw.mode, ['upper', 'lower', 'sentence', 'title', 'toggle'] as const) };
+    case 'commentAdd':
+    case 'commentSet': {
+      const text = cleanText(raw.text, 100_000).trim();
+      if (!text) throw invalid('Type the text of the comment.');
+      if (raw.kind === 'commentSet') return { kind: 'commentSet', id: cleanText(raw.id, 20), text };
+      return { kind: 'commentAdd', from: readPos(raw.from), to: readPos(raw.to), text, author: cleanText(raw.author, 255).replace(/\s+/g, ' ').trim() || 'Author' };
+    }
+    case 'commentDelete':
+      return { kind: 'commentDelete', id: cleanText(raw.id, 20) };
     case 'pictureInsert':
       if (!(raw.data instanceof Uint8Array) || !raw.data.length) throw invalid();
       return { kind: 'pictureInsert', at: readPos(raw.at), data: raw.data, ...alt(), ...size() };
