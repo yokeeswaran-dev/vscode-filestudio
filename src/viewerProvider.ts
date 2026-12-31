@@ -7754,7 +7754,7 @@ async function mdCheckLinks(document: vscode.TextDocument): Promise<Omit<LinkRep
       target = resolveLocalPath(rawPath, document.uri);
     }
     // Asking for a file of another computer would send it the name of the user.
-    if (!target || (target.authority && target.authority !== document.uri.authority) || target.path.startsWith('//')) return 'skipped';
+    if (!target || (target.authority && target.authority !== document.uri.authority) || /^[\\/]{2}/.test(target.path)) return 'skipped';
     const why = await once(files, target, missing);
     if (why || !fragment || picture || viewKindForUri(target) !== 'markdown') return why;
     const names = await once(anchors, target, anchorsOf).catch(() => undefined);

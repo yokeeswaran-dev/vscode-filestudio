@@ -149,3 +149,11 @@ test('fill empty cells: a result that is too large is refused before it is built
   const text = `${'a,'.repeat(200)}a\n`.repeat(1) + `${','.repeat(200)}\n`.repeat(3000);
   assert.throws(() => run(text, { t: 'text', ranges: [{ r0: 0, c0: 0, r1: 9999, c1: 999 }], how: 'fill', value: 'x'.repeat(1000) }), blocked('tooLarge'));
 });
+
+test('fill empty cells: short rows that would become very long are refused before they are built', () => {
+  const t0 = performance.now();
+  const text = `${','.repeat(2000)}x\n${'1\n'.repeat(60_000)}`;
+  assert.throws(() => run(text, { t: 'text', ranges: [{ r0: 1, c0: 2000, r1: 99_999, c1: 2000 }], how: 'fill', value: 'z' }), blocked('tooLarge'));
+  const ms = performance.now() - t0;
+  assert.ok(ms < 4000, `${ms.toFixed(0)} ms`);
+});

@@ -109,12 +109,15 @@ test('json: names from row 1, one type for each column, text and numbers come ba
 });
 
 test('markdown: the table reads the same, whatever marks the values hold', async () => {
-  const cells = ['a|b', '*x*', '_y_ a_b', '<b>&amp;</b>', '`c`', 'C:\\new\\', '[l](u)', '~~s~~', '$5 and $6$', '![i](j)', 'one\ntwo', '1. x'];
+  const cells = ['a|b', '*x*', '_y_ a_b', '<b>&amp;</b>', '`c`', 'C:\\new\\', '[l](u)', '~~s~~', '$5 and $6$', '![i](j)', 'one\ntwo', '1. x', ':100: a:tada:b 10:30:45'];
   const md = text(await C.exportCsv('md', [['h', 'n'], ...cells.map((c, i) => [c, String(i)])], cells.length + 1, ',', 's'));
   assert.match(md, /^\| h \| n \|\n\| --- \| ---: \|\n/);
   const { html } = M.renderMarkdown(md);
   const got = [...html.matchAll(/<tr[^>]*>\s*<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) => m[1].replace(/<br ?\/?>/g, '\n').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
   assert.deepEqual(got, cells);
+  const urls = ['https://a.example/~me/x_(y)', 'http://a.example/a:b:c?x=$1&y=$2'];
+  const links = M.renderMarkdown(text(await C.exportCsv('md', [['h'], ...urls.map((u) => [u])], 3, ',', 's'))).html;
+  assert.deepEqual([...links.matchAll(/>(http[^<]*)<\/a>/g)].map((m) => m[1].replace(/&amp;/g, '&')), urls);
 });
 
 test('300,000 rows: filter, facts and every format stay fast and give the event loop back', { timeout: 60_000 }, async () => {

@@ -178,3 +178,51 @@ test('front matter: made when there is none; a second name, a bad name and two l
   for (const changes of [[{ name: 'a', value: '1' }, { name: 'a', value: '2' }], [{ name: 'a: b', value: '1' }], [{ name: '- a', value: '1' }], [{ name: 'a', value: '1\n2' }]]) assert.ok(planMdFrontMatter('# T\n', changes, '\n').reason, JSON.stringify(changes));
   assert.deepEqual(planMdFrontMatter('---\na: 1\n---\n', [{ name: 'a', value: '1' }], '\n').edits, []);
 });
+
+test('front matter: items that did not change keep their quotes and aliases', () => {
+  assert.equal(front('---\ntags: ["2024", \'true\', it, 1.10]\n---\n', [{ name: 'tags', value: '2024, true, 1.10, b' }]), '---\ntags: ["2024", \'true\', 1.10, b]\n---\n');
+  assert.equal(front('---\ntags: [*t, a]\n---\n', [{ name: 'tags', value: '*t, a, *b, don\'t' }]), '---\ntags: [*t, a, "*b", "don\'t"]\n---\n');
+  assert.equal(markdownFrontMatter('---\ntags: [" a", b]\n---\n').fields[0].locked, true, 'the form would cut the space');
+});
+
+test('front matter: a list in a list, a list of maps: not changed into a text', () => {
+  for (const value of ['[[1, 2], [3]]', '[{name: a}, b]', '[a, {b: c}]']) {
+    const src = `---\nx: ${value}\n---\n`;
+    assert.equal(markdownFrontMatter(src).fields[0].locked, true, value);
+    assert.equal(front(src, [{ name: 'x', value: 'y' }]), src, value);
+  }
+});
+
+test('front matter: character codes in quotes are read, not lost; control characters are refused', () => {
+  const src = '---\na: "caf\\u00e9 \\x41 \\U0001F600 \\ud83d\\ude00"\n---\n';
+  assert.equal(markdownFrontMatter(src).fields[0].value, 'café A 😀 😀');
+  assert.equal(front(src, [{ name: 'a', value: 'café B' }]), '---\na: "café B"\n---\n');
+  assert.equal(markdownFrontMatter('---\na: "\\UFFFFFFFF"\n---\n').fields.length, 1);
+  assert.ok(planMdFrontMatter(src, [{ name: 'a', value: 'x\x07' }], '\n').reason);
+});
+
+test('front matter: an empty field with a comment, and an empty or plain field that is usually a list', () => {
+  assert.equal(front('---\ntitle: # yours\ntags:\n---\n', [{ name: 'title', value: 'New' }, { name: 'tags', value: 'a, b' }]), '---\ntitle: New # yours\ntags: [a, b]\n---\n');
+  assert.equal(front('---\ntags: foo\n---\n', [{ name: 'tags', value: 'foo,bar' }]), '---\ntags: foo,bar\n---\n');
+});
+
+test('front matter: an anchor that is still used is not taken out', () => {
+  assert.match(planMdFrontMatter('---\na: &x foo\nb: *x\n---\n', [{ name: 'a', value: null }], '\n').reason, /"x"/);
+  assert.equal(front('---\na: &x foo\nb: *x\n---\n', [{ name: 'a', value: null }, { name: 'b', value: null }]), '---\n---\n');
+  assert.equal(front('---\na: &x foo\nb: 1\n---\n', [{ name: 'a', value: null }]), '---\nb: 1\n---\n');
+});
+
+test('front matter: one that FileStudio cannot read (TOML, other YAML, not closed) does not get a second one above it', () => {
+  for (const src of ['+++\ntitle = "a"\n+++\n\n# T\n', '---\nog:title: a\ntitle: b\n---\n', '---\r\n{title: a}\r\n---\r\n', '---\ntitle: a\n']) {
+    assert.match(markdownFrontMatter(src).reason ?? '', /Change it in the text/, src);
+    assert.ok(planMdFrontMatter(src, [{ name: 'title', value: 'x' }], '\n').reason, src);
+  }
+  assert.deepEqual(markdownFrontMatter('---\n\ntext\n'), { fields: [] }, 'a line at the start is no front matter');
+});
+
+test('links: very many links in one HTML block do not make it slow', () => {
+  const t0 = Date.now();
+  const links = markdownLinks(`<div>\n${'<a href="x.md">x</a>\n'.repeat(50_000)}</div>\n`);
+  assert.deepEqual([links.length, links[0].line, links.at(-1).line], [50_000, 1, 50_000]);
+  assert.ok(Date.now() - t0 < 5000, `${Date.now() - t0} ms`);
+});

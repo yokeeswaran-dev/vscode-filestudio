@@ -234,6 +234,22 @@ test('mdCheckLinks: files, headings here and in another file; the web and other 
   }
 });
 
+test('mdCheckLinks: an address that Windows reads as another computer is never asked', async () => {
+  const hrefs = ['file:///%5Cexample.invalid/share/x.md', 'file:///%5C%5Cexample.invalid/share/x.md', 'file:////example.invalid/share/x.md', '/%5Cexample.invalid/share/x.md', '%5C%5Cexample.invalid/share/x.md', '%2F%2Fexample.invalid/share/x.md', 'file:///%5C%3F%5CUNC%5Cexample.invalid%5Cshare%5Cx.md', 'x/..//..//%5C%5Cexample.invalid/share'];
+  const opened = await openMd('unc/a.md', hrefs.map((h) => `<a href="${h}">x</a>\n`).join('\n'));
+  const real = vscode.workspace.fs;
+  const asked = [];
+  vscode.workspace.fs = { ...real, stat: (uri) => (asked.push(uri.fsPath), real.stat(uri)) };
+  try {
+    const r = await ask(opened, { type: 'mdCheckLinks' }, 'mdLinkReport');
+    assert.deepEqual(asked.filter((p) => /^[\\/]{2}/.test(p)), []);
+    assert.equal(r.checked + r.web + r.skipped, hrefs.length);
+    assert.equal(r.problem, undefined);
+  } finally {
+    vscode.workspace.fs = real;
+  }
+});
+
 test('mdFrontSave: one edit; an old version and a file that cannot be edited are refused', async () => {
   const opened = await openMd('front/a.md', '---\ntitle: a\n---\n\n# T\n');
   const { version, fields } = await ask(opened, { type: 'mdFront' }, 'mdFrontFields');

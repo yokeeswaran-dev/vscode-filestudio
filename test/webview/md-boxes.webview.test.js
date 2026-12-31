@@ -2,7 +2,7 @@
 // cells of a spreadsheet pasted as a table.
 'use strict';
 const assert = require('node:assert/strict');
-const { T, writeTmp } = require('../host/load-host');
+const { T, writeTmp, callsOf } = require('../host/load-host');
 const H = require('./harness');
 const { realHost } = require('./md-real-host');
 
@@ -155,6 +155,34 @@ H.suite('markdown: front matter form (0.2.5)', ({ test }) => {
       await v.page.keyboard.press('Enter');
       await isText(v, host, '---\ntitle: My page\n---\n\n# T\n');
     }));
+  for (const mode of ['wysiwyg', 'text']) {
+    test(`F3 ${mode}: words typed just before Save stay`, (h) =>
+      open(h, '---\ntitle: a\n---\n\n# T\n\nword\n', mode, async (v, host) => {
+        await tools(v, 'Front matter…');
+        await v.page.waitForSelector('.md-front-row', { timeout: 5000 });
+        await field(v, 'title', 'b');
+        await caret(v, 'word');
+        await v.page.keyboard.type(' typed');
+        await button(v, 'Save');
+        await v.after(1500);
+        assert.match(host.document.getText(), /word typed\n$/);
+        if (await v.eval(() => !!document.querySelector('.md-box'))) await button(v, 'Save');
+        await isText(v, host, '---\ntitle: b\n---\n\n# T\n\nword typed\n');
+        assert.equal(await v.eval(() => !!document.querySelector('.md-box')), false);
+      }));
+  }
+  test('F4 a value that is too long: the form says it, and the tools still work', (h) =>
+    open(h, '---\ntitle: a\n---\n\n# T\n', 'text', async (v, host) => {
+      await tools(v, 'Front matter…');
+      await v.page.waitForSelector('.md-front-row', { timeout: 5000 });
+      await field(v, 'title', 'x'.repeat(10_001));
+      await button(v, 'Save');
+      await v.after(300);
+      assert.match(await v.eval(() => document.querySelector('.md-box-problem').textContent), /10,000/);
+      await field(v, 'title', 'b');
+      await button(v, 'Save');
+      await isText(v, host, '---\ntitle: b\n---\n\n# T\n');
+    }));
 });
 
 H.suite('markdown: sort and paste a table (0.2.5)', ({ test }) => {
@@ -216,5 +244,44 @@ H.suite('markdown: sort and paste a table (0.2.5)', ({ test }) => {
       await v.after(200);
       assert.equal(await status(v), 'These are more than 5,000 cells. Nothing was pasted.');
       assert.equal(host.document.getText(), 'first\n');
+    }));
+  const EXCEL_HEAD = '<html xmlns:x="urn:schemas-microsoft-com:office:excel"><body>';
+  test('T5 a hidden row inside a merged cell does not move the cells below it', (h) =>
+    open(h, 'first\n', 'text', async (v, host) => {
+      await caret(v, 'first');
+      await paste(v, `${EXCEL_HEAD}<table><tr><td>h</td><td>k</td></tr><tr><td rowspan=3>m</td><td>1</td></tr><tr style="display:none"><td>2</td></tr><tr><td>3</td></tr><tr><td>n</td><td>4</td></tr></table>`, 'h');
+      await isText(v, host, 'first\n\n| h | k |\n| --- | --- |\n| m | 1 |\n| | 3 |\n| n | 4 |\n');
+    }));
+  test('T6 a table that says it covers millions of cells does not stop the page', (h) =>
+    open(h, 'first\n', 'text', async (v, host) => {
+      await caret(v, 'first');
+      const t0 = Date.now();
+      await paste(v, `${EXCEL_HEAD}<table>${'<tr><td rowspan=65000 colspan=1000>1</td></tr>'.repeat(400)}</table>`, '1');
+      assert.ok(Date.now() - t0 < 2000, `${Date.now() - t0} ms`);
+      assert.equal(await status(v), 'These are more than 5,000 cells. Nothing was pasted.');
+      assert.equal(host.document.getText(), 'first\n');
+    }));
+  test('T7 a table with a caption is pasted by the editor: its caption is not lost', (h) =>
+    open(h, 'first\n', 'text', async (v, host) => {
+      await caret(v, 'first');
+      await paste(v, '<table><caption>Prices</caption><tr><td>a</td><td>b</td></tr></table>', ' Prices a b');
+      await isText(v, host, 'first Prices a b\n');
+    }));
+  test('T8 Text edit: cells pasted in the front matter stay text', (h) =>
+    open(h, '---\ntitle: a\n---\n\nx\n', 'text', async (v, host) => {
+      await caret(v, 'title: a');
+      await paste(v, EXCEL, 'b');
+      await isText(v, host, '---\ntitle: ab\n---\n\nx\n');
+    }));
+  test('T9 sort: inline code, escaped pipes, links, alignment; one step to undo', (h) =>
+    open(h, '| k | v |\n| :-- | --: |\n| `b\\|x` | [z](u.md) |\n| a\\|1 | **q** |\n\nend\n', 'wysiwyg', async (v, host) => {
+      await caret(v, 'q');
+      await tools(v, 'Table', 'Sort rows A to Z');
+      await v.after(800);
+      const text = host.document.getText();
+      const at = ['a\\|1', '**q**', '`b\\|x`', '[z](u.md)'].map((s) => text.indexOf(s));
+      assert.ok(at.every((p, i) => p > (at[i - 1] ?? 0)), text);
+      assert.match(text, /\| :-+ \| -+: \|/);
+      assert.equal(callsOf('applyEdit').length, 1);
     }));
 });

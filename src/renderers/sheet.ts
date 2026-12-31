@@ -20772,6 +20772,7 @@ function planCsvFillEmpty(text: string, idx: CsvIndex, policy: CsvQuotePolicy, r
   const rows: string[][] = [];
   for (let r = 0; r < idx.count; r++) width = Math.max(width, rows[rows.push(decodeCsvRecord(text, idx, r)) - 1].length);
   const vals = new Map<number, Map<number, string>>();
+  const ends = rows.map((row) => row.length);
   let size = text.length;
   for (const g of ranges) {
     for (let c = g.c0; c <= Math.min(g.c1, width - 1); c++) {
@@ -20782,7 +20783,9 @@ function planCsvFillEmpty(text: string, idx: CsvIndex, policy: CsvQuotePolicy, r
         if (now) above = r ? now : '';
         const next = value ?? above;
         if (now || !next || (width > 1 && rows[r].length === 1 && rows[r][0] === '')) continue; // a blank line is no row
-        if ((size += next.length) > CSV_EDIT_MAX_CHARS) throw csvTooLarge();
+        size += next.length + Math.max(0, c + 1 - ends[r]) * idx.delimiter.length; // a short row also gets the columns before
+        ends[r] = Math.max(ends[r], c + 1);
+        if (size > CSV_EDIT_MAX_CHARS) throw csvTooLarge();
         let row = vals.get(r);
         if (!row) vals.set(r, (row = new Map()));
         row.set(c, next);

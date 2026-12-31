@@ -25713,10 +25713,17 @@ function mdOnLinkReport({ broken, checked, web, skipped, problem }) {
   /** @type {HTMLElement | null | undefined} */ (el?.querySelector('.md-broken') ?? el?.querySelector('.fv-filter-buttons .fv-btn:last-child'))?.focus({ preventScroll: true });
 }
 
+/** The front matter in the editor on screen, when all typing is sent. */
+function mdFrontText() {
+  const source = mdState.mode === 'text' ? mdt.view?.state.doc.toString() : mdw.model?.source.replace(/\r\n?/g, '\n');
+  return /^---[ \t]*\n[^]*?\n(?:---|\.\.\.)[ \t]*(?:\n|$)/.exec(source ?? '')?.[0] ?? '';
+}
+
 /** The front matter as a form. @param {Extract<HostMessage, { type: 'mdFrontFields' }>} msg */
 function mdOnFrontFields({ version, fields, reason }) {
   if (reason) return mdFlash(reason);
   if (!mdToolsReady()) return;
+  const before = mdFrontText();
   /** @type {Set<string>} */
   const removed = new Set();
   const rows = h('div', { class: 'md-front-rows' });
@@ -25748,7 +25755,7 @@ function mdOnFrontFields({ version, fields, reason }) {
     return one;
   };
   const more = mdBoxButton('Add a field', () => addNew().name.focus());
-  const save = () => {
+  const save = async () => {
     /** @type {{ name: string, value: string | null }[]} */
     const changes = [...removed].map((name) => ({ name, value: null }));
     for (const { name, value, kind, locked, field } of shown) {
@@ -25765,7 +25772,19 @@ function mdOnFrontFields({ version, fields, reason }) {
       changes.push({ name: name.value.trim(), value: value.value.trim() });
     }
     if (!changes.length) return mdBoxClose();
-    if (mdToolWaits) return;
+    // The host drops a larger message without an answer.
+    if (changes.length > 500 || changes.some(({ name, value }) => name.length > 200 || (value?.length ?? 0) > 10_000)) {
+      problem.textContent = 'This is too much for the form: a name has at most 200 characters, a value 10,000. Change it in the text.';
+      return;
+    }
+    const flushed = await mdToolsFlush();
+    if (mdToolWaits || mdBox.el !== el) return;
+    if (!flushed) {
+      problem.textContent = 'Your last typing is not in the file yet. Try again.';
+      return;
+    }
+    // Typing below the front matter made a new version: the form still fits.
+    if (mdFrontText() === before) version = (mdState.mode === 'text' ? mdt : mdw).version;
     mdToolWaits = true;
     mdBox.save = (why) => {
       mdBox.save = null;
@@ -25773,11 +25792,11 @@ function mdOnFrontFields({ version, fields, reason }) {
     };
     post({ type: 'mdFrontSave', version, changes });
   };
-  const el = mdBoxOpen('Front matter', [rows, more, problem], [mdBoxButton('Cancel', () => mdBoxClose()), mdBoxButton('Save', save, true)]);
+  const el = mdBoxOpen('Front matter', [rows, more, problem], [mdBoxButton('Cancel', () => mdBoxClose()), mdBoxButton('Save', () => void save(), true)]);
   el?.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || e.isComposing || !(e.target instanceof HTMLInputElement)) return;
     e.preventDefault();
-    save();
+    void save();
   });
   const first = shown.find((f) => !f.locked)?.field ?? addNew(fields.length ? '' : 'title')[fields.length ? 'name' : 'value'];
   first.focus();
@@ -25827,12 +25846,14 @@ function mdCopiedCells(html) {
   const { body, head } = new DOMParser().parseFromString(html, 'text/html'); // inert: runs and loads nothing
   const table = body.querySelector('table');
   const words = (/** @type {Element} */ el) => (el.textContent ?? '').replace(/\s+/g, '');
-  if (!table || body.querySelectorAll('table').length > 1 || words(body) !== words(table)) return null;
+  if (!table || table.caption?.textContent?.trim() || body.querySelectorAll('table').length > 1 || words(body) !== words(table)) return null;
   const sheet = /office:excel|google-sheets|LibreOffice/i.test(html.slice(0, 4000) + head.innerHTML.slice(0, 2000));
   if (!sheet && table.querySelector('a, img, b, strong, i, em, code, ul, ol')) return null; // a web table: the editor keeps its marks
   /** @type {string[][]} */
-  const rows = [];
-  [...table.rows].filter((row) => row.style.display !== 'none').forEach((row, r) => {
+  let rows = [];
+  const all = [...table.rows]; // hidden ones too: a merged cell counts them
+  let covered = 0;
+  for (const [r, row] of all.entries()) {
     const cells = (rows[r] ??= []);
     let c = 0;
     for (const cell of row.cells) {
@@ -25840,9 +25861,13 @@ function mdCopiedCells(html) {
       cell.querySelectorAll('br').forEach((br) => br.replaceWith('\u2028'));
       const text = (cell.textContent ?? '').replace(/[^\S\u2028]+/g, ' ').replace(/ ?\u2028 ?/g, '\n').trim();
       // A merged cell: its text once, the places it covers stay empty.
-      for (let y = 0; y < Math.min(cell.rowSpan || 1, table.rows.length - r); y++) for (let x = 0; x < Math.min(cell.colSpan, 1000); x++) (rows[r + y] ??= [])[c + x] = x || y ? '' : text;
+      const down = Math.min(cell.rowSpan || 1, all.length - r);
+      const wide = Math.min(cell.colSpan, 1000);
+      if ((covered += down * wide) > 1_000_000) return []; // too many, before they are built
+      for (let y = 0; y < down; y++) for (let x = 0; x < wide; x++) (rows[r + y] ??= [])[c + x] = x || y ? '' : text;
     }
-  });
+  }
+  rows = rows.filter((_, r) => all[r].style.display !== 'none');
   while (rows.length && !rows[rows.length - 1].some(Boolean)) rows.pop();
   const cols = Math.max(0, ...rows.map((row) => row.length));
   return rows.length * cols > 1 ? rows.map((row) => Array.from({ length: cols }, (_, c) => row[c] ?? '')) : null;

@@ -631,8 +631,11 @@ function isBlankOrComment(line: string): boolean {
 function unquoteYaml(value: string): string {
   const s = value.trim();
   if (s.length >= 2 && s[0] === '"' && s[s.length - 1] === '"') {
-    const escapes: Record<string, string> = { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f', '0': '\0' };
-    return s.slice(1, -1).replace(/\\(.)/g, (_m, c: string) => escapes[c] ?? c);
+    const escapes: Record<string, string> = { n: '\n', t: '\t', r: '\r', b: '\b', f: '\f', '0': '\0', a: '\x07', v: '\v', e: '\x1b', N: '\x85', _: '\xa0', L: '\u2028', P: '\u2029' };
+    return s.slice(1, -1).replace(/\\(?:(?:x([\da-fA-F]{2})|u([\da-fA-F]{4})|U((?:0010|000[\da-fA-F])[\da-fA-F]{4}))|(.))/g, (_m, x?: string, u?: string, long?: string, c = '') => {
+      const code = x ?? u ?? long;
+      return code ? String.fromCodePoint(parseInt(code, 16)) : (escapes[c] ?? c);
+    });
   }
   if (s.length >= 2 && s[0] === "'" && s[s.length - 1] === "'") return s.slice(1, -1).replace(/''/g, "'");
   return s;
@@ -668,8 +671,8 @@ function foldYaml(text: string): string {
     .join('\n');
 }
 
-/** Splits a simple flow sequence `[a, "b", c]`; undefined for anything nested. */
-function parseFlowSequence(value: string): string[] | undefined {
+/** Splits a simple flow sequence `[a, "b", c]`; undefined for anything nested. `read`: what an item becomes. */
+function parseFlowSequence(value: string, read = unquoteYaml): string[] | undefined {
   const m = /^\[(.*)\]$/s.exec(value.trim());
   if (!m) return undefined;
   const inner = m[1];
@@ -689,14 +692,14 @@ function parseFlowSequence(value: string): string[] | undefined {
     } else if (ch === '[' || ch === ']' || ch === '{' || ch === '}') {
       return undefined;
     } else if (ch === ',') {
-      items.push(unquoteYaml(current));
+      items.push(read(current));
       current = '';
     } else {
       current += ch;
     }
   }
   if (quote) return undefined;
-  if (current.trim() || items.length === 0) items.push(unquoteYaml(current));
+  if (current.trim() || items.length === 0) items.push(read(current));
   return items;
 }
 
@@ -1945,11 +1948,13 @@ export function markdownLinks(text: string): MdLinkRef[] {
   const links: MdLinkRef[] = [];
   let line = 0;
   const html = (source: string, from: number): void => {
+    let at = 0;
     for (const m of source.replace(/<!--[\s\S]*?(?:-->|$)/g, (c) => c.replace(/[^\n]/g, ' ')).matchAll(/<(a|img)\b((?:[^<>"']|"[^"]*"|'[^']*'){0,1000})>/gi)) {
       const picture = m[1].toLowerCase() === 'img';
       const value = new RegExp(`(?:^|\\s)${picture ? 'src' : 'href'}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i').exec(m[2]);
       const href = (value?.[1] ?? value?.[2] ?? value?.[3] ?? '').trim().replace(/&amp;/g, '&');
-      if (href) links.push({ href, line: from + source.slice(0, m.index).split('\n').length - 1, picture });
+      for (; at < m.index; at++) if (source.charCodeAt(at) === 10) from++;
+      if (href) links.push({ href, line: from, picture });
     }
   };
   for (const token of mdParse(text).tokens) {
@@ -2005,9 +2010,13 @@ const MD_FRONT_NAME_RE = /^[\p{L}_][\p{L}\p{N}_.-]*(?: [\p{L}\p{N}_.-]+)*$/u;
 /** New fields with these names are lists, as every site generator reads them. */
 const MD_FRONT_LISTS = /^(tags|categories|keywords|aliases|authors)$/i;
 
+const MD_FRONT_ANCHOR_RE = /(?:[:,[] *|- +)&([^\s,[\]{}]+)/g;
+const MD_FRONT_ALIAS_RE = /(?:[:,[] *|- +)\*([^\s,[\]{}]+)/g;
+
 function mdFrontEntries(text: string): { entries: FrontMatterEntry[] | null; exists: boolean } {
   const token = mdParse(text).tokens[0];
-  if (token?.type !== 'front_matter') return { entries: [], exists: false };
+  // Front matter that is not read here (TOML, other YAML, not closed): a second one above it would turn it into text.
+  if (token?.type !== 'front_matter') return { entries: /^\ufeff?(?:---|\+\+\+)[ \t]*(?:\r\n?|\n)[ \t]*\S/.test(text) ? null : [], exists: false };
   return { entries: (token.meta as { entries: FrontMatterEntry[] | null }).entries, exists: true };
 }
 
@@ -2016,9 +2025,10 @@ function mdFrontFieldOf({ key, value, line, end, source }: FrontMatterEntry): Md
   if (value.kind === 'raw') return field('text', value.text, true);
   if (value.kind === 'list') {
     const comments = end - line - 1 !== (source ? 0 : value.items.length) || source !== stripYamlComment(source);
-    return field('list', value.items.join(', '), comments || value.items.some((item) => !item.trim() || /[,\n]/.test(item)));
+    return field('list', value.items.join(', '), comments || value.items.some((item) => !item || item !== item.trim() || /[,\n]/.test(item)));
   }
-  return field(/^(true|false)$/.test(source) ? 'flag' : 'text', value.text, end - line > 1 || /^[|>]/.test(source) || /[\n\r]/.test(value.text));
+  if (!source && !value.text && MD_FRONT_LISTS.test(key)) return field('list', '', false);
+  return field(/^(true|false)$/.test(source) ? 'flag' : 'text', value.text, end - line > 1 || /^[|>[{]/.test(source) || /[\n\r]/.test(value.text));
 }
 
 /** The fields of the front matter; `reason`: why the form cannot show it. No front matter: no fields. */
@@ -2031,7 +2041,7 @@ export function markdownFrontMatter(text: string): { fields: MdFrontField[] } | 
 /** A value as YAML: as it is typed where YAML reads it so, else in quotes. `like`: the old value, whose quotes stay. */
 function mdYamlScalar(value: string, like = '', inList = false): string {
   if (like[0] === "'") return `'${value.replace(/'/g, "''")}'`;
-  const plain = value === value.trim() && !/^(?:[[\]{}#&*!|>'"%@`,]|[-?:](?:\s|$))|:(?:\s|$)|\s#/.test(value) && !(inList && /[,[\]{}]/.test(value));
+  const plain = value === value.trim() && !/^(?:[[\]{}#&*!|>'"%@`,]|[-?:](?:\s|$))|:(?:\s|$)|\s#/.test(value) && !(inList && /[,[\]{}"']/.test(value));
   return like[0] === '"' || !plain || (inList && !value) ? `"${value.replace(/["\\]/g, '\\$&')}"` : value;
 }
 
@@ -2052,7 +2062,7 @@ export function planMdFrontMatter(text: string, changes: MdFrontChange[], eol: s
   for (const { name, value } of changes) {
     if (seen.has(name)) return { reason: `The name "${name}" is there twice.` };
     seen.add(name);
-    if (value !== null && /[\r\n\u2028\u2029\0]/.test(value)) return { reason: 'A value has to be one line.' };
+    if (value !== null && /[\0-\x08\n-\x1f\x7f-\x9f\u2028\u2029]/.test(value)) return { reason: 'A value has to be one line, without control characters.' };
     const i = entries.findIndex((entry) => entry.key === name);
     if (i < 0) {
       if (value === null) continue;
@@ -2070,20 +2080,24 @@ export function planMdFrontMatter(text: string, changes: MdFrontChange[], eol: s
     if (field.locked || value === field.value) continue;
     const line = text.slice(at(entry.line), at(entry.line + 1)).replace(/[\r\n]+$/, '');
     const head = line.slice(0, line.trimEnd().length - entry.source.length).trimEnd();
-    if (entry.value.kind === 'list') {
+    if (field.kind === 'list') {
       const items = listOf(value);
-      const old = entry.value.items;
-      if (!entry.source && items.length) {
+      const old = entry.value.kind === 'list' ? entry.value.items : [];
+      if (!entry.source && old.length && items.length) {
         const first = text.slice(at(entry.line + 1), at(entry.line + 2));
         const mark = /^[ \t]*-[ \t]+/.exec(first)?.[0] ?? '- ';
         const lines = old.map((_, k) => text.slice(at(entry.line + 1 + k), at(entry.line + 2 + k)));
         replace(at(entry.line + 1), at(entry.end), items.map((item) => lines[old.indexOf(item)] ?? mark + mdYamlScalar(item) + eol).join(''));
-      } else replace(at(entry.line), at(entry.end), `${head} [${items.map((item) => mdYamlScalar(item, '', true)).join(', ')}]${eol}`);
+      } else {
+        // An item that stays is copied as it is written: "2024" in quotes is a text, *a is an alias.
+        const raw = parseFlowSequence(entry.source, (item) => item.trim()) ?? [];
+        replace(at(entry.line), at(entry.end), `${head} [${items.map((item) => raw[old.indexOf(item)] ?? mdYamlScalar(item, '', true)).join(', ')}]${eol}`);
+      }
       continue;
     }
     const was = stripYamlComment(entry.source);
     const next = mdYamlScalar(value, was);
-    replace(at(entry.line), at(entry.line) + line.length, `${head}${next && ' '}${next}${entry.source.slice(was.length)}`);
+    replace(at(entry.line), at(entry.line) + line.length, `${head}${next && ' '}${next}${was ? '' : ' '}${entry.source.slice(was.length)}`.trimEnd());
   }
   if (added.length && exists) {
     const end = entries.length ? at(entries[entries.length - 1].end) : at(0);
@@ -2099,9 +2113,14 @@ export function planMdFrontMatter(text: string, changes: MdFrontChange[], eol: s
   const after = markdownFrontMatter(next);
   const shows = (name: string): string | undefined => ('fields' in after ? after.fields.find((f) => f.name === name)?.value : undefined);
   const right = changes.every(({ name, value }) => {
-    const list = MD_FRONT_LISTS.test(name) || now.fields.find((f) => f.name === name)?.kind === 'list';
-    return value === null ? shows(name) === undefined : shows(name) === (list && !now.fields.find((f) => f.name === name)?.locked ? listOf(value).join(', ') : value);
+    const field = now.fields.find((f) => f.name === name);
+    const list = field ? field.kind === 'list' && !field.locked : MD_FRONT_LISTS.test(name);
+    return value === null ? shows(name) === undefined : shows(name) === (list ? listOf(value).join(', ') : value);
   });
+  const marks = (source: string, mark: RegExp): Set<string> => new Set(Array.from((mdParse(source).tokens[0]?.content ?? '').matchAll(mark), (m) => m[1]));
+  const kept = marks(next, MD_FRONT_ANCHOR_RE);
+  const used = marks(next, MD_FRONT_ALIAS_RE);
+  for (const name of marks(text, MD_FRONT_ANCHOR_RE)) if (used.has(name) && !kept.has(name)) return { reason: `Another field uses the value that is named "${name}". Change it in the text.` };
   if (!right || !verifyMdEdit(text, edits, next).ok) return { reason: 'This cannot be written into the front matter safely. Change it in the text.' };
   return { edits, done: exists ? 'Front matter changed.' : 'Front matter added.' };
 }
