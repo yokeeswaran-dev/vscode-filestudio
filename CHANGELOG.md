@@ -242,6 +242,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Numbered lists: a number of three digits is no longer cut off in a large file when the font has wide letters.
 - Keys typed right after a click on **Edit** or **Text edit** go into the text. Before, they were lost.
 - Edit: the **Insert** button used right after a click puts the new part at the place you clicked.
+- Edit: several lines or cells pasted into one cell of a table no longer split the table.
 - Edit: Ctrl+Z in the address field of a link takes back your typing there, and no longer a change of the document.
 
 #### PDF (`.pdf`)
