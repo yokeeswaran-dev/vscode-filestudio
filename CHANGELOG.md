@@ -226,6 +226,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A diagram is drawn again when you open the file again after VS Code kept an empty FileStudio program file.
 - Numbered lists: a number of three digits is no longer cut off in a large file when the font has wide letters.
 - Keys typed right after a click on **Edit** or **Text edit** go into the text. Before, they were lost.
+- Edit: the **Insert** button used right after a click puts the new part at the place you clicked.
 
 ## [0.2.4] - 2026-12-27
 
