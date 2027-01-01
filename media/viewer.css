@@ -7286,6 +7286,11 @@ body.vscode-high-contrast-light #app.pdf-app {
 .pe-field:hover:not(.pe-locked) {
   background: rgb(0 95 184 / 17%);
 }
+/* (Ctrl+A, Ctrl+C: only the text of the pages) */
+.pe-field .fv-sr-only {
+  user-select: none;
+  -webkit-user-select: none;
+}
 .pdf-app:not([data-tool='select']) .pe-field {
   pointer-events: none;
 }

@@ -2785,15 +2785,28 @@ function pageDrawings(view: View, page: Dict): Obj[] {
   return [...(Array.isArray(content) ? content : [content]), ...looks.filter((look) => view.dict(look)?.has('Resources') === false)];
 }
 
-/** Many programs write one list of pictures for all pages: only those that `drawings` name come along. All of them when that is not sure. */
-function usedDrawings(view: View, owner: Dict, drawings: Obj[]): Dict {
+const RESOURCE_KINDS = ['XObject', 'Font', 'ExtGState', 'Pattern', 'Shading', 'Properties'];
+
+/** Many programs write one list of pictures, fonts, patterns, ... for all pages: only those that `drawings` name come along. All of them when that is not sure. */
+function usedResources(view: View, owner: Dict, drawings: Obj[]): Dict {
   const resources = view.dict(owner.raw('Resources'));
-  const all = view.dict(resources?.raw('XObject'));
-  if (!all?.map.size) return owner;
-  const inside = (key: string): Obj[] => [...(view.dict(resources!.raw(key))?.map.values() ?? [])];
-  // (the letters of such a font and such a pattern draw with these resources too)
-  if (inside('Font').some((font) => isName(view.at(view.dict(font), 'Subtype'), 'Type3') && !view.dict(font)!.has('Resources'))) return owner;
-  const queue = [...drawings, ...inside('Pattern').filter((pattern) => view.value(pattern) instanceof Stream && !view.dict(pattern)!.has('Resources'))];
+  const lists = RESOURCE_KINDS.flatMap((kind) => {
+    const list = view.dict(resources?.raw(kind));
+    return list?.map.size ? [{ kind, list }] : [];
+  });
+  if (!resources || !lists.length) return owner;
+  /** What draws with these resources too, because it has none of its own. */
+  const borrowers = (kind: string, value: Obj): Obj[] => {
+    const d = view.dict(value);
+    if (kind === 'ExtGState') {
+      const mask = view.dict(d?.raw('SMask'))?.raw('G');
+      return view.dict(mask)?.has('Resources') === false ? [mask!] : [];
+    }
+    if (!d || d.has('Resources')) return [];
+    if (kind === 'Font') return isName(view.at(d, 'Subtype'), 'Type3') ? [...(view.dict(d.raw('CharProcs'))?.map.values() ?? [])] : [];
+    return (kind === 'XObject' && isName(view.at(d, 'Subtype'), 'Form')) || (kind === 'Pattern' && view.value(value) instanceof Stream) ? [value] : [];
+  };
+  const queue = [...drawings];
   const used = new Set<string>();
   while (queue.length) {
     const stream = view.value(queue.pop());
@@ -2807,17 +2820,16 @@ function usedDrawings(view: View, owner: Dict, drawings: Obj[]): Dict {
     if (!data) return owner;
     for (const [, text] of data.toString('latin1').matchAll(/\/([^\s\0()<>[\]{}/%]+)/g)) {
       const key = text.replace(/#([\da-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
-      if (used.has(key) || !all.has(key)) continue;
+      if (used.has(key)) continue;
       used.add(key);
-      if (view.dict(all.raw(key))?.has('Resources') === false && isName(view.at(view.dict(all.raw(key)), 'Subtype'), 'Form')) queue.push(all.raw(key)!);
+      for (const { kind, list } of lists) if (list.has(key)) queue.push(...borrowers(kind, list.raw(key)!));
     }
   }
-  const unused = [...all.map.keys()].filter((key) => !used.has(key));
-  return unused.length ? owner.with({ Resources: resources!.with({ XObject: all.with(Object.fromEntries(unused.map((key) => [key, undefined]))) }) }) : owner;
+  return owner.with({ Resources: resources.with(Object.fromEntries(lists.map(({ kind, list }) => [kind, list.with(Object.fromEntries([...list.map.keys()].filter((key) => !used.has(key)).map((key) => [key, undefined])))]))) });
 }
 
 /**
- * Copies pages with everything they use. What leads out of them (other pages, the outline, the structure tree) is cut off.
+ * Copies pages with everything they use. What leads out of them (other pages, the outline, articles, the structure tree, names of other fields) is cut off.
  * `share`: the copies stay in the same file, so only comments and form fields are copied; both pages use the same content, fonts and pictures.
  */
 function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => void, share = false): Copied {
@@ -2853,7 +2865,24 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
   const isBox = (d: Dict): boolean => (d.has('Subtype') && d.has('Rect')) || d.has('FT') || (d.has('T') && d.has('Kids'));
   const layers = new Map<number, Ref>();
   const find = destinations(view);
+  const names = new Set([...keep].map((id) => fieldName(view, id)));
+  /** Names of fields in a button: without those that stay behind. */
+  const known = (value: Obj, list = false): Obj => {
+    const found = view.value(value);
+    return list && Array.isArray(found) ? found.map((item) => known(item)) : found instanceof Str && !names.has(decodeText(found)) ? null : value;
+  };
+  const late: (() => void)[] = [];
 
+  const clean = (d: Dict): Dict => {
+    const action = view.at(d, 'S');
+    if (isName(view.at(d, 'Subtype'), 'Link')) return link(d);
+    if (isName(view.at(d, 'Subtype'), 'Type3')) return usedResources(view, d, [...(view.dict(d.raw('CharProcs'))?.map.values() ?? [])]);
+    if (isName(action, 'GoTo')) return d.with({ D: inside(d.raw('D')), SD: undefined });
+    if (isName(action, 'Thread')) return d.with({ D: undefined, B: undefined });
+    if (isName(action, 'ResetForm') || isName(action, 'SubmitForm')) return d.has('Fields') ? d.with({ Fields: known(d.raw('Fields')!, true) }) : d;
+    if (isName(action, 'Hide')) return d.has('T') ? d.with({ T: known(d.raw('T')!, true) }) : d;
+    return d;
+  };
   const copy = (value: Obj, depth = 0): Obj => {
     if (depth > MAX_DEPTH) throw new Damaged('nested too deeply');
     if (value instanceof Ref) {
@@ -2875,10 +2904,24 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
     if (Array.isArray(value)) return value.map((item) => copy(item, depth + 1));
     if (value instanceof Dict) {
       const out = new Dict();
-      for (const [key, item] of value.map) if (key !== 'StructParent' && key !== 'StructParents') out.map.set(key, copy(item, depth + 1));
+      if (!share && isName(view.at(value, 'S'), 'SetOCGState')) {
+        // Only layers that the pages themselves use: known at the end.
+        const old = view.list(value.raw('State'));
+        const state: Obj[] = [];
+        late.push(() => state.push(...old.map((item) => (item instanceof Ref ? map.get(item.num) ?? null : item)).filter((item) => item !== null)));
+        value = value.with({ State: undefined });
+        out.map.set('State', state);
+      }
+      // (the private data of a program can hold the whole document: Illustrator)
+      for (const [key, item] of (share ? value : clean(value)).map) if (key !== 'StructParent' && key !== 'StructParents' && (share || key !== 'PieceInfo')) out.map.set(key, copy(item, depth + 1));
       return out;
     }
     return value;
+  };
+  /** The place a link or button goes to, when its page comes along. */
+  const inside = (raw: Obj | undefined): Obj[] | undefined => {
+    const to = raw === undefined ? null : find(raw);
+    return to && to[0] instanceof Ref && map.has(to[0].num) ? to : undefined;
   };
   const link = (d: Dict): Dict => {
     // A link by name would need the list of names of the old file.
@@ -2886,17 +2929,21 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
     const goTo = action && isName(view.at(action, 'S'), 'GoTo') ? action : null;
     const raw = d.raw('Dest') ?? goTo?.raw('D');
     if (raw === undefined) return d;
-    const to = find(raw);
-    const inside = to && to[0] instanceof Ref && map.has(to[0].num);
-    return d.with({ Dest: inside ? to : undefined, ...(goTo ? { A: undefined } : {}) });
+    return d.with({ Dest: inside(raw), ...(goTo ? { A: undefined } : {}) });
   };
   const object = (id: number): Obj => {
     const value = view.object(id);
-    if (value instanceof Stream) return new Stream(copy(share ? value.dict : usedDrawings(view, value.dict, [value])) as Dict, value.data);
+    if (value instanceof Stream) return new Stream(copy(share ? value.dict : usedResources(view, value.dict, [value])) as Dict, value.data);
     if (!(value instanceof Dict)) return copy(value);
     let d = value;
-    if (!share && isName(view.at(d, 'Subtype'), 'Link')) d = link(d);
-    if (keep.has(id) && d.has('Kids')) d = d.with({ Kids: view.list(d.raw('Kids')).filter((kid) => kid instanceof Ref && keep.has(kid.num)) });
+    if (keep.has(id) && d.has('Kids')) {
+      const kids = view.list(d.raw('Kids'));
+      const comes = (kid: Obj): boolean => kid instanceof Ref && keep.has(kid.num);
+      // A radio button: one text for each box. (the boxes name them by their place in the list)
+      const texts = view.list(d.raw('Opt'));
+      if (!share && texts.length === kids.length && isName(fieldValue(view, id, 'FT'), 'Btn')) d = d.with({ Opt: texts.map((text, i) => (comes(kids[i]) ? text : new Str(''))) });
+      d = d.with({ Kids: kids.filter(comes) });
+    }
     return copy(d);
   };
   for (const page of pages) {
@@ -2905,7 +2952,7 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
     for (const key of INHERITED) if (!d.has(key) && page.inherited[key] !== undefined) set[key] = page.inherited[key];
     if (share && d.has('Annots')) set.Annots = view.list(d.raw('Annots')); // (the list can be an object of its own)
     d = d.with(set);
-    if (!share) d = usedDrawings(view, d, pageDrawings(view, d));
+    if (!share) d = usedResources(view, d, pageDrawings(view, d));
     sink.fill(map.get(page.num)!, copy(d));
   }
   while (queue.length) {
@@ -2913,6 +2960,7 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
     onYield?.();
     sink.fill(map.get(id)!, object(id));
   }
+  for (const fn of late) fn();
   const fields = [...tops].flatMap((id) => {
     const ref = map.get(id);
     const d = view.dict(view.object(id));
@@ -2936,7 +2984,7 @@ function catalogWith(view: View | null, root: Dict, from: View, copied: Copied, 
     const other = from.dict(source_?.raw('DR'));
     const fonts = view?.dict(own?.raw('Font')) ?? dict({});
     const more: Record<string, Obj | undefined> = {};
-    for (const [key, value] of from.dict(other?.raw('Font'))?.map ?? []) if (!fonts.has(key)) more[key] = copyValue(value);
+    for (const [key, value] of from.dict(other?.raw('Font'))?.map ?? []) if (!fonts.has(key) && !isName(from.at(from.dict(value), 'Subtype'), 'Type3')) more[key] = copyValue(value);
     set.AcroForm = old.with({
       Fields: [...list('Fields'), ...copied.fields.map((field) => field.ref)],
       DR: (own ?? dict({})).with({ Font: fonts.with(more) }),
@@ -3425,6 +3473,10 @@ function flatten(change: Change, op: PdfOp & { kind: 'flatten' }): void {
         if (node && hasValue(view, node.num)) return blocked(`The field “${fieldName(view, node.num)}” on page ${i + 1} has a value, but the file has no picture of it. Fill the field in again, then flatten.`);
         continue;
       }
+      if (field && !(flags & 4)) {
+        const node = fieldOf(view, id);
+        return blocked(`The field “${node ? fieldName(view, node.num) : ''}” on page ${i + 1} shows only on the screen. Flattened, it would be printed too. FileStudio cannot flatten this form.`);
+      }
       if (a.has('OC')) return blocked(`Page ${i + 1} has a field or comment on a layer that can be switched off. FileStudio cannot flatten it.`);
       if (left.some((box) => box[0] < rect[2] && rect[0] < box[2] && box[1] < rect[3] && rect[1] < box[3])) return blocked(`On page ${i + 1} something to flatten lies over a comment or field that stays. It would go behind it, so nothing was flattened.`);
       const stream = view.dict(look)!;
@@ -3740,7 +3792,7 @@ function copyMarks(change: Pick<Change, 'add'>, from: View, pages: ReadonlyMap<n
       const { page, place, href } = markTarget(from, mark.dict, find, order);
       const to = page === undefined ? undefined : pages.get(page);
       const kids = copy(mark.kids);
-      if (part && !to && (!kids.length || mark.dict.has('Dest') || isName(from.at(from.dict(mark.dict.raw('A')), 'S'), 'GoTo'))) return kids;
+      if (part && !to && (!kids.length || mark.dict.has('Dest') || mark.dict.has('SE') || (mark.dict.has('A') && href === undefined))) return kids;
       const color = from.numbers(mark.dict.raw('C'));
       return newMark(change, {
         Title: encodeText(decodeText(from.at(mark.dict, 'Title'))), F: from.number(mark.dict.raw('F'), 0) || undefined, C: color ?? undefined, Count: kids.length && isClosed(from, mark) ? -1 : undefined,

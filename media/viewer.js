@@ -31183,7 +31183,7 @@ function pdfWireFrame(view) {
   d.pageInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') pdfGoToTypedPage(view);
     else if (e.key === 'Escape') {
-      pdfUpdatePageControls(view, view.viewer?.currentPageNumber ?? 1);
+      d.pageInput.value = String(view.viewer?.currentPageNumber ?? 1); // (else its change event goes to the typed page)
       d.container.focus({ preventScroll: true });
     }
   });
@@ -31274,7 +31274,7 @@ function pdfGoToTypedPage(view) {
   const n = Number.parseInt(d.pageInput.value.trim(), 10);
   if (Number.isInteger(n)) pdfGoToPage(view, n);
   d.pageInput.value = String(view.viewer.currentPageNumber);
-  d.pageInput.select();
+  if (document.activeElement === d.pageInput) d.pageInput.select(); // (select takes the focus back when the user left)
 }
 
 /**
@@ -31398,6 +31398,8 @@ function pdfIsTextField(target) {
 function pdfOnKeyDown(view, e) {
   const ctrl = e.ctrlKey || e.metaKey;
   if (e.isComposing || view.disposed || (!ctrl && e.target instanceof Element && e.target.closest('.fv-menu'))) return;
+  // Letters typed here are taken back by the browser, not by the document: the keys do not reach VS Code.
+  if (ctrl && !e.altKey && /^[zy]$/i.test(e.key) && pdfIsTextField(e.target) && /** @type {Element} */ (e.target).closest('.pdf-find-input, .pdf-page-input, .pe-modal, .pe-comments-bar')) return e.stopPropagation();
   if (view.edit && peOnKeyDown(view.edit, e)) return;
   const key = e.key;
   const d = view.dom;
@@ -34507,6 +34509,8 @@ function peOnKeyDown(pe, e) {
     post({ type: 'command', id: redo ? 'redo' : 'undo' });
     return take();
   }
+  // (the find bar lies behind an open dialog)
+  if ((key === 'F3' || (ctrl && !e.altKey && /^[fg]$/i.test(key))) && peFloat?.el.classList.contains('pe-modal')) return take();
   const inUi = target instanceof Element && !!target.closest('.fv-menu, .fv-dialog, .fv-side');
   if (ctrl && !e.altKey && !e.shiftKey && /^[biu]$/i.test(key)) {
     // The text box that is typed in or selected. (Ctrl+U: a PDF text box has no underline, and VS Code must not take the key.)

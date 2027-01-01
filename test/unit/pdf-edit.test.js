@@ -390,10 +390,10 @@ test('a hybrid file: objects that its table calls free stand in the stream next 
 });
 
 test('copied pages keep their numbers exactly', async () => {
-  const other = F.plain({ page: '/Resources << /Font << /T3 << /Type /Font /Subtype /Type3 /FontMatrix [0.00048828125 0 0 0.00000012 0 0] >> >> >>' });
+  const other = F.plain({ page: '/VP [<< /Type /Viewport /Matrix [0.00048828125 0 0 0.00000012 0 0] >>]' });
   const engine = await open(F.plain());
   run(engine, { kind: 'insertPages', data: new Uint8Array(other), before: null });
-  assert.match(Buffer.from(await save(engine, F.plain())).toString('latin1'), /\/FontMatrix \[0\.00048828125 0 0 0\.00000012 0 0\]/);
+  assert.match(Buffer.from(await save(engine, F.plain())).toString('latin1'), /\/Matrix \[0\.00048828125 0 0 0\.00000012 0 0\]/);
 });
 
 test('a form like those of Acrobat: old frame kept, font with its own letter table, comb, turned box, one field on two pages', async () => {
@@ -1331,7 +1331,7 @@ test('flatten: a comment of FileStudio whose picture another program took out is
 });
 
 test('flatten: a radio button or check box that is off and has no picture for it is just empty', async () => {
-  const button = (on, as, x) => `<< /Type /Annot /Subtype /Widget /Parent 5 0 R /Rect [${x} 10 ${x + 10} 20] /AS /${as} /AP << /N << /${on} 4 0 R >> >> >>`;
+  const button = (on, as, x) => `<< /Type /Annot /Subtype /Widget /Parent 5 0 R /Rect [${x} 10 ${x + 10} 20] /F 4 /AS /${as} /AP << /N << /${on} 4 0 R >> >> >>`;
   const base = formFile('6 0 R 7 0 R', ['<< /FT /Btn /Ff 49152 /T (choice) /V /a /Kids [6 0 R 7 0 R] >>', button('a', 'a', 10), button('b', 'Off', 30)]);
   const engine = await open(base);
   run(engine, { kind: 'flatten', comments: false, fields: true });
@@ -1437,6 +1437,21 @@ test('flatten: a field that shows only in print is not lost silently; a hidden o
   };
   for (const more of ['/V (Paid) /AP << /N 5 0 R >>', '/V (Paid)', '/AP << /N 5 0 R >>']) await assert.rejects(flat(form(36, more)), { code: 'blocked', message: /“stamp” on page 1 shows only in print/ }, more);
   for (const [flags, more] of [[36, ''], [2, '/V (x) /AP << /N 5 0 R >>'], [38, '/V (x)'], [32, '/V (x)']]) assert.deepEqual((await flat(form(flags, more))).model().contents, [], `${flags} ${more}`);
+});
+
+test('flatten: a field for the screen only would be printed afterwards: refused; without anything to draw it is no problem', async () => {
+  const look = { dict: '/Type /XObject /Subtype /Form /BBox [0 0 80 20]', data: Buffer.from('0 0 80 20 re f') };
+  const form = (flags, more) => F.write([
+    '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300] >>', '<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>',
+    `<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (print me) /Rect [10 10 90 30] ${flags} ${more} >>`, look,
+  ]);
+  const flat = async (base) => {
+    const engine = await open(base);
+    run(engine, { kind: 'flatten', comments: false, fields: true });
+    return engine;
+  };
+  for (const flags of ['', '/F 0', '/F 64']) await assert.rejects(flat(form(flags, '/AP << /N 5 0 R >>')), { code: 'blocked', message: /“print me” on page 1 shows only on the screen/ }, flags);
+  for (const [flags, more] of [['/F 4', '/AP << /N 5 0 R >>'], ['', '']]) assert.deepEqual((await flat(form(flags, more))).model().contents, [], flags);
 });
 
 // 1 Cover -> page 1; 2 Secret -> page 2, below it 2.1 -> page 3 (bold, closed, with 2.1.1 -> page 4) and a web address; Part (goes nowhere) with 3 -> page 5; Gone.
@@ -1581,3 +1596,81 @@ test('flatten: a field that stands directly in the list of a page and shows only
   const engine = await open(F.write(['<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] >> >>', PAGES2, '<< /Type /Page /Parent 2 0 R /Annots [<< /Type /Annot /Subtype /Widget /FT /Tx /T (stamp) /V (Paid) /F 36 /Rect [0 0 90 20] >>] >>', '<< /Type /Page /Parent 2 0 R >>']));
   assert.throws(() => run(engine, { kind: 'flatten', comments: false, fields: true }), { code: 'blocked', message: /“stamp” on page 1 shows only in print/ });
 });
+
+const stream = (dict, text) => ({ dict, data: Buffer.from(text) });
+const drawing = (text, more = '') => stream(`/Type /XObject /Subtype /Form /BBox [0 0 90 20] ${more}`, text);
+const widget = (more) => `<< /Type /Annot /Subtype /Widget /Rect [0 0 90 20] ${more} >>`;
+const button = (action, more = '') => widget(`/FT /Btn /Ff 65536 /T (go) /A << ${action} >> ${more}`);
+const LIST = '/Resources 5 0 R';
+/** What is left out of a new file: objects from number 5 on, entries of the page that is saved (3), of the one that is not (4) and of the catalog; `stay`: the "Kept" words that come along. */
+const LEFT_OUT = {
+  'one list of patterns, looks and marked parts for all pages': {
+    objs: ['<< /ExtGState << /GS1 7 0 R /GS2 8 0 R >> /Pattern << /P1 11 0 R /P2 12 0 R >> /Properties << /MC1 << /ActualText (Kept words) >> /MC2 << /ActualText (Secret words) >> >> /Font << /F1 13 0 R /F2 14 0 R >> /Shading << /S1 << /Kept (Kept shade) /ShadingType 2 >> /S2 << /X (Secret shade) /ShadingType 2 >> >> /ColorSpace << /CS1 [/Separation /KeptInk /DeviceGray 15 0 R] /DefaultRGB [/CalRGB << /WhitePoint [1 1 1] /X (Kept default) >>] >> >>',
+      stream('', '/GS1 gs /Pattern cs /P1 scn /CS1 cs /S1 sh /F1 9 Tf /Span /MC1 BDC (A) Tj EMC'), '<< /SMask << /S /Alpha /G 9 0 R >> >>', '<< /SMask << /S /Alpha /G 10 0 R >> >>', drawing('% Kept mask'), drawing('% Secret mask'),
+      stream('/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 /Resources << >>', '% Kept tile'), stream('/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 /Resources << >>', '% Secret tile'),
+      '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /X (Kept font) >>', '<< /Type /Font /Subtype /Type1 /BaseFont /SecretFont >>', '<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>'],
+    kept: `${LIST} /Contents 6 0 R`, left: LIST, stay: ['words', 'mask', 'tile', 'font', 'shade', 'Ink', 'default'],
+  },
+  'a font of drawings that uses the list of all pages': {
+    objs: ['<< /XObject << /X1 7 0 R /X2 8 0 R >> /Font << /F1 9 0 R >> >>', stream('', 'BT /F1 9 Tf (a) Tj ET'), drawing('% Kept a'), drawing('% Secret b'), '<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1] /CharProcs << /a 10 0 R >> /Resources 5 0 R >>', stream('', '1 0 d0 /X1 Do')],
+    kept: `${LIST} /Contents 6 0 R`, left: LIST, stay: ['a'],
+  },
+  'a font of drawings without a list of its own': {
+    objs: ['<< /XObject << /X1 7 0 R /X2 8 0 R >> /Font << /F1 9 0 R >> >>', stream('', 'BT /F1 9 Tf (a) Tj ET'), drawing('% Kept a'), drawing('% Secret b'), '<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1] /CharProcs << /a 10 0 R >> >>', stream('', '1 0 d0 /X1 Do')],
+    kept: `${LIST} /Contents 6 0 R`, left: LIST, stay: ['a'],
+  },
+  'a mask and a pattern without a list of their own': {
+    objs: ['<< /XObject << /X1 7 0 R /X2 8 0 R /X3 9 0 R >> /ExtGState << /G1 << /SMask << /G 10 0 R >> >> >> /Pattern << /P1 11 0 R >> >>', stream('', '/G1 gs /Pattern cs /P1 scn'), drawing('% Kept a'), drawing('% Secret b'), drawing('% Kept c'), drawing('/X1 Do'), stream('/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9', '/X3 Do')],
+    kept: `${LIST} /Contents 6 0 R`, left: LIST, stay: ['a', 'c'],
+  },
+  'private data of a program (Illustrator keeps all its pages in it)': {
+    objs: [stream('', '/X1 Do'), stream('', 'Secret page of Illustrator'), drawing('% Kept drawing', '/PieceInfo << /App << /Private 6 0 R >> >>')],
+    kept: '/Contents 5 0 R /Resources << /XObject << /X1 7 0 R >> >> /PieceInfo << /Illustrator << /Private 6 0 R >> >>', left: '', stay: ['drawing'],
+  },
+  'an article': {
+    objs: [button('/S /Thread /D 6 0 R', '/TU (Kept button)'), '<< /F 7 0 R /I << /Title (Secret article) >> >>', '<< /T 6 0 R /N 7 0 R /V 7 0 R /P 4 0 R /R [0 0 9 9] >>', button('/S /Thread /D (Secret article)')],
+    kept: '/Annots [5 0 R 8 0 R]', left: '/B [7 0 R]', root: '/Threads [6 0 R]', stay: ['button'],
+  },
+  'names of fields and places in actions': {
+    objs: [button('/S /ResetForm /Fields [(go) (Secret.pay)] /Next << /S /GoTo /D (Secret chapter) >>'), widget('/FT /Tx /T (Kept field)'), '<< /T (Secret) /Kids [8 0 R] >>', widget('/FT /Tx /T (pay) /Parent 7 0 R'), button('/S /Hide /T (Secret.pay)'), button('/S /Hide /T [(Kept field) (Secret.pay)] /Next [<< /S /GoTo /D (Secret chapter) >>]'),
+      '<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] /A << /S /URI /URI (https://kept.example/) /Next << /S /GoTo /D (Secret chapter) >> >> /PA << /S /GoTo /D (Secret chapter) >> >>'],
+    kept: '/Annots [5 0 R 6 0 R 9 0 R 10 0 R 11 0 R << /Type /Annot /Subtype /Link /Rect [0 0 9 9] /Dest (Secret chapter) >>] /AA << /O << /S /GoTo /D (Secret chapter) >> >>', left: '/Annots [8 0 R]', root: '/AcroForm << /Fields [5 0 R 6 0 R 7 0 R 9 0 R 10 0 R] >> /Names << /Dests << /Names [(Secret chapter) [4 0 R /Fit]] >> >>', stay: ['field'],
+  },
+  'a page deleted before, without its type': {
+    objs: [button('/S /GoTo /D [6 0 R /Fit]', '/TU (Kept button)'), '<< /Parent 2 0 R /MediaBox [0 0 9 9] /Contents 7 0 R >>', stream('', '(Secret text) Tj')],
+    kept: '/Annots [5 0 R]', left: '', stay: ['button'],
+  },
+  'layers a button switches': {
+    objs: [button('/S /SetOCGState /State [/OFF 6 0 R /Toggle 7 0 R]'), '<< /Type /OCG /Name (Kept layer) >>', '<< /Type /OCG /Name (Secret layer) >>', stream('', '/OC /L1 BDC EMC')],
+    kept: '/Annots [5 0 R] /Contents 8 0 R /Resources << /Properties << /L1 6 0 R >> >>', left: '/Resources << /Properties << /L2 7 0 R >> >>', root: '/OCProperties << /OCGs [6 0 R 7 0 R] /D << /Order [6 0 R 7 0 R] >> >>', stay: ['layer'],
+  },
+  'the choices of a radio button over two pages': {
+    objs: ['<< /FT /Btn /Ff 49152 /T (choice) /V /0 /Opt [(Kept answer) (Secret answer)] /Kids [6 0 R 7 0 R] >>', widget('/Parent 5 0 R /AS /0 /AP << /N << /0 8 0 R >> >>'), widget('/Parent 5 0 R /AS /Off /AP << /N << /1 8 0 R >> >>'), drawing('')],
+    kept: '/Annots [6 0 R]', left: '/Annots [7 0 R]', root: '/AcroForm << /Fields [5 0 R] >>', stay: ['answer'],
+  },
+  'a font of drawings of the form': {
+    objs: [widget('/FT /Tx /T (Kept field) /DA (/Helv 9 Tf 0 g)'), '<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1] /CharProcs << /a 7 0 R >> /Resources << /XObject << /X 8 0 R >> >> >>', stream('', '/X Do'), drawing('% Secret b'), '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'],
+    kept: '/Annots [5 0 R]', left: '', root: '/AcroForm << /Fields [5 0 R] /DR << /Font << /T3 6 0 R /Helv 9 0 R >> >> >>', stay: ['field'],
+  },
+  'bookmarks that open their page in another way': {
+    objs: ['<< /Type /Outlines /First 6 0 R /Last 8 0 R /Count 2 >>', '<< /Title (Secret script) /Parent 5 0 R /Next 8 0 R /First 7 0 R /Last 7 0 R /Count 1 /A << /S /JavaScript /JS (this.pageNum = 1) >> >>', '<< /Title (Kept one) /Parent 6 0 R /Dest [3 0 R /Fit] >>', '<< /Title (Secret part) /Parent 5 0 R /Prev 6 0 R /First 9 0 R /Last 9 0 R /Count 1 /SE 10 0 R >>', '<< /Title (Kept two) /Parent 8 0 R /Dest [3 0 R /Fit] >>', '<< /S /H1 /Pg 4 0 R /Alt (Secret alternative) >>'],
+    kept: '', left: '', root: '/Outlines 5 0 R', stay: ['one', 'two'],
+  },
+  'everything that hangs on the page or on the file': {
+    objs: [stream('/Type /Metadata /Subtype /XML', 'Secret data'), stream('/Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8', 'Secret thumb'), '<< /Type /Filespec /F (Secret.txt) /EF << /F 8 0 R >> >>', stream('/Type /EmbeddedFile', 'Secret file'), '<< /Type /Annot /Subtype /FileAttachment /FS 7 0 R /Rect [0 0 9 9] >>', '<< /S /Document /K [<< /S /Figure /Pg 4 0 R /Alt (Secret alternative) >>] >>', stream('', '(Secret text) Tj'), '<< /Type /Annot /Subtype /Text /Contents (Kept note) /Rect [0 0 9 9] /Popup 13 0 R /IRT 9 0 R >>', '<< /Type /Annot /Subtype /Popup /Parent 12 0 R /Rect [0 0 9 9] >>', stream('/Type /Metadata /Subtype /XML', 'Kept data')],
+    kept: '/Annots [12 0 R 13 0 R] /Metadata 14 0 R /StructParents 0', left: '/Metadata 5 0 R /Thumb 6 0 R /Annots [9 0 R] /Contents 11 0 R /AA << /O << /S /JavaScript /JS (Secret code) >> >> /AF [7 0 R]',
+    root: '/Metadata 5 0 R /Names << /EmbeddedFiles << /Names [(Secret) 7 0 R] >> /JavaScript << /Names [(Secret) << /S /JavaScript /JS (Secret code) >>] >> >> /AF [7 0 R] /StructTreeRoot << /Type /StructTreeRoot /K 10 0 R >> /OpenAction << /S /JavaScript /JS (Secret code) >> /Collection << /D (Secret) >>', stay: ['note', 'data'],
+  },
+};
+
+for (const [what, { objs, kept, left, root = '', stay }] of Object.entries(LEFT_OUT)) {
+  test(`a new file with some pages: ${what}: nothing of the other page comes along`, async () => {
+    for (const layout of ['table', 'stream']) {
+      const engine = await open(F.write([`<< /Type /Catalog /Pages 2 0 R ${root} >>`, PAGES2, `<< /Type /Page /Parent 2 0 R ${kept} >>`, `<< /Type /Page /Parent 2 0 R ${left} >>`, ...objs], { layout }));
+      const part = extract(engine, '3R');
+      assert.deepEqual(latin(part).match(/Secret[\w .]*/g), null);
+      for (const word of stay) assert.match(latin(part), new RegExp(`Kept ?${word}`));
+      assert.equal((await open(part)).model().pages.length, 1);
+    }
+  });
+}

@@ -265,4 +265,90 @@ suite('pdf editing', () => {
     await h.waitFor(() => t.eval(() => !/Page 1 of 6/.test(document.querySelector('.pdfViewer .page .textLayer')?.textContent ?? '')), { message: 'the undo' });
     assert.equal(h.isDirty(uri), true);
   });
+
+  // VS Code stops these keys in the page and runs its own commands: only a real VS Code shows who gets them.
+  test('Ctrl+Z and Ctrl+Y in the find, page and dialog fields belong to the letters; Escape leaves the page field; a dialog keeps Ctrl+F', async () => {
+    const { uri, t, drawn } = await open('pdf-keys.pdf');
+    const count = () => t.eval(() => document.querySelectorAll('.pe-annot').length);
+    const value = (sel) => t.eval((sel) => document.querySelector(sel).value, sel);
+    const is = (sel, text, message) => h.waitFor(async () => (await value(sel)) === text, { message });
+    await t.click('.pe-tools button', 'Add stamp');
+    await t.click('.pe-menu [role^="menuitem"]', 'Approved');
+    await t.need('box', '.pe-annot-stamp');
+    await drawn();
+    await t.press('Escape');
+    const before = await count();
+    await t.press('Control+f');
+    await t.type('need');
+    await is('.pdf-find-input', 'need', 'the letters');
+    await t.press('Control+z');
+    await is('.pdf-find-input', 'nee', 'the last letter to go');
+    await t.press('Control+y');
+    await is('.pdf-find-input', 'need', 'the last letter to come back');
+    await t.press('Escape');
+    await t.click('.pdf-page-input');
+    await t.type('3');
+    await t.press('Control+z');
+    await is('.pdf-page-input', '1', 'the old page number');
+    await t.type('3');
+    await t.press('Escape');
+    await h.waitFor(() => t.eval(() => document.activeElement === document.querySelector('.pdf-container')), { message: 'the focus on the pages' });
+    assert.equal(await value('.pdf-page-input'), '1');
+    await t.click('.pe-tools button', 'Pages');
+    await t.need('box', '.pe-thumb canvas');
+    await t.click('.pe-pages-bar button', 'Page numbers…');
+    const pages = '.pe-modal input[aria-label="Pages"]';
+    const old = await value(pages);
+    await t.press('Control+a');
+    await t.press('7');
+    await is(pages, '7', 'the letter in the dialog');
+    for (const key of ['Control+f', 'F3']) await t.press(key);
+    await t.press('Control+z');
+    await is(pages, old, 'the old text in the dialog');
+    await t.press('Escape');
+    await h.waitFor(() => t.eval(() => !document.querySelector('.pe-modal')), { message: 'the dialog to close' });
+    assert.equal(await count(), before, 'the stamp was not taken back');
+    assert.equal(h.isDirty(uri), true);
+    await t.press('Control+z');
+    await h.waitFor(async () => (await count()) === before - 1, { message: 'the undo of the stamp' });
+  });
+
+  test('the real clipboard: text of the pages, text box, note, find field, bookmark', async () => {
+    const { t, drawn } = await open('pdf-clip.pdf');
+    const at = (x, y) => t.eval((x, y) => {
+      const r = document.querySelector('.pe-page').getBoundingClientRect();
+      return { cx: r.left + x * r.width, cy: r.top + y * r.width };
+    }, x, y);
+    const copied = (test, message) => h.waitFor(async () => test((await vscode.env.clipboard.readText()).replace(/\r/g, '')), { message });
+    const active = (text) => h.waitFor(() => t.eval((text) => document.activeElement?.value === text, text), { message: `"${text}" in the field` });
+    await t.clickAt(await at(0.9, 1));
+    await t.press('Control+a');
+    await t.press('Control+c');
+    await copied((text) => text.startsWith('Page 1 needle\n') && !/read-only/.test(text), 'the text of the pages and nothing else');
+    await vscode.env.clipboard.writeText('from outside');
+    for (const [tool, y] of [['Add text', 0.2], ['Add note', 0.4]]) {
+      await t.click('.pe-tools button', tool);
+      await t.clickAt(await at(0.55, y));
+      await t.press('Control+v');
+      await active('from outside');
+      await t.press('Control+a');
+      await t.press('Control+x');
+      await active('');
+      await t.press('Shift+Insert');
+      await active('from outside');
+      await t.press('Escape');
+      await drawn();
+    }
+    await t.press('Control+f');
+    await t.press('Control+v');
+    await active('from outside');
+    await t.press('Escape');
+    await t.click('.pdf-toolbar button', 'Outline');
+    await t.eval(() => document.querySelector('.pdf-outline-link').focus());
+    await t.press('F2');
+    await t.press('Control+v');
+    await active('from outside');
+    await t.press('Enter');
+    await h.waitFor(() => t.eval(() => document.querySelector('.pdf-outline-link')?.textContent === 'from outside'), { message: 'the bookmark' });
+  });
 });
