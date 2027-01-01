@@ -43,14 +43,14 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 **All formats can be edited now.**
 - **Word:** type on the page, change formats, lists, tables, pictures and links. Track your changes, answer comments, add
   footnotes, a table of contents and page numbers, and paste with the format.
-- **PowerPoint:** type on the slide, move, group and copy objects, crop pictures, add slides. Start a **slide show**, insert tables
-  and slides from another presentation, and change the numbers of simple charts.
+- **PowerPoint:** type on the slide, move, group and copy objects, crop pictures, add slides and **sections**. Start a **slide show**,
+  insert tables and slides from another presentation, and change the numbers of simple charts.
 - **PDF:** fill in forms, highlight, comment and sign. Merge, split and crop pages, make bookmarks and form fields, and save a page as
   a picture.
-- **Excel:** formulas calculate after an edit. **Charts and pictures** are shown, and you can add them. Cell notes, cut and paste,
-  rules for cell values, and conditional formats that you can change.
-- **CSV and Markdown:** filter and sort by several columns, save a table as Excel or JSON; save a document as one HTML file, find and
-  replace in Edit, insert diagrams and formulas.
+- **Excel:** formulas calculate after an edit. **Charts, sparklines and pictures** are shown, and you can add them. Cell notes, cut and
+  paste, names for cells, sort by several columns, rules for cell values, and conditional formats that you can change.
+- **CSV and Markdown:** filter, sort by several columns, cut and paste cells, save a table as Excel or JSON; save a document as one HTML
+  file, find and replace in Edit, insert diagrams and formulas.
 - **Safe:** only what you edit changes in the file. The new file is checked before it is written, and the first save keeps a copy
   of the original (`.bak`; not for CSV and Markdown, which are text files).
 
@@ -69,10 +69,15 @@ The [changelog](CHANGELOG.md) has all changes.
 - **Formulas calculate:** after an edit, every formula that uses the changed cells shows its new result, on all
   sheets. About 340 of Excel's functions work. Undo and save include the results.
 - **Rows, columns and sorting:** insert and delete rows and columns (right-click, or the toolbar). To sort all rows by a
-  column, right-click it or use **Sort and filter** in the toolbar (row 1 is the header and stays on top). Formulas, names,
-  conditional formats, data validation, merged cells, links and notes move with the cells, as in Excel.
+  column, right-click it or use **Sort and filter** in the toolbar (row 1 is the header and stays on top). **Sort by several
+  columns** (up to 8) is in the right-click menu. Formulas, names, conditional formats, data validation, merged cells, links and notes
+  move with the cells, as in Excel.
+- **Names:** the button beside the Name Box lists the named ranges of the workbook. Add, change and delete them, or jump to one. You
+  can also type a name in the Name Box.
 - **Charts and pictures** are shown on their sheet. Charts follow your edits. Insert a picture, or make a chart from the selected
-  cells (column, bar, line, area, pie, doughnut, scatter); change its type, title, legend and data range; move, resize or delete it.
+  cells (column, bar, line, area, pie, doughnut, scatter); change its type, title, legend and data range; move, resize or delete it,
+  or save it as a PNG picture.
+- **Sparklines** (small charts in a cell) are shown and follow your edits. Insert them as lines, columns or win/loss, or clear them.
 - **Conditional formats:** colours, colour scales, data bars and icon sets are shown and follow your edits, also rules with
   your own formula (`=$B2>$D$1`) and date rules (for example "yesterday"). Add, change and delete rules. Some kinds of rules are
   not shown yet (see **Known limitations**).
@@ -115,6 +120,7 @@ The [changelog](CHANGELOG.md) has all changes.
   or column header to insert or delete rows and columns, clear, or sort (row 1 is the header and stays on top).
   **Find and Replace** with Ctrl+F / Ctrl+H.
 - **Filter** the rows by the values of a column (Alt+Down). It changes only your view, never the file. **Sort** by up to eight columns.
+- **Cut and paste** (Ctrl+X, Ctrl+V) moves cells, as one undo step.
 - **Save a copy** as an Excel workbook, JSON or a Markdown table, and see the **facts of a column**: count, sum, smallest and largest value.
 - **More tools in the right-click menu:** fill, duplicate and move rows and columns, remove duplicate rows (FileStudio says how many
   first), trim spaces, UPPER or lower case, split a column, join columns, number the rows, fill empty cells.
@@ -135,7 +141,7 @@ The toolbar has two modes: **Preview** (clean reading view with headings, lists,
 - **Insert:** tables, pictures, links, a page break, a horizontal line, a header or a footer. In a table you can add and delete
   rows and columns, **merge and split cells**, and set cell colours and borders. Click a picture to change its size, its description or the picture itself, or to move it with cut and paste.
 - **Find and Replace** (Ctrl+F, Ctrl+H), with match case and whole word. It works in Edit: in the Preview, the keys open Edit first.
-- **Number of words** in the toolbar.
+- **Number of words** in the toolbar. The **outline panel** lists the headings and jumps to them, in both modes.
 - **Comments:** add, change, answer, resolve and delete them; the panel shows them all.
 - **Track changes:** your own typing, deleting and formatting are marked as changes. Accept or reject one or all of them.
 - **Footnotes and endnotes**, a **table of contents**, page numbers and today's date.
@@ -177,6 +183,8 @@ The toolbar has two modes: **Preview** and **Edit**.
 - **Links** on text and objects: to a web page, a mail address or a slide. Dashed lines, arrow heads, transparency, shadows and
   many more shapes.
 - **Slides from another presentation**, with their own look or the look of this one.
+- **Sections** are shown beside the slides. Add, rename, move and remove them, or delete one with its slides. **Save as picture** saves
+  a slide as a PNG file.
 - **Charts:** change the title, type and numbers of simple charts. The workbook inside the file changes with them.
 - **Find and replace** (Ctrl+F) in all slides and notes. It works in Edit: in the Preview, the keys open Edit first.
 - **Only what you edit changes in the file.** Everything else stays as it was, and the first save keeps a copy as `<name>.pptx.bak`.
@@ -272,7 +280,7 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | Ctrl+C, Ctrl+V | Copy, paste |
 | Ctrl+B, Ctrl+I, Ctrl+U, Ctrl+5 | Bold, italic, underline, strikethrough (`.xlsx`) |
 | Ctrl+D, Ctrl+R | Fill down, fill right |
-| Ctrl+X | Cut; the next paste moves the cells (`.xlsx`) |
+| Ctrl+X | Cut; the next paste moves the cells |
 | Ctrl+Shift+V, Alt+=, Ctrl+K | Paste values, AutoSum, link (`.xlsx`) |
 | Ctrl+Alt+5 | Go to the charts and pictures (`.xlsx`): then Tab, arrow keys, Shift+arrow keys, Enter, Delete |
 | Ctrl+F, Ctrl+H, F3 | Find, replace, next match |
@@ -555,7 +563,17 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   the cells you need, for example `A1:H1`.
 - Cut (Ctrl+X) works in `.xlsx`, inside one sheet. It is refused, with the reason, in a workbook with charts, pivot tables or other
   content that FileStudio cannot move, for parts of tables, merged cells and array formulas, for rows that a filter hides, and on very
-  large or protected sheets. Pictures stay where they are. In CSV files, use Copy and then Delete.
+  large or protected sheets. Pictures stay where they are.
+- In CSV files, Cut works on one range inside the same file; pasted in another file or program, it is a copy. Rows that a filter hides
+  are refused.
+- In `.xlsx`, **sparklines** are drawn in the first 10,000 rows that have them, and you can insert at most 2,000 at once. Their colours and
+  axis cannot be changed. While a workbook has sparklines, these are refused: insert, delete and sort of rows and columns, cut and paste,
+  and rename, delete and duplicate of a sheet. This begins as soon as you insert one; clear the sparklines to use them again.
+- In `.xlsx`, a **name** that a formula uses cannot be deleted. A name that a rule, drop-down list, chart, table, link or array formula uses,
+  or that is in a workbook with pivot tables or a very large sheet, cannot be renamed or deleted. A new name can have letters, digits,
+  `_` and `.`. Hidden names are not listed, and the list shows at most 5,000.
+- In `.xlsx`, rows and columns cannot be inserted or deleted on a sheet that shares its charts and pictures with another sheet.
+- In a workbook with a conditional format that points to a missing format, a new rule with a colour or font is refused.
 - In CSV files, undo or a change of the rows or columns ends the filter. **Save a copy** writes all rows, also the filtered ones.
 - In a saved HTML file, pictures from the web become links, and video and audio become text.
 - If you close a tab while a cell is still open for typing, VS Code asks first (the tab shows as unsaved once you type).
@@ -576,8 +594,8 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   all colours.
 - In the Markdown Preview, the header row does not stay in view in an HTML table with a caption or joined cells, or when
   the header is higher than 40 % of the panel.
-- In Markdown, a switch between Preview and Edit goes to the start of a list, of a code block inside a quote, of an HTML
-  block or table, and of a paragraph with many lines, not to the line you were reading inside it.
+- **Check the links** in Markdown stops after 15 seconds and says how many links did not answer. Links to another drive are not
+  checked.
 - The page zoom of the Markdown Preview goes back to 100 % after **Open in VS Code text editor**. The line wrap of a code block is not
   kept after you close the tab.
 - **White page** is for `.xlsx` files in dark themes. It is not there in light and high contrast themes or for text tables.
@@ -592,6 +610,8 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - In `.pptx` files, FileStudio keeps these parts but cannot change them: SmartArt, equations, fields (for example the
   date), video, sound, animations, and the layouts and masters. Copy and paste work inside one file,
   not for SmartArt and embedded objects. Titles, tables and animated objects cannot be grouped.
+- In `.pptx` files, sections cannot be collapsed or dragged: move them with their menu. A slide saved as a picture looks as FileStudio
+  draws it.
 - In `.pptx` files, text that does not fit its box is not made smaller while you type, also in a box that is set to
   *Shrink text on overflow*. PowerPoint does it when you edit the text there.
 - New pictures in `.pptx` files are saved as PNG, JPEG or GIF.
@@ -606,7 +626,8 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - FileStudio does not count the pages of a `.docx` file: new lines of a table of contents can have no page number until Word opens
   the file. A table of contents with special options must be updated in Word.
 - In `.docx` files, a picture that you delete or replace is not shown any more, but its data can stay inside the file. Do not use
-  this to remove a secret picture. The colours, bold text and other formats of a table style are not shown.
+  this to remove a secret picture. Edit shows the colours, lines and bold text of a table style, but not
+  its fonts, sizes and alignment. The Preview shows none of them.
 - In `.docx` files, paste leaves out pictures and says so. From web pages it keeps headings, lists, tables, links and emphasis, but not
   fonts and sizes. While your changes are tracked, some actions are refused with the reason: merge or split cells, cell colours and
   borders, add or delete columns, the text of a note, and the table of contents.
@@ -618,7 +639,10 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   - Scripts in a form (they check or calculate fields) are not run. Fill in calculated fields yourself.
   - A page that you delete is not shown any more, but its content stays inside the file. For a secret page, save the pages
     you want to keep as a new PDF.
-  - "Save pages as a new PDF" and **Split** do not copy bookmarks and page labels.
+  - "Save pages as a new PDF" and **Split** keep the bookmarks and page labels of the saved pages. Names of fonts and layers from other
+    pages can come along. If FileStudio cannot read how a page is drawn, pictures that this page shares in one list with other pages
+    come along too, although you do not see them.
+  - A new note gets the login name of your computer as its author. You can change it in the note.
   - **Crop** only hides: the cut part stays in the file. **Flatten** hides nothing either, and the older version stays in the file.
   - Only form fields made with FileStudio can be moved, changed or deleted; the fields of other programs can be filled in. The signature
     field is an empty place: FileStudio cannot sign.

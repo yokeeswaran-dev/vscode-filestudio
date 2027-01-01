@@ -37,7 +37,11 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   a value. The list follows the cells it is read from, also after Replace All.
 - **Data validation:** set which values a cell accepts, with a message. A wrong value is refused, or FileStudio asks first.
 - **Charts are shown** on their sheet and follow your edits. **Make a chart** from the selected cells, and change its type, title,
-  legend and data range. When you insert, delete or sort rows and columns, the charts and their data follow as in Excel.
+  legend and data range. When you insert, delete or sort rows and columns, the charts and their data follow as in Excel. Save a chart
+  as a PNG picture.
+- **Sparklines** are shown in their cells and follow your edits. Insert them (line, column, win/loss) or clear them.
+- **Names:** see, add, change, delete and jump to named ranges, from the button beside the Name Box.
+- **Sort by several columns** at once (up to 8).
 - **Pictures** are shown. Insert them, move and resize them, describe them for screen readers, or delete them.
 - **Cell notes:** add, change and delete them.
 - **Cut and paste** (Ctrl+X) moves cells in a sheet; formulas, notes, links and rules follow.
@@ -59,6 +63,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Save a copy** as an Excel workbook, JSON or a Markdown table.
 - See the **facts of a column**, such as its count, sum, smallest and largest value.
 - Number the rows, and fill empty cells.
+- **Cut and paste** (Ctrl+X, Ctrl+V or the menu) moves cells, as one undo step.
 
 #### Markdown (`.md`)
 
@@ -70,7 +75,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Save as one HTML file** that works offline, with its local pictures and diagrams inside.
 - Edit: **find and replace** (Ctrl+H), one match or all in one undo step.
 - Edit: the Insert menu has callouts, footnotes, formulas and eight diagram templates. A diagram is drawn while you type it.
-- **Check the links** of a document.
+- **Check the links** of a document. The check stops after 15 seconds and says how many links did not answer.
+- Preview, Edit and Text edit keep the reading place also inside a list, a quote, a long paragraph, code in a quote, and an HTML
+  block or table.
 - Edit: sort a table by a column, and paste cells from Excel as a table.
 - Edit: change the **front matter** in a small form.
 
@@ -97,6 +104,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - **Track changes:** your own typing, deleting and formatting are marked as changes. Accept or reject one or all of them.
 - Add, change and delete **footnotes and endnotes**.
 - Insert, update and delete a **table of contents**. Insert page numbers, the number of pages and today's date.
+- **Outline panel:** lists the headings, jumps to them and follows your edits.
+- Edit shows **table styles**: header row, bands, first and last column, colours, lines and bold text.
 - Not possible yet: text in text boxes and content controls; crop or move a
   picture freely. FileStudio keeps these parts as they are. Files with a password, a digital signature, macros or edit
   protection stay view-only.
@@ -122,7 +131,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   deleted page is not shown any more, but it stays inside the file; FileStudio says so before it deletes.
 - **Bookmarks:** add, rename, move and delete them in the Outline panel.
 - **Comments panel:** all comments in one list. Search, filter, jump to one, and answer it.
-- **Merge** several PDFs and pictures into the open file, or **split** it into several new files.
+- **Merge** several PDFs and pictures into the open file, or **split** it into several new files. New files keep the bookmarks and page
+  labels of their pages.
+- A new note has your name on it; you can change the name in the note.
 - **Crop** pages. What you cut off is hidden, not removed from the file.
 - **Make form fields:** text, check box, dropdown and a place for a signature.
 - Add a **header and a footer** with page number, date and file name.
@@ -163,6 +174,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - Dashed lines, arrow heads, transparency, shadows and many more shapes.
 - Insert **slides from another presentation**, with their own look or the look of this one.
 - Change the title, type and numbers of simple **charts**; the workbook inside the file changes with them.
+- **Sections** are shown beside the slides. Add, rename, move and remove them, or delete one with its slides.
+- **Save as picture** saves a slide as a PNG file, in Edit and in the Preview.
 - Not possible yet: insert a chart, change SmartArt, equations, fields, animations, layouts
   and masters, and paste an object into another file. FileStudio keeps these parts as they are. Text
   that does not fit its box is not made smaller automatically: PowerPoint does it when you edit the text there. Files
@@ -175,6 +188,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 #### Spreadsheets (`.xlsx`)
 
 - The toolbar and the colour menu use British words, as the other texts do: **Centre** and **Grey**.
+- Large sheets written with name prefixes (for example by the Open XML SDK) open much faster.
+- Saving is faster on Windows, because the checks of the file run at the same time. Sheets with thousands of empty note shapes are
+  also saved faster.
 
 ### Fixed
 
@@ -194,6 +210,13 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   was also possible in 0.2.4.
 - Insert or delete rows or columns: a cell reference used as a limit of a colour scale, data bar or icon set (for example
   `$D$5`) now moves with its cell. Before, Excel used the wrong cell for the colours after a save.
+- Links on empty cells are shown, and they no longer stop a sorted sheet from being saved.
+- Sorting a column with links puts dates, `TRUE` / `FALSE` and errors in the right order.
+- A workbook whose conditional format points to a missing format opens now.
+
+#### CSV, TSV and other text tables
+
+- Values typed quickly below or beside the data are not lost any more.
 
 #### Markdown (`.md`)
 
@@ -201,6 +224,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 - A very large file that starts in Edit or Text edit shows its first Preview sooner.
 - A diagram is drawn again when you open the file again after VS Code kept an empty FileStudio program file.
 - Numbered lists: a number of three digits is no longer cut off in a large file when the font has wide letters.
+- Keys typed right after a click on **Edit** or **Text edit** go into the text. Before, they were lost.
 
 ## [0.2.4] - 2026-12-27
 
