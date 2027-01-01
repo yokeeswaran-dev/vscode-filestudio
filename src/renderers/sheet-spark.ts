@@ -5,6 +5,7 @@ import {
   SaveVerifyError,
   decodeRange,
   indexToCol,
+  isShiftBlock,
   lazyTuning,
   maskXmlMarkup,
   openXlsxPackage,
@@ -12,14 +13,19 @@ import {
   partSliceText,
   quoteSheetForRef,
   readEntry,
+  rewriteFormula,
+  sameSheetName,
   sheetLayout,
   sheetTailStart,
+  shiftPos,
   xmlEscapeText,
   xmlTopElements,
   type PlanResult,
   type Range,
+  type RefOp,
   type SaveYieldHook,
   type SheetId,
+  type ShiftBlock,
   type WorkbookModel,
 } from './sheet';
 import { attr, cellPoints, clip, cut, kid, kidsOf, parseTree, refAreas, MAX_CHART_CELLS, splice, textOf, typedRange, type TextEdit, type XNode } from './sheet-draw';
@@ -50,11 +56,17 @@ export interface SparkGroup {
   min: 'own' | 'group' | number;
   max: 'own' | 'group' | number;
   colors: Partial<Record<SparkColor, { rgb?: string; theme?: number; tint?: number; indexed?: number }>>;
-  items: { r: number; c: number; f: string }[];
+  /** The dates of the horizontal axis. */
+  dates?: string;
+  items: SparkItem[];
 }
+/** A sparkline in its cell; `f` = its numbers ('' = they were deleted). */
+type SparkItem = { r: number; c: number; f: string };
+/** What moves cells or renames a sheet, for the sparklines of the sheet `own`. */
+export type SparkShift = { op: RefOp; own: string };
 
-/** Takes the sparklines out of the cells `clear`, then adds `group`. */
-export type SparkOp = { t: 'sparks'; clear: Range; group?: SparkGroup };
+/** Takes the sparklines out of the cells `clear`, then adds `group`; or `shift`: they follow cut and pasted cells. */
+export type SparkOp = { t: 'sparks'; clear?: Range; group?: SparkGroup; shift?: SparkShift };
 export type SparkIntent = { t: 'addSparks'; spark: SparkType; data: string; at: string } | { t: 'clearSparks'; range: Range };
 
 /** One sparkline as the grid draws it. */
@@ -74,7 +86,7 @@ export interface SparkView {
 
 // ===== READING =====
 
-const inside = (g: Range, p: { r: number; c: number }): boolean => p.r >= g.r0 && p.r <= g.r1 && p.c >= g.c0 && p.c <= g.c1;
+const inside = (g: Range | undefined, p: { r: number; c: number }): boolean => !!g && p.r >= g.r0 && p.r <= g.r1 && p.c >= g.c0 && p.c <= g.c1;
 const isSparkExt = (xml: string, n: XNode): boolean => n.local === 'ext' && attr(xml, n, 'uri')?.toUpperCase() === SPARK_URI;
 
 /** The first cell of a <sparkline>. */
@@ -110,6 +122,7 @@ function readGroup(xml: string, n: XNode): SparkGroup {
     min: end('min', 'manualMin'),
     max: end('max', 'manualMax'),
     colors,
+    ...(kid(n, 'f') ? { dates: textOf(xml, kid(n, 'f')).trim() } : {}),
     items: kidsOf(kid(n, 'sparklines'), 'sparkline').flatMap((s) => {
       const p = cellOf(xml, s);
       return p ? [{ ...p, f: textOf(xml, kid(s, 'f')).trim() }] : [];
@@ -153,9 +166,59 @@ export async function loadSparks(base: Uint8Array, onYield?: SaveYieldHook): Pro
   return out;
 }
 
+// ===== MOVED CELLS =====
+// Cells and ranges follow inserted, deleted, cut and renamed ones as the references of a formula do (recorded with Excel).
+
+function shiftText(f: string, { op, own }: SparkShift): string | ShiftBlock {
+  const res = f ? rewriteFormula(f, op, { sheet: own, r: 0, c: 0 }) : { text: f };
+  if (!isShiftBlock(res)) return res.text;
+  // Excel keeps a sparkline whose numbers were all deleted, without a range.
+  return op.kind === 'axis' && res.block === 'ref' && !f.replace(/'(?:[^']|'')*'/g, '').includes(',') ? '' : res;
+}
+
+/** One sparkline after `shift` (null = its cell is gone). */
+function shiftItem(p: SparkItem, shift: SparkShift): SparkItem | null | ShiftBlock {
+  const { op, own } = shift;
+  let at: { r: number; c: number } | null | ShiftBlock = p;
+  if (op.kind === 'axis' && sameSheetName(op.sheet, own)) at = shiftPos(p.r, p.c, op);
+  if (op.kind === 'move' && sameSheetName(op.sheet, own)) {
+    const { from, dr, dc } = op;
+    if (inside(from, p)) at = { r: p.r + dr, c: p.c + dc };
+    else if (inside({ r0: from.r0 + dr, r1: from.r1 + dr, c0: from.c0 + dc, c1: from.c1 + dc }, p)) at = null;
+  }
+  if (!at || isShiftBlock(at)) return at;
+  const f = shiftText(p.f, shift);
+  return isShiftBlock(f) ? f : at.r === p.r && at.c === p.c && f === p.f ? p : { r: at.r, c: at.c, f };
+}
+
+/** The sparklines after `shift` (the same array = no change). The `detail` of a block is the cell. */
+export function shiftSparks<G extends SparkGroup>(groups: G[], shift: SparkShift): G[] | ShiftBlock {
+  let changed = false;
+  const out: G[] = [];
+  for (const g of groups) {
+    const items: SparkItem[] = [];
+    const where = (b: ShiftBlock, p: SparkItem): ShiftBlock => ({ ...b, detail: `${indexToCol(p.c)}${p.r + 1}` });
+    for (const p of g.items) {
+      const next = shiftItem(p, shift);
+      if (isShiftBlock(next)) return where(next, p);
+      if (next) items.push(next);
+      if (next !== p) changed = true;
+    }
+    if (!items.length) continue;
+    const dates = g.dates && shiftText(g.dates, shift);
+    if (isShiftBlock(dates)) return where(dates, g.items[0]);
+    // (What Excel does then is not known.)
+    if (g.dates && !dates) return where({ block: 'unknownContent', detail: '' }, g.items[0]);
+    if (dates !== g.dates) changed = true;
+    out.push({ ...g, ...(dates ? { dates } : {}), items });
+  }
+  return changed ? out : groups;
+}
+
 // ===== EDITS =====
 
 export function applySparkOp(groups: readonly SparkGroup[], op: SparkOp): SparkGroup[] {
+  if (op.shift) return done(shiftSparks([...groups], op.shift));
   const out = groups.map((g) => (g.items.some((p) => inside(op.clear, p)) ? { ...g, items: g.items.filter((p) => !inside(op.clear, p)) } : g)).filter((g) => g.items.length);
   return op.group ? [...out, op.group] : out;
 }
@@ -244,8 +307,9 @@ export function sparkViews(m: WorkbookModel, sheet: SheetId): SparkView[] {
     const list: SparkView[] = [];
     for (const p of g.items) {
       if (!p.f || cells >= MAX_SPARK_CELLS) continue;
-      const points = cellPoints(m, p.f, g.hidden)?.points;
-      cells += points?.length ?? 20; // rows that are not loaded: the try takes time too
+      const missing = refAreas(m, p.f)?.some((a) => m.hasMissingRows(a.sheet, a.range));
+      const points = missing ? undefined : cellPoints(m, p.f, g.hidden)?.points;
+      cells += points?.length ?? 20; // the question takes time too
       if (!points) continue;
       const v = points.map((x) => (typeof x.v === 'number' ? x.v : x.v === null && g.empty !== 'zero' ? null : 0));
       const nums = v.filter((x) => x !== null);
@@ -279,28 +343,54 @@ function groupXml(g: SparkGroup): string {
 const fill = (xml: string, n: XNode, add: string, at = n.close): TextEdit =>
   n.open === n.end ? [n.start, n.end, `${cut(xml, n).replace(/\s*\/>$/, '>')}${add}</${n.prefix}${n.local}>`] : [at, at, add];
 
+/** A shift in the save: the planner has refused what cannot move. */
+function done<T>(x: T | ShiftBlock): T {
+  if (isShiftBlock(x)) throw new PatchError(`the sparkline in ${x.detail} cannot follow the changed cells`);
+  return x;
+}
+
+/** The extension list with `next` in place of every sparkline (null = it goes), and of the dates of a group; '' = nothing is left in it. */
+function editExtList(xml: string, next: (p: SparkItem) => SparkItem | null, nextDates = (f: string): string => f): string {
+  const root = parseTree(xml, 'extLst');
+  const edits: TextEdit[] = [];
+  /** Takes out the children for which `drop` holds; true = nothing is left. */
+  const prune = (n: XNode, drop: (k: XNode) => boolean): boolean => {
+    const dead = n.kids.filter(drop);
+    if (dead.length === n.kids.length) return dead.length > 0;
+    for (const k of dead) edits.push([k.start, k.end, '']);
+    return false;
+  };
+  const text = (n: XNode | undefined, was: string, now: string): void => {
+    if (n && now !== was) edits.push(now ? [n.open, n.close, xmlEscapeText(now)] : [n.start, n.end, '']);
+  };
+  const a1 = (p: SparkItem): string => `${indexToCol(p.c)}${p.r + 1}`;
+  const empty = prune(root, (ext) => isSparkExt(xml, ext) && prune(ext, (groups) => groups.local === 'sparklineGroups' && prune(groups, (g) => {
+    const list = g.local === 'sparklineGroup' ? kid(g, 'sparklines') : undefined;
+    if (!list) return false;
+    const gone = prune(list, (s) => {
+      const at = s.local === 'sparkline' ? cellOf(xml, s) : undefined;
+      if (!at) return false;
+      const p = { ...at, f: textOf(xml, kid(s, 'f')).trim() };
+      const q = next(p);
+      if (!q) return true;
+      text(kid(s, 'f'), p.f, q.f);
+      text(kid(s, 'sqref'), a1(p), a1(q));
+      return false;
+    });
+    const dates = textOf(xml, kid(g, 'f')).trim();
+    if (!gone) text(kid(g, 'f'), dates, nextDates(dates));
+    return gone;
+  })));
+  return empty ? '' : splice(xml, edits);
+}
+
+/** The extension list after `shift`. */
+const shiftExtList = (xml: string, shift: SparkShift): string => editExtList(xml, (p) => done(shiftItem(p, shift)), (f) => done(shiftText(f, shift)));
+
 /** The extension list after `op` ('' = nothing is left in it). `P` = the prefix of the worksheet part. */
 function patchExtList(xml: string | undefined, op: SparkOp, P: string): string {
-  let out = xml ?? '';
-  if (out) {
-    const root = parseTree(out, 'extLst');
-    const gone: TextEdit[] = [];
-    /** Takes out the children for which `drop` holds; true = nothing is left. */
-    const prune = (n: XNode, drop: (k: XNode) => boolean): boolean => {
-      const dead = n.kids.filter(drop);
-      if (dead.length === n.kids.length) return dead.length > 0;
-      for (const k of dead) gone.push([k.start, k.end, '']);
-      return false;
-    };
-    const empty = prune(root, (ext) => isSparkExt(out, ext) && prune(ext, (groups) => groups.local === 'sparklineGroups' && prune(groups, (g) => g.local === 'sparklineGroup' && (() => {
-      const list = kid(g, 'sparklines');
-      return !!list && prune(list, (s) => {
-        const p = s.local === 'sparkline' ? cellOf(out, s) : undefined;
-        return !!p && inside(op.clear, p);
-      });
-    })())));
-    out = empty ? '' : splice(out, gone);
-  }
+  if (op.shift) return xml ? shiftExtList(xml, op.shift) : '';
+  const out = xml ? editExtList(xml, (p) => (inside(op.clear, p) ? null : p)) : '';
   if (!op.group) return out;
   const add = groupXml(op.group);
   const ext = `<${P}ext xmlns:x14="${X14}" uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"><x14:sparklineGroups xmlns:xm="${XM}">${add}</x14:sparklineGroups></${P}ext>`;
@@ -329,4 +419,44 @@ export async function verifySparks(was: Buffer, now: Buffer, part: string, ops: 
   if (JSON.stringify(ops.reduce(applySparkOp, groupsOf(a.xml))) !== JSON.stringify(groupsOf(b.xml))) throw new SaveVerifyError('V3', `${part}: the sparklines are not the expected ones`);
   const rest = (buf: Buffer, e: { start: number; end: number }): Buffer => Buffer.concat([buf.subarray(0, e.start), buf.subarray(e.end)]);
   return { was: rest(was, a), now: rest(now, b) };
+}
+
+// ----- changes of rows, columns and sheets -----
+// Their stages do not see the sparklines: these are taken out of the worksheet part before, and put back after.
+
+/** The extension list without the sparklines ('' = nothing else is in it); a PatchError for ones that editExtList would leave behind. */
+function withoutSparks(xml: string, part: string): string {
+  const root = parseTree(xml, part);
+  const exts = root.kids.filter((n) => isSparkExt(xml, n));
+  const known = exts.every((ext) => ext.kids.every((l) => l.local === 'sparklineGroups' && l.kids.every((g) => g.local === 'sparklineGroup' && kidsOf(g, 'f').length < 2 &&
+    g.kids.every((k) => k.local === 'f' || /^color/.test(k.local) || (k.local === 'sparklines' && k.kids.every((s) => s.local === 'sparkline' && s.kids.every((x) => x.local === 'f' || x.local === 'sqref') &&
+      kidsOf(s, 'f').length < 2 && kidsOf(s, 'sqref').length === 1 && /^\s*\$?[A-Z]{1,3}\$?\d+\s*$/.test(textOf(xml, kid(s, 'sqref'))) && cellOf(xml, s)))))));
+  if (!known) throw new PatchError(`${part} has sparklines FileStudio cannot read`);
+  return exts.length === root.kids.length ? '' : splice(xml, exts.map((n) => [n.start, n.end, '']));
+}
+
+/** A worksheet part without its sparklines, and its whole extension list (undefined = it has no sparklines). */
+export async function takeSparks(buf: Buffer, part: string, onYield?: SaveYieldHook): Promise<{ buf: Buffer; xml: string } | undefined> {
+  if (!buf.includes('sparklineGroup')) return undefined;
+  const e = await extListOf(buf, part, onYield);
+  const rest = Buffer.concat([buf.subarray(0, e.start), Buffer.from(e.xml ? withoutSparks(e.xml, part) : '', 'utf8'), buf.subarray(e.end)]);
+  if (!e.xml || rest.includes('sparklineGroup')) throw new PatchError(`${part} has sparklines FileStudio cannot read`);
+  return { buf: rest, xml: e.xml };
+}
+
+/** Puts the extension list `xml` that takeSparks gave back into the part, after `shift`. */
+export async function putSparks(buf: Buffer, part: string, xml: string, shift: SparkShift | undefined, onYield?: SaveYieldHook): Promise<Buffer> {
+  const e = await extListOf(buf, part, onYield);
+  if ((e.xml ?? '') !== withoutSparks(xml, part)) throw new PatchError(`${part}: another extension of the sheet changed`);
+  return Buffer.concat([buf.subarray(0, e.start), Buffer.from(shift ? shiftExtList(xml, shift) : xml, 'utf8'), buf.subarray(e.end)]);
+}
+
+/** For the save check: the extension list without sparklines, and each group with the text around its cells and ranges. */
+export function splitSparks(xml: string, part: string): { rest: string; groups: (SparkGroup & { frame: string })[] } {
+  if (!xml.includes('sparklineGroup')) return { rest: xml, groups: [] };
+  const groups = groupLists(xml, parseTree(xml, part)).flatMap((n) => kidsOf(n, 'sparklineGroup')).map((n) => {
+    const own = n.kids.filter((k) => k.local === 'f' || k.local === 'sparklines');
+    return { ...readGroup(xml, n), frame: splice(cut(xml, n), own.map((k) => [k.start - n.start, k.end - n.start, ''])) };
+  });
+  return { rest: withoutSparks(xml, part), groups: groups.filter((g) => g.items.length) };
 }

@@ -240,9 +240,10 @@ test('sparklines: insert, a changed number, undo, save, reopen without a questio
   assert.deepEqual((await next(again.panel, () => rows(again.panel))).sparks, msg.sparks);
   // Sparklines are drawn from the cells: an edit makes nothing in the file out of date, so nobody is asked.
   assert.equal(lastOf(again.panel, 'init').editState.banner ?? undefined, undefined);
-  assert.equal((await edit(again, null, { kind: 'setCells', sheetId: 's1', cells: [[1, 1, '5']] })).accepted, true);
-  assert.match((await edit(again, null, { kind: 'insertRows', sheetId: 's1', at: 0, count: 1 })).reason, /sparklines/);
-  assert.equal((await next(again.panel, () => edit(again, { t: 'clearSparks', range: { r0: 0, c0: 3, r1: 0, c1: 3 } }))).sparks, undefined);
+  await next(again.panel, async () => assert.equal((await edit(again, null, { kind: 'setCells', sheetId: 's1', cells: [[1, 1, '5']] })).accepted, true));
+  const moved = await next(again.panel, () => edit(again, null, { kind: 'insertRows', sheetId: 's1', at: 0, count: 1 }));
+  assert.deepEqual(moved.sparks.map((s) => [s.r, s.c, s.v]), [[1, 3, [5, 11, 12]]]);
+  assert.equal((await next(again.panel, () => edit(again, { t: 'clearSparks', range: { r0: 1, c0: 3, r1: 1, c1: 3 } }))).sparks, undefined);
   await again.provider.saveCustomDocument(again.doc, token);
   const zip = await JSZip.loadAsync(fs.readFileSync(again.uri.fsPath));
   assert.ok(!(await zip.file('xl/worksheets/sheet1.xml').async('string')).includes('sparkline'));
@@ -278,8 +279,26 @@ test('a chart is saved as a picture where the user says, never over an open file
   assert.ok(fs.readFileSync(o.uri.fsPath).equals(before), 'the workbook is not touched');
   const msg = { type: 'saveChart', name: 'a', data: PNG };
   assert.deepEqual(host.parseWebviewMessage({ ...msg, extra: 1 }, 'sheet'), msg);
+  assert.equal(host.parseWebviewMessage({ ...msg, name: `${'a'.repeat(99)}\u{1F600}` }, 'sheet').name, 'a'.repeat(99), 'not half an emoji');
   for (const bad of [{ ...msg, name: 1 }, { ...msg, data: '' }, { ...msg, data: 5 }]) assert.equal(host.parseWebviewMessage(bad, 'sheet'), undefined);
   for (const kind of ['csv', 'markdown', 'pdf']) assert.equal(host.parseWebviewMessage(msg, kind), undefined);
+});
+
+test('copy and paste: the host reads the picture of the file; a wrong message is refused', async () => {
+  const o = await openBook(OBJECTS);
+  const { items } = await next(o.panel, () => rows(o.panel));
+  host.createTestApi().answer('editAnyway', 'Edit anyway');
+  o.panel.send({ type: 'editAnyway' });
+  await quiet();
+  const pic = items.find((v) => v.kind === 'picture');
+  const place = { from: { r: 20, c: 1, dx: 0, dy: 0 }, to: { r: 24, c: 3, dx: 0, dy: 0 }, x: 64, y: 400, w: 128, h: 80 };
+  const msg = await next(o.panel, async () => assert.equal((await edit(o, { t: 'paste', key: pic.key, place })).accepted, true));
+  assert.equal(msg.items.length, items.length + 1);
+  assert.deepEqual([msg.items.at(-1).alt, msg.items.at(-1).from], [pic.alt, place.from]);
+  assert.match((await edit(o, { t: 'paste', key: 'n77', place })).reason, /no longer in the workbook/);
+  const parse = (op) => host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 0, intent: { kind: 'drawing', sheetId: 's1', op } }, 'sheet').ok;
+  assert.equal(parse({ t: 'paste', key: 'n1', place }), true);
+  for (const op of [{ t: 'paste', key: 'n1' }, { t: 'paste', key: '../x', place }, { t: 'paste', key: 'n1', place: { ...place, w: 'a' } }]) assert.equal(parse(op), false, JSON.stringify(op));
 });
 
 test('sparklines that cannot be read: the pictures and charts of the file are still shown and can be changed', async () => {

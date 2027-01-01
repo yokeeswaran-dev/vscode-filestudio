@@ -285,3 +285,15 @@ test('0.2.5: a sparkline of tens of thousands of numbers is a small picture with
     }
   }
 });
+
+test('0.2.5: a big 100% stacked chart keeps the places where the shares are highest and lowest, not the ones with big numbers', () => {
+  const N = 20_000;
+  const a = Array.from({ length: N }, (_, k) => (k === 9001 ? 3 : k === 12_001 ? 1 : 100 + (k % 9)));
+  const b = Array.from({ length: N }, (_, k) => (k === 9001 ? 1 : k === 12_001 ? 3 : 100 + (k % 9)));
+  const data = [a, b].map((list, i) => ({ key: `S${i}`, values: list.map((y, k) => ({ x: String(k), y })), xlabels: {} }));
+  for (const [chartType, kind] of [['barChart', 'bar'], ['areaChart', 'area']]) {
+    const [x, y] = V.thinChart({ chartType, grouping: 'percentStacked', data }, kind, 500, 300).data.map((s) => s.values.map((v) => v.y));
+    const shares = x.map((v, j) => v / (v + y[j]));
+    assert.deepEqual([Math.max(...shares), Math.min(...shares)], [0.75, 0.25], kind);
+  }
+});

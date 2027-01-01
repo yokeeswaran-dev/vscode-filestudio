@@ -576,7 +576,7 @@ import {
   NOMINAL as FML_NOMINAL, PDURATION as FML_PDURATION, PMT as FML_PMT, PPMT as FML_PPMT, PV as FML_PV, RRI as FML_RRI,
 } from '@formulajs/formulajs';
 import type { MdTextEdit } from './markdown';
-import { applySparkOp, type SparkGroup } from './sheet-spark';
+import { applySparkOp, putSparks, shiftSparks, splitSparks, takeSparks, type SparkGroup, type SparkShift } from './sheet-spark';
 import { applyDrawOp, buildDrawingStage, chartFormulas, isDrawingOp, pictureAnchors, planDrawing, readChart, shiftChart, verifyDrawingStage, type DrawIntent, type DrawItem, type DrawingOp, type LoadedDrawings } from './sheet-draw';
 
 /** The part of ssf (SheetJS number formatter, untyped CommonJS) used here. */
@@ -2230,7 +2230,7 @@ function shiftBlock(block: ShiftBlockCode, detail: string): ShiftBlock {
 }
 
 /** Excel compares sheet names ignoring case. */
-function sameSheetName(a: string | null, b: string): boolean {
+export function sameSheetName(a: string | null, b: string): boolean {
   return a !== null && a.toLowerCase() === b.toLowerCase();
 }
 
@@ -6024,6 +6024,12 @@ export class WorkbookModel implements GridSource {
     return !!ctx && isLazyWorksheet(ctx.ws);
   }
 
+  /** (0.2.5) Rows of a big sheet in this range are not loaded (a read would throw). */
+  hasMissingRows(id: SheetId, g: Range): boolean {
+    const ctx = this.ctxOf(id);
+    return !!ctx && !!lazyRangeState(ctx.ws, g.r0, g.r1)?.missing;
+  }
+
   /** Loads the rows (0-based, inclusive) of a big sheet that are not loaded; no-op for other sheets. See ensureLazyRows. */
   ensureRows(sheet: number | SheetId, ranges: readonly { r0: number; r1: number }[], pin = false, forEdit = false, editCells?: readonly Range[], chunkRows?: number): Promise<void> {
     const index = typeof sheet === 'number' ? sheet : this.sheetById.get(sheet);
@@ -6796,6 +6802,15 @@ export class WorkbookModel implements GridSource {
     return this.drawingsLoaded ? this.strayCharts : !!this.structureFacts?.lossy.includes(LOSSY.charts);
   }
 
+  /** Deleted pictures and charts, for a paste after a cut; a change that moves cells empties it (their ranges do not follow). */
+  readonly goneDrawings = new Map<string, DrawItem>();
+
+  /** (0.2.5) A picture or chart of any sheet, also one that was cut. */
+  drawItem(key: string): DrawItem | undefined {
+    for (const id of this.sheetOrder()) for (const it of this.drawingsOf(id) ?? []) if (it.key === key) return it;
+    return this.goneDrawings.get(key);
+  }
+
   nextDrawKey(): string {
     return `n${++this.drawKeys}`;
   }
@@ -7280,6 +7295,9 @@ export class WorkbookModel implements GridSource {
         props: v.props.tabColor === undefined ? { name } : { name, tabColor: v.props.tabColor },
         formulas: v.formulas ? new Map(v.formulas) : undefined,
       };
+      const own = this.sheetNames()[this.sheetIndexOf(src)];
+      const sparks = shiftSparks(this.sparksOf(src) ?? [], { op: { kind: 'rename', from: own, to: name }, own });
+      if (!isShiftBlock(sparks) && sparks.length) view.objects = { ...view.objects, sparks };
       ctx = { ...from, index, id, view, lists: new Map(), mergeIndex: undefined, loadedExtent: undefined, cellExtent: undefined };
       this.allSheets.set(id, ctx);
     }
@@ -10410,6 +10428,8 @@ function namesAfter<T extends { name: string; text: string }>(names: readonly T[
  */
 export interface StructureFacts {
   lossy: readonly string[];
+  /** (0.2.5) Sheets with sparklines that can follow moved cells (without them, `lossy` names the sparklines). */
+  sparkSheets?: ReadonlySet<SheetId>;
   positionContent: ReadonlyMap<SheetId, readonly string[]>;
   filterColumns: ReadonlyMap<SheetId, readonly number[]>;
   /** What the structure stages of the save refuse (scanStructureFacts sets them; absent = none): very large sheets, */
@@ -10907,6 +10927,7 @@ function changeOf(m: WorkbookModel, e: Edit): RowsChange {
  * a throw leaves the model as it was. The first run records the overlay entries it replaced in `e.before`.
  */
 export function applyEdit(m: WorkbookModel, e: Edit): RowsChange {
+  if (e.structural) m.goneDrawings.clear();
   try {
     const change = applyEditNow(m, e);
     m.calc?.edited(e, false);
@@ -10981,6 +11002,7 @@ function applyEditNow(m: WorkbookModel, e: Edit): RowsChange {
 
 /** Takes an applied edit back: the overlay entries it replaced come back exactly (e.before). */
 export function invertEdit(m: WorkbookModel, e: Edit): RowsChange {
+  if (e.structural) m.goneDrawings.clear();
   try {
     const { results } = e;
     for (let k = (results?.length ?? 0) - 1; results && k >= 0; k--) m.setResult(results[k][0], results[k][1], results[k][2]);
@@ -11870,7 +11892,7 @@ function structureGate(m: WorkbookModel, kind: string, sheets: readonly SheetId[
   const facts = m.structureFacts;
   if (!facts) return one('unsupported', `FileStudio has not checked this workbook for content that holds cell positions, so ${what.toLowerCase()} is not available.`);
   const lossy = facts.lossy.filter((l) => !LOSSY_WITHOUT_POSITIONS.includes(l) && (l !== LOSSY.charts || m.hasUnreadCharts()));
-  if (!lossy.includes(LOSSY.sparklines) && m.sheetOrder().some((id) => m.sparksOf(id)?.length)) lossy.push(LOSSY.sparklines);
+  if (!lossy.includes(LOSSY.sparklines) && m.sheetOrder().some((id) => facts.sparkSheets?.has(id) && !m.sparksOf(id))) lossy.push(LOSSY.sparklines);
   if (lossy.length) return one('lossy', `This workbook has ${listText(lossy.map((l) => l.toLowerCase()))} that may use these cells. ${what} is blocked so they are not broken.`);
   // Moved cells: the ranges of a chart do not follow them yet.
   if (kind === 'moveCells' && m.hasCharts()) return one('unsupported', `This workbook has charts that may use these cells. ${what} is blocked so they are not broken.`);
@@ -12138,6 +12160,19 @@ function chartPass(m: WorkbookModel, sheets: readonly SheetId[], op: RefOp, chan
     if (changed) change.objects.push([id, { drawings: next }]);
   }
 }
+
+/** The sparklines of `sheets` after `op`, in `change.objects`. */
+function sparkPass(m: WorkbookModel, sheets: readonly SheetId[], op: RefOp, change: StructureChange, blocks: SortedBlocks, blockOf: (b: ShiftBlock) => [BlockReason['code'], string]): void {
+  for (const id of sheets) {
+    const own = m.sheetNames()[m.sheetIndexOf(id)];
+    const was = m.sparksOf(id) ?? [];
+    const sparks = shiftSparks(was, { op, own });
+    if (isShiftBlock(sparks)) blocks.add(...blockOf(sparks), [m.sheetIndexOf(id), 6], `${quoteSheetForRef(own)}!${sparks.detail}`);
+    else if (sparks !== was) change.objects.push([id, { sparks }]);
+  }
+}
+
+const SPARK_MOVE_TEXT = 'The ranges of these sparklines cannot follow this change. Make it in Excel.';
 
 function planAxis(m: WorkbookModel, i: Extract<EditIntent, { kind: AxisKind }>): PlanResult {
   const { axis, insert } = axisOfKind(i.kind);
@@ -12438,7 +12473,10 @@ function computeAxis(m: WorkbookModel, sheetId: SheetId, axis: 'row' | 'col', at
       return n === a || isShiftBlock(n) ? it : { ...it, anchor: { ...a, from: n.from, to: n.to } };
     });
   }
+  sparkPass(m, m.sheetOrder(), op, change, blocks, (b) => (b.block === 'offSheet' ? ['ref', PUSH_OFF_TEXT] : ['unsupported', SPARK_MOVE_TEXT]));
   if (blocks.any) return { blocked: blocks.result() };
+  const sparks = change.objects.find(([id, o]) => id === sheetId && o.sparks)?.[1].sparks;
+  if (sparks) next.sparks = sparks;
   // The op sheet's object entry: the moved objects with the rewritten CF / DV formulas (replaces the pass's entry).
   change.objects = change.objects.filter(([id]) => id !== sheetId);
   change.objects.push([sheetId, next]);
@@ -12853,6 +12891,7 @@ function computeRename(m: WorkbookModel, from: string, to: string): StructureCha
     (b) => (b.block === 'tooLong' ? ['unsupported', TOO_LONG_TEXT] : ['unsupported', UNREADABLE_TEXT]),
   );
   chartPass(m, m.sheetOrder(), op, change, blocks, (_b, name) => ['unsupported', CHART_UNREADABLE_TEXT(name)]);
+  sparkPass(m, m.sheetOrder(), op, change, blocks, () => ['unsupported', SPARK_MOVE_TEXT]);
   return blocks.any ? { blocked: blocks.result() } : change;
 }
 
@@ -12909,6 +12948,9 @@ function computeSheetDelete(m: WorkbookModel, sheetId: SheetId): StructureChange
   });
   chartPass(m, m.sheetOrder().filter((id) => id !== sheetId), op, change, blocks, (b, chart) =>
     b.block === 'sheetInUse' ? ['ref', `Sheet “${name}” is used by the chart “${chart}”. Change its data range or delete the chart before you delete the sheet.`] : ['unsupported', CHART_UNREADABLE_TEXT(chart)]);
+  sparkPass(m, m.sheetOrder().filter((id) => id !== sheetId), op, change, blocks, (b) =>
+    b.block === 'sheetInUse' ? ['ref', `Sheet “${name}” is used by sparklines. Clear them before you delete the sheet.`] : ['unsupported', SPARK_MOVE_TEXT],
+  );
   if (blocks.any) return { blocked: blocks.result() };
   if (list.some(own)) change.names = list.filter((n) => !own(n));
   return change;
@@ -12956,6 +12998,7 @@ function planSheetDuplicate(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sh
     return isShiftBlock(res) || res.changed ? shiftBlock('sheetInUse', text) : { text, changed: false };
   };
   referencePass(m, [sheetId], emptyChange(), blocks, { cell: self, rule: self, name: undefined }, () => ['unsupported', 'Formulas in this sheet name the sheet itself. Duplicate it in Excel.']);
+  sparkPass(m, [sheetId], { kind: 'rename', from: name, to: `${name}\u0001` }, emptyChange(), blocks, () => ['unsupported', SPARK_MOVE_TEXT]);
   if (blocks.any) return { blocked: blocks.result() };
   const n = m.nextSheetNumber();
   const copy = copyName(name, names);
@@ -13960,9 +14003,11 @@ function planMove(m: WorkbookModel, i: Extract<EditIntent, { kind: 'moveCells' }
   }
 
   const rules = planMovedRules(m, op, sheetId, to, blocks);
+  const sparks = emptyChange();
+  sparkPass(m, m.sheetOrder(), op, sparks, blocks, (b) => (b.block === 'ref' ? ['ref', `Cells in ${rangeText(to)} are used by sparklines. Pasting there would break them.`] : ['unsupported', SPARK_MOVE_TEXT]));
   if (blocks.any || cells.any) return { blocked: [...blocks.result(), ...cells.result()] };
   const sheet = sheetNumber(sheetId);
-  const ops: PackageOp[] = [];
+  const ops: PackageOp[] = sparks.objects.map(([id]) => ({ kind: 'drawing', sheet: sheetNumber(id), op: { t: 'sparks', shift: { op, own: names[m.sheetIndexOf(id)] } } }));
   if (nameTexts.length) ops.push({ kind: 'names', texts: nameTexts });
   ops.push(...rules);
   if (links.length) ops.push({ kind: 'link', sheet, cells: links });
@@ -14796,6 +14841,7 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
           touched.add(id);
           break;
         }
+        if (op.op.t === 'delete') m.goneDrawings.set(items[op.op.index].key, items[op.op.index]);
         const next = applyDrawOp(items, op.op);
         if (record) objects.push([id, { drawings: view.objects.drawings, images: view.objects.images }]);
         m.setObjects(id, { drawings: next, images: pictureAnchors(next) });
@@ -21799,10 +21845,11 @@ export function staleFeatures(features: readonly string[]): string[] {
 /** Banner of a workbook with lossy content (undefined: none). Replaces the 0.1.x "does not display" text. */
 export function lossyBannerText(features: readonly string[]): string | undefined {
   if (features.length === 0) return undefined;
-  const hidden = features.filter((label) => label !== LOSSY.charts);
+  const hidden = features.filter((label) => label !== LOSSY.charts && label !== LOSSY.shapes);
   const parts = ['Nothing in this file will be removed.'];
   if (hidden.length) parts.push(`FileStudio does not show these objects and cannot update them: ${hidden.join(', ')}.`);
-  if (hidden.length < features.length) parts.push('Charts are shown on their sheets; the numbers the file stores for them are updated when Excel opens it.');
+  if (features.includes(LOSSY.shapes)) parts.push('Simple shapes and text boxes are shown, but they cannot be changed here.');
+  if (features.includes(LOSSY.charts)) parts.push('Charts are shown on their sheets; the numbers the file stores for them are updated when Excel opens it.');
   return parts.join(' ');
 }
 
@@ -26038,7 +26085,9 @@ interface StageSheet {
   sheetId: number;
   name: string;
   part: string;
+  /** Without the sparklines; `sparks` = the extension list with them. */
   buf: Buffer;
+  sparks?: string;
   L: SheetXmlLayout;
   where: string;
   relsPath?: string;
@@ -26087,12 +26136,14 @@ async function loadStageSheets(zip: ZipPackage, pkg: XlsxPackage, onYield?: Save
     if (!WORKSHEET_REL_RE.test(ref.type)) continue;
     const entry = ref.part ? zip.get(ref.part) : undefined;
     if (!ref.part || !entry) throw new PatchError(`the part of the sheet "${sheetLabel(ref)}" is missing`);
-    const buf = await readEntry(zip, entry, onYield);
+    const whole = await readEntry(zip, entry, onYield);
     const where = `the sheet "${sheetLabel(ref)}"`;
+    const sparks = await takeSparks(whole, where, onYield);
+    const buf = sparks?.buf ?? whole;
     const L = await sheetLayout(buf, where, onYield);
     const relsPath = entryNameOf(zip, relsPartOf(ref.part));
     const relsXml = relsPath ? await readPartText(zip, relsPath, onYield) : undefined;
-    out.push({ sheetId: ref.sheetId, name: ref.name, part: entry.name, buf, L, where, relsPath, rels: relsXml ? parseRels(relsXml).filter((rel) => !rel.external) : [] });
+    out.push({ sheetId: ref.sheetId, name: ref.name, part: entry.name, buf, sparks: sparks?.xml, L, where, relsPath, rels: relsXml ? parseRels(relsXml).filter((rel) => !rel.external) : [] });
   }
   return out;
 }
@@ -27142,6 +27193,24 @@ function nameRefersToSheet(text: string, sheet: string, order: readonly string[]
   return false;
 }
 
+/** The sparklines that loadStageSheets took out go back into every part that changes, moved as Excel moves them. */
+async function stageSparks(st: StructureStage, op: PackageOp): Promise<void> {
+  for (const sheet of st.sheets) {
+    if (sheet.sparks === undefined) continue;
+    const target = st.pkg.sheets.find((s) => s.sheetId === (op as { sheet: number }).sheet)?.name ?? '';
+    let refOp: RefOp | undefined;
+    if (op.kind === 'insertRows' || op.kind === 'deleteRows' || op.kind === 'insertCols' || op.kind === 'deleteCols') refOp = { kind: 'axis', ...axisOpOf(op, target) };
+    else if (op.kind === 'sheetRename') refOp = { kind: 'rename', from: target, to: op.name };
+    else if (op.kind === 'sheetDelete') refOp = { kind: 'sheetDelete', sheet: target, order: st.pkg.sheets.map((s) => s.name) };
+    const put = (parts: readonly Uint8Array[], shift: RefOp | undefined): Promise<Buffer> => putSparks(Buffer.concat(parts), sheet.where, sheet.sparks as string, shift && { op: shift, own: sheet.name }, st.onYield);
+    if (op.kind === 'sheetDuplicate' && op.sheet === sheet.sheetId) st.added[0].parts = [await put(st.added[0].parts, { kind: 'rename', from: target, to: op.name })];
+    const now = st.changes.get(sheet.part);
+    if (now === null) continue; // deleted
+    const next = await put(now ?? [sheet.buf], refOp);
+    if (now || !next.equals(await put([sheet.buf], undefined))) st.changes.set(sheet.part, [next]);
+  }
+}
+
 /** One structural op on `base`: a new package (PatchError when anything cannot be done exactly like Excel). */
 async function buildStructureStage(base: Uint8Array, op: PackageOp, onYield?: SaveYieldHook, reserved?: ReadonlySet<string>): Promise<Uint8Array> {
   const zip = parseZip(base);
@@ -27177,6 +27246,7 @@ async function buildStructureStage(base: Uint8Array, op: PackageOp, onYield?: Sa
       throw new PatchError(`"${op.kind}" is not a structural change`);
   }
   if (st.blocks.length) throw new PatchError(blocksText(st.blocks));
+  await stageSparks(st, op);
   if (!st.changes.size && !st.added.length && st.wbXml === pkg.wbXml) return base;
   // workbook: full calculation on load, no calc chain (it lists cells by position); rels, content types, app.xml.
   const wbXml = setFullCalcOnLoad(st.wbXml, pkg.wbPath);
@@ -27228,6 +27298,8 @@ export async function scanStructureFacts(
   const foreignRefs = new Map<SheetId, { local: string; xml: string }[]>();
   const pivotRanges = new Map<SheetId, Range[]>();
   const columnFormulas = new Map<SheetId, string[]>();
+  const sparkSheets = new Set<SheetId>();
+  let oddSparks = false;
   for (const ref of pkg.sheets) {
     if (!WORKSHEET_REL_RE.test(ref.type)) continue;
     const id: SheetId = `s${ref.sheetId}`;
@@ -27266,7 +27338,16 @@ export async function scanStructureFacts(
     const found = new Set<string>();
     let filters: number[] | undefined = [];
     try {
-      const buf = await readEntry(zip, entry, o?.onYield);
+      const whole = await readEntry(zip, entry, o?.onYield);
+      let buf = whole;
+      try {
+        const taken = await takeSparks(whole, where, o?.onYield);
+        if (taken) sparkSheets.add(id);
+        buf = taken?.buf ?? whole;
+      } catch (err) {
+        if (!(err instanceof PatchError)) throw err;
+        oddSparks = true;
+      }
       const L = await sheetLayout(buf, where, o?.onYield);
       const head = partSliceText(buf, 0, L.sdOpen, where);
       const tail = partSliceText(buf, sheetTailStart(L), buf.length, where);
@@ -27292,7 +27373,7 @@ export async function scanStructureFacts(
     if (found.size) positionContent.set(id, [...found]);
     if (filters) filterColumns.set(id, [...new Set(filters)].sort((a, b) => a - b));
   }
-  return { lossy: [...lossy], positionContent, filterColumns, largeSheets, workbookContent: structureLossyProblem(zip, pkg.ctXml), sheetsWithRels, sharedDrawings: new Set([...drawingUsers.values()].filter((ids) => ids.length > 1).flat()), foreignRefs, pivotRanges, columnFormulas };
+  return { lossy: lossy.filter((l) => l !== LOSSY.sparklines || oddSparks), sparkSheets, positionContent, filterColumns, largeSheets, workbookContent: structureLossyProblem(zip, pkg.ctXml), sheetsWithRels, sharedDrawings: new Set([...drawingUsers.values()].filter((ids) => ids.length > 1).flat()), foreignRefs, pivotRanges, columnFormulas };
 }
 
 // ===== XLSX SAVE =====
@@ -28916,6 +28997,7 @@ interface ReplaySheet {
   sheetPr: string;
   /** Head and tail elements no op changes (REPLAY_OWN_ELEMENTS excluded), in file order. */
   other: string[];
+  sparks: ReturnType<typeof splitSparks>['groups'];
   anchors: DrawingAnchor[];
   /** The references of its charts, chart by chart. */
   charts: string[][];
@@ -28983,7 +29065,7 @@ async function readReplayBook(zip: ZipPackage, pkg: XlsxPackage, cache: Readonly
     const P = (book.P = L.P);
     const sheet: ReplaySheet = {
       id: ref.sheetId, name: ref.name, state: states[i]?.state ?? 'visible', cells: new Map(), merges: [], cf: [], dv: [], links: [], notes: [],
-      rows: new Map(), cols: [], sheetPr: '', other: [], anchors: [], charts: [], skip: new Set(),
+      rows: new Map(), cols: [], sheetPr: '', other: [], sparks: [], anchors: [], charts: [], skip: new Set(),
     };
     const masters = new Map<string, { r: number; c: number; text: string }>();
     const clones: { si: string; key: number; r: number; c: number }[] = [];
@@ -29032,7 +29114,11 @@ async function readReplayBook(zip: ZipPackage, pkg: XlsxPackage, cache: Readonly
     const tail = partSliceText(buf, sheetTailStart(L), buf.length, where);
     let linksXml = '';
     editTopElements(tail, P, false, where, (local, xml) => {
-      if (!REPLAY_OWN_ELEMENTS.has(local)) sheet.other.push(local === 'legacyDrawing' ? local : xml);
+      if (local === 'extLst') {
+        const { rest, groups } = splitSparks(xml, where);
+        if (rest) sheet.other.push(rest);
+        sheet.sparks = groups;
+      } else if (!REPLAY_OWN_ELEMENTS.has(local)) sheet.other.push(local === 'legacyDrawing' ? local : xml);
       if (local === 'mergeCells') {
         for (const m of xml.matchAll(new RegExp(`<${regexEscape(P)}mergeCell\\b[^>]*>`, 'g'))) sheet.merges.push(xmlAttrText(parseXmlAttrs(m[0]), 'ref') ?? '');
       } else if (local === 'hyperlinks') {
@@ -29139,6 +29225,7 @@ function replayOp(book: ReplayBook, op: PackageOp): void {
     sheet.cells = next;
   };
   const names = (refOp: RefOp): void => {
+    for (const s of book.sheets) s.sparks = ok(shiftSparks(s.sparks, { op: refOp, own: s.name }), `${s.name} (sparkline)`);
     for (const s of book.sheets) s.charts = s.charts.map((list) => list.map((f) => ok(rewriteFormula(f, refOp, { sheet: '', r: 0, c: 0 }), `${s.name} (chart)`).text));
     for (const n of book.names) {
       const local = n.local === undefined ? null : book.sheets.find((s) => s.id === n.local)?.name ?? null;
@@ -29272,6 +29359,7 @@ function replayOp(book: ReplayBook, op: PackageOp): void {
         ...src, id: op.newSheet, name: op.name, state: 'visible', cells: new Map(src.cells), merges: [...src.merges], cf: src.cf.map((x) => ({ ...x })),
         dv: src.dv.map((x) => ({ ...x })), links: [...src.links], notes: [...src.notes], rows: new Map(src.rows), cols: [...src.cols], other: [...src.other],
         anchors: [...src.anchors], charts: [...src.charts], skip: new Set(src.skip),
+        sparks: ok(shiftSparks(src.sparks, { op: { kind: 'rename', from: src.name, to: op.name }, own: src.name }), `${src.name} (sparkline)`),
       };
       book.sheets.splice(op.index, 0, copy);
       return;
@@ -29279,7 +29367,7 @@ function replayOp(book: ReplayBook, op: PackageOp): void {
     case 'sheetAdd':
       book.sheets.splice(op.index, 0, {
         id: op.sheet, name: op.name, state: 'visible', cells: new Map(), merges: [], cf: [], dv: [], links: [], notes: [],
-        rows: new Map(), cols: [], sheetPr: '', other: [], anchors: [], charts: [], skip: new Set(['all']),
+        rows: new Map(), cols: [], sheetPr: '', other: [], sparks: [], anchors: [], charts: [], skip: new Set(['all']),
       });
       return;
     case 'sheetMove': {
@@ -29405,6 +29493,7 @@ async function verifyReplay(
         if (!e.skip.has('cols') && cols(e) !== cols(a)) replayFail(`${where}: the column widths and formats (<cols>) are not the expected ones`);
         if (!e.skip.has('sheetPr') && e.sheetPr !== a.sheetPr) replayFail(`${where}: the sheet properties (<sheetPr>) changed`);
         if (JSON.stringify(e.other) !== JSON.stringify(a.other)) replayFail(`${where}: page setup or other sheet content changed`);
+        if (JSON.stringify(e.sparks) !== JSON.stringify(a.sparks)) replayFail(`${where}: the sparklines are not the expected ones`);
         if (JSON.stringify(e.anchors) !== JSON.stringify(a.anchors)) replayFail(`${where}: the drawing anchors are not the expected ones`);
       }
       if (JSON.stringify(e.charts) !== JSON.stringify(a.charts)) replayFail(`${where}: the references of its charts are not the expected ones`);
@@ -30135,6 +30224,8 @@ interface LazySheet {
   buf: Buffer;
   head: Buffer;
   tail: Buffer;
+  /** The tail a window load parses. */
+  windowTail: Buffer;
   /** Index of the rows: 0-based row number and byte span of each <row>, in file order. */
   n: number;
   num: Int32Array;
@@ -30264,6 +30355,16 @@ async function withoutPrefix(buf: Buffer, root: string, onYield?: SaveYieldHook)
   return out.subarray(0, to);
 }
 
+/** The end of a worksheet without its extension list, which says nothing about cells: 100,000 sparklines cost every window load 1.3 s. */
+function withoutExtList(tail: Buffer): Buffer {
+  const at = tail.lastIndexOf('<extLst');
+  const close = '</extLst>';
+  const end = at < 0 ? -1 : tail.indexOf(close, at);
+  // Another end after it = a list inside a list: nothing is taken out.
+  if (end < 0 || !/^<\/extLst>\s*<\/worksheet>\s*$/.test(tail.toString('latin1', end))) return Buffer.from(tail);
+  return Buffer.concat([tail.subarray(0, at), tail.subarray(end + close.length)]);
+}
+
 /** Index + checks for one worksheet part. A string = why the sheet cannot be lazy. */
 async function indexLazySheet(
   shared: LazyShared,
@@ -30384,6 +30485,7 @@ async function indexLazySheet(
       buf,
       head: Buffer.from(buf.subarray(0, L.sdOpenEnd)),
       tail: Buffer.from(buf.subarray(L.sdClose)),
+      windowTail: withoutExtList(buf.subarray(L.sdClose)),
       n,
       num: num.slice(0, n),
       start: start.slice(0, n),
@@ -30616,7 +30718,7 @@ function lazyWindowParts(lz: LazySheet, body: Buffer): Map<string, Buffer> {
     parts.set(name, lz.shared.sheetParts.has(name) ? EMPTY_WORKSHEET : bytes);
   }
   for (const name of lz.shared.sheetParts) if (!parts.has(name)) parts.set(name, EMPTY_WORKSHEET);
-  parts.set(lz.part, Buffer.concat([lz.head, body, lz.tail]));
+  parts.set(lz.part, Buffer.concat([lz.head, body, lz.windowTail]));
   if (trimmed && lz.shared.sst) parts.set(lz.shared.sst.path, trimmed.sst);
   return parts;
 }

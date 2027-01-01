@@ -15,6 +15,8 @@ const KINDS = [
   'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'drawing',
 ];
 const RED = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
+/** Nine shapes made with Excel 365. */
+const SHAPES = path.join(__dirname, '..', 'fixtures', 'shapes.xlsx');
 const OBJECTS = path.join(__dirname, '..', 'samples', 'xlsx-save', 'objects.xlsx');
 
 const table = (ws) => {
@@ -96,6 +98,8 @@ function drawHost(build, opts = {}) {
           host.edits.push(msg.intent);
           const answer = { type: 'editResult', editId: msg.editId, version: host.version };
           if (host.refuse) return [{ ...answer, accepted: false, code: 'blocked', reason: 'Not now.' }];
+          const picture = msg.intent.op?.t === 'paste' && model.drawItem(msg.intent.op.key)?.picture;
+          if (picture) picture.data ??= (await S.pictureUri(host.bytes, picture)).split(',')[1];
           const plan = S.planEdit(model, msg.intent);
           if ('noop' in plan) return [{ ...answer, accepted: true }];
           if (!plan.after) return [{ ...answer, accepted: false, code: 'blocked', reason: plan.invalid ?? plan.blocked[0].message }];
@@ -330,7 +334,7 @@ H.suite('sheet: pictures and charts', ({ test }) => {
         await view.settle();
       };
       await menu();
-      assert.deepEqual(await labels(view), ['Chart type', 'Data range…', 'Chart title…', 'Legend', 'Alternative text…', 'Save as picture…', 'Delete chart']);
+      assert.deepEqual(await labels(view), ['Cut chart', 'Copy chart', 'Chart type', 'Data range…', 'Chart title…', 'Legend', 'Alternative text…', 'Save as picture…', 'Delete chart']);
       await pick(view, 'Chart type');
       await pick(view, 'Pie');
       await view.settle();
@@ -399,7 +403,7 @@ H.suite('sheet: pictures and charts', ({ test }) => {
       assert.ok(p.ok);
       await g.press('ArrowRight', ['Shift']);
       await view.page.keyboard.press('Enter');
-      assert.deepEqual(await labels(view), ['Alternative text…', 'Original size', 'Delete picture']);
+      assert.deepEqual(await labels(view), ['Cut picture', 'Copy picture', 'Alternative text…', 'Original size', 'Delete picture']);
       await pick(view, 'Original size');
       await view.settle();
       near((await shown(view))[0].w, 120);
@@ -543,6 +547,120 @@ H.suite('sheet: pictures and charts', ({ test }) => {
       await view.settle();
       const after = (await shown(view))[0];
       assert.ok(after.w > before.w && after.ok, 'the picture grows with the cell');
+    });
+  });
+
+  test('D18 shapes, lines and text boxes are shown with their text; a click goes to the cell under them', async (h) => {
+    for (const theme of ['light', 'dark']) {
+      const host = drawHost(SHAPES);
+      await h.use(host, { theme }, async (view) => {
+        await view.settle();
+        await view.page.waitForFunction(() => document.querySelectorAll('.fv-img').length === 9 && [...document.querySelectorAll('.fv-img')].every((e) => e.complete), { timeout: 20000 });
+        if (process.env.FS_SHOTS) await view.page.screenshot({ path: `${process.env.FS_SHOTS}/shapes-${theme}.png` });
+        const g = H.grid(view);
+        const list = await shown(view);
+        for (const s of list) {
+          assert.ok(s.ok, s.alt);
+          assert.doesNotMatch(s.svg, /NaN|undefined|<script/, s.alt);
+        }
+        const [note, round, oval, arrow, line] = list;
+        assert.equal(note.alt, 'Note: Hello <b>world</b> Second line');
+        assert.match(note.svg, /Hello &lt;b&gt;world/, 'text is text');
+        assert.match(round.svg, /Rounded/);
+        assert.match(oval.svg, /fill="#FF0000"/i);
+        assert.match(arrow.svg, /rotate\(90deg\)/);
+        assert.ok(line.w > 120 && line.h > 0, 'a flat line');
+        const open = list.at(-1);
+        assert.match(open.svg, /No fill/);
+        const color = /font-size: 11pt; color: rgb\((\d+), (\d+), (\d+)\)/.exec(open.svg);
+        assert.equal(Number(color[1]) > 120, theme === 'dark', `readable on the page: ${color}`);
+        const cell = await g.cellXY(2, 2);
+        await view.page.mouse.click(cell.x, cell.y);
+        await view.settle();
+        assert.equal(await g.nameBox(), 'C3');
+        assert.equal(await frame(view), null);
+        await view.page.evaluate(() => document.querySelector('.fv-scroller').dispatchEvent(new WheelEvent('wheel', { deltaY: -100, ctrlKey: true, bubbles: true, cancelable: true })));
+        await view.settle();
+        assert.ok((await shown(view))[1].w > round.w, 'a shape grows with the zoom');
+      });
+    }
+  });
+
+  test('D19 copy, cut and paste a chart and a picture; cells are copied and pasted as before; a refused clipboard deletes nothing', (h) => {
+    const host = drawHost(table, { ops: [PIC, CHART] });
+    return h.use(host, {}, async (view) => {
+      await chartDrawn(view, /North/);
+      const g = H.grid(view);
+      // The clipboard of the page: what a copy event puts on it comes back with the next paste.
+      await view.eval(() => {
+        window.__clip = new DataTransfer();
+        const real = document.execCommand.bind(document);
+        document.execCommand = (name) => {
+          if (name !== 'copy') return real(name);
+          if (window.__refuse) return false;
+          const e = new ClipboardEvent('copy', { clipboardData: new DataTransfer(), bubbles: true, cancelable: true });
+          document.body.dispatchEvent(e);
+          window.__clip = e.clipboardData;
+          return true;
+        };
+      });
+      const paste = async () => {
+        await view.eval(() => document.querySelector('.fv-scroller').dispatchEvent(new ClipboardEvent('paste', { clipboardData: window.__clip, bubbles: true, cancelable: true })));
+        await view.settle();
+      };
+      const kinds = () => view.eval(() => [...window.__clip.types].sort());
+      const [pic] = await shown(view);
+      await view.page.mouse.click(pic.left + 10, pic.top + 10);
+      await view.page.keyboard.down('Control');
+      await view.page.keyboard.press('c');
+      await view.page.keyboard.up('Control');
+      assert.match(await status(view), /Copied the picture/);
+      assert.deepEqual(await kinds(), ['application/x-filestudio-sheet-object', 'text/plain']);
+      await paste();
+      assert.equal((await shown(view)).filter((x) => x.alt === 'Red square').length, 2);
+      assert.match(await status(view), /Inserted the picture\. Red square is selected/);
+      const pair = (await shown(view)).filter((x) => x.alt === 'Red square');
+      near(pair[1].left - pair[0].left, 12);
+      near(pair[1].w, pair[0].w);
+      // Cut the chart, paste it at a cell.
+      await chartDrawn(view, /North/);
+      const chart = (await shown(view)).find((x) => x.chart);
+      const press = async (key) => {
+        await view.page.keyboard.down('Control');
+        await view.page.keyboard.press(key);
+        await view.page.keyboard.up('Control');
+        await view.settle();
+      };
+      await view.page.mouse.click(chart.left + 10, chart.top + 10);
+      await view.eval(() => { window.__refuse = true; });
+      await press('x');
+      assert.match(await status(view), /clipboard is not available/);
+      assert.ok((await shown(view)).some((x) => x.chart), 'not deleted');
+      await view.eval(() => { window.__refuse = false; });
+      await press('x');
+      assert.ok(!(await shown(view)).some((x) => x.chart));
+      await g.goto('B3');
+      const to = await g.cellXY(2, 1);
+      await paste();
+      await chartDrawn(view, /North/);
+      const back = (await shown(view)).find((x) => x.chart);
+      near(back.w, chart.w);
+      assert.ok(back.left < to.x && to.x - back.left < 64 && back.top < to.y && to.y - back.top < 20, 'its corner is in B3');
+      assert.equal(host.edits.filter((e) => e.kind !== 'drawing').length, 0, 'no cell changed');
+      // The cells again.
+      await view.page.keyboard.press('Escape');
+      await g.goto('B2');
+      await press('c');
+      assert.ok(!(await kinds()).includes('application/x-filestudio-sheet-object'));
+      await g.goto('A20');
+      await paste();
+      assert.equal(host.edits.at(-1).kind, 'setCells');
+      // An object of another view.
+      await view.eval(() => { window.__clip = new DataTransfer(); window.__clip.setData('application/x-filestudio-sheet-object', 'other'); window.__clip.setData('text/plain', 'Logo'); });
+      const n = host.edits.length;
+      await paste();
+      assert.match(await status(view), /only in the view/);
+      assert.equal(host.edits.length, n);
     });
   });
 

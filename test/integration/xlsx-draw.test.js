@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
 const h = require('./helpers');
+const { gridDriver } = require('./webview-driver');
 
 let api;
 let id = 9000;
@@ -115,5 +116,81 @@ suite('xlsx charts', () => {
     await drawings(() => edit({ kind: 'setCells', sheetId: 's1', cells: [[0, 0, '9']] }), first(9));
     await h.save();
     await h.waitFor(() => state().dirty === false, { message: 'the second save to finish' });
+  });
+
+  test('keys with a chart selected: arrows, undo, redo, Delete and Escape change the chart; after that they belong to the cells', async () => {
+    const wb = new ExcelJS.Workbook();
+    wb.addWorksheet('Data').addRows([['', 'North'], ['Jan', 10], ['Feb', 11]]);
+    h.writeBytes(NAME, Buffer.from(await wb.xlsx.writeBuffer()));
+    await show();
+    await rows();
+    const place = { from: { r: 4, c: 1, dx: 0, dy: 0 }, to: { r: 12, c: 5, dx: 0, dy: 0 }, x: 64, y: 80, w: 256, h: 160 };
+    await edit({ kind: 'drawing', sheetId: 's1', op: { t: 'addChart', chart: 'column', range: { r0: 0, c0: 0, r1: 2, c1: 1 }, place } });
+    const t = await gridDriver();
+    const chart = () => t.box('.fv-chart');
+    const step = async (act) => {
+      const from = state().version;
+      await act();
+      await h.waitFor(() => state().version === from + 1, { message: 'one edit' }).catch(async (err) => assert.fail(`${err.message}; ${from} -> ${state().version}; ${await t.status()}`));
+      await h.sleep(300);
+    };
+    const at = await h.waitFor(chart, { message: 'the chart' });
+    await t.clickAt(at);
+    assert.match(await t.status(), /is selected/);
+    await step(() => t.press('ArrowDown'));
+    const moved = await chart();
+    assert.ok(moved.y > at.y + 5, `the chart moved: ${at.y} -> ${moved.y}`);
+    await step(() => t.press('Control+z'));
+    assert.ok(Math.abs((await chart()).y - at.y) < 1, 'Ctrl+Z');
+    await step(() => t.press('Control+y'));
+    assert.ok(Math.abs((await chart()).y - moved.y) < 1, 'Ctrl+Y');
+    await step(() => t.press('Delete'));
+    assert.equal(await chart(), null);
+    await step(() => t.press('Control+z'));
+    await h.waitFor(chart, { message: 'the chart again' });
+    await t.cell('A', 2);
+    await t.clickAt(await chart());
+    await t.press('Escape');
+    await t.press('ArrowDown');
+    await step(() => t.press('Delete')); // A3, not the chart
+    assert.deepEqual(await t.grid(['A'], [2, 3]), [['Jan'], ['']]);
+    assert.ok(await chart());
+    await h.save();
+  });
+
+  test('Ctrl+C, Ctrl+X and Ctrl+V of a selected chart with the real clipboard; the cells under it stay', async () => {
+    const wb = new ExcelJS.Workbook();
+    wb.addWorksheet('Data').addRows([['', 'North'], ['Jan', 10], ['Feb', 11]]);
+    h.writeBytes(NAME, Buffer.from(await wb.xlsx.writeBuffer()));
+    await show();
+    await rows();
+    const place = { from: { r: 4, c: 1, dx: 0, dy: 0 }, to: { r: 12, c: 5, dx: 0, dy: 0 }, x: 64, y: 80, w: 256, h: 160 };
+    await edit({ kind: 'drawing', sheetId: 's1', op: { t: 'addChart', chart: 'column', range: { r0: 0, c0: 0, r1: 2, c1: 1 }, place } });
+    const t = await gridDriver();
+    const at = await h.waitFor(() => t.box('.fv-chart'), { message: 'the chart' });
+    const step = async (keys, edits) => {
+      const from = state().version;
+      await t.press(keys);
+      await h.sleep(1200);
+      assert.equal(state().version - from, edits, `${keys}: ${await t.status()}`);
+    };
+    /** The left and top edge of each chart on the screen. */
+    const charts = () => t.eval(() => [...document.querySelectorAll('.fv-chart')].map((e) => e.getBoundingClientRect()).map((r) => [Math.round(r.x), Math.round(r.y)]));
+    await t.clickAt(at);
+    const [old] = await charts();
+    await step('Control+c', 0);
+    await step('Control+v', 1);
+    assert.deepEqual(await charts(), [old, [old[0] + 12, old[1] + 12]]);
+    await step('Control+x', 1); // the pasted one is selected
+    assert.deepEqual(await charts(), [old]);
+    await t.press('Escape');
+    await t.cell('G', 2);
+    await step('Control+v', 1);
+    assert.equal((await charts()).length, 2);
+    assert.ok((await charts())[1][1] < old[1], 'at G2, over the first one');
+    await step('Control+z', 1);
+    assert.deepEqual(await charts(), [old]);
+    assert.deepEqual(await t.grid(['A', 'B'], [2, 3]), [['Jan', '10'], ['Feb', '11']]);
+    await h.save();
   });
 });

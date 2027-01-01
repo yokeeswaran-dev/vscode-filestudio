@@ -339,6 +339,103 @@ test('an automatic title: the name of the only series, or of the first series of
   }
 });
 
+/** The bytes of a picture of the file are read by the host before a paste. */
+async function readPicture(f, key) {
+  const { picture } = f.model.drawItem(key);
+  picture.data ??= (await S.pictureUri(f.bytes, picture)).split(',')[1];
+}
+
+test('copy and paste: a chart and a picture, on their sheet and on another one, also after a cut; undo, save, reopen', async () => {
+  const f = await open(OBJECTS);
+  f.model.structureFacts = { ...f.model.structureFacts, lossy: [] };
+  const [pic, chart] = views(f);
+  await readPicture(f, pic.key);
+  const [p1, c1] = [place(20, 1, 24, 3), place(26, 1, 40, 6)];
+  const edit = draw(f, { t: 'paste', key: pic.key, place: p1 });
+  assert.equal(edit.label, 'Paste picture');
+  S.invertEdit(f.model, edit);
+  assert.equal(views(f).length, 2);
+  S.applyEdit(f.model, edit);
+  draw(f, { t: 'paste', key: chart.key, place: c1 });
+  const [, , pic2, chart2] = views(f);
+  assert.deepEqual([pic2.alt, pic2.from, pic2.to], ['Badge', p1.from, p1.to]);
+  assert.notEqual(pic2.name, pic.name);
+  assert.deepEqual([chart2.type, chart2.title, chart2.legend, chart2.range, chart2.chart], [chart.type, chart.title, chart.legend, chart.range, chart.chart]);
+  // Cut: the copy is made of the deleted chart.
+  const other = f.model.sheetOrder()[1];
+  draw(f, { t: 'delete', key: chart.key });
+  draw(f, { t: 'paste', key: chart.key, place: c1 }, other);
+  assert.deepEqual(views(f, other).at(-1).chart, chart.chart);
+  const g = await save(f);
+  assert.deepEqual([seen(g), seen(g, other)], [seen(f), seen(f, other)]);
+  const data = async (it) => (await S.pictureUri(g.bytes, it.picture)).split(',')[1];
+  const [a, , b] = [g.model.drawingsOf('s1')[0], 0, g.model.drawingsOf('s1')[1]];
+  assert.equal(await data(a), await data(b));
+});
+
+test('copy and paste: crop, turn and flip of a picture stay; a chart of moved cells, a damaged or a linked one is refused', async () => {
+  const zip = await JSZip.loadAsync(OBJECTS);
+  const name = 'xl/drawings/drawing1.xml';
+  let xml = await zip.file(name).async('string');
+  assert.ok(xml.includes('<a:stretch>') && /<xdr:spPr>\s*<a:xfrm>/.test(xml), 'the sample');
+  xml = xml.replace('<a:stretch>', '<a:srcRect l="10000" r="25500"/><a:stretch>').replace(/(<xdr:spPr>\s*)<a:xfrm>/, '$1<a:xfrm rot="5407380" flipH="1">');
+  zip.file(name, xml);
+  const f = await open(new Uint8Array(await zip.generateAsync({ type: 'uint8array' })));
+  const [pic, chart] = views(f);
+  await readPicture(f, pic.key);
+  draw(f, { t: 'paste', key: pic.key, place: place(20, 1, 24, 3) });
+  const copy = views(f).at(-1);
+  assert.deepEqual([copy.crop, copy.rot, copy.flipH], [pic.crop, pic.rot, true]);
+  const g = await save(f);
+  assert.deepEqual(seen(g), seen(f));
+  const out = await (await JSZip.loadAsync(g.bytes)).file(name).async('string');
+  // Almost a quarter turn: the size is the one of the picture before it is turned.
+  assert.match(out, /rot="5407380" flipH="1"><a:off x="0" y="0"\/><a:ext cx="1905000" cy="2857500"\/>/);
+
+  const why = (key, model = f.model) => S.planEdit(model, { kind: 'drawing', sheetId: 's1', op: { t: 'paste', key, place: place(1, 1, 5, 5) } }).blocked?.[0]?.message ?? '';
+  assert.match(why('n999'), /no longer in the workbook/);
+  // Its cells moved after the cut: the deleted chart does not know.
+  const h = await table();
+  draw(h, { t: 'addChart', chart: 'column', range, place: place(6, 0, 20, 6) });
+  const { key } = views(h)[0];
+  draw(h, { t: 'delete', key });
+  assert.equal(why(key, h.model), '');
+  run(h, { kind: 'insertRows', sheetId: 's1', at: 0, count: 1 });
+  assert.match(why(key, h.model), /no longer in the workbook/);
+  // Parts of its own do not come with the copy; a picture in the chart cannot be left out.
+  for (const [add, re] of [['<c:userShapes r:id="rId9"/>', /^$/], ['<c:spPr><a:blipFill xmlns:a="urn:a"><a:blip r:embed="rId3"/></a:blipFill></c:spPr>', /cannot copy/]]) {
+    const item = f.model.drawItem(chart.key);
+    const was = item.chart.xml;
+    item.chart.xml = was.replace('</c:chartSpace>', `${add.replace('<c:', '<c:').replace(/ r:/g, ' xmlns:r="urn:r" r:')}</c:chartSpace>`);
+    assert.match(why(chart.key), re, add);
+    if (!re.test('cannot copy')) assert.doesNotMatch(S.planEdit(f.model, { kind: 'drawing', sheetId: 's1', op: { t: 'paste', key: chart.key, place: place(1, 1, 5, 5) } }).after.ops[0].op.chart, /userShapes/);
+    item.chart.xml = was;
+  }
+});
+
+test('shapes, lines and text boxes are read for the grid: geometry, colours of the theme, text; what cannot be drawn is left out', async () => {
+  const f = await open(new Uint8Array(fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'shapes.xlsx'))));
+  const list = views(f);
+  assert.deepEqual(list.map((v) => [v.kind, v.shape.shapType]), [['rect'], ['roundRect'], ['ellipse'], ['rightArrow'], ['straightConnector1'], ['straightConnector1'], ['rect'], ['diamond'], ['rect']].map(([g]) => ['shape', g]));
+  assert.deepEqual(list[1].shape.fill, { type: 'color', value: '#4472C4' });
+  assert.equal(list[3].shape.rotate, 90);
+  assert.deepEqual([list[4].shape.borderWidth, list[4].shape.tailEnd, list[5].shape.isFlipV], [3, { type: 'triangle' }, true]);
+  assert.match(list[0].shape.content, /Hello &lt;b&gt;world&lt;\/b&gt;/);
+  const zip = await JSZip.loadAsync(f.bytes);
+  const name = 'xl/drawings/drawing1.xml';
+  const xml = await zip.file(name).async('string');
+  const now = async (text) => {
+    zip.file(name, text);
+    return views(await open(new Uint8Array(await zip.generateAsync({ type: 'uint8array' }))));
+  };
+  assert.equal((await now(xml.replace(' name="Oval 3"', ' name="Oval 3" hidden="1"'))).length, 8);
+  assert.equal((await now(xml.replace('prst="ellipse"', 'prst="gear6"'))).length, 8, 'an unknown form is not drawn as another one');
+  const odd = (await now(xml.replace('prst="roundRect"', 'prst="gear6"')))[1].shape;
+  assert.deepEqual([odd.text, odd.fill, odd.borderColor], ['Rounded', undefined, undefined], 'only its text');
+  const font = (await now(xml.replace('<a:t>Rounded', '<a:t/></a:r><a:r><a:rPr sz="900"><a:latin typeface="x;} &quot;&gt;&lt;img src=x&gt;"/></a:rPr><a:t>Rounded')))[1].shape.content;
+  assert.doesNotMatch(font, /<img|x;}/);
+});
+
 test('the check of a save finds a wrong drawing', async () => {
   const f = await open(OBJECTS);
   const [pic] = views(f);

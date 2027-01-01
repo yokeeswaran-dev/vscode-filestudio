@@ -1157,6 +1157,8 @@ function editDrawing(value: unknown, kind: ViewKind | undefined, budget: EditTex
   switch (value.t) {
     case 'place':
       return { t: 'place', key, place: editPlace(value.place, kind) };
+    case 'paste':
+      return { t: 'paste', key, place: editPlace(value.place, kind) };
     case 'delete':
       return { t: 'delete', key };
     case 'alt':
@@ -1648,7 +1650,7 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
         : undefined;
     case 'saveChart':
       return kind === 'sheet' && typeof raw.name === 'string' && typeof raw.data === 'string' && raw.data.length > 0 && raw.data.length <= MAX_DIAGRAM_IMAGE_LENGTH
-        ? { type: 'saveChart', name: raw.name.slice(0, 100), data: raw.data }
+        ? { type: 'saveChart', name: raw.name.slice(0, 100).replace(/[\ud800-\udbff]$/, ''), data: raw.data } // (not half an emoji)
         : undefined;
     case 'mdTool': {
       const line = toIndex(raw.line, MAX_INDEX);
@@ -5121,8 +5123,6 @@ const RECALC_NOTICE_MS = 150;
 
 /** (0.2.5) Wait after a change before the charts are read again. */
 const DRAWINGS_WAIT_MS = 60;
-/** Every load of rows also reads the sparkline list of the sheet, so they are loaded in big pieces. */
-const SPARK_CHUNK_ROWS = 1000;
 
 const EDIT_CANCELLED_TEXT = 'Cancelled. Nothing was changed.';
 
@@ -5905,6 +5905,12 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         await ensureEditRows(model, msg.intent);
         const chartData = msg.intent.kind === 'drawing' ? drawingRows(model, msg.intent.sheetId, msg.intent.op) : undefined;
         if (chartData) await model.ensureRows(chartData.sheet, [chartData.range]);
+        if (msg.intent.kind === 'drawing' && msg.intent.op.t === 'paste') {
+          await document.ensureDrawings();
+          const picture = model.drawItem(msg.intent.op.key)?.picture;
+          if (picture && !picture.data) picture.data = (await document.pictureUri(picture))?.split(',')[1];
+          if ((picture?.data?.length ?? 0) > MAX_PICTURE_CHARS) return reject('blocked', 'This picture is too large (max 10 MB).');
+        }
       } catch (err) {
         if (err instanceof LazyLimitError) return reject('blocked', err.message);
         throw err;
@@ -6086,9 +6092,9 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         const groups = model.sparksOf(sheetId) ?? [];
         if (!items.length && !groups.length && has.sent.get(sheetId) === '[]') continue;
         // Each in its own request: many sparklines must not take the rows of the charts.
-        for (const [wanted, chunk] of [[chartRows(model, items), undefined], [sparkRows(model, groups), SPARK_CHUNK_ROWS]] as const) {
+        for (const wanted of [chartRows(model, items), sparkRows(model, groups)]) {
           for (const [id, ranges] of wanted) {
-            await model.ensureRows(id, ranges, false, false, undefined, chunk).catch((err: unknown) => {
+            await model.ensureRows(id, ranges).catch((err: unknown) => {
               if (!(err instanceof LazyLimitError)) throw err; // too many rows: the chart shows the values stored in the file
             });
           }

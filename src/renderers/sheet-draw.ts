@@ -52,6 +52,7 @@ import {
   type WorkbookModel,
   type ZipPackage,
 } from './sheet';
+import { shapeView, shapeXml, type ShapeView } from './sheet-shapes';
 import { patchSparks, planSparks, verifySparks, type SparkGroup, type SparkIntent, type SparkOp } from './sheet-spark';
 
 interface SsfLib {
@@ -130,6 +131,14 @@ export interface ChartInfo {
   series: ChartSeries[];
 }
 
+/** How a picture is cut and turned. */
+interface PictureLook {
+  crop?: number[];
+  rot?: number;
+  flipH?: boolean;
+  flipV?: boolean;
+}
+
 export interface DrawItem {
   /** Names the item for the whole session (positions change). */
   key: string;
@@ -137,15 +146,17 @@ export interface DrawItem {
   name: string;
   descr: string;
   anchor: DrawAnchor;
-  picture?: { id: string; mime: string; data?: string; crop?: number[]; rot?: number; flipH?: boolean; flipV?: boolean };
+  picture?: { id: string; mime: string; data?: string } & PictureLook;
   chart?: { xml: string; info: ChartInfo };
+  /** The XML of a shape, line or text box ('other'): only shown. */
+  shape?: string;
   /** The XML of the item while nothing changed it (only the save check compares it). */
   raw?: string;
 }
 
 /** One change of a drawing; `index` = the position in the drawing at edit time. */
 export type DrawOp =
-  | { t: 'add'; key: string; name: string; descr: string; anchor: DrawAnchor; picture?: { mime: string; data: string }; chart?: string }
+  | { t: 'add'; key: string; name: string; descr: string; anchor: DrawAnchor; picture?: { mime: string; data: string; look?: PictureLook; size?: [cx: number, cy: number] }; chart?: string }
   | { t: 'place'; index: number; anchor: DrawAnchor }
   | { t: 'delete'; index: number }
   | { t: 'alt'; index: number; text: string }
@@ -170,6 +181,7 @@ export type DrawIntent =
   | { t: 'addPicture'; mime: string; data: string; name: string; place: DrawPlace }
   | { t: 'addChart'; chart: ChartType; range: Range; place: DrawPlace }
   | { t: 'place'; key: string; place: DrawPlace }
+  | { t: 'paste'; key: string; place: DrawPlace }
   | { t: 'delete'; key: string }
   | { t: 'alt'; key: string; text: string }
   | { t: 'chart'; key: string; chart?: ChartType; title?: string; legend?: ChartLegend; range?: string };
@@ -177,9 +189,10 @@ export type DrawIntent =
 /** One item as the webview draws it (px at 100% zoom). */
 export interface DrawView {
   key: string;
-  kind: 'picture' | 'chart';
+  kind: 'picture' | 'chart' | 'shape';
   name: string;
   alt: string;
+  shape?: ShapeView;
   from?: PxEnd;
   to?: PxEnd;
   /** An absolute position. */
@@ -269,9 +282,13 @@ export type TextEdit = [from: number, to: number, text: string];
 
 /** Text with pieces replaced (they do not overlap). */
 export function splice(xml: string, edits: TextEdit[]): string {
-  let out = xml;
-  for (const [a, b, text] of [...edits].sort((x, y) => y[0] - x[0] || y[1] - x[1])) out = out.slice(0, a) + text + out.slice(b);
-  return out;
+  const out: string[] = [];
+  let last = xml.length;
+  for (const [a, b, text] of [...edits].sort((x, y) => y[0] - x[0] || y[1] - x[1])) {
+    out.push(xml.slice(b, last), text);
+    last = a;
+  }
+  return out.concat(xml.slice(0, last)).reverse().join('');
 }
 
 /** The edit that puts `add` before the end of `n` (which can be <n/>). */
@@ -964,6 +981,8 @@ async function readItems(zip: ZipPackage, d: DrawingPart, tag: string, onYield?:
     const item: DrawItem = { key: `${tag}-${i}`, kind: 'other', name: attr(d.xml, props, 'name') ?? '', descr: attr(d.xml, props, 'descr') ?? '', anchor: anchor ?? { kind: 'absolute' }, raw: cut(d.xml, n) };
     out.push(item);
     if (!anchor || !props) continue;
+    const shape = shapeXml(d.xml, n);
+    if (shape) item.shape = shape;
     if (pic) {
       const part = target(relAttr(d.xml, kid(pic, 'blipFill', 'blip'), 'embed'));
       const entry = part ? zip.get(part) : undefined;
@@ -1082,7 +1101,7 @@ export function applyDrawOp(items: readonly DrawItem[], op: DrawOp): DrawItem[] 
   if (op.t === 'add') {
     out.push({
       key: op.key, kind: op.picture ? 'picture' : 'chart', name: op.name, descr: op.descr, anchor: op.anchor,
-      ...(op.picture ? { picture: { id: op.key, mime: op.picture.mime, data: op.picture.data } } : {}),
+      ...(op.picture ? { picture: { id: op.key, mime: op.picture.mime, data: op.picture.data, ...op.picture.look } } : {}),
       ...(op.chart !== undefined ? { chart: { xml: op.chart, info: readChart(op.chart) } } : {}),
     });
     return out;
@@ -1121,6 +1140,14 @@ export function pictureAnchors(items: readonly DrawItem[]): { anchor: { from: Px
   );
 }
 
+/** A chart without what belongs to other parts of the file ('' = it cannot stand alone). */
+function looseChart(xml: string): string {
+  const root = parseTree(xml, 'the chart');
+  const loose = splice(xml, root.kids.filter((n) => n.local === 'userShapes' || n.local === 'externalData').map((n) => [n.start, n.end, '']));
+  const linked = [...deep(parseTree(loose, 'the chart'))].some((n) => ['id', 'embed', 'link', 'pict'].some((a) => relAttr(loose, n, a) !== undefined));
+  return linked || readChart(loose).pivot ? '' : loose;
+}
+
 function placed(p: DrawPlace, like: Pick<DrawAnchor, 'kind' | 'editAs'>): DrawAnchor {
   const size = { cx: Math.max(1, Math.round(p.w * EMU)), cy: Math.max(1, Math.round(p.h * EMU)) };
   if (like.kind === 'absolute') return { kind: 'absolute', x: Math.round(p.x * EMU), y: Math.round(p.y * EMU), ...size };
@@ -1157,6 +1184,21 @@ export function planDrawing(m: WorkbookModel, i: Extract<EditIntent, { kind: 'dr
     const data = seriesOfRange(m, sheetId, op.range, op.chart);
     if (typeof data === 'string') return refuse('unsupported', data);
     return edit('Insert chart', { t: 'add', key: m.nextDrawKey(), name: free('Chart'), descr: '', anchor: placed(op.place, { kind: 'twoCell' }), chart: newChartXml(op.chart, data, m.usesDate1904) });
+  }
+  if (op.t === 'paste') {
+    const from = m.drawItem(op.key);
+    if (!from || from.kind === 'other') return refuse('unsupported', 'The copied object is no longer in the workbook. Copy it again.');
+    const anchor = placed(op.place, { kind: 'twoCell', editAs: from.anchor.editAs });
+    const copy = { t: 'add' as const, key: m.nextDrawKey(), descr: from.descr, anchor };
+    if (from.chart) {
+      const xml = looseChart(from.chart.xml);
+      return xml ? edit('Paste chart', { ...copy, name: free('Chart'), chart: xml }) : refuse('unsupported', 'This chart has parts that FileStudio cannot copy. Copy it in Excel.');
+    }
+    const { mime, data, id: _id, ...look } = from.picture as NonNullable<DrawItem['picture']>;
+    if (!data || !isPicture(mime, data)) return refuse('unsupported', 'Only PNG, JPEG and GIF pictures can be copied here.');
+    const size: [number, number] = [Math.round(op.place.w * EMU), Math.round(op.place.h * EMU)];
+    const turn = (look.rot ?? 0) % 180;
+    return edit('Paste picture', { ...copy, name: free('Picture'), picture: { mime, data, ...(Object.keys(look).length ? { look, size: turn >= 45 && turn < 135 ? [size[1], size[0]] : size } : {}) } });
   }
   const index = items.findIndex((it) => it.key === op.key && it.kind !== 'other');
   const it = items[index];
@@ -1205,12 +1247,30 @@ export function planDrawing(m: WorkbookModel, i: Extract<EditIntent, { kind: 'dr
 
 // ===== WHAT THE GRID DRAWS =====
 
-/** The pictures and charts of a sheet for the webview. */
+const shapeViews = new WeakMap<DrawItem, ShapeView | null>();
+
+/** The shape of an item (null = none that can be shown). */
+function shapeOf(m: WorkbookModel, it: DrawItem): ShapeView | null {
+  let view = shapeViews.get(it);
+  if (view === undefined) {
+    try {
+      view = (it.shape && shapeView(m, it.shape)) || null;
+    } catch (err) {
+      if (!(err instanceof PatchError)) throw err;
+      view = null;
+    }
+    shapeViews.set(it, view);
+  }
+  return view;
+}
+
+/** The pictures, charts and shapes of a sheet for the webview. */
 export function drawViews(m: WorkbookModel, sheet: SheetId): DrawView[] {
   return (m.drawingsOf(sheet) ?? []).flatMap((it): DrawView[] => {
-    if (it.kind === 'other') return [];
+    const shape = it.kind === 'other' ? shapeOf(m, it) : null;
+    if (it.kind === 'other' && !shape) return [];
     const a = it.anchor;
-    const view: DrawView = { key: it.key, kind: it.kind, name: it.name, alt: it.descr };
+    const view: DrawView = { key: it.key, kind: it.kind === 'other' ? 'shape' : it.kind, name: it.name, alt: it.descr, ...(shape ? { shape } : {}) };
     if (a.from) view.from = endPx(a.from);
     if (a.to) view.to = endPx(a.to);
     if (a.kind === 'absolute') view.at = { x: px(a.x ?? 0), y: px(a.y ?? 0) };
@@ -1346,9 +1406,13 @@ function placeXml(X: string, a: DrawAnchor): string {
 
 /** The XML of a new picture or chart; `rid` = its part. */
 function itemXml(X: string, id: number, op: Extract<DrawOp, { t: 'add' }>, rid: string): string {
+  const { look, size } = op.picture ?? {};
+  const flip = (name: string, on: boolean | undefined): string => (on ? ` ${name}="1"` : '');
+  const crop = look?.crop ? `<a:srcRect${['l', 't', 'r', 'b'].map((side, k) => ` ${side}="${Math.round((look.crop as number[])[k] * 100_000)}"`).join('')}/>` : '';
+  const xfrm = look && size ? `<a:xfrm${look.rot ? ` rot="${Math.round(look.rot * 60_000)}"` : ''}${flip('flipH', look.flipH)}${flip('flipV', look.flipV)}><a:off x="0" y="0"/><a:ext cx="${size[0]}" cy="${size[1]}"/></a:xfrm>` : '';
   const props = `<${X}cNvPr id="${id}" name="${xmlEscapeAttr(op.name)}"${op.descr ? ` descr="${xmlEscapeAttr(op.descr)}"` : ''}/>`;
   const body = op.picture
-    ? `<${X}pic><${X}nvPicPr>${props}<${X}cNvPicPr><a:picLocks noChangeAspect="1"/></${X}cNvPicPr></${X}nvPicPr><${X}blipFill><a:blip ${rDecl()} r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></${X}blipFill><${X}spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></${X}spPr></${X}pic>`
+    ? `<${X}pic><${X}nvPicPr>${props}<${X}cNvPicPr><a:picLocks noChangeAspect="1"/></${X}cNvPicPr></${X}nvPicPr><${X}blipFill><a:blip ${rDecl()} r:embed="${rid}"/>${crop}<a:stretch><a:fillRect/></a:stretch></${X}blipFill><${X}spPr>${xfrm}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></${X}spPr></${X}pic>`
     : `<${X}graphicFrame macro=""><${X}nvGraphicFramePr>${props}<${X}cNvGraphicFramePr/></${X}nvGraphicFramePr><${X}xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></${X}xfrm><a:graphic><a:graphicData uri="${C_NS}"><c:chart xmlns:c="${C_NS}" ${rDecl()} r:id="${rid}"/></a:graphicData></a:graphic></${X}graphicFrame>`;
   return `<${X}twoCellAnchor xmlns:a="${A_NS}"${op.anchor.editAs ? ` editAs="${op.anchor.editAs}"` : ''}>${placeXml(X, op.anchor)}${body}<${X}clientData/></${X}twoCellAnchor>`;
 }

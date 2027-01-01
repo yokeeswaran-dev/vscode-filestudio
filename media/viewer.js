@@ -2276,7 +2276,9 @@ function computeImageRects(view, L) {
       w = im.ext.w * L.z;
       hh = im.ext.h * L.z;
     }
-    if (w > 0 && hh > 0) out.push({ x, y, w, h: hh, src: item ? '' : (im.src ?? ''), item });
+    if (item?.shape) {
+      if (w >= 0 && hh >= 0 && w + hh > 0) out.push({ x, y, w, h: hh, src: '', shape: item });
+    } else if (w > 0 && hh > 0) out.push({ x, y, w, h: hh, src: item ? '' : (im.src ?? ''), item });
   }
   return out;
 }
@@ -3727,7 +3729,7 @@ function renderPaneImages(p, view, L, region) {
       else el.removeAttribute('src');
       el.draggable = false;
     }
-    const alt = im.item ? objectName(im.item) : im.spark ? sparkName(im.spark) : '';
+    const alt = im.item || im.shape ? objectName(/** @type {DrawView} */ (im.item ?? im.shape)) : im.spark ? sparkName(im.spark) : '';
     if (el.alt !== alt) el.alt = alt;
     setCss(el, objectCss(im, p, L.rtl));
     setCls(el, im.item?.chart ? 'fv-img fv-chart' : 'fv-img');
@@ -6237,6 +6239,11 @@ function onCopyEvent(e) {
     return;
   }
   if (focus !== G.dom.scroller && lost !== G.dom.scroller) return;
+  const object = pendingCopy ? undefined : selectedObject();
+  if (object) {
+    e.preventDefault();
+    return onObjectCopy(e.clipboardData, object);
+  }
   let payload = pendingCopy;
   pendingCopy = null;
   if (!payload) {
@@ -8092,6 +8099,7 @@ function onGridPaste(e) {
 
 /** @param {DataTransfer} dt @param {boolean} [values] Paste values */
 function pasteData(dt, values = false) {
+  if (pasteObject(dt)) return;
   // (a picture has no text either: it is not an empty cell that was cut)
   if (G?.copied?.cut && lastCopy && !(dt.files.length && !dt.getData('text/plain')) && clipboardKey(dt.getData('text/plain')) === clipboardKey(lastCopy.text)) return moveCut(G.copied, values);
   const table = clipboardTable(dt, values);
@@ -12293,7 +12301,7 @@ function openBorderMenu(view, btn) {
 /** @typedef {import('../src/renderers/sheet').DrawPlace} DrawPlace */
 /** @typedef {{ x: number, y: number, w: number, h: number }} ObjBox content coordinates */
 /** @typedef {import('../src/renderers/sheet').SparkView} SparkView */
-/** @typedef {ObjBox & { src: string, item?: DrawView, spark?: SparkView, dark?: boolean }} GridImage */
+/** @typedef {ObjBox & { src: string, item?: DrawView, shape?: DrawView, spark?: SparkView, dark?: boolean }} GridImage `shape`: an object that is only shown */
 /** @typedef {{ key: string, mode: string, from: ObjBox, x: number, y: number, moved: boolean }} ObjDrag `mode`: 'move' or the edges ('nw', 'e', ...) */
 /** @typedef {{ chart: unknown, w: number, h: number, dark: boolean, src: string }} ChartPicture */
 
@@ -12327,6 +12335,10 @@ const drawings = {
   selected: null,
   /** Arrow keys moved the selected object; sent after a short pause. */
   nudged: false,
+  /** The object that Ctrl+C or Ctrl+X took; the clipboard only says which. @type {{ id: string, key: string, text: string, w: number, h: number } | null} */
+  clip: null,
+  /** The copy event takes the selected object. */
+  copying: false,
   /** This panel inserts an object: it is selected when it comes. */
   inserting: false,
 };
@@ -12336,6 +12348,7 @@ function resetDrawings() {
   for (const map of [drawings.sheets, drawings.sparks, drawings.media, drawings.charts, drawings.queue]) map.clear();
   drawings.selected = null;
   drawings.nudged = drawings.inserting = false;
+  drawings.clip = null;
 }
 
 /** The objects of a sheet (undefined: not told yet). @param {SheetView} view */
@@ -12356,6 +12369,8 @@ function onDrawings(msg) {
     // The same chart object = nothing to draw again (chartSrc).
     const was = old.get(item.key)?.chart;
     if (was && JSON.stringify(was) === JSON.stringify(item.chart)) item.chart = was;
+    const form = old.get(item.key)?.shape;
+    if (form && JSON.stringify(form) === JSON.stringify(item.shape)) item.shape = form;
   }
   drawings.sheets.set(msg.sheetId, msg.items);
   drawings.sparks.set(msg.sheetId, msg.sparks ?? []);
@@ -12500,13 +12515,62 @@ function sparkSvg(s, w, hh, z, dark) {
 /** What to say for an object without its own description. @param {DrawView} item */
 function objectName(item) {
   if (item.kind === 'picture') return item.alt || item.name || 'Picture';
+  if (item.shape) return item.alt || [item.name, oneLine(item.shape.text)].filter(Boolean).join(': ');
   const kind = CHART_KINDS.find(([type]) => type === item.type)?.[1];
   return item.alt || `${kind ? `${kind} chart` : 'Chart'}${item.title ? `: ${oneLine(item.title)}` : ''}`;
 }
 
+/** Room around a shape for its line, its arrow heads and its turned corners (px at 100%). @param {ObjBox} im @param {number} z @param {DrawView} item */
+function shapeRoom(im, z, item) {
+  const wide = (item.shape?.borderWidth ?? 0) * 6 + 2;
+  return Math.ceil(wide + (item.shape?.rotate ? Math.max(im.w, im.h) / z : 0));
+}
+
+/** @param {GridImage} im @param {Pane} p */
+function shapeCss(im, p) {
+  const z = activeView().zoom / 100;
+  const room = shapeRoom(im, z, /** @type {DrawView} */ (im.shape)) * z;
+  return `left:${im.x - p.ox - room}px;top:${im.y - p.oy - room}px;width:${im.w + 2 * room}px;height:${im.h + 2 * room}px;pointer-events:none;`;
+}
+
+/** A shape as a picture, made by the shape drawing of the presentation view. @param {SheetView} view @param {GridImage} im @param {DrawView} item */
+function shapeSrc(view, im, item) {
+  const z = view.zoom / 100;
+  const dark = !!G?.dark;
+  const key = `${view.meta.id} ${item.key}`;
+  const [w, hh] = [Math.round(im.w / z), Math.round(im.h / z)];
+  const have = drawings.charts.get(key);
+  if (have && have.chart === item.shape && have.dark === dark && Math.abs(have.w - w) < 3 && Math.abs(have.h - hh) < 3) return have.src;
+  const room = shapeRoom(im, z, item);
+  const shape = /** @type {any} */ ({ ...item.shape });
+  // Excel stores the box of the turned shape when it stands nearer to a quarter turn.
+  const turn = (shape.rotate ?? 0) % 180;
+  const [a, b] = turn >= 45 && turn < 135 ? [hh, w] : [w, hh];
+  Object.assign(shape, { left: ((w - a) / 2) * 0.75, top: ((hh - b) / 2) * 0.75, width: a * 0.75, height: b * 0.75 });
+  const open = dark && !shape.fill; // on the page itself: readable like the text of a cell
+  if (open && shape.borderColor) shape.borderColor = readableOnDark(shape.borderColor);
+  if (open) shape.content = shape.content?.replace(/#[0-9A-F]{6}(?=;)/g, readableOnDark);
+  const el = pptxBuildShape(shape, /** @type {any} */ ({ thumb: true }), null, false);
+  let src = '';
+  if (el) {
+    const [fw, fh] = [w + 2 * room, hh + 2 * room];
+    const page = h('div', { xmlns: 'http://www.w3.org/1999/xhtml' }, el);
+    page.style.cssText = `position:absolute;left:${room}px;top:${room}px;width:${w}px;height:${hh}px;`;
+    const box = pptxSvg('foreignObject', { width: '100%', height: '100%' }, h('style', null, SHAPE_CSS), page);
+    src = svgUri(new XMLSerializer().serializeToString(pptxSvg('svg', { width: fw, height: fh, viewBox: `0 0 ${fw} ${fh}` }, box)));
+  }
+  drawings.charts.set(key, { chart: item.shape, w, h: hh, dark, src });
+  return src;
+}
+
+/** The styles of viewer.css for these elements: a picture has no style sheet of its own. */
+const SHAPE_CSS = '.pptx-el,.pptx-text{position:absolute;box-sizing:border-box}.pptx-svg{position:absolute;left:0;top:0;overflow:visible}.pptx-text{inset:0;display:flex;flex-direction:column;white-space:pre-wrap;overflow-wrap:break-word}' +
+  '.pptx-anchor-mid{justify-content:center}.pptx-anchor-down{justify-content:flex-end}.pptx-nowrap{white-space:pre;overflow-wrap:normal}.pptx-vertical{writing-mode:vertical-rl}.pptx-text-body{flex:none;min-width:0}p{margin:0}';
+
 /** The picture of an object; a chart that is not drawn yet is queued. @param {SheetView} view @param {GridImage} im */
 function objectSrc(view, im) {
   const { item } = im;
+  if (im.shape) return shapeSrc(view, im, im.shape);
   if (im.spark && (!im.src || im.dark !== !!G?.dark)) Object.assign(im, { dark: !!G?.dark, src: sparkSvg(im.spark, im.w, im.h, view.zoom / 100, !!G?.dark) });
   if (!item) return im.src;
   const z = view.zoom / 100;
@@ -12639,6 +12703,7 @@ function thinChart(el, kind, w, hh) {
   const buckets = Math.ceil(Math.max(w, hh));
   if (n <= buckets * 4) return el;
   const stacked = /tacked$/.test(String(el.grouping ?? ''));
+  const percent = el.grouping === 'percentStacked';
   /** The lowest point of `low` and the highest of `high` in every bucket, in their order. @param {(number | null)[]} low @param {(number | null)[]} high @param {boolean} bars */
   const ends = (low, high, bars) => Array.from({ length: buckets }, (_, b) => {
     const [from, to] = [Math.floor((b * n) / buckets), Math.floor(((b + 1) * n) / buckets)];
@@ -12661,6 +12726,13 @@ function thinChart(el, kind, w, hh) {
   const keptOf = (/** @type {number} */ i) => {
     const bars = kindOf(i) === 'bar';
     if (!stacked) return ends(rows[i], rows[i], bars);
+    if (percent) {
+      // Every stack is 100% high: what is seen is how its first series changes its share of the sum of all series.
+      const share = Array.from({ length: n }, (_, k) => (rows[0][k] ?? 0) / (rows.reduce((sum, r) => sum + Math.abs(r[k] ?? 0), 0) || 1));
+      const kept = stacks.get('') ?? ends(share, share, false);
+      stacks.set('', kept);
+      return kept;
+    }
     // Stacked values belong together: the series of a stack keep the same points. Bars stack up and down from zero.
     const key = stackOf(i);
     const own = rows.filter((_, j) => stackOf(j) === key);
@@ -12713,6 +12785,7 @@ function chartSvg(echarts, el, kind, w, hh, dark) {
 /** Crop, rotation and flip of a picture as CSS; the box is `im` (a quarter turn: Excel stores the box of the turned picture). @param {GridImage} im @param {Pane} p @param {boolean} rtl */
 function objectCss(im, p, rtl) {
   let { x, y, w, h: hh } = im;
+  if (im.shape) return shapeCss(im, p);
   const { crop, rot = 0, flipH, flipV } = /** @type {Partial<DrawView>} */ (im.item ?? {});
   const turn = ((rot % 180) + 180) % 180;
   if (turn >= 45 && turn < 135) [x, y, w, hh] = [x + (w - hh) / 2, y + (hh - w) / 2, hh, w];
@@ -12935,11 +13008,62 @@ function objectKeyDown(e) {
   if (e.key === 'Tab' && !ctrl && !e.altKey) selectNextObject(e.shiftKey ? -1 : 1);
   else if ((e.key === 'Delete' || e.key === 'Backspace') && !ctrl && !e.altKey) sendObject({ t: 'delete', key: im.item.key });
   else if (e.key === 'Enter' || e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) openObjectMenuAtKeys(view, im);
-  else if (ctrl && !e.altKey && (e.key.toLowerCase() === 'c' || e.key.toLowerCase() === 'x')) setStatusMessage('Copy and cut are not available for pictures and charts.', 'info');
+  else if (ctrl && !e.altKey && !e.shiftKey && (e.key.toLowerCase() === 'c' || e.key.toLowerCase() === 'x')) copyObject(e.key.toLowerCase() === 'x');
   else if (!editStartKey(e)) {
     if (/^(Page|Home|End|F2)/.test(e.key)) selectObject(null); // the cells take over
     return false;
   }
+  return true;
+}
+
+const OBJECT_CLIP = 'application/x-filestudio-sheet-object';
+
+/** Copies the selected object; it can be pasted in this workbook. @param {boolean} [cut] */
+function copyObject(cut = false) {
+  const im = selectedObject();
+  if (!im) return;
+  drawings.copying = true;
+  G?.dom.scroller.focus({ preventScroll: true });
+  document.execCommand('copy');
+  const done = !drawings.copying;
+  drawings.copying = false;
+  // Not cut when the clipboard was refused: the object would be lost.
+  if (!done) return setStatusMessage('The clipboard is not available now. Try again.', 'warn');
+  if (cut) sendObject({ t: 'delete', key: im.item.key });
+}
+
+/** The copy event while an object is selected. @param {DataTransfer} dt @param {GridImage & { item: DrawView }} im */
+function onObjectCopy(dt, im) {
+  const z = activeView().zoom / 100;
+  const id = Array.from(crypto.getRandomValues(new Uint32Array(3)), (n) => n.toString(36)).join('');
+  const text = oneLine(objectName(im.item));
+  drawings.clip = { id, key: im.item.key, text, w: im.w / z, h: im.h / z };
+  drawings.copying = false;
+  markCopied(null);
+  dt.setData(OBJECT_CLIP, id);
+  dt.setData('text/plain', text);
+  setStatusMessage(`Copied ${im.item.kind === 'chart' ? 'the chart' : 'the picture'}`, 'info');
+}
+
+/** Pastes a copied object at the active cell, or a little beside the selected object. @param {DataTransfer} dt @returns {boolean} true = the clipboard has one */
+function pasteObject(dt) {
+  const { clip } = drawings;
+  const id = dt.getData(OBJECT_CLIP);
+  // (the menu reads only the text of the clipboard)
+  if (!id && (!clip || dt.getData('text/plain') !== clip.text)) return false;
+  const view = activeView();
+  const L = view.L;
+  if (!L || !objectsOn()) return true;
+  if (!clip || (id && id !== clip.id)) {
+    setStatusMessage('Pictures and charts can be pasted only in the view they were copied in.', 'warn');
+    return true;
+  }
+  const im = selectedObject();
+  const a = view.sel.active;
+  const gap = 12 * L.z;
+  const at = im ? { x: im.x + gap, y: im.y + gap } : { x: L.hdrW + L.colLeft[a.c], y: L.hdrH + L.rowTop[a.r] };
+  drawings.inserting = true;
+  sendObject({ t: 'paste', key: clip.key, place: placeOfBox(L, objectBox(L, { ...at, w: clip.w * L.z, h: clip.h * L.z }, 'move', 0, 0, false)) });
   return true;
 }
 
@@ -12992,6 +13116,9 @@ function openObjectMenu(view, item, x, y) {
       null,
     );
   }
+  const mod = IS_MAC ? 'Cmd' : 'Ctrl';
+  const what = item.kind === 'chart' ? 'chart' : 'picture';
+  items.unshift({ label: `Cut ${what}`, icon: TOOL_ICONS.cut, hint: `${mod}+X`, run: () => copyObject(true) }, { label: `Copy ${what}`, icon: TOOL_ICONS.duplicate, hint: `${mod}+C`, run: () => copyObject() }, null);
   items.push({ label: 'Alternative text…', icon: TOOL_ICONS.rename, title: 'A description for people who cannot see it.', run: () => ask('Alternative text', item.kind === 'chart' ? 'Description of the chart' : 'Description of the picture', item.alt, (text) => ({ t: 'alt', key, text })) });
   if (item.kind === 'chart' && pptxChartKind(/** @type {any} */ (item.chart))) items.push({ label: 'Save as picture…', icon: TOOL_ICONS.picture, title: 'Saves the chart as a PNG file.', run: () => void saveChart(view, key) });
   if (item.kind === 'picture' && item.src && !item.crop && !item.rot) items.push({ label: 'Original size', icon: TOOL_ICONS.fitWidth, run: () => void originalSize(view, key) });
@@ -13562,7 +13689,7 @@ function toolDoneText(it) {
     case 'autoSum':
       return 'Added the sum.';
     case 'drawing':
-      return { place: 'Moved.', delete: 'Deleted.', alt: 'Changed the alternative text.', chart: 'Changed the chart.', addPicture: '', addChart: '', addSparks: 'Inserted the sparklines.', clearSparks: 'Cleared the sparklines.' }[it.op.t];
+      return { place: 'Moved.', delete: 'Deleted.', alt: 'Changed the alternative text.', chart: 'Changed the chart.', addPicture: '', addChart: '', paste: '', addSparks: 'Inserted the sparklines.', clearSparks: 'Cleared the sparklines.' }[it.op.t];
     case 'freeze': {
       const parts = [...(it.rows ? [countOf(it.rows, 'row')] : []), ...(it.cols ? [countOf(it.cols, 'column')] : [])];
       return parts.length ? `Froze ${parts.join(' and ')}.` : 'Unfroze the panes.';
