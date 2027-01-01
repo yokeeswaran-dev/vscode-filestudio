@@ -369,6 +369,32 @@ H.suite('sheet: more edit options', ({ test }) => {
     });
   });
 
+  test('V3 paste transposed: a long list with one wide row is refused at once, it does not fill the memory', (h) => {
+    const host = moreHost((ws) => ws.addRow(['a']));
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('C1');
+      await view.eval(() => {
+        const text = `${'x\n'.repeat(60000)}${'y\t'.repeat(1000)}`;
+        navigator.clipboard.read = async () => [new ClipboardItem({ 'text/plain': new Blob([text], { type: 'text/plain' }) })];
+        const from = Array.from;
+        window.__made = 0;
+        Array.from = function (...args) {
+          const out = from.apply(this, args);
+          if (Array.isArray(out[0])) window.__made += out.length * out[0].length;
+          return out;
+        };
+      });
+      await g.press('F10', ['Shift']);
+      await pick(view, 'Paste transposed');
+      await view.after(300);
+      await view.settle();
+      assert.match(await status(view), /too large \(max 1,000,000 cells\)/);
+      assert.equal(host.edits.length, 0);
+      assert.ok((await view.eval(() => window.__made)) < 1e6, 'the turned table is not made');
+    });
+  });
+
   test('T1 change text: the menu changes the selected texts; whole columns are sent as their used rows', (h) => {
     const host = moreHost((ws) => {
       ws.addRow([' ann lee ', 5]);

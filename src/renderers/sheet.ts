@@ -6128,6 +6128,11 @@ export class WorkbookModel implements GridSource {
     }
   }
 
+  /** The text of a number in a format, as a cell shows it. */
+  shownNumber(numFmt: string, value: number): string {
+    return this.formatter.number(numFmt, value);
+  }
+
   /** What planEdit needs to know about the cell at logical (r, c) of a sheet. */
   cellState(id: SheetId, r: number, c: number): CellState | undefined {
     const ctx = this.sheets[this.sheetById.get(id) ?? -1];
@@ -12809,7 +12814,8 @@ function planDedupe(m: WorkbookModel, i: Extract<EditIntent, { kind: 'dedupe' }>
         const value = m.valueById(sheetId, st.rowId, st.colId); // (an empty text as a result too)
         // Without a sure result two rows could look equal and are not.
         if (st.formula !== undefined && (!value || outdated || m.calcMarkById(sheetId, st.rowId, st.colId))) blocks.add('unsupported', 'FileStudio is not sure of the results of these formulas, so it cannot compare the rows. Remove the duplicates in Excel.', where(r, c));
-        values.push(value && [value.t, typeof value.v === 'string' ? value.v.toLowerCase() : value.v]);
+        // As in Excel, the same number shown in another way (a date, 1 and 100%) is another value.
+        values.push(value && [value.t, typeof value.v === 'string' ? value.v.toLowerCase() : value.v, ...(value.t === 'n' ? [m.shownNumber(st.numFmt, value.v)] : [])]);
       }
       const key = JSON.stringify(values);
       if (!seen.has(key)) kept.push(r);
@@ -12822,7 +12828,7 @@ function planDedupe(m: WorkbookModel, i: Extract<EditIntent, { kind: 'dedupe' }>
     return blocks.any ? blocks.result() : Int32Array.from([...kept, ...gone], (r) => r - start);
   });
   if ('blocked' in plan) {
-    const text = (s: string): string => s.replace('The sort range', 'The range').replace('the sort range', 'the range').replace('the sorted cells', 'the cells').replace('Excel sorts', 'Excel moves').replace(/Sort(?: this range| the table)? in Excel/, 'Remove the duplicates in Excel').replace('or sort in Excel', 'or remove the duplicates in Excel');
+    const text = (s: string): string => s.replace('The sort range', 'The range').replace('the sort range', 'the range').replace('the sorted cells', 'the cells').replace('Excel sorts', 'Excel moves').replace(/Sort(?: this range| the table)? in Excel/, 'Remove the duplicates in Excel').replace('or sort in Excel', 'or remove the duplicates in Excel').replace(/^Sorting/, 'Removing duplicates');
     return { blocked: plan.blocked.map((b) => ({ ...b, message: text(b.message) })) };
   }
   if ('invalid' in plan || !gone.length) return 'invalid' in plan ? plan : { noop: true };
@@ -12856,9 +12862,9 @@ function planChangeText(m: WorkbookModel, i: Extract<EditIntent, { kind: 'change
   const change = (v: string): string => {
     if (how === 'trim') return v.trim();
     if (how === 'upper') return v.toUpperCase();
-    return how === 'lower' ? v.toLowerCase() : v.toLowerCase().replace(/\p{L}[\p{L}\p{M}'’]*/gu, (word) => {
+    return how === 'lower' ? v.toLowerCase() : v.replace(/\p{L}[\p{L}\p{M}'’]*/gu, (word) => {
       const first = String.fromCodePoint(word.codePointAt(0) as number);
-      return first.toUpperCase() + word.slice(first.length);
+      return first.toUpperCase() + word.toLowerCase().slice(first.toLowerCase().length); // (a small İ has two characters)
     });
   };
   const sheetName = m.sheetNames()[m.sheetIndexOf(sheetId)];
@@ -30506,6 +30512,8 @@ interface LazySheet {
   masters: Map<number, { idx: number; r1: number; c0: number }>;
   /** (v0.2.2) A cell of the sheet has a formula (<f>); undefined = not scanned yet. Its formulas are not in memory (SPEC-0.2.2 §1.3). */
   hasFormula: boolean | undefined;
+  /** (0.2.5) The sheet's takeLinkCells: a link on a formula is known when its row is loaded. */
+  links?: Map<number, LinkGroup>;
   /** Rows that carry row properties (height, hidden, style), as ExcelJS read them from the stub. */
   attr: (XRow | undefined)[];
   /** The loaded rows (what ws._rows shows), their last use, and the rows that must stay loaded. */
@@ -30968,6 +30976,11 @@ export async function loadWorkbookLazy(data: Uint8Array, options?: LoadOptions, 
     if (!ws) throw new Error('lazy load: the stub of a sheet was not found');
     lz.attr = ws._rows;
     ws._rows = lazyRowsProxy(lz);
+    const extras = workbookExtras.get(workbook);
+    if (extras) {
+      extras.linkCells ??= new Map();
+      extras.linkCells.set(lz.sheetId, (lz.links = extras.linkCells.get(lz.sheetId) ?? new Map<number, LinkGroup>()));
+    }
     lazySheets.set(ws, lz);
   }
   return workbook;
@@ -31112,6 +31125,7 @@ async function loadLazyChunk(lz: LazySheet, a: number, b: number, seq: number): 
   };
   for (const i of lead) adopt(i, true);
   for (let i = a; i < b; i++) adopt(i, false);
+  for (const [key, link] of workbookExtras.get(wb)?.linkCells?.get(lz.sheetId) ?? []) if (!lz.links?.has(key)) lz.links?.set(key, link);
 }
 
 function evictLazyRows(lz: LazySheet, seq: number): void {

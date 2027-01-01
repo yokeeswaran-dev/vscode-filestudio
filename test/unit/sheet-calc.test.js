@@ -223,6 +223,22 @@ test('a workbook whose only formulas are on link cells is calculated too', async
   assert.deepEqual(values(b, 'B1', 'B2'), [10, 15]);
 });
 
+test('a big sheet: a formula in a cell with a link keeps its formula and its link when its rows are loaded', async () => {
+  const cells = {};
+  for (let r = 1; r <= 300; r++) Object.assign(cells, { [`A${r}`]: r, [`B${r}`]: [`A${r}*2`, r * 2] });
+  const bytes = await rawXlsx({ S1: { cells, tail: '<hyperlinks><hyperlink ref="B5" location="S1!A1"/><hyperlink ref="A250:B251" location="S1!A2"/></hyperlinks>' } });
+  const seen = async (b) => {
+    if (b.m.isLazy('s1')) await b.m.ensureRows('s1', [{ r0: 0, r1: 299 }]);
+    return ['A5', 'B5', 'B6', 'A250', 'B251'].map((a) => [cell(b, a).f, cell(b, a).v, cell(b, a).link]);
+  };
+  const want = await seen(await open(bytes));
+  assert.deepEqual(want[1], ['A5*2', 10, "#'S1'!A1"]);
+  Object.assign(S.lazyTuning, { sheetBytes: 1000, chunkRows: 40, keepRows: 400 });
+  const lazy = await open(bytes, { lazy: true });
+  assert.equal(lazy.m.isLazy('s1'), true);
+  assert.deepEqual(await seen(lazy), want);
+});
+
 test('an approximate MATCH in an unsorted list that has the value is not guessed', async () => {
   const b = await open({ S1: { A1: 7.25, A2: 0, A3: 100, A4: -45.5, B1: 1, B2: 2, B3: 2, B4: 3, Z1: 1 } });
   await set(b, { C1: '=MATCH(100,A1:A4,1)', C2: '=MATCH(1000,A1:A4,1)', C3: '=MATCH(2,B1:B4,1)', C4: '=LOOKUP(100,A1:A4)', C5: '=MATCH(-50,A1:A4,1)' });

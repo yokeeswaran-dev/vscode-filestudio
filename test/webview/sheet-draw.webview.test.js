@@ -690,6 +690,37 @@ H.suite('sheet: pictures and charts', ({ test }) => {
     });
   });
 
+  test('D20 Paste transposed with a copied chart pastes the chart as it is; no cell changes', (h) => {
+    const host = drawHost(table, { ops: [CHART] });
+    return h.use(host, {}, async (view) => {
+      await chartDrawn(view, /North/);
+      const g = H.grid(view);
+      await view.eval(() => {
+        let text = '';
+        document.execCommand = (name) => {
+          if (name !== 'copy') return false;
+          const e = new ClipboardEvent('copy', { clipboardData: new DataTransfer(), bubbles: true, cancelable: true });
+          document.body.dispatchEvent(e);
+          text = e.clipboardData.getData('text/plain');
+          return true;
+        };
+        navigator.clipboard.read = async () => [new ClipboardItem({ 'text/plain': new Blob([text], { type: 'text/plain' }) })];
+      });
+      const [chart] = await shown(view);
+      await view.page.mouse.click(chart.left + 10, chart.top + 10);
+      await g.press('c', ['Control']);
+      assert.match(await status(view), /Copied the chart/);
+      await view.page.keyboard.press('Escape');
+      await g.goto('B2');
+      await g.press('F10', ['Shift']);
+      await pick(view, 'Paste transposed');
+      await view.after(200);
+      await view.settle();
+      assert.equal((await shown(view)).filter((x) => x.chart).length, 2);
+      assert.deepEqual(host.edits.filter((e) => e.kind !== 'drawing'), []);
+    });
+  });
+
   test('D16 Save as picture: the chart as a PNG in twice its size on white, also from the dark theme', (h) => {
     const host = drawHost(table, { ops: [CHART, PIC] });
     host.saved = [];

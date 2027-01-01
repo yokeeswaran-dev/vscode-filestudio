@@ -3286,6 +3286,8 @@ function errnoCode(err: unknown): string | undefined {
   return (err as NodeJS.ErrnoException | undefined)?.code;
 }
 
+const openElsewhereText = (name: string, program = 'Excel'): string => `“${name}” is open in another program (for example ${program}). Close it there, then save again.`;
+
 function randomTag(): string {
   return randomBytes(6).toString('hex');
 }
@@ -3324,7 +3326,7 @@ export async function writeFileSafely(
     if (errnoCode(err) !== 'ENOENT') throw err;
   }
   const posix = process.platform !== 'win32';
-  if (st && st.nlink > 1) return writeInPlace(fs, real, bytes, o.storageDir);
+  if (st && st.nlink > 1) return writeInPlace(fs, real, bytes, o.storageDir, o.program);
 
   const dir = path.dirname(real);
   const name = path.basename(real);
@@ -3336,7 +3338,7 @@ export async function writeFileSafely(
       handle = await fs.open(tmp, 'wx', st && posix ? Number(st.mode) & 0o7777 : undefined);
     } catch (err) {
       // No right to create files in the folder: the file itself may still be writable.
-      if (st && ['EACCES', 'EPERM', 'EROFS'].includes(errnoCode(err) ?? '')) return writeInPlace(fs, real, bytes, o.storageDir);
+      if (st && ['EACCES', 'EPERM', 'EROFS'].includes(errnoCode(err) ?? '')) return writeInPlace(fs, real, bytes, o.storageDir, o.program);
       throw err;
     }
     await writeAllAt(handle, bytes);
@@ -3347,7 +3349,7 @@ export async function writeFileSafely(
     // The new file got the folder's permissions and no Hidden / System flag: if the real file has others, write it in place.
     if (st && process.platform === 'win32' && new Set(await Promise.all([real, tmp].map(windowsMetadataOf))).size > 1) {
       await fs.unlink(tmp).catch(() => undefined);
-      return writeInPlace(fs, real, bytes, o.storageDir);
+      return writeInPlace(fs, real, bytes, o.storageDir, o.program);
     }
     if (st && process.platform === 'win32') await copyZoneIdentifier(fs, real, tmp);
     try {
@@ -3355,12 +3357,12 @@ export async function writeFileSafely(
     } catch (err) {
       if (st && errnoCode(err) === 'EXDEV') {
         await fs.unlink(tmp).catch(() => undefined);
-        return writeInPlace(fs, real, bytes, o.storageDir);
+        return writeInPlace(fs, real, bytes, o.storageDir, o.program);
       }
       const code = errnoCode(err);
       if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
         logError(`[sheet] Could not replace ${name}`, err);
-        throw new Error(`“${name}” is open in another program (for example ${o.program ?? 'Excel'}). Close it there, then save again.`);
+        throw new Error(openElsewhereText(name, o.program));
       }
       throw err;
     }
@@ -3391,6 +3393,8 @@ function regexEscapeText(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const preImageText = (found: readonly string[]): string => `A copy of the file from before the last save was found: ${found.join(', ')}. You can restore it by renaming it.`;
+
 /** Pre-images (`.~name.fs-<tag>.prev`) an interrupted in-place write left next to `file` or in the storage folder. */
 async function findPreImages(file: string, storageDir: string | undefined): Promise<string[]> {
   const found: string[] = [];
@@ -3411,8 +3415,9 @@ async function findPreImages(file: string, storageDir: string | undefined): Prom
 /**
  * Windows only: the file's explicit (not inherited) ACL entries, incl. an integrity label, and its Hidden / System flags,
  * as one text. A temp file + rename keeps them only when a new file in the same folder gets the same ones (for example the
- * High label every file of an elevated VS Code gets), so the caller compares the real file with its temp file. Any failure
- * of the tools gives '' (the normal path), but a time limit gives a text of its own: what the file has is not known then.
+ * High label every file of an elevated VS Code gets), so the caller compares the real file with its temp file. A tool that
+ * fails for both files (no permissions in this file system) gives the same text, but a time limit never does: what the file
+ * has is not known then.
  */
 async function windowsMetadataOf(file: string): Promise<string> {
   const run = (cmd: string, ...args: string[]): Promise<string> =>
@@ -3420,21 +3425,19 @@ async function windowsMetadataOf(file: string): Promise<string> {
       execFile(cmd, [file, ...args], { windowsHide: true, timeout: 5000 }, (err, out) => (err ? reject(err) : resolve(String(out))));
     });
   const saved = path.join(os.tmpdir(), `fs-acl-${randomTag()}.txt`);
-  // Both tools at the same time: starting a program takes 0.2 to 1 s on a busy PC.
-  const flagsText = run('attrib');
-  flagsText.catch(() => undefined);
-  try {
+  const unknown = (err: unknown): string => ((err as { killed?: boolean }).killed ? `not known: ${file}` : 'not told');
+  const entries = async (): Promise<string> => {
     // /save writes account ids (SDDL). Plain icacls asks the domain for the names: 10-25 s when it cannot be reached.
     await run('icacls', '/save', saved);
     // Line 1 is the file name, line 2 the entries: (type;flags;rights;;;account). Flag ID = inherited.
     const acl = (await fsp.readFile(saved, 'utf16le')).split(/\r?\n/)[1] ?? '';
-    const own = acl.split(/(?=\(\w+;\w*;)/).filter((entry) => entry.startsWith('(') && !/^\(\w+;(?:\w\w)*ID/.test(entry)).sort();
-    const attrs = await flagsText;
-    // The flags are before the path. The path itself is in the console code page: it can differ from `file`.
-    const flags = (/^(.*?)(?:[a-z]:|\\\\)/i.exec(attrs)?.[1].toUpperCase().match(/[HS]/g) ?? []).join('');
-    return [...own, flags].join('|');
-  } catch (err) {
-    return (err as { killed?: boolean }).killed ? `not known: ${file}` : '';
+    return acl.split(/(?=\(\w+;\w*;)/).filter((entry) => entry.startsWith('(') && !/^\(\w+;(?:\w\w)*ID/.test(entry)).sort().join('|');
+  };
+  // The flags are before the path. The path itself is in the console code page: it can differ from `file`.
+  const flags = async (): Promise<string> => (/^(.*?)(?:[a-z]:|\\\\)/i.exec(await run('attrib'))?.[1].toUpperCase().match(/[HS]/g) ?? []).join('');
+  try {
+    // Both tools at the same time: starting a program takes 0.2 to 1 s on a busy PC.
+    return (await Promise.all([entries().catch(unknown), flags().catch(unknown)])).join('|');
   } finally {
     await fsp.unlink(saved).catch(() => undefined);
   }
@@ -3468,11 +3471,19 @@ async function copyZoneIdentifier(fs: SafeFs, from: string, to: string): Promise
 /** Errors of an in-place write after which the old bytes were written back: the file has its old content (but a new mtime on Linux). */
 const restoredWrites = new WeakSet<object>();
 
+/** On the disk, not only in the cache: without power in the middle of the write this copy is all there is. Never fails. */
+async function syncFile(fs: SafeFs, file: string): Promise<void> {
+  const handle = await fs.open(file, 'r+').catch(() => undefined); // (a read-only folder share, for example)
+  await handle?.sync().catch(() => undefined);
+  await handle?.close().catch(() => undefined);
+}
+
 async function writeInPlace(
   fs: SafeFs,
   real: string,
   bytes: Uint8Array,
   storageDir: string | undefined,
+  program?: string,
 ): Promise<SafeWriteResult> {
   const dir = path.dirname(real);
   const name = path.basename(real);
@@ -3484,6 +3495,7 @@ async function writeInPlace(
     try {
       if (path.dirname(candidate) === storageDir) await fs.mkdir(storageDir, { recursive: true });
       await fs.copyFile(real, candidate, fsConstants.COPYFILE_EXCL);
+      await syncFile(fs, candidate);
       preImage = candidate;
       break;
     } catch {
@@ -3502,6 +3514,14 @@ async function writeInPlace(
   let handle: fsp.FileHandle | undefined;
   try {
     handle = await fs.open(real, 'r+');
+  } catch (err) {
+    // Nothing was written: the file is as it was and needs no copy.
+    if (preImage) await fs.unlink(preImage).catch(() => undefined);
+    if (!['EPERM', 'EBUSY', 'EACCES'].includes(errnoCode(err) ?? '')) throw err;
+    logError(`[sheet] Could not open ${name} to write it in place`, err);
+    throw new Error(openElsewhereText(name, program));
+  }
+  try {
     await writeAllAt(handle, bytes);
     await handle.truncate(bytes.length);
     await handle.sync();
@@ -4697,7 +4717,7 @@ export class SheetDocument implements vscode.CustomDocument {
         // A crash during an in-place write leaves a damaged file and a pre-image: tell the user where the good copy is.
         const prev = await findPreImages(this.uri.fsPath, this.storageDir);
         if (prev.length > 0) {
-          this._loadError = new Error(`${errorMessageOf(err)} A copy of the file from before the last save was found: ${prev.join(', ')}. You can restore it by renaming it.`);
+          this._loadError = new Error(`${errorMessageOf(err)} ${preImageText(prev)}`);
         }
       }
       logError(`[sheet] Could not load ${this.uri.toString(true)}`, err);
@@ -9488,7 +9508,11 @@ export class EngineDocument<T extends FileOutcome> implements vscode.CustomDocum
 
   private async load(): Promise<T> {
     this.diskStamp = await diskStampOf(this.uri); // before reading, like SheetDocument.load
-    return this.loader(this.uri);
+    const outcome = await this.loader(this.uri);
+    const found = outcome.ok || this.uri.scheme !== 'file' ? [] : await findPreImages(this.uri.fsPath, this.options.storageDir);
+    if (!found.length) return outcome;
+    const { error, reason } = outcome as { error?: unknown; reason?: string };
+    return { ...outcome, ...(reason === undefined ? { error: new Error(`${errorMessageOf(error)} ${preImageText(found)}`) } : { reason: `${reason} ${preImageText(found)}` }) };
   }
 
   /** Makes `loading` show the current state when it shows an older one (an edited document in a Preview panel). */

@@ -8117,7 +8117,11 @@ function pasteData(dt, values = false, turn = false) {
   if (table === 'tooLarge') setStatusMessage(PASTE_TOO_LARGE, 'warn');
   else if (table && table.length > 0) {
     const from = table;
-    if (turn) table = Array.from({ length: from.reduce((n, row) => Math.max(n, row.length), 0) }, (_, c) => from.map((row) => row[c] ?? ''));
+    if (turn) {
+      const length = from.reduce((n, row) => Math.max(n, row.length), 0);
+      if (length * from.length > EDIT_MAX_CELLS) return setStatusMessage(PASTE_TOO_LARGE, 'warn'); // (one wide row: a huge table)
+      table = Array.from({ length }, (_, c) => from.map((row) => row[c] ?? ''));
+    }
     pasteTable(activeView(), table, values);
   }
   else setStatusMessage('There is no text or table to paste.', 'info'); // a picture, for example
