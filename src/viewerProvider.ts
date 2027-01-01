@@ -62,6 +62,7 @@ import {
   parseCsv,
   AUTOSUM_LAZY_ROWS,
   csvFillCells,
+  csvMoveCells,
   planCsvEdit,
   shiftCsvIndex,
   workbookToModel,
@@ -93,7 +94,7 @@ import {
   type EngineSnapshot,
   type EngineStep,
 } from './renderers/engine';
-import { finishMdExport, mdExportPage, pictureDataUrl } from './renderers/md-export';
+import { finishMdExport, mdExportPage, mdLinkFrom, pictureDataUrl } from './renderers/md-export';
 import { csvColumnFacts, csvColumnValues, CsvExportError, csvFilterKey, csvHiddenRows, exportCsv, type ColumnFacts, type CsvColumnFilter, type CsvExportFormat } from './renderers/csv-tools';
 
 // ===== MESSAGE PROTOCOL (shared with media/viewer.js — keep in sync) =====
@@ -469,8 +470,8 @@ export type HostMessage =
   | { type: 'mdToolResult'; text: string; refused?: boolean }
   /** (0.2.5) Answer to `mdFront`: the fields of the front matter for the form, or why there is no form. */
   | { type: 'mdFrontFields'; version: number; fields: MdFrontField[]; reason?: string }
-  /** (0.2.5) Answer to `mdCheckLinks`: what leads nowhere. `web`: links to web pages, `skipped`: other places that were not looked at. */
-  | { type: 'mdLinkReport'; broken: { line: number; href: string; picture: boolean; why: string }[]; checked: number; web: number; skipped: number; problem?: string }
+  /** (0.2.5) Answer to `mdCheckLinks`: what leads nowhere. `web`: links to web pages, `skipped`: other places that were not looked at, `late`: places that did not answer in time. */
+  | { type: 'mdLinkReport'; broken: { line: number; href: string; picture: boolean; why: string }[]; checked: number; web: number; skipped: number; late?: number; problem?: string }
   /** (0.2.5) The document as HTML with numbered pictures: the page cleans it, draws its diagrams and answers with `mdExported`. */
   | { type: 'mdExportRender'; id: number; html: string }
   /** (0.2.5) Answer to `addPicture`: the link to put at the caret (`markdown`: the same as source), or only `text` (refused; '' = cancelled). */
@@ -1187,7 +1188,7 @@ const SHEET_INTENTS: ReadonlySet<string> = new Set([
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
   'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name', 'drawing',
 ]);
-const CSV_INTENTS: ReadonlySet<string> = new Set(['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'csvTool']);
+const CSV_INTENTS: ReadonlySet<string> = new Set(['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'moveCells', 'csvTool']);
 /** Characters of the separator of Split column / Join columns. */
 const CSV_SEPARATOR_CHARS = 100;
 /** Columns one sort may use. */
@@ -6567,7 +6568,7 @@ export async function changeDelimiter(uri: vscode.Uri): Promise<void> {
 // ----- CSV DOCUMENT STATE (v0.2.0, P3; contract §8) -----
 
 /** The edit kinds a delimited-text document supports (contract §8.2). The grid offers exactly these. */
-const CSV_EDIT_KINDS: EditKind[] = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'csvTool'];
+const CSV_EDIT_KINDS: EditKind[] = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'moveCells', 'csvTool'];
 /** A `findResult` lists at most this many matches (`truncated` says there were more). */
 const CSV_FIND_MAX_MATCHES = 10_000;
 /** Find stops after this long and answers with the matches found so far (contract §8.4). */
@@ -7048,9 +7049,10 @@ class CsvDocState {
     }
     if (!CSV_EDIT_KINDS.includes(msg.intent.kind)) return reject('blocked', EDIT_TEXT.notAvailable);
     if (msg.intent.kind === 'replaceAll' && view.filter.cols.size) return reject('blocked', XLSX_READ_TEXT.replaceFiltered);
-    if (msg.intent.kind === 'fill') {
+    if (msg.intent.kind === 'fill' || msg.intent.kind === 'moveCells') {
       try {
-        msg = { ...msg, intent: { kind: 'setCells', sheetId: msg.intent.sheetId, cells: csvFillCells(model.csv.rows, msg.intent) } };
+        const cells = msg.intent.kind === 'fill' ? csvFillCells(model.csv.rows, msg.intent) : csvMoveCells(model.csv.rows, msg.intent);
+        msg = { ...msg, intent: { kind: 'setCells', sheetId: msg.intent.sheetId, cells } };
       } catch (err) {
         return reject('invalid', errorMessageOf(err));
       }
@@ -7061,7 +7063,7 @@ class CsvDocState {
     const eol = document.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
     let edits: CsvTextEdit[];
     try {
-      edits = planCsvEdit(text, index, this.quotePolicy(text, index), eol, intent);
+      edits = planCsvEdit(text, index, this.quotePolicy(text, index), eol, intent, view.filter.hidden);
     } catch (err) {
       if (err instanceof CsvEditBlocked) return reject('blocked', err.message);
       if (err instanceof Error && err.constructor === Error) return reject('invalid', err.message);
@@ -7204,8 +7206,7 @@ class CsvDocState {
     this.index = newIndex;
     this.version++;
     const patch: RowsPatch = { sheetId: 'csv', start: lo, end: hi + 1, ...model.getRows(0, lo, hi + 1) };
-    view.accepted(msg.editId, this.version, [patch], msg.intent.kind === 'csvTool' ? csvToolDoneText(msg.intent.op, true) : undefined);
-    if (dimsChanged) view.session.post({ type: 'patch', version: this.version, patches: [], sheets: [sheet] });
+    view.accepted(msg.editId, this.version, [patch], msg.intent.kind === 'csvTool' ? csvToolDoneText(msg.intent.op, true) : undefined, dimsChanged ? sheet : undefined); // not as a patch: that reads as a change from outside and drops queued edits
     for (const other of this.views) {
       if (other === view) continue;
       if (other.canReceivePatches()) {
@@ -7364,7 +7365,7 @@ class CsvDocState {
  * Asks where to save a new file made from a document (never over the document itself or a file that is open), builds its bytes
  * and writes them. The save dialog asks before it replaces a file.
  */
-async function saveAsNewFile(source: vscode.Uri, kind: { ext: string; name: string; what: string; file?: string; note?: () => string }, build: () => Promise<Uint8Array>): Promise<void> {
+async function saveAsNewFile(source: vscode.Uri, kind: { ext: string; name: string; what: string; file?: string; note?: () => string }, build: (target: vscode.Uri) => Promise<Uint8Array>): Promise<void> {
   const { ext, name, what } = kind;
   const { dir, name: own } = path.posix.parse(source.path);
   const base = kind.file ?? own;
@@ -7388,7 +7389,7 @@ async function saveAsNewFile(source: vscode.Uri, kind: { ext: string; name: stri
     }));
     if (sameUri(source, file) || open) throw new CsvExportError(`${path.posix.basename(file.path)} is open. Close it, or choose another name.`);
     await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `Saving ${path.posix.basename(file.path)}…` }, async () => {
-      const bytes = await build();
+      const bytes = await build(file);
       await vscode.workspace.fs.writeFile(file, bytes);
     });
     // Not awaited: the message can stay open for hours, and the save is done.
@@ -7532,9 +7533,9 @@ class CsvView {
   }
 
   /** Answers an accepted edit (exactly one per edit). `patches` undefined = the whole view follows (`invalidate`). */
-  accepted(editId: number, version: number, patches: RowsPatch[] | undefined, done?: string): void {
+  accepted(editId: number, version: number, patches: RowsPatch[] | undefined, done?: string, sheet?: SheetMeta): void {
     this.lastAccepted = editId;
-    this.session.post({ type: 'editResult', editId, accepted: true, version, ...(patches ? { patches } : {}), ...(done ? { done } : {}) });
+    this.session.post({ type: 'editResult', editId, accepted: true, version, ...(patches ? { patches } : {}), ...(sheet ? { sheets: [sheet] } : {}), ...(done ? { done } : {}) });
   }
 
   /**
@@ -7754,6 +7755,19 @@ async function openMarkdownInPreview(target: vscode.Uri, fragment: string): Prom
   if (fragment) shown.post(link.message);
 }
 
+/** The link `href` of a document for its HTML file `target`; undefined when it stays as it is. */
+function mdExportLink(href: string, document: vscode.Uri, target: vscode.Uri): string | undefined {
+  const { path: rawPath } = splitHref(href);
+  if (!rawPath || linkScheme(href) !== undefined || WINDOWS_ABSOLUTE_RE.test(href) || /^[\\/]{2}/.test(safeDecode(rawPath))) return undefined;
+  const to = resolveLocalPath(rawPath, document);
+  if (!to || /^[\\/]{2}/.test(to.path)) return undefined;
+  const folder = (uri: vscode.Uri): string => vscode.Uri.joinPath(uri, '..').toString();
+  if (!/^[\\/]/.test(safeDecode(rawPath)) && folder(target) === folder(document)) return undefined;
+  const near = to.scheme === target.scheme && to.authority === target.authority ? mdLinkFrom(target.path, to.path) : undefined;
+  const link = near ?? (to.scheme === 'file' ? to.toString().replace(/^(file:\/\/[^/]*\/[a-z])%3A/i, '$1:') : undefined);
+  return link === undefined ? undefined : link + href.slice(rawPath.length);
+}
+
 // ----- markdown: check links (0.2.5) -----
 
 type LinkReport = Extract<HostMessage, { type: 'mdLinkReport' }>;
@@ -7761,18 +7775,28 @@ const MD_LINKS_MAX = 5000;
 const MD_LINKS_SHOWN = 500;
 /** A linked Markdown file above this size is not read: only the file itself is looked for. */
 const MD_LINKS_FILE_BYTES = 2 * 1024 * 1024;
+/** How long one place, and the whole check, may take. Changed only by tests. */
+export const mdLinkTuning = { askMs: 3000, totalMs: 15_000 };
 
 /** Looks for the files and headings that the links and pictures of a document name. No web address and no other computer is asked. */
 async function mdCheckLinks(document: vscode.TextDocument): Promise<Omit<LinkReport, 'type'>> {
   const all = markdownLinks(document.getText());
-  const report = { broken: [] as LinkReport['broken'], checked: 0, web: 0, skipped: Math.max(0, all.length - MD_LINKS_MAX) };
+  const report = { broken: [] as LinkReport['broken'], checked: 0, web: 0, skipped: Math.max(0, all.length - MD_LINKS_MAX), late: 0 };
+  const end = Date.now() + mdLinkTuning.totalMs;
+  /** A drive that is gone can keep the file system waiting for minutes. */
+  const inTime = async <T>(work: Promise<T>): Promise<T | 'late'> => {
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<'late'>((resolve) => (timer = setTimeout(() => resolve('late'), Math.max(0, Math.min(mdLinkTuning.askMs, end - Date.now())))));
+    return Promise.race([work, late]).finally(() => clearTimeout(timer));
+  };
+  const driveOf = (uri: vscode.Uri): string => /^\/[a-z]:/i.exec(uri.path)?.[0].toLowerCase() ?? '';
+  const drives = new Set([document.uri, ...(vscode.workspace.workspaceFolders ?? []).map((f) => f.uri)].map(driveOf));
   const own = markdownAnchors(document.getText());
   const files = new Map<string, Promise<string | undefined>>();
-  const anchors = new Map<string, Promise<Set<string> | undefined>>();
+  const anchors = new Map<string, Promise<Set<string> | undefined | 'late'>>();
   const missing = async (uri: vscode.Uri): Promise<string | undefined> => {
     try {
-      await vscode.workspace.fs.stat(uri);
-      return undefined;
+      return (await inTime(Promise.resolve(vscode.workspace.fs.stat(uri)))) === 'late' ? 'late' : undefined;
     } catch (err) {
       return isFileNotFound(err) ? 'There is no such file.' : undefined; // not allowed to look: not a broken link
     }
@@ -7793,7 +7817,7 @@ async function mdCheckLinks(document: vscode.TextDocument): Promise<Omit<LinkRep
     const name = fragment.replace(/^user-content-/i, '').toLowerCase();
     return !name || name === 'top' || names.has(name) || selectionFromFragment(fragment) !== undefined;
   };
-  const check = async ({ href, picture }: (typeof all)[number]): Promise<string | undefined | 'web' | 'skipped'> => {
+  const check = async ({ href, picture }: (typeof all)[number]): Promise<string | undefined | 'web' | 'skipped' | 'late'> => {
     const scheme = linkScheme(href);
     if (href.startsWith('//') || /^(https?|mailto|tel|ftp)$/.test(scheme ?? '')) return 'web';
     if (scheme === 'data' && picture) return undefined;
@@ -7816,16 +7840,22 @@ async function mdCheckLinks(document: vscode.TextDocument): Promise<Omit<LinkRep
     }
     // Asking for a file of another computer would send it the name of the user.
     if (!target || (target.authority && target.authority !== document.uri.authority) || /^[\\/]{2}/.test(target.path)) return 'skipped';
+    if (!drives.has(driveOf(target))) return 'skipped'; // another drive letter can be a share of another computer
     const why = await once(files, target, missing);
     if (why || !fragment || picture || viewKindForUri(target) !== 'markdown') return why;
-    const names = await once(anchors, target, anchorsOf).catch(() => undefined);
+    const names = await once(anchors, target, (uri) => inTime(anchorsOf(uri))).catch(() => undefined);
+    if (names === 'late') return 'late';
     return !names || leads(names, fragment) ? undefined : 'That file has no such heading.';
   };
   const links = all.slice(0, MD_LINKS_MAX);
   for (let i = 0; i < links.length; i += 20) {
+    if (Date.now() >= end) {
+      report.late += links.length - i;
+      break;
+    }
     const part = links.slice(i, i + 20);
     (await Promise.all(part.map(check))).forEach((answer, k) => {
-      if (answer === 'web' || answer === 'skipped') return void report[answer]++;
+      if (answer === 'web' || answer === 'skipped' || answer === 'late') return void report[answer]++;
       report.checked++;
       if (answer) report.broken.push({ line: part[k].line, href: safeDecode(part[k].href).slice(0, 300), picture: part[k].picture, why: answer });
     });
@@ -8947,7 +8977,7 @@ class MarkdownView {
     this.exporting = { id, done: () => {} };
     let note = '';
     try {
-      await saveAsNewFile(document.uri, { ext: 'html', name: 'HTML', what: 'an HTML file', note: () => note }, async () => {
+      await saveAsNewFile(document.uri, { ext: 'html', name: 'HTML', what: 'an HTML file', note: () => note }, async (target) => {
         if (this.mayHoldTyping() && !(await this.requestFlush())) throw new CsvExportError('Your last typing is not in the file yet. Try again.');
         if (this.session.isDisposed) throw new CsvExportError('The file was closed.');
         const base = `https://${randomBytes(12).toString('hex')}.invalid/`; // not a name that the document can know
@@ -8973,6 +9003,7 @@ class MarkdownView {
         const body = await finishMdExport(clean, {
           base,
           link: (index) => local[index],
+          relink: (href) => mdExportLink(href, document.uri, target),
           picture: async (index) => {
             const href = local[index];
             if (href === undefined) return undefined;

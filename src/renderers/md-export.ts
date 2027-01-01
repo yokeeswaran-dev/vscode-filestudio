@@ -37,6 +37,8 @@ export interface MdExportSource {
   picture(index: number): Promise<string | undefined>;
   /** The link with this number, as the document has it. */
   link(index: number): string | undefined;
+  /** Where a link of the document leads from the HTML file; undefined when it stays as it is. */
+  relink?(href: string): string | undefined;
 }
 
 export interface MdExportBody {
@@ -46,6 +48,21 @@ export interface MdExportBody {
   /** Pictures that are not in the file. */
   missing: number;
 }
+
+/** The link from the file `from` to `to` (URI paths, not encoded; a folder ends with /); undefined on another drive. */
+export function mdLinkFrom(from: string, to: string): string | undefined {
+  const parts = (p: string): string[] => p.replace(/^\/[a-z]:/i, (drive) => drive.toLowerCase()).split('/');
+  const a = parts(from);
+  const b = parts(to);
+  if ((a[1].endsWith(':') || b[1].endsWith(':')) && a[1] !== b[1]) return undefined;
+  a.pop();
+  const name = b.pop() ?? '';
+  let same = 0;
+  while (same < a.length && a[same] === b[same]) same++;
+  return [...a.slice(same).map(() => '..'), ...b.slice(same), name].map(encodeURIComponent).join('/') || './';
+}
+
+const plainText = (html: string): string => html.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, '\u00a0').replace(/&amp;/g, '&');
 
 const escapeText = (text: string): string => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
@@ -110,7 +127,10 @@ export async function finishMdExport(html: string, source: MdExportSource): Prom
     if (tag === 'a') {
       const index = indexOf(attrs.get('href') ?? '');
       const href = index === undefined ? attrs.get('href') : escapeText(source.link(index) ?? '');
-      if (href && LINK_RE.test(href) && !HIDING_REF_RE.test(href)) keep.push(` href="${href}"`);
+      if (href && LINK_RE.test(href) && !HIDING_REF_RE.test(href)) {
+        const moved = source.relink?.(plainText(href));
+        keep.push(` href="${moved === undefined ? href : escapeText(moved)}"`);
+      }
     }
     if (tag === 'img') {
       const src = attrs.get('src') ?? '';

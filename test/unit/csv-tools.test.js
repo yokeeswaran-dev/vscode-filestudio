@@ -145,6 +145,39 @@ test('fill empty cells: with the value above, never from row 1; short rows are m
   assert.deepEqual(run('h,k\n1,2\n', { t: 'text', ranges: all, how: 'fill', value: 'x' }).edits, []);
 });
 
+test('fill empty cells: with a filter on, the value above is the one of a shown row, and hidden rows stay', () => {
+  const text = 'h,k\na,1\nb,2\n,1\n,2\n,1\n';
+  const idx = S.indexCsv(text, ',');
+  const fill = (ranges, hidden) => {
+    let out = text;
+    for (const e of [...S.planCsvEdit(text, idx, S.csvQuotePolicy(text, idx), '\n', { kind: 'csvTool', sheetId: 'csv', op: { t: 'text', ranges, how: 'fill' } }, hidden)].reverse()) out = out.slice(0, e.start) + e.text + out.slice(e.end);
+    return out;
+  };
+  const one = [{ r0: 3, c0: 0, r1: 3, c1: 0 }];
+  assert.equal(fill(one), 'h,k\na,1\nb,2\nb,1\n,2\n,1\n');
+  assert.equal(fill(one, [[2, 3], [4, 5]]), 'h,k\na,1\nb,2\na,1\n,2\n,1\n');
+  assert.equal(fill([{ r0: 2, c0: 0, r1: 5, c1: 0 }], [[2, 3], [4, 5]]), 'h,k\na,1\nb,2\na,1\n,2\na,1\n');
+});
+
+test('move cells: the old cells get empty, the new ones are replaced; overlap, short rows, past the end, line breaks', () => {
+  const move = (text, from, r, c) => {
+    const idx = S.indexCsv(text, ',');
+    const rows = Array.from({ length: idx.count }, (_, k) => S.decodeCsvRecord(text, idx, k));
+    const edits = S.planCsvEdit(text, idx, S.csvQuotePolicy(text, idx), '\n', { kind: 'setCells', sheetId: 'csv', cells: S.csvMoveCells(rows, { kind: 'moveCells', sheetId: 'csv', from, r, c }) });
+    let out = text;
+    for (const e of [...edits].reverse()) out = out.slice(0, e.start) + e.text + out.slice(e.end);
+    return out;
+  };
+  const g = (r0, c0, r1, c1) => ({ r0, c0, r1, c1 });
+  assert.equal(move('a,b,c\n1,2,3\n', g(0, 0, 0, 0), 1, 2), ',b,c\n1,2,a\n');
+  assert.equal(move('a,b,c\n1,2,3\n', g(0, 0, 1, 1), 0, 1), ',a,b\n,1,2\n', 'overlap to the right');
+  assert.equal(move('a\nb\nc\n', g(1, 0, 2, 0), 0, 0), 'b\nc\n\n', 'overlap up');
+  assert.equal(move('a,,c\n1,2,3\n', g(0, 0, 0, 1), 1, 0), ',,c\na,,3\n', 'an empty cut cell empties the cell it lands on');
+  assert.equal(move('a,b\n"x, ""y""\nz",2\n', g(1, 0, 1, 0), 3, 2), 'a,b\n,2\n,\n,,"x, ""y""\nz"\n');
+  assert.equal(move('a,b\n1\n', g(1, 1, 5, 4), 0, 1), 'a,\n1\n', 'cells that are not there');
+  assert.throws(() => S.csvMoveCells([['a']], { from: g(0, 0, 999_999_999, 50), r: 1, c: 0 }), /too large/);
+});
+
 test('fill empty cells: a result that is too large is refused before it is built', () => {
   const text = `${'a,'.repeat(200)}a\n`.repeat(1) + `${','.repeat(200)}\n`.repeat(3000);
   assert.throws(() => run(text, { t: 'text', ranges: [{ r0: 0, c0: 0, r1: 9999, c1: 999 }], how: 'fill', value: 'x'.repeat(1000) }), blocked('tooLarge'));

@@ -43,7 +43,7 @@ const intents = (sheetId) => ({
 
 test('parseEditMessage ties the intent kind to the view kind', () => {
   const verdict = (name, view, sheetId) => parseEditMessage(edit(intents(sheetId)[name]), view);
-  const csvOk = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill'];
+  const csvOk = ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'moveCells'];
   for (const name of Object.keys(intents('s1'))) {
     const isMd = name === 'mdText';
     assert.equal(verdict(name, 'sheet', 's1').ok, !isMd, `${name} from sheet`);

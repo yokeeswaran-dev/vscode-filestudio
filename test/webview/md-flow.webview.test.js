@@ -290,6 +290,82 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
       }
     }));
 
+  for (const [from, to] of [['preview', 'wysiwyg'], ['preview', 'text'], ['text', 'wysiwyg'], ['wysiwyg', 'text']]) {
+    test(`keys typed right after a click on a mode button are not lost (${from} -> ${to})`, async (h) => {
+      const host = mdHost('flow-keys.md', 'Top\n\nText.\n', { mode: from });
+      return h.use(host, { height: 500 }, async (view) => {
+        if (from === 'wysiwyg') await waitEditor(view);
+        await view.after(500);
+        await view.page.click(`.md-mode-btn[data-mode="${to}"]`);
+        await view.page.keyboard.type('ab cxd', { delay: 10 });
+        await view.page.keyboard.press('Backspace');
+        await view.page.keyboard.type('e f');
+        await view.after(2500);
+        assert.match(host.text, /^ab cxe fTop\n\nText\.\n$/);
+      });
+    });
+  }
+
+  const MANY = Array.from({ length: 90 }, (_, i) => i);
+  /** Words that are there only once: the line breaks can come before any of them. */
+  const filler = (i) => Array.from({ length: 16 }, (_, n) => `w${n}q${i}x`).join(' ');
+  const INSIDE = {
+    'a list': MANY.map((i) => `- item ${i} mark${i}x with **bold** and [a link](https://example.invalid/item/${i}) ${i % 3 ? '' : filler(i)}${i % 5 ? '' : `\n  - child ${i}`}`).join('\n'),
+    'a loose numbered list': MANY.map((i) => `${i + 1}. mark${i}x ${i % 4 ? 'short' : filler(i)}\n`).join('\n'),
+    'a task list': MANY.map((i) => `- [${i % 2 ? 'x' : ' '}] mark${i}x \`code\``).join('\n'),
+    'a quote': MANY.map((i) => `> mark${i}x ${filler(i)}\n>`).join('\n') + '\n> end',
+    'a paragraph with many lines': MANY.map((i) => `mark${i}x ${filler(i)}`).join('\n'),
+    'a paragraph of one long line': MANY.map((i) => `mark${i}x ${filler(i)}`).join(' '),
+    'code in a quote': `> Words.\n>\n> \`\`\`js\n${MANY.map((i) => `> const mark${i}x = (a) => a > ${i};`).join('\n')}\n> \`\`\``,
+    'an HTML block': `<div>\n${MANY.map((i) => `<p class="mark">mark${i}x and <b>bold</b></p>`).join('\n')}\n</div>`,
+    'an HTML table': `<table>\n${MANY.map((i) => `<tr><td>${i}</td><td>mark${i}x</td></tr>`).join('\n')}\n</table>`,
+  };
+  /** How far the word is below the top of the view on screen; null = it is not there. */
+  const wordAt = (view, word) => view.eval((word) => {
+    const box = [...document.querySelectorAll('.md-view, .md-wysiwyg, .md-text .cm-scroller')].find((e) => e.getClientRects().length > 0 && !e.closest('[hidden]') && getComputedStyle(e).visibility !== 'hidden');
+    const walk = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      const at = n.data.indexOf(word);
+      if (at < 0) continue;
+      const range = document.createRange();
+      range.setStart(n, at);
+      range.setEnd(n, at + word.length);
+      return Math.round(range.getBoundingClientRect().top - box.getBoundingClientRect().top);
+    }
+    return null;
+  }, word);
+  for (const [name, block] of Object.entries(INSIDE)) {
+    test(`the reading place inside ${name} stays, whatever the mode changes to`, async (h) =>
+      h.use(mdHost('flow-place.md', `# Top\n\nText.\n\n${block}\n\n${Array.from({ length: 30 }, (_, i) => `Tail ${i}.`).join('\n\n')}\n`), { height: 500 }, async (view) => {
+        const go = (y) => view.eval((y) => (document.querySelector('.md-view').scrollTop += y), y);
+        await view.after(300);
+        await go((await wordAt(view, 'mark57x')) - 3);
+        await view.after(300);
+        // The first word of the line at the top; with other letters another one than mark57x.
+        const word = await view.eval(() => {
+          const box = document.querySelector('.md-view');
+          const walk = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+          for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+            for (const m of n.data.matchAll(/[a-z]+\d+(q\d+)?x/g)) {
+              const range = document.createRange();
+              range.setStart(n, m.index);
+              range.setEnd(n, m.index + m[0].length);
+              const { top, bottom } = range.getBoundingClientRect();
+              if ((top + bottom) / 2 > box.getBoundingClientRect().top) return m[0];
+            }
+          }
+          return '';
+        });
+        assert.match(word, /5[67]x$/);
+        const seen = [];
+        for (const m of ['wysiwyg', 'preview', 'text', 'preview', 'wysiwyg', 'text', 'wysiwyg', 'preview']) {
+          await mode(view, m);
+          seen.push([m, await wordAt(view, word)]);
+        }
+        assert.ok(seen.every(([, y]) => y !== null && y > -24 && y < 40), JSON.stringify(seen));
+      }));
+  }
+
   for (const m of ['preview', 'wysiwyg']) {
     test(`Text edit from inside a long table or code block and back (${m}): the same line both ways; the caret is there too`, async (h) => {
       for (const [text, key, want] of [['| row 50 |', 'row', 50], ['line40 ', 'code', 40]]) {

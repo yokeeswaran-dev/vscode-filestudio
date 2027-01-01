@@ -92,7 +92,7 @@ test('init carries the version, the pinned delimiter, id "csv" and an editable s
   assert.equal(init.readOnly, !init.editState.editable, 'readOnly stays the opposite of editState.editable');
   const state = stateOf(opened);
   assert.equal(state.editable, true);
-  assert.deepEqual(state.kinds, ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'csvTool']);
+  assert.deepEqual(state.kinds, ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'moveCells', 'csvTool']);
   const { msg } = await rowsOf(panel);
   assert.equal(msg.version, 1, 'rows carry the host version');
   assert.equal(msg.sheetId, 'csv');
@@ -208,13 +208,14 @@ test('two panels of one document share the version; the other panel gets a patch
   assert.equal(patch.patches[0].rows[0].cells[0].v, 7);
 });
 
-test('a row appended below the data widens the used range: the sender gets a meta patch', async () => {
+test('a row appended below the data widens the used range: the answer has the new size, and no patch follows', async () => {
   const { document, panel, init } = await openReady('append.csv', 'a,b\n1,2\n');
   const result = await edit(panel, init.version, setCells([3, 0, 'new']));
   assert.equal(result.accepted, true);
   assert.equal(document.getText(), 'a,b\n1,2\n,\nnew,\n');
-  const meta = await waitFor(() => lastOf(panel, 'patch'), 3000, 'meta patch');
-  assert.equal(meta.sheets[0].rowCount, 4);
+  assert.equal(result.sheets[0].rowCount, 4);
+  await tick(20);
+  assert.equal(lastOf(panel, 'patch'), undefined, 'a patch would drop the edits that wait in the page');
 });
 
 test('a no-op edit is accepted without touching the document', async () => {
@@ -613,6 +614,29 @@ test('filter: values, keep, a second column, clear; it is a view: the document a
   assert.equal((await facts(second)).rows, 4, 'the filter belongs to one panel');
   assert.equal(document.getText(), 'n,q\na,1\nb,2\nA,2\nc,1\n');
   assert.deepEqual(callsOf('applyEdit'), []);
+});
+
+test('filter: "the value above" comes from a shown row', async () => {
+  const { document, panel, init } = await openReady('filter-fill.csv', 'n,q\na,1\nb,2\n,1\n');
+  await filter(panel, 1, { keep: ['1'] });
+  const res = await edit(panel, init.version, tool({ t: 'text', ranges: [{ r0: 3, c0: 0, r1: 3, c1: 0 }], how: 'fill' }));
+  assert.equal(res.accepted, true, res.reason);
+  assert.equal(document.getText(), 'n,q\na,1\nb,2\na,1\n');
+});
+
+test('cut and paste: moveCells is one edit, and the other panel sees it; one that is too large is refused', async () => {
+  const opened = await openReady('cut.csv', 'n,q\r\na,1\r\n"b,",2\r\n');
+  const { document, panel, init } = opened;
+  const second = await addPanel(opened);
+  const move = (from, r, c) => ({ kind: 'moveCells', sheetId: 'csv', from, r, c });
+  const res = await edit(panel, init.version, move({ r0: 1, c0: 0, r1: 2, c1: 0 }, 1, 2));
+  assert.equal(res.accepted, true, res.reason);
+  assert.equal(document.getText(), 'n,q\r\n,1,a\r\n,2,"b,"\r\n');
+  assert.equal(callsOf('applyEdit').length, 1);
+  assert.match(JSON.stringify((await rowsOf(second.panel)).msg.rows[1]), /"1".*"a"/);
+  const huge = await edit(panel, res.version, move({ r0: 0, c0: 0, r1: 2_000_000, c1: 3 }, 1, 0));
+  assert.match(huge.reason, /too large/);
+  assert.equal(callsOf('applyEdit').length, 1);
 });
 
 test('filter: Find skips the hidden rows, Replace All is refused; a cell edit keeps the filter, a changed file ends it', async () => {

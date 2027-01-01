@@ -9136,7 +9136,7 @@ function structureEntries(view, scope, at = { x: 0, y: 0 }) {
   const run = (intent) => () => runStructureEdit(intent);
   const key = IS_MAC ? 'Cmd' : 'Ctrl';
   addGroup([
-    ...(isCellEditable() && hasEditKind('moveCells') ? [{ icon: TOOL_ICONS.cut, label: 'Cut', hint: `${key}+X`, title: 'The next paste moves the cells; formulas that use them follow.', run: () => copySelectionFromKeyboard(true) }] : []),
+    ...(isCellEditable() && hasEditKind('moveCells') ? [{ icon: TOOL_ICONS.cut, label: 'Cut', hint: `${key}+X`, title: G?.kind === 'csv' ? 'The next paste moves the cells.' : 'The next paste moves the cells; formulas that use them follow.', run: () => copySelectionFromKeyboard(true) }] : []),
     { icon: TOOL_ICONS.duplicate, label: 'Copy', hint: `${key}+C`, run: () => copySelectionFromKeyboard() },
     ...(isCellEditable() ? [{ icon: TOOL_ICONS.paste, label: 'Paste', hint: `${key}+V`, run: () => void pasteFromMenu() }] : []),
     ...(isCellEditable() && G?.kind === 'sheet' ? [{ icon: TOOL_ICONS.pasteValues, label: 'Paste values', hint: `${key}+Shift+V`, title: 'The results without formulas; the cells keep their format.', run: () => void pasteFromMenu(true) }] : []),
@@ -14490,6 +14490,7 @@ function showMarkdown(msg) {
     mdApplyFont();
     mdTocApplyWidth(mdx.preview.tocWidth);
     mdZoomInit();
+    listen(window, 'keydown', mdHoldKey, true);
     listen(window, 'keydown', mdPreviewOnKeyDown, true);
     listen(window, 'keydown', mdJumpOnKeyDown, true);
     listen(window, 'keydown', mdtOnKeyDown, true);
@@ -18183,7 +18184,7 @@ function mdGoToLink(article, id, fragment, line) {
       if (mdt.ready) mdtGoToLine(to);
       else mdx.place = { top: { line: to, ch: 0 }, caret: null };
     } else if (mdw.ready) mdwScrollToLine(to);
-    else [mdx.startLine, mdx.shift] = [to, null];
+    else [mdx.startLine, mdx.shift, mdx.spot] = [to, null, null];
     return;
   }
   if (typeof line === 'number') {
@@ -18497,6 +18498,8 @@ const mdx = {
    * (at 100 % zoom). @typedef {{ line: number, start: number, end: number }} MdShift
    */
   shift: /** @type {MdShift | null} */ (null),
+  /** (0.2.5) The same for the text at the top, when a block starts above the view: more exact than its line. @type {MdTopSpot | null} */
+  spot: /** @type {MdTopSpot | null} */ (null),
   /** (0.2.4) From or to Text edit: the place the new mode takes when it is ready. @type {MdSourcePlace | null} */
   place: /** @type {MdSourcePlace | null} */ (null),
   /** (0.2.4) The place last put into a mode and the scroll place that gave. @type {{ mode: MdMode, source: string, scroll: number, top: MdSpot | null } | null} */
@@ -18510,6 +18513,8 @@ const mdx = {
   caret: /** @type {MdSpot | null} */ (null),
   /** (0.2.4) The mode was chosen with the mouse: its page gets the focus when it is there (mdFocusPage). */
   focusPage: false,
+  /** (0.2.5) Keys typed after that click and before the editor is there: they go into it (mdHoldKey). @type {string[] | null} */
+  keys: /** @type {string[] | null} */ (null),
   /** (0.2.4) The source the html of the Preview was made from (Edit and Text edit get none). @type {string | null} */
   rendered: /** @type {string | null} */ (null),
   /** (0.2.2) This page was loaded again after the Edit mode editor did not load. */
@@ -18772,10 +18777,52 @@ function mdFocusPage() {
   const page = mdState.mode === 'preview' ? mdState.view : mdState.mode === 'text' ? mdt.view : mdw.ready ? mdwView() : null;
   if (!mdx.focusPage || !page) return;
   mdx.focusPage = false;
-  const at = document.activeElement;
-  if (at && at !== document.body && !at.closest('.md-modes, .md-view, .md-text')) return;
+  if (mdFocusMoved()) return void (mdx.keys = null);
   if (page instanceof HTMLElement) page.focus({ preventScroll: true });
   else page.focus();
+  mdReplayKeys();
+}
+
+/** The user went on elsewhere (a field of the panel) after the click on a mode button. */
+function mdFocusMoved() {
+  const at = document.activeElement;
+  return !!at && at !== document.body && !at.closest('.md-modes, .md-view, .md-text, .md-wysiwyg');
+}
+
+/** (0.2.5) A key while the editor of the chosen mode loads is kept for it. @param {KeyboardEvent} e */
+function mdHoldKey(e) {
+  const { keys } = mdx;
+  if (!keys || e.isComposing || e.metaKey || ((e.ctrlKey || e.altKey) && !e.getModifierState('AltGraph'))) return;
+  if (mdFocusMoved()) return void (mdx.keys = null);
+  if ([...e.key].length !== 1 && e.key !== 'Enter' && e.key !== 'Backspace') return;
+  if (keys.length < 1000) keys.push(e.key);
+  e.preventDefault();
+  e.stopImmediatePropagation();
+}
+
+/** The editor is there and has the focus: the kept keys are typed in it, through its own input rules. */
+function mdReplayKeys() {
+  const { keys } = mdx;
+  mdx.keys = null;
+  if (!keys?.length || mdState.mode === 'preview') return;
+  const code = mdState.mode === 'text' ? mdt.view : null;
+  const view = code ? null : mdwView();
+  if (code ? code.state.readOnly : !view?.editable) return;
+  for (const key of keys) {
+    if (key.length > 2) {
+      const left = (code?.contentDOM ?? view.dom).dispatchEvent(new KeyboardEvent('keydown', { key, code: key, keyCode: key === 'Enter' ? 13 : 8, bubbles: true, cancelable: true }));
+      // Inside a text ProseMirror leaves Backspace to the browser, which does nothing for a script's key.
+      if (left && view && key === 'Backspace') {
+        const { empty, from, $from } = view.state.selection;
+        const size = empty ? ([...($from.parent.textBetween(0, $from.parentOffset, '', '\ufffc') || '')].at(-1)?.length ?? 0) : 0;
+        view.dispatch(empty ? view.state.tr.delete(from - size, from) : view.state.tr.deleteSelection());
+      }
+    } else if (code) code.dispatch(code.state.replaceSelection(key), { userEvent: 'input.type', scrollIntoView: true });
+    else {
+      const { from, to } = view.state.selection;
+      if (!view.someProp('handleTextInput', (/** @type {any} */ f) => f(view, from, to, key))) view.dispatch(view.state.tr.insertText(key));
+    }
+  }
 }
 
 /** (0.2.3) The button of an empty document: Edit, with the caret in the text. */
@@ -18797,13 +18844,19 @@ function mdSwitchMode(mode, how = {}) {
     const frame = mdFrame;
     if (previous === mode || !frame) return;
     mdx.focusPage = how.focus === true;
-    if (mode === 'text' || previous === 'text') return mdSwitchText(frame, previous, mode, how);
+    mdx.keys = mdx.focusPage && mode !== 'preview' ? [] : null;
+    if (mode === 'text' || previous === 'text') {
+      await mdSwitchText(frame, previous, mode, how);
+      if (mdState.mode !== mode) mdx.keys = null; // it stayed in the old mode
+      return;
+    }
     if (previous === 'wysiwyg' && mdw.ready) mdx.caret = mdwPlace().caret;
     // (0.2.2) The new mode starts at the source line at the top of the old one (until Edit is ready, Preview is shown).
     const line = Math.floor(previous === 'wysiwyg' && mdw.ready ? mdwLineAtTop() : mdLineAtTop());
     mdx.startLine = mode === 'wysiwyg' ? line : null;
     mdx.previewLine = mode === 'wysiwyg' ? null : line;
     mdx.shift = previous === 'wysiwyg' && mdw.ready ? mdwLineShift(line) : mdLineShift(line);
+    mdx.spot = previous === 'wysiwyg' && mdw.ready ? mdwTopSpot() : mdPreviewTopSpot();
     if (previous === 'wysiwyg') await mdwLeave();
     mdModeIs(mode);
     if (mode === 'wysiwyg') mdwEnter();
@@ -18814,7 +18867,10 @@ function mdSwitchMode(mode, how = {}) {
       mdFocusPage();
     }
   });
-  return mdSwitching.catch((err) => logError('Could not switch the Markdown mode', err));
+  return mdSwitching.catch((err) => {
+    mdx.keys = null;
+    logError('Could not switch the Markdown mode', err);
+  });
 }
 
 /** The panel is in `mode` from now on. @param {MdMode} mode */
@@ -18847,7 +18903,7 @@ async function mdSwitchText(frame, previous, mode, how) {
   const place = mdPlaceOf(previous === 'wysiwyg' && !mdw.ready ? 'preview' : previous);
   if (previous === 'wysiwyg') await mdwLeave();
   mdx.place = place;
-  [mdx.startLine, mdx.previewLine, mdx.shift, mdx.blocks] = [null, null, null, null];
+  [mdx.startLine, mdx.previewLine, mdx.shift, mdx.spot, mdx.blocks] = [null, null, null, null, null];
   mdModeIs(mode);
   if (mode === 'text') mdtEnter(how.line === undefined ? place : { ...place, caret: { line: how.line, ch: 0 }, seen: true }, how.focus === true);
   else if (mode === 'wysiwyg') await mdwEnter();
@@ -18874,6 +18930,7 @@ function mdPreviewToStartLine() {
   if (line === null || mdState.mode !== 'preview' || !mdState.view || !mdState.article || !mdState.html) return;
   mdx.previewLine = null;
   mdRestoreScroll(mdState.view, mdState.article, { line, offset: 0, top: 0, shift: mdx.shift });
+  if (mdx.spot) mdPreviewShowSpot(mdx.spot, mdx.spot.off * mdCssZoom(mdState.article));
 }
 
 /**
@@ -23428,12 +23485,12 @@ async function mdwEnter() {
     mdFrameRefresh();
     // (0.2.2) The way back from Text edit: the editor starts at the text editor's line (once).
     const startLine = mdx.startLine;
-    const { shift, place } = mdx;
-    [mdx.startLine, mdx.shift, mdx.place] = [null, null, null];
+    const { shift, spot, place } = mdx;
+    [mdx.startLine, mdx.shift, mdx.spot, mdx.place] = [null, null, null, null];
     if (place) mdPutPlaceOf('wysiwyg', place);
     else if (startLine !== null) {
-      mdwScrollToLine(startLine, shift);
-      mdwCaretToLine(startLine, shift);
+      mdwScrollToLine(startLine, shift, spot);
+      mdwCaretToLine(startLine, shift, spot);
       mdwCaretBack();
     }
     mdw.given = mdwView().state.selection;
@@ -24210,16 +24267,18 @@ function mdwItemBlock(line) {
 /**
  * (0.2.2) The caret goes to the block of source line `line`, without a scroll: the first focus or arrow key then
  * goes on from the line in view, not from the top of the document. @param {number} line @param {MdShift | null} shift see mdx.shift
+ * @param {MdTopSpot | null} [spot] see mdx.spot
  */
-function mdwCaretToLine(line, shift) {
+function mdwCaretToLine(line, shift, spot = null) {
   const mw = mdw.mw;
   const block = mdwItemBlock(line);
   if (!mw || !mdw.editor || !block) return;
   try {
     const view = mdw.editor.editor.action((/** @type {any} */ ctx) => ctx.get(mw.core.editorViewCtx));
     const { TextSelection } = mw.proseState;
-    let pos = block.pos + 1;
-    if (block.dom && line > block.start) {
+    const exact = spot && mdwPosOf(spot);
+    let pos = exact ?? block.pos + 1;
+    if (exact === null && block.dom && line > block.start) {
       const rows = mdwRows(block.dom);
       const cell = rows[clamp(line - block.start - 1, 0, rows.length - 1)]?.cells[0];
       const code = rows.length ? null : mdwCode(block.dom, block.start);
@@ -24234,7 +24293,7 @@ function mdwCaretToLine(line, shift) {
     view.dom.addEventListener('focus', () => {
       if (performance.now() - mdw.pressed < 300) return;
       requestAnimationFrame(() => {
-        if (view.state.selection.eq(selection)) mdwScrollToLine(line, shift);
+        if (view.state.selection.eq(selection)) mdwScrollToLine(line, shift, spot);
       });
     }, { once: true });
   } catch (err) {
@@ -24302,13 +24361,20 @@ function mdwLineShift(line) {
   return { line: (mdwLineTop(block, line) - top) / zoom, start: (box.top - top) / zoom, end: (box.bottom - top) / zoom };
 }
 
-/** Scrolls the editor to a source line (a heading of the table of contents, a row of a table). @param {number} line @param {MdShift | null} [shift] see mdx.shift */
-function mdwScrollToLine(line, shift = null) {
+/** Scrolls the editor to a source line (a heading of the table of contents, a row of a table). @param {number} line @param {MdShift | null} [shift] see mdx.shift @param {MdTopSpot | null} [spot] see mdx.spot */
+function mdwScrollToLine(line, shift = null, spot = null) {
   let block = mdwItemBlock(line);
   const frame = mdFrame;
   if (!block || !frame) return;
   const scroller = frame.wysiwyg;
+  const pos = spot && mdwPosOf(spot);
   const align = () => {
+    if (spot && pos !== null) {
+      const view = mdwView();
+      const at = view.coordsAtPos(Math.min(pos, view.state.doc.content.size));
+      scroller.scrollTop += at.top - scroller.getBoundingClientRect().top - spot.off * mdCssZoom(view.dom);
+      return;
+    }
     // The block was drawn again (an edit, a host update): find its new DOM.
     if (block && !block.dom?.isConnected) block = mdwItemBlock(line);
     if (!block?.dom) return;
@@ -24568,7 +24634,11 @@ function mdtEnter(place, focus) {
   mdShowPane('text');
   mdtApplyReadonly();
   mdPutPlaceOf('text', place);
-  if (focus) view.focus();
+  if (focus) {
+    view.focus();
+    mdReplayKeys();
+  }
+  mdx.keys = null;
   mdFrameRefresh();
   mdTocCurrentSoon();
 }
@@ -25730,10 +25800,141 @@ function mdPutPlaceOf(mode, place) {
   mdx.placed = { mode, source: mdState.source, scroll: mdScroller(mode)?.scrollTop ?? 0, top: place.top };
 }
 
+// ----- places: the text at the top of a long block (0.2.5) -----
+
+/** @typedef {MdSpot & { off: number }} MdTopSpot  `off`: px below the top of the view (at 100 % zoom) */
+
+/** What is on screen but not in the source: drawn formulas and diagrams, buttons, the numbers of a list in Edit. */
+const MD_NOT_SOURCE = 'svg, button, .katex, .mermaid, .katex-block, [contenteditable="false"]';
+
+/** The text nodes of `root` that come from the source. @param {Element} root */
+function mdTexts(root) {
+  return document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, (node) =>
+    node instanceof Element ? (node.matches(MD_NOT_SOURCE) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP) : NodeFilter.FILTER_ACCEPT);
+}
+
+/** @param {Text} node @param {number} at */
+function mdCharBox(node, at) {
+  const range = document.createRange();
+  range.setStart(node, at);
+  range.setEnd(node, at + 1);
+  return mdCharRect(range);
+}
+
+/** The first character of a block in a line that is at least half below the top `y` of the view, when the block starts above it. @param {Element} block @param {number} y @returns {{ node: Text, at: number, top: number } | null} */
+function mdTopChar(block, y) {
+  if (block.getBoundingClientRect().top >= y - 1) return null;
+  const walk = mdTexts(block);
+  const range = document.createRange();
+  for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+    if (!(node instanceof Text) || !/\S/.test(node.data)) continue;
+    range.selectNodeContents(node);
+    if (range.getBoundingClientRect().bottom <= y) continue;
+    let lo = 0;
+    let hi = node.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const box = mdCharBox(node, mid);
+      if (!box || box.top + box.bottom <= 2 * y) lo = mid + 1; // a line break has no box
+      else hi = mid;
+    }
+    while (lo < node.length && /\s/.test(node.data[lo])) lo++;
+    const box = lo < node.length ? mdCharBox(node, lo) : null;
+    if (box) return { node, at: lo, top: box.top };
+  }
+  return null;
+}
+
+/**
+ * The characters of the Preview from an element of mdPosList to the next one, paired with the source.
+ * @param {{ line: number, el: HTMLElement }} from
+ */
+function mdPreviewPairs(from) {
+  const list = mdPosList();
+  const next = list[list.indexOf(from) + 1];
+  const start = mdwOffsetOfLine(mdState.source, from.line);
+  const text = mdState.source.slice(start, next ? mdwOffsetOfLine(mdState.source, next.line) : undefined);
+  /** @type {string[]} */
+  const chars = [];
+  /** @type {[Text, number][]} */
+  const at = [];
+  const walk = mdTexts(/** @type {HTMLElement} */ (mdState.article));
+  walk.currentNode = from.el;
+  for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+    if (next && !(next.el.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_PRECEDING)) break;
+    if (!(node instanceof Text)) continue;
+    for (let i = 0; i < node.length; i++) {
+      if (/\s/.test(node.data[i])) continue;
+      chars.push(node.data[i]);
+      at.push([node, i]);
+    }
+  }
+  return { at, offsets: mdPairText(mdSeenText(text, from.el.tagName === 'PRE'), chars).map((o) => o + start) };
+}
+
+/** See mdx.spot: of the Preview. A table and a code block are known by their lines (mdLineAtTop). @returns {MdTopSpot | null} */
+function mdPreviewTopSpot() {
+  const { view, article } = mdState;
+  if (!view || !article || view.hidden || view.scrollTop <= 0) return null;
+  const blocks = Array.from(article.children);
+  const y = view.getBoundingClientRect().top;
+  const block = blocks[mdFirstVisibleBlock(view, blocks)];
+  const top = block ? mdTopChar(block, y) : null;
+  if (!top || top.top - y > view.clientHeight / 2) return null;
+  const lines = top.node.parentElement?.closest('pre, tr[data-source-line]');
+  if (lines && !lines.parentElement?.closest('blockquote, li')) return null;
+  const list = mdPosList();
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid].el.compareDocumentPosition(top.node) & Node.DOCUMENT_POSITION_FOLLOWING) lo = mid + 1;
+    else hi = mid;
+  }
+  const from = list[lo - 1];
+  if (!from) return null;
+  const { at, offsets } = mdPreviewPairs(from);
+  const index = at.findIndex(([node, i]) => node === top.node && i >= top.at);
+  if (index < 0) return null;
+  const line = mdwLineOfOffset(mdState.source, offsets[index]);
+  return { line, ch: offsets[index] - mdwOffsetOfLine(mdState.source, line), off: (top.top - y) / mdCssZoom(article) };
+}
+
+/** The Preview shows the text of a place `off` px below the top. False when it is not inside a text. @param {MdSpot} spot @param {number} off */
+function mdPreviewShowSpot({ line, ch }, off) {
+  const { view } = mdState;
+  const from = mdPosAt(line);
+  if (!view || !from) return false;
+  const { at, offsets } = mdPreviewPairs(from);
+  const offset = mdwOffsetOfLine(mdState.source, line) + ch;
+  const index = offsets.findIndex((o) => o >= offset);
+  const [node, i] = at[index] ?? [];
+  const box = node && i !== undefined ? mdCharBox(node, i) : null;
+  const anchor = node?.parentElement;
+  if (!box || !anchor) return false;
+  mdKeepScroll(view, mdState.scroll, anchor, off - (box.top - anchor.getBoundingClientRect().top), null);
+  return true;
+}
+
+/** See mdx.spot: of Edit. @returns {MdTopSpot | null} */
+function mdwTopSpot() {
+  const scroller = mdFrame?.wysiwyg;
+  if (!scroller || scroller.scrollTop <= 0) return null;
+  const view = mdwView();
+  const y = scroller.getBoundingClientRect().top;
+  const block = mdwBlockDom().find(({ dom }) => dom && dom.getBoundingClientRect().bottom > y);
+  if (!block?.dom || /^(table|code_block)$/.test(view.state.doc.nodeAt(block.pos)?.type.name ?? '')) return null;
+  const top = mdTopChar(block.dom, y);
+  const spot = top && top.top - y <= scroller.clientHeight / 2 ? mdwSpotOf(view.posAtDOM(top.node, top.at)) : null;
+  return top && spot && { ...spot, off: (top.top - y) / mdCssZoom(block.dom) };
+}
+
 /** The place the Preview shows; it has no caret of its own, so the one of the last editor goes along. @returns {MdSourcePlace} */
 function mdPreviewPlace() {
   const { view } = mdState;
   if (!view || view.hidden || view.scrollTop <= 0) return { top: null, caret: mdx.caret };
+  const spot = mdPreviewTopSpot();
+  if (spot && spot.off < 40) return { top: { line: spot.line, ch: spot.ch }, caret: mdx.caret };
   const at = mdLineAtTop();
   const line = Math.floor(at);
   return { top: { line, ch: Math.floor((at - line) * mdSourceLine(line).length) }, caret: mdx.caret };
@@ -25781,6 +25982,7 @@ function mdPreviewToSpot(top) {
   const line = top.line + top.ch / (mdSourceLine(top.line).length || 1);
   const rect = at.el.getBoundingClientRect();
   const code = mdCodeLines(at.el, mdFirstCodeLine(at));
+  if (!code && !at.el.closest('tr[data-source-line]') && (top.line > at.line || top.ch > 0) && mdPreviewShowSpot(top, 2)) return;
   let down = 0;
   if (code && top.line >= code.first) down = code.top(top.line) - rect.top;
   else {
@@ -26094,12 +26296,13 @@ function mdLineGo(line) {
 }
 
 /** @param {Extract<HostMessage, { type: 'mdLinkReport' }>} msg */
-function mdOnLinkReport({ broken, checked, web, skipped, problem }) {
+function mdOnLinkReport({ broken, checked, web, skipped, late, problem }) {
   const many = (/** @type {number} */ n, /** @type {string} */ what) => `${n} ${what}${n === 1 ? '' : 's'}`;
   const said = [
-    problem ?? (!checked && !broken.length ? 'There is no link to a file or a heading.' : broken.length ? `${many(broken.length, 'broken link')} of ${checked}.` : checked === 1 ? 'The link is right.' : `All ${checked} links are right.`),
+    problem ?? (!checked && !broken.length ? (late ? '' : 'There is no link to a file or a heading.') : broken.length ? `${many(broken.length, 'broken link')} of ${checked}.` : checked === 1 ? 'The link is right.' : `All ${checked} links are right.`),
     web ? `${many(web, 'web link')} not checked: FileStudio does not go online.` : '',
     skipped ? `${many(skipped, 'other link')} not checked.` : '',
+    late ? `${many(late, 'link')} not checked: the ${late === 1 ? 'place' : 'places'} did not answer in time.` : '',
   ].filter(Boolean).join(' ');
   const list = h('ul', { class: 'md-box-list' }, broken.map(({ line, href, picture, why }) =>
     h('li', null, h('button', { class: 'md-broken', type: 'button', title: `Go to line ${line + 1}`, onclick: () => mdLineGo(line) }, h('span', { class: 'md-broken-href' }, href), h('span', { class: 'md-broken-why' }, `Line ${line + 1}, ${picture ? 'picture' : 'link'}: ${why}`))),
@@ -26247,6 +26450,14 @@ function mdCopiedCells(html) {
   /** @type {string[][]} */
   let rows = [];
   const all = [...table.rows]; // hidden ones too: a merged cell counts them
+  const gone = (/** @type {HTMLElement | undefined} */ el) => el?.style.display === 'none';
+  /** Hidden columns: by their <col>, or because all their own cells are hidden. @type {boolean[]} */
+  const away = [];
+  for (const col of table.querySelectorAll('col')) away.push(...Array(Math.min(col.span, 1000)).fill(gone(col) || col.getAttribute('width') === '0'));
+  /** @type {boolean[]} */
+  const seen = [];
+  /** @type {boolean[]} */
+  const unseen = [];
   let covered = 0;
   for (const [r, row] of all.entries()) {
     const cells = (rows[r] ??= []);
@@ -26259,10 +26470,18 @@ function mdCopiedCells(html) {
       const down = Math.min(cell.rowSpan || 1, all.length - r);
       const wide = Math.min(cell.colSpan, 1000);
       if ((covered += down * wide) > 1_000_000) return []; // too many, before they are built
-      for (let y = 0; y < down; y++) for (let x = 0; x < wide; x++) (rows[r + y] ??= [])[c + x] = x || y ? '' : text;
+      (gone(cell) ? unseen : seen)[c] = true;
+      // In the first place that is not hidden
+      const top = Math.max(0, all.slice(r, r + down).findIndex((el) => !gone(el)));
+      let left = 0;
+      while (left < wide && away[c + left]) left++;
+      for (let y = 0; y < down; y++) for (let x = 0; x < wide; x++) (rows[r + y] ??= [])[c + x] = x === left % wide && y === top ? text : '';
     }
   }
-  rows = rows.filter((_, r) => all[r].style.display !== 'none');
+  rows = rows.filter((_, r) => !gone(all[r])).map((row) => {
+    const shown = Array.from(row, (text) => text ?? '').filter((_, c) => !away[c] && (seen[c] || !unseen[c]));
+    return shown.length ? shown : row;
+  });
   while (rows.length && !rows[rows.length - 1].some(Boolean)) rows.pop();
   const cols = Math.max(0, ...rows.map((row) => row.length));
   return rows.length * cols > 1 ? rows.map((row) => Array.from({ length: cols }, (_, c) => row[c] ?? '')) : null;

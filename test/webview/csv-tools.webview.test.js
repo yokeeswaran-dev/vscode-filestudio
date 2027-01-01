@@ -289,6 +289,100 @@ H.suite('csv: filter, sort by several columns, facts, save a copy (0.2.5)', ({ t
     });
   });
 
+  /** @param {string[]} keys the last one with Ctrl */
+  const ctrl = async (view, key) => {
+    await view.page.keyboard.down('Control');
+    await view.page.keyboard.press(key);
+    await view.page.keyboard.up('Control');
+    await view.settle();
+  };
+  /** Ctrl+V needs the real clipboard: the paste event gets what the grid copied last. */
+  const pasteText = (view, text) => view.eval((t) => {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', t);
+    document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, text).then(() => view.settle());
+
+  test('V9 cut and paste moves the cells as one edit; the dashed border goes; Escape and another edit end the cut', (h) => {
+    const host = realHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.ready();
+      await g.goto('A2');
+      await p.keyboard.down('Shift');
+      await p.keyboard.press('ArrowDown');
+      await p.keyboard.up('Shift');
+      await ctrl(view, 'KeyX');
+      assert.match(await status(view), /^Cut A2:A3\. Select the new place/);
+      await g.goto('E5');
+      await pasteText(view, 'pear\napple');
+      assert.equal(host.document.getText(), 'name,qty,note\n,3,red\n,12,yellow\ncherry,7,red\napple,5,brown\n'.replace('cherry,7,red\napple,5,brown\n', 'cherry,7,red\napple,5,brown,,pear\n,,,,apple\n'));
+      assert.match(await status(view), /Moved the cells to E5:E6/);
+      assert.deepEqual(host.sent.filter((m) => m.type === 'edit').map((m) => m.intent.kind), ['moveCells']);
+      assert.equal(await view.eval(() => document.querySelector('.fv-namebox').value), 'E5:E6');
+      // after the move the same text pastes as a copy
+      await g.goto('F1');
+      await pasteText(view, 'pear\napple');
+      assert.equal(host.sent.filter((m) => m.type === 'edit').at(-1).intent.kind, 'setCells');
+      // Escape: a copy only
+      await g.goto('B2');
+      await ctrl(view, 'KeyX');
+      await p.keyboard.press('Escape');
+      await g.goto('G1');
+      await pasteText(view, '3');
+      assert.match(host.document.getText(), /\n,3,red/);
+    });
+  });
+
+  test('V10 cut from the menu; rows that a filter hides are not moved', (h) => {
+    const host = realHost();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await rightClick(view, 1, 2);
+      await pick(view, 'Filter…');
+      await view.eval(() => document.querySelector('.fv-filter-item input[data-value="red"]').click());
+      await view.page.keyboard.press('Enter');
+      await view.settle();
+      await rightClick(view, 2, 0);
+      assert.ok((await labels(view)).includes('Cut'));
+      await pick(view, 'Cut');
+      assert.match(await status(view), /^Cut A3\./);
+      await g.goto('D1');
+      await pasteText(view, 'apple');
+      assert.match(host.document.getText(), /^name,qty,note,apple\npear,3,red\n,12,yellow\n/);
+      await g.goto('A3');
+      await view.page.keyboard.down('Shift');
+      for (const key of ['ArrowRight', 'ArrowDown']) await view.page.keyboard.press(key);
+      await view.page.keyboard.up('Shift');
+      const text = host.document.getText();
+      await ctrl(view, 'KeyX');
+      await g.goto('F5');
+      await pasteText(view, '\t12\napple\t5');
+      assert.match(await status(view), /rows hidden by the filter/);
+      assert.equal(host.document.getText(), text);
+    });
+  });
+
+  test('V11 values typed fast below and beside the data: the table grows and none is lost', (h) => {
+    const host = realHost('a\nb\n');
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const p = view.page;
+      await g.goto('A3');
+      for (const key of ['KeyC', 'KeyD', 'KeyE', 'KeyF', 'KeyG']) {
+        await p.keyboard.press(key);
+        await p.keyboard.press('Enter');
+      }
+      await p.keyboard.press('KeyH');
+      await p.keyboard.press('Tab');
+      await p.keyboard.press('KeyI');
+      await p.keyboard.press('Enter');
+      for (let i = 0; i < 100 && !/i/.test(host.document.getText()); i++) await view.after(50);
+      assert.equal(host.document.getText(), 'a\nb\nc\nd\ne\nf\ng\nh,i\n');
+    });
+  });
+
   test('V8 a long file: Ctrl+Down goes over an empty cell in a hidden row', (h) => {
     const lines = Array.from({ length: 40000 }, (_, i) => `${i === 30000 ? '' : i},${i > 29000 && i < 31000 ? 'b' : 'a'}`);
     const host = realHost('n,kind\n' + lines.join('\n') + '\n');

@@ -211,7 +211,8 @@ test('cut: what is refused, with the reason; nothing changes', async () => {
   for (const bad of [{ from: undefined }, { from: rg(0, 0, -1, 0) }, { r: -1 }, { c: 16384 }, { sheetId: 7 }]) {
     assert.equal(host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 1, intent: { ...cut(rg(0, 0), 1, 1), ...bad } }, 'sheet').ok, false, JSON.stringify(bad));
   }
-  assert.equal(host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 1, intent: cut(rg(0, 0), 1, 1, 'csv') }, 'csv').ok, false);
+  assert.equal(host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 1, intent: cut(rg(0, 0), 1, 1, 'csv') }, 'csv').ok, true);
+  assert.equal(host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 1, intent: cut(rg(0, 0), -1, 1, 'csv') }, 'csv').ok, false);
 });
 
 // ===== data validation =====

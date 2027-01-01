@@ -250,6 +250,41 @@ test('mdCheckLinks: an address that Windows reads as another computer is never a
   }
 });
 
+test('mdCheckLinks: a place that does not answer does not hold the report; another drive is not asked', async () => {
+  const opened = await openMd('slow/a.md', '# A\n\n[1](b.md) [2](dead/x.md) [3](dead/y.md#z) [4](no.md)\n\n<a href="file:///q:/share/x.md">5</a>\n<a href="Q:\\share\\x.md">6</a>\n');
+  fs.writeFileSync(path.join(opened.dir, 'b.md'), '# Two\n');
+  const real = vscode.workspace.fs;
+  const asked = [];
+  vscode.workspace.fs = { ...real, stat: (uri) => (asked.push(uri.path), uri.path.includes('dead') ? new Promise(() => {}) : real.stat(uri)), readFile: (uri) => real.readFile(uri) };
+  const was = { ...host.mdLinkTuning };
+  if (host.mdLinkTuning) Object.assign(host.mdLinkTuning, { askMs: 60, totalMs: 1000 });
+  try {
+    const r = await ask(opened, { type: 'mdCheckLinks' }, 'mdLinkReport');
+    assert.deepEqual([r.broken.map((b) => b.href), r.checked, r.late, r.skipped], [['no.md'], 2, 2, 2]);
+    assert.deepEqual(asked.filter((p) => /^\/?q:/i.test(p)), []);
+  } finally {
+    vscode.workspace.fs = real;
+    if (host.mdLinkTuning) Object.assign(host.mdLinkTuning, was);
+  }
+});
+
+test('mdCheckLinks: the whole check ends after its time, with what it knows', async () => {
+  const opened = await openMd('slow2/a.md', `[0](no.md)\n\n${Array.from({ length: 400 }, (_, i) => `[x](dead/${i}.md)`).join('\n\n')}\n`);
+  const real = vscode.workspace.fs;
+  let asked = 0;
+  vscode.workspace.fs = { ...real, stat: (uri) => (uri.path.includes('dead') ? (asked++, new Promise(() => {})) : real.stat(uri)) };
+  const was = { ...host.mdLinkTuning };
+  if (host.mdLinkTuning) Object.assign(host.mdLinkTuning, { askMs: 60, totalMs: 150 });
+  try {
+    const r = await ask(opened, { type: 'mdCheckLinks' }, 'mdLinkReport');
+    assert.deepEqual([r.broken.length, r.checked, r.late], [1, 1, 400]);
+    assert.ok(asked < 200, String(asked));
+  } finally {
+    vscode.workspace.fs = real;
+    if (host.mdLinkTuning) Object.assign(host.mdLinkTuning, was);
+  }
+});
+
 test('mdFrontSave: one edit; an old version and a file that cannot be edited are refused', async () => {
   const opened = await openMd('front/a.md', '---\ntitle: a\n---\n\n# T\n');
   const { version, fields } = await ask(opened, { type: 'mdFront' }, 'mdFrontFields');
@@ -295,6 +330,26 @@ test('save as HTML: a second one can start while the message of the first one is
   } finally {
     opened.end();
   }
+});
+
+test('save as HTML: links still lead to their files when the HTML file is saved in another folder', async () => {
+  const text = '# A\n';
+  const hrefs = ['b.md', 'sub/c%20d.md#two', '../up.md?x=1&amp;y=2', 'sub/', '#a', 'https://example.invalid/b.md', 'mailto:a@example.invalid', '//example.invalid/b', './b.md', '%23x.md'];
+  const save = async (to) => {
+    const opened = await openMd('book/docs/a.md', text);
+    T.reset();
+    T.saveDialog.answer = () => vscode.Uri.file(path.join(opened.dir, to));
+    fs.mkdirSync(path.dirname(path.join(opened.dir, to)), { recursive: true });
+    opened.panel.send({ type: 'mdExport' });
+    const m = await waitFor(() => lastOf(opened.panel, 'mdExportRender'), 3000, 'the request');
+    opened.panel.send({ type: 'mdExported', id: m.id, html: hrefs.map((h) => `<a href="${h}">x</a>`).join('') });
+    await waitFor(() => callsOf('info').length, 3000, 'the file');
+    return [...fs.readFileSync(path.join(opened.dir, to), 'utf8').matchAll(/<a href="([^"]*)"/g)].map((x) => x[1]);
+  };
+  assert.deepEqual(await save('a.html'), hrefs);
+  const web = hrefs.slice(4, 8);
+  assert.deepEqual(await save('../out/deep/a.html'), ['../../docs/b.md', '../../docs/sub/c%20d.md#two', '../../up.md?x=1&amp;y=2', '../../docs/sub/', ...web, '../../docs/b.md', '../../docs/%23x.md']);
+  assert.deepEqual(await save('sub/a.html'), ['../b.md', 'c%20d.md#two', '../../up.md?x=1&amp;y=2', './', ...web, '../b.md', '../%23x.md']);
 });
 
 test('save as HTML: a file that was closed, or a page that was loaded again, ends it at once', async () => {

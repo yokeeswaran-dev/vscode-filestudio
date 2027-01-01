@@ -54,6 +54,30 @@ suite('CSV and Markdown tools: menu to file (0.2.5, real VS Code)', () => {
     h.assertNoLogProblems(h.logSince(mark), 'sort and save a copy');
   });
 
+  test('CSV: cut and paste moves the cells; one undo brings them back', async () => {
+    const mark = h.logMark();
+    const before = 'name,qty\r\nb,1\r\na,2\r\n';
+    const uri = make('zz-cut.csv', before);
+    await h.openWith(uri);
+    const v = await gridDriver();
+    await v.cell('A', 2);
+    await v.press('Shift+ArrowDown');
+    await v.press('Control+x');
+    await h.waitFor(() => v.eval(() => /^Cut A2:A3/.test(document.querySelector('.fv-status-msg')?.textContent ?? '')), { message: 'the cut' });
+    await v.cell('D', 2);
+    await v.press('Control+v');
+    const document = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
+    const after = 'name,qty\r\n,1,,b\r\n,2,,a\r\n';
+    await h.waitFor(() => document.getText() === after, { message: 'the moved cells' });
+    await v.press('Control+z');
+    await h.waitFor(() => document.getText() === before, { message: 'undo' });
+    await v.press('Control+y');
+    await h.waitFor(() => document.getText() === after, { message: 'redo' });
+    await v.press('Control+s');
+    await h.waitFor(() => h.readBytes('zz-cut.csv').toString() === after, { message: 'the saved file' });
+    h.assertNoLogProblems(h.logSince(mark), 'cut and paste');
+  });
+
   test('Markdown: a callout from the Insert menu is saved; More, Save as HTML writes the page', async () => {
     const mark = h.logMark();
     const uri = make('zz-menu.md', '# Plan\n\nText.\n');

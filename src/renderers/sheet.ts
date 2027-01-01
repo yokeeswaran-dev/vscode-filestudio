@@ -13481,6 +13481,18 @@ function planFill(m: WorkbookModel, i: Extract<EditIntent, { kind: 'fill' }>): P
 /** A date with the name of its month (30-Jan-2026, March 5): its last number is a year or a day, which cannot count up alone. */
 const CSV_MONTH_DATE_RE = new RegExp(`^(\\d{1,2}[ -])?(${[...FILL_LISTS.month, ...FILL_LISTS.mon].join('|')})[ .,-]+\\d`, 'i');
 
+/** Cut and paste in a delimited text, as the cells it writes: the old cells get empty, then the new ones their values (they can overlap). */
+export function csvMoveCells(rows: readonly (readonly string[])[], i: Pick<Extract<EditIntent, { kind: 'moveCells' }>, 'from' | 'r' | 'c'>): [r: number, c: number, text: string][] {
+  const { from } = i;
+  const height = from.r1 - from.r0 + 1;
+  const width = from.c1 - from.c0 + 1;
+  if (height * width > 1_000_000) throw new Error('This change is too large (max 1,000,000 cells).');
+  const out: [number, number, string][] = [];
+  for (let r = 0; r < height; r++) for (let c = 0; c < width; c++) out.push([from.r0 + r, from.c0 + c, '']);
+  for (let r = 0; r < height; r++) for (let c = 0; c < width; c++) out.push([i.r + r, i.c + c, rows[from.r0 + r]?.[from.c0 + c] ?? '']);
+  return out;
+}
+
 /** A fill in a delimited text, as the cells it writes. The cells are texts: a plain number and a date (2026-01-30) count up as in Excel. */
 export function csvFillCells(rows: readonly (readonly string[])[], i: Extract<EditIntent, { kind: 'fill' }>): [r: number, c: number, text: string][] {
   const { from, to, mode } = i;
@@ -21236,8 +21248,10 @@ function csvArrangeCols(text: string, idx: CsvIndex, policy: CsvQuotePolicy, lo:
   });
 }
 
-function planCsvFillEmpty(text: string, idx: CsvIndex, policy: CsvQuotePolicy, ranges: readonly Range[], value: string | undefined): CsvTextEdit[] {
+function planCsvFillEmpty(text: string, idx: CsvIndex, policy: CsvQuotePolicy, ranges: readonly Range[], value: string | undefined, hidden: readonly (readonly [number, number])[]): CsvTextEdit[] {
   if (value === '') return [];
+  const unseen = new Uint8Array(idx.count); // rows that a filter hides: neither read nor filled
+  for (const [a, b] of hidden) unseen.fill(1, a, b);
   let width = 0;
   const rows: string[][] = [];
   for (let r = 0; r < idx.count; r++) width = Math.max(width, rows[rows.push(decodeCsvRecord(text, idx, r)) - 1].length);
@@ -21247,8 +21261,9 @@ function planCsvFillEmpty(text: string, idx: CsvIndex, policy: CsvQuotePolicy, r
   for (const g of ranges) {
     for (let c = g.c0; c <= Math.min(g.c1, width - 1); c++) {
       let above = '';
-      for (let r = g.r0 - 1; value === undefined && r > 0 && !above; r--) above = rows[r][c] ?? '';
+      for (let r = g.r0 - 1; value === undefined && r > 0 && !above; r--) above = unseen[r] ? '' : (rows[r][c] ?? '');
       for (let r = g.r0; r <= Math.min(g.r1, idx.count - 1); r++) {
+        if (unseen[r]) continue;
         const now = rows[r][c] ?? '';
         if (now) above = r ? now : '';
         const next = value ?? above;
@@ -21270,7 +21285,7 @@ function planCsvFillEmpty(text: string, idx: CsvIndex, policy: CsvQuotePolicy, r
   return joinCsvEdits(text, edits);
 }
 
-function planCsvTool(text: string, idx: CsvIndex, policy: CsvQuotePolicy, eol: string, op: CsvToolOp): CsvTextEdit[] {
+function planCsvTool(text: string, idx: CsvIndex, policy: CsvQuotePolicy, eol: string, op: CsvToolOp, hidden: readonly (readonly [number, number])[]): CsvTextEdit[] {
   if (idx.collapse && (op.t === 'dupCols' || op.t === 'moveCols' || op.t === 'splitCol' || op.t === 'joinCols' || op.t === 'number')) throw new CsvEditBlocked('spaceColumns', CSV_SPACE_TOOL_TEXT);
   const span = (from: number, count: number): number[] => Array.from({ length: count }, (_, k) => from + k);
   switch (op.t) {
@@ -21329,7 +21344,7 @@ function planCsvTool(text: string, idx: CsvIndex, policy: CsvQuotePolicy, eol: s
       });
     }
     case 'text': {
-      if (op.how === 'fill') return planCsvFillEmpty(text, idx, policy, op.ranges, op.value === undefined ? undefined : csvEolValue(op.value, eol));
+      if (op.how === 'fill') return planCsvFillEmpty(text, idx, policy, op.ranges, op.value === undefined ? undefined : csvEolValue(op.value, eol), hidden);
       const { how } = op;
       return planCsvClear(text, idx, policy, op.ranges, (v) => (how === 'trim' ? v.trim() : how === 'upper' ? v.toUpperCase() : v.toLowerCase()));
     }
@@ -21400,9 +21415,9 @@ function csvMakesSepLine(text: string, edits: readonly CsvTextEdit[]): boolean {
  * document.getText() with its pinned index: sorted, non-overlapping, for ONE WorkspaceEdit. `eol` = document.eol (new
  * records and line breaks inside values). Throws CsvEditBlocked (§8.5: a quote never closed, column insert/delete in
  * a space-separated file, a result over 50 MB) or a plain Error (a kind that is not a CSV edit, bad numbers, an
- * invalid find pattern); nothing is changed then.
+ * invalid find pattern); nothing is changed then. `hidden`: the rows [first, end) that the filter of the panel hides.
  */
-export function planCsvEdit(text: string, idx: CsvIndex, policy: CsvQuotePolicy, eol: '\n' | '\r\n', i: EditIntent): CsvTextEdit[] {
+export function planCsvEdit(text: string, idx: CsvIndex, policy: CsvQuotePolicy, eol: '\n' | '\r\n', i: EditIntent, hidden: readonly (readonly [number, number])[] = []): CsvTextEdit[] {
   if (idx.unclosedQuoteRecord >= 0) {
     throw new CsvEditBlocked(
       'unclosedQuote',
@@ -21436,7 +21451,7 @@ export function planCsvEdit(text: string, idx: CsvIndex, policy: CsvQuotePolicy,
       edits = planCsvReplaceAll(text, idx, policy, eol, i.query, i.replace);
       break;
     case 'csvTool':
-      edits = planCsvTool(text, idx, policy, eol, i.op);
+      edits = planCsvTool(text, idx, policy, eol, i.op, hidden);
       break;
     default:
       throw new Error(`CSV edit: '${i.kind}' is not available for delimited text`);

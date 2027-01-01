@@ -62,3 +62,12 @@ test('an SVG: words in its texts are no attributes; a real attribute is found be
   for (const s of ['<text>set onclick="go"</text>', '<text>one = "1" javascript: x</text>', '<!-- onload="x" --><path d="M0 0"/>', '<text a="1>2">on="x"</text>']) assert.equal(ok(s), true, s);
   for (const s of ['<g onload="x"/>', "<g a='>' onload='x'/>", '<g a=">" onload="x"/>', "<!-- ' --><g a=\"'>\" onload=\"x\"/>", '<![CDATA[<!--]]><g onload="x"/><![CDATA[-->]]>', '<?a <!-- ?><g onload="x"/><!-- -->', '<a href="javascript:x"/>', '<text>a</text><script/>', '<g a="\n>"\nonload\n=\n"x"/>', '<g onload="x"']) assert.equal(ok(s), false, s);
 });
+
+test('a link for an HTML file in another folder: relative, or the whole address on another drive', () => {
+  const link = (from, to) => X.mdLinkFrom(from, to);
+  assert.equal(link('/c:/a/out/x.html', '/c:/a/docs/b c.md'), '../docs/b%20c.md');
+  assert.equal(link('/C:/a/x.html', '/c:/a/b:c.md'), 'b%3Ac.md');
+  assert.equal(link('/a/x.html', '/a/'), './');
+  assert.equal(link('/a/x.html', '/b/c/'), '../b/c/');
+  assert.equal(link('/d:/x.html', '/c:/a/b.md'), undefined);
+});
