@@ -11,6 +11,7 @@
 // ===== IMPORTS =====
 
 import { randomUUID } from 'node:crypto';
+import { userInfo } from 'node:os';
 import JSZip from 'jszip';
 import { SaxesParser } from 'saxes';
 import type {
@@ -110,6 +111,8 @@ export interface PptxSlideInfo {
   /** Slide hidden in the presentation (<p:sld show="0">). Still shown in the viewer, marked as hidden. */
   hidden: boolean;
   hasNotes: boolean;
+  /** Number of comments and answers, when there are some. */
+  comments?: number;
   /**
    * (v0.2.0 integration, additive) Package part of the slide ('ppt/slides/slide3.xml'). A link to another slide names
    * this part ('slide3.xml'); the part number is not the deck position when slides were reordered. Missing when the
@@ -133,6 +136,21 @@ export interface PptxDeckMeta {
   lossy: string[];
 }
 
+/** A comment on a slide. */
+export interface PptxComment {
+  /** Stable in the file ('0:3' or a GUID). */
+  id: string;
+  author: string;
+  /** ISO date; without a zone it is the local time of the author. '' = not in the file. */
+  date: string;
+  text: string;
+  /** Marked as resolved. */
+  done?: true;
+  /** Why its text cannot be changed here. */
+  fixed?: string;
+  replies: PptxComment[];
+}
+
 /** A section: the slides from `start` to the start of the next one (none: it is empty). */
 export interface PptxSection {
   id: string;
@@ -150,6 +168,8 @@ export interface PptxSlide {
   elements: PptxElement[];
   /** Speaker notes as plain text ('' when none). */
   notes: string;
+  /** Missing: none. In the editor they come from the read {kind:'comments'}. */
+  comments?: PptxComment[];
 }
 
 /** A parsed deck (renderPptx). A valid deck may have no slides (slideCount 0). */
@@ -472,6 +492,7 @@ interface SlidePart {
   pictureLooks?: Map<string, Partial<PictureLook>>;
   /** Frames pptxtojson draws nothing for (OLE objects, linked pictures), shown as a picture or a labelled box. */
   frames?: FramePlaceholder[];
+  comments?: PptxComment[];
 }
 
 /** A frame pptxtojson skips, drawn as its preview picture or as a labelled box. Units are points. */
@@ -607,6 +628,7 @@ class OutlineReader {
   readonly fonts = new Set<string>();
   private readonly layouts = new Map<string, LayoutInfo>();
   private readonly masters = new Set<string>();
+  private commentAuthors?: Promise<CommentAuthors>;
 
   constructor(private readonly pkg: PptxPackage) {}
 
@@ -629,7 +651,6 @@ class OutlineReader {
     for (const i of order) parts[i] = await this.readSlide(parsedOrder[i]);
 
     if (this.pkg.names.some((name) => /^ppt\/vbaProject\.bin$/i.test(name))) this.lossy.add(LOSSY.macros);
-    if (this.pkg.names.some((name) => /^ppt\/comments\/[^/]+\.xml$/i.test(name))) this.lossy.add(LOSSY.comments);
     const sections = await this.readSections(order.map((i) => parsedOrder[i]));
     return { parts, order, names: parsedOrder, sections, fonts: [...new Set([...this.themeFonts, ...this.fonts])], lossy: this.lossy };
   }
@@ -671,7 +692,23 @@ class OutlineReader {
       links: shapeLinks(xml, rels),
       pictureLooks: pictureLooks(xml),
       frames: await this.readFrames(xml, rels),
+      comments: await this.readComments(rels),
     };
+  }
+
+  private async readComments(rels: Relationship[]): Promise<PptxComment[]> {
+    const out: PptxComment[] = [];
+    for (const rel of rels) {
+      if (rel.type !== 'comments' || rel.external) continue;
+      this.commentAuthors ??= (async () => {
+        const parts = (await this.pkg.rels('ppt/presentation.xml')).filter((r) => AUTHOR_RELS.includes(r.type) && !r.external);
+        return readAuthors(await Promise.all(parts.map(async (r) => (await this.pkg.text(r.target)) ?? '')));
+      })();
+      const found = readComments((await this.pkg.text(rel.target)) ?? '', await this.commentAuthors);
+      if (found) out.push(...found.list);
+      else this.lossy.add(LOSSY.comments);
+    }
+    return out;
   }
 
   /** The slide's charts (frames anywhere on the slide, groups included) by frame id. */
@@ -1252,6 +1289,7 @@ function normaliseSlide(raw: PjSlide, index: number, part: SlidePart, ctx: Norma
     background: normaliseBackground(raw.fill, ctx),
     elements: [...layoutElements, ...elements],
     notes: part.notes,
+    ...(part.comments?.length ? { comments: part.comments } : {}),
   };
 }
 
@@ -1269,6 +1307,7 @@ function buildDocument(outline: DeckOutline, parsed: ParsedDeck, missing: Readon
     const part = (aligned && outline.parts[i]) || NO_PART;
     const info: PptxSlideInfo = { index, title: part.title, hidden: part.hidden, hasNotes: part.notes.trim() !== '' };
     if (aligned && outline.names[i]) info.part = outline.names[i];
+    if (part.comments?.length) info.comments = countComments(part.comments);
     return info;
   });
 
@@ -2285,6 +2324,11 @@ export type PptxEditOp =
   | ({ kind: 'link'; from?: PptxTextPos; to?: PptxTextPos; text?: string; link: PptxLink | null } & PptxTextTarget & PptxBasedOn)
   /** The whole speaker notes as plain text ('\n' = paragraph, '\v' = line break; U+FFFC = a locked piece that must stay). */
   | ({ kind: 'notes'; slide: string; text: string } & PptxBasedOn)
+  | { kind: 'commentAdd'; slide: string; text: string; author: string }
+  | { kind: 'commentReply'; slide: string; comment: string; text: string; author: string }
+  | { kind: 'commentEdit'; slide: string; comment: string; text: string }
+  /** A comment goes with its answers. */
+  | { kind: 'commentDelete'; slide: string; comment: string }
   /** A new slide after `after` (null = first), with a layout of the deck (missing: a content layout like the slide before). */
   | { kind: 'slideAdd'; after: string | null; layout?: string }
   | { kind: 'slideDuplicate'; slides: string[] }
@@ -2304,6 +2348,8 @@ export type PptxEditOp =
   /** null = all sections. `slides`: with its slides; else they go to the section before it (or behind it). */
   | { kind: 'sectionDelete'; section: string | null; slides: boolean }
   | { kind: 'slideHide'; slides: string[]; hidden: boolean }
+  /** Points. `scale`: everything gets as much larger or smaller as the slide; else it keeps its size. Both ways it stands in the middle. */
+  | { kind: 'slideSize'; width: number; height: number; scale: boolean }
   /** null = the background of the layout. */
   | { kind: 'slideBackground'; slides: string[]; color: PptxColor | null }
   | { kind: 'geometry'; slide: string; items: PptxGeometry[] }
@@ -2367,6 +2413,8 @@ export interface PptxEditSlide {
   title: string;
   hidden: boolean;
   hasNotes: boolean;
+  /** Number of comments and answers, when there are some. */
+  comments?: number;
   layout: string;
   /** Why the content of this slide cannot be edited (it can still be moved, hidden and deleted). */
   locked?: string;
@@ -2395,6 +2443,8 @@ export interface PptxSourceView {
 }
 
 export interface PptxEditChange {
+  /** The size of the slides in points, when it changed. */
+  size?: { width: number; height: number };
   /** The layouts, when they changed. */
   layouts?: PptxEditModel['layouts'];
   /** The whole slide list, when it (or a title, hidden or notes flag) changed. */
@@ -2405,6 +2455,8 @@ export interface PptxEditChange {
   touched: string[];
   /** Slides whose speaker notes changed. */
   notes: string[];
+  /** Slides whose comments changed. */
+  comments?: string[];
   /** Shapes the action was about (new shapes of an insert / duplicate): what to select. */
   select?: { slide: string; shapes: string[] };
 }
@@ -4260,8 +4312,8 @@ function parseFindQuery(o: OpReader): PptxFindQuery {
 }
 
 const PPTX_OPS: ReadonlyArray<PptxEditOp['kind']> = [
-  'text', 'format', 'paragraph', 'link', 'notes',
-  'slideAdd', 'slideDuplicate', 'slideImport', 'slideDelete', 'slideMove', 'slideHide', 'slideBackground',
+  'text', 'format', 'paragraph', 'link', 'notes', 'commentAdd', 'commentReply', 'commentEdit', 'commentDelete',
+  'slideAdd', 'slideDuplicate', 'slideImport', 'slideDelete', 'slideMove', 'slideHide', 'slideBackground', 'slideSize',
   'sectionAdd', 'sectionRename', 'sectionMove', 'sectionDelete',
   'geometry', 'shapeDelete', 'shapeDuplicate', 'shapeOrder', 'shapeInsert', 'pictureInsert', 'pictureReplace', 'altText', 'shapeStyle',
   'tableCreate', 'tableInsert', 'tableDelete', 'tableMerge', 'tableSplit', 'cellStyle', 'textAnchor', 'shapePaste', 'shapeGroup', 'shapeUngroup', 'pictureCrop', 'chartEdit', 'replaceAll',
@@ -4269,6 +4321,8 @@ const PPTX_OPS: ReadonlyArray<PptxEditOp['kind']> = [
 const ANCHORS = { top: 't', middle: 'ctr', bottom: 'b' } as const;
 const DASHES: readonly PptxDash[] = ['solid', 'sysDot', 'sysDash', 'dash', 'dashDot', 'lgDash', 'lgDashDotDot'];
 const LINE_ENDS: readonly PptxLineEnd[] = ['none', 'triangle', 'arrow', 'stealth', 'diamond', 'oval'];
+/** Sides of a slide in points: 1 to 56 inches (as in PowerPoint). */
+const [MIN_SLIDE, MAX_SLIDE] = [72, 4032];
 /** The most rows or columns of a new table (as in PowerPoint). */
 const MAX_TABLE_SIDE = 75;
 /** The least part of a picture that stays when it is cropped. */
@@ -4322,6 +4376,12 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
     if (!name || /[\n\v\t]/.test(name)) throw new EngineRefusal('invalid', 'A section needs a name of one line.');
     return name;
   };
+  const commentText = (): string => {
+    const text = o.text('text', MAX_COMMENT).replace(/\v/g, '\n').trim();
+    if (!text) throw new EngineRefusal('invalid', 'The comment has no text.');
+    return text;
+  };
+  const author = (): string => o.text('author', 255).replace(/\s+/g, ' ').trim() || 'Author';
   switch (kind) {
     case 'text':
       if (o.has('at')) return defined({ kind, ...parseTarget(o), at: o.choice('at', ['end', 'all']), text: noObject(o.text('text')) });
@@ -4341,6 +4401,14 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
     }
     case 'notes':
       return defined({ kind, slide: slide(), text: o.text('text'), was: was() });
+    case 'commentAdd':
+      return { kind, slide: slide(), text: commentText(), author: author() };
+    case 'commentReply':
+      return { kind, slide: slide(), comment: o.string('comment', 64), text: commentText(), author: author() };
+    case 'commentEdit':
+      return { kind, slide: slide(), comment: o.string('comment', 64), text: commentText() };
+    case 'commentDelete':
+      return { kind, slide: slide(), comment: o.string('comment', 64) };
     case 'slideAdd':
       return defined({ kind, after: o.nullable('after', () => o.string('after')) ?? null, layout: o.opt('layout', () => o.string('layout')) });
     case 'slideImport':
@@ -4364,6 +4432,8 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
     }
     case 'slideHide':
       return { kind, slides: o.strings('slides'), hidden: o.bool('hidden') };
+    case 'slideSize':
+      return { kind, width: o.number('width', MIN_SLIDE, MAX_SLIDE), height: o.number('height', MIN_SLIDE, MAX_SLIDE), scale: o.bool('scale') };
     case 'slideBackground':
       return { kind, slides: o.strings('slides'), color: o.nullable('color', () => o.color('color')) ?? null };
     case 'geometry':
@@ -5016,10 +5086,11 @@ const NOT_COPIED = 'FileStudio keeps this object as it is. It cannot be copied h
 
 class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   readonly ops = PPTX_OPS;
-  private readonly outlineCache = new Map<string, { xml: string; notes: string; info: { title: string; hidden: boolean; hasNotes: boolean; locked?: string } }>();
+  private readonly outlineCache = new Map<string, { xml: string; notes: string; comments: string; info: { title: string; hidden: boolean; hasNotes: boolean; comments?: number; locked?: string } }>();
   private readonly masterCache = new Map<string, { xml: string; info: MasterInfo; fonts: { major: string; minor: string } }>();
   private lastSlides = '';
   private lastSections = '';
+  private lastSize = '';
   /** What was copied last: the presentation as it was then, so a cut object can still be pasted. `shared`: its pictures that were put back. */
   private clip?: { id: string; parts: DeckParts; slide: string; shapes: string[]; shared: Map<string, string> };
   /** The presentation slides are taken from. */
@@ -5034,6 +5105,13 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     this.original = new DeckParts(parts.zip, parts.baseTexts);
     this.lastSlides = JSON.stringify(this.slideList());
     this.lastSections = JSON.stringify(this.sectionList());
+    this.lastSize = JSON.stringify(this.size());
+  }
+
+  /** The size of the slides in points. */
+  private size(): { width: number; height: number } {
+    const size = attrsAt(this.text(PRESENTATION), kid(this.parts.tree(PRESENTATION), 'p:sldSz'));
+    return { width: (Number(size.cx) || 9144000) / EMU_PER_PT, height: (Number(size.cy) || 6858000) / EMU_PER_PT };
   }
 
   parse(raw: Record<string, unknown>): PptxEditOp {
@@ -5078,16 +5156,13 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   }
 
   model(): PptxEditModel {
-    const xml = this.text(PRESENTATION);
-    const size = attrsAt(xml, kid(this.parts.tree(PRESENTATION), 'p:sldSz'));
     const fonts = new Set<string>();
     const master = this.masters()[0];
     const info = master ? this.master(master) : undefined;
     if (info) for (const face of [info.fonts.major, info.fonts.minor]) if (face) fonts.add(face);
     for (const slide of this.slides()) collectFonts(this.parts.text(slide.part) ?? '', fonts);
     return {
-      width: (Number(size.cx) || 9144000) / EMU_PER_PT,
-      height: (Number(size.cy) || 6858000) / EMU_PER_PT,
+      ...this.size(),
       slides: this.slideList(),
       sections: this.sectionList(),
       layouts: this.layoutList(),
@@ -5111,7 +5186,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
 
   async read(raw: Record<string, unknown>): Promise<unknown> {
     const o = new OpReader(raw);
-    switch (o.choice('kind', ['slide', 'text', 'notes', 'find', 'copy', 'link', 'source', 'sourceSlide', 'sourceClose', 'chart'])) {
+    switch (o.choice('kind', ['slide', 'text', 'notes', 'comments', 'find', 'copy', 'link', 'source', 'sourceSlide', 'sourceClose', 'chart'])) {
       case 'slide':
         return this.slideView(o.string('slide'), new Set(o.has('known') ? o.strings('known') : []));
       case 'text': {
@@ -5121,6 +5196,11 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       }
       case 'notes':
         return { text: this.notesPlain(o.string('slide')) };
+      case 'comments': {
+        const slide = this.slide(o.string('slide')).part;
+        const found = this.commentParts(slide);
+        return { list: found.flatMap((c) => c.found?.list ?? []), me: userName(), ...(found.some((c) => !c.found) ? { unknown: true } : {}) };
+      }
       case 'find':
         return this.find(parseFindQuery(o.object('query')));
       case 'link':
@@ -5187,10 +5267,12 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       const xml = this.parts.text(part) ?? '';
       const notesPart = this.parts.relTarget(part, 'notesSlide');
       const notes = (notesPart && this.parts.text(notesPart)) || '';
+      const comments = this.parts.rels(part).filter((r) => r.type === 'comments' && !r.external).map((r) => this.parts.text(r.target) ?? '').join('\0');
       let hit = this.outlineCache.get(part);
-      if (!hit || hit.xml !== xml || hit.notes !== notes) {
+      if (!hit || hit.xml !== xml || hit.notes !== notes || hit.comments !== comments) {
         const locked = this.slideLock(part);
-        hit = { xml, notes, info: { title: slideTitle(xml), hidden: isHiddenSlide(xml), hasNotes: notesText(notes).trim() !== '', ...(locked ? { locked } : {}) } };
+        const count = comments ? this.commentParts(part).reduce((n, c) => n + countComments(c.found?.list ?? []), 0) : 0;
+        hit = { xml, notes, comments, info: { title: slideTitle(xml), hidden: isHiddenSlide(xml), hasNotes: notesText(notes).trim() !== '', ...(count ? { comments: count } : {}), ...(locked ? { locked } : {}) } };
         this.outlineCache.set(part, hit);
       }
       return { id: part, layout: this.parts.relTarget(part, 'slideLayout') ?? '', ...hit.info };
@@ -5520,6 +5602,18 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       case 'notes':
         this.setNotes(op.slide, op.was === undefined ? op.text : mergeText(op.was, this.notesPlain(op.slide), op.text));
         return { label: 'Edit Notes' };
+      case 'commentAdd':
+        this.addComment(op.slide, op.author, op.text);
+        return { label: 'Add Comment' };
+      case 'commentReply':
+        this.addComment(op.slide, op.author, op.text, op.comment);
+        return { label: 'Answer Comment' };
+      case 'commentEdit':
+        this.editComment(op.slide, op.comment, op.text);
+        return { label: 'Change Comment' };
+      case 'commentDelete':
+        this.deleteComment(op.slide, op.comment);
+        return { label: 'Delete Comment' };
       case 'slideAdd':
         return { label: 'Add Slide', select: { slide: this.addSlide(op.after, op.layout), shapes: [] } };
       case 'slideDuplicate':
@@ -5555,6 +5649,9 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
           if (isHiddenSlide(xml) !== op.hidden) this.parts.set(slide, splice(xml, [{ start: root.start, end: root.openEnd, text: withAttrs(xml.slice(root.start, root.openEnd), { show: op.hidden ? 0 : null }) }]));
         }
         return { label: op.hidden ? 'Hide Slide' : 'Show Slide' };
+      case 'slideSize':
+        this.resizeSlides(op);
+        return { label: 'Slide Size' };
       case 'slideBackground':
         for (const slide of op.slides) this.setBackground(slide, op.color);
         return { label: 'Slide Background' };
@@ -5890,6 +5987,155 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     const next = after ? root.kids[root.kids.indexOf(after) + 1] : root.kids[0];
     this.parts.set(PRESENTATION, splice(xml, [insertInto(xml, root, `<p:notesMasterIdLst><p:notesMasterId r:id="${rid}"/></p:notesMasterIdLst>`, next)]));
     return part;
+  }
+
+  // ----- comments -----
+
+  /** The comment parts of a slide. `found` is missing for a form FileStudio does not know. */
+  private commentParts(slide: string): Array<{ part: string; rel: string; xml: string; found?: FoundComments }> {
+    const rels = this.parts.rels(slide).filter((r) => r.type === 'comments' && !r.external && this.parts.has(r.target));
+    if (rels.length === 0) return [];
+    const authors = readAuthors(this.parts.rels(PRESENTATION).filter((r) => AUTHOR_RELS.includes(r.type) && !r.external).map((r) => this.parts.text(r.target) ?? ''));
+    return rels.map((rel) => {
+      const xml = this.parts.text(rel.target) ?? '';
+      const found = readComments(xml, authors);
+      return { part: this.parts.realName(rel.target), rel: rel.id, xml, ...(found ? { found } : {}) };
+    });
+  }
+
+  private comment(slide: string, id: string): { part: string; rel: string; xml: string; found: FoundComments; entry: CommentEntry } {
+    this.slide(slide);
+    for (const c of this.commentParts(slide)) {
+      const entry = c.found?.entries.get(id);
+      if (entry) return { ...c, found: c.found!, entry };
+    }
+    throw blocked('This comment is not on the slide any more. Nothing was changed.');
+  }
+
+  /** In the form the slide has already, else the one of the presentation, else the old one. */
+  private addComment(slide: string, name: string, text: string, answerTo?: string): void {
+    const { id: slideId } = this.slide(slide);
+    const to = answerTo === undefined ? undefined : this.comment(slide, answerTo);
+    const mine = this.commentParts(slide);
+    if (!to && mine.some((c) => !c.found)) throw blocked(UNKNOWN_COMMENTS);
+    const target = to ?? mine[0];
+    const modern = target ? target.found!.modern : this.modernComments();
+    const author = this.commentAuthor(name, modern);
+    if (modern) {
+      const body = `<p188:txBody xmlns:a="${PML_NAMESPACES.a}"><a:bodyPr/><a:lstStyle/>${modernParagraphs(text)}</p188:txBody>`;
+      const head = `id="${newGuid()}" authorId="${escAttr(author.id)}" created="${new Date().toISOString().slice(0, -1)}"`;
+      if (to) {
+        const { thread } = to.entry;
+        const list = thread.kids.find((k) => k.name.endsWith(':replyLst'));
+        const reply = `<p188:reply ${head}>${body}</p188:reply>`;
+        const before = thread.kids.find((k) => /:(?:txBody|extLst)$/.test(k.name));
+        this.parts.set(to.part, splice(to.xml, [list ? insertInto(to.xml, list, reply) : insertInto(to.xml, thread, `<p188:replyLst>${reply}</p188:replyLst>`, before)]));
+        return;
+      }
+      const part = target?.part ?? this.addModernPart(slide);
+      const creation = [...walkNodes(this.parts.tree(slide))].map((n) => (n.name.endsWith(':creationId') ? attrsAt(this.text(slide), n).val : undefined)).find((v) => /^\d+$/.test(v ?? '')) ?? '0';
+      this.putComment(part, `<p188:cm ${head}><pc:sldMkLst xmlns:pc="http://schemas.microsoft.com/office/powerpoint/2013/main/command"><pc:docMk/><pc:sldMk cId="${creation}" sldId="${escAttr(slideId)}"/></pc:sldMkLst>${body}</p188:cm>`);
+      return;
+    }
+    const now = new Date();
+    const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, -1);
+    const thread = to && [...to.found.entries.values()].find((e) => e.thread === to.entry.thread)!;
+    const [authorId, idx] = thread?.comment.id.split(':') ?? [];
+    const parent = thread ? `<p15:parentCm authorId="${authorId}" idx="${idx}"/>` : '';
+    // Beside the other ones, as the marks in PowerPoint must not cover each other. An answer stands at its comment.
+    const step = 10 + 136 * ((target?.found?.list.length ?? 0) % 20);
+    const place = to ? attrsAt(to.xml, kid(to.entry.thread, 'p:pos')) : { x: String(step), y: String(step) };
+    const cm = `<p:cm authorId="${author.id}" dt="${local}" idx="${author.next}"><p:pos x="${escAttr(place.x ?? '10')}" y="${escAttr(place.y ?? '10')}"/><p:text>${escText(text)}</p:text><p:extLst><p:ext uri="{C676402C-5697-4E1C-873F-D02D1690AC5C}">` +
+      `<p15:threadingInfo xmlns:p15="http://schemas.microsoft.com/office/powerpoint/2012/main" timeZoneBias="${now.getTimezoneOffset()}">${parent}</p15:threadingInfo></p:ext></p:extLst></p:cm>`;
+    let part = target?.part;
+    if (!part) {
+      part = this.parts.freshName('ppt/comments/comment1.xml');
+      this.parts.add(part, `${XML_HEAD}<p:cmLst ${PML_ROOT_ATTRS}></p:cmLst>`, `${PML_TYPE}comments+xml`);
+      this.parts.addRel(slide, 'comments', part);
+    }
+    this.putComment(part, cm);
+  }
+
+  private putComment(part: string, cm: string): void {
+    const xml = this.text(part);
+    const root = this.parts.tree(part);
+    this.parts.set(part, splice(xml, [insertInto(xml, root, cm, root.kids.find((k) => k.name.endsWith(':extLst')))]));
+  }
+
+  /** Does this presentation have the comments of Microsoft 365? */
+  private modernComments(): boolean {
+    return this.slides().some((s) => this.parts.rels(s.part).some((r) => r.type === 'comments' && /<(?:\w+:)?cmLst\b[^>]*\/powerpoint\/2018\/8\/main"/.test(this.parts.text(r.target) ?? ''))) || this.parts.relTarget(PRESENTATION, 'authors') !== undefined;
+  }
+
+  private addModernPart(slide: string): string {
+    this.edit(slide);
+    const part = this.parts.freshName('ppt/comments/modernComment1.xml');
+    this.parts.add(part, `${XML_HEAD}<p188:cmLst xmlns:a="${PML_NAMESPACES.a}" xmlns:r="${REL_NS}" xmlns:p188="${MODERN_COMMENTS}"></p188:cmLst>`, 'application/vnd.ms-powerpoint.comments+xml');
+    const rid = this.parts.addRel(slide, `${MODERN_RELS}/comments`, part);
+    const xml = this.text(slide);
+    const root = this.parts.tree(slide);
+    const ext = `<p:ext uri="{6950BFC3-D8DA-4A85-94F7-54DA5524770B}"><p188:commentRel xmlns:p188="${MODERN_COMMENTS}" r:id="${rid}"/></p:ext>`;
+    const list = kid(root, 'p:extLst');
+    this.parts.set(slide, splice(xml, [list ? insertInto(xml, list, ext) : insertInto(xml, root, `<p:extLst>${ext}</p:extLst>`)]));
+    return part;
+  }
+
+  /** The author `name` in the list of authors. `next`: the number of the next comment (old form), which is taken. */
+  private commentAuthor(name: string, modern: boolean): { id: string; next: number } {
+    const initials = name.split(' ').map((w) => Array.from(w)[0] ?? '').slice(0, 4).join('').toUpperCase();
+    let part = this.parts.relTarget(PRESENTATION, modern ? 'authors' : 'commentAuthors');
+    if (!part) {
+      part = modern ? 'ppt/authors.xml' : 'ppt/commentAuthors.xml';
+      if (this.parts.has(part)) part = this.parts.freshName(part);
+      const root = modern ? `p188:authorLst xmlns:a="${PML_NAMESPACES.a}" xmlns:r="${REL_NS}" xmlns:p188="${MODERN_COMMENTS}"` : `p:cmAuthorLst ${PML_ROOT_ATTRS}`;
+      this.parts.add(part, `${XML_HEAD}<${root}></${root.split(' ')[0]}>`, modern ? 'application/vnd.ms-powerpoint.authors+xml' : `${PML_TYPE}commentAuthors+xml`);
+      this.parts.addRel(PRESENTATION, modern ? `${MODERN_RELS}/authors` : 'commentAuthors', part);
+    }
+    const xml = this.text(part);
+    const root = this.parts.tree(part);
+    if (root.name !== (modern ? 'p188:authorLst' : 'p:cmAuthorLst')) throw blocked(UNKNOWN_COMMENTS);
+    const known = root.kids.find((k) => /:(?:cmA|a)uthor$/.test(k.name) && attrsAt(xml, k).name === name);
+    if (modern) {
+      const id = (known && attrsAt(xml, known).id) ?? newGuid();
+      if (!known) this.parts.set(part, splice(xml, [insertInto(xml, root, `<p188:author id="${id}" name="${escAttr(name)}" initials="${escAttr(initials)}" userId="${escAttr(name)}" providerId="None"/>`)]));
+      return { id, next: 0 };
+    }
+    // (A damaged list can lack an author or a number that is used.)
+    const used = this.slides().flatMap((s) => this.commentParts(s.part)).flatMap((c) => (c.found && !c.found.modern ? [...c.found.entries.keys()] : [])).map((id) => id.split(':').map(Number));
+    const id = known ? attrsAt(xml, known).id ?? '' : String(Math.max(-1, ...root.kids.map((k) => Number(attrsAt(xml, k).id) || 0), ...used.map(([a]) => a || 0)) + 1);
+    if (!/^\d+$/.test(id)) throw blocked('The list of authors in this file is damaged. Use another name.');
+    const next = Math.max(Number(known && attrsAt(xml, known).lastIdx) || 0, ...used.filter(([a]) => a === Number(id)).map(([, idx]) => idx || 0)) + 1;
+    this.parts.set(part, splice(xml, [known
+      ? { start: known.start, end: known.openEnd, text: withAttrs(xml.slice(known.start, known.openEnd), { lastIdx: next }) }
+      : insertInto(xml, root, `<p:cmAuthor id="${id}" name="${escAttr(name)}" initials="${escAttr(initials)}" lastIdx="${next}" clrIdx="${id}"/>`)]));
+    return { id, next };
+  }
+
+  private editComment(slide: string, id: string, text: string): void {
+    const { part, xml, entry } = this.comment(slide, id);
+    if (entry.comment.fixed) throw blocked(entry.comment.fixed);
+    if (entry.comment.text === text) return;
+    const { body } = entry;
+    if (body?.name !== 'p:text') {
+      const old = body!.kids.filter((k) => k.name === 'a:p');
+      this.parts.set(part, splice(xml, old.length > 0 ? [{ start: old[0].start, end: old[old.length - 1].end, text: modernParagraphs(text) }] : [insertInto(xml, body!, modernParagraphs(text))]));
+    } else this.parts.set(part, splice(xml, [{ start: body.start, end: body.end, text: `<p:text>${escText(text)}</p:text>` }]));
+  }
+
+  private deleteComment(slide: string, id: string): void {
+    const { part, rel, xml, found, entry } = this.comment(slide, id);
+    const gone = entry.node === entry.thread ? [...found.entries.values()].filter((e) => e.thread === entry.thread && (e === entry || !found.modern)) : [entry];
+    const nodes = gone.map(({ node }) => (node.parent?.name.endsWith(':replyLst') && node.parent.kids.length === 1 ? node.parent : node));
+    if (found.list.length > 1 || entry.node !== entry.thread) return this.parts.set(part, splice(xml, nodes.map((n) => ({ start: n.start, end: n.end, text: '' }))));
+    // The last one goes with its part.
+    const slideXml = this.text(slide);
+    const marks = [...walkNodes(this.parts.tree(slide))].filter((n) => n.name.endsWith(':commentRel') && attrsAt(slideXml, n)['r:id'] === rel).map((n) => n.parent!);
+    if (marks.length > 0) {
+      const next = splice(slideXml, marks.map((n) => (n.parent?.kids.length === 1 ? n.parent : n)).map((n) => ({ start: n.start, end: n.end, text: '' })));
+      this.parts.set(slide, next);
+    }
+    this.parts.removeRels(slide, new Set([rel]));
+    this.parts.dropUnreachable(new Set([part.toLowerCase()]));
   }
 
   // ----- slides -----
@@ -6405,6 +6651,95 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   }
 
   // ----- objects -----
+
+  private resizeSlides(op: Extract<PptxEditOp, { kind: 'slideSize' }>): void {
+    const { parts } = this;
+    const old = this.size();
+    const from = { cx: Math.round(old.width * EMU_PER_PT), cy: Math.round(old.height * EMU_PER_PT) };
+    const to = { cx: Math.round(op.width * EMU_PER_PT), cy: Math.round(op.height * EMU_PER_PT) };
+    if (from.cx === to.cx && from.cy === to.cy) return;
+    const scale = op.scale ? Math.min(to.cx / from.cx, to.cy / from.cy) : 1;
+    const m: Resize = { from, to, scale, dx: (to.cx - from.cx * scale) / 2, dy: (to.cy - from.cy * scale) / 2 };
+    const resize = (part: string, kind: ResizeKind): void => parts.set(part, resizedPart(this.text(part), parts.tree(part), m, kind));
+    const deck = this.slides();
+    deck.forEach(({ part }, i) => {
+      if (this.slideLock(part)) throw blocked(`Slide ${i + 1} is damaged or written in a way FileStudio cannot edit. The slide size was not changed.`);
+    });
+    const masters = this.masters();
+    const layouts = this.layouts().map((l) => l.part);
+    for (const [list, name] of [[masters, 'p:sldMaster'], [layouts, 'p:sldLayout']] as const) {
+      for (const part of list) if (!isKnownPml(this.text(part), name, parts.tree(part))) throw blocked('A layout of this presentation is written in a way FileStudio cannot edit. The slide size was not changed.');
+    }
+    for (const { part } of deck) resize(part, 'slide');
+    for (const part of layouts) resize(part, 'layout');
+    for (const part of masters) resize(part, 'master');
+    for (const name of parts.names()) {
+      const kind = /^ppt\/diagrams\/drawing[^/]*\.xml$/i.test(name) ? 'drawing' : /^ppt\/charts\/chart[^/]*\.xml$/i.test(name) ? 'chart' : undefined;
+      if (kind && scale !== 1 && parts.text(name) !== undefined) resize(name, kind);
+      if (/^ppt\/notes(?:Masters|Slides)\/[^/]+\.xml$/i.test(name)) this.resizeNotesPicture(name, to.cx / to.cy);
+    }
+    for (const { part } of deck) {
+      for (const c of this.commentParts(part)) {
+        if (!c.found || c.found.modern) continue;
+        const places = [...c.found.entries.values()].flatMap((e) => kid(e.node, 'p:pos') ?? []);
+        this.parts.set(c.part, splice(c.xml, places.map((n) => {
+          const a = attrsAt(c.xml, n);
+          const at = (v: string | undefined, d: number): number => Math.round((Number(v) || 0) * scale + d / (914400 / 576));
+          return { start: n.start, end: n.openEnd, text: withAttrs(c.xml.slice(n.start, n.openEnd), { x: at(a.x, m.dx), y: at(a.y, m.dy) }) };
+        })));
+      }
+    }
+    if (scale !== 1) this.resizeDefaultText(m);
+    const xml = this.text(PRESENTATION);
+    const root = parts.tree(PRESENTATION);
+    const node = kid(root, 'p:sldSz');
+    const set = { ...to, type: to.cx === 9144000 && to.cy === 6858000 ? 'screen4x3' : null };
+    parts.set(PRESENTATION, splice(xml, [node
+      ? { start: node.start, end: node.openEnd, text: withAttrs(xml.slice(node.start, node.openEnd), set) }
+      : insertInto(xml, root, withAttrs('<p:sldSz/>', set), kid(root, 'p:notesSz'))]));
+  }
+
+  /** Text without a size anywhere has the one of the presentation, which is 18 points when it is not written. */
+  private resizeDefaultText(m: Resize): void {
+    let xml = this.text(PRESENTATION);
+    const old = kid(this.parts.tree(PRESENTATION), 'p:defaultTextStyle');
+    if (old) this.parts.set(PRESENTATION, (xml = resizedPart(xml, old, m, 'chart')));
+    const root = this.parts.tree(PRESENTATION);
+    const node = kid(root, 'p:defaultTextStyle');
+    const el = new XEl(node ? src(xml, node) : '<p:defaultTextStyle/>');
+    const order = ['a:defPPr', ...Array.from({ length: 9 }, (_v, i) => `a:lvl${i + 1}pPr`), 'a:extLst'];
+    for (const name of order.slice(1, 10)) {
+      const level = new XEl(el.get(name) ?? `<${name}/>`);
+      const run = new XEl(level.get('a:defRPr') ?? '<a:defRPr/>');
+      if (attrsOf(run.open).sz !== undefined) continue;
+      run.attrs({ sz: Math.round(1800 * m.scale) });
+      el.remove(name).add(level.remove('a:defRPr').add(run.toString(), PPR_ORDER).toString(), order);
+    }
+    const after = root.kids.find((k) => k.name === 'p:modifyVerifier' || k.name === 'p:extLst');
+    this.declarePrefixes(PRESENTATION);
+    if (!node) return this.parts.set(PRESENTATION, splice(xml, [insertInto(xml, root, el.toString(), after)]));
+    this.parts.set(PRESENTATION, splice(xml, [{ start: node.start, end: node.end, text: el.toString() }]));
+  }
+
+  /** The picture of the slide on a notes page keeps its height and gets the shape of the slide. */
+  private resizeNotesPicture(part: string, ratio: number): void {
+    const xml = this.parts.text(part);
+    let tree: XNode | undefined;
+    try {
+      tree = xml === undefined ? undefined : path(this.parts.tree(part), 'p:cSld', 'p:spTree');
+    } catch {
+      // damaged: it stays as it is
+    }
+    const page = Number(attrsAt(this.text(PRESENTATION), kid(this.parts.tree(PRESENTATION), 'p:notesSz')).cx) || 6858000;
+    for (const node of tree?.kids ?? []) {
+      const box = node.name === 'p:sp' && attrsAt(xml!, placeholderOf(node)).type === 'sldImg' ? readBox(xml!, xfrmOf(node)) : undefined;
+      if (!box) continue;
+      const w = Math.min(box.h * ratio, page * 0.8);
+      const h = w / ratio;
+      this.parts.set(part, splice(xml!, writeBox(xml!, node, { ...box, x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h })));
+      return;
+    }
+  }
 
   private setGeometry(op: Extract<PptxEditOp, { kind: 'geometry' }>): void {
     if (new Set(op.items.map((i) => i.shape)).size !== op.items.length) throw invalid('items');
@@ -7326,6 +7661,8 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
         ? deck.filter((s) => names.has((this.parts.relTarget(s.part, 'notesSlide') ?? '').toLowerCase()) || names.has(relsOf(s.part).toLowerCase())).map((s) => s.part)
         : [],
     };
+    const comments = deck.filter((s) => names.has(relsOf(s.part).toLowerCase()) || this.parts.rels(s.part).some((r) => r.type === 'comments' && names.has(r.target.toLowerCase()))).map((s) => s.part);
+    if (comments.length > 0) change.comments = comments;
     if ([...names].some((n) => n.startsWith('ppt/slidemasters/'))) change.layouts = this.layoutList();
     const slides = this.slideList();
     const text = JSON.stringify(slides);
@@ -7338,6 +7675,13 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     if (sectionText !== this.lastSections) {
       this.lastSections = sectionText;
       change.sections = sections;
+    }
+    const size = this.size();
+    const sizeText = JSON.stringify(size);
+    if (sizeText !== this.lastSize) {
+      this.lastSize = sizeText;
+      change.size = size;
+      change.touched = deck.map((s) => s.part); // also those that only show their layout
     }
     const { select } = undo;
     if (select && deck.some((s) => s.part === select.slide)) {
@@ -7428,6 +7772,221 @@ function notesMasterXml(): string {
     '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>' +
     `<p:notesStyle>${levels}</p:notesStyle></p:notesMaster>`
   );
+}
+
+// ----- comments: two forms, the old one (PowerPoint 2007 - 2019) and the one of Microsoft 365 -----
+
+const MAX_COMMENT = 20_000;
+const MODERN_COMMENTS = 'http://schemas.microsoft.com/office/powerpoint/2018/8/main';
+const MODERN_RELS = 'http://schemas.microsoft.com/office/2018/10/relationships';
+const AUTHOR_RELS: readonly string[] = ['commentAuthors', 'authors'];
+const UNKNOWN_COMMENTS = 'The comments of this slide are written in a way FileStudio does not know. Change them in PowerPoint.';
+const newGuid = (): string => `{${randomUUID().toUpperCase()}}`;
+const userName = (): string => {
+  try {
+    return userInfo().username.replace(/[\x00-\x1f]/g, '').trim() || 'Author';
+  } catch {
+    return 'Author'; // no account name
+  }
+};
+const countComments = (list: readonly PptxComment[]): number => list.reduce((n, c) => n + 1 + countComments(c.replies), 0);
+const modernParagraphs = (text: string): string =>
+  text.split('\n').map((line) => `<a:p>${line ? `<a:r><a:rPr lang="en-US"/><a:t>${escText(line)}</a:t></a:r>` : ''}</a:p>`).join('');
+
+type CommentAuthors = ReadonlyMap<string, string>;
+interface CommentEntry {
+  comment: PptxComment;
+  node: XNode;
+  /** The comment this one answers, or itself. */
+  thread: XNode;
+  /** Where its text is. */
+  body?: XNode;
+}
+interface FoundComments {
+  modern: boolean;
+  list: PptxComment[];
+  entries: Map<string, CommentEntry>;
+}
+
+/** Names of the authors by their ids. */
+function readAuthors(parts: readonly string[]): CommentAuthors {
+  const out = new Map<string, string>();
+  for (const xml of parts) {
+    for (const [tag] of xml.matchAll(/<(?:\w+:)?(?:cmAuthor|author)\s(?:[^>"']|"[^"]*"|'[^']*')*>/g)) {
+      const a = attrsOf(tag);
+      if (a.id) out.set(a.id, a.name ?? '');
+    }
+  }
+  return out;
+}
+
+/** The comments of a part. undefined: damaged, or another form. */
+function readComments(xml: string, authors: CommentAuthors): FoundComments | undefined {
+  let root: XNode;
+  try {
+    root = parseXmlTree(xml);
+  } catch {
+    return undefined;
+  }
+  const modern = root.name === 'p188:cmLst' && attrsAt(xml, root)['xmlns:p188'] === MODERN_COMMENTS;
+  if (!modern && (root.name !== 'p:cmLst' || attrsAt(xml, root)['xmlns:p'] !== PML_NAMESPACES.p)) return undefined;
+  const entries = new Map<string, CommentEntry>();
+  const list: PptxComment[] = [];
+  const add = (id: string, node: XNode, thread: XNode, body: XNode | undefined, text: string, more: Partial<PptxComment>, date: string): PptxComment => {
+    const comment: PptxComment = { id, author: authors.get(attrsAt(xml, node).authorId ?? '') ?? '', date: Number.isNaN(Date.parse(date)) ? '' : date, text, ...more, replies: [] };
+    entries.set(id, { comment, node, thread, ...(body ? { body } : {}) });
+    return comment;
+  };
+  if (modern) {
+    const read = (node: XNode, thread: XNode): PptxComment | undefined => {
+      const a = attrsAt(xml, node);
+      if (!a.id || entries.has(a.id)) return undefined;
+      const body = kid(node, 'p188:txBody');
+      let plain = body !== undefined;
+      const text = (body?.kids ?? []).filter((k) => k.name === 'a:p').map((p) => p.kids.map((k) => {
+        if (k.name === 'a:br') return '\n';
+        if (k.name !== 'a:r' && k.name !== 'a:endParaRPr' && k.name !== 'a:pPr') plain = false;
+        if (kid(k, 'a:rPr')?.kids.some((x) => /^a:hlink/.test(x.name))) plain = false;
+        const t = kid(k, 'a:t');
+        return t ? decodeXml(xml.slice(t.openEnd, t.closeStart)) : '';
+      }).join('')).join('\n');
+      // A task or a mention (@name) has a second place in the file that names the text.
+      if (/mention|task/i.test(src(xml, kid(node, 'p188:extLst')))) plain = false;
+      const created = a.created ?? '';
+      return add(a.id, node, thread, body, text, { ...(a.status === 'resolved' || a.status === 'closed' ? { done: true } : {}), ...(plain ? {} : { fixed: 'This comment holds more than text (a link, a name or a task). Change it in PowerPoint.' }) }, /(?:Z|[+-]\d\d:\d\d)$/.test(created) ? created : `${created}Z`);
+    };
+    for (const node of root.kids) {
+      const comment = node.name === 'p188:cm' ? read(node, node) : undefined;
+      if (!comment) continue;
+      list.push(comment);
+      for (const reply of kid(node, 'p188:replyLst')?.kids ?? []) {
+        const answer = reply.name === 'p188:reply' ? read(reply, node) : undefined;
+        if (answer) comment.replies.push(answer);
+      }
+    }
+    return { modern, list, entries };
+  }
+  const nodes = new Map<string, { node: XNode; parent?: string }>();
+  const key = (node: XNode): string => {
+    const a = attrsAt(xml, node);
+    return `${a.authorId ?? ''}:${a.idx ?? ''}`;
+  };
+  for (const node of root.kids) {
+    if (node.name !== 'p:cm' || nodes.has(key(node))) continue;
+    const parent = [...walkNodes(node)].find((n) => n.name.endsWith(':parentCm'));
+    nodes.set(key(node), { node, ...(parent ? { parent: key(parent) } : {}) });
+  }
+  const rootOf = (id: string): string => {
+    const seen = new Set([id]);
+    for (let at = id; ; ) {
+      const up = nodes.get(at)?.parent;
+      if (up === undefined || !nodes.has(up)) return at;
+      if (seen.has(up)) return id; // a ring
+      seen.add((at = up));
+    }
+  };
+  for (const answers of [false, true]) {
+    for (const [id, { node }] of nodes) {
+      const top = rootOf(id);
+      if ((top !== id) !== answers) continue;
+      const body = kid(node, 'p:text');
+      const comment = add(id, node, nodes.get(top)!.node, body, body ? decodeXml(xml.slice(body.openEnd, body.closeStart)).replace(/\r\n?/g, '\n') : '', body ? {} : { fixed: UNKNOWN_COMMENTS }, attrsAt(xml, node).dt ?? '');
+      if (answers) entries.get(top)!.comment.replies.push(comment);
+      else list.push(comment);
+    }
+  }
+  return { modern, list, entries };
+}
+
+// ----- slide size -----
+
+interface Resize {
+  /** EMU. */
+  from: { cx: number; cy: number };
+  to: { cx: number; cy: number };
+  scale: number;
+  dx: number;
+  dy: number;
+}
+/** drawing: the saved picture of a SmartArt. chart: only the text has a size there. */
+type ResizeKind = 'slide' | 'layout' | 'master' | 'drawing' | 'chart';
+
+/** Attributes with a length, by element; [name, value when it is missing] where the default has to be written. */
+const TEXT_LENGTHS: Record<string, readonly string[]> = {
+  'a:rPr': ['sz', 'spc'],
+  'a:endParaRPr': ['sz', 'spc'],
+  'a:defRPr': ['sz', 'spc'],
+  'a:pPr': ['marL', 'marR', 'indent', 'defTabSz'],
+  ...Object.fromEntries(Array.from({ length: 9 }, (_v, i) => [`a:lvl${i + 1}pPr`, ['marL', 'marR', 'indent', 'defTabSz']])),
+  'a:tab': ['pos'],
+  'a:spcPts': ['val'],
+  'a:buSzPts': ['val'],
+  'a:bodyPr': ['lIns', 'tIns', 'rIns', 'bIns', 'spcCol'],
+  'a:tcPr': ['marL', 'marR', 'marT', 'marB'],
+  'a:gridCol': ['w'],
+  'a:tr': ['h'],
+};
+const BODY_INSETS = { lIns: '91440', tIns: '45720', rIns: '91440', bIns: '45720' };
+const CELL_INSETS = { marL: '91440', marR: '91440', marT: '45720', marB: '45720' };
+
+/** `node` of a part with everything in it at its place on a slide of the new size. */
+function resizedPart(xml: string, node: XNode, m: Resize, kind: ResizeKind): string {
+  const edits: Splice[] = [];
+  const { scale } = m;
+  const set = (n: XNode, attrs: Record<string, string | number>): void => {
+    if (Object.keys(attrs).length > 0) edits.push({ start: n.start, end: n.openEnd, text: withAttrs(xml.slice(n.start, n.openEnd), attrs) });
+  };
+  const scaled = (a: Record<string, string>, names: readonly string[]): Record<string, number> => Object.fromEntries(names.flatMap((name) => {
+    const v = a[name] === undefined || a[name] === '' ? NaN : Number(a[name]);
+    if (!Number.isFinite(v)) return []; // ('1in', as strict files can have it)
+    const next = Math.round(v * scale);
+    return [[name, name === 'sz' ? Math.min(400_000, Math.max(100, next)) : next]];
+  }));
+  const place = (xfrm: XNode, bands: boolean): void => {
+    const [off, ext] = [kid(xfrm, 'a:off'), kid(xfrm, 'a:ext')];
+    const box = readBox(xml, xfrm);
+    if (!off || !ext || !box) return;
+    const [dx, dy] = kind === 'drawing' ? [0, 0] : [m.dx, m.dy];
+    // What goes from edge to edge in a layout (a band, a frame) still does.
+    const side = (at: number, length: number, old: number, now: number, d: number): [number, number] =>
+      (bands && !box.rot && at <= EMU_PER_PT && at + length >= old - EMU_PER_PT ? [at * scale, now + (length - old) * scale] : [at * scale + d, length * scale]);
+    const [x, w] = side(box.x, box.w, m.from.cx, m.to.cx, dx);
+    const [y, h] = side(box.y, box.h, m.from.cy, m.to.cy, dy);
+    set(off, { x: Math.round(x), y: Math.round(y) });
+    set(ext, { cx: Math.round(w), cy: Math.round(h) });
+  };
+  /** `free`: its place is one on the slide, not one in a group. */
+  const visit = (n: XNode, free: boolean, shape: XNode | undefined): void => {
+    if (/xfrm$/i.test(n.name)) {
+      if (free && kind !== 'chart' && !(/:grpSpPr$/.test(n.parent?.name ?? '') && /:spTree$/.test(n.parent?.parent?.name ?? ''))) place(n, (kind === 'layout' || kind === 'master') && shape !== undefined && (shape.name === 'p:sp' || shape.name === 'p:cxnSp'));
+      return;
+    }
+    if (n.name === 'p:animMotion') {
+      const [fx, fy] = [(m.from.cx * scale) / m.to.cx, (m.from.cy * scale) / m.to.cy];
+      const a = attrsAt(xml, n).path;
+      let i = 0;
+      if (a && !a.includes('#')) set(n, { path: a.replace(/-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g, (v) => String(Number((Number(v) * (i++ % 2 ? fy : fx)).toFixed(5)))) });
+      for (const k of n.kids) {
+        const p = attrsAt(xml, k);
+        if (/^p:(?:by|from|to|rCtr)$/.test(k.name) && p.x !== undefined && p.y !== undefined) set(k, { x: Math.round(Number(p.x) * fx), y: Math.round(Number(p.y) * fy) });
+      }
+      for (const k of n.kids) if (k.name === 'p:cBhvr') visit(k, free, shape);
+      return;
+    }
+    const names = scale === 1 ? undefined : TEXT_LENGTHS[n.name];
+    if (names) {
+      // (A placeholder takes its margins from the layout or master.)
+      const inCell = n.parent?.parent?.name === 'a:tc';
+      const own = kind !== 'chart' && shape && /:sp$/.test(shape.name) && (kind === 'master' || kind === 'drawing' || !placeholderOf(shape));
+      const base = n.name === 'a:tcPr' ? CELL_INSETS : n.name === 'a:bodyPr' && own && !inCell ? BODY_INSETS : {};
+      set(n, scaled({ ...base, ...attrsAt(xml, n) }, names));
+    }
+    if (n.name === 'a:tc' && scale !== 1 && !kid(n, 'a:tcPr')) edits.push(insertInto(xml, n, withAttrs('<a:tcPr/>', scaled(CELL_INSETS, TEXT_LENGTHS['a:tcPr'])), kid(n, 'a:extLst')));
+    const inShape = /:(?:sp|cxnSp|pic|graphicFrame|contentPart|grpSp)$/.test(n.name) ? n : shape;
+    for (const k of n.kids) visit(k, free && (!/:grpSp$/.test(n.name) || /:grpSpPr$/.test(k.name)), inShape);
+  };
+  visit(node, true, undefined);
+  return splice(xml, edits);
 }
 
 const SECTION_EXT = '{521415D9-36F7-43E2-AB2F-B90AF26B5E84}';

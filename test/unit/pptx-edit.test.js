@@ -1856,3 +1856,233 @@ test('random edits: every state can be saved and read back, undo of everything g
     assert.deepEqual(doc.meta.slides.map((s) => s.part), d.engine.model().slides.map((s) => s.id));
   }
 });
+
+// ----- comments -----
+
+const MODERN = 'http://schemas.microsoft.com/office/powerpoint/2018/8/main';
+/** sample.pptx with a comment of Microsoft 365 and an answer on slide 1, as PowerPoint writes them. */
+const modernDeck = (text = '<a:p><a:r><a:rPr lang="en-US"/><a:t>First</a:t></a:r></a:p>') =>
+  patched(async (zip, change) => {
+    const head = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\r\n`;
+    const ns = `xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p188="${MODERN}"`;
+    zip.file('ppt/authors.xml', `${head}<p188:authorLst ${ns}><p188:author id="{11111111-2222-3333-4444-555555555555}" name="Ann &amp; Co" initials="AC" userId="S::ann@example.com::1" providerId="AD"/></p188:authorLst>`);
+    const body = (x) => `<p188:txBody><a:bodyPr/><a:lstStyle/>${x}</p188:txBody>`;
+    zip.file('ppt/comments/modernComment_100_0.xml', `${head}<p188:cmLst ${ns}><p188:cm id="{AAAAAAAA-0000-0000-0000-000000000001}" authorId="{11111111-2222-3333-4444-555555555555}" status="resolved" created="2026-05-04T10:11:12.345">` +
+      '<pc:sldMkLst xmlns:pc="http://schemas.microsoft.com/office/powerpoint/2013/main/command"><pc:docMk/><pc:sldMk cId="0" sldId="256"/></pc:sldMkLst>' +
+      `<p188:replyLst><p188:reply id="{AAAAAAAA-0000-0000-0000-000000000002}" authorId="{11111111-2222-3333-4444-555555555555}" created="2026-05-05T10:11:12.345">${body('<a:p><a:r><a:rPr lang="en-US"/><a:t>An answer</a:t></a:r></a:p>')}</p188:reply></p188:replyLst>${body(text)}</p188:cm></p188:cmLst>`);
+    await change('[Content_Types].xml', (x) => x.replace('</Types>', '<Override PartName="/ppt/authors.xml" ContentType="application/vnd.ms-powerpoint.authors+xml"/><Override PartName="/ppt/comments/modernComment_100_0.xml" ContentType="application/vnd.ms-powerpoint.comments+xml"/></Types>'));
+    await change('ppt/_rels/presentation.xml.rels', (x) => x.replace('</Relationships>', '<Relationship Id="rId900" Type="http://schemas.microsoft.com/office/2018/10/relationships/authors" Target="authors.xml"/></Relationships>'));
+    await change('ppt/slides/_rels/slide1.xml.rels', (x) => x.replace('</Relationships>', '<Relationship Id="rId900" Type="http://schemas.microsoft.com/office/2018/10/relationships/comments" Target="../comments/modernComment_100_0.xml"/></Relationships>'));
+    await change('ppt/slides/slide1.xml', (x) => x.replace('</p:sld>', `<p:extLst><p:ext uri="{6950BFC3-D8DA-4A85-94F7-54DA5524770B}"><p188:commentRel xmlns:p188="${MODERN}" r:id="rId900"/></p:ext></p:extLst></p:sld>`));
+  });
+const commentsOf = async (d, slide) => (await d.engine.read({ kind: 'comments', slide })).list;
+const short = (list) => list.map((c) => [c.author, c.text, ...c.replies.map((r) => [r.author, r.text])]);
+
+test('comments: the first one of a presentation, an answer, a change, a delete; the old form with its authors', async () => {
+  const base = sample('sample.pptx');
+  const d = await deck(base);
+  const [slide, other] = d.slides;
+  assert.deepEqual(await commentsOf(d, slide), []);
+  let change = await d.op({ kind: 'commentAdd', slide, text: '  Is this <right> & "final"?\r\nSecond line ', author: 'Ann Lee' });
+  assert.deepEqual(change.comments, [slide]);
+  assert.deepEqual(change.touched, [], 'the slide looks the same');
+  assert.equal(change.slides[0].comments, 1);
+  const [first] = await commentsOf(d, slide);
+  assert.equal(first.text, 'Is this <right> & "final"?\nSecond line');
+  assert.ok(Math.abs(Date.parse(first.date) - Date.now()) < 60_000, 'its time is the local one');
+  await d.op({ kind: 'commentReply', slide, comment: first.id, text: 'Yes', author: 'Bob' });
+  await d.op({ kind: 'commentAdd', slide: other, text: 'Other slide', author: 'Ann Lee' });
+  await d.op({ kind: 'commentAdd', slide, text: 'Two', author: 'Bob' });
+  // An answer to an answer belongs to the same comment.
+  await d.op({ kind: 'commentReply', slide, comment: (await commentsOf(d, slide))[0].replies[0].id, text: 'Thanks', author: 'Ann Lee' });
+  assert.deepEqual(short(await commentsOf(d, slide)), [['Ann Lee', first.text, ['Bob', 'Yes'], ['Ann Lee', 'Thanks']], ['Bob', 'Two']]);
+  const authors = await d.part('ppt/commentAuthors.xml');
+  assert.deepEqual([...authors.matchAll(/<p:cmAuthor id="(\d)" name="([^"]+)" initials="(\w+)" lastIdx="(\d)" clrIdx="\d"\/>/g)].map((m) => m.slice(1)), [['0', 'Ann Lee', 'AL', '3'], ['1', 'Bob', 'B', '2']]);
+  const xml = await d.part('ppt/comments/comment1.xml');
+  assert.match(xml, /<p:cm authorId="1" dt="[\d\-T:.]+" idx="1"><p:pos x="10" y="10"\/><p:text>Yes<\/p:text><p:extLst><p:ext uri="\{C676402C-5697-4E1C-873F-D02D1690AC5C\}"><p15:threadingInfo [^>]*timeZoneBias="-?\d+"><p15:parentCm authorId="0" idx="1"\/>/);
+  const types = await d.part('[Content_Types].xml');
+  assert.match(types, /\/ppt\/commentAuthors\.xml" ContentType="application\/vnd\.openxmlformats-officedocument\.presentationml\.commentAuthors\+xml"/);
+  assert.match(types, /\/ppt\/comments\/comment1\.xml" ContentType="application\/vnd\.openxmlformats-officedocument\.presentationml\.comments\+xml"/);
+  change = await d.op({ kind: 'commentEdit', slide, comment: first.id, text: 'Changed' });
+  assert.deepEqual(change.comments, [slide]);
+  assert.equal(await d.op({ kind: 'commentEdit', slide, comment: first.id, text: 'Changed' }), null, 'no step without a change');
+  const built = await d.roundTrip();
+  assertOthersIdentical(base, built);
+  // The Preview and a new editor see the same.
+  const preview = await renderPptx(built.bytes);
+  assert.deepEqual(short(preview.getSlide(0).comments), [['Ann Lee', 'Changed', ['Bob', 'Yes'], ['Ann Lee', 'Thanks']], ['Bob', 'Two']]);
+  assert.deepEqual(preview.meta.slides.slice(0, 3).map((s) => s.comments), [4, 1, undefined]);
+  assert.equal(preview.meta.lossy.includes('Comments'), false);
+  const again = await deck(built.bytes);
+  assert.deepEqual(await commentsOf(again, slide), await commentsOf(d, slide));
+  // A comment goes with its answers, the last one with its part.
+  await again.op({ kind: 'commentDelete', slide, comment: first.id });
+  assert.deepEqual(short(await commentsOf(again, slide)), [['Bob', 'Two']]);
+  change = await again.op({ kind: 'commentDelete', slide, comment: (await commentsOf(again, slide))[0].id });
+  assert.deepEqual([change.comments, change.slides[0].comments], [[slide], undefined]);
+  assert.equal(await again.part('ppt/comments/comment1.xml'), null);
+  assert.doesNotMatch(await again.part(`ppt/slides/_rels/${path.basename(slide)}.rels`), /comments/);
+  await again.roundTrip();
+  // A number is not used again.
+  await again.op({ kind: 'commentAdd', slide, text: 'New', author: 'Bob' });
+  assert.equal((await commentsOf(again, slide))[0].id, '1:3');
+});
+
+test('comments of Microsoft 365: read, answered, changed and added in their own form', async () => {
+  const base = await modernDeck();
+  const d = await deck(base);
+  const [slide, other] = d.slides;
+  const list = await commentsOf(d, slide);
+  assert.deepEqual(short(list), [['Ann & Co', 'First', ['Ann & Co', 'An answer']]]);
+  assert.deepEqual([list[0].done, list[0].date], [true, '2026-05-04T10:11:12.345Z']);
+  assert.equal((await renderPptx(base)).meta.slides[0].comments, 2);
+  await d.op({ kind: 'commentEdit', slide, comment: list[0].id, text: 'Line 1\n\n<3>' });
+  await d.op({ kind: 'commentReply', slide, comment: list[0].id, text: 'Mine', author: 'Me Too' });
+  await d.op({ kind: 'commentAdd', slide, text: 'Third', author: 'Ann & Co' });
+  const change = await d.op({ kind: 'commentAdd', slide: other, text: 'On slide 2', author: 'Me Too' });
+  assert.deepEqual(change.comments, [other]);
+  assert.deepEqual(short(await commentsOf(d, slide)), [['Ann & Co', 'Line 1\n\n<3>', ['Ann & Co', 'An answer'], ['Me Too', 'Mine']], ['Ann & Co', 'Third']]);
+  const xml = await d.part('ppt/comments/modernComment_100_0.xml');
+  assert.match(xml, /status="resolved" created="2026-05-04T10:11:12\.345"><pc:sldMkLst /, 'what is not changed stays as it was');
+  assert.match(xml, /<p188:cm id="\{[0-9A-F-]{36}\}" authorId="\{11111111-2222-3333-4444-555555555555\}" created="[\d\-T:.]+"><pc:sldMkLst xmlns:pc="[^"]+"><pc:docMk\/><pc:sldMk cId="\d+" sldId="256"\/><\/pc:sldMkLst><p188:txBody/);
+  assert.equal((await d.part('ppt/authors.xml')).split('<p188:author ').length, 3);
+  assert.equal(await d.part('ppt/commentAuthors.xml'), null);
+  const slide2 = await d.part(other);
+  const rid = /<p:ext uri="\{6950BFC3-D8DA-4A85-94F7-54DA5524770B\}"><p188:commentRel [^>]*r:id="(rId\d+)"\/><\/p:ext><\/p:extLst><\/p:sld>/.exec(slide2)[1];
+  assert.match(await d.part('ppt/slides/_rels/slide2.xml.rels'), new RegExp(`Id="${rid}" Type="http://schemas.microsoft.com/office/2018/10/relationships/comments" Target="../comments/modernComment`));
+  const built = await d.roundTrip();
+  assertOthersIdentical(base, built);
+  // A copy of the slide, here or in another presentation, has no comments.
+  const copy = (await d.op({ kind: 'slideDuplicate', slides: [slide] })).select.slide;
+  const to = await deck();
+  const [first] = (await to.engine.read({ kind: 'source', id: 's', data: built.bytes })).slides;
+  const taken = (await to.op({ kind: 'slideImport', source: 's', slides: [first.id], after: null, keepLook: true })).select.slide;
+  for (const [deckOf, part] of [[d, copy], [to, taken]]) {
+    assert.deepEqual(await commentsOf(deckOf, part), []);
+    assert.doesNotMatch(await deckOf.part(part), /commentRel/);
+    await deckOf.op({ kind: 'commentAdd', slide: part, text: 'New', author: 'B' });
+    assert.equal((await commentsOf(deckOf, part)).length, 1);
+  }
+  const again = await deck(built.bytes);
+  // The answer that is alone goes with the list of answers.
+  await again.op({ kind: 'commentDelete', slide, comment: list[0].replies[0].id });
+  await again.op({ kind: 'commentDelete', slide, comment: (await commentsOf(again, slide))[0].replies[0].id });
+  assert.doesNotMatch(await again.part('ppt/comments/modernComment_100_0.xml'), /replyLst/);
+  for (const c of await commentsOf(again, slide)) await again.op({ kind: 'commentDelete', slide, comment: c.id });
+  assert.equal(await again.part('ppt/comments/modernComment_100_0.xml'), null);
+  assert.doesNotMatch(await again.part(slide), /commentRel|<p:extLst/);
+  await again.roundTrip();
+});
+
+test('comments: what cannot be written exactly stays as it is, with the reason', async () => {
+  const d = await deck(await modernDeck('<a:p><a:r><a:rPr lang="en-US"><a:hlinkClick r:id="rId5"/></a:rPr><a:t>A link</a:t></a:r></a:p>'));
+  const [slide] = d.slides;
+  const [c] = await commentsOf(d, slide);
+  assert.match(c.fixed, /more than text/);
+  await assert.rejects(d.op({ kind: 'commentEdit', slide, comment: c.id, text: 'x' }), refused(/more than text/));
+  await d.op({ kind: 'commentReply', slide, comment: c.id, text: 'An answer is possible', author: 'B' });
+  await assert.rejects(d.op({ kind: 'commentEdit', slide, comment: '9:9', text: 'x' }), refused(/not on the slide any more/));
+  await assert.rejects(async () => d.op({ kind: 'commentAdd', slide, text: ' \n ', author: 'B' }), refused(/no text/, 'invalid'));
+  await assert.rejects(async () => d.op({ kind: 'commentAdd', slide, text: 'x'.repeat(20_001), author: 'B' }), refused(/./, 'invalid'));
+  const strange = await patched(async (zip, change) => change('ppt/comments/modernComment_100_0.xml', (x) => x.replaceAll('/2018/8/main', '/2099/1/main')), await modernDeck());
+  const e = await deck(strange);
+  const read = await e.engine.read({ kind: 'comments', slide });
+  assert.deepEqual([read.list, read.unknown], [[], true]);
+  await assert.rejects(e.op({ kind: 'commentAdd', slide, text: 'x', author: 'B' }), refused(/does not know/));
+  assert.ok((await renderPptx(strange)).meta.lossy.includes('Comments'));
+  // Answers that lead in a ring are shown and can be deleted.
+  const ring = await deck();
+  await ring.op({ kind: 'commentAdd', slide, text: 'a', author: 'A' });
+  await ring.op({ kind: 'commentReply', slide, comment: '0:1', text: 'b', author: 'A' });
+  const bytes = await patched(async (zip, change) => change('ppt/comments/comment1.xml', (x) => x.replace(/<\/p15:threadingInfo>/, '<p15:parentCm authorId="0" idx="2"/></p15:threadingInfo>')), (await ring.build()).bytes);
+  const r = await deck(bytes);
+  assert.equal((await commentsOf(r, slide)).length, 2);
+  await r.op({ kind: 'commentDelete', slide, comment: '0:1' });
+  await r.roundTrip();
+});
+
+// ----- slide size -----
+
+const sizes = (xml) => [...xml.matchAll(/<a:(?:rPr|defRPr|endParaRPr)\b[^>]*? sz="(\d+)"/g)].map((m) => Number(m[1]));
+const places = (xml) => [...xml.matchAll(/<(?:a|p):xfrm[^>]*><a:off x="(-?\d+)" y="(-?\d+)"\/><a:ext cx="(\d+)" cy="(\d+)"\/>(<a:chOff[^>]*\/><a:chExt[^>]*\/>)?/g)].map((m) => [...m.slice(1, 5).map(Number), m[5]]);
+
+test('slide size: everything gets smaller with the slide and stands in the middle; the way back gives the old places', async () => {
+  const base = sample('sample.pptx');
+  const d = await deck(base);
+  const zip = await JSZip.loadAsync(base);
+  const old = (name) => zip.file(name).async('string');
+  assert.deepEqual([d.engine.model().width, d.engine.model().height], [960, 540]);
+  const shapes = new Map();
+  for (const slide of d.slides) shapes.set(slide, await d.shapes(slide));
+  const change = await d.op({ kind: 'slideSize', width: 720, height: 540, scale: true });
+  assert.deepEqual(change.size, { width: 720, height: 540 });
+  assert.deepEqual(change.touched, d.slides);
+  assert.deepEqual([d.engine.model().width, d.engine.model().height], [720, 540]);
+  for (const slide of d.slides) {
+    for (const [i, now] of (await d.shapes(slide)).entries()) {
+      const was = shapes.get(slide)[i];
+      if (was.x === undefined) continue;
+      assert.ok([was.x * 0.75, was.y * 0.75 + 67.5, was.w * 0.75, was.h * 0.75].every((v, k) => Math.abs(v - [now.x, now.y, now.w, now.h][k]) < 0.01), `${slide} ${was.name}`);
+    }
+  }
+  const deckXml = await d.part('ppt/presentation.xml');
+  assert.match(deckXml, /<p:sldSz cx="9144000" cy="6858000" type="screen4x3"\/>/);
+  // 13.33 x 7.5 in -> 10 x 7.5 in: 3/4, and an eighth of the height free above and below.
+  const layouts = Object.keys(zip.files).filter((n) => /^ppt\/slideLayouts\/[^/]+\.xml$/.test(n));
+  for (const part of [...d.slides, ...layouts, 'ppt/slideMasters/slideMaster1.xml']) {
+    const [a, b] = [await old(part), await d.part(part) ?? await old(part)];
+    const [pa, pb] = [places(a), places(b)];
+    assert.deepEqual(pb.map((x) => x[4]), pa.map((x) => x[4]), `${part}: the space of a group stays`);
+    if (/Layout|Master/.test(part)) {
+      for (const [i, [x, y, w, h]] of pa.entries()) if (w > 0) assert.ok([x * 0.75, y * 0.75 + 857250, w * 0.75, h * 0.75].every((v, k) => Math.abs(v - pb[i][k]) <= 1), `${part}: ${pa[i]} -> ${pb[i]}`);
+    }
+    assert.deepEqual(sizes(b), sizes(a).map((s) => Math.max(100, Math.round(s * 0.75))), part);
+  }
+  assert.deepEqual(new Set(sizes(/<p:defaultTextStyle>.*<\/p:defaultTextStyle>/s.exec(deckXml)[0])), new Set([1350]));
+  const built = await d.roundTrip();
+  await renderPptx(built.bytes);
+  // Back: the same places up to a rounding of one unit.
+  await d.op({ kind: 'slideSize', width: 960, height: 540, scale: false });
+  for (const [i, [x, y, w, h]] of places(await d.part(d.slides[0])).entries()) {
+    const [ox, oy, ow, oh] = places(await old(d.slides[0]))[i];
+    if (!ow) continue;
+    assert.ok(Math.abs(x - (ox * 0.75 + 1524000)) <= 2 && Math.abs(y - (oy * 0.75 + 857250)) <= 2 && Math.abs(w - ow * 0.75) <= 1 && Math.abs(h - oh * 0.75) <= 1, 'without scaling the size stays');
+  }
+  assert.equal(await d.op({ kind: 'slideSize', width: 960, height: 540, scale: true }), null);
+});
+
+test('slide size: text margins, table cells, groups, bands of a layout, motion paths, notes and comments follow', async () => {
+  const d = await deck(await patched(async (zip, change) => {
+    await change('ppt/slideLayouts/slideLayout1.xml', (x) => x.replace('</p:spTree>', '<p:sp><p:nvSpPr><p:cNvPr id="90" name="Band"/><p:cNvSpPr/><p:nvPr userDrawn="1"/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="12192000" cy="400000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp></p:spTree>'));
+    await change('ppt/presentation.xml', (x) => x.replace(/<p:defaultTextStyle>.*<\/p:defaultTextStyle>/s, ''));
+  }));
+  const [slide] = d.slides;
+  const { select: box } = await d.op({ kind: 'shapeInsert', slide, type: 'text', x: 100, y: 100, w: 200, h: 50, text: 'Text' });
+  const { select: rect } = await d.op({ kind: 'shapeInsert', slide, type: 'rect', x: 400, y: 100, w: 100, h: 100 });
+  await d.op({ kind: 'shapeGroup', slide, shapes: [...box.shapes, ...rect.shapes] });
+  const { select: table } = await d.op({ kind: 'tableCreate', slide, rows: 1, columns: 2, x: 100, y: 300, w: 400, h: 40 });
+  await d.op({ kind: 'text', slide, shape: table.shapes[0], cell: [0, 0], at: 'all', text: 'Cell' });
+  await d.op({ kind: 'notes', slide, text: 'Notes' });
+  await d.op({ kind: 'commentAdd', slide, text: 'Comment', author: 'A' });
+  const before = await d.shapes(slide);
+  await d.op({ kind: 'slideSize', width: 480, height: 270, scale: true });
+  const after = new Map((await d.shapes(slide)).map((s) => [s.id, s]));
+  for (const s of before) {
+    const now = after.get(s.id);
+    for (const key of ['x', 'y', 'w', 'h']) assert.ok(Math.abs(now[key] - s[key] / 2) < 0.01, `${s.name} ${key}: ${s[key]} -> ${now[key]}`);
+  }
+  const xml = await d.part(slide);
+  assert.match(xml, /<a:bodyPr[^>]* lIns="45720" tIns="22860" rIns="45720" bIns="22860"/);
+  assert.match(xml, /<a:gridCol w="1270000"/);
+  assert.match(xml, /<a:tcPr marL="45720" marR="45720" marT="22860" marB="22860"/);
+  assert.match(await d.part('ppt/slideLayouts/slideLayout1.xml'), /name="Band".*?<a:off x="0" y="0"\/><a:ext cx="6096000" cy="200000"\/>/s);
+  assert.match(await d.part('ppt/presentation.xml'), /<p:defaultTextStyle><a:lvl1pPr><a:defRPr sz="900"\/><\/a:lvl1pPr>/);
+  assert.match(await d.part('ppt/comments/comment1.xml'), /<p:pos x="5" y="5"\/>/);
+  await d.op({ kind: 'slideSize', width: 720, height: 540, scale: false });
+  assert.match(await d.part('ppt/slideLayouts/slideLayout1.xml'), /name="Band".*?<a:off x="0" y="1714500"\/><a:ext cx="9144000" cy="200000"\/>/s, 'from edge to edge, not higher');
+  await d.roundTrip();
+  for (const bad of [{ width: 71 }, { height: 4033 }, { width: NaN }, { width: '960' }, { scale: 1 }]) assert.throws(() => d.engine.parse({ kind: 'slideSize', width: 960, height: 540, scale: true, ...bad }), refused(/./, 'invalid'));
+  const moving = await deck(await patched(async (zip, change) => change(d.slides[0], (x) => x.replace(/<p:timing>.*<\/p:timing>/s, '').replace('</p:sld>', '<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst><p:animMotion origin="layout" path="M 0 0 L 0.25 -0.1 E" pathEditMode="relative"><p:cBhvr><p:cTn id="2" dur="500"/><p:tgtEl><p:spTgt spid="2"/></p:tgtEl></p:cBhvr><p:rCtr x="12500" y="-5000"/></p:animMotion></p:childTnLst></p:cTn></p:par></p:tnLst></p:timing></p:sld>'))));
+  await moving.op({ kind: 'slideSize', width: 720, height: 540, scale: false });
+  assert.match(await moving.part(slide), /path="M 0 0 L 0\.33333 -0\.1 E".*<p:rCtr x="16667" y="-5000"\/>/s, 'the same way in points');
+});

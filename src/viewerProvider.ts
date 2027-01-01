@@ -574,7 +574,7 @@ export type WebviewMessage =
   /** (0.2.5) pptx: a slide (from 1) as a PNG, to be saved where the user wants it. */
   | { type: 'saveSlidePicture'; slide: number; data: Uint8Array }
   /** (0.2.5) pptx: the slide show starts or ends. A page cannot fill the screen itself: the host takes VS Code's Zen Mode for it. */
-  | { type: 'present'; on: boolean }
+  | { type: 'present'; on: boolean; /** At the end: VS Code was in Zen Mode before the show. */ keep?: true }
   /** (0.2.5) pdf: save each part as a new PDF. The host asks for the folder and makes the names. */
   | { type: 'splitPages'; parts: { pages: string[]; title?: string }[] }
   /** (0.2.5) pdf: a picture of one page (its number, PNG), or the text of the pages, as a file. The host asks where. */
@@ -1616,7 +1616,7 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
       return valid ? { type: 'saveSlidePicture', slide, data } : undefined;
     }
     case 'present':
-      return kind === 'pptx' && typeof raw.on === 'boolean' ? { type: 'present', on: raw.on } : undefined;
+      return kind === 'pptx' && typeof raw.on === 'boolean' ? { type: 'present', on: raw.on, ...(raw.keep === true ? { keep: true } : {}) } : undefined;
     case 'setMode': {
       if (raw.mode === 'preview' || raw.mode === 'wysiwyg') return { type: 'setMode', mode: raw.mode };
       if (raw.mode !== 'text' && raw.mode !== 'vscode') return undefined;
@@ -10517,20 +10517,25 @@ export class PptxViewerProvider extends EngineEditorProvider<PptxOutcome> {
   }
 
   /** Zen Mode is the only full screen an extension can leave again without knowing how the window was before. */
-  private present(panel: vscode.WebviewPanel, on: boolean): Promise<void> {
+  private present(panel: vscode.WebviewPanel, on: boolean, keep = false): Promise<void> {
     if (on === (this.presenting === panel)) return Promise.resolve();
     this.presenting = on ? panel : undefined;
-    return this.changeWindow(on ? panel : undefined);
+    return this.changeWindow(on ? panel : undefined, keep);
   }
 
-  /** `panel`: the one with the show; without: the show is over. */
-  private changeWindow(panel: vscode.WebviewPanel | undefined): Promise<void> {
-    return (this.windowChange = this.windowChange.then(() => this.setZenMode(panel)));
+  /** `panel`: the one with the show; without: the show is over. `keep`: Zen Mode stays on. */
+  private changeWindow(panel: vscode.WebviewPanel | undefined, keep = false): Promise<void> {
+    return (this.windowChange = this.windowChange.then(() => this.setZenMode(panel, keep)));
   }
 
-  private async setZenMode(panel: vscode.WebviewPanel | undefined): Promise<void> {
+  private async setZenMode(panel: vscode.WebviewPanel | undefined, keep: boolean): Promise<void> {
     if (panel && this.presenting !== panel) return; // over before it began
     try {
+      if (keep) {
+        await this.memory?.update(ZEN_KEY, undefined);
+        if (vscode.workspace.getConfiguration('zenMode').get('centerLayout') === true) await vscode.commands.executeCommand('workbench.action.toggleCenteredLayout'); // the margins were there
+        return;
+      }
       await vscode.commands.executeCommand('workbench.action.exitZenMode');
       await this.memory?.update(ZEN_KEY, panel ? true : undefined);
       if (!panel) return;
@@ -10601,7 +10606,7 @@ export class PptxViewerProvider extends EngineEditorProvider<PptxOutcome> {
           await this.savePicture(document, msg);
           return;
         case 'present':
-          await this.present(panel, msg.on);
+          await this.present(panel, msg.on, msg.keep);
           return;
         default:
           await handleCommonMessage(session, msg, { allowLocal: true });

@@ -176,7 +176,8 @@ H.suite('pptx editor: new objects (S8-S12)', ({ test }) => {
   /** All keys in one task: nothing can open between them. */
   const atOnce = (v, keys) =>
     v.eval((keys) => {
-      for (const k of keys) document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: k.replace('Shift+', ''), shiftKey: k.startsWith('Shift+'), bubbles: true, cancelable: true }));
+      // 'on': the page leaves the key to VS Code.
+      return keys.map((k) => (document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: k.replace(/^(Shift|Control)\+/, ''), shiftKey: k.startsWith('Shift+'), ctrlKey: k.startsWith('Control+'), bubbles: true, cancelable: true })) ? 'on' : 'stopped'));
     }, keys);
   const cells = (v) => v.eval(() => [...document.querySelectorAll('.pptx-stage .pptx-table tr')].map((tr) => [...tr.querySelectorAll('td')].map((x) => x.innerText.trim()).join('|')));
   /** A table of 2 × 2 cells, the text of the first cell is open. */
@@ -480,6 +481,201 @@ H.suite('pptx editor: new objects (S8-S12)', ({ test }) => {
       assert.equal(await (await saved(host)).text(S(1), '2'), before + '\u{1F600}a\u{1E900}b');
     }));
 
+  test('text: Delete, Ctrl+A, Ctrl+Z and Ctrl+V before it is open count, in their order', (h) =>
+    edit(h, {}, async (v, host) => {
+      const before = (await shown(v, '2')).join('\n');
+      const at = async (n) => {
+        await click(v, '2');
+        const r = await v.eval((n) => {
+          const range = document.createRange();
+          const node = document.createTreeWalker(document.querySelector('.pptx-frame [data-shape="2"]'), NodeFilter.SHOW_TEXT).nextNode();
+          range.setStart(node, n);
+          range.setEnd(node, n + 1);
+          const r = range.getBoundingClientRect();
+          return { x: r.left + 1, y: r.top + r.height / 2 };
+        }, n);
+        host.slow = 300;
+        await v.page.mouse.click(r.x, r.y);
+      };
+      const text = async () => {
+        host.slow = 0;
+        await calm(v);
+        await calm(v);
+        if (await v.eval(() => !!document.activeElement.closest('.pptx-stage .pptx-editor'))) await press(v, 'Escape');
+        await calm(v);
+        return (await saved(host)).text(S(1), '2');
+      };
+      const back = async () => {
+        while (host.done.length) await host.undo();
+        await calm(v);
+        await press(v, 'Escape');
+        assert.deepEqual(await selected(v), []);
+      };
+      // The text opens in the end.
+      await at(3);
+      await atOnce(v, ['X', 'Delete', 'Y', 'Delete']);
+      assert.equal(await text(), before.slice(0, 3) + 'XY' + before.slice(5));
+      await back();
+      // A click beside it before that: written without the editor.
+      await at(3);
+      await atOnce(v, ['Delete', 'X', 'Delete', 'Y']);
+      await v.eval(() => window.__fsDeliver([{ type: 'flushRequest', id: 99 }]));
+      await v.frames(2);
+      await v.page.mouse.click(300, 200);
+      assert.equal(await text(), before.slice(0, 3) + 'XY' + before.slice(5));
+      await back();
+      await at(3);
+      await atOnce(v, ['a', 'Control+a', 'b', 'c']);
+      assert.equal(await text(), 'bc');
+      await back();
+      // Ctrl+Z takes the letters back, a second one the step before them.
+      await click(v, '2');
+      await press(v, 'F2');
+      await calm(v);
+      await v.page.keyboard.type(' one');
+      await calm(v);
+      await press(v, 'Escape');
+      host.slow = 300;
+      await press(v, 'F2');
+      await atOnce(v, ['a', 'b', 'Control+z']);
+      assert.equal(await text(), `${before} one`);
+      host.slow = 300;
+      await press(v, 'F2');
+      await atOnce(v, ['a', 'Control+z', 'Control+z', 'c']);
+      assert.equal(await text(), `${before}c`);
+      await back();
+      // VS Code pastes a moment after the key, and sends it to the page.
+      await at(3);
+      assert.deepEqual(await atOnce(v, ['X', 'Control+v']), ['stopped', 'on']);
+      await paste(v, { 'text/plain': 'P\u007f\r\nQ\tR' });
+      await atOnce(v, ['Y']);
+      assert.equal(await text(), before.slice(0, 3) + 'XP\nQ\tRY' + before.slice(3));
+      assert.equal(host.ops().some((op) => op.kind === 'shapeInsert' || op.kind === 'shapeDelete'), false);
+    }));
+
+  test('the clipboard keys are for what has the focus, not for the text that is still selected in the notes', (h) =>
+    edit(h, { slide: 4, refusals: true }, async (v, host) => {
+      /** As VS Code does it: the event goes to the selected text. */
+      const fromNotes = (type) => v.eval((type) => {
+        window.__clip ??= new DataTransfer();
+        document.querySelector('.pptx-notes .pptx-editor p').dispatchEvent(new ClipboardEvent(type, { clipboardData: window.__clip, bubbles: true, cancelable: true }));
+      }, type);
+      const notes = () => v.eval(() => document.querySelector('.pptx-notes .pptx-editor').innerText.trim());
+      await v.page.click('.pptx-notes-body');
+      await v.page.keyboard.type('Some notes');
+      await press(v, 'Control+a');
+      await calm(v);
+      const old = await notes();
+      const count = async () => (await (await saved(host)).shapes(S(4))).length;
+      const shapes = await count();
+      await click(v, '20');
+      await fromNotes('cut');
+      await calm(v);
+      assert.deepEqual([await notes(), await count()], [old, shapes - 1]);
+      await fromNotes('paste');
+      await calm(v);
+      assert.deepEqual([await notes(), await count(), (await selected(v)).length], [old, shapes, 1]);
+      // Nothing is selected: nothing is cut.
+      await press(v, 'Escape');
+      await fromNotes('cut');
+      await calm(v);
+      assert.deepEqual([await notes(), await count()], [old, shapes]);
+      // The notes themselves still cut.
+      await v.page.click('.pptx-notes-body');
+      await press(v, 'Control+a');
+      await fromNotes('cut');
+      await calm(v);
+      assert.deepEqual([await notes(), await count()], ['', shapes]);
+    }));
+
+  test('cut: the object stays when Windows does not take the copy, and the message says so', (h) =>
+    edit(h, { slide: 4 }, async (v, host) => {
+      await v.eval(() => {
+        const real = document.execCommand.bind(document);
+        document.execCommand = (id, ...more) => {
+          if (id !== 'paste') return real(id, ...more);
+          document.body.dispatchEvent(new ClipboardEvent('paste', { clipboardData: window.__refused ? new DataTransfer() : window.__clip, bubbles: true, cancelable: true }));
+          return true;
+        };
+        window.__refused = true;
+      });
+      await click(v, '20');
+      await copyKey(v, 'cut');
+      await calm(v);
+      assert.equal(host.ops().length, 0);
+      assert.match(await flash(v), /used by another program just now, so nothing was cut/);
+      await v.eval(() => (window.__refused = false));
+      await copyKey(v, 'cut');
+      await calm(v);
+      assert.deepEqual(host.ops().map((op) => op.kind), ['shapeDelete']);
+    }));
+
+  test('in the strip the keys are for the slides, also with a selected object; Ctrl+A takes all', (h) =>
+    edit(h, {}, async (v, host) => {
+      await click(v, '2');
+      await v.page.click('.pptx-thumb[data-index="0"]');
+      await copyKey(v, 'cut');
+      await calm(v);
+      assert.match(await flash(v), /Ctrl\+D duplicates them/);
+      await press(v, 'Control+d');
+      await calm(v);
+      assert.deepEqual(host.ops().map((op) => op.kind), ['slideDuplicate']);
+      await v.page.focus('.pptx-thumbs');
+      await press(v, 'Control+a');
+      const n = host.doc.engine.model().slides.length;
+      const marked = await v.eval(() => [...document.querySelectorAll('.pptx-thumb')].map((x) => x.getAttribute('aria-selected')));
+      assert.ok(marked.length > 2 && marked.every((x) => x === 'true'), marked.join());
+      await press(v, 'Shift+F10');
+      assert.ok((await menu(v)).includes(`Duplicate ${n} slides`), (await menu(v)).join());
+      await press(v, 'Escape');
+    }));
+
+  test('a dialog keeps the keys: nothing moves, changes or is cut behind it', (h) =>
+    edit(h, {}, async (v, host) => {
+      await click(v, '2');
+      await tool(v, 'arrange');
+      await choose(v, 'Alternative text…');
+      const title = await v.eval(() => { const r = document.querySelector('.pptx-dialog .fv-dialog-title').getBoundingClientRect(); return { x: r.x + 5, y: r.y + 5 }; });
+      await v.page.mouse.click(title.x, title.y);
+      for (const key of ['Delete', 'ArrowRight', 'PageDown', 'Control+d', 'Control+m', 'F5']) await press(v, key);
+      await copyKey(v, 'cut');
+      await calm(v);
+      assert.deepEqual([host.ops(), await v.eval(() => [document.querySelector('.pptx-page-input').value, !!document.querySelector('.pptx-show'), !!document.querySelector('.pptx-dialog')])], [[], ['1', false, true]]);
+      await press(v, 'Escape');
+      assert.equal(await v.eval(() => !!document.querySelector('.pptx-dialog')), false);
+    }));
+
+  test('sections: one without slides is renamed with the keyboard', (h) =>
+    edit(h, {}, async (v, host) => {
+      const names = () => host.doc.engine.model().sections.map((x) => x.name);
+      const section = async () => {
+        await v.page.focus('.pptx-thumbs');
+        await press(v, 'Shift+F10');
+        await choose(v, 'Section…');
+      };
+      await press(v, 'End');
+      await v.settle();
+      const n = host.doc.engine.model().slides.length;
+      await go(v, n);
+      await section();
+      await choose(v, 'Add section here…');
+      await v.page.keyboard.type('Empty');
+      await press(v, 'Enter');
+      await calm(v);
+      await v.page.focus('.pptx-thumbs');
+      await press(v, 'Alt+ArrowUp');
+      await calm(v);
+      await section();
+      assert.ok((await v.eval(() => document.querySelector('.pptx-menu').innerText)).includes('Sections without slides'));
+      await press(v, 'End');
+      await press(v, 'Enter');
+      await press(v, 'Enter');
+      await v.page.keyboard.type('Later');
+      await press(v, 'Enter');
+      await calm(v);
+      assert.deepEqual(names(), ['Default Section', 'Later']);
+    }));
+
   test('sections: a very long name stays in the strip and in the menu', (h) =>
     edit(h, {}, async (v, host) => {
       await v.page.focus('.pptx-thumbs');
@@ -757,6 +953,23 @@ H.suite('pptx: slide show (S7)', ({ test }) => {
       assert.equal(await count(v), null);
       assert.deepEqual(present(host), [true, false]);
       assert.equal(await v.eval(() => document.querySelector('.pptx-page-input').value), '5', 'the slide of the show is the one on screen');
+    }));
+
+  test('Zen Mode that was on before the show stays on: then the show did not make the page higher', (h) =>
+    preview(h, {}, async (v, host) => {
+      const last = () => host.got.filter((m) => m.type === 'present').at(-1);
+      const show = async (wait, height) => {
+        await press(v, 'F5');
+        await v.settle();
+        if (height) await v.page.setViewport({ width: 1200, height });
+        await v.after(wait);
+        await press(v, 'Escape');
+        await v.settle();
+        return last();
+      };
+      assert.deepEqual(await show(2100), { type: 'present', on: false, keep: true });
+      assert.deepEqual(await show(0), { type: 'present', on: false }, 'too early to know');
+      assert.deepEqual(await show(2100, 850), { type: 'present', on: false });
     }));
 
   test('click, link to a slide, black and white screen, laser pointer; the bar goes away and comes back', (h) =>
@@ -1925,5 +2138,141 @@ H.suite('pptx editor: copy to other slides, groups, cells, crop (S1 - S6)', ({ t
       assert.match(await flash(v), /two or more/);
       await calm(v);
       assert.equal(host.done.length, 0);
+    }));
+});
+
+H.suite('pptx: comments and slide size (S15, S17)', ({ test }) => {
+  const dialogText = async (v, text) => {
+    await v.page.waitForSelector('.pptx-dialog textarea');
+    await v.eval((text) => (document.querySelector('.pptx-dialog textarea').value = text), text);
+    await press(v, 'Control+Enter');
+    await calm(v);
+  };
+  const cards = (v) => v.eval(() => [...document.querySelectorAll('.pptx-comments .docx-comment-card')].map((c) => `${c.classList.contains('docx-comment-answer') ? '> ' : ''}${c.querySelector('strong').textContent}: ${c.querySelector('.docx-comment-text').textContent}`));
+  const label = (v) => v.eval(() => document.querySelector('.pptx-comments-btn').getAttribute('aria-label'));
+  const act = async (v, name) => {
+    await v.eval((name) => {
+      const b = [...document.querySelectorAll('.pptx-comments button')].find((b) => (b.getAttribute('aria-label') || b.textContent) === name);
+      if (!b) throw new Error(`no "${name}"`);
+      b.focus();
+      b.click();
+    }, name);
+    await v.settle();
+  };
+
+  test('comments: add, answer, change and delete; the count, undo and the saved file follow; HTML stays text', (h) =>
+    edit(h, {}, async (v, host) => {
+      assert.equal(await label(v), 'Comments');
+      await click(v, '2');
+      await press(v, 'Control+Alt+m');
+      await v.page.waitForSelector('.pptx-dialog textarea');
+      // Without a text it says what is missing.
+      await v.eval(() => (document.querySelector('.pptx-dialog input').value = 'Ann Lee'));
+      await dialogText(v, '<b>Bold?</b><img src=x onerror=alert(1)>\nLine 2');
+      assert.equal(await v.eval(() => document.querySelector('.pptx-comments').hidden), false, 'the panel opens with the new comment');
+      assert.deepEqual(await cards(v), ['Ann Lee: <b>Bold?</b><img src=x onerror=alert(1)>\nLine 2']);
+      assert.equal(await label(v), 'Comments (1 on this slide)');
+      assert.match(await v.eval(() => document.querySelector('.pptx-thumb').getAttribute('aria-label')), /, 1 comment$/);
+      await act(v, 'Answer the comment of Ann Lee');
+      assert.equal(await v.eval(() => document.querySelector('.pptx-dialog input').value), 'Ann Lee', 'the name is known now');
+      await dialogText(v, 'Yes');
+      await act(v, 'New comment');
+      await dialogText(v, 'Another');
+      await v.eval(() => [...document.querySelectorAll('.pptx-comments [aria-label="Change the comment of Ann Lee"]')].at(-1).click());
+      await v.page.waitForSelector('.pptx-dialog textarea');
+      assert.equal(await v.eval(() => document.querySelector('.pptx-dialog textarea').value), 'Another');
+      await dialogText(v, 'Changed');
+      assert.deepEqual((await cards(v)).slice(1), ['> Ann Lee: Yes', 'Ann Lee: Changed']);
+      // A click on Delete keeps the focus in the panel: the Delete key is not for the object.
+      await act(v, 'Delete the comment of Ann Lee');
+      await calm(v);
+      assert.deepEqual(await cards(v), ['Ann Lee: Changed'], 'with its answer');
+      assert.equal(await v.eval(() => !!document.activeElement.closest('.pptx-comments')), true);
+      await press(v, 'Delete');
+      await calm(v);
+      assert.equal(await v.eval(() => !!document.querySelector('.pptx-frame [data-shape="2"]')), true);
+      await host.undo();
+      await calm(v);
+      assert.equal((await cards(v)).length, 3);
+      const zip = await JSZip.loadAsync(await host.file());
+      assert.match(await zip.file('ppt/comments/comment1.xml').async('string'), /&lt;b&gt;Bold\?/);
+      // Another slide has its own.
+      await press(v, 'Escape');
+      assert.equal(await v.eval(() => document.querySelector('.pptx-comments').hidden), true);
+      await v.page.click('.pptx-comments-btn');
+      await v.page.click('.pptx-thumb[data-index="1"]');
+      await calm(v);
+      assert.deepEqual(await cards(v), []);
+      assert.equal(await label(v), 'Comments');
+    }));
+
+  test('comments in the Preview are shown and not changed', async (h) => {
+    let bytes;
+    await edit(h, {}, async (v, host) => {
+      await press(v, 'Control+Alt+m');
+      await dialogText(v, 'Seen in the Preview');
+      bytes = await host.file();
+    });
+    const host = await pptxEditHost('deck.pptx', bytes, {});
+    try {
+      await h.use(host, { width: 1200, height: 800, before: host.before }, async (v) => {
+        assert.equal(await label(v), 'Comments (1 on this slide)');
+        await v.page.click('.pptx-comments-btn');
+        await v.settle();
+        assert.match((await cards(v)).join(), /: Seen in the Preview$/);
+        assert.deepEqual(await v.eval(() => [...document.querySelectorAll('.pptx-comments button')].map((b) => b.getAttribute('aria-label'))), ['Close the comments']);
+        assert.match(await v.eval(() => document.querySelector('.pptx-comments').textContent), /Choose Edit to answer/);
+        await press(v, 'ArrowRight');
+        await v.settle();
+        assert.deepEqual(await cards(v), []);
+      });
+    } finally {
+      host.dispose();
+    }
+  });
+
+  test('slide size: 4:3 and back; the slide, the strip and the sizes of objects follow, also with undo', (h) =>
+    edit(h, {}, async (v, host) => {
+      const ratio = () => v.eval(() => {
+        const r = document.querySelector('.pptx-frame .pptx-slide').getBoundingClientRect();
+        const t = document.querySelector('.pptx-thumb-pic').getBoundingClientRect();
+        return [r.width / r.height, t.width / t.height].map((x) => Math.round(x * 100) / 100);
+      });
+      assert.deepEqual(await ratio(), [1.78, 1.77]);
+      const size = async (kind, way) => {
+        await press(v, 'Escape');
+        await tool(v, 'slide');
+        await choose(v, 'Slide size…');
+        await v.page.waitForSelector('.pptx-dialog select');
+        await v.page.select('.pptx-dialog select', kind);
+        if (way) await v.page.click(`.pptx-dialog input[value="${way}"]`);
+      };
+      const title = async () => (await place(v, '2')).w / (await v.eval(() => document.querySelector('.pptx-frame .pptx-slide').getBoundingClientRect().width));
+      const before = await title();
+      await size('1');
+      await press(v, 'Control+Enter');
+      await calm(v);
+      await calm(v);
+      assert.deepEqual(await ratio(), [1.33, 1.33]);
+      assert.ok(Math.abs((await title()) - before) < 0.01, 'as wide as before, seen from the slide');
+      assert.match(await (await saved(host)).xml('ppt/presentation.xml'), /<p:sldSz cx="9144000" cy="6858000" type="screen4x3"\/>/);
+      await host.undo();
+      await calm(v);
+      await calm(v);
+      assert.deepEqual(await ratio(), [1.78, 1.77]);
+      // An own size in centimetres, out of range first.
+      await size('1', 'keep');
+      await v.eval(() => {
+        const field = document.querySelector('.pptx-dialog [aria-label="Width in centimetres"]');
+        field.value = '20';
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+        document.querySelector('.pptx-dialog [aria-label="Height in centimetres"]').value = '20';
+      });
+      assert.equal(await v.eval(() => document.querySelector('.pptx-dialog select').value), '-1');
+      await press(v, 'Control+Enter');
+      await calm(v);
+      await calm(v);
+      assert.deepEqual(await ratio(), [1, 1]);
+      assert.equal(host.ops().at(-1).scale, false);
     }));
 });

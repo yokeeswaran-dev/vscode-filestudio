@@ -4,6 +4,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const JSZip = require('jszip');
+const vscode = require('vscode');
 const h = require('./helpers');
 const { gridDriver } = require('./webview-driver');
 
@@ -49,6 +50,10 @@ suite('PowerPoint editor (0.2.5, real VS Code)', () => {
       await v.press('F2');
       await h.waitFor(() => v.eval((id) => !!document.querySelector(`.pptx-frame [data-shape="${id}"] .pptx-editor`), id), { message: 'the text to open' });
     };
+    v.pick = (id) => h.waitFor(async () => {
+      await v.clickAt(await v.middle(id));
+      return v.eval((id) => !!document.querySelector(`.pptx-overlay .pptx-sel[data-id="${id}"]`), id);
+    }, { message: `object ${id} to be selected` });
     v.become = (want) => h.waitFor(async () => (await v.title()) === want, { message: `the title "${want}"` }).catch(async (err) => assert.equal(await v.title(), want, err.message));
     return v;
   }
@@ -145,6 +150,154 @@ suite('PowerPoint editor (0.2.5, real VS Code)', () => {
     await h.waitFor(async () => (await count()) === 19, { message: 'the shapes again' });
   });
 
+  const all = (v, sel) => v.eval((sel) => document.querySelectorAll(sel).length, sel);
+  const stepEnd = () => new Promise((resolve) => setTimeout(resolve, 700)); // what is typed without a pause is one undo step
+  const caretIn = (v, sel) => h.waitFor(() => v.eval((sel) => !!document.activeElement?.closest(sel), sel), { message: `the caret in ${sel}` });
+  /** (A click while the notes of another slide come is for nothing.) */
+  const intoNotes = (v) => h.waitFor(async () => {
+    await v.click('.pptx-notes-body');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return v.eval(() => !!document.activeElement?.closest('.pptx-notes .pptx-editor'));
+  }, { message: 'the caret in the notes' });
+
+  test('the keys are for what has the focus: slide strip, notes, find bar, page number, table cell, the object behind a closed menu', async () => {
+    const v = await show('zz-keys.pptx');
+    await v.mode('edit');
+    const value = (sel) => v.eval((sel) => document.querySelector(sel).value, sel);
+    // Slide strip.
+    await v.pick('3');
+    await v.click('.pptx-thumb');
+    await v.press('Control+a');
+    await h.waitFor(async () => (await all(v, '.pptx-thumb[aria-selected="true"]')) === 8, { message: 'all slides to be selected' });
+    await v.click('.pptx-thumb');
+    await v.press('Control+d');
+    await h.waitFor(async () => (await value('.pptx-page-input')) === '2', { message: 'the copied slide' });
+    await v.press('Delete');
+    await h.waitFor(() => v.eval(() => document.querySelector('.pptx-page-total').textContent === 'of 8'), { message: 'the copy to be gone' });
+    await v.click('.pptx-thumb');
+    await h.waitFor(() => v.eval(() => !!document.querySelector('.pptx-frame [data-shape="3"]')), { message: 'slide 1' });
+    // Notes: their own undo and "select all".
+    await intoNotes(v);
+    const notes = () => v.eval(() => document.querySelector('.pptx-notes .pptx-editor').innerText.trim());
+    await v.press('Control+a');
+    await v.type('one two');
+    await h.waitFor(async () => (await notes()) === 'one two', { message: 'the typed notes' });
+    await stepEnd();
+    await v.press('Control+a');
+    await v.press('Delete');
+    await h.waitFor(async () => (await notes()) === '', { message: 'empty notes' });
+    await v.press('Control+z');
+    await h.waitFor(async () => (await notes()) === 'one two', { message: 'the notes to be back' });
+    assert.ok(await v.eval(() => !!document.querySelector('.pptx-frame [data-shape="3"]')), 'no object is deleted');
+    // Find bar: its own field keeps the keys.
+    await v.press('Control+f');
+    await caretIn(v, '.pptx-find');
+    await v.type('abc');
+    await v.press('Control+a');
+    await v.press('Delete');
+    await h.waitFor(async () => (await value('.pptx-find input')) === '', { message: 'an empty field' });
+    await v.press('Control+z');
+    await h.waitFor(async () => (await value('.pptx-find input')) === 'abc', { message: 'the field as before' });
+    assert.equal(await notes(), 'one two');
+    await v.press('Escape');
+    await h.waitFor(async () => (await all(v, '.pptx-find')) === 0, { message: 'the find bar to close' });
+    // Page number.
+    await v.click('.pptx-page-input');
+    await v.press('Control+a');
+    await v.type('7');
+    await v.press('Control+z');
+    await h.waitFor(async () => (await value('.pptx-page-input')) === '1', { message: 'the page number as before' });
+    assert.equal(await notes(), 'one two');
+    await v.press('Escape');
+    // Behind a closed menu the keys are for the object again.
+    await v.pick('3');
+    await v.clickAt(await v.middle('3'), { button: 'right' });
+    await h.waitFor(async () => (await all(v, '.pptx-menu')) > 0, { message: 'the menu' });
+    await v.press('Escape');
+    await h.waitFor(async () => (await all(v, '.pptx-menu')) === 0, { message: 'the menu to close' });
+    await v.press('Delete');
+    await h.waitFor(() => v.eval(() => !document.querySelector('.pptx-frame [data-shape="3"]')), { message: 'the object to be deleted' });
+    await v.press('Control+z');
+    await h.waitFor(() => v.eval(() => !!document.querySelector('.pptx-frame [data-shape="3"]')), { message: 'the object to be back' });
+    // Table cells: letters, Tab and Ctrl+Z without a pause.
+    await v.click('.pptx-tool-shapes');
+    await v.click('.pptx-menu [role^="menuitem"]', 'Table…');
+    await caretIn(v, '.pptx-dialog');
+    await v.press('Enter');
+    await h.waitFor(async () => (await all(v, '.pptx-stage .pptx-table td')) > 0, { message: 'the table' });
+    await v.press('Enter');
+    await v.type('one');
+    await v.press('Tab');
+    await v.type('two');
+    const cells = () => v.eval(() => [...document.querySelectorAll('.pptx-stage .pptx-table td')].slice(0, 2).map((x) => x.innerText.trim()).join('|'));
+    await h.waitFor(async () => (await cells()) === 'one|two', { message: 'the two cells' });
+    await stepEnd();
+    await v.press('Control+a');
+    await v.press('Delete');
+    await h.waitFor(async () => (await cells()) === 'one|', { message: 'only the text of the second cell to go' });
+    await v.press('Control+z');
+    await h.waitFor(async () => (await cells()) === 'one|two', { message: 'the text of the second cell to be back' });
+  });
+
+  test('a comment with Ctrl+Alt+M: its field has the keys, the save has the comment, the Preview shows it', async () => {
+    let v = await show('zz-comment.pptx');
+    const { uri } = v;
+    await v.mode('edit');
+    await v.pick('2');
+    await v.press('Control+Alt+m');
+    await caretIn(v, '.pptx-dialog textarea');
+    await v.type('wrong');
+    await v.press('Control+a');
+    await v.press('Delete');
+    await v.type('Is it final');
+    await v.press('Control+Enter');
+    await h.waitFor(async () => (await all(v, '.pptx-comments .docx-comment-card')) === 1, { message: 'the comment in the panel' });
+    assert.ok(await v.eval(() => !!document.querySelector('.pptx-frame [data-shape="2"]')), 'the object is still there');
+    await v.press('Control+s');
+    await h.waitFor(() => !h.isDirty(uri), { message: 'the save' });
+    assert.match(await (await JSZip.loadAsync(h.readBytes(uri))).file('ppt/comments/comment1.xml').async('string'), /<p:text>Is it final<\/p:text>/);
+    await h.closeAll();
+    v = await show('', uri);
+    await v.click('.pptx-comments-btn');
+    await h.waitFor(() => v.eval(() => document.querySelector('.pptx-comments .docx-comment-text')?.textContent === 'Is it final'), { message: 'the comment in the Preview' });
+  });
+
+  test('the clipboard keys: an object after text in the notes was selected, a text that is opening', async () => {
+    const v = await show('zz-clip-focus.pptx');
+    await v.mode('edit');
+    const notes = () => v.eval(() => document.querySelector('.pptx-notes .pptx-editor, .pptx-notes-body').innerText.trim());
+    await intoNotes(v);
+    await v.press('Control+a');
+    await v.type('zz notes');
+    await v.press('Control+a');
+    await h.waitFor(async () => (await notes()) === 'zz notes', { message: 'the notes' });
+    await v.pick('3');
+    const shapes = () => all(v, '.pptx-frame [data-shape]');
+    const before = await shapes();
+    await v.press('Shift+Delete');
+    await h.waitFor(async () => (await shapes()) === before - 1, { message: 'the object to be cut' });
+    await v.press('Shift+Insert');
+    await h.waitFor(async () => (await shapes()) === before, { message: 'the object to be pasted' });
+    await v.press('Control+c');
+    await v.press('Control+v');
+    await h.waitFor(async () => (await shapes()) === before + 1, { message: 'a second one' });
+    assert.equal(await notes(), 'zz notes');
+    // Text: cut from the title, pasted into it while it is opening again.
+    await v.openText('2');
+    await v.press('Control+a');
+    await v.press('Control+x');
+    await v.become('');
+    await v.press('Control+z');
+    await v.become('FileStudio Sample Presentation');
+    await v.press('Escape');
+    await v.press('F2');
+    await v.press('Control+v');
+    await v.become('FileStudio Sample PresentationFileStudio Sample Presentation');
+    await v.type('!');
+    await v.become('FileStudio Sample PresentationFileStudio Sample Presentation!');
+    assert.equal(await shapes(), before + 1);
+  });
+
   test('the slide show fills the window in Zen Mode, keys go through it, Escape gives the window back', async () => {
     const v = await show('zz-show.pptx');
     const { uri } = v;
@@ -165,6 +318,23 @@ suite('PowerPoint editor (0.2.5, real VS Code)', () => {
     await count('');
     await h.waitFor(async () => (await width()) === before, { message: 'the window to be as before' });
     assert.equal(h.isDirty(uri), false);
+    // Zen Mode of the user stays on.
+    await vscode.commands.executeCommand('workbench.action.toggleZenMode');
+    try {
+      await h.waitFor(async () => (await width()) > before, { message: 'Zen Mode' });
+      await new Promise((resolve) => setTimeout(resolve, 1500)); // the window changes in steps
+      const zen = await v.eval(() => [innerWidth, innerHeight]);
+      await v.clickAt(await v.middle('2'));
+      await v.press('F5');
+      await h.waitFor(() => v.eval(() => !!document.querySelector('.pptx-show-count') && document.hasFocus() && !!document.activeElement?.closest('.pptx-show')), { message: 'the show' });
+      await new Promise((resolve) => setTimeout(resolve, 2500)); // a shorter show cannot tell
+      await v.press('Escape');
+      await count('');
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      assert.deepEqual(await v.eval(() => [innerWidth, innerHeight]), zen);
+    } finally {
+      if ((await width()) > before) await vscode.commands.executeCommand('workbench.action.toggleZenMode');
+    }
   });
 
   test('looking at a presentation in Edit writes nothing', async () => {

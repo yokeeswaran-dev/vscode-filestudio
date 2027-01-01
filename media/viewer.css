@@ -8372,6 +8372,57 @@ body[data-kind='pptx'] {
   background: var(--fs-page);
 }
 
+/* ----- PPTX: COMMENTS (the cards are those of a Word document) ----- */
+.pptx-comments {
+  outline: none;
+}
+.pptx-comments:focus-visible {
+  outline: 2px solid var(--fs-ring);
+  outline-offset: -2px;
+}
+.pptx-comment {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--fs-2) var(--fs-3);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.pptx-comment-new {
+  margin-bottom: var(--fs-3);
+  background: var(--fs-soft);
+}
+.pptx-comments-btn {
+  gap: 3px;
+}
+.pptx-comments-btn:has(> .pptx-comments-count:not([hidden])) {
+  width: auto;
+  padding-inline: var(--fs-1);
+}
+.pptx-comments-count {
+  font-size: 12px;
+  font-weight: 600;
+}
+.pptx-size-sides {
+  display: flex;
+  gap: var(--fs-3);
+  margin: var(--fs-3) 0;
+}
+.pptx-size-sides > label {
+  flex: 1;
+  display: grid;
+  gap: var(--fs-1);
+  min-width: 0;
+}
+.pptx-size-way {
+  display: flex;
+  align-items: baseline;
+  gap: var(--fs-2);
+  margin-bottom: var(--fs-2);
+}
+
 .pptx-notes-title {
   flex: none;
   padding: var(--fs-3) var(--fs-5) 0;

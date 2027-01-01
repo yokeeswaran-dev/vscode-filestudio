@@ -138,6 +138,11 @@ test('the slide show takes Zen Mode and always gives it back', async () => {
     assert.deepEqual(ran.splice(0), ['exitZenMode']);
     await send(true);
     ran.length = 0;
+    panel.send({ type: 'present', on: false, keep: true }); // it was on before the show
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(ran.splice(0).filter((x) => x !== 'toggleCenteredLayout'), []);
+    await send(true);
+    ran.length = 0;
     panel.dispose(); // the tab is closed in the show
     await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual(ran, ['exitZenMode']);
