@@ -585,8 +585,8 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - In `.xlsx`, **sparklines** are drawn in the first 10,000 rows that have them, and you can insert at most 2,000 at once. Their colours and
   axis cannot be changed. They follow their cells, and a sort leaves them in their place, as in Excel. A new row or column between
   sparklines gets no sparkline. Refused, with the reason: deleting a sheet that sparklines on another sheet use, pasting cut cells over
-  the numbers of a sparkline, a change that pushes a sparkline off the sheet, and changes with sparklines that FileStudio cannot read.
-- In `.xlsx`, a **name** that a formula uses cannot be deleted. A name that a rule, drop-down list, chart, table, link or array formula uses,
+  all the numbers of a sparkline, a change that pushes a sparkline off the sheet, and changes with sparklines that FileStudio cannot read.
+- In `.xlsx`, a **name** that a formula uses cannot be deleted. A name that a rule, drop-down list, chart, sparkline, table, link or array formula uses,
   or that is in a workbook with pivot tables or a very large sheet, cannot be renamed or deleted. A new name can have letters, digits,
   `_` and `.`. Hidden names are not listed, and at most 5,000 names are.
 - In `.xlsx`, rows and columns cannot be inserted or deleted on a sheet that shares its charts and pictures with another sheet.
