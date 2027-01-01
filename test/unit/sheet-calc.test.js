@@ -128,7 +128,7 @@ test('a date keeps the digits of the file in a calculation', async () => {
   assert.equal(get(b, 'B1'), 45000.123456789012);
 });
 
-test('array formulas over several cells, data tables, tables and links keep their value and are marked, also their readers', async () => {
+test('array formulas over several cells and data tables keep their value and are marked, also their readers; tables and links are calculated', async () => {
   const b = await open({
     S1: {
       cells: {
@@ -138,7 +138,7 @@ test('array formulas over several cells, data tables, tables and links keep thei
         D1: ['SUM(A1:A2*A1:A2)', 5, ' t="array" ref="D1"'],
         F1: ['', 11, ' t="dataTable" ref="F1:F2" dt2D="0" dtr="0" r1="A1"'], F2: 12, G2: ['F2*2', 24],
         H1: ['A1+1', 2],
-        J1: 'n', J2: 3, J3: 4, K1: ['SUM(Items[n])', 7], K2: ['SUM(Items[n])*A1', 7],
+        J1: 'n', J2: 3, J3: 4, K1: ['SUM(Items[n])', 7], K2: ['SUM(Items[n])*A1', 7], K3: ['SUM(Items[gone])', 1],
       },
       tail: '<hyperlinks><hyperlink ref="H1" location="S1!A1" display="x"/></hyperlinks><tableParts count="1"><tablePart r:id="rId1"/></tableParts>',
       rels: [['table', '../tables/table1.xml']],
@@ -152,10 +152,10 @@ test('array formulas over several cells, data tables, tables and links keep thei
   await set(b, { A1: 10 });
   assert.deepEqual(values(b, 'B1', 'B2', 'C1', 'C2', 'D1'), ['stale:2', 'stale:4', 'stale:6', 'stale:5', 104]);
   assert.deepEqual(values(b, 'F1', 'F2', 'G2'), ['stale:11', 'stale:12', 'stale:24']);
-  assert.match(get(b, 'H1'), /^stale:/);
-  assert.deepEqual(values(b, 'K1', 'K2'), [7, 'stale:7']);
+  assert.equal(get(b, 'H1'), 11, 'a formula in a cell with a link');
+  assert.deepEqual(values(b, 'K1', 'K2', 'K3'), [7, 70, 'stale:1']);
   await set(b, { J2: 30 });
-  assert.equal(get(b, 'K1'), 'stale:7');
+  assert.deepEqual(values(b, 'K1', 'K2', 'K3'), [34, 340, 'stale:1'], 'a column the table does not have is not guessed');
   while (b.edits.length) undo(b);
   assert.deepEqual(values(b, 'B1', 'B2', 'C1', 'F2', 'K1'), [2, 4, 6, 12, 7]);
 });
@@ -176,10 +176,51 @@ test('a value FileStudio cannot read never replaces a result by #NAME?; only a f
   assert.deepEqual(values(b, 'B1', 'B2', 'B3', 'C1'), [1, 10, 1, 2]);
 });
 
-test('a workbook whose only formulas are on link cells is marked too', async () => {
+/** Items = B2:D6 on S1 (header, 3 rows, totals): Name, Unit price, [x]#. */
+const tableBook = (formulas, other = {}) => open({
+  S1: {
+    cells: {
+      B2: 'Name', C2: 'Unit price', D2: '[x]#', B3: 'a', C3: 1, D3: 10, B4: 'b', C4: 2, D4: 20, B5: 'c', C5: 3, D5: 30, B6: 'Total', C6: ['SUBTOTAL(109,Items[Unit price])', 6], D6: 99,
+      ...formulas,
+    },
+    tail: '<tableParts count="1"><tablePart r:id="rId1"/></tableParts>',
+    rels: [['table', '../tables/table1.xml']],
+  },
+  ...other,
+}, {
+  types: '<Override PartName="/xl/tables/table1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml"/>',
+  files: { 'xl/tables/table1.xml': `${XML}<table ${NS} id="1" name="Items" displayName="Items" ref="B2:D6" totalsRowCount="1"><autoFilter ref="B2:D5"/><tableColumns count="3"><tableColumn id="1" name="Name"/><tableColumn id="2" name="Unit price"/><tableColumn id="3" name="[x]#"/></tableColumns></table>` },
+});
+
+test('table references: columns, parts, this row, names with brackets; the cells they read are known', async () => {
+  const b = await tableBook({
+    F1: ['SUM(Items[Unit price])', 0], F2: ['SUM(items[[#All],[UNIT PRICE]])', 0], F3: ['Items[[#This Row],[Unit price]]*2', 0], F4: ['Items[[#Totals],[Unit price]]', 0],
+    F5: ['COUNTA(Items[#Headers])', 0], F6: ['SUM(Items[[Unit price]:[\'[x\']\'#]])', 0], F7: ['SUM(Items)', 0], F8: ['Items[[#This Row],[Unit price]]', 0],
+    G1: ['SUM(Items[[#Data],[#Totals],[Unit price]])', 0], G2: ['ROWS(Items[])', 0], G3: ['SUMIF(Items[Name],"b",Items[\'[x\']\'#])', 0], G4: ['SUM(Gone[Unit price])', 5], G5: ['COLUMNS(Items[#All])', 0],
+    G7: ['INDEX(Items[Unit price],MATCH("c",Items[Name],0))', 0],
+  }, { Other: { A1: ['SUM(Items[Unit price])', 0], A4: ['Items[[#This Row],[Unit price]]', 0] } });
+  await set(b, { C4: 20 });
+  assert.deepEqual(values(b, 'F1', 'F2', 'F4', 'F6', 'C6', 'Other!A1'), [24, 48, 24, 84, 24, 24]);
+  b.m.structureFacts = { lossy: [], positionContent: new Map(), filterColumns: new Map() };
+  await run(b, { kind: 'insertRows', sheetId: 's1', at: 0, count: 1 }); // everything is calculated, and the table is one row lower
+  assert.deepEqual(values(b, 'F2', 'F3', 'F4', 'F5', 'F6', 'F7'), [24, 48, 2, 24, 3, 84]);
+  assert.deepEqual(values(b, 'G2', 'G3', 'G4', 'G5', 'G6', 'G8'), [48, 3, 20, 'stale:5', 3, 3]);
+  assert.deepEqual(values(b, 'F9', 'Other!A4'), ['#VALUE!', '#VALUE!'], 'outside the rows of the table, and on another sheet');
+  assert.equal(get(b, 'F8'), 84, 'a table name alone is its data');
+  await set(b, { C4: 5 });
+  assert.deepEqual(values(b, 'F2', 'F4', 'C7', 'F3'), [28, 10, 28, 56]);
+  const xml = await sheetXml(await save(b));
+  assert.match(xml, /<f>SUM\(Items\[Unit price\]\)<\/f><v>28<\/v>/);
+  undo(b);
+  undo(b);
+  undo(b);
+  assert.equal(get(b, 'F1'), 0);
+});
+
+test('a workbook whose only formulas are on link cells is calculated too', async () => {
   const b = await open({ S1: { cells: { A1: 1, B1: ['A1*2', 2], B2: ['A1*3', 3] }, tail: '<hyperlinks><hyperlink ref="B1:B2" location="S1!A1"/></hyperlinks>' } });
   await set(b, { A1: 5 });
-  for (const a of ['B1', 'B2']) assert.match(String(get(b, a)), /^stale:/);
+  assert.deepEqual(values(b, 'B1', 'B2'), [10, 15]);
 });
 
 test('an approximate MATCH in an unsorted list that has the value is not guessed', async () => {

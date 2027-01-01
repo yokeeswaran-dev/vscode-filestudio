@@ -8,7 +8,7 @@ const H = require('./harness');
 
 const KINDS = [
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize',
-  'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name',
+  'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name', 'dedupe', 'changeText',
 ];
 
 async function editBook(build) {
@@ -67,7 +67,7 @@ function moreHost(build, opts = {}) {
           if (!plan.after) return [{ ...answer, accepted: false, code: plan.invalid ? 'invalid' : 'blocked', reason: plan.invalid ?? plan.blocked[0].message }];
           plans.push(plan);
           const change = S.applyEdit(model, plan);
-          if (plan.kind === 'moveCells' || plan.kind === 'name') return [{ ...answer, accepted: true, version: ++host.version }, { type: 'invalidate', meta: model.getMeta(), version: host.version, editId: msg.editId }];
+          if (plan.kind === 'moveCells' || plan.kind === 'name' || plan.kind === 'dedupe') return [{ ...answer, accepted: true, version: ++host.version }, { type: 'invalidate', meta: model.getMeta(), version: host.version, editId: msg.editId }];
           return [{ ...answer, accepted: true, ...host.change(model, change) }];
         }
         default:
@@ -333,6 +333,127 @@ H.suite('sheet: more edit options', ({ test }) => {
     });
   });
 
+  test('V2 paste transposed: rows become columns, shorter rows are filled, cut cells are refused', (h) => {
+    const host = moreHost((ws) => {
+      ws.addRow(['a', 1, '007']);
+      ws.addRow(['b', 2]);
+    });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const turn = async (to) => {
+        await g.goto(to);
+        await g.press('F10', ['Shift']);
+        await pick(view, 'Paste transposed');
+        await view.after(100);
+        await view.settle();
+      };
+      await g.goto('A1:C2');
+      const { text, html } = await g.copy();
+      const clip = (t, x) => view.eval((plain, rich) => {
+        navigator.clipboard.read = async () => [new ClipboardItem({ 'text/plain': new Blob([plain], { type: 'text/plain' }), ...(rich ? { 'text/html': new Blob([rich], { type: 'text/html' }) } : {}) })];
+      }, t, x);
+      await clip(text, html);
+      await turn('E1');
+      assert.deepEqual(await values(host, 0, 4, 2, 5), [['a', 'b'], [1, 2], ['007', undefined]]);
+      assert.equal(await view.eval(() => document.querySelector('.fv-namebox').value), 'E1:F3');
+      await clip('x\r\ny\tz');
+      await turn('A10');
+      assert.deepEqual(await values(host, 9, 0, 10, 1), [['x', 'y'], [undefined, 'z']]);
+      const n = host.edits.length;
+      await g.goto('A1');
+      await g.press('x', ['Control']);
+      await clip('a');
+      await turn('A15');
+      assert.match(await status(view), /not with cut cells/);
+      assert.equal(host.edits.length, n);
+    });
+  });
+
+  test('T1 change text: the menu changes the selected texts; whole columns are sent as their used rows', (h) => {
+    const host = moreHost((ws) => {
+      ws.addRow([' ann lee ', 5]);
+      ws.addRow(['bob', 6]);
+    });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('A1:B2');
+      for (const label of ['Trim spaces', 'First Letter Of Each Word']) {
+        await g.press('F10', ['Shift']);
+        await pick(view, 'Change text');
+        await pick(view, label);
+        await view.settle();
+      }
+      assert.deepEqual(await values(host, 0, 0, 1, 1), [['Ann Lee', 5], ['Bob', 6]]);
+      await g.clickHdr('col', 'A');
+      await g.press('F10', ['Shift']);
+      await pick(view, 'Change text');
+      await pick(view, 'UPPER CASE');
+      await view.settle();
+      assert.deepEqual(host.edits.at(-1), { kind: 'changeText', sheetId: 's1', ranges: [{ r0: 0, c0: 0, r1: 1, c1: 0 }], how: 'upper' });
+      assert.deepEqual(await values(host, 0, 0, 1, 1), [['ANN LEE', 5], ['BOB', 6]]);
+    });
+  });
+
+  test('T2 remove duplicate rows: the dialog says which rows; typing goes on after "nothing found"', (h) => {
+    const host = moreHost((ws) => [['Name', 1], ['x', 2], ['X', 2], ['y', 3]].forEach((v) => ws.addRow(v)));
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const open = async () => {
+        await g.press('F10', ['Shift']);
+        await pick(view, 'Remove duplicate rows…');
+        return view.eval(() => document.querySelector('.fv-dialog').textContent);
+      };
+      await g.goto('B3');
+      const text = await open();
+      assert.match(text, /A1:B4/);
+      assert.match(text, /Row 1 is the header/);
+      await view.page.keyboard.press('Enter');
+      await view.settle();
+      assert.deepEqual(host.edits, [{ kind: 'dedupe', sheetId: 's1', range: { r0: 0, c0: 0, r1: 3, c1: 1 }, header: true }]);
+      assert.deepEqual(await values(host, 0, 0, 3, 1), [['Name', 1], ['x', 2], ['y', 3], [undefined, undefined]]);
+      await g.goto('A1:B3');
+      await open();
+      await view.page.keyboard.press('Enter');
+      await view.settle();
+      assert.equal(host.edits.length, 2);
+      await g.goto('A5');
+      await view.page.keyboard.type('new');
+      await view.page.keyboard.press('Enter');
+      await view.settle();
+      assert.deepEqual(host.edits.at(-1), { kind: 'setCells', sheetId: 's1', cells: [[4, 0, 'new']] });
+    });
+  });
+
+  test('N3 names: more than 200 names are found by a part of the name and can be changed', (h) => {
+    const host = moreHost((ws, wb) => {
+      fillBook(ws);
+      for (let k = 100; k < 350; k++) wb.definedNames.add(`Data!$A$${k}`, `Item_${k}`);
+    });
+    return h.use(host, {}, async (view) => {
+      const labels = () => view.eval(() => [...document.querySelectorAll('.fv-menu-label')].map((e) => e.textContent));
+      await view.eval(() => document.querySelector('.fv-names-open').click());
+      assert.equal((await labels()).at(-1), '50 more: find a name…');
+      await pick(view, '50 more: find a name…');
+      await view.page.keyboard.type('nothing');
+      await view.page.keyboard.press('Enter');
+      assert.match(await view.eval(() => document.querySelector('.fv-dialog').textContent), /No name has this text/);
+      await view.page.keyboard.press('Escape');
+      await view.eval(() => document.querySelector('.fv-names-open').click());
+      await pick(view, '50 more: find a name…');
+      await view.page.keyboard.type('m_34');
+      await view.page.keyboard.press('Enter');
+      assert.deepEqual(await labels(), Array.from({ length: 10 }, (_, k) => `Item_34${k}`));
+      await pick(view, 'Item_349');
+      await pick(view, 'Change…');
+      assert.equal(await view.eval(() => document.querySelector('.fv-dialog input').value), 'Item_349');
+      await view.eval(() => (document.querySelectorAll('.fv-dialog input')[1].value = 'B1'));
+      await view.page.keyboard.press('Enter');
+      await view.settle();
+      assert.deepEqual(host.edits.at(-1).rule, { name: 'Item_349', refersTo: 'B1' });
+      assert.equal((await host.model()).definedNames().find((n) => n.name === 'Item_349').text, 'Data!$B$1');
+    });
+  });
+
   test('A1 AutoSum: Alt+= and the toolbar button; a whole column is summed below its last row', (h) => {
     const host = moreHost(fillBook);
     return h.use(host, { width: 1600 }, async (view) => {
@@ -398,7 +519,10 @@ H.suite('sheet: more edit options', ({ test }) => {
   });
 
   test('L1 link: Ctrl+K, the toolbar and the cell menu add, change and remove a link; the key does not reach VS Code', (h) => {
-    const host = moreHost((ws) => ws.addRow(['Site', 5, { formula: '1+1', result: 2 }]));
+    const host = moreHost((ws) => {
+      ws.addRow(['Site', 5, { formula: '1+1', result: 2 }]);
+      ws.getCell('D90').value = { formula: 'HYPERLINK("https://x.example","x")', result: 'x' }; // (not on the screen)
+    });
     return h.use(host, { width: 1600 }, async (view) => {
       const g = H.grid(view);
       const p = view.page;
@@ -444,10 +568,18 @@ H.suite('sheet: more edit options', ({ test }) => {
       await p.keyboard.press('Enter');
       await view.settle();
       assert.match(await status(view), /Type a web address/);
-      await g.goto('C1');
+      await g.goto('D90');
       await ctrlK();
       assert.match(await status(view), /HYPERLINK/);
       assert.deepEqual(await labels(), []);
+      await g.goto('C1');
+      await ctrlK();
+      assert.deepEqual(await labels(), ['Address'], 'a formula stays');
+      await p.keyboard.type('example.com');
+      await p.keyboard.press('Enter');
+      await view.settle();
+      assert.equal(await status(view), 'Changed the link.');
+      assert.deepEqual(await values(host, 0, 2, 0, 2), [['=1+1']]);
     });
   });
 

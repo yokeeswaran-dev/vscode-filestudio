@@ -38,6 +38,8 @@ const intents = (sheetId) => ({
   validation: { kind: 'validation', sheetId, ranges: [{ r0: 0, c0: 0, r1: 0, c1: 0 }], rule: null },
   condFormat: { kind: 'condFormat', sheetId, at: 0, ranges: [], rule: null },
   moveCells: { kind: 'moveCells', sheetId, from: { r0: 0, c0: 0, r1: 0, c1: 0 }, r: 5, c: 5 },
+  dedupe: { kind: 'dedupe', sheetId, range: { r0: 0, c0: 0, r1: 3, c1: 1 }, header: true },
+  changeText: { kind: 'changeText', sheetId, ranges: [{ r0: 0, c0: 0, r1: 0, c1: 0 }], how: 'trim' },
   mdText: { kind: 'mdText', edits: [{ start: 0, end: 0, oldText: '', text: 'x' }] },
 });
 

@@ -553,7 +553,7 @@ test('cut: a cell with a link keeps its value of every type, its format and its 
   assert.deepEqual(tips, [1, 2, 3, 4, 5].map((r) => [`D${r}`, `Data!B${r}`, `tip ${r}`]));
 });
 
-test('cut: rich text with a link and a workbook with a formula in a link cell are refused', async () => {
+test('cut: rich text with a link is refused; a formula in a cell with a link moves with its link', async () => {
   const rich = await openBook((ws) => {
     ws.getCell('A1').value = { richText: [{ text: 'a' }, { text: 'b', font: { bold: true } }] };
   }, linksIn('<hyperlink ref="A1" location="Data!B1"/>'));
@@ -561,8 +561,12 @@ test('cut: rich text with a link and a workbook with a formula in a link cell ar
   const o = await openBook((ws) => {
     ws.addRow([1, { formula: 'A1+1', result: 2 }, 3]);
   }, linksIn('<hyperlink ref="B1" location="Data!C1"/>'));
-  await no(o, cut(rg(0, 1), 5, 5), /formula in a cell with a link/);
-  await no(o, cut(rg(0, 0), 5, 5), /formula in a cell with a link/); // B1 uses A1
+  await ok(o, cut(rg(0, 1), 5, 5));
+  await ok(o, cut(rg(0, 0), 7, 0)); // the formula uses A1
+  await save(o);
+  const xml = await part(o);
+  assert.match(xml, /<c r="F6"[^>]*><f>A8\+1<\/f><v>2<\/v><\/c>/);
+  assert.match(xml, /<hyperlink ref="F6" location="Data!C1"\/>/);
 });
 
 test('cut: to a far place it follows the size rule of the other edits', async () => {

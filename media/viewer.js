@@ -5440,6 +5440,12 @@ function onGridAppKeyDown(e) {
     e.stopPropagation(); // the browser undoes the typing; VS Code would undo the document behind the box (D-026)
     return;
   }
+  // A dialog closes when the focus leaves it: these keys would throw away what was typed there.
+  if (!e.altKey && (ctrl ? ['f', 'h', 'g'].includes(e.key.toLowerCase()) : ['F3', 'F6'].includes(e.key)) && document.activeElement?.closest('[aria-modal="true"]')) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
   if (e.key === 'F6' && !ctrl && !e.altKey) {
     if (!focusRegion(e.shiftKey ? -1 : 1)) return;
   } else if (ctrl && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'g') {
@@ -7308,9 +7314,9 @@ function pumpSendQueue() {
 // with a message.
 
 /** Kinds after which the host sends this panel its own `invalidate`. @type {ReadonlySet<EditKind>} */
-const MOVE_KINDS = new Set(/** @type {EditKind[]} */ (['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'moveCells', 'name']));
+const MOVE_KINDS = new Set(/** @type {EditKind[]} */ (['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'moveCells', 'name', 'dedupe']));
 /** Kinds with cell positions: a queued one that points at the old drawing is dropped (setCells: moved). @type {ReadonlySet<EditKind>} */
-const POSITION_KINDS = new Set(/** @type {EditKind[]} */ (['clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'style', 'merge', 'unmerge', 'resize', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'csvTool']));
+const POSITION_KINDS = new Set(/** @type {EditKind[]} */ (['clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'style', 'merge', 'unmerge', 'resize', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'csvTool', 'dedupe', 'changeText']));
 
 /** The accepted structural edit whose `invalidate` comes next. @type {{ editId: number, intent: EditIntent } | null} */
 let ownMove = null;
@@ -7338,6 +7344,7 @@ function movedCell(move, r, c) {
     case 'deleteCols':
       return c < move.at ? { r, c } : c < move.at + move.count ? null : { r, c: c - move.count };
     case 'sort':
+    case 'dedupe':
       return r >= move.range.r0 + (move.header ? 1 : 0) && r <= move.range.r1 && c >= move.range.c0 && c <= move.range.c1 ? null : { r, c };
     case 'moveCells': {
       const { r0, c0, r1, c1 } = move.from;
@@ -7565,8 +7572,10 @@ function onEditResult(msg) {
     else if (STRUCTURE_DONE[it.kind]) setStatusMessage(structureDoneText(it), 'info');
     else if (it.kind === 'csvTool') csvToolDone(it.op, msg.done);
     else if (it.kind === 'replaceAll') setStatusMessage(replaceAllDoneText(msg.editId, msg.replaced), 'info');
+    else if (msg.done) setStatusMessage(msg.done, 'info');
     else if (toolDoneText(it)) setStatusMessage(toolDoneText(it), 'info');
-    if (it.kind !== 'csvTool' || (it.op.t !== 'text' && msg.version !== sent.baseVersion)) moveQueuedEdits(msg.editId, it);
+    // (nothing was removed: no new drawing comes)
+    if (it.kind === 'dedupe' ? msg.version !== sent.baseVersion : it.kind !== 'csvTool' || (it.op.t !== 'text' && msg.version !== sent.baseVersion)) moveQueuedEdits(msg.editId, it);
     // A large CSV edit that moves no rows or columns comes back as `invalidate`: what was typed after it stays.
     if (g.kind === 'csv' && !msg.patches && /^(setCells|clear|fill|moveCells)$/.test(it.kind)) ownMove = { editId: msg.editId, intent: it };
     findDataChanged();
@@ -8097,14 +8106,18 @@ function onGridPaste(e) {
   pasteData(dt);
 }
 
-/** @param {DataTransfer} dt @param {boolean} [values] Paste values */
-function pasteData(dt, values = false) {
+/** @param {DataTransfer} dt @param {boolean} [values] Paste values @param {boolean} [turn] rows become columns */
+function pasteData(dt, values = false, turn = false) {
   if (pasteObject(dt)) return;
   // (a picture has no text either: it is not an empty cell that was cut)
-  if (G?.copied?.cut && lastCopy && !(dt.files.length && !dt.getData('text/plain')) && clipboardKey(dt.getData('text/plain')) === clipboardKey(lastCopy.text)) return moveCut(G.copied, values);
-  const table = clipboardTable(dt, values);
+  if (G?.copied?.cut && lastCopy && !(dt.files.length && !dt.getData('text/plain')) && clipboardKey(dt.getData('text/plain')) === clipboardKey(lastCopy.text)) return turn ? setStatusMessage('Paste transposed works with copied cells, not with cut cells.', 'warn') : moveCut(G.copied, values);
+  let table = clipboardTable(dt, values);
   if (table === 'tooLarge') setStatusMessage(PASTE_TOO_LARGE, 'warn');
-  else if (table && table.length > 0) pasteTable(activeView(), table, values);
+  else if (table && table.length > 0) {
+    const from = table;
+    if (turn) table = Array.from({ length: from.reduce((n, row) => Math.max(n, row.length), 0) }, (_, c) => from.map((row) => row[c] ?? ''));
+    pasteTable(activeView(), table, values);
+  }
   else setStatusMessage('There is no text or table to paste.', 'info'); // a picture, for example
 }
 
@@ -8126,8 +8139,8 @@ function moveCut(cut, values) {
   sendEdit(intent);
 }
 
-/** Paste from the cell menu: the same data as Ctrl+V, read through the clipboard API. @param {boolean} [values] Paste values */
-async function pasteFromMenu(values = false) {
+/** Paste from the cell menu: the same data as Ctrl+V, read through the clipboard API. @param {boolean} [values] Paste values @param {boolean} [turn] rows become columns */
+async function pasteFromMenu(values = false, turn = false) {
   const grid = G;
   const view = grid && activeView();
   const ranges = JSON.stringify(view?.sel.ranges);
@@ -8143,10 +8156,11 @@ async function pasteFromMenu(values = false) {
     }
     if (items.some((it) => it.types.some((type) => type.startsWith('image/')))) dt.items.add(new File([], 'picture')); // as Ctrl+V has it
     if (G !== grid || !view || activeView() !== view || !isCellEditable() || G?.cellBox) return;
-    if (JSON.stringify(view.sel.ranges) !== ranges) return nameKey(); // another cell was selected meanwhile: not there
-    pasteData(dt, values);
+    if (JSON.stringify(view.sel.ranges) !== ranges) return turn ? setStatusMessage('The selection changed. Choose Paste transposed again.', 'info') : nameKey(); // another cell was selected meanwhile: not there
+    pasteData(dt, values, turn);
   } catch (err) {
-    if (values) setStatusMessage(`The clipboard could not be read. ${IS_MAC ? 'Cmd' : 'Ctrl'}+V pastes the text as shown.`, 'warn');
+    if (turn) setStatusMessage('The clipboard could not be read.', 'warn');
+    else if (values) setStatusMessage(`The clipboard could not be read. ${IS_MAC ? 'Cmd' : 'Ctrl'}+V pastes the text as shown.`, 'warn');
     else nameKey();
     logError('Clipboard read failed', err);
   }
@@ -8552,6 +8566,51 @@ function fillEntries(view) {
   ];
 }
 
+/** (0.2.5) xlsx: Change text, a menu of its own at the same place. @param {SheetView} view @param {{ x: number, y: number }} at @returns {UiMenuItem[]} */
+function textEntries(view, at) {
+  const sheetId = view.meta.id;
+  if (sheetId === undefined || !hasEditKind('changeText')) return [];
+  /** @param {string} glyph @param {string} label @param {'trim' | 'upper' | 'lower' | 'proper'} how @param {string} [title] @returns {UiMenuItem} */
+  const item = (glyph, label, how, title) => ({
+    icon: glyph,
+    label,
+    title,
+    run: () => {
+      const last = Math.max(0, view.meta.rowCount - 1);
+      const ranges = toolRanges(view).filter((rg) => rg.r0 <= last).map((rg) => ({ ...rg, r1: Math.min(rg.r1, last) }));
+      if (ranges.length > 1000) setStatusMessage('This change is too large (max 1,000 ranges).', 'warn');
+      else if (ranges.length) runStructureEdit({ kind: 'changeText', sheetId, ranges, how });
+      else setStatusMessage('No text had to change.', 'info');
+    },
+  });
+  const items = [
+    item(TOOL_ICONS.fitWidth, 'Trim spaces', 'trim', 'Removes the spaces at the start and end of the selected texts.'),
+    item(CSV_ICONS.upper, 'UPPER CASE', 'upper'),
+    item(CSV_ICONS.lower, 'lower case', 'lower'),
+    item(CSV_ICONS.text, 'First Letter Of Each Word', 'proper'),
+  ];
+  return [{ icon: CSV_ICONS.text, label: 'Change text', sub: true, title: 'Changes typed texts; formulas and numbers stay.', run: () => showMenu(items, { label: 'Change text', cls: 'fv-ctx', ...at, back: null }) }];
+}
+
+/** (0.2.5) Remove duplicate rows: of the selected rows, else of the whole sheet. @param {SheetView} view */
+function openDedupeDialog(view) {
+  const sheetId = view.meta.id;
+  if (sheetId === undefined) return;
+  const range = sortRange(view);
+  openFieldDialog(
+    view,
+    'Remove duplicate rows',
+    [{ label: `Row ${range.r0 + 1} is the header`, value: '1', check: true }],
+    ([header]) => {
+      closeSizeDialog(true);
+      runStructureEdit({ kind: 'dedupe', sheetId, range, header: !!header });
+      return '';
+    },
+    `Remove duplicate rows in ${rangeName(range)}`,
+    'Of rows with the same values the first one stays.',
+  );
+}
+
 // ----- FORMAT PAINTER -----
 // (0.2.5) The button takes the format of the selected cells; the next cells selected with the mouse (or Enter on a selection)
 // get it. A double click keeps the painter on until Escape or another click on the button (Excel).
@@ -8674,10 +8733,10 @@ function openLinkDialog(view) {
   if (!hasEditKind('link') || sheetId === undefined) return;
   const { r, c } = masterOf(view, view.sel.active.r, view.sel.active.c);
   const cell = cellAt(view, r, c);
-  if (cell?.f) return setStatusMessage('This cell has a formula. Use the HYPERLINK function for a link.', 'info');
+  if (isLinkFormula(cell)) return setStatusMessage('This link comes from the HYPERLINK formula of the cell. Edit the formula.', 'info');
   const link = cell?.link ?? '';
   // A number or date keeps its value, so only text can be changed here (of one line: the field would drop the line breaks).
-  const old = !cell || cell.t === 'z' ? '' : cell.t === 's' && !/[\r\n]/.test(String(cell.v)) ? String(cell.v) : undefined;
+  const old = cell?.f ? undefined : !cell || cell.t === 'z' ? '' : cell.t === 's' && !/[\r\n]/.test(String(cell.v)) ? String(cell.v) : undefined;
   openFieldDialog(
     view,
     link ? 'Change link' : 'Add link',
@@ -8692,13 +8751,18 @@ function openLinkDialog(view) {
   );
 }
 
+/** The cell has its link from a HYPERLINK formula. @param {CellData | null | undefined} cell */
+function isLinkFormula(cell) {
+  return /^=?\s*HYPERLINK\(/i.test(cell?.f ?? '');
+}
+
 /** (0.2.5) The link items of the cell menu. @param {SheetView} view @returns {UiMenuItem[]} */
 function linkEntries(view) {
   const sheetId = view.meta.id;
   if (sheetId === undefined || !hasEditKind('link')) return [];
   const { r, c } = masterOf(view, view.sel.active.r, view.sel.active.c);
   const cell = cellAt(view, r, c);
-  if (cell?.f) return [];
+  if (isLinkFormula(cell)) return [];
   return [
     { icon: TOOL_ICONS.link, label: cell?.link ? 'Change link…' : 'Add link…', hint: `${IS_MAC ? 'Cmd' : 'Ctrl'}+K`, run: () => openLinkDialog(view) },
     ...(cell?.link ? [{ icon: TOOL_ICONS.unlink, label: 'Remove link', run: () => sendEdit({ kind: 'link', sheetId, r, c, target: null }) }] : []),
@@ -9026,11 +9090,11 @@ function openNameDialog(view, old, again, why = '') {
   );
 }
 
-/** The names of the workbook; each opens a menu of its own (a read-only file: a click goes there). @param {SheetView} view @returns {(UiMenuItem | null)[]} */
-function nameEntries(view) {
+/** The names of the workbook (with `part`: the ones that have this text in them); each opens a menu of its own (a read-only file: a click goes there). @param {SheetView} view @param {string} [part] @returns {(UiMenuItem | null)[]} */
+function nameEntries(view, part = '') {
   const g = /** @type {GridState} */ (G);
   const canEdit = hasEditKind('name') && view.meta.id !== undefined;
-  const names = g.meta.names ?? [];
+  const names = (g.meta.names ?? []).filter((n) => n.name.toLowerCase().includes(part.toLowerCase()));
   /** @type {UiMenuItem[]} */
   const list = names.slice(0, 200).map((n) => {
     const scope = n.sheetId === undefined ? '' : ` (${g.meta.sheets.find((s) => s.id === n.sheetId)?.name ?? ''})`;
@@ -9047,8 +9111,20 @@ function nameEntries(view) {
       );
     return { label, hint: n.refersTo.slice(0, 40), title: n.refersTo, sub: canEdit, run: canEdit ? open : go };
   });
-  if (names.length > list.length) list.push({ label: `${formatCount(names.length - list.length)} more: type a name in the Name Box`, disabled: true, run: () => {} });
+  if (names.length > list.length) list.push({ label: `${formatCount(names.length - list.length)} more: find a name…`, title: 'Lists the names that have your text in them.', run: () => openNameSearch(view, part) });
+  if (part) return list;
   return [...(canEdit ? [{ icon: TOOL_ICONS.rename, label: 'Add name…', title: 'Gives the selected cells a name for formulas and for the Name Box.', run: () => openNameDialog(view) }] : []), ...(canEdit && list.length ? [null] : []), ...list];
+}
+
+/** Asks for a part of a name and lists the names that have it. @param {SheetView} view @param {string} part */
+function openNameSearch(view, part) {
+  openFieldDialog(view, 'Find a name', [{ label: 'Name', caption: 'Name, or a part of it', value: part }], ([text]) => {
+    const list = text ? nameEntries(view, text) : [];
+    if (!list.length) return text ? 'No name has this text in it.' : 'Type a name.';
+    closeSizeDialog(true);
+    showMenu(list, { label: `Names with “${text}”`, title: `Names with “${text}”`, cls: 'fv-ctx', ...menuCorner() });
+    return '';
+  });
 }
 
 /** The input message of the active cell, beside it. @param {SheetView} view */
@@ -9090,6 +9166,7 @@ function updateCellMessage(view) {
 // Clear all, Merge / Unmerge cells, Filter… / Clear filter, Auto-fit row height / column width.
 
 /** The live status text of a finished structure edit. @type {Partial<Record<EditKind, true>>} */
+// (Remove duplicates: the host says how many, EditResult.done)
 const STRUCTURE_DONE = { insertRows: true, deleteRows: true, insertCols: true, deleteCols: true, sort: true };
 
 /** @param {EditKind} kind Does the host offer this kind now? */
@@ -9154,7 +9231,7 @@ function structureEntries(view, scope, at = { x: 0, y: 0 }) {
     ...(isCellEditable() && hasEditKind('moveCells') ? [{ icon: TOOL_ICONS.cut, label: 'Cut', hint: `${key}+X`, title: G?.kind === 'csv' ? 'The next paste moves the cells.' : 'The next paste moves the cells; formulas that use them follow.', run: () => copySelectionFromKeyboard(true) }] : []),
     { icon: TOOL_ICONS.duplicate, label: 'Copy', hint: `${key}+C`, run: () => copySelectionFromKeyboard() },
     ...(isCellEditable() ? [{ icon: TOOL_ICONS.paste, label: 'Paste', hint: `${key}+V`, run: () => void pasteFromMenu() }] : []),
-    ...(isCellEditable() && G?.kind === 'sheet' ? [{ icon: TOOL_ICONS.pasteValues, label: 'Paste values', hint: `${key}+Shift+V`, title: 'The results without formulas; the cells keep their format.', run: () => void pasteFromMenu(true) }] : []),
+    ...(isCellEditable() && G?.kind === 'sheet' ? [{ icon: TOOL_ICONS.pasteValues, label: 'Paste values', hint: `${key}+Shift+V`, title: 'The results without formulas; the cells keep their format.', run: () => void pasteFromMenu(true) }, { icon: TOOL_ICONS.pasteValues, label: 'Paste transposed', title: 'Rows become columns and columns become rows. Formulas paste their results.', run: () => void pasteFromMenu(false, true) }] : []),
   ]);
   const clip = out.length;
   if (scope !== 'col') {
@@ -9195,7 +9272,7 @@ function structureEntries(view, scope, at = { x: 0, y: 0 }) {
   const xlsx = xlsxMenuEntries(view, scope);
   addGroup([...(canClear() ? [{ icon: TOOL_ICONS.clear, label: 'Clear contents', hint: 'Delete', run: () => runClear() }] : []), ...xlsx.clear]);
   if (scope === 'cell') addGroup([...linkEntries(view), ...noteEntries(view), ...ruleEntries(view)]);
-  if (scope === 'cell') addGroup(fillEntries(view));
+  addGroup([...(scope === 'cell' ? fillEntries(view) : []), ...textEntries(view, at)]);
   addGroup(xlsx.merge);
   addGroup(xlsx.size);
   if (scope !== 'row') addGroup([...sortEntries(view), ...csvSortEntries(view), ...xlsx.filter, ...csvViewEntries(view)]);
@@ -9607,6 +9684,7 @@ function sortEntries(view, hint = `column ${colName(view.sel.active.c)}`) {
   });
   const out = [item('Sort A to Z', TOOL_ICONS.sortUp, false), item('Sort Z to A', TOOL_ICONS.sortDown, true)];
   if (xlsxToolsOn()) out.push({ icon: TOOL_ICONS.sortUp, label: 'Sort by several columns…', disabled: rowCount < 2, run: () => openSortDialog(view) });
+  if (hasEditKind('dedupe')) out.push({ icon: TOOL_ICONS.rowDel, label: 'Remove duplicate rows…', disabled: rowCount < 2, title: 'Of the selected rows, or of the whole sheet.', run: () => openDedupeDialog(view) });
   return out;
 }
 
@@ -10750,8 +10828,8 @@ function hitsFilterHidden(intent) {
   if (!hidden) return false;
   /** @type {[number, number][]} rows [first, last] the edit changes */
   let rows = [];
-  if (intent.kind === 'clear' || intent.kind === 'style') rows = intent.ranges.map((rg) => [rg.r0, rg.r1]);
-  else if (intent.kind === 'merge' || intent.kind === 'unmerge' || intent.kind === 'sort') rows = [[intent.range.r0, intent.range.r1]];
+  if (intent.kind === 'clear' || intent.kind === 'style' || intent.kind === 'changeText') rows = intent.ranges.map((rg) => [rg.r0, rg.r1]);
+  else if (intent.kind === 'merge' || intent.kind === 'unmerge' || intent.kind === 'sort' || intent.kind === 'dedupe') rows = [[intent.range.r0, intent.range.r1]];
   else if (intent.kind === 'fill' || intent.kind === 'formatPaint') rows = [[intent.to.r0, intent.to.r1]];
   else if (intent.kind === 'moveCells') rows = [[intent.from.r0, intent.from.r1], [intent.r, intent.r + intent.from.r1 - intent.from.r0]];
   else if (intent.kind === 'insertRows' || intent.kind === 'deleteRows') rows = [[intent.at, intent.at + intent.count - 1]];

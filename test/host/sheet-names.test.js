@@ -189,8 +189,9 @@ test('name: every place that uses the name is found: a cell with a link, a link 
   const old = addNames('<definedName name="Old">Data!$A$1</definedName>');
   const row = (ws) => ws.addRow([1, { formula: 'Old+1', result: 2 }]);
   const linked = await openBook(row, { ...old, [S1]: links('<hyperlinks><hyperlink ref="B1" location="Data!A1"/></hyperlinks>') });
-  await no(linked, name(0, next), /cell with a link/);
-  await no(linked, name(0, null), /cell with a link/);
+  await no(linked, name(0, null), /Formulas use this name/);
+  await ok(linked, name(0, next));
+  assert.equal(cell(linked, 0, 1).formula, 'Neu+1');
   const link = await openBook((ws) => ws.addRow([1]), { ...old, [S1]: links('<hyperlinks><hyperlink ref="A1" location="Data!Old"/></hyperlinks>') });
   await no(link, name(0, next), /A link/);
   const rule = await openBook((ws) => ws.addRow([1]), { ...old, [S1]: links('<conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>1=&#10;Old</formula></cfRule></conditionalFormatting>') });
@@ -217,6 +218,17 @@ test('name: thousands of names of one sheet are saved fast; a name without a tex
   await save(o);
   assert.ok(Date.now() - start < 4000, `${Date.now() - start} ms`);
   assert.match(await namesXml(o), /^<definedNames><definedName name="none_2">Data!\$A\$1<\/definedName><definedName name="n_0"/);
+});
+
+test('name: a row put into a workbook with 20,000 names is saved fast and every name follows', async () => {
+  const list = (shift) => Array.from({ length: 20000 }, (_, k) => `<definedName name="n_${k}">Data!$A$${k + 1 + (shift && k > 1 ? 1 : 0)}</definedName>`).join('');
+  const o = await openBook((ws) => ws.addRow([1]), addNames(list(false)));
+  await ok(o, { kind: 'insertRows', sheetId: 's1', at: 2, count: 1 });
+  const start = process.cpuUsage(); // (the time of the clock depends on what else the PC does)
+  await save(o);
+  const ms = process.cpuUsage(start).user / 1000;
+  assert.ok(ms < 9000, `${ms} ms`);
+  assert.ok((await namesXml(o)) === `<definedNames>${list(true)}</definedNames>`);
 });
 
 test('name: a name for a sheet made in this session says what to do', async () => {

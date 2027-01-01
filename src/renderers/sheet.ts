@@ -442,6 +442,10 @@ export type EditIntent =
   /** (0.2.5) A defined name: made (`at` -1), changed (`at` = NameInfo.at) or, with `rule` null, deleted. `sheetId`: the sheet of references without a sheet name. */
   | { kind: 'name'; sheetId: SheetId; at: number; rule: NameInput | null }
   | { kind: 'drawing'; sheetId: SheetId; op: DrawIntent } // (0.2.5) pictures and charts
+  /** (0.2.5) Rows of `range` with the same values as an earlier one go; the rows below move up inside the range. */
+  | { kind: 'dedupe'; sheetId: SheetId; range: Range; header: boolean }
+  /** (0.2.5) Changes the typed texts of the cells (no formulas, no numbers). */
+  | { kind: 'changeText'; sheetId: SheetId; ranges: Range[]; how: TextChange }
   | { kind: 'sheetAdd'; index: number; name?: string }
   | { kind: 'sheetRename'; sheetId: SheetId; name: string }
   | { kind: 'sheetDelete' | 'sheetDuplicate'; sheetId: SheetId }
@@ -456,6 +460,8 @@ export type EditIntent =
   | { kind: 'docxEdit' | 'pptxEdit' | 'pdfEdit'; op: Record<string, unknown> };
 
 export type EditKind = EditIntent['kind'];
+
+export type TextChange = 'trim' | 'upper' | 'lower' | 'proper';
 
 /** (0.2.5) `refersTo`: a reference, a number or '=' and a formula. `local`: a new name for the sheet of the intent only. */
 export interface NameInput {
@@ -4385,8 +4391,8 @@ interface WorkbookExtras {
   bytes?: Uint8Array;
   /** (v0.2.2) Structure protection and defined names from workbook.xml (absent: not readable, sheet operations fail closed). */
   workbookFacts?: WorkbookXmlFacts;
-  /** (0.2.5) See hasLinkedFormulas. */
-  linkedFormulas?: boolean;
+  /** (0.2.5) See takeLinkCells: per worksheet id. */
+  linkCells?: Map<number, Map<number, LinkGroup>>;
 }
 
 const workbookExtras = new WeakMap<object, WorkbookExtras>();
@@ -4416,6 +4422,13 @@ interface XHyperlinkModel {
   /** The `location` attribute (internal target), see hyperlink-xform.js. */
   target?: string;
   tooltip?: string;
+  /** (0.2.5) The link is on a range of cells, and this is one of them. */
+  group?: LinkGroup;
+}
+
+/** (0.2.5) One link of the file: the cells of a linked range share the object. */
+interface LinkGroup {
+  target: string;
 }
 
 interface XRelationship {
@@ -4485,7 +4498,7 @@ export async function loadWorkbook(data: Uint8Array, options?: LoadOptions): Pro
     // best effort only: the workbook itself loaded
   }
   const arrayFormulas = captured.arrays ? arrayFormulasById(captured.arrays, dynamicArrayCells) : undefined;
-  workbookExtras.set(workbook, { ...buildExtras(styles, captured.styles), externalBooks, arrayFormulas, threadedNotes, workbookFacts, bytes: data, linkedFormulas: captured.linkedFormulas });
+  workbookExtras.set(workbook, { ...buildExtras(styles, captured.styles), externalBooks, arrayFormulas, threadedNotes, workbookFacts, bytes: data, linkCells: captured.linkCells && new Map(captured.linkCells.map(({ sheet, cells }) => [sheet.id ?? -1, cells])) });
   return workbook;
 }
 
@@ -4549,7 +4562,7 @@ interface CapturedLoad {
   oddParts: OddParts;
   /** Each worksheet's array-formula cells (only collected when the file has some). */
   arrays?: { sheet: { id?: number }; cells: XCellLoadModel[] }[];
-  linkedFormulas?: boolean;
+  linkCells?: { sheet: { id?: number }; cells: Map<number, LinkGroup> }[];
 }
 
 /** Array formulas (<f t="array">) parsed so far by any load (see patchCellParser). */
@@ -4625,12 +4638,32 @@ function collectArrayFormulas(model: XLoadModel): NonNullable<CapturedLoad['arra
   return out;
 }
 
-/** Is there a formula cell with a link? (ExcelJS drops its formula.) */
-function hasLinkedFormulas(model: XLoadModel): boolean {
-  return (model.worksheets ?? []).some((sheet) => {
-    const linked = new Set((sheet?.hyperlinks ?? []).map((link) => link.address));
-    return linked.size > 0 && (sheet.rows ?? []).some((row) => row?.cells?.some((cell) => cell?.type === VT.Formula && linked.has(cell.address)));
-  });
+/**
+ * (0.2.5) The links the cells of ExcelJS cannot tell, by cellKey: on a range of cells (a row put into the range gets the link
+ * too), and on a formula (ExcelJS drops the formula of a cell with a link, so it does not get to see this one).
+ */
+function takeLinkCells(model: XLoadModel): NonNullable<CapturedLoad['linkCells']> {
+  const out: NonNullable<CapturedLoad['linkCells']> = [];
+  for (const sheet of model.worksheets ?? []) {
+    if (!sheet?.hyperlinks?.length) continue;
+    const rels = new Map((model.worksheetRels?.[String(sheet.sheetNo)] ?? []).map((rel) => [rel?.Id, rel?.Target]));
+    const formulas = new Set<string | undefined>();
+    for (const row of sheet.rows ?? []) for (const cell of row?.cells ?? []) if (cell?.type === VT.Formula) formulas.add(cell.address);
+    const cells = new Map<number, LinkGroup>();
+    sheet.hyperlinks = sheet.hyperlinks.filter((link) => {
+      const at = decodeCell(link.address ?? '');
+      const target = rels.get(link.rId ?? '');
+      if (!at || !target) return true;
+      const key = cellKey(at.r, at.c);
+      const formula = formulas.has(link.address);
+      if (link.group) link.group.target = target;
+      if (link.group || formula) cells.set(key, link.group ?? { target });
+      else cells.delete(key); // the last link of a cell counts
+      return !formula;
+    });
+    if (cells.size) out.push({ sheet, cells });
+  }
+  return out;
 }
 
 /** Captured array-formula cells -> ArrayFormulaInfo per worksheet id; `cm` in `dynamicCells` = dynamic array. */
@@ -4901,7 +4934,7 @@ function hookReconcile(workbook: ExcelJS.Workbook, captured: CapturedLoad): () =
       captured.comments = sheetComments(model);
       injectInternalHyperlinks(model);
       addLinkedCells(model);
-      captured.linkedFormulas = hasLinkedFormulas(model);
+      captured.linkCells = takeLinkCells(model);
       if (arrayFormulasParsed !== captured.arraysParsedBefore) captured.arrays = collectArrayFormulas(model);
     } catch {
       // best effort only: never break loading
@@ -5091,8 +5124,9 @@ function injectInternalHyperlinks(model: XLoadModel): void {
         continue;
       }
       const addresses = link.address.includes(':') ? expandAddresses(link.address, HYPERLINK_EXPAND_CAP) : [link.address];
+      const group = addresses.length > 1 ? { group: { target: '' } } : {};
       for (const address of addresses) {
-        out.push({ ...link, address, rId });
+        out.push({ ...link, address, rId, ...group });
       }
     }
     sheet.hyperlinks = out;
@@ -5838,6 +5872,8 @@ interface SheetContext {
   arrayRanges: ArrayFormulaInfo[];
   /** Threaded comments by cell (row * MAX_COLS + col): shown instead of the cell's legacy note. */
   threadedNotes?: ReadonlyMap<number, string>;
+  /** (0.2.5) Links that are not in the loaded cells, by cellKey (takeLinkCells, linkInsertedCells). */
+  linkCells?: Map<number, LinkGroup>;
 }
 
 /** (v0.2.2) The sheet's name now (a rename is kept in the view; the loaded worksheet never changes). */
@@ -5956,6 +5992,7 @@ export class WorkbookModel implements GridSource {
           .filter((a) => !a.dynamic && (a.range.r0 !== a.range.r1 || a.range.c0 !== a.range.c1))
           .sort((a, b) => a.range.r0 - b.range.r0),
         threadedNotes: typeof ws.id === 'number' ? this.threadedNotes?.get(ws.id) : undefined,
+        linkCells: typeof ws.id === 'number' ? workbookExtras.get(this.workbook)?.linkCells?.get(ws.id) : undefined,
       };
     });
     this.allSheets = new Map(this.sheets.map((ctx) => [ctx.id, ctx]));
@@ -6552,11 +6589,6 @@ export class WorkbookModel implements GridSource {
     return this.sheets.some(({ id }) => this.objectsOf(id).conditionalFormats.some((rule) => rule.noFormat));
   }
 
-  /** (0.2.5) A loaded cell has a formula and a link: the model knows only its link and value. */
-  hasLinkedFormulas(): boolean {
-    return !!workbookExtras.get(this.workbook)?.linkedFormulas;
-  }
-
   /** The file's tab order has sheets that are not worksheets (chart or dialog sheets): positions of the tabs differ from ours. */
   hasOtherSheetTypes(): boolean {
     return this.wb.worksheets.some((ws, i) => typeof ws.orderNo === 'number' && ws.orderNo !== i);
@@ -6950,8 +6982,9 @@ export class WorkbookModel implements GridSource {
   hasLinkTo(name: string): boolean {
     const key = name.toLowerCase();
     const hit = (target: unknown): boolean => typeof target === 'string' && target.startsWith('#') && target.slice(Math.max(0, target.lastIndexOf('!')) + 1).toLowerCase() === key;
-    return this.sheets.some(({ id, view, ws }) =>
+    return this.sheets.some(({ id, view, ws, linkCells }) =>
       [...(view.links?.values() ?? [])].some(hit) ||
+      [...(linkCells?.values() ?? [])].some((link) => hit(link.target)) ||
       (!this.isLazy(id) && ws._rows.some((row) => row?._cells.some((cell) => cell?._value.type === VT.Hyperlink && hit(cell._value.model.hyperlink)))));
   }
 
@@ -7489,7 +7522,7 @@ export class WorkbookModel implements GridSource {
       out.f = displayFormula(o.f);
       const calc = res ? res.calc ?? this.staleMark() : o.calc ?? this.staleMark();
       if (calc) out.calc = calc;
-      const link = this.normalizeLink(hyperlinkFormulaTarget(out.f)) ?? (ctx.view.links ? this.linkOf(ctx, cell, rowId, colId) : undefined);
+      const link = this.normalizeLink(hyperlinkFormulaTarget(out.f)) ?? this.linkOf(ctx, cell, rowId, colId);
       if (link) out.link = link;
     } else if (o.t === 'z' || o.v === undefined || o.v === null) {
       out = { c, t: 'z' };
@@ -7512,7 +7545,9 @@ export class WorkbookModel implements GridSource {
   private linkOf(ctx: SheetContext, cell: XCell | undefined, rowId: number, colId: number): string | undefined {
     const set = ctx.view.links?.get(cellKey(rowId, colId));
     if (set !== undefined) return set === null ? undefined : this.normalizeLink(set);
-    return cell && cell._value.type === VT.Hyperlink ? this.normalizeLink(cell._value.model.hyperlink) : undefined;
+    if (cell && cell._value.type === VT.Hyperlink) return this.normalizeLink(cell._value.model.hyperlink);
+    const link = ctx.linkCells?.get(cellKey(rowId, colId));
+    return link && this.normalizeLink(link.target);
   }
 
   /** (0.2.5) The link of the cell at (r, c) as setLink takes it (a name in it is not looked up). */
@@ -7524,8 +7559,34 @@ export class WorkbookModel implements GridSource {
     const set = ctx.view.links?.get(cellKey(rowId, colId));
     if (set !== undefined) return set ?? undefined;
     const cell = rowId < NEW_ROW_BASE && colId < NEW_COL_BASE ? ctx.ws._rows[rowId]?._cells[colId] : undefined;
-    const target = cell?._value.type === VT.Hyperlink ? cell._value.model.hyperlink : undefined;
+    const target = cell?._value.type === VT.Hyperlink ? cell._value.model.hyperlink : ctx.linkCells?.get(cellKey(rowId, colId))?.target;
     return typeof target === 'string' && target ? target : undefined;
+  }
+
+  /**
+   * (0.2.5) Rows / columns were put at `at` (ids from `start`): between two cells of one linked range they have its link, as in
+   * the file. Answers the keys of these cells.
+   */
+  linkInsertedCells(id: SheetId, axis: 'row' | 'col', at: number, count: number, start: number): number[] {
+    const ctx = this.ctxOf(id);
+    const links = ctx?.linkCells;
+    if (!ctx || !links || at === 0) return [];
+    const map = axis === 'row' ? ctx.view.contentMap : ctx.view.colMap;
+    const [before, after] = [map.get(at - 1), map.get(at + count)];
+    const keyOf = (line: number, other: number): number => (axis === 'row' ? cellKey(line, other) : cellKey(other, line));
+    const out: number[] = [];
+    for (const [key, link] of [...links]) {
+      const rowId = Math.floor(key / CELL_KEY_COLS);
+      const colId = key - rowId * CELL_KEY_COLS;
+      const [line, other] = axis === 'row' ? [rowId, colId] : [colId, rowId];
+      const next = keyOf(after, other);
+      if (line !== before || links.get(next) !== link || ctx.view.links?.has(key) || ctx.view.links?.has(next)) continue;
+      for (let k = 0; k < count && links.size < LINKED_CELLS_CAP; k++) {
+        links.set(keyOf(start + k, other), link);
+        out.push(keyOf(start + k, other));
+      }
+    }
+    return out;
   }
 
   /** (0.2.5) Sets the link of a cell by its ids (undefined = as loaded); answers what an edit had set before. */
@@ -7544,8 +7605,8 @@ export class WorkbookModel implements GridSource {
     // The loaded content, shown in the new style's number format.
     let out = cell ? this.safeCellData(cell, rowId, colId, ctx, s === this.styleTable.indexOf(cell.style) ? undefined : s) : undefined;
     if (!out) out = { c, t: 'z' };
-    if (ctx.view.links?.has(cellKey(rowId, colId))) {
-      const link = this.linkOf(ctx, cell, rowId, colId);
+    if (ctx.view.links?.has(cellKey(rowId, colId)) || ctx.linkCells?.has(cellKey(rowId, colId))) {
+      const link = this.normalizeLink(hyperlinkFormulaTarget(out.f ?? '')) ?? this.linkOf(ctx, cell, rowId, colId);
       if (link) out.link = link;
       else delete out.link;
     }
@@ -8141,7 +8202,7 @@ export class WorkbookModel implements GridSource {
           if (m.shareType === 'array' && !ctx.dynamicArrays.has(r * MAX_COLS + c)) out.array = true;
           const calc = res ? res.calc ?? this.staleMark() : this.staleMark();
           if (calc) out.calc = calc;
-          const link = this.normalizeLink(hyperlinkFormulaTarget(f));
+          const link = this.normalizeLink(hyperlinkFormulaTarget(f)) ?? this.linkOf(ctx, cell, r, c);
           if (link) out.link = link;
         }
         break;
@@ -8163,7 +8224,7 @@ export class WorkbookModel implements GridSource {
         break;
     }
     if (out.f === undefined && ctx.view.results.size) {
-      // The other cells of an array formula or data table, and a formula on a link cell (loaded as the link only).
+      // The other cells of an array formula or data table.
       const mark = ctx.view.results.get(cellKey(r, c))?.calc;
       if (mark) out.calc = mark;
     }
@@ -10867,7 +10928,7 @@ function planClear(m: WorkbookModel, i: Extract<EditIntent, { kind: 'clear' }>):
 
 function buildCellsEdit(
   sheetId: SheetId,
-  kind: 'setCells' | 'clear',
+  kind: 'setCells' | 'clear' | 'changeText',
   planned: Map<number, [number, number, CellPatch]>,
   separated: Map<number, [number, number, CellPatch]>,
   label: string,
@@ -11042,10 +11103,10 @@ function invertEditNow(m: WorkbookModel, e: Edit): RowsChange {
 // (applyEdit) and whose `before` takes it back (invertEdit).
 
 /** The P4 kinds planned here (S2a). */
-const S2A_KINDS: ReadonlySet<string> = new Set(['style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name', 'drawing']);
+const S2A_KINDS: ReadonlySet<string> = new Set(['style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name', 'drawing', 'changeText']);
 
 /** (v0.2.2) The P4 kinds of S2b: structure, sort, sheet rename / delete / duplicate, Replace All. */
-const S2B_KINDS: ReadonlySet<string> = new Set(['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'replaceAll']);
+const S2B_KINDS: ReadonlySet<string> = new Set(['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'dedupe', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'replaceAll']);
 
 /**
  * Plans one edit; changes nothing (except that the style table may learn a derived style). See PlanResult. (v0.2.2 S4)
@@ -11119,6 +11180,10 @@ function planP4(m: WorkbookModel, i: EditIntent): PlanResult {
       return planAxis(m, i);
     case 'sort':
       return planSort(m, i);
+    case 'dedupe':
+      return planDedupe(m, i);
+    case 'changeText':
+      return planChangeText(m, i);
     case 'sheetRename':
       return planSheetRename(m, i);
     case 'sheetDelete':
@@ -11861,6 +11926,7 @@ const STRUCTURE_WHAT: Readonly<Record<string, string>> = {
   sheetDuplicate: 'Duplicating sheets',
   replaceAll: 'Replace All',
   moveCells: 'Moving cells',
+  dedupe: 'Removing duplicates',
   name: 'Renaming or deleting a name',
 };
 
@@ -12560,13 +12626,14 @@ function applyStructureChange(m: WorkbookModel, ch: StructureChange, before: Und
 // blanks last in both directions; equal keys keep their order. Refused: merged cells, arrays, tables in the range, and
 // other cells of the sorted rows outside the range (they would move with their row).
 
-function planSort(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sort' }>): PlanResult {
+/** `orderOf`: the new order of the rows `visible` (its positions) instead of a sort by values. */
+function planSort(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sort' }>, orderOf?: (visible: readonly number[]) => Int32Array | BlockReason[]): PlanResult {
   const sheetId = i.sheetId;
   if (!isRange(i.range) || !Number.isInteger(i.key) || typeof i.desc !== 'boolean' || typeof i.header !== 'boolean') return { invalid: EDIT_BAD_REQUEST_TEXT };
   const g = i.range;
-  const keys: CsvSortKey[] = [{ col: i.key, desc: i.desc }, ...(i.more ?? [])];
+  const keys: CsvSortKey[] = orderOf ? [] : [{ col: i.key, desc: i.desc }, ...(i.more ?? [])];
   if (keys.some((k) => !Number.isInteger(k.col) || k.col < g.c0 || k.col > g.c1)) return { invalid: EDIT_BAD_REQUEST_TEXT };
-  const gate = structureGate(m, 'sort', [sheetId], { lazySelf: true, lazyOthers: true, protect: true, position: true, threaded: true });
+  const gate = structureGate(m, orderOf ? 'dedupe' : 'sort', [sheetId], { lazySelf: true, lazyOthers: true, protect: true, position: true, threaded: true });
   if (gate) return { blocked: gate };
   const view = m.viewOf(sheetId) as SheetView;
   const meta = m.sheetMeta(sheetId) as SheetMeta;
@@ -12664,6 +12731,11 @@ function planSort(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sort' }>): P
       order = sortOrder(rank.map((_, k) => rank[before[k]]), num.map((_, k) => num[before[k]]), Array.from(before, (k) => str[k]), key.desc).map((k) => before[k]);
     }
   }
+  if (orderOf) {
+    const found = orderOf(visible);
+    if (Array.isArray(found)) return { blocked: found };
+    order = found;
+  }
   if (!order) return { noop: true };
   const byRow = new Int32Array(end - g.r0 + 1);
   for (let k = 0; k < byRow.length; k++) byRow[k] = g.r0 + k;
@@ -12703,6 +12775,111 @@ function planSort(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sort' }>): P
   const edit: Edit = { id: 0, kind: 'sort', sheetId, range: null, label: 'Sort', structural: true, after: { ops: [{ kind: 'sort', sheet: sheetNumber(sheetId), range, byRow: byRow.map((r) => r - g.r0) }] } };
   plannedChanges.set(edit, res);
   return edit;
+}
+
+/** Cells one Remove duplicates may compare (planning is synchronous). */
+const DEDUPE_MAX_CELLS = 1_000_000;
+
+/**
+ * (0.2.5) Remove duplicates: the rows that stay come first, in their order (a sort), then the contents of the others are
+ * cleared. As in Excel the first of equal rows stays, and small and capital letters are the same.
+ */
+function planDedupe(m: WorkbookModel, i: Extract<EditIntent, { kind: 'dedupe' }>): PlanResult {
+  const { sheetId, range: g, header } = i;
+  if (!isRange(g) || typeof header !== 'boolean') return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const end = Math.min(g.r1, (m.sheetMeta(sheetId) as SheetMeta).rowCount - 1);
+  const start = header ? g.r0 + 1 : g.r0;
+  const c1 = Math.min(g.c1, (m.sheetMeta(sheetId) as SheetMeta).colCount - 1);
+  if (start > end || g.c0 > c1) return { noop: true };
+  if ((end - start + 1) * (c1 - g.c0 + 1) > DEDUPE_MAX_CELLS) return { invalid: EDIT_TOO_LARGE_TEXT };
+  const where = (r: number, c: number): string => sheetWhere(m, sheetId, { r0: r, r1: r, c0: c, c1: c });
+  const gone: number[] = [];
+  const kept: number[] = [];
+  const plan = planSort(m, { kind: 'sort', sheetId, range: { ...g, c1 }, key: g.c0, desc: false, header }, (visible) => {
+    const blocks = new BlockCollector();
+    if (visible.length !== end - start + 1) blocks.add('unsupported', 'Some of these rows are hidden. Show them, or clear the filter, first.', sheetWhere(m, sheetId, { ...g, c1, r1: end }));
+    const outdated = m.resultsOutdated();
+    const seen = new Set<string>();
+    for (let r = start; r <= end && !blocks.any; r++) {
+      const values: unknown[] = [];
+      for (let c = g.c0; c <= c1; c++) {
+        const st = m.cellState(sheetId, r, c) as CellState;
+        const value = m.valueById(sheetId, st.rowId, st.colId); // (an empty text as a result too)
+        // Without a sure result two rows could look equal and are not.
+        if (st.formula !== undefined && (!value || outdated || m.calcMarkById(sheetId, st.rowId, st.colId))) blocks.add('unsupported', 'FileStudio is not sure of the results of these formulas, so it cannot compare the rows. Remove the duplicates in Excel.', where(r, c));
+        values.push(value && [value.t, typeof value.v === 'string' ? value.v.toLowerCase() : value.v]);
+      }
+      const key = JSON.stringify(values);
+      if (!seen.has(key)) kept.push(r);
+      else {
+        gone.push(r);
+        for (let c = g.c0; c <= c1; c++) if (m.hasNote(sheetId, r, c)) blocks.add('unsupported', 'A duplicate row has a note. Delete the note first.', where(r, c));
+      }
+      seen.add(key);
+    }
+    return blocks.any ? blocks.result() : Int32Array.from([...kept, ...gone], (r) => r - start);
+  });
+  if ('blocked' in plan) {
+    const text = (s: string): string => s.replace('The sort range', 'The range').replace('the sort range', 'the range').replace('the sorted cells', 'the cells').replace('Excel sorts', 'Excel moves').replace(/Sort(?: this range| the table)? in Excel/, 'Remove the duplicates in Excel').replace('or sort in Excel', 'or remove the duplicates in Excel');
+    return { blocked: plan.blocked.map((b) => ({ ...b, message: text(b.message) })) };
+  }
+  if ('invalid' in plan || !gone.length) return 'invalid' in plan ? plan : { noop: true };
+  const sheet = sheetNumber(sheetId);
+  const cells: [number, number, CellPatch][] = [];
+  const links: LinkPatch[] = [];
+  gone.forEach((from, k) => {
+    for (let c = g.c0; c <= c1; c++) {
+      const st = m.cellState(sheetId, from, c) as CellState;
+      const r = start + kept.length + k;
+      if (st.value !== undefined || st.formula !== undefined) cells.push([r, c, { value: null }]);
+      if (st.hasHyperlink) links.push([r, c, null]);
+    }
+  });
+  const ops: PackageOp[] = 'noop' in plan ? [] : [...plan.after.ops]; // the duplicates were the last rows already
+  if (links.length) ops.push({ kind: 'link', sheet, cells: links });
+  if (cells.length) ops.push({ kind: 'cells', sheet, cells });
+  if (!ops.length) return { noop: true };
+  const edit: Edit = { id: 0, kind: 'dedupe', sheetId, range: null, label: `Remove ${gone.length.toLocaleString('en-US')} duplicate ${gone.length === 1 ? 'row' : 'rows'}`, structural: true, after: { ops } };
+  const change = 'noop' in plan ? undefined : plannedChanges.get(plan);
+  if (change) plannedChanges.set(edit, change);
+  return edit;
+}
+
+/** (0.2.5) Trim and change case: the typed texts of the cells; formulas, numbers and rows a filter hides stay. */
+function planChangeText(m: WorkbookModel, i: Extract<EditIntent, { kind: 'changeText' }>): PlanResult {
+  const { sheetId, how } = i;
+  if (!Array.isArray(i.ranges) || !i.ranges.length || i.ranges.length > MAX_CLEAR_RANGES || !i.ranges.every(isRange)) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const lazy = lazyRowsBlock(m, sheetId, i.ranges);
+  if (lazy) return { blocked: lazy };
+  const change = (v: string): string => {
+    if (how === 'trim') return v.trim();
+    if (how === 'upper') return v.toUpperCase();
+    return how === 'lower' ? v.toLowerCase() : v.toLowerCase().replace(/\p{L}[\p{L}\p{M}'’]*/gu, (word) => {
+      const first = String.fromCodePoint(word.codePointAt(0) as number);
+      return first.toUpperCase() + word.slice(first.length);
+    });
+  };
+  const sheetName = m.sheetNames()[m.sheetIndexOf(sheetId)];
+  const protectedSheet = m.sheetProtected(sheetId);
+  const blocks = new BlockCollector();
+  const planned = new Map<number, [number, number, CellPatch]>();
+  for (const g of i.ranges) {
+    m.forEachExistingCell(sheetId, g, (r, c) => {
+      const st = m.cellState(sheetId, r, c);
+      if (!st || st.formula !== undefined || st.value?.t !== 's' || planned.has(st.key) || m.filterHidesRow(sheetId, r)) return;
+      const next = change(st.value.v);
+      if (next === st.value.v) return;
+      const where = `${quoteSheetForRef(sheetName)}!${indexToCol(c)}${r + 1}`;
+      if (blockCell(m, sheetId, sheetName, protectedSheet, r, c, st, blocks)) return;
+      if (m.isRichTextAt(sheetId, r, c)) return blocks.add('unsupported', 'This cell has text with mixed formatting. Change it in Excel so the formatting is kept.', where);
+      if (next.length > MAX_CELL_TEXT) return blocks.add('limit', 'The new text is too long for a cell.', where);
+      planned.set(st.key, [r, c, { value: next ? { t: 's', v: next } : null }]);
+      if (planned.size > MAX_EDIT_CELLS) blocks.add('limit', EDIT_TOO_LARGE_TEXT, where);
+    });
+  }
+  if (blocks.any) return { blocked: blocks.result() };
+  if (!planned.size) return { noop: true };
+  return buildCellsEdit(sheetId, 'changeText', planned, new Map(), how === 'trim' ? 'Trim spaces' : 'Change case');
 }
 
 /** = map.ids(p0, p1), by walking the pieces (map.ids does a search per position: too slow for 100,000 rows). */
@@ -13803,8 +13980,6 @@ function planLink(m: WorkbookModel, i: Extract<EditIntent, { kind: 'link' }>): P
   const refuse = (code: BlockReason['code'], message: string): PlanResult => ({ blocked: [{ code, message, where: [sheetWhere(m, sheetId, cell)] }] });
   if (st.formula !== undefined && hyperlinkFormulaTarget(st.formula) !== undefined) return refuse('unsupported', 'This link comes from the HYPERLINK formula of the cell. Edit the formula.');
   if (i.target === null && !st.hasHyperlink) return { noop: true };
-  // The loader shows only the text of a link cell: the formula would be gone from the grid after reopening.
-  if (i.target !== null && st.formula !== undefined) return refuse('unsupported', 'A cell with a formula cannot get a link here. Use the HYPERLINK function in the formula.');
   // The links of a sheet are read with the whole sheet: a big sheet would be slow to open afterwards.
   if (m.isLazy(sheetId)) return refuse('limit', 'Links in a large sheet cannot be changed here. Change them in Excel.');
   const blocks = new BlockCollector();
@@ -13880,7 +14055,6 @@ function planMove(m: WorkbookModel, i: Extract<EditIntent, { kind: 'moveCells' }
   if (gate) return { blocked: gate };
   const extension = m.structureFacts?.positionContent.get(sheetId)?.filter((x) => !/^(?:page breaks|custom views)$/.test(x));
   if (extension?.length) return refuse('unsupported', `This sheet has ${listText(extension)} that FileStudio cannot move. Moving cells is blocked.`);
-  if (m.hasLinkedFormulas()) return refuse('unsupported', 'This workbook has a formula in a cell with a link, which FileStudio cannot read. Move the cells in Excel.');
   const meta = m.sheetMeta(sheetId) as SheetMeta;
   const ob = m.objectsOf(sheetId);
   const touchesMove = (g: Range): boolean => overlaps(g, from) || overlaps(g, to);
@@ -14386,8 +14560,6 @@ function planName(m: WorkbookModel, i: Extract<EditIntent, { kind: 'name' }>): P
   // Renamed or deleted: what uses the name follows, or the change is refused.
   const gate = structureGate(m, 'name', [], { lazyOthers: true });
   if (gate) return { blocked: gate };
-  // ExcelJS drops the formula of a cell with a link: it may use the name.
-  if (m.hasLinkedFormulas()) return refuse('This workbook has a formula in a cell with a link, which FileStudio cannot read. Change the name in Excel.');
   const lower = old.name.toLowerCase();
   const uses = (formula: string): boolean => usesName(formula, old.name);
   const sheets = m.sheetNames();
@@ -14669,6 +14841,10 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
         m.claimIds(id, axis, ids[0] + ids[1]);
         const inverse: RefOp | undefined = e.after.ops.length === 1 ? { kind: 'axis', sheet: m.sheetNames()[m.sheetIndexOf(id)], axis, at: op.at, count: op.count, insert: !insert } : undefined;
         applyStructureChange(m, ch, record ? s2b : undefined, inverse);
+        for (const key of insert ? m.linkInsertedCells(id, axis, op.at, op.count, ids[0]) : []) {
+          if (record) (s2b.overs ??= []).push([id, key, undefined]);
+          m.setOverrideById(id, key, {});
+        }
         const lineProps = op.kind === 'insertCols' ? m.insertedColProps(id, op.at, op.count) : undefined;
         for (let k = 0; lineProps && k < op.count; k++) {
           if (record) props.push([id, 'col', ids[0] + k, undefined]);
@@ -14743,7 +14919,7 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
         }
         for (const [rowId, colId, o, content] of writes) {
           // Replace All changes several sheets: its overlay entries are kept with their sheet.
-          if (record && (e.kind === 'replaceAll' || e.kind === 'moveCells')) (s2b.overs ??= []).push([id, cellKey(rowId, colId), view.over.get(cellKey(rowId, colId))]);
+          if (record && (e.kind === 'replaceAll' || e.kind === 'moveCells' || e.kind === 'dedupe')) (s2b.overs ??= []).push([id, cellKey(rowId, colId), view.over.get(cellKey(rowId, colId))]);
           else if (record) cellsBefore.push([cellKey(rowId, colId), view.over.get(cellKey(rowId, colId))]);
           if (content) dropResult(view, cellKey(rowId, colId), record ? (s2b.results ??= []) : undefined);
           setOverride(view, rowId, colId, o);
@@ -15247,8 +15423,11 @@ export interface CalcSource {
   /** One past the last used row and column of the sheet (cells beyond are empty). */
   extent(sheet: number): { rows: number; cols: number };
   sheetIndex(name: string): number | undefined;
-  /** Text of a defined name as seen from `sheet` (a sheet name wins over a workbook name), without '='. 'Table1[' = the cells of a table. */
-  name(name: string, sheet: number): string | undefined;
+  /**
+   * Text of a defined name as seen from `sheet` (a sheet name wins over a workbook name), without '='. 'Table1[' = the cells of a
+   * table, 'Table1[Price]' = what the table reference names (`r`: the row of the formula, for [#This Row]).
+   */
+  name(name: string, sheet: number, r?: number): string | undefined;
   /** Is the row hidden, and by the filter? (SUBTOTAL, AGGREGATE) */
   hiddenRow?(sheet: number, r: number): 'hidden' | 'filtered' | undefined;
   date1904: boolean;
@@ -15489,7 +15668,14 @@ class CalcParser {
         }
         if (t.text === '{') return { k: 'arr', a: this.arrayConstant() };
         throw CALC_UNSUPPORTED;
-      default: // a table reference, or text fx cannot read
+      case 'STRUCT': {
+        const text = t.text.slice(t.text.lastIndexOf('!', t.text.indexOf('[')) + 1);
+        if (t.prefix?.book || !/^[^[]+\[.*\]$/s.test(text)) throw CALC_UNSUPPORTED;
+        const node = { k: 'name' as const, name: text, sheet: null };
+        this.names.push(node);
+        return node;
+      }
+      default: // text fx cannot read
         throw CALC_UNSUPPORTED;
     }
   }
@@ -16165,7 +16351,7 @@ export class FormulaEvaluator {
     const local = sheet === null ? this.locals?.get(name.toLowerCase()) : undefined;
     if (local !== undefined) return local;
     if (sheet === -1) return ERR.REF;
-    const text = this.src.name(name, sheet ?? this.sheet);
+    const text = this.src.name(name, sheet ?? this.sheet, this.r);
     if (text === undefined) return ERR.NAME;
     const code = this.compiler.compile(text, 0, 0); // a name's relative references are stored as seen from A1
     if (!code.ast || this.depth > 20) throw CALC_UNSUPPORTED;
@@ -18681,7 +18867,8 @@ export class DependencyGraph {
     for (const n of code.names) {
       const scope = n.sheet ?? sheet;
       const id = `${scope}!${n.name.toLowerCase()}`;
-      const text = scope < 0 || seen.has(id) ? undefined : this.src.name(n.name, scope);
+      const text = scope < 0 || seen.has(id) ? undefined : this.src.name(n.name, scope, node.r);
+      if (text === undefined && n.name.includes('[') && !seen.has(id)) node.flags |= CalcFlag.Opaque | CalcFlag.DynamicRef; // a table that is not known
       if (text === undefined) continue;
       seen.add(id);
       const inner = this.compiler.compile(text, 0, 0);
@@ -19175,6 +19362,69 @@ interface CalcBaseSheet {
   /** The autoFilter has a condition: its hidden rows are filtered out. */
   filtered: boolean;
   filteredTables: Set<string>;
+  /** The tables of the sheet, by lower-case name. */
+  tables: Map<string, CalcTable>;
+}
+
+interface CalcTable {
+  header: boolean;
+  totals: boolean;
+  /** Names of the columns, lower case. */
+  columns: string[];
+}
+
+/**
+ * What a table reference names ('Table1[[#Totals],[Price]]', FILE syntax), as a reference in A1 style; undefined = not known here.
+ * `range`: where the table is now; `r`: the row of the formula ([#This Row]), undefined = it is on another sheet.
+ */
+function tableRefText(text: string, t: CalcTable, sheet: string, range: Range, r: number | undefined): string | undefined {
+  const body = text.slice(text.indexOf('[') + 1, -1);
+  const plain = (s: string): string => s.replace(/'([\s\S])/g, '$1').toLowerCase();
+  const parts = new Set<string>();
+  const cols: string[] = [];
+  let span = false;
+  if (!/^\s*\[/.test(body)) {
+    if (body.startsWith('@')) return undefined; // (as typed in Excel: a file does not have it)
+    if (body.startsWith('#')) parts.add(body.toLowerCase());
+    else if (body) cols.push(plain(body));
+  } else {
+    const item = /\s*\[((?:'[\s\S]|[^'[\]])*)\]\s*(,|:|$)/y;
+    for (let sep = ','; sep; ) {
+      const m = item.exec(body);
+      if (!m) return undefined;
+      if (m[1].startsWith('#')) parts.add(m[1].toLowerCase());
+      else cols.push(plain(m[1]));
+      if (m[2] === ':') span = true;
+      sep = m[2];
+    }
+  }
+  if (cols.length > 2 || (cols.length === 2) !== span) return undefined;
+  const at = cols.map((name) => t.columns.indexOf(name));
+  if (at.includes(-1) || t.columns.length !== range.c1 - range.c0 + 1) return undefined;
+  const c0 = range.c0 + (at.length ? Math.min(...at) : 0);
+  const c1 = at.length ? range.c0 + Math.max(...at) : range.c1;
+  const top = range.r0 + (t.header ? 1 : 0);
+  const end = range.r1 - (t.totals ? 1 : 0);
+  const cells = (r0: number, r1: number): string | undefined => (r0 > r1 ? undefined : `${sheet}!$${indexToCol(c0)}$${r0 + 1}:$${indexToCol(c1)}$${r1 + 1}`);
+  switch ([...parts].sort().join()) {
+    case '':
+    case '#data':
+      return cells(top, end);
+    case '#all':
+      return cells(range.r0, range.r1);
+    case '#headers':
+      return t.header ? cells(range.r0, range.r0) : undefined;
+    case '#totals':
+      return t.totals ? cells(range.r1, range.r1) : undefined;
+    case '#data,#headers':
+      return cells(range.r0, end);
+    case '#data,#totals':
+      return cells(top, range.r1);
+    case '#this row':
+      return r === undefined || r < top || r > end ? '#VALUE!' : cells(r, r);
+    default:
+      return undefined;
+  }
 }
 
 interface CalcBase {
@@ -19224,7 +19474,7 @@ async function readCalcBase(bytes: Uint8Array): Promise<CalcBase> {
     const where = `the sheet "${sheetLabel(ref)}"`;
     const buf = await readEntry(zip, entry);
     const L = await sheetLayout(buf, where);
-    const sheet: CalcBaseSheet = { values: [], formulas: new Map(), areas: [], hidden: new Map(), filtered: false, filteredTables: new Set() };
+    const sheet: CalcBaseSheet = { values: [], formulas: new Map(), areas: [], hidden: new Map(), filtered: false, filteredTables: new Set(), tables: new Map() };
     const masters = new Map<string, { r: number; c: number; text: string }>();
     const copies: { key: number; si: string }[] = [];
     await forEachSheetRow(buf, L, {}, (row, rowText) => {
@@ -19283,24 +19533,16 @@ async function readCalcBase(bytes: Uint8Array): Promise<CalcBase> {
     formulas += sheet.formulas.size + sheet.areas.reduce((n, a) => n + (a.range.r1 - a.range.r0 + 1) * (a.range.c1 - a.range.c0 + 1), 0);
     if (formulas > CALC_MAX_FORMULAS) throw new PatchError(`it has more than ${CALC_MAX_FORMULAS.toLocaleString('en-US')} formulas`);
     const tail = buf.toString('utf8', L.sdClose);
-    // A formula on a link cell is loaded as the link only: the grid cannot show its result.
-    for (const { attrs } of xmlElements(tail, 'hyperlink')) {
-      const g = decodeRange(parseXmlAttributes(attrs).ref ?? '');
-      if (!g) continue;
-      const one = g.r0 === g.r1 && g.c0 === g.c1 ? [cellKey(g.r0, g.c0)] : sheet.formulas.keys();
-      for (const key of one) {
-        const f = sheet.formulas.get(key);
-        const r = Math.floor(key / CELL_KEY_COLS);
-        const c = key - r * CELL_KEY_COLS;
-        if (f && r >= g.r0 && r <= g.r1 && c >= g.c0 && c <= g.c1) f.flags |= CalcFlag.Opaque;
-      }
-    }
     sheet.filtered = /<(?:[\w.-]+:)?filterColumn\b/.test(tail);
     const relsText = await readPartText(zip, relsPartOf(entry.name));
     for (const rel of relsText ? parseRels(relsText) : []) {
       if (rel.external || !/\/table$/.test(rel.type)) continue;
       const table = await readPartText(zip, resolvePartTarget(entry.name, rel.target));
-      if (table && /<(?:[\w.-]+:)?filterColumn\b/.test(table)) sheet.filteredTables.add(parseXmlAttributes([...xmlElements(table, 'table')][0]?.attrs ?? '').displayName ?? '');
+      if (!table) continue;
+      const attrs = parseXmlAttributes([...xmlElements(table, 'table')][0]?.attrs ?? '');
+      if (/<(?:[\w.-]+:)?filterColumn\b/.test(table)) sheet.filteredTables.add(attrs.displayName ?? '');
+      const columns = [...xmlElements(table, 'tableColumn')].map((x) => decodeXstring(parseXmlAttributes(x.attrs).name ?? '').toLowerCase());
+      sheet.tables.set((attrs.displayName ?? attrs.name ?? '').toLowerCase(), { header: attrs.headerRowCount !== '0', totals: Number(attrs.totalsRowCount ?? 0) > 0, columns });
     }
     base.sheets.set(ref.sheetId, sheet);
   }
@@ -19314,7 +19556,7 @@ export interface CalcMarks {
 }
 
 /** Edits that change only values: the formulas that use them are calculated. After other edits (not the neutral ones) every formula is. */
-const CALC_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['setCells', 'clear', 'replaceAll', 'merge', 'fill', 'autoSum', 'link']);
+const CALC_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['setCells', 'clear', 'replaceAll', 'merge', 'fill', 'autoSum', 'link', 'changeText']);
 const CALC_NEUTRAL_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['style', 'unmerge', 'tabColor', 'sheetHide', 'formatPaint', 'freeze', 'note', 'validation', 'condFormat']);
 
 interface CalcSheet {
@@ -19340,6 +19582,7 @@ export class ModelCalc implements CalcSource {
   private reading: Promise<void> | undefined;
   private list: CalcSheet[] | undefined;
   private names: Map<string, string> | undefined;
+  private tables: Map<string, { table: CalcTable; range: Range; sheet: number; quoted: string }> | undefined;
 
   constructor(private readonly m: WorkbookModel, private readonly bytes: Uint8Array) {
     this.date1904 = m.usesDate1904;
@@ -19391,7 +19634,8 @@ export class ModelCalc implements CalcSource {
     return i < 0 ? undefined : i;
   }
 
-  name(name: string, sheet: number): string | undefined {
+  name(name: string, sheet: number, r?: number): string | undefined {
+    if (name.endsWith(']')) return this.tableRef(name, sheet, r) ?? name.slice(0, name.indexOf('[') + 1);
     if (!this.names) {
       this.names = new Map();
       for (const { id } of this.sheets) {
@@ -19402,7 +19646,21 @@ export class ModelCalc implements CalcSource {
     }
     const key = name.toLowerCase();
     // A table that is not found gives a text FileStudio cannot read: the formula is marked at every edit.
-    return this.names.get(`${this.sheets[sheet]?.id}!${key}`) ?? this.names.get(key) ?? (key.endsWith('[') ? key : undefined);
+    return this.names.get(`${this.sheets[sheet]?.id}!${key}`) ?? this.names.get(key) ?? (key.endsWith('[') ? key : this.tableRef(`${name}[]`, sheet, r)); // (a table name alone = its data)
+  }
+
+  private tableRef(name: string, sheet: number, r: number | undefined): string | undefined {
+    if (!this.tables) {
+      this.tables = new Map();
+      for (const [k, { id, base }] of this.sheets.entries()) {
+        for (const { name: own, range } of this.m.tablesOf(id)) {
+          const table = base?.tables.get(own.toLowerCase());
+          if (table) this.tables.set(own.toLowerCase(), { table, range, sheet: k, quoted: quoteSheetForRef(this.m.sheetNames()[this.m.sheetIndexOf(id)]) });
+        }
+      }
+    }
+    const at = this.tables.get(name.slice(0, name.indexOf('[')).toLowerCase());
+    return at && tableRefText(name, at.table, at.quoted, at.range, at.sheet === sheet ? r : undefined);
   }
 
   hiddenRow(sheet: number, r: number): 'hidden' | 'filtered' | undefined {
@@ -19443,7 +19701,7 @@ export class ModelCalc implements CalcSource {
       if (!back && e.after.ops.some((op) => op.kind === 'rowProps')) this.doubt = true; // SUBTOTAL leaves out hidden rows
     } else if (!CALC_NEUTRAL_KINDS.has(e.kind)) {
       this.engine.invalidate();
-      this.list = this.names = undefined;
+      this.list = this.names = this.tables = undefined;
       if (!back) this.doubt = true;
     }
     if (undone && e.before?.doubt) this.doubt = true;
@@ -19456,7 +19714,7 @@ export class ModelCalc implements CalcSource {
     return (this.reading ??= readCalcBase(this.bytes).then(
       (base) => {
         this.base = base;
-        this.list = undefined;
+        this.list = this.tables = undefined;
         this.doubt ||= base.doubt;
         if (base.asDisplayed) this.off = 'the workbook calculates with the precision as displayed';
         else if (!this.m.definedNamesNow()) this.off = 'its defined names cannot be read';
@@ -26609,13 +26867,15 @@ function definedNamesOf(wbXml: string, where: string): { start: number; end: num
 /** New texts of defined names, by their place. */
 function setNameTexts(wbXml: string, texts: readonly [index: number, text: string][], where: string): string {
   const names = definedNamesOf(wbXml, where);
-  let out = wbXml;
-  for (const [k, text] of [...texts].sort((a, b) => b[0] - a[0])) {
+  let out = '';
+  let last = 0;
+  for (const [k, text] of [...texts].sort((a, b) => a[0] - b[0])) {
     const n = names[k];
     if (!n || n.tag.endsWith('/>')) throw new PatchError(`${where}: the defined name ${k + 1} is missing`);
-    out = out.slice(0, n.textStart) + xmlEscapeText(text) + out.slice(n.textEnd);
+    out += wbXml.slice(last, n.textStart) + xmlEscapeText(text);
+    last = n.textEnd;
   }
-  return out;
+  return out + wbXml.slice(last);
 }
 
 /** A defined name added, changed or deleted in workbook.xml. */
@@ -26653,10 +26913,12 @@ function rewriteDefinedNames(st: StructureStage, refOp: RefOp, o: { drop?: (loca
   const where = st.pkg.wbPath;
   const names = definedNamesOf(st.wbXml, where);
   const order = st.pkg.sheets.map((s) => s.name);
-  let out = st.wbXml;
-  for (const n of names.reverse()) {
+  let out = ''; // (pieces in file order: a new whole text for each of 20,000 names took 15 s)
+  let last = 0;
+  for (const n of names) {
     if (o.drop?.(n.local)) {
-      out = out.slice(0, n.start) + out.slice(n.end);
+      out += st.wbXml.slice(last, n.start);
+      last = n.end;
       continue;
     }
     const text = xmlUnescape(st.wbXml.slice(n.textStart, n.textEnd));
@@ -26676,9 +26938,10 @@ function rewriteDefinedNames(st: StructureStage, refOp: RefOp, o: { drop?: (loca
     const qname = /^<([^\s/>]+)/.exec(n.tag)?.[1] ?? 'definedName';
     const body = res.changed ? xmlEscapeText(res.text) : st.wbXml.slice(n.textStart, n.textEnd);
     const element = selfClosing && !res.changed ? tag : `${selfClosing ? tag.replace(/\s*\/>$/, '>') : tag}${body}</${qname}>`;
-    out = out.slice(0, n.start) + element + out.slice(n.end);
+    out += st.wbXml.slice(last, n.start) + element;
+    last = n.end;
   }
-  st.wbXml = out;
+  st.wbXml = out + st.wbXml.slice(last);
 }
 
 /** The table, comment, VML and drawing parts of a sheet, edited for an axis op on it (moves) or only for its formulas. */
@@ -29571,7 +29834,7 @@ async function verifyDeep(bytes: Uint8Array, expect: readonly CellExpectation[])
     if (e.value === undefined && e.formula === undefined) continue;
     const cell = model.getRows(index, e.r, e.r + 1, e.c, e.c).rows.find((row) => row.r === e.r)?.cells.find((x) => x.c === e.c);
     // Cases where the loader shows something else for correct XML (V3 still checks the XML): not comparable here.
-    if (cell?.link !== undefined) continue; // hyperlink cells: the loader drops the formula / shows the link text
+    if (cell?.link !== undefined) continue; // hyperlink cells: the loader shows the link text
     if (model.getMeta().sheets[index]?.merges.some((m) => e.r >= m.r0 && e.r <= m.r1 && e.c >= m.c0 && e.c <= m.c1 && !(e.r === m.r0 && e.c === m.c0))) continue; // merged non-anchor cell
     if (e.value && e.value.t === 'n' && cell?.t === 'e' && cell.v === '#VALUE!') continue; // a huge number in a date format
     if (e.value && e.value.t === 's' && e.value.v === '') continue; // an empty string value reads back as an empty cell

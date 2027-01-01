@@ -647,6 +647,20 @@ suite('xlsx UI against the real host (0.2.2 S5b)', () => {
     assert.deepEqual(await t.grid(['A'], [6]), [['plum']]);
   });
 
+  uiTest('Ctrl+F, Ctrl+H, Ctrl+G, F3 and F6 in a dialog keep the dialog and its text', async () => {
+    const ctx = await open('dialog-keys');
+    const { t } = ctx;
+    await t.cell('A', 6);
+    await t.press('Shift+F2');
+    await t.type('my note');
+    for (const key of ['Control+f', 'Control+h', 'Control+g', 'F3', 'F6', 'Shift+F6']) {
+      await t.press(key);
+      await h.sleep(200);
+      assert.deepEqual(await t.eval(() => [document.activeElement.value, !!document.activeElement.closest('[aria-modal="true"]')]), ['my note', true], key);
+    }
+    await act(ctx, () => t.press('Control+Enter'));
+  });
+
   uiTest('Ctrl+S while a sheet is renamed keeps the name and saves; a refused name is not saved', async () => {
     const ctx = await open('rename-save');
     const { t } = ctx;
@@ -772,5 +786,21 @@ suite('xlsx UI against the real host (0.2.2 S5b)', () => {
     await ctx.t.cell('A', 6);
     await ctx.t.press('Control+v');
     await h.waitFor(async () => (await ctx.t.grid(['A'], [6]))[0][0] === 'pear', { message: 'the pasted cell' });
+  });
+
+  test('the real clipboard after a menu was closed, and Paste transposed from the cell menu', async () => {
+    const ctx = await open('paste-turn');
+    const { t } = ctx;
+    await t.cell('A', 2);
+    await t.cell('C', 2, { shift: true });
+    await t.press('Control+c');
+    await h.waitFor(async () => /^Copied 3 cells/.test(await t.status()), { message: 'the copy' });
+    await rightClick(ctx, 'A', 6);
+    await t.press('Escape');
+    await act(ctx, () => t.press('Shift+Insert'));
+    assert.deepEqual(await t.grid(['A', 'B', 'C'], [6]), [['pear', '3', 'green']]);
+    await rightClick(ctx, 'E', 1);
+    await act(ctx, () => t.menu('Paste transposed'));
+    assert.deepEqual(await t.grid(['E'], [1, 2, 3]), [['pear'], ['3'], ['green']]);
   });
 });

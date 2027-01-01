@@ -450,6 +450,59 @@ test('link: a link on an empty cell of the file is shown, moves with a cut and s
   assert.deepEqual(places(), after);
 });
 
+/** Every cell with a link: [row, column, link, formula]. */
+const linkPlaces = (o) => o.doc.model.getRows(0, 0, 40).rows.flatMap((row) => row.cells.filter((c) => c.link).map((c) => [row.r, c.c, c.link, ...(c.f ? [c.f] : [])]));
+
+test('link: rows and columns put into a linked range get its link at once, as in the file; undo, redo, save', async () => {
+  const o = await openBook((ws) => ws.addRow(['x', 'y']), (xml) =>
+    xml.replace('</sheetData>', '</sheetData><hyperlinks><hyperlink ref="A1:B2" location="Data!A1"/><hyperlink ref="A3" location="Data!A1"/><hyperlink ref="A4" location="Data!A1"/></hyperlinks>'));
+  const places = () => linkPlaces(o).map(([r, c]) => `${r},${c}`).join(' ');
+  const before = '0,0 0,1 1,0 1,1 2,0 3,0';
+  assert.equal(places(), before);
+  const steps = [
+    [{ kind: 'insertRows', sheetId: 's1', at: 1, count: 2 }, '0,0 0,1 1,0 1,1 2,0 2,1 3,0 3,1 4,0 5,0'],
+    [{ kind: 'insertRows', sheetId: 's1', at: 2, count: 1 }, '0,0 0,1 1,0 1,1 2,0 2,1 3,0 3,1 4,0 4,1 5,0 6,0'],
+    [{ kind: 'insertRows', sheetId: 's1', at: 6, count: 1 }, '0,0 0,1 1,0 1,1 2,0 2,1 3,0 3,1 4,0 4,1 5,0 7,0'], // two links of one cell each
+    [{ kind: 'insertCols', sheetId: 's1', at: 1, count: 1 }, '0,0 0,1 0,2 1,0 1,1 1,2 2,0 2,1 2,2 3,0 3,1 3,2 4,0 4,1 4,2 5,0 7,0'],
+  ];
+  for (const [intent, want] of steps) {
+    const r = await send(o, intent);
+    assert.equal(r.accepted, true, r.reason);
+    assert.equal(places(), want);
+  }
+  for (const e of o.events.slice().reverse()) await e.undo();
+  assert.equal(places(), before);
+  for (const e of o.events) await e.redo();
+  assert.equal(places(), steps[3][1]);
+  await saved(o);
+  o.doc = (await reopen(o.uri)).doc;
+  assert.equal(places(), steps[3][1]);
+});
+
+test('link: a formula in a cell with a link is shown with its link at once and after opening again; the link can be changed', async () => {
+  const o = await openBook((ws) => {
+    ws.addRow([2, { text: 'site', hyperlink: 'https://one.example' }, { formula: 'A1*2', result: 4 }, 3]);
+  });
+  const typed = await send(o, { kind: 'setCells', sheetId: 's1', cells: [[0, 1, '=A1+5']] });
+  assert.equal(typed.accepted, true, typed.reason);
+  assert.deepEqual(linkPlaces(o), [[0, 1, 'https://one.example', 'A1+5']]);
+  assert.equal((await send(o, link(0, 2, 'https://two.example'))).accepted, true);
+  const want = [[0, 1, 'https://one.example', 'A1+5'], [0, 2, 'https://two.example', 'A1*2']];
+  assert.deepEqual(linkPlaces(o), want);
+  await saved(o);
+  const again = await reopen(o.uri);
+  Object.assign(o, again);
+  assert.deepEqual(linkPlaces(o), want);
+  assert.deepEqual(o.doc.model.getRows(0, 0, 1).rows[0].cells.map((c) => c.w ?? String(c.v)), ['2', '7', '4', '3']);
+  assert.equal((await send(o, link(0, 1, null))).accepted, true);
+  assert.equal((await send(o, link(0, 2, 'https://three.example'))).accepted, true);
+  assert.equal((await send(o, { kind: 'setCells', sheetId: 's1', cells: [[0, 0, '10']] })).accepted, true);
+  await saved(o);
+  o.doc = (await reopen(o.uri)).doc;
+  assert.deepEqual(linkPlaces(o), [[0, 2, 'https://three.example', 'A1*2']]);
+  assert.deepEqual([at(o, 0, 1), at(o, 0, 2)], ['=A1+5', '=A1*2']);
+});
+
 test('sort by a column with links: dates, TRUE / FALSE, errors and rich text count as their value', async () => {
   const o = await openBook((ws) => {
     const day = (d) => new Date(Date.UTC(2026, 0, d));
@@ -519,7 +572,7 @@ test('link: a merged area, a new sheet, a prefix-free sheet; what is refused', a
   for (const [i, why] of [
     [link(5, 0, 'javascript:alert(1)'), /web address/], [link(5, 0, 'file:///c:/x.txt'), /web address/], [link(5, 0, '..\\x.xlsx'), /web address/],
     [link(5, 0, 'https://'), /web address/], [link(5, 0, `https://a.example/${'x'.repeat(2100)}`), /web address/], [link(5, 0, '#Nope!A1'), /no sheet/], [link(5, 0, '#nope'), /web address/],
-    [link(0, 2, 'https://a.example'), /HYPERLINK/], [link(0, 3, null), /HYPERLINK/],
+    [link(0, 3, 'https://a.example'), /HYPERLINK/], [link(0, 3, null), /HYPERLINK/],
   ]) {
     const res = await send(o, i);
     assert.equal(res.accepted, false, i.target);
@@ -532,6 +585,115 @@ test('link: a merged area, a new sheet, a prefix-free sheet; what is refused', a
   assert.equal(wb.getWorksheet('New').getCell('A1').hyperlink, 'https://n.example');
   for (const bad of [{ target: 5 }, { target: undefined }, { r: -1 }, { c: 16384 }, { text: 3 }, { target: 'x'.repeat(5000) }]) {
     assert.equal(host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 1, intent: { ...link(0, 0, 'https://a.example'), ...bad } }, 'sheet').ok, false, JSON.stringify(bad).slice(0, 40));
+  }
+});
+
+// ===== remove duplicates, change text =====
+
+test('remove duplicates: rows, formulas and links follow, sums are calculated; undo, redo, save and open again', async () => {
+  const o = await openBook((ws) => {
+    ws.addRow(['Name', 'Qty', 'Twice']);
+    [['a', 1], ['b', 2], ['A', 1], ['a', 3], ['b', 2], [null, null], ['c', 4]].forEach(([name, qty], k) => ws.addRow([name, qty, k === 5 ? null : { formula: `B${k + 2}*2`, result: qty * 2 }]));
+    ws.getCell('A10').value = { formula: 'SUM(B2:B8)', result: 13 };
+    ws.getCell('A2').value = { text: 'a', hyperlink: 'https://a.example' };
+    ws.getCell('A6').value = { text: 'b', hyperlink: 'https://gone.example' };
+  });
+  const rows = () => Array.from({ length: 8 }, (_, r) => [0, 1, 2].map((c) => at(o, r, c)));
+  const before = rows();
+  const intent = { kind: 'dedupe', sheetId: 's1', range: rg(0, 0, 7, 2), header: true };
+  const r = await send(o, intent);
+  assert.equal(r.accepted, true, r.reason);
+  assert.equal(r.done, 'Removed 2 duplicate rows.');
+  assert.equal(o.events.length, 1);
+  const none = [undefined, undefined, undefined];
+  const after = [['Name', 'Qty', 'Twice'], ['a', 1, '=B2*2'], ['b', 2, '=B3*2'], ['a', 3, '=B4*2'], none, ['c', 4, '=B6*2'], none, none];
+  assert.deepEqual(rows(), after);
+  assert.equal(o.doc.model.cellState('s1', 9, 0).value.v, 10);
+  await o.events[0].undo();
+  assert.deepEqual(rows(), before);
+  assert.equal(o.doc.model.cellState('s1', 9, 0).value.v, 13);
+  assert.equal(linkAt(o, 5, 0), 'https://gone.example');
+  await o.events[0].redo();
+  assert.deepEqual(rows(), after);
+  const again = await send(o, intent);
+  assert.deepEqual([again.accepted, again.done, o.events.length], [true, 'There are no duplicate rows.', 1]);
+  await saved(o);
+  assert.deepEqual(await targets(o), ['https://a.example']);
+  o.doc = (await reopen(o.uri)).doc;
+  assert.deepEqual(rows(), after);
+  assert.equal(o.doc.model.cellState('s1', 9, 0).value.v, 10);
+  assert.deepEqual([1, 2, 3, 5].map((k) => o.doc.model.cellState('s1', k, 2).value.v), [2, 4, 6, 8]);
+});
+
+test('remove duplicates: a shared formula whose first cell goes, and duplicates at the end', async () => {
+  const o = await openBook((ws) => {
+    [[1, 1], [1, 1], [2, 1], [3, 1], [3, 1]].forEach((v) => ws.addRow(v));
+    ws.getCell('C2').value = { formula: 'A2+B2', result: 2, ref: 'C2:C5', shareType: 'shared' };
+    [[3, 3], [4, 4], [5, 4]].forEach(([k, result]) => (ws.getCell(`C${k}`).value = { sharedFormula: 'C2', result }));
+    ws.getCell('C1').value = 2;
+  });
+  let r = await send(o, { kind: 'dedupe', sheetId: 's1', range: rg(0, 0, 4, 2), header: false });
+  assert.equal(r.accepted, true, r.reason);
+  const rows = () => [0, 1, 2, 3, 4].map((k) => [at(o, k, 0), at(o, k, 2)]);
+  const after = [[1, 2], [2, '=A2+B2'], [3, '=A3+B3'], [undefined, undefined], [undefined, undefined]];
+  assert.deepEqual(rows(), after);
+  await saved(o);
+  o.doc = (await reopen(o.uri)).doc;
+  assert.deepEqual(rows(), after);
+  const p = await openBook((ws) => [['x'], ['y'], ['X']].forEach((v) => ws.addRow(v)));
+  r = await send(p, { kind: 'dedupe', sheetId: 's1', range: rg(0, 0, 2, 0), header: false });
+  assert.equal(r.done, 'Removed 1 duplicate row.');
+  await saved(p);
+  p.doc = (await reopen(p.uri)).doc;
+  assert.deepEqual([0, 1, 2].map((k) => at(p, k, 0)), ['x', 'y', undefined]);
+});
+
+test('remove duplicates: refused with a reason', async () => {
+  const fill = (ws) => [['x', 1], ['y', 2], ['x', 1]].forEach((v) => ws.addRow(v));
+  const no = async (build, range, why) => {
+    const o = await openBook(build);
+    const r = await send(o, { kind: 'dedupe', sheetId: 's1', range, header: false });
+    assert.equal(r.accepted, false);
+    assert.match(r.reason, why);
+    assert.doesNotMatch(r.reason, /sort/i);
+  };
+  await no(fill, rg(0, 0, 2, 0), /outside the range\. Select all the columns/);
+  await no((ws) => (fill(ws), ws.mergeCells('A1:B1')), rg(0, 0, 2, 1), /The range contains merged cells/);
+  await no((ws) => (fill(ws), (ws.getRow(2).hidden = true)), rg(0, 0, 2, 1), /rows are hidden/);
+  await no((ws) => (fill(ws), (ws.getCell('B3').note = 'n')), rg(0, 0, 2, 1), /has a note/);
+  await no((ws) => (fill(ws), (ws.getCell('B3').value = { formula: 'NOT_KNOWN(A1)' })), rg(0, 0, 2, 1), /not sure of the results/);
+  for (const bad of [{ range: undefined }, { header: 1 }, { sheetId: 'csv' }]) {
+    assert.equal(host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 1, intent: { kind: 'dedupe', sheetId: 's1', range: rg(0, 0, 2, 1), header: false, ...bad } }, 'sheet').ok, false);
+  }
+});
+
+test('change text: trim and case of typed texts only; formulas that use them are calculated; undo, save', async () => {
+  const o = await openBook((ws) => {
+    ws.addRow(["  o'neil  van DYKE ", 5, { formula: 'UPPER(A1)&"x"', result: 'old' }, ' 007 ', '   ', 'éA straße']);
+    ws.getCell('A2').value = { richText: [{ text: 'a' }, { text: 'b', font: { bold: true } }] };
+  });
+  const change = (how, ranges = [rg(0, 0, 0, 5)]) => send(o, { kind: 'changeText', sheetId: 's1', ranges, how });
+  const row = () => [0, 1, 2, 3, 4, 5].map((c) => at(o, 0, c));
+  let r = await change('trim');
+  assert.equal(r.accepted, true, r.reason);
+  assert.equal(r.done, 'Changed 3 cells.');
+  assert.deepEqual(row(), ["o'neil  van DYKE", 5, '=UPPER(A1)&"x"', '007', undefined, 'éA straße']);
+  assert.equal(o.doc.model.cellState('s1', 0, 2).value.v, "O'NEIL  VAN DYKEx");
+  assert.equal((await change('proper')).done, 'Changed 2 cells.');
+  assert.deepEqual([at(o, 0, 0), at(o, 0, 5)], ["O'neil  Van Dyke", 'Éa Straße']);
+  assert.equal((await change('proper')).done, 'No text had to change.');
+  assert.equal((await change('upper', [rg(0, 5)])).done, 'Changed 1 cell.');
+  assert.equal(at(o, 0, 5), 'ÉA STRASSE');
+  assert.equal((await change('lower')).done, 'Changed 2 cells.');
+  assert.equal(o.events.length, 4);
+  r = await change('upper', [rg(1, 0)]);
+  assert.match(r.reason, /mixed formatting/);
+  const ws = (await saved(o)).getWorksheet('Data');
+  assert.deepEqual(['A1', 'D1', 'E1', 'F1'].map((k) => ws.getCell(k).value), ["o'neil  van dyke", '007', null, 'éa strasse']);
+  for (const e of o.events.slice().reverse()) await e.undo();
+  assert.deepEqual(row(), ["  o'neil  van DYKE ", 5, '=UPPER(A1)&"x"', ' 007 ', '   ', 'éA straße']);
+  for (const bad of [{ how: 'x' }, { ranges: [] }, { sheetId: 'csv' }]) {
+    assert.equal(host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 1, intent: { kind: 'changeText', sheetId: 's1', ranges: [rg(0, 0)], how: 'trim', ...bad } }, 'sheet').ok, false);
   }
 });
 

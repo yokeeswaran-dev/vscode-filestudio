@@ -180,6 +180,31 @@ test('Save does not wait for account names when the domain cannot be reached, an
   assert.ok(Date.now() - started < 4500, `the save took ${Date.now() - started} ms`);
 });
 
+test('a file keeps its permissions and its Hidden flag when every Windows tool runs into the time limit', win, async () => {
+  const { uri, doc } = await open('slow-tools.xlsx');
+  execFileSync('icacls', [uri.fsPath, '/inheritance:r']);
+  execFileSync('icacls', [uri.fsPath, '/grant:r', `${process.env.USERNAME}:(F)`]);
+  execFileSync('attrib', ['+h', uri.fsPath]);
+  const before = aclOf(uri.fsPath);
+  await api.pushPackageOps(uri.toString(), [A1('mine')]);
+  const real = childProcess.execFile;
+  let calls = 0;
+  childProcess.execFile = (cmd, args, options, done) => {
+    if (cmd !== 'icacls' && cmd !== 'attrib') return real(cmd, args, options, done);
+    calls++;
+    setTimeout(() => done(Object.assign(new Error('Command failed'), { killed: true, signal: 'SIGTERM', code: null })), 5);
+  };
+  try {
+    await doc.save(token);
+  } finally {
+    childProcess.execFile = real;
+  }
+  assert.equal(calls, 4);
+  assert.equal(aclOf(uri.fsPath), before);
+  assert.match(execFileSync('attrib', [uri.fsPath], { encoding: 'utf8' }).split(uri.fsPath)[0], /H/);
+  execFileSync('attrib', ['-h', uri.fsPath]);
+});
+
 test('R2-9: the Hidden attribute survives Save', win, async () => {
   const { uri, doc } = await open('hidden.xlsx');
   execFileSync('attrib', ['+h', uri.fsPath]);

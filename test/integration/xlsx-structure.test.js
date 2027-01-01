@@ -182,6 +182,8 @@ const KINDS = [
   ['validation', [{ kind: 'validation', sheetId: 's1', ranges: [{ r0: 0, c0: 0, r1: 3, c1: 0 }], rule: { type: 'list', values: ['a,b'], blank: true } }], [], (wb) => assert.deepEqual(wb.getWorksheet('Data').getCell('A2').dataValidation.formulae, ['"a,b"'])],
   ['condFormat', [{ kind: 'condFormat', sheetId: 's1', at: -1, ranges: [{ r0: 0, c0: 0, r1: 3, c1: 0 }], rule: { type: 'dataBar', colors: ['FF638EC6'] } }], [], (wb) => assert.equal(wb.getWorksheet('Data').conditionalFormattings.at(-1).rules[0].type, 'dataBar')],
   ['moveCells', [{ kind: 'moveCells', sheetId: 's1', from: { r0: 0, c0: 0, r1: 0, c1: 0 }, r: 20, c: 5 }], [], (wb) => assert.equal(wb.getWorksheet('Data').getCell('A1').value, null)],
+  ['dedupe', [{ kind: 'setCells', sheetId: 's1', cells: [[3, 0, '3']] }, { kind: 'dedupe', sheetId: 's1', range: { r0: 0, c0: 0, r1: 4, c1: 2 }, header: false }], [], (wb) => assert.deepEqual([1, 2, 3, 4, 5].map((r) => wb.getWorksheet('Data').getCell(`A${r}`).value), [1, 2, 3, 5, null])],
+  ['changeText', [{ kind: 'setCells', sheetId: 's1', cells: [[0, 5, 'abc']] }, { kind: 'changeText', sheetId: 's1', ranges: [{ r0: 0, c0: 5, r1: 0, c1: 5 }], how: 'upper' }], [], (wb) => assert.equal(wb.getWorksheet('Data').getCell('F1').value, 'ABC')],
 ];
 
 suite('xlsx structure edits (P4 S4)', () => {

@@ -1188,7 +1188,7 @@ function editMdBlocks(value: unknown): [number, number][] {
 /** Intent kinds each view can send (a message for another document kind is `invalid`). Views not listed: none. */
 const SHEET_INTENTS: ReadonlySet<string> = new Set([
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
-  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name', 'drawing',
+  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name', 'drawing', 'dedupe', 'changeText',
 ]);
 const CSV_INTENTS: ReadonlySet<string> = new Set(['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'moveCells', 'csvTool']);
 /** Characters of the separator of Split column / Join columns. */
@@ -1295,6 +1295,10 @@ function editIntentOf(value: unknown, kind: ViewKind | undefined, budget: EditTe
         header: editBool(value.header),
         ...(value.more === undefined ? {} : { more: kind === 'sheet' ? editSortKeys(value.more, CSV_SORT_KEYS - 1) : badEdit() }),
       };
+    case 'dedupe':
+      return { kind: 'dedupe', sheetId: editSheetId(value.sheetId, kind), range: editRange(value.range, kind), header: editBool(value.header) };
+    case 'changeText':
+      return { kind: 'changeText', sheetId: editSheetId(value.sheetId, kind), ranges: editRanges(value.ranges, kind), how: editEnum(value.how, ['trim', 'upper', 'lower', 'proper'] as const) };
     case 'replaceAll': {
       const query = editFindQuery(value.query, budget, true, kind);
       return { kind: 'replaceAll', query, replace: editText(value.replace, EDIT_LIMITS.findChars, budget, '1,000 characters to replace with') };
@@ -3408,7 +3412,7 @@ async function findPreImages(file: string, storageDir: string | undefined): Prom
  * Windows only: the file's explicit (not inherited) ACL entries, incl. an integrity label, and its Hidden / System flags,
  * as one text. A temp file + rename keeps them only when a new file in the same folder gets the same ones (for example the
  * High label every file of an elevated VS Code gets), so the caller compares the real file with its temp file. Any failure
- * of the tools gives '' (the normal path).
+ * of the tools gives '' (the normal path), but a time limit gives a text of its own: what the file has is not known then.
  */
 async function windowsMetadataOf(file: string): Promise<string> {
   const run = (cmd: string, ...args: string[]): Promise<string> =>
@@ -3429,8 +3433,8 @@ async function windowsMetadataOf(file: string): Promise<string> {
     // The flags are before the path. The path itself is in the console code page: it can differ from `file`.
     const flags = (/^(.*?)(?:[a-z]:|\\\\)/i.exec(attrs)?.[1].toUpperCase().match(/[HS]/g) ?? []).join('');
     return [...own, flags].join('|');
-  } catch {
-    return '';
+  } catch (err) {
+    return (err as { killed?: boolean }).killed ? `not known: ${file}` : '';
   } finally {
     await fsp.unlink(saved).catch(() => undefined);
   }
@@ -3762,7 +3766,7 @@ export interface JournalEdit {
 /** The intents the xlsx editor implements (P2: cells; P4 S4: structure, sort, formatting, merge, sheet operations, Replace All). */
 const XLSX_EDIT_KINDS: readonly EditKind[] = [
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
-  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name', 'drawing',
+  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name', 'drawing', 'dedupe', 'changeText',
 ];
 
 /** The kinds offered now (host tests narrow them through sheetEditHooks.kinds to prove the host's own kind check). */
@@ -4917,6 +4921,7 @@ function formatBoxes(intent: EditIntent): Range[] | undefined {
     return [{ r0: Math.min(g.r0, g.r1), r1: Math.max(g.r0, g.r1), c0: Math.min(g.c0, g.c1), c1: Math.max(g.c0, g.c1) }];
   }
   if (intent.kind === 'fill') return [intent.to];
+  if (intent.kind === 'changeText') return intent.ranges;
   if (intent.kind === 'formatPaint') return [intent.from, intent.to];
   if (intent.kind === 'link' || intent.kind === 'note') return [{ r0: intent.r, r1: intent.r, c0: intent.c, c1: intent.c }];
   if (intent.kind === 'autoSum') {
@@ -5098,7 +5103,7 @@ function displayExpectations(model: WorkbookModel, plan: Edit): CellExpectation[
 
 /** Kinds that move cells or sheets: every panel gets `invalidate {meta, version}` (contract §5.1). */
 const INVALIDATE_KINDS: ReadonlySet<EditKind> = new Set<EditKind>([
-  'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'moveCells', 'name',
+  'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'moveCells', 'name', 'dedupe',
 ]);
 /** Kinds that change a sheet's meta in place (sizes, tab colour, hidden, merges): `patch {sheets}` (contract §5.1). */
 const SHEETS_PATCH_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['resize', 'tabColor', 'sheetHide', 'merge', 'unmerge', 'freeze', 'hideLines', 'validation', 'condFormat']);
@@ -5609,6 +5614,15 @@ async function answerXlsxMeasure(document: SheetDocument, session: ViewerSession
   }
 }
 
+/** (0.2.5) The status text of Remove duplicates, Trim and Change case (no `plan`: nothing had to change). */
+function editDone(intent: EditIntent, plan?: Edit): { done?: string } {
+  if (intent.kind === 'dedupe') return { done: plan ? `${plan.label.replace('Remove', 'Removed')}.` : 'There are no duplicate rows.' };
+  if (intent.kind !== 'changeText') return {};
+  const op = plan?.after.ops[0];
+  const n = op?.kind === 'cells' ? op.cells.length : 0;
+  return { done: n ? `Changed ${n.toLocaleString('en-US')} ${n === 1 ? 'cell' : 'cells'}.` : 'No text had to change.' };
+}
+
 /** The `replaced` count of a Replace All's editResult; nothing for another edit. */
 function replacedCells(plan: Edit): { replaced?: number } {
   if (plan.kind !== 'replaceAll') return {};
@@ -5924,7 +5938,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       if (msg.baseVersion < document.versions.structureVersion) return reject('stale', EDIT_TEXT.stale, undefined, true);
       const plan = planEdit(model, msg.intent);
       if ('noop' in plan) {
-        session.post({ type: 'editResult', editId: msg.editId, accepted: true, version: document.versions.version });
+        session.post({ type: 'editResult', editId: msg.editId, accepted: true, version: document.versions.version, ...editDone(msg.intent) });
         return true;
       }
       if ('invalid' in plan) return reject('invalid', plan.invalid);
@@ -6003,11 +6017,11 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
     if (change.invalidate) {
       // (S4) Cells or sheets moved: the sender too drops its rows and reads the new meta (contract §5.1).
       // Its own invalidate names the edit, so what the user typed meanwhile is kept.
-      session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...replacedCells(plan) });
+      session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...replacedCells(plan), ...editDone(msg.intent, plan) });
       this.broadcastInvalidate(document, model, version, { session, editId: msg.editId });
     } else {
       const rows = rowsPatchOf(model, change);
-      session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...rows });
+      session.post({ type: 'editResult', editId: msg.editId, accepted: true, version, ...rows, ...editDone(msg.intent, plan) });
       this.broadcastChange(document, change, version, session, rows);
     }
     this.postRecalcEnd(document, failed);
