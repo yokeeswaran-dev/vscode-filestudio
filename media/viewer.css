@@ -8400,6 +8400,10 @@ body[data-kind='pptx'] {
   min-width: 16px;
 }
 
+.pptx-menu .fv-menu-title {
+  overflow-wrap: anywhere;
+}
+
 .pptx-tools {
   position: relative;
   flex-wrap: nowrap;

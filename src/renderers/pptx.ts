@@ -4317,7 +4317,8 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
     return [r1, c1, r2, c2];
   };
   const sectionName = (): string => {
-    const name = o.text('name', 255).trim();
+    const name = o.text('name').trim();
+    if (name.length > 255) throw new EngineRefusal('invalid', 'The name of a section can have 255 characters at most.');
     if (!name || /[\n\v\t]/.test(name)) throw new EngineRefusal('invalid', 'A section needs a name of one line.');
     return name;
   };
@@ -5040,7 +5041,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   }
 
   rebases(op: PptxEditOp): boolean {
-    return 'was' in op || (op.kind === 'text' && !op.cell);
+    return 'was' in op || (op.kind === 'text' && 'at' in op && !op.cell);
   }
 
   async apply(op: PptxEditOp): Promise<EngineStep<PptxEditChange> | null> {
@@ -5955,25 +5956,28 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     const lst = sectionNode(root);
     const current = lst?.kids.filter(isSection) ?? [];
     if (!lst || current.length === 0) {
+      const extLst = kid(root, 'p:extLst');
+      const old = extLst?.kids.find((k) => attrsAt(xml, k).uri?.toUpperCase() === SECTION_EXT);
+      if (!lst && old && old.kids.length > 0) throw blocked('The sections of this presentation are damaged. FileStudio does not change them.');
       const ids = slides.map((s) => s.id);
       const inner = (at > 0 ? make('p14', 'Default Section', ids.slice(0, at)) : '') + make('p14', name, ids.slice(at));
       const list = `<p14:sectionLst xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">${inner}</p14:sectionLst>`;
       const ext = `<p:ext uri="${SECTION_EXT}">${list}</p:ext>`;
-      const extLst = kid(root, 'p:extLst');
-      const edit = lst ? { start: lst.start, end: lst.end, text: list } : extLst ? insertInto(xml, extLst, ext) : insertInto(xml, root, `<p:extLst>${ext}</p:extLst>`);
+      const edit = lst ? { start: lst.start, end: lst.end, text: list } : old ? { start: old.start, end: old.end, text: ext } : extLst ? insertInto(xml, extLst, ext) : insertInto(xml, root, `<p:extLst>${ext}</p:extLst>`);
       this.parts.set(PRESENTATION, splice(xml, [edit]));
       return;
     }
     const lists = sectionLists(lst);
-    const home = lists.findIndex((l) => l.kids.some((k) => attrsAt(xml, k).id === slides[at].id));
-    if (home < 0 || lists.length !== current.length) throw blocked('The sections of this presentation are damaged. FileStudio does not change them.');
-    const ids = lists[home].kids.map((k) => attrsAt(xml, k).id ?? '');
-    const cut = ids.indexOf(slides[at].id);
-    const rest = ids.slice(cut);
+    if (lists.length !== current.length) throw blocked('The sections of this presentation are damaged. FileStudio does not change them.');
+    // As the strip shows the sections: other programs leave slides in no section, in two, or in another order.
+    const shown = this.sectionList();
+    const home = shown.filter((s) => s.start <= at).length - 1;
+    const rest = slides.slice(at, shown[home + 1]?.start).map((s) => s.id);
+    const own = new Set(rest);
     const p = lst.name.split(':')[0];
     this.parts.set(PRESENTATION, splice(xml, [
-      { start: lists[home].kids[cut].start, end: lists[home].kids[ids.length - 1].end, text: '' },
-      { start: current[home].end, end: current[home].end, text: make(p, name, rest) },
+      ...lists.flatMap((l) => l.kids.filter((k) => own.has(attrsAt(xml, k).id ?? '')).map((k) => ({ start: k.start, end: k.end, text: '' }))),
+      { start: current[home]?.end ?? current[0].start, end: current[home]?.end ?? current[0].start, text: make(p, name, rest) },
     ]));
   }
 
@@ -5987,7 +5991,8 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     // First the slides in the new order of the sections, then the sections themselves.
     const home = new Map(sectionLists(this.section(id).lst).flatMap((l, i) => l.kids.map((k) => [attrsAt(xml, k).id ?? '', i] as const)));
     const items = this.orderItems();
-    const rank = (i: (typeof items)[number]): number => { const h = home.get(i.id); return h === undefined ? -1 : order.indexOf(h); };
+    let last = -1; // a slide in no section goes with the slide before it
+    const rank = (i: (typeof items)[number]): number => { const h = home.get(i.id); return h === undefined ? last : (last = order.indexOf(h)); };
     this.writeOrder(items.map((item) => ({ item, at: rank(item) })).sort((a, b) => a.at - b.at).map((x) => x.item));
     const next = this.section(id);
     const now = this.text(PRESENTATION);
@@ -5996,10 +6001,10 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
 
   private deleteSection(id: string | null, withSlides: boolean): void {
     if (id !== null && withSlides) {
-      const { node } = this.section(id);
-      const xml = this.text(PRESENTATION);
-      const ids = new Set(node.kids.filter((k) => k.name.endsWith(':sldIdLst')).flatMap((l) => l.kids.map((k) => attrsAt(xml, k).id)));
-      const slides = this.slides().filter((s) => ids.has(s.id)).map((s) => s.part);
+      // The slides the strip shows under its name: a list of another program can name others.
+      const { index } = this.section(id);
+      const shown = this.sectionList();
+      const slides = this.slides().slice(shown[index].start, shown[index + 1]?.start).map((s) => s.part);
       if (slides.length > 0) this.deleteSlides(slides);
     }
     const root = this.parts.tree(PRESENTATION);
@@ -7431,10 +7436,15 @@ const sectionNode = (root: XNode): XNode | undefined =>
 const isSection = (n: XNode): boolean => n.name.endsWith(':section');
 const sectionLists = (lst: XNode): XNode[] => lst.kids.filter(isSection).flatMap((s) => s.kids.filter((k) => k.name.endsWith(':sldIdLst')));
 
-/** The id of each section; one without an id of its own gets its number. */
+/** The id of each section; one without an id of its own gets its number (so a real id never starts with '#'). */
 function sectionIds(xml: string, sections: readonly XNode[]): string[] {
   const ids = sections.map((n) => attrsAt(xml, n).id ?? '');
-  return ids.map((id, i) => (id && id.length <= 64 && ids.indexOf(id) === i ? id : `#${i}`));
+  const seen = new Set<string>();
+  return ids.map((id, i) => {
+    if (!id || id.startsWith('#') || id.length > 64 || seen.has(id)) return `#${i}`;
+    seen.add(id);
+    return id;
+  });
 }
 
 /** The sections of a presentation.xml; `slides`: the ids (p:sldId) of its slides in order. */

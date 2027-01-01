@@ -39926,10 +39926,13 @@ function pptxOnEditMessage(msg) {
       if (msg.source) void ptePickSlides(msg.name, msg.source);
       else pteFlash(`No slides from ${msg.name || 'the file'}: ${msg.error}`);
       return true;
-    case 'flushRequest':
+    case 'flushRequest': {
+      const { opening, typed } = pte;
       pteFlush();
       post({ type: 'flushed', id: msg.id });
+      if (opening && typed && !pte.opening && !typed.endsWith('\x1b')) pteOpenAgain(opening, typed);
       return true;
+    }
     default:
       return false;
   }
@@ -40953,9 +40956,11 @@ function pteOnKeyDown(e) {
   if (pte.typed !== null && !['Control', 'Shift', 'Alt', 'Meta'].includes(e.key) && (e.key !== 'Escape' || pte.typed)) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') return false; // VS Code saves, and asks for the typed letters first
     if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+      const before = pte.typed;
       if (e.key === 'Backspace') pte.typed = pte.typed.replace(/[^\t\x01\x1b]$/u, '');
       else if (e.key === 'Tab') pte.typed += pteTable() ? (e.shiftKey ? '\x01' : '\t') : /[^\n\v]$/.test(pte.typed) ? '\x02' : '';
-      else pte.typed += e.key.length === 1 ? e.key : ({ Enter: e.shiftKey ? '\v' : '\n', Escape: '\x1b' }[e.key] ?? '');
+      else pte.typed += [...e.key].length === 1 ? e.key : ({ Enter: e.shiftKey ? '\v' : '\n', Escape: '\x1b' }[e.key] ?? '');
+      if (pte.typed !== before) post({ type: 'draftTyped' }); // a save asks for them
     }
     return done();
   }
@@ -41032,7 +41037,7 @@ function pteOnKeyDown(e) {
     return done();
   }
   // Typing starts to write at the end of the text.
-  if (e.key.length === 1 && !mod && !e.altKey && !e.ctrlKey && pte.sel.length === 1 && pteInfo(pte.sel[0])?.text) {
+  if ([...e.key].length === 1 && !mod && !e.altKey && !e.ctrlKey && pte.sel.length === 1 && pteInfo(pte.sel[0])?.text) {
     void pteOpenText(pte.sel[0], { cell: pte.cell ?? undefined, insert: e.key });
     return done();
   }
@@ -41684,7 +41689,7 @@ const pteSlideDuplicate = () => void pteEdit({ kind: 'slideDuplicate', slides: p
 
 async function pteSectionAdd() {
   const from = pteSlides()[0];
-  const name = await pteDialog({ title: 'Add section', label: `Name of the section that starts at slide ${pte.ids.indexOf(from) + 1}`, value: 'New section' });
+  const name = await pteDialog({ title: 'Add section', label: `Name of the section that starts at slide ${pte.ids.indexOf(from) + 1}`, value: 'New section', max: 255 });
   if (name?.trim()) void pteEdit({ kind: 'sectionAdd', from, name: pteClean(name) });
 }
 
@@ -41697,7 +41702,7 @@ function pteSectionMenu(at) {
     {
       label: 'Rename section…',
       run: async () => {
-        const name = await pteDialog({ title: 'Rename section', label: 'Name', value: section.name });
+        const name = await pteDialog({ title: 'Rename section', label: 'Name', value: section.name, max: 255 });
         if (name?.trim()) void pteEdit({ kind: 'sectionRename', section: section.id, name: pteClean(name) });
       },
     },
@@ -42563,7 +42568,7 @@ function pteTextHtml({ shape, cell }) {
   return typeof html === 'string' ? html : '';
 }
 
-/** @typedef {{ at: 'end' | 'all' } | { from: [number, number], to: [number, number], was: string }} PtePlace */
+/** @typedef {{ at: 'end' | 'all' } | { from: [number, number], to: [number, number], was?: string }} PtePlace */
 /** @typedef {{ slide: string, shape: string, cell?: [number, number], place: PtePlace, rows: number, columns: number, data: any[][] }} PteOpening */
 
 /** The place under a point in the drawn text, and that text. @param {string} shape @param {[number, number] | undefined} cell @param {number} x @param {number} y @returns {PtePlace | null} */
@@ -42627,6 +42632,15 @@ function pteTypedOut() {
   if (cell && slide === pteSlide() && pteSame(pte.sel, [shape])) pte.cell = cell;
 }
 
+/** A save took the keys before the text was open: it opens behind them. @param {PteOpening} opening @param {string} typed */
+function pteOpenAgain({ slide, shape, place }, typed) {
+  if (slide !== pteSlide() || !pteSame(pte.sel, [shape])) return;
+  const lines = pteTypedText(typed).split('\n');
+  /** @type {[number, number] | null} */
+  const at = 'from' in place && !/[\t\x01\x1b]/.test(typed) ? [place.from[0] + lines.length - 1, (lines.length > 1 ? 0 : place.from[1]) + lines[lines.length - 1].length] : null;
+  void pteOpenText(shape, { cell: pte.cell ?? undefined, ...(at ? { range: [at, at] } : {}) });
+}
+
 /**
  * Opens the text of a shape or table cell for typing, in its own place on the slide.
  * @param {string} shape
@@ -42649,9 +42663,10 @@ async function pteOpenText(shape, o) {
   const token = ++pte.openToken;
   const focus = document.activeElement;
   pte.typed = o.insert ?? '';
+  if (pte.typed) post({ type: 'draftTyped' });
   pte.opening = {
     ...target,
-    place: (o.x !== undefined && o.y !== undefined && ptePointPlace(shape, cell, o.x, o.y)) || { at: o.all ? 'all' : 'end' },
+    place: (o.x !== undefined && o.y !== undefined && ptePointPlace(shape, cell, o.x, o.y)) || (o.range ? { from: o.range[0], to: o.range[1] } : { at: o.all ? 'all' : 'end' }),
     rows: info.rows ?? 0, columns: info.columns ?? 0, data: pteEl(shape)?.data ?? [],
   };
   try {
@@ -43552,11 +43567,11 @@ function pteFlash(text, quiet) {
 
 /**
  * Asks for a text. null = cancelled.
- * @param {{ title: string, label: string, value: string, multiline?: boolean }} o
+ * @param {{ title: string, label: string, value: string, multiline?: boolean, max?: number }} o max: characters
  * @returns {Promise<string | null>}
  */
 async function pteDialog(o) {
-  const field = /** @type {HTMLInputElement | HTMLTextAreaElement} */ (h(o.multiline ? 'textarea' : 'input', { class: 'fv-field pptx-dialog-field', 'aria-label': o.label, rows: o.multiline ? '4' : null, autocomplete: 'off' }));
+  const field = /** @type {HTMLInputElement | HTMLTextAreaElement} */ (h(o.multiline ? 'textarea' : 'input', { class: 'fv-field pptx-dialog-field', 'aria-label': o.label, rows: o.multiline ? '4' : null, maxlength: o.max ? String(o.max) : null, autocomplete: 'off' }));
   field.value = o.value;
   return pteModal({ title: o.title, content: [h('p', { class: 'pptx-dialog-text' }, o.label), field], focus: field, value: () => field.value });
 }

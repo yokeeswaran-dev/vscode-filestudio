@@ -440,6 +440,64 @@ H.suite('pptx editor: new objects (S8-S12)', ({ test }) => {
       assert.equal(await (await saved(host)).text(S(1), '2'), before.slice(0, 3) + 'XY' + before.slice(3) + '123');
     }));
 
+  test('text: a save while the text opens holds the letters, and the next letters go on behind them', (h) =>
+    edit(h, {}, async (v, host) => {
+      const before = (await shown(v, '2')).join('\n');
+      await click(v, '2');
+      const at = await v.eval(() => {
+        const range = document.createRange();
+        const node = document.createTreeWalker(document.querySelector('.pptx-frame [data-shape="2"]'), NodeFilter.SHOW_TEXT).nextNode();
+        range.setStart(node, 3);
+        range.setEnd(node, 4);
+        const r = range.getBoundingClientRect();
+        return { x: r.left + 1, y: r.top + r.height / 2 };
+      });
+      host.slow = 300;
+      await v.page.mouse.click(at.x, at.y);
+      await atOnce(v, ['X', 'Enter', 'Y']);
+      // What VS Code's save does: it asks the page only when the page said that something is typed.
+      await v.eval(() => window.__fsDeliver([{ type: 'flushRequest', id: 99 }]));
+      await v.frames(2);
+      const sent = await v.eval(() => window.__posted.map((m) => (m.type === 'edit' ? m.intent.op.text : m.type)).filter((x) => ['draftTyped', 'X\nY', 'flushed'].includes(x)));
+      assert.deepEqual(sent.slice(-3), ['draftTyped', 'X\nY', 'flushed']);
+      await atOnce(v, ['Z']);
+      host.slow = 0;
+      await calm(v);
+      await calm(v);
+      await v.page.keyboard.type('!');
+      await calm(v);
+      assert.equal(await (await saved(host)).text(S(1), '2'), before.slice(0, 3) + 'X\nYZ!' + before.slice(3));
+    }));
+
+  test('text: a character of two units is kept as the first key, in the queue, and goes with one Backspace', (h) =>
+    edit(h, {}, async (v, host) => {
+      const before = (await shown(v, '2')).join('\n');
+      await click(v, '2');
+      await atOnce(v, ['\u{1F600}', 'a', '\u{1E900}', '\u{1F601}', 'Backspace', 'b']);
+      await calm(v);
+      await press(v, 'Escape');
+      await calm(v);
+      assert.equal(await (await saved(host)).text(S(1), '2'), before + '\u{1F600}a\u{1E900}b');
+    }));
+
+  test('sections: a very long name stays in the strip and in the menu', (h) =>
+    edit(h, {}, async (v, host) => {
+      await v.page.focus('.pptx-thumbs');
+      await press(v, 'Shift+F10');
+      await choose(v, 'Section…');
+      await choose(v, 'Add section here…');
+      await v.eval(() => document.execCommand('insertText', false, 'W'.repeat(300)));
+      await press(v, 'Enter');
+      await calm(v);
+      assert.equal(await v.eval(() => document.querySelector('.pptx-section-name').textContent), 'W'.repeat(255));
+      await v.page.focus('.pptx-thumbs');
+      await press(v, 'Shift+F10');
+      await choose(v, 'Section…');
+      const wide = await v.eval(() => [document.querySelector('.pptx-menu').getBoundingClientRect().right, innerWidth, document.querySelector('.pptx-menu').scrollWidth - document.querySelector('.pptx-menu').clientWidth, document.querySelector('.pptx-menu').offsetWidth]);
+      assert.ok(wide[0] <= wide[1] && wide[2] <= 0 && wide[3] < 500, JSON.stringify(wide));
+      assert.equal(host.ops().length, 1);
+    }));
+
   test('look: a shape of "More shapes", its transparency, dashes and shadow; arrow heads only for lines', (h) =>
     edit(h, { slide: 3 }, async (v, host) => {
       const items = () => v.eval(() => [...document.querySelectorAll('.pptx-menu .fv-menu-label')].map((x) => x.textContent));
