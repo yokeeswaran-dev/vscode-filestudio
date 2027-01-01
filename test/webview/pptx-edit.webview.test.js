@@ -173,6 +173,273 @@ H.suite('pptx editor: new objects (S8-S12)', ({ test }) => {
       assert.equal(await v.eval(() => !!document.querySelector('.pptx-stage .pptx-editor[contenteditable]')), false);
     }));
 
+  /** All keys in one task: nothing can open between them. */
+  const atOnce = (v, keys) =>
+    v.eval((keys) => {
+      for (const k of keys) document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: k.replace('Shift+', ''), shiftKey: k.startsWith('Shift+'), bubbles: true, cancelable: true }));
+    }, keys);
+  const cells = (v) => v.eval(() => [...document.querySelectorAll('.pptx-stage .pptx-table tr')].map((tr) => [...tr.querySelectorAll('td')].map((x) => x.innerText.trim()).join('|')));
+  /** A table of 2 × 2 cells, the text of the first cell is open. */
+  const small = async (v) => {
+    await tool(v, 'shapes');
+    await choose(v, 'Table…');
+    await v.page.keyboard.type('2');
+    await press(v, 'Tab');
+    await press(v, 'Control+A');
+    await v.page.keyboard.type('2');
+    await press(v, 'Enter');
+    await calm(v);
+    await press(v, 'Enter');
+    await calm(v);
+    await v.page.keyboard.type('a');
+  };
+
+  test('table: letters typed while Tab behind the last cell adds a new row are in the new row', (h) =>
+    edit(h, {}, async (v, host) => {
+      await small(v);
+      await atOnce(v, ['Tab', 'b', 'Tab', 'c', 'Tab', 'd', 'Tab', 'e', 'f', 'Tab', 'g', 'Escape']);
+      await calm(v);
+      await calm(v);
+      await calm(v);
+      const start = await cells(v);
+      assert.deepEqual(start, ['a|b', 'c|d', 'ef|g']);
+      // The new row while the host is slow: one letter after the other.
+      await press(v, 'Enter');
+      await calm(v);
+      host.slow = 250;
+      await press(v, 'Tab');
+      for (const k of ['x', 'y', 'z']) {
+        await v.page.keyboard.press(k);
+        await v.after(60);
+      }
+      host.slow = 0;
+      await calm(v);
+      await calm(v);
+      await press(v, 'Escape');
+      await calm(v);
+      assert.deepEqual(await cells(v), ['a|b', 'c|d', 'ef|g', 'xyz|']);
+      assert.equal(host.ops().filter((op) => op.kind === 'tableInsert').length, 2);
+    }));
+
+  for (const [name, leave, sel] of [
+    ['a click on another object', (v) => click(v, '2'), true],
+    ['another slide', (v) => go(v, 2)],
+    ['the end of Edit', (v) => v.page.click('.pptx-mode-btn[data-mode="preview"]')],
+    ['a save', (v, host) => host.save()],
+    ['a new shape', async (v) => {
+      await tool(v, 'shapes');
+      await choose(v, 'Rectangle');
+    }],
+  ]) {
+    test(`table: nothing typed is lost by ${name} while a cell or a new row opens`, (h) =>
+      edit(h, {}, async (v, host) => {
+        await small(v);
+        const id = (await selected(v))[0];
+        await atOnce(v, ['Tab']);
+        await calm(v);
+        await v.page.keyboard.type('b');
+        host.slow = 300;
+        await atOnce(v, ['Tab', 'c', 'Tab', 'd', 'Shift+Tab', 'C', 'Tab', 'D', 'Tab', 'e']);
+        await leave(v, host);
+        host.slow = 0;
+        await calm(v);
+        await calm(v);
+        if (sel) assert.deepEqual(await selected(v), ['2'], 'the clicked object stays selected');
+        const file = await saved(host);
+        const text = [];
+        for (let r = 0; r < 3; r++) for (let c = 0; c < 2; c++) text.push(await file.text(S(1), id, [r, c]));
+        assert.deepEqual(text, ['a', 'b', 'C', 'D', 'e', '']);
+      }));
+  }
+
+  test('sections: add, rename, move, remove and delete; slides go over their borders by key and by drag', (h) =>
+    edit(h, {}, async (v, host) => {
+      const heads = () => v.eval(() => [...document.querySelectorAll('.pptx-section')].sort((a, b) => a.offsetTop - b.offsetTop).map((x) => [x.querySelector('.pptx-section-name').textContent, Number(x.querySelector('.pptx-section-count').textContent)]));
+      const menu = async (n) => {
+        const r = await v.eval((n) => {
+          const r = document.querySelectorAll('.pptx-section')[n].getBoundingClientRect();
+          return { x: r.x + 20, y: r.y + 10 };
+        }, n);
+        await v.page.mouse.click(r.x, r.y, { button: 'right' });
+        await v.frames(1);
+      };
+      const order = async () => (await saved(host)).slides.map((x) => x.id);
+      const all = await order();
+      const n = all.length;
+      assert.deepEqual(await heads(), []);
+      await v.page.click('.pptx-thumb[data-index="2"]');
+      await v.settle();
+      await press(v, 'Shift+F10');
+      await choose(v, 'Section…');
+      await choose(v, 'Add section here…');
+      await v.page.keyboard.type('Results <b>');
+      await press(v, 'Enter');
+      await calm(v);
+      assert.deepEqual(await heads(), [['Default Section', 2], ['Results <b>', n - 2]]);
+      assert.match(await v.eval(() => document.querySelector('.pptx-thumb[data-index="2"]').getAttribute('aria-label')), /^Slide 3.*Start of the section Results <b>$/);
+      // Nothing lies over another: names and slides one below the other.
+      const boxes = await v.eval(() => [...document.querySelectorAll('.pptx-section, .pptx-thumb-pic')].map((x) => x.getBoundingClientRect()).sort((a, b) => a.top - b.top).map((r) => [r.top, r.bottom]));
+      for (let i = 1; i < boxes.length; i++) assert.ok(boxes[i][0] >= boxes[i - 1][1], `${JSON.stringify(boxes)} ${i}`);
+      await menu(1);
+      await choose(v, 'Rename section…');
+      await v.page.keyboard.type('End');
+      await press(v, 'Enter');
+      await calm(v);
+      // Alt+Up at the border: first into the section above, then on.
+      await v.page.focus('.pptx-thumbs');
+      await press(v, 'Alt+ArrowUp');
+      await calm(v);
+      assert.deepEqual([await heads(), await order()], [[['Default Section', 3], ['End', n - 3]], all]);
+      await press(v, 'Alt+ArrowDown');
+      await calm(v);
+      assert.deepEqual([await heads(), await order()], [[['Default Section', 2], ['End', n - 2]], all]);
+      // Dragged under the name of the section.
+      const drag = async (from, to) => {
+        await v.page.mouse.move(from.x, from.y);
+        await v.page.mouse.down();
+        await v.page.mouse.move(to.x, to.y - 5);
+        await v.page.mouse.move(to.x, to.y);
+        await v.frames(2);
+        await v.page.mouse.up();
+        await calm(v);
+      };
+      const box = (sel) => v.eval((sel) => {
+        const r = document.querySelector(sel).getBoundingClientRect();
+        return { x: r.x + 60, y: r.y + r.height / 2, bottom: r.bottom };
+      }, sel);
+      const head = await box('.pptx-section[data-section="1"]');
+      await drag(await box('.pptx-thumb[data-index="0"]'), { x: head.x, y: head.bottom + 3 });
+      assert.deepEqual([await heads(), (await order()).slice(0, 3)], [[['Default Section', 1], ['End', n - 1]], [all[1], all[0], all[2]]]);
+      // A click on the name selects the slides.
+      await v.page.click('.pptx-section[data-section="1"]');
+      await v.settle();
+      assert.equal(await v.eval(() => document.querySelector('.pptx-thumb-current').dataset.index), '1');
+      assert.equal(await v.eval(() => document.querySelector('.pptx-thumb[data-index="0"]').getAttribute('aria-selected')), 'false');
+      assert.equal(await v.eval(() => document.querySelector('.pptx-thumb[data-index="2"]').getAttribute('aria-selected')), 'true');
+      await menu(0);
+      await choose(v, 'Move section down');
+      await calm(v);
+      assert.deepEqual([await heads(), (await order()).at(-1)], [[['End', n - 1], ['Default Section', 1]], all[1]]);
+      await host.undo();
+      await calm(v);
+      assert.deepEqual(await heads(), [['Default Section', 1], ['End', n - 1]]);
+      await menu(0);
+      await choose(v, 'Delete section and 1 slide');
+      await calm(v);
+      assert.deepEqual([await heads(), (await order()).length], [[['End', n - 1]], n - 1]);
+      // The Preview shows them too.
+      await v.page.click('.pptx-mode-btn[data-mode="preview"]');
+      await calm(v);
+      assert.deepEqual(await heads(), [['End', n - 1]]);
+      await v.page.click('.pptx-mode-btn[data-mode="edit"]');
+      await calm(v);
+      await menu(0);
+      await choose(v, 'Remove section, keep slides');
+      await calm(v);
+      assert.deepEqual([await heads(), (await order()).length], [[], n - 1]);
+    }));
+
+  test('a slide as a picture: looks like the slide on screen, with what was typed just now; also from the Preview', (h) =>
+    edit(h, {}, async (v, host) => {
+      const pictures = () => host.got.filter((m) => m.type === 'saveSlidePicture');
+      const arrived = async (n) => {
+        await until(() => pictures().length >= n);
+        assert.equal(pictures().length, n, JSON.stringify(host.log));
+        return pictures()[n - 1];
+      };
+      /** Mean difference (0-255) of the picture and the slide on the screen, both made small. */
+      const difference = async (data) => {
+        const clip = await v.eval(() => {
+          const r = document.querySelector('.pptx-frame').getBoundingClientRect();
+          return { x: r.x, y: r.y, width: r.width, height: r.height };
+        });
+        const screen = await v.page.screenshot({ clip, encoding: 'base64' });
+        return v.eval(async (sources) => {
+          const small = await Promise.all(sources.map(async (src) => {
+            const img = new Image();
+            img.src = 'data:image/png;base64,' + src;
+            await img.decode();
+            const canvas = new OffscreenCanvas(240, 135);
+            const c = canvas.getContext('2d');
+            c.imageSmoothingQuality = 'high';
+            c.drawImage(img, 0, 0, 240, 135);
+            return [c.getImageData(0, 0, 240, 135).data, img.naturalWidth];
+          }));
+          let sum = 0;
+          for (let i = 0; i < small[0][0].length; i++) sum += Math.abs(small[0][0][i] - small[1][0][i]);
+          return { mean: sum / (240 * 135 * 3), width: small[0][1] };
+        }, [Buffer.from(data).toString('base64'), screen]);
+      };
+      await open(v, '2');
+      await v.page.keyboard.type(' typed now');
+      await tool(v, 'slide');
+      await choose(v, 'Save as picture…');
+      const first = await arrived(1);
+      assert.equal(first.slide, 1);
+      assert.match(host.ops().at(-1).text, /typed now/);
+      await press(v, 'Escape');
+      await calm(v);
+      const seen = [];
+      const count = await v.eval(() => document.querySelectorAll('.pptx-thumb').length);
+      const check = async (data, i) => {
+        if (process.env.FS_PICTURES) require('node:fs').writeFileSync(require('node:path').join(process.env.FS_PICTURES, `slide${i}.png`), data);
+        const d = await difference(data);
+        seen.push(d.mean);
+        assert.ok(d.mean < 6, `slide ${i}: ${JSON.stringify(d)}`);
+        assert.ok(d.width > 1500, JSON.stringify(d));
+      };
+      await check(first.data, 1);
+      await v.page.click('.pptx-mode-btn[data-mode="preview"]');
+      await calm(v);
+      for (let i = 2; i <= Math.min(count, 8); i++) {
+        await go(v, i);
+        await v.page.focus('.pptx-thumbs');
+        await press(v, 'Shift+F10');
+        await choose(v, 'Save as picture…');
+        const { slide, data } = await arrived(i);
+        assert.equal(slide, i);
+        await calm(v);
+        await check(data, i);
+      }
+      assert.equal(await v.eval(() => document.querySelectorAll('.pptx-picture-room').length), 0);
+      assert.equal(host.log.filter((m) => m.level === 'warn' || m.level === 'error').length, 0, JSON.stringify(host.log));
+    }));
+
+  test('text: letters typed before it is open stay at the clicked place when something else is clicked', (h) =>
+    edit(h, {}, async (v, host) => {
+      const before = (await shown(v, '2')).join('\n');
+      await click(v, '2');
+      const at = await v.eval(() => {
+        const walk = document.createTreeWalker(document.querySelector('.pptx-frame [data-shape="2"]'), NodeFilter.SHOW_TEXT);
+        const node = walk.nextNode();
+        const range = document.createRange();
+        range.setStart(node, 3);
+        range.setEnd(node, 4);
+        const r = range.getBoundingClientRect();
+        return { x: r.left + 1, y: r.top + r.height / 2 };
+      });
+      host.slow = 300;
+      await v.page.mouse.click(at.x, at.y);
+      await atOnce(v, ['X', 'Y']);
+      const r = await v.eval(() => {
+        const box = document.querySelector('.pptx-stage').getBoundingClientRect();
+        return { x: box.left + 3, y: box.top + 3 };
+      });
+      await v.page.mouse.click(r.x, r.y);
+      host.slow = 0;
+      await calm(v);
+      await calm(v);
+      assert.deepEqual(await selected(v), []);
+      assert.equal(await (await saved(host)).text(S(1), '2'), before.slice(0, 3) + 'XY' + before.slice(3));
+      // Escape and then more letters: they go on at the end of the text.
+      await click(v, '2');
+      await atOnce(v, ['1', 'Escape', '2', '3']);
+      await calm(v);
+      await calm(v);
+      await press(v, 'Escape');
+      assert.equal(await (await saved(host)).text(S(1), '2'), before.slice(0, 3) + 'XY' + before.slice(3) + '123');
+    }));
+
   test('look: a shape of "More shapes", its transparency, dashes and shadow; arrow heads only for lines', (h) =>
     edit(h, { slide: 3 }, async (v, host) => {
       const items = () => v.eval(() => [...document.querySelectorAll('.pptx-menu .fv-menu-label')].map((x) => x.textContent));

@@ -36,6 +36,7 @@ async function openUri(uri) {
   const init = await ask({ type: 'ready' }, 'init');
   return {
     uri, doc, edits, init,
+    send: (msg) => panel.send(msg),
     start: () => ask({ type: 'startEdit' }, 'editModel'),
     edit: (op) => ask({ type: 'edit', editId: ++id, baseVersion: doc.version, intent: { kind: 'pptxEdit', op } }, 'editResult', (m) => m.editId === id),
     read: (query) => ask({ type: 'engineRead', reqId: ++id, query }, 'engineReadResult', (m) => m.reqId === id),
@@ -226,6 +227,29 @@ test('slides from another file: only a small enough presentation comes from the 
   } finally {
     vscode.window.showOpenDialog = old;
   }
+});
+
+test('a slide as a picture: only a real PNG, never over an open file or without a question', async () => {
+  const file = await open(SAMPLE);
+  const dir = path.dirname(file.uri.fsPath);
+  const png = new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAIAAAACUFjqAAAAEklEQVR42mP8z4APMOGVHbHSAEEsAROxCnMTAAAAAElFTkSuQmCC', 'base64'));
+  const target = path.join(dir, 'slide.png');
+  const asked = () => T.calls.filter((c) => c[0] === 'saveDialog');
+  const before = asked().length;
+  T.saveDialog.answer = async () => vscode.Uri.file(target);
+  for (const wrong of [{ slide: 1 }, { slide: null, data: png }, { slide: 'x', data: png }, { slide: 1, data: new Uint8Array([60, 115, 118, 103]) }, { slide: 1, data: 'iVBOR' }]) file.send({ type: 'saveSlidePicture', ...wrong });
+  file.send({ type: 'saveSlidePicture', slide: 3, data: png });
+  await waitFor(() => fs.existsSync(target) && fs.statSync(target).size === png.length, 5000, 'the picture');
+  assert.equal(asked().length, before + 1);
+  assert.match(JSON.stringify(asked().at(-1)), /deck-slide-3\.png/);
+  // A name without the ending that is there with it already is not replaced.
+  fs.writeFileSync(path.join(dir, 'old.png'), 'old');
+  T.saveDialog.answer = async () => vscode.Uri.file(path.join(dir, 'old'));
+  file.send({ type: 'saveSlidePicture', slide: 3, data: png });
+  await waitFor(() => T.calls.some((c) => /did not save slide 3: old\.png already exists/.test(JSON.stringify(c))), 5000, 'the reason');
+  assert.equal(fs.readFileSync(path.join(dir, 'old.png'), 'utf8'), 'old');
+  assert.equal(Buffer.compare(fs.readFileSync(file.uri.fsPath), SAMPLE), 0);
+  file.close();
 });
 
 test('a file with a signature or a macro is only viewed, with the reason', async () => {

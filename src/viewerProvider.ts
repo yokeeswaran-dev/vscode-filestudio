@@ -570,6 +570,8 @@ export type WebviewMessage =
   | { type: 'extractPages'; pages: string[] }
   /** (0.2.5) pptx: asks for another presentation to take slides from (`slideSource`). */
   | { type: 'pickSlides' }
+  /** (0.2.5) pptx: a slide (from 1) as a PNG, to be saved where the user wants it. */
+  | { type: 'saveSlidePicture'; slide: number; data: Uint8Array }
   /** (0.2.5) pptx: the slide show starts or ends. A page cannot fill the screen itself: the host takes VS Code's Zen Mode for it. */
   | { type: 'present'; on: boolean }
   /** (0.2.5) pdf: save each part as a new PDF. The host asks for the folder and makes the names. */
@@ -1588,6 +1590,12 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
     }
     case 'pickSlides':
       return kind === 'pptx' ? { type: 'pickSlides' } : undefined;
+    case 'saveSlidePicture': {
+      const { data } = raw;
+      const slide = toInt(raw.slide, 1, 1_000_000);
+      const valid = kind === 'pptx' && slide !== undefined && data instanceof Uint8Array && data.length <= MAX_DIAGRAM_IMAGE_LENGTH && pictureExtensions(data)?.[0] === 'png';
+      return valid ? { type: 'saveSlidePicture', slide, data } : undefined;
+    }
     case 'present':
       return kind === 'pptx' && typeof raw.on === 'boolean' ? { type: 'present', on: raw.on } : undefined;
     case 'setMode': {
@@ -9845,6 +9853,21 @@ abstract class EngineEditorProvider<T extends FileOutcome> implements vscode.Cus
   protected abstract loadFile(uri: vscode.Uri, bytes?: CurrentBytes): Promise<T>;
   abstract resolveCustomEditor(document: EngineDocument<T>, panel: vscode.WebviewPanel, token: vscode.CancellationToken): void;
 
+  /** Asks for the place of a new file and writes it. An open file is never the target. Undefined: the user stopped. */
+  protected async saveNew(document: EngineDocument<T>, ending: string, ext: string, dialog: vscode.SaveDialogOptions, data: Uint8Array): Promise<vscode.Uri | undefined> {
+    const { dir, name } = path.posix.parse(document.uri.path);
+    let target = await vscode.window.showSaveDialog({ defaultUri: document.uri.with({ path: path.posix.join(dir, `${name}${ending}.${ext}`), query: '', fragment: '' }), ...dialog });
+    if (!target) return undefined;
+    if (!target.path.toLowerCase().endsWith(`.${ext}`)) {
+      target = target.with({ path: `${target.path}.${ext}` });
+      // The dialog asked about the name without the extension.
+      if (await vscode.workspace.fs.stat(target).then(() => true, () => false)) throw new EngineRefusal('blocked', `${path.posix.basename(target.path)} already exists. Choose another name.`);
+    }
+    if ([...engineDocs.keys()].some((open) => sameUri(vscode.Uri.parse(open), target!))) throw new EngineRefusal('blocked', 'The file is open here. Choose another name.');
+    await vscode.workspace.fs.writeFile(target, data);
+    return target;
+  }
+
   openCustomDocument(uri: vscode.Uri, openContext: vscode.CustomDocumentOpenContext): EngineDocument<T> {
     const document = new EngineDocument<T>(uri, this.format, (u, bytes) => this.loadFile(u, bytes), {
       backupId: openContext?.backupId,
@@ -10266,21 +10289,6 @@ export class PdfViewerProvider extends EngineEditorProvider<PdfOutcome> {
     });
   }
 
-  /** Asks for the place of a new file and writes it. An open file is never the target. Undefined: the user stopped. */
-  private async saveNew(document: EngineDocument<PdfOutcome>, ending: string, ext: string, dialog: vscode.SaveDialogOptions, data: Uint8Array): Promise<vscode.Uri | undefined> {
-    const { dir, name } = path.posix.parse(document.uri.path);
-    let target = await vscode.window.showSaveDialog({ defaultUri: document.uri.with({ path: path.posix.join(dir, `${name}${ending}.${ext}`), query: '', fragment: '' }), ...dialog });
-    if (!target) return undefined;
-    if (!target.path.toLowerCase().endsWith(`.${ext}`)) {
-      target = target.with({ path: `${target.path}.${ext}` });
-      // The dialog asked about the name without the extension.
-      if (await vscode.workspace.fs.stat(target).then(() => true, () => false)) throw new EngineRefusal('blocked', `${path.posix.basename(target.path)} already exists. Choose another name.`);
-    }
-    if ([...engineDocs.keys()].some((open) => sameUri(vscode.Uri.parse(open), target!))) throw new EngineRefusal('blocked', 'The file is open here. Choose another name.');
-    await vscode.workspace.fs.writeFile(target, data);
-    return target;
-  }
-
   /** A picture of a page or the text, made by the page. */
   private async savePart(document: EngineDocument<PdfOutcome>, msg: MessageOf<'savePdfAs'>): Promise<void> {
     const what = msg.format === 'png' ? `page ${msg.page}` : 'the text';
@@ -10389,6 +10397,17 @@ export class PptxViewerProvider extends EngineEditorProvider<PptxOutcome> {
   }
 
   private sources = 0;
+
+  /** A slide as a picture, made by the page. */
+  private async savePicture(document: EngineDocument<PptxOutcome>, { slide, data }: MessageOf<'saveSlidePicture'>): Promise<void> {
+    try {
+      const target = await this.saveNew(document, `-slide-${slide}`, 'png', { filters: { 'PNG picture': ['png'] }, saveLabel: 'Save Picture', title: `Save slide ${slide} as a picture` }, data);
+      if (target) void vscode.window.showInformationMessage(`Saved slide ${slide} as ${path.posix.basename(target.path)}.`);
+    } catch (err) {
+      if (!isEngineRefusal(err)) logError(`[pptx] Could not save slide ${slide} of ${document.fileName} as a picture`, err);
+      void vscode.window.showErrorMessage(`FileStudio did not save slide ${slide}: ${errorMessageOf(err)}`);
+    }
+  }
 
   /** The user chooses another presentation; its slides are shown to be chosen from. The file is only read. */
   private async pickSlides(document: EngineDocument<PptxOutcome>, session: ViewerSession): Promise<void> {
@@ -10499,6 +10518,9 @@ export class PptxViewerProvider extends EngineEditorProvider<PptxOutcome> {
           return;
         case 'pickSlides':
           await this.pickSlides(document, session);
+          return;
+        case 'saveSlidePicture':
+          await this.savePicture(document, msg);
           return;
         case 'present':
           await this.present(panel, msg.on);

@@ -359,6 +359,102 @@ test('sections, custom shows and links follow the slides', async () => {
   await d.roundTrip();
 });
 
+test('sections: add, rename, move, remove, delete with slides; slides move into a section; undo gives the old file back', async () => {
+  const d = await deck();
+  const [s1, s2, s3, s4] = d.slides;
+  const n = d.slides.length;
+  const list = () => d.engine.model().sections.map((s) => [s.name, s.start]);
+  const id = (name) => d.engine.model().sections.find((s) => s.name === name).id;
+  const order = () => d.engine.model().slides.map((s) => s.id);
+  const inFile = async () => {
+    const xml = await d.part('ppt/presentation.xml');
+    return [...xml.matchAll(/<p14:section [^>]*name="([^"]*)"[\s\S]*?<\/p14:section>/g)].map((m) => [m[1], (m[0].match(/<p14:sldId /g) ?? []).length]);
+  };
+  assert.deepEqual(list(), []);
+  const change = await d.op({ kind: 'sectionAdd', from: s3, name: ' Results & <more> ' });
+  assert.deepEqual(change.sections.map((s) => [s.name, s.start]), [['Default Section', 0], ['Results & <more>', 2]]);
+  assert.deepEqual(await inFile(), [['Default Section', 2], ['Results &amp; &lt;more&gt;', n - 2]]);
+  assert.match(await d.part('ppt/presentation.xml'), /<p:ext uri="\{521415D9-36F7-43E2-AB2F-B90AF26B5E84\}"><p14:sectionLst xmlns:p14="http:\/\/schemas\.microsoft\.com\/office\/powerpoint\/2010\/main">/);
+  await d.op({ kind: 'sectionRename', section: id('Results & <more>'), name: 'Results' });
+  await d.op({ kind: 'sectionAdd', from: s4, name: 'End' });
+  assert.deepEqual(list(), [['Default Section', 0], ['Results', 2], ['End', 3]]);
+  // At a border the section says where the slide belongs: the order of the slides does not change.
+  await d.op({ kind: 'slideMove', slides: [s3], before: s4, section: id('End') });
+  assert.deepEqual([order(), list()], [d.slides, [['Default Section', 0], ['Results', 2], ['End', 2]]]);
+  assert.equal(await d.op({ kind: 'slideMove', slides: [s3], before: s4, section: id('End') }), null);
+  await d.op({ kind: 'slideMove', slides: [s1], before: s3, section: id('Results') });
+  assert.deepEqual([order().slice(0, 3), list()], [[s2, s1, s3], [['Default Section', 0], ['Results', 1], ['End', 2]]]);
+  await d.op({ kind: 'sectionMove', section: id('Results'), before: null });
+  assert.deepEqual([order()[0], order().at(-1), list()], [s2, s1, [['Default Section', 0], ['End', 1], ['Results', n - 1]]]);
+  await d.op({ kind: 'sectionMove', section: id('Results'), before: id('Default Section') });
+  assert.deepEqual([order().slice(0, 2), list().map((x) => x[0])], [[s1, s2], ['Results', 'Default Section', 'End']]);
+  assert.equal(await d.op({ kind: 'sectionMove', section: id('Results'), before: id('Default Section') }), null);
+  // The first section goes: its slides belong to the next one.
+  await d.op({ kind: 'sectionDelete', section: id('Results'), slides: false });
+  assert.deepEqual(list(), [['Default Section', 0], ['End', 2]]);
+  assert.deepEqual(await inFile(), [['Default Section', 2], ['End', n - 2]]);
+  await d.op({ kind: 'sectionDelete', section: id('Default Section'), slides: true });
+  assert.deepEqual([order(), list()], [d.slides.slice(2), [['End', 0]]]);
+  assert.deepEqual((await renderPptx((await d.build()).bytes)).meta.sections.map((s) => [s.name, s.start]), [['End', 0]]);
+  await assert.rejects(d.op({ kind: 'sectionDelete', section: id('End'), slides: true }), /at least one slide/);
+  await d.op({ kind: 'sectionDelete', section: id('End'), slides: false });
+  assert.deepEqual(list(), []);
+  assert.equal((await d.part('ppt/presentation.xml')).includes('521415D9'), false);
+  assert.equal((await renderPptx((await d.build()).bytes)).meta.sections, undefined);
+  await d.roundTrip();
+  await d.op({ kind: 'sectionAdd', from: s3, name: 'All' });
+  assert.deepEqual(await inFile(), [['All', n - 2]]);
+  await d.op({ kind: 'sectionAdd', from: s4, name: 'Two' });
+  await d.op({ kind: 'sectionDelete', section: null, slides: false });
+  assert.deepEqual(list(), []);
+  for (const op of [
+    { kind: 'sectionAdd', from: s3, name: ' ' },
+    { kind: 'sectionAdd', from: s3, name: 'a\nb' },
+    { kind: 'sectionAdd', from: 'ppt/slides/nothing.xml', name: 'a' },
+    { kind: 'sectionRename', section: '#0', name: 'a' },
+    { kind: 'sectionDelete', section: null, slides: true },
+    { kind: 'slideMove', slides: [s3], before: null, section: 'x' },
+  ]) await assert.rejects(async () => d.op(op), { name: 'EngineRefusal' }, JSON.stringify(op));
+});
+
+test('sections of other programs: other prefix, no id, damaged lists are kept and refused', async () => {
+  const ids = [];
+  const make = (inner) => patched((_zip, change) =>
+    change('ppt/presentation.xml', (xml) => {
+      ids.splice(0, 9, ...[...xml.matchAll(/<p:sldId [^>]*?\bid="(\d+)"/g)].map((m) => m[1]));
+      return xml.replace(/<p:extLst>[\s\S]*<\/p:extLst>/, '').replace('</p:presentation>', `<p:extLst><p:ext uri="{OTHER}"/><p:ext uri="{521415D9-36F7-43E2-AB2F-B90AF26B5E84}"><x:sectionLst xmlns:x="http://schemas.microsoft.com/office/powerpoint/2010/main">${inner()}</x:sectionLst></p:ext></p:extLst></p:presentation>`);
+    }));
+  const slides = (from, to) => `<x:sldIdLst>${ids.slice(from, to).map((id) => `<x:sldId id="${id}"/>`).join('')}</x:sldIdLst>`;
+  const d = await deck(await make(() => `<x:section name="A">${slides(0, 1)}<x:extLst><x:ext uri="{K}"/></x:extLst></x:section><x:section name="B">${slides(1, 9)}</x:section>`));
+  assert.deepEqual(d.engine.model().sections, [{ id: '#0', name: 'A', start: 0 }, { id: '#1', name: 'B', start: 1 }]);
+  await d.op({ kind: 'sectionRename', section: '#0', name: 'First' });
+  await d.op({ kind: 'sectionAdd', from: d.slides[2], name: 'C' });
+  await d.op({ kind: 'sectionMove', section: '#0', before: null });
+  const xml = await d.part('ppt/presentation.xml');
+  assert.match(xml, /<x:section name="First"><x:sldIdLst>.*?<\/x:sldIdLst><x:extLst><x:ext uri="\{K\}"\/>/);
+  assert.match(xml, /<x:section name="C" id="\{[0-9A-F-]{36}\}">/);
+  await d.op({ kind: 'sectionDelete', section: null, slides: false });
+  assert.match(await d.part('ppt/presentation.xml'), /<p:extLst><p:ext uri="\{OTHER\}"\/><\/p:extLst>/);
+  await d.roundTrip();
+  const bad = await deck(await make(() => `<x:section name="A"/><x:section name="B">${slides(0, 9)}</x:section>`));
+  assert.equal(bad.engine.model().sections.length, 2);
+  await assert.rejects(bad.op({ kind: 'sectionMove', section: '#0', before: null }), /damaged/);
+  await assert.rejects(bad.op({ kind: 'sectionAdd', from: bad.slides[1], name: 'C' }), /damaged/);
+});
+
+test('text typed before the page knew the text: behind it, or in its place', async () => {
+  const d = await deck();
+  const at = { slide: d.slides[0], shape: '2' };
+  const before = await d.plain(at.slide, at.shape);
+  await d.op({ kind: 'text', ...at, at: 'end', text: ' more\nline' });
+  assert.equal(await d.plain(at.slide, at.shape), `${before} more\nline`);
+  await d.op({ kind: 'text', ...at, at: 'all', text: 'New' });
+  assert.equal(await d.plain(at.slide, at.shape), 'New');
+  assert.deepEqual([d.engine.rebases(d.engine.parse({ kind: 'text', ...at, at: 'end', text: 'a' })), d.engine.rebases(d.engine.parse({ kind: 'text', ...at, cell: [0, 0], at: 'end', text: 'a' }))], [true, false]);
+  await assert.rejects(async () => d.op({ kind: 'text', ...at, at: 'start', text: 'a' }), { name: 'EngineRefusal' });
+  await d.roundTrip();
+});
+
 test('speaker notes: only the changed piece is replaced; a slide without notes gets a notes page', async () => {
   const d = await deck();
   const slide = d.slides[0];

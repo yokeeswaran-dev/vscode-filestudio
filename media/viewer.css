@@ -7919,6 +7919,50 @@ body[data-kind='pptx'] {
   user-select: none;
 }
 
+/* A slide that becomes a picture: laid out, never seen. */
+.pptx-picture-room {
+  position: fixed;
+  top: 0;
+  left: 0;
+  transform: translateX(calc(-100vw - 10000px));
+  pointer-events: none;
+}
+
+.pptx-section {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--fs-2);
+  height: 22px;
+  padding: 0 var(--fs-3) 0 var(--fs-2);
+  color: var(--fs-ink);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 22px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.pptx-section:hover {
+  background: var(--fs-soft);
+}
+
+.pptx-section-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pptx-section-count {
+  flex: none;
+  color: var(--fs-muted);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
 .pptx-thumb-num {
   flex: none;
   display: flex;

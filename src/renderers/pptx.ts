@@ -10,6 +10,7 @@
 
 // ===== IMPORTS =====
 
+import { randomUUID } from 'node:crypto';
 import JSZip from 'jszip';
 import { SaxesParser } from 'saxes';
 import type {
@@ -126,8 +127,18 @@ export interface PptxDeckMeta {
   themeColors: string[];
   /** Fonts the deck uses (for a "font not installed" hint; never downloaded). */
   fonts: string[];
+  /** Only when the presentation has sections. */
+  sections?: PptxSection[];
   /** Content the viewer cannot show (video, audio, OLE objects, SmartArt without fallback, …), for the banner. */
   lossy: string[];
+}
+
+/** A section: the slides from `start` to the start of the next one (none: it is empty). */
+export interface PptxSection {
+  id: string;
+  name: string;
+  /** 0-based position in the deck. */
+  start: number;
 }
 
 export interface PptxSlide {
@@ -487,6 +498,7 @@ interface DeckOutline {
   order: number[];
   /** Package part of each pptxtojson slide (its `slides` order). */
   names: string[];
+  sections: PptxSection[];
   fonts: string[];
   lossy: Set<string>;
 }
@@ -618,7 +630,21 @@ class OutlineReader {
 
     if (this.pkg.names.some((name) => /^ppt\/vbaProject\.bin$/i.test(name))) this.lossy.add(LOSSY.macros);
     if (this.pkg.names.some((name) => /^ppt\/comments\/[^/]+\.xml$/i.test(name))) this.lossy.add(LOSSY.comments);
-    return { parts, order, names: parsedOrder, fonts: [...new Set([...this.themeFonts, ...this.fonts])], lossy: this.lossy };
+    const sections = await this.readSections(order.map((i) => parsedOrder[i]));
+    return { parts, order, names: parsedOrder, sections, fonts: [...new Set([...this.themeFonts, ...this.fonts])], lossy: this.lossy };
+  }
+
+  /** The sections of presentation.xml for the slides `shown`. */
+  private async readSections(shown: readonly string[]): Promise<PptxSection[]> {
+    const xml = (await this.pkg.text('ppt/presentation.xml')) ?? '';
+    if (!/:sectionLst[\s>]/.test(xml)) return [];
+    const targets = new Map((await this.pkg.rels('ppt/presentation.xml')).map((rel) => [rel.id, rel.target.toLowerCase()]));
+    const ids = new Map([...xml.matchAll(/<p:sldId\b[^>]*>/g)].map((m) => attrsOf(m[0])).map((a) => [targets.get(a['r:id'] ?? ''), a.id ?? '']));
+    try {
+      return sectionsOf(xml, parseXmlTree(xml), shown.map((part) => ids.get(part.toLowerCase()) ?? ''));
+    } catch {
+      return []; // the slides are shown without them
+    }
   }
 
   private async readSlide(path: string): Promise<SlidePart> {
@@ -1254,6 +1280,7 @@ function buildDocument(outline: DeckOutline, parsed: ParsedDeck, missing: Readon
     themeColors: parsed.themeColors ?? [],
     fonts: [...new Set([...outline.fonts, ...(parsed.usedFonts ?? [])])],
     lossy: LOSSY_ORDER.filter((feature) => ctx.lossy.has(feature)),
+    ...(aligned && outline.sections.length > 0 ? { sections: outline.sections } : {}),
   };
 
   return {
@@ -2248,6 +2275,8 @@ interface PptxBasedOn {
 export type PptxEditOp =
   /** Replaces the text between two positions. '\n' = new paragraph, '\v' = line break. `style`: format of the new text. */
   | ({ kind: 'text'; from: PptxTextPos; to: PptxTextPos; text: string; style?: PptxTextStyle } & PptxTextTarget & PptxBasedOn)
+  /** Typed before the page knew the text: behind it, or in its place. */
+  | ({ kind: 'text'; at: 'end' | 'all'; text: string } & PptxTextTarget)
   /** Without from / to: the whole text. `clear`: removes the direct format first. */
   | ({ kind: 'format'; from?: PptxTextPos; to?: PptxTextPos; style: PptxTextStyle; clear?: boolean } & PptxTextTarget & PptxBasedOn)
   /** Paragraphs from..to (inclusive); without: all. */
@@ -2265,8 +2294,15 @@ export type PptxEditOp =
    */
   | { kind: 'slideImport'; source: string; slides: string[]; after: string | null; keepLook: boolean }
   | { kind: 'slideDelete'; slides: string[] }
-  /** Moves the slides (kept in deck order) so that they stand before the slide `before` (null = at the end). */
-  | { kind: 'slideMove'; slides: string[]; before: string | null }
+  /** Moves the slides (kept in deck order) so that they stand before the slide `before` (null = at the end). `section`: into this one; else that of the slide before them. */
+  | { kind: 'slideMove'; slides: string[]; before: string | null; section?: string }
+  /** A new section from the slide `from` to the end of its section. The first one of a deck: the slides before it get a section too. */
+  | { kind: 'sectionAdd'; from: string; name: string }
+  | { kind: 'sectionRename'; section: string; name: string }
+  /** Moves a section with its slides before another one (null = to the end). */
+  | { kind: 'sectionMove'; section: string; before: string | null }
+  /** null = all sections. `slides`: with its slides; else they go to the section before it (or behind it). */
+  | { kind: 'sectionDelete'; section: string | null; slides: boolean }
   | { kind: 'slideHide'; slides: string[]; hidden: boolean }
   /** null = the background of the layout. */
   | { kind: 'slideBackground'; slides: string[]; color: PptxColor | null }
@@ -2341,6 +2377,7 @@ export interface PptxEditModel {
   width: number;
   height: number;
   slides: PptxEditSlide[];
+  sections: PptxSection[];
   layouts: Array<{ id: string; name: string; type: string }>;
   /** Theme colours of the first master by name (RRGGBB), for the colour picker. */
   themeColors: Record<string, string>;
@@ -2362,6 +2399,8 @@ export interface PptxEditChange {
   layouts?: PptxEditModel['layouts'];
   /** The whole slide list, when it (or a title, hidden or notes flag) changed. */
   slides?: PptxEditSlide[];
+  /** The sections, when they changed. */
+  sections?: PptxSection[];
   /** Slides that look different now: read them again ({kind:'slide'}). */
   touched: string[];
   /** Slides whose speaker notes changed. */
@@ -4223,6 +4262,7 @@ function parseFindQuery(o: OpReader): PptxFindQuery {
 const PPTX_OPS: ReadonlyArray<PptxEditOp['kind']> = [
   'text', 'format', 'paragraph', 'link', 'notes',
   'slideAdd', 'slideDuplicate', 'slideImport', 'slideDelete', 'slideMove', 'slideHide', 'slideBackground',
+  'sectionAdd', 'sectionRename', 'sectionMove', 'sectionDelete',
   'geometry', 'shapeDelete', 'shapeDuplicate', 'shapeOrder', 'shapeInsert', 'pictureInsert', 'pictureReplace', 'altText', 'shapeStyle',
   'tableCreate', 'tableInsert', 'tableDelete', 'tableMerge', 'tableSplit', 'cellStyle', 'textAnchor', 'shapePaste', 'shapeGroup', 'shapeUngroup', 'pictureCrop', 'chartEdit', 'replaceAll',
 ];
@@ -4276,8 +4316,14 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
     if (c2 === undefined || r2 < r1 || c2 < c1) throw invalid('range');
     return [r1, c1, r2, c2];
   };
+  const sectionName = (): string => {
+    const name = o.text('name', 255).trim();
+    if (!name || /[\n\v\t]/.test(name)) throw new EngineRefusal('invalid', 'A section needs a name of one line.');
+    return name;
+  };
   switch (kind) {
     case 'text':
+      if (o.has('at')) return defined({ kind, ...parseTarget(o), at: o.choice('at', ['end', 'all']), text: noObject(o.text('text')) });
       return defined({ kind, ...parseTarget(o), was: was(), from: o.pos('from'), to: o.pos('to'), text: noObject(o.text('text')), style: o.opt('style', () => parseTextStyle(o.object('style'))) });
     case 'format':
       return defined({ kind, ...parseTarget(o), was: was(), from: o.opt('from', () => o.pos('from')), to: o.opt('to', () => o.pos('to')), style: parseTextStyle(o.object('style')), clear: flag(o, 'clear') });
@@ -4302,7 +4348,19 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
     case 'slideDelete':
       return { kind, slides: o.strings('slides') };
     case 'slideMove':
-      return { kind, slides: o.strings('slides'), before: o.nullable('before', () => o.string('before')) ?? null };
+      return defined({ kind, slides: o.strings('slides'), before: o.nullable('before', () => o.string('before')) ?? null, section: o.opt('section', () => o.string('section', 64)) });
+    case 'sectionAdd':
+      return { kind, from: o.string('from'), name: sectionName() };
+    case 'sectionRename':
+      return { kind, section: o.string('section', 64), name: sectionName() };
+    case 'sectionMove':
+      return { kind, section: o.string('section', 64), before: o.nullable('before', () => o.string('before', 64)) ?? null };
+    case 'sectionDelete': {
+      const section = o.nullable('section', () => o.string('section', 64)) ?? null;
+      const withSlides = o.bool('slides');
+      if (section === null && withSlides) throw invalid('slides');
+      return { kind, section, slides: withSlides };
+    }
     case 'slideHide':
       return { kind, slides: o.strings('slides'), hidden: o.bool('hidden') };
     case 'slideBackground':
@@ -4960,6 +5018,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   private readonly outlineCache = new Map<string, { xml: string; notes: string; info: { title: string; hidden: boolean; hasNotes: boolean; locked?: string } }>();
   private readonly masterCache = new Map<string, { xml: string; info: MasterInfo; fonts: { major: string; minor: string } }>();
   private lastSlides = '';
+  private lastSections = '';
   /** What was copied last: the presentation as it was then, so a cut object can still be pasted. `shared`: its pictures that were put back. */
   private clip?: { id: string; parts: DeckParts; slide: string; shapes: string[]; shared: Map<string, string> };
   /** The presentation slides are taken from. */
@@ -4973,6 +5032,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   ) {
     this.original = new DeckParts(parts.zip, parts.baseTexts);
     this.lastSlides = JSON.stringify(this.slideList());
+    this.lastSections = JSON.stringify(this.sectionList());
   }
 
   parse(raw: Record<string, unknown>): PptxEditOp {
@@ -4980,7 +5040,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   }
 
   rebases(op: PptxEditOp): boolean {
-    return 'was' in op;
+    return 'was' in op || (op.kind === 'text' && !op.cell);
   }
 
   async apply(op: PptxEditOp): Promise<EngineStep<PptxEditChange> | null> {
@@ -5028,6 +5088,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       width: (Number(size.cx) || 9144000) / EMU_PER_PT,
       height: (Number(size.cy) || 6858000) / EMU_PER_PT,
       slides: this.slideList(),
+      sections: this.sectionList(),
       layouts: this.layoutList(),
       themeColors: Object.fromEntries(
         info ? ['tx1', 'bg1', 'tx2', 'bg2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink'].flatMap((name) => {
@@ -5037,6 +5098,10 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       ),
       fonts: [...fonts],
     };
+  }
+
+  private sectionList(): PptxSection[] {
+    return sectionsOf(this.text(PRESENTATION), this.parts.tree(PRESENTATION), this.slides().map((s) => s.id));
   }
 
   private layoutList(): PptxEditModel['layouts'] {
@@ -5414,6 +5479,14 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   private async run(op: PptxEditOp): Promise<{ label: string; select?: NewSelection }> {
     switch (op.kind) {
       case 'text':
+        if ('at' in op) {
+          this.editText(op, (xml, body) => {
+            const nodes = body.kids.filter((k) => k.name === 'a:p');
+            const end: PptxTextPos = [nodes.length - 1, readPara(xml, nodes[nodes.length - 1]).text.length];
+            return replaceInBody(xml, body, op.at === 'all' ? [0, 0] : end, end, op.text);
+          });
+          return { label: 'Edit Text', select: { slide: op.slide, shapes: [op.shape] } };
+        }
         // From the last range to the first one, so that the places before stay right.
         for (const [i, [from, to]] of [...this.placesNow(op, op.from, op.to).entries()].reverse()) {
           if (i === 0 && !op.text && op.was !== undefined && from[0] === to[0] && from[1] === to[1]) continue; // it is gone already
@@ -5456,8 +5529,23 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
         this.deleteSlides(op.slides);
         return { label: 'Delete Slide' };
       case 'slideMove':
-        this.moveSlides(op.slides, op.before);
+        this.moveSlides(op.slides, op.before, op.section);
         return { label: 'Move Slide' };
+      case 'sectionAdd':
+        this.addSection(op.from, op.name);
+        return { label: 'Add Section' };
+      case 'sectionRename': {
+        const { node } = this.section(op.section);
+        const xml = this.text(PRESENTATION);
+        if (attrsAt(xml, node).name !== op.name) this.parts.set(PRESENTATION, splice(xml, [{ start: node.start, end: node.openEnd, text: withAttrs(xml.slice(node.start, node.openEnd), { name: op.name }) }]));
+        return { label: 'Rename Section' };
+      }
+      case 'sectionMove':
+        this.moveSection(op.section, op.before);
+        return { label: 'Move Section' };
+      case 'sectionDelete':
+        this.deleteSection(op.section, op.slides);
+        return { label: op.section === null ? 'Remove All Sections' : op.slides ? 'Delete Section and Slides' : 'Remove Section' };
       case 'slideHide':
         for (const slide of op.slides) {
           this.edit(slide);
@@ -5809,7 +5897,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
    * Writes a new slide order. `order`: the p:sldId elements in their new order (known refs keep their markup). The sections
    * (p14:sectionLst) are written again: a moved or new slide belongs to the section of the slide before it.
    */
-  private writeOrder(order: ReadonlyArray<{ id: string; xml: string; moved: boolean }>): void {
+  private writeOrder(order: ReadonlyArray<{ id: string; xml: string; moved: boolean; section?: number }>): void {
     const xml = this.text(PRESENTATION);
     const root = this.parts.tree(PRESENTATION);
     const edits: Splice[] = [];
@@ -5820,16 +5908,16 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       const next = root.kids.find((k) => !['p:sldMasterIdLst', 'p:notesMasterIdLst', 'p:handoutMasterIdLst'].includes(k.name));
       edits.push(insertInto(xml, root, `<p:sldIdLst>${inner}</p:sldIdLst>`, next));
     }
-    const sections = [...walkNodes(root)].find((n) => n.name.endsWith(':sectionLst'));
+    const sections = sectionNode(root);
     if (sections) {
-      const lists = sections.kids.flatMap((s) => s.kids.filter((k) => k.name.endsWith(':sldIdLst')));
+      const lists = sectionLists(sections);
       const prefix = sections.name.split(':')[0];
       const home = new Map<string, number>();
       lists.forEach((l, i) => l.kids.forEach((k) => home.set(attrsAt(xml, k).id ?? '', i)));
       const next = lists.map((): string[] => []);
       let current = 0;
       for (const slide of order) {
-        const own = slide.moved ? undefined : home.get(slide.id);
+        const own = slide.section ?? (slide.moved ? undefined : home.get(slide.id));
         if (own !== undefined) current = own;
         else if (!slide.moved && !home.has(slide.id)) continue; // was in no section before
         next[current]?.push(slide.id);
@@ -5842,6 +5930,99 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       });
     }
     this.parts.set(PRESENTATION, splice(xml, edits));
+  }
+
+  // Sections are addressed by their id (sectionIds).
+
+  private section(id: string): { index: number; node: XNode; all: XNode[]; lst: XNode } {
+    const lst = sectionNode(this.parts.tree(PRESENTATION));
+    const all = lst?.kids.filter(isSection) ?? [];
+    const index = sectionIds(this.text(PRESENTATION), all).indexOf(id);
+    if (!lst || index < 0) throw blocked('This section is not in the presentation any more. Nothing was changed.');
+    // Every section has its list of slides (the schema asks for it); without it the numbers of writeOrder are wrong.
+    if (sectionLists(lst).length !== all.length) throw blocked('The sections of this presentation are damaged. FileStudio does not change them.');
+    return { index, node: all[index], all, lst };
+  }
+
+  private addSection(from: string, name: string): void {
+    const slides = this.slides();
+    const { part } = this.slide(from);
+    const at = slides.findIndex((s) => s.part === part);
+    const xml = this.text(PRESENTATION);
+    const root = this.parts.tree(PRESENTATION);
+    const make = (p: string, title: string, ids: readonly string[]): string =>
+      `<${p}:section name="${escAttr(title)}" id="{${randomUUID().toUpperCase()}}">${ids.length > 0 ? `<${p}:sldIdLst>${ids.map((id) => `<${p}:sldId id="${id}"/>`).join('')}</${p}:sldIdLst>` : `<${p}:sldIdLst/>`}</${p}:section>`;
+    const lst = sectionNode(root);
+    const current = lst?.kids.filter(isSection) ?? [];
+    if (!lst || current.length === 0) {
+      const ids = slides.map((s) => s.id);
+      const inner = (at > 0 ? make('p14', 'Default Section', ids.slice(0, at)) : '') + make('p14', name, ids.slice(at));
+      const list = `<p14:sectionLst xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">${inner}</p14:sectionLst>`;
+      const ext = `<p:ext uri="${SECTION_EXT}">${list}</p:ext>`;
+      const extLst = kid(root, 'p:extLst');
+      const edit = lst ? { start: lst.start, end: lst.end, text: list } : extLst ? insertInto(xml, extLst, ext) : insertInto(xml, root, `<p:extLst>${ext}</p:extLst>`);
+      this.parts.set(PRESENTATION, splice(xml, [edit]));
+      return;
+    }
+    const lists = sectionLists(lst);
+    const home = lists.findIndex((l) => l.kids.some((k) => attrsAt(xml, k).id === slides[at].id));
+    if (home < 0 || lists.length !== current.length) throw blocked('The sections of this presentation are damaged. FileStudio does not change them.');
+    const ids = lists[home].kids.map((k) => attrsAt(xml, k).id ?? '');
+    const cut = ids.indexOf(slides[at].id);
+    const rest = ids.slice(cut);
+    const p = lst.name.split(':')[0];
+    this.parts.set(PRESENTATION, splice(xml, [
+      { start: lists[home].kids[cut].start, end: lists[home].kids[ids.length - 1].end, text: '' },
+      { start: current[home].end, end: current[home].end, text: make(p, name, rest) },
+    ]));
+  }
+
+  private moveSection(id: string, before: string | null): void {
+    const { index, all } = this.section(id);
+    const to = before === null ? all.length : this.section(before).index;
+    if (to === index || to === index + 1) return;
+    const xml = this.text(PRESENTATION);
+    const order = all.map((_, i) => i).filter((i) => i !== index);
+    order.splice(to > index ? to - 1 : to, 0, index);
+    // First the slides in the new order of the sections, then the sections themselves.
+    const home = new Map(sectionLists(this.section(id).lst).flatMap((l, i) => l.kids.map((k) => [attrsAt(xml, k).id ?? '', i] as const)));
+    const items = this.orderItems();
+    const rank = (i: (typeof items)[number]): number => { const h = home.get(i.id); return h === undefined ? -1 : order.indexOf(h); };
+    this.writeOrder(items.map((item) => ({ item, at: rank(item) })).sort((a, b) => a.at - b.at).map((x) => x.item));
+    const next = this.section(id);
+    const now = this.text(PRESENTATION);
+    this.parts.set(PRESENTATION, splice(now, next.all.map((n, i) => ({ start: n.start, end: n.end, text: src(now, next.all[order[i]]) }))));
+  }
+
+  private deleteSection(id: string | null, withSlides: boolean): void {
+    if (id !== null && withSlides) {
+      const { node } = this.section(id);
+      const xml = this.text(PRESENTATION);
+      const ids = new Set(node.kids.filter((k) => k.name.endsWith(':sldIdLst')).flatMap((l) => l.kids.map((k) => attrsAt(xml, k).id)));
+      const slides = this.slides().filter((s) => ids.has(s.id)).map((s) => s.part);
+      if (slides.length > 0) this.deleteSlides(slides);
+    }
+    const root = this.parts.tree(PRESENTATION);
+    const xml = this.text(PRESENTATION);
+    const lst = sectionNode(root);
+    if (!lst) return;
+    const { index, node, all } = id === null ? { index: 0, node: lst, all: [] } : this.section(id);
+    if (all.length <= 1) {
+      // The last one: no sections any more, and nothing empty is left in the file.
+      let gone = lst;
+      while (gone.parent && gone.parent !== root && gone.parent.kids.length === 1) gone = gone.parent;
+      this.parts.set(PRESENTATION, splice(xml, [{ start: gone.start, end: gone.end, text: '' }]));
+      return;
+    }
+    const lists = sectionLists(lst);
+    const other = lists[index > 0 ? index - 1 : 1];
+    const own = lists[index].kids.map((k) => src(xml, k));
+    const theirs = other.kids.map((k) => src(xml, k));
+    const body = (index > 0 ? [...theirs, ...own] : [...own, ...theirs]).join('');
+    this.parts.set(PRESENTATION, splice(xml, [
+      { start: node.start, end: node.end, text: '' },
+      ...(own.length > 0 ? [{ start: other.start, end: other.end, text: `<${other.name}>${body}</${other.name}>` }] : []),
+    ]));
   }
 
   /** The p:sldId elements as they are, for writeOrder (entries without a slide part stay in place). */
@@ -6192,7 +6373,8 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     this.parts.dropUnreachable(candidates);
   }
 
-  private moveSlides(ids: readonly string[], before: string | null): void {
+  private moveSlides(ids: readonly string[], before: string | null, into?: string): void {
+    const section = into === undefined ? undefined : this.section(into).index;
     const picked = new Set(this.pickSlides(ids).map((s) => s.part));
     const items = this.orderItems();
     if (before !== null) this.slide(before);
@@ -6201,8 +6383,8 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     while (at < items.length && items[at].part !== undefined && picked.has(items[at].part!)) at++;
     const stay = items.filter((i) => i.part === undefined || !picked.has(i.part));
     const anchor = at < items.length ? stay.indexOf(items[at]) : stay.length;
-    const next = [...stay.slice(0, anchor), ...items.filter((i) => i.part !== undefined && picked.has(i.part)).map((i) => ({ ...i, moved: true })), ...stay.slice(anchor)];
-    if (next.every((item, i) => item.id === items[i].id)) return;
+    const next = [...stay.slice(0, anchor), ...items.filter((i) => i.part !== undefined && picked.has(i.part)).map((i) => ({ ...i, moved: true, section })), ...stay.slice(anchor)];
+    if (section === undefined && next.every((item, i) => item.id === items[i].id)) return;
     this.writeOrder(next);
   }
 
@@ -7146,6 +7328,12 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       this.lastSlides = text;
       change.slides = slides;
     }
+    const sections = this.sectionList();
+    const sectionText = JSON.stringify(sections);
+    if (sectionText !== this.lastSections) {
+      this.lastSections = sectionText;
+      change.sections = sections;
+    }
     const { select } = undo;
     if (select && deck.some((s) => s.part === select.slide)) {
       // After an undo the new shapes are gone again: only the ones that are there.
@@ -7235,6 +7423,33 @@ function notesMasterXml(): string {
     '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>' +
     `<p:notesStyle>${levels}</p:notesStyle></p:notesMaster>`
   );
+}
+
+const SECTION_EXT = '{521415D9-36F7-43E2-AB2F-B90AF26B5E84}';
+const sectionNode = (root: XNode): XNode | undefined =>
+  root.kids.find((k) => k.name === 'p:extLst')?.kids.flatMap((ext) => ext.kids).find((n) => n.name.endsWith(':sectionLst'));
+const isSection = (n: XNode): boolean => n.name.endsWith(':section');
+const sectionLists = (lst: XNode): XNode[] => lst.kids.filter(isSection).flatMap((s) => s.kids.filter((k) => k.name.endsWith(':sldIdLst')));
+
+/** The id of each section; one without an id of its own gets its number. */
+function sectionIds(xml: string, sections: readonly XNode[]): string[] {
+  const ids = sections.map((n) => attrsAt(xml, n).id ?? '');
+  return ids.map((id, i) => (id && id.length <= 64 && ids.indexOf(id) === i ? id : `#${i}`));
+}
+
+/** The sections of a presentation.xml; `slides`: the ids (p:sldId) of its slides in order. */
+function sectionsOf(xml: string, root: XNode, slides: readonly string[]): PptxSection[] {
+  const all = sectionNode(root)?.kids.filter(isSection) ?? [];
+  const ids = sectionIds(xml, all);
+  const at = new Map(slides.map((id, i) => [id, i]));
+  let start = 0;
+  return all.map((node, i) => {
+    const own = node.kids.filter((k) => k.name.endsWith(':sldIdLst')).flatMap((l) => l.kids.flatMap((k) => at.get(attrsAt(xml, k).id ?? '') ?? []));
+    // An empty section stands behind the slides of the one before it.
+    const section = { id: ids[i], name: attrsAt(xml, node).name ?? '', start: own.length > 0 ? Math.max(start, own.reduce((a, b) => Math.min(a, b))) : start };
+    start = own.length > 0 ? Math.max(start, own.reduce((a, b) => Math.max(a, b)) + 1) : start;
+    return section;
+  });
 }
 
 /** The slides in deck order (entries of p:sldIdLst whose slide part exists; a part named twice counts once). */
