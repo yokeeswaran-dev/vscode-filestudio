@@ -6040,7 +6040,8 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     const now = new Date();
     const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, -1);
     const thread = to && [...to.found.entries.values()].find((e) => e.thread === to.entry.thread)!;
-    const [authorId, idx] = thread?.comment.id.split(':') ?? [];
+    const [authorId, idx, second] = thread?.comment.id.split(':') ?? [];
+    if (second) throw blocked('Another comment of this slide has the same number in the file, so the answer would stand there. Write a new comment.');
     const parent = thread ? `<p15:parentCm authorId="${authorId}" idx="${idx}"/>` : '';
     // Beside the other ones, as the marks in PowerPoint must not cover each other. An answer stands at its comment.
     const step = 10 + 136 * ((target?.found?.list.length ?? 0) % 20);
@@ -6105,6 +6106,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     const id = known ? attrsAt(xml, known).id ?? '' : String(Math.max(-1, ...root.kids.map((k) => Number(attrsAt(xml, k).id) || 0), ...used.map(([a]) => a || 0)) + 1);
     if (!/^\d+$/.test(id)) throw blocked('The list of authors in this file is damaged. Use another name.');
     const next = Math.max(Number(known && attrsAt(xml, known).lastIdx) || 0, ...used.filter(([a]) => a === Number(id)).map(([, idx]) => idx || 0)) + 1;
+    if (Math.max(Number(id), next) > 0xffffffff) throw blocked('The list of authors in this file is damaged. Use another name.');
     this.parts.set(part, splice(xml, [known
       ? { start: known.start, end: known.openEnd, text: withAttrs(xml.slice(known.start, known.openEnd), { lastIdx: next }) }
       : insertInto(xml, root, `<p:cmAuthor id="${id}" name="${escAttr(name)}" initials="${escAttr(initials)}" lastIdx="${next}" clrIdx="${id}"/>`)]));
@@ -6126,7 +6128,21 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     const { part, rel, xml, found, entry } = this.comment(slide, id);
     const gone = entry.node === entry.thread ? [...found.entries.values()].filter((e) => e.thread === entry.thread && (e === entry || !found.modern)) : [entry];
     const nodes = gone.map(({ node }) => (node.parent?.name.endsWith(':replyLst') && node.parent.kids.length === 1 ? node.parent : node));
-    if (found.list.length > 1 || entry.node !== entry.thread) return this.parts.set(part, splice(xml, nodes.map((n) => ({ start: n.start, end: n.end, text: '' }))));
+    if (found.list.length > 1 || entry.node !== entry.thread) {
+      const edits: Splice[] = nodes.map((n) => ({ start: n.start, end: n.end, text: '' }));
+      if (!found.modern && entry.node !== entry.thread) {
+        // What answers this answer goes to the comment, else it would be one of its own.
+        const { authorId, idx } = attrsAt(xml, entry.thread);
+        for (const e of found.entries.values()) {
+          if (e === entry || e.thread !== entry.thread) continue;
+          for (const n of walkNodes(e.node)) {
+            const a = attrsAt(xml, n);
+            if (n.name.endsWith(':parentCm') && `${a.authorId}:${a.idx}` === id) edits.push({ start: n.start, end: n.openEnd, text: withAttrs(xml.slice(n.start, n.openEnd), { authorId, idx }) });
+          }
+        }
+      }
+      return this.parts.set(part, splice(xml, edits));
+    }
     // The last one goes with its part.
     const slideXml = this.text(slide);
     const marks = [...walkNodes(this.parts.tree(slide))].filter((n) => n.name.endsWith(':commentRel') && attrsAt(slideXml, n)['r:id'] === rel).map((n) => n.parent!);
@@ -6675,7 +6691,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     for (const part of masters) resize(part, 'master');
     for (const name of parts.names()) {
       const kind = /^ppt\/diagrams\/drawing[^/]*\.xml$/i.test(name) ? 'drawing' : /^ppt\/charts\/chart[^/]*\.xml$/i.test(name) ? 'chart' : undefined;
-      if (kind && scale !== 1 && parts.text(name) !== undefined) resize(name, kind);
+      if (kind && scale !== 1 && parts.text(name) !== undefined && this.canRead(name)) resize(name, kind);
       if (/^ppt\/notes(?:Masters|Slides)\/[^/]+\.xml$/i.test(name)) this.resizeNotesPicture(name, to.cx / to.cy);
     }
     for (const { part } of deck) {
@@ -6699,8 +6715,17 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       : insertInto(xml, root, withAttrs('<p:sldSz/>', set), kid(root, 'p:notesSz'))]));
   }
 
+  private canRead(part: string): boolean {
+    try {
+      return !!this.parts.tree(part);
+    } catch {
+      return false; // damaged: it stays as it is
+    }
+  }
+
   /** Text without a size anywhere has the one of the presentation, which is 18 points when it is not written. */
   private resizeDefaultText(m: Resize): void {
+    this.declarePrefixes(PRESENTATION); // (first: the places below are those of the text after it)
     let xml = this.text(PRESENTATION);
     const old = kid(this.parts.tree(PRESENTATION), 'p:defaultTextStyle');
     if (old) this.parts.set(PRESENTATION, (xml = resizedPart(xml, old, m, 'chart')));
@@ -6716,7 +6741,6 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       el.remove(name).add(level.remove('a:defRPr').add(run.toString(), PPR_ORDER).toString(), order);
     }
     const after = root.kids.find((k) => k.name === 'p:modifyVerifier' || k.name === 'p:extLst');
-    this.declarePrefixes(PRESENTATION);
     if (!node) return this.parts.set(PRESENTATION, splice(xml, [insertInto(xml, root, el.toString(), after)]));
     this.parts.set(PRESENTATION, splice(xml, [{ start: node.start, end: node.end, text: el.toString() }]));
   }
@@ -7832,15 +7856,23 @@ function readComments(xml: string, authors: CommentAuthors): FoundComments | und
   if (!modern && (root.name !== 'p:cmLst' || attrsAt(xml, root)['xmlns:p'] !== PML_NAMESPACES.p)) return undefined;
   const entries = new Map<string, CommentEntry>();
   const list: PptxComment[] = [];
+  const doubled = new Map<string, number>();
+  /** Some programs give every comment the same number: each one is shown, and has its own id here. */
+  const ownId = (id: string, taken: ReadonlyMap<string, unknown>): string => {
+    if (!taken.has(id)) return id;
+    const n = (doubled.get(id) ?? 1) + 1;
+    doubled.set(id, n);
+    return ownId(`${id}:${n}`, taken);
+  };
   const add = (id: string, node: XNode, thread: XNode, body: XNode | undefined, text: string, more: Partial<PptxComment>, date: string): PptxComment => {
     const comment: PptxComment = { id, author: authors.get(attrsAt(xml, node).authorId ?? '') ?? '', date: Number.isNaN(Date.parse(date)) ? '' : date, text, ...more, replies: [] };
     entries.set(id, { comment, node, thread, ...(body ? { body } : {}) });
     return comment;
   };
   if (modern) {
-    const read = (node: XNode, thread: XNode): PptxComment | undefined => {
+    const read = (node: XNode, thread: XNode): PptxComment => {
       const a = attrsAt(xml, node);
-      if (!a.id || entries.has(a.id)) return undefined;
+      const id = ownId(a.id ?? '', entries);
       const body = kid(node, 'p188:txBody');
       let plain = body !== undefined;
       const text = (body?.kids ?? []).filter((k) => k.name === 'a:p').map((p) => p.kids.map((k) => {
@@ -7853,7 +7885,7 @@ function readComments(xml: string, authors: CommentAuthors): FoundComments | und
       // A task or a mention (@name) has a second place in the file that names the text.
       if (/mention|task/i.test(src(xml, kid(node, 'p188:extLst')))) plain = false;
       const created = a.created ?? '';
-      return add(a.id, node, thread, body, text, { ...(a.status === 'resolved' || a.status === 'closed' ? { done: true } : {}), ...(plain ? {} : { fixed: 'This comment holds more than text (a link, a name or a task). Change it in PowerPoint.' }) }, /(?:Z|[+-]\d\d:\d\d)$/.test(created) ? created : `${created}Z`);
+      return add(id, node, thread, body, text, { ...(a.status === 'resolved' || a.status === 'closed' ? { done: true } : {}), ...(plain ? {} : { fixed: 'This comment holds more than text (a link, a name or a task). Change it in PowerPoint.' }) }, /(?:Z|[+-]\d\d:\d\d)$/.test(created) ? created : `${created}Z`);
     };
     for (const node of root.kids) {
       const comment = node.name === 'p188:cm' ? read(node, node) : undefined;
@@ -7872,18 +7904,24 @@ function readComments(xml: string, authors: CommentAuthors): FoundComments | und
     return `${a.authorId ?? ''}:${a.idx ?? ''}`;
   };
   for (const node of root.kids) {
-    if (node.name !== 'p:cm' || nodes.has(key(node))) continue;
+    if (node.name !== 'p:cm') continue;
     const parent = [...walkNodes(node)].find((n) => n.name.endsWith(':parentCm'));
-    nodes.set(key(node), { node, ...(parent ? { parent: key(parent) } : {}) });
+    nodes.set(ownId(key(node), nodes), { node, ...(parent ? { parent: key(parent) } : {}) });
   }
+  const roots = new Map<string, string>();
   const rootOf = (id: string): string => {
-    const seen = new Set([id]);
-    for (let at = id; ; ) {
+    const way = new Set<string>();
+    let at = id;
+    while (!roots.has(at)) {
+      way.add(at);
       const up = nodes.get(at)?.parent;
-      if (up === undefined || !nodes.has(up)) return at;
-      if (seen.has(up)) return id; // a ring
-      seen.add((at = up));
+      if (up === undefined || !nodes.has(up)) roots.set(at, at);
+      else if (way.has(up)) for (const x of way) roots.set(x, x); // a ring: each one stands alone
+      else at = up;
     }
+    const top = roots.get(at)!;
+    for (const x of way) if (!roots.has(x)) roots.set(x, top);
+    return roots.get(id)!;
   };
   for (const answers of [false, true]) {
     for (const [id, { node }] of nodes) {
@@ -7926,6 +7964,15 @@ const TEXT_LENGTHS: Record<string, readonly string[]> = {
   'a:gridCol': ['w'],
   'a:tr': ['h'],
 };
+/** The least and the most the file format allows. (PowerPoint repairs a file with more.) `val`: of a:spcPts. */
+const LENGTH_LIMITS: Record<string, readonly [number, number]> = {
+  sz: [100, 400_000],
+  spc: [-400_000, 400_000],
+  val: [0, 158_400],
+  marL: [-51_206_400, 51_206_400],
+  marR: [-51_206_400, 51_206_400],
+  indent: [-51_206_400, 51_206_400],
+};
 const BODY_INSETS = { lIns: '91440', tIns: '45720', rIns: '91440', bIns: '45720' };
 const CELL_INSETS = { marL: '91440', marR: '91440', marT: '45720', marB: '45720' };
 
@@ -7936,11 +7983,12 @@ function resizedPart(xml: string, node: XNode, m: Resize, kind: ResizeKind): str
   const set = (n: XNode, attrs: Record<string, string | number>): void => {
     if (Object.keys(attrs).length > 0) edits.push({ start: n.start, end: n.openEnd, text: withAttrs(xml.slice(n.start, n.openEnd), attrs) });
   };
-  const scaled = (a: Record<string, string>, names: readonly string[]): Record<string, number> => Object.fromEntries(names.flatMap((name) => {
+  const scaled = (a: Record<string, string>, names: readonly string[], el: string): Record<string, number> => Object.fromEntries(names.flatMap((name) => {
     const v = a[name] === undefined || a[name] === '' ? NaN : Number(a[name]);
     if (!Number.isFinite(v)) return []; // ('1in', as strict files can have it)
     const next = Math.round(v * scale);
-    return [[name, name === 'sz' ? Math.min(400_000, Math.max(100, next)) : next]];
+    const [min, max] = LENGTH_LIMITS[el === 'a:buSzPts' ? 'sz' : name] ?? [-Infinity, Infinity];
+    return [[name, Math.min(max, Math.max(min, next))]];
   }));
   const place = (xfrm: XNode, bands: boolean): void => {
     const [off, ext] = [kid(xfrm, 'a:off'), kid(xfrm, 'a:ext')];
@@ -7979,9 +8027,9 @@ function resizedPart(xml: string, node: XNode, m: Resize, kind: ResizeKind): str
       const inCell = n.parent?.parent?.name === 'a:tc';
       const own = kind !== 'chart' && shape && /:sp$/.test(shape.name) && (kind === 'master' || kind === 'drawing' || !placeholderOf(shape));
       const base = n.name === 'a:tcPr' ? CELL_INSETS : n.name === 'a:bodyPr' && own && !inCell ? BODY_INSETS : {};
-      set(n, scaled({ ...base, ...attrsAt(xml, n) }, names));
+      set(n, scaled({ ...base, ...attrsAt(xml, n) }, names, n.name));
     }
-    if (n.name === 'a:tc' && scale !== 1 && !kid(n, 'a:tcPr')) edits.push(insertInto(xml, n, withAttrs('<a:tcPr/>', scaled(CELL_INSETS, TEXT_LENGTHS['a:tcPr'])), kid(n, 'a:extLst')));
+    if (n.name === 'a:tc' && scale !== 1 && !kid(n, 'a:tcPr')) edits.push(insertInto(xml, n, withAttrs('<a:tcPr/>', scaled(CELL_INSETS, TEXT_LENGTHS['a:tcPr'], 'a:tcPr')), kid(n, 'a:extLst')));
     const inShape = /:(?:sp|cxnSp|pic|graphicFrame|contentPart|grpSp)$/.test(n.name) ? n : shape;
     for (const k of n.kids) visit(k, free && (!/:grpSp$/.test(n.name) || /:grpSpPr$/.test(k.name)), inShape);
   };

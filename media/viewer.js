@@ -37705,12 +37705,13 @@ function pptxOnKeyDown(event) {
   }
   if (event.altKey || event.ctrlKey || event.metaKey || editable || s.deck.slideCount === 0) return;
 
-  // Arrows scroll a zoomed-in slide or the notes; Page Up / Page Down always change the slide.
+  // Arrows scroll a zoomed-in slide, the notes or the comments; Page Up / Page Down always change the slide.
   const inNotes = !!target && dom.notes.contains(target);
   const inThumbs = !!target && dom.thumbs.contains(target);
   const stage = dom.stage;
   const scrollsX = !inThumbs && stage.scrollWidth > stage.clientWidth + 1;
-  const scrollsY = !inThumbs && stage.scrollHeight > stage.clientHeight + 1;
+  const list = target && dom.comments.contains(target) ? dom.comments : stage;
+  const scrollsY = !inThumbs && list.scrollHeight > list.clientHeight + 1;
   let next;
   switch (event.key) {
     case 'Enter':
@@ -37851,6 +37852,8 @@ const pptxShow = {
   /** The slide that is drawn as the next one. @type {PptxSlide | null | undefined} */
   nextSlide: undefined,
   full: false,
+  /** When full screen was asked for or left. */
+  fullAt: 0,
   /** Height of the page before the show. */
   height: 0,
   laser: false,
@@ -37986,7 +37989,7 @@ function pptxShowEnd() {
   el.remove();
   pptxDisposeCharts();
   // VS Code does not say if it was in Zen Mode before: then the show made the page no higher. (It needs a moment to change.)
-  const keep = window.innerHeight === show.height && Date.now() - show.started > PPTX_SHOW_ZEN_MS;
+  const keep = window.innerHeight === show.height && Date.now() - show.fullAt > PPTX_SHOW_ZEN_MS;
   if (show.full) post({ type: 'present', on: false, ...(keep ? { keep } : {}) });
   show.full = false;
   if (!pptxState.dom) return;
@@ -37999,6 +38002,7 @@ function pptxShowEnd() {
 function pptxShowFull(on) {
   if (pptxShow.full === on) return;
   pptxShow.full = on;
+  pptxShow.fullAt = Date.now();
   post({ type: 'present', on });
   pptxShowBar();
 }
@@ -41830,10 +41834,7 @@ function pteOnKeyDown(e) {
     return done();
   }
   if (pteShortcut(e)) return done();
-  if (e.altKey && !e.shiftKey && (IS_MAC ? e.metaKey : e.ctrlKey) && e.key.toLowerCase() === 'm') {
-    void pteCommentWrite();
-    return done();
-  }
+  if (pteCommentKey(e)) return done();
   if (dom.thumbs.contains(target)) return pteThumbKey(e) && done();
   if (target !== dom.stage && target !== document.body) return false;
   const mod = IS_MAC ? e.metaKey : e.ctrlKey;
@@ -41906,6 +41907,13 @@ function pteOnKeyDown(e) {
     return done();
   }
   return false;
+}
+
+/** Ctrl+Alt+M: a new comment. @param {KeyboardEvent} e @returns {boolean} handled */
+function pteCommentKey(e) {
+  if (!e.altKey || e.shiftKey || !(IS_MAC ? e.metaKey : e.ctrlKey) || e.key.toLowerCase() !== 'm') return false;
+  void pteCommentWrite();
+  return true;
 }
 
 /** Keys that work in a text and on selected objects. @param {KeyboardEvent} e @returns {boolean} handled */
@@ -42754,7 +42762,7 @@ const PTE_CLIP = 'application/x-filestudio-pptx';
 
 /** Copy and cut. The host keeps the objects (read 'copy'), the clipboard only says which: they can be pasted on every slide. @param {ClipboardEvent} e */
 function pteOnCopy(e) {
-  if (!pte.on || pptxShow.el || !e.clipboardData || pteInField(pteClipPlace(e))) return;
+  if (!pte.on || pptxShow.el || !e.clipboardData || pteClipElsewhere(e)) return;
   const cut = e.type === 'cut';
   const strip = pptxState.dom?.thumbs.contains(document.activeElement);
   // (Without an object, a copy is the browser's; a cut would take the text that is still selected in the notes.)
@@ -42788,6 +42796,20 @@ function pteOnCopy(e) {
  */
 const pteClipPlace = (e) => (document.activeElement && document.activeElement !== document.body ? document.activeElement : e.target);
 
+/** In a field, a dialog or the comments copy, cut and paste are not for the objects. @param {ClipboardEvent} e */
+function pteClipElsewhere(e) {
+  const place = pteClipPlace(e);
+  if (!(place instanceof Element)) return false;
+  const inComments = e.type !== 'paste' && !!place.closest('.pptx-comments');
+  if (!pteInField(place) && !inComments) return false;
+  // Nothing can be changed here: the event would go to the text that is still selected in the notes.
+  if (e.type !== 'copy' && (inComments || place.matches('.pptx-cover :not(textarea, input:not([type="radio"], [type="checkbox"]))'))) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+  return true;
+}
+
 /** Is this copy in the clipboard? The browser does not say when Windows refuses it. null = it cannot be asked. @param {string} clip @returns {boolean | null} */
 function pteClipHas(clip) {
   /** @type {boolean | null} */
@@ -42815,7 +42837,7 @@ function ptePasteShapes(clip) {
 /** @param {ClipboardEvent} e */
 function pteOnPaste(e) {
   const dt = e.clipboardData;
-  if (!pte.on || pptxShow.el || !dt || e.defaultPrevented || pteInField(pteClipPlace(e))) return;
+  if (!pte.on || pptxShow.el || !dt || e.defaultPrevented || pteClipElsewhere(e)) return;
   const picture = [...dt.files].find((f) => f.type.startsWith('image/'));
   const own = dt.getData(PTE_CLIP);
   const text = dt.getData('text/plain').replace(/\r\n?/g, '\n').trim();
@@ -43254,6 +43276,7 @@ class PteText {
       } else pptxState.dom?.app.focus({ preventScroll: true });
       return done();
     }
+    if (pteCommentKey(e)) return done();
     if (shape ? pteShortcut(e) : (e.ctrlKey || e.metaKey) && !e.altKey && /^[zyf]$/i.test(e.key) && pteShortcut(e)) return done();
     // Bold and the like do not exist in the notes; they are not VS Code's keys here.
     if (!shape && (e.ctrlKey || e.metaKey) && !e.altKey && /^[biu]$/i.test(e.key)) return done();
@@ -44651,7 +44674,7 @@ async function pteCommentWrite(to) {
     },
   });
   if (!written) return;
-  if (written.author !== pte.me) setStateKey(DOCX_STATE_AUTHOR_KEY, written.author);
+  if (written.author !== (getStateKey(DOCX_STATE_AUTHOR_KEY) ?? pte.me)) setStateKey(DOCX_STATE_AUTHOR_KEY, written.author);
   const done = await pteEdit(to ? { kind: 'commentReply', slide, comment: to.id, ...written } : { kind: 'commentAdd', slide, ...written });
   if (done && !pptxState.commentsOpen && !sideFloats()) pptxToggleComments();
 }

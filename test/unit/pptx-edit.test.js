@@ -2086,3 +2086,83 @@ test('slide size: text margins, table cells, groups, bands of a layout, motion p
   await moving.op({ kind: 'slideSize', width: 720, height: 540, scale: false });
   assert.match(await moving.part(slide), /path="M 0 0 L 0\.33333 -0\.1 E".*<p:rCtr x="16667" y="-5000"\/>/s, 'the same way in points');
 });
+
+// ----- comments and slide size: damaged and unusual files -----
+
+const OLD_COMMENTS = 'ppt/comments/comment1.xml';
+/** sample.pptx with the comments 'a' and 'b' of one author on slide 1, and `change` applied to their part. */
+const oldDeck = async (edit) => {
+  const d = await deck();
+  for (const text of ['a', 'b']) await d.op({ kind: 'commentAdd', slide: d.slides[0], text, author: 'A' });
+  return patched((_zip, change) => change(OLD_COMMENTS, edit), (await d.build()).bytes);
+};
+const oldComment = (idx, text, parent) =>
+  `<p:cm authorId="0" idx="${idx}"><p:pos x="1" y="1"/><p:text>${text}</p:text><p:extLst><p:ext uri="{C676402C-5697-4E1C-873F-D02D1690AC5C}"><p15:threadingInfo xmlns:p15="http://schemas.microsoft.com/office/powerpoint/2012/main" timeZoneBias="0">${parent ? `<p15:parentCm authorId="0" idx="${parent}"/>` : ''}</p15:threadingInfo></p:ext></p:extLst></p:cm>`;
+
+test('comments with the same number: all are shown, and the last one on the screen does not take another with it', async () => {
+  const d = await deck(await oldDeck((x) => x.replace('idx="2"', 'idx="1"')));
+  const [slide] = d.slides;
+  const list = await commentsOf(d, slide);
+  assert.deepEqual(short(list), [['A', 'a'], ['A', 'b']]);
+  await assert.rejects(d.op({ kind: 'commentReply', slide, comment: list[1].id, text: 'x', author: 'A' }), refused(/same number/));
+  await d.op({ kind: 'commentEdit', slide, comment: list[1].id, text: 'b2' });
+  await d.op({ kind: 'commentDelete', slide, comment: list[0].id });
+  assert.deepEqual(short(await commentsOf(d, slide)), [['A', 'b2']]);
+  await d.roundTrip();
+  const part = 'ppt/comments/modernComment_100_0.xml';
+  const m = await deck(await patched((_zip, change) => change(part, (x) => x.replace(/<p188:cm .*<\/p188:cm>/s, (cm) => cm + cm.replace('>First<', '>Second<'))), await modernDeck()));
+  await m.op({ kind: 'commentDelete', slide, comment: (await commentsOf(m, slide))[0].id });
+  assert.deepEqual(short(await commentsOf(m, slide)), [['Ann & Co', 'Second', ['Ann & Co', 'An answer']]]);
+  await m.roundTrip();
+});
+
+test('comments: what answers a deleted answer stays with its comment', async () => {
+  const d = await deck(await oldDeck((x) => x.replace(/<p:cm .*<\/p:cm>/s, oldComment(1, 'a') + oldComment(2, 'b', 1) + oldComment(3, 'c', 2))));
+  const [slide] = d.slides;
+  assert.deepEqual(short(await commentsOf(d, slide)), [['A', 'a', ['A', 'b'], ['A', 'c']]]);
+  await d.op({ kind: 'commentDelete', slide, comment: '0:2' });
+  assert.deepEqual(short(await commentsOf(d, slide)), [['A', 'a', ['A', 'c']]]);
+  await d.roundTrip();
+});
+
+test('comments: thousands of answers, each to the one before, do not hold up the program', async () => {
+  const n = 6000;
+  const bytes = await oldDeck((x) => x.replace(/<p:cm .*<\/p:cm>/s, Array.from({ length: n }, (_v, i) => oldComment(i + 1, 't', i)).join('')));
+  const start = performance.now();
+  const d = await deck(bytes);
+  const [first] = await commentsOf(d, d.slides[0]);
+  assert.equal(first.replies.length, n - 1);
+  assert.ok(performance.now() - start < 5000, `${Math.round(performance.now() - start)} ms`);
+});
+
+test('comments: no number that the file format does not allow', async () => {
+  for (const last of ['4294967295', '1e999']) {
+    const d = await deck(await patched((_zip, change) => change('ppt/commentAuthors.xml', (x) => x.replace(/lastIdx="\d+"/, `lastIdx="${last}"`)), await oldDeck((x) => x.replace('>a<', '>z<'))));
+    await assert.rejects(d.op({ kind: 'commentAdd', slide: d.slides[0], text: 'x', author: 'A' }), refused(/Use another name/));
+    await d.op({ kind: 'commentAdd', slide: d.slides[0], text: 'x', author: 'Another' });
+  }
+});
+
+test('slide size: a presentation without the prefix a at its top, and with a damaged chart', async () => {
+  const d = await deck(await patched(async (_zip, change) => {
+    await change('ppt/presentation.xml', (x) => x.replace(/<p:defaultTextStyle>.*<\/p:defaultTextStyle>/s, '').replace(/ xmlns:a="[^"]*"/, ''));
+    await change('ppt/charts/chart1.xml', (x) => x.slice(0, -30));
+  }));
+  await d.op({ kind: 'slideSize', width: 720, height: 540, scale: true });
+  assert.match(await d.part('ppt/presentation.xml'), /<p:presentation [^>]*xmlns:a="http[^>]*>.*<p:defaultTextStyle><a:lvl1pPr><a:defRPr sz="1350"/s);
+  await d.roundTrip();
+});
+
+test('slide size: from the smallest to the largest slide no length is over the limit of the file format', async () => {
+  const d = await deck(await patched(async (_zip, change) => {
+    await change('ppt/presentation.xml', (x) => x.replace('cx="12192000" cy="6858000"', 'cx="1625600" cy="914400"'));
+    await change('ppt/slideMasters/slideMaster1.xml', (x) => x.replace(/<a:spcPts val="\d+"/, '<a:spcPts val="6000"').replace(/<a:defRPr sz="\d+"/, '<a:defRPr sz="9600" spc="20000"'));
+  }));
+  await d.op({ kind: 'slideSize', width: 4032, height: 2268, scale: true });
+  const xml = (await d.part('ppt/slideMasters/slideMaster1.xml')) + (await d.part('ppt/presentation.xml'));
+  const most = (re) => Math.max(...[...xml.matchAll(re)].map((m) => Math.abs(Number(m[1]))));
+  assert.equal(most(/<a:(?:lvl\dpPr|pPr)\b[^>]*? marL="(-?\d+)"/g), 51206400);
+  assert.equal(most(/<a:spcPts val="(\d+)"/g), 158400);
+  assert.equal(most(/ sz="(\d+)"/g), 302400);
+  assert.equal(most(/ spc="(-?\d+)"/g), 400000);
+});

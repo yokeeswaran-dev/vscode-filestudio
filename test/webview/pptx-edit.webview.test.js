@@ -970,6 +970,15 @@ H.suite('pptx: slide show (S7)', ({ test }) => {
       assert.deepEqual(await show(2100), { type: 'present', on: false, keep: true });
       assert.deepEqual(await show(0), { type: 'present', on: false }, 'too early to know');
       assert.deepEqual(await show(2100, 850), { type: 'present', on: false });
+      // Full screen off and on again: VS Code needs the same moment as at the start.
+      await press(v, 'F5');
+      await v.settle();
+      await v.after(2100);
+      await press(v, 'f');
+      await press(v, 'f');
+      await press(v, 'Escape');
+      await v.settle();
+      assert.deepEqual(last(), { type: 'present', on: false }, 'too early after the second time');
     }));
 
   test('click, link to a slide, black and white screen, laser pointer; the bar goes away and comes back', (h) =>
@@ -2274,5 +2283,87 @@ H.suite('pptx: comments and slide size (S15, S17)', ({ test }) => {
       await calm(v);
       assert.deepEqual(await ratio(), [1, 1]);
       assert.equal(host.ops().at(-1).scale, false);
+    }));
+
+  test('comments: the panel keeps its own keys: its text is copied, no object is cut, the arrows scroll the list', (h) =>
+    edit(h, {}, async (v, host) => {
+      await click(v, '2');
+      await press(v, 'Control+Alt+m');
+      await dialogText(v, 'Copy me\n'.repeat(60));
+      await click(v, '2');
+      await v.page.click('.pptx-comments .docx-comment-who');
+      const send = (type) => v.eval((type) => {
+        const text = document.querySelector('.pptx-comments .docx-comment-text');
+        getSelection().selectAllChildren(text);
+        const e = new ClipboardEvent(type, { clipboardData: new DataTransfer(), bubbles: true, cancelable: true });
+        text.dispatchEvent(e);
+        return e.clipboardData.types.length;
+      }, type);
+      const before = host.ops().length;
+      assert.equal(await send('copy'), 0, 'the browser copies the selected text');
+      assert.equal(await send('cut'), 0);
+      await calm(v);
+      assert.equal(host.ops().length, before);
+      await v.page.focus('.pptx-comments');
+      await press(v, 'ArrowDown');
+      await calm(v);
+      assert.deepEqual(await v.eval(() => [document.querySelector('.pptx-page-input').value, document.querySelector('.pptx-comments').scrollTop > 0]), ['1', true]);
+    }));
+
+  test('comments: Ctrl+Alt+M also works while a text or the notes are open', (h) =>
+    edit(h, {}, async (v) => {
+      const dialog = () => v.eval(() => !!document.querySelector('.pptx-dialog textarea'));
+      await open(v, '2');
+      await press(v, 'Control+Alt+m');
+      await v.settle();
+      assert.equal(await dialog(), true, 'in a text');
+      await press(v, 'Escape');
+      await v.page.click('.pptx-notes-body');
+      await press(v, 'Control+Alt+m');
+      await v.settle();
+      assert.equal(await dialog(), true, 'in the notes');
+      await press(v, 'Escape');
+    }));
+
+  test('comments: after another name, the own name can be chosen again', (h) =>
+    edit(h, {}, async (v, host) => {
+      const write = async (name) => {
+        await press(v, 'Control+Alt+m');
+        await v.page.waitForSelector('.pptx-dialog textarea');
+        const was = await v.eval((name) => {
+          const field = document.querySelector('.pptx-dialog input');
+          const old = field.value;
+          if (name) field.value = name;
+          return old;
+        }, name);
+        await dialogText(v, 'x');
+        return was;
+      };
+      const own = await write('Somebody Else');
+      assert.equal(await write(own), 'Somebody Else');
+      assert.equal(await write(), own);
+    }));
+
+  test('a dialog without a text field: a cut and a paste do not reach the notes behind it', (h) =>
+    edit(h, {}, async (v, host) => {
+      await v.page.click('.pptx-notes-body');
+      await v.page.keyboard.type('Some notes');
+      await calm(v);
+      await press(v, 'Control+a');
+      const notes = () => v.eval(() => document.querySelector('.pptx-notes .pptx-editor').innerText.trim());
+      const old = await notes();
+      await tool(v, 'slide');
+      await choose(v, 'Slide size…');
+      await v.page.waitForSelector('.pptx-dialog select');
+      for (const type of ['cut', 'paste']) {
+        await v.eval((type) => {
+          const clipboardData = new DataTransfer();
+          if (type === 'paste') clipboardData.setData('text/plain', 'PASTED');
+          document.querySelector('.pptx-notes .pptx-editor p').dispatchEvent(new ClipboardEvent(type, { clipboardData, bubbles: true, cancelable: true }));
+        }, type);
+        await calm(v);
+        assert.equal(await notes(), old, type);
+      }
+      await press(v, 'Escape');
     }));
 });
