@@ -420,3 +420,58 @@ test('p11 r3: readEntry unpacks a big part into one buffer (no 64 KB buffer per 
   assert.ok(out.equals(text), 'the same bytes');
   assert.ok(calls <= 2, `${calls} Buffer.allocUnsafe calls for ${text.length} bytes`);
 });
+
+/** The workbook as the Open XML SDK writes it: sheets and shared strings with the prefix x: on every tag. */
+async function prefixedBytes(change = (xml) => xml) {
+  const zip = await JSZip.loadAsync(await sharedBytes());
+  for (const name of Object.keys(zip.files).filter((n) => /worksheets\/sheet\d\.xml$|sharedStrings\.xml$/.test(n))) {
+    const xml = (await zip.file(name).async('string')).replace(/<(\/?)([A-Za-z]+)(?=[\s/>])/g, '<$1x:$2').replace(' xmlns="', ' xmlns:x="');
+    zip.file(name, change(xml, name));
+  }
+  return new Uint8Array(await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }));
+}
+
+test('0.2.5: a big sheet with x: prefixes is lazy too: same rows, an edit is saved with the prefix', async () => {
+  for (const sstBytes of [10, 2 * 1024 * 1024]) {
+    const bytes = await prefixedBytes();
+    const { lazy, full, lazyWb, reasons } = await bothModels(bytes, { sheetBytes: 1000, chunkRows: 40, keepRows: 150, maxRequestRows: 2000, sstBytes, scanBytes: 4 << 20 });
+    assert.deepEqual(reasons, []);
+    assert.equal(S.lazySheetCount(lazyWb), 1);
+    for (const k of Object.keys(full.getMeta().sheets[0])) assert.deepEqual(lazy.getMeta().sheets[0][k], full.getMeta().sheets[0][k], `meta.${k}`);
+    assert.equal(lazy.getMeta().sheets[0].rowCount, ROWS);
+    for (const [a, b] of [[0, 39], [500, 620], [1160, 1199]]) {
+      await lazy.ensureRows(0, [{ r0: a, r1: b }]);
+      assert.equal(norm(lazy.getRows(0, a, b, 0, 4)), norm(full.getRows(0, a, b, 0, 4)), `rows ${a}-${b}`);
+    }
+    const id = lazy.sheetIdAt(0);
+    await lazy.ensureRows(id, [{ r0: 600, r1: 600 }], true, true);
+    const plan = S.planEdit(lazy, { kind: 'setCells', sheetId: id, cells: [[600, 1, 'changed']] });
+    assert.equal(plan.blocked ?? plan.invalid, undefined);
+    S.applyEdit(lazy, plan);
+    const out = await S.buildXlsx(bytes, plan.after.ops);
+    const xml = await (await JSZip.loadAsync(out.bytes ?? out)).file('xl/worksheets/sheet1.xml').async('string');
+    assert.match(xml, /^(<\?xml[^>]*\?>\s*)?<x:worksheet /);
+    assert.doesNotMatch(xml, /<\/?(row|c|v|f)[ >/]/);
+    const again = S.workbookToModel(await S.loadWorkbook(out.bytes ?? out));
+    assert.equal(again.getRows(0, 600, 601, 1, 1).rows[0].cells[0].w ?? again.getRows(0, 600, 601, 1, 1).rows[0].cells[0].v, 'changed');
+  }
+});
+
+test('0.2.5: a prefix that is not clear (also another namespace, mixed tags, a prefixed attribute) loads the sheet as a whole', async () => {
+  const on = (f) => (xml, name) => (/sheet1/.test(name) ? f(xml) : xml);
+  const cases = {
+    'a tag without the prefix': on((x) => x.replace(/<x:row r="700"/, '<other/><x:row r="700"')),
+    'the prefix declared again': on((x) => x.replace('</x:sheetData>', '</x:sheetData><x:extLst xmlns:x="urn:other"/>')),
+    'a default namespace too': on((x) => x.replace('<x:worksheet ', '<x:worksheet xmlns="urn:other" ')),
+    'an attribute with the prefix': on((x) => x.replace('<x:c r="B1190" t="s">', '<x:c r="B1190" x:t="s">')),
+    'a comment': on((x) => x.replace(/<x:row r="700"/, '<!-- <x:row> --><x:row r="700"')),
+  };
+  for (const [label, change] of Object.entries(cases)) {
+    const plain = await prefixedBytes();
+    const bytes = await prefixedBytes(change);
+    assert.notEqual(Buffer.compare(bytes, plain), 0, label);
+    const { lazyWb, reasons } = await bothModels(bytes);
+    assert.equal(S.lazySheetCount(lazyWb), 0, label);
+    assert.equal(reasons.length, 1, label);
+  }
+});

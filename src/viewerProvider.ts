@@ -75,7 +75,7 @@ import {
   type WorkbookModel,
 } from './renderers/sheet';
 // (v0.2.2 S4) xlsx structure edits: the host offers the P4 kinds, reads the structure facts and warms the planner.
-import { CHART_LEGENDS, CHART_TYPES, chartRows, drawingRows, drawViews, loadDrawings, MAX_PICTURE_CHARS, PICTURE_MIMES, pictureUri, type DrawIntent, type DrawPlace, type DrawView } from './renderers/sheet';
+import { CHART_LEGENDS, CHART_TYPES, chartRows, drawingRows, drawViews, loadDrawings, loadSparks, MAX_PICTURE_CHARS, PICTURE_MIMES, pictureUri, sparkRows, sparkViews, SPARK_TYPES, staleFeatures, type DrawIntent, type DrawPlace, type DrawView, type SparkView } from './renderers/sheet';
 import { currentExpectations, ModelCalc, prepareStructureEdits, scanStructureFacts, withResultExpectations, XLSX_EDIT_LIMITS, XLSX_LAZY_EDIT_BYTES } from './renderers/sheet';
 import { applyMdTextEdits, markdownAnchors, markdownBlocks, markdownFrontMatter, markdownHeadings, markdownLinks, type MdFrontChange, type MdFrontField, planMdFrontMatter, markdownWeight, MD_WEIGHT_LIMIT, mdLinkText, planMdFootnote, planMdTidyTable, planMdToc, renderMarkdown, verifyMdEdit, type RenderResult } from './renderers/markdown';
 import { openDocxEngine, renderDocx, type DocxResult } from './renderers/docx';
@@ -306,7 +306,7 @@ export type HostMessage =
    * (0.2.5) The pictures and charts of a sheet: after its first rows, and again when they change. `media`: the pictures this
    * panel does not have yet, by id (a data: URI, or the index of the same picture in the sheet's `meta.images`).
    */
-  | { type: 'drawings'; sheetId: SheetId; version: number; items: DrawView[]; media?: Record<string, string | number> }
+  | { type: 'drawings'; sheetId: SheetId; version: number; items: DrawView[]; sparks?: SparkView[]; media?: Record<string, string | number> }
   /**
    * Reply to getStats. Besides the numbers, `stats.errors` counts error cells (then the status bar shows only Count,
    * like Excel) and `stats.text` has Sum / Average / Min / Max in the number format of the first numeric cell (dates,
@@ -545,6 +545,8 @@ export type WebviewMessage =
   | { type: 'flushed'; id: number; ok?: false }
   /** (0.2.1 D5) Save a Mermaid diagram as an image: `data` is the SVG text, or the PNG bytes as base64. The host asks where. */
   | { type: 'saveDiagram'; format: 'svg' | 'png'; name: string; data: string }
+  /** (0.2.5) Save a chart of a worksheet as a picture: `data` is the PNG as base64. The host asks where. */
+  | { type: 'saveChart'; name: string; data: string }
   /** (0.2.5) Edit / Text edit: write or update the table of contents, or tidy the table, at `line` (0-based). After a flush; answered with `mdToolResult`. */
   | { type: 'mdTool'; op: 'toc' | 'tidyTable' | 'footnote'; line: number; ch?: number }
   /** (0.2.5) Save as HTML: the host shows the save dialog, then asks the page with `mdExportRender`. */
@@ -1143,6 +1145,11 @@ function editDrawing(value: unknown, kind: ViewKind | undefined, budget: EditTex
     return { t: 'addPicture', mime: editEnum(value.mime, PICTURE_MIMES), data, name: editDrawText(value.name, 255, budget, '255 characters in a name'), place: editPlace(value.place, kind) };
   }
   if (value.t === 'addChart') return { t: 'addChart', chart: editEnum(value.chart, CHART_TYPES), range: editRange(value.range, kind), place: editPlace(value.place, kind) };
+  if (value.t === 'addSparks') {
+    const range = (text: unknown): string => editDrawText(text, 1000, budget, '1,000 characters in a range');
+    return { t: 'addSparks', spark: editEnum(value.spark, SPARK_TYPES), data: range(value.data), at: range(value.at) };
+  }
+  if (value.t === 'clearSparks') return { t: 'clearSparks', range: editRange(value.range, kind) };
   const key = typeof value.key === 'string' && /^(s\d{1,10}-\d{1,9}|n\d{1,9})$/.test(value.key) ? value.key : badEdit();
   switch (value.t) {
     case 'place':
@@ -1613,6 +1620,10 @@ export function parseWebviewMessage(raw: unknown, kind?: ViewKind): WebviewMessa
         raw.data.length > 0 &&
         raw.data.length <= MAX_DIAGRAM_IMAGE_LENGTH
         ? { type: 'saveDiagram', format: raw.format, name: raw.name.slice(0, 200), data: raw.data }
+        : undefined;
+    case 'saveChart':
+      return kind === 'sheet' && typeof raw.name === 'string' && typeof raw.data === 'string' && raw.data.length > 0 && raw.data.length <= MAX_DIAGRAM_IMAGE_LENGTH
+        ? { type: 'saveChart', name: raw.name.slice(0, 100), data: raw.data }
         : undefined;
     case 'mdTool': {
       const line = toIndex(raw.line, MAX_INDEX);
@@ -3820,6 +3831,8 @@ export class SheetDocument implements vscode.CustomDocument {
   private _model: WorkbookModel | undefined;
   private _loadError: unknown;
   private _lossyFeatures: string[] = [];
+  /** With the ones that cell edits cannot make out of date (sparklines). */
+  private allFeatures: string[] = [];
 
   /** Exact bytes loaded (disk or hot-exit backup); changes only on reload / revert (contract §4.1). */
   private base: Uint8Array = new Uint8Array(0);
@@ -4511,7 +4524,7 @@ export class SheetDocument implements vscode.CustomDocument {
     if (!model || model.structureFacts) return Promise.resolve();
     if (this.factsModel !== model || !this.factsScan) {
       this.factsModel = model;
-      this.factsScan = scanStructureFacts(this.base, this._lossyFeatures, { skipSheetParts: lazyPartsOf(this._workbook) }).then(
+      this.factsScan = scanStructureFacts(this.base, this.allFeatures, { skipSheetParts: lazyPartsOf(this._workbook) }).then(
         (facts) => {
           if (this._model === model) model.structureFacts = facts;
         },
@@ -4530,8 +4543,13 @@ export class SheetDocument implements vscode.CustomDocument {
     if (!model) return Promise.resolve();
     if (this.drawingsModel !== model || !this.drawingsRead) {
       this.drawingsModel = model;
-      this.drawingsRead = loadDrawings(this.base).then(
-        (loaded) => model.setLoadedDrawings(loaded),
+      const { base } = this;
+      this.drawingsRead = loadDrawings(base).then(
+        async (loaded) => {
+          // Only then the worksheet parts are unpacked for them.
+          loaded.sparks = this.allFeatures.length > this._lossyFeatures.length ? await loadSparks(base) : new Map();
+          model.setLoadedDrawings(loaded);
+        },
         (err: unknown) => logError(`[sheet] Could not read the pictures and charts of ${this.fileName}`, err),
       );
     }
@@ -4600,7 +4618,8 @@ export class SheetDocument implements vscode.CustomDocument {
     this.base = l.data;
     this._workbook = l.workbook;
     this._model = l.model;
-    this._lossyFeatures = l.lossy;
+    this.allFeatures = l.lossy;
+    this._lossyFeatures = staleFeatures(l.lossy);
   }
 
   private async loadInitial(sources: (vscode.Uri | Uint8Array)[]): Promise<void> {
@@ -4638,6 +4657,7 @@ export class SheetDocument implements vscode.CustomDocument {
       this._workbook = undefined;
       this._model = undefined;
       this._lossyFeatures = [];
+      this.allFeatures = [];
       this._loadError = err ?? new Error('Unknown error');
       if (this.uri.scheme === 'file') {
         // A crash during an in-place write leaves a damaged file and a pre-image: tell the user where the good copy is.
@@ -5748,6 +5768,12 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         await document.loading;
         await this.sendInit(document, session);
         return;
+      case 'saveChart': {
+        const bytes = decodeDiagramImage('png', msg.data);
+        if (!bytes) return void vscode.window.showErrorMessage('FileStudio could not save the chart: the picture is not valid. Nothing was saved.');
+        const file = msg.name.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').replace(/^[\s.]+|[\s.]+$/g, '') || 'Chart';
+        return saveAsNewFile(document.uri, { ext: 'png', name: 'PNG picture', what: 'a picture', file }, async () => bytes);
+      }
       case 'getRows': {
         await document.loading;
         // (v0.2.0) A request with a `sheetId` is resolved by id (the tab may have moved); the position stays for 0.1.2.
@@ -6027,15 +6053,17 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
       has.model = model;
       for (const sheetId of [...has.sent.keys()]) {
         const items = model.drawingsOf(sheetId) ?? [];
-        if (!items.length && has.sent.get(sheetId) === '[]') continue;
-        for (const [id, ranges] of chartRows(model, items)) {
+        const groups = model.sparksOf(sheetId) ?? [];
+        if (!items.length && !groups.length && has.sent.get(sheetId) === '[]') continue;
+        for (const [id, ranges] of sparkRows(model, groups, chartRows(model, items))) {
           await model.ensureRows(id, ranges).catch((err: unknown) => {
             if (!(err instanceof LazyLimitError)) throw err; // too many rows: the chart shows the values stored in the file
           });
         }
         const version = document.versions.version;
         const views = drawViews(model, sheetId);
-        const json = JSON.stringify(views);
+        const sparks = sparkViews(model, sheetId);
+        const json = JSON.stringify(sparks.length ? [views, sparks] : views);
         if (has.sent.get(sheetId) === json) continue;
         const images = model.getMeta().sheets.find((s) => s.id === sheetId)?.images ?? [];
         const media: Record<string, string | number> = {};
@@ -6050,7 +6078,7 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         if (document.versions.version !== version) return this.refreshDrawings(document); // an edit came in between
         for (const id of Object.keys(media)) has.media.add(id);
         has.sent.set(sheetId, json);
-        session.post({ type: 'drawings', sheetId, version, items: views, ...(Object.keys(media).length ? { media } : {}) });
+        session.post({ type: 'drawings', sheetId, version, items: views, ...(sparks.length ? { sparks } : {}), ...(Object.keys(media).length ? { media } : {}) });
       }
     } catch (err) {
       logError(`[sheet] Could not show the pictures and charts of ${document.fileName}`, err);
@@ -7304,9 +7332,10 @@ class CsvDocState {
  * Asks where to save a new file made from a document (never over the document itself or a file that is open), builds its bytes
  * and writes them. The save dialog asks before it replaces a file.
  */
-async function saveAsNewFile(source: vscode.Uri, kind: { ext: string; name: string; what: string; note?: () => string }, build: () => Promise<Uint8Array>): Promise<void> {
+async function saveAsNewFile(source: vscode.Uri, kind: { ext: string; name: string; what: string; file?: string; note?: () => string }, build: () => Promise<Uint8Array>): Promise<void> {
   const { ext, name, what } = kind;
-  const { dir, name: base } = path.posix.parse(source.path);
+  const { dir, name: own } = path.posix.parse(source.path);
+  const base = kind.file ?? own;
   try {
     let target = await vscode.window.showSaveDialog({
       defaultUri: source.with({ path: path.posix.join(dir, `${base}.${ext}`), query: '', fragment: '' }),

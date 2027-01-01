@@ -219,3 +219,38 @@ test('R3-047: gradients blend in linear light like PowerPoint (red -> blue midpo
   assert.ok(css.includes('rgba(188, 0, 188, 1) 50%'), css);
   assert.match(css, /, #0000FF 100%\)$/);
 });
+
+test('0.2.5: a chart of 45,000 cells is drawn with the points its pixels can show (bars: 2.6 s and a picture of 10 MB before)', () => {
+  const echarts = require('echarts');
+  document.createElement = () => ({ getContext: () => ({ measureText: (t) => ({ width: String(t).length * 6 }) }) });
+  const N = 22_500;
+  const y = (k, i) => (k === 9000 ? 500 : k === 15_000 ? -300 : 60 + 50 * Math.sin(k / 300 + i));
+  const list = (f) => Array.from({ length: N }, (_, k) => f(k));
+  const xlabels = Object.fromEntries(list((k) => [k, `L${k}`]));
+  const cells = [0, 1].map((i) => ({ key: `S${i}`, values: list((k) => ({ x: String(k), y: y(k, i) })), xlabels }));
+  const xs = list((k) => k);
+  const look = { legend: 'b', dataLabels: [], colors: ['#4472C4', '#ED7D31'] };
+  const draw = (chartType, kind, more = {}) => decodeURIComponent(V.chartSvg(echarts, { ...look, chartType, data: cells, ...more }, kind, 500, 300, false));
+  const scatter = { data: [xs, xs.map((k) => y(k, 0)), xs.map((k) => y(k, 1))], xs: [xs, xs], seriesNames: ['a', 'b'] };
+  V.__setGrid({ dark: false });
+  for (const [name, svg, max] of [
+    ['line', draw('lineChart', 'line'), 200_000],
+    ['column', draw('barChart', 'bar', { barDir: 'col' }), 600_000],
+    ['stacked', draw('barChart', 'bar', { barDir: 'col', grouping: 'stacked' }), 600_000],
+    ['bar', draw('barChart', 'bar', { barDir: 'bar' }), 600_000],
+    ['area', draw('areaChart', 'area'), 200_000],
+    ['pie', draw('pieChart', 'pie', { data: [{ ...cells[0], values: cells[0].values.map((v) => ({ ...v, y: Math.abs(v.y) })) }] }), 1_500_000],
+    ['scatter', draw('scatterChart', 'scatter', scatter), 3_000_000],
+    ['scatter with lines', draw('scatterChart', 'scatter', { ...scatter, lines: [true, true] }), 3_000_000],
+  ]) {
+    assert.ok(svg.length < max, `${name}: ${svg.length} characters`);
+    // The one highest and the one lowest point still set the axis.
+    if (name === 'line' || name === 'column' || name === 'area' || name.startsWith('scatter')) assert.match(svg, />-400<|>-300</, name);
+    assert.doesNotMatch(svg, /NaN|undefined/, name);
+  }
+  const few = { ...look, chartType: 'lineChart', data: [{ key: 'a', values: [1, null, 3].map((v, k) => ({ x: String(k), y: v })), xlabels: {} }] };
+  assert.equal(V.thinChart(few, 'line', 500, 300), few, 'a usual chart keeps every point');
+  const gap = V.thinChart({ ...scatter, lines: [true, true], data: [xs, xs.map((k) => (k >= 5000 && k < 6000 ? null : 1)), xs.map(() => 2)] }, 'scatter', 500, 300);
+  assert.ok(gap.data[1].includes(null), 'a line keeps its gap');
+  assert.equal(gap.data[1].length, gap.xs[0].length);
+});

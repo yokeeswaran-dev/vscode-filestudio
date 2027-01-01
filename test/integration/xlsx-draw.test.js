@@ -97,4 +97,23 @@ suite('xlsx charts', () => {
     const [moved] = (await drawings(again, one)).items;
     assert.deepEqual([moved.from.r, moved.range], [2, 'Data!A2:C5']);
   });
+
+  test('sparklines: insert -> Save -> reopen: they are there, and a typed number changes them without a question', async () => {
+    const wb = new ExcelJS.Workbook();
+    wb.addWorksheet('Data').addRows([[1, 2, 3], [4, 5, 6]]);
+    h.writeBytes(NAME, Buffer.from(await wb.xlsx.writeBuffer()));
+    await show();
+    await rows();
+    const first = (v) => (m) => m.sparks?.length === 2 && m.sparks[0].v[0] === v;
+    await drawings(() => edit({ kind: 'drawing', sheetId: 's1', op: { t: 'addSparks', spark: 'line', data: 'A1:C2', at: 'D1:D2' } }), first(1));
+    await h.save();
+    await h.waitFor(() => state().dirty === false, { message: 'the save to finish' });
+    await h.closeAll();
+    await show();
+    await drawings(again, first(1));
+    assert.equal(state().editState.editable, true);
+    await drawings(() => edit({ kind: 'setCells', sheetId: 's1', cells: [[0, 0, '9']] }), first(9));
+    await h.save();
+    await h.waitFor(() => state().dirty === false, { message: 'the second save to finish' });
+  });
 });

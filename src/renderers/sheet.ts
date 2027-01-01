@@ -550,6 +550,7 @@ import {
   NOMINAL as FML_NOMINAL, PDURATION as FML_PDURATION, PMT as FML_PMT, PPMT as FML_PPMT, PV as FML_PV, RRI as FML_RRI,
 } from '@formulajs/formulajs';
 import type { MdTextEdit } from './markdown';
+import { applySparkOp, type SparkGroup } from './sheet-spark';
 import { applyDrawOp, buildDrawingStage, chartFormulas, isDrawingOp, pictureAnchors, planDrawing, readChart, shiftChart, verifyDrawingStage, type DrawIntent, type DrawItem, type DrawingOp, type LoadedDrawings } from './sheet-draw';
 
 /** The part of ssf (SheetJS number formatter, untyped CommonJS) used here. */
@@ -5758,6 +5759,7 @@ interface SheetContext {
   tables?: LoadedTable[];
   /** (0.2.5) The drawing as loaded (setLoadedDrawings). */
   drawings?: DrawItem[];
+  sparks?: SparkGroup[];
   loadedExtent?: { rowCount: number; colCount: number };
   /** (v0.2.2) Used range of the loaded cells and rows only (no merges, pictures, filter): the base of a moved view's extent. */
   cellExtent?: { rowCount: number; colCount: number };
@@ -6580,6 +6582,7 @@ export class WorkbookModel implements GridSource {
       images: o.images ?? this.sheetImageObjects(ws),
       tables: o.tables ?? (ctx.tables ??= loadedTables(ws)),
       drawings: o.drawings ?? ctx.drawings,
+      sparks: o.sparks ?? ctx.sparks,
     };
   }
 
@@ -6697,6 +6700,7 @@ export class WorkbookModel implements GridSource {
     for (const ctx of this.allSheets.values()) if (!loaded.unreadable.has(ctx.id)) ctx.drawings = loaded.sheets.get(ctx.id) ?? [];
     this.drawingsLoaded = true;
     this.strayCharts = loaded.strayCharts;
+    if (loaded.sparks) for (const ctx of this.allSheets.values()) ctx.sparks = loaded.sparks.get(ctx.id) ?? [];
   }
 
   /** (0.2.5) The pictures and charts of a sheet now (undefined: not read, or not readable). */
@@ -6708,6 +6712,17 @@ export class WorkbookModel implements GridSource {
   /** (0.2.5) A sheet has a chart. */
   hasCharts(): boolean {
     return this.sheets.some((ctx) => this.drawingsOf(ctx.id)?.some((it) => it.kind === 'chart'));
+  }
+
+  /** (0.2.5) The sparklines of a sheet now (undefined: not read). */
+  sparksOf(id: SheetId): SparkGroup[] | undefined {
+    const ctx = this.ctxOf(id);
+    return ctx && (ctx.view.objects.sparks ?? ctx.sparks ?? (this.drawingsLoaded && !this.loadedIds.includes(id) ? [] : undefined));
+  }
+
+  /** (0.2.5) A colour of the file as '#RRGGBB'. */
+  colorHex(color: unknown): string | undefined {
+    return resolveColor(color, this.palette);
   }
 
   /** (0.2.5) The file has a chart whose ranges cannot follow moved cells: not read yet, or not readable. */
@@ -9966,6 +9981,7 @@ export interface SheetObjects {
   images: { anchor: ImageAnchor; kind: DrawingAnchor['kind']; editAs: DrawingAnchor['editAs'] }[];
   /** (0.2.5) Everything of the sheet's drawing in file order (sheet-draw.ts); undefined = not read yet or not readable. */
   drawings?: DrawItem[];
+  sparks?: SparkGroup[];
   tables: { name: string; range: Range; header: boolean; totals: boolean }[];
 }
 
@@ -10279,6 +10295,8 @@ export interface StructureFacts {
   workbookContent?: string;
   /** sheets with relationships (links, notes, printer settings: not duplicated), */
   sheetsWithRels?: ReadonlySet<SheetId>;
+  /** (0.2.5) Sheets that lead to the same drawing part as another sheet: its anchors cannot move for one of them only. */
+  sharedDrawings?: ReadonlySet<SheetId>;
   /** the ranges of the pivot tables of a sheet (merge and Clear All are refused there), */
   pivotRanges?: ReadonlyMap<SheetId, readonly Range[]>;
   /** (0.2.5) The formulas of the table columns of a sheet (a cut does not rewrite them), */
@@ -11726,6 +11744,7 @@ function structureGate(m: WorkbookModel, kind: string, sheets: readonly SheetId[
   const facts = m.structureFacts;
   if (!facts) return one('unsupported', `FileStudio has not checked this workbook for content that holds cell positions, so ${what.toLowerCase()} is not available.`);
   const lossy = facts.lossy.filter((l) => !LOSSY_WITHOUT_POSITIONS.includes(l) && (l !== LOSSY.charts || m.hasUnreadCharts()));
+  if (!lossy.includes(LOSSY.sparklines) && m.sheetOrder().some((id) => m.sparksOf(id)?.length)) lossy.push(LOSSY.sparklines);
   if (lossy.length) return one('lossy', `This workbook has ${listText(lossy.map((l) => l.toLowerCase()))} that may use these cells. ${what} is blocked so they are not broken.`);
   // Moved cells: the ranges of a chart do not follow them yet.
   if (kind === 'moveCells' && m.hasCharts()) return one('unsupported', `This workbook has charts that may use these cells. ${what} is blocked so they are not broken.`);
@@ -12001,6 +12020,9 @@ function planAxis(m: WorkbookModel, i: Extract<EditIntent, { kind: AxisKind }>):
   if (!Number.isInteger(at) || !Number.isInteger(count) || at < 0 || count < 1 || at + count > max) return { invalid: EDIT_BAD_REQUEST_TEXT };
   const gate = structureGate(m, i.kind, [i.sheetId], { lazySelf: true, lazyOthers: true, protect: true, position: true, threaded: true });
   if (gate) return { blocked: gate };
+  if (m.structureFacts?.sharedDrawings?.has(i.sheetId)) {
+    return { blocked: [{ code: 'unsupported', message: `This sheet shares its pictures and charts with another sheet, so they cannot move on one of them only. ${STRUCTURE_WHAT[i.kind]} is blocked.`, where: [] }] };
+  }
   if ((i.kind === 'deleteRows' || (i.kind === 'insertRows' && count > 1)) && m.filterHidesSomeRow(i.sheetId)) {
     // Excel deletes only the visible rows of a filtered range and inserts only as many rows as it shows: refused, like the paste.
     const blocks = new BlockCollector();
@@ -14459,6 +14481,12 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
         const view = m.viewOf(id);
         const items = m.drawingsOf(id);
         if (!view || !items) throw new Error('applyEdit: unknown sheet');
+        if (op.op.t === 'sparks') {
+          if (record) objects.push([id, { sparks: view.objects.sparks }]);
+          m.setObjects(id, { sparks: applySparkOp(m.sparksOf(id) ?? [], op.op) });
+          touched.add(id);
+          break;
+        }
         const next = applyDrawOp(items, op.op);
         if (record) objects.push([id, { drawings: view.objects.drawings, images: view.objects.images }]);
         m.setObjects(id, { drawings: next, images: pictureAnchors(next) });
@@ -21451,6 +21479,11 @@ const LOSSY_GROUPS: { labels: readonly string[]; effect: string }[] = [
   { labels: [LOSSY.richValues], effect: 'kept as they are; the cells that hold them cannot be changed in FileStudio' },
 ];
 
+/** The features that cell edits can make out of date: sparklines have no stored numbers and are drawn from the cells. */
+export function staleFeatures(features: readonly string[]): string[] {
+  return features.filter((label) => label !== LOSSY.sparklines);
+}
+
 /** Banner of a workbook with lossy content (undefined: none). Replaces the 0.1.x "does not display" text. */
 export function lossyBannerText(features: readonly string[]): string | undefined {
   if (features.length === 0) return undefined;
@@ -26829,6 +26862,7 @@ export async function scanStructureFacts(
   const filterColumns = new Map<SheetId, number[]>();
   const largeSheets: SheetId[] = [];
   const sheetsWithRels = new Set<SheetId>();
+  const drawingUsers = new Map<string, SheetId[]>();
   const foreignRefs = new Map<SheetId, { local: string; xml: string }[]>();
   const pivotRanges = new Map<SheetId, Range[]>();
   const columnFormulas = new Map<SheetId, string[]>();
@@ -26847,6 +26881,10 @@ export async function scanStructureFacts(
           columnFormulas.set(id, [...(columnFormulas.get(id) ?? []), text]);
           return text;
         });
+      }
+      if (!rel.external && /\/drawing$/.test(rel.type)) {
+        const part = resolvePartTarget(ref.part as string, rel.target).toLowerCase();
+        drawingUsers.set(part, [...(drawingUsers.get(part) ?? []), id]);
       }
       if (rel.external || !/\/pivotTable$/.test(rel.type)) continue;
       const pivotPath = entryNameOf(zip, resolvePartTarget(ref.part as string, rel.target));
@@ -26892,7 +26930,7 @@ export async function scanStructureFacts(
     if (found.size) positionContent.set(id, [...found]);
     if (filters) filterColumns.set(id, [...new Set(filters)].sort((a, b) => a - b));
   }
-  return { lossy: [...lossy], positionContent, filterColumns, largeSheets, workbookContent: structureLossyProblem(zip, pkg.ctXml), sheetsWithRels, foreignRefs, pivotRanges, columnFormulas };
+  return { lossy: [...lossy], positionContent, filterColumns, largeSheets, workbookContent: structureLossyProblem(zip, pkg.ctXml), sheetsWithRels, sharedDrawings: new Set([...drawingUsers.values()].filter((ids) => ids.length > 1).flat()), foreignRefs, pivotRanges, columnFormulas };
 }
 
 // ===== XLSX SAVE =====
@@ -29803,15 +29841,63 @@ function parseA1Range(text: string): Range | undefined {
   return r0 >= 0 && r1 >= r0 && c1 >= c0 ? { r0, c0, r1, c1 } : undefined;
 }
 
+/**
+ * (0.2.5) The part without the prefix of its own namespace (<x:row> of the Open XML SDK -> <row>), as the row index and the window
+ * loads read it; only for display, a save patches the bytes of the file. The same buffer = no prefix, undefined = not clear enough.
+ */
+async function withoutPrefix(buf: Buffer, root: string, onYield?: SaveYieldHook): Promise<Buffer | undefined> {
+  const text = buf.toString('latin1', 0, Math.min(buf.length, 16384));
+  const open = new RegExp(`^(?:\\xef\\xbb\\xbf)?(?:<\\?xml[^>]*\\?>)?\\s*<([A-Za-z_][\\w.-]*:)${root}(\\s[^<>]*)>`).exec(text);
+  if (!open) return buf;
+  const P = open[1];
+  const declared = `xmlns:${P.slice(0, -1)}="http://schemas.openxmlformats.org/spreadsheetml/2006/main"`;
+  if (/\sxmlns\s*=/.test(open[2]) || open[2].split(declared).length !== 2 || open[2].endsWith('/')) return undefined;
+  const bodyAt = open[0].length;
+  if ((await indexOfCooperative(buf, Buffer.from(`xmlns:${P.slice(0, -1)}`), bodyAt, onYield)) >= 0) return undefined;
+  const head = Buffer.from(open[0].replace(`<${P}`, '<').replace(declared, declared.replace(/^xmlns:[^=]*/, 'xmlns')), 'latin1');
+  const out = Buffer.allocUnsafe(buf.length);
+  let to = head.copy(out);
+  const prefix = Buffer.from(P);
+  const hasPrefix = (at: number): boolean => {
+    for (let k = 0; k < prefix.length; k++) if (buf[at + k] !== prefix[k]) return false;
+    return true;
+  };
+  let inTag = false;
+  for (let i = bodyAt; i < buf.length; ) {
+    for (const stop = Math.min(buf.length, i + (4 << 20)); i < stop; ) {
+      const ch = buf[i++];
+      out[to++] = ch;
+      if (ch === 0x3e) inTag = false;
+      else if (ch <= 0x20) {
+        if (inTag && hasPrefix(i)) return undefined; // an attribute with the prefix
+      } else if (ch === 0x3c) {
+        inTag = true;
+        if (buf[i] === 0x2f) out[to++] = buf[i++];
+        if (hasPrefix(i)) i += prefix.length;
+        else {
+          // Another namespace keeps its prefix; a comment, CDATA or a name without a prefix is not clear.
+          let k = i;
+          while (k < buf.length && buf[k] !== 0x3a && !isXmlNameEnd(buf[k])) k++;
+          if (buf[i] === 0x21 || buf[k] !== 0x3a) return undefined;
+        }
+      }
+    }
+    await saveYield(onYield);
+  }
+  return out.subarray(0, to);
+}
+
 /** Index + checks for one worksheet part. A string = why the sheet cannot be lazy. */
 async function indexLazySheet(
   shared: LazyShared,
   part: string,
   sheetId: number,
-  buf: Buffer,
+  bytes: Buffer,
   onYield?: SaveYieldHook,
 ): Promise<{ lz: LazySheet; stubRows: Buffer } | string> {
   try {
+    const buf = await withoutPrefix(bytes, 'worksheet', onYield);
+    if (!buf) return 'its tags have a prefix that is used in more than one way';
     const L = await sheetLayout(buf, part, onYield);
     if (L.P !== '' || L.sdSelfClosing) return 'its tags have a prefix or it has no rows';
     for (const needle of LAZY_NEEDLES) {
@@ -29950,7 +30036,9 @@ const EMPTY_SST = Buffer.from(
 );
 
 /** Index of the <si> items of a shared string table (cooperative). A string = why it cannot be cut per window. */
-async function indexLazySst(path: string, buf: Buffer, onYield?: SaveYieldHook): Promise<LazySst | string> {
+async function indexLazySst(path: string, bytes: Buffer, onYield?: SaveYieldHook): Promise<LazySst | string> {
+  const buf = await withoutPrefix(bytes, 'sst', onYield);
+  if (!buf) return 'its shared strings cannot be read';
   const open = buf.indexOf('<sst');
   const openEnd = open < 0 ? -1 : buf.indexOf('>', open);
   const close = buf.lastIndexOf('</sst>');
@@ -30382,6 +30470,8 @@ export function lazySheetCount(workbook: ExcelJS.Workbook): number {
 }
 
 export { chartRows, drawingRows, drawViews, loadDrawings, pictureUri, readChart, CHART_LEGENDS, CHART_TYPES, MAX_PICTURE_CHARS, PICTURE_MIMES } from './sheet-draw';
+export { loadSparks, sparkRows, sparkViews, SPARK_TYPES } from './sheet-spark';
+export type { SparkType, SparkView } from './sheet-spark';
 export type { ChartLegend, ChartType, DrawIntent, DrawItem, DrawPlace, DrawView } from './sheet-draw';
 // (0.2.5) For sheet-draw.ts, the part of this module that reads and writes pictures and charts.
 export {

@@ -52,6 +52,7 @@ import {
   type WorkbookModel,
   type ZipPackage,
 } from './sheet';
+import { patchSparks, planSparks, verifySparks, type SparkGroup, type SparkIntent, type SparkOp } from './sheet-spark';
 
 interface SsfLib {
   format(fmt: string, value: number, opts?: { date1904?: boolean }): string;
@@ -149,7 +150,7 @@ export type DrawOp =
   | { t: 'delete'; index: number }
   | { t: 'alt'; index: number; text: string }
   | { t: 'chart'; index: number; xml: string };
-export type DrawingOp = { kind: 'drawing'; sheet: number; op: DrawOp };
+export type DrawingOp = { kind: 'drawing'; sheet: number; op: DrawOp | SparkOp };
 
 type PxEnd = { r: number; c: number; dx: number; dy: number };
 
@@ -165,6 +166,7 @@ export interface DrawPlace {
 
 /** What the webview asks for. */
 export type DrawIntent =
+  | SparkIntent
   | { t: 'addPicture'; mime: string; data: string; name: string; place: DrawPlace }
   | { t: 'addChart'; chart: ChartType; range: Range; place: DrawPlace }
   | { t: 'place'; key: string; place: DrawPlace }
@@ -203,7 +205,7 @@ export interface DrawView {
 // ===== XML TREE =====
 // Small parts only: elements with their offsets in the text, so an edit cuts and puts text and keeps the rest exactly.
 
-interface XNode {
+export interface XNode {
   local: string;
   prefix: string;
   start: number;
@@ -215,7 +217,7 @@ interface XNode {
   kids: XNode[];
 }
 
-function parseTree(xml: string, where: string): XNode {
+export function parseTree(xml: string, where: string): XNode {
   const masked = maskXmlMarkup(xml, true, where);
   if (/<!DOCTYPE/i.test(masked)) throw new PatchError(`${where} has a document type`);
   const top: XNode = { local: '', prefix: '', start: 0, open: 0, close: xml.length, end: xml.length, kids: [] };
@@ -240,9 +242,9 @@ function parseTree(xml: string, where: string): XNode {
   return top.kids[0];
 }
 
-const kid = (n: XNode | undefined, ...path: string[]): XNode | undefined => path.reduce<XNode | undefined>((x, local) => x?.kids.find((k) => k.local === local), n);
-const kidsOf = (n: XNode | undefined, local: string): XNode[] => (n?.kids ?? []).filter((k) => k.local === local);
-function* deep(n: XNode): Generator<XNode> {
+export const kid = (n: XNode | undefined, ...path: string[]): XNode | undefined => path.reduce<XNode | undefined>((x, local) => x?.kids.find((k) => k.local === local), n);
+export const kidsOf = (n: XNode | undefined, local: string): XNode[] => (n?.kids ?? []).filter((k) => k.local === local);
+export function* deep(n: XNode): Generator<XNode> {
   for (const k of n.kids) {
     yield k;
     yield* deep(k);
@@ -253,20 +255,20 @@ const find = (n: XNode | undefined, local: string): XNode | undefined => {
   return undefined;
 };
 const attrsAt = (xml: string, n: XNode): ReturnType<typeof parseXmlAttrs> => parseXmlAttrs(xml.slice(n.start, n.open));
-const attr = (xml: string, n: XNode | undefined, name: string): string | undefined => (n ? xmlAttrText(attrsAt(xml, n), name) : undefined);
-const textOf = (xml: string, n: XNode | undefined): string => (n ? xmlUnescape(xml.slice(n.open, n.close)) : '');
+export const attr = (xml: string, n: XNode | undefined, name: string): string | undefined => (n ? xmlAttrText(attrsAt(xml, n), name) : undefined);
+export const textOf = (xml: string, n: XNode | undefined): string => (n ? xmlUnescape(xml.slice(n.open, n.close)) : '');
 /** `val` of a child element. */
 const val = (xml: string, n: XNode | undefined, local: string): string | undefined => attr(xml, kid(n, local), 'val');
 const flag = (xml: string, n: XNode | undefined, local: string): boolean => {
   const k = kid(n, local);
   return !!k && !['0', 'false'].includes(attr(xml, k, 'val') ?? '1');
 };
-const cut = (xml: string, n: XNode): string => xml.slice(n.start, n.end);
+export const cut = (xml: string, n: XNode): string => xml.slice(n.start, n.end);
 
-type TextEdit = [from: number, to: number, text: string];
+export type TextEdit = [from: number, to: number, text: string];
 
 /** Text with pieces replaced (they do not overlap). */
-function splice(xml: string, edits: TextEdit[]): string {
+export function splice(xml: string, edits: TextEdit[]): string {
   let out = xml;
   for (const [a, b, text] of [...edits].sort((x, y) => y[0] - x[0] || y[1] - x[1])) out = out.slice(0, a) + text + out.slice(b);
   return out;
@@ -410,7 +412,7 @@ export function readChart(xml: string, where = 'the chart'): ChartInfo {
 // ===== CHART DATA FROM THE CELLS =====
 
 /** The areas of a reference; undefined = not a plain reference to cells of this workbook. */
-function refAreas(m: WorkbookModel, f: string, follow = true): { sheet: SheetId; range: Range }[] | undefined {
+export function refAreas(m: WorkbookModel, f: string, follow = true): { sheet: SheetId; range: Range }[] | undefined {
   const out: { sheet: SheetId; range: Range }[] = [];
   const inner = /^\((.*)\)$/s.exec(f.trim())?.[1] ?? f.trim();
   const parts = inner.match(/(?:'(?:[^']|'')*'|[^,'])+/g) ?? [];
@@ -445,7 +447,7 @@ export function chartRows(m: WorkbookModel, items: readonly DrawItem[]): Map<She
 }
 
 /** The cells a typed data range names; `sheetId` = the sheet of the chart, for a range without a sheet name. */
-function typedRange(m: WorkbookModel, sheetId: SheetId, text: string): { sheet: SheetId; range: Range } | undefined {
+export function typedRange(m: WorkbookModel, sheetId: SheetId, text: string): { sheet: SheetId; range: Range } | undefined {
   const areas = refAreas(m, text, false) ?? refAreas(m, `${quoteSheetForRef(m.sheetNames()[m.sheetIndexOf(sheetId)])}!${text}`, false);
   return areas?.length === 1 ? areas[0] : undefined;
 }
@@ -457,7 +459,7 @@ export function drawingRows(m: WorkbookModel, sheetId: SheetId, op: DrawIntent):
 }
 
 /** A whole column or row: only what is in use (its empty end is not part of the chart either). */
-function clip(m: WorkbookModel, sheet: SheetId, g: Range): Range {
+export function clip(m: WorkbookModel, sheet: SheetId, g: Range): Range {
   const meta = m.sheetMeta(sheet);
   return { ...g, r1: g.r1 === 1_048_575 ? Math.max(g.r0, (meta?.rowCount ?? 1) - 1) : g.r1, c1: g.c1 === 16_383 ? Math.max(g.c0, (meta?.colCount ?? 1) - 1) : g.c1 };
 }
@@ -483,7 +485,7 @@ function pointOf(cell: CellData | undefined): CellPoint {
 }
 
 /** The cells of a reference now; undefined = they cannot be read here (then the stored values are used). */
-function cellPoints(m: WorkbookModel, f: string, showHidden: boolean): CellPoints | undefined {
+export function cellPoints(m: WorkbookModel, f: string, showHidden: boolean): CellPoints | undefined {
   const areas = refAreas(m, f)?.map((a) => ({ sheet: a.sheet, range: clip(m, a.sheet, a.range) }));
   if (!areas || areas.reduce((n, { range: g }) => n + (g.r1 - g.r0 + 1) * (g.c1 - g.c0 + 1), 0) > MAX_CHART_CELLS) return undefined;
   const points: CellPoint[] = [];
@@ -584,8 +586,9 @@ export function chartElement(m: WorkbookModel, info: ChartInfo): Record<string, 
     return el;
   }
   const count = Math.max(0, ...values.map((v) => v?.points.length ?? 0));
-  const shown = series.map((s, i) => labelsOf(livePoints(m, s.cat, info.showHidden), values[i]?.points.length ?? 0)).find((l) => l.length);
-  const xlabels = Object.fromEntries(Array.from({ length: count }, (_, k) => [k, shown ? (shown[k] ?? '') : String(k + 1)]));
+  let shown: string[] | undefined;
+  for (let i = 0; i < series.length && !shown?.length; i++) shown = labelsOf(livePoints(m, series[i].cat, info.showHidden), values[i]?.points.length ?? 0);
+  const xlabels = Object.fromEntries(Array.from({ length: count }, (_, k) => [k, shown?.length ? (shown[k] ?? '') : String(k + 1)]));
   el.data = series.map((_, i) => ({ key: names[i], values: Array.from({ length: count }, (__, k) => ({ x: String(k), y: number(values[i]?.points[k]) })), xlabels }));
   el.colors =
     info.type === 'pie' || info.type === 'doughnut'
@@ -1022,6 +1025,8 @@ export function shiftChart(xml: string, op: RefOp, where: string): string | Shif
 export interface LoadedDrawings {
   /** The file has charts that are not in `sheets` (chart sheets, new chart kinds, a damaged part). */
   strayCharts: boolean;
+  /** The sparklines of every worksheet that has some; undefined = not read. */
+  sparks?: Map<SheetId, SparkGroup[]>;
   /** The items of every worksheet that has a drawing. */
   sheets: Map<SheetId, DrawItem[]>;
   /** Sheets whose drawing cannot be read: nothing is shown or edited there. */
@@ -1135,6 +1140,7 @@ export function planDrawing(m: WorkbookModel, i: Extract<EditIntent, { kind: 'dr
   const { sheetId, op } = i;
   const refuse = (code: BlockReason['code'], message: string): PlanResult => ({ blocked: [{ code, message, where: [] }] });
   if (m.sheetProtected(sheetId)) return refuse('protected', 'The sheet is protected in Excel.');
+  if (op.t === 'addSparks' || op.t === 'clearSparks') return planSparks(m, sheetId, op);
   const items = m.drawingsOf(sheetId);
   if (!items) return refuse('unsupported', 'FileStudio cannot read the pictures and charts of this sheet, so it cannot change them.');
   const edit = (label: string, o: DrawOp): Edit => ({ id: 0, kind: 'drawing', sheetId, range: null, label, structural: false, after: { ops: [{ kind: 'drawing', sheet: Number(sheetId.slice(1)), op: o }] } });
@@ -1246,6 +1252,12 @@ class PartSet {
     const o = this.over.get(name);
     return o === null ? undefined : o ? o.toString('utf8') : readPartText(this.zip, name, this.onYield);
   }
+  async buffer(name: string): Promise<Buffer> {
+    const o = this.over.get(name);
+    const entry = this.zip.get(name);
+    if (!o && !entry) throw new PatchError(`the part ${name} is missing`);
+    return o ?? readEntry(this.zip, entry as NonNullable<typeof entry>, this.onYield);
+  }
   set(name: string, data: Buffer | string | null): void {
     this.over.set(name, typeof data === 'string' ? Buffer.from(data, 'utf8') : data);
   }
@@ -1343,9 +1355,7 @@ function itemXml(X: string, id: number, op: Extract<DrawOp, { t: 'add' }>, rid: 
 
 /** Puts <drawing r:id> into a sheet that has none. */
 async function linkDrawing(p: PartSet, part: string, rid: string, onYield?: SaveYieldHook): Promise<void> {
-  const entry = p.zip.get(part);
-  if (!entry) throw new PatchError(`the part ${part} is missing`);
-  const buf = await readEntry(p.zip, entry, onYield);
+  const buf = await p.buffer(part);
   const L = await sheetLayout(buf, part, onYield);
   const start = sheetTailStart(L);
   const tail = partSliceText(buf, start, buf.length, part);
@@ -1367,6 +1377,10 @@ export async function buildDrawingStage(base: Uint8Array, ops: readonly DrawingO
   const dir = pkg.wbPath.slice(0, pkg.wbPath.lastIndexOf('/') + 1);
   for (const { sheet, op } of ops) {
     const sheetPart = worksheetOf(pkg, sheet).part;
+    if (op.t === 'sparks') {
+      p.set(sheetPart, await patchSparks(await p.buffer(sheetPart), sheetPart, op, onYield));
+      continue;
+    }
     const links = (await p.rels(sheetPart)).filter((r) => !r.external && r.type.endsWith(REL_DRAWING));
     if (links.length > 1) throw new PatchError(`${sheetPart} has more than one drawing`);
     let part = links.length ? targetOf(zip, sheetPart, links[0].target) : '';
@@ -1499,17 +1513,19 @@ export async function verifyDrawingStage(base: Uint8Array, bytes: Uint8Array, op
   }
   for (const x of gone) if (overrides.has(x)) fail('V1', `the removed part ${x} still has a content type`);
   for (const n of sheets) {
-    // ----- V2: a sheet may only have got its <drawing> element -----
+    // ----- V2: a sheet may only have got its <drawing> element and its sparklines -----
     const { part } = worksheetOf(pa, n);
     const [ea, eb] = [a.get(part), b.get(part)];
     if (!ea || !eb) return fail('V1', `the part ${part} is missing`);
     if (ea.crc !== eb.crc) {
-      const [was, now] = [await readEntry(a, ea, onYield), await readEntry(b, eb, onYield)];
+      let [was, now] = [await readEntry(a, ea, onYield), await readEntry(b, eb, onYield)];
+      const sparks = ops.flatMap(({ sheet, op }) => (sheet === n && op.t === 'sparks' ? [op] : []));
+      if (sparks.length) ({ was, now } = await verifySparks(was, now, part, sparks, onYield));
       const L = await sheetLayout(now, part, onYield);
       const at = sheetTailStart(L);
       const tail = partSliceText(now, at, now.length, part);
       const without = tail.replace(new RegExp(`<${L.P}drawing xmlns:r="[^"]*" r:id="[^"]*"/>`), '');
-      if (without === tail || !Buffer.concat([now.subarray(0, at), Buffer.from(without, 'utf8')]).equals(was)) fail('V2', `${part} changed outside its drawing`);
+      if (!(sparks.length && now.equals(was)) && (without === tail || !Buffer.concat([now.subarray(0, at), Buffer.from(without, 'utf8')]).equals(was))) fail('V2', `${part} changed outside its drawing`);
     }
     // ----- V3: the drawing read back -----
     const read = async (z: ZipPackage): Promise<DrawItem[]> => {
@@ -1518,7 +1534,7 @@ export async function verifyDrawingStage(base: Uint8Array, bytes: Uint8Array, op
     };
     const now = await read(b);
     let want = await read(a);
-    for (const op of ops) if (op.sheet === n) want = applyDrawOp(want, op.op);
+    for (const { sheet, op } of ops) if (sheet === n && op.t !== 'sparks') want = applyDrawOp(want, op);
     const media = async (z: ZipPackage, { picture: p }: DrawItem): Promise<string | undefined> => {
       if (p?.data) return Buffer.from(p.data, 'base64').toString('base64');
       const e = p?.id ? z.get(p.id.slice(0, p.id.lastIndexOf('|'))) : undefined;

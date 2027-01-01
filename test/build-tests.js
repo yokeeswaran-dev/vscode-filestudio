@@ -37,6 +37,8 @@ const VIEWER_EXPORTS = [
   'pptxShapePathData',
   'pptxTextRect',
   'pptxCssGradient',
+  'chartSvg',
+  'thinChart',
 ];
 
 /** Appends the test exports (and a setter for the module's grid state `G`) to media/viewer.js; stubs DOMPurify. */

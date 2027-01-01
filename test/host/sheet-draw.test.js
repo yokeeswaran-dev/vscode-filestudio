@@ -9,7 +9,7 @@ const path = require('node:path');
 const ExcelJS = require('exceljs');
 const JSZip = require('jszip');
 
-const { T, host, extensionUri, token, writeTmp, lastOf, waitFor } = require('./load-host');
+const { vscode, T, host, extensionUri, token, writeTmp, lastOf, callsOf, waitFor } = require('./load-host');
 
 const OBJECTS = fs.readFileSync(path.join(__dirname, '..', 'samples', 'xlsx-save', 'objects.xlsx'));
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -222,3 +222,62 @@ for (const [name, prefix] of [['openpyxl (no prefix)', undefined], ['another pre
     assert.equal(saved.items[1].from.r, 20);
   });
 }
+
+test('sparklines: insert, a changed number, undo, save, reopen without a question, clear; a wrong message is refused', async () => {
+  const o = await openBook(await tableBytes());
+  rows(o.panel);
+  await quiet();
+  const msg = await next(o.panel, async () => assert.equal((await edit(o, { t: 'addSparks', spark: 'column', data: 'B2:B4', at: 'D1' })).accepted, true));
+  assert.deepEqual([msg.items, msg.sparks.map((s) => [s.r, s.c, s.type, s.v])], [[], [[0, 3, 'column', [10, 11, 12]]]]);
+  const typed = await next(o.panel, () => edit(o, null, { kind: 'setCells', sheetId: 's1', cells: [[1, 1, '77']] }));
+  assert.deepEqual(typed.sparks[0].v, [77, 11, 12]);
+  assert.deepEqual((await next(o.panel, () => o.events.at(-1).undo())).sparks, msg.sparks);
+  assert.equal((await next(o.panel, () => o.events.at(-2).undo())).sparks, undefined);
+  await next(o.panel, () => o.events.at(-2).redo());
+  assert.match((await edit(o, { t: 'addSparks', spark: 'line', data: 'B2:B4', at: 'D1:E9' })).reason, /one row or one column/);
+  await o.provider.saveCustomDocument(o.doc, token);
+  const again = await openBook(fs.readFileSync(o.uri.fsPath));
+  assert.deepEqual((await next(again.panel, () => rows(again.panel))).sparks, msg.sparks);
+  // Sparklines are drawn from the cells: an edit makes nothing in the file out of date, so nobody is asked.
+  assert.equal(lastOf(again.panel, 'init').editState.banner ?? undefined, undefined);
+  assert.equal((await edit(again, null, { kind: 'setCells', sheetId: 's1', cells: [[1, 1, '5']] })).accepted, true);
+  assert.match((await edit(again, null, { kind: 'insertRows', sheetId: 's1', at: 0, count: 1 })).reason, /sparklines/);
+  assert.equal((await next(again.panel, () => edit(again, { t: 'clearSparks', range: { r0: 0, c0: 3, r1: 0, c1: 3 } }))).sparks, undefined);
+  await again.provider.saveCustomDocument(again.doc, token);
+  const zip = await JSZip.loadAsync(fs.readFileSync(again.uri.fsPath));
+  assert.ok(!(await zip.file('xl/worksheets/sheet1.xml').async('string')).includes('sparkline'));
+  const parse = (op) => host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 0, intent: { kind: 'drawing', sheetId: 's1', op } }, 'sheet').ok;
+  assert.equal(parse({ t: 'addSparks', spark: 'line', data: 'A1', at: 'B1' }), true);
+  for (const op of [
+    { t: 'addSparks', spark: 'pie', data: 'A1', at: 'B1' },
+    { t: 'addSparks', spark: 'line', data: 5, at: 'B1' },
+    { t: 'addSparks', spark: 'line', data: 'A'.repeat(1001), at: 'B1' },
+    { t: 'clearSparks', range: { r0: 0, c0: 0, r1: 2_000_000, c1: 0 } },
+    { t: 'sparks', clear: range },
+  ]) assert.equal(parse(op), false, JSON.stringify(op).slice(0, 80));
+});
+
+test('a chart is saved as a picture where the user says, never over an open file; only a PNG from a sheet view is taken', async () => {
+  const o = await openBook(OBJECTS);
+  const answer = path.join(path.dirname(o.uri.fsPath), `chart-${id}`);
+  T.saveDialog.answer = () => vscode.Uri.file(answer);
+  const before = fs.readFileSync(o.uri.fsPath);
+  const dialogs = () => callsOf('saveDialog');
+  o.panel.send({ type: 'saveChart', name: ' Sales: 1/2. ', data: PNG });
+  await waitFor(() => fs.existsSync(`${answer}.png`), 5000, 'the file');
+  assert.equal(path.basename(dialogs()[0][1]), 'Sales- 1-2.png');
+  await waitFor(() => fs.readFileSync(`${answer}.png`).equals(Buffer.from(PNG, 'base64')), 5000, 'its bytes');
+  // Not a PNG: no dialog.
+  o.panel.send({ type: 'saveChart', name: 'x', data: Buffer.from('<svg/>').toString('base64') });
+  await quiet();
+  assert.equal(dialogs().length, 1);
+  T.saveDialog.answer = () => undefined;
+  o.panel.send({ type: 'saveChart', name: '..', data: PNG });
+  await waitFor(() => dialogs().length === 2, 5000, 'the dialog');
+  assert.equal(path.basename(dialogs()[1][1]), 'Chart.png');
+  assert.ok(fs.readFileSync(o.uri.fsPath).equals(before), 'the workbook is not touched');
+  const msg = { type: 'saveChart', name: 'a', data: PNG };
+  assert.deepEqual(host.parseWebviewMessage({ ...msg, extra: 1 }, 'sheet'), msg);
+  for (const bad of [{ ...msg, name: 1 }, { ...msg, data: '' }, { ...msg, data: 5 }]) assert.equal(host.parseWebviewMessage(bad, 'sheet'), undefined);
+  for (const kind of ['csv', 'markdown', 'pdf']) assert.equal(host.parseWebviewMessage(msg, kind), undefined);
+});

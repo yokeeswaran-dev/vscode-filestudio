@@ -38,7 +38,7 @@ function drawHost(build, opts = {}) {
     }
     const model = S.workbookToModel(await S.loadWorkbook(bytes));
     model.structureFacts = { lossy: [], positionContent: new Map(), filterColumns: new Map() };
-    model.setLoadedDrawings(await S.loadDrawings(bytes));
+    model.setLoadedDrawings({ ...(await S.loadDrawings(bytes)), sparks: await S.loadSparks(bytes) });
     host.bytes = bytes;
     for (const op of opts.ops ?? []) S.applyEdit(model, S.planEdit(model, { kind: 'drawing', sheetId: 's1', op }));
     return model;
@@ -65,7 +65,7 @@ function drawHost(build, opts = {}) {
         media[it.picture.id] = await S.pictureUri(host.bytes, it.picture);
         sentMedia.add(it.picture.id);
       }
-      return { type: 'drawings', sheetId: id, version: host.version, items: JSON.parse(JSON.stringify(items)), media };
+      return { type: 'drawings', sheetId: id, version: host.version, items: JSON.parse(JSON.stringify(items)), sparks: JSON.parse(JSON.stringify(S.sparkViews(model, id))), media };
     },
     change(model, change) {
       host.version++;
@@ -316,7 +316,7 @@ H.suite('sheet: pictures and charts', ({ test }) => {
       const g = H.grid(view);
       await g.goto('B2');
       await click(view, 'Insert picture or chart');
-      assert.deepEqual(await labels(view), ['Picture…', 'Column chart', 'Bar chart', 'Line chart', 'Area chart', 'Pie chart', 'Doughnut chart', 'Scatter chart']);
+      assert.deepEqual(await labels(view), ['Picture…', 'Column chart', 'Bar chart', 'Line chart', 'Area chart', 'Pie chart', 'Doughnut chart', 'Scatter chart', 'Sparklines']);
       await pick(view, 'Line chart');
       await chartDrawn(view, /North/);
       await view.settle();
@@ -330,7 +330,7 @@ H.suite('sheet: pictures and charts', ({ test }) => {
         await view.settle();
       };
       await menu();
-      assert.deepEqual(await labels(view), ['Chart type', 'Data range…', 'Chart title…', 'Legend', 'Alternative text…', 'Delete chart']);
+      assert.deepEqual(await labels(view), ['Chart type', 'Data range…', 'Chart title…', 'Legend', 'Alternative text…', 'Save as picture…', 'Delete chart']);
       await pick(view, 'Chart type');
       await pick(view, 'Pie');
       await view.settle();
@@ -505,6 +505,144 @@ H.suite('sheet: pictures and charts', ({ test }) => {
       await (await drag(view, from, { x: from.x + 70, y: from.y }))();
       near((await shown(view))[0].left, pic.left + 70);
       assert.equal(host.edits.length, 1);
+    });
+  });
+
+  const SPARKS = [
+    { t: 'addSparks', spark: 'line', data: 'B2:C4', at: 'D2:D4' },
+    { t: 'addSparks', spark: 'column', data: 'B2:C2', at: 'E2' },
+    { t: 'addSparks', spark: 'stacked', data: 'B2:C2', at: 'F2' },
+  ];
+  test('D13 sparklines are drawn in their cells, follow the numbers, scroll and zoom; a click there goes to the cell', (h) => {
+    const host = drawHost(table, { ops: SPARKS });
+    return h.use(host, { theme: 'dark' }, async (view) => {
+      await view.settle();
+      const g = H.grid(view);
+      const list = await shown(view);
+      assert.deepEqual(list.map((s) => s.alt), ['Line sparkline: 2 numbers, from 10 to 20', 'Line sparkline: 2 numbers, from 11 to 21', 'Line sparkline: 2 numbers, from 12 to 22', 'Column sparkline: 2 numbers, from 10 to 20', 'Win/loss sparkline: 2 numbers, from 10 to 20']);
+      for (const s of list) {
+        assert.ok(s.ok && !s.chart, s.alt);
+        assert.match(s.svg, /<(path d="M|rect )/);
+        assert.doesNotMatch(s.svg, /NaN|undefined|Infinity/);
+      }
+      assert.ok(list[1].y > list[0].y && Math.abs(list[1].x - list[0].x) < 1, 'one below the other');
+      assert.ok(list[3].x > list[0].x + list[0].w - 2, 'in the next column');
+      // The dark blue of Excel is not readable on the dark page.
+      const stroke = /stroke="(#\w{6})"/.exec(list[0].svg)[1];
+      assert.ok([1, 3, 5].reduce((n, i) => n + parseInt(stroke.slice(i, i + 2), 16), 0) > 300, stroke);
+      await view.page.mouse.click(list[0].left + list[0].w / 2, list[0].top + list[0].h / 2);
+      await view.settle();
+      assert.equal(await g.nameBox(), 'D2');
+      assert.equal(await frame(view), null, 'a sparkline is not an object to move');
+      await g.goto('B2');
+      await view.page.keyboard.type('50');
+      await view.page.keyboard.press('Enter');
+      await view.page.waitForFunction(() => [...document.querySelectorAll('.fv-img')].some((e) => e.alt === 'Line sparkline: 2 numbers, from 20 to 50'), { timeout: 10000 });
+      const before = (await shown(view))[0];
+      await view.page.evaluate(() => document.querySelector('.fv-scroller').dispatchEvent(new WheelEvent('wheel', { deltaY: -100, ctrlKey: true, bubbles: true, cancelable: true })));
+      await view.settle();
+      const after = (await shown(view))[0];
+      assert.ok(after.w > before.w && after.ok, 'the picture grows with the cell');
+    });
+  });
+
+  test('D16 Save as picture: the chart as a PNG in twice its size on white, also from the dark theme', (h) => {
+    const host = drawHost(table, { ops: [CHART, PIC] });
+    host.saved = [];
+    const { receive } = host;
+    host.receive = (msg) => (msg.type === 'saveChart' ? (host.saved.push(msg), []) : receive(msg));
+    return h.use(host, { theme: 'dark' }, async (view) => {
+      await chartDrawn(view, /North/);
+      const c = (await shown(view)).find((x) => x.chart);
+      await view.page.mouse.click(c.left + 30, c.top + 30, { button: 'right' });
+      await view.settle();
+      await pick(view, 'Save as picture…');
+      const until = Date.now() + 10000;
+      while (!host.saved.length && Date.now() < until) await view.settle();
+      assert.equal(host.saved[0].name, 'Chart 1');
+      assert.match(await status(view), /Choose where to save/);
+      const got = await view.eval(async (data) => {
+        const img = new Image();
+        img.src = `data:image/png;base64,${data}`;
+        await img.decode();
+        const canvas = document.createElement('canvas');
+        [canvas.width, canvas.height] = [img.width, img.height];
+        const g = canvas.getContext('2d');
+        g.drawImage(img, 0, 0);
+        const px = g.getImageData(0, 0, img.width, img.height).data;
+        const colours = new Set();
+        for (let i = 0; i < px.length; i += 4) colours.add((px[i] << 16) | (px[i + 1] << 8) | px[i + 2]);
+        return { w: img.width, h: img.height, corner: [...px.slice(0, 4)], colours: colours.size };
+      }, host.saved[0].data);
+      near(got.w, c.w * 2, 4);
+      near(got.h, c.h * 2, 4);
+      assert.deepEqual(got.corner, [255, 255, 255, 255]);
+      assert.ok(got.colours > 10, 'the chart is in it');
+      // A picture of the sheet has no such entry.
+      await view.page.keyboard.press('Escape');
+      const p = (await shown(view)).find((x) => !x.chart);
+      await view.page.mouse.click(p.left + 30, p.top + 30, { button: 'right' });
+      await view.settle();
+      assert.ok(!(await labels(view)).includes('Save as picture…'));
+    });
+  });
+
+  test('D15 sparklines look like in Excel: equal numbers, the highest point before the first one', (h) => {
+    const wb = new ExcelJS.Workbook();
+    wb.addWorksheet('Data').addRows([[4, 4, 4], [9, 6, 5]]);
+    const group = '<x14:sparklineGroup type="column" high="1" first="1"><x14:colorSeries rgb="FF0000FF"/><x14:colorFirst rgb="FF00FF00"/><x14:colorHigh rgb="FFFF0000"/><x14:sparklines><x14:sparkline><xm:f>Data!A1:C1</xm:f><xm:sqref>D1</xm:sqref></x14:sparkline><x14:sparkline><xm:f>Data!A2:C2</xm:f><xm:sqref>D2</xm:sqref></x14:sparkline></x14:sparklines></x14:sparklineGroup>';
+    const ext = `<extLst><ext xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"><x14:sparklineGroups xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main">${group}</x14:sparklineGroups></ext></extLst>`;
+    const bytes = wb.xlsx.writeBuffer().then(async (b) => {
+      const zip = await require('jszip').loadAsync(b);
+      const name = 'xl/worksheets/sheet1.xml';
+      zip.file(name, (await zip.file(name).async('string')).replace('</worksheet>', `${ext}</worksheet>`));
+      return new Uint8Array(await zip.generateAsync({ type: 'uint8array' }));
+    });
+    return h.use(drawHost(bytes), {}, async (view) => {
+      await view.settle();
+      const [same, other] = (await shown(view)).map((s) => [...s.svg.matchAll(/<rect [^>]*height="([\d.]+)" fill="([^"]+)"/g)].map((m) => [Number(m[1]), m[2]]));
+      assert.ok(same.length === 3 && same.every(([h1]) => h1 > 8), JSON.stringify(same));
+      assert.deepEqual(other.map(([, c]) => c), ['#FF0000', '#0000FF', '#0000FF']);
+    });
+  });
+
+  test('D14 insert sparklines with the menu and its dialog, refusals, clear, undo', (h) => {
+    const host = drawHost(table);
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const open = async (kind) => {
+        await click(view, 'Insert picture or chart');
+        await pick(view, 'Sparklines');
+        await view.settle();
+        assert.deepEqual(await labels(view), ['Line…', 'Column…', 'Win/loss…', 'Clear sparklines']);
+        await pick(view, kind);
+        await view.settle();
+      };
+      const fields = () => view.eval(() => [...document.querySelectorAll('.fv-dialog input')].map((e) => [e.getAttribute('aria-label'), e.value]));
+      const set = async (...texts) => {
+        await view.eval((t) => document.querySelectorAll('.fv-dialog input').forEach((e, i) => { e.value = t[i]; }), texts);
+        await view.page.keyboard.press('Enter');
+        await view.settle();
+      };
+      await g.goto('B2:C4');
+      await open('Column…');
+      assert.deepEqual(await fields(), [['Cells with the numbers', 'B2:C4'], ['Cells for the sparklines', 'D2:D4']]);
+      await set('B2:C4', 'D2:D5');
+      assert.match(await status(view), /as many as the rows or the columns/);
+      assert.equal((await shown(view)).length, 0);
+      await open('Line…');
+      await set('B2:C4', '');
+      assert.match(await view.eval(() => document.querySelector('.fv-dialog .fv-size-note').textContent), /both ranges/);
+      await set('B2:C4', 'D2:D4');
+      assert.deepEqual(host.edits.at(-1).op, { t: 'addSparks', spark: 'line', data: 'B2:C4', at: 'D2:D4' });
+      assert.equal((await shown(view)).length, 3);
+      assert.match(await status(view), /Inserted the sparklines/);
+      await g.goto('D3');
+      await open('Clear sparklines');
+      assert.deepEqual((await shown(view)).map((s) => s.alt), ['Line sparkline: 2 numbers, from 10 to 20', 'Line sparkline: 2 numbers, from 12 to 22']);
+      await view.push(...(await host.undo()));
+      await view.settle();
+      assert.equal((await shown(view)).length, 3);
     });
   });
 });

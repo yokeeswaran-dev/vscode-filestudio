@@ -1936,6 +1936,10 @@ function buildLayout(view) {
     usedR = Math.max(usedR, to.r + 1);
     usedC = Math.max(usedC, to.c + 1);
   }
+  for (const s of sparksOf(view)) {
+    usedR = Math.max(usedR, s.r + 1);
+    usedC = Math.max(usedC, s.c + 1);
+  }
   usedR = Math.max(usedR, sm.frozen.rows + 1, view.ext.r + 1);
   usedC = Math.max(usedC, sm.frozen.cols + 1, view.ext.c + 1);
   const nRows = Math.min(view.maxR, usedR + Math.ceil(PAD_ROWS / z));
@@ -2243,6 +2247,12 @@ function applyLayout(view) {
 function computeImageRects(view, L) {
   /** @type {GridImage[]} */
   const out = [];
+  for (const spark of sparksOf(view)) {
+    const m = cellArea(view, spark.r, spark.c);
+    const [x, y] = [L.colLeft[m.c0], L.rowTop[m.r0]];
+    const [w, hh] = [L.colLeft[Math.min(m.c1 + 1, L.nCols)] - x, L.rowTop[Math.min(m.r1 + 1, L.nRows)] - y];
+    if (w > 1 && hh > 1) out.push({ x: L.hdrW + x, y: L.hdrH + y, w: w - 1, h: hh - 1, src: '', spark });
+  }
   const items = drawItems(view);
   for (const im of items ?? view.meta.images) {
     const item = items ? /** @type {DrawView} */ (im) : undefined;
@@ -3713,7 +3723,7 @@ function renderPaneImages(p, view, L, region) {
       else el.removeAttribute('src');
       el.draggable = false;
     }
-    const alt = im.item ? objectName(im.item) : '';
+    const alt = im.item ? objectName(im.item) : im.spark ? sparkName(im.spark) : '';
     if (el.alt !== alt) el.alt = alt;
     setCss(el, objectCss(im, p, L.rtl));
     setCls(el, im.item?.chart ? 'fv-img fv-chart' : 'fv-img');
@@ -12173,7 +12183,8 @@ function openBorderMenu(view, btn) {
 /** @typedef {import('../src/renderers/sheet').DrawIntent} DrawIntent */
 /** @typedef {import('../src/renderers/sheet').DrawPlace} DrawPlace */
 /** @typedef {{ x: number, y: number, w: number, h: number }} ObjBox content coordinates */
-/** @typedef {ObjBox & { src: string, item?: DrawView }} GridImage */
+/** @typedef {import('../src/renderers/sheet').SparkView} SparkView */
+/** @typedef {ObjBox & { src: string, item?: DrawView, spark?: SparkView, dark?: boolean }} GridImage */
 /** @typedef {{ key: string, mode: string, from: ObjBox, x: number, y: number, moved: boolean }} ObjDrag `mode`: 'move' or the edges ('nw', 'e', ...) */
 /** @typedef {{ chart: unknown, w: number, h: number, dark: boolean, src: string }} ChartPicture */
 
@@ -12196,6 +12207,8 @@ const drawings = {
   media: new Map(),
   /** The drawn charts by sheet and key. @type {Map<string, ChartPicture>} */
   charts: new Map(),
+  /** The sparklines of each sheet. @type {Map<string, SparkView[]>} */
+  sparks: new Map(),
   /** Charts to draw. @type {Map<string, { chart: unknown, w: number, h: number }>} */
   queue: new Map(),
   busy: false,
@@ -12211,7 +12224,7 @@ const drawings = {
 
 function resetDrawings() {
   sendNudge.cancel();
-  for (const map of [drawings.sheets, drawings.media, drawings.charts, drawings.queue]) map.clear();
+  for (const map of [drawings.sheets, drawings.sparks, drawings.media, drawings.charts, drawings.queue]) map.clear();
   drawings.selected = null;
   drawings.nudged = drawings.inserting = false;
 }
@@ -12236,6 +12249,7 @@ function onDrawings(msg) {
     if (was && JSON.stringify(was) === JSON.stringify(item.chart)) item.chart = was;
   }
   drawings.sheets.set(msg.sheetId, msg.items);
+  drawings.sparks.set(msg.sheetId, msg.sparks ?? []);
   for (const key of old.keys()) if (!msg.items.some((d) => d.key === key)) drawings.charts.delete(`${msg.sheetId} ${key}`);
   const view = g.views.get(index);
   if (!view) return;
@@ -12245,7 +12259,7 @@ function onDrawings(msg) {
   }
   const L = view.L;
   if (!L) return;
-  if (msg.items.some((d) => (d.to ?? d.from ?? { r: 0 }).r >= L.nRows || (d.to ?? d.from ?? { c: 0 }).c >= L.nCols)) {
+  if (msg.sparks?.some((s) => s.r >= L.nRows || s.c >= L.nCols) || msg.items.some((d) => (d.to ?? d.from ?? { r: 0 }).r >= L.nRows || (d.to ?? d.from ?? { c: 0 }).c >= L.nCols)) {
     const [top, left] = [virtualScrollTop(), g.dom.scroller.scrollLeft];
     view.L = null;
     applyLayout(view);
@@ -12276,6 +12290,83 @@ function objectCard(text, w, hh) {
 /** @param {string} svg */
 const svgUri = (svg) => `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 
+/** The sparklines of a sheet. @param {SheetView} view */
+function sparksOf(view) {
+  return drawings.sparks.get(view.meta.id ?? '') ?? [];
+}
+
+/** Count, lowest and highest of the numbers, and where the first and the last one are. @param {(number | null)[]} v */
+function sparkFacts(v) {
+  const out = { n: 0, lo: Infinity, hi: -Infinity, first: -1, last: -1 };
+  v.forEach((x, i) => {
+    if (x === null) return;
+    out.n++;
+    out.lo = Math.min(out.lo, x);
+    out.hi = Math.max(out.hi, x);
+    if (out.first < 0) out.first = i;
+    out.last = i;
+  });
+  return out;
+}
+
+/** @param {SparkView} s */
+function sparkName(s) {
+  const { n, lo, hi } = sparkFacts(s.v);
+  return `${{ line: 'Line', column: 'Column', stacked: 'Win/loss' }[s.type]} sparkline: ${n} ${n === 1 ? 'number' : 'numbers'}, from ${lo} to ${hi}`;
+}
+
+/** A sparkline as a picture of its cell. @param {SparkView} s @param {number} w @param {number} hh @param {number} z @param {boolean} dark */
+function sparkSvg(s, w, hh, z, dark) {
+  const v = s.rtl ? [...s.v].reverse() : s.v;
+  const n = v.length;
+  const padX = Math.min(4 * z, w / 6);
+  const padY = Math.min(3 * z, hh / 6);
+  const [iw, ih] = [w - 2 * padX, hh - 2 * padY];
+  // Like the text of a cell, the colours of the file are made readable on the dark page.
+  const colors = dark ? Object.fromEntries(Object.entries(s.colors).map(([k, c]) => [k, readableOnDark(c)])) : s.colors;
+  const at = (/** @type {number} */ x) => Math.round(x * 100) / 100;
+  const facts = sparkFacts(v);
+  /** The colour of a point of its own. @param {number} i */
+  const special = (i) => {
+    const x = /** @type {number} */ (v[i]);
+    return (x === facts.hi && colors.High) || (x === facts.lo && colors.Low) || (i === (s.rtl ? facts.last : facts.first) && colors.First)
+      || (i === (s.rtl ? facts.first : facts.last) && colors.Last) || (x < 0 && colors.Negative) || '';
+  };
+  let [lo, hi] = s.type === 'stacked' ? [-1, 1] : [s.min, s.max];
+  if (lo === hi) [lo, hi] = [Math.min(lo, 0), Math.max(hi, 0)]; // equal numbers: full columns and a line at the top, like Excel
+  const y = (/** @type {number} */ x) => at(padY + ih * (hi > lo ? clamp((hi - x) / (hi - lo), 0, 1) : 0.5));
+  let body = '';
+  if (s.type === 'line') {
+    const x = (/** @type {number} */ i) => at(padX + (iw * (i + 0.5)) / n);
+    let path = '';
+    let pen = false;
+    v.forEach((k, i) => {
+      if (k === null) pen = pen && !!s.span;
+      else {
+        path += `${pen ? 'L' : 'M'}${x(i)} ${y(k)}`;
+        pen = true;
+      }
+    });
+    body += `<path d="${path}" fill="none" stroke="${colors.Series}" stroke-width="${at((s.weight * z * 4) / 3)}" stroke-linejoin="round" stroke-linecap="round"/>`;
+    v.forEach((k, i) => {
+      const color = k === null ? '' : special(i) || colors.Markers || (facts.n === 1 ? colors.Series : '');
+      if (color && k !== null) body += `<circle cx="${x(i)}" cy="${y(k)}" r="${at(Math.max(2, s.weight * 1.6) * z)}" fill="${color}"/>`;
+    });
+  } else {
+    const step = iw / n;
+    const zero = s.type === 'stacked' ? 0 : clamp(0, lo, hi);
+    v.forEach((k, i) => {
+      if (!k) return;
+      const top = s.type === 'stacked' ? Math.sign(k) : k;
+      const [a, b] = [y(top), y(zero)];
+      const tall = Math.max(1, Math.abs(b - a));
+      body += `<rect x="${at(padX + step * i + step * 0.15)}" y="${at(top >= zero ? b - tall : b)}" width="${at(Math.max(0.5, step * 0.7))}" height="${at(tall)}" fill="${special(i) || colors.Series}"/>`;
+    });
+  }
+  if (colors.Axis && lo <= 0 && hi >= 0) body += `<path d="M${at(padX)} ${y(0)}H${at(w - padX)}" stroke="${colors.Axis}" stroke-width="1"/>`;
+  return svgUri(`<svg xmlns="http://www.w3.org/2000/svg" width="${at(w)}" height="${at(hh)}">${body}</svg>`);
+}
+
 /** What to say for an object without its own description. @param {DrawView} item */
 function objectName(item) {
   if (item.kind === 'picture') return item.alt || item.name || 'Picture';
@@ -12286,6 +12377,7 @@ function objectName(item) {
 /** The picture of an object; a chart that is not drawn yet is queued. @param {SheetView} view @param {GridImage} im */
 function objectSrc(view, im) {
   const { item } = im;
+  if (im.spark && (!im.src || im.dark !== !!G?.dark)) Object.assign(im, { dark: !!G?.dark, src: sparkSvg(im.spark, im.w, im.h, view.zoom / 100, !!G?.dark) });
   if (!item) return im.src;
   const z = view.zoom / 100;
   const w = Math.max(1, Math.round(im.w / z));
@@ -12337,8 +12429,112 @@ async function drawCharts() {
   if (G && drawings.queue.size) void drawCharts(); // another file was opened meanwhile
 }
 
+/**
+ * A chart with far more points than pixels, with the points that make its picture: 45,000 bars took 2.6 s and made a picture of 10 MB.
+ * @param {any} el @param {string} kind @param {number} w @param {number} hh
+ */
+function thinChart(el, kind, w, hh) {
+  const num = (/** @type {unknown} */ v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  if (kind === 'scatter') {
+    const SAME = 3; // px: the dots are 8 px wide
+    const xs = Array.isArray(el.xs) ? el.xs : el.data.slice(1).map(() => el.data[0]);
+    const ys = el.data.slice(1);
+    if (!ys.some((/** @type {unknown[]} */ y) => y.length > 2000)) return el;
+    /** @param {unknown[][]} lists @param {number} size px */
+    const scale = (lists, size) => {
+      let [lo, hi] = [Infinity, -Infinity];
+      for (const list of lists) for (const v of list) if (num(v) !== null) [lo, hi] = [Math.min(lo, Number(v)), Math.max(hi, Number(v))];
+      return (/** @type {number} */ v) => (hi > lo ? Math.floor(((v - lo) / (hi - lo)) * (size / SAME)) : 0);
+    };
+    const [toX, toY] = [scale(xs, w), scale(ys, hh)];
+    const kept = ys.map((/** @type {unknown[]} */ y, /** @type {number} */ i) => {
+      const seen = new Set();
+      const keep = new Set();
+      // A line also keeps the first, lowest, highest and last point of each piece over one place, and its gaps.
+      let [from, lo, hi, place] = [-1, -1, -1, NaN];
+      const piece = (/** @type {number} */ end) => {
+        if (el.lines?.[i] && from >= 0) for (const k of [from, lo, hi, end]) keep.add(k);
+        from = -1;
+      };
+      for (let k = 0; k < y.length; k++) {
+        const [a, b] = [num(xs[i]?.[k]), num(y[k])];
+        if (a === null || b === null) {
+          piece(k - 1);
+          if (el.lines?.[i] && num(y[k - 1]) !== null) keep.add(k);
+          continue;
+        }
+        const at = toX(a);
+        const spot = `${at} ${toY(b)}`;
+        if (!seen.has(spot)) keep.add(k);
+        seen.add(spot);
+        if (from < 0 || at !== place) {
+          piece(k - 1);
+          [from, lo, hi, place] = [k, k, k, at];
+        }
+        if (b < Number(y[lo])) lo = k;
+        if (b > Number(y[hi])) hi = k;
+      }
+      piece(y.length - 1);
+      return [...keep].sort((a, b) => a - b);
+    });
+    return {
+      ...el,
+      xs: kept.map((/** @type {number[]} */ keep, /** @type {number} */ i) => keep.map((k) => xs[i]?.[k] ?? null)),
+      data: [el.data[0], ...kept.map((/** @type {number[]} */ keep, /** @type {number} */ i) => keep.map((k) => ys[i][k]))],
+    };
+  }
+  /** @type {(number | null)[][]} */
+  const rows = el.data.map((/** @type {any} */ s) => s.values.map((/** @type {any} */ v) => num(v?.y)));
+  const n = Math.max(0, ...rows.map((r) => r.length));
+  const names = pptxChartCategories(el.data);
+  const point = (/** @type {number | null} */ y, /** @type {number} */ k) => ({ x: String(k), y });
+  if (kind === 'pie' || kind === 'doughnut') {
+    if (n <= 1000) return el;
+    // Slices that are too thin to see are drawn as one.
+    const thin = rows[0].reduce((/** @type {number} */ sum, v) => sum + Math.max(0, v ?? 0), 0) / 720;
+    /** @type {{ k: number, y: number }[]} */
+    const slices = [];
+    rows[0].forEach((v, k) => {
+      const last = slices[slices.length - 1];
+      const y = Math.max(0, v ?? 0);
+      if (last && last.y < thin && y < thin) last.y += y;
+      else slices.push({ k, y });
+    });
+    return {
+      ...el,
+      colors: slices.map(({ k }) => el.colors?.[k] ?? el.colors?.[k % 6]),
+      data: [{ ...el.data[0], values: slices.map(({ y }, j) => point(y, j)), xlabels: Object.fromEntries(slices.map(({ k }, j) => [j, names[k] ?? ''])) }],
+    };
+  }
+  const buckets = Math.ceil(Math.max(w, hh));
+  if (n <= buckets * 4) return el;
+  const stacked = /tacked$/.test(String(el.grouping ?? ''));
+  // Stacked values belong together: every series keeps the same points.
+  const sums = stacked ? Array.from({ length: n }, (_, k) => rows.reduce((sum, r) => sum + (r[k] ?? 0), 0)) : [];
+  /** The lowest and the highest point of every bucket, in their order. @param {(number | null)[]} list @param {boolean} bars */
+  const ends = (list, bars) => Array.from({ length: buckets }, (_, b) => {
+    const [from, to] = [Math.floor((b * n) / buckets), Math.floor(((b + 1) * n) / buckets)];
+    let [lo, hi] = [-1, -1];
+    for (let k = from; k < to; k++) {
+      const v = list[k] ?? null;
+      if (v === null) continue;
+      if (lo < 0 || v < Number(list[lo])) lo = k;
+      if (hi < 0 || v > Number(list[hi])) hi = k;
+    }
+    // Bars cover each other: what is seen is the longest one on each side of zero.
+    if (bars && lo >= 0 && Number(list[lo]) >= 0) lo = hi;
+    if (bars && hi >= 0 && Number(list[hi]) <= 0) hi = lo;
+    return lo < 0 ? [from, from] : lo < hi ? [lo, hi] : [hi, lo];
+  }).flat();
+  const isBar = (/** @type {number} */ i) => (pptxChartKind({ chartType: el.seriesTypes?.[i] }) || kind) === 'bar';
+  const same = stacked ? ends(sums, isBar(0)) : undefined;
+  const xlabels = Object.fromEntries(Array.from({ length: buckets * 2 }, (_, j) => [j, names[Math.floor((j * n) / (buckets * 2))] ?? '']));
+  return { ...el, data: el.data.map((/** @type {any} */ s, /** @type {number} */ i) => ({ ...s, values: (same ?? ends(rows[i], isBar(i))).map((k, j) => point(rows[i][k] ?? null, j)), xlabels })) };
+}
+
 /** @param {typeof import('echarts')} echarts @param {any} el @param {string} kind @param {number} w @param {number} hh @param {boolean} dark */
 function chartSvg(echarts, el, kind, w, hh, dark) {
+  el = thinChart(el, kind, w, hh);
   const option = pptxChartOption(/** @type {any} */ ({ el, kind, dark, width: w, height: hh }));
   option.textStyle.fontFamily = PPTX_SANS_FALLBACK.replace(/"/g, "'"); // echarts writes it into an attribute as it is
   // A worksheet's scatter series each have their own X values, and can be joined by lines.
@@ -12656,9 +12852,37 @@ function openObjectMenu(view, item, x, y) {
     );
   }
   items.push({ label: 'Alternative text…', icon: TOOL_ICONS.rename, title: 'A description for people who cannot see it.', run: () => ask('Alternative text', item.kind === 'chart' ? 'Description of the chart' : 'Description of the picture', item.alt, (text) => ({ t: 'alt', key, text })) });
+  if (item.kind === 'chart' && pptxChartKind(/** @type {any} */ (item.chart))) items.push({ label: 'Save as picture…', icon: TOOL_ICONS.picture, title: 'Saves the chart as a PNG file.', run: () => void saveChart(view, key) });
   if (item.kind === 'picture' && item.src && !item.crop && !item.rot) items.push({ label: 'Original size', icon: TOOL_ICONS.fitWidth, run: () => void originalSize(view, key) });
   items.push({ label: item.kind === 'chart' ? 'Delete chart' : 'Delete picture', icon: TOOL_ICONS.trash, hint: 'Delete', run: () => sendObject({ t: 'delete', key }) });
   showMenu(items, { label: item.kind === 'chart' ? 'Chart menu' : 'Picture menu', ...at });
+}
+
+/** Sends a chart as a PNG in twice its size, on white like a page; the host asks where to save it. @param {SheetView} view @param {string} key */
+async function saveChart(view, key) {
+  const im = view.images.find((x) => x.item?.key === key);
+  const item = im?.item;
+  if (!im || !item) return;
+  const z = view.zoom / 100;
+  const [w, hh] = [Math.max(1, Math.round(im.w / z)), Math.max(1, Math.round(im.h / z))];
+  const scale = Math.min(2, 8000 / w, 8000 / hh, Math.sqrt(24e6 / (w * hh)));
+  try {
+    const el = /** @type {any} */ (item.chart);
+    const img = new Image();
+    img.src = chartSvg(await pptxLoadEcharts(), el, pptxChartKind(el), w, hh, false);
+    await img.decode();
+    const canvas = document.createElement('canvas');
+    [canvas.width, canvas.height] = [Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(hh * scale))];
+    const context = /** @type {CanvasRenderingContext2D} */ (canvas.getContext('2d'));
+    context.fillStyle = '#FFFFFF';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(img, 0, 0, canvas.width, canvas.height);
+    post({ type: 'saveChart', name: oneLine(item.title || item.name || 'Chart'), data: canvas.toDataURL('image/png').split(',')[1] });
+    setStatusMessage('Choose where to save the picture.', 'info');
+  } catch (err) {
+    logError('Could not make a picture of a chart', err);
+    setStatusMessage('FileStudio could not make a picture of this chart.', 'warn');
+  }
 }
 
 /** @param {SheetView} view @param {string} key */
@@ -12681,10 +12905,45 @@ async function originalSize(view, key) {
 
 // ----- insert -----
 
-/** The Insert menu of the toolbar. @param {SheetView} view @returns {(UiMenuItem | null)[]} */
-function insertEntries(view) {
+/** Is the cell of a sparkline in the last selected block? @param {SheetView} view @param {SparkView} s */
+function rangesHave(view, s) {
+  const g = view.sel.ranges[view.sel.ranges.length - 1];
+  return !!g && s.r >= g.r0 && s.r <= g.r1 && s.c >= g.c0 && s.c <= g.c1;
+}
+
+/** @param {SheetView} view */
+function clearSparks(view) {
+  const g = view.sel.ranges[view.sel.ranges.length - 1];
+  if (g) sendObject({ t: 'clearSparks', range: { r0: g.r0, c0: g.c0, r1: g.r1, c1: g.c1 } });
+}
+
+/** Asks for the numbers (the selection) and the cells of new sparklines (the next column). @param {SheetView} view @param {import('../src/renderers/sheet').SparkType} spark */
+function askSparks(view, spark) {
+  const g = view.sel.ranges[view.sel.ranges.length - 1];
+  if (!g) return;
+  const a1 = (/** @type {number} */ r, /** @type {number} */ c) => `${colName(c)}${r + 1}`;
+  const block = (/** @type {number} */ r0, /** @type {number} */ c0, /** @type {number} */ r1, /** @type {number} */ c1) => (r0 === r1 && c0 === c1 ? a1(r0, c0) : `${a1(r0, c0)}:${a1(r1, c1)}`);
+  const at = Math.min(g.c1 + 1, view.maxC - 1);
+  openFieldDialog(view, 'Sparklines', [
+    { label: 'Cells with the numbers', caption: 'Cells with the numbers', value: block(g.r0, g.c0, g.r1, g.c1) },
+    { label: 'Cells for the sparklines', caption: 'Cells for the sparklines', value: block(g.r0, at, g.r1, at) },
+  ], ([data, to]) => {
+    if (!data || !to) return 'Type both ranges.';
+    closeSizeDialog(true);
+    sendObject({ t: 'addSparks', spark, data, at: to });
+    return '';
+  });
+}
+
+/** The Insert menu of the toolbar. @param {SheetView} view @param {HTMLButtonElement} [btn] @returns {(UiMenuItem | null)[]} */
+function insertEntries(view, btn) {
   /** @type {(UiMenuItem | null)[]} */
   const items = [{ label: 'Picture…', icon: TOOL_ICONS.picture, run: () => pickPicture(view) }, null, ...CHART_KINDS.map(([type, label]) => ({ label: `${label} chart`, icon: TOOL_ICONS.chart, title: 'Draws the selected cells as a chart.', run: () => insertChart(view, type) }))];
+  items.push(null, { label: 'Sparklines', icon: TOOL_ICONS.chart, sub: true, title: 'Small charts in cells, one for each row or column of numbers.', run: () => showMenu([
+    ...(/** @type {[import('../src/renderers/sheet').SparkType, string][]} */ ([['line', 'Line…'], ['column', 'Column…'], ['stacked', 'Win/loss…']])).map(([spark, label]) => ({ label, icon: TOOL_ICONS.chart, run: () => askSparks(view, spark) })),
+    null,
+    { label: 'Clear sparklines', icon: TOOL_ICONS.trash, disabled: !sparksOf(view).some((s) => rangesHave(view, s)), title: 'Takes the sparklines out of the selected cells.', run: () => clearSparks(view) },
+  ], { label: 'Sparklines', title: 'Sparklines', cls: 'fv-tb-menu', anchor: btn }) });
   if (view.images.some((im) => im.item)) items.push(null, { label: 'Select next picture or chart', icon: TOOL_ICONS.list, hint: 'Ctrl+Alt+5', run: () => selectNextObject(1) });
   return items;
 }
@@ -12858,7 +13117,7 @@ const TOOL_ITEMS = [
   { label: 'Freeze panes', kind: 'freeze', glyph: TOOL_ICONS.freeze, menu: true, fold: 0, run: (v, b) => showMenu(freezeEntries(v), { label: 'Freeze panes', title: 'Freeze panes', cls: 'fv-tb-menu', anchor: b }) },
   { label: 'Link', keys: 'Ctrl+K', kind: 'link', glyph: TOOL_ICONS.link, fold: 0, run: (v) => openLinkDialog(v) },
   { label: 'Cell rules', kind: 'validation', glyph: TOOL_ICONS.rule, menu: true, fold: 0, run: (v, b) => showMenu(ruleEntries(v), { label: 'Cell rules', title: 'Cell rules', cls: 'fv-tb-menu', anchor: b }) },
-  { label: 'Insert picture or chart', kind: 'drawing', glyph: TOOL_ICONS.picture, menu: true, fold: 0, run: (v, b) => showMenu(insertEntries(v), { label: 'Insert picture or chart', title: 'Insert', cls: 'fv-tb-menu', anchor: b }) },
+  { label: 'Insert picture or chart', kind: 'drawing', glyph: TOOL_ICONS.picture, menu: true, fold: 0, run: (v, b) => showMenu(insertEntries(v, b), { label: 'Insert picture or chart', title: 'Insert', cls: 'fv-tb-menu', anchor: b }) },
 ];
 
 /**
@@ -13168,7 +13427,7 @@ function toolDoneText(it) {
     case 'autoSum':
       return 'Added the sum.';
     case 'drawing':
-      return { place: 'Moved.', delete: 'Deleted.', alt: 'Changed the alternative text.', chart: 'Changed the chart.', addPicture: '', addChart: '' }[it.op.t];
+      return { place: 'Moved.', delete: 'Deleted.', alt: 'Changed the alternative text.', chart: 'Changed the chart.', addPicture: '', addChart: '', addSparks: 'Inserted the sparklines.', clearSparks: 'Cleared the sparklines.' }[it.op.t];
     case 'freeze': {
       const parts = [...(it.rows ? [countOf(it.rows, 'row')] : []), ...(it.cols ? [countOf(it.cols, 'column')] : [])];
       return parts.length ? `Froze ${parts.join(' and ')}.` : 'Unfroze the panes.';

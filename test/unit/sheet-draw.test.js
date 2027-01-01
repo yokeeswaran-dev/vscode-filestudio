@@ -300,6 +300,30 @@ test('two sheets with one drawing: the objects are not edited, so the other shee
   assert.match(blocked(h, { kind: 'insertRows', sheetId: 's1', at: 0, count: 1 }), /charts that may use/, 'the ranges of the shared chart are not known');
 });
 
+test('0.2.5: two sheets with one drawing: rows and columns of them are not moved (the save failed), everything else is saved', async () => {
+  const f = await table();
+  run(f, { kind: 'sheetAdd', index: 2 });
+  for (const id of ['s1', 's2']) draw(f, { t: 'addPicture', mime: 'image/png', data: PNG, name: id, place: place(3, 5, 6, 8) }, id);
+  const zip = await JSZip.loadAsync((await save(f)).bytes);
+  const rels = 'xl/worksheets/_rels/sheet2.xml.rels';
+  zip.file(rels, (await zip.file(rels).async('string')).replace('drawing2.xml', 'drawing1.xml'));
+  const bytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array' }));
+  for (const kind of ['insertRows', 'deleteRows', 'insertCols', 'deleteCols']) {
+    for (const sheetId of ['s1', 's2']) assert.match(blocked(await open(bytes), { kind, sheetId, at: 0, count: 1 }), /^This sheet shares its pictures and charts with another sheet/, `${kind} ${sheetId}`);
+  }
+  for (const intent of [
+    { kind: 'insertRows', sheetId: 's3', at: 0, count: 1 },
+    { kind: 'sheetRename', sheetId: 's1', name: 'New' },
+    { kind: 'sheetDelete', sheetId: 's1' },
+    { kind: 'sort', sheetId: 's1', range: { r0: 1, c0: 0, r1: 4, c1: 3 }, key: 1, desc: true, header: false },
+    { kind: 'setCells', sheetId: 's1', cells: [[1, 1, '7']] },
+  ]) {
+    const g = await open(bytes);
+    run(g, intent);
+    await save(g);
+  }
+});
+
 test('an automatic title: the name of the only series, or of the first series of a pie (as Excel shows it)', async () => {
   for (const [chart, c1, title, wanted] of [['line', 1, '', 'North'], ['pie', 3, '', 'North'], ['line', 3, '', undefined], ['pie', 3, '<c:title><c:overlay val="0"/></c:title>', 'North'], ['doughnut', 3, '<c:title><c:overlay val="0"/></c:title>', 'Chart Title']]) {
     const f = await table();
