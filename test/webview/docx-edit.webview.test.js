@@ -229,6 +229,79 @@ H.suite('Word editor', ({ test }) => {
     });
   });
 
+  test('keys for a dialog that is not open yet: Tab, Enter, Escape and an input method do nothing to the text', async (h) => {
+    const build = () => X.makeDocx({ body: p(t('Alpha beta gamma')) + p(t('Second line')), sect: '<w:sectPr><w:headerReference w:type="default" r:id="rIdHead"/></w:sectPr>' });
+    await edit(h, build, { slow: 300 }, async (v, host) => {
+      const cdp = await v.page.createCDPSession();
+      const field = (n = 0) => v.page.$$eval('.docx-dialog .fv-field', (all, n) => all[n].value, n);
+      // Escape: no dialog comes, and the next letters are for the text again.
+      await caret(v, 'Second', { all: true });
+      await press(v, 'Control+k');
+      await v.page.keyboard.type('www');
+      await press(v, 'Escape');
+      await v.after(1000);
+      assert.equal(await v.page.$('.docx-dialog'), null);
+      await v.page.keyboard.type('2nd');
+      await calm(v);
+      await v.after(700);
+      assert.deepEqual(await lines(v), ['Alpha beta gamma', '2nd line']);
+      // Tab goes to the next field and Enter is OK; what comes then is text.
+      await caret(v, 'beta', { all: true });
+      await press(v, 'Control+k');
+      await v.page.keyboard.type('www.a.example');
+      await press(v, 'Tab');
+      await v.page.keyboard.type('word');
+      await press(v, 'Enter');
+      await v.page.keyboard.type('!');
+      await v.after(2000);
+      await calm(v);
+      assert.equal(await v.page.$('.docx-dialog'), null);
+      assert.deepEqual(await lines(v), ['Alpha word! gamma', '2nd line']);
+      assert.match(await xml(host), /<w:hyperlink .*word.*<\/w:hyperlink>/);
+      // Tab alone keeps what stands in the fields.
+      await caret(v, 'word', { all: true });
+      await press(v, 'Control+k');
+      await press(v, 'Tab');
+      await v.page.waitForSelector('.docx-dialog');
+      assert.equal(await field(), 'https://www.a.example');
+      await press(v, 'Escape');
+      // Enter in a field of several lines is a line.
+      await caret(v, 'line', { end: true });
+      await v.page.keyboard.type('s'); // (the dialog waits until it is sent)
+      await caret(v, 'gamma', { all: true });
+      await press(v, 'Control+Alt+m');
+      await v.page.keyboard.type('a');
+      await press(v, 'Enter');
+      await v.page.keyboard.type('b');
+      await press(v, 'Control+Enter');
+      await v.page.waitForSelector('.docx-dialog');
+      assert.equal(await field(), 'a\nb');
+      await press(v, 'Escape');
+      // An input method: its letters go into the dialog too.
+      await caret(v, 'gamma', { all: true });
+      await press(v, 'Control+k');
+      for (const text of ['に', 'にほ']) await cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+      await v.after(900);
+      assert.equal(await v.page.$('.docx-dialog'), null, 'it waits for the input method');
+      await cdp.send('Input.insertText', { text: '日本' });
+      await v.page.waitForSelector('.docx-dialog');
+      assert.equal(await field(), '日本');
+      await press(v, 'Escape');
+      await calm(v);
+      assert.deepEqual(await lines(v), ['Alpha word! gamma', '2nd lines']);
+      // No dialog comes: everything stands in the text.
+      await caret(v, 'Header, page');
+      await press(v, 'Control+Alt+f');
+      await v.page.keyboard.type('a');
+      await press(v, 'Enter');
+      await v.page.keyboard.type('b');
+      await v.after(2000);
+      await calm(v);
+      assert.match(await xml(host, 'word/header1.xml'), />a<.*>bHeader, page </s);
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
   test('table styles: a header row with white bold text on a colour; bold off and typing in it', async (h) => {
     const styles = `${X.HEAD}<w:styles ${X.NS}><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="table" w:styleId="S"><w:name w:val="S"/><w:tblStylePr w:type="firstRow"><w:rPr><w:b/><w:color w:val="FFFFFF"/></w:rPr><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="4472C4"/></w:tcPr></w:tblStylePr><w:tblStylePr w:type="band1Horz"><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="D9E2F3"/></w:tcPr></w:tblStylePr></w:style></w:styles>`;
     const build = () => X.makeDocx({ parts: { 'word/styles.xml': styles }, body: table([cell(p(t('Head'))), cell(p(t('Body')))], 1).replace('TableGrid', 'S').replace('</w:tblPr>', '<w:tblLook w:val="0420"/></w:tblPr>') + p(t('after')) });
@@ -254,6 +327,42 @@ H.suite('Word editor', ({ test }) => {
         assert.match(await xml(host), /<w:b w:val="0"\/>.*Header</s);
       });
     }
+  });
+
+  test('a copied table with white text from its table style is pasted with text that can be seen', async (h) => {
+    const styles = `${X.HEAD}<w:styles ${X.NS}><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="table" w:styleId="S"><w:name w:val="S"/><w:tblStylePr w:type="firstRow"><w:rPr><w:color w:val="FFFFFF"/></w:rPr><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="4472C4"/></w:tcPr></w:tblStylePr></w:style></w:styles>`;
+    const grid = table([cell(p(t('Head'))) + cell(p(t('own', '<w:color w:val="FF0000"/>')))], 2).replace('TableGrid', 'S').replace('</w:tblPr>', '<w:tblLook w:val="0420"/></w:tblPr>');
+    await edit(h, () => X.makeDocx({ parts: { 'word/styles.xml': styles }, body: p(t('start')) + grid + p(t('end')) }), {}, async (v, host) => {
+      await caret(v, 'start', { to: 'end' });
+      const all = await v.page.evaluate(() => {
+        const dt = new DataTransfer();
+        document.activeElement.dispatchEvent(new ClipboardEvent('copy', { clipboardData: dt, bubbles: true, cancelable: true }));
+        return Object.fromEntries(['text/plain', 'text/html'].map((x) => [x, dt.getData(x)]));
+      });
+      await caret(v, 'end', { end: true });
+      await paste(v, all);
+      await calm(v);
+      const { cells } = pasteOp(host).blocks.find((b) => b.rows).rows[0];
+      assert.deepEqual(cells.map((c) => c.paras[0].runs[0].format?.color), [undefined, 'FF0000']);
+    });
+  });
+
+  test('outline: a letter typed in a heading changes its line only, and what is folded stays folded', async (h) => {
+    await h.use(docxEditHost('letter.docx', HEADINGS), { width: 1000, height: 600 }, async (v) => {
+      await v.page.click('.docx-mode-btn[data-mode="edit"]');
+      await v.page.waitForSelector(EDITOR);
+      await v.page.click('.docx-outline-btn');
+      await calm(v);
+      await v.page.click('.docx-outline .pdf-outline-toggle');
+      await v.page.evaluate(() => (document.querySelector('.docx-outline .pdf-outline-list').dataset.same = '1'));
+      await caret(v, 'One');
+      await v.page.keyboard.type('New ');
+      await calm(v);
+      const look = () => v.page.$eval('.docx-outline .pdf-outline-toggle', (el) => [el.getAttribute('aria-label'), document.querySelectorAll('.docx-outline [data-same]').length]);
+      assert.deepEqual([await outline(v), await look()], [['New One*', 'Two', 'Two'], ['Expand New One', 1]]);
+      await v.page.click('.docx-outline .pdf-outline-toggle');
+      assert.deepEqual([(await outline(v)).length, (await look())[0]], [5, 'Collapse New One']);
+    });
   });
 
   test('outline: in a narrow panel it lies over the page and closes; a document without headings says so', async (h) => {

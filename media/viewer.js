@@ -26843,7 +26843,7 @@ const dx = {
   unsure: false,
   /** Typed text on the page that the document does not have yet, oldest first. @type {(DxTyped & { editId: number })[]} */
   mine: [],
-  /** Letters for a dialog that is not open yet. @type {string | null} */
+  /** Letters for a dialog that is not open yet; \x01 = Tab, \x02 = Enter. @type {string | null} */
   early: null,
   /** Counts the changes of another place that the page took over: places of before do not count any more. */
   moves: 0,
@@ -27304,12 +27304,18 @@ function dxAsk(action) {
     try {
       await action();
     } finally {
-      const text = dx.early;
+      const text = dx.early?.replaceAll('\x01', '\t').replaceAll('\x02', '\n');
       dx.early = null;
       if (text && !dx.dialog) dx.queue.unshift(() => dxReplace(text)); // (no dialog came)
     }
   });
   dx.early ??= '';
+}
+
+/** Can the dialog of dxAsk() open now? It waits for an input method; Escape came: no. */
+async function dxMayOpen() {
+  while (dx.ime) await new Promise((resolve) => (dx.imeWait = () => resolve(null)));
+  return dx.early !== null;
 }
 
 /** An input method is done, or the document is shown again: the actions go on. */
@@ -27701,12 +27707,29 @@ const dxOutlineSoon = debounce(() => dxBuildOutline(), 250);
 function dxBuildOutline() {
   const { frame, outline } = dx;
   if (!frame || frame.outline.hidden) return;
+  const was = outline.items;
   outline.items = dxHeadings();
   const shown = JSON.stringify(outline.items.map((x) => [x.level, x.id, x.text]));
   if (shown === outline.shown) return dxMarkOutline();
   outline.shown = shown;
-  const links = [...frame.outline.querySelectorAll('.pdf-outline-link')];
-  const focus = links.indexOf(/** @type {Element} */ (document.activeElement));
+  const links = /** @type {HTMLElement[]} */ ([...frame.outline.querySelectorAll('.pdf-outline-link')]);
+  if (links.length && links.length === outline.items.length && outline.items.every((x, i) => x.level === was[i]?.level)) {
+    // Only texts are new: thousands of lines are not built again for a typed letter.
+    outline.items.forEach(({ key, text }, i) => {
+      const old = was[i].key;
+      if (key === old) return;
+      const li = /** @type {HTMLElement} */ (links[i].closest('li'));
+      li.dataset.key = key;
+      links[i].title = links[i].textContent = text;
+      const btn = li.querySelector(':scope > .pdf-outline-row > .pdf-outline-toggle');
+      btn?.setAttribute('aria-label', `${btn.getAttribute('aria-expanded') === 'true' ? 'Collapse' : 'Expand'} ${text}`);
+    });
+    const closed = was.flatMap((x, i) => (outline.folded.has(x.key) ? [[x.key, outline.items[i].key]] : []));
+    for (const [old] of closed) outline.folded.delete(old);
+    for (const [, now] of closed) outline.folded.add(now);
+    return dxMarkOutline();
+  }
+  const focus = links.indexOf(/** @type {HTMLElement} */ (document.activeElement));
   const top = frame.outline.scrollTop;
   if (!outline.items.length) {
     frame.outline.replaceChildren(h('p', { class: 'docx-side-note' }, 'This document has no headings. A line with the style Heading 1, 2 or 3 is listed here.'));
@@ -27737,15 +27760,14 @@ function dxBuildOutline() {
 /** The button that folds the headings under a heading. @param {HTMLElement} li @param {HTMLElement} sub */
 function dxOutlineFold(li, sub) {
   const { folded } = dx.outline;
-  const key = li.dataset.key ?? '';
-  const name = li.querySelector('.pdf-outline-link')?.textContent ?? '';
   const show = () => {
-    sub.hidden = folded.has(key);
+    sub.hidden = folded.has(li.dataset.key ?? '');
     btn.setAttribute('aria-expanded', String(!sub.hidden));
-    btn.setAttribute('aria-label', `${sub.hidden ? 'Expand' : 'Collapse'} ${name}`);
+    btn.setAttribute('aria-label', `${sub.hidden ? 'Expand' : 'Collapse'} ${li.querySelector('.pdf-outline-link')?.textContent ?? ''}`);
     dxMarkOutlineSoon();
   };
   const btn = h('button', { class: 'fv-icon-btn pdf-outline-toggle', type: 'button', onclick: () => {
+    const key = li.dataset.key ?? '';
     if (!folded.delete(key)) folded.add(key);
     show();
   } }, icon(ICONS.chevronRight));
@@ -28159,7 +28181,8 @@ function dxOnBeforeInput(e) {
   e.preventDefault();
   if (dx.early !== null) {
     if (e.inputType === 'insertText') dx.early += dxClean(e.data ?? '');
-    else if (e.inputType === 'deleteContentBackward') dx.early = dx.early.slice(0, -1);
+    else if (/^insert(Paragraph|LineBreak)$/.test(e.inputType)) dx.early += '\x02';
+    else if (e.inputType === 'deleteContentBackward') dx.early = [...dx.early].slice(0, -1).join('');
     return;
   }
   switch (e.inputType) {
@@ -28265,7 +28288,8 @@ function dxOnImeEnd(e) {
     if (ime.gone) at = null; // at the caret of the page that is shown now
     if (text || (at && !dxSamePos(at.from, at.to))) return dxReplace(text, at);
   };
-  dxDo(type);
+  if (dx.early === null) dxDo(type);
+  else dx.early += text;
   ime.goOn = () => {
     if (dx.queue[dx.queue.length - 1] !== type || dxSelection()?.from.p !== ime.sel.from.p) return false; // something else came between
     dx.queue.pop();
@@ -28340,6 +28364,14 @@ function dxOnPreviewKey(e) {
 function dxOnKey(e) {
   if (e.isComposing || e.key === 'Process') return;
   const mod = e.ctrlKey || e.metaKey;
+  if (dx.early !== null && (e.key === 'Escape' || e.key === 'Tab' || (mod && e.key === 'Enter'))) {
+    // For the dialog that opens: not for the text.
+    if (e.key === 'Escape') dx.early = null;
+    else if (e.key === 'Tab') dx.early += '\x01';
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
   const ctrl = mod && !e.altKey;
   const key = e.key.toLowerCase();
   const digit = /^Digit(\d)$/.exec(e.code)?.[1];
@@ -28516,7 +28548,8 @@ function dxPasteRead(html, plain) {
     const behind = hexOf(css.backgroundColor);
     const back = (trusted || vivid(behind)) && DX_HIGHLIGHTS.find(([, , hex]) => hex.toLowerCase() === behind)?.[0];
     if (back && !DX_PASTE_BLOCKS.has(tag)) format.highlight = back;
-    const color = hexOf(css.color || (tag === 'FONT' ? (el.getAttribute('color') ?? '') : ''));
+    // (the colour that a table style gives a cell stays with its table: without the dark cell, white text cannot be seen)
+    const color = own && /^T[DH]$/.test(tag) ? '' : hexOf(css.color || (tag === 'FONT' ? (el.getAttribute('color') ?? '') : ''));
     if (color) {
       if (trusted ? color !== '#000000' : vivid(color)) format.color = color.slice(1).toUpperCase();
       else delete format.color;
@@ -29549,8 +29582,24 @@ function dxDialog(title, fields, button, ok, extra, other) {
   (inputs[0] ?? el).focus();
   if (fields[0]?.lines) inputs[0].setSelectionRange(fields[0].value.length, fields[0].value.length);
   else inputs[0]?.select();
-  if (dx.early && inputs[0]) inputs[0].setRangeText(dx.early, inputs[0].selectionStart ?? 0, inputs[0].selectionEnd ?? 0, 'end');
+  const early = dx.early?.split(/([\x01\x02])/).filter(Boolean) ?? [];
   dx.early = null;
+  for (let i = 0; early.length && inputs[i]; ) {
+    const key = early.shift() ?? '';
+    const line = inputs[i] instanceof HTMLInputElement;
+    if (key === '\x01') {
+      if (inputs[i + 1]) inputs[++i].focus();
+      inputs[i].select();
+    } else if (key !== '\x02' || !line) inputs[i].setRangeText(key === '\x02' ? '\n' : key, inputs[i].selectionStart ?? 0, inputs[i].selectionEnd ?? 0, 'end');
+    else {
+      done();
+      i = 0;
+      if (dx.dialog?.el === el) continue;
+      const rest = early.join('').replaceAll('\x01', '\t').replaceAll('\x02', '\n');
+      if (rest) dxDo(() => dxReplace(rest));
+      break;
+    }
+  }
   return { fields: inputs, ok: done };
 }
 
@@ -29570,6 +29619,7 @@ function dxCommentAdd() {
     const ends = [dxPara(sel.from.p), dxPara(sel.to.p)];
     if (ends.some((p) => p?.closest('.docx-zone'))) return dxSay('Word has no comments in headers and footers. Select text of the document.');
     if (ends.some((p) => p?.closest('[data-locked]'))) return dxSay(DX_LOCKED_TEXT);
+    if (!(await dxMayOpen())) return;
     dxDialog(
       'New comment',
       [
@@ -29680,6 +29730,7 @@ function dxNoteAdd(note) {
     if (!at || !p || !dxCanEdit()) return;
     if (p.closest('.docx-zone')) return dxSay('Word has no notes in headers and footers. Put the cursor into the text of the document.');
     if (p.closest('[data-locked]')) return dxSay(DX_LOCKED_TEXT);
+    if (!(await dxMayOpen())) return;
     dxDialog(note === 'footnote' ? 'New footnote' : 'New endnote', [{ key: 'text', label: 'Text of the note', value: '', lines: 4 }], 'Add', (v) => {
       const text = dxClean(v.text);
       if (!text) return DX_NO_NOTE;
@@ -29719,7 +29770,7 @@ function dxLinkDialog() {
     const sel = dxBare(dxTight(got));
     const p = dxPara(sel.from.p);
     const look = await dxRead({ kind: 'state', ...dxEnds(sel) });
-    if (!p || !look) return;
+    if (!p || !look || !(await dxMayOpen())) return;
     const one = sel.from.p === sel.to.p;
     const empty = dxSamePos(sel.from, sel.to);
     const text = one ? dxText(p).slice(sel.from.o, sel.to.o) : '';

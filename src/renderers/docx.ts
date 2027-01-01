@@ -2526,7 +2526,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       table.sub.forEach((row, y) => {
         for (const tc of row.sub) {
           const c = grid.rows[y].find((x) => x.tc === tc.el)!;
-          tc.run = { ...outer, ...look(y, c, rowsOf(grid, y, c)).run };
+          tc.run = { ...outer, ...look(y, c, c.merge === 'more' ? 1 : rowsOf(grid, y, c)).run }; // (not for each hidden cell down the column again)
         }
       });
     }
@@ -2973,7 +2973,6 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const { box } = ref;
     const at = box.k.indexOf(line);
     this.assertNoJoin(box, at);
-    this.keepMark(box, at);
     // Bookmarks and comments that start or end in the empty paragraph go to the next one.
     const marks = line.k.filter((k) => !(isEl(k) && k.n === 'w:pPr'));
     if (marks.some(isEl)) {
@@ -3439,7 +3438,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
 
   /** A table or another special block at `at` would stand between a text and the paragraph that it joins when a tracked change is settled. */
   private assertNoJoin(box: XEl, at: number): void {
-    const gone = this.track ? ['w:moveFrom'] : ['w:ins', 'w:del', 'w:moveFrom', 'w:moveTo']; // (with the switch on a reject takes the block away, and keepMark() keeps a deleted end)
+    const gone = this.track ? ['w:del', 'w:moveFrom'] : ['w:ins', 'w:del', 'w:moveFrom', 'w:moveTo']; // (with the switch on a reject takes the block away)
     for (let i = at - 1; i >= 0; i--) {
       const prev = box.k[i];
       if (!isEl(prev) || MARKS.has(prev.n)) continue;
@@ -3449,22 +3448,12 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     }
   }
 
-  /** A deleted paragraph mark cannot join two texts over a new block at `at`: it stays. */
-  private keepMark(box: XEl, at: number): boolean {
-    const prev = this.track ? box.k.slice(0, at).reverse().find((n): n is XEl => isEl(n) && !MARKS.has(n.n)) : undefined;
-    const mark = kid(kid(prev, 'w:pPr'), 'w:rPr');
-    if (prev?.n !== 'w:p' || !kid(mark, 'w:del')) return false;
-    this.setBlockProps(this.refs.get(prev.id!)!, this.pProp(kid(prev, 'w:pPr'), 'w:rPr', withKids(mark!, mark!.k.filter((k) => !(isEl(k) && k.n === 'w:del')))));
-    return true;
-  }
-
   /** Puts a block after a paragraph (before it when it is empty); a paragraph always follows. */
   private insertBlock(ref: Ref, info: ParaInfo, block: XEl): void {
     const box = ref.box;
     const at = box.k.indexOf(ref.el);
     const above = !info.len && info.numId === undefined;
     if (block.n !== 'w:p') this.assertNoJoin(box, above ? at : at + 1);
-    if (this.keepMark(box, above ? at : at + 1)) info = this.info(ref.el);
     if (above) {
       this.splice(ref.story.path, box, at, 0, block);
       return;
@@ -5473,7 +5462,7 @@ interface GridCell {
 /** The cells of the rows on the column grid. */
 function readGrid(rows: readonly XEl[], tbl?: XEl): { widths: number[]; rows: GridCell[][] } {
   const out = rows.map((tr) => {
-    let at = int(wval(kid(tr, 'w:trPr'), 'w:gridBefore')) ?? 0;
+    let at = Math.min(63, Math.max(0, int(wval(kid(tr, 'w:trPr'), 'w:gridBefore')) ?? 0)); // (a broken number would make a column for each)
     const cells: GridCell[] = [];
     const walk = (el: XEl): void => {
       for (const tc of kids(el)) {

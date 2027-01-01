@@ -1243,7 +1243,8 @@ async function fuzz(base, seed, count, out) {
     for (const m of xml.matchAll(/<w:bookmark(Start|End) [^>]*?w:id="(\d+)"/g)) assert.ok(m[1] === 'Start' ? open.size < open.add(m[2]).size : open.delete(m[2]), `bookmark ${m[2]} is a pair`);
     assert.equal(open.size, 0, 'every bookmark ends');
     if (first.includes(MARKS)) {
-      const marks = marksOf(xml);
+      const toc = new Set([...xml.matchAll(/<w:bookmarkStart w:id="(\d+)" w:name="_Toc\d+"\/>/g)].map((m) => m[1])); // (a new table of contents marks its headings; the fixture has no such names)
+      const marks = marksOf(xml).filter((m) => !(m.includes(' bookmark ') && toc.has(m.split(' ')[0])));
       assert.deepEqual([...marks].sort(), marksOf(first).sort(), 'no mark is lost or doubled');
       for (const m of marks) if (m.endsWith('Start')) assert.ok(marks.indexOf(m) < marks.indexOf(m.replace('Start', 'End')), `${m} is before its end`);
     }
@@ -1944,4 +1945,40 @@ test('the lines and the text format of a table style are shown, and follow a new
   // Word: bold of the table style and of the paragraph style cancel each other out.
   const fat = await openStyled('SP', tblLook('0420'), { pPr: '<w:pStyle w:val="Fat"/>' });
   assert.match(fat.engine.model().parts[0].blocks[0].html, /<p [^>]*style="[^"]*font-weight:400[^"]*">01</);
+});
+
+test('with Track changes on, a table after a deleted paragraph end is refused: the deletion of any author stays', async () => {
+  for (const author of ['Ann', 'Zoë & "Co"']) {
+    const mark = markOf('del').replace('Ann', author.replace('&', '&amp;').replace(/"/g, '&quot;'));
+    const s = await tracked({ bare: true, body: p(t('One'), mark) + p('') + p(t('Two')) });
+    const before = await s.xml();
+    const empty = { p: bodyId(s, 1), o: 0 };
+    for (const op of [
+      { kind: 'tableInsert', at: { p: bodyId(s, 0), o: 3 }, rows: 1, cols: 1 },
+      { kind: 'tableInsert', at: empty, rows: 1, cols: 1 },
+      { kind: 'paste', from: empty, to: empty, blocks: [{ rows: [{ cells: [{ paras: [{ runs: [{ text: 'x' }] }] }] }] }] },
+    ]) await assert.rejects(s.do(op), /tracked change/);
+    assert.equal(await s.xml(), before);
+    // A line is a paragraph: it is possible, and the deletion stays too.
+    await s.do({ kind: 'line', at: { p: bodyId(s, 0), o: 3 } });
+    assert.match(await s.xml(), /<w:del w:id="900"/);
+    await both(s, ['One', '', 'Two'], ['One', '', 'Two']);
+    await s.undo();
+    await s.do({ kind: 'tableInsert', at: { p: bodyId(s, 2), o: 3 }, rows: 1, cols: 1 });
+    assert.match(await s.xml(), /<w:del w:id="900"/);
+  }
+});
+
+test('tables: a broken number of empty columns does not stop FileStudio, and one cell merged down thousands of rows is quick', async () => {
+  const bad = (n) => `<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="1000"/></w:tblGrid><w:tr><w:trPr><w:gridBefore w:val="${n}"/></w:trPr>${cell(p(t('a')))}</w:tr></w:tbl>`;
+  for (const n of [1e8, -5]) assert.equal(cells((await open({ bare: true, body: bad(n) + p('') }))).length, 1);
+  const rows = Array.from({ length: 20_000 }, (_, y) => cell(p(t('x')), y ? '<w:vMerge/>' : '<w:vMerge w:val="restart"/>') + cell(p(t(`r${y}`))));
+  const s = session(await open({ body: table(rows, 2) + p(t('end')) }));
+  const time = async (body) => {
+    const start = process.cpuUsage().user;
+    await s.do(type({ p: bodyId(s, body), o: 0 }, 'z'));
+    return (process.cpuUsage().user - start) / 1000;
+  };
+  const ms = await time(1);
+  assert.ok(ms < 4000, `${ms} ms`);
 });
