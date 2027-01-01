@@ -22,6 +22,11 @@ test('weight: a table or a list costs more than a paragraph, and grows with its 
   assert.ok(weigh(list(20)) > weigh(list(5)));
 });
 
+test('weight: the lines of a note count like those of a quote', () => {
+  const lines = '> - item\n'.repeat(1000);
+  assert.equal(weigh(`> [!NOTE]\n${lines}`), weigh(`> text\n${lines}`));
+});
+
 test('weight: protected blocks (front matter, HTML) cost less than a paragraph; the sum is over all blocks', () => {
   assert.ok(weigh('<div>x</div>\n\n'.repeat(6)) < weigh('Para.\n\n'.repeat(6)), 'protected blocks cost less');
   const one = weigh('Para.\n');

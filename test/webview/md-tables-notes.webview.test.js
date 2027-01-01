@@ -299,6 +299,109 @@ H.suite('markdown Edit: tables with extra spaces and notes (0.2.5)', ({ test }) 
       assert.match(await v.eval(() => document.querySelector('.md-app [role="status"].fv-sr-only')?.textContent ?? ''), /note callout|Moved|moved|^$/i);
     }));
 
+  test('a pause after a space keeps the spaces of the other cells and the lines of a note', (h) =>
+    open(h, WIDE + '\n> [!TIP]\n> one  \n> second\n> \n> three  \n> - item \n', async (v, host) => {
+      await caret(v, 'apple');
+      await v.page.keyboard.type(' pie ');
+      let text = host.text;
+      await until(v, () => host.edits.length > 0, () => 'no edit');
+      assert.equal(host.text, text = text.replace('| apple     |', '| apple pie |'));
+      await caret(v, 'second');
+      await v.page.keyboard.type(' x ');
+      await isText(v, host, text = text.replace('> second\n', '> second x \n'));
+      await v.page.keyboard.type('y');
+      await isText(v, host, text.replace('> second x \n', '> second x y\n'));
+      assert.deepEqual(host.refused, []);
+    }));
+
+  test('a "|" or "<" with a space after it stays text, in a cell and in a note', (h) =>
+    open(h, '| a | b |\n| - | - |\n| 1 | 2 |\n\n> [!TIP]\n> t\n', async (v, host) => {
+      await caret(v, 'a');
+      await v.page.keyboard.type('|x ');
+      await isText(v, host, '| a\\|x | b |\n| - | - |\n| 1 | 2 |\n\n> [!TIP]\n> t\n');
+      await caret(v, 't');
+      await v.page.keyboard.type('<b> ');
+      await isText(v, host, '| a\\|x | b |\n| - | - |\n| 1 | 2 |\n\n> [!TIP]\n> t\\<b> \n');
+      assert.deepEqual(host.refused, []);
+    }));
+
+  test('Backspace takes a note away: blocks without a blank line between them, and a list beside it', async (h) => {
+    await open(h, '> [!NOTE]\n> Text.  \n> more\n> #### Title\n> End. \n> - item\n\nB\n', async (v, host) => {
+      await caret(v, 'Text.');
+      for (const _ of 'Text.') await v.page.keyboard.press('ArrowLeft');
+      await v.page.keyboard.press('Backspace');
+      await isText(v, host, 'Text.  \nmore\n\n#### Title\n\nEnd. \n\n- item\n\nB\n');
+    });
+    await open(h, '- a\n\n> [!NOTE]\n> Text.\n>\n> - b\n\n- c\n', async (v, host) => {
+      await caret(v, 'Text.');
+      for (const _ of 'Text.') await v.page.keyboard.press('ArrowLeft');
+      await v.page.keyboard.press('Backspace');
+      await isText(v, host, '- a\n\nText.\n\n- b\n\n- c\n');
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('what is changed below a line of a note with spaces at its end leaves them', async (h) => {
+    await open(h, '> [!NOTE]\n> Text.  \n', async (v, host) => {
+      await caret(v, 'Text.');
+      await v.page.keyboard.press('Enter');
+      await v.page.keyboard.type('New');
+      await isText(v, host, '> [!NOTE]\n> Text.  \n>\n> New\n');
+    });
+    await open(h, '> [!NOTE]\n> - one  \n> - two\n', async (v, host) => {
+      await caret(v, 'two');
+      await v.page.keyboard.type('!');
+      await isText(v, host, '> [!NOTE]\n> - one  \n> - two!\n');
+    });
+  });
+
+  for (const [what, html, plain, want] of [
+    ['one cell of a spreadsheet', '<table><tr><td>x</td></tr></table>', 'x\r\n', 'x'],
+    ['cells of a spreadsheet', '<table><tr><td>x|</td><td>y</td></tr><tr><td>z</td><td>w</td></tr></table>', 'x|\ty\r\nz\tw\r\n', 'x\\| y z w'],
+    ['lines of text', '', 'x\ny\n', 'x y'],
+    ['bold text', '<p><b>x</b> y</p>', 'x y', '**x** y'],
+  ]) {
+    test(`paste in a cell: ${what}; the table stays one table`, (h) =>
+      open(h, '|a|b  |\n|-|-|\n|1|2  |\n|3|4|\n', async (v, host) => {
+        await caret(v, '1');
+        await v.eval((html, plain) => {
+          const clipboardData = new DataTransfer();
+          if (html) clipboardData.setData('text/html', html);
+          clipboardData.setData('text/plain', plain);
+          document.querySelector('.ProseMirror td p').dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+        }, html, plain);
+        await isText(v, host, `|a|b  |\n|-|-|\n|1${want}|2  |\n|3|4|\n`);
+      }));
+  }
+
+  test('several rows changed at once: each one keeps its own spaces', (h) =>
+    open(h, '|n|t|\n|-|-|\n|1  |a|\n|    2|b|\n| 3 |c|\n', async (v, host) => {
+      await v.eval(() => {
+        const t = window.__fsTestHooks.mdw;
+        const view = t.editor.action((c) => c.get(t.mw.core.editorViewCtx));
+        const { tr, schema } = view.state;
+        view.state.doc.descendants((n, pos) => { if (n.isText && /\d/.test(n.text)) tr.replaceWith(pos, pos + 1, schema.text(String(+n.text + 1))); });
+        const at = [];
+        tr.doc.descendants((n, pos) => { if (n.isText && /^[abc]$/.test(n.text)) at.push(pos); });
+        for (const pos of at) tr.replaceWith(pos, pos + 1, schema.text('z'));
+        view.dispatch(tr);
+      });
+      await isText(v, host, '|n|t|\n|-|-|\n|2  |z|\n|    3|z|\n| 4 |z|\n');
+    }));
+
+  test('a very long run of spaces in a cell does not stop the page', (h) =>
+    open(h, `| a |\n| - |\n| x${' '.repeat(100000)}y |\n`, async (v) => {
+      const ms = await v.eval(() => {
+        const t = window.__fsTestHooks.mdw;
+        const view = t.editor.action((c) => c.get(t.mw.core.editorViewCtx));
+        view.dispatch(view.state.tr.insertText('b', 4));
+        const from = performance.now();
+        t.computeEdits();
+        return performance.now() - from;
+      });
+      assert.ok(ms < 3000, `${Math.round(ms)} ms`);
+    }));
+
   if (process.env.FS_MD_CORPUS) {
     test('every table and note of a folder of files', async (h) => {
       const files = fs.readdirSync(process.env.FS_MD_CORPUS, { recursive: true }).filter((f) => /\.md$/i.test(f)).map((f) => path.join(process.env.FS_MD_CORPUS, f));

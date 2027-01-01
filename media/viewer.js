@@ -19015,9 +19015,9 @@ function mdFocusMoved() {
   return !!at && at !== document.body && !at.closest('.md-modes, .md-hold, .md-view, .md-text, .md-wysiwyg');
 }
 
-/** (0.2.5) An input method writes only in a text field: while the editor loads, a hidden one has the focus. Its text is kept like the keys. */
-function mdHoldField() {
-  const field = /** @type {HTMLTextAreaElement} */ (h('textarea', { class: 'md-hold fv-sr-only', tabindex: '-1', autocomplete: 'off', spellcheck: 'false', 'aria-label': `${MD_MODE_LABELS[mdState.mode]}, loading` }));
+/** (0.2.5) An input method writes only in a text field: while the editor loads, a hidden one has the focus. Its text is kept like the keys. @param {MdMode} mode */
+function mdHoldField(mode) {
+  const field = /** @type {HTMLTextAreaElement} */ (h('textarea', { class: 'md-hold fv-sr-only', tabindex: '-1', autocomplete: 'off', spellcheck: 'false', 'aria-label': `${MD_MODE_LABELS[mode]}, loading` }));
   const take = () => {
     const { keys } = mdx;
     if (keys && field.value) keys.push(...[...field.value].slice(0, 1000 - keys.length));
@@ -19119,8 +19119,8 @@ function mdSwitchMode(mode, how = {}) {
     const frame = mdFrame;
     if (previous === mode || !frame) return;
     mdx.focusPage = how.focus === true;
-    mdx.keys = mdx.focusPage && mode !== 'preview' ? [] : null;
-    if (mdx.keys) mdHoldField();
+    mdx.keys = mdx.focusPage && mode !== 'preview' ? (mdx.keys ?? []) : null; // (what was typed for a mode that was left while it loaded)
+    if (mdx.keys) mdHoldField(mode);
     if (mode === 'text' || previous === 'text') {
       await mdSwitchText(frame, previous, mode, how);
       if (mdState.mode === mode) return;
@@ -21711,6 +21711,12 @@ function mdwNoteLines(out, text) {
   return at === file.length ? lines : null;
 }
 
+/** Whether two texts are the same to the editor. (Its text may end with a space, for example the one that was just typed, which Markdown does not see.) @param {(text: string) => string} again @param {string} kept @param {string} text */
+function mdwSameText(again, kept, text) {
+  const seen = again(kept);
+  return seen === text || seen === again(text);
+}
+
 /** A changed note without the blank lines that its author left out. @param {(text: string) => string} again @param {string} text @param {string} kept the same lines, see mdwKeepLineEnds @param {string} was @param {(string | null)[]} file mdwNoteLines of `was` */
 function mdwKeepTight(again, text, kept, was, file) {
   const [now, old] = [text.split('\n'), was.split('\n')];
@@ -21719,7 +21725,7 @@ function mdwKeepTight(again, text, kept, was, file) {
   for (let i = 0; i < Math.min(now.length, old.length) && now[i] === old[i]; i++) if (file[i] === null) gone.add(i);
   for (let i = old.length - 1; i >= 0 && i + shift >= 0 && now[i + shift] === old[i]; i--) if (file[i] === null) gone.add(i + shift);
   const tight = kept.split('\n').filter((_, i) => !gone.has(i)).join('\n');
-  return gone.size && again(tight) === text ? tight : kept;
+  return gone.size && mdwSameText(again, tight, text) ? tight : kept;
 }
 
 /** The editor's parser, which also knows a note (one that is the whole text). @param {any} ctx @param {MdwModules} mw @param {string} text */
@@ -21846,8 +21852,8 @@ function mdwTableLine(line) {
   const tail = cells.length > 1 && !/[^ \t]/.test(cells[cells.length - 1]) ? `|${cells.pop()}` : '';
   return { lead, cells, tail };
 }
-/** @param {string} cell */
-const mdwCellText = (cell) => cell.replace(/^[ \t]+|[ \t]+$/g, '');
+/** (The "not after a space" keeps a very long run of spaces fast.) @param {string} cell */
+const mdwCellText = (cell) => cell.replace(/^[ \t]+|(?<![ \t])[ \t]+$/g, '');
 /** The colons of a cell of the line below the header. @param {string} cell */
 const mdwCellAlign = (cell) => mdwCellText(cell).replace(/-+/, '-');
 
@@ -21879,7 +21885,7 @@ function mdwSameTable(plain, text, exact = false) {
 function mdwPutCell(cell, text) {
   const lead = /^[ \t]*/.exec(cell)?.[0] ?? '';
   if (lead === cell) return cell.length ? ` ${text}${' '.repeat(Math.max(1, cell.length - 1 - text.length))}` : text;
-  const tail = /[ \t]*$/.exec(cell)?.[0] ?? '';
+  const tail = /(?<![ \t])[ \t]*$/.exec(cell)?.[0] ?? '';
   const room = cell.length - text.length;
   if (/\t/.test(lead + tail)) return lead + text + tail;
   if (lead.length > 1 && tail.length < 2) return ' '.repeat(Math.max(1, room - tail.length)) + text + tail;
@@ -21925,22 +21931,23 @@ function mdwKeepTable(again, now, was, file) {
   const [cells, old] = [grid(n), grid(w)];
   const cols = mdwTableColumns(cells, old);
   const left = old.map((_, i) => i).filter((i) => i !== 1 && !taken.has(i));
-  const fresh = from.filter((at, i) => at < 0 && i !== 1).length;
+  const inOrder = left.length === from.filter((at, i) => at < 0 && i !== 1).length;
   /** @type {number[]} */
   const changed = [];
+  let above = 0;
   const kept = n.map((line, i) => {
+    if (from[i] > 1) above = from[i];
     if (from[i] >= 0) return f[from[i]];
     changed.push(i);
     // The line it was: as many are left as changed: in their order; else the one with the most cells in common.
     let at = i === 1 ? 1 : -1;
-    if (i !== 1 && left.length === fresh) at = /** @type {number} */ (left.shift());
+    if (i !== 1 && inOrder) at = /** @type {number} */ (left.shift());
     else if (i !== 1) {
       const common = (/** @type {number} */ r) => cells[i].filter((text, c) => text && text === old[r][cols[c]]).length;
       const best = left.reduce((a, b) => (common(b) > common(a) ? b : a), left[0] ?? -1);
       if (best >= 0 && common(best)) at = left.splice(left.indexOf(best), 1)[0];
     }
     // A new line looks like the one above it.
-    const above = Math.max(0, from.slice(0, i).filter((r) => r > 1).pop() ?? 0);
     const like = at < 0 ? above : at;
     const { lead, cells: file, tail } = mdwTableLine(f[like]);
     let { length } = cells[i]; // a short row stays short
@@ -21959,7 +21966,7 @@ function mdwKeepTable(again, now, was, file) {
   });
   // The changed lines are read once more as a table: when they are not the same one, they are written the plain way.
   const check = (/** @type {string[]} */ lines) => [lines[0], lines[1], ...changed.filter((i) => i > 1).map((i) => lines[i])].join('\n');
-  const right = !changed.some((i) => /\\\\\|/.test(kept[i])) && again(check(kept)) === check(n);
+  const right = !changed.some((i) => /\\\\\|/.test(kept[i])) && mdwSameText(again, check(kept), check(n));
   return (right ? kept : kept.map((line, i) => (changed.includes(i) ? n[i] : line))).join('\n');
 }
 
@@ -22369,7 +22376,12 @@ function mdwComputeEdits(editor, mw, model) {
         if (file) text = mdwKeepTight(again(opts), text, mdwKeepLineEnds(again(opts), text, was, file.map((line) => line ?? '>').join('\n')), was, file);
         return { text: text.replace(/\n/g, eol), out: text === out ? undefined : out };
       }
-      const texts = (/** @type {MdwItem[]} */ items) => items.map((it) => [it.out ?? ownText(it), ownText(it)]);
+      const texts = (/** @type {MdwItem[]} */ items) => items.map((it) => {
+        const [was, file] = [it.out ?? ownText(it), ownText(it)];
+        if (it.nodes[0]?.type.name !== 'fs_note') return [was, file];
+        // The blocks of a note that was taken away: its lines without the ">".
+        return [was, (mdwNoteLines(was, file) ?? was.split('\n')).map((line) => line ?? '').join('\n')].map((t) => t.replace(/^> ?/gm, ''));
+      });
       const elsewhere = changed.filter((it) => it.out !== undefined && !old.includes(it));
       if (elsewhere.length || old.some((it) => it.out !== undefined)) {
         const own = texts(old);
@@ -22439,7 +22451,9 @@ function mdwComputeEdits(editor, mw, model) {
         const most = (/** @type {number} */ start, /** @type {number} */ end) => /** @type {[number, number]} */ (several ? [0, 0] : [model.items[oldFrom].end - start, end - model.items[oldTo - 1].start]);
         // A table is written on its own: its lines are compared with its old ones.
         const apart = (/** @type {any} */ node) => node.type.name === 'table' || node.type.name === 'fs_note';
-        if (loose.length < nodes.length || (paired && loose.length > 1) || (nodes.length > 1 && nodes.some(apart))) {
+        // (The list of a note that was taken away can meet the list beside it.)
+        const freed = nodes.length > 0 && oldTo > oldFrom && model.items[oldFrom].nodes[0].type.name === 'fs_note' && [nodes[0], nodes[nodes.length - 1]].some((node) => /_list$/.test(node.type.name));
+        if (loose.length < nodes.length || (paired && loose.length > 1) || (nodes.length > 1 && nodes.some(apart)) || freed) {
           /** @type {{ text: string, item: Partial<MdwItem>, nodes: any[], ii?: number }[]} */
           const parts = [];
           for (let n = 0; n < nodes.length; ) {
@@ -22477,7 +22491,8 @@ function mdwComputeEdits(editor, mw, model) {
             if (below) ins += part.ii !== undefined && below.ii === part.ii + 1 ? between(src.slice(model.items[part.ii].end, model.items[below.ii].start), below.text, part.item.kind, beside(part.ii, below.ii, below.text)) : sep;
           });
           if (after) ins += between(before || oldTo > oldFrom ? src.slice(last, end) : sep, textOf(after), parts[length - 1].item.kind, beside(parts[length - 1].ii, a?.ii, textOf(after)));
-          const meets = (before !== null && mdwOneList(textOf(before), parts[0].text)) || (after !== null && mdwOneList(parts[length - 1].text, textOf(after)));
+          const lowest = freed ? mdwSerializeNodes(mw, ctx, [nodes[nodes.length - 1]], emitOpts) : parts[length - 1].text;
+          const meets = (before !== null && mdwOneList(textOf(before), parts[0].text)) || (after !== null && mdwOneList(lowest, textOf(after)));
           if (meets || parts.some((part, n) => n > 0 && part.ii !== (parts[n - 1].ii ?? NaN) + 1 && mdwOneList(parts[n - 1].text, part.text))) joined = true;
           emit(start, end, ins, null, 0, 0, meets ? [0, 0] : oldTo > oldFrom ? most(start, end) : undefined);
         } else if (oldTo > oldFrom) {
@@ -22610,9 +22625,9 @@ function mdwKeepLineEnds(again, text, out, old, elsewhere = []) {
     if (was[w].endsWith('\\') || line !== line.trimEnd()) return line;
     // Two spaces mean a break when more text follows.
     const below = now[i + 1];
-    return end.length === 1 || !below || /^\s*([-*+]|\d+[.)])\s/.test(below) || below === was[w + 1] ? line + end : line;
+    return end.length === 1 || !below || /^[\s>]*(?:$|(?:[-*+]|\d+[.)])\s)/.test(below) || below === was[w + 1] ? line + end : line;
   }).join('\n');
-  return kept !== text && again(kept) === text ? kept : text;
+  return kept !== text && mdwSameText(again, kept, text) ? kept : text;
 }
 
 /**
@@ -24053,7 +24068,20 @@ async function mdwCreate(mw, frame, session) {
   await editor.remove(mw.trailing.trailing);
   if (lite) await editor.remove(mw.commonmark.syncHeadingIdPlugin);
   editor.config((/** @type {any} */ ctx) => {
-    ctx.update(mw.core.remarkStringifyOptionsCtx, (/** @type {any} */ o) => ({ ...o, join: [...(o.join ?? []), mdwNoteJoin] }));
+    ctx.update(mw.core.remarkStringifyOptionsCtx, (/** @type {any} */ o) => ({
+      ...o,
+      join: [...(o.join ?? []), mdwNoteJoin],
+      handlers: {
+        ...o.handlers,
+        // Milkdown writes a text with a space at its end as it is: one that was just typed, or a "|" that would end the cell, needs its "\".
+        text: (/** @type {any} */ node, /** @type {any} */ parent, /** @type {any} */ state, /** @type {any} */ info) => {
+          if (!/\s$/.test(node.value)) return state.safe(node.value, { ...info, encode: [] });
+          const space = /(?<! ) *$/.exec(node.value)?.[0] ?? '';
+          if (!space || (parent?.children.at(-1) !== node && !(state.stack.includes('tableCell') && node.value.includes('|')))) return o.handlers.text(node, parent, state, info);
+          return state.safe(node.value.slice(0, -space.length), { ...info, after: ' ', encode: [] }) + space;
+        },
+      },
+    }));
     ctx.set('blockService', mdwBlockService);
     ctx.set(mw.commonmark.codeBlockAttr.key, (/** @type {any} */ node) => ({ pre: { 'data-lang': mdLangName(node.attrs.language) }, code: {} })); // header, as in the Preview
     ctx.update('tableBlockConfigCtx', (/** @type {any} */ p) => ({
@@ -27001,6 +27029,7 @@ function mdCopiedCells(html) {
 /** Cells copied in a spreadsheet become a table at the caret; in code and in a table they stay text. @param {ClipboardEvent} event */
 function mdPasteCells(event) {
   const html = event.clipboardData?.getData('text/html');
+  if (mdwPasteInCell(event, html ?? '')) return true;
   if (!html || !mdToolsReady()) return false;
   const { cm, view: source } = mdt;
   const view = mdwView();
@@ -27038,6 +27067,18 @@ function mdPasteCells(event) {
   return true;
 }
 const MD_PASTE_CELLS = 5000;
+
+/** A cell of a Markdown table has one line: pasted cells, lists or lines would split the table, so they become one line of text. @param {ClipboardEvent} event @param {string} html */
+function mdwPasteInCell(event, html) {
+  const view = mdState.mode === 'wysiwyg' ? mdwView() : null;
+  const text = event.clipboardData?.getData('text/plain').trim() ?? '';
+  const at = view?.state.selection;
+  if (!view?.editable || !text || !at.$from.sameParent(at.$to) || !/^table_/.test(at.$from.node(-1)?.type.name ?? '')) return false;
+  if (!/[\r\n\t]/.test(text) && !/<(?:table|li|pre|h[1-6]|blockquote|hr)\b/i.test(html) && (html.match(/<p\b/gi)?.length ?? 0) < 2) return false;
+  event.preventDefault();
+  view.dispatch(view.state.tr.insertText(text.replace(/\s*[\r\n\t]\s*/g, ' ')).scrollIntoView());
+  return true;
+}
 
 /** @param {any} view @param {string} markdown */
 function mdwPasteTable(view, markdown) {

@@ -377,8 +377,27 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
       await cdp.send('Input.insertText', { text: '😀' }); // the emoji panel of Windows
       await view.page.keyboard.type('b');
       assert.equal(await view.eval(() => !!document.querySelector('.md-wysiwyg:not([hidden])')), false, 'it still loads');
+      assert.equal(await view.eval(() => document.activeElement.getAttribute('aria-label')), 'Edit, loading');
       await view.after(4000);
       assert.equal(host.text, 'a日本😀bTop\n');
+    });
+  });
+
+  test('keys typed while the editor loads are not lost when another mode is chosen before it is there', async (h) => {
+    const host = mdHost('flow-two.md', 'Top\n', { mode: 'preview' });
+    const { receive } = host;
+    host.receive = async (msg) => {
+      if (msg.type === 'setMode') await new Promise((r) => setTimeout(r, 1500)); // a slow start
+      return receive(msg);
+    };
+    return h.use(host, { height: 500 }, async (view) => {
+      await view.after(500);
+      await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
+      await view.page.keyboard.type('ab');
+      await view.page.click('.md-mode-btn[data-mode="text"]');
+      await view.page.keyboard.type('cd');
+      await view.after(4000);
+      assert.equal(host.text, 'abcdTop\n');
     });
   });
 
