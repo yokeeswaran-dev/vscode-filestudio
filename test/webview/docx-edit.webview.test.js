@@ -137,7 +137,138 @@ async function same(v, host) {
   assert.deepEqual(shown, want);
 }
 
+const HEADINGS = () => {
+  const head = (text, n) => p(t(text), `<w:outlineLvl w:val="${n}"/>`);
+  const fill = Array.from({ length: 30 }, (_, i) => p(t(`Line ${i}`))).join('');
+  return X.makeDocx({ body: p(t('One'), '<w:pStyle w:val="berschrift1"/>') + fill + head('One a', 1) + fill + head('One b', 1) + fill + head('Two', 0) + fill + p(t('Two'), '<w:pStyle w:val="berschrift1"/>') + fill });
+};
+/** The lines of the outline that are shown, '>' = one level, '*' = the marked one. */
+const outline = (v) =>
+  v.page.evaluate(() => [...document.querySelectorAll('.docx-outline .pdf-outline-link')].filter((el) => el.offsetParent).map((el) => {
+    let deep = '';
+    for (let ul = el.closest('ul').parentElement.closest('ul'); ul; ul = ul.parentElement.closest('ul')) deep += '>';
+    return `${deep}${el.textContent}${el.hasAttribute('aria-current') ? '*' : ''}`;
+  }));
+
 H.suite('Word editor', ({ test }) => {
+  test('outline: lists the headings in Preview and Edit, goes to them, follows edits, folds', async (h) => {
+    const host = docxEditHost('letter.docx', HEADINGS);
+    await h.use(host, { width: 1000, height: 600 }, async (v) => {
+      const go = (text, nth = 0) => v.page.evaluate((text, nth) => [...document.querySelectorAll('.docx-outline .pdf-outline-link')].filter((el) => el.textContent === text)[nth].click(), text, nth);
+      const topOf = (text) => v.page.evaluate((text) => {
+        const view = document.querySelector('.docx-view:not([hidden])');
+        const el = [...view.querySelectorAll('h1, p')].find((x) => x.textContent === text);
+        return Math.round(el.getBoundingClientRect().top - view.getBoundingClientRect().top);
+      }, text);
+      assert.equal(await v.page.$eval('.docx-outline', (el) => el.hidden), true, 'closed at first');
+      await v.page.click('.docx-outline-btn');
+      await v.settle();
+      assert.deepEqual(await outline(v), ['One*', 'Two'], 'the Preview knows the heading styles');
+      await v.page.click('.docx-mode-btn[data-mode="edit"]');
+      await v.page.waitForSelector(EDITOR);
+      await calm(v);
+      assert.deepEqual(await outline(v), ['One*', '>One a', '>One b', 'Two', 'Two']);
+      await go('One b');
+      await v.after(700);
+      assert.deepEqual(await outline(v), ['One', '>One a', '>One b*', 'Two', 'Two']);
+      const top = await topOf('One b');
+      assert.ok(top >= 0 && top < 60, `at the top: ${top}`);
+      await v.page.keyboard.type('New ');
+      await calm(v);
+      assert.deepEqual(await outline(v), ['One', '>One a', '>New One b*', 'Two', 'Two'], 'typed text');
+      await v.page.evaluate(() => document.querySelector('.docx-edit').scrollTo(0, 0));
+      await v.after(300);
+      assert.deepEqual(await outline(v), ['One*', '>One a', '>New One b', 'Two', 'Two'], 'scrolling marks the heading');
+      // Keys as in a tree.
+      await v.page.focus('.docx-outline .pdf-outline-link');
+      await press(v, 'ArrowLeft');
+      await v.after(200);
+      assert.deepEqual(await outline(v), ['One*', 'Two', 'Two'], 'folded');
+      await press(v, 'ArrowDown');
+      await press(v, 'Enter');
+      await v.after(300);
+      assert.deepEqual(await outline(v), ['One', 'Two*', 'Two']);
+      assert.equal(await v.page.evaluate(() => document.activeElement.className), 'docx-part', 'the text has the focus');
+      await press(v, 'Control+Alt+0');
+      await calm(v);
+      await v.page.keyboard.type('x');
+      await same(v, host);
+      assert.equal(host.refused.length, 0);
+      await v.page.click('.docx-outline-btn');
+      assert.equal(await v.page.$eval('.docx-outline', (el) => el.hidden), true);
+      await v.page.click('.docx-outline-btn');
+      await v.reload();
+      await calm(v);
+      assert.equal(await v.page.$eval('.docx-outline', (el) => el.hidden), false, 'the panel stays open for this file');
+    });
+  });
+
+  test('letters typed while a dialog opens go into the dialog, not over the selected text', async (h) => {
+    const build = () => X.makeDocx({ body: p(t('Alpha beta gamma')) + p(t('Second line')), sect: '<w:sectPr><w:headerReference w:type="default" r:id="rIdHead"/></w:sectPr>' });
+    await edit(h, build, { slow: 400 }, async (v, host) => {
+      await caret(v, 'beta', { all: true });
+      await v.page.keyboard.type('x'); // (sent before the question of the dialog: it has to wait)
+      await press(v, 'Control+k');
+      await v.page.keyboard.type('www.a.exq');
+      await press(v, 'Backspace');
+      await v.page.waitForSelector('.docx-dialog');
+      assert.equal(await v.page.$eval('.docx-dialog input', (el) => el.value), 'www.a.ex');
+      await v.page.keyboard.type('ample');
+      await press(v, 'Enter');
+      await v.after(1500);
+      await calm(v);
+      assert.match(await xml(host), /Alpha x/);
+      assert.equal((await lines(v))[0], 'Alpha xhttps://www.a.example gamma');
+      // No dialog comes: the letters stand in the text.
+      await caret(v, 'Header, page');
+      await press(v, 'Control+Alt+f');
+      await v.page.keyboard.type('!');
+      await v.after(1500);
+      await calm(v);
+      assert.match(await xml(host, 'word/header1.xml'), />!Header, page </);
+    });
+  });
+
+  test('table styles: a header row with white bold text on a colour; bold off and typing in it', async (h) => {
+    const styles = `${X.HEAD}<w:styles ${X.NS}><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="table" w:styleId="S"><w:name w:val="S"/><w:tblStylePr w:type="firstRow"><w:rPr><w:b/><w:color w:val="FFFFFF"/></w:rPr><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="4472C4"/></w:tcPr></w:tblStylePr><w:tblStylePr w:type="band1Horz"><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="D9E2F3"/></w:tcPr></w:tblStylePr></w:style></w:styles>`;
+    const build = () => X.makeDocx({ parts: { 'word/styles.xml': styles }, body: table([cell(p(t('Head'))), cell(p(t('Body')))], 1).replace('TableGrid', 'S').replace('</w:tblPr>', '<w:tblLook w:val="0420"/></w:tblPr>') + p(t('after')) });
+    for (const theme of ['light', 'dark']) {
+      await edit(h, build, { theme }, async (v, host) => {
+        const look = (text) =>
+          v.page.evaluate((text) => {
+            const el = [...document.querySelectorAll('.docx-edit-page [data-n]')].find((x) => x.textContent === text);
+            const css = getComputedStyle(el.querySelector('span') ?? el);
+            return [css.color, css.fontWeight, getComputedStyle(el.closest('td')).backgroundColor];
+          }, text);
+        assert.deepEqual(await look('Head'), ['rgb(255, 255, 255)', '700', 'rgb(68, 114, 196)']);
+        assert.deepEqual(await look('Body'), ['rgb(0, 0, 0)', '400', 'rgb(217, 226, 243)']);
+        await caret(v, 'Head', { all: true });
+        await v.after(300);
+        assert.equal(await v.page.$eval('.docx-tools [aria-label^="Bold"]', (el) => el.getAttribute('aria-pressed')), 'true');
+        await press(v, 'Control+b');
+        await calm(v);
+        assert.equal((await look('Head'))[1], '400');
+        await caret(v, 'Head', { end: true });
+        await v.page.keyboard.type('er');
+        await calm(v);
+        assert.match(await xml(host), /<w:b w:val="0"\/>.*Header</s);
+      });
+    }
+  });
+
+  test('outline: in a narrow panel it lies over the page and closes; a document without headings says so', async (h) => {
+    await h.use(docxEditHost('letter.docx', THREE), { width: 340, height: 600 }, async (v) => {
+      assert.equal(await v.page.evaluate(() => document.querySelector('.docx-bar').scrollWidth <= innerWidth), true);
+      await v.page.click('.docx-outline-btn');
+      assert.match(await v.page.$eval('.docx-outline', (el) => el.textContent), /no headings/);
+      await press(v, 'Escape');
+      assert.equal(await v.page.$eval('.docx-outline', (el) => el.hidden), true);
+      await v.page.click('.docx-outline-btn');
+      await v.page.mouse.click(330, 400);
+      assert.equal(await v.page.$eval('.docx-outline', (el) => el.hidden), true);
+    });
+  });
+
   test('the Preview stays the first view; Edit starts the engine, the arrow keys and the focus follow', async (h) => {
     const host = docxEditHost('letter.docx', EVERYTHING);
     await h.use(host, {}, async (v) => {

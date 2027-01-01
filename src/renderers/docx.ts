@@ -1004,6 +1004,11 @@ function textNodes(text: string): XNode[] {
 const sameRunLook = (a: Run, b: Run): boolean => a === b || ((a.fresh || b.fresh) === true && runKey(a) === runKey(b));
 const runKey = (r: Run): string => (r.pr ? xmlOf(...r.pr.k) : '');
 const isLink = (w: Wrap): boolean => w.el.n === 'w:hyperlink';
+/** A locked piece with a link of its own. (A text box may hold one in a link.) */
+const holdsLink = (s: Seg): boolean => {
+  const has = (e: XEl): boolean => e.n === 'w:hyperlink' || (!/^(w:(drawing|pict|object)|mc:AlternateContent)$/.test(e.n) && kids(e).some(has));
+  return Boolean(s.obj && !s.inner && s.n?.some((n) => isEl(n) && has(n))) || (s.obj?.kind === 'field' && s.obj.info !== undefined);
+};
 const sameWraps = (a: Wrap[], b: Wrap[]): boolean => a.length === b.length && a.every((w, i) => w === b[i]);
 
 /** Turns pieces back into the children of a paragraph (without w:pPr). Untouched pieces are written as they were. */
@@ -1115,11 +1120,25 @@ interface DocStyle {
   outline?: string;
   run: RunLook;
   para: ParaLook;
-  /** A table style: its lines. */
-  lines?: XEl;
-  /** … and it has lines for single rows or columns, which are not read. */
-  partLines?: boolean;
+  /** A table style: its own element. */
+  table?: XEl;
 }
+
+/** What a table style says for all cells (''), or for a part of the table like 'firstRow'. The lines of the base style come last. */
+interface TablePart {
+  fill?: string;
+  lines: XEl[];
+  run: RunLook;
+}
+
+interface TableStyle {
+  parts: Map<string, TablePart>;
+  /** How many rows / columns a band has. */
+  bands: [number, number];
+}
+
+/** The parts of a table style, the strongest first (as Word shows them; the order in the standard is another one). */
+const TABLE_PARTS = ['nwCell', 'neCell', 'swCell', 'seCell', 'firstRow', 'lastRow', 'firstCol', 'lastCol', 'band1Vert', 'band2Vert', 'band1Horz', 'band2Horz', ''];
 
 const HIGHLIGHTS: Record<string, string> = {
   yellow: '#ffff00', green: '#00ff00', cyan: '#00ffff', magenta: '#ff00ff', blue: '#0000ff', red: '#ff0000', darkBlue: '#000080', darkCyan: '#008080',
@@ -1208,6 +1227,7 @@ function overLook(base: RunLook, char: RunLook): RunLook {
 class DocStyles {
   readonly byId = new Map<string, DocStyle>();
   private readonly looks = new Map<string, { run: RunLook; para: ParaLook }>();
+  private readonly tables = new Map<string | undefined, TableStyle>();
   readonly defaults: { run: RunLook; para: ParaLook } = { run: {}, para: {} };
   defaultPara?: DocStyle;
 
@@ -1230,7 +1250,7 @@ class DocStyles {
         outline: wval(kid(s, 'w:pPr'), 'w:outlineLvl'),
         run: readRunLook(kid(s, 'w:rPr'), fonts),
         para: readParaLook(kid(s, 'w:pPr')),
-        ...(attr(s, 'w:type') === 'table' ? { lines: kid(kid(s, 'w:tblPr'), 'w:tblBorders'), partLines: kids(s, 'w:tblStylePr').some((x) => findEl(x, (e) => e.n === 'w:tcBorders' || e.n === 'w:tblBorders')) } : {}),
+        ...(attr(s, 'w:type') === 'table' ? { table: s } : {}),
       };
       this.byId.set(id, style);
       if (isDefault && style.type === 'paragraph') this.defaultPara = style;
@@ -1255,17 +1275,36 @@ class DocStyles {
     return undefined;
   }
 
-  /** The lines of a table style, the ones of its base styles last; 'part': it has some that are not read. */
-  tableLines(id: string | undefined): XEl[] | 'part' {
+  /** A table style with its base styles. */
+  table(id: string | undefined): TableStyle {
+    const cached = this.tables.get(id);
+    if (cached) return cached;
     const chain: DocStyle[] = [];
     const first = id === undefined ? [...this.byId.values()].find((s) => s.type === 'table' && s.isDefault) : this.byId.get(id);
     for (let s = first; s && !chain.includes(s); s = s.basedOn ? this.byId.get(s.basedOn) : undefined) chain.push(s);
-    return chain.some((s) => s.partLines) ? 'part' : chain.flatMap((s) => s.lines ?? []);
+    const out: TableStyle = { parts: new Map(), bands: [1, 1] };
+    const band = (name: string): number => Math.max(1, chain.map((s) => int(wval(kid(s.table, 'w:tblPr'), name))).find((n) => n !== undefined) ?? 1);
+    out.bands = [band('w:tblStyleRowBandSize'), band('w:tblStyleColBandSize')];
+    for (const { table } of chain) {
+      for (const el of table ? [table, ...kids(table, 'w:tblStylePr')] : []) {
+        const name = el === table ? '' : (attr(el, 'w:type') ?? '').replace('wholeTable', '');
+        const part = out.parts.get(name) ?? { lines: [], run: {} };
+        const tcPr = kid(el, 'w:tcPr');
+        part.fill ??= kid(tcPr, 'w:shd') && fillOf(el);
+        for (const lines of [kid(tcPr, 'w:tcBorders'), kid(kid(el, 'w:tblPr'), 'w:tblBorders')]) if (lines) part.lines.push(lines);
+        const { b, i, color, caps, smallCaps } = readRunLook(kid(el, 'w:rPr'), this.fonts);
+        part.run = { ...Object.fromEntries(Object.entries({ b, i, color, caps, smallCaps }).filter(([, v]) => v !== undefined)), ...part.run };
+        out.parts.set(name, part);
+      }
+    }
+    this.tables.set(id, out);
+    return out;
   }
 
-  /** The look of a run before its direct formatting. */
-  under(paraStyle: string | undefined, charStyle: string | undefined): RunLook {
-    const para: RunLook = { ...this.defaults.run, ...this.look(paraStyle ?? this.defaultPara?.id).run };
+  /** The look of a run before its direct formatting. `table`: what the table style says for its cell. */
+  under(paraStyle: string | undefined, charStyle: string | undefined, table?: RunLook): RunLook {
+    const own = this.look(paraStyle ?? this.defaultPara?.id).run;
+    const para: RunLook = table ? overLook({ ...this.defaults.run, ...table }, own) : { ...this.defaults.run, ...own };
     return charStyle ? overLook(para, this.look(charStyle).run) : para;
   }
 }
@@ -1554,6 +1593,8 @@ interface Ref {
   at: number;
   label?: string;
   num?: ListNum;
+  /** A cell: the text format that the table style gives it. */
+  run?: RunLook;
 }
 
 interface ParaInfo {
@@ -2250,7 +2291,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   }
 
   private inlineHtml(ref: Ref, info: ParaInfo): string {
-    const base = this.styles.under(info.styleId, undefined);
+    const table = this.cellRun(ref);
+    const base = this.styles.under(info.styleId, undefined, table);
     let out = '';
     let open = '';
     let text = '';
@@ -2276,7 +2318,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         if (format) wrap('span', ` class="docx-rev-format" data-rev="format" title="${esc(revTitle('Format changed', format))}"`);
       }
       if (s.r && (s.t !== undefined || s.obj?.kind === 'symbol')) {
-        const look = this.runLook(info, s.r);
+        const look = this.runLook(info, s.r, table);
         const css: string[] = [];
         if (look.b && !base.b) wrap('strong');
         else if (!look.b && base.b) css.push('font-weight:400');
@@ -2307,8 +2349,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     return out;
   }
 
-  private runLook(info: ParaInfo, r: Run): RunLook {
-    return { ...this.styles.under(info.styleId, this.charStyle(r.pr)), ...readRunLook(r.pr, this.fonts) };
+  private runLook(info: ParaInfo, r: Run, table?: RunLook): RunLook {
+    return { ...this.styles.under(info.styleId, this.charStyle(r.pr), table), ...readRunLook(r.pr, this.fonts) };
   }
 
   private charStyle(pr: XEl | undefined): string | undefined {
@@ -2324,7 +2366,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
 
   private paraHtml(ref: Ref): string {
     const info = this.info(ref.el);
-    const key = `${ref.label ?? ''}|${ref.lock ? 1 : 0}|${ref.story.part}|${info.notes.map((n) => `${this.noteNo.get(n)} ${this.noteText.get(n)}`).join()}|${info.segs.some((s) => s.w.length || s.obj?.kind === 'image') ? this.relMap(ref.story.path).size : ''}`;
+    const table = this.cellRun(ref);
+    const key = `${table ? JSON.stringify(table) : ''}|${ref.label ?? ''}|${ref.lock ? 1 : 0}|${ref.story.part}|${info.notes.map((n) => `${this.noteNo.get(n)} ${this.noteText.get(n)}`).join()}|${info.segs.some((s) => s.w.length || s.obj?.kind === 'image') ? this.relMap(ref.story.path).size : ''}`;
     const cached = this.htmls.get(ref.el);
     if (cached?.key === key) return cached.html;
     const style = info.styleId === undefined ? undefined : this.styles.byId.get(info.styleId);
@@ -2348,12 +2391,21 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     if (direct.before !== undefined) css.push(`margin-top:${direct.before}pt`);
     if (direct.after !== undefined) css.push(`margin-bottom:${direct.after}pt`);
     if (direct.line !== undefined) css.push(`line-height:${Math.round(direct.line * 1.2 * 100) / 100}`);
+    if (table && tag === 'p') {
+      // The cell has the look of the table style: what the style of the paragraph says instead.
+      const base = this.styles.under(info.styleId, undefined, table);
+      if (table.b && !base.b) css.push('font-weight:400');
+      if (table.i && !base.i) css.push('font-style:normal');
+      if (base.color && base.color !== table.color) css.push(`color:#${base.color}`);
+    }
     if (kid(kid(info.pPr, 'w:pBdr'), 'w:bottom') && !info.len) classes.push('docx-hr');
     if (onOff(kid(info.pPr, 'w:pageBreakBefore'))) classes.push('docx-page-before');
     if (info.sect) classes.push('docx-section-end');
     if (ref.lock) data.push('data-locked="1"');
     if (info.comments.length) data.push(`data-comments="${esc(info.comments.join(' '))}"`);
     if (look.bidi) data.push('dir="rtl"');
+    const outline = this.outlineOf(ref.el, info.styleId);
+    if (outline !== Number(/^heading ([1-6])$/i.exec(style?.name ?? '')?.[1] ?? 0)) data.push(`data-outline="${outline}"`); // (else the tag says it)
     let mark = '';
     if (this.track && info.tracked) {
       const change = kid(info.pPr, 'w:pPrChange');
@@ -2370,7 +2422,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   /** A table without its paragraphs: \0id\0 stands for each block in a cell. */
   private tableHtml(ref: Ref): string {
     const grid = readGrid(ref.sub.map((r) => r.el), ref.el);
-    const lines = this.tableLines(ref.el);
+    const lookOf = this.tableLook(ref, grid);
+    const outer = this.cellRun(ref);
     const out: string[] = [`<table data-b="${ref.el.id}"${ref.lock ? ' data-locked="1"' : ''}>`];
     const total = grid.widths.reduce((n, w) => n + w, 0);
     if (total > 0 && grid.widths.every((w) => w > 0)) out.push('<colgroup>', ...grid.widths.map((w) => `<col style="width:${Math.round((w / total) * 1000) / 10}%">`), '</colgroup>');
@@ -2384,8 +2437,10 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         if (at.merge === 'more') continue;
         let rows = 1;
         if (at.merge === 'start') while (grid.rows[y + rows]?.some((c) => c.merge === 'more' && c.from === at.from)) rows++;
+        const look = lookOf(y, at, rows);
+        cell.run = { ...outer, ...look.run }; // (so that cellRun() has nothing to do)
         const tag = head ? 'th' : 'td';
-        out.push(`<${tag} data-b="${cell.el.id}"${cellCss(grid, y, at, rows, lines)}${at.span > 1 ? ` colspan="${at.span}"` : ''}${rows > 1 ? ` rowspan="${rows}"` : ''}>`, ...cell.sub.map((b) => `\0${b.el.id}\0`), `</${tag}>`);
+        out.push(`<${tag} data-b="${cell.el.id}"${cellCss(grid, y, at, rows, look)}${at.span > 1 ? ` colspan="${at.span}"` : ''}${rows > 1 ? ` rowspan="${rows}"` : ''}>`, ...cell.sub.map((b) => `\0${b.el.id}\0`), `</${tag}>`);
       }
       out.push('</tr>');
     });
@@ -2393,19 +2448,89 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     return out.join('');
   }
 
-  /** The line on each side of a table, and between its cells: undefined = not known. */
-  private tableLines(tbl: XEl): (name: string) => XEl | null | undefined {
-    const pr = kid(tbl, 'w:tblPr');
-    const style = this.styles.tableLines(wval(pr, 'w:tblStyle'));
+  /** What the table and its style say for a cell, without the cell's own format. */
+  private tableLook(ref: Ref, grid: ReturnType<typeof readGrid>): (y: number, c: GridCell, rows: number) => CellLook {
+    const pr = kid(ref.el, 'w:tblPr');
+    const id = wval(pr, 'w:tblStyle');
+    const { parts, bands } = this.styles.table(id !== undefined && this.styles.byId.get(id)?.type === 'table' ? id : undefined);
     const own = kid(pr, 'w:tblBorders');
-    const all = [...(own ? [own] : []), ...(style === 'part' ? [] : style)];
-    return (name) => {
-      for (const el of all) {
-        const line = borderOf(el, name);
-        if (line) return line;
-      }
-      return style === 'part' ? undefined : null;
+    const look = kid(pr, 'w:tblLook');
+    const bits = look ? Number.parseInt(attr(look, 'w:val') ?? '0', 16) || 0 : 0x04a0; // (Word: header row, first column, rows in bands)
+    const on = (name: string, bit: number): boolean => {
+      const v = attr(look, `w:${name}`);
+      return v === undefined ? (bits & bit) !== 0 : /^(1|true|on)$/.test(v);
     };
+    const [firstRow, lastRow, firstCol, lastCol] = [on('firstRow', 0x20), on('lastRow', 0x40), on('firstColumn', 0x80), on('lastColumn', 0x100)];
+    const [banded, colBanded] = [!on('noHBand', 0x200), !on('noVBand', 0x400)];
+    const height = grid.rows.length;
+    const width = grid.widths.length;
+    const band = (n: number, size: number, from: number, to: number): [number, number, number] => {
+      const start = n - ((n - from) % size);
+      return [((start - from) / size) % 2, start, Math.min(to, start + size - 1)];
+    };
+    const [r0, r1, c0, c1] = [firstRow ? 1 : 0, height - (lastRow ? 2 : 1), firstCol ? 1 : 0, width - (lastCol ? 2 : 1)];
+    const known = new Map<string, CellLook>();
+    return (y, c, rows) => {
+      const [top, bottom, left, right] = [y === 0, y + rows === height, c.from === 0, c.from + c.span >= width];
+      const [oddRow, rowFrom, rowTo] = band(y, bands[0], r0, r1);
+      const [oddCol, colFrom, colTo] = band(c.from, bands[1], c0, c1);
+      // (thousands of cells, but few different places)
+      const key = [top, bottom, left, right, oddRow, y === rowFrom, y + rows > rowTo, oddCol, c.from === colFrom, c.from + c.span > colTo, y === r0, y + rows > r1, c.from === c0, c.from + c.span > c1].join();
+      const same = known.get(key);
+      if (same) return same;
+      /** Where the parts of the style with this cell start and end: [first row, last row, first column, last column]. */
+      const whole: [number, number, number, number] = [0, height - 1, 0, width - 1];
+      const at = new Map([['', whole]]);
+      const cell: [number, number, number, number] = [y, y + rows - 1, c.from, c.from + c.span - 1];
+      const [head, side, foot, edge] = [top && firstRow, left && firstCol, bottom && lastRow && height > 1, right && lastCol && width > 1];
+      if (head) at.set('firstRow', [y, cell[1], 0, width - 1]);
+      else if (foot) at.set('lastRow', [y, cell[1], 0, width - 1]);
+      if (side) at.set('firstCol', [0, height - 1, cell[2], cell[3]]);
+      else if (edge) at.set('lastCol', [0, height - 1, cell[2], cell[3]]);
+      if (head && side) at.set('nwCell', cell);
+      if (head && edge) at.set('neCell', cell);
+      if (foot && side) at.set('swCell', cell);
+      if (foot && edge) at.set('seCell', cell);
+      if (banded && !head && !foot) at.set(oddRow ? 'band2Horz' : 'band1Horz', [rowFrom, rowTo, c0, c1]);
+      if (colBanded && !side && !edge) at.set(oddCol ? 'band2Vert' : 'band1Vert', [r0, r1, colFrom, colTo]);
+      const met = TABLE_PARTS.flatMap((name) => (at.has(name) && (parts.has(name) || !name) ? [{ part: parts.get(name) ?? { lines: [], run: {} }, area: at.get(name)! }] : []));
+      const line = (name: 'top' | 'bottom' | 'left' | 'right'): XEl | null => {
+        const inside = name === 'top' || name === 'bottom' ? 'insideH' : 'insideV';
+        for (const { part, area } of met) {
+          if (area === whole) {
+            const direct = borderOf(own, { top, bottom, left, right }[name] ? name : inside);
+            if (direct) return direct;
+          }
+          const edgeOf = { top: cell[0] <= area[0], bottom: cell[1] >= area[1], left: cell[2] <= area[2], right: cell[3] >= area[3] }[name];
+          const hit = part.lines.map((el) => borderOf(el, edgeOf ? name : inside)).find(Boolean);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const run = Object.assign({}, ...met.map(({ part }) => part.run).reverse()) as RunLook;
+      const out: CellLook = { top: line('top'), bottom: line('bottom'), left: line('left'), right: line('right'), fill: met.find(({ part }) => part.fill !== undefined)?.part.fill ?? '', run };
+      known.set(key, out);
+      return out;
+    };
+  }
+
+  /** The text format that the table style gives the cell of a paragraph. */
+  private cellRun(ref: Ref): RunLook | undefined {
+    const cell = ref.up;
+    if (cell?.kind !== 'tc') return undefined;
+    if (!cell.run) {
+      const table = cell.up!.up!;
+      const grid = readGrid(table.sub.map((r) => r.el), table.el);
+      const look = this.tableLook(table, grid);
+      const outer = this.cellRun(table); // (its look goes on in the cells, as on the page)
+      table.sub.forEach((row, y) => {
+        for (const tc of row.sub) {
+          const c = grid.rows[y].find((x) => x.tc === tc.el)!;
+          tc.run = { ...outer, ...look(y, c, rowsOf(grid, y, c)).run };
+        }
+      });
+    }
+    return Object.keys(cell.run!).length ? cell.run : undefined;
   }
 
   private render(): DocxEngine['shown'] {
@@ -2847,6 +2972,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     ]);
     const { box } = ref;
     const at = box.k.indexOf(line);
+    this.assertNoJoin(box, at);
     this.keepMark(box, at);
     // Bookmarks and comments that start or end in the empty paragraph go to the next one.
     const marks = line.k.filter((k) => !(isEl(k) && k.n === 'w:pPr'));
@@ -3311,6 +3437,18 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     return { p: (kid(kid(rows[0], 'w:tc'), 'w:p') as XEl).id!, o: 0 };
   }
 
+  /** A table or another special block at `at` would stand between a text and the paragraph that it joins when a tracked change is settled. */
+  private assertNoJoin(box: XEl, at: number): void {
+    const gone = this.track ? ['w:moveFrom'] : ['w:ins', 'w:del', 'w:moveFrom', 'w:moveTo']; // (with the switch on a reject takes the block away, and keepMark() keeps a deleted end)
+    for (let i = at - 1; i >= 0; i--) {
+      const prev = box.k[i];
+      if (!isEl(prev) || MARKS.has(prev.n)) continue;
+      const pPr = kid(prev, 'w:pPr');
+      if (prev.n !== 'w:p' || kid(pPr, 'w:sectPr') || !kids(kid(pPr, 'w:rPr')).some((k) => gone.includes(k.n))) return;
+      if (kids(prev).some((k) => k !== pPr)) throw blocked('The end of the paragraph before this place is a tracked change. Accept or reject it first, or choose another place.');
+    }
+  }
+
   /** A deleted paragraph mark cannot join two texts over a new block at `at`: it stays. */
   private keepMark(box: XEl, at: number): boolean {
     const prev = this.track ? box.k.slice(0, at).reverse().find((n): n is XEl => isEl(n) && !MARKS.has(n.n)) : undefined;
@@ -3325,6 +3463,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const box = ref.box;
     const at = box.k.indexOf(ref.el);
     const above = !info.len && info.numId === undefined;
+    if (block.n !== 'w:p') this.assertNoJoin(box, above ? at : at + 1);
     if (this.keepMark(box, above ? at : at + 1)) info = this.info(ref.el);
     if (above) {
       this.splice(ref.story.path, box, at, 0, block);
@@ -3883,6 +4022,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const wrap = link ? [link] : [];
     const runs = new Map<Run, Run>();
     return mid.map((s): Seg => {
+      if (link && holdsLink(s)) return s;
       const inner = s.inner?.map((x) => ({ ...x, w: [...wrap, ...x.w.filter((w) => !isLink(w))] }));
       const w = [...wrap, ...s.w.filter((x) => !isLink(x))];
       if (!s.r || s.t === undefined) return { ...s, w, ...(inner ? { inner } : {}) };
@@ -3955,6 +4095,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     for (const { ref, info: at, a, b } of this.inRange(from, to)) {
       const [left, mid, right] = this.cut(at.segs, a, b);
       if (!mid.some(segLen)) continue;
+      if (op.url !== null && mid.every((s) => !segLen(s) || holdsLink(s))) throw blocked('This piece holds a link already, and FileStudio keeps it as it is.');
       // (one relation for all, but an element of its own in each paragraph)
       if (op.url !== null) link = link ? { ...link, el: { ...link.el } } : this.linkWrap(ref.story, op.url);
       this.setPara(ref, at.pPr, [...left, ...this.linkSegs(mid, link, styleId), ...right]);
@@ -4448,8 +4589,10 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         mk('w:sdtContent', {}, [title, ...entries, withKids(end, [mk('w:r', {}, [mk('w:fldChar', { 'w:fldCharType': 'end' })])])]),
       ]);
       // At the start of a line it stands before it.
-      if (!op.at.o && info.len) this.splice(ref.story.path, ref.box, ref.box.k.indexOf(ref.el), 0, sdt);
-      else this.insertBlock(ref, info, sdt);
+      if (!op.at.o && info.len) {
+        this.assertNoJoin(ref.box, ref.box.k.indexOf(ref.el));
+        this.splice(ref.story.path, ref.box, ref.box.k.indexOf(ref.el), 0, sdt);
+      } else this.insertBlock(ref, info, sdt);
       return op.at;
     }
     if (!all.length) throw blocked('This document has no table of contents.');
@@ -5114,7 +5257,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         const len = segLen(s);
         if (len && o < b && o + len > a) {
           if (s.t !== undefined && s.r) {
-            const look = this.runLook(info, s.r);
+            const look = this.runLook(info, s.r, this.cellRun(ref));
             const text = s.t.slice(Math.max(0, a - o), b - o);
             const asian = ASIAN_RE.test(text);
             if (!asian || NOT_ASIAN_RE.test(text)) looks.push(look);
@@ -5124,7 +5267,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         }
         o += len;
       }
-      if (!info.len) looks.push({ ...this.styles.under(info.styleId, undefined), ...readRunLook(this.markFormat(info), this.fonts) });
+      if (!info.len) looks.push({ ...this.styles.under(info.styleId, undefined, this.cellRun(ref)), ...readRunLook(this.markFormat(info), this.fonts) });
     }
     if (!looks.length) looks.push(this.styles.under(paras[0].styleId, undefined));
     const one = <T, V>(list: readonly T[], get: (x: T) => V): V | null => {
@@ -5396,18 +5539,32 @@ function fillOf(tc: XEl): string {
 
 const lightness = (hex: string): number => (parseInt(hex.slice(0, 2), 16) * 299 + parseInt(hex.slice(2, 4), 16) * 587 + parseInt(hex.slice(4, 6), 16) * 114) / 1000;
 
+/** What a cell gets from its table and the style of the table. */
+interface CellLook {
+  top: XEl | null;
+  bottom: XEl | null;
+  left: XEl | null;
+  right: XEl | null;
+  fill: string;
+  run: RunLook;
+}
+
 /** Colour and lines of a cell as attributes. The page draws a thin line in its own colour where nothing is said; data-none: sides without a line. */
-function cellCss(grid: ReturnType<typeof readGrid>, y: number, c: GridCell, rows: number, table: (name: string) => XEl | null | undefined): string {
+function cellCss(grid: ReturnType<typeof readGrid>, y: number, c: GridCell, rows: number, table: CellLook): string {
   const css: string[] = [];
-  const fill = fillOf(c.tc);
+  const fill = kid(kid(c.tc, 'w:tcPr'), 'w:shd') ? fillOf(c.tc) : table.fill;
+  const { b, i, color: ink, caps, smallCaps } = table.run;
+  if (b) css.push('font-weight:700');
+  if (i) css.push('font-style:italic');
+  if (ink) css.push(`color:#${ink}`);
+  if (caps) css.push('text-transform:uppercase');
+  else if (smallCaps) css.push('font-variant:small-caps');
   if (fill) css.push(`background-color:#${fill}`);
   const end = grid.rows[y + rows - 1].find((d) => d.from === c.from)!;
-  const outer = { top: y === 0, bottom: y + rows === grid.rows.length, left: c.from === 0, right: c.from + c.span >= grid.widths.length };
   let none = '';
   for (const side of ['top', 'right', 'bottom', 'left'] as const) {
     const own = borderOf(kid(kid((side === 'bottom' ? end : c).tc, 'w:tcPr'), 'w:tcBorders'), side);
-    const line = own ?? table(outer[side] ? side : side === 'top' || side === 'bottom' ? 'insideH' : 'insideV');
-    if (line === undefined) continue;
+    const line = own ?? table[side];
     const val = line ? (attr(line, 'w:val') ?? 'nil') : 'nil';
     if (val === 'nil' || val === 'none') {
       none += side[0];

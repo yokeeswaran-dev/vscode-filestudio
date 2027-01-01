@@ -6221,6 +6221,7 @@ body:is(.vscode-dark, .vscode-high-contrast:not(.vscode-high-contrast-light)) .d
 .docx-edit .docx-page .docx-fill-dark a {
   color: white;
 }
+.docx-edit .docx-page .docx-fill.docx-ink,
 .docx-edit .docx-page .docx-fill .docx-ink {
   color: var(--docx-ink) !important;
 }
@@ -6549,6 +6550,30 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) ::highlight(docx-fin
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) ::highlight(docx-find-now) {
   background-color: var(--fs-accent);
   color: var(--fs-page);
+}
+
+/* ----- outline (its lines look as in a PDF) ----- */
+.docx-outline {
+  width: 260px;
+  max-width: 88%;
+}
+.docx-outline .pdf-outline-row:has(> [aria-current]) {
+  background: var(--fs-soft);
+  box-shadow: inset 2px 0 var(--fs-accent);
+}
+.docx-outline [aria-current] {
+  font-weight: 600;
+}
+.docx-outline .docx-side-note {
+  margin: var(--fs-2);
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .docx-outline .pdf-outline-row:has(> [aria-current]) {
+  outline: 1px solid var(--fs-accent);
+  outline-offset: -1px;
+}
+/* A heading that the outline goes to does not stick to the edge. */
+.docx-app :is(h1, h2, h3, h4, h5, h6, [data-outline]) {
+  scroll-margin-top: var(--fs-3);
 }
 
 /* ----- comments ----- */

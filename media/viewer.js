@@ -26386,6 +26386,7 @@ function docxBuildWarnings(warnings) {
  */
 
 const DOCX_STATE_MODE_KEY = 'docxMode';
+const DOCX_STATE_OUTLINE_KEY = 'docxOutline';
 /** The name that the user gave for new comments. */
 const DOCX_STATE_AUTHOR_KEY = 'docxAuthor';
 /** Typed text is sent after this pause: one undo step for each burst. */
@@ -26448,8 +26449,10 @@ const DX_ICONS = (() => {
 })();
 
 const dx = {
-  /** @type {{ app: HTMLElement, body: HTMLElement, radios: Record<'preview' | 'edit', HTMLButtonElement>, status: HTMLElement, words: HTMLElement, findBtn: HTMLButtonElement, tools: HTMLElement, side: HTMLElement } | null} */
+  /** @type {{ app: HTMLElement, body: HTMLElement, radios: Record<'preview' | 'edit', HTMLButtonElement>, status: HTMLElement, words: HTMLElement, findBtn: HTMLButtonElement, tools: HTMLElement, side: HTMLElement, outline: HTMLElement, outlineBtn: HTMLElement } | null} */
   frame: null,
+  /** The outline panel. `shown`: what its list was built from; `hold`: a click chose the marked line until then. */
+  outline: { items: /** @type {DxHeading[]} */ ([]), shown: '', hold: 0, folded: /** @type {Set<string>} */ (new Set()) },
   mode: /** @type {'preview' | 'edit'} */ ('preview'),
   /** @type {EditState | null} */
   editState: null,
@@ -26473,6 +26476,8 @@ const dx = {
   unsure: false,
   /** Typed text on the page that the document does not have yet, oldest first. @type {(DxTyped & { editId: number })[]} */
   mine: [],
+  /** Letters for a dialog that is not open yet. @type {string | null} */
+  early: null,
   /** Counts the changes of another place that the page took over: places of before do not count any more. */
   moves: 0,
   /** @type {((ok: boolean) => void)[]} */
@@ -26547,12 +26552,18 @@ function dxBuildFrame(view, msg) {
   const findBtn = /** @type {HTMLButtonElement} */ (
     h('button', { class: 'docx-find-btn fv-icon-btn', type: 'button', hidden: true, title: 'Find and replace (Ctrl+F)', 'aria-label': 'Find and replace', 'aria-expanded': 'false', onclick: () => dxFindShow(!dx.find?.open) }, icon(DX_ICONS.find))
   );
-  const bar = h('div', { class: 'docx-bar fv-bar' }, modes, status, words, findBtn);
+  const outlineBtn = h('button', { class: 'docx-outline-btn fv-icon-btn', type: 'button', title: 'Outline: the headings of the document', 'aria-label': 'Outline', 'aria-pressed': 'false', 'aria-controls': 'docx-outline', onclick: () => dxToggleOutline() }, icon(PDF_ICONS.outline));
+  const outline = h('nav', { class: 'docx-outline pdf-outline fv-side', id: 'docx-outline', 'aria-label': 'Outline', hidden: true });
+  outline.addEventListener('keydown', pdfOnOutlineKeyDown);
+  const bar = h('div', { class: 'docx-bar fv-bar' }, outlineBtn, modes, status, words, findBtn);
   const tools = dxBuildTools();
   const side = h('aside', { class: 'docx-side fv-side', 'aria-label': 'Comments', hidden: true });
-  const body = h('div', { class: 'docx-body' }, view, side);
+  const body = h('div', { class: 'docx-body' }, outline, view, side);
   const app = h('div', { class: 'docx-app', dataset: { mode: 'preview' } }, bar, tools, body);
-  dx.frame = { app, body, radios: /** @type {any} */ (radios), status, words, findBtn, tools, side };
+  dx.frame = { app, body, radios: /** @type {any} */ (radios), status, words, findBtn, tools, side, outline, outlineBtn };
+  Object.assign(dx.outline, { items: [], shown: '', hold: 0 });
+  wireSidePanel(outline, outlineBtn, view, dxShowOutline, () => getStateKey(DOCX_STATE_OUTLINE_KEY) === true);
+  view.addEventListener('scroll', dxMarkOutlineSoon, { passive: true });
   docMenus = { menu: null, scroller: { focus: () => dxFocus() }, say: dxSay };
   listen(window, 'pointerdown', (/** @type {PointerEvent} */ e) => {
     if (docMenus?.menu && !docMenus.menu.contains(/** @type {Node} */ (e.target)) && !isMenuOwner(e.target)) closeMenu();
@@ -26568,6 +26579,7 @@ function dxBuildFrame(view, msg) {
 /** After the first init: the mode of an earlier view of this panel. */
 function dxStart() {
   if (!dx.frame) return;
+  if (getStateKey(DOCX_STATE_OUTLINE_KEY) === true && !sideFloats()) dxShowOutline(true);
   if (dx.spot) dxPutSpot(docxState.view, dx.spot);
   dxPreviewHint();
   if (getStateKey(DOCX_STATE_MODE_KEY) === 'edit' && dx.editState?.editable) dxChoose('edit', false);
@@ -26575,6 +26587,8 @@ function dxStart() {
 
 function dxDispose() {
   dxCloseEditor();
+  dxOutlineSoon.cancel();
+  dxMarkOutlineSoon.cancel();
   closeMenu();
   docMenus = null;
   dx.frame = null;
@@ -26637,6 +26651,7 @@ function dxToPreview() {
   if (!docxState.view) return;
   docxState.view.hidden = false;
   if (dx.spot) dxPutSpot(docxState.view, dx.spot);
+  dxOutlineSoon();
   if (changed && !dx.hintUntil) {
     dx.hintUntil = Date.now() + 12000;
     dxPreviewHint();
@@ -26665,7 +26680,7 @@ function dxCloseEditor() {
   for (const done of dx.reads.values()) done(null);
   dx.reads.clear();
   dxBrushOff();
-  Object.assign(dx, { ed: null, model: null, inflight: [], held: [], lost: false, unsure: false, typed: null, mine: [], clip: null, brush: null, queue: [], ime: null, sel: null, next: null, look: null, find: null, opening: false, findAfter: null });
+  Object.assign(dx, { ed: null, model: null, inflight: [], held: [], lost: false, unsure: false, typed: null, early: null, mine: [], clip: null, brush: null, queue: [], ime: null, sel: null, next: null, look: null, find: null, opening: false, findAfter: null });
   dxImeOver();
   for (const done of dx.after.splice(0)) done(false);
 }
@@ -26794,6 +26809,7 @@ function dxOnModel(msg) {
   }
   dxCountSoon();
   dxLookSoon();
+  dxOutlineSoon();
   for (const done of dx.after.splice(0)) done(false);
 }
 
@@ -26914,6 +26930,21 @@ function dxDo(action) {
   if (!dx.running) void dxRun();
 }
 
+/** An action that opens a dialog when the host has answered: the letters typed until then are for the dialog, not for the text. @param {() => Promise<void>} action */
+function dxAsk(action) {
+  if (dx.early !== null) return; // (one is opening already)
+  dxDo(async () => {
+    try {
+      await action();
+    } finally {
+      const text = dx.early;
+      dx.early = null;
+      if (text && !dx.dialog) dx.queue.unshift(() => dxReplace(text)); // (no dialog came)
+    }
+  });
+  dx.early ??= '';
+}
+
 /** An input method is done, or the document is shown again: the actions go on. */
 function dxImeOver() {
   dx.imeWait?.();
@@ -27015,6 +27046,7 @@ function dxApply(held) {
   dxPictureOff();
   dxCountSoon();
   dxLookSoon();
+  dxOutlineSoon();
   if (dx.find?.open) dxFindSoon(false);
 }
 
@@ -27026,6 +27058,8 @@ function dxOpenEditor() {
   dx.ed = { view, page, parts: [] };
   dx.frame?.body.insertBefore(view, dx.frame.side);
   view.addEventListener('scroll', debounce(() => setStateKey(DOCX_STATE_SCROLL_KEY, Math.round(view.scrollTop)), MD_SCROLL_SAVE_MS), { passive: true });
+  view.addEventListener('scroll', dxMarkOutlineSoon, { passive: true });
+  view.addEventListener('pointerdown', () => sideFloats() && dxShowOutline(false)); // (it lies over the page)
   page.addEventListener('beforeinput', dxOnBeforeInput);
   page.addEventListener('input', dxOnInput);
   page.addEventListener('compositionstart', dxOnImeStart);
@@ -27248,6 +27282,147 @@ function dxGoTo(id) {
   if (sideFloats() && dx.frame) dx.frame.side.hidden = true;
   p.scrollIntoView({ block: 'center' });
   dxSelect({ from: { p: id, o: 0 }, to: { p: id, o: 0 } });
+}
+
+// ----- outline: the headings of the Preview or of the editor -----
+
+/** @typedef {{ el: HTMLElement, id: number, level: number, text: string, key: string }} DxHeading */
+
+/** @returns {DxHeading[]} */
+function dxHeadings() {
+  const box = dx.ed ? dx.ed.parts[0] : docxState.page;
+  /** @type {DxHeading[]} */
+  const out = [];
+  /** @type {Map<string, number>} */
+  const seen = new Map();
+  for (const el of /** @type {NodeListOf<HTMLElement>} */ (box?.querySelectorAll('h1, h2, h3, h4, h5, h6, [data-outline]') ?? [])) {
+    const level = Number(el.dataset.outline ?? (el.matches('.doc-title, .doc-toc-heading') ? 0 : el.tagName[1]));
+    if (!level) continue;
+    let from = el;
+    if (el.querySelector('del, sup')) {
+      from = /** @type {HTMLElement} */ (el.cloneNode(true));
+      for (const x of from.querySelectorAll('del, sup.docx-lock, sup > a[href^="#"]')) x.remove();
+    }
+    const text = `${el.dataset.label ? `${el.dataset.label} ` : ''}${from.textContent ?? ''}`.replace(/[\s\u200b]+/g, ' ').trim();
+    if (!text) continue;
+    const nth = seen.get(text) ?? 0;
+    seen.set(text, nth + 1);
+    out.push({ el, id: dx.ed ? dxIdOf(el) : out.length, level, text, key: `${nth} ${text}` });
+  }
+  return out;
+}
+
+/** Shows or hides the panel; saves nothing. @param {boolean} open */
+function dxShowOutline(open) {
+  const { frame } = dx;
+  if (!frame || frame.outline.hidden === !open) return;
+  const inside = frame.outline.contains(document.activeElement);
+  frame.outline.hidden = !open;
+  frame.outlineBtn.setAttribute('aria-pressed', String(open));
+  if (open) dxBuildOutline();
+  else if (inside) dx.ed ? dxFocus() : docxState.view?.focus({ preventScroll: true });
+}
+
+function dxToggleOutline() {
+  const open = !!dx.frame?.outline.hidden;
+  if (!sideFloats()) setStateKey(DOCX_STATE_OUTLINE_KEY, open);
+  dxShowOutline(open);
+}
+
+const dxOutlineSoon = debounce(() => dxBuildOutline(), 250);
+
+function dxBuildOutline() {
+  const { frame, outline } = dx;
+  if (!frame || frame.outline.hidden) return;
+  outline.items = dxHeadings();
+  const shown = JSON.stringify(outline.items.map((x) => [x.level, x.id, x.text]));
+  if (shown === outline.shown) return dxMarkOutline();
+  outline.shown = shown;
+  const links = [...frame.outline.querySelectorAll('.pdf-outline-link')];
+  const focus = links.indexOf(/** @type {Element} */ (document.activeElement));
+  const top = frame.outline.scrollTop;
+  if (!outline.items.length) {
+    frame.outline.replaceChildren(h('p', { class: 'docx-side-note' }, 'This document has no headings. A line with the style Heading 1, 2 or 3 is listed here.'));
+    return;
+  }
+  const list = h('ul', { class: 'pdf-outline-list' });
+  /** The open levels: a heading goes under the last one of a higher level. @type {{ level: number, list: HTMLElement, li: HTMLElement | null }[]} */
+  const stack = [{ level: 0, list, li: null }];
+  outline.items.forEach((x, i) => {
+    while (stack[stack.length - 1].level >= x.level) stack.pop();
+    const up = stack[stack.length - 1];
+    if (up.li && up.list === up.li.parentElement) {
+      up.list = h('ul', { class: 'pdf-outline-list', role: 'group' });
+      up.li.append(up.list);
+      dxOutlineFold(up.li, up.list);
+    }
+    const link = h('button', { class: 'pdf-outline-link', type: 'button', title: x.text, dataset: { i: String(i) }, onclick: () => dxOutlineGo(i) }, x.text);
+    const li = h('li', { class: 'pdf-outline-item', dataset: { key: x.key } }, h('div', { class: 'pdf-outline-row' }, h('span', { class: 'pdf-outline-indent' }), link));
+    up.list.append(li);
+    stack.push({ level: x.level, list: up.list, li });
+  });
+  frame.outline.replaceChildren(list);
+  frame.outline.scrollTop = top;
+  if (focus >= 0) /** @type {HTMLElement[]} */ ([...frame.outline.querySelectorAll('.pdf-outline-link')])[Math.min(focus, outline.items.length - 1)].focus({ preventScroll: true });
+  dxMarkOutline();
+}
+
+/** The button that folds the headings under a heading. @param {HTMLElement} li @param {HTMLElement} sub */
+function dxOutlineFold(li, sub) {
+  const { folded } = dx.outline;
+  const key = li.dataset.key ?? '';
+  const name = li.querySelector('.pdf-outline-link')?.textContent ?? '';
+  const show = () => {
+    sub.hidden = folded.has(key);
+    btn.setAttribute('aria-expanded', String(!sub.hidden));
+    btn.setAttribute('aria-label', `${sub.hidden ? 'Expand' : 'Collapse'} ${name}`);
+    dxMarkOutlineSoon();
+  };
+  const btn = h('button', { class: 'fv-icon-btn pdf-outline-toggle', type: 'button', onclick: () => {
+    if (!folded.delete(key)) folded.add(key);
+    show();
+  } }, icon(ICONS.chevronRight));
+  show();
+  li.querySelector('.pdf-outline-indent')?.replaceWith(btn);
+}
+
+/** @param {number} i */
+function dxOutlineGo(i) {
+  const item = dx.outline.items[i];
+  const el = item && (dx.ed ? dxPara(item.id) : item.el);
+  if (!el) return;
+  if (sideFloats()) dxShowOutline(false);
+  el.scrollIntoView({ block: 'start' });
+  if (dx.ed) dxSelect({ from: { p: item.id, o: 0 }, to: { p: item.id, o: 0 } });
+  else docxState.view?.focus({ preventScroll: true });
+  dx.outline.hold = performance.now() + 400;
+  dxMarkOutline(i);
+}
+
+const dxMarkOutlineSoon = debounce(() => {
+  if (performance.now() > dx.outline.hold) dxMarkOutline();
+}, 100);
+
+/** Marks the heading of the text at the top of the view. @param {number} [at] */
+function dxMarkOutline(at) {
+  const { frame, outline } = dx;
+  const view = dx.ed?.view ?? docxState.view;
+  if (!frame || frame.outline.hidden || !view || !outline.items.length) return;
+  if (at === undefined) {
+    const { top: y, bottom } = view.getBoundingClientRect();
+    const top = y + 48;
+    at = outline.items.findIndex((x) => x.el.isConnected && x.el.getBoundingClientRect().top > top) - 1;
+    if (at === -2) at = outline.items.length - 1;
+    else if (at < 0 && outline.items[0].el.getBoundingClientRect().top < bottom) at = 0;
+  }
+  const old = frame.outline.querySelector('[aria-current]');
+  /** @type {Element | null | undefined} */
+  let link = at < 0 ? null : frame.outline.querySelector(`[data-i="${at}"]`);
+  for (let sub = link?.closest('ul[hidden]'); sub; sub = sub.parentElement?.closest('ul[hidden]')) link = sub.parentElement?.querySelector('.pdf-outline-link'); // (folded: the one above it)
+  if (old === link) return;
+  old?.removeAttribute('aria-current');
+  link?.setAttribute('aria-current', 'true');
+  if (!frame.outline.contains(document.activeElement)) link?.scrollIntoView({ block: 'nearest' });
 }
 
 /** What the user must know about this document. @param {string[]} hints */
@@ -27496,6 +27671,7 @@ function dxType(p, from, to, text) {
     post({ type: 'draftTyped' });
   }
   dxPut(p, from, to, text);
+  dxOutlineSoon();
   const caret = { p: id, o: from + text.length };
   dxSelect({ from: caret, to: caret });
   dxReveal();
@@ -27614,6 +27790,11 @@ function dxOnDelete(e, r) {
 function dxOnBeforeInput(e) {
   if (e.isComposing || e.inputType === 'insertCompositionText') return; // the input method writes on the page
   e.preventDefault();
+  if (dx.early !== null) {
+    if (e.inputType === 'insertText') dx.early += dxClean(e.data ?? '');
+    else if (e.inputType === 'deleteContentBackward') dx.early = dx.early.slice(0, -1);
+    return;
+  }
   switch (e.inputType) {
     case 'insertText':
       return dxDo(() => dxReplace(dxClean(e.data ?? '')));
@@ -28105,6 +28286,7 @@ function dxOnPaste(e) {
   const data = e.clipboardData;
   if (!data) return;
   const text = dxClean(data.getData('text/plain')).replace(/([^\n])\n$/, '$1');
+  if (dx.early !== null) return void (dx.early += text);
   const file = [...data.files].find((f) => f.type.startsWith('image/'));
   const { clip, plain } = dx;
   dx.plain = false;
@@ -29000,6 +29182,8 @@ function dxDialog(title, fields, button, ok, extra, other) {
   (inputs[0] ?? el).focus();
   if (fields[0]?.lines) inputs[0].setSelectionRange(fields[0].value.length, fields[0].value.length);
   else inputs[0]?.select();
+  if (dx.early && inputs[0]) inputs[0].setRangeText(dx.early, inputs[0].selectionStart ?? 0, inputs[0].selectionEnd ?? 0, 'end');
+  dx.early = null;
   return { fields: inputs, ok: done };
 }
 
@@ -29011,7 +29195,7 @@ const dxAuthorField = () => ({ key: 'author', label: 'Your name (saved with the 
 
 /** A new comment on the selection, else on the word at the caret. */
 function dxCommentAdd() {
-  dxDo(async () => {
+  dxAsk(async () => {
     await dxSettled();
     const got = dxSelection();
     if (!got || !dxCanEdit()) return;
@@ -29122,7 +29306,7 @@ const DX_NO_NOTE = 'Type the text of the note.';
 
 /** @param {'footnote' | 'endnote'} note */
 function dxNoteAdd(note) {
-  dxDo(async () => {
+  dxAsk(async () => {
     await dxSettled();
     const at = dxSelection()?.to;
     const p = at && dxPara(at.p);
@@ -29161,7 +29345,7 @@ function dxNoteDelete(id) {
 
 /** Add, change or remove a link. */
 function dxLinkDialog() {
-  dxDo(async () => {
+  dxAsk(async () => {
     await dxSettled();
     const got = dxSelection();
     if (!got || !dxCanEdit()) return;

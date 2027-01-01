@@ -1827,3 +1827,121 @@ test('track fuzz: accept all is the edit, reject all is the document before', as
   }
   assert.ok(done > runs * 8, `${done} edits were made`);
 });
+
+// ----- round 5 -----
+
+const markOf = (kind) => `<w:rPr><w:${kind} w:id="900" w:author="Ann" w:date="2026-01-01T00:00:00Z"/></w:rPr>`;
+
+test('a table after a paragraph whose end is a tracked change is refused: accept all and reject all go on to work', async () => {
+  for (const kind of ['ins', 'del', 'moveFrom', 'moveTo']) {
+    const body = p(t('One'), markOf(kind)) + p('') + p(t('Two'), '<w:outlineLvl w:val="0"/>');
+    const ops = [
+      (id) => ({ kind: 'tableInsert', at: { p: id(0), o: 3 }, rows: 1, cols: 1 }),
+      (id) => ({ kind: 'tableInsert', at: { p: id(1), o: 0 }, rows: 1, cols: 1 }),
+      (id) => ({ kind: 'contents', what: 'insert', at: { p: id(1), o: 0 } }),
+      (id) => ({ kind: 'paste', from: { p: id(1), o: 0 }, to: { p: id(1), o: 0 }, blocks: [{ rows: [{ cells: [{ paras: [{ runs: [{ text: 'x' }] }] }] }] }] }),
+    ];
+    for (const op of ops) {
+      const s = session(await open({ bare: true, body }));
+      await assert.rejects(s.do(op((i) => bodyId(s, i))), /tracked change/, kind);
+      assert.equal((await save(s.engine)).parts.changed.length, 0, 'nothing was changed');
+      // Somewhere else it works, and so does the line (a paragraph).
+      await s.do({ kind: 'tableInsert', at: { p: bodyId(s, 2), o: 3 }, rows: 1, cols: 1 });
+      await s.do({ kind: 'line', at: { p: bodyId(s, 0), o: 3 } });
+      for (const what of ['accept', 'reject']) {
+        assert.ok(await s.do({ kind: 'revision', what }), what);
+        await s.undo();
+      }
+    }
+  }
+  // An empty paragraph with such an end stops nothing.
+  const s = session(await open({ bare: true, body: p('', markOf('del')) + p('') + p(t('Two')) }));
+  await s.do({ kind: 'tableInsert', at: { p: bodyId(s, 1), o: 0 }, rows: 1, cols: 1 });
+  assert.ok(await s.do({ kind: 'revision', what: 'accept' }));
+});
+
+test('the outline level of a line is known: from its style, its own level, or none', async () => {
+  const style = (id, name, more) => `<w:style w:type="paragraph" w:styleId="${id}"><w:name w:val="${name}"/>${more}</w:style>`;
+  const styles = `${HEAD}<w:styles ${NS}>${style('H1', 'heading 1', '<w:pPr><w:outlineLvl w:val="0"/></w:pPr>')}${style('Chapter', 'Chapter', '<w:basedOn w:val="H1"/>')}${style('T', 'TOC Heading', '<w:basedOn w:val="H1"/><w:pPr><w:outlineLvl w:val="9"/></w:pPr>')}</w:styles>`;
+  const s = session(await open({ parts: { 'word/styles.xml': styles }, body: [['H1', ''], ['Chapter', ''], ['T', ''], ['H1', '<w:outlineLvl w:val="9"/>'], ['', '<w:outlineLvl w:val="2"/>'], ['', '']].map(([id, own]) => p(t('x'), (id && `<w:pStyle w:val="${id}"/>`) + own)).join('') }));
+  assert.deepEqual(paras(s.engine).map((x) => /data-outline="(\d)"/.exec(x.attrs)?.[1]), [undefined, '1', undefined, '0', '3', undefined]);
+});
+
+test('a link over a piece that holds a link leaves that piece alone', async () => {
+  const inner = '<w:hyperlink w:anchor="a"><w:r><w:t>mid</w:t></w:r></w:hyperlink>';
+  for (const piece of [`<w:ins w:id="5" w:author="Ann">${inner}</w:ins>`, `<w:sdt><w:sdtContent>${inner}</w:sdtContent></w:sdt>`, field('HYPERLINK "https://x.example/"', 'mid')]) {
+    const s = session(await open({ bare: true, body: p(t('left ') + piece + t(' right')) }));
+    const id = bodyId(s, 0);
+    await s.do({ kind: 'link', from: { p: id, o: 0 }, to: { p: id, o: 12 }, url: 'https://new.example/' });
+    const xml = String((await unzip((await save(s.engine)).bytes))['word/document.xml']);
+    assert.doesNotMatch(xml, /<w:hyperlink (?:(?!<\/w:hyperlink>).)*<w:hyperlink /, 'no link in a link');
+    assert.doesNotMatch(xml, /<w:hyperlink (?:(?!<\/w:hyperlink>).)*fldChar/, 'no field link in a link');
+    assert.match(xml, /left <\/w:t><\/w:r><\/w:hyperlink>/);
+    assert.match(xml, /> right<\/w:t><\/w:r><\/w:hyperlink>/);
+    await s.undo();
+    await assert.rejects(s.do({ kind: 'link', from: { p: id, o: 5 }, to: { p: id, o: 6 }, url: 'https://new.example/' }), /link already/);
+  }
+});
+
+/** The looks of real Word for these tables (checked with its PDF export). */
+const TABLE_STYLES = (() => {
+  const line = (side, color, size = 4) => `<w:${side} w:val="single" w:sz="${size}" w:space="0" w:color="${color}"/>`;
+  const part = (type, fill, run = '', lines = '') => `<w:tblStylePr w:type="${type}">${run && `<w:rPr>${run}</w:rPr>`}<w:tblPr/><w:tcPr>${lines && `<w:tcBorders>${lines}</w:tcBorders>`}<w:shd w:val="clear" w:color="auto" w:fill="${fill}"/></w:tcPr></w:tblStylePr>`;
+  const parts = part('firstRow', 'FF0000', '<w:b/><w:color w:val="FFFFFF"/>', `${line('bottom', '00AA00', 24)}<w:insideV w:val="nil"/>`) + part('lastRow', '00FF00') + part('firstCol', '0000FF', '<w:i/>') + part('lastCol', 'FFFF00') + part('band1Vert', 'FFCCFF') + part('band2Vert', 'CCFFFF') + part('band1Horz', 'DDDDDD', '', line('top', 'FF8800', 24)) + part('band2Horz', '999999');
+  const style = (id, base, inner) => `<w:style w:type="table" w:styleId="${id}"><w:name w:val="${id}"/><w:basedOn w:val="${base}"/>${inner}</w:style>`;
+  const borders = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map((s) => line(s, '000000')).join('');
+  return `${HEAD}<w:styles ${NS}><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Fat"><w:name w:val="Fat"/><w:rPr><w:b/></w:rPr></w:style>${style('SP', 'X', `<w:tblPr><w:tblStyleRowBandSize w:val="1"/><w:tblStyleColBandSize w:val="1"/><w:tblBorders>${borders}</w:tblBorders></w:tblPr>${parts}`)}${style('SC', 'SP', part('nwCell', 'FF8800') + part('seCell', '8800FF'))}${style('S2', 'SP', '<w:tblPr><w:tblStyleRowBandSize w:val="2"/></w:tblPr>')}</w:styles>`;
+})();
+const styled = (style, look, { own = '', tcPr = () => '', pPr = '' } = {}) => {
+  const n = [0, 1, 2, 3, 4];
+  return `<w:tbl><w:tblPr><w:tblStyle w:val="${style}"/><w:tblW w:w="5000" w:type="dxa"/>${own}${look}</w:tblPr><w:tblGrid>${'<w:gridCol w:w="1000"/>'.repeat(5)}</w:tblGrid>${n.map((y) => `<w:tr>${n.map((x) => cell(p(t(`${y}${x}`), pPr), tcPr(y, x))).join('')}</w:tr>`).join('')}</w:tbl>`;
+};
+const openStyled = async (...args) => session(await open({ body: styled(...args) + p(''), parts: { 'word/styles.xml': TABLE_STYLES } }));
+/** The fills of the cells by first letters, row by row. */
+const fillsOf = (s) => {
+  const names = { FF0000: 'R', '00FF00': 'G', '0000FF': 'B', FFFF00: 'Y', FFCCFF: 'p', CCFFFF: 'c', DDDDDD: 'l', 999999: 'd', FF8800: 'O', '8800FF': 'V' };
+  return s.engine.model().parts[0].blocks[0].html.match(/<tr .*?<\/tr>/gs).map((tr) => tr.match(/<t[dh] [^>]*>/g).map((td) => names[/background-color:#(\w+)/.exec(td)?.[1]] ?? '-').join('')).join(' ');
+};
+const tblLook = (v) => `<w:tblLook w:val="${v}"/>`;
+
+test('a table style is shown: header row, bands, first and last column, corners, as in Word', async () => {
+  assert.equal(fillsOf(await openStyled('SP', tblLook('01E0'))), 'RRRRR BpcpY BpcpY BpcpY GGGGG');
+  assert.equal(fillsOf(await openStyled('SC', tblLook('05E0'))), 'ORRRR BlllY BdddY BlllY GGGGV');
+  assert.equal(fillsOf(await openStyled('SP', tblLook('0420'))), 'RRRRR lllll ddddd lllll ddddd');
+  assert.equal(fillsOf(await openStyled('SP', '')), 'RRRRR Bllll Bdddd Bllll Bdddd', 'without tblLook Word takes 04A0');
+  assert.equal(fillsOf(await openStyled('SP', tblLook('0600'))), '----- ----- ----- ----- -----');
+  assert.equal(fillsOf(await openStyled('SP', '<w:tblLook w:val="0600" w:firstRow="1" w:noHBand="0"/>')), 'RRRRR lllll ddddd lllll ddddd', 'the single switches win');
+  assert.equal(fillsOf(await openStyled('S2', tblLook('0420'))), 'RRRRR lllll lllll ddddd ddddd', 'bands of two rows');
+  const shade = (fill) => (y, x) => (y === 0 && x === 1 ? `<w:shd w:val="clear" w:color="auto" w:fill="${fill}"/>` : '');
+  assert.equal(fillsOf(await openStyled('SP', tblLook('0420'), { tcPr: shade('FFFF00') })).slice(0, 5), 'RYRRR', 'the colour of the cell wins');
+  assert.equal(fillsOf(await openStyled('SP', tblLook('0420'), { tcPr: shade('auto') })).slice(0, 5), 'R-RRR');
+});
+
+test('the lines and the text format of a table style are shown, and follow a new row', async () => {
+  const blue = `<w:tblBorders>${['top', 'insideH', 'insideV'].map((n) => `<w:${n} w:val="single" w:sz="12" w:space="0" w:color="00CCFF"/>`).join('')}</w:tblBorders>`;
+  const s = await openStyled('SP', tblLook('0420'), { own: blue });
+  const td = (text) => new RegExp(`<td [^>]*>(?=<p [^>]*>(?:<[^>]*>)*${text}<)`).exec(s.engine.model().parts[0].blocks[0].html)[0];
+  assert.match(td('01'), /border-bottom-color:#00AA00/, 'a part of the style wins over the lines of the table');
+  assert.match(td('01'), /data-none="rl"/);
+  assert.match(td('01'), /border-top-color:#00CCFF/, 'the lines of the table win over the style for all cells');
+  assert.match(td('01'), /font-weight:700;color:#FFFFFF/);
+  assert.match(td('31'), /border-top-color:#FF8800/);
+  const state = (text, o = 1) => s.engine.read({ kind: 'state', from: { p: at(s.engine, text).from.p, o }, to: { p: at(s.engine, text).from.p, o } });
+  const head = await state('01');
+  assert.deepEqual([head.bold, head.color], [true, 'FFFFFF'], 'the toolbar says it too');
+  assert.equal((await state('11')).bold, false);
+  const id = at(s.engine, '01').from.p;
+  await s.do({ kind: 'format', from: { p: id, o: 0 }, to: { p: id, o: 2 }, set: { bold: false } });
+  assert.match(s.engine.model().parts[0].blocks[0].html, /font-weight:400"?>01</);
+  assert.equal((await state('01')).bold, false);
+  await s.undo();
+  const tc = cells(s.engine)[5];
+  await s.do({ kind: 'tableEdit', cell: tc, what: 'rowBefore' });
+  assert.equal(fillsOf(s), 'RRRRR lllll ddddd lllll ddddd lllll', 'the bands move');
+  await save(s.engine);
+  await s.undo();
+  assert.equal((await save(s.engine)).parts.changed.length, 0);
+  // Word: bold of the table style and of the paragraph style cancel each other out.
+  const fat = await openStyled('SP', tblLook('0420'), { pPr: '<w:pStyle w:val="Fat"/>' });
+  assert.match(fat.engine.model().parts[0].blocks[0].html, /<p [^>]*style="[^"]*font-weight:400[^"]*">01</);
+});
