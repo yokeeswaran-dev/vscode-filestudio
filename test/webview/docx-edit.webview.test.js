@@ -1846,4 +1846,260 @@ H.suite('Word editor', ({ test }) => {
       });
     });
   }
+
+  const field = (v, label) => v.page.evaluateHandle((label) => [...document.querySelectorAll('.docx-dialog label')].find((el) => el.textContent.startsWith(label)).querySelector('input, select, textarea'), label);
+  const choose = async (v, label, text) => {
+    const el = await field(v, label);
+    await el.evaluate((el, text) => {
+      const to = [...el.options].find((o) => o.textContent.trim() === text);
+      if (!to) throw new Error(`no "${text}": ${[...el.options].map((o) => o.textContent)}`);
+      el.value = to.value;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }, text);
+  };
+  const fill = async (v, label, text) => {
+    const el = await field(v, label);
+    await el.evaluate((el) => (el.focus(), el.select()));
+    await v.page.keyboard.type(text);
+  };
+  const valueOf = async (v, label) => (await field(v, label)).evaluate((el) => el.value);
+  const button = (v, text) => v.page.evaluate((text) => [...document.querySelectorAll('.docx-dialog button')].find((b) => b.textContent === text || b.getAttribute('aria-label') === text).click(), text);
+  const open = async (v, name) => {
+    await tool(v, 'Insert');
+    await item(v, name);
+    await v.page.waitForSelector('.docx-dialog');
+  };
+  const said = (v) => v.page.$eval('.docx-dialog-bad', (el) => el.textContent);
+  const status = (v) => v.page.$eval('.md-status', (el) => el.textContent);
+
+  test('an own copy that went through the Windows clipboard is pasted without extra lines', async (h) => {
+    await edit(h, THREE, {}, async (v) => {
+      await caret(v, 'beta', { all: true });
+      const html = await v.page.evaluate(() => {
+        const dt = new DataTransfer();
+        document.activeElement.dispatchEvent(new ClipboardEvent('copy', { clipboardData: dt, bubbles: true, cancelable: true }));
+        return dt.getData('text/html');
+      });
+      await caret(v, 'Third', { end: true });
+      await paste(v, { 'text/plain': 'beta', 'text/html': `<html>\r\n<body>\r\n<!--StartFragment-->${html}<!--EndFragment-->\r\n</body>\r\n</html>` });
+      await calm(v);
+      assert.deepEqual(await lines(v), ['Alpha beta gamma', 'Second line', 'Thirdbeta']);
+    });
+  });
+
+  test('keys after a menu and a click beside the text go to the text', async (h) => {
+    await edit(h, THREE, {}, async (v) => {
+      await caret(v, 'Alpha');
+      await v.page.click('.docx-tool-style');
+      await press(v, 'Escape');
+      await v.page.keyboard.type('1');
+      await calm(v);
+      assert.equal((await lines(v))[0], '1Alpha beta gamma', 'a menu opened with the mouse');
+      await v.page.focus('.docx-tool-style');
+      await press(v, 'Enter');
+      await press(v, 'Escape');
+      assert.equal(await v.page.evaluate(() => document.activeElement.classList.contains('docx-tool-style')), true, 'a menu opened with the keys goes back to its button');
+      const at = await v.page.evaluate(() => {
+        const page = document.querySelector('.docx-edit-page').getBoundingClientRect();
+        const line = document.querySelectorAll('.docx-edit-page [data-n]')[1].getBoundingClientRect();
+        return [page.left + 4, line.top + line.height / 2];
+      });
+      await v.page.mouse.click(...at);
+      await v.page.keyboard.type('2');
+      await calm(v);
+      assert.equal((await lines(v))[1], '2Second line');
+    });
+  });
+
+  test('outline: of thousands of headings only the lines on screen are drawn', async (h) => {
+    const build = () => X.makeDocx({ bare: true, body: Array.from({ length: 1500 }, (_, i) => p(t(`Part ${i}`), `<w:outlineLvl w:val="${i % 5 ? 1 : 0}"/>`)).join('') });
+    await edit(h, build, {}, async (v) => {
+      await v.page.click('.docx-outline-btn');
+      await v.settle();
+      const drawn = () => v.page.$$eval('.docx-outline .pdf-outline-link', (all) => all.map((el) => el.checkVisibility({ contentVisibilityAuto: true })));
+      await v.after(300);
+      const now = await drawn();
+      assert.equal(now.length, 1500);
+      assert.equal(now[0], true);
+      assert.ok(now.filter(Boolean).length < 200, `${now.filter(Boolean).length} lines are drawn`);
+      await v.page.evaluate(() => [...document.querySelectorAll('.docx-outline .pdf-outline-link')].pop().scrollIntoView());
+      await v.after(300);
+      assert.equal((await drawn())[1499], true);
+      const [inside, lines] = await v.page.$eval('.docx-outline', (el) => [el.scrollHeight, 1500 * 30]);
+      assert.ok(Math.abs(inside - lines) < 60, `${inside} high`);
+    });
+  });
+
+  test('a paragraph style of the user is shown in Edit', async (h) => {
+    const styles = `${X.HEAD}<w:styles ${X.NS}><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:customStyle="1" w:styleId="Box"><w:name w:val="Box"/><w:rPr><w:b/><w:color w:val="C00000"/></w:rPr></w:style></w:styles>`;
+    const own = '<w:pStyle w:val="Box"/>';
+    await edit(h, () => X.makeDocx({ parts: { 'word/styles.xml': styles }, body: p(t('Loud ') + t('auto', '<w:b w:val="0"/><w:color w:val="auto"/>'), own) + p(t('Normal')) }), {}, async (v) => {
+      const looks = await v.page.evaluate((sel) => {
+        const look = (el) => [getComputedStyle(el).fontWeight, getComputedStyle(el).color];
+        const [a, b] = document.querySelectorAll(`${sel} [data-n]`);
+        return [look(a), look(a.querySelector('span')), look(b)];
+      }, EDITOR);
+      assert.equal(looks[0][0], '700');
+      assert.match(looks[0][1], /^oklch\(0\.507\d* 0\.208\d* 29\./, 'C00000');
+      assert.equal(looks[1][0], '400');
+      assert.match(looks[1][1], /^oklch\(0 0 /, 'automatic colour: black again');
+    });
+  });
+
+  const CHAPTERS = () => X.makeDocx({ body: p(t('See the price')) + p(t('One'), '<w:pStyle w:val="berschrift1"/>') + p(t('Text of one')) + p(t('Two'), '<w:pStyle w:val="berschrift1"/>') + p(t('The price is 5')) });
+  const jump = async (v, text) => {
+    await v.page.keyboard.down('Control');
+    await v.page.evaluate((text) => [...document.querySelectorAll('.docx-edit-page a')].find((a) => a.textContent === text).scrollIntoView(), text);
+    const at = await v.page.evaluate((text) => { const b = [...document.querySelectorAll('.docx-edit-page a')].find((a) => a.textContent === text).getBoundingClientRect(); return [b.left + b.width / 2, b.top + b.height / 2]; }, text);
+    await v.page.mouse.click(...at);
+    await v.page.keyboard.up('Control');
+    await calm(v);
+    return v.page.evaluate(() => { const s = getSelection(); return (s.focusNode instanceof Element ? s.focusNode : s.focusNode.parentElement).closest('[data-n]').textContent; });
+  };
+
+  test('bookmarks: add, link to one and to a heading, jump, change, delete', async (h) => {
+    await edit(h, CHAPTERS, {}, async (v, host) => {
+      await caret(v, 'price is', { all: true });
+      await open(v, 'Bookmark');
+      await v.page.keyboard.type('1st');
+      await press(v, 'Enter');
+      assert.match(await said(v), /starts with a letter/);
+      await fill(v, 'Name', 'The price');
+      await press(v, 'Enter');
+      await calm(v);
+      assert.match(await xml(host), /w:name="The_price"\/><w:r><w:t[^>]*>price is</);
+      await open(v, 'Bookmark');
+      await shot(v, 'bookmarks');
+      await fill(v, 'Name', 'the_PRICE');
+      await press(v, 'Enter');
+      assert.match(await said(v), /used already/);
+      await press(v, 'Escape');
+      // A link to the bookmark.
+      await caret(v, 'the price', { all: true });
+      await press(v, 'Control+k');
+      await v.page.waitForSelector('.docx-dialog');
+      await v.page.keyboard.type('#nowhere');
+      await press(v, 'Enter');
+      assert.match(await said(v), /no bookmark with the name “nowhere”/);
+      await choose(v, 'Or a place', 'Bookmark: The_price');
+      assert.equal(await (await field(v, 'Address')).evaluate((el) => el.disabled), true);
+      await shot(v, 'link-place');
+      await button(v, 'Insert');
+      await calm(v);
+      assert.match(await xml(host), /w:anchor="The_price"/);
+      assert.equal(await jump(v, 'the price'), 'The price is 5');
+      // The dialog shows where it goes; a heading instead.
+      await caret(v, 'the price');
+      await press(v, 'ArrowRight');
+      await press(v, 'Control+k');
+      await v.page.waitForSelector('.docx-dialog');
+      assert.equal(await valueOf(v, 'Or a place'), '#The_price');
+      await choose(v, 'Or a place', 'Two');
+      await button(v, 'Change');
+      await calm(v);
+      assert.match(await xml(host), /w:anchor="_Ref200000001"/);
+      assert.equal(await jump(v, 'the price'), 'Two');
+      await caret(v, 'the price');
+      await press(v, 'ArrowRight');
+      await press(v, 'Control+k');
+      await v.page.waitForSelector('.docx-dialog');
+      assert.notEqual(await valueOf(v, 'Or a place'), '', 'the heading is chosen');
+      await press(v, 'Escape');
+      // An empty place gets the text of the heading.
+      await caret(v, 'Text of one', { end: true });
+      await press(v, 'Control+k');
+      await v.page.waitForSelector('.docx-dialog');
+      await choose(v, 'Or a place', 'One');
+      await button(v, 'Insert');
+      await calm(v);
+      assert.equal((await lines(v))[2], 'Text of oneOne');
+      // Go to and delete.
+      await open(v, 'Bookmark');
+      await button(v, 'The_price');
+      await calm(v);
+      assert.equal(await before$(v), 'The ');
+      await open(v, 'Bookmark');
+      await button(v, 'Delete the bookmark The_price');
+      await calm(v);
+      assert.match(await status(v), /is deleted\.$/);
+      assert.ok(!(await xml(host)).includes('The_price'));
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.match(await xml(host), /The_price/);
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('bookmarks: the message counts the links that lose their place; a dead link says so', async (h) => {
+    const body = p(`<w:hyperlink w:anchor="spot">${t('go')}</w:hyperlink>`) + p(`<w:bookmarkStart w:id="5" w:name="Spot"/>${t('Here')}<w:bookmarkEnd w:id="5"/>`);
+    await edit(h, () => X.makeDocx({ body }), {}, async (v, host) => {
+      assert.equal(await jump(v, 'go'), 'Here');
+      await open(v, 'Bookmark');
+      await button(v, 'Delete the bookmark Spot');
+      await calm(v);
+      assert.match(await status(v), /1 link goes nowhere now/);
+      await jump(v, 'go');
+      assert.match(await status(v), /not in the document/);
+      assert.match(await xml(host), /w:anchor="spot"/);
+    });
+  });
+
+  test('page setup: paper, orientation and margins; only changed values are sent; a section or all', async (h) => {
+    const sect = (w, hh) => `<w:sectPr><w:pgSz w:w="${w}" w:h="${hh}"/><w:pgMar w:top="1417" w:right="1417" w:bottom="1134" w:left="1417" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>`;
+    await edit(h, () => X.makeDocx({ bare: true, body: p(t('First')) + p(t('End one'), sect(11906, 16838)) + p(t('Last')), sect: sect(12240, 15840) }), {}, async (v, host) => {
+      await caret(v, 'First');
+      await open(v, 'Page setup');
+      await shot(v, 'page-setup');
+      const shown = async () => Promise.all(['Paper', 'Orientation', 'Width', 'Height', 'Top', 'Left', 'Apply'].map((x) => valueOf(v, x)));
+      assert.deepEqual(await shown(), ['A4', 'portrait', '21', '29.7', '2.5', '2.5', 'one']);
+      await choose(v, 'Orientation', 'Landscape');
+      assert.deepEqual((await shown()).slice(0, 4), ['A4', 'landscape', '29.7', '21']);
+      await fill(v, 'Left', '3,5');
+      await button(v, 'Apply');
+      await calm(v);
+      assert.deepEqual({ ...last(host).set, left: Math.round(last(host).set.left * 10) / 10 }, { landscape: true, left: 99.2 });
+      let xmls = (await xml(host)).match(/<w:sectPr.*?<\/w:sectPr>/gs);
+      assert.match(xmls[0], /<w:pgSz w:w="16838" w:h="11906" w:orient="landscape"\/><w:pgMar w:top="1417" w:right="1417" w:bottom="1134" w:left="1984"/);
+      assert.equal(xmls[1], sect(12240, 15840));
+      await open(v, 'Page setup');
+      await choose(v, 'Paper', 'Letter');
+      assert.deepEqual((await shown()).slice(0, 4), ['Letter', 'landscape', '27.94', '21.59']);
+      await choose(v, 'Apply', 'Whole document');
+      await button(v, 'Apply');
+      await calm(v);
+      assert.deepEqual(last(host).set, { size: [612, 792] });
+      // A typed size turns the page and finds the name of the paper.
+      await open(v, 'Page setup');
+      await fill(v, 'Width', '14.8');
+      assert.equal(await valueOf(v, 'Paper'), '');
+      assert.equal(await valueOf(v, 'Orientation'), 'portrait');
+      await fill(v, 'Height', '21');
+      assert.equal(await valueOf(v, 'Paper'), 'A5');
+      await fill(v, 'Top', '99');
+      await button(v, 'Apply');
+      assert.match(await said(v), /margins from 0/);
+      await fill(v, 'Top', '2');
+      await button(v, 'Apply');
+      await calm(v);
+      xmls = (await xml(host)).match(/<w:sectPr.*?<\/w:sectPr>/gs);
+      assert.match(xmls[0], /<w:pgSz w:w="839\d" w:h="1190\d"\/><w:pgMar w:top="1134"/);
+      const ops = host.ops.length;
+      await open(v, 'Page setup');
+      await button(v, 'Apply');
+      await calm(v);
+      assert.equal(host.ops.length, ops, 'nothing changed: nothing sent');
+      assert.deepEqual(host.refused, []);
+    });
+  });
+
+  test('page setup: a section that cannot be read says why, without a dialog', async (h) => {
+    await edit(h, () => X.makeDocx({ body: p(t('X')), sect: '<w:sectPr><w:pgSz w:w="21cm" w:h="16838"/></w:sectPr>' }), {}, async (v) => {
+      await caret(v, 'X');
+      await tool(v, 'Insert');
+      await item(v, 'Page setup');
+      await calm(v);
+      assert.equal(await v.page.$('.docx-dialog'), null);
+      assert.match(await status(v), /unusual form\. Change them in Word/);
+    });
+  });
 });

@@ -1982,3 +1982,152 @@ test('tables: a broken number of empty columns does not stop FileStudio, and one
   const ms = await time(1);
   assert.ok(ms < 4000, `${ms} ms`);
 });
+
+// ----- looks of own styles, bookmarks, page setup -----
+
+const withStyles = async (styles, body) => {
+  const base = (await unzip(await makeDocx()))['word/styles.xml'].toString();
+  return session(await open({ body, parts: { 'word/styles.xml': base.replace('</w:styles>', `${styles}</w:styles>`) } }));
+};
+const ownStyle = (id, run, more = '') => `<w:style w:type="paragraph" w:customStyle="1" w:styleId="${id}"><w:name w:val="My ${id}"/><w:basedOn w:val="Normal"/>${more}<w:rPr>${run}</w:rPr></w:style>`;
+
+test('a paragraph style of the user shows its letters; what a run says instead wins', async () => {
+  const s = await withStyles(ownStyle('Box', '<w:rFonts w:ascii="Arial" w:hAnsi="Arial"/><w:b/><w:i/><w:caps/><w:color w:val="C00000"/><w:sz w:val="30"/>') + ownStyle('Calm', '<w:b w:val="0"/><w:color w:val="auto"/>'),
+    p(t('Loud') + t('thin', '<w:b w:val="0"/><w:caps w:val="0"/><w:color w:val="auto"/>'), '<w:pStyle w:val="Box"/>') + p(t('Calm'), '<w:pStyle w:val="Calm"/>') + p(t('Normal')) + p(t('Head'), '<w:pStyle w:val="berschrift1"/>'));
+  const [loud, calm, normal, head] = paras(s.engine);
+  for (const css of ['font-weight:700', 'font-style:italic', 'color:#C00000', 'font-size:15pt', "font-family:'Arial'", 'text-transform:uppercase']) assert.ok(loud.attrs.includes(css), `${css} in ${loud.attrs}`);
+  const thin = /<span style="([^"]*)">thin/.exec(loud.html)[1];
+  for (const css of ['font-weight:400', 'text-transform:none', 'color:#000000']) assert.ok(thin.includes(css), `${css} in ${thin}`);
+  for (const x of [calm, normal, head]) assert.ok(!/font-|color:|text-transform/.test(x.attrs), x.attrs);
+  // The style is given and taken away.
+  await s.do({ kind: 'para', ps: [loud.id], set: { style: 'normal' } });
+  assert.ok(!/font-|color:/.test(paras(s.engine)[0].attrs));
+});
+
+const marksIn = (s) => s.view.bookmarks.map((b) => b.name);
+
+test('bookmarks: listed, found, added to a place, a range and over paragraphs, deleted; undo', async () => {
+  const base = await makeDocx();
+  const s = session(await open(base));
+  assert.deepEqual(marksIn(s), ['between']);
+  const shalom = at(s.engine, '\u05e9\u05dc\u05d5\u05dd').from.p;
+  assert.deepEqual(await s.engine.read({ kind: 'bookmark', name: 'BETWEEN' }), { p: shalom, o: 0 });
+  assert.equal(await s.engine.read({ kind: 'bookmark', name: 'nothing' }), null);
+  const w = at(s.engine, 'text with');
+  await s.do({ kind: 'bookmarkAdd', from: w.from, to: w.to, name: 'Price_1' });
+  assert.match(await s.xml(), /<w:t xml:space="preserve">Plain <\/w:t><\/w:r><w:bookmarkStart w:id="\d+" w:name="Price_1"\/><w:r><w:t[^>]*>text with<\/w:t><\/w:r><w:bookmarkEnd w:id="\d+"\/>/);
+  assert.deepEqual(await s.engine.read({ kind: 'bookmark', name: 'Price_1' }), w.from);
+  await s.do({ kind: 'bookmarkAdd', from: w.from, to: w.from, name: '\u0bb5\u0bbf\u0bb2\u0bc8' });
+  await s.do({ kind: 'bookmarkAdd', from: w.from, to: at(s.engine, 'last  words').to, name: 'Long' });
+  assert.deepEqual(marksIn(s).sort(), ['Long', 'Price_1', 'between', '\u0bb5\u0bbf\u0bb2\u0bc8'].sort());
+  const ids = [...(await s.xml()).matchAll(/<w:bookmarkStart w:id="(\d+)"/g)].map((m) => m[1]);
+  assert.equal(new Set(ids).size, ids.length);
+  await assert.rejects(s.do({ kind: 'bookmarkAdd', from: w.from, to: w.to, name: 'price_1' }), /already/);
+  for (const name of ['', '1a', '_x', 'a b', 'a-b', 'a'.repeat(41), 'a"b']) await assert.rejects(async () => s.do({ kind: 'bookmarkAdd', from: w.from, to: w.to, name }), { code: 'invalid' }, name);
+  await assert.rejects(s.do({ kind: 'bookmarkAdd', from: w.to, to: w.from, name: 'back' }), { code: 'invalid' });
+  for (const name of ['Long', 'between', 'Price_1', '\u0bb5\u0bbf\u0bb2\u0bc8']) await s.do({ kind: 'bookmarkDelete', name });
+  assert.deepEqual(marksIn(s), []);
+  assert.deepEqual((await s.xml()).match(/<w:bookmark\w+/g), ['<w:bookmarkStart', '<w:bookmarkEnd'], 'the hidden one of Word stays');
+  await assert.rejects(s.do({ kind: 'bookmarkDelete', name: 'Long' }), /not in the document/);
+  while (s.steps.length) await s.undo();
+  assert.deepEqual(marksIn(s), ['between']);
+  assert.equal(await s.xml(), (await unzip(base))['word/document.xml'].toString());
+});
+
+test('bookmarks: one that ends in a content control is not deleted here', async () => {
+  const s = session(await open({ body: p(`<w:bookmarkStart w:id="5" w:name="half"/>${t('One')}`) + `<w:sdt><w:sdtPr><w:id w:val="5"/></w:sdtPr><w:sdtContent>${p(t('Two') + '<w:bookmarkEnd w:id="5"/>')}</w:sdtContent></w:sdt>` }));
+  const before = await s.xml();
+  await assert.rejects(s.do({ kind: 'bookmarkDelete', name: 'half' }), /protected part/);
+  assert.equal(await s.xml(), before);
+});
+
+test('links in the document: to a bookmark, to a heading, also from the heading itself; tracked changes stay', async () => {
+  const s = session(await open({ settings: '<w:trackRevisions/>', body: p(t('See the chapter')) + p(t('One'), '<w:pStyle w:val="berschrift1"/>') + p(`<w:ins w:id="90" w:author="Ann" w:date="2026-01-02T03:04:05Z">${t('New')}</w:ins>${t(' end')}`, '<w:pStyle w:val="berschrift1"/>') }));
+  const w = at(s.engine, 'chapter');
+  const [, one, two] = paras(s.engine);
+  await s.do({ kind: 'link', from: w.from, to: w.to, heading: two.id });
+  let xml = await s.xml();
+  assert.match(xml, /<w:bookmarkStart w:id="\d+" w:name="_Ref200000001"\/><w:ins w:id="90".*?<w:t[^>]*> end<\/w:t><\/w:r><w:bookmarkEnd/s, 'the tracked change stays');
+  assert.match(xml, /w:anchor="_Ref200000001"/);
+  assert.deepEqual(marksIn(s), [], 'the hidden one is not listed');
+  assert.equal((await s.engine.read({ kind: 'bookmark', name: '_Ref200000001' })).p, paras(s.engine)[2].id);
+  const see = at(s.engine, 'See');
+  await s.do({ kind: 'link', from: see.from, to: see.to, heading: paras(s.engine)[2].id });
+  assert.equal((await s.xml()).split('w:bookmarkStart').length, 2, 'the same bookmark again');
+  const self = at(s.engine, 'One');
+  await s.do({ kind: 'link', from: self.from, to: self.to, heading: one.id });
+  assert.match(await s.xml(), /w:anchor="_Ref200000002"/);
+  await s.do({ kind: 'bookmarkAdd', from: at(s.engine, 'the').from, to: at(s.engine, 'the').to, name: 'Here' });
+  await s.do({ kind: 'link', from: see.from, to: see.to, url: '#Here' });
+  assert.match(await s.xml(), /w:anchor="Here"/);
+  await assert.rejects(async () => s.do({ kind: 'link', from: see.from, to: see.to, heading: 'x' }), { code: 'invalid' });
+  while (s.steps.length) await s.undo();
+  assert.ok(!/_Ref|w:hyperlink/.test(await s.xml()));
+});
+
+const SECT = (w, h, more = '', margins = 'w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"') => `<w:sectPr w:rsidR="00AA"><w:pgSz w:w="${w}" w:h="${h}"${more}/><w:pgMar ${margins}/><w:cols w:space="708"/></w:sectPr>`;
+const TWO = () => ({ body: p(t('First')) + p(t('Wide'), SECT(15840, 12240, ' w:orient="landscape" w:code="1"')) + p(t('Last')), sect: SECT(11906, 16838) });
+const sects = (xml) => xml.match(/<w:sectPr.*?<\/w:sectPr>/gs);
+
+test('page setup: the section at the cursor, only what changes; the whole document; undo', async () => {
+  const base = await makeDocx(TWO());
+  const s = session(await open(base));
+  const where = (text) => at(s.engine, text).from;
+  assert.deepEqual(await s.engine.read({ kind: 'page', at: where('First') }), { width: 792, height: 612, top: 72, right: 72, bottom: 72, left: 72, section: 1, sections: 2 });
+  assert.equal((await s.engine.read({ kind: 'page', at: where('Last') })).section, 2);
+  const [first, last] = sects(await s.xml());
+  await s.do({ kind: 'pageSetup', at: where('First'), all: false, set: { left: 36.05 } });
+  assert.deepEqual(sects(await s.xml()), [first.replace('w:left="1440"', 'w:left="721"'), last]);
+  await s.undo();
+  // A4 for all: the wide section stays wide, and the one that has it already does not change.
+  await s.do({ kind: 'pageSetup', at: where('First'), all: true, set: { size: [595.3, 841.9] } });
+  assert.deepEqual(sects(await s.xml()), [first.replace('w:w="15840" w:h="12240" w:orient="landscape" w:code="1"', 'w:w="16838" w:h="11906" w:orient="landscape"'), last]);
+  await s.undo();
+  await s.do({ kind: 'pageSetup', at: where('Last'), all: true, set: { landscape: true } });
+  assert.deepEqual(sects(await s.xml()), [first, last.replace('w:w="11906" w:h="16838"', 'w:w="16838" w:h="11906" w:orient="landscape"')]);
+  await s.undo();
+  await s.do({ kind: 'pageSetup', at: where('First'), all: false, set: { landscape: false } });
+  assert.equal(sects(await s.xml())[0], first.replace('w:w="15840" w:h="12240" w:orient="landscape"', 'w:w="12240" w:h="15840"'));
+  await s.undo();
+  assert.equal(await s.do({ kind: 'pageSetup', at: where('Last'), all: false, set: { top: 72, landscape: false } }), null, 'nothing changes: no step');
+  assert.equal((await save(s.engine)).bytes, base);
+  await assert.rejects(s.do({ kind: 'pageSetup', at: where('Last'), all: true, set: { left: 300, right: 290 } }), /no room/);
+  assert.equal((await save(s.engine)).bytes, base, 'a refused one leaves nothing');
+  for (const set of [{ size: [10, 800] }, { size: [600] }, { size: [600, 2000] }, { top: -1 }, { left: 'a' }, { landscape: 1 }, null]) await assert.rejects(async () => s.do({ kind: 'pageSetup', at: where('Last'), all: false, set }), { code: 'invalid' }, JSON.stringify(set));
+});
+
+test('page setup: a document without page settings, a header; with Track changes on it says why not', async () => {
+  const s = session(await open({ body: p(t('Only')), sect: '' }));
+  const only = at(s.engine, 'Only').from;
+  assert.deepEqual(await s.engine.read({ kind: 'page', at: only }), { width: 612, height: 792, top: 72, right: 72, bottom: 72, left: 72, section: 1, sections: 1 });
+  await s.do({ kind: 'pageSetup', at: only, all: false, set: { landscape: true, top: 36 } });
+  assert.match(await s.xml(), /<w:sectPr><w:pgSz w:w="15840" w:h="12240" w:orient="landscape"\/><w:pgMar w:top="720" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"\/><\/w:sectPr><\/w:body>/);
+  const tracked = session(await open({ settings: '<w:trackRevisions/>', body: p(t('Only')) }));
+  const there = { p: paras(tracked.engine)[0].id, o: 0 };
+  assert.match((await tracked.engine.read({ kind: 'page', at: there })).reason, /Track changes off/);
+  await assert.rejects(tracked.do({ kind: 'pageSetup', at: there, all: false, set: { top: 36 } }), /Track changes off/);
+  const h = session(await open());
+  const head = at(h.engine, 'Header', 'word/header1.xml').from;
+  assert.equal((await h.engine.read({ kind: 'page', at: head })).section, 1, 'the section that shows the header');
+});
+
+test('page setup: refused with a reason where the settings cannot be read', async () => {
+  const cases = [
+    [/tracked change/, { body: p(t('X')), sect: SECT(11906, 16838).replace('</w:sectPr>', '<w:sectPrChange w:id="5" w:author="A"><w:sectPr/></w:sectPrChange></w:sectPr>') }],
+    [/unusual form/, { body: p(t('X')), sect: SECT('21cm', 16838) }],
+    [/twice/, { body: p(t('X')), sect: SECT(11906, 16838).replace('<w:cols', '<w:pgSz w:w="1" w:h="1"/><w:cols') }],
+    [/content control/, { body: `<w:sdt><w:sdtPr/><w:sdtContent>${p(t('X'), SECT(11906, 16838))}</w:sdtContent></w:sdt>` + p(t('Y')) }],
+  ];
+  for (const [why, o] of cases) {
+    const s = session(await open(o));
+    const x = { p: paras(s.engine)[0].id, o: 0 };
+    assert.match((await s.engine.read({ kind: 'page', at: x })).reason ?? '', why);
+    const before = await s.xml();
+    await assert.rejects(s.do({ kind: 'pageSetup', at: x, all: true, set: { top: 50 } }), why);
+    assert.equal(await s.xml(), before);
+  }
+  const own = session(await open({ body: p(t('X')), sect: SECT(11906, 16838).replace('<w:cols w:space="708"/>', '<w:cols w:num="2" w:equalWidth="0"><w:col w:w="2000" w:space="500"/><w:col w:w="6526"/></w:cols>') }));
+  const x = { p: paras(own.engine)[0].id, o: 0 };
+  await assert.rejects(own.do({ kind: 'pageSetup', at: x, all: false, set: { left: 50 } }), /columns/);
+  await own.do({ kind: 'pageSetup', at: x, all: false, set: { top: 50 } });
+});

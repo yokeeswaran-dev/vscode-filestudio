@@ -27055,6 +27055,8 @@ const DX_ICONS = (() => {
     find: svg('M10.200 10.200 13.500 13.500M11.500 7a4.500 4.500 0 1 1-9 0 4.500 4.500 0 0 1 9 0z'),
     comment: svg('M3.500 2.750h9a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H8l-3 2.500v-2.500H3.500a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1zM5.500 5.500h5M5.500 8h3'),
     footnote: svg('M2.500 3h7M2.500 6h5M2.500 12.500h11', '<text x="10" y="9" font-size="7" font-weight="700" fill="currentColor" font-family="sans-serif">1</text>'),
+    bookmark: svg('M4.500 2.500h7v11L8 10.500l-3.500 3z'),
+    page: svg('M4 1.750h8a1 1 0 0 1 1 1v10.500a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10.500a1 1 0 0 1 1-1zM5.500 4.250h5v7.500h-5z'),
     endnote: svg('M2.500 3h7M2.500 6h5M2.500 12.500h11', '<text x="10.5" y="9" font-size="7" font-weight="700" fill="currentColor" font-family="sans-serif">i</text>'),
     contents: svg('M2.500 3h11M4.500 6.300h6M4.500 9.700h6M2.500 13h8M13 6.300h.5M13 9.700h.5M13 13h.5'),
     pageNo: svg('M4 1.750h8a1 1 0 0 1 1 1v10.500a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10.500a1 1 0 0 1 1-1z', '<text x="8" y="11" font-size="7" font-weight="700" text-anchor="middle" fill="currentColor" font-family="sans-serif">#</text>'),
@@ -27631,7 +27633,7 @@ function dxSettled() {
 function dxStep(op) {
   if (!dxCanEdit()) return Promise.resolve(false);
   dxSend();
-  dxPost(op, !['track', 'format', 'para', 'list', 'pictureSet', 'cellShade', 'cellBorders', 'formatPaste', 'case', 'commentAdd', 'commentSet', 'commentDelete', 'commentReply', 'commentDone', 'noteSet'].includes(op.kind)); // these keep the selection
+  dxPost(op, !['track', 'format', 'para', 'list', 'pictureSet', 'cellShade', 'cellBorders', 'formatPaste', 'case', 'commentAdd', 'commentSet', 'commentDelete', 'commentReply', 'commentDone', 'noteSet', 'bookmarkAdd', 'bookmarkDelete', 'pageSetup'].includes(op.kind)); // these keep the selection
   return dxSettled();
 }
 
@@ -27700,6 +27702,7 @@ function dxOpenEditor() {
   page.addEventListener('paste', dxOnPaste);
   page.addEventListener('click', dxOnClick);
   page.addEventListener('auxclick', dxOnClick);
+  view.addEventListener('click', dxOnPaperClick);
   page.addEventListener('pointerdown', dxOnBrushDown);
   page.addEventListener('dragstart', (e) => e.preventDefault()); // text is not moved with the mouse
   page.addEventListener('dragover', dxOnDrag);
@@ -28656,6 +28659,7 @@ function dxOnKey(e) {
   else if (e.key === 'F10' && e.altKey) run = () => /** @type {HTMLElement | null} */ (dx.frame?.tools.querySelector('button[tabindex="0"]'))?.focus();
   else if (e.key === 'Enter' && dx.picture && !mod) run = () => dxPictureDialog();
   dx.plain = ctrl && e.shiftKey && key === 'v';
+  if (dx.plain) e.stopPropagation(); // VS Code would stop the browser's own paste and has none of its own for these keys
   if (!run) {
     // In a locked block the browser does nothing for these keys.
     const at = document.getSelection()?.anchorNode;
@@ -28763,6 +28767,8 @@ const DX_PASTE_CHARS = 8 * 1024 * 1024;
 function dxPasteRead(html, plain) {
   if (!html || html.length > DX_PASTE_CHARS) return null;
   const own = html.includes(DX_COPY_MARK);
+  // (Windows puts a page with line ends around what was copied, and every space of an own copy counts)
+  if (own) html = html.replace(/^[\s\S]*<!--StartFragment-->/, '').replace(/<!--EndFragment-->[\s\S]*$/, '');
   const trusted = own || /urn:schemas-microsoft-com:office|\bmso-|class=["']?Mso/i.test(html);
   const body = new DOMParser().parseFromString(sanitize(html, DOCX_SANITIZE_OPTIONS), 'text/html').body;
   let pictures = false;
@@ -28979,6 +28985,18 @@ function dxOnDrag(e) {
   void dxInsertPicture(file);
 }
 
+/** A click on the paper beside or below the text puts the cursor into the nearest line, so that keys work. @param {MouseEvent} e */
+function dxOnPaperClick(e) {
+  const at = /** @type {Element} */ (e.target);
+  const body = dx.ed?.parts[0];
+  if (!body || !at.matches('.docx-edit, .docx-stack, .docx-edit-page') || document.getSelection()?.isCollapsed === false) return;
+  const box = body.getBoundingClientRect();
+  const r = document.caretRangeFromPoint(clamp(e.clientX, box.left + 1, box.right - 1), clamp(e.clientY, box.top + 1, box.bottom - 1));
+  const pos = r && dxPosOf(r.startContainer, r.startOffset);
+  if (pos) dxSelect({ from: pos, to: pos });
+  else dxFocus();
+}
+
 /** @param {MouseEvent} e */
 function dxOnClick(e) {
   if (e.type === 'auxclick' && e.button !== 1) return;
@@ -28988,7 +29006,7 @@ function dxOnClick(e) {
     e.preventDefault(); // the page never navigates
     if (e.ctrlKey || e.metaKey || e.button === 1) {
       const href = (link.getAttribute('href') ?? '').trim();
-      if (href.startsWith('#')) dxSay('A link to a place in this document works in the Preview.');
+      if (href.startsWith('#')) dxGoToMark(href.slice(1));
       else if (href) post({ type: 'openLink', href });
       return;
     }
@@ -29104,7 +29122,7 @@ function dxBuildTools() {
       dxToolButtons
         .filter(({ btn }) => dxFolded.has(btn))
         .map(({ tool, btn }) => ({ icon: tool.glyph, label: tool.glyph ? tool.name : tool.cls === 'docx-tool-text' ? `${btn.textContent}` : `${tool.name}: ${btn.textContent}`, hint: tool.keys, sub: tool.menu, toggle: tool.on && look ? tool.on(look) : undefined, run: () => tool.run(more) })),
-      { label: 'More tools', cls: 'fv-tb-menu', anchor: more },
+      { label: 'More tools', cls: 'fv-tb-menu', anchor: more, back: dxMenuBack() },
     );
   });
   const bar = h('div', { class: 'docx-tools fv-bar', role: 'toolbar', 'aria-label': 'Format', hidden: true }, groups, h('div', { class: 'fv-group', hidden: true }, more));
@@ -29371,7 +29389,10 @@ function dxList(list) {
 }
 
 /** @param {HTMLElement} btn @param {string} label @param {(UiMenuItem | null | string)[]} items */
-const dxMenu = (btn, label, items) => showMenu(items, { label, title: label, cls: 'fv-tb-menu', anchor: btn });
+const dxMenu = (btn, label, items) => showMenu(items, { label, title: label, cls: 'fv-tb-menu', anchor: btn, back: dxMenuBack() });
+
+/** Where Escape in a menu goes: to the text when it was opened from there with the mouse, else to the button. */
+const dxMenuBack = () => (dx.ed?.page.contains(document.activeElement) ? null : undefined);
 
 /** @param {HTMLElement} btn */
 function dxStyleMenu(btn) {
@@ -29503,6 +29524,7 @@ function dxInsertMenu(btn) {
     { icon: DX_ICONS.table, label: 'Table…', run: dxTableDialog },
     { icon: DX_ICONS.picture, label: 'Picture…', run: () => dxPickPicture((file) => void dxInsertPicture(file)) },
     { icon: DX_ICONS.link, label: 'Link…', hint: 'Ctrl+K', run: () => dxLinkDialog() },
+    { icon: DX_ICONS.bookmark, label: 'Bookmark…', run: () => dxBookmarks() },
     { icon: DX_ICONS.comment, label: 'Comment…', hint: 'Ctrl+Alt+M', run: () => dxCommentAdd() },
     { icon: DX_ICONS.footnote, label: 'Footnote…', hint: 'Ctrl+Alt+F', run: () => dxNoteAdd('footnote') },
     { icon: DX_ICONS.endnote, label: 'Endnote…', hint: 'Ctrl+Alt+D', run: () => dxNoteAdd('endnote') },
@@ -29522,6 +29544,7 @@ function dxInsertMenu(btn) {
     null,
     zone('header'),
     zone('footer'),
+    { icon: DX_ICONS.page, label: 'Page setup…', run: () => dxPageSetup() },
   ]);
 }
 
@@ -29777,10 +29800,13 @@ function dxChangesMenu(btn) {
 
 // ----- dialogs -----
 
+/** Keys of the text field itself: VS Code would undo in the document, and it drops Ctrl+Shift+V. @param {KeyboardEvent} e */
+const dxFieldKey = (e) => (e.ctrlKey || e.metaKey) && !e.altKey && (e.shiftKey ? /^[zv]$/i : /^[zya]$/i).test(e.key);
+
 /**
  * A small dialog over the text. `ok` gets the values and the names of the changed fields; '' closes it, a text says what is wrong.
  * @param {string} title
- * @param {{ key: string, label: string, value: string, number?: boolean, hint?: string, lines?: number }[]} fields  `lines`: a field for several lines, where Ctrl+Enter is OK
+ * @param {{ key: string, label: string, value: string, number?: boolean, hint?: string, lines?: number, options?: [value: string, text: string][] }[]} fields  `lines`: a field for several lines, where Ctrl+Enter is OK; `options`: a list to choose from
  * @param {string} button
  * @param {(values: Record<string, string>, changed: Set<string>) => string} ok
  * @param {string | HTMLElement[]} [extra]  a note, or more parts
@@ -29789,7 +29815,7 @@ function dxChangesMenu(btn) {
 function dxDialog(title, fields, button, ok, extra, other) {
   dx.dialog?.close();
   closeMenu();
-  const inputs = fields.map((f) => /** @type {HTMLInputElement} */ (f.lines ? Object.assign(h('textarea', { class: 'fv-field docx-lines', rows: f.lines }), { value: f.value }) : h('input', { class: 'fv-field', type: 'text', value: f.value, placeholder: f.hint, inputmode: f.number ? 'decimal' : null, spellcheck: 'false', autocomplete: 'off' })));
+  const inputs = fields.map((f) => /** @type {HTMLInputElement} */ (f.options ? peChoice(f.label, f.value, f.options) : f.lines ? Object.assign(h('textarea', { class: 'fv-field docx-lines', rows: f.lines }), { value: f.value }) : h('input', { class: 'fv-field', type: 'text', value: f.value, placeholder: f.hint, inputmode: f.number ? 'decimal' : null, spellcheck: 'false', autocomplete: 'off' })));
   const note = h('div', { class: 'docx-dialog-note', role: 'status', 'aria-live': 'polite' });
   const close = () => {
     if (dx.dialog?.el !== el) return;
@@ -29809,7 +29835,7 @@ function dxDialog(title, fields, button, ok, extra, other) {
     { class: 'docx-dialog fv-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-label': title, tabindex: '-1' },
     h('div', { class: 'fv-dialog-title', 'aria-hidden': 'true' }, title),
     typeof extra === 'object' ? extra : null,
-    h('div', { class: fields.length > 1 && fields.every((f) => f.number) ? 'docx-fields docx-fields-2' : 'docx-fields' }, fields.map((f, i) => h('label', null, h('span', null, f.label), inputs[i]))),
+    h('div', { class: fields.length > 1 && fields.every((f) => f.number || f.options) ? 'docx-fields docx-fields-2' : 'docx-fields' }, fields.map((f, i) => h('label', null, h('span', null, f.label), inputs[i]))),
     typeof extra === 'string' ? h('div', { class: 'docx-dialog-note' }, extra) : null,
     note,
     h(
@@ -29822,6 +29848,7 @@ function dxDialog(title, fields, button, ok, extra, other) {
   );
   el.addEventListener('keydown', (e) => {
     if (e.isComposing || trapTab(el, e)) return;
+    if (dxFieldKey(e)) return e.stopPropagation();
     if (e.key === 'Escape') close();
     else if (e.key === 'Enter' && !(e.target instanceof HTMLButtonElement) && (!(e.target instanceof HTMLTextAreaElement) || e.ctrlKey || e.metaKey)) done();
     else return;
@@ -29838,15 +29865,15 @@ function dxDialog(title, fields, button, ok, extra, other) {
   root.append(el);
   (inputs[0] ?? el).focus();
   if (fields[0]?.lines) inputs[0].setSelectionRange(fields[0].value.length, fields[0].value.length);
-  else inputs[0]?.select();
+  else if (!fields[0]?.options) inputs[0]?.select();
   const early = dx.early?.split(/([\x01\x02])/).filter(Boolean) ?? [];
   dx.early = null;
-  for (let i = 0; early.length && inputs[i]; ) {
+  for (let i = 0; early.length && inputs[i] && !fields[i].options; ) {
     const key = early.shift() ?? '';
     const line = inputs[i] instanceof HTMLInputElement;
     if (key === '\x01') {
       if (inputs[i + 1]) inputs[++i].focus();
-      inputs[i].select();
+      if (!fields[i].options) inputs[i].select();
     } else if (key !== '\x02' || !line) inputs[i].setRangeText(key === '\x02' ? '\n' : key, inputs[i].selectionStart ?? 0, inputs[i].selectionEnd ?? 0, 'end');
     else {
       done();
@@ -30033,22 +30060,183 @@ function dxLinkDialog() {
     const text = one ? dxText(p).slice(sel.from.o, sel.to.o) : '';
     // A selection with pictures or in several paragraphs keeps its text.
     const withText = one && !/[\ufffc\v]/.test(text) && !(empty && look.link);
-    dxDialog(
+    const marks = dx.model?.bookmarks ?? [];
+    const heads = dxHeadings().filter((x) => !x.el.closest('[data-locked]'));
+    const name = look.link?.startsWith('#') ? look.link.slice(1) : '';
+    const goal = name && !marks.some((m) => m.name === name) ? (await dxRead({ kind: 'bookmark', name }))?.p : null;
+    const place = !name ? '' : marks.some((m) => m.name === name) ? `#${name}` : heads.some((x) => x.id === goal) ? String(goal) : '';
+    const { fields } = dxDialog(
       look.link ? 'Change the link' : 'Insert a link',
       [
-        { key: 'url', label: 'Address', value: look.link ?? '', hint: 'https://' },
+        { key: 'url', label: 'Address', value: place ? '' : (look.link ?? ''), hint: 'https://' },
         ...(withText ? [{ key: 'text', label: 'Text', value: text, hint: 'The words to click' }] : []),
+        ...(marks.length || heads.length
+          ? [{ key: 'place', label: 'Or a place in this document', value: place, options: /** @type {[string, string][]} */ ([['', '—'], ...marks.map((m) => [`#${m.name}`, `Bookmark: ${m.name}`]), ...heads.map((x) => [String(x.id), `${'\u2003'.repeat(x.level - 1)}${x.text.slice(0, 80)}`])]) }]
+          : []),
       ],
       look.link ? 'Change' : 'Insert',
       (v, changed) => {
+        const send = (/** @type {{ url: string } | { heading: number }} */ to, /** @type {string} */ words) =>
+          dxDo(() => dxStep(/** @type {DocxOp} */ ({ kind: 'link', ...dxEnds(sel), ...to, ...(withText && (changed.has('text') || empty) ? { text: v.text || words } : {}) })));
+        if (v.place) {
+          const head = heads.find((x) => String(x.id) === v.place);
+          send(!changed.has('place') ? { url: look.link } : head ? { heading: head.id } : { url: v.place }, head?.text ?? v.place.slice(1));
+          return '';
+        }
         const url = /^(www\.|[\w-]+(\.[\w-]+)+(\/|$))/i.test(v.url) ? `https://${v.url}` : /^[^\s@/:]+@[^\s@/:]+\.\w+$/.test(v.url) ? `mailto:${v.url}` : v.url;
         if (!/^(https?:\/\/[^/]|mailto:[^@]+@|tel:\+?\d|ftp:\/\/[^/]|#[^#])/i.test(url) || /\s/.test(url)) return 'Type an address, for example https://example.com, name@example.com or tel:+441234567.';
-        dxDo(() => dxStep({ kind: 'link', ...dxEnds(sel), url, ...(withText && (changed.has('text') || empty) ? { text: v.text || url } : {}) }));
+        if (changed.has('url') && /^#[^_]/.test(url) && !marks.some((m) => m.name.toLowerCase() === url.slice(1).toLowerCase())) return `This document has no bookmark with the name “${url.slice(1)}”.`;
+        send({ url }, url);
         return '';
       },
       undefined,
       look.link ? { label: 'Remove the link', run: () => dxDo(() => dxStep({ kind: 'link', ...dxEnds(sel), url: null })) } : undefined,
     );
+    const list = fields.at(-1);
+    const address = () => (fields[0].disabled = !!list?.value);
+    if (list instanceof HTMLSelectElement) {
+      list.addEventListener('change', address);
+      address();
+      if (place) list.focus();
+    }
+  });
+}
+
+/** Goes to the place of a bookmark. @param {string} name */
+function dxGoToMark(name) {
+  dxDo(async () => {
+    await dxSettled();
+    const at = await dxRead({ kind: 'bookmark', name });
+    const p = at && dxPara(at.p);
+    if (!p) return dxSay('The place of this link is not in the document.');
+    p.scrollIntoView({ block: 'center' });
+    dxSelect({ from: at, to: at });
+  });
+}
+
+/** The bookmarks: a new one for the selection or the caret, go to one, delete one. */
+function dxBookmarks() {
+  dxAsk(async () => {
+    await dxSettled();
+    const got = dxSelection();
+    if (!got || !dxCanEdit() || !(await dxMayOpen())) return;
+    const sel = dxBare(dxTight(got));
+    const marks = dx.model?.bookmarks ?? [];
+    const remove = (/** @type {string} */ name) => {
+      dx.dialog?.close();
+      const links = [...(dx.ed?.page.querySelectorAll('a[href]') ?? [])].filter((a) => a.getAttribute('href')?.toLowerCase() === `#${name}`.toLowerCase()).length;
+      dxDo(async () => {
+        if (await dxStep({ kind: 'bookmarkDelete', name })) dxSay(`The bookmark “${name}” is deleted.${links ? ` ${links === 1 ? '1 link goes' : `${links} links go`} nowhere now.` : ''}`, 9000);
+      });
+    };
+    dxDialog(
+      'Bookmarks',
+      [{ key: 'name', label: 'Name of the new bookmark', value: '', hint: 'Price_list' }],
+      'Add',
+      (v) => {
+        const name = v.name.replace(/\s+/g, '_');
+        if (!/^\p{L}[\p{L}\p{M}\p{N}_]*$/u.test(name) || name.length > 40) return 'A name starts with a letter and has letters, numbers and _ only, at most 40.';
+        if (marks.some((m) => m.name.toLowerCase() === name.toLowerCase())) return 'This name is used already. Type another one.';
+        dxDo(async () => {
+          if (await dxStep({ kind: 'bookmarkAdd', ...dxEnds(sel), name })) dxSay(`The bookmark “${name}” is added. Insert > Link… can go to it.`);
+        });
+        return '';
+      },
+      marks.length
+        ? [
+            h('div', { class: 'docx-marks', role: 'group', 'aria-label': 'Bookmarks of this document' }, marks.map(({ name }) =>
+              h(
+                'div',
+                { class: 'docx-mark' },
+                h('button', { class: 'docx-note-text', type: 'button', title: 'Go to the bookmark', onclick: () => (dx.dialog?.close(), dxGoToMark(name)) }, name),
+                h('button', { class: 'fv-icon-btn', type: 'button', title: 'Delete', 'aria-label': `Delete the bookmark ${name}`, onclick: () => remove(name) }, icon(TOOL_ICONS.trash)),
+              ))),
+          ]
+        : 'A bookmark is a name for a place in the text. A link can go to it.',
+    );
+  });
+}
+
+// ----- page setup -----
+
+/** Short and long side in points. @type {[name: string, short: number, long: number][]} */
+const DX_PAPERS = [['A4', 595.3, 841.9], ['A3', 841.9, 1190.55], ['A5', 419.55, 595.3], ['Letter', 612, 792], ['Legal', 612, 1008]];
+
+/** Paper and margins of the section at the cursor, or of the whole document. */
+function dxPageSetup() {
+  dxAsk(async () => {
+    await dxSettled();
+    const at = dxSelection()?.to;
+    if (!at || !dxCanEdit()) return;
+    /** @type {import('../src/renderers/docx').DocxPage | null} */
+    const page = await dxRead({ kind: 'page', at });
+    if (!page || !(await dxMayOpen())) return;
+    if ('reason' in page) return dxSay(page.reason, 9000);
+    const cm = (/** @type {number} */ pt) => String(Math.round(pt * 2.54 / 0.72) / 100);
+    const paperOf = (/** @type {number} */ a, /** @type {number} */ b) => DX_PAPERS.find(([, short, long]) => Math.abs(short - Math.min(a, b)) < 1 && Math.abs(long - Math.max(a, b)) < 1)?.[0] ?? '';
+    const sides = /** @type {const} */ (['top', 'bottom', 'left', 'right']);
+    const label = { top: 'Top margin (cm)', bottom: 'Bottom margin (cm)', left: 'Left margin (cm)', right: 'Right margin (cm)' };
+    /** Points; a field that nobody changed keeps the exact value of the file. */
+    const points = (/** @type {string} */ text, /** @type {number} */ old) => (text === cm(old) ? old : dxNumber(text) * 72 / 2.54);
+    let typed = false;
+    const { fields } = dxDialog(
+      'Page setup',
+      [
+        { key: 'paper', label: 'Paper', value: paperOf(page.width, page.height), options: [...DX_PAPERS.map(([name]) => /** @type {[string, string]} */ ([name, name])), ['', 'Other size']] },
+        { key: 'turn', label: 'Orientation', value: page.width > page.height ? 'landscape' : 'portrait', options: [['portrait', 'Portrait'], ['landscape', 'Landscape']] },
+        { key: 'width', label: 'Width (cm)', value: cm(page.width), number: true },
+        { key: 'height', label: 'Height (cm)', value: cm(page.height), number: true },
+        ...sides.map((side) => ({ key: side, label: label[side], value: cm(page[side]), number: true })),
+        ...(page.sections > 1 ? [{ key: 'where', label: 'Apply to', value: 'one', options: /** @type {[string, string][]} */ ([['one', `This section (${page.section} of ${page.sections})`], ['all', 'Whole document']]) }] : []),
+      ],
+      'Apply',
+      (v, changed) => {
+        /** @type {import('../src/renderers/docx').DocxPageSet} */
+        const set = {};
+        const paper = DX_PAPERS.find(([name]) => name === v.paper);
+        if (paper && changed.has('paper')) set.size = [paper[1], paper[2]];
+        else if (typed) {
+          const size = [points(v.width, page.width), points(v.height, page.height)];
+          if (!size.every((n) => n >= 28 && n <= 1584)) return 'Type a width and a height from 1 to 55.88 cm.';
+          set.size = [Math.min(...size), Math.max(...size)];
+        }
+        if (changed.has('turn')) set.landscape = v.turn === 'landscape';
+        for (const side of sides) {
+          if (!changed.has(side)) continue;
+          const n = points(v[side], page[side]);
+          if (!(n >= 0 && n <= 1584)) return 'Type margins from 0 to 55.88 cm.';
+          set[side] = n;
+        }
+        if (Object.keys(set).length) {
+          dxDo(async () => {
+            if (await dxStep({ kind: 'pageSetup', at, all: v.where === 'all', set })) dxSay('The page setup is changed. Word lays out the text on the new page.');
+          });
+        }
+        return '';
+      },
+      'Only what you change here is changed in the document. The page on this screen always keeps its width.',
+    );
+    const [paper, turn, width, height] = fields;
+    const show = (/** @type {number} */ a, /** @type {number} */ b) => {
+      const wide = turn.value === 'landscape';
+      [width.value, height.value] = [cm(wide ? Math.max(a, b) : Math.min(a, b)), cm(wide ? Math.min(a, b) : Math.max(a, b))];
+    };
+    paper.addEventListener('change', () => {
+      const to = DX_PAPERS.find(([name]) => name === paper.value);
+      if (!to) return width.focus();
+      typed = false;
+      show(to[1], to[2]);
+    });
+    turn.addEventListener('change', () => ([width.value, height.value] = [height.value, width.value]));
+    for (const el of [width, height]) {
+      el.addEventListener('input', () => {
+        typed = true;
+        const [w, t] = [dxNumber(width.value), dxNumber(height.value)];
+        if (!(w > 0 && t > 0)) return;
+        if (w !== t) turn.value = w > t ? 'landscape' : 'portrait';
+        paper.value = paperOf(w * 72 / 2.54, t * 72 / 2.54);
+      });
+    }
   });
 }
 
@@ -30329,7 +30517,7 @@ function dxBuildFind() {
   el.addEventListener('keydown', (e) => {
     if (e.isComposing) return;
     const mod = e.ctrlKey || e.metaKey;
-    if (mod && !e.altKey && /^[zya]$/i.test(e.key) && e.target instanceof HTMLInputElement) return e.stopPropagation(); // the field's own keys
+    if (dxFieldKey(e) && e.target instanceof HTMLInputElement) return e.stopPropagation();
     const inField = e.target === input || e.target === replace;
     if (e.key === 'Escape') dxFindShow(false);
     else if (e.key === 'Enter' && e.altKey && mod) dxFindReplace(true);

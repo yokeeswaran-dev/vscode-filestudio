@@ -385,7 +385,12 @@ export type DocxOp =
   /** The picture that `read({ kind: 'pictureCopy' })` took: `clip` is its answer. */
   | { kind: 'picturePaste'; at: DocxPos; clip: number }
   /** url null = remove the link. An empty range inside a link means the whole link; elsewhere `text` is inserted. */
-  | { kind: 'link'; from: DocxPos; to: DocxPos; url: string | null; text?: string }
+  | { kind: 'link'; from: DocxPos; to: DocxPos; url: string | null; text?: string; /** The paragraph to go to, instead of `url`. */ heading?: number }
+  /** A name for a place or a range, for links. */
+  | { kind: 'bookmarkAdd'; from: DocxPos; to: DocxPos; name: string }
+  | { kind: 'bookmarkDelete'; name: string }
+  /** Paper and margins of the section at `at`, or of all sections. */
+  | { kind: 'pageSetup'; at: DocxPos; all: boolean; set: DocxPageSet }
   | { kind: 'pageBreak'; at: DocxPos }
   | { kind: 'line'; at: DocxPos }
   | { kind: 'headerAdd'; which: 'header' | 'footer' }
@@ -393,6 +398,19 @@ export type DocxOp =
   | { kind: 'revision'; what: 'accept' | 'reject'; at?: DocxPos }
   /** The switch of Word itself, saved in the document: with it the edits are marked as changes. */
   | { kind: 'track'; on: boolean };
+
+/** Points. What is missing does not change. `size`: the short and the long side of the paper. */
+export interface DocxPageSet {
+  size?: [number, number];
+  landscape?: boolean;
+  top?: number;
+  right?: number;
+  bottom?: number;
+  left?: number;
+}
+
+/** The page of the section at the cursor, in points. `reason`: why it cannot be changed here. */
+export type DocxPage = { width: number; height: number; top: number; right: number; bottom: number; left: number; section: number; sections: number } | { reason: string };
 
 /** A paragraph or a table. The page must pass `html` through its sanitizer. */
 export interface DocxBlock {
@@ -466,6 +484,8 @@ export interface DocxExtras {
   track: boolean;
   /** The document has a table of contents. */
   contents: boolean;
+  /** In document order, without the hidden ones of Word. `p`: the paragraph where it starts. */
+  bookmarks: { name: string; p: number }[];
   canAdd: ('header' | 'footer')[];
   /** Paragraph styles for the style list: `key` goes into DocxParaFormat.style. */
   styles: { key: string; name: string }[];
@@ -720,6 +740,7 @@ function int(text: string | undefined): number | undefined {
 // Child order of the property elements (ECMA-376): Word reports a damaged file when some of them are out of order.
 const R_ORDER = 'rStyle rFonts b bCs i iCs caps smallCaps strike dstrike outline shadow emboss imprint noProof snapToGrid vanish webHidden color spacing w kern position sz szCs highlight u effect bdr shd fitText vertAlign rtl cs em lang eastAsianLayout specVanish oMath'.split(' ').map((n) => `w:${n}`);
 const P_ORDER = 'pStyle keepNext keepLines pageBreakBefore framePr widowControl numPr suppressLineNumbers pBdr shd tabs suppressAutoHyphens kinsoku wordWrap overflowPunct topLinePunct autoSpaceDE autoSpaceDN bidi adjustRightInd snapToGrid spacing ind contextualSpacing mirrorIndents suppressOverlap jc textDirection textAlignment textboxTightWrap outlineLvl divId cnfStyle rPr sectPr pPrChange'.split(' ').map((n) => `w:${n}`);
+const SECT_ORDER = 'headerReference footerReference footnotePr endnotePr type pgSz pgMar paperSrc pgBorders lnNumType pgNumType cols formProt vAlign noEndnote titlePg textDirection bidi rtlGutter docGrid printerSettings sectPrChange'.split(' ').map((n) => `w:${n}`);
 const TC_ORDER = 'cnfStyle tcW gridSpan hMerge vMerge tcBorders shd noWrap tcMar textDirection tcFitText vAlign hideMark'.split(' ').map((n) => `w:${n}`);
 const TR_ORDER = 'cnfStyle divId gridBefore gridAfter wBefore wAfter cantSplit trHeight tblHeader tblCellSpacing jc hidden ins del trPrChange'.split(' ').map((n) => `w:${n}`);
 
@@ -1593,6 +1614,8 @@ interface Ref {
   at: number;
   label?: string;
   num?: ListNum;
+  /** Names of bookmarks that start between the blocks before this paragraph. */
+  marks?: string[];
   /** A cell: the text format that the table style gives it. */
   run?: RunLook;
 }
@@ -1610,6 +1633,7 @@ interface ParaInfo {
   field: [number, number];
   notes: string[];
   comments: string[];
+  bookmarks: { name: string; o: number }[];
   revisions: number;
   sect: boolean;
   /** Its paragraph mark or its format is a tracked change. */
@@ -1644,10 +1668,11 @@ function rootOf(part: XmlPart): XEl {
   return part.doc.k.find(isEl)!;
 }
 
+const cssFont = (font: string): string => `'${font.replace(/['"\\;<>&{}]/g, '')}'`;
 const esc = (text: string): string => text.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
 
 class DocxEngine implements EditEngine<DocxOp, DocxChange> {
-  readonly ops = ['text', 'format', 'para', 'list', 'replaceAll', 'tableInsert', 'tableEdit', 'cellMerge', 'cellSplit', 'cellShade', 'cellBorders', 'pictureInsert', 'pictureSet', 'pictureDelete', 'picturePaste', 'link', 'pageBreak', 'line', 'headerAdd', 'revision', 'formatPaste', 'case', 'commentAdd', 'commentSet', 'commentDelete', 'commentReply', 'commentDone', 'noteAdd', 'noteSet', 'noteDelete', 'fieldInsert', 'fieldDelete', 'contents', 'paste', 'track'];
+  readonly ops = ['text', 'format', 'para', 'list', 'replaceAll', 'tableInsert', 'tableEdit', 'cellMerge', 'cellSplit', 'cellShade', 'cellBorders', 'pictureInsert', 'pictureSet', 'pictureDelete', 'picturePaste', 'link', 'bookmarkAdd', 'bookmarkDelete', 'pageSetup', 'pageBreak', 'line', 'headerAdd', 'revision', 'formatPaste', 'case', 'commentAdd', 'commentSet', 'commentDelete', 'commentReply', 'commentDone', 'noteAdd', 'noteSet', 'noteDelete', 'fieldInsert', 'fieldDelete', 'contents', 'paste', 'track'];
   private readonly xml = new Map<string, XmlPart>();
   private readonly bin = new Map<string, Uint8Array>();
   private readonly texts = new Map<string, string>();
@@ -2146,9 +2171,15 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       }
     };
     scan(segs);
+    const bookmarks: ParaInfo['bookmarks'] = [];
+    let o = 0;
+    for (const s of segs) {
+      for (const n of s.inner ? s.inner.flatMap((x) => x.n ?? []) : (s.n ?? [])) if (isEl(n)) for (const name of bookmarksIn(n)) bookmarks.push({ name, o });
+      o += segLen(s);
+    }
     const mark = kid(pPr, 'w:rPr');
     const tracked = Boolean(kid(pPr, 'w:pPrChange') || kids(mark).some((k) => TRACK_RE.test(k.n)));
-    const info: ParaInfo = { segs, len: segsLen(segs), pPr, styleId: known, look, numId, lvl, field: fieldBalance(p), notes, comments, revisions: revisions + (tracked ? 1 : 0), sect: Boolean(kid(pPr, 'w:sectPr')), tracked };
+    const info: ParaInfo = { segs, len: segsLen(segs), pPr, styleId: known, look, numId, lvl, field: fieldBalance(p), notes, comments, bookmarks, revisions: revisions + (tracked ? 1 : 0), sect: Boolean(kid(pPr, 'w:sectPr')), tracked };
     this.infos.set(p, info);
     return info;
   }
@@ -2166,6 +2197,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     for (const story of this.stories) {
       const counter = new ListCounter();
       let field = 0;
+      let marks: string[] = [];
       const add = (el: XEl, kind: Ref['kind'], box: XEl, up: Ref | undefined, lock: string | undefined): Ref => {
         const ref: Ref = { el, kind, box, story, up, sub: [], lock, at: this.paras.length };
         this.refs.set(this.idOf(el), ref);
@@ -2181,6 +2213,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
             const ref = add(el, 'p', box, up, lock ?? (inField ? LOCKED_BLOCK : undefined));
             this.paras.push(ref);
             out.push(ref);
+            if (marks.length) ref.marks = marks;
+            marks = [];
             if (info.numId !== undefined) {
               ref.num = this.lists.get(info.numId)!;
               ref.label = counter.label(info.numId, ref.num, info.lvl);
@@ -2196,10 +2230,13 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
             this.walkTable(el, table, lock, add, walk);
           } else if (el.n === 'w:sdt' || el.n === 'w:sdtContent' || el.n === 'w:customXml' || TRACK_RE.test(el.n)) walk(el, up, LOCKED_BLOCK, out);
           else if (el.n === 'w:altChunk' || el.n.startsWith('m:')) out.push(add(el, 'other', box, up, LOCKED_BLOCK));
+          else if (el.n === 'w:bookmarkStart') marks.push(...bookmarksIn(el));
         }
       };
       const top: Ref[] = [];
       walk(this.box(story), undefined, undefined, top);
+      const last = this.paras[this.paras.length - 1];
+      if (marks.length && last?.story === story) last.marks = [...(last.marks ?? []), ...marks];
       this.tops.push(top);
     }
   }
@@ -2290,7 +2327,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     }
   }
 
-  private inlineHtml(ref: Ref, info: ParaInfo): string {
+  private inlineHtml(ref: Ref, info: ParaInfo, own = false): string {
     const table = this.cellRun(ref);
     const base = this.styles.under(info.styleId, undefined, table);
     let out = '';
@@ -2328,12 +2365,13 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         if (look.strike && !base.strike) wrap('s');
         if (look.vert === 'super' || look.vert === 'sub') wrap(look.vert === 'super' ? 'sup' : 'sub');
         if (look.color && look.color !== base.color && !(link !== undefined && !kid(s.r.pr, 'w:color'))) css.push(`color:#${look.color}`);
+        else if (own && base.color && look.color === '' && !table) css.push('color:#000000'); // (automatic again)
         if (look.size && look.size !== base.size) css.push(`font-size:${look.size}pt`);
         const asian = ASIAN_RE.test(s.t ?? '');
         const fonts = [asian && !NOT_ASIAN_RE.test(s.t!) ? '' : look.font !== base.font && look.font, asian && look.asian !== base.asian && look.asian].filter(Boolean) as string[];
-        if (fonts.length) css.push(`font-family:${[...new Set(fonts)].map((f) => `'${f.replace(/['"\\;<>&{}]/g, '')}'`).join(',')}`);
-        if (look.caps !== base.caps && look.caps) css.push('text-transform:uppercase');
-        if (look.smallCaps !== base.smallCaps && look.smallCaps) css.push('font-variant:small-caps');
+        if (fonts.length) css.push(`font-family:${[...new Set(fonts)].map(cssFont).join(',')}`);
+        if (Boolean(look.caps) !== Boolean(base.caps)) css.push(`text-transform:${look.caps ? 'uppercase' : 'none'}`);
+        if (Boolean(look.smallCaps) !== Boolean(base.smallCaps)) css.push(`font-variant:${look.smallCaps ? 'small-caps' : 'normal'}`);
         const cls = look.vanish && !base.vanish ? ' class="docx-hidden"' : '';
         if (look.hl) wrap('mark', ` data-hl="${look.hl}" style="background-color:${HIGHLIGHTS[look.hl]}"`);
         if (css.length || cls) wrap('span', `${cls}${css.length ? ` style="${css.join(';')}"` : ''}`);
@@ -2391,12 +2429,24 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     if (direct.before !== undefined) css.push(`margin-top:${direct.before}pt`);
     if (direct.after !== undefined) css.push(`margin-bottom:${direct.after}pt`);
     if (direct.line !== undefined) css.push(`line-height:${Math.round(direct.line * 1.2 * 100) / 100}`);
-    if (table && tag === 'p') {
-      // The cell has the look of the table style: what the style of the paragraph says instead.
+    // (the page has its own look for the styles of Word that it knows)
+    const own = tag === 'p' && !cls && style !== undefined && !style.isDefault;
+    if (tag === 'p' && (table || own)) {
+      // The cell has the look of the table style, the page that of normal text: what the style of the paragraph says instead.
       const base = this.styles.under(info.styleId, undefined, table);
-      if (table.b && !base.b) css.push('font-weight:400');
-      if (table.i && !base.i) css.push('font-style:normal');
-      if (base.color && base.color !== table.color) css.push(`color:#${base.color}`);
+      const normal = this.styles.under(undefined, undefined, table);
+      const around = table ?? normal;
+      if (around.b && !base.b) css.push('font-weight:400');
+      if (around.i && !base.i) css.push('font-style:normal');
+      if (base.color && base.color !== around.color) css.push(`color:#${base.color}`);
+      if (own) {
+        if (base.b && !around.b) css.push('font-weight:700');
+        if (base.i && !around.i) css.push('font-style:italic');
+        if (base.size && base.size !== normal.size) css.push(`font-size:${base.size}pt`);
+        if (base.font && base.font !== normal.font) css.push(`font-family:${cssFont(base.font)}`);
+        if (base.caps && !around.caps) css.push('text-transform:uppercase');
+        if (base.smallCaps && !around.smallCaps) css.push('font-variant:small-caps');
+      }
     }
     if (kid(kid(info.pPr, 'w:pBdr'), 'w:bottom') && !info.len) classes.push('docx-hr');
     if (onOff(kid(info.pPr, 'w:pageBreakBefore'))) classes.push('docx-page-before');
@@ -2414,7 +2464,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       const gone = own && /^w:(del|moveFrom)$/.test(own.n);
       if (own) mark = `<span class="docx-mark" data-mark="${gone ? 'del' : 'ins'}" title="${esc(revTitle(gone ? 'Deleted end of the paragraph' : 'New paragraph', own))}"></span>`;
     }
-    const html = `<${tag} ${data.join(' ')}${classes.length ? ` class="${classes.join(' ')}"` : ''}${css.length ? ` style="${css.join(';')}"` : ''}>${this.inlineHtml(ref, info)}${mark}${!info.len || info.segs.filter(segLen).pop()?.t?.endsWith('\v') ? '<br data-fill="1">' : ''}</${tag}>`;
+    const html = `<${tag} ${data.join(' ')}${classes.length ? ` class="${classes.join(' ')}"` : ''}${css.length ? ` style="${css.join(';')}"` : ''}>${this.inlineHtml(ref, info, own)}${mark}${!info.len || info.segs.filter(segLen).pop()?.t?.endsWith('\v') ? '<br data-fill="1">' : ''}</${tag}>`;
     this.htmls.set(ref.el, { key, html });
     return html;
   }
@@ -2576,6 +2626,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       revisions,
       track: this.track,
       contents: this.contentsOf().length > 0,
+      bookmarks: this.paras.flatMap((ref) => [...(ref.marks ?? []), ...this.info(ref.el).bookmarks.map((b) => b.name)].filter((name) => !name.startsWith('_')).map((name) => ({ name, p: ref.el.id! }))),
       canAdd: (['header', 'footer'] as const).filter((k) => !this.sections().some((s) => kids(s, `w:${k}Reference`).some((r) => (attr(r, 'w:type') ?? 'default') === 'default'))),
     };
   }
@@ -4028,6 +4079,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   }
 
   private link(op: Extract<DocxOp, { kind: 'link' }>): DocxPos | undefined {
+    if (op.heading !== undefined) op = { ...op, url: `#${this.headingMark(op.heading)}`, heading: undefined };
     let { from, to } = op;
     if (from.p === to.p && from.o === to.o) {
       // The whole link around the caret.
@@ -4090,6 +4142,172 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       this.setPara(ref, at.pPr, [...left, ...this.linkSegs(mid, link, styleId), ...right]);
     }
     return to;
+  }
+
+  // ----- edits: bookmarks -----
+
+  /** All names, also the hidden ones, in small letters: for Word "Price" and "price" are the same. */
+  private bookmarkNames(): Set<string> {
+    const roots = [...this.stories.map((s) => this.box(s)), this.noteRoot('footnote'), this.noteRoot('endnote')];
+    return new Set(roots.flatMap((el) => (el ? bookmarksIn(el) : [])).map((name) => name.toLowerCase()));
+  }
+
+  private bookmarkPlace(name: string): DocxPos | null {
+    const find = (same: (name: string) => boolean): DocxPos | undefined => {
+      for (const ref of this.paras) {
+        const hit = ref.marks?.some(same) ? { o: 0 } : this.info(ref.el).bookmarks.find((b) => same(b.name));
+        if (hit) return { p: ref.el.id!, o: hit.o };
+      }
+      return undefined;
+    };
+    return find((n) => n === name) ?? find((n) => n.toLowerCase() === name.toLowerCase()) ?? null;
+  }
+
+  private bookmarkAdd(op: Extract<DocxOp, { kind: 'bookmarkAdd' }>): DocxPos {
+    const [a, b] = [this.editable(op.from), this.editable(op.to)];
+    if (a.ref.story !== b.ref.story || b.ref.at < a.ref.at || (a.ref === b.ref && op.to.o < op.from.o)) throw invalid();
+    if (this.bookmarkNames().has(op.name.toLowerCase())) throw blocked(`This document has a bookmark with the name “${op.name}” already. Use another name.`);
+    const id = this.newId();
+    const start = (l: Seg[], r: Seg[]): Seg => ({ w: sharedWraps(l, r), n: [mk('w:bookmarkStart', { 'w:id': id, 'w:name': op.name })] });
+    const end = (l: Seg[], r: Seg[]): Seg => ({ w: sharedWraps(l, r), n: [mk('w:bookmarkEnd', { 'w:id': id })] });
+    if (a.ref === b.ref) {
+      const [left, mid, right] = this.cut(a.info.segs, op.from.o, op.to.o);
+      this.setPara(a.ref, a.info.pPr, [...left, start(left, [...mid, ...right]), ...mid, end([...left, ...mid], right), ...right]);
+      return op.to;
+    }
+    const [left, mid, rest] = this.cut(a.info.segs, op.from.o, a.info.len);
+    this.setPara(a.ref, a.info.pPr, [...left, start(left, [...mid, ...rest]), ...mid, ...rest]);
+    const [before, inside, right] = this.cut(b.info.segs, 0, op.to.o);
+    this.setPara(b.ref, b.info.pPr, [...before, ...inside, end([...before, ...inside], right), ...right]);
+    return op.to;
+  }
+
+  /** Both marks go; the text stays. */
+  private bookmarkDelete(name: string): void {
+    let id: string | undefined;
+    let done = false;
+    const isIt = (e: XEl): boolean => {
+      if (done || (id === undefined ? e.n !== 'w:bookmarkStart' || attr(e, 'w:name') !== name : e.n !== 'w:bookmarkEnd' || attr(e, 'w:id') !== id)) return false;
+      if (id === undefined) id = attr(e, 'w:id') ?? '';
+      else done = true;
+      return true;
+    };
+    const locked = 'This bookmark starts or ends in a protected part of the document. Delete it in Word.';
+    const without = (el: XEl, lock: boolean): XEl => {
+      const k = el.k.flatMap((node): XNode[] => {
+        if (!isEl(node)) return [node];
+        if (!isIt(node)) return [without(node, lock || node.n === 'w:sdt')];
+        if (lock) throw blocked(locked);
+        return [];
+      });
+      return k.length === el.k.length && k.every((x, i) => x === el.k[i]) ? el : withKids(el, k);
+    };
+    this.eachBlock((node) => (node.n === 'w:p' ? [without(node, Boolean(this.refs.get(node.id ?? 0)?.lock))] : isIt(node) ? [] : [node]), /^w:bookmark(Start|End)$/);
+    if (id === undefined) throw invalid('This bookmark is not in the document any more. Nothing was changed.');
+  }
+
+  /** The hidden bookmark of a heading for a link to it, as Word makes it for a cross-reference. (A name like _Toc1 can go with the next table of contents of Word.) */
+  private headingMark(p: number): string {
+    const { ref, info } = this.editable({ p, o: 0 });
+    const have = info.bookmarks.find((b) => !b.o && /^_Ref\d+$/.test(b.name));
+    if (have) return have.name;
+    const names = this.bookmarkNames();
+    let no = 200_000_001;
+    while (names.has(`_ref${no}`)) no++;
+    const id = this.newId();
+    this.replaceBlock(ref, [withKids(ref.el, [...(info.pPr ? [info.pPr] : []), mk('w:bookmarkStart', { 'w:id': id, 'w:name': `_Ref${no}` }), ...ref.el.k.filter((k) => k !== info.pPr), mk('w:bookmarkEnd', { 'w:id': id })])]);
+    return `_Ref${no}`;
+  }
+
+  // ----- edits: page setup -----
+
+  /** The sections; `ref`: the paragraph that holds the properties. The last one can be missing in the file. */
+  private pageSections(): { el?: XEl; ref?: Ref }[] {
+    const body = this.box(this.stories[0]);
+    const holders = new Map(this.tops[0].flatMap((ref): [XEl, Ref][] => (ref.kind === 'p' && this.info(ref.el).sect ? [[kid(this.info(ref.el).pPr, 'w:sectPr')!, ref]] : [])));
+    const out: { el?: XEl; ref?: Ref }[] = this.sections().map((el) => ({ el, ref: holders.get(el) }));
+    if (!body.k.some((k) => isEl(k) && k.n === 'w:sectPr')) out.push({});
+    return out;
+  }
+
+  /** Which section a place belongs to. A header: the first section that shows it. */
+  private sectionOf(at: DocxPos, list: ReturnType<DocxEngine['pageSections']>): number {
+    const { ref } = this.para(at);
+    const i = list.findIndex(({ el, ref: end }) => (ref.story.kind === 'body' ? !end || end.at >= ref.at : kids(el).some((r) => /^w:(header|footer)Reference$/.test(r.n) && this.relTarget(this.main, attr(r, 'r:id'))?.target === ref.story.path)));
+    return i < 0 ? list.length - 1 : i;
+  }
+
+  /** The measures of a section in twentieths of a point; refused when they cannot be read. */
+  private pageOf({ el, ref }: { el?: XEl; ref?: Ref }): Record<'width' | 'height' | 'top' | 'right' | 'bottom' | 'left' | 'gutter', number> {
+    const refuse = (why: string): EngineRefusal => blocked(`The page settings cannot be changed here: ${why}. Change them in Word.`);
+    if (el && (ref ? ref.lock : !this.box(this.stories[0]).k.includes(el))) throw refuse('a section of this document ends in a content control or another protected part');
+    if (kid(el, 'w:sectPrChange')) throw refuse('they hold a tracked change');
+    if (kids(el, 'w:pgSz').length > 1 || kids(el, 'w:pgMar').length > 1) throw refuse('a section of this document has them twice');
+    const [size, margins] = [kid(el, 'w:pgSz'), kid(el, 'w:pgMar')];
+    const num = (from: XEl | undefined, name: string, other: number): number => {
+      const text = attr(from, `w:${name}`);
+      if (text === undefined) return other;
+      if (!/^-?\d{1,6}(\.\d+)?$/.test(text.trim())) throw refuse('a section of this document has measures in an unusual form');
+      return Math.round(Number(text));
+    };
+    return { width: num(size, 'w', 12240), height: num(size, 'h', 15840), top: num(margins, 'top', 1440), right: num(margins, 'right', 1440), bottom: num(margins, 'bottom', 1440), left: num(margins, 'left', 1440), gutter: num(margins, 'gutter', 0) };
+  }
+
+  private page(at: DocxPos): DocxPage {
+    if (this.track) return { reason: NOT_TRACKED };
+    const list = this.pageSections();
+    const i = this.sectionOf(at, list);
+    try {
+      const { gutter: _, ...page } = this.pageOf(list[i]);
+      return { ...(Object.fromEntries(Object.entries(page).map(([k, v]) => [k, v / 20])) as typeof page), section: i + 1, sections: list.length };
+    } catch (err) {
+      if (err instanceof EngineRefusal) return { reason: err.message };
+      throw err;
+    }
+  }
+
+  private pageSetup(op: Extract<DocxOp, { kind: 'pageSetup' }>): void {
+    const list = this.pageSections();
+    const which = this.sectionOf(op.at, list);
+    list.forEach((section, i) => {
+      if (!op.all && i !== which) return;
+      const next = this.newPage(section, op.set, list.length > 1 ? ` in section ${i + 1}` : '');
+      if (!next) return;
+      if (section.ref) return this.setBlockProps(section.ref, this.pProp(this.info(section.ref.el).pPr, 'w:sectPr', next));
+      const body = this.box(this.stories[0]);
+      this.splice(this.main, body, section.el ? body.k.indexOf(section.el) : body.k.length, section.el ? 1 : 0, next);
+    });
+  }
+
+  /** The section properties with the values that change; undefined = nothing changes. */
+  private newPage(section: { el?: XEl; ref?: Ref }, set: DocxPageSet, where: string): XEl | undefined {
+    const old = this.pageOf(section);
+    const now = { ...old };
+    const wide = old.width > old.height;
+    const landscape = set.landscape ?? wide;
+    const sides = (set.size ? set.size.map((v) => Math.round(v * 20)) : [old.width, old.height]).sort((a, b) => a - b);
+    [now.width, now.height] = landscape ? [sides[1], sides[0]] : sides;
+    for (const side of ['top', 'right', 'bottom', 'left'] as const) if (set[side] !== undefined) now[side] = Math.round(set[side] * 20);
+    const sized = now.width !== old.width || now.height !== old.height;
+    const moved = (['top', 'right', 'bottom', 'left'] as const).filter((side) => now[side] !== old[side]);
+    if (!sized && !moved.length) return undefined;
+    const room = now.width - now.left - now.right - now.gutter;
+    if (room < 567 || now.height - Math.abs(now.top) - Math.abs(now.bottom) < 567) throw blocked(`These margins leave no room for the text${where}. Use smaller margins or larger paper.`);
+    let out = section.el ?? mk('w:sectPr');
+    const cols = kid(out, 'w:cols');
+    if (kids(cols, 'w:col').length && onOff(cols && withAttrs(cols, { 'w:val': attr(cols, 'w:equalWidth') ?? '1' })) === false && room !== old.width - old.left - old.right - old.gutter) {
+      throw blocked(`The text${where} stands in columns with their own widths, and they would not fit the new page. Change the page in Word.`);
+    }
+    if (sized) {
+      const other = Math.min(old.width, old.height) !== sides[0] || Math.max(old.width, old.height) !== sides[1];
+      // (w:code is the number of the old paper for the printer)
+      out = setProp(out, SECT_ORDER, 'w:pgSz', withAttrs(kid(out, 'w:pgSz') ?? mk('w:pgSz'), { 'w:w': String(now.width), 'w:h': String(now.height), ...(landscape !== wide ? { 'w:orient': landscape ? 'landscape' : null } : {}), ...(other ? { 'w:code': null } : {}) }));
+    }
+    if (moved.length) {
+      const margins = kid(out, 'w:pgMar') ?? mk('w:pgMar', { 'w:top': old.top, 'w:right': old.right, 'w:bottom': old.bottom, 'w:left': old.left, 'w:header': 720, 'w:footer': 720, 'w:gutter': 0 });
+      out = setProp(out, SECT_ORDER, 'w:pgMar', withAttrs(margins, Object.fromEntries(moved.map((side) => [`w:${side}`, String(now[side])]))));
+    }
+    return out;
   }
 
   private pageBreak(at: DocxPos): DocxPos | undefined {
@@ -4377,12 +4595,12 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     this.eachBlock((node) => withoutComments(withKids(mk('x'), [node]), ids).k);
   }
 
-  /** Changes the marks of comments: `change` gets every paragraph and every mark between blocks. */
-  private eachBlock(change: (node: XEl) => XNode[]): void {
+  /** Changes the marks of comments (or other marks): `change` gets every paragraph and every mark between blocks. */
+  private eachBlock(change: (node: XEl) => XNode[], marks = COMMENT_MARK_RE): void {
     const walk = (path: string, box: XEl): void => {
       for (const node of [...box.k]) {
         if (!isEl(node)) continue;
-        if (node.n !== 'w:p' && !COMMENT_MARK_RE.test(node.n)) {
+        if (node.n !== 'w:p' && !marks.test(node.n)) {
           walk(path, node);
           continue;
         }
@@ -5167,6 +5385,12 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         });
       case 'link':
         return this.run(op.url === null ? 'Remove Link' : 'Link', op.to, () => this.link(op));
+      case 'bookmarkAdd':
+        return this.run('Add Bookmark', undefined, () => this.bookmarkAdd(op));
+      case 'bookmarkDelete':
+        return this.run('Delete Bookmark', undefined, () => this.bookmarkDelete(op.name));
+      case 'pageSetup':
+        return this.run('Page Setup', undefined, () => this.pageSetup(op));
       case 'pageBreak':
         return this.run('Page Break', op.at, () => this.pageBreak(op.at));
       case 'line':
@@ -5193,6 +5417,8 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
    * { kind: 'image', path } (data-img) -> { type, data } or null
    * { kind: 'pictureCopy', at } -> the number for 'picturePaste', or null
    * { kind: 'formatCopy', from, to } -> the number for 'formatPaste'
+   * { kind: 'bookmark', name } -> the place where it starts, or null
+   * { kind: 'page', at } -> DocxPage
    * { kind: 'author', name } -> true; the name in the next tracked changes
    */
   async read(query: Record<string, unknown>): Promise<unknown> {
@@ -5211,6 +5437,10 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         return this.pictureCopy(readPos(query.at));
       case 'formatCopy':
         return this.formatCopy(readPos(query.from), readPos(query.to));
+      case 'bookmark':
+        return this.bookmarkPlace(cleanText(query.name, 2000));
+      case 'page':
+        return this.page(readPos(query.at));
       case 'author':
         this.author = cleanText(query.name, 255).replace(/\s+/g, ' ').trim() || 'Author';
         return true;
@@ -5600,6 +5830,12 @@ function caseOf(text: string, a: number, b: number, to: DocxCase, turkic = false
 
 /** The comments, their answers, their ids and their dates. */
 const COMMENT_PARTS = ['comments', 'commentsExtended', 'commentsIds', 'commentsExtensible'];
+/** The names of the bookmarks that start in this element (itself too). */
+function bookmarksIn(el: XEl): string[] {
+  if (el.n === 'w:bookmarkStart') return [attr(el, 'w:name') ?? ''].filter(Boolean);
+  return el.k.flatMap((k) => (isEl(k) ? bookmarksIn(k) : []));
+}
+
 const COMMENT_MARK_RE = /^w:comment(RangeStart|RangeEnd|Reference)$/;
 
 /** An attribute with any prefix (w14:, w15:, w16cid:). */
@@ -5684,7 +5920,7 @@ function pathTo(root: XEl, el: XEl): XEl[] {
 // ----- helpers: track changes -----
 
 const NOT_TRACKED = 'FileStudio cannot mark this as a change. Switch Track changes off first (menu Changes), then do it.';
-const NOT_TRACKED_OPS = new Set<DocxOp['kind']>(['cellMerge', 'cellSplit', 'cellShade', 'cellBorders', 'contents']);
+const NOT_TRACKED_OPS = new Set<DocxOp['kind']>(['cellMerge', 'cellSplit', 'cellShade', 'cellBorders', 'contents', 'pageSetup']);
 /** The settings that stand before w:trackRevisions. */
 const BEFORE_TRACK = new Set('writeProtection view zoom removePersonalInformation removeDateAndTime doNotDisplayPageBoundaries displayBackgroundShape printPostScriptOverText printFractionalCharacterWidth printFormsData embedTrueTypeFonts embedSystemFonts saveSubsetFonts saveFormsData mirrorMargins alignBordersAndEdges bordersDoNotSurroundHeader bordersDoNotSurroundFooter gutterAtTop hideSpellingErrors hideGrammaticalErrors activeWritingStyle proofState formsDesign attachedTemplate linkStyles stylePaneFormatFilter stylePaneSortMethod documentType mailMerge revisionView'.split(' ').map((n) => `w:${n}`));
 
@@ -5957,6 +6193,8 @@ function readColor(v: unknown): string | null {
   return v === null ? null : v.replace('#', '').toUpperCase();
 }
 
+const BOOKMARK_RE = /^(?=.{1,40}$)\p{L}[\p{L}\p{M}\p{N}_]*$/u;
+
 function parseDocxOp(raw: Record<string, unknown>): DocxOp {
   const flag = (key: string): object => (raw[key] === true ? { [key]: true } : {});
   const size = (): { width?: number; height?: number } => ({
@@ -6061,7 +6299,29 @@ function parseDocxOp(raw: Record<string, unknown>): DocxOp {
     case 'line':
       return { kind: raw.kind, at: readPos(raw.at) };
     case 'link':
-      return { kind: 'link', from: readPos(raw.from), to: readPos(raw.to), url: readUrl(raw.url), ...(raw.text === undefined ? {} : { text: cleanText(raw.text, 10_000).replace(/[\n\v]/g, ' ') }) };
+      return { kind: 'link', from: readPos(raw.from), to: readPos(raw.to), ...(raw.heading === undefined ? { url: readUrl(raw.url) } : { url: '#', heading: whole(raw.heading, 0, Number.MAX_SAFE_INTEGER) }), ...(raw.text === undefined ? {} : { text: cleanText(raw.text, 10_000).replace(/[\n\v]/g, ' ') }) };
+    case 'bookmarkAdd': {
+      const name = cleanText(raw.name, 1000);
+      if (!BOOKMARK_RE.test(name)) throw invalid('A bookmark name starts with a letter and has letters, numbers and _ only, at most 40.');
+      return { kind: 'bookmarkAdd', from: readPos(raw.from), to: readPos(raw.to), name };
+    }
+    case 'bookmarkDelete':
+      return { kind: 'bookmarkDelete', name: cleanText(raw.name, 1000) };
+    case 'pageSetup': {
+      const s = raw.set;
+      if (!isObj(s) || typeof raw.all !== 'boolean') throw invalid();
+      const set: DocxPageSet = {};
+      if (s.size !== undefined) {
+        if (!Array.isArray(s.size) || s.size.length !== 2) throw invalid();
+        set.size = [numberIn(s.size[0], 28, 1584), numberIn(s.size[1], 28, 1584)];
+      }
+      if (s.landscape !== undefined) {
+        if (typeof s.landscape !== 'boolean') throw invalid();
+        set.landscape = s.landscape;
+      }
+      for (const side of ['top', 'right', 'bottom', 'left'] as const) if (s[side] !== undefined) set[side] = numberIn(s[side], 0, 1584);
+      return { kind: 'pageSetup', at: readPos(raw.at), all: raw.all, set };
+    }
     case 'headerAdd':
       return { kind: 'headerAdd', which: oneOf(raw.which, ['header', 'footer'] as const) };
     case 'track':

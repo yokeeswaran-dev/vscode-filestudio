@@ -6428,7 +6428,7 @@ body:is(.vscode-dark, .vscode-high-contrast:not(.vscode-high-contrast-light)) .d
   align-items: flex-start;
   gap: var(--fs-1);
 }
-.docx-edit .docx-note-text {
+:is(.docx-edit, .docx-marks) .docx-note-text {
   flex: 1;
   min-width: 0;
   padding: var(--fs-1);
@@ -6442,10 +6442,10 @@ body:is(.vscode-dark, .vscode-high-contrast:not(.vscode-high-contrast-light)) .d
   overflow-wrap: anywhere;
   cursor: pointer;
 }
-.docx-edit .docx-note-text:hover {
+:is(.docx-edit, .docx-marks) .docx-note-text:hover {
   background: var(--fs-mid);
 }
-.docx-edit .docx-note-text:focus-visible {
+:is(.docx-edit, .docx-marks) .docx-note-text:focus-visible {
   outline: 2px solid var(--fs-ring);
   outline-offset: -2px;
 }
@@ -6562,6 +6562,11 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) ::highlight(docx-fin
 .docx-outline {
   width: 260px;
   max-width: 88%;
+}
+/* Thousands of headings: only the lines on screen are drawn. */
+.docx-outline .pdf-outline-row {
+  content-visibility: auto;
+  contain-intrinsic-height: 30px;
 }
 .docx-outline .pdf-outline-row:has(> [aria-current]) {
   background: var(--fs-soft);
@@ -6698,6 +6703,14 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .docx-outline .pdf-o
 }
 .docx-dialog-bad {
   color: var(--vscode-errorForeground, #be1100);
+}
+.docx-marks {
+  max-height: 180px;
+  overflow-y: auto;
+}
+.docx-mark {
+  display: flex;
+  align-items: center;
 }
 .docx-dialog-other {
   margin-inline-end: auto;
