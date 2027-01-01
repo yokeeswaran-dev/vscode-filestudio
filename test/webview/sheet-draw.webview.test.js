@@ -606,6 +606,33 @@ H.suite('sheet: pictures and charts', ({ test }) => {
     });
   });
 
+  test('D17 the cell of a sparkline says it to a screen reader; a sparkline without numbers can be cleared too', (h) => {
+    const host = drawHost(table, { ops: [...SPARKS, { t: 'addSparks', spark: 'line', data: 'K2:L2', at: 'G2' }] });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const said = () => view.eval(() => document.getElementById('fv-grid-desc').textContent);
+      await g.goto('D2');
+      await new Promise((r) => setTimeout(r, 400));
+      assert.equal(await said(), 'Line sparkline: 2 numbers, from 10 to 20');
+      await g.goto('G2');
+      await new Promise((r) => setTimeout(r, 400));
+      assert.equal(await said(), '');
+      const count = async () => (await host.model()).sparksOf('s1').flatMap((x) => x.items).length;
+      assert.equal(await count(), 6);
+      const clear = async () => {
+        await click(view, 'Insert picture or chart');
+        await pick(view, 'Sparklines');
+        await view.settle();
+        await pick(view, 'Clear sparklines');
+        await view.settle();
+      };
+      await clear();
+      assert.equal(await count(), 5);
+      await clear();
+      assert.match(await status(view), /no sparklines/);
+    });
+  });
+
   test('D14 insert sparklines with the menu and its dialog, refusals, clear, undo', (h) => {
     const host = drawHost(table);
     return h.use(host, {}, async (view) => {

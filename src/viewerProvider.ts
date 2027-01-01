@@ -4574,7 +4574,7 @@ export class SheetDocument implements vscode.CustomDocument {
       this.drawingsRead = loadDrawings(base).then(
         async (loaded) => {
           // Only then the worksheet parts are unpacked for them.
-          loaded.sparks = this.allFeatures.length > this._lossyFeatures.length ? await loadSparks(base) : new Map();
+          loaded.sparks = this.allFeatures.length > this._lossyFeatures.length ? await loadSparks(base).catch((err: unknown) => void logError(`[sheet] Could not read the sparklines of ${this.fileName}`, err)) : new Map();
           model.setLoadedDrawings(loaded);
         },
         (err: unknown) => logError(`[sheet] Could not read the pictures and charts of ${this.fileName}`, err),
@@ -5120,6 +5120,8 @@ const RECALC_NOTICE_MS = 150;
 
 /** (0.2.5) Wait after a change before the charts are read again. */
 const DRAWINGS_WAIT_MS = 60;
+/** Every load of rows also reads the sparkline list of the sheet, so they are loaded in big pieces. */
+const SPARK_CHUNK_ROWS = 1000;
 
 const EDIT_CANCELLED_TEXT = 'Cancelled. Nothing was changed.';
 
@@ -6082,10 +6084,13 @@ export class SheetEditorProvider implements vscode.CustomEditorProvider<SheetDoc
         const items = model.drawingsOf(sheetId) ?? [];
         const groups = model.sparksOf(sheetId) ?? [];
         if (!items.length && !groups.length && has.sent.get(sheetId) === '[]') continue;
-        for (const [id, ranges] of sparkRows(model, groups, chartRows(model, items))) {
-          await model.ensureRows(id, ranges).catch((err: unknown) => {
-            if (!(err instanceof LazyLimitError)) throw err; // too many rows: the chart shows the values stored in the file
-          });
+        // Each in its own request: many sparklines must not take the rows of the charts.
+        for (const [wanted, chunk] of [[chartRows(model, items), undefined], [sparkRows(model, groups), SPARK_CHUNK_ROWS]] as const) {
+          for (const [id, ranges] of wanted) {
+            await model.ensureRows(id, ranges, false, false, undefined, chunk).catch((err: unknown) => {
+              if (!(err instanceof LazyLimitError)) throw err; // too many rows: the chart shows the values stored in the file
+            });
+          }
         }
         const version = document.versions.version;
         const views = drawViews(model, sheetId);

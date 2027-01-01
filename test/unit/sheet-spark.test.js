@@ -7,6 +7,7 @@ const ExcelJS = require('exceljs');
 const JSZip = require('jszip');
 
 const S = require('../.out/sheet.js');
+const { workOf } = require('../in-time');
 
 const place = (r0, c0, r1, c1) => ({ from: { r: r0, c: c0, dx: 4, dy: 2 }, to: { r: r1, c: c1, dx: 10.5, dy: 6 }, x: 100, y: 50, w: 300, h: 200 });
 const rg = (r0, c0, r1 = r0, c1 = c0) => ({ r0, c0, r1, c1 });
@@ -165,4 +166,69 @@ test('the save check catches a change outside the sparklines and a wrong sparkli
 test('a file with only sparklines can be edited without a question', () => {
   assert.deepEqual(S.staleFeatures(['Charts', 'Sparklines']), ['Charts']);
   assert.deepEqual(S.staleFeatures(['Sparklines']), []);
+});
+
+const group = (f, at, more = '') => `<s:sparklineGroup${more}><s:sparklines>${ITEM(f, at)}</s:sparklines></s:sparklineGroup>`;
+const B1D1 = "'It''s'!B1:D1";
+
+test('odd extension lists: what is read is what a save changes, so an insert and a clear can be saved', async () => {
+  const empty = '<s:sparklineGroup><s:sparklines/></s:sparklineGroup>';
+  const none = GROUPS('');
+  const lists = {
+    'an empty list': '<extLst/>',
+    'an empty group list': `<extLst>${none.replace('></s:sparklineGroups>', '/>')}</extLst>`,
+    'an empty group': `<extLst>${GROUPS(empty + group(B1D1, 'F1'))}</extLst>`,
+    'a group without sparklines': `<extLst>${GROUPS(`<s:sparklineGroup/>${group(B1D1, 'F1')}`)}</extLst>`,
+    'a cell that cannot be read': `<extLst>${GROUPS(group(B1D1, '#REF!') + group(B1D1, 'F1'))}</extLst>`,
+    'two extensions': `<extLst>${GROUPS(group(B1D1, 'F1'))}${GROUPS(group(B1D1, 'F2'))}</extLst>`,
+    'a wrapped extension': `<extLst><mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><mc:Choice Requires="x14">${GROUPS(group(B1D1, 'F1'))}</mc:Choice></mc:AlternateContent></extLst>`,
+    'another extension with such groups': `<extLst>${GROUPS(group(B1D1, 'F1')).replace('05C60535', '05C60536')}</extLst>`,
+  };
+  for (const [label, list] of Object.entries(lists)) {
+    const f = await open(await withExt(list));
+    add(f, 'B2:D2', 'H1');
+    const g = await save(f);
+    assert.deepEqual(views(g), views(f), label);
+    const xml = await sheetXml(g.bytes);
+    assert.match(xml, /<(\w+):sparklineGroups [^>]*>(?:(?!<\/\1:sparklineGroups>).)*<xm:sqref>H1<\/xm:sqref>.*<\/\1:sparklineGroups><\/ext>.*<\/extLst><\/worksheet>/, label);
+    spark(g, { t: 'clearSparks', range: rg(0, 0, 99, 99) });
+    assert.deepEqual(views(await save(g)), [], label);
+  }
+});
+
+test('a sheet whose drawing cannot be changed: sparklines are refused with a reason, no error', async () => {
+  const RED = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==';
+  const zip = await JSZip.loadAsync(await book((wb) => wb.worksheets.forEach((ws) => ws.addImage(wb.addImage({ base64: RED, extension: 'png' }), 'A1:B2'))));
+  const rels = 'xl/worksheets/_rels/sheet2.xml.rels';
+  zip.file(rels, (await zip.file(rels).async('string')).replace('drawing2', 'drawing1'));
+  const f = await open(new Uint8Array(await zip.generateAsync({ type: 'uint8array' })));
+  assert.match(refused(f, { t: 'addSparks', spark: 'line', data: 'B1:D1', at: 'F1' }), /cannot read the pictures and charts/);
+});
+
+test('a big sheet with a sparkline in each of its 30,000 rows: fast, the first ones are drawn, a long range does not stop the others', async () => {
+  const N = 30_000;
+  const list = Array.from({ length: N }, (_, r) => ITEM(`'It''s'!A${r + 1}:C${r + 1}`, `F${r + 1}`)).join('');
+  const all = group("'It''s'!A1:A30000", 'G1') + group("'It''s'!A:A", 'G2');
+  const zip = await JSZip.loadAsync(await withExt(`<extLst>${GROUPS(`${all}<s:sparklineGroup><s:sparklines>${list}</s:sparklines></s:sparklineGroup>`)}</extLst>`));
+  const name = 'xl/worksheets/sheet1.xml';
+  const rows = Array.from({ length: N }, (_, r) => `<row r="${r + 1}">${['A', 'B', 'C'].map((c, k) => `<c r="${c}${r + 1}"><v>${r + k}</v></c>`).join('')}</row>`).join('');
+  zip.file(name, (await zip.file(name).async('string')).replace(/<sheetData>.*<\/sheetData>/s, `<sheetData>${rows}</sheetData>`));
+  const bytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' }));
+  const was = S.lazyTuning.sheetBytes;
+  S.lazyTuning.sheetBytes = 1000;
+  try {
+    const wb = await S.loadWorkbookLazy(bytes);
+    assert.equal(S.lazySheetCount(wb), 1);
+    const model = new S.WorkbookModel(wb);
+    model.setLoadedDrawings({ ...(await S.loadDrawings(bytes)), sparks: await S.loadSparks(bytes) });
+    const groups = model.sparksOf('s1');
+    const work = await workOf(() => S.sparkRows(model, groups));
+    assert.ok(work < 1500, `${Math.round(work)} ms to find the rows`);
+    for (const [id, ranges] of S.sparkRows(model, groups)) await model.ensureRows(id, ranges);
+    const drawn = S.sparkViews(model, 's1');
+    assert.ok(drawn.length >= 5000, `${drawn.length} drawn`);
+    assert.deepEqual([drawn[0].r, drawn[0].c, drawn[0].v], [0, 5, [0, 1, 2]]);
+  } finally {
+    S.lazyTuning.sheetBytes = was;
+  }
 });

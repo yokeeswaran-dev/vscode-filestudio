@@ -254,3 +254,34 @@ test('0.2.5: a chart of 45,000 cells is drawn with the points its pixels can sho
   assert.ok(gap.data[1].includes(null), 'a line keeps its gap');
   assert.equal(gap.data[1].length, gap.xs[0].length);
 });
+
+test('0.2.5: stacked columns with numbers on both sides of zero keep the highest and the lowest one; a line in the chart has its own', () => {
+  const N = 20_000;
+  // Most places: +100 and -100 (sum 0); every 7th place is lower but has a bigger sum.
+  const up = Array.from({ length: N }, (_, k) => (k % 7 ? 100 : 5));
+  const down = Array.from({ length: N }, (_, k) => (k % 7 ? -100 : -1));
+  const line = Array.from({ length: N }, (_, k) => (k === 9001 ? 90_000 : 1000 * (k % 3)));
+  const data = [up, down, line].map((list, i) => ({ key: `S${i}`, values: list.map((y, k) => ({ x: String(k), y })), xlabels: {} }));
+  const ys = (el) => el.data.map((s) => s.values.map((v) => v.y));
+  const [a, b] = ys(V.thinChart({ chartType: 'barChart', grouping: 'stacked', data: data.slice(0, 2) }, 'bar', 500, 300));
+  for (let j = 0; j < a.length; j += 2) {
+    assert.equal(Math.max(a[j], a[j + 1]), 100, `up at ${j}`);
+    assert.equal(Math.min(b[j], b[j + 1]), -100, `down at ${j}`);
+  }
+  const combo = ys(V.thinChart({ chartType: 'barChart', grouping: 'stacked', seriesTypes: ['barChart', 'barChart', 'lineChart'], data }, 'bar', 500, 300));
+  assert.equal(Math.max(...combo[2]), 90_000);
+  assert.ok(combo[0].every((v, j) => j % 2 || Math.max(v, combo[0][j + 1]) === 100), 'the line does not choose the columns');
+});
+
+test('0.2.5: a sparkline of tens of thousands of numbers is a small picture with its highest and lowest point', () => {
+  const v = Array.from({ length: 45_000 }, (_, k) => (k === 20_001 ? 900 : k === 30_001 ? -700 : k % 50));
+  const colors = { Series: '#111111', High: '#222222', Low: '#333333', First: '#444444', Last: '#555555' };
+  for (const type of ['line', 'column', 'stacked']) {
+    for (const rtl of [false, true]) {
+      const svg = decodeURIComponent(V.sparkSvg({ r: 0, c: 0, type, v, min: -700, max: 900, weight: 0.75, colors, ...(rtl ? { rtl } : {}) }, 64, 20, 1, false));
+      assert.ok(svg.length < 60_000, `${type}: ${svg.length} characters`);
+      for (const c of Object.values(colors)) if (c !== '#444444' || type === 'line') assert.ok(svg.includes(c), `${type} ${c}`);
+      assert.doesNotMatch(svg, /NaN|undefined/);
+    }
+  }
+});

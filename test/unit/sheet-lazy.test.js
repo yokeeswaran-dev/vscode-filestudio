@@ -464,6 +464,7 @@ test('0.2.5: a prefix that is not clear (also another namespace, mixed tags, a p
     'the prefix declared again': on((x) => x.replace('</x:sheetData>', '</x:sheetData><x:extLst xmlns:x="urn:other"/>')),
     'a default namespace too': on((x) => x.replace('<x:worksheet ', '<x:worksheet xmlns="urn:other" ')),
     'an attribute with the prefix': on((x) => x.replace('<x:c r="B1190" t="s">', '<x:c r="B1190" x:t="s">')),
+    'the same namespace with another prefix in a cell': on((x) => x.replace(/<x:c r="B1190".*?<\/x:c>/s, (c) => c.replaceAll('x:', 'y:').replace('<y:c ', '<y:c xmlns:y="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '))),
     'a comment': on((x) => x.replace(/<x:row r="700"/, '<!-- <x:row> --><x:row r="700"')),
   };
   for (const [label, change] of Object.entries(cases)) {

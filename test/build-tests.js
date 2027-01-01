@@ -39,6 +39,7 @@ const VIEWER_EXPORTS = [
   'pptxCssGradient',
   'chartSvg',
   'thinChart',
+  'sparkSvg',
 ];
 
 /** Appends the test exports (and a setter for the module's grid state `G`) to media/viewer.js; stubs DOMPurify. */

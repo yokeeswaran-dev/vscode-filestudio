@@ -5,6 +5,7 @@ import {
   SaveVerifyError,
   decodeRange,
   indexToCol,
+  lazyTuning,
   maskXmlMarkup,
   openXlsxPackage,
   parseZip,
@@ -21,7 +22,7 @@ import {
   type SheetId,
   type WorkbookModel,
 } from './sheet';
-import { attr, cellPoints, clip, cut, deep, kid, kidsOf, parseTree, refAreas, splice, textOf, typedRange, type TextEdit, type XNode } from './sheet-draw';
+import { attr, cellPoints, clip, cut, kid, kidsOf, parseTree, refAreas, MAX_CHART_CELLS, splice, textOf, typedRange, type TextEdit, type XNode } from './sheet-draw';
 
 export type SparkType = 'line' | 'column' | 'stacked';
 export const SPARK_TYPES: readonly SparkType[] = ['line', 'column', 'stacked'];
@@ -129,9 +130,14 @@ async function extListOf(buf: Buffer, part: string, onYield?: SaveYieldHook): Pr
   return el ? { xml: tail.slice(el.start, el.end), start: at(el.start), end: at(el.end), P: L.P } : { start: at(close), end: at(close), P: L.P };
 }
 
+/** The <sparklineGroups> elements of an extension list. */
+const groupLists = (xml: string, root: XNode): XNode[] => root.kids.filter((n) => isSparkExt(xml, n)).flatMap((n) => kidsOf(n, 'sparklineGroups'));
+
+/** Only what patchExtList can change; a group without a readable sparkline does not count (applySparkOp drops it too). */
 const groupsOf = (xml: string | undefined): SparkGroup[] => {
   if (!xml) return [];
-  return [...deep(parseTree(xml, 'the extensions of the sheet'))].filter((n) => n.local === 'sparklineGroup').map((n) => readGroup(xml, n));
+  const lists = groupLists(xml, parseTree(xml, 'the extensions of the sheet'));
+  return lists.flatMap((n) => kidsOf(n, 'sparklineGroup')).map((n) => readGroup(xml, n)).filter((g) => g.items.length);
 };
 
 /** The sparklines of every worksheet that has some. */
@@ -202,10 +208,27 @@ export function planSparks(m: WorkbookModel, sheetId: SheetId, op: SparkIntent):
 
 // ===== WHAT THE GRID DRAWS =====
 
-/** The rows of big sheets that the sparklines read. */
-export function sparkRows(m: WorkbookModel, groups: readonly SparkGroup[], out: Map<SheetId, Range[]>): Map<SheetId, Range[]> {
+/** The rows of big sheets that the sparklines read, as many as can be loaded at once: the other sparklines are not drawn. */
+export function sparkRows(m: WorkbookModel, groups: readonly SparkGroup[]): Map<SheetId, Range[]> {
+  const out = new Map<SheetId, Range[]>();
+  const rows = new Map<SheetId, Set<number>>();
+  let cells = 0;
   for (const { f } of groups.flatMap((g) => g.items)) {
-    for (const a of (f && refAreas(m, f)) || []) if (m.isLazy(a.sheet)) out.set(a.sheet, [...(out.get(a.sheet) ?? []), clip(m, a.sheet, a.range)]);
+    if (cells >= MAX_SPARK_CELLS) break;
+    for (const { sheet, range } of (f && refAreas(m, f)) || []) {
+      const g = clip(m, sheet, range);
+      const size = (g.r1 - g.r0 + 1) * (g.c1 - g.c0 + 1);
+      if (size > MAX_CHART_CELLS || !m.isLazy(sheet)) continue;
+      cells += size;
+      const seen = rows.get(sheet) ?? new Set();
+      const fresh = Array.from({ length: g.r1 - g.r0 + 1 }, (_, k) => g.r0 + k).filter((r) => !seen.has(r));
+      if (seen.size + fresh.length > lazyTuning.maxRequestRows) continue;
+      for (const r of fresh) seen.add(r);
+      rows.set(sheet, seen);
+      const list = out.get(sheet);
+      if (list) list.push(g);
+      else out.set(sheet, [g]);
+    }
   }
   return out;
 }
@@ -220,9 +243,10 @@ export function sparkViews(m: WorkbookModel, sheet: SheetId): SparkView[] {
     for (const name of SPARK_COLORS) if (want[name]) colors[name] = m.colorHex(g.colors[name]) ?? (name === 'Series' ? '#376092' : name === 'Axis' ? '#000000' : '#D00000');
     const list: SparkView[] = [];
     for (const p of g.items) {
-      const points = p.f && cells < MAX_SPARK_CELLS ? cellPoints(m, p.f, g.hidden)?.points : undefined;
+      if (!p.f || cells >= MAX_SPARK_CELLS) continue;
+      const points = cellPoints(m, p.f, g.hidden)?.points;
+      cells += points?.length ?? 20; // rows that are not loaded: the try takes time too
       if (!points) continue;
-      cells += points.length;
       const v = points.map((x) => (typeof x.v === 'number' ? x.v : x.v === null && g.empty !== 'zero' ? null : 0));
       const nums = v.filter((x) => x !== null);
       if (!nums.length) continue;
@@ -251,6 +275,10 @@ function groupXml(g: SparkGroup): string {
   return `<x14:sparklineGroup xmlns:x14="${X14}" xmlns:xm="${XM}"${g.type === 'line' ? '' : ` type="${g.type}"`} displayEmptyCellsAs="${g.empty}"${flag('negative', g.show.negative)}>${SPARK_COLORS.map(color).join('')}<x14:sparklines>${items}</x14:sparklines></x14:sparklineGroup>`;
 }
 
+/** Puts `add` into an element (at its end, or at `at`); <a/> becomes <a>...</a>. */
+const fill = (xml: string, n: XNode, add: string, at = n.close): TextEdit =>
+  n.open === n.end ? [n.start, n.end, `${cut(xml, n).replace(/\s*\/>$/, '>')}${add}</${n.prefix}${n.local}>`] : [at, at, add];
+
 /** The extension list after `op` ('' = nothing is left in it). `P` = the prefix of the worksheet part. */
 function patchExtList(xml: string | undefined, op: SparkOp, P: string): string {
   let out = xml ?? '';
@@ -278,11 +306,10 @@ function patchExtList(xml: string | undefined, op: SparkOp, P: string): string {
   const ext = `<${P}ext xmlns:x14="${X14}" uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"><x14:sparklineGroups xmlns:xm="${XM}">${add}</x14:sparklineGroups></${P}ext>`;
   if (!out) return `<${P}extLst>${ext}</${P}extLst>`;
   const root = parseTree(out, 'extLst');
-  const groups = kid(root.kids.find((n) => isSparkExt(out, n)), 'sparklineGroups');
-  if (groups) return splice(out, [[groups.close, groups.close, add]]);
+  const groups = groupLists(out, root).pop();
+  if (groups) return splice(out, [fill(out, groups, add)]);
   const before = root.kids.filter((n) => BEFORE_SPARKS.has(attr(out, n, 'uri')?.toUpperCase() ?? '')).pop();
-  const at = before ? before.end : root.open;
-  return splice(out, [[at, at, ext]]);
+  return splice(out, [fill(out, root, ext, before ? before.end : root.open)]);
 }
 
 /** The worksheet part with the change. */

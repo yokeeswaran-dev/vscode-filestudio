@@ -5218,6 +5218,8 @@ const announceActive = debounce(() => {
   if (cell?.cf?.icon) desc.push(`Icon ${cell.cf.icon.index + 1} of ${cell.cf.icon.set[0]}`);
   if (listAt(view, a.r, a.c)) desc.push('Alt+Down opens the list of values');
   if (columnFilter(view, a.c)) desc.push(`Column ${colName(a.c)} is filtered`);
+  const spark = sparksOf(view).find((s) => s.r === a.r && s.c === a.c);
+  if (spark) desc.push(sparkName(spark));
   d.ariaDesc.textContent = desc.join('. ');
   d.ariaRow.setAttribute('aria-rowindex', String(a.r + 1));
   d.ariaCell.setAttribute('aria-colindex', String(a.c + 1));
@@ -12416,9 +12418,30 @@ function sparkName(s) {
   return `${{ line: 'Line', column: 'Column', stacked: 'Win/loss' }[s.type]} sparkline: ${n} ${n === 1 ? 'number' : 'numbers'}, from ${lo} to ${hi}`;
 }
 
+/** Not more numbers than a width of `w` can show: the lowest and the highest of each piece, the first and the last one. @param {(number | null)[]} v @param {number} w */
+function thinSpark(v, w) {
+  const pieces = Math.ceil(w);
+  if (v.length <= pieces * 4) return v;
+  const { first, last } = sparkFacts(v);
+  const keep = new Set([first, last]);
+  for (let b = 0; b < pieces; b++) {
+    const from = Math.floor((b * v.length) / pieces);
+    const to = Math.floor(((b + 1) * v.length) / pieces);
+    let [lo, hi] = [-1, -1];
+    for (let k = from; k < to; k++) {
+      if (v[k] === null) continue;
+      if (lo < 0 || Number(v[k]) < Number(v[lo])) lo = k;
+      if (hi < 0 || Number(v[k]) > Number(v[hi])) hi = k;
+    }
+    keep.add(lo < 0 ? from : lo).add(hi < 0 ? from : hi);
+  }
+  return [...keep].sort((a, b) => a - b).map((k) => v[k]);
+}
+
 /** A sparkline as a picture of its cell. @param {SparkView} s @param {number} w @param {number} hh @param {number} z @param {boolean} dark */
 function sparkSvg(s, w, hh, z, dark) {
-  const v = s.rtl ? [...s.v].reverse() : s.v;
+  const points = thinSpark(s.v, w);
+  const v = s.rtl ? [...points].reverse() : points;
   const n = v.length;
   const padX = Math.min(4 * z, w / 6);
   const padY = Math.min(3 * z, hh / 6);
@@ -12610,27 +12633,38 @@ function thinChart(el, kind, w, hh) {
   const buckets = Math.ceil(Math.max(w, hh));
   if (n <= buckets * 4) return el;
   const stacked = /tacked$/.test(String(el.grouping ?? ''));
-  // Stacked values belong together: every series keeps the same points.
-  const sums = stacked ? Array.from({ length: n }, (_, k) => rows.reduce((sum, r) => sum + (r[k] ?? 0), 0)) : [];
-  /** The lowest and the highest point of every bucket, in their order. @param {(number | null)[]} list @param {boolean} bars */
-  const ends = (list, bars) => Array.from({ length: buckets }, (_, b) => {
+  /** The lowest point of `low` and the highest of `high` in every bucket, in their order. @param {(number | null)[]} low @param {(number | null)[]} high @param {boolean} bars */
+  const ends = (low, high, bars) => Array.from({ length: buckets }, (_, b) => {
     const [from, to] = [Math.floor((b * n) / buckets), Math.floor(((b + 1) * n) / buckets)];
     let [lo, hi] = [-1, -1];
     for (let k = from; k < to; k++) {
-      const v = list[k] ?? null;
-      if (v === null) continue;
-      if (lo < 0 || v < Number(list[lo])) lo = k;
-      if (hi < 0 || v > Number(list[hi])) hi = k;
+      const [a, z] = [low[k] ?? null, high[k] ?? null];
+      if (a === null || z === null) continue;
+      if (lo < 0 || a < Number(low[lo])) lo = k;
+      if (hi < 0 || z > Number(high[hi])) hi = k;
     }
     // Bars cover each other: what is seen is the longest one on each side of zero.
-    if (bars && lo >= 0 && Number(list[lo]) >= 0) lo = hi;
-    if (bars && hi >= 0 && Number(list[hi]) <= 0) hi = lo;
+    if (bars && lo >= 0 && Number(low[lo]) >= 0) lo = hi;
+    if (bars && hi >= 0 && Number(high[hi]) <= 0) hi = lo;
     return lo < 0 ? [from, from] : lo < hi ? [lo, hi] : [hi, lo];
   }).flat();
-  const isBar = (/** @type {number} */ i) => (pptxChartKind({ chartType: el.seriesTypes?.[i] }) || kind) === 'bar';
-  const same = stacked ? ends(sums, isBar(0)) : undefined;
+  const kindOf = (/** @type {number} */ i) => pptxChartKind({ chartType: el.seriesTypes?.[i] }) || kind;
+  const stackOf = (/** @type {number} */ i) => `${kindOf(i)} ${el.secondary?.[i] === true}`;
+  /** @type {Map<string, number[]>} */
+  const stacks = new Map();
+  const keptOf = (/** @type {number} */ i) => {
+    const bars = kindOf(i) === 'bar';
+    if (!stacked) return ends(rows[i], rows[i], bars);
+    // Stacked values belong together: the series of a stack keep the same points. Bars stack up and down from zero.
+    const key = stackOf(i);
+    const own = rows.filter((_, j) => stackOf(j) === key);
+    const sums = (/** @type {number} */ side) => Array.from({ length: n }, (_, k) => own.reduce((sum, r) => sum + (bars ? side * Math.max(0, side * (r[k] ?? 0)) : (r[k] ?? 0)), 0));
+    const kept = stacks.get(key) ?? ends(sums(-1), sums(1), bars);
+    stacks.set(key, kept);
+    return kept;
+  };
   const xlabels = Object.fromEntries(Array.from({ length: buckets * 2 }, (_, j) => [j, names[Math.floor((j * n) / (buckets * 2))] ?? '']));
-  return { ...el, data: el.data.map((/** @type {any} */ s, /** @type {number} */ i) => ({ ...s, values: (same ?? ends(rows[i], isBar(i))).map((k, j) => point(rows[i][k] ?? null, j)), xlabels })) };
+  return { ...el, data: el.data.map((/** @type {any} */ s, /** @type {number} */ i) => ({ ...s, values: keptOf(i).map((k, j) => point(rows[i][k] ?? null, j)), xlabels })) };
 }
 
 /** @param {typeof import('echarts')} echarts @param {any} el @param {string} kind @param {number} w @param {number} hh @param {boolean} dark */
@@ -13006,12 +13040,6 @@ async function originalSize(view, key) {
 
 // ----- insert -----
 
-/** Is the cell of a sparkline in the last selected block? @param {SheetView} view @param {SparkView} s */
-function rangesHave(view, s) {
-  const g = view.sel.ranges[view.sel.ranges.length - 1];
-  return !!g && s.r >= g.r0 && s.r <= g.r1 && s.c >= g.c0 && s.c <= g.c1;
-}
-
 /** @param {SheetView} view */
 function clearSparks(view) {
   const g = view.sel.ranges[view.sel.ranges.length - 1];
@@ -13043,7 +13071,7 @@ function insertEntries(view, btn) {
   items.push(null, { label: 'Sparklines', icon: TOOL_ICONS.chart, sub: true, title: 'Small charts in cells, one for each row or column of numbers.', run: () => showMenu([
     ...(/** @type {[import('../src/renderers/sheet').SparkType, string][]} */ ([['line', 'Line…'], ['column', 'Column…'], ['stacked', 'Win/loss…']])).map(([spark, label]) => ({ label, icon: TOOL_ICONS.chart, run: () => askSparks(view, spark) })),
     null,
-    { label: 'Clear sparklines', icon: TOOL_ICONS.trash, disabled: !sparksOf(view).some((s) => rangesHave(view, s)), title: 'Takes the sparklines out of the selected cells.', run: () => clearSparks(view) },
+    { label: 'Clear sparklines', icon: TOOL_ICONS.trash, title: 'Takes the sparklines out of the selected cells.', run: () => clearSparks(view) },
   ], { label: 'Sparklines', title: 'Sparklines', cls: 'fv-tb-menu', anchor: btn }) });
   if (view.images.some((im) => im.item)) items.push(null, { label: 'Select next picture or chart', icon: TOOL_ICONS.list, hint: 'Ctrl+Alt+5', run: () => selectNextObject(1) });
   return items;

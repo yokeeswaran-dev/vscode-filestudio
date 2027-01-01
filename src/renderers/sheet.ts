@@ -30180,7 +30180,10 @@ async function withoutPrefix(buf: Buffer, root: string, onYield?: SaveYieldHook)
   const declared = `xmlns:${P.slice(0, -1)}="http://schemas.openxmlformats.org/spreadsheetml/2006/main"`;
   if (/\sxmlns\s*=/.test(open[2]) || open[2].split(declared).length !== 2 || open[2].endsWith('/')) return undefined;
   const bodyAt = open[0].length;
-  if ((await indexOfCooperative(buf, Buffer.from(`xmlns:${P.slice(0, -1)}`), bodyAt, onYield)) >= 0) return undefined;
+  // Declared again, or the same namespace with another prefix: the rows would be read without some of their cells.
+  for (const again of [`xmlns:${P.slice(0, -1)}`, 'openxmlformats.org/spreadsheetml/2006/main']) {
+    if ((await indexOfCooperative(buf, Buffer.from(again), bodyAt, onYield)) >= 0) return undefined;
+  }
   const head = Buffer.from(open[0].replace(`<${P}`, '<').replace(declared, declared.replace(/^xmlns:[^=]*/, 'xmlns')), 'latin1');
   const out = Buffer.allocUnsafe(buf.length);
   let to = head.copy(out);

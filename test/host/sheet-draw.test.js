@@ -281,3 +281,20 @@ test('a chart is saved as a picture where the user says, never over an open file
   for (const bad of [{ ...msg, name: 1 }, { ...msg, data: '' }, { ...msg, data: 5 }]) assert.equal(host.parseWebviewMessage(bad, 'sheet'), undefined);
   for (const kind of ['csv', 'markdown', 'pdf']) assert.equal(host.parseWebviewMessage(msg, kind), undefined);
 });
+
+test('sparklines that cannot be read: the pictures and charts of the file are still shown and can be changed', async () => {
+  const zip = await JSZip.loadAsync(OBJECTS);
+  const name = 'xl/worksheets/sheet1.xml';
+  const deep = `${'<a>'.repeat(300)}${'</a>'.repeat(300)}`;
+  zip.file(name, (await zip.file(name).async('string')).replace('</worksheet>', `<extLst><ext uri="{05C60535-1F16-4fd2-B633-F4F36F0B64E0}"><sparklineGroups><sparklineGroup>${deep}</sparklineGroup></sparklineGroups></ext></extLst></worksheet>`));
+  const o = await openBook(await zip.generateAsync({ type: 'nodebuffer' }));
+  const msg = await next(o.panel, () => rows(o.panel));
+  assert.deepEqual(msg.items.map((x) => x.kind), ['picture', 'chart']);
+  host.createTestApi().answer('editAnyway', 'Edit anyway');
+  o.panel.send({ type: 'editAnyway' });
+  await quiet();
+  const alt = await edit(o, { t: 'alt', key: 's1-0', text: 'New' });
+  assert.equal(alt.accepted, true, alt.reason);
+  assert.match((await edit(o, { t: 'addSparks', spark: 'line', data: 'B2:B4', at: 'D1' })).reason, /cannot read the sparklines/);
+  assert.match((await edit(o, null, { kind: 'insertRows', sheetId: 's1', at: 0, count: 1 })).reason, /sparklines/);
+});

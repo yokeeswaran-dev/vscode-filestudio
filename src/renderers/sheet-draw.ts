@@ -70,7 +70,7 @@ export const PICTURE_MIMES = ['image/png', 'image/jpeg', 'image/gif'] as const;
 /** Characters of base64 in one picture (10 MB). */
 export const MAX_PICTURE_CHARS = Math.ceil((10 * 1024 * 1024) / 3) * 4;
 const MAX_SERIES = 255;
-const MAX_CHART_CELLS = 50_000;
+export const MAX_CHART_CELLS = 50_000;
 /** A drawing or chart part above this is not read (the objects of that sheet cannot be edited). */
 const MAX_PART_BYTES = 16 * 1024 * 1024;
 const EMU = 9525;
@@ -1140,9 +1140,9 @@ export function planDrawing(m: WorkbookModel, i: Extract<EditIntent, { kind: 'dr
   const { sheetId, op } = i;
   const refuse = (code: BlockReason['code'], message: string): PlanResult => ({ blocked: [{ code, message, where: [] }] });
   if (m.sheetProtected(sheetId)) return refuse('protected', 'The sheet is protected in Excel.');
-  if (op.t === 'addSparks' || op.t === 'clearSparks') return planSparks(m, sheetId, op);
   const items = m.drawingsOf(sheetId);
   if (!items) return refuse('unsupported', 'FileStudio cannot read the pictures and charts of this sheet, so it cannot change them.');
+  if (op.t === 'addSparks' || op.t === 'clearSparks') return planSparks(m, sheetId, op);
   const edit = (label: string, o: DrawOp): Edit => ({ id: 0, kind: 'drawing', sheetId, range: null, label, structural: false, after: { ops: [{ kind: 'drawing', sheet: Number(sheetId.slice(1)), op: o }] } });
   const free = (word: string): string => {
     let n = items.length + 1;
