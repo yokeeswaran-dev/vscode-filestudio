@@ -1498,7 +1498,6 @@ const MD_FIXED_KINDS: Record<string, string> = {
   html_block: 'HTML block',
   footnote: 'footnote definition',
   math_block: 'math block',
-  alert: 'GitHub alert',
   gap: 'text the preview does not show (for example link reference definitions)',
   code_block: 'indented code block',
   overlap: 'overlapping blocks',

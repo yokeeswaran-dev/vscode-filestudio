@@ -320,6 +320,68 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
     });
   }
 
+  for (const to of ['wysiwyg', 'text']) {
+    test(`Ctrl+Z on keys typed while the editor loads takes them back, not an older change; redo brings them again (${to})`, async (h) => {
+      const host = mdHost('flow-undo.md', 'Top\n', { mode: 'preview' });
+      host.undoStack.push('Old\n');
+      return h.use(host, { height: 500 }, async (view) => {
+        await view.after(500);
+        await view.page.click(`.md-mode-btn[data-mode="${to}"]`);
+        // What no handler of the page stops goes to VS Code, which undoes the last change of the file.
+        const reached = await view.eval(() => {
+          const out = [];
+          window.addEventListener('keydown', (e) => e.ctrlKey && out.push(e.key));
+          const press = (key, ctrlKey = false) => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey, bubbles: true, cancelable: true }));
+          press('a'), press('b'), press('z', true), press('y', true), press('z', true), press('c');
+          return out;
+        });
+        assert.deepEqual(reached, []);
+        await view.after(2500);
+        assert.equal(host.text, 'cTop\n');
+      });
+    });
+
+    test(`text of an input method that is still written when the editor comes is not lost (${to})`, async (h) => {
+      const host = mdHost('flow-ime.md', 'Top\n', { mode: 'preview' });
+      return h.use(host, { height: 500 }, async (view) => {
+        await view.after(500);
+        const cdp = await view.page.createCDPSession();
+        await view.page.click(`.md-mode-btn[data-mode="${to}"]`);
+        await view.page.keyboard.type('a');
+        await cdp.send('Input.imeSetComposition', { text: 'に', selectionStart: 1, selectionEnd: 1 });
+        await view.after(1500); // the editor is there long before the composition ends
+        await cdp.send('Input.imeSetComposition', { text: 'にほ', selectionStart: 2, selectionEnd: 2 });
+        await cdp.send('Input.insertText', { text: '日本' });
+        await view.page.keyboard.type('b');
+        await view.after(2500);
+        assert.equal(host.text, 'a日本bTop\n');
+        assert.deepEqual(await view.eval(() => [document.querySelectorAll('.md-hold').length, !!document.activeElement.closest('.ProseMirror, .cm-content')]), [0, true]);
+      });
+    });
+  }
+
+  test('text of an input method typed while the editor loads is not lost', async (h) => {
+    const host = mdHost('flow-ime2.md', 'Top\n', { mode: 'preview' });
+    const { receive } = host;
+    host.receive = async (msg) => {
+      if (msg.type === 'setMode') await new Promise((r) => setTimeout(r, 1500)); // a slow start
+      return receive(msg);
+    };
+    return h.use(host, { height: 500 }, async (view) => {
+      await view.after(500);
+      const cdp = await view.page.createCDPSession();
+      await view.page.click('.md-mode-btn[data-mode="wysiwyg"]');
+      await view.page.keyboard.type('a');
+      await cdp.send('Input.imeSetComposition', { text: 'に', selectionStart: 1, selectionEnd: 1 });
+      await cdp.send('Input.insertText', { text: '日本' });
+      await cdp.send('Input.insertText', { text: '😀' }); // the emoji panel of Windows
+      await view.page.keyboard.type('b');
+      assert.equal(await view.eval(() => !!document.querySelector('.md-wysiwyg:not([hidden])')), false, 'it still loads');
+      await view.after(4000);
+      assert.equal(host.text, 'a日本😀bTop\n');
+    });
+  });
+
   const MANY = Array.from({ length: 90 }, (_, i) => i);
   /** Words that are there only once: the line breaks can come before any of them. */
   const filler = (i) => Array.from({ length: 16 }, (_, n) => `w${n}q${i}x`).join(' ');

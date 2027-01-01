@@ -431,6 +431,23 @@ H.suite('csv: filter, sort by several columns, facts, save a copy (0.2.5)', ({ t
     });
   });
 
+  test('V14 Paste of the cell menu: a picture after an empty cell was cut changes nothing', (h) => {
+    const host = realHost('a,b\n1,\n3,4\n');
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('B2');
+      await ctrl(view, 'KeyX');
+      await view.eval(() => {
+        navigator.clipboard.read = async () => [new ClipboardItem({ 'image/png': new Blob([new Uint8Array([1])], { type: 'image/png' }) })];
+      });
+      await rightClick(view, 2, 0);
+      await pick(view, 'Paste');
+      await view.after(200);
+      assert.equal(host.document.getText(), 'a,b\n1,\n3,4\n');
+      assert.match(await status(view), /no text or table/);
+    });
+  });
+
   test('V8 a long file: Ctrl+Down goes over an empty cell in a hidden row', (h) => {
     const lines = Array.from({ length: 40000 }, (_, i) => `${i === 30000 ? '' : i},${i > 29000 && i < 31000 ? 'b' : 'a'}`);
     const host = realHost('n,kind\n' + lines.join('\n') + '\n');

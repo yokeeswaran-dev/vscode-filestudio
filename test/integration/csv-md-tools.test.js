@@ -78,6 +78,43 @@ suite('CSV and Markdown tools: menu to file (0.2.5, real VS Code)', () => {
     h.assertNoLogProblems(h.logSince(mark), 'cut and paste');
   });
 
+  test('Markdown, Edit: Ctrl+A and Ctrl+Z in the address field of a link work on the address, not on the document', async () => {
+    const mark = h.logMark();
+    const before = 'hello world\n';
+    const uri = make('zz-link.md', before);
+    await h.openWith(uri);
+    const document = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
+    const v = await gridDriver(() => !!document.querySelector('.md-app'));
+    await v.click('.md-mode-btn', 'Edit');
+    await h.waitFor(() => v.eval(() => !!document.querySelector('.md-wysiwyg:not([hidden]) .ProseMirror p') && !document.querySelector('.md-insert-btn').disabled), { timeout: 60_000, message: 'Edit mode' });
+    await v.click('.md-wysiwyg .ProseMirror p');
+    await v.press('End');
+    await v.type(' new');
+    const typed = 'hello world new\n';
+    await h.waitFor(() => document.getText() === typed, { message: 'the typed text' });
+    await v.press('Control+Shift+ArrowLeft');
+    await h.waitFor(() => v.eval(() => !!document.querySelector('.milkdown-toolbar[data-show="true"] .toolbar-item')), { message: 'the toolbar' });
+    await v.clickAt(await v.eval(() => { const r = [...document.querySelectorAll('.milkdown-toolbar .toolbar-item')].at(-1).getBoundingClientRect(); return { cx: r.left + r.width / 2, cy: r.top + r.height / 2 }; }));
+    await h.waitFor(() => v.eval(() => document.activeElement.matches('.ProseMirror ~ * input, input.input-area')), { message: 'the address field' });
+    const value = () => v.eval(() => document.activeElement.value);
+    await v.type('old');
+    await v.press('Control+a');
+    await v.type('n');
+    await h.sleep(400);
+    await v.type('ew');
+    assert.equal(await value(), 'new');
+    await v.press('Control+z');
+    await h.sleep(400);
+    assert.equal(document.getText(), typed);
+    assert.equal(await value(), 'old');
+    await v.press('Control+y');
+    await h.sleep(400);
+    assert.equal(await value(), 'new');
+    await v.press('Enter');
+    await h.waitFor(() => document.getText() === 'hello world [new](new)\n', { message: 'the link' });
+    h.assertNoLogProblems(h.logSince(mark), 'the address of a link');
+  });
+
   test('Markdown: a callout from the Insert menu is saved; More, Save as HTML writes the page', async () => {
     const mark = h.logMark();
     const uri = make('zz-menu.md', '# Plan\n\nText.\n');

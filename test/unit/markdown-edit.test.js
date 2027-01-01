@@ -92,9 +92,9 @@ test('markdownBlocks: footnote definitions are fixed blocks one by one; an unuse
   assert.deepEqual(view('- a[^1]\n\n  [^1]: x\n'), [['overlap', '- a[^1]\n\n  [^1]: x', true]]);
 });
 
-test('markdownBlocks: alerts, front matter, $$ math, HTML and indented code are fixed; quotes and fences are not', () => {
+test('markdownBlocks: front matter, $$ math, HTML and indented code are fixed; quotes, notes and fences are not', () => {
   assert.deepEqual(view('---\ntitle: x\n---\n\n# H\n'), [['front_matter', '---\ntitle: x\n---', true], ['heading', '# H', false]]);
-  assert.deepEqual(view('> [!NOTE]\n> hi\n\n> quote\n'), [['alert', '> [!NOTE]\n> hi', true], ['blockquote', '> quote', false]]);
+  assert.deepEqual(view('> [!NOTE]\n> hi\n\n> quote\n'), [['alert', '> [!NOTE]\n> hi', false], ['blockquote', '> quote', false]]);
   assert.deepEqual(view('$$\nx^2\n$$\n\npara\n'), [['math_block', '$$\nx^2\n$$', true], ['paragraph', 'para', false]]);
   assert.deepEqual(view('<div>\nhi\n</div>\n\npara\n'), [['html_block', '<div>\nhi\n</div>', true], ['paragraph', 'para', false]]);
   assert.deepEqual(view('para\n\n    code\n\n```js\nx\n```\n'), [
@@ -102,7 +102,8 @@ test('markdownBlocks: alerts, front matter, $$ math, HTML and indented code are 
     ['code_block', '    code', true],
     ['fence', '```js\nx\n```', false],
   ]);
-  for (const b of markdownBlocks('---\ntitle: x\n---\n\n> [!WARNING]\n> w\n')) assert.equal(typeof b.reason, 'string');
+  assert.equal(markdownBlocks('> [!NOTE]\n> see [x][r]\n\n[r]: https://example.com\n', { contextCheck: true })[0].fixed, true);
+  for (const b of markdownBlocks('---\ntitle: x\n---\n\n<div>w</div>\n')) assert.equal(typeof b.reason, 'string');
 });
 
 test('markdownBlocks: contextCheck fixes blocks that render differently alone', () => {

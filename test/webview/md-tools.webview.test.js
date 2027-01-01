@@ -80,7 +80,7 @@ H.suite('markdown: Tools (0.2.5)', ({ test }) => {
       await v.page.keyboard.press('ArrowRight');
       assert.deepEqual(await labels(v), [
         'Insert row above', 'Insert row below', 'Insert column left', 'Insert column right', 'Move row up', '-Move row down', '-Move column left', 'Move column right',
-        'Sort rows A to Z', 'Sort rows Z to A', 'Align column', 'Delete row', 'Delete column', 'Delete table',
+        'Sort rows A to Z', 'Sort rows Z to A', 'Align column', 'Tidy this table', 'Delete row', 'Delete column', 'Delete table',
       ]);
       await v.page.keyboard.press('Escape');
       await v.page.click('.md-mode-btn[data-mode="text"]');
@@ -186,12 +186,20 @@ H.suite('markdown: Tools (0.2.5)', ({ test }) => {
     });
   });
 
-  test('Edit: a table shown as source can be tidied; then its cells can be changed', async (h) => {
-    await open(h, '# T\n\n|a|b|\n|-|:-:|\n|1|long|\n', 'wysiwyg', async (v, host) => {
+  test('Edit: a table shown as source (a row with too many cells) can be tidied', async (h) => {
+    await open(h, '# T\n\n|a|b|\n|-|:-:|\n|1|long|more|\n', 'wysiwyg', async (v, host) => {
       await caret(v, '|1');
       await tools(v);
       assert.deepEqual(await labels(v), ['Picture from file…', 'Tidy this table', 'Front matter…', 'Insert table of contents']);
       await choose(v, 'Tidy this table');
+      await isText(v, host, '# T\n\n| a |   b  |\n| - | :--: |\n| 1 | long | more |\n');
+    });
+  });
+
+  test('Edit: a table without straight columns can be tidied from the Table menu; then its cells can be changed', async (h) => {
+    await open(h, '# T\n\n|a|b|\n|-|:-:|\n|1|long|\n', 'wysiwyg', async (v, host) => {
+      await caret(v, '1');
+      await table(v, 'Tidy this table');
       await isText(v, host, '# T\n\n| a |   b  |\n| - | :--: |\n| 1 | long |\n');
       await caret(v, '1');
       await table(v, 'Insert row below');

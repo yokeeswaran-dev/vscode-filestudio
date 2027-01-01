@@ -368,8 +368,8 @@ Text ${i} c.${' and some more'.repeat(20)}
 });
 
 H.suite('markdown look: names of code blocks and tags (0.2.3)', ({ test }) => {
-  test('Edit has one name for all kinds of alerts', async (h) => {
-    await h.use(mdHost('alerts.md', '> [!TIP]\n> a\n\n> [!WARNING]\n> b\n', { mode: 'wysiwyg' }), {}, async (view) => {
+  test('Edit has one name for all kinds of alerts that it shows as source (here: a line without ">")', async (h) => {
+    await h.use(mdHost('alerts.md', '> [!TIP]\na\n\n> [!WARNING]\nb\n', { mode: 'wysiwyg' }), {}, async (view) => {
       await waitEditor(view);
       assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fs-raw')].map((e) => e.dataset.lang)), ['Alert', 'Alert']);
     });

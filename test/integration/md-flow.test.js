@@ -197,13 +197,13 @@ suite('Markdown round trip with Text edit (0.2.2, real VS Code)', () => {
       await textEdit(t, uri);
       await wayBack(t, uri);
       await h.waitFor(editShown, { timeout: 30_000, message: 'Edit after Text edit' });
-      const emptied = await inPage(async () => {
+      // (VS Code puts a file in the cache a moment after the page has it.)
+      await h.waitFor(() => inPage(async () => {
         const cache = await caches.open((await caches.keys()).find((name) => name.startsWith('vscode-resource-cache')));
         const file = (await cache.keys()).find((request) => /\/chunks\/table-block-/.test(request.url));
         if (file) await cache.put(file, new Response('', { headers: (await cache.match(file)).headers }));
         return !!file;
-      });
-      assert.ok(emptied, 'the file is in the cache');
+      }), { message: 'the file in the cache' });
       await textEdit(t, uri);
       await wayBack(t, uri);
       await h.waitFor(editShown, { timeout: 30_000, message: 'Edit with the empty file' });

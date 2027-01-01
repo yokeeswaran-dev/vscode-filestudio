@@ -95,7 +95,8 @@ H.suite('markdown Edit mode edit cases (P6)', ({ test }) => {
             const el = document.querySelector('.md-wysiwyg .ProseMirror').children[i];
             if (!el || el.classList.contains('ProseMirror-widget')) return null;
             el.scrollIntoView({ block: 'center' });
-            const r = el.getBoundingClientRect();
+            // (Between two columns, the top line of a table has the button for a new column.)
+            const r = (el.querySelector('th') ?? el).getBoundingClientRect();
             return { x: r.left + Math.min(r.width / 2, 200), y: r.top + Math.min(8, r.height / 2) };
           }, i);
           if (!pt) continue;
