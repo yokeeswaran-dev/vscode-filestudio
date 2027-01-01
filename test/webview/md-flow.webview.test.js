@@ -306,6 +306,20 @@ H.suite('markdown round trip with Text edit (0.2.2)', ({ test }) => {
     });
   }
 
+  for (const to of ['wysiwyg', 'text']) {
+    test(`an arrow key among the keys typed right after a click does not choose another mode (${to})`, async (h) => {
+      const host = mdHost('flow-arrow.md', 'Top\n', { mode: 'preview' });
+      return h.use(host, { height: 500 }, async (view) => {
+        await view.after(500);
+        await view.page.click(`.md-mode-btn[data-mode="${to}"]`);
+        await view.eval(() => ['a', 'Enter', 'b', 'ArrowLeft', 'ArrowDown', '😀', 'Backspace', 'c'].forEach((key) => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))));
+        await view.after(2500);
+        assert.match(host.text, /^a\n\n?bcTop\n$/);
+        assert.equal(await view.eval(() => document.querySelector('.md-mode-btn[aria-checked="true"]').dataset.mode), to);
+      });
+    });
+  }
+
   const MANY = Array.from({ length: 90 }, (_, i) => i);
   /** Words that are there only once: the line breaks can come before any of them. */
   const filler = (i) => Array.from({ length: 16 }, (_, n) => `w${n}q${i}x`).join(' ');

@@ -250,6 +250,31 @@ test('mdCheckLinks: an address that Windows reads as another computer is never a
   }
 });
 
+test('mdCheckLinks: a symbolic link to another computer or drive is not followed', async () => {
+  const opened = await openMd('links/a.md', '# A\n\n[1](far/x.md) [2](near/b.md) [3](near/away/y.md) [4](unc/z.md)\n');
+  fs.mkdirSync(path.join(opened.dir, 'real'));
+  fs.writeFileSync(path.join(opened.dir, 'real', 'b.md'), '# B\n');
+  const win = process.platform === 'win32';
+  fs.symlinkSync(win ? 'Q:\\share' : '/', path.join(opened.dir, 'far'), 'junction');
+  fs.symlinkSync(path.join(opened.dir, 'real'), path.join(opened.dir, 'near'), 'junction');
+  fs.symlinkSync(win ? 'Q:\\share' : '/', path.join(opened.dir, 'real', 'away'), 'junction');
+  const fsp = require('node:fs/promises');
+  const { readlink } = fsp;
+  // Windows lets only some users make a link to a share: this one is told.
+  fsp.readlink = async (p, ...rest) => (path.basename(String(p)) === 'unc' ? '\\\\example.invalid\\share' : win ? readlink(p, ...rest) : (await readlink(p, ...rest)).replace(/^\/$/, '//example.invalid/share'));
+  const real = vscode.workspace.fs;
+  const asked = [];
+  vscode.workspace.fs = { ...real, stat: (uri) => (asked.push(path.basename(uri.path)), real.stat(uri)) };
+  try {
+    const r = await ask(opened, { type: 'mdCheckLinks' }, 'mdLinkReport');
+    assert.deepEqual([asked, r.checked, r.broken], [['b.md'], 1, []]);
+    assert.equal(r.skipped, 3);
+  } finally {
+    fsp.readlink = readlink;
+    vscode.workspace.fs = real;
+  }
+});
+
 test('mdCheckLinks: a place that does not answer does not hold the report; another drive is not asked', async () => {
   const opened = await openMd('slow/a.md', '# A\n\n[1](b.md) [2](dead/x.md) [3](dead/y.md#z) [4](no.md)\n\n<a href="file:///q:/share/x.md">5</a>\n<a href="Q:\\share\\x.md">6</a>\n');
   fs.writeFileSync(path.join(opened.dir, 'b.md'), '# Two\n');
@@ -350,6 +375,41 @@ test('save as HTML: links still lead to their files when the HTML file is saved 
   const web = hrefs.slice(4, 8);
   assert.deepEqual(await save('../out/deep/a.html'), ['../../docs/b.md', '../../docs/sub/c%20d.md#two', '../../up.md?x=1&amp;y=2', '../../docs/sub/', ...web, '../../docs/b.md', '../../docs/%23x.md']);
   assert.deepEqual(await save('sub/a.html'), ['../b.md', 'c%20d.md#two', '../../up.md?x=1&amp;y=2', './', ...web, '../b.md', '../%23x.md']);
+});
+
+test('save as HTML: a link never leads to another computer that the document did not name', async () => {
+  const save = async (hrefs, to) => {
+    const opened = await openMd('safe/a.md', '# A\n');
+    T.reset();
+    T.saveDialog.answer = () => vscode.Uri.file(path.join(opened.dir, to));
+    fs.mkdirSync(path.dirname(path.join(opened.dir, to)), { recursive: true });
+    opened.panel.send({ type: 'mdExport' });
+    const m = await waitFor(() => lastOf(opened.panel, 'mdExportRender'), 3000, 'the request');
+    const list = hrefs.map((h) => h.replace('DIR', vscode.Uri.file(opened.dir).path));
+    opened.panel.send({ type: 'mdExported', id: m.id, html: list.map((h) => `<a href="${h}">x</a>`).join('') });
+    await waitFor(() => callsOf('info').length, 3000, 'the file');
+    const base = vscode.Uri.file(path.join(opened.dir, to)).toString().replace('%3A', ':');
+    const out = [...fs.readFileSync(path.join(opened.dir, to), 'utf8').matchAll(/<a href="([^"]*)"/g)].map((x) => x[1]);
+    return out.map((href) => [href, new URL(href, base)]);
+  };
+  const bad = ['/.//evil.invalid/share/x.html', '/x/..//evil.invalid/share', 'DIR///evil.invalid/share', 'DIR/out///evil.invalid/share', './/evil.invalid/x', 'x/..//..//%5C%5Cevil.invalid/share', '%2e/%2F%2Fevil.invalid/x'];
+  for (const to of ['a.html', 'out/a.html', '../other/a.html']) {
+    for (const [href, url] of await save(bad, to)) {
+      assert.equal(url.host, '', href);
+      assert.doesNotMatch(url.pathname, /^\/[/\\]/, `${to}: ${href}`);
+    }
+  }
+});
+
+test('save as HTML: a link from the top of the drive stays as it is when no folder is open', { skip: process.platform !== 'win32' }, async () => {
+  const opened = await openMd('top/a.md', '# A\n');
+  T.reset();
+  T.saveDialog.answer = () => vscode.Uri.file(path.join(opened.dir, 'a.html'));
+  opened.panel.send({ type: 'mdExport' });
+  const m = await waitFor(() => lastOf(opened.panel, 'mdExportRender'), 3000, 'the request');
+  opened.panel.send({ type: 'mdExported', id: m.id, html: '<a href="/docs/b.md#c">x</a>' });
+  await waitFor(() => callsOf('info').length, 3000, 'the file');
+  assert.match(fs.readFileSync(path.join(opened.dir, 'a.html'), 'utf8'), /<a href="\/docs\/b\.md#c"/);
 });
 
 test('save as HTML: a file that was closed, or a page that was loaded again, ends it at once', async () => {

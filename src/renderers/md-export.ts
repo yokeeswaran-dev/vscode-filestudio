@@ -51,7 +51,7 @@ export interface MdExportBody {
 
 /** The link from the file `from` to `to` (URI paths, not encoded; a folder ends with /); undefined on another drive. */
 export function mdLinkFrom(from: string, to: string): string | undefined {
-  const parts = (p: string): string[] => p.replace(/^\/[a-z]:/i, (drive) => drive.toLowerCase()).split('/');
+  const parts = (p: string): string[] => p.replace(/\/{2,}/g, '/').replace(/^\/[a-z]:/i, (drive) => drive.toLowerCase()).split('/'); // an empty part could start the link with //
   const a = parts(from);
   const b = parts(to);
   if ((a[1].endsWith(':') || b[1].endsWith(':')) && a[1] !== b[1]) return undefined;

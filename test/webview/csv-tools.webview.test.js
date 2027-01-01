@@ -21,6 +21,7 @@ function realHost(text = TEXT, opts = {}) {
     async receive(msg) {
       if (msg.type === 'log') return void host.log.push(msg) ?? [];
       host.sent.push(msg);
+      if (opts.slow && msg.type === 'edit') await tick(opts.slow);
       panel.send(msg);
       // the answers come in their own time: wait until the host is quiet
       for (let quiet = 0, seen = panel.posted.length; quiet < 4; quiet++) {
@@ -380,6 +381,53 @@ H.suite('csv: filter, sort by several columns, facts, save a copy (0.2.5)', ({ t
       await p.keyboard.press('Enter');
       for (let i = 0; i < 100 && !/i/.test(host.document.getText()); i++) await view.after(50);
       assert.equal(host.document.getText(), 'a\nb\nc\nd\ne\nf\ng\nh,i\n');
+    });
+  });
+
+  for (const at of ['A7000', 'A1']) {
+    test(`V12 a large change, and values typed before it is done (${at}): none is lost`, (h) => {
+      const host = realHost('a,b\n'.repeat(3000), { slow: 400 });
+      return h.use(host, {}, async (view) => {
+        const g = H.grid(view);
+        const p = view.page;
+        await g.goto(at);
+        await view.eval((t) => {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', t);
+          document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+        }, Array.from({ length: 2500 }, (_, i) => `r${i}`).join('\n'));
+        await p.keyboard.press('ArrowRight');
+        for (const key of ['KeyC', 'KeyD', 'KeyE', 'KeyF']) {
+          await p.keyboard.press(key);
+          await p.keyboard.press('Enter');
+        }
+        await p.keyboard.press('KeyG'); // the box stays open while the grid is drawn again
+        for (let i = 0; i < 100 && !/r3,f/.test(host.document.getText()); i++) await view.after(50);
+        await p.keyboard.press('KeyH');
+        await p.keyboard.press('Enter');
+        for (let i = 0; i < 60 && !/gh/.test(host.document.getText()); i++) await view.after(50);
+        assert.match(host.document.getText(), /r0,c\nr1,d\nr2,e\nr3,f\nr4,gh\nr5/);
+      });
+    });
+  }
+
+  test('V13 a picture pasted after an empty cell was cut changes nothing', (h) => {
+    const host = realHost('a,b\n1,\n3,4\n');
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      await g.goto('B2');
+      await ctrl(view, 'KeyX');
+      await g.goto('A3');
+      const paste = (picture) => view.eval((picture) => {
+        const dt = new DataTransfer();
+        if (picture) dt.items.add(new File([new Uint8Array([1])], 'x.png', { type: 'image/png' }));
+        document.activeElement.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      }, picture).then(() => view.settle());
+      await paste(true);
+      assert.equal(host.document.getText(), 'a,b\n1,\n3,4\n');
+      assert.match(await status(view), /no text or table/);
+      await paste(false);
+      assert.equal(host.document.getText(), 'a,b\n1,\n,4\n', 'the empty cell itself still moves');
     });
   });
 

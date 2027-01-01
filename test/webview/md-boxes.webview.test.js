@@ -265,6 +265,18 @@ H.suite('markdown: sort and paste a table (0.2.5)', ({ test }) => {
       await paste(v, `${EXCEL_HEAD}<table><tr><td>a</td><td style="display:none">s</td><td>c</td></tr><tr style="display:none"><td rowspan=2>m</td><td style="display:none">s</td><td>1</td></tr><tr><td style="display:none">s</td><td>2</td></tr></table>`, 'a');
       await isText(v, host, 'first\n\n| a | c |\n| --- | --- |\n| m | 2 |\n');
     }));
+  test('T5d a short row with only a hidden cell gives no hidden text', (h) =>
+    open(h, 'first\n', 'text', async (v, host) => {
+      await caret(v, 'first');
+      await paste(v, `${EXCEL_HEAD}<table><col style="display:none"><col><col><tr><td>s1</td><td>a</td><td>b</td></tr><tr><td>secret</td></tr><tr><td>s2</td><td>1</td><td>2</td></tr></table>`, 'a');
+      await isText(v, host, 'first\n\n| a | b |\n| --- | --- |\n| | |\n| 1 | 2 |\n');
+    }));
+  test('T5e many <col> with a large span do not stop the page', (h) =>
+    open(h, 'first\n', 'text', async (v, host) => {
+      await caret(v, 'first');
+      await paste(v, `${EXCEL_HEAD}<table>${'<col span=1000>'.repeat(300_000)}<tr><td>a</td><td>b</td></tr></table>`, 'a');
+      await isText(v, host, 'first\n\n| a | b |\n| --- | --- |\n');
+    }));
   test('T6 a table that says it covers millions of cells does not stop the page', (h) =>
     open(h, 'first\n', 'text', async (v, host) => {
       await caret(v, 'first');

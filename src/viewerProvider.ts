@@ -7137,7 +7137,7 @@ class CsvDocState {
     this.ensureIndexed();
     void this.gate?.refresh();
     view.accepted(msg.editId, this.version, undefined, intent.kind === 'csvTool' ? csvToolDoneText(intent.op, true, oldIndex.count - (this.index?.count ?? 0)) : undefined);
-    for (const v of [...this.views]) v.refresh(false, v === view);
+    for (const v of [...this.views]) v.refresh(false, v === view, v === view ? msg.editId : undefined);
   }
 
   /**
@@ -7543,7 +7543,7 @@ class CsvView {
    * `invalidate` (drop the row cache, ask for the visible rows again). A hidden panel waits until it is shown, unless
    * `now` (the sender of an edit is visible by definition).
    */
-  refresh(forceInit: boolean, now = false): void {
+  refresh(forceInit: boolean, now = false, editId?: number): void {
     this.stale = !this.session.panel.visible && !now;
     if (this.stale) return;
     this.state.shown();
@@ -7555,7 +7555,7 @@ class CsvView {
     }
     this.filter = { cols: new Map(), hidden: [] };
     try {
-      this.session.post({ type: 'invalidate', meta: state.model.getMeta(), version: state.version, editState: state.currentEditState() });
+      this.session.post({ type: 'invalidate', meta: state.model.getMeta(), version: state.version, editState: state.currentEditState(), ...(editId === undefined ? {} : { editId }) });
     } catch (err) {
       this.session.postError(`Could not display "${this.session.fileName}"`, err);
     }
@@ -7761,6 +7761,8 @@ function mdExportLink(href: string, document: vscode.Uri, target: vscode.Uri): s
   if (!rawPath || linkScheme(href) !== undefined || WINDOWS_ABSOLUTE_RE.test(href) || /^[\\/]{2}/.test(safeDecode(rawPath))) return undefined;
   const to = resolveLocalPath(rawPath, document);
   if (!to || /^[\\/]{2}/.test(to.path)) return undefined;
+  const hasDrive = (uri: vscode.Uri): boolean => /^\/[a-z]:/i.test(uri.path);
+  if (hasDrive(document) && !hasDrive(to)) return undefined; // file:///x would lose the drive, file:///.//x is another computer
   const folder = (uri: vscode.Uri): string => vscode.Uri.joinPath(uri, '..').toString();
   if (!/^[\\/]/.test(safeDecode(rawPath)) && folder(target) === folder(document)) return undefined;
   const near = to.scheme === target.scheme && to.authority === target.authority ? mdLinkFrom(target.path, to.path) : undefined;
@@ -7794,8 +7796,23 @@ async function mdCheckLinks(document: vscode.TextDocument): Promise<Omit<LinkRep
   const own = markdownAnchors(document.getText());
   const files = new Map<string, Promise<string | undefined>>();
   const anchors = new Map<string, Promise<Set<string> | undefined | 'late'>>();
+  /** A symbolic link can lead to another computer: it is read, not followed. The way to the document itself is in use already. */
+  const leadsAway = async (file: string, left = 40): Promise<boolean> => {
+    const parts = file.split(path.sep);
+    for (let i = 2; i <= parts.length; i++) {
+      const at = parts.slice(0, i).join(path.sep);
+      if (document.uri.fsPath.startsWith(at + path.sep)) continue;
+      const link = (await fsp.readlink(at).catch(() => undefined))?.replace(/^\\\\\?\\(?=[a-z]:)/i, '');
+      if (link === undefined) continue;
+      const to = path.resolve(path.dirname(at), link, ...parts.slice(i));
+      return !left || /^[\\/]{2}/.test(link) || !drives.has(driveOf(vscode.Uri.file(to))) || leadsAway(to, left - 1);
+    }
+    return false;
+  };
   const missing = async (uri: vscode.Uri): Promise<string | undefined> => {
     try {
+      const away = uri.scheme === 'file' && (await inTime(leadsAway(uri.fsPath)));
+      if (away) return away === 'late' ? 'late' : 'skipped';
       return (await inTime(Promise.resolve(vscode.workspace.fs.stat(uri)))) === 'late' ? 'late' : undefined;
     } catch (err) {
       return isFileNotFound(err) ? 'There is no such file.' : undefined; // not allowed to look: not a broken link

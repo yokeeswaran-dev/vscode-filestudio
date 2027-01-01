@@ -377,6 +377,25 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
   };
   const scrollTop = (view) => view.eval(() => document.querySelector('.md-wysiwyg').scrollTop);
 
+  test('a click in the text and one on Insert while the page is busy: the line comes after the clicked text', async (h) => {
+    await h.use(mdHost('busy.md', '# Plan\n\nText.\n', { mode: 'wysiwyg' }), { height: 500 }, async (view) => {
+      const p = view.page;
+      await p.waitForSelector('.md-insert-btn:not(:disabled)');
+      await view.after(300);
+      await p.click('.md-wysiwyg .ProseMirror h1');
+      const [text, button] = await view.eval(() => ['.md-wysiwyg .ProseMirror p', '.md-insert-btn'].map((s) => {
+        const r = document.querySelector(s).getBoundingClientRect();
+        return [r.left + r.width / 2, r.top + r.height / 2];
+      }));
+      // Both clicks wait: the browser tells of the new selection only after the second one.
+      await view.eval(() => void setTimeout(() => { const t = performance.now(); while (performance.now() - t < 600); }, 30));
+      await view.after(60);
+      await Promise.all([p.mouse.click(...text), p.mouse.click(...button)]);
+      await p.waitForSelector('.milkdown-slash-menu[data-show="true"]');
+      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.ProseMirror > h1, .ProseMirror > p')].map((e) => e.textContent)), ['Plan', 'Text.', '']);
+    });
+  });
+
   test('the Insert menu closes when the focus goes elsewhere: Enter and the arrow keys work there and the file stays the same', async (h) => {
     const host = mdHost('leave.md', LONG, { mode: 'wysiwyg' });
     await h.use(host, {}, async (view) => {

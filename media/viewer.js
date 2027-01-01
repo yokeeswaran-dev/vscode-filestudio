@@ -7560,6 +7560,8 @@ function onEditResult(msg) {
     else if (it.kind === 'replaceAll') setStatusMessage(replaceAllDoneText(msg.editId, msg.replaced), 'info');
     else if (toolDoneText(it)) setStatusMessage(toolDoneText(it), 'info');
     if (it.kind !== 'csvTool' || (it.op.t !== 'text' && msg.version !== sent.baseVersion)) moveQueuedEdits(msg.editId, it);
+    // A large CSV edit that moves no rows or columns comes back as `invalidate`: what was typed after it stays.
+    if (g.kind === 'csv' && !msg.patches && /^(setCells|clear|fill|moveCells)$/.test(it.kind)) ownMove = { editId: msg.editId, intent: it };
     findDataChanged();
   } else {
     dropIntentOverlay(sent.intent);
@@ -8090,7 +8092,8 @@ function onGridPaste(e) {
 
 /** @param {DataTransfer} dt @param {boolean} [values] Paste values */
 function pasteData(dt, values = false) {
-  if (G?.copied?.cut && lastCopy && clipboardKey(dt.getData('text/plain')) === clipboardKey(lastCopy.text)) return moveCut(G.copied, values);
+  // (a picture has no text either: it is not an empty cell that was cut)
+  if (G?.copied?.cut && lastCopy && !(dt.files.length && !dt.getData('text/plain')) && clipboardKey(dt.getData('text/plain')) === clipboardKey(lastCopy.text)) return moveCut(G.copied, values);
   const table = clipboardTable(dt, values);
   if (table === 'tooLarge') setStatusMessage(PASTE_TOO_LARGE, 'warn');
   else if (table && table.length > 0) pasteTable(activeView(), table, values);
@@ -18800,8 +18803,9 @@ function mdHoldKey(e) {
   const { keys } = mdx;
   if (!keys || e.isComposing || e.metaKey || ((e.ctrlKey || e.altKey) && !e.getModifierState('AltGraph'))) return;
   if (mdFocusMoved()) return void (mdx.keys = null);
-  if ([...e.key].length !== 1 && e.key !== 'Enter' && e.key !== 'Backspace') return;
-  if (keys.length < 1000) keys.push(e.key);
+  const moves = /^(Arrow|Home$|End$)/.test(e.key); // on the button it would choose another mode, without the kept keys
+  if (!moves && [...e.key].length !== 1 && e.key !== 'Enter' && e.key !== 'Backspace') return;
+  if (!moves && keys.length < 1000) keys.push(e.key);
   e.preventDefault();
   e.stopImmediatePropagation();
 }
@@ -24165,6 +24169,7 @@ function mdwOnBeforeInput(e) {
  * link policy of the host. Never lets the webview navigate. @param {MouseEvent} e
  */
 function mdwOnClick(e) {
+  mdwView()?.domObserver.flush(); // the browser tells of the new caret later: a tool clicked at once would work at the old one
   const link = e.target instanceof Element ? e.target.closest('a[href]') : null;
   if (!link) return;
   e.preventDefault();
@@ -26459,7 +26464,7 @@ function mdCopiedCells(html) {
   const gone = (/** @type {HTMLElement | undefined} */ el) => el?.style.display === 'none';
   /** Hidden columns: by their <col>, or because all their own cells are hidden. @type {boolean[]} */
   const away = [];
-  for (const col of table.querySelectorAll('col')) away.push(...Array(Math.min(col.span, 1000)).fill(gone(col) || col.getAttribute('width') === '0'));
+  for (const col of table.querySelectorAll('col')) if (away.length < 20_000) away.push(...Array(Math.min(col.span, 1000)).fill(gone(col) || col.getAttribute('width') === '0'));
   /** @type {boolean[]} */
   const seen = [];
   /** @type {boolean[]} */
@@ -26484,10 +26489,9 @@ function mdCopiedCells(html) {
       for (let y = 0; y < down; y++) for (let x = 0; x < wide; x++) (rows[r + y] ??= [])[c + x] = x === left % wide && y === top ? text : '';
     }
   }
-  rows = rows.filter((_, r) => !gone(all[r])).map((row) => {
-    const shown = Array.from(row, (text) => text ?? '').filter((_, c) => !away[c] && (seen[c] || !unseen[c]));
-    return shown.length ? shown : row;
-  });
+  rows = rows.filter((_, r) => !gone(all[r]));
+  const shown = rows.map((row) => Array.from(row, (text) => text ?? '').filter((_, c) => !away[c] && (seen[c] || !unseen[c])));
+  if (shown.some((row) => row.length)) rows = shown; // else only hidden cells were copied: they are meant
   while (rows.length && !rows[rows.length - 1].some(Boolean)) rows.pop();
   const cols = Math.max(0, ...rows.map((row) => row.length));
   return rows.length * cols > 1 ? rows.map((row) => Array.from({ length: cols }, (_, c) => row[c] ?? '')) : null;
