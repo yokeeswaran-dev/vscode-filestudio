@@ -1514,3 +1514,70 @@ test('the name on a note made here can be changed, not the one on a note of anot
   assert.throws(() => run(engine, { kind: 'changeAnnot', id: find('An old note').id, author: 'Boss' }), { code: 'blocked' });
   assert.throws(() => run(engine, { kind: 'changeAnnot', id: find('mine').id, author: 'x'.repeat(201) }), { code: 'invalid' });
 });
+
+const PAGES2 = '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 300] >>';
+const extract = (engine, ...pages) => engine.read({ kind: 'extract', pages }).data;
+const latin = (bytes) => Buffer.from(bytes).toString('latin1');
+
+test('a new file with some pages: a button that names fields, comments or a page left out (or deleted) brings nothing of them along', async () => {
+  const actions = { reset: '/S /ResetForm /Fields [6 0 R]', submit: '/S /SubmitForm /F (https://example.com/) /Fields [6 0 R]', hide: '/S /Hide /T [8 0 R]', goTo: '/S /GoTo /D [4 0 R /Fit]' };
+  for (const [what, action] of Object.entries(actions)) {
+    const engine = await open(F.write([
+      '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 6 0 R] >> >>', PAGES2, '<< /Type /Page /Parent 2 0 R /Annots [5 0 R] >>', '<< /Type /Page /Parent 2 0 R /Annots [6 0 R 8 0 R] /Contents 7 0 R >>',
+      `<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (go) /Rect [0 0 90 20] /P 3 0 R /A << ${action} >> >>`,
+      '<< /Type /Annot /Subtype /Widget /FT /Tx /T (pay) /V (Secret value) /Rect [0 0 90 20] /P 4 0 R >>',
+      { dict: '', data: Buffer.from('BT (Secret text) Tj ET') }, '<< /Type /Annot /Subtype /Text /Contents (Secret note) /Rect [0 0 20 20] >>',
+    ]));
+    const part = extract(engine, '3R');
+    assert.doesNotMatch(latin(part), /Secret/, what);
+    assert.equal((await annots(part))[0].fieldName, 'go');
+    run(engine, { kind: 'deletePages', pages: ['4R'] });
+    assert.doesNotMatch(latin(extract(engine, '3R')), /Secret/, `${what}, page deleted`);
+  }
+});
+
+test('a new file with some pages: of a list of pictures for all pages only those its pages draw come along', async () => {
+  const draw = (text, more = '') => ({ dict: `/Type /XObject /Subtype /Form /BBox [0 0 90 20] ${more}`, data: Buffer.from(text) });
+  const file = (one, more = {}) => F.write([
+    '<< /Type /Catalog /Pages 2 0 R >>', PAGES2.replace('>>', '/Resources 5 0 R >>'), '<< /Type /Page /Parent 2 0 R /Contents [8 0 R 14 0 R] /Annots [13 0 R] >>', '<< /Type /Page /Parent 2 0 R /Contents 9 0 R >>',
+    '<< /XObject << /A#20a 6 0 R /B 7 0 R /C 10 0 R /D 11 0 R /E 12 0 R >> >>',
+    draw('/C Do % One'), draw('% Secret'), one, { dict: '', data: Buffer.from('/B Do') },
+    draw('% Three', '/Resources 5 0 R'), draw('% Four'), draw('% Five'),
+    '<< /Type /Annot /Subtype /Stamp /Rect [0 0 90 20] /AP << /N 15 0 R >> >>', { dict: '', data: Buffer.from('/D Do') }, draw('/E Do'),
+  ], more);
+  const engine = await open(file({ dict: '', data: Buffer.from('/A#20a Do') }));
+  const part = extract(engine, '3R');
+  for (const word of ['One', 'Three', 'Four', 'Five']) assert.ok(latin(part).includes(`% ${word}`), word);
+  assert.doesNotMatch(latin(part), /Secret/);
+  assert.ok(await drawn(part) > 0);
+  assert.match(latin(extract(engine, '3R', '4R')), /Secret/);
+  // A content that cannot be read: nothing is left out, and the pages can still be saved.
+  for (const dict of ['/Filter /FlateDecode', '/Filter /ASCIIHexDecode']) assert.match(latin(extract(await open(file({ dict, data: Buffer.from('2F42') })), '3R')), /Secret/);
+});
+
+test('a new file with some pages: an error in the target or the colour of a bookmark does not stop it', async () => {
+  for (const more of ['/Dest 7 0 R', '/Dest [3 0 R /Fit] /C 7 0 R']) {
+    const base = F.write(['<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>', PAGES2, '<< /Type /Page /Parent 2 0 R >>', '<< /Type /Page /Parent 2 0 R >>',
+      '<< /First 6 0 R /Last 8 0 R /Count 2 >>', '<< /Title (First) /Parent 5 0 R /Next 8 0 R /Dest [3 0 R /Fit] >>', '[1 0 0]', `<< /Title (Wrong) /Parent 5 0 R /Prev 6 0 R ${more} >>`]);
+    const part = extract(await open(Buffer.from(latin(base).replace('7 0 obj', '9 0 obj'), 'latin1')), '3R');
+    assert.doesNotMatch(latin(part), /First|Wrong/, more);
+    assert.equal(await seen(part, (doc) => doc.numPages), 1);
+  }
+});
+
+test('lists of page labels and of named places that lead to the same list again and again do not hang', async () => {
+  const levels = Array.from({ length: 60 }, (_, i) => `<< /Kids [${i + 7} 0 R ${i + 7} 0 R] >>`);
+  const file = (root) => F.write([`<< /Type /Catalog /Pages 2 0 R ${root} >>`, PAGES2, '<< /Type /Page /Parent 2 0 R /Annots [5 0 R] >>', '<< /Type /Page /Parent 2 0 R >>',
+    '<< /Type /Annot /Subtype /Link /Rect [0 0 90 20] /Dest (place) >>', ...levels, '<< /Nums [0 << /S /D >>] /Names [(other) [3 0 R /Fit]] >>']);
+  const start = performance.now();
+  const labels = await open(file('/PageLabels 6 0 R'));
+  assert.throws(() => labels.model(), { code: 'blocked' });
+  const names = await open(file('/Names << /Dests 6 0 R >>'));
+  assert.equal((await open(extract(names, '3R'))).model().pages.length, 1);
+  assert.ok(performance.now() - start < 2000);
+});
+
+test('flatten: a field that stands directly in the list of a page and shows only in print is not lost silently', async () => {
+  const engine = await open(F.write(['<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [] >> >>', PAGES2, '<< /Type /Page /Parent 2 0 R /Annots [<< /Type /Annot /Subtype /Widget /FT /Tx /T (stamp) /V (Paid) /F 36 /Rect [0 0 90 20] >>] >>', '<< /Type /Page /Parent 2 0 R >>']));
+  assert.throws(() => run(engine, { kind: 'flatten', comments: false, fields: true }), { code: 'blocked', message: /“stamp” on page 1 shows only in print/ });
+});

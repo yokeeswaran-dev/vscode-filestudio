@@ -31116,8 +31116,10 @@ function pdfLinkHref(href, baseUrl) {
  * @property {{ size: number, id: string }} file
  * @property {Promise<Uint8Array> | null} base the bytes the changes stand on, read with the first edit
  * @property {number} version
+ * @property {number} modelAt version of the last whole state from the host
+ * @property {boolean} refused the next whole state comes because an edit was refused, not because the file was read again
  * @property {number} lastId
- * @property {Map<number, { ghosts: PeGhost[], done?: (change: PdfChange | undefined, added: string[]) => void, refused?: (reason: string) => void }>} sent
+ * @property {Map<number, { base: number, ghosts: PeGhost[], done?: (change: PdfChange | undefined, added: string[]) => void, refused?: (reason: string) => void }>} sent
  * @property {Map<number, (msg: any) => void>} reads
  * @property {PeTool} tool
  * @property {Record<string, PeStyle>} styles
@@ -31378,7 +31380,7 @@ function peOpen(view, msg) {
   const pe = {
     view, closed: false, pages: model.pages, contents: new Map(model.contents.map((c) => [c.id, c])), formLocked: model.formLocked, pagesLocked: model.pagesLocked, file: model.file, base: null,
     bookmarks: model.bookmarks, bookmarksLocked: model.bookmarksLocked, properties: model.properties, propertiesLocked: model.propertiesLocked, mark: '', author: String(getStateKey(PE_AUTHOR_KEY) ?? model.author),
-    version: msg.version, lastId: 0, sent: new Map(), reads: new Map(), tool: 'select', styles: peReadStyles(), selected: new Set(), draft: null, draftSaid: false, ghosts: [],
+    version: msg.version, modelAt: msg.version, refused: false, lastId: 0, sent: new Map(), reads: new Map(), tool: 'select', styles: peReadStyles(), selected: new Set(), draft: null, draftSaid: false, ghosts: [],
     layer, pageEls: new Map(), stamp: 1, shown: model.pages.map((p) => p.id), shownKey: peKey(model.pages), stale: new Set(), retext: new Set(), doc: view.viewer.pdfDocument === view.pdfDocument ? null : view.viewer.pdfDocument, retired: [], refreshing: null, swap: null, goTo: null, scriptSaid: false, calculated: model.calculated ?? [], calculatedSaid: false,
     ui: /** @type {any} */ (null),
   };
@@ -31463,7 +31465,7 @@ function peSend(pe, op, ghosts = [], done, refused) {
   const editId = ++pe.lastId;
   const list = ghosts.map((el) => ({ el, version: Infinity }));
   pe.ghosts.push(...list);
-  pe.sent.set(editId, { ghosts: list, done, refused });
+  pe.sent.set(editId, { base: pe.version, ghosts: list, done, refused });
   pdfSay(pe.view, '');
   post({ type: 'edit', editId, baseVersion: pe.version, intent: /** @type {any} */ ({ kind: 'pdfEdit', op }) });
 }
@@ -31478,6 +31480,7 @@ function peOnResult(pe, msg) {
     peClearGhosts(pe, 0);
     sent.refused?.(msg.reason);
     pdfSay(pe.view, msg.reason);
+    if (sent.base >= pe.modelAt) pe.refused = true;
     return; // an editModel with the right state follows
   }
   pe.version = msg.version;
@@ -31564,7 +31567,9 @@ function peReplaceModel(pe, msg) {
   if (otherFile) pe.shownKey = '';
   for (const id of new Set([...other.keys(), ...pe.contents.keys()])) if (JSON.stringify(other.get(id)) !== JSON.stringify(pe.contents.get(id))) pe.stale.add(id);
   for (const id of pe.selected) if (!peFind(pe, id)) pe.selected.delete(id);
-  for (const [id, el] of pe.pageEls) peFill(pe, el, id, true);
+  // (after a refused edit the field the user types in by now keeps its text)
+  for (const [id, el] of pe.pageEls) peFill(pe, el, id, !pe.refused);
+  Object.assign(pe, { refused: false, modelAt: msg.version });
   pe.ui.panel.update(pe.stale);
   pe.ui.comments.update();
   void pdfLoadOutline(pe.view);

@@ -40,7 +40,15 @@ suite('pdf editing', () => {
     await h.waitFor(() => api.state(uri.toString()).viewReady, { timeout: 60_000, message: 'the page to be ready' });
     const t = await gridDriver(() => !!document.querySelector('.pdfViewer .page[data-loaded="true"]'));
     await t.click('.pdf-modes button', 'Edit');
-    await t.need('box', '.pe-page');
+    // Until every page is loaded they all have the size of the first one (the third is smaller); then the zoom changes and the fields move.
+    const places = () => t.eval(() => document.querySelectorAll('.pdfViewer .page')[2].offsetWidth < document.querySelector('.pdfViewer .page').offsetWidth && JSON.stringify([...document.querySelectorAll('.pe-page, .pe-field')].map((e) => Object.values(e.getBoundingClientRect().toJSON()))));
+    let before;
+    await h.waitFor(async () => {
+      const now = await places();
+      const still = now && now !== '[]' && now === before;
+      before = now;
+      return still;
+    }, { timeout: 30_000, interval: 250, message: 'the pages and fields to stay where they are' });
     const drawn = () => h.waitFor(() => t.eval(() => !document.querySelector('.pe-ghost, .pe-pending, .pe-curtain, .pe-layer[aria-busy]')), { message: 'the page to be drawn' });
     return { uri, file: uri.fsPath, t, drawn, state: () => api.state(uri.toString()), bytes };
   }
@@ -52,6 +60,7 @@ suite('pdf editing', () => {
   test('type in a form field: dirty with the first letter; Ctrl+S from inside the field; reopen; undo and redo of VS Code', async () => {
     const { uri, file, t, drawn, state, bytes } = await open('pdf-form.pdf');
     await t.clickAt(await fieldBox(t, 'address'));
+    await h.waitFor(() => t.eval(() => document.activeElement?.getAttribute('aria-label') === 'address'), { message: 'the focus in the field' });
     await t.press('A');
     await h.waitFor(() => h.isDirty(uri), { message: 'the tab to be dirty' });
     await t.type('sha Rao');

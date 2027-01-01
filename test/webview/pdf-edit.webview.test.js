@@ -516,6 +516,73 @@ H.suite('pdf editing', ({ test }) => {
   }));
 
   // ----- F1 -----
+  test('F1 letters typed while the other pages still load and the zoom changes: none is lost, the tab is unsaved with the first one', async (h) => {
+    const host = H.pdfEditHost('late.pdf', async () => F.rich());
+    const before = (page) => page.evaluateOnNewDocument(() => {
+      const held = [];
+      const post = Worker.prototype.postMessage;
+      window.__letGo = () => { window.__open = true; for (const send of held.splice(0)) send(); };
+      Worker.prototype.postMessage = function (msg, ...more) {
+        if (!window.__open && msg?.action === 'GetPage' && msg.data.pageIndex > 0) held.push(() => post.call(this, msg, ...more));
+        else post.call(this, msg, ...more);
+      };
+    });
+    await h.use(host, { width: 700, height: 1000, before }, async (view) => {
+      await ready(view);
+      await view.page.click(EDIT);
+      const sel = '.pe-field [aria-label="address"]';
+      await view.page.waitForSelector(sel);
+      const width = () => view.eval((s) => document.querySelector(s).getBoundingClientRect().width, sel);
+      await view.settle();
+      const wide = await width();
+      await view.page.click(sel);
+      await view.page.keyboard.press('A');
+      await view.page.waitForFunction(() => window.__posted.some((m) => m.type === 'draftTyped'));
+      await view.eval(() => window.__letGo());
+      await view.page.waitForFunction((s, w) => document.querySelector(s).getBoundingClientRect().width < w - 20, { timeout: 10000 }, sel, wide); // (pages 4 and 5 are wider)
+      await view.page.keyboard.type('sha Rao');
+      assert.deepEqual(await view.eval((s) => [document.activeElement === document.querySelector(s), document.activeElement.value], sel), [true, 'Asha Rao']);
+      await view.push({ type: 'flushRequest', id: 7 });
+      await sent(view, 1);
+      assert.equal(field(host, 'address').value, 'Asha Rao');
+      assert.equal(host.drafts, 1);
+    });
+  });
+
+  test('F1 a value is refused while the user types in the next field: that text stays; a file that is read again replaces it', async (h) => {
+    const host = H.pdfEditHost('slow.pdf', async () => F.rich());
+    const receive = host.receive;
+    let answer;
+    const late = new Promise((resolve) => (answer = resolve));
+    host.receive = async (msg) => {
+      if (msg.type !== 'edit' || host.refused.length) return receive(msg);
+      await late;
+      return receive({ ...msg, intent: { ...msg.intent, op: { ...msg.intent.op, value: 7 } } });
+    };
+    await h.use(host, { width: 1200, height: 1300 }, async (view) => {
+      await ready(view);
+      await view.page.click(EDIT);
+      const sel = '.pe-field [aria-label="address"]';
+      await view.page.waitForSelector(sel);
+      await fill(view, '.pe-field [aria-label="name"]', 'Wrong');
+      await view.page.focus(sel);
+      await view.page.keyboard.type('12 Long');
+      answer();
+      await view.page.waitForFunction(() => /could not read/.test(document.querySelector('.pdf-say')?.textContent ?? ''));
+      await view.settle();
+      await view.page.keyboard.type(' Street');
+      assert.equal(await view.eval((s) => document.querySelector(s).value, sel), '12 Long Street');
+      await view.push({ type: 'flushRequest', id: 7 });
+      await sent(view, 2);
+      assert.equal(field(host, 'address').value, '12 Long Street');
+      assert.equal(field(host, 'name').value, 'old name');
+      await view.page.keyboard.type(' 9');
+      await view.push((await receive({ type: 'startEdit' }))[0]);
+      await view.settle();
+      assert.equal(await view.eval((s) => document.querySelector(s).value, sel), '12 Long Street');
+    });
+  });
+
   test('F1 every kind of field: type, tick, choose; the tab is unsaved with the first letter; save, reopen, undo', edited('form.pdf', {}, async (view, host) => {
     const before = await host.bytes();
     const { page } = view;
