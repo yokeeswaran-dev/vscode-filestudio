@@ -2173,6 +2173,8 @@ export interface MoveCells {
   from: Range;
   dr: number;
   dc: number;
+  /** Sparklines: a range keeps an end that other cells are pasted over (recorded from Excel). */
+  keepEnds?: true;
 }
 
 /** Why a shift is refused (S2 turns it into a §5.5 message with `where`). */
@@ -2330,7 +2332,7 @@ function moveArea(area: FxArea, op: MoveCells): FxArea | ShiftBlock {
     }
     return undefined;
   };
-  if (!cut) return within(R, D) ? shiftBlock('ref', fxAreaText(area)) : (trimmed() ?? area);
+  if (!cut) return within(R, D) ? shiftBlock('ref', fxAreaText(area)) : ((op.keepEnds ? undefined : trimmed()) ?? area);
   if (dr && dc) return hit && axes.some((rows) => covers(S, rows) || covers(D, rows)) ? shiftBlock('uneven', fxAreaText(area)) : area;
   const rows = dr !== 0;
   const d = dr || dc;
@@ -14570,13 +14572,14 @@ function planName(m: WorkbookModel, i: Extract<EditIntent, { kind: 'name' }>): P
     const scales = ob.conditionalFormats.flatMap((x) => [x.colorScale, x.dataBar, x.iconSet]).flatMap((x) => x?.cfvo ?? []);
     const formulas = [
       ...(m.structureFacts?.columnFormulas?.get(id) ?? []),
+      ...(m.sparksOf(id) ?? []).flatMap((g) => [g.dates ?? '', ...g.items.map((p) => p.f)]),
       ...[...ob.conditionalFormats, ...ob.validations].flatMap((x) => x.formulae ?? []),
       ...scales.map((x) => String(x.value ?? '')),
       ...[...foreign.map((x) => x.xml), ...(m.drawingsOf(id) ?? []).map((d) => d.chart?.xml ?? '')].flatMap((xml) => [...xml.matchAll(/<(?:[\w.-]+:)?f(?:\s[^>]*)?>([^<]*)</g)].map((x) => xmlUnescape(x[1]))),
     ];
     return formulas.some(uses) || foreign.some((x) => x.local === 'dataConsolidate' && nameWord(old.name).test(x.xml));
   });
-  if (other.length) return refuse('This name is used in a rule, a drop-down list, a chart or a table. Change it there first.', other.map(where).slice(0, 12));
+  if (other.length) return refuse('This name is used in a rule, a drop-down list, a chart, a sparkline or a table. Change it there first.', other.map(where).slice(0, 12));
   if (m.structureFacts?.pivotRanges?.size) return refuse('This workbook has pivot tables that may use this name. Change it in Excel.');
   if (m.hasLinkTo(old.name)) return refuse('A link in this workbook leads to this name. Change the link first.');
   const rename = (formula: string): string =>

@@ -167,10 +167,10 @@ export async function loadSparks(base: Uint8Array, onYield?: SaveYieldHook): Pro
 }
 
 // ===== MOVED CELLS =====
-// Cells and ranges follow inserted, deleted, cut and renamed ones as the references of a formula do (recorded with Excel).
+// Cells and ranges follow inserted, deleted, cut and renamed ones as the references of a formula do, except keepEnds (recorded with Excel).
 
 function shiftText(f: string, { op, own }: SparkShift): string | ShiftBlock {
-  const res = f ? rewriteFormula(f, op, { sheet: own, r: 0, c: 0 }) : { text: f };
+  const res = f ? rewriteFormula(f, op.kind === 'move' ? { ...op, keepEnds: true } : op, { sheet: own, r: 0, c: 0 }) : { text: f };
   if (!isShiftBlock(res)) return res.text;
   // Excel keeps a sparkline whose numbers were all deleted, without a range.
   return op.kind === 'axis' && res.block === 'ref' && !f.replace(/'(?:[^']|'')*'/g, '').includes(',') ? '' : res;

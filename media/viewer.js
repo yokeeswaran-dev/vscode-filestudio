@@ -2277,7 +2277,9 @@ function computeImageRects(view, L) {
       hh = im.ext.h * L.z;
     }
     if (item?.shape) {
-      if (w >= 0 && hh >= 0 && w + hh > 0) out.push({ x, y, w, h: hh, src: '', shape: item });
+      // Only a line can be flat: another shape without a width lies on hidden columns.
+      const flat = PPTX_LINE_TYPES.has(item.shape.shapType);
+      if (flat ? w >= 0 && hh >= 0 && w + hh > 0 : w > 0 && hh > 0) out.push({ x, y, w, h: hh, src: '', shape: item });
     } else if (w > 0 && hh > 0) out.push({ x, y, w, h: hh, src: item ? '' : (im.src ?? ''), item });
   }
   return out;
@@ -12628,7 +12630,7 @@ function shapeSrc(view, im, item) {
   Object.assign(shape, { left: ((w - a) / 2) * 0.75, top: ((hh - b) / 2) * 0.75, width: a * 0.75, height: b * 0.75 });
   const open = dark && !shape.fill; // on the page itself: readable like the text of a cell
   if (open && shape.borderColor) shape.borderColor = readableOnDark(shape.borderColor);
-  if (open) shape.content = shape.content?.replace(/#[0-9A-F]{6}(?=;)/g, readableOnDark);
+  if (open) shape.content = shape.content?.replace(/(?<=<span style="font-size:[\d.]+pt;color:)#[0-9A-F]{6}(?=;)/g, readableOnDark);
   const el = pptxBuildShape(shape, /** @type {any} */ ({ thumb: true }), null, false);
   let src = '';
   if (el) {

@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
+const JSZip = require('jszip');
 const H = require('./harness');
 const { openpyxlBook } = require('../openpyxl-fixture');
 
@@ -584,6 +585,31 @@ H.suite('sheet: pictures and charts', ({ test }) => {
         assert.ok((await shown(view))[1].w > round.w, 'a shape grows with the zoom');
       });
     }
+  });
+
+  test('D20 odd shapes: text that looks like a colour stays, characters that XML does not have break nothing, hidden columns hide a shape', async (h) => {
+    const box = (n, text, from, to, more = '<a:noFill/>') => `<xdr:twoCellAnchor>${[['from', from], ['to', to]].map(([k, [r, c]]) => `<xdr:${k}><xdr:col>${c}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${r}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:${k}>`).join('')}` +
+      `<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="${n + 100}" name="S${n}"/><xdr:cNvSpPr/></xdr:nvSpPr><xdr:spPr><a:prstGeom prst="rect"/>${more}</xdr:spPr><xdr:txBody><a:bodyPr/><a:p><a:r><a:t>${text}</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor>`;
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Data');
+    table(ws);
+    ws.getColumn(5).hidden = true;
+    ws.addImage(wb.addImage({ base64: RED, extension: 'png' }), 'A10:B12');
+    const zip = await JSZip.loadAsync(await wb.xlsx.writeBuffer());
+    const part = 'xl/drawings/drawing1.xml';
+    const shapes = box(1, 'Order #112233; done', [1, 1], [3, 3]) + box(2, 'a&#1;b', [4, 1], [6, 3]) + box(3, 'c&#xD800;d', [7, 1], [9, 3]) + box(4, 'hidden', [1, 4], [3, 5], '<a:solidFill><a:srgbClr val="FF0000"/></a:solidFill>') + box(5, 'last', [10, 2], [12, 4]);
+    zip.file(part, (await zip.file(part).async('string')).replace(/<\/xdr:wsDr>/, `${shapes}</xdr:wsDr>`));
+    const bytes = new Uint8Array(await zip.generateAsync({ type: 'uint8array' }));
+    await h.use(drawHost(Promise.resolve(bytes)), { theme: 'dark' }, async (view) => {
+      await view.settle();
+      await view.page.waitForFunction(() => document.querySelector('.fv-img[alt^="S5"]')?.complete, { timeout: 10000 });
+      const list = await shown(view);
+      const of = (n) => list.find((x) => x.alt.startsWith(`S${n}`));
+      assert.match(of(1).svg, /Order #112233; done/);
+      for (const n of [1, 2, 3, 5]) assert.ok(of(n).ok, `shape ${n} is drawn`);
+      assert.equal(of(4), undefined, 'a shape on hidden columns only is not shown');
+      assert.equal(await H.grid(view).nameBox(), 'A1');
+    });
   });
 
   test('D19 copy, cut and paste a chart and a picture; cells are copied and pasted as before; a refused clipboard deletes nothing', (h) => {

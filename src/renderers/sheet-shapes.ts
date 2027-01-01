@@ -48,6 +48,8 @@ export interface ShapeView {
   text: string;
 }
 
+/** Characters a picture (SVG) cannot have: one of them, also as `&#1;`, would break it. */
+const NOT_XML = /[\0-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF\p{Cs}]/gu;
 const on = (v: string | undefined): boolean => v === '1' || v === 'true';
 
 /** The XML of a shape or line that can be shown ('' = something else, such as a group or a hidden object). */
@@ -132,7 +134,7 @@ function textHtml(m: WorkbookModel, xml: string, sp: XNode): { html: string; tex
     text += '\n';
     return `<p${align ? ` style="text-align:${align}"` : ''}>${bullet ? xmlEscapeText(`${bullet} `) : ''}${runs || `<span style="font-size:${size(kid(p, 'endParaRPr'))}pt">\u200b</span>`}</p>`;
   }).join('');
-  return { html, text: text.trim() };
+  return { html: html.replace(NOT_XML, ''), text: text.trim() };
 }
 
 /** A shape as the webview draws it (undefined = a form it cannot draw). */

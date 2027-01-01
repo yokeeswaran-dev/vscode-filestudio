@@ -358,3 +358,34 @@ test('loading rows of a big sheet does not read its sparklines again: 40,000 of 
     S.lazyTuning.sheetBytes = was;
   }
 });
+test('cells pasted over one end of the numbers: the range of a sparkline stays (Excel; the one of a formula gets shorter)', async () => {
+  const f = await sparkBook();
+  run(f, { kind: 'setCells', sheetId: 's2', cells: [[9, 9, '=SUM(Data!A1:A6)']] });
+  add(f, 'Data!A1:A6', 'F1', 'line', 's2');
+  run(f, { kind: 'moveCells', sheetId: 's1', from: rg(9, 9, 11, 9), r: 4, c: 0 });
+  const two = (x) => sites(x).Two.split(' ').at(-1);
+  assert.equal(two(f), 'F1=Data!A1:A6');
+  assert.match(f.model.getRows(1, 9, 10, 9, 10).rows[0].cells[0].f, /^=?SUM\(Data!A1:A4\)$/);
+  assert.equal(two(await save(f)), 'F1=Data!A1:A6');
+});
+
+test('a name that a sparkline uses is not renamed or deleted; its cells can change; other names can do all', async () => {
+  const zip = await JSZip.loadAsync(await withExt(`<extLst>${GROUPS(group('Vals', 'F1') + group(B1D1, 'F2').replace('<s:sparklines>', '<m:f>Days</m:f><s:sparklines>'))}</extLst>`, await book((wb) => {
+    for (const name of ['Vals', 'Days', 'Free']) wb.definedNames.add("'It''s'!$B$1:$D$1", name);
+  })));
+  const f = await open(new Uint8Array(await zip.generateAsync({ type: 'uint8array' })));
+  const at = (name) => f.model.nameList().find((n) => n.name === name).at;
+  const plan = (name, rule) => S.planEdit(f.model, { kind: 'name', sheetId: 's1', at: at(name), rule });
+  const cellsOf = "='It''s'!$B$2:$D$2";
+  for (const name of ['Vals', 'Days']) {
+    assert.match(plan(name, null).blocked?.[0].message ?? '', /sparkline/, name);
+    assert.match(plan(name, { name: 'New', refersTo: cellsOf }).blocked?.[0].message ?? '', /sparkline/, name);
+  }
+  run(f, { kind: 'name', sheetId: 's1', at: at('Vals'), rule: { name: 'Vals', refersTo: cellsOf } });
+  assert.deepEqual(cells(f)[0], [0, 5, [11, 0, 31]]);
+  run(f, { kind: 'name', sheetId: 's1', at: at('Free'), rule: { name: 'Other', refersTo: cellsOf } });
+  run(f, { kind: 'name', sheetId: 's1', at: at('Other'), rule: null });
+  const g = await save(f);
+  assert.deepEqual(views(g), views(f));
+  assert.deepEqual(g.model.nameList().map((n) => n.name).sort(), ['Days', 'Vals']);
+});

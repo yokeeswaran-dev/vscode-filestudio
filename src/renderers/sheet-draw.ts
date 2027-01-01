@@ -987,7 +987,7 @@ async function readItems(zip: ZipPackage, d: DrawingPart, tag: string, onYield?:
       const part = target(relAttr(d.xml, kid(pic, 'blipFill', 'blip'), 'embed'));
       const entry = part ? zip.get(part) : undefined;
       const xfrm = kid(pic, 'spPr', 'xfrm');
-      const rot = Number(attr(d.xml, xfrm, 'rot') ?? 0) / 60_000;
+      const rot = Number(attr(d.xml, xfrm, 'rot') ?? 0);
       const on = (name: string): boolean => ['1', 'true'].includes(attr(d.xml, xfrm, name) ?? '');
       const src = kid(pic, 'blipFill', 'srcRect');
       const crop = src && ['l', 't', 'r', 'b'].map((s) => Number(attr(d.xml, src, s) ?? 0) / 100_000);
@@ -996,7 +996,7 @@ async function readItems(zip: ZipPackage, d: DrawingPart, tag: string, onYield?:
         id: entry ? `${entry.name}|${entry.crc}` : '',
         mime: entry ? mimeOf(entry.name) : '',
         ...(crop?.some((x) => x) && crop.every((x) => x >= 0) && crop[0] + crop[2] < 1 && crop[1] + crop[3] < 1 ? { crop } : {}),
-        ...(rot && Number.isFinite(rot) ? { rot: ((rot % 360) + 360) % 360 } : {}),
+        ...(rot && Number.isFinite(rot) ? { rot: (((rot % 21_600_000) + 21_600_000) % 21_600_000) / 60_000 } : {}),
         ...(on('flipH') ? { flipH: true } : {}),
         ...(on('flipV') ? { flipV: true } : {}),
       };

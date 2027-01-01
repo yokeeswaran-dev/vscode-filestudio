@@ -373,6 +373,19 @@ test('copy and paste: a chart and a picture, on their sheet and on another one, 
   assert.equal(await data(a), await data(b));
 });
 
+test('copy and paste: a picture turned by any angle can be saved, also a negative one from another program', async () => {
+  const zip = await JSZip.loadAsync(OBJECTS);
+  const part = 'xl/drawings/drawing1.xml';
+  zip.file(part, (await zip.file(part).async('string')).replace('<a:xfrm>', '<a:xfrm rot="-12240195">'));
+  const f = await open(new Uint8Array(await zip.generateAsync({ type: 'uint8array' })));
+  const [pic] = f.model.drawingsOf('s1');
+  await readPicture(f, pic.key);
+  draw(f, { t: 'paste', key: pic.key, place: place(20, 1, 24, 3) });
+  const [a, b] = seen(await save(f)).filter((x) => x.kind === 'picture');
+  assert.equal(a.rot, 9_359_805 / 60_000);
+  assert.equal(b.rot, a.rot);
+});
+
 test('copy and paste: crop, turn and flip of a picture stay; a chart of moved cells, a damaged or a linked one is refused', async () => {
   const zip = await JSZip.loadAsync(OBJECTS);
   const name = 'xl/drawings/drawing1.xml';
