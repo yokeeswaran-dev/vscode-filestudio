@@ -398,6 +398,27 @@ H.suite('sheet: grid cell editor (P2 core)', ({ test }) => {
 
   // ----- paste -----
 
+  test('E6 paste: VS Code sends the event to <body>; the grid takes it only while it has the focus', (h) => {
+    const host = book();
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const paste = async () => {
+        await view.eval(() => {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', 'from VS Code');
+          document.body.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+        });
+        await view.settle();
+      };
+      await g.goto('F1');
+      await paste();
+      assert.deepEqual(host.edits.map((e) => e.intent.cells), [[[0, 5, 'from VS Code']]]);
+      await view.eval(() => document.querySelector('.fv-namebox').focus());
+      await paste();
+      assert.equal(host.edits.length, 1);
+    });
+  });
+
   test('E6 paste: TSV (quoted fields), Excel HTML (inert, spans), a single cell fills the selection, limits', (h) => {
     const host = book();
     return h.use(host, {}, async (view) => {

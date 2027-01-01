@@ -210,6 +210,7 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   was also possible in 0.2.4.
 - Insert or delete rows or columns: a cell reference used as a limit of a colour scale, data bar or icon set (for example
   `$D$5`) now moves with its cell. Before, Excel used the wrong cell for the colours after a save.
+- **Ctrl+V** in the grid did nothing in VS Code when no text was selected in the tab. It pastes now, also in CSV files.
 - Links on empty cells are shown, and they no longer stop a sorted sheet from being saved.
 - Sorting a column with links puts dates, `TRUE` / `FALSE` and errors in the right order.
 - A workbook whose conditional format points to a missing format opens now.

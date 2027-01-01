@@ -1318,7 +1318,8 @@ function wireGridEvents() {
     },
     true,
   );
-  listen(sc, 'paste', onGridPaste);
+  // VS Code runs the paste itself: with no text selected, the event goes to <body> and not to the focused grid.
+  listen(document, 'paste', (e) => (document.activeElement === sc || sc.contains(/** @type {Node} */ (e.target))) && onGridPaste(/** @type {ClipboardEvent} */ (e)));
   listen(window, 'mousemove', onWindowMouseMove);
   listen(window, 'mouseup', onWindowMouseUp);
   listen(window, 'keydown', (e) => trackModifier(e, true));

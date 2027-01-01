@@ -763,4 +763,14 @@ suite('xlsx UI against the real host (0.2.2 S5b)', () => {
       await config.update('editing.enabled', undefined, vscode.ConfigurationTarget.Global);
     }
   });
+
+  test('Ctrl+C and Ctrl+V with the real clipboard: the copied cell is pasted', async () => {
+    const ctx = await open('paste');
+    await ctx.t.cell('A', 2);
+    await ctx.t.press('Control+c');
+    await h.waitFor(async () => /^Copied 1 cell/.test(await ctx.t.status()), { message: 'the copy' });
+    await ctx.t.cell('A', 6);
+    await ctx.t.press('Control+v');
+    await h.waitFor(async () => (await ctx.t.grid(['A'], [6]))[0][0] === 'pear', { message: 'the pasted cell' });
+  });
 });
