@@ -1652,6 +1652,28 @@ const LEFT_OUT = {
     objs: [widget('/FT /Tx /T (Kept field) /DA (/Helv 9 Tf 0 g)'), '<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1] /CharProcs << /a 7 0 R >> /Resources << /XObject << /X 8 0 R >> >> >>', stream('', '/X Do'), drawing('% Secret b'), '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'],
     kept: '/Annots [5 0 R]', left: '', root: '/AcroForm << /Fields [5 0 R] /DR << /Font << /T3 6 0 R /Helv 9 0 R >> >> >>', stay: ['field'],
   },
+  'things of other kinds with the name of a used font or the kind of a marked text': {
+    objs: ['<< /Font << /N1 7 0 R >> /XObject << /N1 8 0 R /Span 8 0 R >> /Pattern << /P 9 0 R /P1 10 0 R >> >>', stream('', 'BT /N1 %size\n9 Tf (a) Tj ET /P << /MCID 0 >> BDC EMC /Span << /E (x) >> BDC EMC /Pattern cs 0.5 1 0 /P1 scn'), '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /X (Kept font) >>', drawing('% Secret drawing'),
+      stream('/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 /Resources << >>', '% Secret tile'), stream('/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 /Resources << >>', '% Kept tile')],
+    kept: `${LIST} /Contents [6 0 R]`, left: LIST, stay: ['tile', 'font'],
+  },
+  'names in a signature field, parts of the document and comments that actions use': {
+    objs: [widget('/FT /Sig /T (Kept place) /Lock << /Type /SigFieldLock /Action /Include /Fields [(Secret.pay) (Kept place)] >>'), button('/S /GoToDp /Dp 7 0 R', '/TU (Kept part)'), '<< /Start 4 0 R /Parent 8 0 R /DPM << /X (Secret part) >> >>', '<< /DParts [[7 0 R]] >>',
+      button('/S /Rendition /OP 0 /AN 10 0 R /R << /S /MR /N (Secret film) >> /Next << /S /Movie /T (Secret movie) /Annotation 10 0 R >>'), '<< /Type /Annot /Subtype /Screen /Rect [0 0 9 9] >>', button('/S /RichMediaExecute /TA 10 0 R /TI << /Asset << /F (Secret.swf) >> >> /Next << /S /GoToE /T << /R /C /P (Secret chapter) /A (Secret file) >> >>'),
+      button('/S /Rendition /OP 0 /AN 13 0 R /R << /S /MR /N (Kept film) >>'), '<< /Type /Annot /Subtype /Screen /Rect [0 0 9 9] >>'],
+    kept: '/Annots [5 0 R 6 0 R 9 0 R 11 0 R 12 0 R 13 0 R]', left: '/Annots [10 0 R] /DPart 7 0 R', root: '/AcroForm << /Fields [5 0 R] >> /DPartRoot << /DPartRootNode 8 0 R >>', stay: ['place', 'part', 'film'],
+  },
+  'the chosen box of a radio button, and more answers than boxes': {
+    objs: ['<< /FT /Btn /Ff 49152 /T (Kept choice) /V /SecretYes /DV /SecretYes /Opt [(Kept answer) (Secret answer) (Secret more)] /Kids [6 0 R 7 0 R] >>', widget('/Parent 5 0 R /AS /Off /AP << /N << /a 8 0 R >> >>'), widget('/Parent 5 0 R /AS /SecretYes /AP << /N << /SecretYes 8 0 R >> >>'), drawing('')],
+    kept: '/Annots [6 0 R]', left: '/Annots [7 0 R]', root: '/AcroForm << /Fields [5 0 R] >>', stay: ['choice', 'answer'],
+  },
+  'a comment whose page is one that was deleted, without its type': {
+    objs: ['<< /Type /Annot /Subtype /Text /Contents (Kept note) /Rect [0 0 9 9] /P 6 0 R >>', '<< /Parent 2 0 R /Contents 7 0 R >>', stream('', '(Secret text) Tj')],
+    kept: '/Annots [5 0 R]', left: '', stay: ['note'],
+  },
+  'settings of the view that lead to a page': {
+    objs: ['<< /DisplayDocTitle true /X 4 0 R >>'], kept: '/LastModified (Kept date)', left: '/X (Secret page)', root: '/ViewerPreferences 5 0 R', stay: ['date'],
+  },
   'bookmarks that open their page in another way': {
     objs: ['<< /Type /Outlines /First 6 0 R /Last 8 0 R /Count 2 >>', '<< /Title (Secret script) /Parent 5 0 R /Next 8 0 R /First 7 0 R /Last 7 0 R /Count 1 /A << /S /JavaScript /JS (this.pageNum = 1) >> >>', '<< /Title (Kept one) /Parent 6 0 R /Dest [3 0 R /Fit] >>', '<< /Title (Secret part) /Parent 5 0 R /Prev 6 0 R /First 9 0 R /Last 9 0 R /Count 1 /SE 10 0 R >>', '<< /Title (Kept two) /Parent 8 0 R /Dest [3 0 R /Fit] >>', '<< /S /H1 /Pg 4 0 R /Alt (Secret alternative) >>'],
     kept: '', left: '', root: '/Outlines 5 0 R', stay: ['one', 'two'],
@@ -1674,3 +1696,51 @@ for (const [what, { objs, kept, left, root = '', stay }] of Object.entries(LEFT_
     }
   });
 }
+
+test('a new file with some pages: a list that many buttons share is written once', async () => {
+  for (const [action, item] of [['/S /ResetForm /Fields', '(Secret.pay) '], ['/S /SetOCGState /State', '/Toggle ']]) {
+    const base = F.write(['<< /Type /Catalog /Pages 2 0 R >>', PAGES2, `<< /Type /Page /Parent 2 0 R /Annots [${Array.from({ length: 50 }, (_, i) => `${i + 6} 0 R`).join(' ')}] >>`, '<< /Type /Page /Parent 2 0 R >>', `[${item.repeat(5000)}]`, ...Array.from({ length: 50 }, () => button(`${action} 5 0 R`))]);
+    const part = extract(await open(base), '3R');
+    assert.ok(part.length < base.length * 1.5, `${base.length} -> ${part.length}`);
+    assert.doesNotMatch(latin(part), /Secret/);
+  }
+});
+
+test('a new file with some pages: one list of 2000 pictures for 2000 pages takes no minutes', async () => {
+  const n = 2000;
+  const each = (fn) => Array.from({ length: n }, (_, i) => fn(i));
+  const engine = await open(F.write(['<< /Type /Catalog /Pages 2 0 R >>', `<< /Type /Pages /Kids [${each((i) => `${i + 5} 0 R`).join(' ')}] /Count ${n} /MediaBox [0 0 300 300] /Resources 3 0 R >>`, `<< /XObject << ${each((i) => `/I${i} 4 0 R`).join(' ')} >> >>`, drawing(''),
+    ...each((i) => `<< /Type /Page /Parent 2 0 R /Contents ${i + 5 + n} 0 R >>`), ...each((i) => stream('', `/I${i} Do`))]));
+  const at = Date.now();
+  const part = extract(engine, ...each((i) => `${i + 5}R`));
+  assert.ok(Date.now() - at < 12_000, `${Date.now() - at} ms`);
+  assert.match(latin(part), /\/XObject << \/I1999 \d+ 0 R >>/);
+});
+
+test('a new file and pages of another file: commands over two parts of a page, a button for its layers, and the place of the text in fields', async () => {
+  const base = F.write(['<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R 13 0 R] /DA (/Helv 9 Tf) /Q 2 >> /OCProperties << /OCGs [12 0 R] /D << >> >> >>', PAGES2, '<< /Type /Page /Parent 2 0 R /Annots [5 0 R 13 0 R] /Contents [6 0 R 7 0 R 8 0 R] /Resources << /Font << /F1 9 0 R >> /XObject << /X1 10 0 R >> /Pattern << /P1 11 0 R >> /Properties << /L1 12 0 R >> >> >>', '<< /Type /Page /Parent 2 0 R >>',
+    button('/S /SetOCGState /State [/Toggle 12 0 R]'), stream('', '/OC /L1 BDC BT /F1'), stream('', '9 Tf 10 10 Td (Hello) Tj ET EMC /X1 %'), stream('', 'Do /Pattern cs /P1\nscn 0 0 50 50 re f'), '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>', drawing('0 0 5 5 re f'),
+    stream('/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 9 9] /XStep 9 /YStep 9 /Resources << >>', '0 0 4 4 re f'), '<< /Type /OCG /Name (One) >>', widget('/FT /Tx /T (sum)')]);
+  const commands = (bytes, page) => seen(bytes, async (doc) => (await (await doc.getPage(page)).getOperatorList()).fnArray);
+  const part = extract(await open(base), '3R');
+  const engine = await open(F.plain());
+  const at = engine.model().pages.length + 1;
+  run(engine, { kind: 'insertPages', data: new Uint8Array(base), before: null });
+  const all = await save(engine, F.plain());
+  for (const [bytes, page] of [[part, 1], [all, at]]) {
+    assert.deepEqual(await commands(bytes, page), await commands(base, 1));
+    assert.match(latin(bytes), /\/State \[\/Toggle \d+ 0 R\]/);
+    assert.match(latin(bytes), /\/Q 2/);
+  }
+});
+
+test('a new file with some pages: a small file whose commands unpack to very much is refused, not read for minutes', async () => {
+  const data = Array.from({ length: 12 }, (_, i) => zlib.deflateSync(Buffer.alloc(20e6, `/a${i % 10} `)));
+  const engine = await open(F.write(['<< /Type /Catalog /Pages 2 0 R >>', PAGES2, `<< /Type /Page /Parent 2 0 R /Contents [${data.map((_, i) => `${i + 6} 0 R`).join(' ')}] /Resources << /XObject << /X1 5 0 R >> >> >>`, '<< /Type /Page /Parent 2 0 R >>', drawing(''), ...data.map((part) => ({ dict: '/Filter /FlateDecode', data: part }))]));
+  assert.throws(() => extract(engine, '3R'), { code: 'blocked', message: /too many drawing commands/ });
+});
+
+test('a new file with some pages: a font of the form that leads on and on is refused like other damage', async () => {
+  const engine = await open(F.write(['<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] /DR << /Font << /F 6 0 R >> >> >> >>', PAGES2, '<< /Type /Page /Parent 2 0 R /Annots [5 0 R] >>', '<< /Type /Page /Parent 2 0 R >>', widget('/FT /Tx /T (a)'), ...Array.from({ length: 30_000 }, (_, i) => `<< /N ${i + 7} 0 R >>`), '(end)']));
+  assert.throws(() => extract(engine, '3R'), { code: 'blocked' });
+});

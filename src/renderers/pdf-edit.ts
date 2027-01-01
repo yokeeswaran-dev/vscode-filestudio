@@ -2786,13 +2786,43 @@ function pageDrawings(view: View, page: Dict): Obj[] {
 }
 
 const RESOURCE_KINDS = ['XObject', 'Font', 'ExtGState', 'Pattern', 'Shading', 'Properties'];
+const USED_BY: Record<string, string> = { Do: 'XObject', Tf: 'Font', gs: 'ExtGState', scn: 'Pattern', SCN: 'Pattern', sh: 'Shading', BDC: 'Properties', DP: 'Properties' };
+
+/** What the drawing commands of one copy name. `left`: how many names are still read: a small hostile file can unpack to very many. */
+interface Drawn {
+  known: Map<Obj, string[][] | null>;
+  left: number;
+}
+
+/** The names in drawing commands, each with the kind of thing it stands for there; '' = not sure. null: cannot be read. */
+function drawnNames(view: View, stream: Obj, seen: Drawn): string[][] | null {
+  const known = seen.known.get(stream);
+  if (known !== undefined) return known;
+  let data: Buffer | null = null;
+  try {
+    if (stream instanceof Stream) data = unpack(stream, (value) => view.value(value), 64 * 1024 * 1024);
+  } catch (err) {
+    if (!(err instanceof Damaged)) throw err;
+  }
+  const names = new Map<string, string[]>();
+  // (numbers and comments can stand between the name and its command; the command can stand in the next part of the page)
+  for (const [, text, command] of data?.toString('latin1').matchAll(/\/([^\s\0()<>[\]{}/%]+)(?:[\s\0]+[-+.\d]+|[\s\0]*%[^\r\n]*){0,40}[\s\0]*(Do|Tf|gs|scn|SCN|sh|BDC|DP|$)?/g) ?? []) {
+    if (--seen.left < 0) blocked('These pages have too many drawing commands. FileStudio cannot copy them.');
+    if (command === undefined) continue;
+    const kind = USED_BY[command] ?? '';
+    if (!names.has(`${kind}/${text}`)) names.set(`${kind}/${text}`, [kind, text.replace(/#([\da-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))]);
+  }
+  const found = data && [...names.values()];
+  seen.known.set(stream, found);
+  return found;
+}
 
 /** Many programs write one list of pictures, fonts, patterns, ... for all pages: only those that `drawings` name come along. All of them when that is not sure. */
-function usedResources(view: View, owner: Dict, drawings: Obj[]): Dict {
+function usedResources(view: View, owner: Dict, drawings: Obj[], seen: Drawn): Dict {
   const resources = view.dict(owner.raw('Resources'));
   const lists = RESOURCE_KINDS.flatMap((kind) => {
     const list = view.dict(resources?.raw(kind));
-    return list?.map.size ? [{ kind, list }] : [];
+    return list?.map.size ? [{ kind, list, used: new Map<string, Obj>() }] : [];
   });
   if (!resources || !lists.length) return owner;
   /** What draws with these resources too, because it has none of its own. */
@@ -2807,25 +2837,20 @@ function usedResources(view: View, owner: Dict, drawings: Obj[]): Dict {
     return (kind === 'XObject' && isName(view.at(d, 'Subtype'), 'Form')) || (kind === 'Pattern' && view.value(value) instanceof Stream) ? [value] : [];
   };
   const queue = [...drawings];
-  const used = new Set<string>();
   while (queue.length) {
     const stream = view.value(queue.pop());
     if (stream === null) continue;
-    let data: Buffer | null = null;
-    try {
-      if (stream instanceof Stream) data = unpack(stream, (value) => view.value(value), 64 * 1024 * 1024);
-    } catch (err) {
-      if (!(err instanceof Damaged)) throw err;
-    }
-    if (!data) return owner;
-    for (const [, text] of data.toString('latin1').matchAll(/\/([^\s\0()<>[\]{}/%]+)/g)) {
-      const key = text.replace(/#([\da-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
-      if (used.has(key)) continue;
-      used.add(key);
-      for (const { kind, list } of lists) if (list.has(key)) queue.push(...borrowers(kind, list.raw(key)!));
+    const names = drawnNames(view, stream, seen);
+    if (!names) return owner;
+    for (const [as, key] of names) {
+      for (const { kind, list, used } of lists) {
+        if ((as && as !== kind) || used.has(key) || !list.has(key)) continue;
+        used.set(key, list.raw(key)!);
+        queue.push(...borrowers(kind, list.raw(key)!));
+      }
     }
   }
-  return owner.with({ Resources: resources.with(Object.fromEntries(lists.map(({ kind, list }) => [kind, list.with(Object.fromEntries([...list.map.keys()].filter((key) => !used.has(key)).map((key) => [key, undefined])))]))) });
+  return owner.with({ Resources: resources.with(Object.fromEntries(lists.map(({ kind, used }) => [kind, new Dict(used)]))) });
 }
 
 /**
@@ -2865,20 +2890,38 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
   const isBox = (d: Dict): boolean => (d.has('Subtype') && d.has('Rect')) || d.has('FT') || (d.has('T') && d.has('Kids'));
   const layers = new Map<number, Ref>();
   const find = destinations(view);
+  const seen: Drawn = { known: new Map(), left: 20_000_000 };
   const names = new Set([...keep].map((id) => fieldName(view, id)));
+  /** A list that many buttons share stays one object, or a small file would get very large. */
+  const once = (raw: Obj, make: () => Obj[], finish: (list: Obj[]) => Obj = (list) => copy(list)): Obj => {
+    if (!(raw instanceof Ref)) return make();
+    if (!map.has(raw.num)) {
+      const ref = sink.reserve();
+      map.set(raw.num, ref);
+      sink.fill(ref, finish(make()));
+    }
+    return raw;
+  };
   /** Names of fields in a button: without those that stay behind. */
   const known = (value: Obj, list = false): Obj => {
     const found = view.value(value);
-    return list && Array.isArray(found) ? found.map((item) => known(item)) : found instanceof Str && !names.has(decodeText(found)) ? null : value;
+    return list && Array.isArray(found) ? once(value, () => found.map((item) => known(item))) : found instanceof Str && !names.has(decodeText(found)) ? null : value;
   };
   const late: (() => void)[] = [];
 
+  const comes = (ref: Obj | undefined): boolean => ref instanceof Ref && own.has(ref.num);
   const clean = (d: Dict): Dict => {
     const action = view.at(d, 'S');
     if (isName(view.at(d, 'Subtype'), 'Link')) return link(d);
-    if (isName(view.at(d, 'Subtype'), 'Type3')) return usedResources(view, d, [...(view.dict(d.raw('CharProcs'))?.map.values() ?? [])]);
+    if (isName(view.at(d, 'Subtype'), 'Type3')) return usedResources(view, d, [...(view.dict(d.raw('CharProcs'))?.map.values() ?? [])], seen);
     if (isName(action, 'GoTo')) return d.with({ D: inside(d.raw('D')), SD: undefined });
     if (isName(action, 'Thread')) return d.with({ D: undefined, B: undefined });
+    if (isName(action, 'GoToDp')) return d.with({ Dp: undefined });
+    if (isName(action, 'GoToE')) return d.with({ T: undefined }); // (a file inside this one)
+    if (isName(action, 'Movie') && !comes(d.raw('Annotation'))) return d.with({ Annotation: undefined, T: undefined });
+    if (isName(action, 'Rendition') && d.has('AN') && !comes(d.raw('AN'))) return d.with({ AN: undefined, R: undefined });
+    if (isName(action, 'RichMediaExecute') && !comes(d.raw('TA'))) return d.with({ TA: undefined, TI: undefined, CMD: undefined });
+    if (isName(view.at(d, 'Type'), 'SigFieldLock')) return d.has('Fields') ? d.with({ Fields: known(d.raw('Fields')!, true) }) : d;
     if (isName(action, 'ResetForm') || isName(action, 'SubmitForm')) return d.has('Fields') ? d.with({ Fields: known(d.raw('Fields')!, true) }) : d;
     if (isName(action, 'Hide')) return d.has('T') ? d.with({ T: known(d.raw('T')!, true) }) : d;
     return d;
@@ -2895,6 +2938,8 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
       const type = target instanceof Dict ? target.raw('Type') : undefined;
       if (target instanceof Dict && !own.has(value.num) && isBox(target)) return null;
       if (isName(type, 'Page') || isName(type, 'Pages') || isName(type, 'Catalog') || isName(type, 'StructElem') || isName(type, 'StructTreeRoot')) return null;
+      const above = target instanceof Dict ? view.dict(target.raw('Parent')) : null;
+      if (above?.has('Kids') && above.has('Count')) return null; // a deleted page without its type
       const ref = sink.reserve();
       map.set(value.num, ref);
       if (isName(type, 'OCG')) layers.set(value.num, ref);
@@ -2906,11 +2951,17 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
       const out = new Dict();
       if (!share && isName(view.at(value, 'S'), 'SetOCGState')) {
         // Only layers that the pages themselves use: known at the end.
-        const old = view.list(value.raw('State'));
-        const state: Obj[] = [];
-        late.push(() => state.push(...old.map((item) => (item instanceof Ref ? map.get(item.num) ?? null : item)).filter((item) => item !== null)));
+        const raw = value.raw('State') ?? null;
+        const state = once(raw, () => {
+          const list: Obj[] = [];
+          late.push(() => view.list(raw).forEach((item) => {
+            const to = item instanceof Ref ? map.get(item.num) ?? null : item;
+            if (to !== null) list.push(to);
+          }));
+          return list;
+        }, (list) => list);
         value = value.with({ State: undefined });
-        out.map.set('State', state);
+        out.map.set('State', state instanceof Ref ? map.get(state.num)! : state);
       }
       // (the private data of a program can hold the whole document: Illustrator)
       for (const [key, item] of (share ? value : clean(value)).map) if (key !== 'StructParent' && key !== 'StructParents' && (share || key !== 'PieceInfo')) out.map.set(key, copy(item, depth + 1));
@@ -2933,16 +2984,27 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
   };
   const object = (id: number): Obj => {
     const value = view.object(id);
-    if (value instanceof Stream) return new Stream(copy(share ? value.dict : usedResources(view, value.dict, [value])) as Dict, value.data);
+    if (value instanceof Stream) return new Stream(copy(share ? value.dict : usedResources(view, value.dict, [value], seen)) as Dict, value.data);
     if (!(value instanceof Dict)) return copy(value);
     let d = value;
     if (keep.has(id) && d.has('Kids')) {
       const kids = view.list(d.raw('Kids'));
-      const comes = (kid: Obj): boolean => kid instanceof Ref && keep.has(kid.num);
-      // A radio button: one text for each box. (the boxes name them by their place in the list)
-      const texts = view.list(d.raw('Opt'));
-      if (!share && texts.length === kids.length && isName(fieldValue(view, id, 'FT'), 'Btn')) d = d.with({ Opt: texts.map((text, i) => (comes(kids[i]) ? text : new Str(''))) });
-      d = d.with({ Kids: kids.filter(comes) });
+      const stays = (kid: Obj | undefined): boolean => kid instanceof Ref && keep.has(kid.num);
+      const left = kids.filter(stays);
+      if (!share && left.length < kids.length && isName(fieldValue(view, id, 'FT'), 'Btn')) {
+        // A radio button: one text for each box. (the boxes name them by their place in the list)
+        if (d.has('Opt')) d = d.with({ Opt: view.list(d.raw('Opt')).map((text, i) => (stays(kids[i]) ? text : new Str(''))) });
+        // The chosen box can be one that does not come along: its name is the answer.
+        const states = new Set(left.flatMap((kid) => {
+          const shown = view.at(view.dict(kid), 'AS');
+          return [...(view.dict(view.dict(view.dict(kid)?.raw('AP'))?.raw('N'))?.map.keys() ?? []), ...(shown instanceof Name ? [shown.name] : [])];
+        }));
+        for (const key of ['V', 'DV']) {
+          const chosen = view.at(d, key);
+          if (chosen instanceof Name && !states.has(chosen.name)) d = d.with({ [key]: name('Off') });
+        }
+      }
+      d = d.with({ Kids: left });
     }
     return copy(d);
   };
@@ -2952,7 +3014,7 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
     for (const key of INHERITED) if (!d.has(key) && page.inherited[key] !== undefined) set[key] = page.inherited[key];
     if (share && d.has('Annots')) set.Annots = view.list(d.raw('Annots')); // (the list can be an object of its own)
     d = d.with(set);
-    if (!share) d = usedResources(view, d, pageDrawings(view, d));
+    if (!share) d = usedResources(view, d, pageDrawings(view, d), seen);
     sink.fill(map.get(page.num)!, copy(d));
   }
   while (queue.length) {
@@ -3511,21 +3573,22 @@ function flatten(change: Change, op: PdfOp & { kind: 'flatten' }): void {
 /** Copies one value (a font) with all it uses. */
 function copyLoose(from: View, value: Obj, sink: Sink): Obj {
   const map = new Map<number, Ref>();
-  const copy = (v: Obj): Obj => {
+  const copy = (v: Obj, depth: number): Obj => {
+    if (depth > MAX_DEPTH) throw new Damaged('nested too deeply');
     if (v instanceof Ref) {
       let ref = map.get(v.num);
       if (!ref) {
         map.set(v.num, (ref = sink.reserve()));
         const target = from.object(v.num);
-        sink.fill(ref, target instanceof Stream ? new Stream(copy(target.dict) as Dict, target.data) : copy(target));
+        sink.fill(ref, target instanceof Stream ? new Stream(copy(target.dict, depth + 1) as Dict, target.data) : copy(target, depth + 1));
       }
       return ref;
     }
-    if (Array.isArray(v)) return v.map(copy);
-    if (v instanceof Dict) return dict(Object.fromEntries([...v.map].map(([key, item]) => [key, copy(item)])));
+    if (Array.isArray(v)) return v.map((item) => copy(item, depth + 1));
+    if (v instanceof Dict) return dict(Object.fromEntries([...v.map].map(([key, item]) => [key, copy(item, depth + 1)])));
     return v;
   };
-  return copy(value);
+  return copy(value, 0);
 }
 
 /** A new PDF with only these pages, their bookmarks and their labels: nothing of the other pages is in it. */
@@ -3545,11 +3608,15 @@ function extractPages(view: View, ids: string[]): Uint8Array {
   for (const ref of copied.pages) objects[ref.num - 1] = (objects[ref.num - 1] as Dict).with({ Parent: refOf(2) });
   const old = view.root().dict;
   const keep: Record<string, Obj | undefined> = {};
-  for (const key of ['Lang', 'ViewerPreferences', 'PageLayout']) if (old.has(key)) keep[key] = copyLoose(view, old.raw(key)!, sink);
+  // (only simple values: nothing that leads to other objects)
+  const simple = (value: Obj): Obj => (value instanceof Name || value instanceof Str || typeof value !== 'object' ? value : Array.isArray(value) ? value.filter((item) => item instanceof Name || typeof item === 'number') : null);
+  for (const key of ['Lang', 'PageLayout']) if (old.has(key)) keep[key] = simple(view.at(old, key));
+  const settings = view.dict(old.raw('ViewerPreferences'));
+  if (settings) keep.ViewerPreferences = dict(Object.fromEntries([...settings.map].map(([key, value]) => [key, simple(view.value(value))])));
   objects[1] = dict({ Type: name('Pages'), Kids: copied.pages, Count: pages.length });
-  const da = view.at(view.dict(old.raw('AcroForm')), 'DA');
+  const form = view.dict(old.raw('AcroForm'));
   const more = catalogWith(null, dict({}), view, copied, (value) => copyLoose(view, value, sink));
-  if (more.AcroForm instanceof Dict && da !== null) more.AcroForm = more.AcroForm.with({ DA: da });
+  for (const key of ['DA', 'Q']) if (more.AcroForm instanceof Dict && form?.has(key)) more.AcroForm = more.AcroForm.with({ [key]: view.at(form, key) });
   const size = objects.length;
   const marks = copyMarks({ add: (value) => refOf(objects.push(value)) }, view, new Map(pages.map((page, i) => [page.num, copied.pages[i]])), true);
   if (marks.length) {
