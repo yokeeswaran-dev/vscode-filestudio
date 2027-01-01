@@ -626,9 +626,9 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - The **slide show** fills the panel and uses VS Code's Zen Mode. It has no animations or transitions, and the speaker view is in the same
   window.
 - In `.pptx` files, comments belong to the slide and have no marks on it. "Resolved" is only shown. A comment with a link, a name (@) or
-  a task can be answered or deleted, but not changed. Copied slides have no comments.
+  a task can be answered or deleted, but not changed. Duplicated and inserted slides have no comments.
 - A new **slide size** uses one scale for everything and puts it in the middle, so free space can stay at the edges. Lines and effects
-  keep their width.
+  keep their width, and guides keep their place.
 - In `.pptx` files, you can change the numbers of column, bar, line, area, pie and doughnut charts that have their own simple workbook.
   For other charts FileStudio says why not. New charts cannot be inserted.
 - In `.pptx` files, FileStudio keeps these parts but cannot change them: SmartArt, equations, fields (for example the
