@@ -30926,6 +30926,7 @@ function pdfLinkHref(href, baseUrl) {
  * @property {PdfBookmark[]} bookmarks
  * @property {string | undefined} bookmarksLocked
  * @property {import('../src/renderers/pdf-edit').PdfProperties} properties
+ * @property {string | undefined} propertiesLocked
  * @property {string} mark id of the chosen bookmark
  * @property {string} author
  * @property {{ size: number, id: string }} file
@@ -31192,7 +31193,7 @@ function peOpen(view, msg) {
   /** @type {PdfEditor} */
   const pe = {
     view, closed: false, pages: model.pages, contents: new Map(model.contents.map((c) => [c.id, c])), formLocked: model.formLocked, pagesLocked: model.pagesLocked, file: model.file, base: null,
-    bookmarks: model.bookmarks, bookmarksLocked: model.bookmarksLocked, properties: model.properties, mark: '', author: String(getStateKey(PE_AUTHOR_KEY) ?? model.author),
+    bookmarks: model.bookmarks, bookmarksLocked: model.bookmarksLocked, properties: model.properties, propertiesLocked: model.propertiesLocked, mark: '', author: String(getStateKey(PE_AUTHOR_KEY) ?? model.author),
     version: msg.version, lastId: 0, sent: new Map(), reads: new Map(), tool: 'select', styles: peReadStyles(), selected: new Set(), draft: null, draftSaid: false, ghosts: [],
     layer, pageEls: new Map(), stamp: 1, shown: model.pages.map((p) => p.id), shownKey: peKey(model.pages), stale: new Set(), retext: new Set(), doc: view.viewer.pdfDocument === view.pdfDocument ? null : view.viewer.pdfDocument, retired: [], refreshing: null, swap: null, goTo: null, scriptSaid: false, calculated: model.calculated ?? [], calculatedSaid: false,
     ui: /** @type {any} */ (null),
@@ -31375,7 +31376,7 @@ function peReplaceModel(pe, msg) {
     pe.stale.add(p.id);
     pe.retext.add(p.id);
   }
-  Object.assign(pe, { version: msg.version, file: model.file, pages: model.pages, formLocked: model.formLocked, pagesLocked: model.pagesLocked, bookmarks: model.bookmarks, bookmarksLocked: model.bookmarksLocked, properties: model.properties, calculated: model.calculated ?? [], contents: new Map(model.contents.map((c) => [c.id, c])) });
+  Object.assign(pe, { version: msg.version, file: model.file, pages: model.pages, formLocked: model.formLocked, pagesLocked: model.pagesLocked, bookmarks: model.bookmarks, bookmarksLocked: model.bookmarksLocked, properties: model.properties, propertiesLocked: model.propertiesLocked, calculated: model.calculated ?? [], contents: new Map(model.contents.map((c) => [c.id, c])) });
   if (otherFile) pe.shownKey = '';
   for (const id of new Set([...other.keys(), ...pe.contents.keys()])) if (JSON.stringify(other.get(id)) !== JSON.stringify(pe.contents.get(id))) pe.stale.add(id);
   for (const id of pe.selected) if (!peFind(pe, id)) pe.selected.delete(id);
@@ -33148,12 +33149,14 @@ function peNote(pe, page, at, annot) {
   const color = annot?.color ?? pe.styles.note.color;
   const area = /** @type {HTMLTextAreaElement} */ (h('textarea', { class: 'pe-note-text fv-field', 'aria-label': 'Text of the note', placeholder: annot?.type === 'image' ? 'Describe the picture' : annot?.type === 'stamp' ? 'Text of the stamp' : 'Write a comment', readonly: !!locked }));
   area.value = text;
+  const name = annot ? null : peNameInput(pe);
   const replies = annot ? (pe.contents.get(page.id)?.annots ?? []).filter((a) => a.replyTo === annot.id && a.text) : [];
   const about = annot ? [annot.author, annot.modified && peDate(annot.modified)].filter(Boolean).join(' · ') : '';
   const pin = annot ? null : h('div', { class: 'pe-ghost pe-pin', style: { ...peStyleBox(page, box), color: peHex(color) } }, icon(PE_ICONS.note));
   const card = h('div', { class: 'pe-note fv-dialog', role: 'dialog', 'aria-label': annot ? PE_TYPE_NAMES[annot.type] : 'New note' },
     h('div', { class: 'pe-note-head' }, h('span', { class: 'pe-dot', style: { backgroundColor: peHex(color) } }), h('span', { class: 'fv-dialog-title' }, annot ? PE_TYPE_NAMES[annot.type] : 'Note'), h('span', { class: 'pe-note-about' }, about)),
     area,
+    name && h('label', { class: 'pe-comment-name' }, h('span', null, 'Your name'), name),
     locked ? h('p', { class: 'pe-dialog-text' }, 'This comment is locked in the file.') : null,
     ...replies.map((a) => h('div', { class: 'pe-note-reply' }, h('b', null, a.author || 'Answer'), h('div', null, a.text))),
     h('div', { class: 'pe-dialog-buttons' },
@@ -33171,12 +33174,12 @@ function peNote(pe, page, at, annot) {
   };
   let done = false;
   let gone = false;
-  const live = peLive(pe, annot?.id, () => (annot || area.value.trim() ? area.value : ''), (now) => {
+  const live = peLive(pe, annot?.id, () => (annot ? area.value : area.value.trim() ? JSON.stringify([area.value, pe.author]) : ''), (now) => {
     const next = area.value;
     if (now?.type === 'stamp') return next.split('\n')[0].trim() ? { kind: 'changeAnnot', id: now.id, text: next, date: Date.now(), ...peStampMore(next, now.color ?? [0, 0, 0]) } : null;
-    if (now) return annot || next.trim() ? { kind: 'changeAnnot', id: now.id, text: next, date: Date.now() } : { kind: 'deleteAnnots', ids: [now.id] };
+    if (now) return annot || next.trim() ? { kind: 'changeAnnot', id: now.id, text: next, date: Date.now(), ...(annot ? {} : { author: pe.author }) } : { kind: 'deleteAnnots', ids: [now.id] };
     // (only a note can be put back when it was taken away meanwhile, not the comment on something else)
-    return next.trim() && (!annot || annot.type === 'note') ? { kind: 'addNote', page: page.id, at: peToPdfTop(page, at), text: next, color, date: Date.now() } : null;
+    return next.trim() && (!annot || annot.type === 'note') ? { kind: 'addNote', page: page.id, at: peToPdfTop(page, at), text: next, color, author: annot ? annot.author?.slice(0, 200) : pe.author, date: Date.now() } : null;
   });
   /** @type {PeDraft} */
   const draft = {
@@ -33189,13 +33192,13 @@ function peNote(pe, page, at, annot) {
       live.send(pin ? [pin] : [], () => pin && peGhostGone(pe, pin));
     },
   };
-  area.addEventListener('input', () => {
+  for (const input of [area, name]) input?.addEventListener('input', () => {
     pe.draft = draft;
     peTyped(pe);
   });
   card.addEventListener('keydown', (e) => {
     if (e.isComposing) return;
-    if (e.key === 'Escape' || (e.key === 'Enter' && (e.ctrlKey || e.metaKey))) finish();
+    if (e.key === 'Escape' || (e.key === 'Enter' && (e.ctrlKey || e.metaKey || e.target === name))) finish();
     else if (e.key === 'Tab') peKeepTab(card, e);
     else return;
     e.preventDefault();
@@ -33219,6 +33222,16 @@ function peNote(pe, page, at, annot) {
   } };
   pe.draft = draft;
   area.focus({ preventScroll: true });
+}
+
+/** The user's name for a new note; kept for the next one. @param {PdfEditor} pe */
+function peNameInput(pe) {
+  const name = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'text', maxlength: '200', autocomplete: 'off', value: pe.author, 'aria-label': 'Your name' }));
+  name.addEventListener('input', () => {
+    pe.author = name.value.trim();
+    setStateKey(PE_AUTHOR_KEY, pe.author);
+  });
+  return name;
 }
 
 /** The engine puts the icon under a point: its top left corner in the direction of the PDF. @param {PdfPageInfo} page @param {[number, number]} at @returns {[number, number]} */
@@ -33773,7 +33786,7 @@ function peBuildPanel(pe) {
         { label: `Save page ${pe.pages.findIndex((p) => p.id === here()[0]) + 1} as a picture…`, icon: PE_ICONS.picture, title: 'A PNG picture of the page with its comments and form', run: () => void peSavePicture(pe, here()[0]) },
         { label: chosen.size > 1 ? `Save the text of ${chosen.size} pages…` : 'Save the text of all pages…', icon: PE_ICONS.text, title: 'A text file (.txt), without comments and form entries', run: () => void peSaveText(pe, chosen.size > 1 ? ordered() : pe.pages.map((p) => p.id)) },
         null,
-        { label: 'Document properties…', title: 'Title, author, subject and keywords', run: () => pePropertiesDialog(pe, send) },
+        { label: 'Document properties…', disabled: !!pe.propertiesLocked, title: pe.propertiesLocked ?? 'Title, author, subject and keywords', run: () => pePropertiesDialog(pe, send) },
         { label: 'Flatten comments and form…', disabled: !!locked, title: locked ?? 'Makes them a part of the page', run: () => peFlattenDialog(pe, send) },
       ], { label: 'More page tools', cls: 'pe-menu', anchor: buttons.more });
     }, { 'aria-haspopup': 'menu', 'aria-expanded': 'false' }),
@@ -34143,11 +34156,17 @@ function peHeaderDialog(pe, chosen, send) {
     pages.setAttribute('aria-invalid', String(!ids()));
     ok.disabled = !ids() || mixed || texts.every((input) => !input.value.trim());
   };
-  /** What the pages have there now. */
+  /** @type {string[]} */
+  let filled = ['', '', ''];
+  /** What the pages have there now; a text that is typed already stays and goes to the other place. */
   const show = () => {
     const now = pe.pages.find((p) => p[side()] !== undefined)?.[side()];
-    const parts = now?.split('\t') ?? [];
-    texts.forEach((input, i) => (input.value = parts[i] ?? ''));
+    const typed = texts.some((input) => input.value.trim()) && texts.some((input, i) => input.value !== filled[i]);
+    if (!typed) {
+      const parts = now?.split('\t') ?? [];
+      texts.forEach((input, i) => (input.value = parts[i] ?? ''));
+      filled = texts.map((input) => input.value);
+    }
     ok.textContent = now === undefined ? 'Add' : 'Replace';
     remove.hidden = now === undefined;
     check();

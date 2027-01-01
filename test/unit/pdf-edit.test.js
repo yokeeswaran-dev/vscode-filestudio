@@ -1405,3 +1405,112 @@ test('pages that share content, resources and drawings: header and flatten on on
   assert.deepEqual((await pageText(bytes, 1)).map((t) => t.text), ['Shared', 'Head', 'Flat']);
   assert.deepEqual((await pageText(bytes, 2)).map((t) => t.text), ['Shared']);
 });
+
+test('a broken info dictionary or XML description locks only the properties; everything else can be edited, saved and split', async () => {
+  const good = F.write([...tree(), { dict: '/Type /Metadata /Subtype /XML', data: Buffer.from(packet('')) }, '<< /Title (Old) /Producer (P) >>', '<< /Type /Page /Parent 2 0 R >>'].with(1, '<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 /MediaBox [0 0 300 300] >>'), { trailer: '/Info 5 0 R' }).toString('latin1');
+  const files = { text: ['(Old) /Producer (P) >>', '(Old) /Producer (P) <<'], number: ['5 0 obj', '7 0 obj'], xml: ['4 0 obj', '8 0 obj'] };
+  for (const [what, [from, to]] of Object.entries(files)) {
+    assert.ok(good.includes(from), what);
+    const base = Buffer.from(good.replace(from, to), 'latin1');
+    const engine = await open(base);
+    const { properties, propertiesLocked, pages } = engine.model();
+    assert.deepEqual(properties, { title: '', author: '', subject: '', keywords: '' }, what);
+    assert.match(propertiesLocked, /errors/, what);
+    assert.throws(() => run(engine, { kind: 'setProperties', title: 'New' }), { code: 'blocked', message: propertiesLocked });
+    run(engine, { kind: 'addNote', page: pages[0].id, at: [50, 200], text: 'still works' });
+    assert.equal((await annots(await save(engine, base)))[0].contentsObj.str, 'still works', what);
+    assert.equal((await open(engine.read({ kind: 'extract', pages: [pages[0].id] }).data)).model().pages.length, 1, what);
+  }
+  assert.equal((await open(Buffer.from(good, 'latin1'))).model().propertiesLocked, undefined);
+});
+
+test('flatten: a field that shows only in print is not lost silently; a hidden one and an empty one are no problem', async () => {
+  const look = { dict: '/Type /XObject /Subtype /Form /BBox [0 0 80 20]', data: Buffer.from('0 0 80 20 re f') };
+  const form = (flags, more) => F.write([
+    '<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 300] >>', '<< /Type /Page /Parent 2 0 R /Annots [4 0 R] >>',
+    `<< /Type /Annot /Subtype /Widget /FT /Tx /T (stamp) /Rect [10 10 90 30] /F ${flags} ${more} >>`, look,
+  ]);
+  const flat = async (base) => {
+    const engine = await open(base);
+    run(engine, { kind: 'flatten', comments: false, fields: true });
+    return engine;
+  };
+  for (const more of ['/V (Paid) /AP << /N 5 0 R >>', '/V (Paid)', '/AP << /N 5 0 R >>']) await assert.rejects(flat(form(36, more)), { code: 'blocked', message: /“stamp” on page 1 shows only in print/ }, more);
+  for (const [flags, more] of [[36, ''], [2, '/V (x) /AP << /N 5 0 R >>'], [38, '/V (x)'], [32, '/V (x)']]) assert.deepEqual((await flat(form(flags, more))).model().contents, [], `${flags} ${more}`);
+});
+
+// 1 Cover -> page 1; 2 Secret -> page 2, below it 2.1 -> page 3 (bold, closed, with 2.1.1 -> page 4) and a web address; Part (goes nowhere) with 3 -> page 5; Gone.
+const book = (more = '') => F.write([
+  `<< /Type /Catalog /Pages 2 0 R /Outlines 20 0 R /Names << /Dests << /Names [(five) [7 0 R /XYZ 10 200 null]] >> >> ${more} >>`,
+  '<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R] /Count 5 /MediaBox [0 0 300 300] >>',
+  ...Array(5).fill('<< /Type /Page /Parent 2 0 R >>'), ...Array(12).fill('null'),
+  '<< /Type /Outlines /First 21 0 R /Last 28 0 R /Count 6 >>',
+  '<< /Title (Cover) /Parent 20 0 R /Next 22 0 R /Dest [3 0 R /Fit] >>',
+  '<< /Title (Secret) /Parent 20 0 R /Prev 21 0 R /Next 26 0 R /First 23 0 R /Last 25 0 R /Count 2 /A << /S /GoTo /D [4 0 R /Fit] >> >>',
+  '<< /Title (Inner) /Parent 22 0 R /Next 25 0 R /First 24 0 R /Last 24 0 R /Count -1 /F 2 /Dest [5 0 R /FitH 120] >>',
+  '<< /Title (Deep) /Parent 23 0 R /Dest [6 0 R /Fit] >>',
+  '<< /Title (Web) /Parent 22 0 R /Prev 23 0 R /A << /S /URI /URI (https://example.com/) >> >>',
+  '<< /Title (Part) /Parent 20 0 R /Prev 22 0 R /Next 28 0 R /First 27 0 R /Last 27 0 R /Count 1 >>',
+  '<< /Title (Five) /Parent 26 0 R /Dest (five) >>',
+  '<< /Title (Gone) /Parent 20 0 R /Prev 26 0 R /Dest (nowhere) >>',
+]);
+
+test('a new file with some pages: its bookmarks and page names come along, nothing of the other pages does', async () => {
+  const engine = await open(book('/PageLabels << /Nums [0 << /S /r >> 2 << /S /D /P (A-) /St 5 >>] >>'));
+  const ids = engine.model().pages.map((p) => p.id);
+  const part = async (...take) => {
+    const bytes = engine.read({ kind: 'extract', pages: take.map((n) => ids[n - 1]) }).data;
+    const { bookmarks, pages } = (await open(bytes)).model();
+    const at = (id) => pages.findIndex((p) => p.id === id) + 1;
+    assert.equal(await seen(bytes, async (doc) => JSON.stringify(await doc.getPageLabels())), JSON.stringify(pages.map((p) => p.label)));
+    return { bytes, names: pages.map((p) => p.label), marks: bookmarks.map((b) => [b.level, b.title, b.to ? at(b.to) : 0, ...(b.view ?? [])]), bookmarks };
+  };
+  const some = await part(3, 4, 5);
+  assert.deepEqual(some.marks, [[0, 'Inner', 1, 'FitH', 120], [1, 'Deep', 2, 'Fit'], [0, 'Part', 0], [1, 'Five', 3, 'XYZ', 10, 200, null]]);
+  assert.deepEqual([some.bookmarks[0].bold, some.bookmarks[0].closed], [true, true]);
+  assert.deepEqual(some.names, ['A-5', 'A-6', 'A-7']);
+  assert.ok(!/Secret|Cover|Web|example|Gone/.test(Buffer.from(some.bytes).toString('latin1')));
+  const outline = await seen(some.bytes, (doc) => doc.getOutline());
+  assert.deepEqual(outline.map((m) => [m.title, m.count, m.items.map((i) => i.title)]), [['Inner', -1, ['Deep']], ['Part', 1, ['Five']]]);
+  const first = await part(2, 4);
+  assert.deepEqual([first.marks, first.names], [[[0, 'Secret', 1, 'Fit'], [1, 'Deep', 2, 'Fit']], ['ii', 'A-6']]);
+  // Edited, not saved yet: the new file has the state on the screen.
+  run(engine, { kind: 'movePages', pages: [ids[4]], before: ids[0] });
+  run(engine, { kind: 'addBookmark', title: 'Mine', page: ids[4], at: [0, 300], parent: null, before: null });
+  const moved = await part(5, 1);
+  assert.deepEqual([moved.marks.map((m) => m.slice(0, 3)), moved.names], [[[0, 'Cover', 2], [0, 'Part', 0], [1, 'Five', 1], [0, 'Mine', 1]], ['A-7', 'i']]);
+});
+
+test('a new file with some pages: no bookmarks or names where there are none; wrong bookmarks do not stop it', async () => {
+  const plain = await open(F.write(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 300 300] >>', '<< /Type /Page /Parent 2 0 R >>', '<< /Type /Page /Parent 2 0 R >>']));
+  assert.ok(!/Outlines|PageLabels/.test(Buffer.from(plain.read({ kind: 'extract', pages: ['3R'] }).data).toString('latin1')));
+  const wrong = await open(Buffer.from(book().toString('latin1').replace('/Prev 21 0 R /Next 26 0 R', '/Prev 21 0 R /Next 21 0 R'), 'latin1'));
+  assert.match(wrong.model().bookmarksLocked, /errors/);
+  assert.deepEqual((await open(wrong.read({ kind: 'extract', pages: ['3R'] }).data)).model().bookmarks, []);
+  // 20,000 bookmarks, 200 files: the same list is read for each of them.
+  const count = 20_000;
+  const many = await open(F.write([
+    '<< /Type /Catalog /Pages 2 0 R /Outlines 203 0 R >>', `<< /Type /Pages /Kids [${Array.from({ length: 200 }, (_, i) => `${i + 3} 0 R`).join(' ')}] /Count 200 /MediaBox [0 0 300 300] >>`,
+    ...Array(200).fill('<< /Type /Page /Parent 2 0 R >>'), `<< /First 204 0 R /Last ${203 + count} 0 R /Count ${count} >>`,
+    ...Array.from({ length: count }, (_, i) => `<< /Title (Mark ${i}) /Parent 203 0 R ${i ? `/Prev ${203 + i} 0 R` : ''} ${i < count - 1 ? `/Next ${205 + i} 0 R` : ''} /Dest [${3 + (i % 200)} 0 R /Fit] >>`),
+  ]));
+  const start = performance.now();
+  for (let i = 0; i < 200; i++) many.read({ kind: 'extract', pages: [`${i + 3}R`] });
+  const time = performance.now() - start;
+  assert.ok(time < 20_000, `${time} ms`);
+});
+
+test('the name on a note made here can be changed, not the one on a note of another program', async () => {
+  const base = F.rich();
+  const engine = await open(base);
+  const page = engine.model().pages[1].id;
+  const find = (text) => engine.model().contents.flatMap((c) => c.annots).find((a) => a.text === text);
+  run(engine, { kind: 'addNote', page, at: [50, 700], text: 'mine', author: 'Asha' });
+  run(engine, { kind: 'changeAnnot', id: find('mine').id, author: 'Boss' });
+  assert.equal(find('mine').author, 'Boss');
+  assert.equal((await annots(await save(engine, base), 2)).find((a) => a.contentsObj.str === 'mine').titleObj.str, 'Boss');
+  run(engine, { kind: 'changeAnnot', id: find('mine').id, author: '' });
+  assert.equal(find('mine').author, undefined);
+  assert.throws(() => run(engine, { kind: 'changeAnnot', id: find('An old note').id, author: 'Boss' }), { code: 'blocked' });
+  assert.throws(() => run(engine, { kind: 'changeAnnot', id: find('mine').id, author: 'x'.repeat(201) }), { code: 'invalid' });
+});

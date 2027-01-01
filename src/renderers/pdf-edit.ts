@@ -1040,7 +1040,9 @@ export interface PdfEditModel {
   /** Why the bookmarks cannot be changed. */
   bookmarksLocked?: string;
   properties: PdfProperties;
-  /** The user's name on this computer, for answers to comments. */
+  /** Why the properties cannot be changed. */
+  propertiesLocked?: string;
+  /** The user's name on this computer, for notes and answers. */
   author: string;
   /** Names of the form fields a script of the form calculates. FileStudio does not run scripts: they keep their old value. */
   calculated?: string[];
@@ -2489,6 +2491,10 @@ function changeAnnot(change: Change, op: PdfOp & { kind: 'changeAnnot' }): void 
   const set: Record<string, Obj | undefined> = {};
   let look: Stream | undefined;
   if (newText) Object.assign(set, { Contents: encodeText(text!), RC: undefined });
+  if (needs('text', op.author)) {
+    if (!info.own || info.type !== 'note') return blocked('This comment was made by another program. FileStudio does not change the name on it.');
+    if (op.author !== (info.author ?? '')) set.T = op.author ? encodeText(op.author) : undefined;
+  }
 
   if (info.type === 'text') {
     const next = {
@@ -2643,16 +2649,21 @@ function keepLabels(change: Change, move: () => void): void {
   move();
   change.pagesChanged = true;
   if (!labels) return;
+  const names = change.view.pages().map((page, i) => labels.get(page.num) ?? { style: 'D', prefix: '', value: i + 1 });
+  change.edit(change.view.root().num, { PageLabels: labelTree(names) });
+}
+
+/** The page labels as the file stores them: where a new row of names starts. */
+function labelTree(names: { style?: string; prefix: string; value: number }[]): Dict {
   const nums: Obj[] = [];
-  let last: { style?: string; prefix: string; value: number } | undefined;
-  change.view.pages().forEach((page, i) => {
-    const label = labels.get(page.num) ?? { style: 'D', prefix: '', value: i + 1 };
+  let last: (typeof names)[number] | undefined;
+  names.forEach((label, i) => {
     if (!last || last.style !== label.style || last.prefix !== label.prefix || (label.style !== undefined && last.value + 1 !== label.value)) {
       nums.push(i, dict({ S: label.style === undefined ? undefined : name(label.style), P: label.prefix ? encodeText(label.prefix) : undefined, St: label.value === 1 ? undefined : label.value }));
     }
     last = label;
   });
-  change.edit(change.view.root().num, { PageLabels: dict({ Nums: nums }) });
+  return dict({ Nums: nums });
 }
 
 /** Sets /Count of every page tree node to the real number of pages. */
@@ -3341,6 +3352,11 @@ function lookPlace(view: View, look: Dict, rect: PdfRect): number[] {
   return [w, 0, 0, h, rect[0] - x1 * w, rect[1] - y1 * h];
 }
 
+function hasValue(view: View, field: number): boolean {
+  const value = fieldValue(view, field, 'V');
+  return !(value === null || isName(value, 'Off') || (value instanceof Str && !decodeText(value)) || (Array.isArray(value) && !value.length));
+}
+
 /** The drawings of comments and fields are placed by the page itself; the comments and fields go. Refused when a page would look different. */
 function flatten(change: Change, op: PdfOp & { kind: 'flatten' }): void {
   const { view } = change;
@@ -3356,8 +3372,15 @@ function flatten(change: Change, op: PdfOp & { kind: 'flatten' }): void {
     for (const item of view.list(view.dict(view.object(page.num))?.raw('Annots'))) {
       const a = view.dict(item);
       const rect = view.rect(a?.raw('Rect'));
-      if (!a || !rect || view.number(a.raw('F'), 0) & 34) continue; // (hidden, as in isHidden)
+      if (!a || !rect) continue;
       const field = isName(view.at(a, 'Subtype'), 'Widget');
+      const flags = view.number(a.raw('F'), 0);
+      if (flags & 34) { // (hidden, as in isHidden)
+        // Not on the screen, but on paper: nobody would see that it goes.
+        const node = field && op.fields && (flags & 6) === 4 && item instanceof Ref ? fieldOf(view, item.num) : null;
+        if (node && (lookOf(view, a) || hasValue(view, node.num))) return blocked(`The field “${fieldName(view, node.num)}” on page ${i + 1} shows only in print, so it would be lost. FileStudio cannot flatten this form.`);
+        continue;
+      }
       if (!(item instanceof Ref)) {
         if (field && op.fields) return blocked(`Page ${i + 1} has a form field in a form FileStudio does not know. It cannot flatten it.`);
         if (lookOf(view, a) || !['Link', 'Popup'].some((kind) => isName(view.at(a, 'Subtype'), kind))) left.push(rect);
@@ -3376,9 +3399,7 @@ function flatten(change: Change, op: PdfOp & { kind: 'flatten' }): void {
         if (!field) return blocked(`A comment on page ${i + 1} has no picture in the file, so it would be lost. Change its colour or its size, then flatten.`);
         if (isName(view.at(a, 'AS'), 'Off') && view.at(view.dict(a.raw('AP')), 'N') instanceof Dict) continue; // (a box that is off often has no picture)
         const node = fieldOf(view, id);
-        const value = node ? fieldValue(view, node.num, 'V') : null;
-        const empty = value === null || isName(value, 'Off') || (value instanceof Str && !decodeText(value)) || (Array.isArray(value) && !value.length);
-        if (node && !empty) return blocked(`The field “${fieldName(view, node.num)}” on page ${i + 1} has a value, but the file has no picture of it. Fill the field in again, then flatten.`);
+        if (node && hasValue(view, node.num)) return blocked(`The field “${fieldName(view, node.num)}” on page ${i + 1} has a value, but the file has no picture of it. Fill the field in again, then flatten.`);
         continue;
       }
       if (a.has('OC')) return blocked(`Page ${i + 1} has a field or comment on a layer that can be switched off. FileStudio cannot flatten it.`);
@@ -3432,7 +3453,7 @@ function copyLoose(from: View, value: Obj, sink: Sink): Obj {
   return copy(value);
 }
 
-/** A new PDF with only these pages: nothing of the other pages is in it. Bookmarks and page labels stay behind. */
+/** A new PDF with only these pages, their bookmarks and their labels: nothing of the other pages is in it. */
 function extractPages(view: View, ids: string[]): Uint8Array {
   checkPages(view);
   const wanted = new Set(pagesOf(view, ids).map((page) => page.num));
@@ -3454,8 +3475,16 @@ function extractPages(view: View, ids: string[]): Uint8Array {
   const da = view.at(view.dict(old.raw('AcroForm')), 'DA');
   const more = catalogWith(null, dict({}), view, copied, (value) => copyLoose(view, value, sink));
   if (more.AcroForm instanceof Dict && da !== null) more.AcroForm = more.AcroForm.with({ DA: da });
+  const marks = copyMarks({ add: (value) => refOf(objects.push(value)) }, view, new Map(pages.map((page, i) => [page.num, copied.pages[i]])), true);
+  if (marks.length) {
+    const list = refOf(objects.push(dict({ Type: name('Outlines') })));
+    for (const [id, links] of markLinks(view, marks, list.num, refOf)) objects[id - 1] = (objects[id - 1] as Dict).with(links);
+    more.Outlines = list;
+  }
+  const labels = readLabels(view);
+  if (labels) more.PageLabels = labelTree(pages.map((page) => labels.get(page.num)!));
   objects[0] = dict({ Type: name('Catalog'), Pages: refOf(2), ...keep, ...more });
-  const title = view.at(view.dict(view.info()), 'Title');
+  const title = propertyModel(view).propertiesLocked ? null : view.at(view.dict(view.info()), 'Title');
   const head = latin1('%PDF-1.7\n%\xe2\xe3\xcf\xd3\n');
   if (title instanceof Str) objects.push(dict({ Title: title }));
   const body = writeObjects(
@@ -3573,15 +3602,15 @@ function bookmarkModel(view: View): Pick<PdfEditModel, 'bookmarks' | 'bookmarksL
 }
 
 /** What ties every bookmark (and the root) to the others. */
-function markLinks(view: View, top: Mark[], root: number): Map<number, Record<string, Obj | undefined>> {
+function markLinks(view: View, top: Mark[], root: number, refTo = (num_: number): Ref => view.ref(num_)): Map<number, Record<string, Obj | undefined>> {
   const out = new Map<number, Record<string, Obj | undefined>>();
-  const ref = (mark: Mark | undefined): Obj | undefined => mark && view.ref(mark.num);
+  const ref = (mark: Mark | undefined): Obj | undefined => mark && refTo(mark.num);
   /** The number of bookmarks that show when the one above is open. */
   const walk = (marks: Mark[], parent: number): number =>
     marks.reduce((sum, mark, i) => {
       const below = walk(mark.kids, mark.num);
       const closed = isClosed(view, mark);
-      out.set(mark.num, { Parent: view.ref(parent), Prev: ref(marks[i - 1]), Next: ref(marks[i + 1]), First: ref(mark.kids[0]), Last: ref(mark.kids.at(-1)), Count: mark.kids.length ? (closed ? -below : below) : undefined });
+      out.set(mark.num, { Parent: refTo(parent), Prev: ref(marks[i - 1]), Next: ref(marks[i + 1]), First: ref(mark.kids[0]), Last: ref(mark.kids.at(-1)), Count: mark.kids.length ? (closed ? -below : below) : undefined });
       return sum + 1 + (closed ? 0 : below);
     }, 0);
   const count = walk(top, root);
@@ -3617,7 +3646,7 @@ function editMarks(change: Change, work: (top: Mark[]) => void): void {
   change.bookmarksChanged = true;
 }
 
-function newMark(change: Change, entries: Record<string, Obj | undefined>, kids: Mark[] = []): Mark {
+function newMark(change: Pick<Change, 'add'>, entries: Record<string, Obj | undefined>, kids: Mark[] = []): Mark {
   const value = dict(entries);
   return { num: change.add(value).num, dict: value, kids };
 }
@@ -3675,8 +3704,11 @@ function moveBookmark(change: Change, op: PdfOp & { kind: 'moveBookmark' }): voi
 }
 const allMarks = (marks: Mark[]): number[] => marks.flatMap((mark) => [mark.num, ...allMarks(mark.kids)]);
 
-/** The bookmarks of another file whose pages are here now. Actions other than a jump or an address stay behind. */
-function copyMarks(change: Change, from: View, pages: ReadonlyMap<number, Ref>): Mark[] {
+/**
+ * The bookmarks of another file whose pages are here now. Actions other than a jump or an address stay behind.
+ * `part`: only those of these pages (what stands below a left out one moves up), and the headings above them that go nowhere.
+ */
+function copyMarks(change: Pick<Change, 'add'>, from: View, pages: ReadonlyMap<number, Ref>, part = false): Mark[] {
   let top: Mark[];
   try {
     top = readMarks(from);
@@ -3687,11 +3719,12 @@ function copyMarks(change: Change, from: View, pages: ReadonlyMap<number, Ref>):
   const order = from.pages();
   const find = destinations(from);
   const copy = (marks: Mark[]): Mark[] =>
-    marks.map((mark) => {
+    marks.flatMap((mark) => {
       const { page, place, href } = markTarget(from, mark.dict, find, order);
       const to = page === undefined ? undefined : pages.get(page);
-      const color = from.numbers(mark.dict.raw('C'));
       const kids = copy(mark.kids);
+      if (part && !to && (!kids.length || mark.dict.has('Dest') || isName(from.at(from.dict(mark.dict.raw('A')), 'S'), 'GoTo'))) return kids;
+      const color = from.numbers(mark.dict.raw('C'));
       return newMark(change, {
         Title: encodeText(decodeText(from.at(mark.dict, 'Title'))), F: from.number(mark.dict.raw('F'), 0) || undefined, C: color ?? undefined, Count: kids.length && isClosed(from, mark) ? -1 : undefined,
         Dest: to && [to, ...place!.map((v) => (v instanceof Name || typeof v === 'number' ? v : null))], A: href === undefined ? undefined : dict({ S: name('URI'), URI: new Str(href) }),
@@ -3924,6 +3957,16 @@ function readProperties(view: View): PdfProperties {
   return { title: read('title'), author: read('author'), subject: read('subject'), keywords: read('keywords') };
 }
 
+/** The properties for the page; with errors in them, only they are locked. */
+function propertyModel(view: View): Pick<PdfEditModel, 'properties' | 'propertiesLocked'> {
+  try {
+    return { properties: readProperties(view) };
+  } catch (err) {
+    if (!(err instanceof Damaged)) throw err;
+    return { properties: { title: '', author: '', subject: '', keywords: '' }, propertiesLocked: 'The properties of this PDF have errors. FileStudio does not change them.' };
+  }
+}
+
 /** The description with other values for these properties. */
 function changeXmp(text: string, values: Partial<PdfProperties>): string {
   const [rdf] = prefixesOf(text, NS_RDF);
@@ -3956,7 +3999,8 @@ function changeXmp(text: string, values: Partial<PdfProperties>): string {
 
 function setProperties(change: Change, op: PdfOp & { kind: 'setProperties' }): void {
   const { view } = change;
-  const now = readProperties(view);
+  const { properties: now, propertiesLocked } = propertyModel(view);
+  if (propertiesLocked) return blocked(propertiesLocked);
   const keys = PROPERTY_KEYS.filter((key) => op[key] !== undefined && op[key] !== now[key]);
   if (!keys.length) return;
   const xmp = readXmp(view);
@@ -4092,7 +4136,7 @@ function parseOp(raw: Raw): PdfOp {
       return { kind, page: idText(raw.page), rect: rectOf(raw.rect), ...optional(raw, { quads: quadsOf, ...TARGET, ...STAMP }) };
     case 'changeAnnot':
       if (raw.href !== undefined && raw.to !== undefined) return invalid();
-      return { kind, id: idText(raw.id), ...optional(raw, { text: noteText, color: colorOf, opacity: opacityOf, width: widthOf, rect: rectOf, points: pointsOf, fill: fillOf, ...TARGET, picture: pictureOf, ...STYLE, date: STAMP.date }) };
+      return { kind, id: idText(raw.id), ...optional(raw, { text: noteText, color: colorOf, opacity: opacityOf, width: widthOf, rect: rectOf, points: pointsOf, fill: fillOf, ...TARGET, picture: pictureOf, ...STYLE, ...STAMP }) };
     case 'moveAnnots':
       return { kind, ids: idList(raw.ids), dx: place(raw.dx), dy: place(raw.dy) };
     case 'deleteAnnots':
@@ -4354,7 +4398,7 @@ function checkBuilt(view: View, bytes: Uint8Array, onYield?: () => void): void {
   onYield?.();
   if (JSON.stringify(readContents(after)) !== JSON.stringify(readContents(view))) fail('its comments or form');
   if (JSON.stringify(bookmarkModel(after)) !== JSON.stringify(bookmarkModel(view))) fail('its bookmarks');
-  if (JSON.stringify(readProperties(after)) !== JSON.stringify(readProperties(view))) fail('its properties');
+  if (JSON.stringify(propertyModel(after)) !== JSON.stringify(propertyModel(view))) fail('its properties');
 }
 
 // ===== ENGINE =====
@@ -4438,7 +4482,7 @@ class PdfEngine implements EditEngine<PdfOp, PdfChange> {
     const xfa = xfaReason(view);
     const sums = calculated(view);
     this.id ??= createHash('sha256').update(this.file.buf).digest('hex');
-    return { file: { size: this.file.buf.length, id: this.id }, pages: pageInfos(view), contents: readContents(view), ...bookmarkModel(view), properties: readProperties(view), author: userName(), ...(sums.length ? { calculated: sums } : {}), ...(xfa ? { formLocked: xfa, pagesLocked: xfa } : {}) };
+    return { file: { size: this.file.buf.length, id: this.id }, pages: pageInfos(view), contents: readContents(view), ...bookmarkModel(view), ...propertyModel(view), author: userName(), ...(sums.length ? { calculated: sums } : {}), ...(xfa ? { formLocked: xfa, pagesLocked: xfa } : {}) };
   }
 
   /**

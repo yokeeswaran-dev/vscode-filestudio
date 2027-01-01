@@ -1644,6 +1644,37 @@ H.suite('pdf editing', ({ test }) => {
     assert.deepEqual(host.refused, []);
   }));
 
+  test('F20 header and footer: a typed text stays when the place is changed', edited('place.pdf', {}, async (view, host) => {
+    const open = async () => {
+      await pageTool(view, 'More');
+      await view.eval(() => [...document.querySelectorAll('.pe-menu [role="menuitem"]')].find((b) => b.textContent.includes('Header')).click());
+      await view.page.waitForSelector('.pe-dialog');
+    };
+    const lines = () => view.eval(() => ['Left', 'Centre', 'Right'].map((l) => document.querySelector(`.pe-dialog [aria-label="${l}"]`).value));
+    const place = (v) => view.page.select('.pe-dialog [aria-label="Place"]', v);
+    const button = () => text(view, '.pe-dialog-buttons .fv-btn');
+    await openPages(view);
+    await open();
+    await fill(view, '.pe-dialog [aria-label="Left"]', 'Draft 3');
+    await place('footer');
+    assert.deepEqual(await lines(), ['Draft 3', '', '']);
+    await okay(view);
+    await sent(view, 1);
+    assert.deepEqual(host.ops.map((op) => [op.where, op.texts]), [['footer', ['Draft 3', '', '']]]);
+    // Nothing typed: the dialog shows what stands at each place.
+    await open();
+    assert.deepEqual([await lines(), await button()], [['', '', ''], 'Add']);
+    await place('footer');
+    assert.deepEqual([await lines(), await button()], [['Draft 3', '', ''], 'Replace']);
+    await place('header');
+    assert.deepEqual(await lines(), ['', '', '']);
+    await fill(view, '.pe-dialog [aria-label="Centre"]', 'Top');
+    await place('footer');
+    assert.deepEqual([await lines(), await button()], [['', 'Top', ''], 'Replace']);
+    await place('header');
+    assert.deepEqual([await lines(), await button()], [['', 'Top', ''], 'Add']);
+  }));
+
   test('F22 document properties: seen, changed, saved, undone', edited('props.pdf', {}, async (view, host) => {
     const before = await host.bytes();
     const open = async () => {
@@ -1670,6 +1701,65 @@ H.suite('pdf editing', ({ test }) => {
     await undoAll(view, host, before);
     await open();
     assert.deepEqual(await values(), ['', '', '', '']);
+  }));
+
+  test('F22 document properties: a file with errors in them can be edited, only this menu entry is off', edited('broken-info.pdf', {}, async (view, host) => {
+    await openPages(view);
+    await pageTool(view, 'More');
+    const [off, why] = await view.eval(() => { const b = [...document.querySelectorAll('.pe-menu [role="menuitem"]')].find((x) => x.textContent.includes('properties')); return [b.disabled || b.getAttribute('aria-disabled') === 'true', b.title]; });
+    assert.equal(off, true);
+    assert.match(why, /properties of this PDF have errors/);
+    await view.page.keyboard.press('Escape');
+    await view.page.focus('.pdf-container');
+    await press(view, 'n');
+    await view.page.keyboard.press('Enter');
+    await view.page.waitForSelector('.pe-note');
+    await view.page.keyboard.type('works');
+    await view.page.keyboard.press('Escape');
+    await sent(view, 1);
+    assert.equal(newOnes(host)[0].text, 'works');
+  }, () => Buffer.from(F.write(['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [4 0 R 5 0 R] /Count 2 /MediaBox [0 0 612 792] >>', '<< /Title (Old) >>', ...Array(2).fill('<< /Type /Page /Parent 2 0 R >>')], { trailer: '/Info 3 0 R' }).toString('latin1').replace('(Old) >>', '(Old) <<'), 'latin1')));
+
+  test('a new note has the name of its writer: proposed, changed, kept for the next one, changed after an Auto Save too', edited('name.pdf', {}, async (view, host) => {
+    const note = async (words, name, save) => {
+      await view.page.focus('.pdf-container');
+      await press(view, 'n');
+      await view.page.keyboard.press('Enter');
+      await view.page.waitForSelector('.pe-note');
+      const proposed = await view.eval(() => document.querySelector('.pe-note [aria-label="Your name"]').value);
+      await view.page.keyboard.type(words);
+      if (save) {
+        await view.push({ type: 'flushRequest', id: 7 });
+        await view.settle();
+        assert.equal(newOnes(host).at(-1).text, words);
+      }
+      if (name) {
+        await view.page.keyboard.press('Tab');
+        await view.page.keyboard.down('Control');
+        await view.page.keyboard.press('a');
+        await view.page.keyboard.up('Control');
+        await view.page.keyboard.type(name);
+      }
+      const n = host.ops.length;
+      await view.eval(() => [...document.querySelectorAll('.pe-note button')].find((b) => b.textContent === 'Done').click());
+      await view.page.waitForFunction(() => !document.querySelector('.pe-note'));
+      if (!save || name) await view.page.waitForFunction((k) => window.__posted.filter((m) => m.type === 'edit').length > k, {}, n);
+      await drawn(view);
+      return proposed;
+    };
+    const { author } = host.engine.model();
+    assert.equal(await note('one'), author);
+    await note('two', 'Boss');
+    assert.equal(await note('three', 'Asha', true), 'Boss');
+    assert.deepEqual(newOnes(host).map((a) => [a.text, a.author]), [['one', author || undefined], ['two', 'Boss'], ['three', 'Asha']]);
+    // An old note: its name is shown, there is no field for it.
+    const three = newOnes(host).find((a) => a.text === 'three');
+    await view.page.focus(`.pe-annot[data-id="${three.id}"]`);
+    await view.page.keyboard.press('Enter');
+    await view.page.keyboard.press('Enter');
+    await view.page.waitForSelector('.pe-note');
+    assert.equal(await view.eval(() => document.querySelector('.pe-note [aria-label="Your name"]')), null);
+    assert.match(await text(view, '.pe-note-about'), /Asha/);
   }));
 
   test('F22 document properties: a value of several lines stays as it is when another one is changed', edited('lines.pdf', {}, async (view, host) => {
