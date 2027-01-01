@@ -472,7 +472,8 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   - `SUBTOTAL` and `AGGREGATE` do not follow the column filter of FileStudio (it is only in your view).
   - Array formulas over several cells, spilled results, data tables and the formulas that use them keep their old result. Formulas
     with other workbooks keep it too.
-  - Formulas with references to tables (`Table1[Price]`) are calculated, but you cannot type such a reference.
+  - Formulas with references to tables (`Table1[Price]`) are calculated, but you cannot type such a reference. Not
+    calculated: columns whose name starts with `@`, and two references joined by `:` or a space.
   - `NOW`, `TODAY`, `RAND` and `RANDBETWEEN` get a new result only when their formula, or a cell it uses, changes, or when
     the whole workbook is calculated.
   - A circular reference is named in the status bar, and its cells keep their old values. FileStudio does not repeat the
@@ -520,7 +521,8 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   In a workbook with shapes, rows and columns cannot be inserted, deleted or sorted, and sheets cannot be renamed, deleted or duplicated.
 - In `.xlsx`, a copied **chart or picture** can be pasted only in the tab it was copied in. Only PNG, JPEG and GIF pictures can be copied,
   without their borders and effects. Charts of pivot tables cannot be copied.
-- In `.xlsx`, **Remove duplicate rows** works on the selected rows or the whole sheet. Upper and lower case count as equal. It is refused,
+- In `.xlsx`, **Remove duplicate rows** works on the selected rows or the whole sheet. Upper and lower case count as equal,
+  numbers that are shown in another way (`1` and `100%`) count as different. It is refused,
   with the reason, for merged cells, tables, hidden rows, a note on a duplicate row, different borders, results that are not sure, and
   data beside the selection. **Paste transposed** pastes values, not formulas, and not cut cells. **Change text** leaves formulas and
   numbers as they are, and refuses text with mixed formatting.
