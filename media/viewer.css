@@ -6708,7 +6708,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .docx-outline .pdf-o
   max-height: 180px;
   overflow-y: auto;
 }
-.docx-mark {
+.docx-marks .docx-mark {
   display: flex;
   align-items: center;
 }

@@ -28941,6 +28941,8 @@ function dxOnBeforeInput(e) {
     else if (e.inputType === 'deleteContentBackward') dx.early = [...dx.early].slice(0, -1).join('');
     return;
   }
+  // (an input method leaves steps in the browser's own list: Ctrl+Z in an empty field would go on here)
+  if (e.inputType.startsWith('history') && (dx.dialog ?? dx.find)?.el.contains(document.activeElement)) return;
   switch (e.inputType) {
     case 'insertText':
       return dxDo(() => dxReplace(dxClean(e.data ?? '')));
@@ -30560,7 +30562,8 @@ function dxLinkDialog() {
     const heads = dxHeadings().filter((x) => !x.el.closest('[data-locked]'));
     const name = look.link?.startsWith('#') ? look.link.slice(1) : '';
     const goal = name && !marks.some((m) => m.name === name) ? (await dxRead({ kind: 'bookmark', name }))?.p : null;
-    const place = !name ? '' : marks.some((m) => m.name === name) ? `#${name}` : heads.some((x) => x.id === goal) ? String(goal) : '';
+    // (an address is typed already: it takes the place of the old one)
+    const place = !name || /^[^\x01\x02]/.test(dx.early ?? '') ? '' : marks.some((m) => m.name === name) ? `#${name}` : heads.some((x) => x.id === goal) ? String(goal) : '';
     const { fields } = dxDialog(
       look.link ? 'Change the link' : 'Insert a link',
       [

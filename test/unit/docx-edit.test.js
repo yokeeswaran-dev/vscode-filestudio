@@ -2131,3 +2131,79 @@ test('page setup: refused with a reason where the settings cannot be read', asyn
   await assert.rejects(own.do({ kind: 'pageSetup', at: x, all: false, set: { left: 50 } }), /columns/);
   await own.do({ kind: 'pageSetup', at: x, all: false, set: { top: 50 } });
 });
+
+// ----- review of round 11: bookmarks in unusual places, names of other programs -----
+
+const ROW = (x, more = '') => `<w:tr>${more}${cell(p(t(x)))}</w:tr>`;
+const ROWS = (inner) => `<w:tbl><w:tblPr><w:tblW w:w="0" w:type="auto"/></w:tblPr><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid>${inner}</w:tbl>`;
+const BM = (name, id = 5) => `<w:bookmarkStart w:id="${id}" w:name="${name}"/>`;
+const BM_END = (id = 5) => `<w:bookmarkEnd w:id="${id}"/>`;
+
+test('bookmarks: one between the rows or cells of a table is listed and found', async () => {
+  for (const tbl of [ROWS(ROW('r1') + BM('rows') + ROW('r2') + BM_END() + ROW('r3')), ROWS(ROW('r1') + ROW('r2', BM('rows')) + BM_END() + ROW('r3'))]) {
+    const s = session(await open({ body: p(t('x')) + tbl + p(t('end')) }));
+    const place = at(s.engine, 'r2').from;
+    assert.deepEqual(s.view.bookmarks, [{ name: 'rows', p: place.p }]);
+    assert.deepEqual(await s.engine.read({ kind: 'bookmark', name: 'rows' }), place);
+    await s.do({ kind: 'bookmarkDelete', name: 'rows' });
+    assert.deepEqual(s.view.bookmarks, []);
+    assert.doesNotMatch(await s.xml(), /w:bookmark/);
+  }
+});
+
+test('tables: a part with one end of a bookmark between its rows, cells or paragraphs is not deleted; the file can be saved', async () => {
+  const end = p(BM_END() + t('end'));
+  const cases = [
+    ['tableDelete', p(t('x')) + ROWS(ROW('r1') + BM('half') + ROW('r2')) + end],
+    ['rowDelete', p(t('x')) + ROWS(ROW('r1', BM('half')) + ROW('r2')) + end],
+    ['rowDelete', p(t('x')) + ROWS(`<w:tr>${cell(BM('half') + p(t('r1')))}</w:tr>` + ROW('r2')) + end],
+    ['colDelete', p(t('x')) + ROWS(`<w:tr>${cell(BM('half') + p(t('r1')))}${cell(p(t('b')))}</w:tr>`).replace('<w:gridCol w:w="2000"/>', '$&$&') + end],
+  ];
+  for (const [what, body] of cases) {
+    const s = session(await open({ body }));
+    await assert.rejects(s.do({ kind: 'tableEdit', cell: cells(s.engine)[0], what }), /ends in another place/, what);
+    assert.equal((await save(s.engine)).parts.changed.length, 0);
+  }
+  // A whole one goes with its rows.
+  const s = session(await open({ body: p(t('x')) + ROWS(ROW('r1') + BM('whole') + ROW('r2') + BM_END()) + p(t('end')) }));
+  await s.do({ kind: 'tableEdit', cell: cells(s.engine)[0], what: 'tableDelete' });
+  assert.doesNotMatch(await s.xml(), /w:bookmark/);
+});
+
+test('bookmarks: one in a text box is listed once; there and between the lines of a content control it is not deleted here', async () => {
+  const box = (await unzip(await makeDocx()))['word/document.xml'].toString().match(/<w:r><mc:AlternateContent>.*?<\/mc:AlternateContent><\/w:r>/s)[0].replaceAll(`${t('Text in a box')}</w:p>`, `${BM('boxed')}${t('Text in a box')}${BM_END()}</w:p>`);
+  const cases = [['boxed', p(t('a') + box)], ['held', `<w:sdt><w:sdtPr><w:id w:val="5"/></w:sdtPr><w:sdtContent>${BM('held')}${p(t('Two'))}${BM_END()}</w:sdtContent></w:sdt>${p(t('x'))}`]];
+  for (const [name, body] of cases) {
+    const s = session(await open({ body }));
+    assert.deepEqual(marksIn(s), [name]);
+    await assert.rejects(s.do({ kind: 'bookmarkDelete', name }), /protected part/);
+    assert.equal((await save(s.engine)).parts.changed.length, 0);
+  }
+});
+
+test('links to a bookmark whose name has other characters (from another program)', async () => {
+  for (const name of ['my mark', 'x|y', 'a<b>&"c"', "o'n", 'a%20b', '100% \u00e9', 'a#b']) {
+    const s = session(await open({ body: p(BM(name.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;')) + t('there') + BM_END()) + p(t('go')) }));
+    const w = at(s.engine, 'go');
+    await s.do({ kind: 'link', from: w.from, to: w.to, url: `#${name}` });
+    await save(s.engine);
+    const { link } = await s.engine.read({ kind: 'state', from: w.from, to: w.to });
+    assert.equal(link, `#${name}`);
+    assert.deepEqual(await s.engine.read({ kind: 'bookmark', name: link.slice(1) }), at(s.engine, 'there').from);
+  }
+  const s = session(await open({ body: p(t('go')) }));
+  const w = at(s.engine, 'go');
+  for (const url of ['#', '##a', '#a\nb', 'https://a b', 'javascript:x#a b']) await assert.rejects(async () => s.do({ kind: 'link', from: w.from, to: w.to, url }), { code: 'invalid' }, url);
+});
+
+test('tracked changes: a bookmark that starts in new paragraphs and ends in or before a new table is complete after a reject', async () => {
+  const INS = 'w:author="Ann" w:date="2026-01-01T00:00:00Z"';
+  const added = `<w:rPr><w:ins w:id="900" ${INS}/></w:rPr>`;
+  const grid = ROWS(`<w:tr><w:trPr><w:ins w:id="901" ${INS}/></w:trPr>${cell(p(t('cell') + BM_END(6), added))}</w:tr>`);
+  for (const settings of ['', '<w:trackRevisions/>']) {
+    const s = session(await open({ settings, body: p(t('One')) + p(BM('a') + BM('b', 6) + `<w:ins w:id="902" ${INS}>${t('new')}</w:ins>`, added) + BM_END() + grid + p(t('end')) }));
+    await s.do({ kind: 'revision', what: 'reject' });
+    assert.match(await s.xml(), /One.*name="a".*name="b".*<w:bookmarkEnd w:id="5"\/>.*<w:bookmarkEnd w:id="6"\/>.*end/s);
+    assert.deepEqual(marksIn(s), ['a', 'b']);
+  }
+});

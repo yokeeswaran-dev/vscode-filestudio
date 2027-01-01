@@ -2102,4 +2102,106 @@ H.suite('Word editor', ({ test }) => {
       assert.match(await status(v), /unusual form\. Change them in Word/);
     });
   });
+
+  const SPACED = () => X.makeDocx({ body: p(t('go there')) + p(`<w:bookmarkStart w:id="5" w:name="my mark"/>${t('Here')}<w:bookmarkEnd w:id="5"/>`) });
+  test('bookmarks: one with a space in its name (from another program) can be linked and found', async (h) => {
+    await edit(h, SPACED, {}, async (v, host) => {
+      await caret(v, 'go', { all: true });
+      await press(v, 'Control+k');
+      await v.page.waitForSelector('.docx-dialog');
+      await choose(v, 'Or a place', 'Bookmark: my mark');
+      await button(v, 'Insert');
+      await calm(v);
+      assert.deepEqual(host.refused, []);
+      assert.match(await xml(host), /w:anchor="my mark"/);
+      assert.equal(await jump(v, 'go'), 'Here');
+      // Only the words of the link change; its place stays.
+      await caret(v, 'go', { all: true });
+      await press(v, 'Control+k');
+      await v.page.waitForSelector('.docx-dialog');
+      await fill(v, 'Text', 'went');
+      await button(v, 'Change');
+      await calm(v);
+      assert.match(await xml(host), /w:anchor="my mark"[^>]*>.*went/);
+    });
+  });
+
+  test('Ctrl+Z in a dialog never reaches the text: not after an input method, not from a button', async (h) => {
+    await edit(h, THREE, {}, async (v, host) => {
+      await caret(v, 'Alpha', { end: true });
+      const cdp = await v.page.createCDPSession();
+      for (const text of ['に', 'にほ']) await cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+      await cdp.send('Input.insertText', { text: '日本' });
+      await calm(v);
+      const was = await lines(v);
+      assert.match(was[0], /日本/);
+      await open(v, 'Bookmark');
+      for (let i = 0; i < 4; i++) await press(v, 'Control+z');
+      await v.page.keyboard.type('abc');
+      assert.equal(await valueOf(v, 'Name'), 'abc', 'the focus stays in the field');
+      await press(v, 'Tab');
+      for (let i = 0; i < 4; i++) await press(v, 'Control+z');
+      await press(v, 'Control+y');
+      await calm(v);
+      assert.deepEqual(await lines(v), was);
+      assert.deepEqual(host.commands, []);
+      await press(v, 'Escape');
+    });
+  });
+
+  test('a click beside the text after a selection puts the cursor there', async (h) => {
+    const many = () => X.makeDocx({ body: Array.from({ length: 80 }, (_, i) => p(t(`Line ${i}`))).join('') });
+    await edit(h, many, {}, async (v) => {
+      await caret(v, 'Line 40', { all: true });
+      const spot = (n, side) => v.page.evaluate((n, side) => {
+        const page = document.querySelector('.docx-edit-page').getBoundingClientRect();
+        const line = [...document.querySelectorAll('.docx-edit-page [data-n]')].find((el) => el.textContent === n).getBoundingClientRect();
+        return [side === 'in' ? page.left + 4 : page.left - 6, line.top + line.height / 2];
+      }, n, side);
+      const scroll = () => v.page.$eval('.docx-edit', (el) => el.scrollTop);
+      for (const [n, side, letter] of [['Line 42', 'in', 'a'], ['Line 38', 'out', 'b']]) {
+        await caret(v, 'Line 40', { all: true });
+        const top = await scroll();
+        await v.page.mouse.click(...(await spot(n, side)));
+        assert.equal(await scroll(), top, 'the page does not jump');
+        await v.page.keyboard.type(letter);
+        await calm(v);
+        assert.equal((await lines(v))[Number(n.slice(5))], letter + n, side);
+      }
+      // A selection made with the mouse that ends beside the text stays.
+      const [x, y] = await spot('Line 44', 'in');
+      const [, y2] = await spot('Line 45', 'in');
+      await v.page.mouse.move(x + 130, y);
+      await v.page.mouse.down();
+      await v.page.mouse.move(x, y2, { steps: 4 });
+      await v.page.mouse.up();
+      assert.equal(await v.page.evaluate(() => getSelection().isCollapsed), false);
+    });
+  });
+
+  test('tracked changes: the sign of a new paragraph stands in the line of its text', async (h) => {
+    const mark = '<w:rPr><w:ins w:id="900" w:author="Ann" w:date="2026-01-01T00:00:00Z"/></w:rPr>';
+    await edit(h, () => X.makeDocx({ settings: '<w:trackRevisions/>', body: p(t('One'), mark) + p(t('Two')) }), {}, async (v) => {
+      const [sign, one, two] = await v.page.evaluate((sel) => [`${sel} .docx-mark`, `${sel} [data-n]`, `${sel} [data-n]:nth-of-type(2)`].map((s) => document.querySelector(s).getBoundingClientRect().height), EDITOR);
+      assert.ok(Math.abs(one - two) < 2, `${one} and ${two} high`);
+      assert.ok(sign > 0);
+      assert.equal(await v.page.$eval(`${EDITOR} .docx-mark`, (el) => getComputedStyle(el).display), 'inline');
+    });
+  });
+
+  test('link dialog: an address typed before it opens replaces the place of the link', async (h) => {
+    const body = p(`<w:hyperlink w:anchor="spot">${t('go')}</w:hyperlink>`) + p(`<w:bookmarkStart w:id="5" w:name="spot"/>${t('Here')}<w:bookmarkEnd w:id="5"/>`);
+    await edit(h, () => X.makeDocx({ body }), { slow: 150 }, async (v, host) => {
+      await caret(v, 'go', { all: true });
+      await press(v, 'Control+k');
+      await v.page.keyboard.type('https://example.com');
+      await v.page.waitForSelector('.docx-dialog');
+      assert.equal(await valueOf(v, 'Address'), 'https://example.com');
+      assert.equal(await valueOf(v, 'Or a place'), '');
+      await press(v, 'Enter');
+      await calm(v);
+      assert.match(await xml(host, 'word/_rels/document.xml.rels'), /Target="https:\/\/example\.com"/);
+      assert.ok(!(await xml(host)).includes('w:anchor'));
+    });
+  });
 });

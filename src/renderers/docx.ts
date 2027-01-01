@@ -2197,7 +2197,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     for (const story of this.stories) {
       const counter = new ListCounter();
       let field = 0;
-      let marks: string[] = [];
+      const marks: string[] = [];
       const add = (el: XEl, kind: Ref['kind'], box: XEl, up: Ref | undefined, lock: string | undefined): Ref => {
         const ref: Ref = { el, kind, box, story, up, sub: [], lock, at: this.paras.length };
         this.refs.set(this.idOf(el), ref);
@@ -2213,8 +2213,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
             const ref = add(el, 'p', box, up, lock ?? (inField ? LOCKED_BLOCK : undefined));
             this.paras.push(ref);
             out.push(ref);
-            if (marks.length) ref.marks = marks;
-            marks = [];
+            if (marks.length) ref.marks = marks.splice(0);
             if (info.numId !== undefined) {
               ref.num = this.lists.get(info.numId)!;
               ref.label = counter.label(info.numId, ref.num, info.lvl);
@@ -2227,7 +2226,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
           } else if (el.n === 'w:tbl') {
             const table = add(el, 'tbl', box, up, lock);
             out.push(table);
-            this.walkTable(el, table, lock, add, walk);
+            this.walkTable(el, table, lock, add, walk, marks);
           } else if (el.n === 'w:sdt' || el.n === 'w:sdtContent' || el.n === 'w:customXml' || TRACK_RE.test(el.n)) walk(el, up, LOCKED_BLOCK, out);
           else if (el.n === 'w:altChunk' || el.n.startsWith('m:')) out.push(add(el, 'other', box, up, LOCKED_BLOCK));
           else if (el.n === 'w:bookmarkStart') marks.push(...bookmarksIn(el));
@@ -2241,11 +2240,12 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     }
   }
 
-  private walkTable(tbl: XEl, table: Ref, lock: string | undefined, add: (el: XEl, kind: Ref['kind'], box: XEl, up: Ref | undefined, lock: string | undefined) => Ref, walk: (box: XEl, up: Ref, lock: string | undefined, out: Ref[]) => void): void {
+  private walkTable(tbl: XEl, table: Ref, lock: string | undefined, add: (el: XEl, kind: Ref['kind'], box: XEl, up: Ref | undefined, lock: string | undefined) => Ref, walk: (box: XEl, up: Ref, lock: string | undefined, out: Ref[]) => void, marks: string[]): void {
     const rows = (box: XEl, inner: string | undefined): void => {
       for (const tr of kids(box)) {
         if (tr.n !== 'w:tr') {
           if (tr.n === 'w:sdt' || tr.n === 'w:sdtContent' || tr.n === 'w:customXml') rows(tr, LOCKED_BLOCK);
+          else if (tr.n === 'w:bookmarkStart') marks.push(...bookmarksIn(tr));
           continue;
         }
         const row = add(tr, 'tr', box, table, inner);
@@ -2257,6 +2257,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
               row.sub.push(cell);
               walk(tc, cell, innerCell, cell.sub);
             } else if (tc.n === 'w:sdt' || tc.n === 'w:sdtContent' || tc.n === 'w:customXml') cells(tc, LOCKED_BLOCK);
+            else if (tc.n === 'w:bookmarkStart') marks.push(...bookmarksIn(tc));
           }
         };
         cells(tr, inner);
@@ -2806,6 +2807,10 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   /** Refuses to remove whole blocks that hold protected content or one half of a pair of marks. */
   private assertRemovable(refs: readonly Ref[]): void {
     const pairs = new Map<string, number>();
+    const count = (n: XNode): void => {
+      const m = isEl(n) && /^(.*)(Start|End)$/.exec(n.n);
+      if (m) pairs.set(`${m[1]}:${attr(n as XEl, 'w:id')}`, (pairs.get(`${m[1]}:${attr(n as XEl, 'w:id')}`) ?? 0) + (m[2] === 'Start' ? 1 : -1));
+    };
     const look = (ref: Ref): void => {
       if (ref.lock) throw blocked(ref.lock);
       if (ref.kind === 'p') {
@@ -2813,13 +2818,9 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
         if (info.sect) throw blocked('The selection contains a section break. It holds the page settings, so FileStudio keeps it.');
         if (info.tracked && !this.track) throw blocked('The selection contains a tracked change. Accept or reject it first.');
         if (info.comments.length) throw blocked('The selection contains a comment that FileStudio keeps as it is.');
-        for (const s of this.drop(info.segs)) {
-          for (const n of s.n ?? []) {
-            const m = isEl(n) && /^(.*)(Start|End)$/.exec(n.n);
-            if (m) pairs.set(`${m[1]}:${attr(n as XEl, 'w:id')}`, (pairs.get(`${m[1]}:${attr(n as XEl, 'w:id')}`) ?? 0) + (m[2] === 'Start' ? 1 : -1));
-          }
-        }
+        for (const s of this.drop(info.segs)) s.n?.forEach(count);
       } else if (ref.kind === 'other') throw blocked(LOCKED_BLOCK);
+      else ref.el.k.forEach(count); // (Word puts marks between rows, cells and paragraphs too)
       ref.sub.forEach(look);
     };
     refs.forEach(look);
@@ -3572,7 +3573,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
 
     if (op.what === 'rowDelete') {
       if (table.sub.length === 1) return this.removeTable(table);
-      this.assertRemovable(row.sub.flatMap((c) => c.sub));
+      this.assertRemovable([row]);
       // The next row takes over a merged cell that starts in this row (its text goes with the row).
       for (const c of grid.rows[y]) {
         const below = c.merge === 'start' ? grid.rows[y + 1]?.find((d) => d.merge === 'more' && d.from === c.from) : undefined;
@@ -3595,7 +3596,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     if (!adding) {
       const dead = table.sub.flatMap((r, i) => r.sub.filter((_, x) => grid.rows[i][x].from >= edge && grid.rows[i][x].from + grid.rows[i][x].span <= edge + lost));
       if (table.sub.some((r) => r.sub.length > 0 && r.sub.every((c) => dead.includes(c)))) throw blocked('A row of this table would lose all its cells. Delete the row first.');
-      this.assertRemovable(dead.flatMap((c) => c.sub));
+      this.assertRemovable(dead);
     }
     const total = grid.widths.reduce((n, w) => n + w, 0);
     let widths = grid.widths.slice();
@@ -4196,13 +4197,13 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
     const without = (el: XEl, lock: boolean): XEl => {
       const k = el.k.flatMap((node): XNode[] => {
         if (!isEl(node)) return [node];
-        if (!isIt(node)) return [without(node, lock || node.n === 'w:sdt')];
+        if (!isIt(node)) return [without(node, lock || node.n === 'w:sdt' || node.n === 'mc:AlternateContent')];
         if (lock) throw blocked(locked);
         return [];
       });
       return k.length === el.k.length && k.every((x, i) => x === el.k[i]) ? el : withKids(el, k);
     };
-    this.eachBlock((node) => (node.n === 'w:p' ? [without(node, Boolean(this.refs.get(node.id ?? 0)?.lock))] : isIt(node) ? [] : [node]), /^w:bookmark(Start|End)$/);
+    this.eachBlock((node, lock) => without(withKids(mk('x'), [node]), lock || Boolean(this.refs.get(node.id ?? 0)?.lock)).k, /^w:bookmark(Start|End)$/);
     if (id === undefined) throw invalid('This bookmark is not in the document any more. Nothing was changed.');
   }
 
@@ -4596,19 +4597,19 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
   }
 
   /** Changes the marks of comments (or other marks): `change` gets every paragraph and every mark between blocks. */
-  private eachBlock(change: (node: XEl) => XNode[], marks = COMMENT_MARK_RE): void {
-    const walk = (path: string, box: XEl): void => {
+  private eachBlock(change: (node: XEl, lock: boolean) => XNode[], marks = COMMENT_MARK_RE): void {
+    const walk = (path: string, box: XEl, lock: boolean): void => {
       for (const node of [...box.k]) {
         if (!isEl(node)) continue;
         if (node.n !== 'w:p' && !marks.test(node.n)) {
-          walk(path, node);
+          walk(path, node, lock || node.n === 'w:sdt');
           continue;
         }
-        const next = change(node);
+        const next = change(node, lock);
         if (next[0] !== node || next.length > 1) this.splice(path, box, box.k.indexOf(node), 1, ...next);
       }
     };
-    for (const story of this.stories) walk(story.path, this.box(story));
+    for (const story of this.stories) walk(story.path, this.box(story), false);
   }
 
   // ----- edits: footnotes and endnotes -----
@@ -5252,7 +5253,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       if ((row.n === 'w:ins') !== accept) {
         const table = up.up!;
         if (table.sub.length === 1) return this.removeTable(table) ?? at;
-        this.assertRemovable(up.sub.flatMap((c) => c.sub));
+        this.assertRemovable([up]);
         this.splice(path, up.box, up.box.k.indexOf(up.el), 1);
         const near = (table.sub[table.sub.indexOf(up) + 1] ?? table.sub[table.sub.indexOf(up) - 1]).sub[0]?.sub[0]?.el;
         return near ? { p: this.idOf(near), o: 0 } : at;
@@ -5830,8 +5831,9 @@ function caseOf(text: string, a: number, b: number, to: DocxCase, turkic = false
 
 /** The comments, their answers, their ids and their dates. */
 const COMMENT_PARTS = ['comments', 'commentsExtended', 'commentsIds', 'commentsExtensible'];
-/** The names of the bookmarks that start in this element (itself too). */
+/** The names of the bookmarks that start in this element (itself too). A text box has its text twice: the second is for old versions of Word. */
 function bookmarksIn(el: XEl): string[] {
+  if (el.n === 'mc:Fallback') return [];
   if (el.n === 'w:bookmarkStart') return [attr(el, 'w:name') ?? ''].filter(Boolean);
   return el.k.flatMap((k) => (isEl(k) ? bookmarksIn(k) : []));
 }
@@ -6052,7 +6054,7 @@ function settleBlocks(blocks: readonly XNode[], accept: boolean, check: (before:
     }
     // (a table that goes away completely does not stop the text before it)
     if (node.n === 'w:tbl' && kids(node, 'w:tr').length && kids(node).every((r) => !/^w:(sdt|customXml)$/.test(r.n) && (r.n !== 'w:tr' || kids(kid(r, 'w:trPr')).some((x) => x.n === (accept ? 'w:del' : 'w:ins'))))) {
-      out.push(...halfMarks(node));
+      (carry.some(isEl) ? carry : out).push(...halfMarks(node)); // (a mark that starts in the text before stays before its end)
       continue;
     }
     if (carry.some((k) => isEl(k)) && node.n !== 'w:sectPr' && !MARKS.has(node.n)) throw blocked('A removed paragraph mark stands before a table or another special block. Accept or reject the changes in Word.');
@@ -6085,7 +6087,7 @@ function settleBlocks(blocks: readonly XNode[], accept: boolean, check: (before:
     }
     if (TRACK_RE.test(node.n)) throw blocked('This document has a kind of tracked change that FileStudio cannot accept or reject. Use Word for it.');
     if (/^w:move(From|To)Range(Start|End)$/.test(node.n)) continue;
-    out.push(node);
+    (carry.some(isEl) && MARKS.has(node.n) ? carry : out).push(node);
   }
   // Text left over at the end stays in the last removed paragraph.
   const last = out.map((n) => isEl(n) && n.n === '\0').lastIndexOf(true);
@@ -6182,6 +6184,7 @@ function readParas(v: unknown): number[] {
 function readUrl(v: unknown): string | null {
   if (v === null) return null;
   const url = typeof v === 'string' ? v.trim() : '';
+  if (/^#[^#\x00-\x20][^\x00-\x1f]{0,1998}$/.test(url)) return cleanText(url); // (other programs allow any letter in the name of a bookmark)
   if (url.length > 2000 || /[\x00-\x20"<>\\^`{|}]/.test(url) || !/^(https?:\/\/[^/]|mailto:[^@]+@|tel:\+?\d|ftp:\/\/[^/]|#[^#])/i.test(url)) {
     throw invalid('This link is not possible. Use an address that starts with https://, http://, mailto:, tel: or ftp://, or # and the name of a bookmark.');
   }
