@@ -42,9 +42,9 @@ No Microsoft Office, no LibreOffice, no browser: click the file and work with it
 
 **All formats can be edited now.**
 - **Word:** type on the page, change formats, lists, tables, pictures and links. Track your changes, answer comments, add
-  footnotes, a table of contents and page numbers, and paste with the format.
-- **PowerPoint:** type on the slide, move, group and copy objects, crop pictures, add slides and **sections**. Start a **slide show**,
-  insert tables and slides from another presentation, and change the numbers of simple charts.
+  footnotes, bookmarks, a table of contents and page numbers, set up the page, and paste with the format.
+- **PowerPoint:** type on the slide, move, group and copy objects, crop pictures, add slides and **sections**, write comments and change
+  the slide size. Start a **slide show**, insert tables and slides from another presentation, and change the numbers of simple charts.
 - **PDF:** fill in forms, highlight, comment and sign. Merge, split and crop pages, make bookmarks and form fields, and save a page as
   a picture.
 - **Excel:** formulas calculate after an edit. **Charts, sparklines and pictures** are shown, and you can add them. Cell notes, cut and
@@ -77,7 +77,11 @@ The [changelog](CHANGELOG.md) has all changes.
 - **Charts and pictures** are shown on their sheet. Charts follow your edits. Insert a picture, or make a chart from the selected
   cells (column, bar, line, area, pie, doughnut, scatter); change its type, title, legend and data range; move, resize or delete it,
   or save it as a PNG picture.
+- **Copy, cut and paste** charts and pictures, also to another sheet. Simple **shapes, lines and text boxes** are shown.
 - **Sparklines** (small charts in a cell) are shown and follow your edits. Insert them as lines, columns or win/loss, or clear them.
+  They move with their cells when you insert, delete or cut.
+- **Clean up data:** remove duplicate rows, paste transposed (rows become columns), trim spaces, and change text to UPPER, lower or
+  Title Case.
 - **Conditional formats:** colours, colour scales, data bars and icon sets are shown and follow your edits, also rules with
   your own formula (`=$B2>$D$1`) and date rules (for example "yesterday"). Add, change and delete rules. Some kinds of rules are
   not shown yet (see **Known limitations**).
@@ -145,6 +149,8 @@ The toolbar has two modes: **Preview** (clean reading view with headings, lists,
 - **Comments:** add, change, answer, resolve and delete them; the panel shows them all.
 - **Track changes:** your own typing, deleting and formatting are marked as changes. Accept or reject one or all of them.
 - **Footnotes and endnotes**, a **table of contents**, page numbers and today's date.
+- **Bookmarks:** add, go to and delete them, and link to a bookmark or a heading in the same document.
+- **Page setup:** paper size, portrait or landscape, and margins, for one section or the whole document.
 - **Only what you edit changes in the file.** Everything else stays as it was, and the first save keeps a copy as `<name>.docx.bak`.
 
 ### 📕 PDF viewer, forms and comments
@@ -183,6 +189,8 @@ The toolbar has two modes: **Preview** and **Edit**.
 - **Links** on text and objects: to a web page, a mail address or a slide. Dashed lines, arrow heads, transparency, shadows and
   many more shapes.
 - **Slides from another presentation**, with their own look or the look of this one.
+- **Comments:** see, add, answer, change and delete the comments of a slide, also those of Microsoft 365.
+- **Slide size:** 16:9, 4:3 or your own size. Everything on the slides is scaled to fit, or keeps its size.
 - **Sections** are shown beside the slides. Add, rename, move and remove them, or delete one with its slides. **Save as picture** saves
   a slide as a PNG file.
 - **Charts:** change the title, type and numbers of simple charts. The workbook inside the file changes with them.
@@ -359,6 +367,8 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | Ctrl+., Ctrl+, | Superscript, subscript |
 | Ctrl+Shift+], Ctrl+Shift+[ | To the front / to the back |
 | Ctrl+M | New slide |
+| Ctrl+Alt+M | New comment |
+| Ctrl+A | Select all objects, or all slides when the thumbnails have the focus |
 | Alt+Up, Alt+Down | Move the slide (in the thumbnails) |
 | Ctrl+B, Ctrl+I, Ctrl+U | Bold, italic, underline |
 | Ctrl+L, Ctrl+E, Ctrl+R, Ctrl+J | Align left, centre, right, justify |
@@ -460,8 +470,9 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - Formulas in `.xlsx` are calculated after an edit, with these limits. A cell that was not calculated is marked (a small
   grey triangle in its top left corner, and a tooltip), and Excel calculates it when it opens the file:
   - `SUBTOTAL` and `AGGREGATE` do not follow the column filter of FileStudio (it is only in your view).
-  - Array formulas over several cells, spilled results, data tables, references to tables (`Table1[Price]`) and the formulas
-    that use them keep their old result. Formulas with other workbooks keep it too.
+  - Array formulas over several cells, spilled results, data tables and the formulas that use them keep their old result. Formulas
+    with other workbooks keep it too.
+  - Formulas with references to tables (`Table1[Price]`) are calculated, but you cannot type such a reference.
   - `NOW`, `TODAY`, `RAND` and `RANDBETWEEN` get a new result only when their formula, or a cell it uses, changes, or when
     the whole workbook is calculated.
   - A circular reference is named in the status bar, and its cells keep their old values. FileStudio does not repeat the
@@ -504,8 +515,15 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   cannot be changed (a new rule goes first).
 - In `.xlsx`, notes and rules cannot be changed on very large or protected sheets. Threaded comments of Excel 365 are read-only.
 - In `.xlsx`, **charts** look close to Excel, but not the same. Other chart types (for example radar or 3D) show a card with a text.
-  Shapes and text boxes are kept, but not shown. Excel updates the numbers stored inside a chart when it opens the file. Charts and
-  pictures cannot be copied or cut.
+  Excel updates the numbers stored inside a chart when it opens the file.
+- In `.xlsx`, simple **shapes, lines and text boxes** are shown, but cannot be changed. Groups and free forms are kept, but not shown.
+  In a workbook with shapes, rows and columns cannot be inserted, deleted or sorted, and sheets cannot be renamed, deleted or duplicated.
+- In `.xlsx`, a copied **chart or picture** can be pasted only in the tab it was copied in. Only PNG, JPEG and GIF pictures can be copied,
+  without their borders and effects. Charts of pivot tables cannot be copied.
+- In `.xlsx`, **Remove duplicate rows** works on the selected rows or the whole sheet. Upper and lower case count as equal. It is refused,
+  with the reason, for merged cells, tables, hidden rows, a note on a duplicate row, different borders, results that are not sure, and
+  data beside the selection. **Paste transposed** pastes values, not formulas, and not cut cells. **Change text** leaves formulas and
+  numbers as they are, and refuses text with mixed formatting.
 - In `.xlsx`, a change that FileStudio cannot make exactly as Excel does is **refused** with a message, and nothing
   changes. This keeps your file correct. The main cases:
   - Insert or delete rows or columns that would break a formula (`#REF!`), push data off the end of the sheet, cut an
@@ -552,10 +570,8 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - In `.xlsx`, Fit to text works for one row or column at a time.
 - **Fill** does not copy conditional formats, drop-down rules or links, and is refused for merged cells, array formulas, protected
   sheets and rows that a filter hides. In CSV files, dates with slashes, times and decimal commas are copied, not counted up.
-- In `.xlsx`, a link cannot be set on a formula cell or on a very large sheet, and only web and mail addresses and places in the
+- In `.xlsx`, a link cannot be set on a cell with a `HYPERLINK` formula or on a very large sheet, and only web and mail addresses and places in the
   workbook are allowed. The format painter works on one sheet and does not copy merged cells.
-- In `.xlsx`, a formula or `TRUE` / `FALSE` that you type in a cell with a link is saved correctly, but FileStudio shows
-  the cell empty when you open the file again. Excel shows it.
 - New rows and columns are inserted without formatting (Excel copies the format of the row above or column to the left).
   Only a column between two columns with the same column format and width gets them too.
 - When all columns of an `.xlsx` sheet have a format (for example after Ctrl+A and a colour), a format of a whole row is
@@ -567,12 +583,12 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - In CSV files, Cut works on one range inside the same file; pasted in another file or program, it is a copy. Rows that a filter hides
   are refused.
 - In `.xlsx`, **sparklines** are drawn in the first 10,000 rows that have them, and you can insert at most 2,000 at once. Their colours and
-  axis cannot be changed. While a workbook has sparklines, these are refused: insert, delete and sort of rows and columns, cut and paste,
-  and rename, delete and duplicate of a sheet. This begins as soon as you insert one; clear the sparklines to use them again.
+  axis cannot be changed. They follow their cells, and a sort leaves them in their place, as in Excel. A new row or column between
+  sparklines gets no sparkline. Refused, with the reason: deleting a sheet that sparklines on another sheet use, pasting cut cells over
+  the numbers of a sparkline, a change that pushes a sparkline off the sheet, and changes with sparklines that FileStudio cannot read.
 - In `.xlsx`, a **name** that a formula uses cannot be deleted. A name that a rule, drop-down list, chart, table, link or array formula uses,
   or that is in a workbook with pivot tables or a very large sheet, cannot be renamed or deleted. A new name can have letters, digits,
-  `_` and `.`. Hidden names are not listed. The list shows the first 200 names: go to the others with the Name Box. While a workbook has
-  sparklines, names cannot be renamed or deleted.
+  `_` and `.`. Hidden names are not listed, and at most 5,000 names are.
 - In `.xlsx`, rows and columns cannot be inserted or deleted on a sheet that shares its charts and pictures with another sheet.
 - In a workbook with a conditional format that points to a missing format, a new rule with a colour or font is refused.
 - In CSV files, undo or a change of the rows or columns ends the filter. **Save a copy** writes all rows, also the filtered ones.
@@ -588,8 +604,11 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   paragraph counts 1, a table row about 1.5, a list line 1): use Text edit for those.
 - In Markdown Edit mode, a file whose line breaks are only carriage returns (old Mac-style files) cannot be edited:
   the change is refused ("could not read this change") and nothing is written. Use Text edit.
-- In Markdown Edit mode, raw HTML, front matter, notes such as `> [!TIP]` and some special blocks are shown as Markdown source. You edit
-  them as plain text. A table with extra spaces in its columns is shown in the same way.
+- In Markdown Edit mode, raw HTML, front matter and some special blocks are shown as Markdown source. You edit them as plain text. So are a
+  table with a row that has more cells than the header, a table without rows, and a note (`> [!TIP]`) that Edit would write in another
+  way, for example with a line without `>`.
+- In Markdown Edit mode, a longer cell does not make the other rows of a table straight again: use **Tidy this table**. A table inside a
+  list, a quote or a note is written again as a whole when you edit it. A note can be inserted only outside lists and quotes.
 - Text edit in the FileStudio tab works up to 2 million characters. A bigger file opens in VS Code's own text editor.
 - In Markdown Edit mode, a code block of more than about 40 lines has one colour, so typing stays fast. The Preview shows
   all colours.
@@ -605,7 +624,11 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - In Markdown, undo takes away the link of a new picture, but the picture file stays in your folder.
 - Pivot tables in `.xlsx`, and video and animations in `.pptx`, are not shown yet.
 - The **slide show** fills the panel and uses VS Code's Zen Mode. It has no animations or transitions, and the speaker view is in the same
-  window. If you were in Zen Mode before the show, it is off after it.
+  window.
+- In `.pptx` files, comments belong to the slide and have no marks on it. "Resolved" is only shown. A comment with a link, a name (@) or
+  a task can be answered or deleted, but not changed. Copied slides have no comments.
+- A new **slide size** uses one scale for everything and puts it in the middle, so free space can stay at the edges. Lines and effects
+  keep their width.
 - In `.pptx` files, you can change the numbers of column, bar, line, area, pie and doughnut charts that have their own simple workbook.
   For other charts FileStudio says why not. New charts cannot be inserted.
 - In `.pptx` files, FileStudio keeps these parts but cannot change them: SmartArt, equations, fields (for example the
@@ -624,6 +647,9 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
 - In `.docx` files, FileStudio keeps these parts but cannot change them: text boxes, shapes, charts, equations, content controls,
   and fields other than page numbers, dates and the table of contents. Pictures cannot be cropped or moved
   freely on the page. Cell colours and borders show in Edit only.
+- In `.docx` files, **page setup** is refused while **Track changes** is on. The page on the screen keeps its width: Word shows the new paper.
+  The name of a bookmark begins with a letter and can have letters, numbers and `_`, at most 40. A new or deleted bookmark is not marked
+  as a tracked change.
 - FileStudio does not count the pages of a `.docx` file: new lines of a table of contents can have no page number until Word opens
   the file. A table of contents with special options must be updated in Word.
 - In `.docx` files, a picture that you delete or replace is not shown any more, but its data can stay inside the file. Do not use
@@ -640,11 +666,13 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   - Scripts in a form (they check or calculate fields) are not run. Fill in calculated fields yourself.
   - A page that you delete is not shown any more, but its content stays inside the file. For a secret page, save the pages
     you want to keep as a new PDF.
-  - "Save pages as a new PDF" and **Split** keep the bookmarks and page labels of the saved pages. Names of fonts and layers from other
-    pages can come along. If FileStudio cannot read how a page is drawn, pictures that this page shares in one list with other pages
-    come along too, although you do not see them.
+  - "Save pages as a new PDF" and **Split** keep the bookmarks and page labels of the saved pages. The title of the
+    document comes along. Names of fonts, layers, form sections and special colours from other pages can come along too, also in scripts
+    of a saved page. If FileStudio cannot read how a page is drawn, everything that this page shares in one list with other pages
+    (pictures, patterns, fonts, hidden text) comes along, although you do not see it.
   - A new note gets the login name of your computer as its author. You can change it in the note.
   - **Crop** only hides: the cut part stays in the file. **Flatten** hides nothing either, and the older version stays in the file.
+    It is refused when a form has a field that shows only on the screen or only in print.
   - Only form fields made with FileStudio can be moved, changed or deleted; the fields of other programs can be filled in. The signature
     field is an empty place: FileStudio cannot sign.
   - Text in other scripts than Latin (for example Tamil) is kept as text for the next edit, but it lies on the page as a
@@ -668,7 +696,7 @@ See the [issues](https://github.com/yokeeswaran-dev/vscode-filestudio/issues) fo
 - **0.2.4:** Text edit in the same tab, moving blocks and sections, and Find and zoom in all Markdown modes.
 - **0.2.5:** edit Word and PowerPoint files, forms, comments and pages in PDF files, and formulas that calculate, charts,
   pictures, conditional formats and data validation in `.xlsx`.
-- **Not planned:** page setup, slide masters and animations, and the printed text of a PDF. Use Word, PowerPoint or a PDF editor
+- **Not planned:** slide masters and animations, and the printed text of a PDF. Use Word, PowerPoint or a PDF editor
   for that.
 - **Safety first:** FileStudio changes only the parts of a file that you edit, checks the new file before it saves,
   and keeps a backup. Encrypted, digitally signed or damaged files stay view-only.
