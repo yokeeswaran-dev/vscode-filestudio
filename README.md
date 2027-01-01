@@ -368,7 +368,7 @@ On macOS, use Cmd in place of Ctrl, and Option in place of Alt.
 | Ctrl+Shift+], Ctrl+Shift+[ | To the front / to the back |
 | Ctrl+M | New slide |
 | Ctrl+Alt+M | New comment |
-| Ctrl+A | Select all objects, or all slides when the thumbnails have the focus |
+| Ctrl+A | Select the whole text you edit, or all slides when the thumbnails have the focus |
 | Alt+Up, Alt+Down | Move the slide (in the thumbnails) |
 | Ctrl+B, Ctrl+I, Ctrl+U | Bold, italic, underline |
 | Ctrl+L, Ctrl+E, Ctrl+R, Ctrl+J | Align left, centre, right, justify |
