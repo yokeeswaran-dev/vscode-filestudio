@@ -641,9 +641,10 @@ test('hyperlink cell: the text is replaced, the link stays; rich text is read as
   assert.equal(model.cellState('s1', 1, 2).value.v, 'Rich text');
   // rich text typed back unchanged is no edit
   assert.deepEqual(S.planEdit(model, setCells('s1', [1, 2, 'Rich text'])), { noop: true });
-  // a cleared hyperlink cell shows nothing
+  // a cleared hyperlink cell shows no text; the link stays, as in the saved file and in Excel
   doEdit(model, clearRange('s1', 0, 2, 0, 2));
-  assert.equal(cellOf(model, 0, 0, 2)?.link, undefined);
+  const empty = cellOf(model, 0, 0, 2);
+  assert.deepEqual([empty.t, empty.v, empty.link], ['z', undefined, 'https://example.com/']);
 });
 
 // ----- the edit-model fuzz -----

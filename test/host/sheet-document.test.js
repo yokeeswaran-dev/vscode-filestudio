@@ -782,7 +782,7 @@ test('lossy workbook: editState code lossy with canEditAnyway; acceptLossy clear
 
 test('a plain workbook is editable (cell intents) with no banner or message', async () => {
   const { doc } = await open();
-  assert.deepEqual(await doc.computeEditState(), { editable: true, kinds: ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'drawing'] });
+  assert.deepEqual(await doc.computeEditState(), { editable: true, kinds: ['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name', 'drawing'] });
 });
 
 test('the version rule bookkeeping: structural edits raise structureVersion, value edits do not', async () => {

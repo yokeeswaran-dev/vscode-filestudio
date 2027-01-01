@@ -1725,6 +1725,12 @@ body.vscode-high-contrast-light .fv-cellbox[aria-readonly='false'] {
   font-variant-numeric: tabular-nums;
 }
 
+/* (0.2.5) The names of the workbook, close to the Name Box. */
+.fv-names-open {
+  flex: none;
+  margin-inline-start: calc(-1 * var(--fs-1));
+}
+
 .fv-fx {
   flex: none;
   padding-inline: var(--fs-1) 0;

@@ -8,7 +8,7 @@ const H = require('./harness');
 
 const KINDS = [
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge', 'resize',
-  'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat',
+  'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name',
 ];
 
 async function editBook(build) {
@@ -67,7 +67,7 @@ function moreHost(build, opts = {}) {
           if (!plan.after) return [{ ...answer, accepted: false, code: plan.invalid ? 'invalid' : 'blocked', reason: plan.invalid ?? plan.blocked[0].message }];
           plans.push(plan);
           const change = S.applyEdit(model, plan);
-          if (plan.kind === 'moveCells') return [{ ...answer, accepted: true, version: ++host.version }, { type: 'invalidate', meta: model.getMeta(), version: host.version, editId: msg.editId }];
+          if (plan.kind === 'moveCells' || plan.kind === 'name') return [{ ...answer, accepted: true, version: ++host.version }, { type: 'invalidate', meta: model.getMeta(), version: host.version, editId: msg.editId }];
           return [{ ...answer, accepted: true, ...host.change(model, change) }];
         }
         default:
@@ -858,6 +858,111 @@ H.suite('sheet: more edit options', ({ test }) => {
       await drop();
       await view.settle();
       assert.deepEqual(host.edits, []);
+    });
+  });
+
+  test('SO1 sort by several columns: the whole sheet, whole columns, or only the selected rows', (h) => {
+    const host = moreHost((ws) => {
+      ws.addRow(['Title']);
+      ws.addRow([]);
+      ws.addRow(['Team', 'Points']);
+      [['b', 2], ['a', 1], ['b', 9]].forEach((v) => ws.addRow(v));
+    });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const open = async (ref) => {
+        await g.goto(ref);
+        await g.press('F10', ['Shift']);
+        await pick(view, 'Sort by several columns…');
+        return view.eval(() => ({
+          levels: [...document.querySelectorAll('.fv-sort-col')].map((s) => s.selectedOptions[0].textContent),
+          options: document.querySelector('.fv-sort-col').options.length,
+          text: [...document.querySelectorAll('.fv-sort .fv-filter-value, .fv-sort .fv-size-caption')].map((e) => e.textContent),
+        }));
+      };
+      assert.deepEqual(await open('B5'), { levels: ['Column B'], options: 2, text: ['Row 1 is the header'] });
+      await view.page.keyboard.press('Escape');
+      assert.deepEqual(await open('A3:B6'), { levels: ['A: Team'], options: 2, text: ['Row 3 is the header', 'Sorts only A3:B6.'] });
+      const click = (text) => view.eval((t) => [...document.querySelectorAll('.fv-sort button')].find((e) => e.textContent === t).click(), text);
+      await click('Add a column');
+      await view.eval(() => (document.querySelectorAll('.fv-sort-order')[1].value = 'd'));
+      await click('Sort');
+      await view.settle();
+      assert.deepEqual(host.edits, [{ kind: 'sort', sheetId: 's1', range: { r0: 2, c0: 0, r1: 5, c1: 1 }, key: 0, desc: false, header: true, more: [{ col: 1, desc: true }] }]);
+      assert.deepEqual(await values(host, 2, 0, 5, 1), [['Team', 'Points'], ['a', 1], ['b', 9], ['b', 2]]);
+    });
+  });
+
+  test('N1 names: add one for the selection, jump from the Name Box, change after a refusal, delete; read-only: the list goes there', (h) => {
+    const host = moreHost((ws, wb) => {
+      fillBook(ws);
+      wb.addWorksheet('Two').addRow([7]);
+    });
+    return h.use(host, {}, async (view) => {
+      const g = H.grid(view);
+      const names = async () => {
+        await view.eval(() => document.querySelector('.fv-names-open').click());
+        return view.eval(() => [...document.querySelectorAll('.fv-menu-item')].map((e) => e.querySelector('.fv-menu-label').textContent));
+      };
+      const values = () => view.eval(() => [...document.querySelectorAll('.fv-dialog input')].map((e) => (e.type === 'checkbox' ? e.checked : e.value)));
+      const fill = async (texts) => {
+        await view.eval((list) => [...document.querySelectorAll('.fv-dialog input[type=text]')].forEach((e, k) => (e.value = list[k] ?? e.value)), texts);
+        await view.page.keyboard.press('Enter');
+        await view.settle();
+      };
+      const box = async (text) => {
+        await g.press('g', ['Control']);
+        await view.page.keyboard.type(text);
+        await view.page.keyboard.press('Enter');
+        await view.settle();
+        return view.eval(() => document.querySelector('.fv-namebox').value);
+      };
+      await g.goto('A1:B2');
+      assert.deepEqual(await names(), ['Add name…']);
+      await pick(view, 'Add name…');
+      assert.deepEqual(await values(), ['', 'A1:B2', false]);
+      await fill(['A1']);
+      assert.match(await view.eval(() => document.querySelector('.fv-dialog .fv-size-note').textContent), /cannot look like a cell/);
+      assert.deepEqual(await values(), ['A1', 'A1:B2', false], 'what was typed is kept');
+      await fill(['Area']);
+      assert.deepEqual(host.edits.at(-1), { kind: 'name', sheetId: 's1', at: -1, rule: { name: 'Area', refersTo: 'A1:B2' } });
+      await g.press('PageDown', ['Control']);
+      await g.goto('C5');
+      assert.equal(await box('area'), 'A1:B2', 'on the other sheet');
+      assert.equal(await view.eval(() => document.querySelector('.fv-tab[aria-selected=true]')?.textContent), 'Data');
+      assert.deepEqual(await names(), ['Add name…', 'Area']);
+      await pick(view, 'Area');
+      await pick(view, 'Change…');
+      assert.deepEqual(await values(), ['Area', '=Data!$A$1:$B$2']);
+      await fill(['Area', '=5*2']);
+      assert.deepEqual(host.edits.at(-1), { kind: 'name', sheetId: 's1', at: 0, rule: { name: 'Area', refersTo: '=5*2' } });
+      await box('Area');
+      assert.match(await status(view), /does not stand for one range of cells: =5\*2/);
+      await view.page.keyboard.press('Escape');
+      await names();
+      await pick(view, 'Area');
+      await pick(view, 'Delete');
+      await view.settle();
+      assert.deepEqual(await names(), ['Add name…']);
+    });
+  });
+
+  test('N2 names in a read-only view and a narrow panel: the button shows only when there are names', (h) => {
+    const host = moreHost((ws, wb) => {
+      fillBook(ws);
+      wb.definedNames.add('Data!$B$1:$B$3', 'Second');
+    }, { editState: { editable: false, kinds: [] } });
+    return h.use(host, { width: 420 }, async (view) => {
+      const fit = await view.eval(() => {
+        const bar = document.querySelector('.fv-formula-bar');
+        return { button: !!document.querySelector('.fv-names-open').offsetParent, fits: bar.scrollWidth <= bar.clientWidth };
+      });
+      assert.deepEqual(fit, { button: true, fits: true });
+      await view.eval(() => document.querySelector('.fv-names-open').click());
+      assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.fv-menu-label')].map((e) => e.textContent)), ['Second']);
+      await pick(view, 'Second');
+      await view.settle();
+      assert.equal(await view.eval(() => document.querySelector('.fv-namebox').value), 'B1:B3');
     });
   });
 

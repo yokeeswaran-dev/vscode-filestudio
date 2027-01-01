@@ -11,7 +11,7 @@
 import type { CalcMarks, CellExpectation, CellStyle, PackageOp, Range, RowData, SaveReport, SelectionStats, WorkbookMeta } from './renderers/sheet';
 import type { TaskMarker, TocEntry } from './renderers/markdown';
 import type { PptxDeckMeta, PptxSlide, PptxSourceView } from './renderers/pptx';
-import type { BorderSide, CondFormatInput, Edit, EditIntent, EditKind, FindQuery, RowsChange, SheetId, SheetMeta, StyleDelta, ValidationInput } from './renderers/sheet';
+import type { BorderSide, CondFormatInput, Edit, EditIntent, EditKind, FindQuery, NameInput, RowsChange, SheetId, SheetMeta, StyleDelta, ValidationInput } from './renderers/sheet';
 import type { MdBlock, MdTextEdit } from './renderers/markdown';
 
 import { execFile } from 'child_process';
@@ -1185,7 +1185,7 @@ function editMdBlocks(value: unknown): [number, number][] {
 /** Intent kinds each view can send (a message for another document kind is `invalid`). Views not listed: none. */
 const SHEET_INTENTS: ReadonlySet<string> = new Set([
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
-  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'drawing',
+  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name', 'drawing',
 ]);
 const CSV_INTENTS: ReadonlySet<string> = new Set(['setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'fill', 'csvTool']);
 /** Characters of the separator of Split column / Join columns. */
@@ -1202,6 +1202,11 @@ function intentAllowedIn(kind: ViewKind | undefined, intent: string): boolean {
   if (isEngineFormat(kind)) return intent === `${kind}Edit`;
   const allowed = kind === 'sheet' ? SHEET_INTENTS : kind === 'csv' ? CSV_INTENTS : kind === 'markdown' ? MD_INTENTS : undefined;
   return allowed?.has(intent) ?? false;
+}
+
+function editSortKeys(value: unknown, max: number): { col: number; desc: boolean }[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > max) badEdit();
+  return value.map((k: unknown) => (isRecord(k) ? { col: editIndex(k.col, MAX_INDEX), desc: editBool(k.desc) } : badEdit()));
 }
 
 /** (0.2.5) The op of a csvTool intent. */
@@ -1230,11 +1235,8 @@ function editCsvTool(value: unknown, budget: EditTextBudget): CsvToolOp {
       return { t: 'text', ranges: editRanges(value.ranges, 'csv'), how: editEnum(value.how, ['trim', 'upper', 'lower'] as const) };
     case 'number':
       return { t: 'number', header: editBool(value.header) };
-    case 'sort': {
-      if (!Array.isArray(value.keys) || value.keys.length === 0 || value.keys.length > CSV_SORT_KEYS) badEdit();
-      const keys = value.keys.map((k: unknown) => (isRecord(k) ? { col: editIndex(k.col, MAX_INDEX), desc: editBool(k.desc) } : badEdit()));
-      return { t: 'sort', keys, header: editBool(value.header) };
-    }
+    case 'sort':
+      return { t: 'sort', keys: editSortKeys(value.keys, CSV_SORT_KEYS), header: editBool(value.header) };
     case 'splitCol':
       return { t: 'splitCol', col: editIndex(value.col, MAX_INDEX), sep: sep(false) };
     case 'joinCols':
@@ -1288,6 +1290,7 @@ function editIntentOf(value: unknown, kind: ViewKind | undefined, budget: EditTe
         key: editIndex(value.key, maxCol),
         desc: editBool(value.desc),
         header: editBool(value.header),
+        ...(value.more === undefined ? {} : { more: kind === 'sheet' ? editSortKeys(value.more, CSV_SORT_KEYS - 1) : badEdit() }),
       };
     case 'replaceAll': {
       const query = editFindQuery(value.query, budget, true, kind);
@@ -1357,6 +1360,19 @@ function editIntentOf(value: unknown, kind: ViewKind | undefined, budget: EditTe
         kind: 'condFormat', sheetId: editSheetId(value.sheetId, kind), at: value.at === -1 ? -1 : editIndex(value.at, 1_000_000),
         ranges: value.rule === null ? [] : editRanges(value.ranges, kind), rule: value.rule === null ? null : editCondFormat(value.rule, budget),
       };
+    case 'name': {
+      const at = value.at === -1 ? -1 : editIndex(value.at, 1_000_000);
+      let rule: NameInput | null = null;
+      if (value.rule !== null) {
+        if (!isRecord(value.rule) || (value.rule.local !== undefined && value.rule.local !== true)) badEdit();
+        rule = {
+          name: editText(value.rule.name, 255, budget, '255 characters in a name'),
+          refersTo: editText(value.rule.refersTo, 8193, budget, '8,192 characters in a name'),
+          ...(value.rule.local ? { local: true } : {}),
+        };
+      }
+      return { kind: 'name', sheetId: editSheetId(value.sheetId, kind), at, rule };
+    }
     case 'moveCells':
       return { kind: 'moveCells', sheetId: editSheetId(value.sheetId, kind), from: editRange(value.from, kind), r: editIndex(value.r, maxRow), c: editIndex(value.c, maxCol) };
     case 'drawing':
@@ -3322,7 +3338,7 @@ export async function writeFileSafely(
     await handle.close();
     handle = undefined;
     // The new file got the folder's permissions and no Hidden / System flag: if the real file has others, write it in place.
-    if (st && process.platform === 'win32' && (await windowsMetadataOf(real)) !== (await windowsMetadataOf(tmp))) {
+    if (st && process.platform === 'win32' && new Set(await Promise.all([real, tmp].map(windowsMetadataOf))).size > 1) {
       await fs.unlink(tmp).catch(() => undefined);
       return writeInPlace(fs, real, bytes, o.storageDir);
     }
@@ -3397,13 +3413,16 @@ async function windowsMetadataOf(file: string): Promise<string> {
       execFile(cmd, [file, ...args], { windowsHide: true, timeout: 5000 }, (err, out) => (err ? reject(err) : resolve(String(out))));
     });
   const saved = path.join(os.tmpdir(), `fs-acl-${randomTag()}.txt`);
+  // Both tools at the same time: starting a program takes 0.2 to 1 s on a busy PC.
+  const flagsText = run('attrib');
+  flagsText.catch(() => undefined);
   try {
     // /save writes account ids (SDDL). Plain icacls asks the domain for the names: 10-25 s when it cannot be reached.
     await run('icacls', '/save', saved);
     // Line 1 is the file name, line 2 the entries: (type;flags;rights;;;account). Flag ID = inherited.
     const acl = (await fsp.readFile(saved, 'utf16le')).split(/\r?\n/)[1] ?? '';
     const own = acl.split(/(?=\(\w+;\w*;)/).filter((entry) => entry.startsWith('(') && !/^\(\w+;(?:\w\w)*ID/.test(entry)).sort();
-    const attrs = await run('attrib');
+    const attrs = await flagsText;
     // The flags are before the path. The path itself is in the console code page: it can differ from `file`.
     const flags = (/^(.*?)(?:[a-z]:|\\\\)/i.exec(attrs)?.[1].toUpperCase().match(/[HS]/g) ?? []).join('');
     return [...own, flags].join('|');
@@ -3740,7 +3759,7 @@ export interface JournalEdit {
 /** The intents the xlsx editor implements (P2: cells; P4 S4: structure, sort, formatting, merge, sheet operations, Replace All). */
 const XLSX_EDIT_KINDS: readonly EditKind[] = [
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
-  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'drawing',
+  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name', 'drawing',
 ];
 
 /** The kinds offered now (host tests narrow them through sheetEditHooks.kinds to prove the host's own kind check). */
@@ -5076,7 +5095,7 @@ function displayExpectations(model: WorkbookModel, plan: Edit): CellExpectation[
 
 /** Kinds that move cells or sheets: every panel gets `invalidate {meta, version}` (contract §5.1). */
 const INVALIDATE_KINDS: ReadonlySet<EditKind> = new Set<EditKind>([
-  'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'moveCells',
+  'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'moveCells', 'name',
 ]);
 /** Kinds that change a sheet's meta in place (sizes, tab colour, hidden, merges): `patch {sheets}` (contract §5.1). */
 const SHEETS_PATCH_KINDS: ReadonlySet<EditKind> = new Set<EditKind>(['resize', 'tabColor', 'sheetHide', 'merge', 'unmerge', 'freeze', 'hideLines', 'validation', 'condFormat']);

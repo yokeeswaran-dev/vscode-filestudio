@@ -610,6 +610,21 @@ test('conditional format: a styles part without dxfs gets them in their place, n
   assert.match(await part(o, 'xl/styles.xml'), /<\/cellStyles><dxfs count="1"><dxf>/);
 });
 
+test('conditional format: a rule whose format is not in the file: the file opens, a new format does not land on that rule', async () => {
+  for (const noDxfs of [true, false]) {
+    const o = await openBook((ws) => ws.addRow([1, 2]), {
+      'xl/styles.xml': (xml) => (noDxfs ? xml.replace(/<dxfs[\s\S]*?(?:\/>|<\/dxfs>)/, '') : xml),
+      [S1]: (xml) => xml.replace('</sheetData>', '</sheetData><conditionalFormatting sqref="A1:B1"><cfRule type="cellIs" dxfId="0" priority="1" operator="equal"><formula>1</formula></cfRule></conditionalFormatting>'),
+    });
+    await no(o, format([rg(0, 0)], { type: 'duplicateValues', look: RED }), /a format that the file does not have/);
+    await ok(o, format([rg(0, 0)], { type: 'colorScale', colors: ['FFFF0000', 'FF00FF00'] }));
+    await ok(o, format([], null, 0));
+    await ok(o, format([rg(0, 0)], { type: 'duplicateValues', look: RED }));
+    await save(o);
+    assert.equal(((await part(o)).match(/dxfId=/g) ?? []).length, 1);
+  }
+});
+
 test('rules: a formula that Excel does not take in a rule is refused (it calls such a file damaged)', async () => {
   const o = await openBook((ws) => ws.addRow([1]));
   for (const f of ['=SUM({1,2,3})', '=SUM((A1,B2))', '=SUM(A1:B2 B1:B3)', '=SUM(A1:INDEX(A:A,3))']) {

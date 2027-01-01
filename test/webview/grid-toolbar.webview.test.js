@@ -1731,7 +1731,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
       const g = H.grid(view);
       await g.goto('C3');
       await tbClick(view, 'Sort and filter');
-      assert.deepEqual(await menuLabels(view), ['Sort A to Z', 'Sort Z to A', 'Filter…']);
+      assert.deepEqual(await menuLabels(view), ['Sort A to Z', 'Sort Z to A', 'Sort by several columns…', 'Filter…']);
       await menuPick(view, 'Sort Z to A');
       const { range, ...sort } = lastIntent(host);
       assert.deepEqual(sort, { kind: 'sort', sheetId: 's1', key: 2, desc: true, header: true });

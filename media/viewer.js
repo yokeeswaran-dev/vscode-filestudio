@@ -71,6 +71,7 @@ import DOMPurify from 'dompurify';
 /** @typedef {import('../src/renderers/sheet').ValidationInput} ValidationInput */
 /** @typedef {import('../src/renderers/sheet').CondFormatInput} CondFormatInput */
 /** @typedef {import('../src/renderers/sheet').CondFormatRule} CondFormatRule */
+/** @typedef {import('../src/renderers/sheet').NameInfo} NameInfo */
 /** @typedef {import('../src/renderers/sheet').EditKind} EditKind */
 /** @typedef {import('../src/renderers/sheet').CsvToolOp} CsvToolOp */
 /** @typedef {import('../src/renderers/sheet').FindQuery} FindQuery */
@@ -877,6 +878,7 @@ const NO_CELLS = [];
  * @property {HTMLElement[]} frozenV   frozen-column separator lines (left band, corner)
  * @property {HTMLElement} cornerBtn
  * @property {HTMLInputElement} nameBox
+ * @property {HTMLButtonElement} namesBtn
  * @property {HTMLElement} formula
  * @property {HTMLElement} tabStrip
  * @property {HTMLElement} tabNav
@@ -1153,6 +1155,7 @@ function buildGridDom(msg) {
     frozenV,
     cornerBtn,
     nameBox: fb.nameBox,
+    namesBtn: fb.namesBtn,
     formula: fb.formula,
     tabStrip: tabs.strip,
     tabNav: tabs.nav,
@@ -7293,7 +7296,7 @@ function pumpSendQueue() {
 // with a message.
 
 /** Kinds after which the host sends this panel its own `invalidate`. @type {ReadonlySet<EditKind>} */
-const MOVE_KINDS = new Set(/** @type {EditKind[]} */ (['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'moveCells']));
+const MOVE_KINDS = new Set(/** @type {EditKind[]} */ (['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'moveCells', 'name']));
 /** Kinds with cell positions: a queued one that points at the old drawing is dropped (setCells: moved). @type {ReadonlySet<EditKind>} */
 const POSITION_KINDS = new Set(/** @type {EditKind[]} */ (['clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'style', 'merge', 'unmerge', 'resize', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'csvTool']));
 
@@ -7562,6 +7565,7 @@ function onEditResult(msg) {
     if (sent.intent.kind === 'sheetRename') reopenRefusedRename(sent.intent);
     if (sent.intent.kind === 'validation' && msg.code === 'invalid' && !G?.cellBox && activeView().meta.id === sent.intent.sheetId) openValidationDialog(activeView(), sent.intent, text);
     if (sent.intent.kind === 'condFormat' && sent.intent.rule && msg.code === 'invalid' && !G?.cellBox && activeView().meta.id === sent.intent.sheetId) openFormatDialog(activeView(), undefined, sent.intent, text);
+    if (sent.intent.kind === 'name' && sent.intent.rule && msg.code === 'invalid' && !G?.cellBox && activeView().meta.id === sent.intent.sheetId) openNameDialog(activeView(), undefined, sent.intent, text);
   }
   // The host may have asked a question: when VS Code's dialog closes, the focus can stay outside this frame.
   if ((sent.intent.kind === 'merge' || sent.intent.kind === 'sheetDelete' || sent.intent.kind === 'csvTool') && !document.hasFocus() && (document.activeElement === g.dom.scroller || document.activeElement === document.body)) g.dom.scroller.focus({ preventScroll: true });
@@ -8957,6 +8961,79 @@ function ruleEntries(view) {
   ];
 }
 
+// ----- defined names (0.2.5) -----
+
+/** What a name box text means as a name: one of this sheet (or `sheet`), else of the workbook. @param {string | undefined} sheet @param {string} text @returns {NameInfo | undefined} */
+function findName(sheet, text) {
+  const g = /** @type {GridState} */ (G);
+  const key = text.toLowerCase();
+  const id = (sheet === undefined ? g.meta.sheets[g.sheet] : g.meta.sheets.find((s) => s.name.toLowerCase() === sheet.toLowerCase()))?.id;
+  const same = (g.meta.names ?? []).filter((n) => n.name.toLowerCase() === key);
+  return same.find((n) => n.sheetId === id) ?? same.find((n) => n.sheetId === undefined);
+}
+
+/** @param {NameInfo} name @returns {boolean} */
+function goToName(name) {
+  const cells = name.cells;
+  const sheet = cells && G?.meta.sheets.find((s) => s.id === cells.sheetId);
+  if (sheet) return navigateTo(sheet.name, rangeName(cells.range));
+  setStatusMessage(`“${name.name}” does not stand for one range of cells: ${name.refersTo}`, 'warn');
+  return false;
+}
+
+/** The dialog of a name: a new one for the selected cells, or `old` changed. `again`: what was refused, and why. @param {SheetView} view @param {NameInfo} [old] @param {Extract<EditIntent, { kind: 'name' }>} [again] @param {string} [why] */
+function openNameDialog(view, old, again, why = '') {
+  const sheetId = view.meta.id;
+  if (sheetId === undefined) return;
+  const rg = view.sel.ranges[view.sel.ranges.length - 1];
+  const at = again?.at ?? old?.at ?? -1;
+  const isNew = at < 0;
+  const cells = rangeName({ ...rg, r1: Math.min(rg.r1, MAX_ROWS - 1), c1: Math.min(rg.c1, MAX_COLS - 1) });
+  openFieldDialog(
+    view,
+    isNew ? 'Add name' : 'Change name',
+    [
+      { label: 'Name', caption: 'Name', value: again?.rule?.name ?? old?.name ?? '' },
+      { label: 'Refers to', caption: 'Refers to (A1:B5, Sheet2!A1, a number, or = and a formula)', value: again?.rule?.refersTo ?? old?.refersTo ?? cells },
+      ...(isNew ? [{ label: `Only for the sheet “${view.meta.name}”`, value: again?.rule?.local ? '1' : '', check: true }] : []),
+    ],
+    ([name, refersTo, local]) => {
+      if (!name) return 'Type a name.';
+      if (!refersTo) return 'Type what the name refers to.';
+      closeSizeDialog(true);
+      runStructureEdit({ kind: 'name', sheetId, at, rule: { name, refersTo, ...(isNew && local ? { local: true } : {}) } });
+      return '';
+    },
+    undefined,
+    why,
+  );
+}
+
+/** The names of the workbook; each opens a menu of its own (a read-only file: a click goes there). @param {SheetView} view @returns {(UiMenuItem | null)[]} */
+function nameEntries(view) {
+  const g = /** @type {GridState} */ (G);
+  const canEdit = hasEditKind('name') && view.meta.id !== undefined;
+  const names = g.meta.names ?? [];
+  /** @type {UiMenuItem[]} */
+  const list = names.slice(0, 200).map((n) => {
+    const scope = n.sheetId === undefined ? '' : ` (${g.meta.sheets.find((s) => s.id === n.sheetId)?.name ?? ''})`;
+    const label = `${n.name}${scope}`;
+    const go = () => void goToName(n);
+    const open = () =>
+      showMenu(
+        [
+          { icon: TOOL_ICONS.rule, label: 'Go to', disabled: !n.cells, run: go },
+          { icon: TOOL_ICONS.rename, label: 'Change…', run: () => openNameDialog(view, n) },
+          { icon: TOOL_ICONS.clear, label: 'Delete', run: () => runStructureEdit({ kind: 'name', sheetId: /** @type {SheetId} */ (view.meta.id), at: n.at, rule: null }) },
+        ],
+        { label, title: label, cls: 'fv-ctx', ...menuCorner() },
+      );
+    return { label, hint: n.refersTo.slice(0, 40), title: n.refersTo, sub: canEdit, run: canEdit ? open : go };
+  });
+  if (names.length > list.length) list.push({ label: `${formatCount(names.length - list.length)} more: type a name in the Name Box`, disabled: true, run: () => {} });
+  return [...(canEdit ? [{ icon: TOOL_ICONS.rename, label: 'Add name…', title: 'Gives the selected cells a name for formulas and for the Name Box.', run: () => openNameDialog(view) }] : []), ...(canEdit && list.length ? [null] : []), ...list];
+}
+
 /** The input message of the active cell, beside it. @param {SheetView} view */
 function updateCellMessage(view) {
   const g = /** @type {GridState} */ (G);
@@ -9227,9 +9304,9 @@ function csvSaveEntry(at) {
   return { icon: CSV_ICONS.save, label: 'Save a copy as', sub: true, title: 'All rows, also the ones a filter hides. This file does not change.', run: () => showMenu(items, { label: 'Save a copy as', cls: 'fv-ctx', ...at, back: null }) };
 }
 
-/** The name of a column in a list: its letter and the text of row 1. @param {SheetView} view @param {number} c */
-function csvColumnTitle(view, c) {
-  const cell = cellAt(view, 0, c);
+/** The name of a column in a list: its letter and the text of the header row. @param {SheetView} view @param {number} c @param {number} [row] */
+function csvColumnTitle(view, c, row = 0) {
+  const cell = cellAt(view, row, c);
   const name = cell ? String(cell.w ?? cell.v ?? '').trim() : '';
   return name ? `${colName(c)}: ${name.slice(0, 60)}` : `Column ${colName(c)}`;
 }
@@ -9273,6 +9350,15 @@ function openGridDialog(view, title, content, buttons, enter, cls = '') {
   return el;
 }
 
+/** The cells an xlsx sort takes: a selection of several rows, else the whole sheet. @param {SheetView} view @returns {Range} */
+function sortRange(view) {
+  const { rowCount, colCount } = view.meta;
+  const rg = view.sel.ranges[view.sel.ranges.length - 1];
+  const all = { r0: 0, c0: 0, r1: Math.max(0, rowCount - 1), c1: Math.max(0, colCount - 1) };
+  if (!rg || G?.csvTools || rg.r0 === rg.r1 || rg.r1 >= MAX_ROWS - 1 || rg.r0 >= rowCount || rg.c0 >= colCount) return all;
+  return { r0: rg.r0, c0: rg.c0, r1: Math.min(rg.r1, all.r1), c1: Math.min(rg.c1, all.c1) };
+}
+
 /** Columns one sort may use (the host has the same limit). */
 const CSV_SORT_KEYS = 8;
 /** Columns a list offers; a file with more is sorted by the columns that are selected. */
@@ -9284,13 +9370,17 @@ function openSortDialog(view) {
   if (sheetId === undefined) return;
   const { colCount } = view.meta;
   const rg = view.sel.ranges[view.sel.ranges.length - 1];
+  const csv = !!G?.csvTools;
+  const range = sortRange(view);
+  const part = !csv && range.r0 + range.c0 + (view.meta.rowCount - 1 - range.r1) + (colCount - 1 - range.c1) > 0;
+  const end = Math.min(range.c1, range.c0 + CSV_LIST_COLUMNS - 1);
   const levels = h('div', { class: 'fv-sort-levels' });
   /** @param {string} text @param {() => void} run @param {boolean} [primary] */
   const button = (text, run, primary = false) => h('button', { class: primary ? 'fv-btn' : 'fv-btn fv-btn-secondary', type: 'button', onclick: run }, text);
   const add = button('Add a column', () => {
     const used = new Set([...levels.querySelectorAll('.fv-sort-col')].map((s) => Number(/** @type {HTMLSelectElement} */ (s).value)));
-    let c = 0;
-    while (used.has(c) && c < Math.min(colCount, CSV_LIST_COLUMNS) - 1) c++;
+    let c = range.c0;
+    while (used.has(c) && c < end) c++;
     level(c).focus();
   });
   const sync = () => {
@@ -9302,15 +9392,15 @@ function openSortDialog(view) {
       del.setAttribute('aria-label', `Remove column ${i + 1} of the sort`);
       setHidden(del, list.length === 1);
     });
-    add.toggleAttribute('disabled', list.length >= Math.min(CSV_SORT_KEYS, colCount));
+    add.toggleAttribute('disabled', list.length >= Math.min(CSV_SORT_KEYS, range.c1 - range.c0 + 1));
     const box = sizeDialog;
     if (box?.contains(levels)) box.style.top = `${clamp(parseFloat(box.style.top), 4, Math.max(4, window.innerHeight - box.offsetHeight - 4))}px`; // it grew
   };
   /** @param {number} c @returns {HTMLElement} the list of columns */
   const level = (c) => {
-    const cols = Array.from({ length: Math.min(colCount, CSV_LIST_COLUMNS) }, (_, k) => k);
-    if (c >= CSV_LIST_COLUMNS) cols.push(c);
-    const col = /** @type {HTMLSelectElement} */ (h('select', { class: 'fv-field fv-sort-col' }, ...cols.map((k) => h('option', { value: String(k) }, csvColumnTitle(view, k)))));
+    const cols = Array.from({ length: end - range.c0 + 1 }, (_, k) => range.c0 + k);
+    if (c > end) cols.push(c);
+    const col = /** @type {HTMLSelectElement} */ (h('select', { class: 'fv-field fv-sort-col' }, ...cols.map((k) => h('option', { value: String(k) }, csvColumnTitle(view, k, range.r0)))));
     col.value = String(c);
     const order = h('select', { class: 'fv-field fv-sort-order' }, h('option', { value: 'a' }, 'A to Z'), h('option', { value: 'd' }, 'Z to A'));
     const row = h('div', { class: 'fv-sort-level' }, col, order);
@@ -9336,15 +9426,24 @@ function openSortDialog(view) {
       if (!keys.has(Number(col.value))) keys.set(Number(col.value), order.value === 'd');
     }
     closeSizeDialog(true);
-    runStructureEdit({ kind: 'csvTool', sheetId, op: { t: 'sort', keys: [...keys].map(([col, desc]) => ({ col, desc })), header: header.checked } });
+    const list = [...keys].map(([col, desc]) => ({ col, desc }));
+    const more = list.slice(1);
+    runStructureEdit(
+      csv
+        ? { kind: 'csvTool', sheetId, op: { t: 'sort', keys: list, header: header.checked } }
+        : { kind: 'sort', sheetId, range, key: list[0].col, desc: list[0].desc, header: header.checked, ...(more.length ? { more } : {}) },
+    );
   };
-  const last = rg ? Math.min(rg.r0 === rg.r1 && rg.c0 === rg.c1 ? view.sel.active.c : rg.c1, rg.c0 + CSV_SORT_KEYS - 1, colCount - 1) : 0;
-  const first = rg ? Math.min(rg.c0, colCount - 1) : 0;
+  // xlsx: only whole columns name the columns to sort by, a selected block names the rows.
+  const one = csv ? rg && rg.r0 === rg.r1 && rg.c0 === rg.c1 : !rg || rg.r1 < MAX_ROWS - 1 || rg.c1 - rg.c0 >= CSV_SORT_KEYS;
+  const first = clamp(one ? view.sel.active.c : (rg?.c0 ?? 0), range.c0, range.c1);
+  const last = rg && !one ? Math.min(rg.c1, first + CSV_SORT_KEYS - 1, range.c1) : first;
   for (let c = first; c <= Math.max(first, last); c++) level(c);
   const el = openGridDialog(
     view,
     'Sort by several columns',
-    [levels, add, h('label', { class: 'fv-filter-item' }, header, h('span', { class: 'fv-filter-value' }, 'Row 1 is the header'))],
+    [levels, add, h('label', { class: 'fv-filter-item' }, header, h('span', { class: 'fv-filter-value' }, `Row ${range.r0 + 1} is the header`)),
+      ...(part ? [h('div', { class: 'fv-size-caption' }, `Sorts only ${colName(range.c0)}${range.r0 + 1}:${colName(range.c1)}${range.r1 + 1}.`)] : [])],
     [button('Sort', ok, true), button('Cancel', () => closeSizeDialog(true))],
     ok,
     ' fv-sort',
@@ -9489,7 +9588,9 @@ function sortEntries(view, hint = `column ${colName(view.sel.active.c)}`) {
     title: 'Sorts all rows by this column. Row 1 is the header and stays on top.',
     run: () => runStructureEdit({ kind: 'sort', sheetId, range, key, desc, header: true }),
   });
-  return [item('Sort A to Z', TOOL_ICONS.sortUp, false), item('Sort Z to A', TOOL_ICONS.sortDown, true)];
+  const out = [item('Sort A to Z', TOOL_ICONS.sortUp, false), item('Sort Z to A', TOOL_ICONS.sortDown, true)];
+  if (xlsxToolsOn()) out.push({ icon: TOOL_ICONS.sortUp, label: 'Sort by several columns…', disabled: rowCount < 2, run: () => openSortDialog(view) });
+  return out;
 }
 
 /** Filter… and Clear filter of the active cell's column. @param {SheetView} view @returns {UiMenuItem[]} */
@@ -13626,7 +13727,7 @@ function isMenuOwner(target) {
 
 function buildFormulaBar() {
   const nameBox = /** @type {HTMLInputElement} */ (
-    h('input', { class: 'fv-namebox fv-field', type: 'text', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Name Box', title: 'Name Box: type a reference such as B12, A1:C5 or Sheet2!A1 and press Enter' })
+    h('input', { class: 'fv-namebox fv-field', type: 'text', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Name Box', title: 'Name Box: type a reference such as B12, A1:C5 or Sheet2!A1, or a name, and press Enter' })
   );
   nameBox.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
@@ -13639,7 +13740,8 @@ function buildFormulaBar() {
         sheet = text.slice(0, bang).replace(/^'(.*)'$/, '$1').replace(/''/g, "'");
         ref = text.slice(bang + 1);
       }
-      if (!navigateTo(sheet, ref)) {
+      const name = G?.kind === 'sheet' && !text.includes(':') ? findName(sheet, ref) : undefined;
+      if (!(name ? goToName(name) : navigateTo(sheet, ref))) {
         nameBox.classList.add('fv-invalid');
         setTimeout(() => nameBox.classList.remove('fv-invalid'), 600);
         nameBox.select();
@@ -13652,6 +13754,10 @@ function buildFormulaBar() {
   });
   nameBox.addEventListener('focus', () => nameBox.select());
   nameBox.addEventListener('blur', () => updateFormulaBar());
+  const namesBtn = /** @type {HTMLButtonElement} */ (
+    h('button', { class: 'fv-names-open fv-icon-btn', type: 'button', title: 'Names', 'aria-label': 'Names', 'aria-haspopup': 'menu', hidden: true }, icon(ICONS.chevronDown))
+  );
+  namesBtn.addEventListener('click', () => G && showMenu(nameEntries(activeView()), { label: 'Names', title: 'Names', cls: 'fv-tb-menu', anchor: namesBtn }));
   // Formula text box: focusable so keyboard and screen-reader users can read (and select) the whole value;
   // Escape / Enter go back to the grid like Excel; editable when cell is editable.
   const formula = h('div', { class: 'fv-formula fv-field', role: 'textbox', tabindex: '0', 'aria-readonly': 'true', 'aria-label': 'Formula Bar' });
@@ -13669,11 +13775,12 @@ function buildFormulaBar() {
     'div',
     { class: 'fv-formula-bar fv-bar' },
     nameBox,
+    namesBtn,
     h('span', { class: 'fv-fx', 'aria-hidden': 'true', title: 'Cell value or formula (read-only)' }, 'fx'),
     formula,
     findBtn,
   );
-  return { bar, nameBox, formula, findBtn };
+  return { bar, nameBox, namesBtn, formula, findBtn };
 }
 
 /**
@@ -13683,6 +13790,7 @@ function buildFormulaBar() {
 function updateFormulaBar() {
   if (!G || G.sheet < 0) return;
   setHidden(G.dom.findBtn, !canFind());
+  setHidden(G.dom.namesBtn, G.kind !== 'sheet' || (!hasEditKind('name') && !G.meta.names?.length));
   updateToolbar(); // (0.2.2) pressed states and shown controls follow the active cell and the edit state
   const view = activeView();
   const d = G.dom;

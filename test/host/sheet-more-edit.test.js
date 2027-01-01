@@ -425,6 +425,89 @@ test('link: follows its cell through inserted rows, a sort and an undo, before a
   assert.doesNotMatch(await part(o, SHEET1), /hyperlink/);
 });
 
+test('link: a link on an empty cell of the file is shown, moves with a cut and stays when the cell is emptied', async () => {
+  const o = await openBook((ws) => {
+    ws.addRow(['x', null, 'y']);
+    ws.getColumn(4).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFF0000' } };
+  }, (xml) => xml.replace('</row>', '<c r="E1" s="0"/></row>').replace('</sheetData>', '</sheetData><hyperlinks><hyperlink ref="E1" location="Data!A1"/><hyperlink ref="B2:B3" location="Data!A1"/><hyperlink ref="D5" location="Data!C1"/><hyperlink ref="A1" location="Data!C1"/></hyperlinks>'));
+  const places = () => o.doc.model.getRows(0, 0, 30).rows.flatMap((row) => row.cells.filter((c) => c.link).map((c) => [row.r, c.c, c.t, c.link, !!c.s]));
+  const before = [[0, 0, 's', '#Data!C1', false], [0, 4, 'z', '#Data!A1', false], [1, 1, 'z', '#Data!A1', false], [2, 1, 'z', '#Data!A1', false], [4, 3, 'z', '#Data!C1', true]];
+  assert.deepEqual(places(), before);
+  assert.equal(o.doc.model.sheetMeta('s1').rowCount, 5);
+  let r = await send(o, { kind: 'moveCells', sheetId: 's1', from: rg(0, 1, 4, 4), r: 7, c: 1 });
+  assert.equal(r.accepted, true, r.reason);
+  const after = [[0, 0, 's', '#Data!C1', false], [7, 4, 'z', '#Data!A1', false], [8, 1, 'z', '#Data!A1', false], [9, 1, 'z', '#Data!A1', false], [11, 3, 'z', '#Data!C1', true]];
+  assert.deepEqual(places(), after);
+  await o.events[0].undo();
+  assert.deepEqual(places(), before);
+  await o.events[0].redo();
+  r = await send(o, { kind: 'clear', sheetId: 's1', ranges: [rg(0, 0)], what: 'contents' });
+  assert.equal(r.accepted, true, r.reason);
+  after[0][2] = 'z';
+  assert.deepEqual(places(), after);
+  await saved(o);
+  o.doc = (await reopen(o.uri)).doc;
+  assert.deepEqual(places(), after);
+});
+
+test('sort by a column with links: dates, TRUE / FALSE, errors and rich text count as their value', async () => {
+  const o = await openBook((ws) => {
+    const day = (d) => new Date(Date.UTC(2026, 0, d));
+    [day(9), true, { error: '#N/A' }, 'txt', null, day(3), false, 5, { richText: [{ text: 'a' }, { font: { bold: true }, text: 'b' }] }].forEach((v, k) => {
+      ws.getCell(k + 1, 1).value = v;
+      if (v instanceof Date) ws.getCell(k + 1, 1).numFmt = 'yyyy-mm-dd';
+      ws.getCell(k + 1, 2).value = k;
+    });
+  }, (xml) => xml.replace('</sheetData>', '</sheetData><hyperlinks><hyperlink ref="A1:A9" location="Data!A1"/></hyperlinks>'));
+  const ids = () => Array.from({ length: 9 }, (_, k) => at(o, k, 1));
+  const sort = (desc) => send(o, { kind: 'sort', sheetId: 's1', range: rg(0, 0, 8, 1), key: 0, desc, header: false });
+  let r = await sort(false);
+  assert.equal(r.accepted, true, r.reason);
+  assert.deepEqual(ids(), [7, 5, 0, 8, 3, 6, 1, 2, 4]);
+  r = await sort(true);
+  assert.equal(r.accepted, true, r.reason);
+  assert.deepEqual(ids(), [2, 1, 6, 3, 8, 0, 5, 7, 4]);
+  await saved(o);
+  o.doc = (await reopen(o.uri)).doc;
+  assert.deepEqual(ids(), [2, 1, 6, 3, 8, 0, 5, 7, 4]);
+});
+
+test('link: a sort splits a link over a range where its cells part', async () => {
+  const o = await openBook((ws) => [4, 3, 1, 2, 5].forEach((v) => ws.addRow([v, 'b', null])), (xml) =>
+    xml.replace('</sheetData>', '</sheetData><hyperlinks><hyperlink ref="A1:C2" location="Data!A1" tooltip="t"/><hyperlink ref="A4:B5" location="Data!A2"/></hyperlinks>'));
+  const r = await send(o, { kind: 'sort', sheetId: 's1', range: rg(0, 0, 3, 1), key: 0, desc: false, header: false });
+  assert.equal(r.accepted, false, 'column C has a link: its cells would move too');
+  const p = await openBook((ws) => [4, 3, 1, 2, 5].forEach((v) => ws.addRow([v, 'b'])), (xml) =>
+    xml.replace('</sheetData>', '</sheetData><hyperlinks><hyperlink ref="A1:B2" location="Data!A1" tooltip="t"/><hyperlink ref="A4:B5" location="Data!A2"/></hyperlinks>'));
+  assert.equal((await send(p, { kind: 'sort', sheetId: 's1', range: rg(0, 0, 3, 1), key: 0, desc: false, header: false })).accepted, true);
+  await saved(p);
+  assert.deepEqual(await elements(p), ['<hyperlink ref="A3:B4" location="Data!A1" tooltip="t"/>', '<hyperlink ref="A2:B2" location="Data!A2"/>', '<hyperlink ref="A5:B5" location="Data!A2"/>']);
+});
+
+test('sort by several columns: equal values of a column are ordered by the next one; undo, save; bad keys are refused', async () => {
+  const o = await openBook((ws) => {
+    ws.addRow(['Team', 'Points', 'Name', 'Double']);
+    [['b', 2, 'x'], ['a', 1, 'y'], ['b', 9, 'z'], ['a', 1, 'c'], [null, 5, 'e'], ['B', 2, 'a'], ['a', null, 'f']].forEach((v, k) => ws.addRow([...v, { formula: `B${k + 2}*2`, result: (v[1] ?? 0) * 2 }]));
+  });
+  const names = () => Array.from({ length: 7 }, (_, k) => at(o, k + 1, 2)).join('');
+  const intent = { kind: 'sort', sheetId: 's1', range: rg(0, 0, 7, 3), key: 0, desc: false, header: true, more: [{ col: 1, desc: true }, { col: 2, desc: false }] };
+  const r = await send(o, intent);
+  assert.equal(r.accepted, true, r.reason);
+  assert.equal(names(), 'cyfzaxe', 'a 1 c, a 1 y, a (blank) f, b 9 z, B 2 a, b 2 x, (blank) e');
+  assert.equal(at(o, 1, 3), '=B2*2');
+  assert.equal(o.events.length, 1);
+  await o.events[0].undo();
+  assert.equal(names(), 'xyzceaf');
+  await o.events[0].redo();
+  const ws = (await saved(o)).getWorksheet('Data');
+  assert.deepEqual([2, 3, 4, 5, 6, 7, 8].map((k) => ws.getCell(k, 3).value).join(''), 'cyfzaxe');
+  for (const more of [[], [{ col: 1 }], [{ col: -1, desc: true }], 'x', Array(8).fill({ col: 1, desc: true })]) {
+    assert.equal(host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 1, intent: { ...intent, more } }, 'sheet').ok, false, JSON.stringify(more));
+  }
+  assert.equal(host.parseEditMessage({ type: 'edit', editId: 1, baseVersion: 1, intent: { ...intent, sheetId: 'csv' } }, 'csv').ok, false, 'a csv file has its own sort');
+  assert.equal((await send(o, { ...intent, more: [{ col: 9, desc: false }] })).accepted, false, 'a column outside the range');
+});
+
 test('link: a merged area, a new sheet, a prefix-free sheet; what is refused', async () => {
   const o = await openBook((ws) => {
     ws.addRow(['m', null, { formula: '1+1', result: 2 }, { formula: 'HYPERLINK("https://x.example","x")', result: 'x' }]);
@@ -613,6 +696,24 @@ test('note: a sheet with a picture in its page header: the note gets a drawing o
   await saved(o);
   assert.equal(await part(o, 'xl/drawings/vmlDrawing1.vml'), HEADER_VML);
   assert.deepEqual(await fileNotes(o), { A1: 'hello', A4: 'second' });
+});
+
+test('note: shapes without content in the drawing of the notes stay, and 20,000 of them do not slow the save down', async () => {
+  const o = await openBook((ws) => {
+    ws.addRow([1, 2]);
+    ws.getCell('A1').note = 'hi';
+  });
+  const zip = await JSZip.loadAsync(fs.readFileSync(o.uri.fsPath));
+  const VML = 'xl/drawings/vmlDrawing1.vml';
+  zip.file(VML, (await zip.file(VML).async('string')).replace(/(<v:shape )/, `${'<v:shape id="x"/>'.repeat(20000)}$1`));
+  const p = { ...(await reopen(writeTmp(`more-${++n}.xlsx`, await zip.generateAsync({ type: 'nodebuffer' })))), events: [] };
+  assert.equal((await send(p, note(0, 0, null))).accepted, true);
+  assert.equal((await send(p, note(0, 1, 'x'))).accepted, true);
+  const start = Date.now();
+  await saved(p);
+  assert.ok(Date.now() - start < 3000, `${Date.now() - start} ms`);
+  assert.equal((await part(p, VML)).split('<v:shape id="x"/>').length, 20001);
+  assert.deepEqual(await fileNotes(p), { B1: 'x' });
 });
 
 test('note: a thousand notes are cut and saved in seconds; a note made again after Delete is a new one', async () => {

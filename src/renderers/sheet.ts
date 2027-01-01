@@ -190,6 +190,8 @@ export interface CfRule {
   style?: CellStyle;
   /** (v0.2.5) The rule is only in the Excel 2010 extension of the file: ExcelJS reads a part of it, it is not drawn. */
   ext?: boolean;
+  /** (0.2.5) The file does not have the format the rule points to. */
+  noFormat?: boolean;
   /** (0.2.5) Its place among the rules of the sheet part (absent: `ext`). Rules that go leave a gap. */
   at?: number;
   colorScale?: { cfvo: CfValueObject[]; colors: string[] };
@@ -317,6 +319,8 @@ export interface WorkbookMeta {
   /** Workbook default font (Normal style), used for the grid base font. */
   defaultFont: { name: string; size: number };
   date1904: boolean;
+  /** (0.2.5) The defined names (at most NAMES_SHOWN), sorted. */
+  names?: NameInfo[];
 }
 
 /** Aggregates for the status bar. */
@@ -403,7 +407,7 @@ export type EditIntent =
   | { kind: 'clear'; sheetId: SheetId; ranges: Range[]; what: 'contents' | 'formats' | 'all' } // csv: 'contents' only
   // ---- structure (csv P3, xlsx P4) ----
   | { kind: 'insertRows' | 'deleteRows' | 'insertCols' | 'deleteCols'; sheetId: SheetId; at: number; count: number }
-  | { kind: 'sort'; sheetId: SheetId; range: Range; key: number; desc: boolean; header: boolean } // key = absolute column
+  | { kind: 'sort'; sheetId: SheetId; range: Range; key: number; desc: boolean; header: boolean; more?: CsvSortKey[] } // key = absolute column; more (0.2.5, xlsx): the next columns, for equal values
   | { kind: 'replaceAll'; query: FindQuery; replace: string } // scope inside the query
   // ---- csv only (0.2.5) ----
   | { kind: 'csvTool'; sheetId: SheetId; op: CsvToolOp }
@@ -435,6 +439,8 @@ export type EditIntent =
   | { kind: 'condFormat'; sheetId: SheetId; at: number; ranges: Range[]; rule: CondFormatInput | null }
   /** (0.2.5) Cut and paste: the cells of `from` go to the range that starts at r, c on the same sheet, and formulas follow them. */
   | { kind: 'moveCells'; sheetId: SheetId; from: Range; r: number; c: number }
+  /** (0.2.5) A defined name: made (`at` -1), changed (`at` = NameInfo.at) or, with `rule` null, deleted. `sheetId`: the sheet of references without a sheet name. */
+  | { kind: 'name'; sheetId: SheetId; at: number; rule: NameInput | null }
   | { kind: 'drawing'; sheetId: SheetId; op: DrawIntent } // (0.2.5) pictures and charts
   | { kind: 'sheetAdd'; index: number; name?: string }
   | { kind: 'sheetRename'; sheetId: SheetId; name: string }
@@ -450,6 +456,26 @@ export type EditIntent =
   | { kind: 'docxEdit' | 'pptxEdit' | 'pdfEdit'; op: Record<string, unknown> };
 
 export type EditKind = EditIntent['kind'];
+
+/** (0.2.5) `refersTo`: a reference, a number or '=' and a formula. `local`: a new name for the sheet of the intent only. */
+export interface NameInput {
+  name: string;
+  refersTo: string;
+  local?: true;
+}
+
+/** (0.2.5) A defined name as the list shows it. */
+export interface NameInfo {
+  /** Its place in the workbook. */
+  at: number;
+  name: string;
+  /** The sheet of a name that is only for one sheet. */
+  sheetId?: SheetId;
+  /** '=' and the formula. */
+  refersTo: string;
+  /** The cells it stands for, when it is one range. */
+  cells?: { sheetId: SheetId; range: Range };
+}
 
 /** (0.2.5) What `csvTool` does. `to` = the index of the first moved row / column after the move. */
 export type CsvToolOp =
@@ -731,6 +757,7 @@ export type PackageOp =
   | { kind: 'link'; sheet: number; cells: LinkPatch[] } // (0.2.5) hyperlinks of cells; null = none
   | { kind: 'note'; sheet: number; author: string; cells: [r: number, c: number, text: string | null][] } // (0.2.5) notes of cells; null = none
   | { kind: 'rules'; sheet: number; site: 'cf' | 'dv'; edits: RuleEdit[] } // (0.2.5) conditional formats / data validations
+  | { kind: 'name'; at: number; next: NewName | null } // (0.2.5) a defined name made (at -1), changed or deleted
   | { kind: 'names'; texts: [index: number, text: string][] } // (0.2.5) new texts of defined names, by their place in the workbook
   | DrawingOp // (0.2.5) pictures and charts
   | { kind: 'sheetAdd'; sheet: number; name: string; index: number }
@@ -849,6 +876,7 @@ interface XCellLoadModel {
   /** The value type the parser found (VT). */
   type?: number;
   address?: string;
+  styleId?: number;
   shareType?: string;
   ref?: string;
   /** The <c cm="n"> attribute (ExcelJS drops it): 1-based cell-metadata record, e.g. a dynamic array. */
@@ -1043,6 +1071,8 @@ const VALIDATION_CELLS_CAP = 100_000;
 const VALIDATION_EXPAND_CAP = 10_000;
 /** A hyperlink with a range ref is expanded to at most this many cells. */
 const HYPERLINK_EXPAND_CAP = 10_000;
+/** At most this many empty cells are made for the links of one sheet. */
+const LINKED_CELLS_CAP = 100_000;
 /** Column default styles are sent for columns up to colCount + this margin. */
 const COL_STYLE_MARGIN = 256;
 
@@ -4364,7 +4394,7 @@ const workbookExtras = new WeakMap<object, WorkbookExtras>();
 /** Shape of the intermediate model handed to XLSX#reconcile (xlsx/xlsx.js). */
 interface XLoadModel {
   styles?: unknown;
-  worksheets?: { id?: number; sheetNo?: string | number; hyperlinks?: XHyperlinkModel[]; rows?: { number?: number; cells?: XCellLoadModel[] }[]; cols?: { max?: number }[]; mergeCells?: string[]; drawing?: { rId?: string }; tables?: { rId?: string }[] }[];
+  worksheets?: { id?: number; sheetNo?: string | number; hyperlinks?: XHyperlinkModel[]; rows?: { number?: number; cells?: XCellLoadModel[]; styleId?: number }[]; cols?: { min?: number; max?: number; styleId?: number }[]; mergeCells?: string[]; drawing?: { rId?: string }; tables?: { rId?: string }[] }[];
   worksheetRels?: Record<string, XRelationship[] | undefined>;
   /** Parsed comments parts by relationship target ('../comments1.xml'). */
   comments?: Record<string, { comments?: XCommentModel[] } | undefined>;
@@ -4865,8 +4895,12 @@ function hookReconcile(workbook: ExcelJS.Workbook, captured: CapturedLoad): () =
     completeLoadModel(model, captured.oddParts);
     try {
       captured.styles = model.styles;
+      // ExcelJS fails on a rule whose format is missing when the file has no formats for rules at all.
+      const styles = (model.styles as { model?: { dxfs?: unknown[] } } | undefined)?.model;
+      if (styles) styles.dxfs ??= [];
       captured.comments = sheetComments(model);
       injectInternalHyperlinks(model);
+      addLinkedCells(model);
       captured.linkedFormulas = hasLinkedFormulas(model);
       if (arrayFormulasParsed !== captured.arraysParsedBefore) captured.arrays = collectArrayFormulas(model);
     } catch {
@@ -5065,6 +5099,29 @@ function injectInternalHyperlinks(model: XLoadModel): void {
   }
 }
 
+/** The reader knows the links of the cells of a sheet only: a link on a cell that is not in the file gets an empty cell (with the format of its row or column). */
+function addLinkedCells(model: XLoadModel): void {
+  for (const sheet of model.worksheets ?? []) {
+    if (!sheet?.hyperlinks?.length || !sheet.rows) continue;
+    const rows = new Map(sheet.rows.map((row) => [row.number, row]));
+    const known = new Set(sheet.rows.flatMap((row) => (row.cells ?? []).map((cell) => cell.address)));
+    let left = LINKED_CELLS_CAP;
+    for (const { address } of sheet.hyperlinks) {
+      const at = decodeCell(address ?? '');
+      if (!at || known.has(address) || !left--) continue;
+      known.add(address);
+      let row = rows.get(at.r + 1);
+      if (!row) {
+        row = { number: at.r + 1, cells: [] };
+        rows.set(at.r + 1, row);
+        sheet.rows.push(row);
+      }
+      const col = sheet.cols?.find((x) => at.c + 1 >= (x.min ?? 0) && at.c + 1 <= (x.max ?? 0));
+      (row.cells ??= []).push({ type: VT.Null, address, styleId: row.styleId ?? col?.styleId });
+    }
+  }
+}
+
 /**
  * Package parts read straight from the zip: styles.xml details, the external workbooks, the cell-metadata records
  * of dynamic arrays and the threaded comments. `hasWorkbookPart` is undefined when the zip itself cannot be read
@@ -5132,6 +5189,7 @@ function readWorkbookFacts(xml: string): WorkbookXmlFacts | undefined {
     const attrs = parseXmlAttributes(element.attrs);
     const name: DefinedName = { name: attrs.name ?? '', text: decodeXmlEntities(element.inner ?? '') };
     if (attrs.localSheetId !== undefined) name.local = /^\d+$/.test(attrs.localSheetId) ? Number(attrs.localSheetId) : -1;
+    if (/^(?:1|true)$/.test(attrs.hidden ?? '')) name.hidden = true;
     names.push(name);
   }
   const calc = [...xmlElements(xml, 'calcPr')][0];
@@ -5863,7 +5921,9 @@ export class WorkbookModel implements GridSource {
   }
 
   getMeta(): WorkbookMeta {
+    const names = this.nameList()?.slice(0, NAMES_SHOWN);
     return {
+      ...(names?.length ? { names } : {}),
       sheets: this.meta.sheets,
       styles: this.styleTable.styles.slice(),
       activeSheet: this.meta.activeSheet,
@@ -6480,6 +6540,11 @@ export class WorkbookModel implements GridSource {
     return workbookExtras.get(this.workbook)?.workbookFacts;
   }
 
+  /** (0.2.5) A loaded rule points to a format the file does not have: a new format would take that place and show on the rule. */
+  hasRuleWithoutFormat(): boolean {
+    return this.sheets.some(({ id }) => this.objectsOf(id).conditionalFormats.some((rule) => rule.noFormat));
+  }
+
   /** (0.2.5) A loaded cell has a formula and a link: the model knows only its link and value. */
   hasLinkedFormulas(): boolean {
     return !!workbookExtras.get(this.workbook)?.linkedFormulas;
@@ -6845,6 +6910,35 @@ export class WorkbookModel implements GridSource {
     return (this.definedNamesNow() ?? []).map((n) => ({ name: n.name, text: n.text }));
   }
 
+  /** (0.2.5) The names the user made, in the order of their text; undefined when they could not be read. */
+  nameList(): NameInfo[] | undefined {
+    const books = workbookExtras.get(this.workbook)?.externalBooks;
+    const sheets = this.sheetNames().map((s) => s.toLowerCase());
+    return this.definedNamesNow()?.flatMap((n, at): NameInfo[] => {
+      if (n.hidden || /^_xl/i.test(n.name)) return [];
+      const sheetId = n.local === undefined ? undefined : this.sheetIdOfLocal(n.local);
+      if (n.local !== undefined && sheetId === undefined) return [];
+      const shown = displayFormula(n.text);
+      const out: NameInfo = { at, name: n.name, ...(sheetId ? { sheetId } : {}), refersTo: `=${books ? showExternalRefs(shown, books) : shown}` };
+      const [t, more] = fxTokenize(n.text);
+      const place = t?.type === 'REF' && !more && t.ref?.prefix && !t.ref.prefix.sheet2 && t.ref.prefix.book === null ? this.sheetOrder()[sheets.indexOf((t.ref.prefix.sheet1 ?? '').toLowerCase())] : undefined;
+      if (place && t.ref) {
+        const { r0, c0, r1, c1 } = t.ref;
+        out.cells = { sheetId: place, range: { r0, c0, r1, c1 } };
+      }
+      return [out];
+    }).sort((a, b) => a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1);
+  }
+
+  /** (0.2.5) A cell has a link to the place `name` ('#name'). */
+  hasLinkTo(name: string): boolean {
+    const key = `#${name.toLowerCase()}`;
+    const hit = (target: unknown): boolean => typeof target === 'string' && target.toLowerCase() === key;
+    return this.sheets.some(({ id, view, ws }) =>
+      [...(view.links?.values() ?? [])].some(hit) ||
+      (!this.isLazy(id) && ws._rows.some((row) => row?._cells.some((cell) => cell?._value.type === VT.Hyperlink && hit(cell._value.model.hyperlink)))));
+  }
+
   /** The defined names an edit set (undefined = as loaded). */
   definedNamesEdited(): DefinedName[] | undefined {
     return this.names;
@@ -6861,6 +6955,13 @@ export class WorkbookModel implements GridSource {
   sheetIdOfLocal(local: number): SheetId | undefined {
     const index = this.wb.worksheets.findIndex((ws, i) => (typeof ws.orderNo === 'number' ? ws.orderNo : i) === local);
     return index < 0 ? undefined : this.loadedIds[index];
+  }
+
+  /** (0.2.5) The localSheetId of a loaded sheet (sheetIdOfLocal). */
+  localOfSheet(id: SheetId): number | undefined {
+    const index = this.loadedIds.indexOf(id);
+    const ws = index < 0 ? undefined : this.wb.worksheets[index];
+    return ws && (typeof ws.orderNo === 'number' ? ws.orderNo : index);
   }
 
   /** Column ids of the cells that exist in a content row (loaded or in the overlay), any order. */
@@ -6975,7 +7076,7 @@ export class WorkbookModel implements GridSource {
       case VT.Error:
         return { t: 'e', v: String((m.value as { error?: unknown } | undefined)?.error ?? '#VALUE!') };
       case VT.Hyperlink:
-        return typeof m.text === 'string' ? { t: 's', v: m.text } : typeof m.text === 'number' ? { t: 'n', v: m.text } : undefined;
+        return this.resultValue(m.text) ?? (isRichTextValue(m.text) ? { t: 's', v: richTextPlain(m.text) } : undefined);
       case VT.Formula:
         return emptyTextResults.has(m) ? { t: 's', v: '' } : this.resultValue(m.result);
       default:
@@ -7375,14 +7476,16 @@ export class WorkbookModel implements GridSource {
       out = { c, t: 'z' };
     } else {
       out = this.overrideValueCell(c, o, fmt);
-      // A hyperlink stays on its cell when the text is replaced (the link is a property of the cell).
+    }
+    if (o.f === undefined) {
+      // A hyperlink stays on its cell when the text is replaced or cleared (the link is a property of the cell).
       const link = this.linkOf(ctx, cell, rowId, colId);
       if (link) out.link = link;
     }
     if (s) out.s = s;
     const note = this.noteOf(ctx, cell, rowId, colId);
     if (note) out.note = note;
-    if (out.t === 'z' && !out.s && !out.note && !this.lineHasFormat(ctx, rowId, colId)) return undefined;
+    if (out.t === 'z' && !out.s && !out.note && !out.link && !this.lineHasFormat(ctx, rowId, colId)) return undefined;
     return out;
   }
 
@@ -7433,7 +7536,7 @@ export class WorkbookModel implements GridSource {
     if (s) out.s = s;
     else delete out.s;
     // An empty cell in a formatted row / column is sent even with the default style: else the grid shows the line's format.
-    if (out.t === 'z' && !out.s && !out.note && !this.lineHasFormat(ctx, rowId, colId)) return undefined;
+    if (out.t === 'z' && !out.s && !out.note && !out.link && !this.lineHasFormat(ctx, rowId, colId)) return undefined;
     return out;
   }
 
@@ -7922,6 +8025,7 @@ export class WorkbookModel implements GridSource {
     }
     const out: CfRule = { ranges, priority: typeof rule.priority === 'number' && Number.isFinite(rule.priority) ? rule.priority : order, type };
     if (operator) out.operator = operator;
+    if (this.dxfs && (rule.fvDxf ?? -1) >= this.dxfs.length) out.noFormat = true;
     const formulae = (rule.formulae ?? []).filter((f) => f !== undefined && f !== null).map((f) => String(f));
     if (formulae.length) out.formulae = formulae;
     if (type === 'containsText' || type === 'notContainsText' || type === 'beginsWith' || type === 'endsWith') {
@@ -8024,7 +8128,7 @@ export class WorkbookModel implements GridSource {
         break;
       }
       case VT.Hyperlink: {
-        out = this.valueCell(c, m.text ?? '', fmt, font);
+        out = m.text === undefined || m.text === null ? { c, t: 'z' } : this.valueCell(c, m.text, fmt, font);
         const link = this.normalizeLink(m.hyperlink);
         if (link) out.link = link;
         break;
@@ -8047,7 +8151,7 @@ export class WorkbookModel implements GridSource {
     if (s) out.s = s;
     const note = ctx.threadedNotes?.get(r * MAX_COLS + c) ?? noteText(cell);
     if (note) out.note = note;
-    if (out.t === 'z' && !out.s && !out.note && !this.lineHasFormat(ctx, r, c)) {
+    if (out.t === 'z' && !out.s && !out.note && !out.link && !this.lineHasFormat(ctx, r, c)) {
       return undefined;
     }
     return out;
@@ -8247,6 +8351,7 @@ export class WorkbookModel implements GridSource {
         return null;
       }
       case VT.Hyperlink:
+        if (m.text === undefined || m.text === null) return undefined;
         return typeof m.text === 'number' && Number.isFinite(m.text) ? m.text : null;
       default:
         return null;
@@ -9476,6 +9581,7 @@ function relativeOver(formula: string, ranges: readonly Range[]): boolean {
 
 /** The data validations sent to the panel. */
 const VALIDATION_RULES_SHOWN = 1000;
+const NAMES_SHOWN = 5000;
 
 /** The types with an operator, and what a wrong value is told. */
 const VALIDATION_TYPES: Readonly<Record<string, string>> = { whole: 'a whole number', decimal: 'a number', date: 'a date', time: 'a time', textLength: 'a text with a length' };
@@ -10085,7 +10191,7 @@ function viewExtent(view: SheetView): { rows: number; cols: number } {
   let cols = 0;
   if (!view.contentMap.identity || !view.colMap.identity) return { rows, cols };
   for (const [key, o] of view.over) {
-    const filled = (o.t !== undefined && o.t !== 'z' && o.v !== undefined && o.v !== null) || o.f !== undefined || !!o.s || !!view.notes?.get(key);
+    const filled = (o.t !== undefined && o.t !== 'z' && o.v !== undefined && o.v !== null) || o.f !== undefined || !!o.s || !!view.notes?.get(key) || !!view.links?.get(key);
     if (!filled) continue;
     const rowId = Math.floor(key / CELL_KEY_COLS);
     const colId = key - rowId * CELL_KEY_COLS;
@@ -10277,6 +10383,22 @@ export interface DefinedName {
   name: string;
   text: string;
   local?: number;
+  hidden?: true;
+}
+
+/** `sheet`: the sheet of a new name for one sheet only. */
+interface NewName {
+  name: string;
+  text: string;
+  sheet?: number;
+}
+
+/** The names after a `name` op (the scope of a name does not change). */
+function namesAfter<T extends { name: string; text: string }>(names: readonly T[], op: Extract<PackageOp, { kind: 'name' }>, added: (next: NewName) => T): T[] {
+  const { at, next } = op;
+  if (at >= names.length || (at < 0 && !next)) throw new Error('a name that is not there');
+  if (at < 0) return [...names, added(next as NonNullable<typeof next>)];
+  return names.flatMap((n, k) => (k !== at ? [n] : next ? [{ ...n, name: next.name, text: next.text }] : []));
 }
 
 /**
@@ -10897,7 +11019,7 @@ function invertEditNow(m: WorkbookModel, e: Edit): RowsChange {
 // (applyEdit) and whose `before` takes it back (invertEdit).
 
 /** The P4 kinds planned here (S2a). */
-const S2A_KINDS: ReadonlySet<string> = new Set(['style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'drawing']);
+const S2A_KINDS: ReadonlySet<string> = new Set(['style', 'merge', 'unmerge', 'resize', 'sheetAdd', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'note', 'moveCells', 'validation', 'condFormat', 'name', 'drawing']);
 
 /** (v0.2.2) The P4 kinds of S2b: structure, sort, sheet rename / delete / duplicate, Replace All. */
 const S2B_KINDS: ReadonlySet<string> = new Set(['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'replaceAll']);
@@ -10958,6 +11080,8 @@ function planP4(m: WorkbookModel, i: EditIntent): PlanResult {
       return planValidation(m, i);
     case 'condFormat':
       return planCondFormat(m, i);
+    case 'name':
+      return planName(m, i);
     case 'drawing':
       return planDrawing(m, i);
     case 'sheetAdd':
@@ -11714,6 +11838,7 @@ const STRUCTURE_WHAT: Readonly<Record<string, string>> = {
   sheetDuplicate: 'Duplicating sheets',
   replaceAll: 'Replace All',
   moveCells: 'Moving cells',
+  name: 'Renaming or deleting a name',
 };
 
 /** Lossy-v2 labels (detectLossyFeatures) of content that holds no cell positions: Excel does not change it either. */
@@ -12400,7 +12525,8 @@ function planSort(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sort' }>): P
   const sheetId = i.sheetId;
   if (!isRange(i.range) || !Number.isInteger(i.key) || typeof i.desc !== 'boolean' || typeof i.header !== 'boolean') return { invalid: EDIT_BAD_REQUEST_TEXT };
   const g = i.range;
-  if (i.key < g.c0 || i.key > g.c1) return { invalid: EDIT_BAD_REQUEST_TEXT };
+  const keys: CsvSortKey[] = [{ col: i.key, desc: i.desc }, ...(i.more ?? [])];
+  if (keys.some((k) => !Number.isInteger(k.col) || k.col < g.c0 || k.col > g.c1)) return { invalid: EDIT_BAD_REQUEST_TEXT };
   const gate = structureGate(m, 'sort', [sheetId], { lazySelf: true, lazyOthers: true, protect: true, position: true, threaded: true });
   if (gate) return { blocked: gate };
   const view = m.viewOf(sheetId) as SheetView;
@@ -12441,56 +12567,65 @@ function planSort(m: WorkbookModel, i: Extract<EditIntent, { kind: 'sort' }>): P
     });
   }
   if (blocks.any) return { blocked: blocks.result() };
-  // Sort keys: rank (0 number, 1 text, 2 boolean, 3 error, 4 blank) and value.
-  const keyCol = view.colMap.get(i.key);
   const n = visible.length;
-  const rank = new Int8Array(n);
-  const num = new Float64Array(n);
-  const str: string[] = new Array(n);
   const keyRows = new Int32Array(n);
   for (let k = 0; k < n; k++) keyRows[k] = contentIds[visible[k] - start];
-  m.numbersById(sheetId, keyRows, keyCol, num); // rank 0 already for plain numbers
-  const odd: number[] = []; // text keys Excel may order differently (see below)
   const outdated = m.resultsOutdated();
-  for (let k = 0; k < n; k++) {
-    if (m.calcMarkById(sheetId, keyRows[k], keyCol)) {
-      blocks.add('unsupported', 'FileStudio could not calculate these formulas, so it cannot sort by them. Sort this range in Excel.', [index, 0, visible[k], i.key], `${q}!${indexToCol(i.key)}${visible[k] + 1}`);
-      continue;
+  let order: Int32Array | undefined;
+  // From the last key to the first: each sort keeps the order of equal values.
+  for (const key of keys.reverse()) {
+    // Sort keys: rank (0 number, 1 text, 2 boolean, 3 error, 4 blank) and value.
+    const keyCol = view.colMap.get(key.col);
+    const rank = new Int8Array(n);
+    const num = new Float64Array(n);
+    const str: string[] = new Array(n);
+    m.numbersById(sheetId, keyRows, keyCol, num); // rank 0 already for plain numbers
+    const odd: number[] = []; // text keys Excel may order differently (see below)
+    for (let k = 0; k < n; k++) {
+      if (m.calcMarkById(sheetId, keyRows[k], keyCol)) {
+        blocks.add('unsupported', 'FileStudio could not calculate these formulas, so it cannot sort by them. Sort this range in Excel.', [index, 0, visible[k], key.col], `${q}!${indexToCol(key.col)}${visible[k] + 1}`);
+        continue;
+      }
+      if (!Number.isNaN(num[k])) continue;
+      const v = m.valueById(sheetId, keyRows[k], keyCol);
+      if (outdated && v && m.cellState(sheetId, visible[k], key.col)?.formula !== undefined) {
+        blocks.add('unsupported', 'The results of these formulas can be out of date: they were not calculated here, or the file asks for a new calculation. Sort this range in Excel.', [index, 0, visible[k], key.col], `${q}!${indexToCol(key.col)}${visible[k] + 1}`);
+      }
+      if (!v) {
+        rank[k] = 4;
+        // A formula with no known result (the file has none): Excel sorts it by its result.
+        if (m.cellState(sheetId, visible[k], key.col)?.formula !== undefined) blocks.add('unsupported', 'FileStudio does not know the result of this formula, so it cannot sort by it like Excel. Sort this range in Excel.', [index, 0, visible[k], key.col], `${q}!${indexToCol(key.col)}${visible[k] + 1}`);
+      } else if (v.t === 'n') {
+        rank[k] = 0;
+        num[k] = v.v;
+      } else if (v.t === 's') {
+        // Excel: "" (a formula result) is text, the first of the texts; blanks are only cells with nothing.
+        rank[k] = 1;
+        // Excel compares only the first 255 characters (Excel COM): texts equal there keep their order.
+        str[k] = v.v.slice(0, 255).toLowerCase();
+        if (/[^A-Za-z0-9 ]/.test(v.v)) odd.push(k);
+      } else if (v.t === 'b') {
+        rank[k] = 2;
+        num[k] = v.v ? 1 : 0;
+      } else rank[k] = 3;
     }
-    if (!Number.isNaN(num[k])) continue;
-    const v = m.valueById(sheetId, keyRows[k], keyCol);
-    if (outdated && v && m.cellState(sheetId, visible[k], i.key)?.formula !== undefined) {
-      blocks.add('unsupported', 'The results of these formulas can be out of date: they were not calculated here, or the file asks for a new calculation. Sort this range in Excel.', [index, 0, visible[k], i.key], `${q}!${indexToCol(i.key)}${visible[k] + 1}`);
-    }
-    if (!v) {
-      rank[k] = 4;
-      // A formula with no known result (the file has none): Excel sorts it by its result.
-      if (m.cellState(sheetId, visible[k], i.key)?.formula !== undefined) blocks.add('unsupported', 'FileStudio does not know the result of this formula, so it cannot sort by it like Excel. Sort this range in Excel.', [index, 0, visible[k], i.key], `${q}!${indexToCol(i.key)}${visible[k] + 1}`);
-    } else if (v.t === 'n') {
-      rank[k] = 0;
-      num[k] = v.v;
-    } else if (v.t === 's') {
-      // Excel: "" (a formula result) is text, the first of the texts; blanks are only cells with nothing.
-      rank[k] = 1;
-      // Excel compares only the first 255 characters (Excel COM): texts equal there keep their order.
-      str[k] = v.v.slice(0, 255).toLowerCase();
-      if (/[^A-Za-z0-9 ]/.test(v.v)) odd.push(k);
-    } else if (v.t === 'b') {
-      rank[k] = 2;
-      num[k] = v.v ? 1 : 0;
-    } else rank[k] = 3;
-  }
-  // Excel's text order is its own collation (punctuation first, hyphens ignored, accents with their letter): proven equal to
-  // ours (case ignored, by code unit) only for ASCII letters, digits and spaces (probe xl2.ps1). Other texts are refused.
-  if (blocks.any) return { blocked: blocks.result() };
-  let texts = 0;
-  for (let k = 0; k < n && texts < 2; k++) if (rank[k] === 1) texts++;
-  if (texts > 1 && odd.length) {
-    const keyName = indexToCol(i.key);
-    for (const k of odd) blocks.add('unsupported', 'Excel sorts text with punctuation or accented letters in its own order. Sort this range in Excel.', [index, 0, visible[k], i.key], `${q}!${keyName}${visible[k] + 1}`);
+    // Excel's text order is its own collation (punctuation first, hyphens ignored, accents with their letter): proven equal to
+    // ours (case ignored, by code unit) only for ASCII letters, digits and spaces (probe xl2.ps1). Other texts are refused.
     if (blocks.any) return { blocked: blocks.result() };
+    let texts = 0;
+    for (let k = 0; k < n && texts < 2; k++) if (rank[k] === 1) texts++;
+    if (texts > 1 && odd.length) {
+      const keyName = indexToCol(key.col);
+      for (const k of odd) blocks.add('unsupported', 'Excel sorts text with punctuation or accented letters in its own order. Sort this range in Excel.', [index, 0, visible[k], key.col], `${q}!${keyName}${visible[k] + 1}`);
+      if (blocks.any) return { blocked: blocks.result() };
+    }
+    if (!order) order = sortOrder(rank, num, str, key.desc);
+    else {
+      const before: Int32Array = order;
+      order = sortOrder(rank.map((_, k) => rank[before[k]]), num.map((_, k) => num[before[k]]), Array.from(before, (k) => str[k]), key.desc).map((k) => before[k]);
+    }
   }
-  const order = sortOrder(rank, num, str, i.desc);
+  if (!order) return { noop: true };
   const byRow = new Int32Array(end - g.r0 + 1);
   for (let k = 0; k < byRow.length; k++) byRow[k] = g.r0 + k;
   let moved = false;
@@ -14119,6 +14254,7 @@ function planCondFormat(m: WorkbookModel, i: Extract<EditIntent, { kind: 'condFo
   if (spec && old && !shownFormat(old).input) return { blocked: [{ code: 'rule', message: 'This rule was made in Excel with settings that FileStudio cannot write. Change it in Excel.', where: old.ranges.slice(0, 12).map((g) => sheetWhere(m, sheetId, g)) }] };
   // A colour scale has no format to keep.
   if (spec && old && !spec.look && !CF_LOOKLESS.has(spec.type) && !old.style) return { invalid: 'Choose a colour or a text style.' };
+  if (spec?.look && m.hasRuleWithoutFormat()) return { blocked: [{ code: 'rule', message: 'A rule of this workbook uses a format that the file does not have, so a new format could show on that rule. Add or change this rule in Excel.', where: [] }] };
   if (at < 0 && main.length >= MAX_COND_FORMATS) return { invalid: `A sheet can have at most ${MAX_COND_FORMATS.toLocaleString('en-US')} conditional formats here.` };
   const ranges = spec ? withoutOverlaps(i.ranges) : [];
   if (old && spec && !spec.look && sqrefOf(old.ranges) === sqrefOf(ranges)) {
@@ -14132,6 +14268,133 @@ function planCondFormat(m: WorkbookModel, i: Extract<EditIntent, { kind: 'condFo
 }
 
 const MAX_COND_FORMATS = 2000;
+
+// ----- defined names (0.2.5) -----
+
+const NAME_RE = /^[\p{L}_][\p{L}\p{N}_.]{0,254}$/u;
+/** Names Excel reads as a cell (A1, R1C1) or a value. */
+const NOT_A_NAME_RE = /^(?:[a-z]{1,3}\d+|(?:r\d*)?(?:c\d*)?|true|false)$/i;
+
+/** What a name refers to, in file syntax: references are absolute and name their sheet. */
+function nameText(m: WorkbookModel, sheetId: SheetId, typed: string): { text: string } | PlanResult {
+  const bad = { invalid: 'Type a reference such as Sheet1!A1:B5, a number, or = and a formula.' };
+  const t = typed.trim();
+  const body = t.replace(/^=/, '');
+  const names = m.sheetNames();
+  const checked = checkFormulaInput(body, names);
+  if (!checked.ok) return checked.reason === 'blocked' ? { blocked: [checked.block] } : bad;
+  const tokens = fxTokenize(checked.file);
+  if (body === t && !(tokens.length === 1 && /^(?:REF|number|string)$/.test(tokens[0].type))) return bad;
+  const own = fxParsePrefix(quoteSheetForRef(names[m.sheetIndexOf(sheetId)]));
+  const text = fxEmit(checked.file, tokens, (k) =>
+    k.type !== 'REF' || !k.ref ? null : fxEmitRef(checked.file, k, { ...(k.ref.prefix ? {} : { prefix: own }), area: { ...k.ref, $r0: true, $c0: true, $r1: true, $c1: true } }));
+  return text.length > FX_MAX_FORMULA_CHARS ? { invalid: TOO_LONG_TEXT } : { text };
+}
+
+function planName(m: WorkbookModel, i: Extract<EditIntent, { kind: 'name' }>): PlanResult {
+  const { sheetId, at, rule } = i;
+  const list = m.definedNamesNow();
+  if (!list) return { blocked: [{ code: 'unsupported', message: 'FileStudio cannot read the defined names of this file.', where: [] }] };
+  const shown = at < 0 ? undefined : m.nameList()?.find((n) => n.at === at);
+  const old = shown && list[at];
+  if (at >= 0 ? !old : !rule) return { invalid: 'This name is not there any more.' };
+  const refuse = (message: string, where: string[] = []): PlanResult => ({ blocked: [{ code: 'unsupported', message, where }] });
+  const edit = (label: string, ops: PackageOp[]): Edit => ({ id: 0, kind: 'name', sheetId, range: null, label, structural: true, after: { ops } });
+  let local = old?.local;
+  let text = '';
+  const own = !old && !!rule?.local;
+  if (rule) {
+    if (own) {
+      local = m.localOfSheet(sheetId);
+      if (local === undefined) return refuse('Save the file first: this sheet is new.');
+    }
+    if (rule.name !== old?.name) {
+      if (!NAME_RE.test(rule.name) || NOT_A_NAME_RE.test(rule.name) || /^_xl/i.test(rule.name)) return { invalid: 'A name starts with a letter or _ and has only letters, digits, _ and dots. It cannot look like a cell (A1).' };
+      const lower = rule.name.toLowerCase();
+      if (list.some((n, k) => k !== at && n.local === local && n.name.toLowerCase() === lower) || m.sheetOrder().some((id) => m.tablesOf(id).some((t) => t.name.toLowerCase() === lower))) return { invalid: `The name “${rule.name}” is already used.` };
+    }
+    if (shown && rule.refersTo.trim() === shown.refersTo) text = (old as DefinedName).text;
+    else {
+      const made = nameText(m, sheetId, rule.refersTo);
+      if (!('text' in made)) return made;
+      text = made.text;
+      if (nameWord(rule.name).test(text)) return { invalid: 'A name cannot refer to itself.' };
+    }
+  }
+  const op: PackageOp = { kind: 'name', at, next: rule && { name: rule.name, text, ...(own ? { sheet: sheetNumber(sheetId) } : {}) } };
+  if (!old) return edit('Add name', [op]);
+  if (rule && rule.name === old.name) return text === old.text ? { noop: true } : edit('Edit name', [op]);
+
+  // Renamed or deleted: what uses the name follows, or the change is refused.
+  const gate = structureGate(m, 'name', [], { lazyOthers: true });
+  if (gate) return { blocked: gate };
+  const word = nameWord(old.name);
+  const lower = old.name.toLowerCase();
+  const sheets = m.sheetNames();
+  const where = (id: SheetId): string => quoteSheetForRef(sheets[m.sheetIndexOf(id)]);
+  const other = m.sheetOrder().filter((id) => {
+    const ob = m.objectsOf(id);
+    const xml = [...(m.structureFacts?.columnFormulas?.get(id) ?? []), ...(m.structureFacts?.foreignRefs?.get(id) ?? []).map((x) => x.xml), ...(m.drawingsOf(id) ?? []).map((d) => d.chart?.xml ?? '')];
+    return word.test(JSON.stringify([ob.conditionalFormats, ob.validations])) || xml.some((x) => word.test(x));
+  });
+  if (other.length) return refuse('This name is used in a rule, a drop-down list, a chart or a table. Change it there first.', other.map(where).slice(0, 12));
+  if (m.structureFacts?.pivotRanges?.size) return refuse('This workbook has pivot tables that may use this name. Change it in Excel.');
+  if (m.hasLinkTo(old.name)) return refuse('A link in this workbook leads to this name. Change the link first.');
+  const rename = (formula: string): string =>
+    fxEmit(formula, fxTokenize(formula), (t) => {
+      const body = formula.slice(t.start, t.end);
+      const cut = body.lastIndexOf('!') + 1;
+      return t.type === 'NAME' && body.slice(cut).toLowerCase() === lower ? body.slice(0, cut) + (rule as NameInput).name : null;
+    });
+  const blocks = new BlockCollector();
+  const used = new BlockCollector();
+  const cells = new Map<SheetId, { separated: Map<number, [number, number, CellPatch]>; changed: Map<number, [number, number, CellPatch]> }>();
+  m.ensureFormulaIndex();
+  for (const id of m.sheetOrder()) {
+    const view = m.viewOf(id) as SheetView;
+    const mine = { separated: new Map<number, [number, number, CellPatch]>(), changed: new Map<number, [number, number, CellPatch]>() };
+    m.forEachFormula(id, (_key, rowId, colId, formula) => {
+      if (!word.test(formula)) return;
+      const [r, c] = [view.contentMap.positionOf(rowId), view.colMap.positionOf(colId)];
+      if (r < 0 || c < 0) return;
+      const at1 = sheetWhere(m, id, { r0: r, r1: r, c0: c, c1: c });
+      used.add('unsupported', 'Formulas use this name. Change them first.', at1);
+      if (!rule) return;
+      const next = rename(formula);
+      if (next === formula) return;
+      const st = m.cellState(id, r, c) as CellState;
+      const array = m.arrayRangeAt(id, rowId, colId);
+      if (array) blocks.add('array', `The array formula in ${rangeText(array)} uses this name. Change it in Excel.`, at1);
+      if (next.length > FX_MAX_FORMULA_CHARS) blocks.add('unsupported', TOO_LONG_TEXT, at1);
+      if (st.sharedMaster) separateSharedFormula(m, id, st, r, c, blocks, mine.separated);
+      mine.changed.set(st.key, [r, c, { formula: next, cached: st.value ?? null }]);
+    });
+    if (mine.changed.size) cells.set(id, mine);
+  }
+  const texts: [number, string][] = [];
+  list.forEach((n, k) => {
+    if (k === at || !word.test(n.text)) return;
+    used.add('unsupported', 'Formulas use this name. Change them first.', n.name);
+    if (rule) texts.push([k, rename(n.text)]);
+  });
+  if (!rule) return used.any ? { blocked: used.result() } : edit('Delete name', [op]);
+  // The same word twice: which one a formula means depends on its sheet.
+  const twice = list.some((n, k) => k !== at && [lower, rule.name.toLowerCase()].includes(n.name.toLowerCase()));
+  if (used.any && twice) return refuse('Two sheets have this name, and formulas use it. Rename it in Excel.');
+  if (blocks.any) return { blocked: blocks.result() };
+  const ops: PackageOp[] = [op];
+  if (texts.length) ops.push({ kind: 'names', texts });
+  for (const [id, x] of cells) {
+    const list1 = [...x.separated].filter(([key]) => !x.changed.has(key)).map(([, cell]) => cell);
+    ops.push({ kind: 'cells', sheet: sheetNumber(id), cells: sortedCells([...list1, ...x.changed.values()]) });
+  }
+  return edit('Rename name', ops);
+}
+
+/** `name` as a whole word in a formula. */
+function nameWord(name: string): RegExp {
+  return new RegExp(`(?<![\\p{L}\\p{N}_.])${regexEscape(name)}(?![\\p{L}\\p{N}_.])`, 'iu');
+}
 
 // ----- P4 apply / invert -----
 
@@ -14423,9 +14686,14 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
         const view = m.viewOf(id);
         if (!view) throw new Error('applyEdit: unknown sheet');
         for (const [r, c, target] of op.cells) {
-          const key = cellKey(view.contentMap.get(r), view.colMap.get(c));
+          const [rowId, colId] = [view.contentMap.get(r), view.colMap.get(c)];
+          const key = cellKey(rowId, colId);
           const prev = m.setLink(id, key, target);
           if (record) links.push([id, key, prev]);
+          if (view.over.has(key)) continue;
+          // As for a note: an empty entry, so the readers find a link on a cell the file does not have.
+          if (record) (s2b.overs ??= []).push([id, key, undefined]);
+          setOverride(view, rowId, colId, {});
         }
         touched.add(id);
         break;
@@ -14462,10 +14730,14 @@ function applyP4(m: WorkbookModel, e: Edit): RowsChange {
       case 'names': {
         const texts = new Map(op.texts);
         const now = m.definedNamesNow() ?? [];
-        if (record) s2b.names = { prev: m.definedNamesEdited() };
+        if (record) s2b.names ??= { prev: m.definedNamesEdited() };
         m.setDefinedNames(now.map((n, k) => (texts.has(k) ? { ...n, text: texts.get(k) as string } : n)));
         break;
       }
+      case 'name':
+        if (record) s2b.names ??= { prev: m.definedNamesEdited() };
+        m.setDefinedNames(namesAfter(m.definedNamesNow() ?? [], op, ({ name, text, sheet }) => ({ name, text, ...(sheet === undefined ? {} : { local: m.localOfSheet(`s${sheet}`) }) })));
+        break;
       case 'pane': {
         const id = sheetIdOfOp(op);
         const view = m.viewOf(id);
@@ -24036,7 +24308,7 @@ function readSheetLinks(xml: string, P: string, rels: readonly XlsxRel[]): Sheet
 
 const VML_REL_TYPE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing';
 const COMMENT_RE = /<((?:[\w.-]+:)?)comment\b[^>]*?(?:\/>|>[\s\S]*?<\/\1comment>)/g;
-const NOTE_SHAPE_RE = /<((?:[\w.-]+:)?)shape\b[^>]*>[\s\S]*?<\/\1shape>/g;
+const NOTE_SHAPE_RE = /<((?:[\w.-]+:)?)shape\b[^>]*?(?:\/>|>[\s\S]*?<\/\1shape>)/g;
 
 /** The cell of a note's shape; undefined = another shape (a button, a picture). */
 function noteShapeCell(shape: string): { r: number; c: number } | undefined {
@@ -26255,6 +26527,32 @@ function setNameTexts(wbXml: string, texts: readonly [index: number, text: strin
   return out;
 }
 
+/** A defined name added, changed or deleted in workbook.xml. */
+function setDefinedName(wbXml: string, { at, next }: Extract<PackageOp, { kind: 'name' }>, where: string): string {
+  const names = definedNamesOf(wbXml, where);
+  const masked = maskXmlMarkup(wbXml, true, where);
+  const n = names[at];
+  if (at >= 0) {
+    if (!n || n.tag.endsWith('/>')) throw new PatchError(`${where}: the defined name ${at + 1} is missing`);
+    if (next) return wbXml.slice(0, n.start) + withStartTag(n.tag, (a) => setXmlAttr(a, 'name', xmlEscapeAttr(next.name))) + xmlEscapeText(next.text) + wbXml.slice(n.textEnd);
+    const list = names.length > 1 ? null : /<((?:[\w.-]+:)?)definedNames\b[^>]*>[\s\S]*?<\/\1definedNames>/.exec(masked); // Excel does not take an empty list
+    return list ? wbXml.slice(0, list.index) + wbXml.slice(list.index + list[0].length) : wbXml.slice(0, n.start) + wbXml.slice(n.end);
+  }
+  const P = /<((?:[\w.-]+:)?)workbook[\s>]/.exec(masked)?.[1];
+  const local = next?.sheet === undefined ? undefined : workbookSheetList(wbXml, where).findIndex((s) => s.sheetId === next.sheet);
+  if (!next || P === undefined || local === -1) throw new PatchError(`${where} is damaged`);
+  const xml = `<${P}definedName name="${xmlEscapeAttr(next.name)}"${local === undefined ? '' : ` localSheetId="${local}"`}>${xmlEscapeText(next.text)}</${P}definedName>`;
+  const end = masked.indexOf(`</${P}definedNames>`);
+  if (end >= 0) return wbXml.slice(0, end) + xml + wbXml.slice(end);
+  const list = `<${P}definedNames>${xml}</${P}definedNames>`;
+  const empty = new RegExp(`<${regexEscape(P)}definedNames\\s*/>`).exec(masked);
+  if (empty) return wbXml.slice(0, empty.index) + list + wbXml.slice(empty.index + empty[0].length);
+  const before = [...masked.matchAll(new RegExp(`</${regexEscape(P)}(?:sheets|functionGroups|externalReferences)>|<${regexEscape(P)}(?:functionGroups|externalReferences)\\b[^>]*/>`, 'g'))].pop();
+  if (!before) throw new PatchError(`${where} is damaged`);
+  const place = before.index + before[0].length;
+  return wbXml.slice(0, place) + list + wbXml.slice(place);
+}
+
 /** Defined names after an op (shiftName: `$` parts only on axis ops). `drop(local)`: names of a deleted sheet go; `remap` renumbers localSheetId. */
 function rewriteDefinedNames(st: StructureStage, refOp: RefOp, o: { drop?: (local: number | undefined) => boolean; remap?: (local: number) => number } = {}): void {
   const where = st.pkg.wbPath;
@@ -26509,9 +26807,9 @@ async function stageSort(st: StructureStage, op: SortPackageOp): Promise<void> {
       const h = decodeRange(ref);
       if (!h) throw new PatchError(`${sheet.where} has a hyperlink with a range that is not valid (${ref})`);
       if (!rangesOverlap(h, g)) return undefined;
-      if (h.r0 !== h.r1 || h.c0 < g.c0 || h.c1 > g.c1) throw new PatchError(`${sheet.where}: the hyperlink ${ref} crosses the edge of the sort range`);
-      const R = newRowOf(h.r0);
-      return R === h.r0 ? undefined : withStartTag(child.xml, (a) => setXmlAttr(a, 'ref', a1Range({ ...h, r0: R, r1: R })));
+      const next = sortedRanges(h, g, newRowOf);
+      if (next.length === 1 && a1Range(next[0]) === a1Range(h)) return undefined;
+      return next.map((x) => withStartTag(child.xml, (a) => setXmlAttr(a, 'ref', a1Range(x)))).join('');
     });
   });
   const parts = await rewriteSheetRows(buf, L, { row, before, tail: newTail === tail ? undefined : newTail }, st.onYield);
@@ -26525,6 +26823,26 @@ async function stageSort(st: StructureStage, op: SortPackageOp): Promise<void> {
     const next = moveNoteShapes(v.text, `${sheet.where} (notes)`, map);
     if (next !== v.text) st.changes.set(v.path, [Buffer.from(next, 'utf8')]);
   }
+}
+
+/** Where the cells of range `h` are after the sort of `g` (h and g share cells). */
+function sortedRanges(h: Range, g: Range, newRowOf: (r: number) => number): Range[] {
+  const [r0, r1, c0, c1] = [Math.max(h.r0, g.r0), Math.min(h.r1, g.r1), Math.max(h.c0, g.c0), Math.min(h.c1, g.c1)];
+  const rows = Array.from({ length: r1 - r0 + 1 }, (_, k) => newRowOf(r0 + k)).sort((a, b) => a - b);
+  if (rows[0] === r0 && rows[rows.length - 1] === r1) return [h];
+  const out: Range[] = [];
+  const add = (x: Range): void => void (x.r0 <= x.r1 && x.c0 <= x.c1 && out.push(x));
+  add({ ...h, r1: r0 - 1 });
+  add({ r0, r1, c0: h.c0, c1: c0 - 1 });
+  let from = 0;
+  for (let k = 1; k <= rows.length; k++) {
+    if (k < rows.length && rows[k] === rows[k - 1] + 1) continue;
+    add({ r0: rows[from], r1: rows[k - 1], c0, c1 });
+    from = k;
+  }
+  add({ r0, r1, c0: c1 + 1, c1: h.c1 });
+  add({ ...h, r0: r1 + 1 });
+  return out;
 }
 
 // ----- sheet ops (structure) -----
@@ -27208,7 +27526,7 @@ export async function buildXlsx(
 }
 
 /** Op kinds buildXlsx writes (0.2.2 S3a: the sheet-level kinds; S3b: the structural kinds, STRUCTURE_OP_KINDS). */
-const PATCH_OP_KINDS: ReadonlySet<string> = new Set(['cells', 'merge', 'unmerge', 'rowProps', 'colProps', 'tabColor', 'pane', 'link', 'note', 'rules', 'names', 'sheetState', 'sheetAdd', 'sheetMove', ...STRUCTURE_OP_KINDS]);
+const PATCH_OP_KINDS: ReadonlySet<string> = new Set(['cells', 'merge', 'unmerge', 'rowProps', 'colProps', 'tabColor', 'pane', 'link', 'note', 'rules', 'names', 'name', 'sheetState', 'sheetAdd', 'sheetMove', ...STRUCTURE_OP_KINDS]);
 /** Op kinds that change workbook.xml (planWorkbookSheets). */
 const WORKBOOK_OP_KINDS: ReadonlySet<string> = new Set(['sheetState', 'sheetAdd', 'sheetMove']);
 
@@ -27668,14 +27986,17 @@ async function buildPatchStage(
     t = lap('sheets', t);
     await saveYield(onYield);
   }
-  if (!changes.size && !plan?.changed && !ops.some((op) => op.kind === 'names')) return unchanged(zip.entries.length);
+  if (!changes.size && !plan?.changed && !ops.some((op) => op.kind === 'names' || op.kind === 'name')) return unchanged(zip.entries.length);
   if (sst?.changed && pkg.sstPath) changes.set(pkg.sstPath, [Buffer.from(sst.toString(), 'utf8')]);
   if (styles?.changed && pkg.stylesPath) changes.set(pkg.stylesPath, [Buffer.from(styles.toString(), 'utf8')]);
   t = lap('sharedStringsStyles', t);
   // workbook: sheet ops; full calculation on load (cached values may be stale); the calc chain is dropped with its
   // relationship and content type (a stale chain makes Excel repair the file; s2-save negative control).
   let wbXml = setFullCalcOnLoad(plan?.changed ? plan.wbXml : pkg.wbXml, pkg.wbPath);
-  for (const op of ops) if (op.kind === 'names') wbXml = setNameTexts(wbXml, op.texts, pkg.wbPath);
+  for (const op of ops) {
+    if (op.kind === 'names') wbXml = setNameTexts(wbXml, op.texts, pkg.wbPath);
+    else if (op.kind === 'name') wbXml = setDefinedName(wbXml, op, pkg.wbPath);
+  }
   if (wbXml !== pkg.wbXml) changes.set(pkg.wbPath, [Buffer.from(wbXml, 'utf8')]);
   let ctXml = plan?.changed ? plan.ctXml : pkg.ctXml;
   let wbRelsXml = plan?.changed ? plan.wbRelsXml : pkg.wbRelsXml;
@@ -27910,11 +28231,15 @@ async function verifyStructure(
         if (op.kind === 'sheetAdd' && worksheetOf(pkg, op.sheet).name !== op.name) fail(`the new sheet "${op.name}" was not written`);
       }
     }
-    const newNames = new Map(ops.flatMap((op) => (op.kind === 'names' ? op.texts : [])));
-    if (newNames.size) {
-      const texts = (xml: string, path: string): string[] => definedNamesOf(xml, path).map((n) => `${n.name}\n${xmlUnescape(xml.slice(n.textStart, n.textEnd))}`);
-      const expected = texts(basePkg.wbXml, basePkg.wbPath).map((x, k) => (newNames.has(k) ? `${x.slice(0, x.indexOf('\n'))}\n${newNames.get(k)}` : x));
-      if (JSON.stringify(expected) !== JSON.stringify(texts(pkg.wbXml, pkg.wbPath))) fail(`${pkg.wbPath}: the defined names are not the expected ones`);
+    if (ops.some((op) => op.kind === 'names' || op.kind === 'name')) {
+      type Name = { name: string; sheet: number | null; text: string };
+      const read = (xml: string, path: string): Name[] => definedNamesOf(xml, path).map((n) => ({ name: n.name, sheet: n.local === undefined ? null : (workbookSheetList(xml, path)[n.local]?.sheetId ?? -1), text: xmlUnescape(xml.slice(n.textStart, n.textEnd)) }));
+      let expected = read(basePkg.wbXml, basePkg.wbPath);
+      for (const op of ops) {
+        if (op.kind === 'names') for (const [k, text] of op.texts) expected[k] = { ...expected[k], text };
+        else if (op.kind === 'name') expected = namesAfter(expected, op, (next) => ({ name: next.name, sheet: next.sheet ?? null, text: next.text }));
+      }
+      if (JSON.stringify(expected) !== JSON.stringify(read(pkg.wbXml, pkg.wbPath))) fail(`${pkg.wbPath}: the defined names are not the expected ones`);
     }
     // Per sheet: the expected merges, tab colour, row heights and column widths.
     const sheets = new Map<number, { merges: Extract<PackageOp, { kind: 'merge' | 'unmerge' }>[]; tab?: { argb: string | null }; rows: Map<number, number | null>; grown: Set<number>; cols: Map<number, number | null>; touched: Set<number>; hiddenRows: Map<number, boolean>; hiddenCols: Map<number, boolean>; pane?: Extract<PackageOp, { kind: 'pane' }>; links: LinkPatch[]; notes: [r: number, c: number, text: string | null][]; rules: Extract<PackageOp, { kind: 'rules' }>[] }>();
@@ -28862,11 +29187,10 @@ function replayOp(book: ReplayBook, op: PackageOp): void {
         if (inverse[r - g.r0] !== r - g.r0 && replayRowHidden(sheet, r)) replayFail(`${sheet.name}: the sort moves the hidden row ${r + 1}`);
       }
       formulas(sheet, { kind: 'rename', from: '', to: '' }, null, map);
-      sheet.links = sheet.links.map((l) => {
+      sheet.links = sheet.links.flatMap((l) => {
         const h = decodeRange(l.ref);
         if (!h || !rangesOverlap(h, g)) return l;
-        const R = map(h.r0, h.c0);
-        return { ...l, ref: a1Range({ ...h, r0: R, r1: R }) };
+        return sortedRanges(h, g, (r) => map(r, g.c0)).map((x) => ({ ...l, ref: a1Range(x) }));
       });
       sheet.notes = sheet.notes.map(({ ref, text }) => {
         const p = decodeCell(ref);
@@ -28942,6 +29266,9 @@ function replayOp(book: ReplayBook, op: PackageOp): void {
       sheet.other.splice(at, 1, ...(ext ? [ext] : []));
       return;
     }
+    case 'name':
+      book.names = namesAfter(book.names, op, ({ name, text, sheet }) => ({ name, text, local: sheet }));
+      return;
     case 'names':
       for (const [k, text] of op.texts) (book.names[k] ?? replayFail(`the defined name ${k + 1} is missing`)).text = text;
       return;
@@ -29044,7 +29371,7 @@ async function verifyReplay(
 
 /** Op kinds that change no tab selection: with only these, V1 knows which sheet parts a structural journal may change. */
 const V1_NARROW_KINDS: ReadonlySet<string> = new Set([
-  'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetRename', 'cells', 'merge', 'unmerge', 'rowProps', 'colProps', 'tabColor', 'pane', 'link', 'note', 'rules', 'names',
+  'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'sheetRename', 'cells', 'merge', 'unmerge', 'rowProps', 'colProps', 'tabColor', 'pane', 'link', 'note', 'rules', 'names', 'name',
 ]);
 
 /**
