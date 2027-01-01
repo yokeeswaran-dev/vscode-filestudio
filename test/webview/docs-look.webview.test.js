@@ -70,10 +70,10 @@ H.suite('Word, PDF and PowerPoint: look', ({ test }) => {
     }
   });
 
-  test('PowerPoint at 220 px: previous / next slide, zoom and notes are in "More"', (h) =>
+  test('PowerPoint at 220 px: previous / next slide, zoom, notes and comments are in "More"', (h) =>
     h.use(pptx(), { width: 220 }, async (view) => {
       await view.page.click('.fv-more');
-      assert.deepEqual((await menu(view)).map((i) => i[0].replace(/\d+/, 'N')), ['Previous slide', 'Next slide', 'Zoom out', 'Zoom in', 'Fit slide to window (N%)', 'Speaker notes']);
+      assert.deepEqual((await menu(view)).map((i) => i[0].replace(/\d+/, 'N')), ['Previous slide', 'Next slide', 'Zoom out', 'Zoom in', 'Fit slide to window (N%)', 'Speaker notes', 'Comments']);
       await view.eval(() => document.querySelectorAll('.fv-menu-item')[1].click());
       assert.equal(await view.page.$eval('.pptx-page-input', (e) => e.value), '2');
     }));
