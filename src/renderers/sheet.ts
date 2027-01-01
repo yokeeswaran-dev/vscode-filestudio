@@ -5108,7 +5108,8 @@ function addLinkedCells(model: XLoadModel): void {
     let left = LINKED_CELLS_CAP;
     for (const { address } of sheet.hyperlinks) {
       const at = decodeCell(address ?? '');
-      if (!at || known.has(address) || !left--) continue;
+      if (!at || known.has(address) || left <= 0) continue;
+      left--;
       known.add(address);
       let row = rows.get(at.r + 1);
       if (!row) {
@@ -6930,10 +6931,10 @@ export class WorkbookModel implements GridSource {
     }).sort((a, b) => a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1);
   }
 
-  /** (0.2.5) A cell has a link to the place `name` ('#name'). */
+  /** (0.2.5) A cell has a link to the place `name` ('#name', '#Sheet1!name'). */
   hasLinkTo(name: string): boolean {
-    const key = `#${name.toLowerCase()}`;
-    const hit = (target: unknown): boolean => typeof target === 'string' && target.toLowerCase() === key;
+    const key = name.toLowerCase();
+    const hit = (target: unknown): boolean => typeof target === 'string' && target.startsWith('#') && target.slice(Math.max(0, target.lastIndexOf('!')) + 1).toLowerCase() === key;
     return this.sheets.some(({ id, view, ws }) =>
       [...(view.links?.values() ?? [])].some(hit) ||
       (!this.isLazy(id) && ws._rows.some((row) => row?._cells.some((cell) => cell?._value.type === VT.Hyperlink && hit(cell._value.model.hyperlink)))));
@@ -14296,7 +14297,7 @@ function nameText(m: WorkbookModel, sheetId: SheetId, typed: string): { text: st
   const checked = checkFormulaInput(body, names);
   if (!checked.ok) return checked.reason === 'blocked' ? { blocked: [checked.block] } : bad;
   const tokens = fxTokenize(checked.file);
-  if (body === t && !(tokens.length === 1 && /^(?:REF|number|string)$/.test(tokens[0].type))) return bad;
+  if (body === t && !(tokens.length === 1 && /^(?:REF|number|string)$/.test(tokens[0].type)) && !/^-[\d.]+$/.test(t)) return bad;
   const own = fxParsePrefix(quoteSheetForRef(names[m.sheetIndexOf(sheetId)]));
   const text = fxEmit(checked.file, tokens, (k) =>
     k.type !== 'REF' || !k.ref ? null : fxEmitRef(checked.file, k, { ...(k.ref.prefix ? {} : { prefix: own }), area: { ...k.ref, $r0: true, $c0: true, $r1: true, $c1: true } }));
@@ -14318,7 +14319,7 @@ function planName(m: WorkbookModel, i: Extract<EditIntent, { kind: 'name' }>): P
   if (rule) {
     if (own) {
       local = m.localOfSheet(sheetId);
-      if (local === undefined) return refuse('Save the file first: this sheet is new.');
+      if (local === undefined) return refuse('This sheet is new: save the file, close it and open it again first.');
     }
     if (rule.name !== old?.name) {
       if (!NAME_RE.test(rule.name) || NOT_A_NAME_RE.test(rule.name) || /^_xl/i.test(rule.name)) return { invalid: 'A name starts with a letter or _ and has only letters, digits, _ and dots. It cannot look like a cell (A1).' };
@@ -14330,7 +14331,7 @@ function planName(m: WorkbookModel, i: Extract<EditIntent, { kind: 'name' }>): P
       const made = nameText(m, sheetId, rule.refersTo);
       if (!('text' in made)) return made;
       text = made.text;
-      if (nameWord(rule.name).test(text)) return { invalid: 'A name cannot refer to itself.' };
+      if (usesName(text, rule.name)) return { invalid: 'A name cannot refer to itself.' };
     }
   }
   const op: PackageOp = { kind: 'name', at, next: rule && { name: rule.name, text, ...(own ? { sheet: sheetNumber(sheetId) } : {}) } };
@@ -14340,14 +14341,23 @@ function planName(m: WorkbookModel, i: Extract<EditIntent, { kind: 'name' }>): P
   // Renamed or deleted: what uses the name follows, or the change is refused.
   const gate = structureGate(m, 'name', [], { lazyOthers: true });
   if (gate) return { blocked: gate };
-  const word = nameWord(old.name);
+  // ExcelJS drops the formula of a cell with a link: it may use the name.
+  if (m.hasLinkedFormulas()) return refuse('This workbook has a formula in a cell with a link, which FileStudio cannot read. Change the name in Excel.');
   const lower = old.name.toLowerCase();
+  const uses = (formula: string): boolean => usesName(formula, old.name);
   const sheets = m.sheetNames();
   const where = (id: SheetId): string => quoteSheetForRef(sheets[m.sheetIndexOf(id)]);
   const other = m.sheetOrder().filter((id) => {
     const ob = m.objectsOf(id);
-    const xml = [...(m.structureFacts?.columnFormulas?.get(id) ?? []), ...(m.structureFacts?.foreignRefs?.get(id) ?? []).map((x) => x.xml), ...(m.drawingsOf(id) ?? []).map((d) => d.chart?.xml ?? '')];
-    return word.test(JSON.stringify([ob.conditionalFormats, ob.validations])) || xml.some((x) => word.test(x));
+    const foreign = m.structureFacts?.foreignRefs?.get(id) ?? [];
+    const scales = ob.conditionalFormats.flatMap((x) => [x.colorScale, x.dataBar, x.iconSet]).flatMap((x) => x?.cfvo ?? []);
+    const formulas = [
+      ...(m.structureFacts?.columnFormulas?.get(id) ?? []),
+      ...[...ob.conditionalFormats, ...ob.validations].flatMap((x) => x.formulae ?? []),
+      ...scales.map((x) => String(x.value ?? '')),
+      ...[...foreign.map((x) => x.xml), ...(m.drawingsOf(id) ?? []).map((d) => d.chart?.xml ?? '')].flatMap((xml) => [...xml.matchAll(/<(?:[\w.-]+:)?f(?:\s[^>]*)?>([^<]*)</g)].map((x) => xmlUnescape(x[1]))),
+    ];
+    return formulas.some(uses) || foreign.some((x) => x.local === 'dataConsolidate' && nameWord(old.name).test(x.xml));
   });
   if (other.length) return refuse('This name is used in a rule, a drop-down list, a chart or a table. Change it there first.', other.map(where).slice(0, 12));
   if (m.structureFacts?.pivotRanges?.size) return refuse('This workbook has pivot tables that may use this name. Change it in Excel.');
@@ -14355,8 +14365,7 @@ function planName(m: WorkbookModel, i: Extract<EditIntent, { kind: 'name' }>): P
   const rename = (formula: string): string =>
     fxEmit(formula, fxTokenize(formula), (t) => {
       const body = formula.slice(t.start, t.end);
-      const cut = body.lastIndexOf('!') + 1;
-      return t.type === 'NAME' && body.slice(cut).toLowerCase() === lower ? body.slice(0, cut) + (rule as NameInput).name : null;
+      return isNameToken(formula, t, lower) ? body.slice(0, body.lastIndexOf('!') + 1) + (rule as NameInput).name : null;
     });
   const blocks = new BlockCollector();
   const used = new BlockCollector();
@@ -14366,14 +14375,14 @@ function planName(m: WorkbookModel, i: Extract<EditIntent, { kind: 'name' }>): P
     const view = m.viewOf(id) as SheetView;
     const mine = { separated: new Map<number, [number, number, CellPatch]>(), changed: new Map<number, [number, number, CellPatch]>() };
     m.forEachFormula(id, (_key, rowId, colId, formula) => {
-      if (!word.test(formula)) return;
+      if (!uses(formula)) return;
       const [r, c] = [view.contentMap.positionOf(rowId), view.colMap.positionOf(colId)];
       if (r < 0 || c < 0) return;
       const at1 = sheetWhere(m, id, { r0: r, r1: r, c0: c, c1: c });
       used.add('unsupported', 'Formulas use this name. Change them first.', at1);
       if (!rule) return;
       const next = rename(formula);
-      if (next === formula) return;
+      if (next === formula) return blocks.add('unsupported', UNREADABLE_TEXT, at1);
       const st = m.cellState(id, r, c) as CellState;
       const array = m.arrayRangeAt(id, rowId, colId);
       if (array) blocks.add('array', `The array formula in ${rangeText(array)} uses this name. Change it in Excel.`, at1);
@@ -14385,9 +14394,12 @@ function planName(m: WorkbookModel, i: Extract<EditIntent, { kind: 'name' }>): P
   }
   const texts: [number, string][] = [];
   list.forEach((n, k) => {
-    if (k === at || !word.test(n.text)) return;
+    if (k === at || !uses(n.text)) return;
     used.add('unsupported', 'Formulas use this name. Change them first.', n.name);
-    if (rule) texts.push([k, rename(n.text)]);
+    if (!rule) return;
+    const next = rename(n.text);
+    if (next === n.text) blocks.add('unsupported', UNREADABLE_TEXT, n.name);
+    texts.push([k, next]);
   });
   if (!rule) return used.any ? { blocked: used.result() } : edit('Delete name', [op]);
   // The same word twice: which one a formula means depends on its sheet.
@@ -14401,6 +14413,19 @@ function planName(m: WorkbookModel, i: Extract<EditIntent, { kind: 'name' }>): P
     ops.push({ kind: 'cells', sheet: sheetNumber(id), cells: sortedCells([...list1, ...x.changed.values()]) });
   }
   return edit('Rename name', ops);
+}
+
+/** The token is the name `lower` of this workbook ([0]! = this workbook), also as a called LAMBDA. */
+function isNameToken(formula: string, t: FxToken, lower: string): boolean {
+  if (t.type !== 'NAME' && t.type !== 'func') return false;
+  const body = formula.slice(t.start, t.end);
+  return body.slice(body.lastIndexOf('!') + 1).toLowerCase() === lower && /^(?:\[0\])?$/.test(t.prefix?.book ?? '');
+}
+
+/** A formula uses the name; one that cannot be read counts when it has the word. */
+function usesName(formula: string, name: string): boolean {
+  const word = nameWord(name);
+  return word.test(formula) && fxTokenize(formula).some((t) => isNameToken(formula, t, name.toLowerCase()) || (t.type === 'UNKNOWN' && word.test(formula.slice(t.start, t.end))));
 }
 
 /** `name` as a whole word in a formula. */
@@ -26548,8 +26573,12 @@ function setDefinedName(wbXml: string, { at, next }: Extract<PackageOp, { kind: 
   const masked = maskXmlMarkup(wbXml, true, where);
   const n = names[at];
   if (at >= 0) {
-    if (!n || n.tag.endsWith('/>')) throw new PatchError(`${where}: the defined name ${at + 1} is missing`);
-    if (next) return wbXml.slice(0, n.start) + withStartTag(n.tag, (a) => setXmlAttr(a, 'name', xmlEscapeAttr(next.name))) + xmlEscapeText(next.text) + wbXml.slice(n.textEnd);
+    if (!n) throw new PatchError(`${where}: the defined name ${at + 1} is missing`);
+    if (next) {
+      const tag = withStartTag(n.tag, (a) => setXmlAttr(a, 'name', xmlEscapeAttr(next.name)));
+      const empty = n.tag.endsWith('/>');
+      return wbXml.slice(0, n.start) + (empty ? tag.replace(/\s*\/>$/, '>') : tag) + xmlEscapeText(next.text) + (empty ? `</${/^<([^\s/>]+)/.exec(tag)?.[1]}>` : '') + wbXml.slice(n.textEnd);
+    }
     const list = names.length > 1 ? null : /<((?:[\w.-]+:)?)definedNames\b[^>]*>[\s\S]*?<\/\1definedNames>/.exec(masked); // Excel does not take an empty list
     return list ? wbXml.slice(0, list.index) + wbXml.slice(list.index + list[0].length) : wbXml.slice(0, n.start) + wbXml.slice(n.end);
   }
@@ -28248,7 +28277,10 @@ async function verifyStructure(
     }
     if (ops.some((op) => op.kind === 'names' || op.kind === 'name')) {
       type Name = { name: string; sheet: number | null; text: string };
-      const read = (xml: string, path: string): Name[] => definedNamesOf(xml, path).map((n) => ({ name: n.name, sheet: n.local === undefined ? null : (workbookSheetList(xml, path)[n.local]?.sheetId ?? -1), text: xmlUnescape(xml.slice(n.textStart, n.textEnd)) }));
+      const read = (xml: string, path: string): Name[] => {
+        const list = workbookSheetList(xml, path);
+        return definedNamesOf(xml, path).map((n) => ({ name: n.name, sheet: n.local === undefined ? null : (list[n.local]?.sheetId ?? -1), text: xmlUnescape(xml.slice(n.textStart, n.textEnd)) }));
+      };
       let expected = read(basePkg.wbXml, basePkg.wbPath);
       for (const op of ops) {
         if (op.kind === 'names') for (const [k, text] of op.texts) expected[k] = { ...expected[k], text };

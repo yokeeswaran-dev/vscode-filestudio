@@ -111,6 +111,19 @@ const KINDS = [
     assert.deepEqual([1, 2, 3, 4, 5].map((r) => wb.getWorksheet('Data').getCell(`A${r}`).value), [5, 4, 3, 2, 1]);
     assert.equal(wb.getWorksheet('Data').getCell('C5').value, 'c');
   }],
+  ['sort by several columns', [{ kind: 'sort', sheetId: 's1', range: rg(0, 0, 5, 2), key: 1, desc: false, header: true, more: [{ col: 0, desc: true }] }], [], (wb) => {
+    assert.deepEqual([2, 3, 4, 5, 6].map((r) => wb.getWorksheet('Data').getCell(`A${r}`).value), [4, 2, 5, 3, 1]);
+  }, (wb) => wb.getWorksheet('Data').spliceRows(1, 5, ['n', 'team', 'c'], [1, 'b'], [2, 'a'], [3, 'b'], [4, 'a'], [5, 'b'])],
+  ['names', [
+    { kind: 'name', sheetId: 's1', at: -1, rule: { name: 'all_n', refersTo: 'A1:A5' } },
+    { kind: 'name', sheetId: 's1', at: -1, rule: { name: 'gone', refersTo: '-5' } },
+    { kind: 'setCells', sheetId: 's2', cells: [[1, 0, '=SUM(all_n)']] },
+    { kind: 'name', sheetId: 's1', at: 0, rule: { name: 'numbers', refersTo: '=Data!$A$1:$A$5' } },
+    { kind: 'name', sheetId: 's1', at: 1, rule: null },
+  ], [], (wb) => {
+    assert.deepEqual(wb.getWorksheet('Two').getCell('A2').value, { formula: 'SUM(numbers)', result: 15 });
+    assert.deepEqual(wb.definedNames.model.map((n) => [n.name, n.ranges]), [['numbers', ['Data!$A$1:$A$5']]]);
+  }],
   ['replaceAll', [{ kind: 'replaceAll', query: { scope: 's1', text: 'c', matchCase: false, regex: false, wholeCell: true, lookIn: 'values' }, replace: 'see' }], [], (wb) => {
     assert.equal(wb.getWorksheet('Data').getCell('C1').value, 'see');
   }],

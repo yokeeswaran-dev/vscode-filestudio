@@ -165,3 +165,69 @@ test('name: bad names, bad references and bad messages are refused; a name of a 
   assert.match(await namesXml(o), /name="own" localSheetId="1">Two!\$A\$3<.*name="own" localSheetId="0">Data!\$A\$1</);
   assert.deepEqual(list(await open(o.uri)).filter(([x]) => x === 'own').map((x) => x[1]).sort(), ['=Data!$A$1', '=Two!$A$3']);
 });
+
+test('name: a name that is also a sheet name, a rule word or a chart label can be made, renamed and deleted', async () => {
+  const build = (ws, wb) => {
+    ws.addRow([1, 2]);
+    ws.getCell('A2').value = { formula: 'Sales!A1+LEN("Sales")', result: 8 };
+    ws.addConditionalFormatting({ ref: 'A1:B1', rules: [{ type: 'expression', priority: 1, formulae: ['Sales!A1>1'], style: { font: { bold: true } } }] });
+    wb.addWorksheet('Sales').addRow([3]);
+  };
+  const o = await openBook(build);
+  await ok(o, name(-1, { name: 'Sales', refersTo: 'Sales!A1' }));
+  await no(o, name(-1, { name: 'loop', refersTo: '=Sales+loop' }), /itself/);
+  await ok(o, name(0, null));
+  await ok(o, name(-1, { name: 'style', refersTo: '-5' }));
+  await ok(o, name(0, { name: 'type', refersTo: '=-5' }));
+  await ok(o, name(0, null));
+  await save(o);
+});
+
+test('name: every place that uses the name is found: a cell with a link, a link with a sheet, a rule text with a line break, a LAMBDA call', async () => {
+  const next = { name: 'Neu', refersTo: '=Data!$A$1' };
+  const links = (xml) => (text) => text.replace('</sheetData>', `</sheetData>${xml}`);
+  const old = addNames('<definedName name="Old">Data!$A$1</definedName>');
+  const row = (ws) => ws.addRow([1, { formula: 'Old+1', result: 2 }]);
+  const linked = await openBook(row, { ...old, [S1]: links('<hyperlinks><hyperlink ref="B1" location="Data!A1"/></hyperlinks>') });
+  await no(linked, name(0, next), /cell with a link/);
+  await no(linked, name(0, null), /cell with a link/);
+  const link = await openBook((ws) => ws.addRow([1]), { ...old, [S1]: links('<hyperlinks><hyperlink ref="A1" location="Data!Old"/></hyperlinks>') });
+  await no(link, name(0, next), /A link/);
+  const rule = await openBook((ws) => ws.addRow([1]), { ...old, [S1]: links('<conditionalFormatting sqref="A1"><cfRule type="expression" priority="1"><formula>1=&#10;Old</formula></cfRule></conditionalFormatting>') });
+  await no(rule, name(0, next), /used in a rule/);
+  const call = await openBook((ws) => ws.addRow([{ formula: 'Old(2)+1', result: 3 }]), addNames('<definedName name="Old">_xlfn.LAMBDA(_xlpm.x,_xlpm.x)</definedName>'));
+  await no(call, name(0, null), /Formulas use this name/);
+  await ok(call, name(0, { ...next, refersTo: call.doc.model.getMeta().names[0].refersTo }));
+  assert.equal(cell(call, 0, 0).formula, 'Neu(2)+1');
+});
+
+test('name: the same name of another workbook stays as it is', async () => {
+  const o = await openBook((ws) => ws.addRow([1, { formula: '[1]!Old+[0]!Old+Old', result: 4 }]), addNames('<definedName name="Old">Data!$A$1</definedName><definedName name="ext">[1]!Old</definedName>'));
+  await ok(o, name(0, { name: 'Neu', refersTo: '=Data!$A$1' }));
+  assert.equal(cell(o, 0, 1).formula, '[1]!Old+[0]!Neu+Neu');
+  assert.deepEqual(o.doc.model.definedNames().map((x) => x.text), ['Data!$A$1', '[1]!Old']);
+});
+
+test('name: thousands of names of one sheet are saved fast; a name without a text can be deleted and changed', async () => {
+  const many = Array.from({ length: 5000 }, (_, k) => `<definedName name="n_${k}" localSheetId="0">Data!$A$${k + 1}</definedName>`).join('');
+  const o = await openBook((ws) => ws.addRow([1]), addNames(`<definedName name="none"/><definedName name="none_2"/>${many}`));
+  await ok(o, name(0, null));
+  await ok(o, name(0, { name: 'none_2', refersTo: 'A1' }));
+  const start = Date.now();
+  await save(o);
+  assert.ok(Date.now() - start < 4000, `${Date.now() - start} ms`);
+  assert.match(await namesXml(o), /^<definedNames><definedName name="none_2">Data!\$A\$1<\/definedName><definedName name="n_0"/);
+});
+
+test('name: a name for a sheet made in this session says what to do', async () => {
+  const o = await openBook((ws) => ws.addRow([1]));
+  await ok(o, { kind: 'sheetAdd', index: 1, name: 'New' });
+  await save(o);
+  await no(o, name(-1, { name: 'mine', refersTo: 'A1', local: true }, 's2'), /close it and open it again/);
+});
+
+test('link: at most 100,000 empty cells are made for the links of a sheet', async () => {
+  const links = Array.from({ length: 12 }, (_, k) => `<hyperlink ref="A${k * 10000 + 2}:A${k * 10000 + 10001}" location="Data!A1"/>`).join('');
+  const o = await openBook((ws) => ws.addRow([1]), { [S1]: (xml) => xml.replace('</sheetData>', `</sheetData><hyperlinks>${links}</hyperlinks>`) });
+  assert.equal(o.doc.model.sheetMeta('s1').rowCount, 100_001);
+});

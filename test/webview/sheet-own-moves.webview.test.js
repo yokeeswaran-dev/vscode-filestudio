@@ -9,21 +9,22 @@ const H = require('./harness');
 
 const KINDS = [
   'setCells', 'clear', 'insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'style', 'merge', 'unmerge',
-  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link',
+  'resize', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'sheetHide', 'tabColor', 'fill', 'formatPaint', 'autoSum', 'freeze', 'hideLines', 'link', 'name',
 ];
-const MOVES = new Set(['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove']);
+const MOVES = new Set(['insertRows', 'deleteRows', 'insertCols', 'deleteCols', 'sort', 'replaceAll', 'sheetAdd', 'sheetRename', 'sheetDelete', 'sheetDuplicate', 'sheetMove', 'name']);
 
 let bytes;
-async function book() {
+async function book(names = []) {
   const wb = new ExcelJS.Workbook();
   const d = wb.addWorksheet('Data');
   for (let r = 1; r <= 8; r++) for (let c = 1; c <= 3; c++) d.getCell(r, c).value = `r${r}c${c}`;
   wb.addWorksheet('Two').getCell('A1').value = 'two';
   wb.addWorksheet('Three').getCell('A1').value = 'three';
+  for (const [k, name] of names.entries()) wb.definedNames.add(`Data!$A$${k + 1}`, name);
   return Buffer.from(await wb.xlsx.writeBuffer());
 }
 
-function modelHost() {
+function modelHost(names) {
   const S = H.renderer('sheet');
   let model;
   let gate = null;
@@ -50,7 +51,7 @@ function modelHost() {
     async receive(msg) {
       if (msg.type === 'log') return host.log.push(msg), [];
       if (msg.type === 'ready') {
-        model = S.workbookToModel(await S.loadWorkbook(new Uint8Array((bytes ||= await book()))));
+        model = S.workbookToModel(await S.loadWorkbook(new Uint8Array(names ? await book(names) : (bytes ||= await book()))));
         model.structureFacts = { lossy: [], positionContent: new Map(), filterColumns: new Map([['s1', []], ['s2', []], ['s3', []]]) };
         return [{ type: 'init', kind: 'sheet', fileName: host.fileName, meta: model.getMeta(), readOnly: false, version: host.version, editState: { editable: true, kinds: KINDS } }];
       }
@@ -92,7 +93,7 @@ const box = (view) => view.eval(() => document.querySelector('.fv-cellbox')?.val
 
 H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fix 1)', ({ test }) => {
   const withView = (fn, opts = {}) => async (h) => {
-    const host = modelHost();
+    const host = modelHost(opts.names);
     const view = await h.open(host, opts);
     const g = H.grid(view);
     await g.ready();
@@ -103,6 +104,26 @@ H.suite('xlsx: working on while an own structural edit is on its way (p18-s4a fi
       await view.close();
     }
   };
+
+  test('two names deleted quickly: the second one is not another name', withView(async ({ host, view }) => {
+    const remove = async (name) => {
+      for (const label of [name, 'Delete']) {
+        if (label === name) await view.eval(() => document.querySelector('.fv-names-open').click());
+        await view.eval((l) => [...document.querySelectorAll('.fv-menu-item')].find((e) => e.querySelector('.fv-menu-label').textContent === l).click(), label);
+      }
+    };
+    const names = () => host.meta().names.map((n) => n.name);
+    host.hold();
+    await remove('name_a');
+    await remove('name_b');
+    assert.match(await status(view), /names/);
+    host.release();
+    await view.settle();
+    assert.deepEqual(names(), ['name_b', 'name_c']);
+    await remove('name_b');
+    await view.settle();
+    assert.deepEqual(names(), ['name_c']);
+  }, { names: ['name_a', 'name_b', 'name_c'] }));
 
   for (const label of ['Insert row', 'Delete row', 'Insert column']) {
     test(`${label}, then type at once: the whole text arrives in the selected cell`, withView(async ({ host, view, g, p }) => {

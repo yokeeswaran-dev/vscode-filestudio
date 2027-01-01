@@ -918,6 +918,12 @@ H.suite('sheet: more edit options', ({ test }) => {
         return view.eval(() => document.querySelector('.fv-namebox').value);
       };
       await g.goto('A1:B2');
+      const button = () => view.eval(() => [document.querySelector('.fv-names-open').getAttribute('aria-expanded'), !!document.querySelector('.fv-menu')]);
+      assert.deepEqual(await button(), ['false', false]);
+      await view.page.click('.fv-names-open');
+      assert.deepEqual(await button(), ['true', true]);
+      await view.page.click('.fv-names-open');
+      assert.deepEqual(await button(), ['false', false], 'a second click closes the list');
       assert.deepEqual(await names(), ['Add name…']);
       await pick(view, 'Add name…');
       assert.deepEqual(await values(), ['', 'A1:B2', false]);

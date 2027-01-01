@@ -7222,6 +7222,8 @@ let nextEditId = 1;
 function sendEdit(intent, then) {
   const g = G;
   if (!g || hitsFilterHidden(intent)) return;
+  // `at` is a place in the list of names, which the edit before this one can change.
+  if (intent.kind === 'name' && intent.at >= 0 && movePending()) return setStatusMessage('The change before this one is not finished, and it can change the names. Do it again.', 'warn');
   if (painter && intent.kind !== 'formatPaint') stopPainter();
   markCopied(null);
   if (drawnPoint && movePending()) drawnEdits.add(nextEditId);
@@ -13784,9 +13786,12 @@ function buildFormulaBar() {
   nameBox.addEventListener('focus', () => nameBox.select());
   nameBox.addEventListener('blur', () => updateFormulaBar());
   const namesBtn = /** @type {HTMLButtonElement} */ (
-    h('button', { class: 'fv-names-open fv-icon-btn', type: 'button', title: 'Names', 'aria-label': 'Names', 'aria-haspopup': 'menu', hidden: true }, icon(ICONS.chevronDown))
+    h('button', { class: 'fv-names-open fv-icon-btn', type: 'button', title: 'Names', 'aria-label': 'Names', 'aria-haspopup': 'menu', 'aria-expanded': 'false', hidden: true }, icon(ICONS.chevronDown))
   );
-  namesBtn.addEventListener('click', () => G && showMenu(nameEntries(activeView()), { label: 'Names', title: 'Names', cls: 'fv-tb-menu', anchor: namesBtn }));
+  namesBtn.addEventListener('click', () => {
+    if (G?.dom.menu && toolMenuClosed.owner === namesBtn) closeMenu();
+    else if (G) showMenu(nameEntries(activeView()), { label: 'Names', title: 'Names', cls: 'fv-tb-menu', anchor: namesBtn });
+  });
   // Formula text box: focusable so keyboard and screen-reader users can read (and select) the whole value;
   // Escape / Enter go back to the grid like Excel; editable when cell is editable.
   const formula = h('div', { class: 'fv-formula fv-field', role: 'textbox', tabindex: '0', 'aria-readonly': 'true', 'aria-label': 'Formula Bar' });
