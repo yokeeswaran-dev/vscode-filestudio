@@ -571,7 +571,8 @@ No. Everything runs on your computer: no telemetry, no uploads. Links open only 
   and rename, delete and duplicate of a sheet. This begins as soon as you insert one; clear the sparklines to use them again.
 - In `.xlsx`, a **name** that a formula uses cannot be deleted. A name that a rule, drop-down list, chart, table, link or array formula uses,
   or that is in a workbook with pivot tables or a very large sheet, cannot be renamed or deleted. A new name can have letters, digits,
-  `_` and `.`. Hidden names are not listed, and the list shows at most 5,000.
+  `_` and `.`. Hidden names are not listed. The list shows the first 200 names: go to the others with the Name Box. While a workbook has
+  sparklines, names cannot be renamed or deleted.
 - In `.xlsx`, rows and columns cannot be inserted or deleted on a sheet that shares its charts and pictures with another sheet.
 - In a workbook with a conditional format that points to a missing format, a new rule with a colour or font is refused.
 - In CSV files, undo or a change of the rows or columns ends the filter. **Save a copy** writes all rows, also the filtered ones.
