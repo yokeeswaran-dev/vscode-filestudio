@@ -10,7 +10,7 @@
 //   setup / teardown(fn)             run before / after each test of the suite and of its inner suites
 //
 // Use node:assert in the tests. FS_IT_GREP = run only the tests whose full title (suite titles + test title, separated
-// by spaces) contains this text.
+// by spaces) contains this text. FS_IT_DAYS=<format>:<seed or first-last>:<steps> = only the long session days/<format>.js.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -99,7 +99,8 @@ exports.run = async function run() {
 
   // ----- load the test files -----
   const dir = path.resolve(__dirname, '..');
-  const files = fs
+  const days = process.env.FS_IT_DAYS?.split(':')[0];
+  const files = days ? [`days/${days}.js`] : fs
     .readdirSync(dir)
     .filter((name) => name.endsWith('.test.js'))
     .sort();

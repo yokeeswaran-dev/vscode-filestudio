@@ -1893,6 +1893,123 @@ H.suite('pptx editor: copy to other slides, groups, cells, crop (S1 - S6)', ({ t
       assert.equal((await (await saved(host)).shape(S(3), '33')).parent, group);
     }));
 
+  test('a small object is moved when it is taken in the middle, its handles do not cover it', (h) =>
+    edit(h, { slide: 4, width: 640 }, async (v, host) => {
+      const r = await place(v, '22'); // one line of text
+      assert.ok(r.h < 30, `it is small: ${r.h}`);
+      await v.page.mouse.click(r.cx, r.cy);
+      await v.settle();
+      const before = await (await saved(host)).shape(S(4), '22');
+      await drag(v, { x: r.cx, y: r.cy }, { x: r.cx - 40, y: r.cy + 40 }, ['Alt']);
+      await calm(v);
+      const now = await (await saved(host)).shape(S(4), '22');
+      near(now.h, before.h, 0.01);
+      assert.ok(now.y > before.y + 20, `${before.y} -> ${now.y}`);
+    }));
+
+  test('typing in a text that reaches over the edge of the slide does not push the slide aside', (h) =>
+    edit(h, {}, async (v, host) => {
+      await host.other({ kind: 'geometry', slide: S(1), items: [{ shape: '2', x: 700 }] });
+      await calm(v);
+      // (The stage around it may scroll, it has scroll bars.)
+      const edge = () => v.eval(() => {
+        const slide = document.querySelector('.pptx-frame .pptx-slide');
+        const frame = document.querySelector('.pptx-frame').getBoundingClientRect();
+        return [slide, slide.firstElementChild].map((x) => Math.round(x.getBoundingClientRect().x - frame.x));
+      });
+      const before = await edge();
+      await v.eval(() => document.querySelector('.pptx-stage').focus());
+      await press(v, 'Tab');
+      await open(v, '2');
+      await v.page.keyboard.type(' and much more text behind it');
+      await calm(v);
+      await v.eval(() => document.querySelector('.pptx-frame [data-shape="2"]').scrollIntoView({ block: 'nearest', inline: 'nearest' }));
+      assert.deepEqual(await edge(), before);
+    }));
+
+  test('lines attached to shapes: drawn from site to site, they follow; an end is dragged away and back; with the menu', (h) =>
+    edit(h, { slide: 3 }, async (v, host) => {
+      const k = await px(v);
+      const line = async (id) => (await (await saved(host)).shape(S(3), id));
+      const a = await place(v, '16');
+      await tool(v, 'shapes');
+      await choose(v, 'Arrow');
+      await v.page.mouse.move(a.cx, a.cy + 3);
+      await v.frames(1);
+      assert.ok(await v.eval(() => document.querySelectorAll('.pptx-site').length) === 0, 'an arrow shape has no sites here');
+      await press(v, 'Escape');
+      const [r, e] = [await place(v, '10'), await place(v, '12')]; // a rectangle and an ellipse
+      await tool(v, 'shapes');
+      await choose(v, 'Arrow');
+      await v.page.mouse.move(r.cx, r.cy);
+      await v.frames(1);
+      assert.equal(await v.eval(() => document.querySelectorAll('.pptx-site').length), 4);
+      await drag(v, { x: r.x + r.w - 2, y: r.cy + 2 }, { x: e.x + 3, y: e.cy + 3 });
+      await calm(v);
+      const [id] = await selected(v);
+      let now = await line(id);
+      assert.deepEqual([now.start, now.end], ['10', '12']);
+      near(now.x, 180, 0.1);
+      near(now.w, 168, 0.1);
+      near(now.h, 0, 0.1);
+      // The ellipse moves: the line goes with it, in the same step.
+      const steps = host.done.length;
+      await click(v, '12');
+      for (let i = 0; i < 4; i++) await press(v, 'ArrowDown');
+      await calm(v);
+      assert.equal(host.done.length, steps + 1);
+      now = await line(id);
+      near(now.h, 20, 0.1);
+      // Away with the end, then to the top of the ellipse.
+      const grip = async () => {
+        const at = await middle(v, `.pptx-sel[data-id="${id}"] [data-end="end"]`);
+        return at;
+      };
+      const pickLine = async () => {
+        await v.page.focus('.pptx-stage');
+        await press(v, 'Escape');
+        for (let i = 0; i < 40 && (await selected(v))[0] !== id; i++) await press(v, 'Tab');
+      };
+      await pickLine();
+      assert.match(await live(v), /attached to Rectangle 10 and Ellipse 12/);
+      await drag(v, await grip(), { x: e.x - 30 * k, y: e.y + 130 * k }, ['Alt']);
+      await calm(v);
+      now = await line(id);
+      assert.deepEqual([now.start, now.end], ['10', undefined]);
+      const top = await place(v, '12');
+      await drag(v, await grip(), { x: top.cx + 2, y: top.y + 1 });
+      await calm(v);
+      now = await line(id);
+      assert.deepEqual([now.start, now.end], ['10', '12']);
+      near(now.x + now.w, 408, 0.2);
+      await press(v, 'Control+z');
+      await press(v, 'Control+z');
+      await calm(v);
+      assert.equal((await line(id)).end, '12');
+      // Two objects and the menu; an elbow that is turned has its handles at its ends.
+      await click(v, '12');
+      await shiftClick(v, '10');
+      await tool(v, 'arrange');
+      await choose(v, 'Connect with an arrow');
+      await calm(v);
+      const [second] = await selected(v);
+      now = await line(second);
+      assert.deepEqual([now.start, now.end], ['12', '10']);
+      await tool(v, 'shapes');
+      await choose(v, 'More shapes');
+      await choose(v, 'Elbow connector');
+      const [s1, s2] = [await place(v, '12'), await place(v, '19')];
+      await drag(v, { x: s1.cx, y: s1.y + s1.h - 1 }, { x: s2.cx, y: s2.y + 1 }); // bottom to the top of a parallelogram: no sites there
+      await calm(v);
+      now = await line((await selected(v))[0]);
+      assert.deepEqual([now.start, now.end], ['12', undefined]);
+      const [h1, h2] = [await middle(v, '.pptx-sel [data-end="start"]'), await middle(v, '.pptx-sel [data-end="end"]')];
+      near(h1.x, s1.cx, 2);
+      near(h1.y, s1.y + s1.h, 2);
+      near(h2.x, s2.cx, 2);
+      near(h2.y, s2.y + 1, 2);
+    }));
+
   test('same size as the first selected object', (h) =>
     edit(h, { slide: 4 }, async (v, host) => {
       await click(v, '20');
@@ -2213,6 +2330,102 @@ H.suite('pptx: comments and slide size (S15, S17)', ({ test }) => {
       await calm(v);
       assert.deepEqual(await cards(v), []);
       assert.equal(await label(v), 'Comments');
+    }));
+
+  test('a slow host: what is selected after an action stays selected, and the next keys are for it', (h) =>
+    edit(h, { slide: 3, slow: 400 }, async (v, host) => {
+      await click(v, '10');
+      await press(v, 'Control+r');
+      const other = await place(v, '12');
+      await v.page.mouse.click(other.cx, other.cy);
+      await v.after(2500); // the answer, then the slide
+      assert.deepEqual(await selected(v), ['12']);
+      await press(v, 'Delete');
+      await calm(v);
+      assert.deepEqual(host.ops().at(-1), { kind: 'shapeDelete', slide: S(3), shapes: ['12'] });
+      // Two copies quickly: the last one is selected.
+      await click(v, '11');
+      await press(v, 'Control+d');
+      await press(v, 'Control+d');
+      await calm(v);
+      await v.after(900);
+      const last = (await (await saved(host)).shapes(S(3))).filter((x) => !x.parent).at(-1).id;
+      assert.deepEqual(await selected(v), [last]);
+    }));
+
+  test('a slow host: bold and the level right after the click follow the text, twice is back again', (h) =>
+    edit(h, { slide: 3, slow: 400 }, async (v, host) => {
+      const bold = async () => (await (await saved(host)).paragraphs(S(3), '10')).flatMap((p) => p.runs.map((r) => r.bold));
+      assert.deepEqual(await bold(), [true]);
+      const r = await place(v, '10');
+      await v.page.mouse.click(r.cx, r.cy);
+      await press(v, 'Control+b');
+      await calm(v);
+      await v.after(900);
+      assert.deepEqual(await bold(), [false], 'it was bold');
+      await press(v, 'Control+b');
+      await press(v, 'Control+b');
+      await v.page.click('.pptx-tool-indent');
+      await v.page.click('.pptx-tool-indent');
+      await calm(v);
+      await v.after(900);
+      assert.deepEqual(await bold(), [false]);
+      assert.deepEqual((await (await saved(host)).paragraphs(S(3), '10')).map((p) => p.level), [2]);
+    }));
+
+  test('Ctrl+A in a text, in the notes and in the page number is not for VS Code too: its late "select all" would take the letter typed next', (h) =>
+    edit(h, {}, async (v) => {
+      await v.eval(() => window.addEventListener('keydown', (e) => e.key === 'a' && (window.__reached = (window.__reached ?? 0) + 1)));
+      const all = () => v.eval(() => getSelection().toString().replace(/\s+/g, ' ').trim());
+      await open(v, '2');
+      await press(v, 'Control+a');
+      assert.equal(await all(), 'FileStudio Sample Presentation');
+      await press(v, 'Escape');
+      await v.page.click('.pptx-notes-body');
+      await v.settle();
+      await press(v, 'Control+a');
+      assert.match(await all(), /^Speaker notes .* café\.$/);
+      await v.page.click('.pptx-page-input');
+      await press(v, 'Control+a');
+      await v.page.keyboard.type('3');
+      await press(v, 'Enter');
+      await v.settle();
+      assert.equal(await v.eval(() => document.querySelector('.pptx-page-input').value), '3');
+      assert.equal(await v.eval(() => window.__reached), undefined);
+    }));
+
+  test('comments: while the panel is open a mark shows the place; a click on it shows the comment; an object below is not touched', (h) =>
+    edit(h, {}, async (v) => {
+      const marks = () => v.eval(() => {
+        const f = document.querySelector('.pptx-frame .pptx-slide').getBoundingClientRect();
+        return [...document.querySelectorAll('.pptx-marks .pptx-mark')].map((m) => { const r = m.getBoundingClientRect(); return [m.textContent, Math.round(((r.x - f.x) / f.width) * 960), Math.round(((r.y - f.y) / f.height) * 540)]; });
+      });
+      for (const text of ['First', 'Second']) {
+        await press(v, 'Control+Alt+m');
+        await dialogText(v, text);
+      }
+      const places = await marks();
+      assert.deepEqual(places.map((m) => m[0]), ['1', '2']);
+      near(places[0][1], 1.25, 1);
+      near(places[1][1], 18.25, 1);
+      assert.deepEqual(await v.eval(() => [...document.querySelectorAll('.pptx-comments strong')].map((x) => x.dataset.mark)), ['1', '2']);
+      await click(v, '2');
+      const second = await middle(v, '.pptx-marks .pptx-mark:nth-child(2)');
+      await v.page.mouse.click(second.x, second.y);
+      await v.settle();
+      assert.equal(await v.eval(() => document.activeElement.querySelector('.docx-comment-text')?.textContent), 'Second');
+      assert.deepEqual(await selected(v), ['2']);
+      await press(v, 'Delete');
+      await calm(v);
+      assert.equal(await v.eval(() => !!document.querySelector('.pptx-frame [data-shape="2"]')), true, 'the key is not for the object');
+      // An edit draws the slide again: the marks stay. Without the panel there are none.
+      await v.page.focus('.pptx-stage');
+      await press(v, 'ArrowRight');
+      await calm(v);
+      assert.deepEqual(await marks(), places);
+      await v.page.click('.pptx-comments-btn');
+      await v.settle();
+      assert.deepEqual(await marks(), []);
     }));
 
   test('comments in the Preview are shown and not changed', async (h) => {

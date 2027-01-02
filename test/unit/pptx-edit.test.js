@@ -1857,6 +1857,115 @@ test('random edits: every state can be saved and read back, undo of everything g
   }
 });
 
+// ----- lines attached to shapes -----
+
+/** The corners of a connector on the slide (points), from the path of its preset (presetShapeDefinitions.xml of ECMA-376). */
+async function corners(d, slide, id, part = undefined) {
+  const xml = /<p:cxnSp>(?:(?!<\/p:cxnSp>).)*?<p:cNvPr id="ID".*?<\/p:cxnSp>/s.source.replace('ID', id);
+  const line = new RegExp(xml, 's').exec(part ?? (await d.part(slide)))[0];
+  const attr = (re) => Number(re.exec(line)?.[1] ?? 0);
+  const [x, y, w, h] = [attr(/<a:off x="(-?\d+)"/), attr(/<a:off [^>]*y="(-?\d+)"/), attr(/<a:ext cx="(\d+)"/), attr(/<a:ext [^>]*cy="(\d+)"/)].map((v) => v / 12700);
+  const [rot, flipH, flipV] = [(attr(/<a:xfrm[^>]* rot="(\d+)"/) / 60000 / 180) * Math.PI, / flipH="1"/.test(line), / flipV="1"/.test(line)];
+  const prst = /prst="(\w+)"/.exec(line)[1];
+  const adj = [...line.matchAll(/fmla="val (-?\d+)"/g)].map((m) => m[1] / 100000);
+  const [a, b, c] = [adj[0] ?? 0.5, adj[1] ?? 0.5, adj[2] ?? 0.5];
+  const way = { 1: [[0, 0], [1, 1]], 2: [[0, 0], [1, 0], [1, 1]], 3: [[0, 0], [a, 0], [a, 1], [1, 1]], 4: [[0, 0], [a, 0], [a, b], [1, b], [1, 1]], 5: [[0, 0], [a, 0], [a, b], [c, b], [c, 1], [1, 1]] }[/Connector(\d)$/.exec(prst)?.[1] ?? 1];
+  const points = way.map(([u, v]) => {
+    const [px, py] = [(u - 0.5) * w * (flipH ? -1 : 1), (v - 0.5) * h * (flipV ? -1 : 1)];
+    return [x + w / 2 + px * Math.cos(rot) - py * Math.sin(rot), y + h / 2 + px * Math.sin(rot) + py * Math.cos(rot)];
+  });
+  return { points, prst, glue: [...line.matchAll(/<a:(st|end)Cxn id="(\d+)" idx="(\d+)"\/>/g)].map((m) => m.slice(1).join(':')) };
+}
+const nearPoint = (p, q, what, by = 0.02) => assert.ok(Math.hypot(p[0] - q[0], p[1] - q[1]) <= by, `${what}: ${p} is at ${q}`);
+
+test('a line attached to two shapes follows them: straight, elbow and curve; out of each shape on its side', async () => {
+  const d = await deck();
+  const slide = d.slides[0];
+  const make = async (x, y) => (await d.op({ kind: 'shapeInsert', slide, type: 'rect', x, y, w: 100, h: 60 })).select.shapes[0];
+  const [a, b] = [await make(300, 200), await make(600, 300)];
+  const sides = [[50, 0], [0, 30], [50, 60], [100, 30]]; // top, left, bottom, right (ECMA-376)
+  const out = [[0, -1], [-1, 0], [0, 1], [1, 0]];
+  const sign = (n) => (Math.abs(n) < 0.02 ? 0 : Math.sign(n));
+  const check = async (id, i, j, A, B, part) => {
+    const { points, prst, glue } = await corners(d, slide, id, part);
+    assert.deepEqual(glue, [`st:${a}:${i}`, `end:${b}:${j}`]);
+    const what = `${prst} ${i} -> ${j}, ${B}`;
+    nearPoint(points[0], [A[0] + sides[i][0], A[1] + sides[i][1]], `${what} start`);
+    nearPoint(points.at(-1), [B[0] + sides[j][0], B[1] + sides[j][1]], `${what} end`);
+    if (!/Connector/.test(prst) || prst === 'straightConnector1') return;
+    const dir = (p, q) => [sign(q[0] - p[0]), sign(q[1] - p[1])];
+    const different = points.filter((p, n) => !n || Math.hypot(p[0] - points[n - 1][0], p[1] - points[n - 1][1]) > 0.02);
+    assert.deepEqual(dir(different[0], different[1]), out[i], `${what}: leaves on its side`);
+    assert.deepEqual(dir(different.at(-1), different.at(-2)), out[j], `${what}: comes in on its side`);
+  };
+  const all = [0, 1, 2, 3].flatMap((i) => [0, 1, 2, 3].map((j) => [i, j]));
+  const lines = [];
+  for (const type of ['arrow', 'elbow', 'curve']) {
+    for (const [i, j] of type === 'arrow' ? [[3, 1], [0, 2]] : all) lines.push([(await d.op({ kind: 'shapeInsert', slide, type, x: 1, y: 1, w: 1, h: 1, start: { shape: a, site: i }, end: { shape: b, site: j } })).select.shapes[0], i, j]);
+  }
+  for (const [x, y] of [[600, 300], [100, 350], [300, 400], [120, 50], [700, 60], [320, 210]]) {
+    await d.op({ kind: 'geometry', slide, items: [{ shape: b, x, y }] });
+    const part = await d.part(slide);
+    for (const [id, i, j] of lines) await check(id, i, j, [300, 200], [x, y], part);
+  }
+  await d.roundTrip();
+});
+
+test('attached lines: turned and grouped shapes, a moved line comes loose, a deleted shape, a crop; wrong places are refused', async () => {
+  const d = await deck();
+  const slide = d.slides[0];
+  const [a] = (await d.op({ kind: 'shapeInsert', slide, type: 'ellipse', x: 300, y: 200, w: 100, h: 60 })).select.shapes;
+  const [b] = (await d.op({ kind: 'shapeInsert', slide, type: 'triangle', x: 600, y: 300, w: 100, h: 60 })).select.shapes;
+  const [line] = (await d.op({ kind: 'shapeInsert', slide, type: 'line', x: 1, y: 1, w: 9, h: 9, start: { shape: a, site: 6 }, end: { shape: b, site: 1 } })).select.shapes;
+  const at = async () => (await corners(d, slide, line)).points;
+  let p = await at();
+  nearPoint(p[0], [400, 230], 'right of the ellipse');
+  nearPoint(p[1], [625, 330], 'left side of the triangle');
+  const info = (await d.shapes(slide)).find((s) => s.id === line);
+  assert.deepEqual([info.start, info.end], [a, b]);
+  await d.op({ kind: 'geometry', slide, items: [{ shape: a, rot: 90 }] });
+  nearPoint((await at())[0], [350, 280], 'turned: right is below');
+  // In a group: the group moves, and the shape in it.
+  const [other] = (await d.op({ kind: 'shapeInsert', slide, type: 'rect', x: 20, y: 400, w: 50, h: 50 })).select.shapes;
+  const [group] = (await d.op({ kind: 'shapeGroup', slide, shapes: [a, other] })).select.shapes;
+  const box = (await d.shapes(slide)).find((s) => s.id === group);
+  await d.op({ kind: 'geometry', slide, items: [{ shape: group, x: box.x + 30, y: box.y - 20 }] });
+  nearPoint((await at())[0], [380, 260], 'with the group');
+  await d.op({ kind: 'geometry', slide, items: [{ shape: a, flipV: true, x: 340, y: 200 }] });
+  p = await at();
+  // Both are moved together: they stay attached. The line alone: loose at that end only when it is not there any more.
+  await d.op({ kind: 'geometry', slide, items: [{ shape: group, x: 10 }, { shape: b, x: 500, y: 310 }, { shape: line, x: 0, y: 0 }] });
+  assert.deepEqual((await corners(d, slide, line)).glue, []);
+  await d.op({ kind: 'geometry', slide, items: [{ shape: line, x: 5, y: 5, w: 100, h: 100, rot: 0, flipH: false, flipV: false, end: { shape: b, site: 0 } }] });
+  p = await corners(d, slide, line);
+  assert.deepEqual(p.glue, [`end:${b}:0`]);
+  nearPoint(p.points[0], [5, 5], 'the loose end stays');
+  nearPoint(p.points[1], [550, 310], 'the top of the triangle');
+  await d.op({ kind: 'geometry', slide, items: [{ shape: line, x: 5, y: 5, w: 100, h: 100, end: null }] });
+  assert.deepEqual((await corners(d, slide, line)).glue, []);
+  for (const end of [{ shape: b, site: 9 }, { shape: '999', site: 0 }, { shape: line, site: 0 }, { shape: group, site: 0 }]) await assert.rejects(d.op({ kind: 'geometry', slide, items: [{ shape: line, end }] }), refused(/cannot be attached/));
+  await assert.rejects(d.op({ kind: 'geometry', slide, items: [{ shape: b, end: { shape: a, site: 0 } }] }), refused(/./, 'invalid'));
+  assert.throws(() => d.engine.parse({ kind: 'shapeInsert', slide, type: 'line', x: 1, y: 1, w: 1, h: 1, start: { shape: a, site: -1 } }), refused(/./, 'invalid'));
+  // One end is pulled by a page that does not know yet that the shape of the other end has moved: that end stays at its shape.
+  await d.op({ kind: 'geometry', slide, items: [{ shape: line, start: { shape: b, site: 0 } }] });
+  await d.op({ kind: 'geometry', slide, items: [{ shape: b, x: 400, y: 100 }] });
+  await d.op({ kind: 'geometry', slide, items: [{ shape: line, x: 300, y: 310, w: 250, h: 90, rot: 0, flipH: true, flipV: false, end: null }] });
+  p = await corners(d, slide, line);
+  assert.deepEqual(p.glue, [`st:${b}:0`]);
+  nearPoint(p.points[0], [450, 100], 'the attached end');
+  nearPoint(p.points[1], [300, 400], 'the pulled end');
+  await d.op({ kind: 'geometry', slide, items: [{ shape: line, start: null, end: { shape: b, site: 0 } }] });
+  await d.op({ kind: 'shapeDelete', slide, shapes: [b] });
+  assert.deepEqual((await corners(d, slide, line)).glue, []);
+  // A picture that is cropped.
+  const four = d.slides[3];
+  const [arrow] = (await d.op({ kind: 'shapeInsert', slide: four, type: 'arrow', x: 1, y: 1, w: 1, h: 1, start: { shape: '23', site: 0 }, end: { shape: '20', site: 1 } })).select.shapes;
+  nearPoint((await corners(d, four, arrow)).points[1], [480, 210], 'left of the picture');
+  await d.op({ kind: 'pictureCrop', slide: four, shape: '20', crop: { l: 0.25 } });
+  nearPoint((await corners(d, four, arrow)).points[1], [540, 210], 'left of what is seen');
+  await d.roundTrip();
+});
+
 // ----- comments -----
 
 const MODERN = 'http://schemas.microsoft.com/office/powerpoint/2018/8/main';
@@ -2001,6 +2110,23 @@ test('comments: what cannot be written exactly stays as it is, with the reason',
   await r.roundTrip();
 });
 
+test('comments: text as CDATA is read and changed; the place of the mark is in points (the file has 1/8 points)', async () => {
+  const first = await deck();
+  const [slide] = first.slides;
+  await first.op({ kind: 'commentAdd', slide, text: 'One', author: 'Ann' });
+  await first.op({ kind: 'commentReply', slide, comment: '0:1', text: 'Two', author: 'Ann' });
+  const base = await patched((_zip, change) => change('ppt/comments/comment1.xml', (x) => x.replace('<p:text>One</p:text>', '<p:text>A &amp; <![CDATA[<b> &amp; ]]]><!-- no --> C</p:text>').replace(/<p:pos [^>]*>/, '<p:pos x="2880" y="576"/>')), (await first.build()).bytes);
+  const d = await deck(base);
+  const [c] = await commentsOf(d, slide);
+  assert.equal(c.text, 'A & <b> &amp; ] C');
+  assert.deepEqual([c.at, c.replies[0].at], [[360, 72], undefined]);
+  await d.op({ kind: 'commentEdit', slide, comment: c.id, text: 'New <x>' });
+  assert.match(await d.part('ppt/comments/comment1.xml'), /<p:text>New &lt;x&gt;<\/p:text>/);
+  await d.op({ kind: 'slideSize', width: 720, height: 540, scale: true });
+  assert.deepEqual((await commentsOf(d, slide))[0].at, [270, 54 + 67.5]);
+  await d.roundTrip();
+});
+
 // ----- slide size -----
 
 const sizes = (xml) => [...xml.matchAll(/<a:(?:rPr|defRPr|endParaRPr)\b[^>]*? sz="(\d+)"/g)].map((m) => Number(m[1]));
@@ -2049,6 +2175,17 @@ test('slide size: everything gets smaller with the slide and stands in the middl
     assert.ok(Math.abs(x - (ox * 0.75 + 1524000)) <= 2 && Math.abs(y - (oy * 0.75 + 857250)) <= 2 && Math.abs(w - ow * 0.75) <= 1 && Math.abs(h - oh * 0.75) <= 1, 'without scaling the size stays');
   }
   assert.equal(await d.op({ kind: 'slideSize', width: 960, height: 540, scale: true }), null);
+});
+
+test('slide size: smaller without scaling and back: titles of the layout have their old place and width', async () => {
+  const d = await deck();
+  const places = async () => (await Promise.all([1, 2, 3].map(async (n) => [...(await d.part(`ppt/slideLayouts/slideLayout${n}.xml`)).matchAll(/<a:off x="(-?\d+)" y="(-?\d+)"\/><a:ext cx="(\d+)" cy="(\d+)"/g)].map((m) => m.slice(1).join())))).flat();
+  const before = await places();
+  await d.op({ kind: 'slideSize', width: 720, height: 540, scale: false });
+  assert.notDeepEqual(await places(), before);
+  await d.op({ kind: 'slideSize', width: 960, height: 540, scale: true });
+  assert.deepEqual(await places(), before);
+  await d.roundTrip();
 });
 
 test('slide size: text margins, table cells, groups, bands of a layout, motion paths, notes and comments follow', async () => {

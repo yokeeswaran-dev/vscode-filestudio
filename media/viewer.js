@@ -36711,6 +36711,7 @@ function peFieldDialog(pe, type, old, done, cancelled) {
 /** @typedef {import('../src/renderers/pptx').PptxSlide} PptxSlide */
 /** @typedef {import('../src/renderers/pptx').PptxSection} PptxSection */
 /** @typedef {import('../src/renderers/pptx').PptxComment} PptxComment */
+/** @typedef {import('../src/renderers/pptx').PptxGlue} PptxGlue */
 /** @typedef {Extract<HostMessage, { type: 'init', kind: 'pptx' }>} PptxInitMessage */
 /** @typedef {Extract<HostMessage, { type: 'slide' }>} PptxSlideMessage */
 /**
@@ -36765,6 +36766,7 @@ function peFieldDialog(pe, type, old, done, cancelled) {
  * @property {HTMLElement} modes the Preview | Edit switch
  * @property {HTMLElement} tools the bar of the editor
  * @property {HTMLElement} overlay selection of the editor, over the slide
+ * @property {HTMLElement} marks where the comments are, over the slide
  * @property {HTMLElement} flash a message of the editor
  * @property {PptxSlide | null} slide what slideEl shows
  * @property {[PptxEl, Element][]} nodes the elements of slideEl and their nodes: an element that did not change keeps its node
@@ -37277,6 +37279,7 @@ function pptxBuildApp(msg, deck) {
   const notesBody = h('div', { class: 'pptx-notes-body', tabindex: '0', 'aria-label': 'Speaker notes' });
   const notes = h('div', { class: 'pptx-notes', role: 'region', 'aria-label': 'Speaker notes' }, h('div', { class: 'pptx-notes-title' }, 'Notes'), notesBody);
   const overlay = h('div', { class: 'pptx-overlay' });
+  const marks = h('div', { class: 'pptx-marks' });
   const flash = h('div', { class: 'pptx-flash fv-float', hidden: true });
   const main = h('div', { class: 'pptx-main' }, stage, flash, notes);
   const comments = h('aside', { class: 'pptx-comments docx-side fv-side', 'aria-label': 'Comments', tabindex: '-1', hidden: !s.commentsOpen });
@@ -37328,6 +37331,7 @@ function pptxBuildApp(msg, deck) {
     modes,
     tools,
     overlay,
+    marks,
     flash,
     slide: null,
     nodes: [],
@@ -37356,6 +37360,7 @@ function pptxWireEvents(dom) {
   listen(dom.stage, 'wheel', pptxOnWheel, { passive: false });
   listen(dom.thumbs, 'click', pptxOnThumbClick);
   listen(dom.stage, 'pointerdown', pteOnPointerDown);
+  listen(dom.stage, 'pointermove', pteOnHover);
   listen(dom.thumbs, 'pointerdown', pteOnThumbDown);
   listen(dom.body, 'contextmenu', pteOnContextMenu);
   // (Before the notes: they take what is sent to them, also without the focus.)
@@ -37390,7 +37395,7 @@ function pptxWireEvents(dom) {
       event.preventDefault();
       pptxUpdateChrome();
       dom.app.focus({ preventScroll: true });
-    } else if ((event.ctrlKey || event.metaKey) && /^[zy]$/i.test(event.key)) event.stopPropagation(); // not the undo of the presentation
+    } else if ((event.ctrlKey || event.metaKey) && /^[zya]$/i.test(event.key)) event.stopPropagation(); // not the undo of the presentation, and only one "select all"
   });
   listen(dom.pageInput, 'focus', () => dom.pageInput.select());
   listen(dom.pageInput, 'blur', () => pptxUpdateChrome());
@@ -37464,8 +37469,10 @@ function pptxToggleComments() {
   if (s.commentsOpen) {
     void pptxReadComments();
     dom.comments.focus({ preventScroll: true });
-  } else if (dom.commentsBtn.offsetParent) dom.commentsBtn.focus({ preventScroll: true });
-  else dom.stage.focus({ preventScroll: true });
+  } else {
+    dom.marks.replaceChildren();
+    (dom.commentsBtn.offsetParent ? dom.commentsBtn : dom.stage).focus({ preventScroll: true });
+  }
   pptxUpdateChrome();
   pptxSaveState();
   if (s.zoom === 'fit') pptxApplyZoom();
@@ -37476,6 +37483,7 @@ async function pptxReadComments() {
   const s = pptxState;
   const { dom } = s;
   const index = s.current;
+  if (dom?.comments.hidden) dom.marks.replaceChildren();
   if (!dom || dom.comments.hidden) return;
   /** @type {{ list: PptxComment[], unknown?: true, me?: string } | undefined} */
   let found;
@@ -37495,6 +37503,7 @@ async function pptxReadComments() {
   const focus = document.activeElement instanceof HTMLElement && dom.comments.contains(document.activeElement) ? document.activeElement : null;
   const at = focus ? [...dom.comments.querySelectorAll('button')].indexOf(/** @type {HTMLButtonElement} */ (focus)) : -1;
   const edit = pte.on && !found?.unknown;
+  const marked = (found?.list ?? []).filter((c) => c.at);
   const card = (/** @type {PptxComment} */ c, /** @type {boolean} */ answer) => {
     const who = c.author || 'Unknown';
     const date = c.date ? new Date(c.date) : null;
@@ -37506,7 +37515,7 @@ async function pptxReadComments() {
       h(
         'div',
         { class: 'pptx-comment' },
-        h('span', { class: 'docx-comment-who' }, h('strong', null, who), date ? h('span', { title: date.toLocaleString() }, date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })) : null, c.done ? h('span', null, 'Resolved') : null),
+        h('span', { class: 'docx-comment-who' }, h('strong', { dataset: c.at ? { mark: String(marked.indexOf(c) + 1) } : {} }, who), date ? h('span', { title: date.toLocaleString() }, date.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })) : null, c.done ? h('span', null, 'Resolved') : null),
         h('span', { class: 'docx-comment-text' }, c.text),
       ),
       edit
@@ -37520,6 +37529,14 @@ async function pptxReadComments() {
         : null,
     );
   };
+  dom.marks.replaceChildren(
+    ...marked.map((c, i) => {
+      const [x, y] = /** @type {[number, number]} */ (c.at);
+      const deck = /** @type {PptxDeckMeta} */ (s.deck);
+      // (Not in the order of Tab: the panel has all of them.)
+      return h('button', { class: 'pptx-mark', type: 'button', tabindex: '-1', title: `${c.author || 'Unknown'}: ${c.text.length > 200 ? `${c.text.slice(0, 200)}…` : c.text}`, 'aria-label': `Comment ${i + 1}`, style: { left: `${clamp(x / deck.width, 0, 1) * 100}%`, top: `${clamp(y / deck.height, 0, 1) * 100}%` }, onclick: () => pptxCommentShow(c.id) }, String(i + 1));
+    }),
+  );
   dom.comments.replaceChildren(
     h('div', { class: 'docx-side-head' }, h('span', { class: 'fv-dialog-title' }, 'Comments'), h('button', { class: 'fv-icon-btn', type: 'button', title: 'Close', 'aria-label': 'Close the comments', onclick: () => pptxToggleComments() }, icon(ICONS.close))),
     ...(edit ? [h('button', { class: 'fv-btn fv-btn-secondary pptx-comment-new', type: 'button', onclick: () => void pteCommentWrite() }, 'New comment')] : []),
@@ -37528,6 +37545,15 @@ async function pptxReadComments() {
       : found.list.length ? (edit ? '' : 'Choose Edit to answer or change them.') : `No comments on this slide.${edit ? '' : ' Choose Edit to add one.'}`),
   );
   if (focus && !focus.isConnected) (/** @type {HTMLElement | undefined} */ ([...dom.comments.querySelectorAll('button')][at]) ?? dom.comments).focus({ preventScroll: true });
+}
+
+/** A click on its mark: shows the comment in the panel. @param {string} id */
+function pptxCommentShow(id) {
+  const card = [.../** @type {NodeListOf<HTMLElement>} */ (pptxState.dom?.comments.querySelectorAll('.docx-comment-card') ?? [])].find((x) => x.dataset.id === id);
+  if (!card) return;
+  card.tabIndex = -1;
+  card.focus({ preventScroll: true });
+  card.scrollIntoView({ block: 'nearest' });
 }
 
 /**
@@ -37574,8 +37600,9 @@ function pptxRenderMain() {
       const blank = pptxBlankSlide(s.deck);
       blank.classList.add('pptx-loading');
       blank.setAttribute('aria-busy', 'true');
-      dom.frame.replaceChildren(blank, dom.overlay);
+      dom.frame.replaceChildren(blank, dom.marks, dom.overlay);
       dom.overlay.replaceChildren();
+      dom.marks.replaceChildren();
       dom.slideEl = blank;
       dom.slideIndex = -1;
       dom.slide = null;
@@ -37595,7 +37622,7 @@ function pptxRenderMain() {
   /** @type {PptxBuildContext} */
   const ctx = { index, thumb: false, dark: pptxIsDarkFill(slide.background), charts: [], failed: false, shapes: true };
   const [el, nodes] = pptxBuildSlide(slide, ctx, other ? [] : dom.nodes);
-  dom.frame.replaceChildren(el, dom.overlay);
+  dom.frame.replaceChildren(el, dom.marks, dom.overlay);
   dom.slideEl = el;
   dom.slideIndex = index;
   dom.slide = slide;
@@ -40720,8 +40747,10 @@ const pte = {
   nextEdit: 1,
   /** @type {Map<number, (change: PptxEditChange | null) => void>} */
   pending: new Map(),
-  /** The edits that came from typing. @type {Set<number>} */
-  typedEdits: new Set(),
+  /** Counts what the user selects. */
+  picks: 0,
+  /** `picks` when an edit was sent (-1: typed), by edit. @type {Map<number, number>} */
+  sentPicks: new Map(),
   /** @type {Map<number, { resolve: (result: any) => void, reject: (err: Error) => void }>} */
   reads: new Map(),
   /** Pictures the page has already, by the request that said so. @type {Map<number, Map<string, string>>} */
@@ -40797,11 +40826,12 @@ function pptxOnEditMessage(msg) {
     case 'editResult': {
       const done = pte.pending.get(msg.editId);
       pte.pending.delete(msg.editId);
-      const typed = pte.typedEdits.delete(msg.editId);
+      const same = pte.sentPicks.get(msg.editId) === pte.picks;
+      pte.sentPicks.delete(msg.editId);
       if (msg.accepted) {
         pte.version = msg.version;
         const change = /** @type {PptxEditChange | undefined} */ (/** @type {any} */ (msg).change);
-        if (typed && change) delete change.select;
+        if (!same && change) delete change.select; // the user has selected something else by now
         if (pte.on && change) pteOnChange(change, 'own');
         done?.(change ?? { touched: [], notes: [] });
         pte.text?.settle();
@@ -40859,7 +40889,7 @@ function pteRead(query) {
  */
 function pteSend(op, typed = op.kind === 'text') {
   const editId = pte.nextEdit++;
-  if (typed) pte.typedEdits.add(editId);
+  pte.sentPicks.set(editId, typed ? -1 : pte.picks);
   post({ type: 'edit', editId, baseVersion: pte.version, intent: { kind: 'pptxEdit', op: /** @type {any} */ (op) } });
   return new Promise((resolve) => pte.pending.set(editId, resolve));
 }
@@ -41231,7 +41261,9 @@ function pteAfterRender(other) {
   const want = pte.want;
   if (want && want.slide === pteSlide() && !s.stale.has(s.current)) {
     pte.want = null;
+    const { picks } = pte;
     pteSelect(want.shapes.filter((id) => pteInfo(id)));
+    pte.picks = picks; // not by the user: another copy that is on the way is selected too
     if (want.edit && pte.sel.length === 1) void pteOpenText(pte.sel[0], {});
     return;
   }
@@ -41272,6 +41304,8 @@ const pteMovable = (info) => (info.arrange || !!info.move) && info.x !== undefin
 function pteSelect(ids, announce = false) {
   if (!pteSame(ids, pte.sel)) {
     pteCropEnd(true);
+    pte.picks++;
+    pte.want = null;
     pte.sel = ids;
     pte.cell = null;
     pte.format = null;
@@ -41286,7 +41320,13 @@ function pteSelect(ids, announce = false) {
 /** @param {PptxShapeInfo} info */
 function pteName(info) {
   const all = pteInfos().filter((x) => x.parent === info.parent);
-  return `${info.alt || info.name || 'Object'}, ${PTE_KINDS[info.kind]}, ${all.indexOf(info) + 1} of ${all.length}${info.parent ? ' in the group' : ''}${info.locked ? `. ${info.locked}` : ''}`;
+  return `${info.alt || info.name || 'Object'}, ${PTE_KINDS[info.kind]}, ${all.indexOf(info) + 1} of ${all.length}${info.parent ? ' in the group' : ''}${pteGlueName(info)}${info.locked ? `. ${info.locked}` : ''}`;
+}
+
+/** What a line is attached to, for a screen reader. @param {PptxShapeInfo} info */
+function pteGlueName(info) {
+  const [from, to] = [info.start, info.end].map((id) => id && (pteInfo(id)?.alt || pteInfo(id)?.name));
+  return from || to ? `, attached to ${[from, to].filter(Boolean).join(' and ')}` : '';
 }
 
 /** Frames and handles over the slide. @param {Map<string, PteBox>} [moved] boxes of a drag that is not done yet */
@@ -41307,9 +41347,9 @@ function pteDrawSelection(moved) {
     const box = moved?.get(info.id) ?? pte.nudge?.items.get(info.id) ?? pteBox(info);
     if (!box) continue;
     const single = pte.sel.length === 1 && pteMovable(info) && !typing;
-    const frame = h('div', { class: `pptx-sel${typing ? ' pptx-sel-text' : ''}${info.arrange ? '' : ' pptx-sel-inner'}`, dataset: { id: info.id } });
+    const frame = h('div', { class: `pptx-sel${typing ? ' pptx-sel-text' : ''}${info.arrange ? '' : ' pptx-sel-inner'}${Math.min(box.w, box.h) * k < 60 ? ' pptx-sel-small' : ''}`, dataset: { id: info.id } });
     Object.assign(frame.style, { left: `${box.x * k}px`, top: `${box.y * k}px`, width: `${box.w * k}px`, height: `${box.h * k}px`, transform: box.rot ? `rotate(${box.rot}deg)` : '' });
-    if (single && info.kind === 'line' && !box.rot) {
+    if (single && info.kind === 'line') {
       frame.classList.add('pptx-sel-line');
       for (const end of ['start', 'end']) {
         const right = (end === 'end') !== box.flipH;
@@ -41320,7 +41360,7 @@ function pteDrawSelection(moved) {
       frame.append(h('span', { class: 'pptx-rotate', dataset: { rotate: '1' }, title: 'Turn (Shift: steps of 15°)' }));
       for (const [hx, hy] of [[-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0]]) {
         // A small shape keeps room to be taken in the middle.
-        if ((hx === 0 && box.w * k < 40) || (hy === 0 && box.h * k < 40)) continue;
+        if (hx === 0 ? box.w * k < 40 || box.h * k < 24 : hy === 0 && (box.h * k < 40 || box.w * k < 24)) continue;
         const cursors = ['ns-resize', 'nesw-resize', 'ew-resize', 'nwse-resize'];
         const turn = (((Math.atan2(hx, -hy) * 180) / Math.PI + box.rot) % 180) + 180;
         frame.append(h('span', { class: 'pptx-handle', dataset: { hx: String(hx), hy: String(hy) }, style: { left: `${(hx + 1) * 50}%`, top: `${(hy + 1) * 50}%`, cursor: cursors[Math.round(turn / 45) % 4] } }));
@@ -41406,7 +41446,7 @@ function pteOnPointerDown(e) {
   const dom = s.dom;
   const target = e.target instanceof Element ? e.target : null;
   if (!pte.on || !dom || !target || e.button !== 0 || pte.dragEnd) return;
-  if (pte.text?.view.dom.contains(target)) return;
+  if (pte.text?.view.dom.contains(target) || dom.marks.contains(target)) return;
   const stage = dom.stage;
   // The scroll bars of the stage.
   const area = stage.getBoundingClientRect();
@@ -41534,6 +41574,65 @@ function pteSnap(own, lines) {
   return best;
 }
 
+// Lines can be attached to the sites of a shape (PptxShapeInfo.sites) and follow it then.
+
+/** A place in the unturned box (0 to 1) on the slide. @param {PteBox} b @param {readonly [number, number]} at @returns {{ x: number, y: number }} */
+function ptePointIn(b, [u, v]) {
+  const a = (b.rot * Math.PI) / 180;
+  const x = (u - 0.5) * b.w * (b.flipH ? -1 : 1);
+  const y = (v - 0.5) * b.h * (b.flipV ? -1 : 1);
+  return { x: b.x + b.w / 2 + x * Math.cos(a) - y * Math.sin(a), y: b.y + b.h / 2 + x * Math.sin(a) + y * Math.cos(a) };
+}
+
+/** The sites of the shape under a point; the nearest one when it is close. @param {{ x: number, y: number }} p @param {string} [but] */
+function pteSitesAt(p, but) {
+  const near = (2 * PTE_SNAP) / ptePx();
+  for (const info of [...pteInfos()].reverse()) {
+    const box = info.sites && info.id !== but ? pteBox(info) : null;
+    const b = box && pteBounds(box);
+    if (!box || !b || p.x < b.l - near || p.x > b.r + near || p.y < b.t - near || p.y > b.b + near) continue;
+    const points = /** @type {NonNullable<typeof info.sites>} */ (info.sites).map((site) => ptePointIn(box, site));
+    const far = points.map((q) => Math.hypot(q.x - p.x, q.y - p.y));
+    const site = far.indexOf(Math.min(...far));
+    return { points, hit: far[site] <= near ? { ...points[site], glue: { shape: info.id, site } } : null };
+  }
+  return null;
+}
+
+/** @param {ReturnType<typeof pteSitesAt>} sites */
+function pteDrawSites(sites) {
+  const k = ptePx();
+  for (const q of sites?.points ?? []) pptxState.dom?.overlay.append(h('span', { class: `pptx-site${sites?.hit && q.x === sites.hit.x && q.y === sites.hit.y ? ' pptx-site-on' : ''}`, style: { left: `${q.x * k}px`, top: `${q.y * k}px` } }));
+}
+
+/** While a line is chosen: the sites of the shape under the mouse. @param {PointerEvent} e */
+function pteOnHover(e) {
+  if (!pte.on || !pte.insert || !PTE_LINES.has(pte.insert) || pte.dragEnd) return;
+  pteDrawSelection();
+  pteDrawSites(pteSitesAt(ptePoint(e)));
+}
+
+/** A straight arrow between the two selected objects, at the sites that are nearest to each other. */
+function pteConnect() {
+  pteFlush();
+  const [a, b] = pteSelectedInOrder().map((info) => ({ info, box: /** @type {PteBox} */ (pteBox(info)) }));
+  /** @type {{ far: number, start: PptxGlue, end: PptxGlue, p: { x: number, y: number }, q: { x: number, y: number } } | null} */
+  let best = null;
+  for (const [i, from] of (a?.info.sites ?? []).entries()) {
+    for (const [j, to] of (b?.info.sites ?? []).entries()) {
+      const [p, q] = [ptePointIn(a.box, from), ptePointIn(b.box, to)];
+      const far = Math.hypot(p.x - q.x, p.y - q.y);
+      if (!best || far < best.far - 0.01) best = { far, start: { shape: a.info.id, site: i }, end: { shape: b.info.id, site: j }, p, q };
+    }
+  }
+  if (!best) return pteFlash('Select two shapes or pictures first.');
+  const { p, q, start, end } = best;
+  void pteEdit({ kind: 'shapeInsert', slide: pteSlide(), type: 'arrow', ...pteLineBox(p, q), start, end });
+}
+
+/** @param {{ x: number, y: number }} from @param {{ x: number, y: number }} to */
+const pteLineBox = (from, to) => ({ x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), w: Math.abs(from.x - to.x), h: Math.abs(from.y - to.y), flipH: from.x > to.x, flipV: from.y > to.y });
+
 /** Snap lines and the numbers beside the pointer. @param {{ x?: number, y?: number }} lines @param {string} tip @param {PteBox} box */
 function pteDrawGuides(lines, tip, box) {
   const dom = /** @type {PptxDom} */ (pptxState.dom);
@@ -41659,6 +41758,8 @@ function pteDragHandle(e, handle) {
   const hy = Number(handle.dataset.hy ?? 0);
   const { end } = handle.dataset;
   let box = was;
+  /** @type {PptxGlue | null} */
+  let glue = null;
   const turning = !!handle.dataset.rotate;
   const frame = /** @type {PptxDom} */ (pptxState.dom).frame.getBoundingClientRect();
   pteDrag(
@@ -41666,6 +41767,8 @@ function pteDragHandle(e, handle) {
     (dx, dy, ev) => {
       /** @type {{ x?: number, y?: number }} */
       const guides = {};
+      /** @type {ReturnType<typeof pteSitesAt>} */
+      let sites = null;
       let tip = '';
       if (turning) {
         const k = ptePx();
@@ -41678,13 +41781,16 @@ function pteDragHandle(e, handle) {
         box = { ...was, rot };
         tip = `${Math.round(rot)}°`;
       } else if (end) {
-        const from = { x: was.flipH ? was.x + was.w : was.x, y: was.flipV ? was.y + was.h : was.y };
-        const to = { x: was.flipH ? was.x : was.x + was.w, y: was.flipV ? was.y : was.y + was.h };
+        const from = ptePointIn(was, [0, 0]);
+        const to = ptePointIn(was, [1, 1]);
         const p = end === 'end' ? to : from;
         const q = end === 'end' ? from : to;
         p.x += dx;
         p.y += dy;
-        if (ev.shiftKey) {
+        sites = ev.altKey ? null : pteSitesAt(p, info.id);
+        glue = sites?.hit?.glue ?? null;
+        if (sites?.hit) Object.assign(p, { x: sites.hit.x, y: sites.hit.y });
+        else if (ev.shiftKey) {
           const angle = Math.round(Math.atan2(p.y - q.y, p.x - q.x) / (Math.PI / 4)) * (Math.PI / 4);
           const len = Math.hypot(p.x - q.x, p.y - q.y);
           p.x = q.x + Math.round(Math.cos(angle) * len * 1000) / 1000;
@@ -41697,7 +41803,7 @@ function pteDragHandle(e, handle) {
           guides.x = sx?.line;
           guides.y = sy?.line;
         }
-        box = { x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), w: Math.abs(from.x - to.x), h: Math.abs(from.y - to.y), rot: 0, flipH: from.x > to.x, flipV: from.y > to.y };
+        box = { ...pteLineBox(from, to), rot: 0 };
         tip = `${Math.round(Math.hypot(box.w, box.h))} pt`;
       } else {
         const a = (was.rot * Math.PI) / 180;
@@ -41727,6 +41833,7 @@ function pteDragHandle(e, handle) {
       }
       pteShowBox(info.id, box, was);
       pteDrawSelection(new Map([[info.id, box]]));
+      pteDrawSites(sites);
       pteDrawGuides(guides, tip, box);
     },
     (moved) => {
@@ -41735,6 +41842,7 @@ function pteDragHandle(e, handle) {
       for (const key of /** @type {const} */ (['x', 'y', 'w', 'h', 'rot'])) if (Math.abs(box[key] - was[key]) > 0.001) item[key] = box[key];
       if (box.flipH !== was.flipH) item.flipH = box.flipH;
       if (box.flipV !== was.flipV) item.flipV = box.flipV;
+      if (moved && end) item[end === 'end' ? 'end' : 'start'] = glue;
       if (!moved || Object.keys(item).length === 1) {
         if (box !== was) pteRedraw();
         pteDrawSelection();
@@ -41788,8 +41896,12 @@ function pteDragMarquee(e, keep) {
 
 /** Draws a new object. @param {PointerEvent} e @param {PptxNewShape} type */
 function pteDragNew(e, type) {
-  const from = ptePoint(e);
   const isLine = PTE_LINES.has(type);
+  const start = isLine && !e.altKey ? pteSitesAt(ptePoint(e))?.hit : null;
+  const point = ptePoint(e);
+  const from = start ? { x: start.x, y: start.y } : point;
+  /** @type {PptxGlue | undefined} */
+  let glue;
   /** @type {PteBox | null} */
   let box = null;
   pteDrag(
@@ -41801,6 +41913,10 @@ function pteDragNew(e, type) {
         else if (isLine && Math.abs(dy) > 2.4 * Math.abs(dx)) dx = 0;
         else [dx, dy] = [Math.sign(dx || 1) * side, Math.sign(dy || 1) * side];
       }
+      const sites = isLine && !ev.altKey ? pteSitesAt({ x: point.x + dx, y: point.y + dy }) : null;
+      glue = sites?.hit?.glue;
+      if (sites?.hit) [dx, dy] = [sites.hit.x - from.x, sites.hit.y - from.y];
+      else if (start) [dx, dy] = [dx + point.x - from.x, dy + point.y - from.y];
       box = { x: Math.min(from.x, from.x + dx), y: Math.min(from.y, from.y + dy), w: Math.abs(dx), h: Math.abs(dy), rot: 0, flipH: isLine && dx < 0, flipV: isLine && dy < 0 };
       const k = ptePx();
       const w = Math.max(1, box.w * k);
@@ -41809,19 +41925,20 @@ function pteDragNew(e, type) {
       const svg = pptxSvg('svg', { class: 'pptx-draw' }, pptxSvg('path', { d }));
       Object.assign(/** @type {any} */ (svg).style, { left: `${box.x * k}px`, top: `${box.y * k}px`, width: `${w}px`, height: `${hgt}px` });
       pteDrawSelection();
+      pteDrawSites(sites);
       pptxState.dom?.overlay.append(svg);
       pteDrawGuides({}, `${Math.round(box.w)} × ${Math.round(box.h)}`, box);
     },
     (moved, ev) => {
       pteArm(null);
       pteDrawSelection();
-      if (ev) pteInsertShape(type, moved && box ? box : null, from);
+      if (ev) pteInsertShape(type, moved && box ? box : null, from, moved ? { ...(start ? { start: start.glue } : {}), ...(glue ? { end: glue } : {}) } : {});
     },
   );
 }
 
-/** @param {PptxNewShape} type @param {PteBox | null} box null = the usual size at `at` @param {{ x: number, y: number }} [at] default: the middle of the slide */
-function pteInsertShape(type, box, at) {
+/** @param {PptxNewShape} type @param {PteBox | null} box null = the usual size at `at` @param {{ x: number, y: number }} [at] default: the middle of the slide @param {{ start?: PptxGlue, end?: PptxGlue }} [glue] what a line is attached to */
+function pteInsertShape(type, box, at, glue) {
   const deck = /** @type {PptxDeckMeta} */ (pptxState.deck);
   const flat = PTE_LINES.has(type) && type !== 'elbow' && type !== 'curve';
   const w = type === 'text' ? 260 : flat ? 160 : 150;
@@ -41829,7 +41946,7 @@ function pteInsertShape(type, box, at) {
   const b = box ?? { x: at ? at.x : (deck.width - w) / 2, y: at ? at.y : (deck.height - hgt) / 2, w, h: hgt, flipH: false, flipV: false };
   if (type === 'text') b.h = Math.max(b.h, 36);
   pte.want = { slide: '', shapes: [], edit: type === 'text' };
-  void pteEdit({ kind: 'shapeInsert', slide: pteSlide(), type, x: b.x, y: b.y, w: b.w, h: b.h, ...(b.flipH ? { flipH: true } : {}), ...(b.flipV ? { flipV: true } : {}) }).then((change) => {
+  void pteEdit({ kind: 'shapeInsert', slide: pteSlide(), type, x: b.x, y: b.y, w: b.w, h: b.h, ...(b.flipH ? { flipH: true } : {}), ...(b.flipV ? { flipV: true } : {}), ...glue }).then((change) => {
     if (!change) pte.want = null;
   });
 }
@@ -41843,6 +41960,7 @@ function pteArm(type) {
   pte.insert = type;
   if (type) dom.stage.dataset.insert = type;
   else delete dom.stage.dataset.insert;
+  if (!type) pteDrawSelection(); // without the sites of pteOnHover
   if (type) {
     pteSelect([]);
     dom.stage.focus({ preventScroll: true });
@@ -42133,8 +42251,7 @@ function pteUngroup() {
 
 /** Superscript, subscript, or back to normal. @param {1 | -1} script */
 function pteScript(script) {
-  const runs = pteFormat()?.runs ?? [];
-  pteApplyStyle({ script: runs.length > 0 && runs.every((f) => f.script === script) ? 0 : script });
+  pteByFormat((now, at) => pteApplyStyle({ script: now?.runs.length && now.runs.every((f) => f.script === script) ? 0 : script }, false, at));
 }
 
 /** Where the text stands in the selected objects or cells. @param {PptxAnchor} anchor */
@@ -43244,10 +43361,6 @@ class PteText {
               dispatch?.(state.tr.replaceSelectionWith(schema.nodes.br.create(null, null, state.storedMarks ?? state.selection.$from.marks()), false).scrollIntoView());
               return true;
             },
-            'Mod-a': () => {
-              this.selectAll();
-              return true;
-            },
           }),
           lib.keymap(lib.baseKeymap),
           new lib.Plugin({
@@ -43341,6 +43454,11 @@ class PteText {
       return done();
     }
     if (pteCommentKey(e)) return done();
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'a') {
+      // VS Code would select all once more a moment later: a letter typed in between would be replaced by the next one.
+      this.selectAll();
+      return done();
+    }
     if (shape ? pteShortcut(e) : (e.ctrlKey || e.metaKey) && !e.altKey && /^[zyf]$/i.test(e.key) && pteShortcut(e)) return done();
     // Bold and the like do not exist in the notes; they are not VS Code's keys here.
     if (!shape && (e.ctrlKey || e.metaKey) && !e.altKey && /^[biu]$/i.test(e.key)) return done();
@@ -43885,42 +44003,72 @@ function pteFormatTargets() {
 
 const pteNoTarget = () => pteFlash(pteTable() ? 'Click a cell of the table first.' : 'Select an object with text first, or click into a text.');
 
-/** @param {PptxTextStyle} style @param {boolean} [clear] */
-function pteApplyStyle(style, clear) {
-  if (pte.text) return pte.text.format(style, clear);
-  const targets = pteFormatTargets();
+/** @param {PptxTextStyle} style @param {boolean} [clear] @param {ReturnType<typeof pteFormatTargets> | null} [at] the texts (pteByFormat) */
+function pteApplyStyle(style, clear, at) {
+  if (pte.text && !at) return pte.text.format(style, clear);
+  const targets = at ?? pteFormatTargets();
   if (!targets.length) return pteNoTarget();
+  // The next key may come before the host has answered.
+  if (pte.format && !at) {
+    const { color: _color, highlight: _highlight, ...now } = Object.fromEntries(Object.entries(style).filter(([, v]) => v !== null));
+    pte.formatToken++;
+    pte.format = { ...pte.format, runs: pte.format.runs.map((run) => ({ ...run, ...now })) };
+  }
   for (const target of targets) void pteEdit({ kind: 'format', ...target, style, ...(clear ? { clear: true } : {}) });
 }
 
-/** @param {PptxParagraphStyle} style */
-function pteApplyParagraph(style) {
-  if (pte.text) return pte.text.paragraph(style);
-  const targets = pteFormatTargets();
+/** @param {PptxParagraphStyle} style @param {ReturnType<typeof pteFormatTargets> | null} [at] the texts (pteByFormat) */
+function pteApplyParagraph(style, at) {
+  if (pte.text && !at) return pte.text.paragraph(style);
+  const targets = at ?? pteFormatTargets();
   if (!targets.length) return pteNoTarget();
+  if (pte.format && !at && style.level !== undefined) {
+    const { level } = style;
+    pte.formatToken++;
+    pte.format = { ...pte.format, paras: pte.format.paras.map((p) => ({ ...p, level })) };
+  }
   for (const target of targets) void pteEdit({ kind: 'paragraph', ...target, style });
 }
 
 /** The format the toolbar shows. */
 const pteFormat = () => (pte.text ? pte.text.current() : pte.sel.length ? pte.format : null);
 
+/**
+ * A change that depends on the format of now. Right after an object was selected its format is still on the way.
+ * @param {(now: PteFormat | null, at: ReturnType<typeof pteFormatTargets> | null) => void} change
+ */
+function pteByFormat(change) {
+  const at = pteFormatTargets();
+  if (pte.text || pte.format || !at.length) return change(pteFormat(), null);
+  void pteRead({ kind: 'text', ...at[0] }).then(({ paragraphs }) => pteFormatOf(paragraphs), () => null).then((now) => {
+    const there = at.filter((x) => x.slide !== pteSlide() || pteInfo(x.shape));
+    if (pte.on && there.length) change(now, there);
+  });
+}
+
 /** @param {'bold' | 'italic' | 'underline' | 'strike'} key */
 function pteToggle(key) {
-  const runs = pteFormat()?.runs ?? [];
-  pteApplyStyle({ [key]: !(runs.length > 0 && runs.every((f) => f[key])) });
+  pteByFormat((now, at) => pteApplyStyle({ [key]: !(now?.runs.length && now.runs.every((f) => f[key])) }, false, at));
 }
 
 /** @param {1 | -1} dir */
 function pteStepSize(dir) {
-  const size = pteFormat()?.runs[0]?.size ?? 18;
-  const next = dir > 0 ? PTE_SIZES.find((x) => x > size) ?? size + 10 : [...PTE_SIZES].reverse().find((x) => x < size) ?? Math.max(1, size - 1);
-  pteApplyStyle({ size: Math.min(4000, next) });
+  pteByFormat((now, at) => {
+    const size = now?.runs[0]?.size ?? 18;
+    const next = dir > 0 ? PTE_SIZES.find((x) => x > size) ?? size + 10 : [...PTE_SIZES].reverse().find((x) => x < size) ?? Math.max(1, size - 1);
+    pteApplyStyle({ size: Math.min(4000, next) }, false, at);
+  });
 }
 
 /** @param {-1 | 1} dir */
 function pteStepLevel(dir) {
-  const level = clamp((pteFormat()?.paras[0]?.level ?? 0) + dir, 0, 8);
-  pteApplyParagraph({ level });
+  pteByFormat((now, at) => pteApplyParagraph({ level: clamp((now?.paras[0]?.level ?? 0) + dir, 0, 8) }, at));
+}
+
+/** @param {PptxTextParagraph[]} list @returns {PteFormat} */
+function pteFormatOf(list) {
+  const runs = list.flatMap((p) => p.runs.filter((x) => x.type === 'text'));
+  return { runs: runs.length ? runs : list.slice(0, 1).map((p) => /** @type {PteRun} */ (p.end)), paras: list };
 }
 
 /** Reads the format of the selected object for the toolbar. */
@@ -43935,9 +44083,7 @@ async function pteReadFormat() {
   try {
     const { paragraphs } = await pteRead({ kind: 'text', ...target });
     if (token !== pte.formatToken) return;
-    const list = /** @type {PptxTextParagraph[]} */ (paragraphs);
-    const runs = list.flatMap((p) => p.runs.filter((x) => x.type === 'text'));
-    pte.format = { runs: runs.length ? runs : list.slice(0, 1).map((p) => /** @type {PteRun} */ (p.end)), paras: list };
+    pte.format = pteFormatOf(paragraphs);
   } catch {
     if (token === pte.formatToken) pte.format = null; // a locked text
   }
@@ -44438,6 +44584,7 @@ const pteShapeMenu = () => {
   return [
     ...list,
     ...(list.length ? [null] : []),
+    ...(items.length === 2 && items.every((x) => x.sites) ? [{ label: 'Connect with an arrow', icon: PTE_ICONS.arrow, run: () => pteConnect() }] : []),
     ...(many ? [{ label: 'Group', icon: PTE_ICONS.group, hint: `${mod}+G`, run: () => pteGroup() }] : []),
     ...(items.some((x) => x.kind === 'group' && x.arrange) ? [{ label: 'Ungroup', icon: PTE_ICONS.ungroup, hint: `${mod}+Shift+G`, run: () => pteUngroup() }] : []),
     { label: 'Bring to front', icon: PTE_ICONS.front, hint: `${mod}+Shift+]`, run: () => pteOrder('front') },

@@ -241,11 +241,13 @@ async function gridDriver(shows = () => !!document.querySelector('.fv-scroller .
     async cell(col, row, opts) {
       await t.clickAt(await need('cell', col, row), opts);
     },
-    async drag(from, to) {
+    async drag(from, to, { alt = false } = {}) {
+      if (alt) mods |= 1;
       await mouse('mouseMoved', from.cx, from.cy);
       await mouse('mousePressed', from.cx, from.cy, { button: 'left', buttons: 1, clickCount: 1 });
       for (let i = 1; i <= 5; i++) await mouse('mouseMoved', from.cx + ((to.cx - from.cx) * i) / 5, from.cy + ((to.cy - from.cy) * i) / 5, { button: 'left', buttons: 1 });
       await mouse('mouseReleased', to.cx, to.cy, { button: 'left', buttons: 0, clickCount: 1 });
+      if (alt) mods &= ~1;
     },
     /** A toolbar control: in the bar, or in the More menu when the panel is too narrow for it. */
     async tool(label) {

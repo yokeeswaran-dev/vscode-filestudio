@@ -8085,7 +8085,7 @@ body[data-kind='pptx'] {
   position: relative;
   flex: none;
   margin: auto;
-  overflow: hidden;
+  overflow: clip;
   background: #ffffff;
   outline: 1px solid var(--fs-edge);
   box-shadow: var(--fs-shadow-page);
@@ -8096,7 +8096,7 @@ body[data-kind='pptx'] {
   position: absolute;
   left: 0;
   top: 0;
-  overflow: hidden;
+  overflow: clip; /* (hidden can be scrolled by a caret beyond the edge of the slide) */
   transform-origin: 0 0;
   background: #ffffff;
   color: #000000;
@@ -8618,6 +8618,40 @@ body[data-kind='pptx'] {
   box-sizing: border-box;
 }
 
+/* The places of the comments: the number of the card in the panel. */
+.pptx-marks {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.pptx-mark,
+.pptx-comment strong[data-mark]::before {
+  display: inline-block;
+  box-sizing: border-box;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border: 1px solid #ffffff;
+  border-radius: 9px;
+  background: #7a4a00;
+  color: #ffffff;
+  font: 600 11px/16px var(--fv-ui-font);
+  text-align: center;
+}
+
+.pptx-comment strong[data-mark]::before {
+  content: attr(data-mark);
+  margin-inline-end: var(--fs-1);
+}
+
+.pptx-mark {
+  position: absolute;
+  pointer-events: auto;
+  cursor: pointer;
+}
+
 /* Blue on a white edge: seen on a light and on a dark slide, in every theme. */
 .pptx-overlay {
   --pptx-mark: #0b6bcb;
@@ -8709,6 +8743,26 @@ body[data-kind='pptx'] {
   content: '';
   position: absolute;
   inset: -8px;
+}
+
+/* The middle of a small object is for moving it. (A line has nothing but its ends.) */
+.pptx-sel-small:not(.pptx-sel-line) > .pptx-handle::before {
+  inset: -1px;
+}
+
+/* Where a line can be attached. */
+.pptx-site {
+  width: 9px;
+  height: 9px;
+  margin: -4.5px 0 0 -4.5px;
+  border: 1.5px solid #ffffff;
+  border-radius: 50%;
+  background: #6b6b6b;
+}
+
+.pptx-site-on {
+  background: #1a7f37;
+  outline: 2px solid #1a7f37;
 }
 
 .pptx-rotate {

@@ -148,6 +148,8 @@ export interface PptxComment {
   done?: true;
   /** Why its text cannot be changed here. */
   fixed?: string;
+  /** Its mark on the slide (points); missing: the file does not say where it is (an answer, a comment of Microsoft 365). */
+  at?: [number, number];
   replies: PptxComment[];
 }
 
@@ -2253,6 +2255,15 @@ export interface PptxGeometry {
   rot?: number;
   flipH?: boolean;
   flipV?: boolean;
+  /** A line: what its start / end is attached to; null = nothing. Missing: as it is, or loose when only the line is moved. */
+  start?: PptxGlue | null;
+  end?: PptxGlue | null;
+}
+
+/** A connection site: an index in PptxShapeInfo.sites of the shape. */
+export interface PptxGlue {
+  shape: string;
+  site: number;
 }
 
 /** 'text' or a preset shape of DrawingML; the lines have names of their own. */
@@ -2356,7 +2367,7 @@ export type PptxEditOp =
   | { kind: 'shapeDelete'; slide: string; shapes: string[] }
   | { kind: 'shapeDuplicate'; slide: string; shapes: string[]; dx: number; dy: number }
   | { kind: 'shapeOrder'; slide: string; shapes: string[]; to: 'front' | 'back' | 'forward' | 'backward' }
-  | { kind: 'shapeInsert'; slide: string; type: PptxNewShape; x: number; y: number; w: number; h: number; flipH?: boolean; flipV?: boolean; text?: string }
+  | { kind: 'shapeInsert'; slide: string; type: PptxNewShape; x: number; y: number; w: number; h: number; flipH?: boolean; flipV?: boolean; text?: string; start?: PptxGlue; end?: PptxGlue }
   | { kind: 'pictureInsert'; slide: string; data: Uint8Array; x: number; y: number; w: number; h: number; alt?: string }
   /** The new picture is centred in the old frame with its own proportions. */
   | { kind: 'pictureReplace'; slide: string; shape: string; data: Uint8Array }
@@ -2495,6 +2506,11 @@ export interface PptxShapeInfo {
   dash?: string;
   /** Arrow heads at the start and the end of a line; missing: it is not a line. */
   ends?: [string, string];
+  /** Where a line can be attached: places in the unturned box, 0 to 1. */
+  sites?: ReadonlyArray<readonly [number, number]>;
+  /** A line: the shapes its ends are attached to. */
+  start?: string;
+  end?: string;
   /** Percent; missing: not known (taken from the theme). */
   transparency?: number;
   lineTransparency?: number;
@@ -2625,6 +2641,9 @@ const kid = (node: XNode | undefined, name: string): XNode | undefined => node?.
 const path = (node: XNode | undefined, ...names: string[]): XNode | undefined => names.reduce<XNode | undefined>((n, name) => kid(n, name), node);
 const isSelfClosed = (node: XNode): boolean => node.openEnd === node.end;
 const src = (xml: string, node: XNode | undefined): string => (node ? xml.slice(node.start, node.end) : '');
+/** The text in an element without children; another program can write it as CDATA. */
+const textIn = (xml: string, node: XNode): string =>
+  xml.slice(node.openEnd, node.closeStart).split(/<!\[CDATA\[([\s\S]*?)\]\]>/).map((t, i) => (i % 2 ? t : decodeXml(t.replace(/<!--[\s\S]*?-->/g, '')))).join('');
 const attrsAt = (xml: string, node: XNode | undefined): Record<string, string> => (node ? attrsOf(xml.slice(node.start, node.openEnd)) : {});
 
 function* walkNodes(node: XNode): Generator<XNode> {
@@ -3893,6 +3912,100 @@ function spacesOf(xml: string, shape: ShapeEntry): GroupSpace[] | undefined {
   return out;
 }
 
+// ----- lines attached to shapes -----
+
+type Point = [x: number, y: number];
+interface LineEnd {
+  at: Point;
+  /** The way out of the shape it is attached to: 0 right, 1 down, 2 left, 3 up. */
+  way?: number;
+}
+
+/** The place (0 to 1 across the unturned box) on the slide. */
+function pointIn(b: Box, u: number, v: number): Point {
+  const [x, y] = rotated((u - 0.5) * b.w * (b.flipH ? -1 : 1), (v - 0.5) * b.h * (b.flipV ? -1 : 1), b.rot);
+  return [b.x + b.w / 2 + x, b.y + b.h / 2 + y];
+}
+
+function placeIn(b: Box, [px, py]: Point): Point {
+  const [x, y] = rotated(px - b.x - b.w / 2, py - b.y - b.h / 2, -b.rot);
+  return [b.w > 0 ? (x / b.w) * (b.flipH ? -1 : 1) + 0.5 : 0.5, b.h > 0 ? (y / b.h) * (b.flipV ? -1 : 1) + 0.5 : 0.5];
+}
+
+/** The side of the box a place belongs to, as it is turned on the slide. */
+function sideOf(b: Box, u: number, v: number): number {
+  const [dx, dy] = [(u - 0.5) * (b.flipH ? -1 : 1), (v - 0.5) * (b.flipV ? -1 : 1)];
+  const side = Math.abs(dx) > Math.abs(dy) + 0.001 ? (dx > 0 ? 0 : 2) : dy > 0 ? 1 : 3;
+  return (side + Math.round(turned(b.rot) / (FULL_TURN / 4))) % 4;
+}
+
+const boxBetween = ([ax, ay]: Point, [bx, by]: Point): Omit<Box, 'rot'> => ({ x: Math.min(ax, bx), y: Math.min(ay, by), w: Math.abs(bx - ax), h: Math.abs(by - ay), flipH: bx < ax, flipV: by < ay });
+
+/** How far a line runs out of its shape before it turns (EMU). */
+const LINE_OUT = 228600;
+
+/** The elbow (or curve) from one end to the other: the number of its preset, the places of its corners and its box. */
+function routeLine(a: LineEnd, b: LineEnd): Box & { corners: number; adj: number[] } {
+  const quarter = (n: number): number => (n * FULL_TURN) / 4;
+  const delta: Point = [b.at[0] - a.at[0], b.at[1] - a.at[1]];
+  const ahead = (way: number): boolean => rotated(...delta, -quarter(way))[0] > 0;
+  // A loose end: straight on, or around one corner.
+  const across = Math.abs(delta[0]) >= Math.abs(delta[1]) ? (delta[0] < 0 ? 2 : 0) : delta[1] < 0 ? 3 : 1;
+  const start = a.way ?? (b.way === undefined ? across : ahead((b.way + 2) % 4) ? (b.way + 2) % 4 : [1, 3].map((k) => (b.way! + k) % 4).find(ahead) ?? (b.way + 1) % 4);
+  const end = b.way ?? (ahead(start) ? (start + 2) % 4 : [1, 3].map((k) => (start + k) % 4).find((w) => !ahead(w)) ?? (start + 1) % 4);
+  // Seen from the start: it leaves to the right.
+  const [vx, vy] = rotated(...delta, -quarter(start));
+  const w = Math.max(Math.abs(vx), Math.abs(vx) < 1 ? 1 : 0);
+  const h = Math.max(Math.abs(vy), Math.abs(vy) < 1 ? 1 : 0);
+  const [flipH, flipV] = [vx < 0, vy < 0];
+  const atX = (x: number): number => Math.round(((flipH ? -x : x) / w) * 100000);
+  const atY = (y: number): number => Math.round(((flipV ? -y : y) / h) * 100000);
+  const way = (end - start + 4) % 4;
+  let corners = 3;
+  let adj: number[] = [];
+  if (way === 0) adj = [atX(Math.max(0, vx) + LINE_OUT)];
+  else if (way === 2) {
+    if (vx <= 0) [corners, adj] = [5, [atX(LINE_OUT), 50000, atX(vx - LINE_OUT)]];
+  } else {
+    const down = way === 1 ? 1 : -1;
+    if (vx > 0 && vy * down < 0) corners = 2;
+    else {
+      // Between the two shapes when there is room, else around the first one.
+      const across = vy * down > 0 ? vy + down * LINE_OUT : Math.abs(vy) > 2 * LINE_OUT ? vy / 2 : down * LINE_OUT;
+      [corners, adj] = [4, [vx > 0 ? 50000 : atX(LINE_OUT), atY(across)]];
+    }
+  }
+  const half = start === 2;
+  const [cx, cy] = [(a.at[0] + b.at[0]) / 2, (a.at[1] + b.at[1]) / 2];
+  return { corners, adj, x: cx - w / 2, y: cy - h / 2, w, h, rot: half ? 0 : quarter(start), flipH: flipH !== half, flipV: flipV !== half };
+}
+
+/** Presets with a site in the middle of each side: top, left, bottom, right. */
+const SIDE_SITES = ['rect', 'roundRect', 'diamond', 'plus', 'flowChartProcess', 'flowChartAlternateProcess', 'flowChartDecision', 'flowChartTerminator', 'flowChartPredefinedProcess', 'flowChartInternalStorage'];
+const OTHER_SITES: Record<string, ReadonlyArray<readonly [number, number]>> = {
+  ellipse: [[0.5, 0], [0.1464, 0.1464], [0, 0.5], [0.1464, 0.8536], [0.5, 1], [0.8536, 0.8536], [1, 0.5], [0.8536, 0.1464]],
+  triangle: [[0.5, 0], [0.25, 0.5], [0, 1], [0.5, 1], [1, 1], [0.75, 0.5]],
+};
+
+/** The connection sites of the presets in the order of the standard, as PowerPoint places them without own adjustments. */
+const SITES: Record<string, ReadonlyArray<readonly [number, number]>> = (() => {
+  const sides = [[0.5, 0], [0, 0.5], [0.5, 1], [1, 0.5]] as const;
+  const out: Record<string, ReadonlyArray<readonly [number, number]>> = {};
+  for (const name of SIDE_SITES) out[name] = sides;
+  return Object.assign(out, OTHER_SITES);
+})();
+
+function connectionSites(xml: string, node: XNode): ReadonlyArray<readonly [number, number]> | undefined {
+  if (node.name !== 'p:sp' && node.name !== 'p:pic') return undefined;
+  const spPr = kid(node, 'p:spPr');
+  if (kid(spPr, 'a:custGeom')) return undefined;
+  const geom = kid(spPr, 'a:prstGeom');
+  const prst = attrsAt(xml, geom).prst ?? 'rect';
+  // Own adjustments move the sites of some shapes.
+  if (geom && !SIDE_SITES.includes(prst) && [...walkNodes(geom)].some((n) => n.name === 'a:gd')) return undefined;
+  return SITES[prst];
+}
+
 /** The upright box around turned boxes, in whole EMU and never flat (a group of size 0 cannot be drawn). */
 function boundsOf(boxes: readonly Box[]): { x: number; y: number; w: number; h: number } {
   const sides = boxes.map((b) => {
@@ -4328,6 +4441,8 @@ const MAX_TABLE_SIDE = 75;
 /** The least part of a picture that stays when it is cropped. */
 const MIN_CROP = 0.01;
 
+const parseGlue = (o: OpReader): PptxGlue => ({ shape: o.string('shape', 16), site: Math.floor(o.number('site', 0, 63)) });
+
 function parseChartData(o: OpReader): PptxChartData {
   const line = (text: string): string => {
     if (/[\n\v\t]/.test(text)) throw invalid('data');
@@ -4452,6 +4567,8 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
             rot: opt('rot', -36000, 36000),
             flipH: flag(i, 'flipH'),
             flipV: flag(i, 'flipV'),
+            start: i.nullable('start', () => parseGlue(i.object('start'))),
+            end: i.nullable('end', () => parseGlue(i.object('end'))),
           });
         }),
       };
@@ -4470,6 +4587,8 @@ function parsePptxOp(raw: Record<string, unknown>): PptxEditOp {
         flipH: flag(o, 'flipH'),
         flipV: flag(o, 'flipV'),
         text: o.opt('text', () => noObject(o.text('text'))),
+        start: o.opt('start', () => parseGlue(o.object('start'))),
+        end: o.opt('end', () => parseGlue(o.object('end'))),
       });
     case 'pictureInsert':
       return defined({ kind, slide: slide(), data: o.bytes('data'), x: point('x'), y: point('y'), w: size('w'), h: size('h'), alt: o.opt('alt', () => o.text('alt', 10_000)) });
@@ -5473,6 +5592,12 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
         const click = kid(s.cNvPr, 'a:hlinkClick');
         if (click) info.link = readLink(src(xml, click), (rels ??= this.parts.rels(slide)));
       }
+      const sites = connectionSites(xml, node);
+      if (sites && !info.locked) info.sites = sites;
+      if (node.name === 'p:cxnSp') {
+        const props = path(node, 'p:nvCxnSpPr', 'p:cNvCxnSpPr');
+        Object.assign(info, defined({ start: attrsAt(xml, kid(props, 'a:stCxn')).id, end: attrsAt(xml, kid(props, 'a:endCxn')).id }));
+      }
       const crop = node.name === 'p:pic' ? cropOf(xml, node) : undefined;
       if (crop) info.crop = crop;
       const spaces = spacesOf(xml, s);
@@ -5669,6 +5794,9 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       case 'shapeInsert': {
         const { xml, spTree, maxId } = this.edit(op.slide);
         this.parts.set(op.slide, splice(xml, [insertInto(xml, spTree, newShapeXml(op, maxId + 1), kid(spTree, 'p:extLst'))]));
+        const { start, end } = op;
+        if ((start || end) && !NEW_LINES[op.type]) throw invalid('start');
+        if (start || end) this.followLines(op.slide, undefined, new Map([[String(maxId + 1), { start, end }]]));
         return { label: 'Insert Object', select: { slide: op.slide, shapes: [String(maxId + 1)] } };
       }
       case 'pictureInsert':
@@ -6815,6 +6943,97 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       boxes.set(shape, inner);
     }
     this.parts.set(op.slide, splice(xml, [...edits, ...placeShapes(shapes, boxes)]));
+    this.followLines(op.slide, shapes, new Map(op.items.map((i) => [i.shape, i])));
+  }
+
+  /**
+   * The lines attached to a shape that moved go with it. `lines`: the lines the user changed; an end that is not at its shape any
+   * more is loose, and `start` / `end` attach it again. `before`: the shapes before the change.
+   */
+  private followLines(slide: string, before: SlideShapes | undefined, lines: ReadonlyMap<string, { start?: PptxGlue | null; end?: PptxGlue | null }>): void {
+    const shapes = this.shapes(slide);
+    const { xml, byId } = shapes;
+    const boxIn = (all: SlideShapes, id: string): Box | undefined => {
+      const shape = all.byId.get(id);
+      const spaces = shape && spacesOf(all.xml, shape);
+      const own = shape && this.boxOf(slide, all.xml, shape.node);
+      return own && spaces?.reduce((b, g) => outOfGroup(g, b), own);
+    };
+    const boxes = new Map<ShapeEntry, Box>();
+    const edits: Splice[] = [];
+    for (const line of shapes.list) {
+      const asked = lines.get(line.id);
+      if (line.node.name !== 'p:cxnSp') {
+        if (asked?.start || asked?.end) throw invalid('start');
+        continue;
+      }
+      const props = path(line.node, 'p:nvCxnSpPr', 'p:cNvCxnSpPr');
+      const box = props && boxIn(shapes, line.id);
+      if (!box) continue;
+      // The user took one end: the other one stays at its shape (the page may not know yet where that is), and an elbow finds its way again.
+      const pulled = asked?.start !== undefined || asked?.end !== undefined;
+      let changed = pulled;
+      const glue = new Map<string, string>();
+      const ends = (['start', 'end'] as const).map((end) => {
+        const at = pointIn(box, end === 'start' ? 0 : 1, end === 'start' ? 0 : 1);
+        const name = end === 'start' ? 'a:stCxn' : 'a:endCxn';
+        const old = kid(props, name);
+        const wish = asked?.[end];
+        const write = (text: string): void => void glue.set(name, text);
+        if (wish) {
+          const target = byId.get(wish.shape);
+          const site = target && target !== line ? connectionSites(xml, target.node)?.[wish.site] : undefined;
+          const to = site && boxIn(shapes, wish.shape);
+          if (!site || !to) throw blocked('A line cannot be attached to this place.');
+          write(`<${name} id="${wish.shape}" idx="${wish.site}"/>`);
+          return { at: pointIn(to, ...site), way: sideOf(to, ...site) };
+        }
+        if (wish === null) {
+          if (old) write('');
+          return { at };
+        }
+        const { id = '' } = attrsAt(xml, old);
+        const now = old && boxIn(shapes, id);
+        const was = old && before && boxIn(before, id);
+        if (!now) return { at };
+        // (The place in the box before is where the line touched the shape, also for shapes whose sites are not known here.)
+        const place = placeIn(was ?? now, before && (!asked || pulled) ? pointIn(boxIn(before, line.id) ?? box, end === 'start' ? 0 : 1, end === 'start' ? 0 : 1) : at);
+        const to = pointIn(now, ...place);
+        const way = sideOf(now, ...place);
+        if (asked && !pulled) {
+          const stood = before && boxIn(before, line.id);
+          const point = stood && pointIn(stood, end === 'start' ? 0 : 1, end === 'start' ? 0 : 1);
+          const wanted = point && was ? pointIn(now, ...placeIn(was, point)) : to;
+          if (Math.hypot(wanted[0] - at[0], wanted[1] - at[1]) > 13) {
+            write('');
+            return { at };
+          }
+          return { at, way };
+        }
+        if (Math.hypot(to[0] - at[0], to[1] - at[1]) > 13) changed = true;
+        return { at: to, way };
+      });
+      if (glue.size > 0) {
+        const el = new XEl(src(xml, props)).remove(...glue.keys());
+        for (const text of glue.values()) if (text) el.add(text, ['a:cxnSpLocks', 'a:stCxn', 'a:endCxn', 'a:extLst']);
+        edits.push({ start: props.start, end: props.end, text: el.toString() });
+      }
+      if (!changed) continue;
+      const geom = path(line.node, 'p:spPr', 'a:prstGeom');
+      const prst = attrsAt(xml, geom).prst ?? '';
+      const kind = /^(bent|curved)Connector[2-5]$/.exec(prst)?.[1];
+      const [a, b] = ends;
+      const next = kind ? routeLine(a, b) : { ...boxBetween(a.at, b.at), rot: 0 };
+      if (kind && geom && 'corners' in next) {
+        const name = `${kind}Connector${next.corners}`;
+        // The user's own middle of a simple line stays.
+        const keep = name === prst && next.adj.length === 0 && [...walkNodes(geom)].every((n) => n.name !== 'a:gd' || /^val \d{1,5}$/.test(attrsAt(xml, n).fmla ?? ''));
+        if (!keep) edits.push({ start: geom.start, end: geom.end, text: `<a:prstGeom prst="${name}"><a:avLst>${next.adj.map((v, i) => `<a:gd name="adj${i + 1}" fmla="val ${v}"/>`).join('')}</a:avLst></a:prstGeom>` });
+      }
+      const { x, y, w, h, rot, flipH, flipV } = next;
+      boxes.set(line, [...spacesOf(xml, line)!].reverse().reduce((q, g) => intoGroup(g, q), { x, y, w, h, rot, flipH, flipV }));
+    }
+    if (edits.length > 0 || boxes.size > 0) this.parts.set(slide, splice(xml, [...edits, ...placeShapes(shapes, boxes)]));
   }
 
   private groupShapes(slide: string, ids: readonly string[]): string {
@@ -7207,6 +7426,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
       if (Math.abs(w - box.w) > 1 || Math.abs(h - box.h) > 1) edits.push(...writeBox(xml, node, { ...box, x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h }));
     }
     this.parts.set(slide, splice(xml, edits));
+    this.followLines(slide, shapes, new Map());
     this.pruneRels(slide, xml);
   }
 
@@ -7235,6 +7455,7 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
     const text = Object.values(sides).some((v) => v !== null) ? withAttrs('<a:srcRect/>', sides) : '';
     const edit = rect ? { start: rect.start, end: rect.end, text } : { start: kid(fill, 'a:blip')!.end, end: kid(fill, 'a:blip')!.end, text };
     this.parts.set(op.slide, splice(xml, [edit, ...placeShapes(shapes, new Map([[shape, next]]))]));
+    this.followLines(op.slide, shapes, new Map());
   }
 
   private anchorText(op: Extract<PptxEditOp, { kind: 'textAnchor' }>): void {
@@ -7880,7 +8101,7 @@ function readComments(xml: string, authors: CommentAuthors): FoundComments | und
         if (k.name !== 'a:r' && k.name !== 'a:endParaRPr' && k.name !== 'a:pPr') plain = false;
         if (kid(k, 'a:rPr')?.kids.some((x) => /^a:hlink/.test(x.name))) plain = false;
         const t = kid(k, 'a:t');
-        return t ? decodeXml(xml.slice(t.openEnd, t.closeStart)) : '';
+        return t ? textIn(xml, t) : '';
       }).join('')).join('\n');
       // A task or a mention (@name) has a second place in the file that names the text.
       if (/mention|task/i.test(src(xml, kid(node, 'p188:extLst')))) plain = false;
@@ -7928,7 +8149,8 @@ function readComments(xml: string, authors: CommentAuthors): FoundComments | und
       const top = rootOf(id);
       if ((top !== id) !== answers) continue;
       const body = kid(node, 'p:text');
-      const comment = add(id, node, nodes.get(top)!.node, body, body ? decodeXml(xml.slice(body.openEnd, body.closeStart)).replace(/\r\n?/g, '\n') : '', body ? {} : { fixed: UNKNOWN_COMMENTS }, attrsAt(xml, node).dt ?? '');
+      const place = answers ? [] : [attrsAt(xml, kid(node, 'p:pos'))].flatMap(({ x, y }) => (x && y ? [Number(x) / 8, Number(y) / 8] : []));
+      const comment = add(id, node, nodes.get(top)!.node, body, body ? textIn(xml, body).replace(/\r\n?/g, '\n') : '', { ...(body ? {} : { fixed: UNKNOWN_COMMENTS }), ...(place.length && place.every(Number.isFinite) ? { at: [place[0], place[1]] } : {}) }, attrsAt(xml, node).dt ?? '');
       if (answers) entries.get(top)!.comment.replies.push(comment);
       else list.push(comment);
     }
@@ -8003,10 +8225,15 @@ function resizedPart(xml: string, node: XNode, m: Resize, kind: ResizeKind): str
     set(off, { x: Math.round(x), y: Math.round(y) });
     set(ext, { cx: Math.round(w), cy: Math.round(h) });
   };
+  // (A title can reach over both edges after a change without scaling. It is no band then.)
+  const isText = (shape: XNode): boolean => {
+    const ph = placeholderOf(shape);
+    return ph ? attrsAt(xml, ph).type !== 'pic' : [...walkNodes(shape)].some((k) => k.name === 'a:t');
+  };
   /** `free`: its place is one on the slide, not one in a group. */
   const visit = (n: XNode, free: boolean, shape: XNode | undefined): void => {
     if (/xfrm$/i.test(n.name)) {
-      if (free && kind !== 'chart' && !(/:grpSpPr$/.test(n.parent?.name ?? '') && /:spTree$/.test(n.parent?.parent?.name ?? ''))) place(n, (kind === 'layout' || kind === 'master') && shape !== undefined && (shape.name === 'p:sp' || shape.name === 'p:cxnSp'));
+      if (free && kind !== 'chart' && !(/:grpSpPr$/.test(n.parent?.name ?? '') && /:spTree$/.test(n.parent?.parent?.name ?? ''))) place(n, (kind === 'layout' || kind === 'master') && shape !== undefined && (shape.name === 'p:sp' || shape.name === 'p:cxnSp') && !isText(shape));
       return;
     }
     if (n.name === 'p:animMotion') {
