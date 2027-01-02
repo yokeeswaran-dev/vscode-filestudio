@@ -497,7 +497,7 @@ H.suite('pdf editing', ({ test }) => {
   }));
 
   test('F10 to F14 fit in a narrow window; every new button has a name and a tooltip', edited('narrow.pdf', { width: 360, height: 700 }, async (view, host) => {
-    for (const [name, item] of [['Add shape', 'Arrow'], ['Add stamp', 'Own text']]) {
+    for (const [name, item] of [['Add shape', 'Arrow'], ['Add stamp', 'Other text']]) {
       await choose(view, name, item);
     }
     await view.page.waitForSelector('.pe-dialog');

@@ -4301,7 +4301,7 @@ function parseLink(o: OpReader): PptxLink {
   if (o.has('slide')) return { slide: o.string('slide') };
   if (o.has('jump')) return { jump: o.choice('jump', ['next', 'previous', 'first', 'last', 'end']) };
   const url = linkAddress(o.text('url', MAX_LINK));
-  if (!url || url.length > 2 * MAX_LINK) throw new EngineRefusal('invalid', 'This is not a web or mail address. It must start with http://, https:// or mailto:.');
+  if (!url || url.length > 2 * MAX_LINK) throw new EngineRefusal('invalid', 'This is not a web or e-mail address. It must start with http://, https:// or mailto:.');
   return { url };
 }
 
@@ -6393,12 +6393,12 @@ class PptxEditEngine implements EditEngine<PptxEditOp, PptxEditChange> {
   }
 
   private async openSource(id: string, data: Uint8Array): Promise<PptxSourceView> {
-    if (Buffer.from(data.subarray(0, 8)).toString('hex') === 'd0cf11e0a1b11ae1') throw blocked('Slides of that file cannot be taken over: it is protected with a password, or it is an old .ppt file.');
+    if (Buffer.from(data.subarray(0, 8)).toString('hex') === 'd0cf11e0a1b11ae1') throw blocked('Slides of that file cannot be inserted: it is protected with a password, or it is an old .ppt file.');
     let parts: DeckParts;
     try {
       parts = await openDeckParts(data, undefined, true);
     } catch (err) {
-      if (err instanceof EngineRefusal) throw blocked(err.message.replace('This presentation cannot be edited', 'Slides of that file cannot be taken over'));
+      if (err instanceof EngineRefusal) throw blocked(err.message.replace('This presentation cannot be edited', 'Slides of that file cannot be inserted'));
       throw err;
     }
     this.source = { id, parts };
@@ -7728,7 +7728,7 @@ function findPattern(query: PptxFindQuery): RegExp {
 
 const canLink = (s: ShapeEntry): boolean => !!s.cNvPr && ['p:sp', 'p:pic', 'p:cxnSp'].includes(s.node.name) && !isMedia(s.node);
 
-const NOT_IMPORTED = 'This slide shows a preview of other slides (Zoom) or has a control. It cannot be taken over.';
+const NOT_IMPORTED = 'This slide shows a preview of other slides (Zoom) or has a control. It cannot be inserted.';
 const cannotImport = (xml: string): boolean => /<(?:\w+:)?(?:sldZm|sectionZm|summaryZm|control)\b/.test(xml);
 
 const isMedia = (node: XNode): boolean => (path(node, 'p:nvPicPr', 'p:nvPr')?.kids ?? []).some((k) => /^a:(?:videoFile|audioFile|wavAudioFile|audioCd|quickTimeFile)$/.test(k.name));

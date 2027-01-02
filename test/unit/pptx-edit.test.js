@@ -887,7 +887,7 @@ test('links on objects (S9), and addresses that are refused', async () => {
   await d.op({ kind: 'link', slide, shape: shape.id, link: null });
   assert.equal(await link(), undefined);
   assertOthersIdentical(bytes, await d.roundTrip());
-  const bad = (link, re = /not a web or mail address/) => assert.rejects(d.op({ kind: 'link', slide, shape: shape.id, link }), refused(re, 'invalid'));
+  const bad = (link, re = /not a web or e-mail address/) => assert.rejects(d.op({ kind: 'link', slide, shape: shape.id, link }), refused(re, 'invalid'));
   for (const url of ['javascript:alert(1)', 'file:///c:/a.exe', 'command:x', 'example.com', 'https://', 'mailto:', `https://a.b/${'x'.repeat(1990)}`]) await bad({ url }, /address|could not read/);
   await bad({ jump: 'macro' }, /could not read/);
   await assert.rejects(d.op({ kind: 'link', slide, shape: shape.id, link: { slide: 'ppt/slides/slide99.xml' } }), refused(/not in the presentation/));
@@ -1030,7 +1030,7 @@ test('slides of another presentation (S11): the same design is not copied again;
   assert.equal((await d.engine.read({ kind: 'source', id: 's3', data: locked })).slides.length, 8);
   await assert.rejects(d.op({ kind: 'slideImport', source: 's1', slides: ['ppt/slides/slide1.xml'], after: null, keepLook: true }), refused(/Choose it again/));
   await assert.rejects(d.op({ kind: 'slideImport', source: 's3', slides: ['ppt/theme/theme1.xml'], after: null, keepLook: true }), refused(/could not read/, 'invalid'));
-  await assert.rejects(d.engine.read({ kind: 'source', id: 's4', data: new Uint8Array([1, 2, 3]) }), refused(/Slides of that file cannot be taken over/));
+  await assert.rejects(d.engine.read({ kind: 'source', id: 's4', data: new Uint8Array([1, 2, 3]) }), refused(/Slides of that file cannot be inserted/));
 });
 
 // ----- charts -----

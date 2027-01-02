@@ -39,12 +39,17 @@ const problemMatcherPlugin = {
  *  - `unzipper` (with binary/buffers/chainsaw/bluebird): only ExcelJS's streaming WorkbookReader uses it; FileStudio
  *    loads workbooks with workbook.xlsx.load (JSZip). `buffers` has no licence at all.
  *  - `elkjs` (EPL-2.0): only Mermaid's optional "elk" layout uses it; such diagrams show Mermaid's error box instead.
+ *  - `archiver` and `fast-csv` (with glob, graceful-fs, ...): only ExcelJS's streaming writer and its CSV module use them.
  *  - `bessel` (Apache-2.0): only the BESSEL functions of @formulajs/formulajs use it, and FileStudio does not call them.
  */
 const EXCLUDED_MODULES = {
   unzipper:
     "const unavailable = () => { throw new Error('FileStudio does not include the streaming .xlsx reader (unzipper).'); };\n" +
     'module.exports = { Parse: unavailable, Open: { file: unavailable, buffer: unavailable } };',
+  archiver: "module.exports = () => { throw new Error('FileStudio does not include the streaming .xlsx writer (archiver).'); };",
+  'fast-csv':
+    "const unavailable = () => { throw new Error('FileStudio does not include the CSV module of ExcelJS (fast-csv).'); };\n" +
+    'module.exports = { parse: unavailable, format: unavailable };',
   elkjs:
     'export default class ELK {\n' +
     "  constructor() { throw new Error('The ELK layout is not available in FileStudio; use the default Mermaid layout.'); }\n" +
@@ -80,7 +85,7 @@ const excludeModulesPlugin = {
         result.errors.push({ text: `mermaid: expected 1 ELK layout registration to remove, found ${elkUnregistered}. Update excludeModulesPlugin in esbuild.js.` });
       }
     });
-    build.onResolve({ filter: /^(unzipper|elkjs|bessel)(\/.*)?$/ }, (args) => ({
+    build.onResolve({ filter: /^(unzipper|archiver|fast-csv|elkjs|bessel)(\/.*)?$/ }, (args) => ({
       path: args.path.split('/')[0],
       namespace: 'excluded-module',
     }));

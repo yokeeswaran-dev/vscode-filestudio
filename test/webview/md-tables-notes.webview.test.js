@@ -215,7 +215,7 @@ H.suite('markdown Edit: tables with extra spaces and notes (0.2.5)', ({ test }) 
       await isText(v, host, '# T\n\n|   Qty | Note                 |\n|------:|----------------------|\n|    12 | red,  two  spaces    |\n| 7 |   |\n|100000|a \\| b|\n\nEnd.\n');
       await caret(v, '12');
       await tableTool(v, 'Align column');
-      await pick(v, 'Center');
+      await pick(v, 'Centre');
       await isText(v, host, '# T\n\n|   Qty | Note                 |\n|:-----:|----------------------|\n|    12 | red,  two  spaces    |\n| 7 |   |\n|100000|a \\| b|\n\nEnd.\n');
       assert.deepEqual(host.refused, []);
     }));

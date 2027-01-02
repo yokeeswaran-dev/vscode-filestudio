@@ -757,7 +757,7 @@ H.suite('Word editor', ({ test }) => {
       await insert('Page number');
       await v.page.keyboard.type(' of ');
       await insert('Number of pages');
-      await insert('Date of today');
+      await insert('Today’s date');
       assert.equal((await lines(v)).at(-1), `Some text1 of 1${await v.page.$eval(`${EDITOR} [data-n]:last-child [data-simple]:last-child`, (el) => el.textContent)}`);
       assert.match(await xml(host), / PAGE .* NUMPAGES .* DATE /);
       await press(v, 'Backspace');
@@ -773,7 +773,7 @@ H.suite('Word editor', ({ test }) => {
       await caret(v, 'Some text', {});
 
       await insert('Update table of contents');
-      assert.match(await status(v), /headings of now/);
+      assert.match(await status(v), /current headings/);
       await insert('Delete table of contents');
       assert.deepEqual(await lines(v), ['First line', 'Head one', 'Some text1 of 1']);
       await press(v, 'Control+z');
@@ -1369,14 +1369,14 @@ H.suite('Word editor', ({ test }) => {
         btn?.click();
         return !!btn;
       }, n, label);
-      await card(0, 'Reply');
+      await card(0, 'Answer');
       await v.page.waitForSelector('.docx-dialog textarea');
       await v.page.keyboard.type('Looks good');
       await press(v, 'Control+Enter');
       await calm(v);
       assert.deepEqual([last(host).kind, last(host).id, last(host).text], ['commentReply', '7', 'Looks good']);
       assert.equal(await v.page.$eval('.docx-comment-answer', (el) => el.contains(document.activeElement)), true);
-      assert.equal(await card(1, 'Reply'), false);
+      assert.equal(await card(1, 'Answer'), false);
       await card(0, 'Resolve');
       await calm(v);
       assert.equal(await v.page.$$eval('.docx-comment-done', (list) => list.length), 2);

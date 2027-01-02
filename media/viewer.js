@@ -8863,7 +8863,7 @@ function openValidationDialog(view, again, why) {
       { label: 'To', caption: 'To', value: now.values[1] ?? '', show: (v) => typed(v) && needsTwo(v[1]) },
       { label: 'An empty cell is allowed', value: now.blank ? '1' : '', check: true, show: some },
       { label: 'Show the list button in the cell', value: now.noButton ? '' : '1', check: true, show: (v) => v[0] === 'list' },
-      { label: 'A wrong value', caption: 'A wrong value', value: now.error?.style ?? (old || again ? 'none' : 'stop'), options: [['stop', 'is refused'], ['warning', 'gives a warning'], ['information', 'gives an information'], ['none', 'is allowed']], show: some },
+      { label: 'A wrong value', caption: 'A wrong value', value: now.error?.style ?? (old || again ? 'none' : 'stop'), options: [['stop', 'is refused'], ['warning', 'gives a warning'], ['information', 'gives information'], ['none', 'is allowed']], show: some },
       { label: 'Title of the error message', caption: 'Title of the error message', value: now.error?.title ?? '', show: (v) => some(v) && v[6] !== 'none' },
       { label: 'Error message', caption: 'Error message', value: now.error?.text ?? '', lines: 2, show: (v) => some(v) && v[6] !== 'none' },
       { label: 'Title of the input message', caption: 'Title of the input message (shown at the selected cell)', value: now.prompt?.title ?? '' },
@@ -8925,7 +8925,7 @@ const withOwn = (list, value) => (!value || list.some(([x]) => x === value) ? li
 
 /** What a rule says, in a few words. @param {CondFormatRule} rule */
 function formatRuleText({ type, input }) {
-  const name = FORMAT_TYPES.find(([x]) => x === type)?.[1] ?? (type === 'expression' ? 'Formula' : 'Rule of Excel');
+  const name = FORMAT_TYPES.find(([x]) => x === type)?.[1] ?? (type === 'expression' ? 'Formula' : 'Excel rule');
   if (!input) return name;
   const [a = '', b = ''] = input.values ?? [];
   if (type === 'cellIs') return `Value ${RULE_OPERATORS.find(([x]) => x === input.operator)?.[1] ?? ''} ${a}${b ? ` and ${b}` : ''}`;
@@ -11259,6 +11259,7 @@ function openFieldDialog(view, name, fields, done, title = name, say = '') {
   const ok = () => {
     const why = done(values());
     note.textContent = why;
+    note.classList.toggle('fv-size-bad', why !== '');
     if (why) pick(true);
   };
   const rows = inputs.map((input, i) => {
@@ -12045,7 +12046,7 @@ const TOOL_COLORS = /** @type {[string, string][]} */ ([
   ['Light teal', 'FFCDEBE8'],
   ['Light blue', 'FFD2E4F5'],
   ['Light purple', 'FFE4D7EE'],
-  ['Light gray', 'FFD9D9D9'],
+  ['Light grey', 'FFD9D9D9'],
   ['Soft red', 'FFEE9A9A'],
   ['Soft orange', 'FFF7C188'],
   ['Soft yellow', 'FFFFE080'],
@@ -12061,7 +12062,7 @@ const TOOL_COLORS = /** @type {[string, string][]} */ ([
   ['Teal', 'FF00A3A3'],
   ['Blue', 'FF0070C0'],
   ['Purple', 'FF7030A0'],
-  ['Dark gray', 'FF404040'],
+  ['Dark grey', 'FF404040'],
   ['Dark red', 'FF9C0006'],
   ['Dark orange', 'FFB45F06'],
   ['Dark yellow', 'FF7F6000'],
@@ -13195,7 +13196,7 @@ function openObjectMenu(view, item, x, y) {
     const pivot = { disabled: !!item.pivot, title: item.pivot && item.fixed };
     items.push(
       { label: 'Chart type', icon: TOOL_ICONS.chart, sub: true, ...fixed, run: () => showMenu(CHART_KINDS.map(([type, label]) => ({ label, checked: type === item.type, run: () => sendObject({ t: 'chart', key, chart: type }) })), { label: 'Chart type', title: 'Chart type', ...at }) },
-      { label: 'Data range…', icon: TOOL_ICONS.borderAll, ...fixed, run: () => ask('Data range', 'Cells of the chart', item.range ?? '', (range) => ({ t: 'chart', key, range })) },
+      { label: 'Data range…', icon: TOOL_ICONS.borders, ...fixed, run: () => ask('Data range', 'Cells of the chart', item.range ?? '', (range) => ({ t: 'chart', key, range })) },
       { label: 'Chart title…', icon: TOOL_ICONS.fontName, ...pivot, run: () => ask('Chart title', 'Title of the chart (empty: no title)', item.title ?? '', (title) => ({ t: 'chart', key, title })) },
       { label: 'Legend', icon: TOOL_ICONS.list, sub: true, ...pivot, run: () => showMenu(CHART_LEGEND_PLACES.map(([legend, label]) => ({ label, checked: legend === item.legend, run: () => sendObject({ t: 'chart', key, legend }) })), { label: 'Legend', title: 'Legend', ...at }) },
       null,
@@ -23025,7 +23026,7 @@ const MDW_TIPS = Object.entries({
 });
 /** The buttons of a table: their icons have the names from the start, for the keyboard and a screen reader. @type {Record<string, string>} */
 const MDW_TABLE_BUTTONS = {
-  align_col_left: 'Align left', align_col_center: 'Align center', align_col_right: 'Align right', delete_col: 'Delete column', delete_row: 'Delete row',
+  align_col_left: 'Align left', align_col_center: 'Align centre', align_col_right: 'Align right', delete_col: 'Delete column', delete_row: 'Delete row',
   add_row: 'Add a row here', add_col: 'Add a column here',
 };
 
@@ -26797,7 +26798,7 @@ function mdBoxOpen(title, content, buttons) {
   const el = h('div', { class: 'md-box fv-float fv-dialog', role: 'dialog', 'aria-label': title, tabindex: '-1' }, h('div', { class: 'fv-dialog-title', 'aria-hidden': 'true' }, title), ...content, h('div', { class: 'fv-filter-buttons' }, ...buttons));
   el.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && /^[zya]$/i.test(e.key)) return e.stopPropagation(); // as in the find bar
-    if (e.key !== 'Escape' || e.isComposing) return;
+    if (e.isComposing || trapTab(el, e) || e.key !== 'Escape') return;
     e.preventDefault();
     e.stopPropagation();
     mdBoxClose();
@@ -27148,7 +27149,7 @@ function mdwTableMenu(anchor) {
   /** @param {string} label @param {MdwTableOp} op @param {string} [svg] @param {string | false} [why] why it cannot be done */
   const item = (label, op, svg, why) => ({ icon: svg, label, disabled: !!why, title: why || undefined, run: () => mdwTableRun(op) });
   const { alignLeft, alignCenter, alignRight, clear } = TOOL_ICONS;
-  const aligns = /** @type {[string, MdwTableOp, string][]} */ ([['Left', 'left', alignLeft], ['Center', 'center', alignCenter], ['Right', 'right', alignRight], ['None', 'none', clear]])
+  const aligns = /** @type {[string, MdwTableOp, string][]} */ ([['Left', 'left', alignLeft], ['Centre', 'center', alignCenter], ['Right', 'right', alignRight], ['None', 'none', clear]])
     .map(([label, op, svg]) => ({ icon: svg, label, checked: align === op, run: () => mdwTableRun(op) }));
   const headerRow = row === 0 && 'The header row stays at the top.';
   showMenu(
@@ -28429,7 +28430,7 @@ function dxShowExtras(extras) {
         h(
           'div',
           { class: 'docx-comment-tools' },
-          c.replyTo ? null : tool('Reply to the comment', DX_ICONS.reply, () => dxCommentReply(c)),
+          c.replyTo ? null : tool('Answer the comment', DX_ICONS.reply, () => dxCommentReply(c)),
           c.replyTo ? null : c.done ? tool('Open the comment again', DX_ICONS.reopen, () => dxCommentDone(c.id, false)) : tool('Resolve the comment', DX_ICONS.resolve, () => dxCommentDone(c.id, true)),
           tool('Change the comment', TOOL_ICONS.rename, () => dxCommentChange(c), c.fixed ? 'This comment holds more than text (for example a picture). Change it in Word.' : ''),
           tool('Delete the comment', TOOL_ICONS.trash, () => dxCommentDelete(c.id)),
@@ -30082,7 +30083,7 @@ function dxInsertMenu(btn) {
       : [{ icon: DX_ICONS.contents, label: 'Table of contents', run: () => dxContents('insert') }]),
     { icon: DX_ICONS.pageNo, label: 'Page number', run: () => dxAt((at) => ({ kind: 'fieldInsert', at, field: 'page' })) },
     { icon: DX_ICONS.pageNo, label: 'Number of pages', run: () => dxAt((at) => ({ kind: 'fieldInsert', at, field: 'pages' })) },
-    { icon: DX_ICONS.date, label: 'Date of today', title: 'Word shows the date of the day on which the file is open', run: () => dxAt((at) => ({ kind: 'fieldInsert', at, field: 'date' })) },
+    { icon: DX_ICONS.date, label: 'Today’s date', title: 'Word shows the date of the day on which the file is opened', run: () => dxAt((at) => ({ kind: 'fieldInsert', at, field: 'date' })) },
     null,
     { icon: DX_ICONS.pageBreak, label: 'Page break', hint: 'Ctrl+Enter', run: () => dxAt((at) => ({ kind: 'pageBreak', at })) },
     { icon: DX_ICONS.line, label: 'Horizontal line', run: () => dxAt((at) => ({ kind: 'line', at })) },
@@ -30099,7 +30100,7 @@ function dxContents(what) {
     await dxSettled();
     const at = dxSelection()?.to;
     if (!at || !(await dxStep({ kind: 'contents', what, at }))) return;
-    dxSay(what === 'delete' ? 'The table of contents is deleted.' : 'The table of contents shows the headings of now. Word counts the page numbers when it opens the file.', 9000);
+    dxSay(what === 'delete' ? 'The table of contents is deleted.' : 'The table of contents shows the current headings. Word counts the page numbers when it opens the file.', 9000);
   });
 }
 
@@ -30250,7 +30251,7 @@ function dxBordersMenu(btn) {
     width(3, 'Thick line'),
     {
       label: 'Line colour',
-      dot: pen.color ? `#${pen.color}` : '',
+      dot: pen.color ? `#${pen.color}` : undefined,
       sub: true,
       run: () =>
         dxMenu(
@@ -30475,7 +30476,7 @@ function dxCommentAdd() {
 
 /** @param {DocxModel['comments'][number]} c */
 function dxCommentReply(c) {
-  dxDialog('Reply', [{ key: 'text', label: `Answer to ${c.author || 'Unknown'}`, value: '', lines: 4 }, dxAuthorField()], 'Reply', (v, changed) => {
+  dxDialog('Answer', [{ key: 'text', label: `Answer to ${c.author || 'Unknown'}`, value: '', lines: 4 }, dxAuthorField()], 'Answer', (v, changed) => {
     const text = dxClean(v.text);
     if (!text) return DX_NO_COMMENT;
     if (!v.author) return DX_NO_AUTHOR;
@@ -30483,7 +30484,7 @@ function dxCommentReply(c) {
     dxDo(async () => {
       if (!(await dxStep({ kind: 'commentReply', id: c.id, text, author: v.author }))) return;
       dxCommentFocus((dx.model?.comments ?? []).filter((a) => a.replyTo === c.id).pop()?.id ?? c.id);
-      dxSay('Reply added.');
+      dxSay('Answer added.');
     });
     return '';
   });
@@ -32166,6 +32167,7 @@ function pdfOnKeyDown(view, e) {
     !e.altKey &&
     !e.shiftKey &&
     !view.dom.findBar.hidden &&
+    !(e.target instanceof Element && e.target.closest('.pe-modal')) &&
     (e.target === view.dom.findInput || !pdfIsTextField(e.target))
   ) {
     action = () => pdfCloseFind(view);
@@ -34424,7 +34426,7 @@ function peStampMenu(pe) {
   showMenu([
     item('Approved', '#1b6e2c'), item('Draft', '#4d4d4d'), item('Confidential', '#a31515'), item(peToday(), '#15317e', `Today: ${peToday()}`),
     null,
-    { label: 'Own text…', dot: '', run: () => peStampDialog(pe) },
+    { label: 'Other text…', dot: '', run: () => peStampDialog(pe) },
   ], { label: 'Add stamp', cls: 'pe-menu', anchor: btn });
 }
 
@@ -34754,7 +34756,7 @@ function peNote(pe, page, at, annot) {
   const about = annot ? [annot.author, annot.modified && peDate(annot.modified)].filter(Boolean).join(' · ') : '';
   const pin = annot ? null : h('div', { class: 'pe-ghost pe-pin', style: { ...peStyleBox(page, box), color: peHex(color) } }, icon(PE_ICONS.note));
   const card = h('div', { class: 'pe-note fv-dialog', role: 'dialog', 'aria-label': annot ? PE_TYPE_NAMES[annot.type] : 'New note' },
-    h('div', { class: 'pe-note-head' }, h('span', { class: 'pe-dot', style: { backgroundColor: peHex(color) } }), h('span', { class: 'fv-dialog-title' }, annot ? PE_TYPE_NAMES[annot.type] : 'Note'), h('span', { class: 'pe-note-about' }, about)),
+    h('div', { class: 'pe-note-head' }, h('span', { class: 'pe-dot', style: { backgroundColor: peHex(color) } }), h('span', { class: 'fv-dialog-title' }, annot ? PE_TYPE_NAMES[annot.type] : 'Note'), h('span', { class: 'pe-note-about', title: about }, about)),
     area,
     name && h('label', { class: 'pe-comment-name' }, h('span', null, 'Your name'), name),
     locked ? h('p', { class: 'pe-dialog-text' }, 'This comment is locked in the file.') : null,
@@ -40566,7 +40568,7 @@ const PTE_THEME_COLORS = [
   ['accent3', 'Accent 3'], ['accent4', 'Accent 4'], ['accent5', 'Accent 5'], ['accent6', 'Accent 6'],
 ];
 /** @type {[string, string][]} */
-const PTE_HIGHLIGHTS = [['Yellow', 'FFFF00'], ['Bright green', '00FF00'], ['Turquoise', '00FFFF'], ['Pink', 'FF00FF'], ['Light yellow', 'FFF2CC'], ['Light green', 'D5EBD0'], ['Light blue', 'D2E4F5'], ['Light gray', 'D9D9D9']];
+const PTE_HIGHLIGHTS = [['Yellow', 'FFFF00'], ['Bright green', '00FF00'], ['Turquoise', '00FFFF'], ['Pink', 'FF00FF'], ['Light yellow', 'FFF2CC'], ['Light green', 'D5EBD0'], ['Light blue', 'D2E4F5'], ['Light grey', 'D9D9D9']];
 /** @type {[string, string][]} */
 const PTE_JUMPS = [['next', 'Next slide'], ['previous', 'Previous slide'], ['first', 'First slide'], ['last', 'Last slide'], ['end', 'End of the show']];
 /** @type {[PptxNewShape, string][]} */
@@ -42184,15 +42186,15 @@ async function pteLink() {
     withText = !new RegExp(`[\n\v${PTE_LOCKED}]`).test(text);
   } else if (pte.sel.length !== 1 || !info?.canLink) return pteFlash('Select a text, or one shape, line or picture first.');
   const shown = text;
-  const url = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'text', 'aria-label': 'Web or mail address', placeholder: 'https://', autocomplete: 'off', spellcheck: 'false', value: old && 'url' in old ? old.url : '' }));
+  const url = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'text', 'aria-label': 'Web or e-mail address', placeholder: 'https://', autocomplete: 'off', spellcheck: 'false', value: old && 'url' in old ? old.url : '' }));
   const words = /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'text', 'aria-label': 'Text', placeholder: 'The words to click', autocomplete: 'off', value: text }));
   const option = (/** @type {string} */ value, /** @type {string} */ label) => h('option', { value }, label);
   const pages = /** @type {HTMLSelectElement} */ (h('select', { class: 'fv-field', 'aria-label': 'Slide' }, PTE_JUMPS.map(([key, label]) => option(`>${key}`, label)), pte.ids.map((id, i) => option(id, `${i + 1}. ${pte.model?.slides[i]?.title || 'Slide'}`))));
   pages.value = old && 'slide' in old ? old.slide : old && 'jump' in old ? `>${old.jump}` : pte.ids[pptxState.current + 1] ?? '>next';
-  const kind = /** @type {HTMLSelectElement} */ (h('select', { class: 'fv-field', 'aria-label': 'Leads to' }, option('web', 'Web or mail address'), option('slide', 'Slide of this presentation')));
+  const kind = /** @type {HTMLSelectElement} */ (h('select', { class: 'fv-field', 'aria-label': 'Goes to' }, option('web', 'Web or e-mail address'), option('slide', 'Slide of this presentation')));
   kind.value = old && ('slide' in old || 'jump' in old) ? 'slide' : 'web';
   const row = (/** @type {string} */ label, /** @type {HTMLElement} */ field) => h('div', { class: 'pptx-form-row' }, h('label', { class: 'pptx-form-label' }, label, field));
-  const [urlRow, pageRow] = [row('Web or mail address', url), row('Slide', pages)];
+  const [urlRow, pageRow] = [row('Web or e-mail address', url), row('Slide', pages)];
   const show = () => {
     urlRow.hidden = kind.value !== 'web';
     pageRow.hidden = kind.value === 'web';
@@ -42204,7 +42206,7 @@ async function pteLink() {
   /** @type {{ link: PptxLink | null, text?: string } | null} */
   const result = await pteModal(/** @type {Parameters<typeof pteModal<{ link: PptxLink | null, text?: string }>>[0]} */ ({
     title: old ? 'Change the link' : 'Add a link',
-    content: [row('Leads to', kind), urlRow, pageRow, ...(withText ? [row('Text', words)] : []), error],
+    content: [row('Goes to', kind), urlRow, pageRow, ...(withText ? [row('Text', words)] : []), error],
     focus: kind.value === 'web' ? url : pages,
     ok: old ? 'Change' : 'Add',
     ...(old ? { extra: { label: 'Remove the link', value: { link: null } } } : {}),
@@ -44667,7 +44669,7 @@ async function pteSlideSize() {
   const now = { width: model.width, height: model.height };
   const cm = (/** @type {number} */ pt) => String(Math.round((pt / DX_PT_PER_CM) * 100) / 100);
   const known = PTE_SLIDE_SIZES.findIndex(([, w, hh]) => Math.abs(w - now.width) < 0.05 && Math.abs(hh - now.height) < 0.05);
-  const kind = /** @type {HTMLSelectElement} */ (h('select', { class: 'fv-field pptx-dialog-field', 'aria-label': 'Slide size' }, ...PTE_SLIDE_SIZES.map(([label], i) => h('option', { value: String(i) }, label)), h('option', { value: '-1' }, 'Own size')));
+  const kind = /** @type {HTMLSelectElement} */ (h('select', { class: 'fv-field pptx-dialog-field', 'aria-label': 'Slide size' }, ...PTE_SLIDE_SIZES.map(([label], i) => h('option', { value: String(i) }, label)), h('option', { value: '-1' }, 'Other size')));
   const field = (/** @type {string} */ label, /** @type {number} */ pt) => /** @type {HTMLInputElement} */ (h('input', { class: 'fv-field', type: 'number', min: '2.54', max: '142.24', step: '0.01', 'aria-label': label, value: cm(pt) }));
   const [width, height] = [field('Width in centimetres', now.width), field('Height in centimetres', now.height)];
   const scale = (/** @type {string} */ value, /** @type {string} */ label, /** @type {boolean} */ checked) => h('label', { class: 'pptx-size-way' }, h('input', { type: 'radio', name: 'pptx-size-way', value, checked }), h('span', null, label));

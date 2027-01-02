@@ -1970,6 +1970,10 @@ body.fv-resizing-row * {
   color: var(--fs-muted);
 }
 
+.fv-size-bad {
+  color: color-mix(in srgb, var(--vscode-errorForeground, #be1100) 70%, var(--fs-ink));
+}
+
 .fv-filter-note[hidden] {
   display: none;
 }
@@ -2013,7 +2017,7 @@ body.fv-resizing-row * {
   accent-color: var(--vscode-focusBorder);
 }
 
-.fv-filter-item input:focus-visible {
+:is(.fv-filter-item input, .fv-dialog :is([type='checkbox'], [type='radio'])):focus-visible {
   outline: 2px solid var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
   outline-offset: 2px;
 }
@@ -2438,7 +2442,7 @@ body.vscode-high-contrast-light .fv-tab-drop {
 }
 
 .fv-status-msg.fv-status-warn {
-  color: var(--vscode-editorWarning-foreground, var(--vscode-errorForeground));
+  color: color-mix(in srgb, var(--vscode-editorWarning-foreground, var(--vscode-errorForeground)) 60%, var(--fs-ink));
 }
 
 .fv-status-spacer {
@@ -2769,6 +2773,12 @@ body.vscode-high-contrast .fv-tab.fv-tab-active,
 body.vscode-high-contrast-light .fv-tab.fv-tab-active {
   outline: 2px solid var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
   outline-offset: -1px;
+}
+
+/* The active tab has an outline already: the focus needs another one. */
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .fv-tab.fv-tab-active:focus-visible {
+  outline: 5px double var(--vscode-contrastActiveBorder, var(--vscode-focusBorder));
+  outline-offset: -4px;
 }
 
 body.vscode-high-contrast .fv-tab:not(.fv-tab-active):hover,
@@ -4406,7 +4416,7 @@ body.vscode-high-contrast-light .docx-view .docx-page mark {
   display: none;
 }
 .md-box-problem {
-  color: var(--vscode-errorForeground, var(--fs-ink));
+  color: color-mix(in srgb, var(--vscode-errorForeground, var(--fs-ink)) 70%, var(--fs-ink));
 }
 .md-box-list,
 .md-front-rows {
@@ -6702,7 +6712,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .docx-outline .pdf-o
   display: none;
 }
 .docx-dialog-bad {
-  color: var(--vscode-errorForeground, #be1100);
+  color: color-mix(in srgb, var(--vscode-errorForeground, #be1100) 70%, var(--fs-ink));
 }
 .docx-marks {
   max-height: 180px;
@@ -7065,6 +7075,9 @@ body.vscode-high-contrast-light #app.pdf-app {
   box-sizing: border-box;
   border: 1px solid color-mix(in srgb, var(--fs-ink) 35%, transparent);
   border-radius: 50%;
+}
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .pe-dot {
+  border-color: var(--fs-line);
 }
 .pe-dot-fill {
   border-radius: 4px;
@@ -7455,7 +7468,7 @@ select.pe-input {
 }
 .pe-dialog-error {
   margin: 0;
-  color: var(--vscode-errorForeground, #c42b1c);
+  color: color-mix(in srgb, var(--vscode-errorForeground, #be1100) 70%, var(--fs-ink));
   line-height: 1.5;
 }
 .pe-dialog-error:empty {
@@ -7479,7 +7492,7 @@ select.pe-input {
 }
 .pe-dialog-grid {
   display: grid;
-  grid-template-columns: max-content 1fr;
+  grid-template-columns: minmax(60px, max-content) 1fr;
   align-items: center;
   gap: var(--fs-2) var(--fs-3);
 }
@@ -8985,7 +8998,7 @@ textarea.pptx-dialog-field {
 
 .pptx-dialog-error {
   margin: var(--fs-2) 0 0;
-  color: var(--vscode-errorForeground, #be1100);
+  color: color-mix(in srgb, var(--vscode-errorForeground, #be1100) 70%, var(--fs-ink));
 }
 
 .pptx-dialog-error:empty {

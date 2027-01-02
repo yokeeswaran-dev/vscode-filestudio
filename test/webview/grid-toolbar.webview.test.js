@@ -1544,7 +1544,7 @@ H.suite('xlsx: toolbar, tab menu, resize, filter, find options (0.2.2 S5a)', ({ 
         await p.keyboard.press(k);
         walk.push(await at());
       }
-      assert.deepEqual(walk, ['White', 'Light red', 'Soft red', 'Light gray', 'White', 'No fill', 'Deep purple']);
+      assert.deepEqual(walk, ['White', 'Light red', 'Soft red', 'Light grey', 'White', 'No fill', 'Deep purple']);
     });
   });
 

@@ -8,7 +8,7 @@
 
 // ===== IMPORTS =====
 
-import mammoth from 'mammoth';
+import type Mammoth from 'mammoth';
 
 // ===== TYPES =====
 
@@ -244,6 +244,8 @@ export async function renderDocx(data: Uint8Array): Promise<DocxResult> {
   assertLooksLikeDocx(data);
 
   const extraWarnings: string[] = [];
+  // Loaded with the first Word file: the other formats do not wait for it.
+  const { default: mammoth } = await import('mammoth');
   const convertImage = mammoth.images.imgElement(async (image) => {
     const contentType = (image.contentType || '').toLowerCase();
     // Read first: a linked picture fails here whatever its type, and gets the matching message.
@@ -260,7 +262,7 @@ export async function renderDocx(data: Uint8Array): Promise<DocxResult> {
     return { src: `data:${contentType};base64,${bytes.toString('base64')}` };
   });
 
-  let result: Awaited<ReturnType<typeof mammoth.convertToHtml>>;
+  let result: Awaited<ReturnType<typeof Mammoth.convertToHtml>>;
   try {
     const buffer = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     result = await mammoth.convertToHtml(
@@ -5344,7 +5346,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       case 'cellSplit':
         return this.run('Split Cell', op.from, () => this.cellSplit(op));
       case 'cellShade':
-        return this.run('Cell Shade', undefined, () => this.cellShade(op));
+        return this.run('Cell Colour', undefined, () => this.cellShade(op));
       case 'cellBorders':
         return this.run('Borders', undefined, () => this.cellBorders(op));
       case 'formatPaste':
@@ -5358,7 +5360,7 @@ class DocxEngine implements EditEngine<DocxOp, DocxChange> {
       case 'commentDelete':
         return this.run('Delete Comment', undefined, () => this.commentDelete(op.id));
       case 'commentReply':
-        return this.run('Reply to Comment', undefined, () => this.commentReply(op));
+        return this.run('Answer Comment', undefined, () => this.commentReply(op));
       case 'commentDone':
         return this.run(op.done ? 'Resolve Comment' : 'Reopen Comment', undefined, () => this.commentDone(op));
       case 'noteAdd':

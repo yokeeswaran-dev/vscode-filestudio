@@ -614,10 +614,10 @@ H.suite('markdown round 2: Edit tools (0.2.3)', ({ test }) => {
       await view.page.waitForSelector('[data-role="col-drag-handle"] .button-group[data-show="true"]');
       const buttons = await view.page.$$('.milkdown-table-block button');
       const names = await Promise.all(buttons.map(async (button) => (await view.page.accessibility.snapshot({ root: button, interestingOnly: false }))?.name));
-      assert.deepEqual(names.slice(0, 4), ['Align left', 'Align center', 'Align right', 'Delete column'], 'the pointer was on none of them');
+      assert.deepEqual(names.slice(0, 4), ['Align left', 'Align centre', 'Align right', 'Delete column'], 'the pointer was on none of them');
       assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.milkdown-table-block button')].map((b) => b.querySelector('svg').getAttribute('aria-label'))), [...names.slice(0, 4), 'Delete row', 'Add a row here', 'Add a column here']);
       await buttons[1].hover();
-      assert.equal(await buttons[1].evaluate((b) => b.title), 'Align center');
+      assert.equal(await buttons[1].evaluate((b) => b.title), 'Align centre');
       assert.equal(await view.eval(() => getComputedStyle(document.querySelector('.selectedCell'), '::after').zIndex), '-1', 'the tint is under the text');
     });
   });

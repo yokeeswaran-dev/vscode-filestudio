@@ -8,7 +8,7 @@ The list was made from the esbuild metafile of the production build (`node esbui
 DOMPurify is offered under MPL-2.0 OR Apache-2.0: FileStudio uses it under the Apache License 2.0. 
 pako is licensed under MIT AND Zlib: both texts are included.
 
-## Packages (293)
+## Packages (248)
 
 | Package | Version | Licence | Used in | Repository |
 | --- | --- | --- | --- | --- |
@@ -25,8 +25,6 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [@codemirror/search](#codemirror-search-6-7-2) | 6.7.2 | MIT | webview | https://code.haverbeke.berlin/codemirror/search |
 | [@codemirror/state](#codemirror-state-6-7-6) | 6.7.6 | MIT | webview | https://code.haverbeke.berlin/codemirror/state |
 | [@codemirror/view](#codemirror-view-6-43-15) | 6.43.15 | MIT | webview | https://code.haverbeke.berlin/codemirror/view |
-| [@fast-csv/format](#fast-csv-format-4-3-5) | 4.3.5 | MIT | extension host | https://github.com/C2FO/fast-csv/tree/HEAD/packages/format |
-| [@fast-csv/parse](#fast-csv-parse-4-3-6) | 4.3.6 | MIT | extension host | https://github.com/C2FO/fast-csv/tree/HEAD/packages/parse |
 | [@floating-ui/core](#floating-ui-core-1-8-0) | 1.8.0 | MIT | webview | https://github.com/floating-ui/floating-ui/tree/HEAD/packages/core |
 | [@floating-ui/dom](#floating-ui-dom-1-8-0) | 1.8.0 | MIT | webview | https://github.com/floating-ui/floating-ui/tree/HEAD/packages/dom |
 | [@floating-ui/utils](#floating-ui-utils-0-2-12) | 0.2.12 | MIT | webview | https://github.com/floating-ui/floating-ui/tree/HEAD/packages/utils |
@@ -68,31 +66,18 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [@vue/runtime-dom](#vue-runtime-dom-3-5-44) | 3.5.44 | MIT | webview | https://github.com/vuejs/core/tree/HEAD/packages/runtime-dom |
 | [@vue/shared](#vue-shared-3-5-44) | 3.5.44 | MIT | webview | https://github.com/vuejs/core/tree/HEAD/packages/shared |
 | [@xmldom/xmldom](#xmldom-xmldom-0-8-15) | 0.8.15 | MIT | extension host | https://github.com/xmldom/xmldom |
-| [archiver](#archiver-5-3-2) | 5.3.2 | MIT | extension host | https://github.com/archiverjs/node-archiver |
-| [archiver-utils](#archiver-utils-2-1-0) | 2.1.0 | MIT | extension host | https://github.com/archiverjs/archiver-utils |
-| [archiver-utils](#archiver-utils-3-0-4) | 3.0.4 | MIT | extension host | https://github.com/archiverjs/archiver-utils |
-| [async](#async-3-2-6) | 3.2.6 | MIT | extension host | https://github.com/caolan/async |
 | [Babel helpers (regenerator-runtime)](#babel-helpers-regenerator-runtime-embedded) | — | MIT | webview (inside dompurify) | https://github.com/babel/babel/tree/HEAD/packages/babel-helpers |
 | [bail](#bail-2-0-2) | 2.0.2 | MIT | webview | https://github.com/wooorm/bail |
-| [balanced-match](#balanced-match-1-0-2) | 1.0.2 | MIT | extension host | https://github.com/juliangruber/balanced-match |
 | [base64-js](#base64-js-1-5-1) | 1.5.1 | MIT | extension host | https://github.com/beatgammit/base64-js |
-| [bl](#bl-4-1-0) | 4.1.0 | MIT | extension host | https://github.com/rvagg/bl |
-| [brace-expansion](#brace-expansion-1-1-21) | 1.1.21 | MIT | extension host | https://github.com/juliangruber/brace-expansion |
-| [brace-expansion](#brace-expansion-2-1-7) | 2.1.7 | MIT | extension host | https://github.com/juliangruber/brace-expansion |
-| [buffer-crc32](#buffer-crc32-0-2-13) | 0.2.13 | MIT | extension host | https://github.com/brianloveswords/buffer-crc32 |
 | [buffer-es6](#buffer-es6-4-9-3) | 4.9.3 | MIT | extension host (inside pptxtojson) | https://github.com/calvinmetcalf/buffer-es6 |
 | [cached-iterable](#cached-iterable-embedded) | — | Apache-2.0 | webview (inside pdfjs-dist) | https://github.com/projectfluent/cached-iterable |
 | [ccount](#ccount-2-0-1) | 2.0.1 | MIT | webview | https://github.com/wooorm/ccount |
 | [chevrotain](#chevrotain-13-2-0) | 13.2.0 | Apache-2.0 | webview (also inside @mermaid-js/parser) | https://github.com/Chevrotain/chevrotain |
 | [chevrotain-allstar](#chevrotain-allstar-0-5-0) | 0.5.0 | MIT | webview (inside @mermaid-js/parser) | https://github.com/langium/chevrotain-allstar |
 | [clsx](#clsx-2-1-1) | 2.1.1 | MIT | webview | https://github.com/lukeed/clsx |
-| [compress-commons](#compress-commons-4-1-2) | 4.1.2 | MIT | extension host | https://github.com/archiverjs/node-compress-commons |
-| [concat-map](#concat-map-0-0-1) | 0.0.1 | MIT | extension host | https://github.com/substack/node-concat-map |
 | [core-util-is](#core-util-is-1-0-3) | 1.0.3 | MIT | extension host (also inside pptxtojson) | https://github.com/isaacs/core-util-is |
 | [cose-base](#cose-base-1-0-3) | 1.0.3 | MIT | webview | https://github.com/iVis-at-Bilkent/cose-base |
 | [cose-base](#cose-base-2-2-0) | 2.2.0 | MIT | webview | https://github.com/iVis-at-Bilkent/cose-base |
-| [crc-32](#crc-32-1-2-2) | 1.2.2 | Apache-2.0 | extension host | https://github.com/SheetJS/js-crc32 |
-| [crc32-stream](#crc32-stream-4-0-3) | 4.0.3 | MIT | extension host | https://github.com/archiverjs/node-crc32-stream |
 | [crelt](#crelt-1-0-7) | 1.0.7 | MIT | webview | https://code.haverbeke.berlin/marijn/crelt |
 | [cytoscape](#cytoscape-3-34-3) | 3.34.3 | MIT | webview | https://github.com/cytoscape/cytoscape.js |
 | [cytoscape-cose-bilkent](#cytoscape-cose-bilkent-4-1-0) | 4.1.0 | MIT | webview | https://github.com/cytoscape/cytoscape.js-cose-bilkent |
@@ -126,22 +111,15 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [dingbat-to-unicode](#dingbat-to-unicode-1-0-2) | 1.0.2 | BSD-2-Clause | extension host | https://github.com/mwilliamson/dingbat-to-unicode |
 | [dompurify](#dompurify-3-4-16) | 3.4.16 | (MPL-2.0 OR Apache-2.0) | webview | https://github.com/cure53/DOMPurify |
 | [echarts](#echarts-6-1-0) | 6.1.0 | Apache-2.0 | webview | https://github.com/apache/echarts |
-| [end-of-stream](#end-of-stream-1-4-5) | 1.4.5 | MIT | extension host | https://github.com/mafintosh/end-of-stream |
 | [entities](#entities-8-1-0) | 8.1.0 | BSD-2-Clause | extension host | https://github.com/fb55/entities |
 | [es-toolkit](#es-toolkit-1-52-0) | 1.52.0 | MIT | webview | https://github.com/toss/es-toolkit |
 | [escape-string-regexp](#escape-string-regexp-5-0-0) | 5.0.0 | MIT | webview | https://github.com/sindresorhus/escape-string-regexp |
 | [exceljs](#exceljs-4-4-0) | 4.4.0 | MIT | extension host | https://github.com/exceljs/exceljs |
 | [extend](#extend-3-0-2) | 3.0.2 | MIT | webview | https://github.com/justmoon/node-extend |
-| [fast-csv](#fast-csv-4-3-6) | 4.3.6 | MIT | extension host | https://github.com/C2FO/fast-csv/tree/HEAD/packages/fast-csv |
 | [fastdom](#fastdom-1-0-12) | 1.0.12 | MIT | webview (inside mermaid) | https://github.com/wilsonpage/fastdom |
-| [fs-constants](#fs-constants-1-0-0) | 1.0.0 | MIT | extension host | https://github.com/mafintosh/fs-constants |
-| [fs.realpath](#fs-realpath-1-0-0) | 1.0.0 | ISC | extension host | https://github.com/isaacs/fs.realpath |
-| [glob](#glob-7-2-3) | 7.2.3 | ISC | extension host | https://github.com/isaacs/node-glob |
-| [graceful-fs](#graceful-fs-4-2-11) | 4.2.11 | ISC | extension host | https://github.com/isaacs/node-graceful-fs |
 | [hachure-fill](#hachure-fill-0-5-2) | 0.5.2 | MIT | webview (inside roughjs) | https://github.com/pshihn/hachure-fill |
 | [highlight.js](#highlight-js-11-12-0) | 11.12.0 | BSD-3-Clause | extension host, webview | https://github.com/highlightjs/highlight.js |
 | [immediate](#immediate-3-0-6) | 3.0.6 | MIT | extension host (also inside pptxtojson) | https://github.com/calvinmetcalf/immediate |
-| [inflight](#inflight-1-0-6) | 1.0.6 | ISC | extension host | https://github.com/npm/inflight |
 | [inherits](#inherits-2-0-4) | 2.0.4 | ISC | extension host (also inside pptxtojson) | https://github.com/isaacs/inherits |
 | [internmap](#internmap-2-0-3) | 2.0.3 | ISC | webview | https://github.com/mbostock/internmap |
 | [is-plain-obj](#is-plain-obj-4-1-0) | 4.1.0 | MIT | webview | https://github.com/sindresorhus/is-plain-obj |
@@ -156,23 +134,9 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [langium](#langium-4-4-0) | 4.4.0 | MIT | webview (inside @mermaid-js/parser) | https://github.com/eclipse-langium/langium/tree/HEAD/packages/langium |
 | [layout-base](#layout-base-1-0-2) | 1.0.2 | MIT | webview | https://github.com/iVis-at-Bilkent/layout-base |
 | [layout-base](#layout-base-2-0-1) | 2.0.1 | MIT | webview | https://github.com/iVis-at-Bilkent/layout-base |
-| [lazystream](#lazystream-1-0-1) | 1.0.1 | MIT | extension host | https://github.com/jpommerening/node-lazystream |
 | [lie](#lie-3-3-0) | 3.3.0 | MIT | extension host (also inside pptxtojson) | https://github.com/calvinmetcalf/lie |
 | [linkify-it](#linkify-it-6-1-0) | 6.1.0 | MIT | extension host | https://github.com/markdown-it/linkify-it |
 | [lodash-es](#lodash-es-4-18-1) | 4.18.1 | MIT | webview (also inside @mermaid-js/parser) | https://github.com/lodash/lodash |
-| [lodash.defaults](#lodash-defaults-4-2-0) | 4.2.0 | MIT | extension host | https://github.com/lodash/lodash |
-| [lodash.difference](#lodash-difference-4-5-0) | 4.5.0 | MIT | extension host | https://github.com/lodash/lodash |
-| [lodash.escaperegexp](#lodash-escaperegexp-4-1-2) | 4.1.2 | MIT | extension host | https://github.com/lodash/lodash |
-| [lodash.flatten](#lodash-flatten-4-4-0) | 4.4.0 | MIT | extension host | https://github.com/lodash/lodash |
-| [lodash.groupby](#lodash-groupby-4-6-0) | 4.6.0 | MIT | extension host | https://github.com/lodash/lodash |
-| [lodash.isboolean](#lodash-isboolean-3-0-3) | 3.0.3 | MIT | extension host | https://github.com/lodash/lodash |
-| [lodash.isequal](#lodash-isequal-4-5-0) | 4.5.0 | MIT | extension host | https://github.com/lodash/lodash |
-| [lodash.isfunction](#lodash-isfunction-3-0-9) | 3.0.9 | MIT | extension host | https://github.com/lodash/lodash |
-| [lodash.isnil](#lodash-isnil-4-0-0) | 4.0.0 | MIT | extension host | https://github.com/lodash/lodash |
-| [lodash.isplainobject](#lodash-isplainobject-4-0-6) | 4.0.6 | MIT | extension host | https://github.com/lodash/lodash |
-| [lodash.isundefined](#lodash-isundefined-3-0-1) | 3.0.1 | MIT | extension host | https://github.com/lodash/lodash |
-| [lodash.union](#lodash-union-4-6-0) | 4.6.0 | MIT | extension host | https://github.com/lodash/lodash |
-| [lodash.uniq](#lodash-uniq-4-5-0) | 4.5.0 | MIT | extension host | https://github.com/lodash/lodash |
 | [longest-streak](#longest-streak-3-1-0) | 3.1.0 | MIT | webview | https://github.com/wooorm/longest-streak |
 | [lop](#lop-0-4-2) | 0.4.2 | BSD-2-Clause | extension host | https://github.com/mwilliamson/lop |
 | [mammoth](#mammoth-1-13-0) | 1.13.0 | BSD-2-Clause | extension host | https://github.com/mwilliamson/mammoth.js |
@@ -219,18 +183,13 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [micromark-util-normalize-identifier](#micromark-util-normalize-identifier-2-0-1) | 2.0.1 | MIT | webview | https://github.com/micromark/micromark/tree/main/packages/micromark-util-normalize-identifier |
 | [micromark-util-resolve-all](#micromark-util-resolve-all-2-0-1) | 2.0.1 | MIT | webview | https://github.com/micromark/micromark/tree/main/packages/micromark-util-resolve-all |
 | [micromark-util-subtokenize](#micromark-util-subtokenize-2-1-0) | 2.1.0 | MIT | webview | https://github.com/micromark/micromark/tree/main/packages/micromark-util-subtokenize |
-| [minimatch](#minimatch-3-1-5) | 3.1.5 | ISC | extension host | https://github.com/isaacs/minimatch |
-| [minimatch](#minimatch-5-1-9) | 5.1.9 | ISC | extension host | https://github.com/isaacs/minimatch |
 | [nanoid](#nanoid-6-0-2) | 6.0.2 | MIT | webview | https://github.com/ai/nanoid |
-| [normalize-path](#normalize-path-3-0-0) | 3.0.0 | MIT | extension host | https://github.com/jonschlinkert/normalize-path |
-| [once](#once-1-4-0) | 1.4.0 | ISC | extension host | https://github.com/isaacs/once |
 | [option](#option-0-2-4) | 0.2.4 | BSD-2-Clause | extension host | https://github.com/mwilliamson/node-options |
 | [orderedmap](#orderedmap-2-1-1) | 2.1.1 | MIT | webview | https://github.com/marijnh/orderedmap |
 | [pako](#pako-1-0-11) | 1.0.11 | (MIT AND Zlib) | extension host (also inside pptxtojson) | https://github.com/nodeca/pako |
 | [papaparse](#papaparse-5-7-0) | 5.7.0 | MIT | extension host | https://github.com/mholt/PapaParse |
 | [path-browserify](#path-browserify-1-0-1) | 1.0.1 | MIT | webview (inside vscode-uri) | https://github.com/browserify/path-browserify |
 | [path-data-parser](#path-data-parser-0-1-0) | 0.1.0 | MIT | webview (inside roughjs) | https://github.com/pshihn/path-data-parser |
-| [path-is-absolute](#path-is-absolute-1-0-1) | 1.0.1 | MIT | extension host | https://github.com/sindresorhus/path-is-absolute |
 | [pdfjs-dist](#pdfjs-dist-6-4-299) | 6.4.299 | Apache-2.0 | PDF worker, webview | https://github.com/mozilla/pdf.js |
 | [points-on-curve](#points-on-curve-0-2-0) | 0.2.0 | MIT | webview (inside roughjs) | https://github.com/pshihn/bezier-points |
 | [points-on-path](#points-on-path-0-2-1) | 0.2.1 | MIT | webview (inside roughjs) | https://github.com/pshihn/points-on-path |
@@ -256,7 +215,6 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [readable-stream](#readable-stream-2-3-7) | 2.3.7 | MIT | extension host (inside pptxtojson) | https://github.com/nodejs/readable-stream |
 | [readable-stream](#readable-stream-2-3-8) | 2.3.8 | MIT | extension host | https://github.com/nodejs/readable-stream |
 | [readable-stream](#readable-stream-3-6-2) | 3.6.2 | MIT | extension host | https://github.com/nodejs/readable-stream |
-| [readdir-glob](#readdir-glob-1-1-3) | 1.1.3 | Apache-2.0 | extension host | https://github.com/Yqnn/node-readdir-glob |
 | [remark-gfm](#remark-gfm-4-0-1) | 4.0.1 | MIT | webview | https://github.com/remarkjs/remark-gfm |
 | [remark-inline-links](#remark-inline-links-7-0-0) | 7.0.0 | MIT | webview | https://github.com/remarkjs/remark-inline-links |
 | [remark-parse](#remark-parse-11-0-0) | 11.0.0 | MIT | webview | https://github.com/remarkjs/remark/tree/main/packages/remark-parse |
@@ -274,7 +232,6 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [string_decoder](#string-decoder-1-3-0) | 1.3.0 | MIT | extension host | https://github.com/nodejs/string_decoder |
 | [style-mod](#style-mod-4-1-4) | 4.1.4 | MIT | webview | https://code.haverbeke.berlin/marijn/style-mod |
 | [stylis](#stylis-4-4-0) | 4.4.0 | MIT | webview | https://github.com/thysultan/stylis.js |
-| [tar-stream](#tar-stream-2-2-0) | 2.2.0 | MIT | extension host | https://github.com/mafintosh/tar-stream |
 | [tinycolor2](#tinycolor2-1-6-0) | 1.6.0 | MIT | extension host (inside pptxtojson) | https://github.com/bgrins/TinyColor |
 | [tmp](#tmp-0-2-7) | 0.2.7 | MIT | extension host | https://github.com/raszi/node-tmp |
 | [trough](#trough-2-2-0) | 2.2.0 | MIT | webview | https://github.com/wooorm/trough |
@@ -299,10 +256,8 @@ pako is licensed under MIT AND Zlib: both texts are included.
 | [vscode-languageserver-types](#vscode-languageserver-types-3-18-4) | 3.18.4 | MIT | webview (inside @mermaid-js/parser) | https://github.com/Microsoft/vscode-languageserver-node/tree/HEAD/types |
 | [vscode-uri](#vscode-uri-3-1-0) | 3.1.0 | MIT | webview (inside @mermaid-js/parser) | https://github.com/microsoft/vscode-uri |
 | [w3c-keyname](#w3c-keyname-2-2-8) | 2.2.8 | MIT | webview | https://github.com/marijnh/w3c-keyname |
-| [wrappy](#wrappy-1-0-2) | 1.0.2 | ISC | extension host | https://github.com/npm/wrappy |
 | [xmlbuilder](#xmlbuilder-10-1-1) | 10.1.1 | MIT | extension host | https://github.com/oozcitak/xmlbuilder-js |
 | [xmlchars](#xmlchars-2-2-0) | 2.2.0 | MIT | extension host | https://github.com/lddubeau/xmlchars |
-| [zip-stream](#zip-stream-4-1-1) | 4.1.1 | MIT | extension host | https://github.com/archiverjs/node-zip-stream |
 | [zrender](#zrender-6-1-0) | 6.1.0 | BSD-3-Clause | webview | https://github.com/ecomfe/zrender |
 | [zwitch](#zwitch-2-0-4) | 2.0.4 | MIT | webview | https://github.com/wooorm/zwitch |
 
@@ -650,42 +605,6 @@ SOFTWARE.
 MIT License
 
 Copyright (C) 2018-2021 by Marijn Haverbeke <marijn@haverbeke.berlin> and others
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-````
-
-<a id="fast-csv-format-4-3-5"></a>
-<a id="fast-csv-parse-4-3-6"></a>
-<a id="fast-csv-4-3-6"></a>
-### @fast-csv/format 4.3.5 and 2 more
-
-- **@fast-csv/format** 4.3.5 — MIT — https://github.com/C2FO/fast-csv/tree/HEAD/packages/format  
-  Copyright (c) 2011-2019 C2FO
-- **@fast-csv/parse** 4.3.6 — MIT — https://github.com/C2FO/fast-csv/tree/HEAD/packages/parse  
-  Copyright (c) 2011-2019 C2FO
-- **fast-csv** 4.3.6 — MIT — https://github.com/C2FO/fast-csv/tree/HEAD/packages/fast-csv  
-  Copyright (c) 2011-2019 C2FO
-
-````text
-The MIT License
-
-Copyright (c) 2011-2019 C2FO
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -1170,99 +1089,6 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
-<a id="archiver-5-3-2"></a>
-### archiver 5.3.2
-
-- **archiver** 5.3.2 — MIT — https://github.com/archiverjs/node-archiver  
-  Copyright (c) 2012-2014 Chris Talkington, contributors.
-
-````text
-Copyright (c) 2012-2014 Chris Talkington, contributors.
-
-Permission is hereby granted, free of charge, to any person
-obtaining a copy of this software and associated documentation
-files (the "Software"), to deal in the Software without
-restriction, including without limitation the rights to use,
-copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the
-Software is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
-OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
-HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
-OTHER DEALINGS IN THE SOFTWARE.
-````
-
-<a id="archiver-utils-2-1-0"></a>
-<a id="archiver-utils-3-0-4"></a>
-### archiver-utils 2.1.0 and 1 more
-
-- **archiver-utils** 2.1.0 — MIT — https://github.com/archiverjs/archiver-utils  
-  Copyright (c) 2015 Chris Talkington.
-- **archiver-utils** 3.0.4 — MIT — https://github.com/archiverjs/archiver-utils  
-  Copyright (c) 2015 Chris Talkington.
-
-````text
-Copyright (c) 2015 Chris Talkington.
-
-Permission is hereby granted, free of charge, to any person
-obtaining a copy of this software and associated documentation
-files (the "Software"), to deal in the Software without
-restriction, including without limitation the rights to use,
-copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the
-Software is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
-OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
-HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
-OTHER DEALINGS IN THE SOFTWARE.
-````
-
-<a id="async-3-2-6"></a>
-### async 3.2.6
-
-- **async** 3.2.6 — MIT — https://github.com/caolan/async  
-  Copyright (c) 2010-2018 Caolan McMahon
-
-````text
-Copyright (c) 2010-2018 Caolan McMahon
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-````
-
 <a id="babel-helpers-regenerator-runtime-embedded"></a>
 ### Babel helpers (regenerator-runtime)
 
@@ -1340,36 +1166,6 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
-<a id="balanced-match-1-0-2"></a>
-### balanced-match 1.0.2
-
-- **balanced-match** 1.0.2 — MIT — https://github.com/juliangruber/balanced-match  
-  Copyright (c) 2013 Julian Gruber &lt;julian@juliangruber.com&gt;
-
-````text
-(MIT)
-
-Copyright (c) 2013 Julian Gruber &lt;julian@juliangruber.com&gt;
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of
-this software and associated documentation files (the "Software"), to deal in
-the Software without restriction, including without limitation the rights to
-use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
-of the Software, and to permit persons to whom the Software is furnished to do
-so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-````
-
 <a id="base64-js-1-5-1"></a>
 ### base64-js 1.5.1
 
@@ -1398,89 +1194,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
-````
-
-<a id="bl-4-1-0"></a>
-### bl 4.1.0
-
-- **bl** 4.1.0 — MIT — https://github.com/rvagg/bl  
-  Copyright (c) 2013-2019 bl contributors
-
-````text
-The MIT License (MIT)
-=====================
-
-Copyright (c) 2013-2019 bl contributors
-----------------------------------
-
-*bl contributors listed at <https://github.com/rvagg/bl#contributors>*
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-````
-
-<a id="brace-expansion-1-1-21"></a>
-<a id="brace-expansion-2-1-7"></a>
-### brace-expansion 1.1.21 and 1 more
-
-- **brace-expansion** 1.1.21 — MIT — https://github.com/juliangruber/brace-expansion  
-  Copyright (c) 2013 Julian Gruber <julian@juliangruber.com>
-- **brace-expansion** 2.1.7 — MIT — https://github.com/juliangruber/brace-expansion  
-  Copyright (c) 2013 Julian Gruber <julian@juliangruber.com>
-
-````text
-MIT License
-
-Copyright (c) 2013 Julian Gruber <julian@juliangruber.com>
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-````
-
-<a id="buffer-crc32-0-2-13"></a>
-### buffer-crc32 0.2.13
-
-- **buffer-crc32** 0.2.13 — MIT — https://github.com/brianloveswords/buffer-crc32  
-  Copyright (c) 2013 Brian J. Brennan
-
-````text
-The MIT License
-
-Copyright (c) 2013 Brian J. Brennan
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal in
-the Software without restriction, including without limitation the rights to use,
-copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the
-Software, and to permit persons to whom the Software is furnished to do so,
-subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
-INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
-PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
-FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
-ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
 <a id="buffer-es6-4-9-3"></a>
@@ -1592,70 +1305,6 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
-<a id="compress-commons-4-1-2"></a>
-<a id="crc32-stream-4-0-3"></a>
-<a id="zip-stream-4-1-1"></a>
-### compress-commons 4.1.2 and 2 more
-
-- **compress-commons** 4.1.2 — MIT — https://github.com/archiverjs/node-compress-commons  
-  Copyright (c) 2014 Chris Talkington, contributors.
-- **crc32-stream** 4.0.3 — MIT — https://github.com/archiverjs/node-crc32-stream  
-  Copyright (c) 2014 Chris Talkington, contributors.
-- **zip-stream** 4.1.1 — MIT — https://github.com/archiverjs/node-zip-stream  
-  Copyright (c) 2014 Chris Talkington, contributors.
-
-````text
-Copyright (c) 2014 Chris Talkington, contributors.
-
-Permission is hereby granted, free of charge, to any person
-obtaining a copy of this software and associated documentation
-files (the "Software"), to deal in the Software without
-restriction, including without limitation the rights to use,
-copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the
-Software is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
-OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
-HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
-OTHER DEALINGS IN THE SOFTWARE.
-````
-
-<a id="concat-map-0-0-1"></a>
-### concat-map 0.0.1
-
-- **concat-map** 0.0.1 — MIT — https://github.com/substack/node-concat-map  
-  Copyright: no copyright line in the package; package.json author: James Halliday.
-
-````text
-This software is released under the MIT license:
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of
-this software and associated documentation files (the "Software"), to deal in
-the Software without restriction, including without limitation the rights to
-use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software is furnished to do so,
-subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
-FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
-COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
-IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
-CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-````
-
 <a id="core-util-is-1-0-3"></a>
 ### core-util-is 1.0.3
 
@@ -1715,216 +1364,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-````
-
-<a id="crc-32-1-2-2"></a>
-### crc-32 1.2.2
-
-- **crc-32** 1.2.2 — Apache-2.0 — https://github.com/SheetJS/js-crc32  
-  Copyright (C) 2014-present   SheetJS LLC
-
-````text
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      "License" shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      "Licensor" shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      "Legal Entity" shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      "control" means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      "You" (or "Your") shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      "Source" form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      "Object" form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      "Work" shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      "Derivative Works" shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      "Contribution" shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, "submitted"
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as "Not a Contribution."
-
-      "Contributor" shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a "NOTICE" text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an "AS IS" BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets "{}"
-      replaced with your own identifying information. (Don't include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same "printed page" as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright (C) 2014-present   SheetJS LLC
-
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
 ````
 
 <a id="crelt-1-0-7"></a>
@@ -2856,39 +2295,6 @@ The following files embed [d3.js](https://github.com/d3/d3) BSD 3-Clause:
 See `/licenses/LICENSE-d3` for details of the license.
 ````
 
-<a id="end-of-stream-1-4-5"></a>
-<a id="tar-stream-2-2-0"></a>
-### end-of-stream 1.4.5 and 1 more
-
-- **end-of-stream** 1.4.5 — MIT — https://github.com/mafintosh/end-of-stream  
-  Copyright (c) 2014 Mathias Buus
-- **tar-stream** 2.2.0 — MIT — https://github.com/mafintosh/tar-stream  
-  Copyright (c) 2014 Mathias Buus
-
-````text
-The MIT License (MIT)
-
-Copyright (c) 2014 Mathias Buus
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-````
-
 <a id="entities-8-1-0"></a>
 ### entities 8.1.0
 
@@ -3096,143 +2502,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-<a id="fs-constants-1-0-0"></a>
-### fs-constants 1.0.0
-
-- **fs-constants** 1.0.0 — MIT — https://github.com/mafintosh/fs-constants  
-  Copyright (c) 2018 Mathias Buus
-
-````text
-The MIT License (MIT)
-
-Copyright (c) 2018 Mathias Buus
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-````
-
-<a id="fs-realpath-1-0-0"></a>
-### fs.realpath 1.0.0
-
-- **fs.realpath** 1.0.0 — ISC — https://github.com/isaacs/fs.realpath  
-  Copyright (c) Isaac Z. Schlueter and Contributors  
-  Copyright Joyent, Inc. and other Node contributors.
-
-````text
-The ISC License
-
-Copyright (c) Isaac Z. Schlueter and Contributors
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
-IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
-----
-
-This library bundles a version of the `fs.realpath` and `fs.realpathSync`
-methods from Node.js v0.10 under the terms of the Node.js MIT license.
-
-Node's license follows, also included at the header of `old.js` which contains
-the licensed code:
-
-  Copyright Joyent, Inc. and other Node contributors.
-
-  Permission is hereby granted, free of charge, to any person obtaining a
-  copy of this software and associated documentation files (the "Software"),
-  to deal in the Software without restriction, including without limitation
-  the rights to use, copy, modify, merge, publish, distribute, sublicense,
-  and/or sell copies of the Software, and to permit persons to whom the
-  Software is furnished to do so, subject to the following conditions:
-
-  The above copyright notice and this permission notice shall be included in
-  all copies or substantial portions of the Software.
-
-  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-  DEALINGS IN THE SOFTWARE.
-````
-
-<a id="glob-7-2-3"></a>
-### glob 7.2.3
-
-- **glob** 7.2.3 — ISC — https://github.com/isaacs/node-glob  
-  Copyright (c) Isaac Z. Schlueter and Contributors
-
-````text
-The ISC License
-
-Copyright (c) Isaac Z. Schlueter and Contributors
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
-IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-
-## Glob Logo
-
-Glob's logo created by Tanya Brassie <http://tanyabrassie.com/>, licensed
-under a Creative Commons Attribution-ShareAlike 4.0 International License
-https://creativecommons.org/licenses/by-sa/4.0/
-````
-
-<a id="graceful-fs-4-2-11"></a>
-### graceful-fs 4.2.11
-
-- **graceful-fs** 4.2.11 — ISC — https://github.com/isaacs/node-graceful-fs  
-  Copyright (c) 2011-2022 Isaac Z. Schlueter, Ben Noordhuis, and Contributors
-
-````text
-The ISC License
-
-Copyright (c) 2011-2022 Isaac Z. Schlueter, Ben Noordhuis, and Contributors
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
-IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-````
-
 <a id="hachure-fill-0-5-2"></a>
 ### hachure-fill 0.5.2
 
@@ -3328,30 +2597,6 @@ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
 LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-````
-
-<a id="inflight-1-0-6"></a>
-### inflight 1.0.6
-
-- **inflight** 1.0.6 — ISC — https://github.com/npm/inflight  
-  Copyright (c) Isaac Z. Schlueter
-
-````text
-The ISC License
-
-Copyright (c) Isaac Z. Schlueter
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
-IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ````
 
 <a id="inherits-2-0-4"></a>
@@ -4274,37 +3519,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
-<a id="lazystream-1-0-1"></a>
-### lazystream 1.0.1
-
-- **lazystream** 1.0.1 — MIT — https://github.com/jpommerening/node-lazystream  
-  Copyright (c) 2013 J. Pommerening, contributors.
-
-````text
-Copyright (c) 2013 J. Pommerening, contributors.
-
-Permission is hereby granted, free of charge, to any person
-obtaining a copy of this software and associated documentation
-files (the "Software"), to deal in the Software without
-restriction, including without limitation the rights to use,
-copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the
-Software is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
-OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
-HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
-WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
-FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
-OTHER DEALINGS IN THE SOFTWARE.
-````
-
 <a id="lie-3-3-0"></a>
 ### lie 3.3.0
 
@@ -4406,210 +3620,6 @@ Files located in the node_modules and vendor directories are externally
 maintained libraries used by this software which have their own
 licenses; we recommend you read them, as their terms may differ from the
 terms above.
-````
-
-<a id="lodash-defaults-4-2-0"></a>
-<a id="lodash-difference-4-5-0"></a>
-<a id="lodash-escaperegexp-4-1-2"></a>
-<a id="lodash-flatten-4-4-0"></a>
-<a id="lodash-groupby-4-6-0"></a>
-<a id="lodash-isplainobject-4-0-6"></a>
-<a id="lodash-union-4-6-0"></a>
-<a id="lodash-uniq-4-5-0"></a>
-### lodash.defaults 4.2.0 and 7 more
-
-- **lodash.defaults** 4.2.0 — MIT — https://github.com/lodash/lodash  
-  Copyright jQuery Foundation and other contributors <https://jquery.org/>
-- **lodash.difference** 4.5.0 — MIT — https://github.com/lodash/lodash  
-  Copyright jQuery Foundation and other contributors <https://jquery.org/>
-- **lodash.escaperegexp** 4.1.2 — MIT — https://github.com/lodash/lodash  
-  Copyright jQuery Foundation and other contributors <https://jquery.org/>
-- **lodash.flatten** 4.4.0 — MIT — https://github.com/lodash/lodash  
-  Copyright jQuery Foundation and other contributors <https://jquery.org/>
-- **lodash.groupby** 4.6.0 — MIT — https://github.com/lodash/lodash  
-  Copyright jQuery Foundation and other contributors <https://jquery.org/>
-- **lodash.isplainobject** 4.0.6 — MIT — https://github.com/lodash/lodash  
-  Copyright jQuery Foundation and other contributors <https://jquery.org/>
-- **lodash.union** 4.6.0 — MIT — https://github.com/lodash/lodash  
-  Copyright jQuery Foundation and other contributors <https://jquery.org/>
-- **lodash.uniq** 4.5.0 — MIT — https://github.com/lodash/lodash  
-  Copyright jQuery Foundation and other contributors <https://jquery.org/>
-
-````text
-Copyright jQuery Foundation and other contributors <https://jquery.org/>
-
-Based on Underscore.js, copyright Jeremy Ashkenas,
-DocumentCloud and Investigative Reporters & Editors <http://underscorejs.org/>
-
-This software consists of voluntary contributions made by many
-individuals. For exact contribution history, see the revision history
-available at https://github.com/lodash/lodash
-
-The following license applies to all parts of this software except as
-documented below:
-
-====
-
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of this software and associated documentation files (the
-"Software"), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-====
-
-Copyright and related rights for sample code are waived via CC0. Sample
-code is defined as all source code displayed within the prose of the
-documentation.
-
-CC0: http://creativecommons.org/publicdomain/zero/1.0/
-
-====
-
-Files located in the node_modules and vendor directories are externally
-maintained libraries used by this software which have their own
-licenses; we recommend you read them, as their terms may differ from the
-terms above.
-````
-
-<a id="lodash-isboolean-3-0-3"></a>
-<a id="lodash-isnil-4-0-0"></a>
-### lodash.isboolean 3.0.3 and 1 more
-
-- **lodash.isboolean** 3.0.3 — MIT — https://github.com/lodash/lodash  
-  Copyright 2012-2016 The Dojo Foundation <http://dojofoundation.org/>  
-  Based on Underscore.js, copyright 2009-2016 Jeremy Ashkenas,
-- **lodash.isnil** 4.0.0 — MIT — https://github.com/lodash/lodash  
-  Copyright 2012-2016 The Dojo Foundation <http://dojofoundation.org/>  
-  Based on Underscore.js, copyright 2009-2016 Jeremy Ashkenas,
-
-````text
-Copyright 2012-2016 The Dojo Foundation <http://dojofoundation.org/>
-Based on Underscore.js, copyright 2009-2016 Jeremy Ashkenas,
-DocumentCloud and Investigative Reporters & Editors <http://underscorejs.org/>
-
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of this software and associated documentation files (the
-"Software"), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-````
-
-<a id="lodash-isequal-4-5-0"></a>
-<a id="lodash-isfunction-3-0-9"></a>
-### lodash.isequal 4.5.0 and 1 more
-
-- **lodash.isequal** 4.5.0 — MIT — https://github.com/lodash/lodash  
-  Copyright JS Foundation and other contributors <https://js.foundation/>
-- **lodash.isfunction** 3.0.9 — MIT — https://github.com/lodash/lodash  
-  Copyright JS Foundation and other contributors <https://js.foundation/>
-
-````text
-Copyright JS Foundation and other contributors <https://js.foundation/>
-
-Based on Underscore.js, copyright Jeremy Ashkenas,
-DocumentCloud and Investigative Reporters & Editors <http://underscorejs.org/>
-
-This software consists of voluntary contributions made by many
-individuals. For exact contribution history, see the revision history
-available at https://github.com/lodash/lodash
-
-The following license applies to all parts of this software except as
-documented below:
-
-====
-
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of this software and associated documentation files (the
-"Software"), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
-====
-
-Copyright and related rights for sample code are waived via CC0. Sample
-code is defined as all source code displayed within the prose of the
-documentation.
-
-CC0: http://creativecommons.org/publicdomain/zero/1.0/
-
-====
-
-Files located in the node_modules and vendor directories are externally
-maintained libraries used by this software which have their own
-licenses; we recommend you read them, as their terms may differ from the
-terms above.
-````
-
-<a id="lodash-isundefined-3-0-1"></a>
-### lodash.isundefined 3.0.1
-
-- **lodash.isundefined** 3.0.1 — MIT — https://github.com/lodash/lodash  
-  Copyright 2012-2015 The Dojo Foundation <http://dojofoundation.org/>  
-  Based on Underscore.js, copyright 2009-2015 Jeremy Ashkenas,
-
-````text
-Copyright 2012-2015 The Dojo Foundation <http://dojofoundation.org/>
-Based on Underscore.js, copyright 2009-2015 Jeremy Ashkenas,
-DocumentCloud and Investigative Reporters & Editors <http://underscorejs.org/>
-
-Permission is hereby granted, free of charge, to any person obtaining
-a copy of this software and associated documentation files (the
-"Software"), to deal in the Software without restriction, including
-without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to
-permit persons to whom the Software is furnished to do so, subject to
-the following conditions:
-
-The above copyright notice and this permission notice shall be
-included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
 <a id="longest-streak-3-1-0"></a>
@@ -5057,60 +4067,6 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ````
 
-<a id="minimatch-3-1-5"></a>
-<a id="once-1-4-0"></a>
-<a id="wrappy-1-0-2"></a>
-### minimatch 3.1.5 and 2 more
-
-- **minimatch** 3.1.5 — ISC — https://github.com/isaacs/minimatch  
-  Copyright (c) Isaac Z. Schlueter and Contributors
-- **once** 1.4.0 — ISC — https://github.com/isaacs/once  
-  Copyright (c) Isaac Z. Schlueter and Contributors
-- **wrappy** 1.0.2 — ISC — https://github.com/npm/wrappy  
-  Copyright (c) Isaac Z. Schlueter and Contributors
-
-````text
-The ISC License
-
-Copyright (c) Isaac Z. Schlueter and Contributors
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
-IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-````
-
-<a id="minimatch-5-1-9"></a>
-### minimatch 5.1.9
-
-- **minimatch** 5.1.9 — ISC — https://github.com/isaacs/minimatch  
-  Copyright (c) 2011-2023 Isaac Z. Schlueter and Contributors
-
-````text
-The ISC License
-
-Copyright (c) 2011-2023 Isaac Z. Schlueter and Contributors
-
-Permission to use, copy, modify, and/or distribute this software for any
-purpose with or without fee is hereby granted, provided that the above
-copyright notice and this permission notice appear in all copies.
-
-THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
-WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
-ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
-IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-````
-
 <a id="nanoid-6-0-2"></a>
 ### nanoid 6.0.2
 
@@ -5138,36 +4094,6 @@ FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
 COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-````
-
-<a id="normalize-path-3-0-0"></a>
-### normalize-path 3.0.0
-
-- **normalize-path** 3.0.0 — MIT — https://github.com/jonschlinkert/normalize-path  
-  Copyright (c) 2014-2018, Jon Schlinkert.
-
-````text
-The MIT License (MIT)
-
-Copyright (c) 2014-2018, Jon Schlinkert.
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
 ````
 
 <a id="orderedmap-2-1-1"></a>
@@ -5344,36 +4270,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-````
-
-<a id="path-is-absolute-1-0-1"></a>
-### path-is-absolute 1.0.1
-
-- **path-is-absolute** 1.0.1 — MIT — https://github.com/sindresorhus/path-is-absolute  
-  Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (sindresorhus.com)
-
-````text
-The MIT License (MIT)
-
-Copyright (c) Sindre Sorhus <sindresorhus@gmail.com> (sindresorhus.com)
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
 ````
 
 <a id="pdfjs-dist-6-4-299"></a>
@@ -6319,216 +5215,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 IN THE SOFTWARE.
 """
-````
-
-<a id="readdir-glob-1-1-3"></a>
-### readdir-glob 1.1.3
-
-- **readdir-glob** 1.1.3 — Apache-2.0 — https://github.com/Yqnn/node-readdir-glob  
-  Copyright 2020 Yann Armelin
-
-````text
-                                 Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      "License" shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      "Licensor" shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      "Legal Entity" shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      "control" means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      "You" (or "Your") shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      "Source" form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      "Object" form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      "Work" shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      "Derivative Works" shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      "Contribution" shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, "submitted"
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as "Not a Contribution."
-
-      "Contributor" shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a "NOTICE" text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an "AS IS" BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets "[]"
-      replaced with your own identifying information. (Don't include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same "printed page" as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright 2020 Yann Armelin
-
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
 ````
 
 <a id="remark-parse-11-0-0"></a>

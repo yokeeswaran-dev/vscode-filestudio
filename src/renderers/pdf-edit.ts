@@ -1172,7 +1172,7 @@ export const PDF_OPS = [
 
 const LABELS: Record<PdfOp['kind'], string> = {
   setField: 'Fill In Form', addMarkup: 'Mark Text', addText: 'Add Text', addInk: 'Draw', addImage: 'Add Picture', addNote: 'Add Note', changeAnnot: 'Change Comment',
-  moveAnnots: 'Move', deleteAnnots: 'Delete Comment', rotatePages: 'Rotate Pages', deletePages: 'Delete Pages', movePages: 'Move Pages', insertPages: 'Insert Pages',
+  moveAnnots: 'Move', deleteAnnots: 'Delete Comment', rotatePages: 'Turn Pages', deletePages: 'Delete Pages', movePages: 'Move Pages', insertPages: 'Insert Pages',
   addShape: 'Add Shape', addStamp: 'Add Stamp', addLink: 'Add Link', addPage: 'Add Blank Page', duplicatePages: 'Duplicate Pages', addNumbers: 'Add Page Numbers', addWatermark: 'Add Watermark',
   addHeader: 'Add Header or Footer', removeMarks: 'Remove Text from Pages', addBookmark: 'Add Bookmark', changeBookmark: 'Change Bookmark', moveBookmark: 'Move Bookmark', deleteBookmark: 'Delete Bookmark',
   addReply: 'Answer Comment', insertFiles: 'Insert Files', cropPages: 'Crop Pages', uncropPages: 'Show Whole Pages', addField: 'Add Form Field', changeField: 'Change Form Field',

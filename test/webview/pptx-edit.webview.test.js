@@ -873,8 +873,8 @@ H.suite('pptx editor: new objects (S8-S12)', ({ test }) => {
       await open(v, '2');
       await press(v, 'Control+K');
       await calm(v);
-      assert.equal(await field('Web or mail address'), 'https://example.com/x');
-      await v.page.select('.pptx-dialog [aria-label="Leads to"]', 'slide');
+      assert.equal(await field('Web or e-mail address'), 'https://example.com/x');
+      await v.page.select('.pptx-dialog [aria-label="Goes to"]', 'slide');
       await v.page.select('.pptx-dialog [aria-label="Slide"]', S(4));
       await v.page.focus('.pptx-dialog [aria-label="Slide"]');
       await v.page.click('.pptx-dialog [type="submit"]');
