@@ -150,14 +150,15 @@ async function markdownIdle() {
  * The one open FileStudio editor. Coordinates are those of the webview.
  * @param {() => boolean} [shows] runs in the page: is it the right one? Default: it shows a grid.
  * @param {number} [step] the mouse looks for the page in steps of this width: large when it is not in the first column.
+ * @param {boolean} [last] of several views on the screen, the one that was opened last
  */
-async function gridDriver(shows = () => !!document.querySelector('.fv-scroller .fv-ch') && document.visibilityState !== undefined, step = 1) {
+async function gridDriver(shows = () => !!document.querySelector('.fv-scroller .fv-ch') && document.visibilityState !== undefined, step = 1, last = false) {
   const cdp = await connection();
   const frame = async () => {
     const { result } = await cdp.send(
       'Runtime.evaluate',
       {
-        expression: `(() => { const r = [...document.querySelectorAll('iframe.webview')].map((f) => [f, f.getBoundingClientRect()]).find(([f, r]) => r.width > 0 && getComputedStyle(f).visibility !== 'hidden')?.[1]; return r && { x: r.left, y: r.top }; })()`,
+        expression: `(() => { const r = [...document.querySelectorAll('iframe.webview')].map((f) => [f, f.getBoundingClientRect()]).${last ? 'findLast' : 'find'}(([f, r]) => r.width > 0 && getComputedStyle(f).visibility !== 'hidden')?.[1]; return r && { x: r.left, y: r.top }; })()`,
         returnByValue: true,
       },
       cdp.page,

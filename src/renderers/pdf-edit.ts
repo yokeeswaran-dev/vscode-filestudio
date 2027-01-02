@@ -338,6 +338,8 @@ class PdfFile {
   readonly next: number;
   /** The highest object number a reference was seen to. A broken reference must not lead to an object that is added later. */
   highest = 0;
+  /** It has links or bookmarks that give their page as a number (pinLinks). */
+  numbered: boolean | undefined;
   private readonly cache = new Map<number, Obj>();
   private readonly packs = new Map<number, Map<number, Obj>>();
   /** Objects that are being read: one that needs itself to be read is damaged. */
@@ -1264,6 +1266,9 @@ class View {
 
   /** The boxes of a form field by its number (fieldOf). */
   readonly fieldBoxes = new Map<number, number[]>();
+  /** Read once: Split copies out of the same view for every new file. */
+  places: ((value: Obj) => Obj[] | null) | undefined;
+  markSources: MarkSource[] | undefined;
   private pageList: PageNode[] | undefined;
   /** The pages in their order. */
   pages(): PageNode[] {
@@ -2759,6 +2764,37 @@ function movePages(change: Change, ids: string[], before: string | null): void {
   });
 }
 
+/** Links and bookmarks that give their page as a number, each with its new keys: the page itself. */
+function numberedLinks(view: View): [id: number, keys: Record<string, Obj>][] {
+  const find = destinations(view);
+  const out: [number, Record<string, Obj>][] = [];
+  const look = (id: number): void => {
+    const d = view.dict(view.object(id));
+    const action = view.dict(d?.raw('A'));
+    const goTo = isName(view.at(action, 'S'), 'GoTo') ? action : null;
+    const raw = d?.raw('Dest') ?? goTo?.raw('D');
+    const [page, ...place] = (raw === undefined ? null : find(raw)) ?? [];
+    const target = typeof page === 'number' ? pageNumber(view, page) : undefined;
+    if (target === undefined) return;
+    const to = [view.ref(target), ...place];
+    out.push([id, d!.has('Dest') ? { Dest: to } : { A: goTo!.with({ D: to }) }]);
+  };
+  for (const page of view.pages()) for (const id of view.annots(page.num)) if (id !== null && isName(view.at(view.dict(view.object(id)), 'Subtype'), 'Link')) look(id);
+  try {
+    allMarks(readMarks(view)).forEach(look);
+  } catch (err) {
+    if (!(err instanceof Damaged)) throw err;
+  }
+  return out;
+}
+
+/** Before pages get other places: a link to "page 3" must not go to another page afterwards. */
+function pinLinks(change: Change): void {
+  const { file } = change;
+  file.numbered ??= numberedLinks(new View(file, new Map())).length > 0; // (an edit adds none)
+  if (file.numbered) for (const [id, keys] of numberedLinks(change.view)) change.edit(id, keys);
+}
+
 // ----- pages of another file, and pages as a new file -----
 
 interface Sink {
@@ -2785,8 +2821,10 @@ function pageDrawings(view: View, page: Dict): Obj[] {
   return [...(Array.isArray(content) ? content : [content]), ...looks.filter((look) => view.dict(look)?.has('Resources') === false)];
 }
 
-const RESOURCE_KINDS = ['XObject', 'Font', 'ExtGState', 'Pattern', 'Shading', 'Properties'];
-const USED_BY: Record<string, string> = { Do: 'XObject', Tf: 'Font', gs: 'ExtGState', scn: 'Pattern', SCN: 'Pattern', sh: 'Shading', BDC: 'Properties', DP: 'Properties' };
+const RESOURCE_KINDS = ['XObject', 'Font', 'ExtGState', 'Pattern', 'Shading', 'Properties', 'ColorSpace'];
+/** Used without being named: they say what plain grey, RGB and CMYK look like. */
+const DEFAULT_SPACES = ['DefaultGray', 'DefaultRGB', 'DefaultCMYK'].map((key) => ['ColorSpace', key]);
+const USED_BY: Record<string, string> = { Do: 'XObject', Tf: 'Font', gs: 'ExtGState', scn: 'Pattern', SCN: 'Pattern', sh: 'Shading', BDC: 'Properties', DP: 'Properties', cs: 'ColorSpace', CS: 'ColorSpace' };
 
 /** What the drawing commands of one copy name. `left`: how many names are still read: a small hostile file can unpack to very many. */
 interface Drawn {
@@ -2806,10 +2844,10 @@ function drawnNames(view: View, stream: Obj, seen: Drawn): string[][] | null {
   }
   const names = new Map<string, string[]>();
   // (numbers and comments can stand between the name and its command; the command can stand in the next part of the page)
-  for (const [, text, command] of data?.toString('latin1').matchAll(/\/([^\s\0()<>[\]{}/%]+)(?:[\s\0]+[-+.\d]+|[\s\0]*%[^\r\n]*){0,40}[\s\0]*(Do|Tf|gs|scn|SCN|sh|BDC|DP|$)?/g) ?? []) {
+  for (const [, text, command] of data?.toString('latin1').matchAll(/\/([^\s\0()<>[\]{}/%]+)(?:[\s\0]+[-+.\d]+|[\s\0]*%[^\r\n]*){0,40}[\s\0]*(Do|Tf|gs|scn|SCN|sh|BDC|DP|cs|CS|$)?/g) ?? []) {
     if (--seen.left < 0) blocked('These pages have too many drawing commands. FileStudio cannot copy them.');
-    if (command === undefined) continue;
-    const kind = USED_BY[command] ?? '';
+    // (no command: it can be the colour space of a picture that stands between the commands)
+    const kind = command === undefined ? 'ColorSpace' : USED_BY[command] ?? '';
     if (!names.has(`${kind}/${text}`)) names.set(`${kind}/${text}`, [kind, text.replace(/#([\da-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))]);
   }
   const found = data && [...names.values()];
@@ -2817,7 +2855,7 @@ function drawnNames(view: View, stream: Obj, seen: Drawn): string[][] | null {
   return found;
 }
 
-/** Many programs write one list of pictures, fonts, patterns, ... for all pages: only those that `drawings` name come along. All of them when that is not sure. */
+/** Many programs write one list of pictures, fonts, colours, ... for all pages: only those that `drawings` name come along. All of them when that is not sure. */
 function usedResources(view: View, owner: Dict, drawings: Obj[], seen: Drawn): Dict {
   const resources = view.dict(owner.raw('Resources'));
   const lists = RESOURCE_KINDS.flatMap((kind) => {
@@ -2836,19 +2874,41 @@ function usedResources(view: View, owner: Dict, drawings: Obj[], seen: Drawn): D
     if (kind === 'Font') return isName(view.at(d, 'Subtype'), 'Type3') ? [...(view.dict(d.raw('CharProcs'))?.map.values() ?? [])] : [];
     return (kind === 'XObject' && isName(view.at(d, 'Subtype'), 'Form')) || (kind === 'Pattern' && view.value(value) instanceof Stream) ? [value] : [];
   };
+  /** The names in a colour space stand for others of the list; pdf.js also finds the one of a picture or a pattern there. */
+  const read = new Set<Obj>();
+  const spaceNames = (value: Obj | undefined, depth = 0): string[][] => {
+    const found = view.value(value);
+    if (found instanceof Name) return [['ColorSpace', found.name]];
+    if (!Array.isArray(found) || depth > 8 || read.has(found)) return [];
+    read.add(found);
+    return found.flatMap((item) => spaceNames(item, depth + 1));
+  };
+  const spacesOf = (kind: string, value: Obj): string[][] => {
+    if (kind === 'ColorSpace') return spaceNames(value);
+    const d = ['XObject', 'Pattern', 'Shading'].includes(kind) ? view.dict(value) : null;
+    return d ? [d, view.dict(d.raw('Shading')), view.dict(d.raw('Group'))].flatMap((from) => [...spaceNames(from?.raw('ColorSpace')), ...spaceNames(from?.raw('CS'))]) : [];
+  };
   const queue = [...drawings];
+  const use = (names: string[][]): void => {
+    const left = [...names];
+    while (left.length) {
+      const [as, key] = left.pop()!;
+      for (const { kind, list, used } of lists) {
+        if ((as && as !== kind) || used.has(key) || !list.has(key)) continue;
+        const value = list.raw(key)!;
+        used.set(key, value);
+        queue.push(...borrowers(kind, value));
+        left.push(...spacesOf(kind, value));
+      }
+    }
+  };
+  use(DEFAULT_SPACES);
   while (queue.length) {
     const stream = view.value(queue.pop());
     if (stream === null) continue;
     const names = drawnNames(view, stream, seen);
     if (!names) return owner;
-    for (const [as, key] of names) {
-      for (const { kind, list, used } of lists) {
-        if ((as && as !== kind) || used.has(key) || !list.has(key)) continue;
-        used.set(key, list.raw(key)!);
-        queue.push(...borrowers(kind, list.raw(key)!));
-      }
-    }
+    use(names);
   }
   return owner.with({ Resources: resources.with(Object.fromEntries(lists.map(({ kind, used }) => [kind, new Dict(used)]))) });
 }
@@ -2971,8 +3031,9 @@ function copyPages(view: View, pages: PageNode[], sink: Sink, onYield?: () => vo
   };
   /** The place a link or button goes to, when its page comes along. */
   const inside = (raw: Obj | undefined): Obj[] | undefined => {
-    const to = raw === undefined ? null : find(raw);
-    return to && to[0] instanceof Ref && map.has(to[0].num) ? to : undefined;
+    const [page, ...place] = (raw === undefined ? null : find(raw)) ?? [];
+    const target = pageNumber(view, page);
+    return target !== undefined && map.has(target) ? [view.ref(target), ...place] : undefined;
   };
   const link = (d: Dict): Dict => {
     // A link by name would need the list of names of the old file.
@@ -3669,12 +3730,13 @@ function readMarks(view: View): Mark[] {
   return level(view.dict(view.root().dict.raw('Outlines')), 0);
 }
 
-const isClosed = (view: View, mark: Mark): boolean => view.number(mark.dict.raw('Count'), 0) < 0;
+const isClosed = (view: View, mark: Pick<Mark, 'dict'>): boolean => view.number(mark.dict.raw('Count'), 0) < 0;
 
 /** Finds explicit destinations; the names of the file are read once, for all bookmarks. */
 function destinations(view: View): (value: Obj) => Obj[] | null {
+  if (view.places) return view.places;
   let names: Map<string, Obj> | undefined;
-  return (value) => {
+  return (view.places = (value) => {
     let found = view.value(value);
     if (found instanceof Str) {
       if (!names) {
@@ -3696,11 +3758,14 @@ function destinations(view: View): (value: Obj) => Obj[] | null {
     } else if (found instanceof Name) found = view.at(view.dict(view.root().dict.raw('Dests')), found.name);
     if (found instanceof Dict) found = view.at(found, 'D');
     return Array.isArray(found) ? found : null;
-  };
+  });
 }
 
+/** The page a destination names; some programs write its place in the file instead (from 0). */
+const pageNumber = (view: View, page: Obj | undefined): number | undefined => (page instanceof Ref ? page.num : typeof page === 'number' ? view.pages()[page]?.num : undefined);
+
 /** Where a bookmark goes: the page (object number) and the place on it, or an address. */
-function markTarget(view: View, mark: Dict, find: (value: Obj) => Obj[] | null, pages: PageNode[]): { page?: number; place?: Obj[]; href?: string } {
+function markTarget(view: View, mark: Dict, find: (value: Obj) => Obj[] | null): { page?: number; place?: Obj[]; href?: string } {
   const action = view.dict(mark.raw('A'));
   const raw = mark.raw('Dest') ?? (isName(view.at(action, 'S'), 'GoTo') ? action!.raw('D') : undefined);
   if (raw === undefined) {
@@ -3708,18 +3773,17 @@ function markTarget(view: View, mark: Dict, find: (value: Obj) => Obj[] | null, 
     return uri instanceof Str ? { href: uri.bytes } : {};
   }
   const [page, ...place] = find(raw) ?? [];
-  const target = page instanceof Ref ? page.num : typeof page === 'number' ? pages[page]?.num : undefined; // (some programs write the place of the page)
+  const target = pageNumber(view, page);
   return target === undefined ? {} : { page: target, place: place.slice(0, 5).map((v) => view.value(v)) };
 }
 
 function readBookmarks(view: View): PdfBookmark[] {
   const out: PdfBookmark[] = [];
-  const pages = view.pages();
-  const known = new Set(pages.map((page) => page.num));
+  const known = new Set(view.pages().map((page) => page.num));
   const find = destinations(view);
   const walk = (marks: Mark[], level: number): void => {
     for (const mark of marks) {
-      const { page, place, href } = markTarget(view, mark.dict, find, pages);
+      const { page, place, href } = markTarget(view, mark.dict, find);
       const flags = view.number(mark.dict.raw('F'), 0);
       out.push({
         id: view.id(mark.num), title: decodeText(view.at(mark.dict, 'Title')).replace(/[\0\r\n]+/g, ' '), level,
@@ -3847,16 +3911,26 @@ function moveBookmark(change: Change, op: PdfOp & { kind: 'moveBookmark' }): voi
 }
 const allMarks = (marks: Mark[]): number[] => marks.flatMap((mark) => [mark.num, ...allMarks(mark.kids)]);
 
+/** A bookmark to copy, with where it goes. */
+interface MarkSource extends ReturnType<typeof markTarget> {
+  dict: Dict;
+  kids: MarkSource[];
+}
+
+function markSources(view: View): MarkSource[] {
+  const find = destinations(view);
+  const read = (marks: Mark[]): MarkSource[] => marks.map((mark) => ({ dict: mark.dict, ...markTarget(view, mark.dict, find), kids: read(mark.kids) }));
+  return (view.markSources ??= read(readMarks(view)));
+}
+
 /**
  * The bookmarks of another file whose pages are here now. Actions other than a jump or an address stay behind.
  * `part`: only those of these pages (what stands below a left out one moves up), and the headings above them that go nowhere.
  */
 function copyMarks(change: Pick<Change, 'add'>, from: View, pages: ReadonlyMap<number, Ref>, part = false): Mark[] {
-  const order = from.pages();
-  const find = destinations(from);
-  const copy = (marks: Mark[]): Mark[] =>
+  const copy = (marks: MarkSource[]): Mark[] =>
     marks.flatMap((mark) => {
-      const { page, place, href } = markTarget(from, mark.dict, find, order);
+      const { page, place, href } = mark;
       const to = page === undefined ? undefined : pages.get(page);
       const kids = copy(mark.kids);
       if (part && !to && (!kids.length || mark.dict.has('Dest') || mark.dict.has('SE') || (mark.dict.has('A') && href === undefined))) return kids;
@@ -3867,7 +3941,7 @@ function copyMarks(change: Pick<Change, 'add'>, from: View, pages: ReadonlyMap<n
       }, kids);
     });
   try {
-    return copy(readMarks(from));
+    return copy(markSources(from));
   } catch (err) {
     if (err instanceof Damaged) return [];
     throw err;
@@ -4355,7 +4429,11 @@ function parseOp(raw: Raw): PdfOp {
   }
 }
 
+/** They give pages another place in the file. */
+const MOVES_PAGES: ReadonlySet<PdfOp['kind']> = new Set(['deletePages', 'movePages', 'insertPages', 'addPage', 'duplicatePages', 'insertFiles']);
+
 function runOp(change: Change, op: PdfOp): void {
+  if (MOVES_PAGES.has(op.kind)) pinLinks(change);
   switch (op.kind) {
     case 'setField': return setField(change, op);
     case 'addMarkup': return addMarkup(change, op);
@@ -4567,6 +4645,8 @@ class PdfEngine implements EditEngine<PdfOp, PdfChange> {
   private next: number;
   private readonly file: PdfFile;
   private id: string | undefined;
+  /** The state now; a change needs a new one. */
+  private now: View | undefined;
 
   constructor(base: View) {
     this.file = base.file;
@@ -4579,6 +4659,7 @@ class PdfEngine implements EditEngine<PdfOp, PdfChange> {
   }
 
   apply(op: PdfOp): EngineStep<PdfChange> | null {
+    this.now = undefined;
     const change = new Change(this.file, this.objects, this.next);
     try {
       runOp(change, op);
@@ -4593,24 +4674,27 @@ class PdfEngine implements EditEngine<PdfOp, PdfChange> {
       return step;
     } catch (err) {
       restore(this.objects, change.before);
+      this.now = undefined;
       throw err;
     }
   }
 
   undo(step: EngineStep<PdfChange>): PdfChange {
+    this.now = undefined;
     const data = step.undo as StepData;
     restore(this.objects, data.before);
     return this.change(data);
   }
 
   redo(step: EngineStep<PdfChange>): PdfChange {
+    this.now = undefined;
     const data = step.undo as StepData;
     restore(this.objects, data.after);
     return this.change(data);
   }
 
   private view(): View {
-    return new View(this.file, this.objects);
+    return (this.now ??= new View(this.file, this.objects));
   }
 
   private change({ touched, pagesChanged, bookmarksChanged, propertiesChanged }: StepData): PdfChange {

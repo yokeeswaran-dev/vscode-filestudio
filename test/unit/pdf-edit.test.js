@@ -1512,7 +1512,7 @@ test('a new file with some pages: no bookmarks or names where there are none; wr
   const start = performance.now();
   for (let i = 0; i < 200; i++) many.read({ kind: 'extract', pages: [`${i + 3}R`] });
   const time = performance.now() - start;
-  assert.ok(time < 20_000, `${time} ms`);
+  assert.ok(time < 10_000, `${time} ms`);
 });
 
 test('the name on a note made here can be changed, not the one on a note of another program', async () => {
@@ -1678,6 +1678,14 @@ const LEFT_OUT = {
     objs: ['<< /Type /Outlines /First 6 0 R /Last 8 0 R /Count 2 >>', '<< /Title (Secret script) /Parent 5 0 R /Next 8 0 R /First 7 0 R /Last 7 0 R /Count 1 /A << /S /JavaScript /JS (this.pageNum = 1) >> >>', '<< /Title (Kept one) /Parent 6 0 R /Dest [3 0 R /Fit] >>', '<< /Title (Secret part) /Parent 5 0 R /Prev 6 0 R /First 9 0 R /Last 9 0 R /Count 1 /SE 10 0 R >>', '<< /Title (Kept two) /Parent 8 0 R /Dest [3 0 R /Fit] >>', '<< /S /H1 /Pg 4 0 R /Alt (Secret alternative) >>'],
     kept: '', left: '', root: '/Outlines 5 0 R', stay: ['one', 'two'],
   },
+  'one list of colour spaces for all pages': {
+    objs: [
+      `<< /ColorSpace << /Used 7 0 R /Secret1 [/Indexed /DeviceRGB 1 8 0 R] /DefaultRGB [/CalRGB << /WhitePoint [1 1 1] /X (Kept default) >>] /Inline [/Indexed /DeviceRGB 1 10 0 R] /Base [/CalRGB << /WhitePoint [1 1 1] /X (Kept base) >>]
+        /Tint [/CalGray << /WhitePoint [1 1 1] /X (Kept tint) >>] /Mask [/CalGray << /WhitePoint [1 1 1] /X (Kept group) >>] /N1 [/CalGray << /WhitePoint [1 1 1] /X (Secret name) >>] >> /Shading << /S1 << /ShadingType 2 /ColorSpace /Tint >> >> /XObject << /N1 11 0 R >> >>`,
+      stream('', '/Used cs 0 sc /S1 sh /N1 Do BI /W 1 /H 1 /BPC 8 /CS /Inline ID x EI'), '[/Indexed /Base 1 9 0 R]', stream('', 'Secret palette'), stream('', 'Kept palette'), stream('', 'Kept inline'),
+      drawing('% Kept form', '/Group << /S /Transparency /CS /Mask >>')],
+    kept: `${LIST} /Contents 6 0 R`, left: LIST, stay: ['default', 'palette', 'base', 'inline', 'tint', 'group', 'form'],
+  },
   'everything that hangs on the page or on the file': {
     objs: [stream('/Type /Metadata /Subtype /XML', 'Secret data'), stream('/Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8', 'Secret thumb'), '<< /Type /Filespec /F (Secret.txt) /EF << /F 8 0 R >> >>', stream('/Type /EmbeddedFile', 'Secret file'), '<< /Type /Annot /Subtype /FileAttachment /FS 7 0 R /Rect [0 0 9 9] >>', '<< /S /Document /K [<< /S /Figure /Pg 4 0 R /Alt (Secret alternative) >>] >>', stream('', '(Secret text) Tj'), '<< /Type /Annot /Subtype /Text /Contents (Kept note) /Rect [0 0 9 9] /Popup 13 0 R /IRT 9 0 R >>', '<< /Type /Annot /Subtype /Popup /Parent 12 0 R /Rect [0 0 9 9] >>', stream('/Type /Metadata /Subtype /XML', 'Kept data')],
     kept: '/Annots [12 0 R 13 0 R] /Metadata 14 0 R /StructParents 0', left: '/Metadata 5 0 R /Thumb 6 0 R /Annots [9 0 R] /Contents 11 0 R /AA << /O << /S /JavaScript /JS (Secret code) >> >> /AF [7 0 R]',
@@ -1696,6 +1704,44 @@ for (const [what, { objs, kept, left, root = '', stay }] of Object.entries(LEFT_
     }
   });
 }
+
+test('links and bookmarks that give their page as a number go to the same page after pages moved, and in a new file', async () => {
+  const link = (more) => `<< /Type /Annot /Subtype /Link /Rect [0 0 9 9] ${more} >>`;
+  const base = F.write([
+    '<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Names << /Dests << /Names [(there) [2 /Fit]] >> >> >>', '<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 /MediaBox [0 0 300 300] >>',
+    '<< /Type /Page /Parent 2 0 R /Annots [8 0 R 9 0 R 10 0 R 11 0 R] >>', '<< /Type /Page /Parent 2 0 R >>', '<< /Type /Page /Parent 2 0 R >>',
+    '<< /Type /Outlines /First 7 0 R /Last 7 0 R /Count 1 >>', '<< /Title (Third) /Parent 6 0 R /Dest [2 /XYZ 0 100 null] >>',
+    link('/Dest [2 /XYZ 0 100 null]'), link('/A << /S /GoTo /D [2 /Fit] /Next << /S /Named /N /Print >> >>'), link('/Dest (there)'), link('/A << /S /GoToR /F (other.pdf) /D [2 /Fit] >>'),
+  ]);
+  /** The pages (from 0) the links of page `from` and the bookmark go to. */
+  const targets = (bytes, from) => seen(bytes, async (doc) => {
+    const numbers = async (dest) => {
+      const [to] = typeof dest === 'string' ? await doc.getDestination(dest) : dest;
+      return typeof to === 'number' ? to : doc.getPageIndex(to);
+    };
+    const links = (await (await doc.getPage(from)).getAnnotations()).filter((a) => a.dest && !a.url);
+    return Promise.all([...links.slice(0, 3).map((a) => a.dest), ...((await doc.getOutline()) ?? []).map((mark) => mark.dest)].map(numbers));
+  });
+  assert.deepEqual(await targets(base, 1), [2, 2, 2, 2]);
+  const engine = await open(base);
+  run(engine, { kind: 'movePages', pages: ['5R'], before: '3R' });
+  const moved = await save(engine, base);
+  assert.deepEqual(await targets(moved, 2), [0, 0, 0, 0]);
+  assert.match(latin(moved.subarray(base.length)), /\/Next << \/S \/Named/);
+  run(engine, { kind: 'addPage', like: '3R', before: '5R' });
+  run(engine, { kind: 'duplicatePages', pages: ['3R'] });
+  assert.deepEqual(await targets(await save(engine, base), 4), [1, 1, 1, 1], 'a copy of the page');
+  const again = await open(base);
+  assert.deepEqual(await targets(extract(again, '3R', '5R'), 1), [1, 1, 1, 1]);
+  assert.equal(latin(extract(again, '3R')).includes('/Dest'), false);
+  // In another file: in front of its pages and after them.
+  for (const before of ['3R', null]) {
+    const other = await open(F.rich());
+    run(other, { kind: 'insertPages', data: new Uint8Array(base), before: before && other.model().pages[0].id });
+    const from = before ? 1 : 6;
+    assert.deepEqual((await targets(await save(other, F.rich()), from)).slice(0, 3), [from + 1, from + 1, from + 1]);
+  }
+});
 
 test('a new file with some pages: a list that many buttons share is written once', async () => {
   for (const [action, item] of [['/S /ResetForm /Fields', '(Secret.pay) '], ['/S /SetOCGState /State', '/Toggle ']]) {
@@ -1738,6 +1784,16 @@ test('a new file with some pages: a small file whose commands unpack to very muc
   const data = Array.from({ length: 12 }, (_, i) => zlib.deflateSync(Buffer.alloc(20e6, `/a${i % 10} `)));
   const engine = await open(F.write(['<< /Type /Catalog /Pages 2 0 R >>', PAGES2, `<< /Type /Page /Parent 2 0 R /Contents [${data.map((_, i) => `${i + 6} 0 R`).join(' ')}] /Resources << /XObject << /X1 5 0 R >> >> >>`, '<< /Type /Page /Parent 2 0 R >>', drawing(''), ...data.map((part) => ({ dict: '/Filter /FlateDecode', data: part }))]));
   assert.throws(() => extract(engine, '3R'), { code: 'blocked', message: /too many drawing commands/ });
+});
+
+test('a new file with some pages: colour spaces that lead to each other again and again do not hang', async () => {
+  const width = Array.from({ length: 50 }, () => 0);
+  const levels = Array.from({ length: 8 }, (_, i) => `[${width.map(() => `${i + 7} 0 R`).join(' ')}]`);
+  const names = Array.from({ length: 2000 }, (_, i) => `/C${i} [/Indexed /C${i + 1} 6 0 R]`).join(' ');
+  const engine = await open(F.write(['<< /Type /Catalog /Pages 2 0 R >>', PAGES2, '<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /ColorSpace << ' + names + ' >> >> >>', '<< /Type /Page /Parent 2 0 R >>', stream('', '/C0 cs'), ...levels, '/C7']));
+  const start = performance.now();
+  assert.match(latin(extract(engine, '3R')), /\/C1999 /);
+  assert.ok(performance.now() - start < 2000);
 });
 
 test('a new file with some pages: a font of the form that leads on and on is refused like other damage', async () => {

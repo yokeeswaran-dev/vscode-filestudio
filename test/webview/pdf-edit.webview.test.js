@@ -1558,6 +1558,96 @@ H.suite('pdf editing', ({ test }) => {
     await undoAll(view, host, before);
   }));
 
+  test('a page number or a search was typed just before: Escape ends the tool, Ctrl+Z takes back the drawing, a new stamp is selected', edited('focus.pdf', {}, async (view, host) => {
+    for (const into of ['page', 'find']) {
+      if (into === 'page') await view.page.click('.pdf-page-input');
+      else await press(view, 'Control+f');
+      await view.page.keyboard.type('1');
+      await press(view, 'Enter');
+      await tool(view, 'Draw');
+      await drag(view, [300, 380], [400, 330]);
+      await drawn(view);
+      assert.equal(host.undoStack.length, 1, into);
+      await press(view, 'Control+z');
+      await view.page.waitForFunction(() => !document.querySelector('.pe-annot-ink'));
+      assert.equal(host.undoStack.length, 0, into);
+      await drawn(view);
+      if (into === 'find') await press(view, 'Escape'); // the find bar
+      await press(view, 'Escape');
+      assert.equal(await view.eval(() => document.querySelector('.pdf-app').dataset.tool), 'select', into);
+    }
+    await view.page.click('.pdf-page-input');
+    await choose(view, 'Add stamp', 'Approved');
+    await drawn(view);
+    assert.equal(await view.eval(() => document.querySelector('.pe-annot-stamp').getAttribute('aria-pressed')), 'true');
+    await press(view, 'Delete');
+    await drawn(view);
+    assert.equal(newOnes(host).length, 0);
+  }));
+
+  test('back to Preview after a turned page and two comments: no closed document is read for the outline', edited('outline.pdf', {}, async (view, host) => {
+    await openPages(view);
+    await thumb(view, 1);
+    await pageTool(view, 'Turn right');
+    await drawn(view);
+    for (const text of ['one', 'two', 'three']) {
+      const step = host.engine.apply(host.engine.parse({ kind: 'addNote', page: host.engine.model().pages[0].id, at: [300, 700], text, date: 1 }));
+      host.undoStack.push(step);
+      await view.push({ type: 'engineChange', version: ++host.version, change: structuredClone(step.change), origin: 'edit' });
+      await drawn(view);
+    }
+    await view.page.click('.pdf-modes [data-label="Preview"]');
+    await view.page.waitForFunction(() => !document.querySelector('.pe-tools'));
+    await ready(view);
+    await view.settle();
+    assert.deepEqual((await view.posted('log')).filter((m) => m.level !== 'info'), []);
+    assert.deepEqual(await view.eval(() => [...document.querySelectorAll('.pdf-outline-link')].map((a) => a.textContent)), ['First part', 'Last part']);
+  }));
+
+  test('the panels with pages and comments do not jump while they are drawn or after a change', edited('jump.pdf', {}, async (view, host) => {
+    const el = (sel) => view.eval((sel) => { const e = document.querySelector(sel); return [e.scrollHeight, e.scrollTop]; }, sel);
+    await view.eval(() => {
+      window.__heights = [];
+      const look = () => { const e = document.querySelector('.pe-pages'); if (!e.hidden) window.__heights.push(e.scrollHeight); requestAnimationFrame(look); };
+      look();
+    });
+    await openPages(view);
+    await view.eval(() => document.querySelector('.pe-pages').scrollTo(0, 1e6));
+    await view.settle();
+    const heights = await view.eval(() => [...new Set(window.__heights)]);
+    assert.ok(Math.max(...heights) - Math.min(...heights) <= 6, `heights of the list: ${heights}`);
+    // Going up with the keys: nothing hides below the bar of the panel.
+    const clear = (sel, bar) => view.eval((sel, bar) => document.activeElement.closest(sel).getBoundingClientRect().top - document.querySelector(bar).getBoundingClientRect().bottom, sel, bar);
+    await press(view, 'End');
+    for (let i = 0; i < 8; i++) await press(view, 'ArrowUp');
+    await view.settle();
+    let room = await clear('.pe-thumb-item', '.pe-pages-bar');
+    assert.ok(room >= 0, `page: ${room}`);
+    const page = host.engine.model().pages[0].id;
+    for (let i = 0; i < 60; i++) {
+      const step = host.engine.apply(host.engine.parse({ kind: 'addNote', page, at: [300, 780 - i * 12], text: `Note ${i}${i % 3 ? '' : '\nwith\nmore\nlines'}`, date: 1 }));
+      await view.push({ type: 'engineChange', version: ++host.version, change: step.change, origin: 'edit' });
+    }
+    await drawn(view);
+    await tool(view, 'Comments');
+    await view.eval(() => document.querySelector('.pe-comments').scrollTo(0, 1e6));
+    await view.settle();
+    const [, before] = await el('.pe-comments');
+    const last = await view.eval(() => [...document.querySelectorAll('.pe-comment')].at(-4).dataset.thread);
+    await view.page.click(`${row(host, last)} [data-do="delete"]`);
+    await drawn(view);
+    await view.settle();
+    const [, after] = await el('.pe-comments');
+    assert.ok(Math.abs(after - before) <= 160, `the list was at ${before} and is at ${after}`);
+    // The focus is on its neighbour: the next Delete takes that one, not the first of the list.
+    const count = await view.eval(() => document.querySelectorAll('.pe-comment').length);
+    assert.equal(await view.eval(() => [...document.querySelectorAll('.pe-comment')].indexOf(document.activeElement.closest('.pe-comment'))), count - 3);
+    for (let i = 0; i < 20; i++) await press(view, 'ArrowUp');
+    await view.settle();
+    room = await clear('.pe-comment', '.pe-comments-bar');
+    assert.ok(room >= 0, `comment: ${room}`);
+  }, () => F.rich({ pages: 30 })));
+
   test('F16 Auto Save while an answer is typed: the box stays open with its focus, the text is saved', edited('talk.pdf', {}, async (view, host) => {
     await tool(view, 'Comments');
     const old = annots(host).find((a) => a.text === 'An old note');

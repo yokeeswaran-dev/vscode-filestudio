@@ -33210,6 +33210,7 @@ async function peSwapPages(pe, doc, touched, retext) {
   if (pe.closed) return peDestroyDoc(view, doc);
   const old = pe.doc;
   viewer.pdfDocument = pe.doc = doc;
+  if (view.pdfDocument === old) view.pdfDocument = doc; // (the old one is closed: the outline is read from this one)
   for (const pv of views) {
     const ready = pv.renderingState === 3 && view.settled.get(pv) === pv.canvas;
     pv.pdfPage = fresh.get(pv) ?? null; // null: pdf.js asks for it when it draws the page
@@ -35117,6 +35118,13 @@ function peWire(pe) {
   observer.observe(container);
   peDisposers.push(() => observer.disconnect());
 
+  // Tools and pages take no focus from a field of the toolbar: Escape, Ctrl+Z and the keys of the tools would stay with its number or search text.
+  peListen(view.dom.app, 'pointerdown', (/** @type {PointerEvent} */ e) => {
+    const target = /** @type {Element} */ (e.target);
+    const { pageInput, findInput } = view.dom;
+    const at = document.activeElement;
+    if (at === pageInput ? !target.closest('.pdf-toolbar') : at === findInput && container.contains(target)) pdfFocusQuietly(container);
+  }, true);
   // A press outside of what is being typed sends it.
   peListen(container, 'pointerdown', (/** @type {PointerEvent} */ e) => {
     const target = /** @type {Element} */ (e.target);
@@ -35611,6 +35619,7 @@ function peBuildPanel(pe) {
         seen.observe(item);
       }
       Object.assign(/** @type {HTMLElement} */ (item.children[0]).style, { width: `${w * k}px`, height: `${hh * k}px` });
+      item.style.setProperty('--pe-thumb-height', `${hh * k}px`);
       item.children[1].textContent = String(i + 1);
       item.setAttribute('aria-label', `Page ${i + 1}`);
       if (list.children[i] !== item) list.insertBefore(item, list.children[i] ?? null);
@@ -35636,6 +35645,7 @@ function peBuildPanel(pe) {
       for (const x of list.querySelectorAll('.pe-drop, .pe-drop-end')) x.classList.remove('pe-drop', 'pe-drop-end');
     };
     const over = (/** @type {PointerEvent} */ ev) => {
+      if (!ev.buttons) return end(ev); // (let go where the page did not see it)
       if (!dragging) {
         if (Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 6 || pe.pagesLocked || !chosen.has(id)) return;
         dragging = true;
@@ -36413,6 +36423,7 @@ function peBuildComments(pe) {
     const active = /** @type {HTMLElement | null} */ (document.activeElement);
     const inside = list.contains(active) ? active : null;
     const key = inside && !writing?.el.contains(inside) ? { part: /** @type {HTMLElement | null} */ (inside.closest('.pe-comment-part'))?.dataset.part, what: inside.dataset.do } : null;
+    const place = inside ? [...list.querySelectorAll('.pe-comment')].indexOf(/** @type {Element} */ (inside.closest('.pe-comment'))) : -1;
     const pages = pe.pages.map((page) => ({ page, threads: threads(page) }));
     const every = pages.flatMap((p) => p.threads);
     const names = new Set(every.flatMap((t) => [t.annot, ...t.answers]).map((a) => a.author ?? ''));
@@ -36443,7 +36454,9 @@ function peBuildComments(pe) {
     if (inside && writing?.el.contains(inside)) inside.focus({ preventScroll: true });
     else if (key) {
       const at = /** @type {HTMLElement | null} */ (list.querySelector(`[data-part="${key.part}"]`));
-      /** @type {HTMLElement} */ (at?.querySelector(key.what ? `[data-do="${key.what}"]` : '[data-go]') ?? list.querySelector('[data-go]') ?? search).focus({ preventScroll: true });
+      // (a deleted one: its neighbour, not the first of the list, which the next Delete would take)
+      const all = /** @type {NodeListOf<HTMLElement>} */ (list.querySelectorAll('[data-go]'));
+      /** @type {HTMLElement} */ (at?.querySelector(key.what ? `[data-do="${key.what}"]` : '[data-go]') ?? all[clamp(place, 0, all.length - 1)] ?? search).focus({ preventScroll: true });
     }
   };
   const show = () => {
@@ -36476,6 +36489,8 @@ function peBuildComments(pe) {
   /** @param {PdfAnnotInfo} annot */
   const remove = (annot) => {
     peCommit(pe);
+    // (a button takes no focus with the mouse: the keys go on here, not where they were before)
+    /** @type {HTMLElement | null | undefined} */ (list.querySelector(`[data-part="${annot.id}"]`)?.closest('.pe-comment')?.querySelector('[data-go]'))?.focus({ preventScroll: true });
     peSend(pe, { kind: 'deleteAnnots', ids: [annot.id] });
   };
   /** @param {PdfAnnotInfo} annot */

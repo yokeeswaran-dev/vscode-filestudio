@@ -7578,6 +7578,7 @@ select.pe-input {
 /* ----- PDF: EDITING, COMMENTS PANEL ----- */
 .pe-comments {
   width: 296px;
+  scroll-padding-top: 72px; /* (nothing that gets the focus hides below its bar) */
 }
 .pe-comments-bar {
   position: sticky;
@@ -7691,6 +7692,7 @@ button.pe-comment-text:focus-visible {
 /* ----- PDF: EDITING, PAGES PANEL ----- */
 .pe-pages {
   width: 256px;
+  scroll-padding-top: 72px;
 }
 .pe-pages-bar {
   position: sticky;
@@ -7726,7 +7728,8 @@ button.pe-comment-text:focus-visible {
   user-select: none;
   -webkit-user-select: none;
   content-visibility: auto;
-  contain-intrinsic-size: auto 200px;
+  /* (the real height, as the page sets it: with a guess the list jumps while it is drawn, and a click gets another page) */
+  contain-intrinsic-height: calc(var(--pe-thumb-height) + 18px + var(--fs-1));
 }
 .pe-thumb-item:hover {
   background: var(--fs-soft);
@@ -7755,6 +7758,7 @@ button.pe-comment-text:focus-visible {
 .pe-thumb-number {
   color: var(--fs-muted);
   font-size: 12px;
+  line-height: 16px;
   font-variant-numeric: tabular-nums;
 }
 .pe-moving {

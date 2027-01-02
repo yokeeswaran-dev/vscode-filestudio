@@ -204,6 +204,7 @@ suite('pdf editing', () => {
     await h.save();
     await h.waitFor(() => !h.isDirty(uri), { message: 'the save' });
     const lib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    lib.GlobalWorkerOptions.workerSrc = pathToFileURL(require.resolve('pdfjs-dist/legacy/build/pdf.worker.mjs')).href; // (this test can run alone)
     const task = lib.getDocument({ data: new Uint8Array(fs.readFileSync(file)), verbosity: 0, stopAtErrors: true });
     const doc = await task.promise;
     try {
@@ -311,6 +312,31 @@ suite('pdf editing', () => {
     assert.equal(h.isDirty(uri), true);
     await t.press('Control+z');
     await h.waitFor(async () => (await count()) === before - 1, { message: 'the undo of the stamp' });
+  });
+
+  test('Ctrl+Z after a page number was typed and something was drawn takes back the drawing', async () => {
+    const { file, t, drawn, state, bytes } = await open('pdf-focus.pdf');
+    const inks = () => t.eval(() => document.querySelectorAll('.pe-annot-ink').length);
+    await t.click('.pdf-page-input');
+    await t.press('1');
+    await t.press('Enter');
+    await t.click('.pe-tools button', 'Draw');
+    const at = (x, y) => t.eval((x, y) => {
+      const r = document.querySelector('.pe-page').getBoundingClientRect();
+      return { cx: r.left + x * r.width, cy: r.top + y * r.width };
+    }, x, y);
+    await t.drag(await at(0.55, 0.2), await at(0.7, 0.25));
+    await h.waitFor(async () => (await inks()) === 1, { message: 'the drawing' });
+    await drawn();
+    await t.press('Control+z');
+    await h.waitFor(async () => (await inks()) === 0, { message: 'the undo' });
+    await t.press('Control+y');
+    await h.waitFor(async () => (await inks()) === 1, { message: 'the redo' });
+    await drawn();
+    await t.press('Control+z');
+    await h.waitFor(async () => (await inks()) === 0, { message: 'the second undo' });
+    await h.waitFor(() => !state().dirty, { message: 'the file to be as it was' });
+    assert.equal(Buffer.compare(fs.readFileSync(file), bytes), 0);
   });
 
   test('the real clipboard: text of the pages, text box, note, find field, bookmark', async () => {
